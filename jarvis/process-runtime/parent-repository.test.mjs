@@ -384,6 +384,21 @@ test('fetch interruption during proxy discovery cannot silently fall back to an 
   }
 });
 
+test('a timed out or cancelled download returns a distinct safe Chinese message', async t => {
+  const fixture = await setup(t);
+  for (const reason of [new DOMException('timed out', 'TimeoutError'), new DOMException('cancelled', 'AbortError')]) {
+    const controller = new AbortController();
+    await assert.rejects(fetchGithubSnapshot({ repository, cli: fixture.source.value.config.cli,
+      parentStateDir: fixture.control.stateDirectory('department'), target: join(fixture.options.rootDir, 'interrupted.git'), signal: controller.signal,
+      run: async input => {
+        if (input.argv.includes('--get-urlmatch')) throw Object.assign(new Error('no match'), { exitCode: 1 });
+        if (input.argv.includes('fetch')) { controller.abort(reason); throw new Error('proxy-password=private-sentinel'); }
+        return '';
+      } }), error => error.status === 503 && error.message.includes(reason.name === 'TimeoutError' ? '超时' : '取消')
+      && !error.message.includes('sentinel'));
+  }
+});
+
 test('a network download failure returns actionable Chinese feedback and retains the original choice', async t => {
   const fixture = await setup(t), saved = await save(fixture, 0), run = fixture.control.parentRepositories.run;
   const bytes = readFileSync(join(fixture.stateDir, 'parent-repository.json'), 'utf8');
