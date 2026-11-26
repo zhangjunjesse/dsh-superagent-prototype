@@ -31,6 +31,7 @@ import { executionRoot } from '../app/execution-environment.ts'
 import { DepartmentWaits } from './department-waits.ts'
 import { ExplicitRetries } from './explicit-retries.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
+import { ParentRepository } from './parent-repository.ts'
 
 const absolute = z.string().refine(isAbsolute)
 const machineDefaults = z.object({
@@ -145,6 +146,8 @@ export class OriginalProcess {
     const machine: Machine = { stateDir: directory, promptMaxChars: reference(defaults.promptMaxChars), admissionContextMaxPages: reference(defaults.admissionContextMaxPages), admissionContextTimeoutMs: reference(defaults.admissionContextTimeoutMs) }
     let ledger: GatewayLedger | undefined, runtime: Runtime | undefined
     try {
+      const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
+        parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
       // Verify the actual paired Gateway identity before the original application
       // can initialize Sessions, Sources or effects, including schema-default Sources.
       this.ledger = ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity)
@@ -156,8 +159,10 @@ export class OriginalProcess {
         expectedMasterId: adoption?.masterId,
         workerTools: ticket => effectiveWorkerTools(this.workerCapabilities(ticket).tools).names,
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
+        parentRepository,
         prepareTicket: ticket => {
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
+          parentRepository.bind(ticket)
           return ticket
         },
         localTicket: ticket => !this.delegated.remote(ticket) && !this.departments?.held(ticket) && !this.retries?.pending(ticket),

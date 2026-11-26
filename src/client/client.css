@@ -154,6 +154,14 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-github-receiving-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 24px; }
 .dt-github-receiving-options .dt-switch-row { min-width: 0; }
 .dt-github-receiving > .dt-savebar { margin: 0 -22px -22px; padding: 12px 22px; border-radius: 0 0 16px 16px; }
+.dt-parent-repository { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding-top: 20px; border-top: 0.5px solid var(--dsw-alias-border-l3, #e7e9ed); }
+.dt-parent-repository h3, .dt-parent-repository h4 { margin: 0 0 4px; font-size: 14px; line-height: 22px; font-weight: 600; }
+.dt-parent-repository-facts { display: grid; grid-template-columns: minmax(70px, auto) minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 13px; line-height: 20px; }
+.dt-parent-repository-facts dt { color: var(--dsw-alias-label-tertiary, #76808f); }
+.dt-parent-repository-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.dt-parent-repository-facts code { font-family: var(--dsw-alias-font-family-mono, monospace); overflow-wrap: anywhere; }
+.dt-parent-repository-selection { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 0.5px solid var(--dsw-alias-border-l3, #e7e9ed); border-radius: 12px; background: var(--dsw-alias-bg-layer-2, #f8f9fb); }
+.dt-parent-repository-actions { flex-wrap: wrap; }
 @container (max-width: 640px) {
   .dt-github-card { padding: 16px; }
   .dt-github-connect-actions { align-items: stretch; flex-direction: column; gap: 12px; }

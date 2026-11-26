@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { isDeepStrictEqual } from 'node:util';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
+import { ParentRepositories, ParentRepositoryError } from './parent-repository.mjs';
 import { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools, normalizeEngineConfig, defaultEngineConfig } from '../../lib/process-runtime.js';
 
 const tools = ['read', 'glob', 'grep'];
@@ -126,7 +127,7 @@ function lifecycle(file, instanceId) {
 
 /** Explicitly saved local organization configuration; this owns one manager for the lifetime of its host. */
 export class SystemControl {
-  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions } = {}) {
+  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions } = {}) {
     if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) throw new SystemControlError(400, '运行服务的数据根目录必须是绝对路径');
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir); this.file = join(this.rootDir, 'system-config.json');
@@ -160,6 +161,7 @@ export class SystemControl {
     this.manager = new ProcessManager(ctx, { rootDir: this.rootDir, instances: this.nodes ? this.runtimeConfig(this.nodes) : [] },
       { ...managerOptions, initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: id => this.canRecoverInstance(id),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
+    this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
     this.rootIntent = rootRuntimeIntent(this.rootIntentFile);
     this.initialization = this.restoreRuntime().catch(error => {
@@ -405,6 +407,16 @@ export class SystemControl {
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     const node = this.nodes?.find(item => item.id === id);
     if (!node) throw new SystemControlError(404, '请先保存当前组织');
+    if (request.path === 'parent-repository') {
+      try {
+        if (request.method === 'GET') return { status: 200, body: await this.parentRepositories.get(id) };
+        if (request.method === 'PUT') return { status: 200, body: await this.parentRepositories.put(id, request.body) };
+        throw new ParentRepositoryError(405, '上级仓库选择仅支持读取和保存');
+      } catch (error) {
+        if (error instanceof ParentRepositoryError) throw new SystemControlError(error.status, error.message);
+        throw error;
+      }
+    }
     if (request.path === 'worker-capabilities') {
       if (request.method === 'GET') return { status: 200, body: await this.workerCapabilities(id) };
       if (request.method === 'PUT') {
@@ -617,6 +629,7 @@ export class SystemControl {
   }
   async close() {
     this.closing = true;
+    await this.parentRepositories.close();
     await this.capabilities.close();
     return this.manager.close();
   }

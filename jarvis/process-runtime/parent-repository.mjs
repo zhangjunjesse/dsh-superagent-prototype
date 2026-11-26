@@ -1,0 +1,272 @@
+/** Parent account access ends at fetch; a child retains only an immutable commit and its Git objects. */
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { agentVariables, credentialHelper, executable, runAsWorker, withoutDirectory, workerBin } from '../../lib/process-runtime.js';
+
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const idPattern = /^[a-z][a-z0-9-]{0,47}$/;
+const commitPattern = /^[a-f0-9]{40}$/;
+const validRepository = value => typeof value === 'string' && value.length <= 300 && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value)
+  && value.split('/').every(part => part !== '.' && part !== '..');
+const exactKeys = (value, keys) => object(value) && Object.keys(value).length === keys.length && Object.keys(value).every(key => keys.includes(key));
+const samePath = (first, second) => relative(first, second) === '';
+const clone = value => structuredClone(value);
+
+export class ParentRepositoryError extends Error {
+  constructor(status, message) { super(message); this.name = 'ParentRepositoryError'; this.status = status; }
+}
+
+function selection(value) {
+  return value === null || exactKeys(value, ['parentId', 'repository', 'commit']) && idPattern.test(value.parentId)
+    && validRepository(value.repository) && typeof value.commit === 'string' && commitPattern.test(value.commit);
+}
+
+/** Read-only, fail-closed parsing is shared with the owning runtime's snapshot reader. */
+export function readParentRepository(stateDir) {
+  const file = join(stateDir, 'parent-repository.json');
+  try {
+    if (!lstatSync(file).isFile() || lstatSync(file).isSymbolicLink()) throw new Error('Invalid file');
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    if (!exactKeys(value, ['revision', 'selected']) || !Number.isSafeInteger(value.revision) || value.revision < 0 || !selection(value.selected)) throw new Error('Invalid record');
+    return value;
+  } catch (error) {
+    if (error.code === 'ENOENT') return { revision: 0, selected: null };
+    throw new ParentRepositoryError(500, '已保存的上级仓库选择无效，原记录已保留');
+  }
+}
+
+function privateDirectory(directory) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink() || !samePath(realpathSync(directory), resolve(directory))) {
+    throw new ParentRepositoryError(409, '仓库缓存目录不能通过链接指向其他位置');
+  }
+  return directory;
+}
+
+function atomicSelection(stateDir, value) {
+  const file = join(stateDir, 'parent-repository.json'), temporary = `${file}.${randomUUID()}.tmp`;
+  let descriptor;
+  try {
+    descriptor = openSync(temporary, 'wx', 0o600);
+    writeFileSync(descriptor, JSON.stringify(value, null, 2) + '\n'); fsyncSync(descriptor);
+    closeSync(descriptor); descriptor = undefined;
+    renameSync(temporary, file);
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor);
+    if (existsSync(temporary)) unlinkSync(temporary);
+  }
+}
+
+function removeTemporary(stateDir, temporary) {
+  const root = join(stateDir, 'parent-repositories');
+  if (!samePath(dirname(temporary), root) || !/^\.fetch-[a-f0-9-]{36}$/.test(temporary.slice(root.length + 1))
+    || !samePath(realpathSync(root), resolve(root))) throw new ParentRepositoryError(409, '仓库临时目录位置已改变');
+  if (lstatSync(temporary).isSymbolicLink()) unlinkSync(temporary);
+  else {
+    if (!samePath(realpathSync(temporary), resolve(temporary))) throw new ParentRepositoryError(409, '仓库临时目录位置已改变');
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+/** Git's global/system config, ambient credentials, tracing, repository selection and URL rewriting never enter the cache. */
+export function parentRepositoryGitEnvironment(stateDir) {
+  return { ...agentVariables(stateDir),
+    ...Object.fromEntries(Object.keys(process.env).filter(name => /^GIT_/i.test(name)).map(name => [name, undefined])),
+    GH_TOKEN: undefined, GITHUB_TOKEN: undefined, GH_ENTERPRISE_TOKEN: undefined, GITHUB_ENTERPRISE_TOKEN: undefined, GH_DEBUG: undefined,
+    GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+    GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', SSH_ASKPASS: '', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GCM_INTERACTIVE: 'never',
+    PATH: withoutDirectory(process.env.PATH ?? '', workerBin(stateDir)) };
+}
+
+function gitArguments(directory, command, helper, cwd) {
+  return ['git', '-c', 'core.longpaths=true', '-c', `core.hooksPath=${join(directory, '.disabled-hooks')}`, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+    '-c', 'http.followRedirects=false', '-c', 'http.extraHeader=', '-c', 'fetch.recurseSubmodules=false', '-c', 'submodule.recurse=false',
+    '-c', 'credential.helper=', ...(helper ? ['-c', `credential.https://github.com.helper=${helper}`] : []),
+    '--git-dir', relative(cwd, directory) || '.', ...command];
+}
+
+async function gitCommand(run, target, args, stateDir, signal, helper) {
+  return run({ argv: gitArguments(target, args, helper, stateDir), cwd: stateDir, env: parentRepositoryGitEnvironment(stateDir), signal });
+}
+
+/** No checkout, template, filter, submodule, remote configuration or persisted credential helper is created. */
+export async function fetchGithubSnapshot({ run, repository, cli, parentStateDir, target, signal }) {
+  if (!validRepository(repository) || typeof cli !== 'string' || !cli.trim() || cli.includes('\0')) throw new ParentRepositoryError(400, '上级仓库连接不完整');
+  const environment = parentRepositoryGitEnvironment(parentStateDir);
+  let resolvedCli;
+  try { resolvedCli = executable(cli, environment.PATH ?? '', workerBin(parentStateDir)); }
+  catch { throw new ParentRepositoryError(503, '上级仓库账号暂不可用，请检查上级的 GitHub 连接'); }
+  await run({ argv: ['git', '-c', 'core.longpaths=true', '-c', `core.hooksPath=${join(target, '.disabled-hooks')}`, 'init', '--bare', '--template=', target],
+    cwd: parentStateDir, env: environment, signal });
+  await gitCommand(run, target, ['fetch', '--no-tags', '--no-auto-maintenance', '--no-write-fetch-head', '--recurse-submodules=no', '--depth=1',
+    `https://github.com/${repository}.git`, '+HEAD:refs/parent-repository/snapshot'], parentStateDir, signal, credentialHelper(resolvedCli));
+  await gitCommand(run, target, ['symbolic-ref', 'HEAD', 'refs/parent-repository/snapshot'], parentStateDir, signal);
+  const commit = (await gitCommand(run, target, ['rev-parse', '--verify', 'refs/parent-repository/snapshot^{commit}'], parentStateDir, signal)).trim();
+  if (!commitPattern.test(commit)) throw new ParentRepositoryError(502, '仓库没有返回有效的固定版本');
+  return commit;
+}
+
+function plainFiles(directory) {
+  for (const name of readdirSync(directory)) {
+    const file = join(directory, name), stat = lstatSync(file);
+    if (stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) throw new ParentRepositoryError(409, '仓库缓存包含不安全的文件链接');
+    if (stat.isDirectory()) plainFiles(file);
+  }
+}
+
+/** Verify reused caches as rigorously as a newly fetched snapshot, including object connectivity and credential absence. */
+export async function verifyParentRepositorySnapshot({ run, target, commit, stateDir, signal }) {
+  if (!commitPattern.test(commit) || !lstatSync(target).isDirectory() || lstatSync(target).isSymbolicLink()
+    || !samePath(realpathSync(target), resolve(target))) throw new ParentRepositoryError(409, '仓库固定版本的缓存路径无效');
+  plainFiles(target);
+  for (const name of ['objects/info/alternates', 'objects/info/http-alternates', 'info/grafts', 'config.worktree', 'commondir']) {
+    if (existsSync(join(target, name))) throw new ParentRepositoryError(409, '仓库缓存引用了外部配置或对象');
+  }
+  if (existsSync(join(target, 'hooks')) && readdirSync(join(target, 'hooks')).length
+    || existsSync(join(target, '.disabled-hooks'))) throw new ParentRepositoryError(409, '仓库缓存不能包含执行钩子');
+  const config = await gitCommand(run, target, ['config', '--local', '--no-includes', '--null', '--list'], stateDir, signal);
+  const allowed = { 'core.repositoryformatversion': /^[01]$/, 'core.filemode': /^(true|false)$/, 'core.bare': /^true$/,
+    'core.logallrefupdates': /^false$/, 'core.symlinks': /^(true|false)$/, 'core.ignorecase': /^(true|false)$/,
+    'extensions.objectformat': /^(sha1|sha256)$/ };
+  const entries = config.split('\0').filter(Boolean).map(entry => { const index = entry.indexOf('\n'); return [entry.slice(0, index).toLowerCase(), entry.slice(index + 1)]; });
+  if (!entries.some(([name, value]) => name === 'core.bare' && value === 'true')
+    || entries.some(([name, value]) => !allowed[name]?.test(value))) throw new ParentRepositoryError(409, '仓库缓存包含非托管配置');
+  const actual = (await gitCommand(run, target, ['rev-parse', '--verify', `${commit}^{commit}`], stateDir, signal)).trim();
+  if (actual !== commit || (await gitCommand(run, target, ['rev-parse', '--is-bare-repository'], stateDir, signal)).trim() !== 'true') {
+    throw new ParentRepositoryError(409, '仓库缓存与选定版本不一致');
+  }
+  await gitCommand(run, target, ['fsck', '--full', '--strict', '--no-reflogs', '--no-dangling', commit], stateDir, signal);
+}
+
+function inputOf(input) {
+  if (!exactKeys(input, ['revision', 'parentId', 'repository']) || !Number.isSafeInteger(input.revision) || input.revision < 0
+    || input.revision === Number.MAX_SAFE_INTEGER || !(input.parentId === null && input.repository === null
+      || typeof input.parentId === 'string' && idPattern.test(input.parentId) && validRepository(input.repository))) {
+    throw new ParentRepositoryError(400, '上级仓库选择格式无效');
+  }
+  return input;
+}
+
+export class ParentRepositories {
+  constructor(control, { subprocess, run = input => runAsWorker(subprocess, input.argv, input.cwd, input.signal, input.env), fetch = fetchGithubSnapshot } = {}) {
+    this.control = control; this.run = run; this.fetch = fetch; this.pending = new Map(); this.observed = new Map(); this.lifetime = new AbortController();
+  }
+  graph(id) {
+    const node = this.control.nodes?.find(value => value.id === id);
+    if (!node) throw new ParentRepositoryError(404, '请先保存当前组织');
+    return { revision: this.control.revision, id, parent: this.control.nodes.find(value => value.id === node.parent) ?? null,
+      stateDir: this.control.stateDirectory(id) };
+  }
+  assertGraph(graph) {
+    if (this.lifetime.signal.aborted || this.control.closing) throw new ParentRepositoryError(503, '组织管理服务正在关闭');
+    const current = this.graph(graph.id);
+    if (this.control.saving || current.revision !== graph.revision || current.parent?.id !== graph.parent?.id) {
+      throw new ParentRepositoryError(409, '组织关系已变化，请重新读取上级仓库');
+    }
+  }
+  async source(graph) {
+    if (!graph.parent) return null;
+    let response;
+    try { response = await this.control.manager.management(graph.parent.id, { method: 'GET', path: 'settings' }); }
+    catch { throw new ParentRepositoryError(503, '暂时无法读取上级的 GitHub 连接'); }
+    const sources = response?.body?.sources, matches = Array.isArray(sources) ? sources.filter(source => source.id === 'github' && source.kind === 'github') : [];
+    const block = matches.length === 1 ? matches[0] : undefined;
+    if (response?.status !== 200 || !block || !Number.isSafeInteger(block.revision) || block.revision < 0
+      || !object(block.value?.config) || typeof block.value.enabled !== 'boolean') throw new ParentRepositoryError(503, '暂时无法读取上级的 GitHub 连接');
+    const { repository = '', cli = '' } = block.value.config;
+    if (typeof repository !== 'string' || repository && !validRepository(repository) || typeof cli !== 'string' || cli.length > 4000 || cli.includes('\0')) {
+      throw new ParentRepositoryError(503, '上级的 GitHub 连接配置无效');
+    }
+    const source = { revision: block.revision, repository: repository || null, cli };
+    this.observed.set(graph.parent.id, { repository: source.repository, unavailable: false });
+    return source;
+  }
+  response(graph, source, record, unavailable = false) {
+    const parent = graph.parent ? { id: graph.parent.id, name: graph.parent.name, repository: source?.repository ?? null,
+      ...unavailable ? { unavailable: true } : {} } : null;
+    return { revision: record.revision, parent, selected: clone(record.selected) };
+  }
+  async get(id) {
+    const graph = this.graph(id), record = readParentRepository(graph.stateDir);
+    let source, unavailable = false;
+    try { source = await this.source(graph); }
+    catch (error) {
+      if (!(error instanceof ParentRepositoryError) || error.status !== 503) throw error;
+      unavailable = true;
+      source = { repository: this.observed.get(graph.parent?.id)?.repository ??
+        (record.selected && record.selected.parentId === graph.parent?.id ? record.selected.repository : null) };
+      if (graph.parent) this.observed.set(graph.parent.id, { repository: source.repository, unavailable: true });
+    }
+    this.assertGraph(graph);
+    return this.response(graph, source, readParentRepository(graph.stateDir), unavailable);
+  }
+  put(id, raw) {
+    const input = inputOf(raw);
+    // Revocation is a local CAS even while an earlier fetch is waiting for its parent.
+    if (input.parentId === null) return this.save(id, input);
+    if (this.pending.has(id)) throw new ParentRepositoryError(409, '当前部门正在获取上级仓库，请稍后重试');
+    const pending = this.save(id, input).finally(() => this.pending.delete(id));
+    this.pending.set(id, pending);
+    return pending;
+  }
+  async save(id, input) {
+    const graph = this.graph(id), before = readParentRepository(graph.stateDir);
+    this.assertGraph(graph);
+    if (before.revision !== input.revision) throw new ParentRepositoryError(409, '仓库选择已变化，请重新读取');
+    if (input.parentId === null) {
+      const known = this.observed.get(graph.parent?.id), record = { revision: input.revision + 1, selected: null };
+      atomicSelection(graph.stateDir, record);
+      const repository = known?.repository ?? (before.selected && before.selected.parentId === graph.parent?.id ? before.selected.repository : null);
+      return this.response(graph, { repository }, record, !known || known.unavailable);
+    }
+    const source = await this.source(graph);
+    this.assertGraph(graph);
+    if (graph.parent?.id !== input.parentId || source?.repository !== input.repository) {
+      throw new ParentRepositoryError(409, '只能选择当前直属上级已配置的仓库');
+    }
+    if (!source.cli.trim()) throw new ParentRepositoryError(409, '上级仓库尚未连接 GitHub 账号');
+    let temporary;
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000)]);
+    try {
+      const root = privateDirectory(join(graph.stateDir, 'parent-repositories'));
+      temporary = privateDirectory(join(root, `.fetch-${randomUUID()}`));
+      const commit = await this.fetch({ run: this.run, repository: source.repository, cli: source.cli,
+        parentStateDir: this.control.stateDirectory(graph.parent.id), target: temporary, signal });
+      await verifyParentRepositorySnapshot({ run: this.run, target: temporary, commit, stateDir: graph.stateDir, signal });
+      const target = join(root, commit), selected = { parentId: graph.parent.id, repository: source.repository, commit };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const duplicate = existsSync(target);
+        if (duplicate) await verifyParentRepositorySnapshot({ run: this.run, target, commit: selected.commit, stateDir: graph.stateDir, signal });
+        const current = await this.source(graph);
+        this.assertGraph(graph); signal.throwIfAborted();
+        if (current?.revision !== source?.revision || current?.repository !== source?.repository || current?.cli !== source?.cli
+          || readParentRepository(graph.stateDir).revision !== input.revision) throw new ParentRepositoryError(409, '上级连接或仓库选择已变化，请重新读取');
+        // No await crosses the final graph/CAS check, cache publication and atomic choice commit.
+        if (temporary) {
+          if (!duplicate && existsSync(target)) continue;
+          if (!existsSync(target)) {
+            try { renameSync(temporary, target); temporary = undefined; }
+            catch (error) { if (existsSync(target)) continue; throw error; }
+          } else {
+            removeTemporary(graph.stateDir, temporary); temporary = undefined;
+          }
+        }
+        const record = { revision: input.revision + 1, selected };
+        atomicSelection(graph.stateDir, record);
+        return this.response(graph, source, record);
+      }
+      throw new ParentRepositoryError(409, '仓库缓存正在变化，请重新读取后重试');
+    } catch (error) {
+      if (error instanceof ParentRepositoryError) throw error;
+      throw new ParentRepositoryError(signal.aborted ? 503 : 502, '仓库获取或保存未完成，原选择保持不变，请重新读取后重试');
+    } finally {
+      if (temporary && existsSync(temporary)) removeTemporary(graph.stateDir, temporary);
+    }
+  }
+  async close() {
+    this.lifetime.abort();
+    await Promise.allSettled([...this.pending.values()]);
+  }
+}

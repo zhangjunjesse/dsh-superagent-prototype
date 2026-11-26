@@ -1,5 +1,5 @@
 /** GitHub account connection and the separately saved, non-secret receiving preferences. */
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { GithubConnectionInput, GithubConnectionView } from '../app/github-connection.ts'
 import type { SourceView } from './api.ts'
 import { Button, DisclosureRow, Icon, Input, SegmentedControl, StateDot, Switch, Tag, type DotState } from './controls.tsx'
@@ -214,7 +214,7 @@ function GithubConnection({ source }: { source: SourceView }) {
 const receivingConfig = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config)
   .filter(([key]) => key !== 'repository' && key !== 'cli'))
 
-export function GithubSourceCard({ source }: { source: SourceView }) {
+export function GithubSourceCard({ source, addon }: { source: SourceView; addon?: ReactNode }) {
   const { t } = usePanel()
   const [advanced, setAdvanced] = useState(false)
   const saved = { enabled: source.value.enabled, config: receivingConfig(source.value.config) }
@@ -230,6 +230,7 @@ export function GithubSourceCard({ source }: { source: SourceView }) {
       <span className="dt-card-title">{localized(t, source.title)}</span></div><Hint>{t('githubConnectionCardHint')}</Hint></div>
       <span className="dt-github-brand"><Icon name="pull" size={22} /></span></div>
     <GithubConnection source={source} />
+    {addon}
     <form className="dt-github-receiving" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
       <Fields disabled={draft.busy}>
         <div className="dt-github-receiving-head"><div><h3>{t('githubReceivingHeading')}</h3><Hint>{t('githubReceivingHint')}</Hint></div>
