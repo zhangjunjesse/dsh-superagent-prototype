@@ -53,8 +53,12 @@ test('a department Worker reads the commit selected from its direct parent and r
     parentRepositoryOptions: { run: async ({ argv, cwd, env, signal }) => {
       // Only the remote transport is replaced. Git resolves, fetches and verifies the real fixture commit.
       const remote = `https://github.com/${repository}.git`;
-      const args = argv.slice(1).map(arg => arg === remote ? upstream : arg);
-      if (argv.includes(remote)) args.unshift('-c', 'protocol.file.allow=always');
+      const args = argv.slice(1);
+      if (args.includes('fetch')) {
+        assert.ok(args.includes(remote));
+        args[args.indexOf(remote)] = upstream;
+        args.unshift('-c', 'protocol.file.allow=always');
+      }
       try { return (await run(argv[0], args, { cwd, env: { ...process.env, ...env }, signal, windowsHide: true, encoding: 'utf8' })).stdout; }
       catch (error) { t.diagnostic(error.stderr || error.message); throw error; }
     } },

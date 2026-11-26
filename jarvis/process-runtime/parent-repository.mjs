@@ -87,8 +87,36 @@ function gitArguments(directory, command, helper, cwd) {
     '--git-dir', relative(cwd, directory) || '.', ...command];
 }
 
-async function gitCommand(run, target, args, stateDir, signal, helper) {
-  return run({ argv: gitArguments(target, args, helper, stateDir), cwd: stateDir, env: parentRepositoryGitEnvironment(stateDir), signal });
+async function gitCommand(run, target, args, stateDir, signal, { helper, proxy } = {}) {
+  const argv = gitArguments(target, args, helper, stateDir), env = parentRepositoryGitEnvironment(stateDir);
+  if (proxy !== undefined) {
+    // A proxy can contain credentials: keep its value out of argv, Git's cache config and caller-visible errors.
+    argv.splice(1, 0, '--config-env=http.proxy=SUPERJARVIS_PARENT_REPOSITORY_PROXY');
+    env.SUPERJARVIS_PARENT_REPOSITORY_PROXY = proxy;
+  }
+  return run({ argv, cwd: stateDir, env, signal });
+}
+
+function transportError(signal) {
+  if (signal.aborted) return new ParentRepositoryError(503, signal.reason?.name === 'TimeoutError'
+    ? '获取上级仓库超时，请检查网络或 Git 代理后重试，原选择保持不变'
+    : '获取上级仓库已取消，原选择保持不变');
+  return new ParentRepositoryError(502, '无法从 GitHub 获取上级仓库，请检查网络、Git 代理和上级账号权限后重试，原选择保持不变');
+}
+
+async function userGithubProxy(run, stateDir, url, signal) {
+  try {
+    signal.throwIfAborted();
+    // Only the operator's URL-matched proxy is read. Ambient Git overrides, includes and repository config stay excluded.
+    const output = await run({ argv: ['git', 'config', '--global', '--no-includes', '--get-urlmatch', 'http.proxy', url],
+      cwd: stateDir, env: { ...parentRepositoryGitEnvironment(stateDir), GIT_CONFIG_GLOBAL: undefined }, signal });
+    signal.throwIfAborted();
+    return output.replace(/\r?\n$/, '');
+  } catch (error) {
+    if (signal.aborted) throw transportError(signal);
+    if (error.exitCode === 1 || error.code === 1) return undefined;
+    throw new ParentRepositoryError(503, '无法读取本机 Git 网络代理，请检查用户 Git 配置后重试，原选择保持不变');
+  }
 }
 
 /** No checkout, template, filter, submodule, remote configuration or persisted credential helper is created. */
@@ -98,10 +126,13 @@ export async function fetchGithubSnapshot({ run, repository, cli, parentStateDir
   let resolvedCli;
   try { resolvedCli = executable(cli, environment.PATH ?? '', workerBin(parentStateDir)); }
   catch { throw new ParentRepositoryError(503, '上级仓库账号暂不可用，请检查上级的 GitHub 连接'); }
+  const url = `https://github.com/${repository}.git`, proxy = await userGithubProxy(run, parentStateDir, url, signal);
   await run({ argv: ['git', '-c', 'core.longpaths=true', '-c', `core.hooksPath=${join(target, '.disabled-hooks')}`, 'init', '--bare', '--template=', target],
     cwd: parentStateDir, env: environment, signal });
-  await gitCommand(run, target, ['fetch', '--no-tags', '--no-auto-maintenance', '--no-write-fetch-head', '--recurse-submodules=no', '--depth=1',
-    `https://github.com/${repository}.git`, '+HEAD:refs/parent-repository/snapshot'], parentStateDir, signal, credentialHelper(resolvedCli));
+  try {
+    await gitCommand(run, target, ['fetch', '--no-tags', '--no-auto-maintenance', '--no-write-fetch-head', '--recurse-submodules=no', '--depth=1',
+      url, '+HEAD:refs/parent-repository/snapshot'], parentStateDir, signal, { helper: credentialHelper(resolvedCli), proxy });
+  } catch { throw transportError(signal); }
   await gitCommand(run, target, ['symbolic-ref', 'HEAD', 'refs/parent-repository/snapshot'], parentStateDir, signal);
   const commit = (await gitCommand(run, target, ['rev-parse', '--verify', 'refs/parent-repository/snapshot^{commit}'], parentStateDir, signal)).trim();
   if (!commitPattern.test(commit)) throw new ParentRepositoryError(502, '仓库没有返回有效的固定版本');
@@ -260,7 +291,8 @@ export class ParentRepositories {
       throw new ParentRepositoryError(409, '仓库缓存正在变化，请重新读取后重试');
     } catch (error) {
       if (error instanceof ParentRepositoryError) throw error;
-      throw new ParentRepositoryError(signal.aborted ? 503 : 502, '仓库获取或保存未完成，原选择保持不变，请重新读取后重试');
+      if (signal.aborted) throw transportError(signal);
+      throw new ParentRepositoryError(502, '仓库获取或保存未完成，原选择保持不变，请重新读取后重试');
     } finally {
       if (temporary && existsSync(temporary)) removeTemporary(graph.stateDir, temporary);
     }

@@ -32,16 +32,21 @@ async function setup(t, overrides = {}, longPath = false) {
   if (longPath) for (let index = 0; index < 130; index++) writeFileSync(join(local, `file-${index}.txt`), `object ${index}\n`);
   await git(['add', '.'], local);
   await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'fixed fixture'], local);
-  const commit = await git(['rev-parse', 'HEAD'], local), transfers = [], queries = [];
+  const commit = await git(['rev-parse', 'HEAD'], local), transfers = [], queries = [], proxyQueries = [];
+  const userGitConfig = join(rootDir, 'user-gitconfig');
+  writeFileSync(userGitConfig, '');
   const run = async ({ argv, cwd, env, signal }) => {
     let args = argv.slice(1);
     const url = `https://github.com/${repository}.git`;
+    const proxyQuery = args.includes('--get-urlmatch');
+    if (proxyQuery) proxyQueries.push({ argv, cwd, env });
     if (args.includes('fetch')) {
       transfers.push({ argv, cwd, env });
       assert.ok(args.includes(url), 'production transport must construct the fixed GitHub URL');
       args = ['-c', 'protocol.file.allow=always', ...args.map(value => value === url ? local : value)];
     }
-    try { return (await exec(argv[0], args, { cwd, env: { ...process.env, ...env }, signal, windowsHide: true, timeout: 15000 })).stdout; }
+    try { return (await exec(argv[0], args, { cwd, env: { ...process.env, ...env, ...proxyQuery ? { GIT_CONFIG_GLOBAL: userGitConfig } : {} },
+      signal, windowsHide: true, timeout: 15000 })).stdout; }
     catch (error) {
       writeFileSync(join(base, 'transport-error.json'), JSON.stringify({ argv: args, cwd, code: error.code, stderr: error.stderr, stdout: error.stdout }, null, 2));
       throw error;
@@ -69,7 +74,7 @@ async function setup(t, overrides = {}, longPath = false) {
     };
   };
   bind();
-  return { get control() { return control; }, source, options, local, commit, transfers, queries,
+  return { get control() { return control; }, source, options, local, commit, transfers, queries, proxyQueries, userGitConfig,
     async reopen() { await control.close(); control = new SystemControl({}, options); bind(); },
     get stateDir() { return control.stateDirectory('testing'); } };
 }
@@ -310,6 +315,85 @@ test('fetch uses only the parent helper for a fixed HTTPS URL and clears hostile
   assert.equal(argv.filter(value => value.startsWith('credential.https://github.com.helper=')).length, 1);
   assert.ok(argv.find(value => value.startsWith('credential.https://github.com.helper=')).includes('parent-only-gh.ps1'));
   assert.ok(argv.includes(`https://github.com/${repository}.git`));
+});
+
+test('fetch honors only the user-level proxy matched to its fixed GitHub URL without exposing or saving it', async t => {
+  const fixture = await setup(t), proxy = 'http://proxy-user:private-proxy-sentinel@127.0.0.1:7897';
+  const included = join(fixture.options.rootDir, 'ignored-include');
+  writeFileSync(included, '[http]\n\tproxy = http://included.invalid\n');
+  writeFileSync(fixture.userGitConfig, `[http]\n\tproxy = http://fallback.invalid\n[http "https://github.com/${repository}.git"]\n\tproxy = ${proxy}\n`
+    + '[url "https://rewrite.invalid/"]\n\tinsteadOf = https://github.com/\n[credential]\n\thelper = !untrusted-helper\n'
+    + `[include]\n\tpath = ${included.replaceAll('\\', '/')}\n`);
+  const originalProxy = process.env.SUPERJARVIS_PARENT_REPOSITORY_PROXY;
+  const selected = await save(fixture, 0);
+  assert.equal(fixture.proxyQueries.length, 1);
+  const query = fixture.proxyQueries[0];
+  assert.deepEqual(query.argv, ['git', 'config', '--global', '--no-includes', '--get-urlmatch', 'http.proxy', `https://github.com/${repository}.git`]);
+  assert.equal(query.cwd, fixture.control.stateDirectory('department'));
+  assert.equal(query.env.GIT_CONFIG_GLOBAL, undefined); assert.equal(query.env.GIT_CONFIG_NOSYSTEM, '1');
+  const transfer = fixture.transfers[0], flag = transfer.argv.find(value => value.startsWith('--config-env=http.proxy='));
+  assert.ok(flag, 'the matched user proxy must reach the real Git transport');
+  assert.equal(transfer.env[flag.slice('--config-env=http.proxy='.length)], proxy);
+  assert.ok(!transfer.argv.join('\0').includes(proxy), 'proxy credentials cannot enter command arguments');
+  assert.equal(transfer.env.GIT_CONFIG_GLOBAL, nullDevice, 'the download still excludes all global Git configuration');
+  assert.equal(process.env.SUPERJARVIS_PARENT_REPOSITORY_PROXY, originalProxy);
+  const cache = join(fixture.stateDir, 'parent-repositories', selected.selected.commit);
+  assert.doesNotMatch(readFileSync(join(cache, 'config'), 'utf8'), /proxy|sentinel|rewrite|untrusted|include/i);
+  assert.doesNotMatch(readFileSync(join(fixture.stateDir, 'parent-repository.json'), 'utf8'), /proxy|sentinel/i);
+  await save(fixture, 1, null, null);
+  assert.equal(fixture.proxyQueries.length, 1, 'local cancellation never consults a parent network configuration');
+});
+
+test('a missing user proxy keeps the original transport path for both subprocess error shapes', async t => {
+  for (const property of ['code', 'exitCode']) {
+    const fixture = await setup(t), run = fixture.control.parentRepositories.run;
+    fixture.control.parentRepositories.run = input => input.argv.includes('--get-urlmatch')
+      ? Promise.reject(Object.assign(new Error('no matching proxy'), { [property]: 1 })) : run(input);
+    assert.equal((await save(fixture, 0)).selected.commit, fixture.commit);
+    assert.ok(!fixture.transfers[0].argv.some(value => value.startsWith('--config-env=http.proxy=')));
+  }
+});
+
+test('an explicitly empty URL-matched user proxy overrides a broader proxy without being treated as absent', async t => {
+  const fixture = await setup(t);
+  writeFileSync(fixture.userGitConfig, `[http]\n\tproxy = http://fallback.invalid\n[http "https://github.com/${repository}.git"]\n\tproxy =\n`);
+  await save(fixture, 0);
+  const transfer = fixture.transfers[0], flag = transfer.argv.find(value => value.startsWith('--config-env=http.proxy='));
+  assert.ok(flag); assert.equal(transfer.env[flag.slice('--config-env=http.proxy='.length)], '');
+});
+
+test('a failed user proxy lookup fails closed without exposing its output or starting a download', async t => {
+  const fixture = await setup(t), run = fixture.control.parentRepositories.run;
+  fixture.control.parentRepositories.run = input => input.argv.includes('--get-urlmatch')
+    ? Promise.reject(Object.assign(new Error('proxy-password=private-sentinel'), { exitCode: 128 })) : run(input);
+  await assert.rejects(save(fixture, 0), error => error.status === 503 && /Git.*代理/.test(error.message) && !error.message.includes('sentinel'));
+  assert.equal(fixture.transfers.length, 0);
+  assert.equal(existsSync(join(fixture.stateDir, 'parent-repository.json')), false);
+});
+
+test('fetch interruption during proxy discovery cannot silently fall back to an unconfigured download', async t => {
+  const fixture = await setup(t);
+  for (const reason of [new DOMException('timed out', 'TimeoutError'), new DOMException('cancelled', 'AbortError')]) {
+    const controller = new AbortController(), calls = [];
+    await assert.rejects(fetchGithubSnapshot({ repository, cli: fixture.source.value.config.cli,
+      parentStateDir: fixture.control.stateDirectory('department'), target: join(fixture.options.rootDir, 'never-created.git'), signal: controller.signal,
+      run: async input => { calls.push(input.argv); controller.abort(reason); throw Object.assign(new Error('private-sentinel'), { exitCode: 1 }); } }),
+    error => error.status === 503 && error.message.includes(reason.name === 'TimeoutError' ? '超时' : '取消') && !error.message.includes('sentinel'));
+    assert.equal(calls.length, 1); assert.ok(calls[0].includes('--get-urlmatch'));
+    assert.equal(existsSync(join(fixture.options.rootDir, 'never-created.git')), false);
+  }
+});
+
+test('a network download failure returns actionable Chinese feedback and retains the original choice', async t => {
+  const fixture = await setup(t), saved = await save(fixture, 0), run = fixture.control.parentRepositories.run;
+  const bytes = readFileSync(join(fixture.stateDir, 'parent-repository.json'), 'utf8');
+  fixture.control.parentRepositories.run = input => input.argv.includes('fetch')
+    ? Promise.reject(new Error('fatal proxy-user:private-sentinel@proxy.invalid')) : run(input);
+  await assert.rejects(save(fixture, 1), error => error.status === 502 && /网络/.test(error.message) && /代理/.test(error.message)
+    && !error.message.includes('sentinel'));
+  assert.equal(readFileSync(join(fixture.stateDir, 'parent-repository.json'), 'utf8'), bytes);
+  assert.deepEqual(await read(fixture), saved);
+  assert.deepEqual(readdirSync(join(fixture.stateDir, 'parent-repositories')), [fixture.commit]);
 });
 
 test('fixed objects remain fetchable and verifiable in the actual deep Windows state-directory layout', async t => {
