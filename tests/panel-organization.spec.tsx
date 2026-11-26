@@ -7,6 +7,7 @@ import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts
 import { ApiError, caller, type ApiResponse } from '../src/client/api.ts'
 import { mountSuperagentSettings, type OrganizationSettingsController, type OrganizationSettingsLocation } from '../src/client/organization.tsx'
 import { zh } from '../src/client/locales.ts'
+import type { SettingsGroup } from '../src/client/route.ts'
 import { withOverrides } from '../src/client/prompt-config.ts'
 import { effectiveWorkerTools } from '../src/process-runtime/worker-capabilities.ts'
 import { all, click, field, find, settle, tab, text, type } from './fixtures/panel.tsx'
@@ -20,7 +21,7 @@ async function mount(group: OrganizationSettingsLocation['group'] = 'source', in
     onNavigate: location => controller!.update(location), openSession }) })
   await settle()
 }
-const group = async (name: OrganizationSettingsLocation['group']) => click(find(zh[`settingsGroup.${name}`], '.dt-settings-link'))
+const group = async (name: SettingsGroup) => click(find(zh[`settingsGroup.${name}`], '.dt-settings-link'))
 const capability = (name: string) => [...document.querySelectorAll<HTMLInputElement>('.dt-worker-capabilities input')]
   .find(input => input.closest('label')?.querySelector('strong')?.textContent === name)!
 const saveWithin = async (selector: string) => click([...document.querySelector(selector)!.querySelectorAll<HTMLButtonElement>('button')]
@@ -50,6 +51,10 @@ it('keeps Worker tools, installed skills and executor drafts across sources, ful
   await click(capability('读取文件'))
   await click(capability('review-code'))
   expect(controller!.isDirty()).toBe(true)
+  await act(async () => controller!.update({ group: 'resources' })); await settle()
+  expect(document.querySelector('.dt-worker-capabilities')?.closest('[hidden]')).toBeTruthy()
+  expect(controller!.isDirty()).toBe(true)
+  await click(zh.resourcesTaskSources)
   await group('source'); await group('prompts'); await click(tab(zh.promptViewFull))
   expect(controller!.isDirty()).toBe(true)
   await group('execution')
@@ -70,6 +75,22 @@ it('keeps Worker tools, installed skills and executor drafts across sources, ful
   const write = vi.mocked(fetch).mock.calls.find(([, init]) => init?.method === 'PUT')!
   expect(new Headers(write[1]!.headers).get('x-jarvis-csrf')).toBe('organization-csrf')
   expect(new Headers(write[1]!.headers).get('x-orchestrator-request')).toBe('1')
+})
+
+it('shows the newly applied read permission each time the user returns from Worker settings', async () => {
+  server.workerCapabilities.tools = ['glob', 'grep']
+  server.workerCapabilities.applied.tools = ['glob', 'grep']
+  await mount('resources')
+  const badge = () => document.querySelector('.dt-project-access')?.textContent
+  expect(badge()).toContain(zh.parentRepositoryReadDenied)
+  await click(zh.parentRepositoryOpenTools)
+  for (const expected of [zh.parentRepositoryReadAllowed, zh.parentRepositoryReadDenied]) {
+    await act(async () => controller!.update({ group: 'execution' })); await settle()
+    await click(capability('读取文件'))
+    await saveWithin('.dt-worker-capabilities')
+    await act(async () => controller!.update({ group: 'resources' })); await settle()
+    expect(badge()).toContain(expected)
+  }
 })
 
 it('retains all original prompt parts, override bases, custom skills, composed previews and revision history', async () => {

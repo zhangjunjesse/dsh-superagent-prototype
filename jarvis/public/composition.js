@@ -786,7 +786,7 @@
   }
   const engineDirty = () => !!engineMount?.controller?.isDirty();
   const engineBusy = () => !!engineMount?.controller?.isBusy();
-  const engineLocation = () => ({group:engineTab,...engineQuery});
+  const engineLocation = () => ({group:editorTab==='connections'?'resources':engineTab,...engineQuery});
   function openEngineSession(sessionId) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sessionId)) return Promise.reject(new Error('原生会话标识无效。'));
     const standalone=window.parent===window, requestId=standalone?'deep-link':'session-'+crypto.randomUUID();
@@ -814,13 +814,14 @@
     const load=window.superagentSettings?.mountSuperagentSettings
       ? Promise.resolve(window.superagentSettings) : import(apiClient().url('/organization.js'));
     load.then(module=>{
-      if (epoch!==engineMountEpoch || !target.isConnected || editor?.value.id!==identity || editorTab!=='engine') return;
+      if (epoch!==engineMountEpoch || !target.isConnected || editor?.value.id!==identity || !['engine','connections'].includes(editorTab)) return;
       engineMount.controller=module.mountSuperagentSettings(target,{instanceId:identity,csrf:apiClient().state.csrf,mountModelPicker:jarvisModels.mount,
         location:engineLocation(),openSession:openEngineSession,onNavigate:location=>{
-          if (engineBusy() || editor?.value.id!==identity) return;
+          if (epoch!==engineMountEpoch || engineBusy() || editor?.value.id!==identity) return;
           const query=new URLSearchParams();
           for (const key of ['source','version']) if (location[key]!==undefined) query.set(key,location[key]);
-          window.location.hash=`${organizationBase}/${encodeURIComponent(identity)}/engine/${location.group}${query.size?'?'+query:''}`;
+          const path=location.group==='resources'?'connections':`engine/${location.group}`;
+          window.location.hash=`${organizationBase}/${encodeURIComponent(identity)}/${path}${query.size?'?'+query:''}`;
         }});
     }).catch(error=>{
       if (epoch!==engineMountEpoch || !target.isConnected) return;
@@ -831,13 +832,18 @@
     if (!editor) { navigate('overview'); return; }
     const n = editor.value, tabs = editorTabs(n); if (!tabs.some(([id])=>id===editorTab)) editorTab = 'basic';
     const title = editor.isNew ? '添加下级 SuperJarvis' : organizationMode() ? n.name+' · 设置' : '实例配置';
-    const embedded=organizationMode() && editorTab==='engine' && !editor.isNew;
+    const embedded=organizationMode() && ['engine','connections'].includes(editorTab) && !editor.isNew;
     const saveNote=!connected()?'尚未应用到运行环境':editor.isNew?'可在集团运行时添加下级，当前对话和任务继续运行。保存后下级尚未启动，请进入下级的运行状态，启动后即可接单。':organizationMode()?'组织信息可在运行时保存，页面名称立即更新；大脑名称和路由说明在下次启动后生效。修改模型须先停止当前组织，保存后下次启动生效。更换上级须等相关旧工单与会话收尾，新关系保存后立即生效。':'修改运行中的实例前，请先停止该实例';
     if (embedded && engineMount?.id===n.id && engineMount.target.isConnected) {
+      for (const tab of main.querySelectorAll('[data-action="editor-tab"]')) {
+        const active=tab.dataset.id===editorTab;
+        tab.classList.toggle('active',active);
+        if (active) tab.setAttribute('aria-current','page'); else tab.removeAttribute('aria-current');
+      }
       engineMount.controller?.update(engineLocation()); return;
     }
     unmountEngine();
-    const content=embedded?'<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">正在读取完整任务引擎设置…</p></div>':`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
+    const content=embedded?`<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">${editorTab==='connections'?'正在读取连接与资源…':'正在读取完整任务引擎设置…'}</p></div>`:`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
     main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<h1 id="composition-title" tabindex="-1">${escape(title)}</h1></div><button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div><div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
     if (embedded) mountEngine(n,byId('superagent-engine-host'));
     mountModelPickers();
@@ -850,7 +856,7 @@
     }
     if (editorTab === 'brain') return section('贾维斯','负责接收上级交办，理解任务要求。',field('助手名称','brainName',n.brainName,{required:true,max:40}))+brainModelFields(n);
     if (editorTab === 'engine') return engineFields(n);
-    if (editorTab === 'connections') return section('连接与资源','按任务需要接入外部资源。',configFact('本地任务','普通任务可以在本地处理与交付，无需配置 GitHub。')+configFact('外部连接','GitHub 和飞书连接在本组织的任务引擎来源设置中管理。','实际连接状态、账号检查和配置以来源页面读取的结果为准。')+`<a class="btn secondary" href="${organizationBase}/${encodeURIComponent(n.id)}/engine/source">管理本组织来源与连接</a>`);
+    if (editorTab === 'connections') return section('连接与资源','', '<p>保存组织信息后，可以管理本组织的连接与资源。</p>');
     if (editorTab === 'router') return section('Router 模型','判断任务如何执行，根据职责与能力选择本地 Worker 或已配置的直属下级。',modelFields(n,'router'));
     if (editorTab === 'access') return executionFields(n);
     return deploymentFields(n);
@@ -1161,14 +1167,15 @@
   if (containingFrame) visibilityObserver.observe(containingFrame,{attributes:true,attributeFilter:['hidden']});
   // The existing settings router owns the page URL and leaving-page guard.
   window.compositionUI = {
-    isRoute: hash => hash === '#settings/system' || hash===organizationBase || /^#settings\/organization\/[^/]+\/(organization|jarvis|router|worker|engine|connections|runtime)(?:\/.*)?$/.test(hash),
+    isRoute: hash => { const path=hash.split('?')[0]; return path === '#settings/system' || path===organizationBase || /^#settings\/organization\/[^/]+\/(organization|jarvis|router|worker|engine|connections|runtime)(?:\/.*)?$/.test(path); },
     async loadContext() { if (!connected()) await refreshService(); return this.context(); },
     context() { return {id:rootId(),name:node(rootId())?.name||'集团中枢',brainName:apiClient()?.state?.basic?.value?.assistantName||'贾维斯'}; },
     canNavigate(hash) {
       if (!editor) return true;
       const prefix=organizationBase+'/'+encodeURIComponent(editor.value.id)+'/';
-      if (!hash.startsWith(prefix)) return false;
-      return !engineDirty() || /^(?:engine(?:\/|$)|router$|worker$)/.test(hash.slice(prefix.length));
+      const path=hash.split('?')[0];
+      if (!path.startsWith(prefix)) return false;
+      return !engineDirty() || /^(?:engine(?:\/|$)|router$|worker$|connections$)/.test(path.slice(prefix.length));
     },
     isBusy: () => service.busy || engineBusy(),
     render(hash) {

@@ -391,6 +391,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/jarvis-gateway/index.ts` | Optional same-process Gateway plugin, configuration, Source registration, service exposure and bounded reconciliation lifecycle |
 | `src/process-runtime/runtime.ts` | Independent organization entry, durable user conversations, delegated results and scoped cancellation through each business owner |
 | `src/process-runtime/original-runtime.ts` | Original Runtime composition, native-port adaptation, source registration, management lifecycle and verified root adoption |
+| `src/process-runtime/parent-repository.ts` | Binds the selected parent repository to a task and grants Worker access to its pinned files |
+| `src/process-runtime/parent-repository-objects.ts` | Reads verified Git objects and caches content-addressed file pages |
 | `src/process-runtime/original-config.ts` | Lossless legacy configuration archive and original Settings/Prompts initialization and migration through their real version mechanisms |
 | `src/process-runtime/engine-config.ts` | Legacy five-section schema and defaults retained for validation and migration archives |
 | `src/process-runtime/task-files.ts` | Durable deliverables and file access bound to the original Core execution directory |
@@ -415,6 +417,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/github-connection.tsx` | GitHub connection form, Token erasure, attempt polling/cancellation, advanced CLI selection and separately saved receiving preferences |
+| `src/client/parent-repository.tsx`, `parent-repository.css` | Organization project card with the selected source, commit, read permission and actions for changing repositories |
+| `src/client/guards.ts` | Checks the shape of JSON objects received at browser API boundaries |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/organization.tsx` | Embeds the original complete SettingsPage in the selected organization with scoped API, navigation and Session bridge |
@@ -522,6 +526,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx` | Each page of the panel, against a fake management API answered by route |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/panel-github-connection.spec.tsx` | GitHub URL/Token and existing-CLI forms, credential erasure, polling, cancellation, saved-connection status and independent receiving drafts |
+| `tests/panel-department-github-account.spec.tsx` | Optional organization GitHub account, guarded edits, verification and independent receiving settings |
+| `tests/panel-parent-repository.spec.tsx` | Organization project sources, selection conflicts, unavailable parents, read permissions and navigation |
+| `tests/parent-repository-worker.spec.ts` | Per-task project bindings and authorized reads from the fixed Git version |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
