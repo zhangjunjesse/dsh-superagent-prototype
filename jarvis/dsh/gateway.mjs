@@ -6,6 +6,7 @@ import { OrganizationGateway } from './organization-gateway.mjs';
 const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
 class QueueDeferred extends Error {}
+const referenceContract = 'references 只收当前用户原文中出现的完整 HTTP/HTTPS 链接；工作目录中的附件或文件路径不是已授权 URL。无符合条件的引用时省略 references。';
 
 export const gatewayToolNames = new Set(['jarvis_work_query', 'jarvis_work_submit']);
 export function currentInputSource(agent, requestId) {
@@ -31,7 +32,7 @@ const queryParameters = { type: 'object', additionalProperties: false, required:
 const submitParameters = { type: 'object', additionalProperties: false, required: ['operation', 'request'], properties: {
   operation: { type: 'string', enum: ['new', 'append', 'answer', 'stop'] }, request,
   targetToken: { type: 'string', minLength: 1 }, questionToken: { type: 'string', minLength: 1 },
-  references: { type: 'array', maxItems: 10, items: { type: 'string', format: 'uri', maxLength: 2000 } },
+  references: { type: 'array', description: referenceContract, maxItems: 10, items: { type: 'string', format: 'uri', maxLength: 2000 } },
 } };
 
 /** Only this adapter binds model arguments to a persisted human turn. */
@@ -373,7 +374,7 @@ export class JarvisGateway {
     const definitions = [
       { name: 'jarvis_work_query', description: '只读查询已交办任务。模糊目标先查候选，再必要澄清；查询不授权选中任务。',
         parameters: queryParameters, run: (args, lease) => this.query(args, lease) },
-      { name: 'jarvis_work_submit', description: '可靠登记当前用户的新交办、追加、回答或停止。request.quote必须引用当前用户原文；queued仅代表已收到，随后简短回复，不等待后台完成。',
+      { name: 'jarvis_work_submit', description: '可靠登记当前用户的新交办、追加、回答或停止。request.quote必须引用当前用户原文；queued仅代表已收到，随后简短回复，不等待后台完成。\n' + referenceContract,
         parameters: submitParameters, run: (args, lease) => this.submit(agent, args, lease) },
     ];
     return definitions.map(({ run, ...definition }) => agent.ctx.tools.register({ ...definition,
