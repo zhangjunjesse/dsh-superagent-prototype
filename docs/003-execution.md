@@ -79,6 +79,12 @@ Workers reach GitHub through the agent account's `gh` and Feishu through the bot
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 
+## Delivering a delegated draft pull request
+
+A group user can request a draft by naming the repository, source branch and target branch in the original conversation. The development worker uses its parent department's GitHub connection under that ticket's authorization. The connection owner verifies its account, repository and the current delegation before creating the draft. A requirement for further approval holds delivery until the user gives the decision on the original ticket.
+
+For a candidate already on GitHub, the first branch inspection binds the source commit and target baseline to the order. If another person advances the source, the department reports the conflict. If the target moves, the owner checks the change in scope and records the target it actually observed. The development worker returns the verified draft link and both commit IDs. After both departments accept that receipt, the user sees it in the original conversation and the draft task can finish.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

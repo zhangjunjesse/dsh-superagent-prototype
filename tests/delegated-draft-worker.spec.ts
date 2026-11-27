@@ -26,7 +26,8 @@ const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0)) await close() })
 
 type Id = 'group' | 'management' | 'development'
-async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['deliverGithubDraft']>, inspectGithubDraft?: ProcessHost['inspectGithubDraft']) {
+async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['deliverGithubDraft']>, inspectGithubDraft?: ProcessHost['inspectGithubDraft'],
+  workerOrganization: 'group' | 'development' = 'development') {
   const directory = mkdtempSync(join(tmpdir(), 'delegated-draft-worker-'))
   const nodes = {} as Record<Id, ProcessRuntime>, sessions = {} as Record<Id, ReturnType<typeof controlledNative>>
   const ids: Id[] = ['group', 'management', 'development']
@@ -55,7 +56,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
       const card = JSON.parse(turn.text)
       if (card.kind === 'result_review') {
         if (card.producer_state === 'completed') await acceptOriginalReview(turn, id + ' checked the requested draft.')
-      } else await routeOriginal(turn, 'Deliver the requested draft', child)
+      } else await routeOriginal(turn, 'Deliver the requested draft', id === workerOrganization ? undefined : child)
     })
     nodes[id] = createProcessRuntime({ instanceId: id, organizationName: id, brainName: id, workspace,
       stateDir: join(directory, id, 'state'), workerTools: ['read', 'write'], maxWorkers: 1,
@@ -73,7 +74,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
   let worker: NativeTurn | undefined
   await vi.waitFor(() => {
     expect(ids.flatMap(id => sessions[id].errors)).toEqual([])
-    worker = sessions.development.deliveries.find(turn => turn.policy.role === 'worker')
+    worker = sessions[workerOrganization].deliveries.find(turn => turn.policy.role === 'worker')
     expect(worker).toBeDefined()
   }, { timeout: 8000, interval: 35 })
   return { nodes, worker: worker!, sessions }
@@ -193,17 +194,18 @@ it('rejects an old native tool invocation after a replacement starts in the same
   expect(deliver).toHaveBeenCalledWith({ ticketId: worker.policy.ticketId, assignmentId: replacement.policy.assignmentId, ...candidate })
 }, 22000)
 
-it('observes remote branch versions from the delegated Worker without binding a candidate or closing its ticket', async () => {
+it('binds a verified remote candidate to the delegated Worker and rejects a different version before contacting management', async () => {
   const branches = { repository: candidate.repository, head: candidate.head, base: candidate.base }
   const inspect = vi.fn<NonNullable<ProcessHost['inspectGithubDraft']>>()
     .mockResolvedValueOnce({ ...branches, headSha: null, baseSha: candidate.baseSha })
-    .mockResolvedValueOnce({ ...branches, headSha: 'c'.repeat(40), baseSha: candidate.baseSha })
+    .mockResolvedValueOnce({ ...branches, headSha: candidate.candidateSha, baseSha: candidate.baseSha })
   const deliver = vi.fn(async () => receipt), { worker, nodes } = await organizationChain(deliver, inspect)
   const inspectName = 'orchestrator_inspect_github_draft'
   expect(worker.policy.tools.map(tool => tool.name)).toContain(inspectName)
   await expect(worker.tool(inspectName, branches)).resolves.toEqual({ ...branches, headSha: null, baseSha: candidate.baseSha })
-  await expect(worker.tool(inspectName, branches)).resolves.toEqual({ ...branches, headSha: 'c'.repeat(40), baseSha: candidate.baseSha })
+  await expect(worker.tool(inspectName, branches)).resolves.toEqual({ ...branches, headSha: candidate.candidateSha, baseSha: candidate.baseSha })
   expect(inspect).toHaveBeenCalledWith({ ...branches, ticketId: worker.policy.ticketId, assignmentId: worker.policy.assignmentId })
+  await expect(worker.tool(toolName, { ...input, candidate_sha: 'c'.repeat(40) })).rejects.toThrow(/different draft candidate/)
   expect(deliver).not.toHaveBeenCalled()
   expect((await nodes.development.state()).tickets[0]?.ended).toBeUndefined()
   await expect(worker.tool(toolName, input)).resolves.toEqual(receipt)
@@ -221,3 +223,13 @@ it.each(['text', 'another order'] as const)('keeps the original draft order open
   expect(state.events.items.some(event => event.kind === 'result')).toBe(false)
   expect(sessions.group.errors.map(String).join(' ')).toMatch(/原工单.*草稿回执/)
 }, 22000)
+
+it('keeps the draft order open when the group routes its first assignment to a local worker that reports plain text', async () => {
+  const deliver = vi.fn(async () => receipt)
+  const { nodes, worker } = await organizationChain(deliver, undefined, 'group')
+  await expect(worker.tool('orchestrator_report', { state: 'ready', summary: '已完成代码检查。' })).rejects.toThrow(/草稿回执/)
+  const state = await nodes.group.state()
+  expect(state.tickets[0]?.ended).toBeUndefined()
+  expect(state.events.items.some(event => event.kind === 'result')).toBe(false)
+  expect(deliver).not.toHaveBeenCalled()
+}, 15000)

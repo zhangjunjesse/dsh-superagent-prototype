@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { identity, persistentGateway } from './fixtures/gateway-persistence.ts'
-import { commandId, fingerprint, type Command, type UserTurn } from '../src/jarvis-gateway/contracts.ts'
+import { commandFingerprint, commandId, fingerprint, type Command, type UserTurn } from '../src/jarvis-gateway/contracts.ts'
 
 const close: (() => Promise<void>)[] = []
 afterEach(async () => { for (const dispose of close.splice(0).reverse()) await dispose() })
@@ -27,12 +27,13 @@ function fixture() {
       if (!decision.ticketId) throw new Error('Expected an accepted ticket')
       return { ticketId: decision.ticketId, decisionId: decision.id, workRef: result.workRef, commandId: result.commandId }
     },
-    async historical(text: string) {
-      // This is the command envelope written by v1 before draft scopes were recorded.
+    async historical(text: string, draftInstruction?: Command['draftInstruction']) {
+      // Data from an older host, optionally carrying its recorded interpretation of the user turn.
       const origin = gateway.origin('message-1', text), id = commandId(identity, origin)
       const command: Command = { id, hash: fingerprint([identity, origin.userMessageId, text, 'new', text, null, null, []]),
         workRef: 'JW-' + id.slice(3,15), triggerId: 'jarvis:' + id, threadId: id, identity, origin,
         operation: 'new', quote: text, summary: '历史任务', references: [], receivedAt: origin.at }
+      if (draftInstruction) { command.draftInstruction = draftInstruction; command.hash = commandFingerprint(command) }
       gateway.ledger.enqueue(command)
       await gateway.pump.tick()
       const decision = gateway.accept(command)
@@ -146,6 +147,64 @@ it.each([
 })
 
 const exampleDraft = '请在 acme/widget 从 feature/login 到 main 开一个草稿 PR'
+it.each(['请管理部派研发部', '请让研发管理部安排研发部'])('keeps a draft endpoint when the user delegates through management: %s', async route => {
+  const h = fixture(), order = route + '修复登录按钮。' + exampleDraft + '。'
+  const work = await h.open(order)
+  expect(h.gateway.service.draftGrant(work.ticketId)).toMatchObject({ repository: 'acme/widget', head: 'feature/login', base: 'main' })
+  expect(h.gateway.service.draftRequirement(work.ticketId)).toMatchObject({ repository: 'acme/widget' })
+})
+
+it('accepts the complete group order captured during the remote-candidate acceptance run', async () => {
+  const h = fixture()
+  const text = '请研发管理部验证交付结果并安排研发部承办。请在 zhangjunjesse/dsh-superagent-prototype 从 codex/sj-eval-18-remote 到 codex/sj-eval-17-base 开一个草稿 PR，仅使用远端已有提交，不合并、不发布。'
+  const work = await h.open(text)
+  expect(h.gateway.service.draftGrant(work.ticketId)).toMatchObject({ repository: 'zhangjunjesse/dsh-superagent-prototype',
+    head: 'codex/sj-eval-18-remote', base: 'codex/sj-eval-17-base', draft: true, allowPush: false })
+  expect(h.gateway.service.draftRequirement(work.ticketId)).toMatchObject({ workRef: work.workRef, ticketId: work.ticketId })
+})
+
+it('holds acceptance for an unparsed draft delivery while allowing an ordinary documentation task to finish', async () => {
+  const h = fixture(), work = await h.open('安排给平台这边。' + exampleDraft + '，标注当前需求号。')
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow()
+  expect(() => h.gateway.service.draftRequirement(work.ticketId)).toThrow()
+  const other = fixture(), doc = await other.open('请把帮助页中的“开一个草稿 PR”改为“查看草稿”。')
+  expect(other.gateway.service.draftRequirement(doc.ticketId)).toBeUndefined()
+})
+
+const approvalOrders = [
+  '修复按钮后应先征得本人同意再对外操作。请在 acme/widgets 从 feature/review 到 main 开一个草稿 PR。',
+  'Fix the export button and get my approval for all external changes. Open a draft PR in acme/widgets from feature/review into main.',
+  '修复导出按钮须由值班经理放行。请在 acme/widgets 从 feature/review 到 main 开一个草稿 PR。',
+  'Fix the export button subject to an additional review. Open a draft PR in acme/widgets from feature/review into main.',
+  '修复导出按钮须由当班负责人放行，然后在 acme/widgets 从 feature/review 到 main 开一个草稿 PR。',
+  'Fix the export button subject to an additional review, then open a draft PR in acme/widgets from feature/review into main.',
+]
+
+it.each(approvalOrders)('keeps a draft pending when the development clause contains another decision: %s', async text => {
+  const h = fixture(), work = await h.open(text)
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow(/核实|确认/)
+  expect(() => h.gateway.service.draftRequirement(work.ticketId)).toThrow(/核实|确认/)
+})
+
+it('protects the same order after the group adds an approval condition to a previously authorized draft', async () => {
+  const h = fixture(), work = await h.open('请在 acme/widgets 从 feature/review 到 main 开一个草稿 PR。')
+  expect(h.gateway.service.draftGrant(work.ticketId)).toMatchObject({ allowPush: true })
+  const follow = await h.follow(work, approvalOrders[1]!)
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow(/核实/)
+  await follow.apply()
+  await h.restart()
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow(/核实|确认/)
+  expect(() => h.gateway.service.draftRequirement(work.ticketId)).toThrow(/核实|确认/)
+})
+
+it('rechecks the real words of an already accepted grant recorded before constraints in the work description were recognized', async () => {
+  const h = fixture(), work = await h.historical(approvalOrders[0]!, { kind: 'grant', scope: {
+    draft: true, repository: 'acme/widgets', head: 'feature/review', base: 'main', allowPush: true,
+  } })
+  await h.restart()
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow(/核实|确认/)
+  expect(() => h.gateway.service.draftRequirement(work.ticketId)).toThrow(/核实|确认/)
+})
 it.each([
   '“' + exampleDraft + '”是产品里的示例，帮我修改措辞。',
   '请修复按钮。以下是文档示例：' + exampleDraft + '。',

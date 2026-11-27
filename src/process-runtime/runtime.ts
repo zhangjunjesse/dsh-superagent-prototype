@@ -486,18 +486,22 @@ export class ProcessRuntime {
   }
   async inspectGithubDraftBranches(raw: unknown) {
     this.available()
-    return GithubDraftObservationSchema.parse(await inspectDraftBranches(this.original.runtime.commands, GithubDraftBranchesSchema.parse(raw)))
+    const { branches, operationId, token } = z.object({ branches: GithubDraftBranchesSchema,
+      operationId: z.string().regex(/^[a-f0-9]{64}$/), token: z.string().uuid() }).strict().parse(raw)
+    return GithubDraftObservationSchema.parse(await inspectDraftBranches(this.original.runtime.commands, branches,
+      { store: this.store, operationId, authorize: () => this.authorizeDraftPhase(token, 'inspect') }))
+  }
+  private async authorizeDraftPhase(token: string, phase: 'inspect' | 'create' | 'push'): Promise<void> {
+    this.available()
+    const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
+    if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
   }
   /** Only called by the authenticated supervisor in the connection owner's process. */
   async performGithubDraft(raw: unknown) {
     this.available()
     const { request, operationId, token } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
       token: z.string().uuid() }).strict().parse(raw)
-    const authorize = async (_: unknown, phase: 'inspect' | 'create' | 'push') => {
-      this.available()
-      const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
-      if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
-    }
+    const authorize = (_: unknown, phase: 'inspect' | 'create' | 'push') => this.authorizeDraftPhase(token, phase)
     const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
     return GithubDraftReceiptSchema.parse(await deliverRemoteDraft({ store: this.store, commands: this.original.runtime.commands, authorize },
       { ...GithubDraftCandidateSchema.parse(candidate), operationId }))

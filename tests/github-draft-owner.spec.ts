@@ -213,6 +213,20 @@ it('keeps a denied write from reserving the remote candidate', async () => {
   await expect(deliverRemoteDraft(f.host, { ...candidate, operationId: 'authorized-order' })).resolves.toMatchObject({ number: 17 })
 })
 
+it('holds the first authenticated remote version on the original order across a restart and an outside push', async () => {
+  const f = fixture(), scope = { repository: candidate.repository, head: candidate.head, base: candidate.base }
+  const inspect = () => inspectDraftBranches(f.host.commands, scope, { store: f.host.store, operationId: candidate.operationId,
+    authorize: async () => {} })
+  expect((await inspect()).headSha).toBe(candidate.candidateSha)
+  f.restart()
+  const other = 'e'.repeat(40)
+  f.branches.set(candidate.head, other)
+  await expect(inspect()).rejects.toThrow(/来源.*变化/)
+  await expect(deliverRemoteDraft(f.host, { ...candidate, candidateSha: other })).rejects.toThrow(/已绑定|已登记/)
+  await expect(deliverRemoteDraft(f.host, candidate)).rejects.toThrow(/来源分支.*实际/)
+  expect(f.pulls).toHaveLength(0)
+})
+
 it.each(['foreign repository', 'unexpected link', 'formal PR', 'different candidate'] as const)('requires an independent, matching readback after creating a PR (%s)', async change => {
   const f = fixture()
   f.network.afterPost = pr => {

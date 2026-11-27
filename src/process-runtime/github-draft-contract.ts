@@ -13,7 +13,7 @@ export function githubDraftOperationId(instanceId: string, workRef: string, repo
 }
 export const GithubDraftBranchesSchema = branches.refine(distinct, 'Source and target branches must differ')
 export const GithubDraftInspectionRequestSchema = branches.extend({ ticketId: id, assignmentId: id }).refine(distinct)
-export const GithubDraftObservationSchema = branches.extend({ headSha: sha.nullable(), baseSha: sha }).refine(distinct)
+export const GithubDraftObservationSchema = branches.extend({ headSha: sha.nullable(), baseSha: sha, currentBaseSha: sha.optional() }).refine(distinct)
 export type GithubDraftInspectionRequest = z.infer<typeof GithubDraftInspectionRequestSchema>
 export type GithubDraftObservation = z.infer<typeof GithubDraftObservationSchema>
 export const GithubDraftCandidateSchema = candidate.refine(distinct, 'Source and target branches must differ')

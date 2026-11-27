@@ -3,7 +3,7 @@ import { liveTicket, type Ticket } from '../core/index.ts'
 import { GithubDraftBranchSchema, GithubDraftRepositorySchema } from '../github-draft-refs.ts'
 import { commandFingerprint, commandId, type Command, type SuperagentBackend, type Target, type UserTurn } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
-import { deliveryInstruction, quotesActualOrder } from './draft-order.ts'
+import { asksForDraft, deliveryInstruction, quotesActualOrder } from './draft-order.ts'
 
 export interface DraftScope { repository: string; head: string; base: string; draft: true; allowPush: boolean }
 export type DraftInstruction = { kind: 'grant'; scope: DraftScope } | { kind: 'remote-only' } | { kind: 'read-only' }
@@ -27,6 +27,7 @@ const readOnly = /^(?:(?:(?:这(?:个|张)工单|本单|本工单|任务)\s*)?(?
 const noMergeOrRelease = /^(?:(?:不要|不得|不允许|禁止|不)(?:合并|发布|部署)|(?:do\s+not|don't|never)\s+(?:merge|release|publish|deploy)\b(?:\s+(?:or|and)\s+(?:merge|release|publish|deploy)\b)*)/iu
 const connective = /^(?:[,，;；。、]|\s+|请(?:帮我|你)?|麻烦(?:帮我|你)?|please\b|(?:交付(?:要求|方式)?|delivery(?:\s+(?:instructions?|requirement))?)\s*[:：]|(?:把|将|为)(?:本次|这次|本工单|这个工单)(?:的)?(?:修改|改动|变更|提交)|for\s+(?:this|the)\s+(?:change|ticket)\b|并且|并|但是|但|且|也|最后|然后|(?:and|but|then)\b)/iu
 const unquote = (value: string) => value.replace(/^\x60(.*)\x60$/u, '$1')
+const actionInClause = new RegExp(action.source.slice(1), action.flags)
 
 function branchName(value: string): string | undefined {
   const name = value.startsWith('refs/heads/') ? value.slice('refs/heads/'.length) : value
@@ -63,8 +64,8 @@ export function draftInstruction(origin: UserTurn, quote: string, target?: Targe
     const grant = action.exec(rest)
     if (grant && !draft) { draft = true; rest = rest.slice(grant[0].length); continue }
     const field = fieldNames.find(name => scopeFields[name].test(rest))
-    if (!field) return { kind: 'unverified', reason: '完整用户原话中的草稿指令或限制尚未核实。' }
-    if (fields[field]) return { kind: 'unverified', reason: labels[field] + '出现多次，无法唯一确定。' }
+    if (!field || fields[field]) return { kind: 'unverified', ...(draft || asksForDraft(origin.text, actionInClause) ? { requested: true } : {}),
+      reason: field ? labels[field] + '出现多次，无法唯一确定。' : '完整用户原话中的草稿指令或限制尚未核实。' }
     const match = scopeFields[field].exec(rest)!
     rest = rest.slice(match[0].length)
     const token = match[1]!
@@ -102,6 +103,17 @@ function appliedToTicket(ticket: Ticket, original: Command, command: Command, ba
 
 interface DraftHistory { current?: DraftGrant; requirement?: DraftRequirement; reason: string }
 
+/** A previous host's interpretation can narrow the current grant, never override the user's actual words. */
+function effectiveOrder(command: Command): DraftInstruction | undefined {
+  const recorded = command.draftInstruction
+  if (recorded?.kind !== 'grant') return recorded
+  const checked = draftInstruction(command.origin, command.quote, command.target)
+  if (checked.kind === 'grant' && checked.scope.repository.toLowerCase() === recorded.scope.repository.toLowerCase() &&
+    checked.scope.head === recorded.scope.head && checked.scope.base === recorded.scope.base)
+    return { kind: 'grant', scope: { ...recorded.scope, allowPush: recorded.scope.allowPush && checked.scope.allowPush } }
+  return { kind: 'unverified', requested: true, reason: checked.kind === 'unverified' ? checked.reason : '登记的草稿范围与用户原话尚未核实为一致。' }
+}
+
 function draftHistory(commands: Command[], backend: SuperagentBackend, ticket: Ticket): DraftHistory {
   const original = commands[0]
   const history: DraftHistory = { reason: clarification }
@@ -110,7 +122,7 @@ function draftHistory(commands: Command[], backend: SuperagentBackend, ticket: T
     throw new Error('未核实集团原工单的实际用户身份和明确授权。')
   let allowPush = true
   for (const command of commands) {
-    const order = command.draftInstruction
+    const order = effectiveOrder(command)
     let fence = ''
     if (command.operation === 'stop') fence = '集团已登记本工单的停止请求，GitHub 写入已暂停。'
     else if (!appliedToTicket(ticket, original, command, backend)) fence = '集团用户的交办或后续决定尚未核实为已接纳，本工单暂停 GitHub 写入。'
@@ -131,6 +143,7 @@ function draftHistory(commands: Command[], backend: SuperagentBackend, ticket: T
       if (history.current) history.current = { ...history.current, ...evidence, allowPush }
     } else if (order?.kind === 'unverified' || !order) {
       delete history.current
+      if (order?.requested) delete history.requirement
       history.reason = (order?.reason ?? '历史工单指令没有保存可核实的草稿授权。') + clarification
     }
   }

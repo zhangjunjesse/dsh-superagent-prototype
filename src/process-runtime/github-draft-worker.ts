@@ -90,7 +90,7 @@ export class GithubDraftWorker {
     const binding = { ticketId: ticket.id, assignmentId: assignment.id }, tools: Tool[] = []
     if (this.host.inspectGithubDraft) tools.push(tool({
       name: 'orchestrator_inspect_github_draft', requiresAssignment: true,
-      description: 'Read the full remote source and target commit IDs for the original authorized repository and branches through the management connection. A null headSha means the remote source branch is absent. The target baseSha is the observed baseline. For a local candidate, obtain its full committed version from this ticket’s own work. Inspection does not select a candidate or finish the ticket.',
+      description: 'Read and bind the first remote source and target commit IDs for this order through the management connection. A null headSha means the remote source branch was absent. baseSha is the original target baseline. currentBaseSha reports a later target version. A changed source requires resolving the conflict. For a local candidate use this ticket’s own committed version.',
       schema: GithubDraftBranchesSchema,
       execute: async (branches, signal) => {
         signal.throwIfAborted()
@@ -101,6 +101,17 @@ export class GithubDraftWorker {
         if (!result.success || result.data.repository.toLowerCase() !== branches.repository.toLowerCase()
           || result.data.head !== branches.head || result.data.base !== branches.base)
           throw new Error('Remote branch observation does not match the authorized repository and branches')
+        const { headSha, baseSha } = result.data
+        if (headSha) {
+          const { store } = this.runtime()
+          const fixed = candidates(key(ticket.id, assignment.id, branches.repository.toLowerCase(), branches.head, branches.base))
+          store.atomic(() => {
+            const prior = store.get(fixed)
+            if (prior && (prior.candidateSha !== headSha || prior.baseSha !== baseSha))
+              throw new Error('The remote branch observation conflicts with this assignment’s bound candidate or target baseline')
+            if (!prior) store.set(fixed, { candidateSha: headSha, baseSha })
+          })
+        }
         return result.data
       },
     }))

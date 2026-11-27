@@ -41,6 +41,8 @@ interface DraftOperation {
   receipt?: GithubDraftReceipt
 }
 const operations = family<DraftOperation>('process-runtime:github-draft-owner:')
+type BranchBinding = { repositoryId: number; accountId: number; observation: GithubDraftObservation }
+const observedBranches = family<BranchBinding>('process-runtime:github-draft-observed-branches:')
 const remoteCandidates = family<string, [number, string, string]>('process-runtime:github-draft-candidate-owner:',
   (repoId, head, candidateSha) => JSON.stringify([repoId, head, candidateSha]))
 // Runtime holds an exclusive state-directory lock. Within the live owner, serialize the source branch,
@@ -124,7 +126,8 @@ async function readBranch(api: Api, ref: string, role: '来源' | '目标'): Pro
 }
 
 /** Read the two named refs by the owner's account. The host verifies the live order before and after this read. */
-export async function inspectDraftBranches(commands: Commands, input: DraftBranchScope): Promise<GithubDraftObservation> {
+export async function inspectDraftBranches(commands: Commands, input: DraftBranchScope,
+  order?: { store: Store; operationId: string; authorize(): Promise<void> }): Promise<GithubDraftObservation> {
   const parsed = GithubDraftBranchesSchema.safeParse(input)
   if (!parsed.success) throw new DraftError('要查询的仓库、来源分支或目标分支无效。')
   const request = parsed.data, login = configuredLogin(commands, request), api = apiFor(commands, request, login)
@@ -136,7 +139,21 @@ export async function inspectDraftBranches(commands: Commands, input: DraftBranc
   const baseSha = await readBranch(api, request.base, '目标')
   await origin(api, request, repo.id)
   if (await actualAccount(commands, request, login) !== account) throw new DraftError('管理部的 GitHub 连接账号已变化。')
-  return { ...request, headSha, baseSha }
+  const observation = { ...request, headSha, baseSha }
+  if (!order) return observation
+  await order.authorize()
+  return order.store.atomic(() => {
+    const key = observedBranches(order.operationId), prior = order.store.get(key)
+    if (!prior) {
+      order.store.set(key, { repositoryId: repo.id, accountId: account, observation })
+      return observation
+    }
+    if (prior.repositoryId !== repo.id || prior.accountId !== account || prior.observation.head !== request.head || prior.observation.base !== request.base)
+      throw new DraftError('本工单最初核实的仓库、账号或分支已变化。')
+    if (prior.observation.headSha !== headSha)
+      throw new DraftError('来源分支从本工单首次核实的 ' + (prior.observation.headSha ?? '不存在') + ' 变化为 ' + (headSha ?? '不存在') + '。')
+    return { ...prior.observation, ...(baseSha !== prior.observation.baseSha && { currentBaseSha: baseSha }) }
+  })
 }
 
 async function authorize(owner: RemoteDraftOwner, request: RemoteDraftRequest, phase: 'inspect' | 'create'): Promise<void> {
@@ -147,6 +164,11 @@ async function authorize(owner: RemoteDraftOwner, request: RemoteDraftRequest, p
 
 function register(store: Store, request: RemoteDraftRequest, repositoryId: number, login: string, accountId: number): DraftOperation {
   return store.atomic(() => {
+    const bound = store.get(observedBranches(request.operationId))
+    if (bound && (bound.repositoryId !== repositoryId || bound.accountId !== accountId ||
+      bound.observation.head !== request.head || bound.observation.base !== request.base ||
+      bound.observation.headSha !== request.candidateSha || bound.observation.baseSha !== request.baseSha))
+      throw new DraftError('此次请求与原工单首次已绑定的远端候选、目标基线或连接不符。')
     const prior = registered(store, request)
     if (prior) {
       if (prior.repositoryId !== repositoryId || prior.accountId !== accountId || !sameName(prior.login, login)) throw new DraftError('此工单的 GitHub 连接或仓库已变化。')

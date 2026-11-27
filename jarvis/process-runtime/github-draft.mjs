@@ -40,13 +40,12 @@ export class DelegatedGithubDrafts {
     }
   }
   async inspect(source, generation, request) {
-    const first = await this.#trace(source, generation, request);
-    const owner = first.chain[1];
+    const trace = await this.#trace(source, generation, request), owner = trace.chain[1], token = randomUUID();
     const { repository, head, base } = request;
-    const result = await owner.peer.call('githubDraft.inspect', { repository, head, base }, 120000);
-    const current = await this.#trace(source, generation, request);
-    if (!this.#sameTrace(first, current)) throw new Error('The original draft delivery execution changed during inspection');
-    return result;
+    this.#pending.set(token, { source, generation, request, trace, owner });
+    try {
+      return await owner.peer.call('githubDraft.inspect', { branches: { repository, head, base }, operationId: trace.operationId, token }, 120000);
+    } finally { this.#pending.delete(token); }
   }
   #sameTrace(first, current) {
     return first.operationId === current.operationId && first.chain.length === current.chain.length &&

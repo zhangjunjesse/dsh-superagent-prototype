@@ -189,6 +189,7 @@ export class OriginalProcess {
             frozen: () => this.draining || this.capabilityDrain.frozen },
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
+            verifyCompletion: (ticket, assignment) => this.verifyOriginalDraftResult(ticket, assignment),
             acceptedSummary: (ticket, assignment, summary) => {
               const draft = this.githubDraftReceipt(ticket.id, assignment.id)
               if (!draft) return summary
@@ -208,8 +209,7 @@ export class OriginalProcess {
                   throw new Error('The original Worker execution has not been verified stopped for this result')
               }
               this.delegated.authorizeReview(ticket, assignment, decision)
-              if (decision.kind === 'accept' && ticket.mandate.basis.via !== 'delegation' && this.delegated.remote(ticket, assignment))
-                this.verifyOriginalDraftResult(ticket, assignment)
+              if (decision.kind === 'accept') this.verifyOriginalDraftResult(ticket, assignment)
             },
             request: (ticket, assignment, review) => {
               // A retained department wait resumes through its original ready/resume path after the new review CAS is staged.
@@ -371,13 +371,15 @@ export class OriginalProcess {
   }
   /** A delegated draft order is accepted against its original user request and the actual producer's remote receipt. */
   private verifyOriginalDraftResult(ticket: Ticket, assignment: Assignment): void {
+    if (ticket.mandate.basis.via === 'delegation' ||
+      (!this.config.delegationTargets?.length && !this.delegated.remote(ticket, assignment))) return
     const required = this.gateway.draftRequirement(ticket.id)
     if (!required) return
     const receipt = this.githubDraftReceipt(ticket.id, assignment.id)?.receipt
     if (!receipt || required.ticketId !== ticket.id || required.decisionId !== ticket.decisionId
       || receipt.repository.toLowerCase() !== required.repository.toLowerCase() || receipt.head !== required.head || receipt.base !== required.base
       || receipt.operationId !== githubDraftOperationId(this.config.instanceId, required.workRef, required.repository, required.head, required.base))
-      throw new Error('原工单尚未收到与本次交办、仓库及分支相符的已验证草稿回执。')
+      throw new Error('原工单尚未收到与本次交办、仓库及分支相符的已验证草稿回执。请让研发部在原工单交付并回传。')
   }
   /** Legacy files may stay in their original local workspace, but are never evidence for a transfer. */
   handoffArtifacts(ticket: Ticket, localAssignment?: Assignment): ArtifactReference[] {
