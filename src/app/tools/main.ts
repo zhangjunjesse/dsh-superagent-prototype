@@ -64,7 +64,7 @@ const RouteItemSchema = z.object({
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
   target_instance_id: z.string().nullish().describe('accept only: a direct child instance from this candidate\'s execution_targets; omit for this instance\'s Worker. Each child applies its own original task admission and inherited permission limits.'),
-  missing_department: DepartmentRequirementSchema.optional().describe('accept only: a required direct department is absent. Preserve the task and wait for the user to create, configure and start it under this organization; no local Worker executes meanwhile.'),
+  missing_department: DepartmentRequirementSchema.optional().describe('accept only: no ready direct department can take the required work. Preserve the task until an eligible department becomes ready. An existing department may be stopped or lack tools; suggest creating one only if it is absent.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
@@ -186,7 +186,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
     routeTool(host),
     ...host.holdForDepartment ? [tool({
       name: 'orchestrator_department_wait',
-      description: 'Wait for a missing department with its responsibility, required tools and remaining instructions. A changed catalog is reconsidered automatically.',
+      description: 'Wait for a qualified direct department to become ready. Record the responsibility, required tools and remaining instructions. A changed catalog is reconsidered automatically.',
       schema: z.object({ ticket_id: z.string().min(1), assignment_id: z.string().min(1), review_id: z.string().min(1),
         summary: z.string().trim().min(1).max(20000), ...DepartmentRequirementSchema.shape }).strict(),
       execute: async args => host.store.atomic(() => host.holdForDepartment!(args.ticket_id, args.assignment_id, args.review_id,

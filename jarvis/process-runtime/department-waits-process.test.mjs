@@ -7,7 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { SystemControl } from './control.mjs';
 import { controlledNativeFactory } from './controlled-native-fixture.mjs';
 
-test('real IPC keeps reviewed partial work through group and department restarts and resumes after a normal organization save/start', { timeout: 55000 }, async t => {
+for (const initialDepartment of ['absent', 'stopped']) {
+  test(`an initially ${initialDepartment} department can resume the original work after owner restarts`, { timeout: 55000 }, t => verifyDepartmentWait(t, initialDepartment));
+}
+
+async function verifyDepartmentWait(t, initialDepartment) {
   const base = resolve('.artifacts/department-waits/ipc'); mkdirSync(base, { recursive: true });
   const rootDir = mkdtempSync(join(base, 'run-')), model = { provider: 'controlled-only', model: 'department-waits' };
   t.diagnostic(`Original Runtime and IPC evidence: ${rootDir}`);
@@ -108,14 +112,19 @@ test('real IPC keeps reviewed partial work through group and department restarts
     const initial = await control.get();
     const child = (id, parent, description) => ({ id, parent, kind: 'instance', name: id, brainName: `${id} brain`, description,
       concurrency: 1, workerTools: ['read', 'write'], model });
+    const laboratory = child('laboratory', 'delivery', requirement.responsibility);
     let saved = await control.save({ revision: initial.revision, nodes: [{ ...initial.nodes[0], concurrency: 1, workerTools: ['read', 'write'] },
-      child('delivery', 'root', 'Repair and coordinate certification'), child('repair', 'delivery', 'Repair the original marker')] });
+      child('delivery', 'root', 'Repair and coordinate certification'), child('repair', 'delivery', 'Repair the original marker'),
+      ...(initialDepartment === 'stopped' ? [laboratory] : [])] });
     for (const id of ['repair', 'delivery', 'root']) await control.action(id, 'start', saved.revision);
     await manager.chat('root', { id: 'original', text: goal });
     const before = await until(() => manager.state('root'), state => state.events.items.filter(item => item.kind === 'message').length === 1, 'original-conversation wait notice missing');
     const originalRoot = before.tickets[0], originalDelivery = (await manager.state('delivery')).tickets[0];
     assert.equal(holdCalls, 1); assert.equal(originalDelivery.ended, undefined);
-    assert.ok(before.events.items.find(item => item.kind === 'message').text.includes('delivery'));
+    const notice = before.events.items.find(item => item.kind === 'message').text;
+    for (const detail of ['delivery', requirement.responsibility, ...requirement.required_tools]) assert.ok(notice.includes(detail));
+    assert.match(notice, /如已有对应部门.*运行状态/);
+    assert.match(notice, /如尚未设置.*创建/);
     checkpoint('waiting-with-real-partial-result', { originalRoot, originalDelivery, repairHash });
     await manager.restart('delivery');
     const reopenedDelivery = await manager.state('delivery');
@@ -131,8 +140,10 @@ test('real IPC keeps reviewed partial work through group and department restarts
     assert.equal((await manager.chat('root', { id: 'small-talk', text: 'Hello during the department wait' })).status, 'complete');
     await manager.chat('root', { id: 'other-task', text: 'Read the unrelated local status marker.' });
     await until(() => manager.state('root'), state => state.tickets.some(ticket => ticket.id !== originalRoot.id && ticket.ended?.outcome === 'completed'), 'unrelated task did not proceed');
-    const current = await control.get();
-    saved = await control.save({ revision: current.revision, nodes: [...current.nodes, child('laboratory', 'delivery', requirement.responsibility)] });
+    if (initialDepartment === 'absent') {
+      const current = await control.get();
+      saved = await control.save({ revision: current.revision, nodes: [...current.nodes, laboratory] });
+    }
     assert.equal(manager.status().instances.find(item => item.instanceId === 'laboratory').phase, 'stopped');
     assert.equal((await manager.state('delivery')).tickets[0].assignments.length, 1);
     await control.action('laboratory', 'start', saved.revision);
@@ -147,4 +158,4 @@ test('real IPC keeps reviewed partial work through group and department restarts
     checkpoint('complete', { completed, delivery, workers, preparations, resumed, repairHash });
   } catch (error) { checkpoint('failed', { error: error.stack }); throw error; }
   finally { await control.close(); }
-});
+}
