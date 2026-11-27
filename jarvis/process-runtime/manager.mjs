@@ -4,13 +4,15 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, 
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
+import { DelegatedGithubDrafts } from './github-draft.mjs';
 import { DshBridge, installBridgeLifecycleGuard } from './dsh-bridge.mjs';
 import { NativeHost, installNativeLifecycleGuard } from './native-host.mjs';
 import { nativeHash } from './native-journal.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { lockSync } from 'proper-lockfile';
-import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig } from '../../lib/process-runtime.js';
+import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema,
+  WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
@@ -188,6 +190,8 @@ export class ProcessManager {
     this.capabilityHolds = new Map(); this.foregroundRequests = new Map(); this.capabilitySnapshots = new Map(); this.capabilityOwnerId = randomUUID(); this.capabilityStopsStarted = new Set();
     this.capabilityTransitions = new Set();
     this.topologyTransitions = new Set();
+    this.githubDrafts = new DelegatedGithubDrafts(id => this.instances.get(id), id => this.closing ||
+      this.topologyTransitions.has(id) || this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen);
     this.lifecycleParticipants = new Map(Object.entries(lifecycleParticipants)); this.lifecycleOwnerId = randomUUID();
     const holds = Array.isArray(initialCapabilityHolds) ? initialCapabilityHolds : Object.entries(initialCapabilityHolds).map(([instanceId, operationId]) => ({ instanceId, operationId }));
     for (const hold of holds) {
@@ -781,6 +785,9 @@ export class ProcessManager {
       'session.cancel': input => bridge.cancel(input),
       'delegation.catalog': () => this.delegationCatalog(item, generation),
       'delegation.send': input => this.delegate(item, generation, input),
+      'githubDraft.deliver': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliver(item, generation, GithubDraftRequestSchema.parse(input))),
+      'githubDraft.inspectRequest': async input => GithubDraftObservationSchema.parse(await this.githubDrafts.inspect(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
+      'githubDraft.authorize': input => this.githubDrafts.authorize(item, generation, input),
       'artifact.transfer': input => this.readArtifact(item, generation, input),
       'runtime.restart': () => this.requestRestart(item, generation),
       'runtime.startup': update => {

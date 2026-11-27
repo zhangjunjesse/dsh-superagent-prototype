@@ -3,7 +3,7 @@ import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTr
 import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DelegationRequestSchema, verifiedArtifactLineages, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
+import { DelegationRequestSchema, verifiedArtifactLineages, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
 import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { ArtifactReferenceSchema, type ArtifactReference } from './artifact-contract.ts'
@@ -129,8 +129,9 @@ export class DelegationExecutor {
   owns(ticket: Ticket): boolean { return this.remote(ticket) }
   /** A result identity includes its actual producer and artifact references, never the child's completion word alone. */
   private evidence(snapshot: DelegationSnapshot): string {
+    const draft = verifiedGithubDraftReceipt(snapshot)
     return fingerprint([snapshot.delegationId, snapshot.childInstanceId, snapshot.ticketId, snapshot.assignmentId,
-      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot)])
+      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot), ...draft ? [draft] : []])
   }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
@@ -306,6 +307,7 @@ export class DelegationExecutor {
       throw new Error('Child lineage changed the accepted parent scope or grant')
     verifiedDelegationArtifacts(snapshot)
     verifiedDepartmentWaits(snapshot)
+    verifiedGithubDraftReceipt(snapshot)
   }
   private controls(row: Binding, ticket: Ticket): void {
     for (const input of ticket.inputs.filter(input => ticket.undelivered.includes(input.id))) {
@@ -408,7 +410,8 @@ export class DelegationExecutor {
       this.store.set(this.name(ticket.id, assignmentId), row)
       if (snapshot.status !== 'completed') this.engine.report(ticket.id, { state: snapshot.status === 'blocked' ? 'blocked' : 'failed', summary: snapshot.summary, question: null })
       const summary = `${snapshot.summary}\n\n${JSON.stringify({ producer: { instanceId: snapshot.childInstanceId,
-        ticketId: snapshot.ticketId, assignmentId: snapshot.assignmentId }, evidence_ref: evidence, artifacts: verifiedDelegationArtifacts(snapshot) })}`
+        ticketId: snapshot.ticketId, assignmentId: snapshot.assignmentId }, evidence_ref: evidence, artifacts: verifiedDelegationArtifacts(snapshot),
+        ...(snapshot.githubDraftReceipt && { githubDraftReceipt: snapshot.githubDraftReceipt }) })}`
       const priorReport = latestAssignment(ticket)?.report
       const recovery = snapshot.status === 'completed' && priorReport?.state === 'blocked' && priorReport.summary === TRANSPORT_UNAVAILABLE
         ? { ...priorReport, state: 'blocked' as const } : undefined

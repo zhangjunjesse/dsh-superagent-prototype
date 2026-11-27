@@ -25,6 +25,11 @@ import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
 import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
+import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
+  GithubDraftReceiptSchema, GithubDraftRequestSchema, type GithubDraftInspectionRequest, type GithubDraftObservation,
+  type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
+import { deliverRemoteDraft, inspectDraftBranches } from './github-draft-owner.ts'
+export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema } from './github-draft-contract.ts'
 export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
@@ -66,6 +71,9 @@ export interface ProcessHost {
   delegationCatalog?(): Promise<DelegationCatalog>
   /** Private host transfer. Source authorization and producer registration are checked by the actual business owners. */
   readArtifact?(input: ArtifactRead & { ticketId: string; assignmentId: string }): Promise<ArtifactChunk>
+  deliverGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
+  inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
+  authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
 }
 export interface ProcessToolCall {
   sessionKey: string; role: ProcessRole; requestId: string; name: string; args: unknown
@@ -439,6 +447,61 @@ export class ProcessRuntime {
       ...this.delegated.artifacts(ticketId)]
     return [...new Map(artifacts.map(item => [item.url, item])).values()]
   }
+  /** Each running owner attests its own incoming and outgoing assignments from the current Core records. */
+  githubDraftBinding(raw: unknown) {
+    this.available()
+    const { request, ticketId, assignmentId, child } = GithubDraftHopSchema.parse(raw)
+    const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+    if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'running' ||
+      ticket.mandate.strength !== 'explicit' || !this.original.canRequestGithubDraft(ticket) || this.original.capabilityDrain.frozen)
+      throw new Error('The original ticket has no active write-capable assignment for draft delivery')
+    if (child) {
+      const binding = this.delegated.list().find(row => row.request.delegationId === child.delegationId)
+      if (!binding || !this.delegated.remote(ticket, assignment) || binding.stopped || binding.finished || binding.handoff || binding.replacement ||
+        child.parentInstanceId !== this.config.instanceId || child.parentTicketId !== ticketId ||
+        child.parentAssignmentId !== assignmentId || child.parentDecisionId !== ticket.decisionId ||
+        binding.request.parentTicketId !== ticketId || binding.request.parentAssignmentId !== assignmentId ||
+        binding.request.parentDecisionId !== ticket.decisionId || binding.request.targetInstanceId !== child.childInstanceId ||
+        (binding.snapshot?.ticketId && binding.snapshot.ticketId !== child.childTicketId))
+        throw new Error('The parent no longer delegates this task to the requesting department')
+    } else if (ticketId !== request.ticketId || assignmentId !== request.assignmentId || this.delegated.remote(ticket, assignment)) {
+      throw new Error('Only the local worker currently carrying this delegated ticket can deliver its draft')
+    }
+    const inherited = this.inbound.forward(ticket, assignment)
+    if (inherited) {
+      const current = inherited.lineage.at(-1)!
+      const { delegationId, parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId,
+        childInstanceId, childTicketId, childAssignmentId, childDecisionId } = current
+      if (!this.config.allowedParents?.includes(parentInstanceId)) throw new Error('The original parent relationship was removed')
+      return { parent: GithubDraftLinkSchema.parse({ delegationId, parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId,
+        childInstanceId, childTicketId, childAssignmentId, childDecisionId }) }
+    }
+    if (!child) throw new Error('A parent connection requires an admitted delegated ticket')
+    const grant = this.gateway.draftGrant(ticketId)
+    if (grant.decisionId !== ticket.decisionId || grant.repository.toLowerCase() !== request.repository.toLowerCase() ||
+      grant.head !== request.head || grant.base !== request.base || grant.draft !== true)
+      throw new Error('The repository or branches do not match the user grant on the group ticket')
+    return { operationId: githubDraftOperationId(this.config.instanceId, grant.workRef, request.repository, request.head, request.base),
+      allowPush: grant.allowPush }
+  }
+  async inspectGithubDraftBranches(raw: unknown) {
+    this.available()
+    return GithubDraftObservationSchema.parse(await inspectDraftBranches(this.original.runtime.commands, GithubDraftBranchesSchema.parse(raw)))
+  }
+  /** Only called by the authenticated supervisor in the connection owner's process. */
+  async performGithubDraft(raw: unknown) {
+    this.available()
+    const { request, operationId, token } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
+      token: z.string().uuid() }).strict().parse(raw)
+    const authorize = async (_: unknown, phase: 'inspect' | 'create' | 'push') => {
+      this.available()
+      const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
+      if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
+    }
+    const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
+    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft({ store: this.store, commands: this.original.runtime.commands, authorize },
+      { ...GithubDraftCandidateSchema.parse(candidate), operationId }))
+  }
   /** The host checks this again for every transfer chunk; a model cannot supply an additional handoff grant. */
   authorizeArtifact(raw: unknown): { authorized: true } {
     const input = ArtifactTransferSchema.parse(raw)
@@ -476,7 +539,8 @@ export class ProcessRuntime {
     const downstream = snapshot.ticketId && this.delegated.result(snapshot.ticketId)
     const paths = snapshot.ticketId ? this.delegated.artifactLineages(snapshot.ticketId).map(path =>
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
-    return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId),
+    const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
+    return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId), ...(receipt && { githubDraftReceipt: receipt }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
       ...(snapshot.lineage ? { lineage: [...snapshot.lineage, ...(downstream && downstream.lineage || [])] } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }

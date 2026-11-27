@@ -21,6 +21,7 @@ export interface ExecutorToolsHost {
   readonly github: SourceContext
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
+  readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
   reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[]): string
   reportMissingDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
   sendReplies(): Promise<void>
@@ -30,6 +31,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
     ...(host.parentRepository?.tools(ticket) ?? []),
+    ...(host.githubDraft?.tools(ticket) ?? []),
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({

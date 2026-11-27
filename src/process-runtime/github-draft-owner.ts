@@ -1,0 +1,357 @@
+/** Delivers a ticket-bound remote candidate through the connection owner's existing GitHub backend. */
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import type { Store } from '../app/store.ts'
+import { CliError, type Commands } from '../infra/commands.ts'
+import { sameName } from '../infra/text.ts'
+import { family } from '../kv.ts'
+import { GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftReceiptSchema,
+  type GithubDraftCandidate, type GithubDraftObservation, type GithubDraftReceipt } from './github-draft-contract.ts'
+
+export type RemoteDraftRequest = GithubDraftCandidate & { operationId: string }
+export type DraftBranchScope = z.infer<typeof GithubDraftBranchesSchema>
+export interface RemoteDraftOwner {
+  store: Store
+  commands: Commands
+  /** Re-read the host-owned user grant and live assignment chain. Rejection reasons are safe for the original ticket. */
+  authorize(request: Readonly<RemoteDraftRequest>, phase: 'inspect' | 'create'): void | Promise<void>
+}
+
+const sha = z.string().regex(/^[a-f0-9]{40}$/)
+const number = z.number().int().positive().safe()
+const githubUser = z.object({ id: number, login: z.string().min(1) })
+const branch = z.object({ name: z.string(), commit: z.object({ sha }) })
+const comparison = z.object({ base_commit: z.object({ sha }), merge_base_commit: z.object({ sha }),
+  status: z.enum(['ahead', 'behind', 'identical', 'diverged']), ahead_by: z.number().int().nonnegative(), behind_by: z.number().int().nonnegative() })
+const repository = z.object({ id: number, full_name: z.string(), html_url: z.string(), permissions: z.object({ push: z.boolean() }) })
+const side = z.object({ ref: z.string(), sha, repo: z.object({ id: number, full_name: z.string() }).nullable() })
+const pull = z.object({ number, draft: z.boolean(), state: z.enum(['open', 'closed']), html_url: z.string(),
+  body: z.string().nullable(), user: z.object({ id: number.optional(), login: z.string() }).nullable(), head: side, base: side })
+type Pull = z.infer<typeof pull>
+type Observation = Pick<Pull, 'number' | 'state' | 'draft'> & { url: string; head: string; base: string; headSha: string; baseSha: string }
+type DraftStep = { kind: 'registered' } | { kind: 'submitted' } | { kind: 'reported'; number: number }
+  | { kind: 'observed'; actual: Observation }
+interface DraftOperation {
+  request: RemoteDraftRequest
+  repositoryId: number
+  login: string
+  accountId: number
+  marker: string
+  step: DraftStep
+  receipt?: GithubDraftReceipt
+}
+const operations = family<DraftOperation>('process-runtime:github-draft-owner:')
+const remoteCandidates = family<string, [number, string, string]>('process-runtime:github-draft-candidate-owner:',
+  (repoId, head, candidateSha) => JSON.stringify([repoId, head, candidateSha]))
+// Runtime holds an exclusive state-directory lock. Within the live owner, serialize the source branch,
+// including different orders contending for it. Each caller still runs its own current authorization.
+const activeBranches = new Map<string, Promise<void>>()
+
+/** Only controlled domain diagnostics may leave the connection owner. */
+class DraftError extends Error {
+  constructor(message: string, readonly httpStatus?: number) { super(message) }
+}
+
+export async function deliverRemoteDraft(owner: RemoteDraftOwner, input: RemoteDraftRequest): Promise<GithubDraftReceipt> {
+  const { operationId, ...fields } = input
+  const valid = GithubDraftCandidateSchema.safeParse(fields)
+  if (!valid.success || typeof operationId !== 'string' || !operationId || operationId.length > 200)
+    throw new DraftError('交付身份、仓库、分支或完整提交标识无效。')
+  const request = Object.freeze({ ...valid.data, operationId })
+  const target = JSON.stringify([request.repository.toLowerCase(), request.head])
+  const predecessor = activeBranches.get(target) ?? Promise.resolve()
+  const delivery = predecessor.then(() => deliver(owner, request))
+  const finished = delivery.then(() => {}, () => {})
+  activeBranches.set(target, finished)
+  try { return await delivery } finally { if (activeBranches.get(target) === finished) activeBranches.delete(target) }
+}
+
+function registered(store: Store, request: RemoteDraftRequest): DraftOperation | undefined {
+  const op = store.get(operations(request.operationId))
+  if (op && (op.request.head !== request.head || op.request.base !== request.base || op.request.candidateSha !== request.candidateSha
+      || op.request.baseSha !== request.baseSha || !sameName(op.request.repository, request.repository)))
+    throw new DraftError('本次交付与工单已登记的仓库、分支或版本不符。')
+  return op
+}
+
+function save(store: Store, op: DraftOperation, step: DraftStep): void {
+  store.set(operations(op.request.operationId), { ...op, step })
+  op.step = step
+}
+
+function configuredLogin(commands: Commands, request: DraftBranchScope): string {
+  try {
+    const { github, repository: configured } = commands.deployment
+    if (github?.login && sameName(configured, request.repository)) return github.login
+  } catch { /* Setup diagnostics can include the credential wrapper path. */ }
+  throw new DraftError('管理部当前没有连接工单指定的 GitHub 仓库。')
+}
+
+async function actualAccount(commands: Commands, request: DraftBranchScope, login: string): Promise<number> {
+  if (!sameName(configuredLogin(commands, request), login)) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  try {
+    // This fixed identity endpoint is outside the repository namespace of Commands.api. The deployment's
+    // existing startup probe encoded the authenticated user's numeric id and login in its noreply address.
+    const account = githubUser.parse(await commands.gh<unknown>(['api', 'user']))
+    if (sameName(account.login, login) && sameName(commands.github.noreply, account.id + '+' + account.login + '@users.noreply.github.com'))
+      return account.id
+  } catch { /* Raw CLI errors and credential wrapper paths must stay with the connection owner. */ }
+  throw new DraftError('管理部当前 GitHub 连接的实际登录账号与已配置账号不符或无法核实。')
+}
+
+type Api = <T>(schema: z.ZodType<T>, path: string, label: string, ...flags: string[]) => Promise<T>
+function apiFor(commands: Commands, request: DraftBranchScope, login: string): Api {
+  return async (schema, path, label, ...flags) => {
+    if (!sameName(configuredLogin(commands, request), login)) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+    try { return await commands.api(schema, path, ...flags) } catch (error) {
+      const status = error instanceof CliError && error.code && error.code >= 400 && error.code < 600 ? error.code : undefined
+      throw new DraftError('GitHub 未能确认' + label + (status ? '（HTTP ' + status + '）' : '') + '。', status)
+    }
+  }
+}
+
+async function origin(api: Api, request: DraftBranchScope, expectedId?: number) {
+  const result = await api(repository, '', '管理部连接的仓库')
+  if (!sameName(result.full_name, request.repository) || !sameName(result.html_url, 'https://github.com/' + request.repository)
+      || (expectedId !== undefined && expectedId !== result.id)) throw new DraftError('GitHub 读回的仓库与工单绑定的仓库不符。')
+  return result
+}
+
+async function readBranch(api: Api, ref: string, role: '来源' | '目标'): Promise<string> {
+  const result = await api(branch, 'branches/' + encodeURIComponent(ref), role + '分支 ' + ref)
+  if (result.name !== ref) throw new DraftError('GitHub 读回了其他' + role + '分支。')
+  return result.commit.sha
+}
+
+/** Read the two named refs by the owner's account. The host verifies the live order before and after this read. */
+export async function inspectDraftBranches(commands: Commands, input: DraftBranchScope): Promise<GithubDraftObservation> {
+  const parsed = GithubDraftBranchesSchema.safeParse(input)
+  if (!parsed.success) throw new DraftError('要查询的仓库、来源分支或目标分支无效。')
+  const request = parsed.data, login = configuredLogin(commands, request), api = apiFor(commands, request, login)
+  const account = await actualAccount(commands, request, login), repo = await origin(api, request)
+  const headSha = await readBranch(api, request.head, '来源').catch(error => {
+    if (error instanceof DraftError && error.httpStatus === 404) return null
+    throw error
+  })
+  const baseSha = await readBranch(api, request.base, '目标')
+  await origin(api, request, repo.id)
+  if (await actualAccount(commands, request, login) !== account) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  return { ...request, headSha, baseSha }
+}
+
+async function authorize(owner: RemoteDraftOwner, request: RemoteDraftRequest, phase: 'inspect' | 'create'): Promise<void> {
+  try { await owner.authorize(request, phase) } catch (error) {
+    throw new DraftError(error instanceof Error ? error.message : '原工单授权或当前执行方已失效。')
+  }
+}
+
+function register(store: Store, request: RemoteDraftRequest, repositoryId: number, login: string, accountId: number): DraftOperation {
+  return store.atomic(() => {
+    const prior = registered(store, request)
+    if (prior) {
+      if (prior.repositoryId !== repositoryId || prior.accountId !== accountId || !sameName(prior.login, login)) throw new DraftError('此工单的 GitHub 连接或仓库已变化。')
+      return prior
+    }
+    const op: DraftOperation = { request, repositoryId, login, accountId, marker: '<!-- superjarvis-draft:' + randomUUID() + ' -->', step: { kind: 'registered' } }
+    store.set(operations(request.operationId), op)
+    return op
+  })
+}
+
+function belongs(op: DraftOperation, pr: Pull): boolean {
+  if (op.step.kind === 'registered' || !pr.user || !sameName(pr.user.login, op.login) || pr.user.id !== undefined && pr.user.id !== op.accountId) return false
+  if (![pr.head.repo, pr.base.repo].every(repo => repo?.id === op.repositoryId && sameName(repo.full_name, op.request.repository))) return false
+  if (!sameName(pr.html_url, 'https://github.com/' + op.request.repository + '/pull/' + pr.number)) return false
+  // An independently identified PR keeps its immutable repository/number identity if someone edits its body.
+  return op.step.kind === 'observed' && op.step.actual.number === pr.number || pr.body?.split(/\r?\n/).includes(op.marker) === true
+}
+
+async function observe(store: Store, api: Api, op: DraftOperation, prNumber: number): Promise<Pull> {
+  const pr = await api(pull, 'pulls/' + prNumber, 'PR #' + prNumber + ' 的实际状态')
+  if (pr.number !== prNumber || !belongs(op, pr)) throw new DraftError('读回的 PR 与本工单或管理部仓库的归属不符。')
+  save(store, op, { kind: 'observed', actual: { number: pr.number, url: pr.html_url, state: pr.state, draft: pr.draft,
+    head: pr.head.ref, headSha: pr.head.sha, base: pr.base.ref, baseSha: pr.base.sha } })
+  return pr
+}
+
+async function locate(store: Store, api: Api, op: DraftOperation, reconcileOnly = false): Promise<Pull | undefined> {
+  const known = op.step.kind === 'reported' ? op.step.number : op.step.kind === 'observed' ? op.step.actual.number : undefined
+  const prior = known === undefined ? undefined : await observe(store, api, op, known)
+  if (prior && reconcileOnly) return prior
+  const source = encodeURIComponent(op.request.repository.split('/')[0] + ':' + op.request.head)
+  const pages = await api(z.array(z.array(pull)), 'pulls?state=all&head=' + source + '&per_page=100', '来源分支已有的 PR', '--paginate', '--slurp')
+  const related = pages.flat().filter(pr => pr.head.ref === op.request.head && pr.head.repo?.id === op.repositoryId)
+  const owned = related.filter(pr => belongs(op, pr))
+  if (owned.length > 1 || (known !== undefined && owned.some(pr => pr.number !== known))) throw new DraftError('此工单的远端 PR 归属有冲突。')
+  const found = prior ?? (owned[0] && await observe(store, api, op, owned[0].number))
+  if (!reconcileOnly && related.some(pr => pr.state === 'open' && !belongs(op, pr))) throw new DraftError('来源分支已有其他工单的 PR。')
+  return found
+}
+
+async function reconcile(owner: RemoteDraftOwner, op: DraftOperation): Promise<Pull | undefined> {
+  if (await actualAccount(owner.commands, op.request, op.login) !== op.accountId) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  const api = apiFor(owner.commands, op.request, op.login)
+  await origin(api, op.request, op.repositoryId)
+  return locate(owner.store, api, op, true)
+}
+
+function evidence(op?: DraftOperation): string {
+  if (!op || op.step.kind === 'registered') return '本工单尚未发出创建草稿的请求。'
+  if (op.step.kind === 'submitted') return '创建草稿请求已登记，可能已发出，结果尚待核实。'
+  if (op.step.kind === 'reported') return 'GitHub 已返回 PR #' + op.step.number + '，实际状态尚待核实。'
+  const actual = op.step.actual
+  return '最近一次从 GitHub 读回本工单 PR #' + actual.number + ' ' + actual.url + '（' + (actual.state === 'closed' ? '已关闭' : actual.draft ? '草稿' : '正式')
+    + '），来源 ' + actual.headSha + '，目标 ' + actual.baseSha + '。'
+}
+
+async function compare(api: Api, base: string, head: string) {
+  const result = await api(comparison, 'compare/' + base + '...' + head + '?per_page=1', '完整提交之间的历史关系')
+  const status = result.ahead_by > 0 ? result.behind_by > 0 ? 'diverged' : 'ahead' : result.behind_by > 0 ? 'behind' : 'identical'
+  if (result.base_commit.sha !== base || result.status !== status || status === 'identical' && head !== base
+      || result.behind_by === 0 && result.merge_base_commit.sha !== base || result.ahead_by === 0 && result.merge_base_commit.sha !== head)
+    throw new DraftError('GitHub 返回的比较基线或提交历史不符。')
+  return result
+}
+
+const commitTree = z.object({ sha, tree: z.object({ sha }) })
+const treeEntry = z.object({ path: z.string().min(1).regex(/^[^/\x00]+$/), sha,
+  mode: z.enum(['040000', '100644', '100755', '120000', '160000']), type: z.enum(['tree', 'blob', 'commit']) })
+  .refine(entry => entry.type === (entry.mode === '040000' ? 'tree' : entry.mode === '160000' ? 'commit' : 'blob'))
+const gitTree = z.object({ sha, truncated: z.boolean(), tree: z.array(treeEntry) })
+type TreeEntry = z.infer<typeof treeEntry>
+type TreeTriple = [string | undefined, string | undefined, string | undefined]
+
+/** The new diff may omit already-integrated changes. Every remaining path must start at the originally
+ * authorized object and mode and end at the same frozen candidate. Equal subtrees prove this without traversal. */
+async function remainingDiffIsBound(api: Api, previous: string, current: string, candidate: string): Promise<boolean> {
+  async function root(commit: string) {
+    const response = await api(commitTree, 'git/commits/' + commit, '候选与比较基线的 Git 树')
+    if (response.sha !== commit) throw new DraftError('无法核清 Git 提交对应的目录树。')
+    return response.tree.sha
+  }
+  const entries = new Map<string, Map<string, TreeEntry>>()
+  async function contents(id: string | undefined): Promise<Map<string, TreeEntry>> {
+    if (!id) return new Map()
+    const cached = entries.get(id)
+    if (cached) return cached
+    const result = await api(gitTree, 'git/trees/' + id, '完整 Git 目录树')
+    const tree = new Map(result.tree.map(entry => [entry.path, entry]))
+    if (result.sha !== id || result.truncated || tree.size !== result.tree.length) throw new DraftError('无法核清完整的 Git 目录树。')
+    entries.set(id, tree)
+    return tree
+  }
+  const pending: TreeTriple[] = [await Promise.all([root(previous), root(current), root(candidate)])]
+  const seen = new Set<string>()
+  const equal = (a?: TreeEntry, b?: TreeEntry) => a?.sha === b?.sha && a?.mode === b?.mode
+  for (let next = pending.pop(); next; next = pending.pop()) {
+    const [a, b, c] = next, key = JSON.stringify(next)
+    if (b === a || b === c || seen.has(key)) continue
+    seen.add(key)
+    const [oldTree, newTree, headTree] = await Promise.all([contents(a), contents(b), contents(c)])
+    for (const path of new Set([...oldTree.keys(), ...newTree.keys(), ...headTree.keys()])) {
+      const old = oldTree.get(path), now = newTree.get(path), end = headTree.get(path)
+      if (equal(old, now) || equal(now, end)) continue
+      if ([old, now, end].some(entry => entry && entry.type !== 'tree')) return false
+      pending.push([old?.sha, now?.sha, end?.sha])
+    }
+  }
+  return true
+}
+
+async function confirmAdvance(api: Api, request: RemoteDraftRequest, actual: string): Promise<void> {
+  const details = '目标分支 ' + request.base + ' 绑定基线 ' + request.baseSha + '，实际 ' + actual + '。'
+  try {
+    const advance = await compare(api, request.baseSha, actual)
+    if (advance.status !== 'ahead' || advance.merge_base_commit.sha !== request.baseSha || advance.ahead_by < 1 || advance.behind_by !== 0)
+      throw new DraftError('目标历史不是从原基线向前推进。')
+    const before = await compare(api, request.baseSha, request.candidateSha)
+    const after = await compare(api, actual, request.candidateSha)
+    // A fast-forward target can only remove commits from the candidate side. With the same merge base,
+    // the three-dot tree diff is between exactly the same two immutable Git objects.
+    if (after.ahead_by < 1 || after.ahead_by > before.ahead_by)
+      throw new DraftError('无法核清候选相对新基线的提交历史和文件差异。')
+    const oldCommon = before.merge_base_commit.sha, newCommon = after.merge_base_commit.sha
+    if (oldCommon !== newCommon) {
+      const integrated = await compare(api, oldCommon, newCommon)
+      if (integrated.status !== 'ahead' || !await remainingDiffIsBound(api, oldCommon, newCommon, request.candidateSha))
+        throw new DraftError('无法核清已部分纳入目标分支后的剩余文件差异。')
+    }
+  } catch (error) {
+    throw new DraftError(details + (error instanceof DraftError ? error.message : '无法核清变更范围。'))
+  }
+}
+
+async function branches(api: Api, request: RemoteDraftRequest, verifiedBases: Set<string>): Promise<string> {
+  const head = await readBranch(api, request.head, '来源'), base = await readBranch(api, request.base, '目标')
+  if (head !== request.candidateSha)
+    throw new DraftError('来源分支 ' + request.head + ' 期望 ' + request.candidateSha + '，实际 ' + head + '。')
+  if (base !== request.baseSha && !verifiedBases.has(base)) {
+    await confirmAdvance(api, request, base)
+    verifiedBases.add(base)
+  }
+  return base
+}
+
+async function create(owner: RemoteDraftOwner, api: Api, op: DraftOperation, verifiedBases: Set<string>): Promise<Pull> {
+  const { request } = op
+  const current = await origin(api, request, op.repositoryId)
+  if (!current.permissions.push) throw new DraftError('管理部的 GitHub 连接已失去该仓库的写权限。')
+  if (await actualAccount(owner.commands, request, op.login) !== op.accountId) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  await branches(api, request, verifiedBases)
+  await authorize(owner, request, 'create')
+  if (!sameName(configuredLogin(owner.commands, request), op.login)) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  const claim = remoteCandidates(op.repositoryId, request.head, request.candidateSha)
+  const submitted = { kind: 'submitted' } as const
+  // The observed remote candidate and named source belong to one order, including the crash window
+  // before GitHub receives the POST. Both records must commit before entering the external write.
+  owner.store.atomic(() => {
+    const claimant = owner.store.get(claim)
+    if (claimant !== undefined && claimant !== request.operationId) throw new DraftError('该远端来源分支的这个候选版本已由其他工单登记。')
+    owner.store.set(claim, request.operationId)
+    owner.store.set(operations(request.operationId), { ...op, step: submitted })
+  })
+  op.step = submitted
+  let created: { number: number }
+  try {
+    created = await api(z.object({ number }), 'pulls', '创建草稿的结果', '--method', 'POST', '-f', 'head=' + request.head,
+      '-f', 'base=' + request.base, '-f', 'title=' + request.head.slice(0, 180), '-f', 'body=' + op.marker, '-F', 'draft=true')
+  } catch (error) {
+    // A timeout or CLI failure can follow a successful POST, including a duplicate racing GitHub's open-PR constraint.
+    const found = await reconcile(owner, op).catch(() => undefined)
+    if (found) return found
+    throw error
+  }
+  save(owner.store, op, { kind: 'reported', number: created.number })
+  return observe(owner.store, api, op, created.number)
+}
+
+async function deliver(owner: RemoteDraftOwner, request: RemoteDraftRequest): Promise<GithubDraftReceipt> {
+  let op = registered(owner.store, request)
+  try {
+    try { await authorize(owner, request, 'inspect') } catch (denied) {
+      if (op && op.step.kind !== 'registered') await reconcile(owner, op).catch(() => undefined)
+      throw denied
+    }
+    const login = op?.login ?? configuredLogin(owner.commands, request)
+    const accountId = await actualAccount(owner.commands, request, login)
+    const api = apiFor(owner.commands, request, login)
+    const repo = await origin(api, request, op?.repositoryId)
+    op = register(owner.store, request, repo.id, login, accountId)
+    const prior = await locate(owner.store, api, op)
+    if (!repo.permissions.push) throw new DraftError('管理部的 GitHub 连接已失去该仓库的写权限。')
+    const verifiedBases = new Set<string>()
+    const pr = prior ?? await create(owner, api, op, verifiedBases)
+    const base = await branches(api, request, verifiedBases)
+    if (pr.state !== 'open' || !pr.draft || pr.head.ref !== request.head || pr.base.ref !== request.base
+        || pr.head.sha !== request.candidateSha || pr.base.sha !== base)
+      throw new DraftError('读回的 PR 状态、来源或目标与当前工单分支和提交不符。')
+    await authorize(owner, request, 'inspect')
+    const receipt = GithubDraftReceiptSchema.parse({ ...request, number: pr.number, url: pr.html_url, draft: true, observedBaseSha: pr.base.sha })
+    op.receipt = receipt
+    owner.store.set(operations(request.operationId), op)
+    return receipt
+  } catch (error) {
+    const detail = error instanceof DraftError ? error.message : '管理部未能完成远端草稿交付核验。'
+    throw new DraftError(detail + ' ' + evidence(op))
+  }
+}

@@ -25,6 +25,7 @@ export class GatewayLedger {
             transport TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0,
             error TEXT, consumption TEXT);
           CREATE INDEX IF NOT EXISTS commands_due ON commands(due, lease_until) WHERE consumption IS NULL;
+          CREATE INDEX IF NOT EXISTS commands_work ON commands(json_extract(value,'$.workRef'));
           CREATE TABLE IF NOT EXISTS work_links (work_ref TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, semantic_key TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL,
@@ -52,6 +53,11 @@ export class GatewayLedger {
     return row ? { command: JSON.parse(String(row.value)), transport: row.transport as CommandRecord['transport'], attempts: Number(row.attempts),
       due: Number(row.due), leaseUntil: Number(row.lease_until), ...(row.error ? { error: String(row.error) } : {}),
       ...(row.consumption ? { consumption: JSON.parse(String(row.consumption)) } : {}) } : undefined
+  }
+  workCommands(originTriggerId: string): Command[] {
+    return this.db.prepare("SELECT value FROM commands WHERE json_extract(value,'$.workRef')=" +
+      "(SELECT json_extract(value,'$.workRef') FROM commands WHERE trigger_id=?) ORDER BY rowid")
+      .all(originTriggerId).map(row => JSON.parse(String(row.value)))
   }
   enqueue(command: Command): 'queued' | 'replayed' | 'conflict' {
     return this.atomic(() => {

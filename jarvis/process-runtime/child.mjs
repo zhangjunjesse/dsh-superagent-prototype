@@ -27,6 +27,9 @@ async function initialize(config, managementOnly = false) {
         // admission is revoked, including a management-only recovery owner.
         delegate: input => managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input),
         delegationCatalog: () => peer.call('delegation.catalog', {}, 15000),
+        deliverGithubDraft: input => peer.call('githubDraft.deliver', input, 250000),
+        inspectGithubDraft: input => peer.call('githubDraft.inspectRequest', input, 180000),
+        authorizeGithubDraft: input => peer.call('githubDraft.authorize', input, 30000),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {
@@ -58,6 +61,9 @@ const peer = new ProcessPeer(process, {
   tool: input => requireRuntime().tool(input),
   delegation: input => requireRuntime().delegation(input),
   'delegation.readiness': input => runtime ? runtime.delegationReadiness(input) : { ready: false },
+  'githubDraft.binding': input => requireRuntime().githubDraftBinding(input),
+  'githubDraft.perform': input => requireRuntime().performGithubDraft(input),
+  'githubDraft.inspect': input => requireRuntime().inspectGithubDraftBranches(input),
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),
   'artifact.authorize': input => requireRuntime().authorizeArtifact(input),

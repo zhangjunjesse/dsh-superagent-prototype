@@ -12,7 +12,7 @@ const installedRequire = createRequire(join(installed, 'package.json'));
 const load = name => import(pathToFileURL(installedRequire.resolve(name)));
 export const available = existsSync(join(installed, 'package.json'));
 
-export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, realCapabilities = false, searchCapabilities = false, pwshTimeoutMs = 5000 } = {}) {
+export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, businessTool, realCapabilities = false, searchCapabilities = false, pwshTimeoutMs = 5000 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'original-native-host-'));
   let rootContext, cleanup;
   t.after(async () => {
@@ -212,7 +212,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       if (host.capabilityHold?.operationId !== operationId || !host.capabilityHold.frozen || host.closed || host.closing) throw new Error('Native capability stop has no frozen maintenance owner');
     },
     capabilityFrozen: () => Boolean(host.capabilityHold?.frozen),
-    tool: async (_id, name, args) => ({ name, args, business: true }), event: event => observed.push(event),
+    tool: businessTool ?? (async (_id, name, args) => ({ name, args, business: true })), event: event => observed.push(event),
   };
   if (!managementOnly) transport.sessions.install(callbacks);
   let host = new hostModule.NativeHost(ctx, config, hostPeer, { managementOnly, isCurrent: () => current });

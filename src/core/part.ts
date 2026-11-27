@@ -27,6 +27,8 @@ export interface EngineOptions {
     request(ticket: Ticket, assignment: Assignment, review: ResultReview): void
     context?(ticket: Ticket, assignment: Assignment): unknown
     authorize?(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void
+    /** Attach current producer evidence to the ready report while retaining the reviewer's exact decision for replay. */
+    acceptedSummary?(ticket: Ticket, assignment: Assignment, summary: string): string
   }
   now?: () => string
   emit?: (event: DomainEvent) => void

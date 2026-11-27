@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import { ArtifactVersionSchema } from './artifact-contract.ts'
+import { GithubDraftReceiptSchema } from './github-draft-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
 
 /** Maximum UTF-16 characters per authorized delegation-context read. */
@@ -78,6 +79,10 @@ export const VerifiedArtifactSchema = z.object({ instanceId: id, ticketId: id, t
     && (!item.version || !!item.assignmentId && item.url === prefix + path)
 }, 'Artifact URL does not match its fixed instance and ticket')
 export type VerifiedArtifact = z.infer<typeof VerifiedArtifactSchema>
+export const DelegatedGithubDraftReceiptSchema = z.object({
+  instanceId: id, ticketId: id, assignmentId: id, receipt: GithubDraftReceiptSchema,
+}).strict()
+export type DelegatedGithubDraftReceipt = z.infer<typeof DelegatedGithubDraftReceiptSchema>
 /** Immutable missing responsibility, reported by the organization bound to the actual receiving assignment. */
 export const DepartmentWaitSchema = z.object({
   id, ownerInstanceId: id, ownerOrganizationName: z.string().min(1).max(200), ticketId: id, assignmentId: id, decisionId: id, reviewId: id,
@@ -92,6 +97,7 @@ export interface DelegationSnapshot {
   receipts: Record<string, 'pending' | 'applied' | 'denied' | 'conflict' | 'unavailable' | 'ignored'>;
   /** Produced by the child's actual TaskFiles index, never inferred from a model summary. */
   artifacts?: VerifiedArtifact[];
+  githubDraftReceipt?: DelegatedGithubDraftReceipt;
   /** Lifecycle controls acknowledge the bound native turn and background work have drained. */
   executionStopped?: boolean;
   /** Current receiving binding followed by the verified downstream bindings, in execution order. */
@@ -100,6 +106,15 @@ export interface DelegationSnapshot {
   artifactLineages?: DelegationLink[][];
   /** Current missing departments from actual owners on this immutable task path. */
   departmentWaits?: DepartmentWait[];
+}
+/** Only the last currently bound producer can supply a draft receipt for this task. */
+export function verifiedGithubDraftReceipt(snapshot: DelegationSnapshot): DelegatedGithubDraftReceipt | undefined {
+  if (snapshot.githubDraftReceipt === undefined) return
+  const bound = DelegatedGithubDraftReceiptSchema.parse(snapshot.githubDraftReceipt), producer = verifiedDelegationLineage(snapshot).at(-1)
+  if (!producer || producer.childInstanceId !== bound.instanceId || producer.childTicketId !== bound.ticketId
+    || producer.childAssignmentId !== bound.assignmentId)
+    throw new Error('Draft receipt does not belong to the current delegated producer')
+  return bound
 }
 export function verifiedDepartmentWaits(snapshot: DelegationSnapshot): DepartmentWait[] {
   const waits = z.array(DepartmentWaitSchema).max(60).parse(snapshot.departmentWaits ?? [])

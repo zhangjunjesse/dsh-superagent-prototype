@@ -19,7 +19,7 @@ import * as github from '../sources/github.ts'
 import * as feishu from '../sources/feishu.ts'
 import { InboundDelegations, type DelegationLimit } from './delegation-ingress.ts'
 import { DelegationExecutor } from './delegation-executor.ts'
-import { CapabilitySchema, DelegationCatalogSchema, verifiedDepartmentWaits, type Capability } from './delegation-contract.ts'
+import { CapabilitySchema, DelegationCatalogSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, type Capability } from './delegation-contract.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
 import { TaskFiles } from './task-files.ts'
@@ -32,6 +32,8 @@ import { DepartmentWaits } from './department-waits.ts'
 import { ExplicitRetries } from './explicit-retries.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { ParentRepository } from './parent-repository.ts'
+import { GithubDraftWorker, githubDraftSummary } from './github-draft-worker.ts'
+import { githubDraftOperationId } from './github-draft-contract.ts'
 
 const absolute = z.string().refine(isAbsolute)
 const machineDefaults = z.object({
@@ -89,6 +91,7 @@ function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption
 /** Owns no replacement task loop: all local business rules are the original Runtime's. */
 export class OriginalProcess {
   readonly runtime: Runtime
+  private readonly githubDraftWorker: GithubDraftWorker
   readonly ledger: GatewayLedger
   readonly gateway: GatewayService
   readonly pump: GatewayPump
@@ -148,6 +151,9 @@ export class OriginalProcess {
     try {
       const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
         parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
+      this.githubDraftWorker = new GithubDraftWorker(config.instanceId, () => this.runtime,
+        ticket => this.isGithubDraftWorker(ticket),
+        host)
       // Verify the actual paired Gateway identity before the original application
       // can initialize Sessions, Sources or effects, including schema-default Sources.
       this.ledger = ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity)
@@ -159,7 +165,7 @@ export class OriginalProcess {
         expectedMasterId: adoption?.masterId,
         workerTools: ticket => effectiveWorkerTools(this.workerCapabilities(ticket).tools).names,
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
-        parentRepository,
+        parentRepository, githubDraft: this.githubDraftWorker,
         prepareTicket: ticket => {
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
           parentRepository.bind(ticket)
@@ -183,6 +189,12 @@ export class OriginalProcess {
             frozen: () => this.draining || this.capabilityDrain.frozen },
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
+            acceptedSummary: (ticket, assignment, summary) => {
+              const draft = this.githubDraftReceipt(ticket.id, assignment.id)
+              if (!draft) return summary
+              const evidence = githubDraftSummary(draft.receipt)
+              return summary.includes(evidence) ? summary : `${summary}\n\n${evidence}`
+            },
             context: (ticket, assignment) => {
               const capabilities = this.workerCapabilities(ticket, true)
               return { delegation: this.delegated.reviewContext(ticket, assignment, capabilities.tools), capabilities }
@@ -196,6 +208,8 @@ export class OriginalProcess {
                   throw new Error('The original Worker execution has not been verified stopped for this result')
               }
               this.delegated.authorizeReview(ticket, assignment, decision)
+              if (decision.kind === 'accept' && ticket.mandate.basis.via !== 'delegation' && this.delegated.remote(ticket, assignment))
+                this.verifyOriginalDraftResult(ticket, assignment)
             },
             request: (ticket, assignment, review) => {
               // A retained department wait resumes through its original ready/resume path after the new review CAS is staged.
@@ -333,6 +347,37 @@ export class OriginalProcess {
       .filter(tool => this.config.workerTools.includes(tool) && (!saved || saved.tools.some(name => name === tool)))
     const skills = (this.config.workerSkills ?? []).filter(skill => !saved || saved.skills.includes(skill))
     return { tools: forReview ? reviewGrantSet(tools, saved?.tools) : tools, skills }
+  }
+  /** The current organization, ticket grant and inbound capability ceiling all restrict remote delivery. */
+  canRequestGithubDraft(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket)
+    return !this.options.managementOnly && !this.draining && !this.closing && !this.capabilityDrain.frozen && !this.runtime.store.settings().paused
+      && liveTicket(ticket) && assignment?.state === 'running' && !this.localCleanup.has(assignment.id) && ticket.mandate.strength === 'explicit'
+      && !this.retries.pending(ticket) && !this.departments.held(ticket)
+      && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
+  }
+  private isGithubDraftWorker(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket)
+    if (!assignment || ticket.mandate.basis.via !== 'delegation' || !this.canRequestGithubDraft(ticket) || this.delegated.remote(ticket, assignment)) return false
+    // Legacy delegations and replaced admissions can have a read grant without an authenticated path back to the original task.
+    try { return !!this.inbound.forward(ticket, assignment) } catch { return false }
+  }
+  githubDraftReceipt(ticketId: string, assignmentId: string) {
+    const ticket = this.runtime.store.tickets.get(ticketId), current = ticket && latestAssignment(ticket)
+    if (!ticket || current?.id !== assignmentId) return
+    if (!this.delegated.remote(ticket, current)) return this.githubDraftWorker.receipt(ticketId, assignmentId)
+    const downstream = this.delegated.result(ticketId)
+    return downstream && verifiedGithubDraftReceipt(downstream)
+  }
+  /** A delegated draft order is accepted against its original user request and the actual producer's remote receipt. */
+  private verifyOriginalDraftResult(ticket: Ticket, assignment: Assignment): void {
+    const required = this.gateway.draftRequirement(ticket.id)
+    if (!required) return
+    const receipt = this.githubDraftReceipt(ticket.id, assignment.id)?.receipt
+    if (!receipt || required.ticketId !== ticket.id || required.decisionId !== ticket.decisionId
+      || receipt.repository.toLowerCase() !== required.repository.toLowerCase() || receipt.head !== required.head || receipt.base !== required.base
+      || receipt.operationId !== githubDraftOperationId(this.config.instanceId, required.workRef, required.repository, required.head, required.base))
+      throw new Error('原工单尚未收到与本次交办、仓库及分支相符的已验证草稿回执。')
   }
   /** Legacy files may stay in their original local workspace, but are never evidence for a transfer. */
   handoffArtifacts(ticket: Ticket, localAssignment?: Assignment): ArtifactReference[] {

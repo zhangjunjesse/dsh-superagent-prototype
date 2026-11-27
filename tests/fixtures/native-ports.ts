@@ -82,9 +82,9 @@ export function controlledNative(run: (turn: NativeTurn) => Promise<void> = asyn
             source: typeof input.mode === 'object' ? { kind: 'dsh-superagent', form: 'notice', summary: input.mode.inject } : { kind: 'dsh-superagent', form: 'relay' } } }
         events.get(input.sessionId)!.push(event); emit({ kind: 'event', sessionId: input.sessionId, event })
         if (typeof input.mode === 'object') return
-        const turn: NativeTurn = { sessionId: input.sessionId, requestId: input.requestId, text: input.text,
-          policy: await api().policy(input.sessionId, true),
-          tool: async (name, args) => { await api().authorize(input.sessionId, 'tool', name); return api().tool(input.sessionId, name, args, new AbortController().signal) },
+        const policy = await api().policy(input.sessionId, true)
+        const turn: NativeTurn = { sessionId: input.sessionId, requestId: input.requestId, text: input.text, policy,
+          tool: async (name, args) => { await api().authorize(input.sessionId, 'tool', name); return api().tool(input.sessionId, name, args, new AbortController().signal, policy.assignmentId) },
           authorize: async name => { await api().authorize(input.sessionId, 'tool', name) } }
         deliveries.push(turn); policies.push(turn.policy)
         const pending = Promise.resolve().then(async () => {

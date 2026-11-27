@@ -1,0 +1,132 @@
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, vi } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { Commands } from '../src/infra/commands.ts'
+import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
+import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
+import { GithubDraftObservationSchema } from '../src/process-runtime/github-draft-contract.ts'
+import { controlledNative, routeOriginal, acceptOriginalReview } from './fixtures/native-ports.ts'
+
+it('returns the development worker’s verified draft to the original group order when only management has a GitHub connection', async () => {
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'delegated-github-draft-')))
+  const order = '请在 acme/widgets 从 feature/filters 到 main 开一个草稿 PR。'
+  const repository = { id: 291, full_name: 'acme/widgets', html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
+  const head = { ref: 'feature/filters', sha: 'a'.repeat(40), repo: repository }, base = { ref: 'main', sha: 'b'.repeat(40), repo: repository }
+  const url = 'https://github.com/acme/widgets/pull/31'
+  const makePull = (body: string) => ({ number: 31, body, html_url: url, state: 'open', draft: true, user: { login: 'management-bot' }, head, base })
+  const pulls: ReturnType<typeof makePull>[] = [], writers: string[] = []
+  const external = vi.spyOn(Commands.prototype, 'run').mockImplementation(async function (this: Commands, program, args) {
+    expect(this.deployment.github?.login).toBe('management-bot')
+    expect(program).toBe(process.execPath)
+    const [path, query] = String(args[1]).split('?')
+    if (path === 'repos/acme/widgets') return JSON.stringify(repository)
+    if (path === 'user') return JSON.stringify({ login: 'management-bot', id: 71 })
+    const ref = [head, base].find(item => path === 'repos/acme/widgets/branches/' + encodeURIComponent(item.ref))
+    if (ref) return JSON.stringify({ name: ref.ref, commit: { sha: ref.sha } })
+    if (path === 'repos/acme/widgets/pulls' && args.includes('POST')) {
+      writers.push(this.deployment.stateDir)
+      const pr = makePull(args.find(arg => arg.startsWith('body='))!.slice(5)); pulls.push(pr); return JSON.stringify(pr)
+    }
+    if (path === 'repos/acme/widgets/pulls' && query) return JSON.stringify(args.includes('--slurp') ? [pulls] : pulls)
+    if (path === 'repos/acme/widgets/pulls/31') return JSON.stringify(pulls[0])
+    throw new Error('Unexpected remote operation: ' + path)
+  })
+  const ids = ['group', 'management', 'development'] as const
+  type Id = typeof ids[number]
+  const configs = {} as Record<Id, ProcessRuntimeConfig>, nodes = new Map<Id, ProcessRuntime>()
+  const peers = new Map<Id, { config: ProcessRuntimeConfig; phase: string; generation: number; peer: { call(name: string, input: unknown): unknown } }>()
+  const nativeErrors: unknown[][] = [], workers: Id[] = [], dispatches: string[] = []
+  const brokerModule = '../jarvis/process-runtime/github-draft.mjs'
+  const { DelegatedGithubDrafts } = await import(brokerModule)
+  const broker = new DelegatedGithubDrafts((id: Id) => peers.get(id), () => false)
+  function open(id: Id) {
+    const config = configs[id], child = config.delegationTargets?.[0]?.instanceId as Id | undefined
+    const host: ProcessHost = {
+      async run(request) {
+        const call = (name: string, args: unknown) => nodes.get(id)!.tool({ ...request, name, args })
+        if (request.sessionKey.startsWith('delegation:')) await call('delegation_prepare', { summary: order })
+        else await call('jarvis_work_submit', { operation: 'new', request: { quote: order, summary: order } })
+        return { status: 'complete', text: 'Queued' }
+      },
+      async cancel() {},
+      async delegationCatalog() { return { targets: config.delegationTargets ?? [], readyInstanceIds: child ? [child] : [] } },
+      async delegate(request) {
+        const envelope = { sourceInstanceId: id, request }, node = nodes.get(request.targetInstanceId as Id)!
+        if (request.operation === 'submit') dispatches.push(id + '/' + request.targetInstanceId)
+        return ['query', 'stop'].includes(request.operation) ? node.lifecycleDelegation(envelope) : node.delegation(envelope)
+      },
+      deliverGithubDraft: request => broker.deliver(peers.get(id), 1, request),
+      inspectGithubDraft: input => broker.inspect(peers.get(id), 1, input),
+      authorizeGithubDraft: input => broker.authorize(peers.get(id), 1, input),
+    }
+    const native = controlledNative(async turn => {
+      if (!turn.text.startsWith('{')) return
+      const card = JSON.parse(turn.text)
+      if (turn.policy.role === 'orchestrator') {
+        if (card.kind === 'candidate') await routeOriginal(turn, order, child)
+        if (card.kind === 'result_review' && card.producer_state === 'completed') await acceptOriginalReview(turn, '核实草稿交付。')
+        return
+      }
+      if (!card.ticket_id) return
+      workers.push(id)
+      const branches = { repository: repository.full_name, head: head.ref, base: base.ref }
+      const observation = GithubDraftObservationSchema.parse(await turn.tool('orchestrator_inspect_github_draft', branches))
+      expect(observation.headSha).toBe(head.sha)
+      await turn.tool('orchestrator_deliver_github_draft', { repository: repository.full_name, head: head.ref, base: base.ref,
+        candidate_sha: observation.headSha, base_sha: observation.baseSha })
+    })
+    nativeErrors.push(native.errors)
+    native.native.deployment.probe = async (argv, stateDir) => {
+      if (argv[1] === 'api') return JSON.stringify(argv[2] === 'user' ? { login: 'management-bot', id: 71 } : { name: repository.full_name, push: true })
+      if (argv[0] === 'git' && argv.at(-1) === 'credential.https://github.com.helper')
+        return [`file:${workerGitConfig(stateDir)}`, credentialHelper(process.execPath), ''].join('\0')
+      return ''
+    }
+    const node = createProcessRuntime(config, host, { native: native.native })
+    peers.set(id, { config, phase: 'running', generation: 1, peer: { call(name, input) {
+      if (name === 'githubDraft.binding') return node.githubDraftBinding(input)
+      if (name === 'githubDraft.perform') return node.performGithubDraft(input)
+      if (name === 'githubDraft.inspect') return node.inspectGithubDraftBranches(input)
+      throw new Error('Unexpected private method: ' + name)
+    } } })
+    nodes.set(id, node)
+    return node
+  }
+  try {
+    for (const [i, id] of ids.entries()) {
+      const child = ids[i + 1], parent = ids[i - 1], workspace = join(directory, id, 'work')
+      mkdirSync(workspace, { recursive: true })
+      configs[id] = { instanceId: id, organizationName: id, brainName: id, workspace, stateDir: join(directory, id, 'state'),
+        model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read', 'write'], maxWorkers: 1,
+        allowedParents: parent ? [parent] : [], delegationTargets: child ? [{ instanceId: child, organizationName: child,
+          description: 'Deliver this ticket through the authorized development organization', tools: ['read', 'write'] }] : [] }
+    }
+    const first = open('management'); await first.ready; await first.close(); nodes.delete('management')
+    const management = new Store(join(configs.management.stateDir, 'orchestrator.sqlite'))
+    try {
+      const settings = management.settings()
+      management.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: false,
+        config: { repository: repository.full_name, cli: process.execPath } } } })
+    } finally { management.close() }
+    for (const id of [...ids].reverse()) await open(id).ready
+    const group = nodes.get('group')!
+    await group.chat({ id: 'original', text: order })
+    await vi.waitFor(async () => {
+      expect(nativeErrors.flat().map(String)).toEqual([])
+      const state = await group.state()
+      expect(state.tickets[0]?.ended).toBeDefined()
+      expect(state.events.items.filter(event => event.kind === 'result').map(event => event.text),
+        JSON.stringify({ workers, writers, events: state.events.items.map(event => ({ kind: event.kind, text: event.text })) }))
+        .toEqual(expect.arrayContaining([expect.stringContaining(url)]))
+    }, { timeout: 12000, interval: 60 })
+    expect(dispatches).toEqual(['group/management', 'management/development'])
+    expect(workers).toEqual(['development'])
+    expect(writers).toEqual([configs.management.stateDir])
+    expect(pulls).toHaveLength(1)
+  } finally {
+    try { for (const id of ids) await nodes.get(id)?.close() }
+    finally { external.mockRestore(); rmSync(directory, { recursive: true, force: true }) }
+  }
+}, 24000)

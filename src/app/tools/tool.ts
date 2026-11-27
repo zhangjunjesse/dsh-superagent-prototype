@@ -5,6 +5,10 @@ import { resourceGrammar } from '../resources.ts'
 
 export interface Tool<S extends z.ZodType = z.ZodType> {
   name: string
+  /** Requires the assignment captured by the native Worker, including across a reused Session ID. */
+  requiresAssignment?: true
+  /** Owner-supplied instructions added to the prompt only while this tool is available to its Worker. */
+  workerInstructions?: string
   description: string
   schema: S
   execute: (args: z.infer<S>, signal: AbortSignal) => Promise<unknown>

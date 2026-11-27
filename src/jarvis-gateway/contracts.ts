@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ConsumptionReceipt, Ticket, Trigger } from '../core/index.ts'
+import type { DraftInstruction } from './draft-grant.ts'
 
 const request = z.object({ quote: z.string().trim().min(1).max(20000), summary: z.string().trim().min(1).max(500) }).strict()
 export const SubmitSchema = z.discriminatedUnion('operation', [
@@ -30,6 +31,8 @@ export interface Command {
   id: string; hash: string; triggerId: string; threadId: string; workRef: string
   identity: Identity; origin: UserTurn; operation: Submit['operation']; quote: string; summary: string
   references: string[]; target?: Target; questionId?: string; receivedAt: string
+  /** Absent on historical commands. Only the Gateway host interprets the original user turn. */
+  draftInstruction?: DraftInstruction
 }
 export interface CommandRecord {
   command: Command; transport: 'queued' | 'delivering' | 'recorded' | 'rejected'
@@ -65,6 +68,13 @@ export class GatewayFault extends Error {
   constructor(readonly status: 'conflict' | 'denied', message: string) { super(message); this.name = 'GatewayFault' }
 }
 export const fingerprint = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+/** Legacy receipts keep their original fingerprint; new ones bind the saved host interpretation and actual selection. */
+export function commandFingerprint(command: Pick<Command, 'identity' | 'origin' | 'operation' | 'quote' | 'target' | 'questionId' | 'references' | 'draftInstruction'>): string {
+  const { identity, origin, operation, quote, target, questionId, references, draftInstruction } = command
+  return fingerprint([identity, origin.userMessageId, origin.text, operation, quote,
+    target ? [target.workRef, target.ticketId, target.revision, target.decisionId] : null, questionId ?? null, references,
+    ...(draftInstruction ? [origin.source, origin.conversationId, origin.selectedWorkRef ?? null, origin.selectedQuestionId ?? null, draftInstruction] : [])])
+}
 export const commandId = (identity: Identity, origin: Pick<UserTurn, 'userMessageId'>): string =>
   `jc_${fingerprint([identity.deploymentId, identity.principalId, origin.userMessageId, 0]).slice(0,32)}`
 export const boundedText = (text: string, limit = 1000): string => text.length > limit ? `${text.slice(0,limit)}…` : text
