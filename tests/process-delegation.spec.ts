@@ -101,6 +101,33 @@ function pair(options: { worker?: (request: ProcessRun, context: Context) => Pro
 }
 
 describe('single-hop SuperJarvis delegation', () => {
+  it.each([5257, 8200])('reads the full %i-character assignment within the preparation page budget', async length => {
+    const h = pair({ holdPreparation: true })
+    const assignment = '0123456789'.repeat(Math.ceil(length / 10)).slice(0, length)
+    await h.nodes.child.delegation({ sourceInstanceId: 'parent', request: {
+      targetInstanceId: 'child', delegationId: 'page-test', commandId: 'submit-page-test', operation: 'submit',
+      parentTicketId: 'parent-task', parentAssignmentId: 'parent-work', parentDecisionId: 'parent-decision',
+      path: ['parent'], tools: ['read'], text: 'Review the authorized assignment.',
+      taskContext: { scope: 'Read the original text.', strength: 'explicit', assignment, source: {
+        triggerId: 'original-request', kind: 'local', actor: { source: 'jarvis', id: 'local-user' },
+        human: true, at: '2026-01-01T00:00:00Z', text: 'Review the original assignment.' } },
+    } })
+    await vi.waitFor(() => expect(h.waits.size).toBe(1))
+    const request = h.calls.find(call => call.instance === 'child' && call.request.sessionKey.startsWith('delegation:'))!.request
+    const read = (offset: number, limit?: number) => h.nodes.child.tool({ sessionKey: request.sessionKey,
+      requestId: request.requestId, role: request.role, name: 'delegation_context_read', args: { section: 'assignment', offset, limit } })
+    try {
+      const advertised = JSON.parse(request.text).assignment.read
+      expect(advertised).toMatchObject({ tool: 'delegation_context_read', section: 'assignment', limit: 8000 })
+      const first = await read(0, advertised.limit) as { text: string; next_offset: number | null }
+      expect(first.text).toBe(assignment.slice(0, 8000))
+      expect(await read(0)).toEqual(first)
+      expect(first.next_offset).toBe(length > 8000 ? 8000 : null)
+      if (first.next_offset !== null) expect(await read(first.next_offset)).toMatchObject({ text: assignment.slice(8000), next_offset: null })
+      expect(await read(0, 4000)).toMatchObject({ text: assignment.slice(0, 4000), next_offset: 4000 })
+    } finally { h.waits.get(request.sessionKey)!() }
+  })
+
   it('initializes an unused child catalog within the existing parent ceiling without changing local work', async () => {
     const h = pair({ parentTools: ['read', 'grep'] })
     h.configs.parent.delegationTargets![0]!.tools = ['read', 'grep']

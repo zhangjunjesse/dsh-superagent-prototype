@@ -4,6 +4,9 @@ import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import { ArtifactVersionSchema } from './artifact-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
 
+/** Maximum UTF-16 characters per authorized delegation-context read. */
+export const DELEGATION_CONTEXT_PAGE_CHARS = 8000
+
 const id = z.string().min(1).max(200)
 export const CapabilitySchema = z.object({
   instanceId: id, organizationName: z.string().min(1).max(200), description: z.string().min(1).max(2000),
