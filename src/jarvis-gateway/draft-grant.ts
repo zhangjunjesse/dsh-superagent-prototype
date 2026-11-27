@@ -27,7 +27,17 @@ const readOnly = /^(?:(?:(?:这(?:个|张)工单|本单|本工单|任务)\s*)?(?
 const noMergeOrRelease = /^(?:(?:不要|不得|不允许|禁止|不)(?:合并|发布|部署)|(?:do\s+not|don't|never)\s+(?:merge|release|publish|deploy)\b(?:\s+(?:or|and)\s+(?:merge|release|publish|deploy)\b)*)/iu
 const connective = /^(?:[,，;；。、]|\s+|请(?:帮我|你)?|麻烦(?:帮我|你)?|please\b|(?:交付(?:要求|方式)?|delivery(?:\s+(?:instructions?|requirement))?)\s*[:：]|(?:把|将|为)(?:本次|这次|本工单|这个工单)(?:的)?(?:修改|改动|变更|提交)|for\s+(?:this|the)\s+(?:change|ticket)\b|并且|并|但是|但|且|也|最后|然后|(?:and|but|then)\b)/iu
 const unquote = (value: string) => value.replace(/^\x60(.*)\x60$/u, '$1')
-const actionInClause = new RegExp(action.source.slice(1), action.flags)
+
+/** Only connective words and explicit scope fields can precede the imperative. */
+function startsDraft(clause: string): boolean {
+  while (clause) {
+    if (action.test(clause)) return true
+    const prefix = connective.exec(clause) ?? fieldNames.map(name => scopeFields[name].exec(clause)).find(Boolean)
+    if (!prefix) break
+    clause = clause.slice(prefix[0].length)
+  }
+  return false
+}
 
 function branchName(value: string): string | undefined {
   const name = value.startsWith('refs/heads/') ? value.slice('refs/heads/'.length) : value
@@ -64,7 +74,7 @@ export function draftInstruction(origin: UserTurn, quote: string, target?: Targe
     const grant = action.exec(rest)
     if (grant && !draft) { draft = true; rest = rest.slice(grant[0].length); continue }
     const field = fieldNames.find(name => scopeFields[name].test(rest))
-    if (!field || fields[field]) return { kind: 'unverified', ...(draft || asksForDraft(origin.text, actionInClause) ? { requested: true } : {}),
+    if (!field || fields[field]) return { kind: 'unverified', ...(draft || asksForDraft(origin.text, startsDraft) ? { requested: true } : {}),
       reason: field ? labels[field] + '出现多次，无法唯一确定。' : '完整用户原话中的草稿指令或限制尚未核实。' }
     const match = scopeFields[field].exec(rest)!
     rest = rest.slice(match[0].length)
@@ -106,8 +116,13 @@ interface DraftHistory { current?: DraftGrant; requirement?: DraftRequirement; r
 /** A previous host's interpretation can narrow the current grant, never override the user's actual words. */
 function effectiveOrder(command: Command): DraftInstruction | undefined {
   const recorded = command.draftInstruction
-  if ((!recorded || recorded.kind === 'unverified' && !recorded.requested) && asksForDraft(command.origin.text, actionInClause))
-    return { kind: 'unverified', requested: true, reason: recorded?.reason ?? '历史草稿交办尚无可核实的授权。' }
+  if (!recorded || recorded.kind === 'unverified') {
+    const checked = draftInstruction(command.origin, command.quote, command.target)
+    if (checked.kind === 'grant' || checked.kind === 'unverified' && checked.requested)
+      return { kind: 'unverified', requested: true, reason: recorded?.reason ?? '历史草稿交办尚无可核实的授权。' }
+    if (recorded) return { kind: 'unverified', reason: recorded.reason }
+    return
+  }
   if (recorded?.kind !== 'grant') return recorded
   const checked = draftInstruction(command.origin, command.quote, command.target)
   if (checked.kind === 'grant' && checked.scope.repository.toLowerCase() === recorded.scope.repository.toLowerCase() &&

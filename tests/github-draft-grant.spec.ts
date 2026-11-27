@@ -162,6 +162,26 @@ it('keeps a previously unrecognized draft open without giving the old order new 
   expect(() => h.gateway.service.draftRequirement(order.ticketId)).toThrow(/未识别/)
   expect(() => h.gateway.service.draftGrant(order.ticketId)).toThrow(/未识别/)
 })
+
+it.each([
+  '请研发部修复登录，完成后不得开草稿 PR。',
+  '请研发部修复登录，完成后不用开草稿 PR。',
+  '请研发部修复登录，做完后无需把这次改动开成草稿 PR。',
+  'Please explain how to open a draft PR.',
+])('allows an ordinary result when the user did not direct the worker to deliver a draft: %s', async text => {
+  const h = fixture(), work = await h.open(text)
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow()
+  expect(h.gateway.service.draftRequirement(work.ticketId)).toBeUndefined()
+})
+
+it('rechecks the original words of a historical unverified draft requirement before holding ordinary work open', async () => {
+  const h = fixture(), work = await h.historical('请研发部修复登录，完成后不得开草稿 PR。',
+    { kind: 'unverified', requested: true, reason: '未核实的草稿要求' })
+  await h.restart()
+  expect(h.gateway.service.draftRequirement(work.ticketId)).toBeUndefined()
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow()
+})
+
 it.each(['请管理部派研发部', '请让研发管理部安排研发部'])('keeps a draft endpoint when the user delegates through management: %s', async route => {
   const h = fixture(), order = route + '修复登录按钮。' + exampleDraft + '。'
   const work = await h.open(order)

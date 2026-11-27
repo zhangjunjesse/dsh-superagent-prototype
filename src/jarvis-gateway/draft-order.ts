@@ -50,17 +50,24 @@ function developmentClause(text: string): boolean {
   return local.split(/并且|并|同时|\s+and\s+/iu).every(part => localAction(part.trim()))
 }
 
-/** An unparsed affirmative delivery clause may require clarification. It never grants a write. */
-export function asksForDraft(text: string, draftAction: RegExp): boolean {
-  const masked = maskQuoted(text)
-  return masked.split(/[。！!？?；;，,\n]|\.(?=\s|$)/u).some(value => {
-    if (/示例|举例|假设|\b(?:example|sample)\b/iu.test(value)) return false
-    return value.split(/然后|最后|\b(?:and\s+)?then\s+/iu).some(part => {
-      const clause = part.trim()
-      return /^(?:请|麻烦|在|仓库|把|将|做完后|完成后|开|创建|发起|提交|交付要求|please\b|open\b|create\b|raise\b|make\b)/iu.test(clause)
-        && !/不要|禁止|不允许|\b(?:not|never)\b/iu.test(clause) && draftAction.test(clause)
-    })
-  })
+function* orderClauses(text: string, separator: RegExp): Generator<string> {
+  let start = 0
+  for (const match of maskQuoted(text).matchAll(separator)) {
+    yield text.slice(start, match.index)
+    start = match.index + match[0].length
+  }
+  yield text.slice(start)
+}
+
+/** Locate an imperative at a clause boundary, keeping quoted examples and file contents intact. */
+export function asksForDraft(text: string, startsDraft: (clause: string) => boolean): boolean {
+  for (const sentence of orderClauses(text, /[。！!？?；;，,\n]|\.(?=\s|$)/gu)) {
+    if (/示例|举例|假设|\b(?:example|sample)\b/iu.test(maskQuoted(sentence))) continue
+    for (const part of orderClauses(sentence, /然后|最后|\b(?:and\s+)?then\s+/giu)) {
+      if (startsDraft(part.trim().replace(/^(?:做完后|完成后)\s*/u, ''))) return true
+    }
+  }
+  return false
 }
 
 /** A model-selected excerpt can identify the actual task or draft request, never just quoted task material. */
