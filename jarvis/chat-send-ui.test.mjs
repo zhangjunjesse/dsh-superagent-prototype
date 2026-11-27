@@ -27,7 +27,7 @@ function persisted(payload, values = {}) {
   return { id: payload.id, user: payload.text, assistant: '', status: 'streaming',
     conversationId: payload.binding.conversationId, generation: payload.binding.generation,
     submissionId: payload.submissionId, submissionIds: [payload.submissionId],
-    ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId'].flatMap(key => payload[key] === undefined ? [] : [[key, payload[key]]])), ...values };
+    ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].flatMap(key => payload[key] === undefined ? [] : [[key, payload[key]]])), ...values };
 }
 async function open(t, { entryPoint = 'organization', backend = { state: stateFor(entryPoint) }, storage } = {}) {
   const url = entryPoint === 'organization' ? 'https://jarvis.invalid/jarvis/#settings/organization' : 'https://jarvis.invalid/';
@@ -81,6 +81,39 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
   t.after(() => { w.close(); assert.deepEqual(errors, []); });
   return { w, d, backend, byId, input, enter, calls, button, status, poll, stored };
 }
+
+test('an automatically presented question is visible without turning a normal chat input into a forged task selection', async t => {
+  const backend = { state: stateFor() }; backend.state.replyContext = { id: 'shown-question-context', workRef: 'JW-original', text: '请选择 A 或 B' };
+  backend.respond = async payload => { const stream = responseStream(), turn = persisted(payload, { status: 'complete', assistant: '选择已登记' });
+    backend.state.turns = [turn]; backend.state.active = null; backend.state.replyContext = null; stream.emit({ type: 'done', turn }); stream.end(); return stream.response; };
+  const ui = await open(t, { backend }); assert.equal(ui.d.querySelector('.reply-context').hidden, false);
+  assert.match(ui.d.querySelector('.reply-context').textContent, /回复刚才的问题/);
+  ui.input('选 A'); ui.enter(); await until(() => ui.calls.length === 1 && ui.byId('conversation-page').dataset.busy === 'false', 'automatic reply accepted');
+  assert.equal(ui.calls[0].selectedWorkRef, undefined); assert.equal(ui.calls[0].selectedQuestionId, undefined);
+  assert.equal(ui.calls[0].cancelReplyContext, undefined); assert.equal(JSON.parse(ui.stored()).length, 0);
+});
+
+test('clearing a presented question sends a durable cancellation and stale polling cannot silently restore it', async t => {
+  const backend = { state: stateFor() }; backend.state.replyContext = { id: 'cancel-context', workRef: 'JW-original', text: '请选择' };
+  backend.respond = async payload => { const stream = responseStream(), turn = persisted(payload, { status: 'complete', assistant: '新需求已登记' });
+    backend.state.turns = [turn]; backend.state.active = null; backend.state.replyContext = null; stream.emit({ type: 'done', turn }); stream.end(); return stream.response; };
+  const ui = await open(t, { backend }); ui.d.querySelector('[aria-label="取消问题关联"]').click();
+  await ui.poll(); assert.equal(ui.d.querySelector('.reply-context').hidden, true);
+  ui.input('另做一个欢迎页'); ui.enter(); await until(() => ui.calls.length === 1 && ui.byId('conversation-page').dataset.busy === 'false', 'cancelled context accepted');
+  assert.equal(ui.calls[0].cancelReplyContext, true); assert.equal(ui.calls[0].selectedWorkRef, undefined);
+  assert.equal(JSON.parse(ui.stored()).length, 0, 'the original cancellation is matched by its durable server turn');
+});
+
+test('a question cancellation stays in its conversation and does not cancel a new generation question', async t => {
+  const backend = { state: stateFor() }; backend.state.replyContext = { id: 'old-context', workRef: 'JW-old', text: '旧问题' };
+  backend.respond = async payload => { const stream = responseStream(), turn = persisted(payload, { status: 'complete', assistant: '收到' });
+    backend.state.turns = [turn]; backend.state.active = null; stream.emit({ type: 'done', turn }); stream.end(); return stream.response; };
+  const ui = await open(t, { backend }); ui.d.querySelector('[aria-label="取消问题关联"]').click();
+  backend.state.binding.generation++; backend.state.replyContext = { id: 'new-generation-context', workRef: 'JW-new', text: '新问题' };
+  await ui.poll(); assert.equal(ui.d.querySelector('.reply-context').hidden, false);
+  ui.input('选 A'); ui.enter(); await until(() => ui.calls.length === 1 && ui.byId('conversation-page').dataset.busy === 'false', 'new generation sent');
+  assert.equal(ui.calls[0].cancelReplyContext, undefined);
+});
 
 for (const entryPoint of ['root', 'organization']) test(entryPoint + ': Enter immediately shows a visible sending bubble; only a durable receipt shows waiting', async t => {
   const backend = { state: stateFor(entryPoint) }, gate = deferred(), stream = responseStream();
