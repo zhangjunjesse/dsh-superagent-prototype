@@ -1,12 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultPrompts } from '../src/app/prompts.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime } from '../src/process-runtime/runtime.ts'
+import type { GithubDraftSeed } from '../src/process-runtime/github-draft-contract.ts'
 import type { Capability } from '../src/process-runtime/delegation-contract.ts'
 import { acceptOriginalReview, controlledNative, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 import { deferred } from './fixtures/async.ts'
+import { gitEnv } from './fixtures/git.ts'
 
 const candidate = {
   repository: 'example/project', head: 'tickets/button', base: 'main',
@@ -27,7 +31,7 @@ afterEach(async () => { for (const close of cleanup.splice(0)) await close() })
 
 type Id = 'group' | 'management' | 'development'
 async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['deliverGithubDraft']>, inspectGithubDraft?: ProcessHost['inspectGithubDraft'],
-  workerOrganization: 'group' | 'development' = 'development') {
+  workerOrganization: 'group' | 'development' = 'development', local: Pick<ProcessHost, 'prepareGithubDraft' | 'deliverLocalGithubDraft'> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'delegated-draft-worker-'))
   const nodes = {} as Record<Id, ProcessRuntime>, sessions = {} as Record<Id, ReturnType<typeof controlledNative>>
   const ids: Id[] = ['group', 'management', 'development']
@@ -49,7 +53,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
         const target = nodes[request.targetInstanceId as Id], envelope = { sourceInstanceId: id, request }
         return ['query', 'stop'].includes(request.operation) ? target.lifecycleDelegation(envelope) : target.delegation(envelope)
       },
-      ...(id === 'development' ? { deliverGithubDraft, inspectGithubDraft } : {}),
+      ...(id === 'development' ? { deliverGithubDraft, inspectGithubDraft, ...local } : {}),
     }
     const native = sessions[id] = controlledNative(async turn => {
       if (turn.policy.role !== 'orchestrator' || !turn.text.startsWith('{')) return
@@ -93,6 +97,66 @@ it('delivers the managed draft from the actual development assignment and record
   const summary = ticket!.assignments[0]!.report!.summary
   for (const part of [receipt.url, candidate.head, candidate.base, candidate.candidateSha, candidate.baseSha]) expect(summary).toContain(part)
 }, 20000)
+
+it('delivers the registered local commit from the Worker checkout after observing a preexisting remote source', async () => {
+  const branches = { repository: candidate.repository, head: candidate.head, base: candidate.base }
+  const remote = vi.fn(async () => receipt), prepare = vi.fn<NonNullable<ProcessHost['prepareGithubDraft']>>()
+  const inspect = vi.fn<NonNullable<ProcessHost['inspectGithubDraft']>>()
+  const deliverLocal = vi.fn<NonNullable<ProcessHost['deliverLocalGithubDraft']>>()
+  const { nodes, worker } = await organizationChain(remote, inspect, 'development', { prepareGithubDraft: prepare, deliverLocalGithubDraft: deliverLocal })
+  const tools = worker.policy.tools.map(item => item.name)
+  expect(tools).toContain('orchestrator_prepare_github_draft')
+  expect(tools).toContain('orchestrator_commit_github_draft')
+  const { stateDir } = nodes.development.config, source = join(stateDir, 'fixture-source'), packs = join(stateDir, 'github-draft-packs')
+  mkdirSync(source); mkdirSync(packs, { recursive: true })
+  const git = (cwd: string, args: string[], data?: string) => execFileSync('git', ['-c', 'user.name=Development', '-c', 'user.email=dev@example.test', ...args],
+    { cwd, input: data, windowsHide: true, env: gitEnv({ GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }) })
+  git(source, ['init', '-q', '-b', 'main', '--template='])
+  writeFileSync(join(source, 'feature.txt'), 'original\n'); writeFileSync(join(source, 'private.txt'), 'unmodified\n')
+  git(source, ['add', '.']); git(source, ['commit', '-q', '-m', 'baseline'])
+  const headSha = git(source, ['rev-parse', 'HEAD']).toString().trim()
+  git(source, ['branch', branches.head]); writeFileSync(join(source, 'feature.txt'), 'newer target baseline\n')
+  git(source, ['commit', '-qam', 'target baseline after the existing source'])
+  const baseSha = git(source, ['rev-parse', 'HEAD']).toString().trim(), bytes = git(source, ['pack-objects', '--stdout', '--revs'], baseSha + '\n')
+  const seed: GithubDraftSeed = { ...branches, headSha, baseSha, operationId: receipt.operationId,
+    seed: { sha256: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length } }
+  writeFileSync(join(packs, seed.seed.sha256 + '.pack'), bytes)
+  inspect.mockResolvedValue({ ...branches, headSha, baseSha }); prepare.mockResolvedValue(seed)
+  const binding = { ticketId: worker.policy.ticketId, assignmentId: worker.policy.assignmentId }
+  await worker.tool('orchestrator_inspect_github_draft', branches)
+  await expect(worker.tool('orchestrator_prepare_github_draft', { ...branches, seed: seed.seed })).rejects.toThrow()
+  const prepared = await worker.tool('orchestrator_prepare_github_draft', branches) as { baseSha: string; headSha: string; worktree: string }
+  expect(prepared).toEqual({ headSha, baseSha, worktree: expect.any(String) })
+  expect(prepare.mock.calls).toEqual([[{ ...binding, ...branches }]])
+  const work = resolve(worker.policy.cwd, prepared.worktree)
+  expect(prepared.worktree && !isAbsolute(prepared.worktree) && !relative(worker.policy.cwd, work).startsWith('..')).toBe(true)
+  expect(git(work, ['rev-parse', 'HEAD']).toString().trim()).toBe(baseSha)
+  writeFileSync(join(work, 'feature.txt'), 'ready to deliver\n'); writeFileSync(join(work, 'private.txt'), 'private staged edit\n')
+  git(work, ['add', 'private.txt'])
+  const commit = { paths: ['feature.txt'], message: 'Implement the requested feature' }
+  await expect(worker.tool('orchestrator_commit_github_draft', { ...commit, assignmentId: 'another-assignment' })).rejects.toThrow()
+  const { candidateSha } = await worker.tool('orchestrator_commit_github_draft', commit) as { candidateSha: string }
+  expect(candidateSha).toMatch(/^[a-f0-9]{40}$/); expect(candidateSha).not.toBe(headSha)
+  expect(git(work, ['show', candidateSha + ':private.txt']).toString()).toBe('unmodified\n')
+  writeFileSync(join(work, 'feature.txt'), 'later unpublished work\n'); writeFileSync(join(work, 'personal.txt'), 'untracked data\n')
+  const status = () => git(work, ['--no-optional-locks', 'status', '--porcelain']).toString(), before = status()
+  expect(before).toContain('M  private.txt'); expect(before).toContain(' M feature.txt'); expect(before).toContain('?? personal.txt')
+  const verified = { ...receipt, ...branches, candidateSha, baseSha, observedBaseSha: baseSha }
+  const submit = { ...branches, candidate_sha: candidateSha, base_sha: baseSha }
+  deliverLocal.mockImplementation(async request => {
+    const proof = await nodes.development.exportGithubDraftCandidate({ request, operationId: receipt.operationId })
+    expect(proof.commits).toEqual([candidateSha]); expect(proof.expectedHead).toBe(headSha)
+    if (deliverLocal.mock.calls.length === 1) throw new Error('The first acknowledgement was lost')
+    return verified
+  })
+  await expect(worker.tool(toolName, { ...submit, candidate_sha: candidate.candidateSha })).rejects.toThrow()
+  expect(deliverLocal).not.toHaveBeenCalled()
+  await expect(worker.tool(toolName, submit)).rejects.toThrow('first acknowledgement was lost')
+  await expect(worker.tool(toolName, submit)).resolves.toEqual(verified)
+  expect(deliverLocal.mock.calls).toEqual(Array(2).fill([{ ...branches, ...binding, candidateSha, baseSha }]))
+  expect(remote).not.toHaveBeenCalled(); expect(status()).toBe(before)
+  expect((await nodes.development.state()).tickets[0]?.assignments[0]?.report?.summary).toContain(verified.url)
+}, 35_000)
 
 it('preserves the verified development receipt through both reviews and the result in the original group conversation', async () => {
   const { nodes, worker, sessions } = await organizationChain(async () => receipt)
@@ -161,6 +225,27 @@ it('retains a verified in-flight readback on the stopped producer without comple
   expect(deliver).toHaveBeenCalledTimes(1)
 }, 20000)
 
+it('discards an in-flight checkout seed when its authorized development assignment stops', async () => {
+  const started = deferred(), response = deferred<GithubDraftSeed>()
+  const branches = { repository: candidate.repository, head: candidate.head, base: candidate.base }
+  const prepare = vi.fn(async () => { started.resolve(); return response.promise })
+  const { worker, nodes } = await organizationChain(async () => receipt, undefined, 'development', { prepareGithubDraft: prepare })
+  const before = readdirSync(worker.policy.cwd).sort()
+  const pending = worker.tool('orchestrator_prepare_github_draft', branches)
+  await started.promise
+  const [binding] = (await nodes.management.state()).delegations.outgoing
+  try {
+    expect((await nodes.development.lifecycleDelegation({ sourceInstanceId: 'management', request: { ...binding!.request,
+      commandId: 'stop-during-checkout', operation: 'stop', text: 'Stop this development task.' } })).status).toBe('stopped')
+  } finally {
+    response.resolve({ ...branches, baseSha: candidate.baseSha, headSha: null, operationId: receipt.operationId,
+      seed: { sha256: 'a'.repeat(64), bytes: 123 } })
+  }
+  await expect(pending).rejects.toThrow('current development assignment')
+  expect(readdirSync(worker.policy.cwd).sort()).toEqual(before)
+  expect((await nodes.development.state()).tickets[0]?.assignments[0]?.report?.summary ?? '').not.toContain('工作区准备受阻')
+}, 20_000)
+
 it('returns the same receipt to both concurrent requests for one bound delivery', async () => {
   const started = deferred(), remote = deferred<typeof receipt>()
   const deliver = vi.fn(async () => { started.resolve(); return remote.promise })
@@ -175,8 +260,8 @@ it('returns the same receipt to both concurrent requests for one bound delivery'
 }, 20000)
 
 it('rejects an old native tool invocation after a replacement starts in the same Worker session', async () => {
-  const deliver = vi.fn(async () => receipt)
-  const { nodes, worker, sessions } = await organizationChain(deliver)
+  const deliver = vi.fn(async () => receipt), prepare = vi.fn<NonNullable<ProcessHost['prepareGithubDraft']>>()
+  const { nodes, worker, sessions } = await organizationChain(deliver, undefined, 'development', { prepareGithubDraft: prepare })
   await worker.tool('orchestrator_report', { state: 'failed', summary: 'The initial local check failed. The original ticket needs a retry.' })
   expect(await nodes.development.management({ method: 'POST', path: `tickets/${worker.policy.ticketId}/retry` })).toMatchObject({ status: 200 })
   const replacement = await vi.waitFor(() => {
@@ -185,6 +270,9 @@ it('rejects an old native tool invocation after a replacement starts in the same
     return next!
   }, { timeout: 6000 })
   expect(replacement.sessionId).toBe(worker.sessionId)
+  await expect(worker.tool('orchestrator_prepare_github_draft', { repository: candidate.repository, head: candidate.head, base: candidate.base })).rejects.toThrow(/obsolete|assignment/i)
+  await expect(worker.tool('orchestrator_commit_github_draft', { paths: ['feature.txt'], message: 'obsolete changes' })).rejects.toThrow(/obsolete|assignment/i)
+  expect(prepare).not.toHaveBeenCalled()
   await expect(worker.tool(toolName, input)).rejects.toThrow(/obsolete|assignment/i)
   await expect(sessions.development.api().tool(worker.sessionId, toolName, input, new AbortController().signal)).rejects.toThrow(/assignment/i)
   await expect(replacement.tool(toolName, { ...input, assignmentId: worker.policy.assignmentId })).rejects.toThrow()

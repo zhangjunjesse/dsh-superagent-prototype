@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DelegatedGithubDrafts } from './github-draft.mjs';
 
 const candidate = { repository: 'acme/widgets', head: 'feature/filters', base: 'main', candidateSha: 'a'.repeat(40), baseSha: 'b'.repeat(40) };
@@ -61,4 +65,46 @@ test('removing a direct department relationship prevents a previously dispatched
   const team = organizations((_revoke, instances) => { instances.get('management').config.delegationTargets = []; });
   await assert.rejects(team.deliver(), /relationship changed/);
   assert.deepEqual(team.writes, []);
+});
+
+test('the original order supplies the two departments with separate object packs and fences a local upload after withdrawal', async t => {
+  const directory = await mkdtemp(join(tmpdir(),'sj-draft-hops-'));
+  t.after(() => rm(directory,{recursive:true, force:true}));
+  const departments = new Map(), order = 'd'.repeat(64);
+  let allowPush = true, attempts = 0;
+  async function pack(id, bytes) {
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    await writeFile(join(directory,id,'github-draft-packs',sha256+'.pack'), bytes);
+    return {sha256,bytes:bytes.length};
+  }
+  const read = (id, descriptor) => readFile(join(directory,id,'github-draft-packs',descriptor.sha256+'.pack'),'utf8');
+  const broker = new DelegatedGithubDrafts(id => departments.get(id), () => false);
+  for (const [id, parent, child] of [['group',null,'management'],['management','group','dev'],['dev','management',null]]) {
+    const stateDir = join(directory,id);
+    await mkdir(join(stateDir,'github-draft-packs'), {recursive:true});
+    const item = {phase:'running', generation:1, config:{instanceId:id,stateDir,allowedParents:parent?[parent]:[],
+      delegationTargets:child?[{instanceId:child}]:[]}};
+    item.peer = {async call(method, input) {
+      if (method === 'githubDraft.binding') return parent ? {parent:link(parent,id)} : {operationId:order,allowPush};
+      if (method === 'githubDraft.seed') {
+        assert.equal(id,'management'); assert.equal(input.operationId,order);
+        return {operationId:order,seed:await pack(id,'initial repository tree')};
+      }
+      if (method === 'githubDraft.export') {
+        assert.equal(id,'dev'); assert.equal(input.request.ticketId,'dev-ticket');
+        return {operationId:order,pack:await pack(id,'authorized committed objects')};
+      }
+      assert.equal(method,'githubDraft.performLocal'); assert.equal(id,'management');
+      assert.equal(await read(id,input.proof.pack),'authorized committed objects');
+      await broker.authorize(item,1,{token:input.token,phase:'push'}); attempts++;
+      return {number:7};
+    }};
+    departments.set(id,item);
+  }
+  const dev = departments.get('dev'), seed = await broker.prepare(dev,1,request);
+  assert.equal(await read('dev',seed.seed),'initial repository tree');
+  assert.deepEqual(await broker.deliverLocal(dev,1,request),{number:7});
+  allowPush = false;
+  await assert.rejects(broker.deliverLocal(dev,1,request),/remote commits only/);
+  assert.equal(attempts,1);
 });

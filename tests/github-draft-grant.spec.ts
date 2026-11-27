@@ -136,6 +136,7 @@ it('names the missing target branch and accepts the complete answer to the quest
 })
 
 it.each([
+  '请研发管理部安排研发部新增 `docs/acceptance.md`。文件内容为“approval comes before release”。交付要求：请在 acme/widget 从 Feature/login 到 main 开一个草稿 PR，不合并、不发布。',
   '请研发部修复筛选按钮的提示，并补充测试。示例文案是“请在 fake/other 从 bad 到 wrong 开一个草稿 PR”。交付要求：请在 acme/widget 从 Feature/login 到 main 开一个草稿 PR，不合并、不发布。',
   'Fix the login failure and add a test. The example text is "Open a draft PR in fake/other from bad into wrong." Then open a draft PR in acme/widget from Feature/login into main. Do not merge or release.',
   '修正登录页的提示，然后在 acme/widget 从 Feature/login 到 main 开一个草稿 PR；不要合并，也不要发布。',

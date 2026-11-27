@@ -26,10 +26,12 @@ import { textPage } from '../app/context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
 import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
 import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
-  GithubDraftReceiptSchema, GithubDraftRequestSchema, type GithubDraftInspectionRequest, type GithubDraftObservation,
+  GithubDraftReceiptSchema, GithubDraftRequestSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
+  type GithubDraftSeed, type GithubDraftInspectionRequest, type GithubDraftObservation,
   type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
 import { deliverRemoteDraft, inspectDraftBranches } from './github-draft-owner.ts'
-export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema } from './github-draft-contract.ts'
+import { deliverLocalDraft, prepareDraftSeed } from './github-draft-push.ts'
+export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema } from './github-draft-contract.ts'
 export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
@@ -72,6 +74,8 @@ export interface ProcessHost {
   /** Private host transfer. Source authorization and producer registration are checked by the actual business owners. */
   readArtifact?(input: ArtifactRead & { ticketId: string; assignmentId: string }): Promise<ArtifactChunk>
   deliverGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
+  prepareGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftSeed>
+  deliverLocalGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
   inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
   authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
 }
@@ -496,14 +500,43 @@ export class ProcessRuntime {
     const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
     if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
   }
+  private draftOwner(token: string) {
+    return { store: this.store, commands: this.original.runtime.commands,
+      authorize: (_: unknown, phase: 'inspect' | 'create' | 'push') => this.authorizeDraftPhase(token, phase) }
+  }
+  async prepareGithubDraftSeed(raw: unknown) {
+    this.available()
+    const { branches, operationId, token } = z.object({ branches: GithubDraftBranchesSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
+      token: z.string().uuid() }).strict().parse(raw)
+    return GithubDraftSeedSchema.parse(await prepareDraftSeed(this.draftOwner(token), branches, operationId))
+  }
+  async exportGithubDraftCandidate(raw: unknown) {
+    this.available()
+    const { request, operationId } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    const check = () => { this.githubDraftBinding({ request, ticketId: request.ticketId, assignmentId: request.assignmentId }) }
+    check()
+    const ticket = this.store.tickets.get(request.ticketId)
+    if (!ticket?.execution?.directory) throw new Error('The active development order has no original workspace')
+    const proof = GithubDraftLocalProofSchema.parse(await this.original.githubDraftLocal.exportCandidate({ ...request, directory: ticket.execution.directory, check }))
+    check()
+    if (proof.operationId !== operationId) throw new Error('The committed objects belong to a different original order')
+    return proof
+  }
+  async performLocalGithubDraft(raw: unknown) {
+    this.available()
+    const { request, proof, operationId, token } = z.object({ request: GithubDraftRequestSchema, proof: GithubDraftLocalProofSchema,
+      operationId: z.string().regex(/^[a-f0-9]{64}$/), token: z.string().uuid() }).strict().parse(raw)
+    if (proof.operationId !== operationId) throw new Error('The verified local candidate belongs to a different original order')
+    const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
+    return GithubDraftReceiptSchema.parse(await deliverLocalDraft(this.draftOwner(token), { ...candidate, operationId }, proof))
+  }
   /** Only called by the authenticated supervisor in the connection owner's process. */
   async performGithubDraft(raw: unknown) {
     this.available()
     const { request, operationId, token } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
       token: z.string().uuid() }).strict().parse(raw)
-    const authorize = (_: unknown, phase: 'inspect' | 'create' | 'push') => this.authorizeDraftPhase(token, phase)
     const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
-    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft({ store: this.store, commands: this.original.runtime.commands, authorize },
+    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft(this.draftOwner(token),
       { ...GithubDraftCandidateSchema.parse(candidate), operationId }))
   }
   /** The host checks this again for every transfer chunk; a model cannot supply an additional handoff grant. */

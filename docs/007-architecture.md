@@ -401,6 +401,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/github-draft-contract.ts` | Identifies a delegated draft by its original order and branch pair, and validates requests, remote observations and receipts |
 | `src/process-runtime/github-draft-worker.ts` | Binds the development assignment to its candidate, requests delivery and records the verified receipt |
 | `src/process-runtime/github-draft-owner.ts` | Uses the connection owner's identity to verify refs, create or recover the authorized draft, and read back its versions |
+| `src/process-runtime/github-draft-local.ts` | Prepares a ticket's working checkout, records the commits its worker creates and exports the frozen candidate's objects |
+| `src/process-runtime/github-draft-push.ts` | Prepares the repository objects for development and verifies the received commit history and source branch before pushing through the management connection |
 | `src/process-runtime/parent-repository.ts`, `parent-repository-objects.ts` | Reads the selected version of the parent repository for an authorized ticket through bounded Git object access |
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
 | `src/process-runtime/artifact-contract.ts` | Producer, assignment, digest and chunk bounds for versioned handoff files |
@@ -483,6 +485,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/delegated-draft-worker.spec.ts` | Worker assignment binding, remote version inspection, retries and receipt propagation through review |
 | `tests/github-draft-grant.spec.ts` | Original user instructions, supplementary decisions, revocation and durable delivery scope |
 | `tests/github-draft-owner.spec.ts` | Connection owner identity, remote branch observations, draft creation and recovery after an uncertain write |
+| `tests/github-draft-local.spec.ts`, `github-draft-push.spec.ts` | Commit ownership, dirty checkout preservation, exact Git object transfer, conditional source pushes and recovery |
 | `tests/panel-parent-repository.spec.tsx`, `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
 | `tests/process-department-waits.spec.ts` | Waiting before execution or after partial delivery, matching a newly ready direct department and resuming the same ticket |
 | `tests/process-handoff.spec.ts` | Verified producer cleanup, retries and handoff of immutable files to a different authorized Worker |

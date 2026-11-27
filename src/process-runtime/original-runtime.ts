@@ -33,6 +33,7 @@ import { ExplicitRetries } from './explicit-retries.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { ParentRepository } from './parent-repository.ts'
 import { GithubDraftWorker, githubDraftSummary } from './github-draft-worker.ts'
+import { GithubDraftLocal } from './github-draft-local.ts'
 import { githubDraftOperationId } from './github-draft-contract.ts'
 
 const absolute = z.string().refine(isAbsolute)
@@ -92,6 +93,7 @@ function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption
 export class OriginalProcess {
   readonly runtime: Runtime
   private readonly githubDraftWorker: GithubDraftWorker
+  readonly githubDraftLocal: GithubDraftLocal
   readonly ledger: GatewayLedger
   readonly gateway: GatewayService
   readonly pump: GatewayPump
@@ -152,8 +154,7 @@ export class OriginalProcess {
       const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
         parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
       this.githubDraftWorker = new GithubDraftWorker(config.instanceId, () => this.runtime,
-        ticket => this.isGithubDraftWorker(ticket),
-        host)
+        ticket => this.isGithubDraftWorker(ticket), host, () => this.githubDraftLocal)
       // Verify the actual paired Gateway identity before the original application
       // can initialize Sessions, Sources or effects, including schema-default Sources.
       this.ledger = ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity)
@@ -301,6 +302,7 @@ export class OriginalProcess {
                 maxWorkers: config.maxWorkers, directory: workspace } }) })
         },
       })
+      this.githubDraftLocal = new GithubDraftLocal(runtime.store, directory)
       this.taskFiles = new TaskFiles(directory, workspace, { executionDirectory: id => runtime!.store.tickets.get(id)?.execution?.directory,
         assignmentId: id => runtime!.store.tickets.get(id)?.assignments.at(-1)?.id,
         assignmentExists: (id, assignmentId) => runtime!.store.tickets.get(id)?.assignments.some(item => item.id === assignmentId) ?? false })

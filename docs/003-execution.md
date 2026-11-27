@@ -85,6 +85,8 @@ A group user can request a draft by naming the repository, source branch and tar
 
 For a candidate already on GitHub, the first branch inspection binds the source commit and target baseline to the order. If another person advances the source, the department reports the conflict. If the target moves, the owner checks the change in scope and records the target it actually observed. The development worker returns the verified draft link and both commit IDs. After both departments accept that receipt, the user sees it in the original conversation and the draft task can finish.
 
+For development in the ticket's local checkout, the worker prepares the project and explicitly selects the files for each commit. The host records which commits belong to that ticket. A draft order also authorizes pushing its registered commit to the named source branch unless the user restricted the order to versions already on the remote. Delivery reads the selected Git objects. Staged, unstaged and untracked changes stay in the development checkout. The management department checks the original source tip before creating or fast-forwarding that branch and returns the draft through the same review path.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

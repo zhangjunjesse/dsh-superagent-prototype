@@ -28,6 +28,14 @@ export type GithubDraftCandidate = z.infer<typeof GithubDraftCandidateSchema>
 export type GithubDraftRequest = z.infer<typeof GithubDraftRequestSchema>
 export type GithubDraftReceipt = z.infer<typeof GithubDraftReceiptSchema>
 
+const pack = z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive().safe() }).strict()
+export const GithubDraftSeedSchema = branches.extend({ baseSha: sha, headSha: sha.nullable(),
+  operationId: z.string().regex(/^[a-f0-9]{64}$/), seed: pack }).strict().refine(distinct)
+export type GithubDraftSeed = z.infer<typeof GithubDraftSeedSchema>
+export const GithubDraftLocalProofSchema = z.object({ operationId: z.string().regex(/^[a-f0-9]{64}$/),
+  expectedHead: sha.nullable(), commits: z.array(sha).min(1), pack }).strict()
+export type GithubDraftLocalProof = z.infer<typeof GithubDraftLocalProofSchema>
+
 /** The two owners independently attest both sides of the persisted delegation. */
 export const GithubDraftLinkSchema = z.object({
   delegationId: id, parentInstanceId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,

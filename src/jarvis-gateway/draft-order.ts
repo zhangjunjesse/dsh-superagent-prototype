@@ -15,6 +15,7 @@ const codeReference = /^(?:#\d+|\x60(?:[A-Za-z_][A-Za-z0-9_./#-]*|#\d+)\x60|(?:[
 // A complete quoted example is task material. An introduction to a *following* example is not
 // a separable task: the subsequent imperative could itself be the example.
 const example = /^(?:(?:示例(?:文案|文字|文本)?|文案例子)(?:是|为|写作|写成|[:：])?|(?:the\s+)?(?:example|sample)(?:\s+(?:text|copy))?\s*(?:is|reads|:))\s*\uFFFC+$/iu
+const fileContents = /^(?:文件内容(?:为|是|[:：])|(?:the\s+)?file\s+contents?\s*(?:is|are|:))\s*\uFFFC+$/iu
 const boundary = /[,，;；。\n]+|\.(?=\s|$)|\s+(?:and\s+(?:then\s+)?|then\s+)(?=(?:create|open|raise|make)\s+(?:a\s+)?draft\b)|并(?=(?:请)?(?:在|把这次改动开成草稿))/giu
 const maskQuoted = (text: string) => text.replace(quoted, value => '\uFFFC'.repeat(value.length))
 const managementDispatch = /^(?:请)?(?:让|由)?(?:研发管理部|管理部)(?:来)?(?:派给?|安排|交给|委派)(?:研发部|开发部)(?:来)?/u
@@ -84,7 +85,7 @@ export function deliveryInstruction(text: string): string {
     const clause = masked.slice(start, end.index).trim()
     if (clause) {
       if (developmentClause(text.slice(start, end.index))) hasTask = true
-      else if (!hasTask || !example.test(clause)) break
+      else if (!hasTask || !(example.test(clause) || fileContents.test(clause))) break
     }
     start = end.index + end[0].length
   }

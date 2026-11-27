@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { transferDraftPack } from './github-draft-pack.mjs';
 
 /** Routes a bound worker request to its direct parent's connection. No credential crosses an instance boundary. */
 export class DelegatedGithubDrafts {
@@ -39,26 +40,46 @@ export class DelegatedGithubDrafts {
       assignmentId = child.parentAssignmentId;
     }
   }
-  async inspect(source, generation, request) {
+  async #withOrder(source, generation, request, run) {
     const trace = await this.#trace(source, generation, request), owner = trace.chain[1], token = randomUUID();
-    const { repository, head, base } = request;
     this.#pending.set(token, { source, generation, request, trace, owner });
     try {
-      return await owner.peer.call('githubDraft.inspect', { branches: { repository, head, base }, operationId: trace.operationId, token }, 120000);
+      const checkPush = () => this.authorize(owner.item, owner.generation, { token, phase: 'push' });
+      return await run(owner, { operationId: trace.operationId, token }, checkPush);
     } finally { this.#pending.delete(token); }
+  }
+  inspect(source, generation, request) {
+    const { repository, head, base } = request;
+    return this.#withOrder(source, generation, request, (owner, lease) =>
+      owner.peer.call('githubDraft.inspect', { branches: { repository, head, base }, ...lease }, 120000));
   }
   #sameTrace(first, current) {
     return first.operationId === current.operationId && first.chain.length === current.chain.length &&
       first.chain.every((entry, i) => entry.peer === current.chain[i].peer && entry.generation === current.chain[i].generation &&
         entry.ticketId === current.chain[i].ticketId && entry.assignmentId === current.chain[i].assignmentId);
   }
-  async deliver(source, generation, request) {
-    const trace = await this.#trace(source, generation, request), owner = trace.chain[1];
-    const token = randomUUID();
-    this.#pending.set(token, { source, generation, request, trace, owner });
-    try {
-      return await owner.peer.call('githubDraft.perform', { request, operationId: trace.operationId, token }, 240000);
-    } finally { this.#pending.delete(token); }
+  deliver(source, generation, request) {
+    return this.#withOrder(source, generation, request, (owner, lease) =>
+      owner.peer.call('githubDraft.perform', { request, ...lease }, 240000));
+  }
+  prepare(source, generation, request) {
+    const { repository, head, base } = request;
+    return this.#withOrder(source, generation, request, async (owner, lease, authorize) => {
+      await authorize();
+      const result = await owner.peer.call('githubDraft.seed', { branches: { repository, head, base }, ...lease }, 240000);
+      if (result.operationId !== lease.operationId) throw Error('The project checkout belongs to a different order');
+      await transferDraftPack(owner.item.config.stateDir, source.config.stateDir, result.seed, authorize);
+      return result;
+    });
+  }
+  deliverLocal(source, generation, request) {
+    return this.#withOrder(source, generation, request, async (owner, lease, authorize) => {
+      await authorize();
+      const proof = await source.peer.call('githubDraft.export', { request, operationId: lease.operationId }, 240000);
+      if (proof.operationId !== lease.operationId) throw Error('The local commit belongs to a different order');
+      await transferDraftPack(source.config.stateDir, owner.item.config.stateDir, proof.pack, authorize);
+      return owner.peer.call('githubDraft.performLocal', { request, proof, ...lease }, 240000);
+    });
   }
   async authorize(owner, generation, input) {
     const lease = this.#pending.get(input?.token);
