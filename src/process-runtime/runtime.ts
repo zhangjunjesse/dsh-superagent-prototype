@@ -29,9 +29,12 @@ import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidate
   GithubDraftReceiptSchema, GithubDraftRequestSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
   type GithubDraftSeed, type GithubDraftInspectionRequest, type GithubDraftObservation,
   type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
-import { deliverRemoteDraft, inspectDraftBranches } from './github-draft-owner.ts'
+import { deliverRemoteDraft, inspectDraftBranches, observeIssuedDraft } from './github-draft-owner.ts'
+import { GithubDraftHistoryTracker } from './github-draft-history.ts'
+import { GithubDraftHistoryRegistrationSchema, GithubDraftHistorySchema, type GithubDraftHistory } from './github-draft-contract.ts'
 import { deliverLocalDraft, prepareDraftSeed } from './github-draft-push.ts'
 export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema } from './github-draft-contract.ts'
+export { GithubDraftHistorySchema } from './github-draft-contract.ts'
 export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
@@ -77,6 +80,7 @@ export interface ProcessHost {
   prepareGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftSeed>
   deliverLocalGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
   inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
+  readGithubDraftHistory?(input: { operationId: string }): Promise<GithubDraftHistory>
   authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
 }
 export interface ProcessToolCall {
@@ -144,6 +148,7 @@ export class ProcessRuntime {
   private readonly engine: Engine
   private readonly ledger: GatewayLedger
   private readonly gateway: GatewayService
+  private readonly draftHistory: GithubDraftHistoryTracker
   private readonly pump: GatewayPump
   private readonly inbound: InboundDelegations
   private readonly delegated: DelegationExecutor
@@ -170,6 +175,7 @@ export class ProcessRuntime {
     const original = this.original
     this.store = original.runtime.store; this.engine = original.runtime.engine
     this.ledger = original.ledger; this.gateway = original.gateway; this.pump = original.pump
+    this.draftHistory = new GithubDraftHistoryTracker(this.store, this.ledger, this.gateway)
     this.inbound = original.inbound; this.delegated = original.delegated; this.taskFiles = original.taskFiles
     this.ready = original.ready.then(() => {
       if (this.stopping || options.managementOnly) return
@@ -186,6 +192,8 @@ export class ProcessRuntime {
   }
   private async tick(): Promise<void> {
     if (this.stopping || this.closed) return
+    if (this.host.readGithubDraftHistory) void this.draftHistory.poll(record =>
+      this.host.readGithubDraftHistory!({ operationId: record.operationId })).catch(error => this.pumpHealth.set({ state: 'error', detail: fault(error) }))
     return this.ticking ??= (async () => {
       this.inbound.tick(); await this.pump.tick(); await this.delegated.tick()
       await this.original.reconcileDepartments()
@@ -487,6 +495,30 @@ export class ProcessRuntime {
       throw new Error('The repository or branches do not match the user grant on the group ticket')
     return { operationId: githubDraftOperationId(this.config.instanceId, grant.workRef, request.repository, request.head, request.base),
       allowPush: grant.allowPush }
+  }
+  rememberGithubDraft(raw: unknown) {
+    const { hop, ownerInstanceId, operationId } = z.object({ hop: GithubDraftHopSchema, ownerInstanceId: z.string().min(1),
+      operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    const binding = this.githubDraftBinding(hop)
+    if (binding.operationId !== operationId) throw new Error('The original order no longer authorizes this delivery')
+    const { workRef } = this.gateway.draftGrant(hop.ticketId)
+    const { ticketId: _worker, assignmentId: _assignment, ...candidate } = GithubDraftRequestSchema.parse(hop.request)
+    this.draftHistory.remember({ ...candidate, operationId, ownerInstanceId, ticketId: hop.ticketId, workRef })
+    return { registered: true }
+  }
+  githubDraftHistoryBinding(raw: unknown) {
+    this.available()
+    const { operationId } = z.object({ operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    return this.draftHistory.lookup(operationId) ?? null
+  }
+  async observeGithubDraftHistory(raw: unknown) {
+    this.available()
+    const { groupInstanceId, record } = z.object({ groupInstanceId: z.string().min(1),
+      record: GithubDraftHistoryRegistrationSchema }).strict().parse(raw)
+    if (record.ownerInstanceId !== this.config.instanceId ||
+      githubDraftOperationId(groupInstanceId, record.workRef, record.repository, record.head, record.base) !== record.operationId)
+      throw new Error('The recorded observation belongs to another original order or connection owner')
+    return GithubDraftHistorySchema.parse(await observeIssuedDraft({ store: this.store, commands: this.original.runtime.commands }, record.operationId))
   }
   async inspectGithubDraftBranches(raw: unknown) {
     this.available()
@@ -797,6 +829,7 @@ export class ProcessRuntime {
   }
   private async shutdown(preserveDepartmentWaits = false): Promise<void> {
     this.stopping = true; clearInterval(this.timer)
+    this.draftHistory.close()
     await Promise.all([this.original.beginShutdown(),
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
     await this.inbound.close()

@@ -349,6 +349,18 @@
       result.append(taskNode('p', 'chat-task-progress', item ? '暂无可读取的进展记录。' : '提交回执仅确认入队，尚未确认接单或分派。'));
     }
     content.append(taskRequirements(item, record), taskExecutionRecord(item, ref, record));
+    if (item?.githubDraftHistory?.length) {
+      const list = taskNode('div', 'chat-task-report-body');
+      for (const row of item.githubDraftHistory) {
+        const entry = taskNode('section', ''); entry.append(taskNode('p', 'chat-task-progress', row.summary));
+        if (typeof row.url === 'string' && /^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/pull\/[1-9]\d*$/i.test(row.url)) {
+          const link = taskNode('a', '', '在 GitHub 打开 PR'); link.href = row.url; link.target = '_blank'; link.rel = 'noopener noreferrer'; entry.append(link);
+        }
+        if (row.checkedAt) entry.append(taskNode('time', 'chat-task-report-time', `最近核对 ${taskDate(row.checkedAt)}`));
+        list.append(entry);
+      }
+      content.append(taskPart('github-draft', 'GitHub 远端核实', list));
+    }
     if (item?.delegations?.length) content.append(taskDelegations(item.delegations));
     return content;
   }

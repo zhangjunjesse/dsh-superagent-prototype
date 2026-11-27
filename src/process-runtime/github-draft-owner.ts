@@ -5,8 +5,8 @@ import type { Store } from '../app/store.ts'
 import { CliError, type Commands } from '../infra/commands.ts'
 import { sameName } from '../infra/text.ts'
 import { family } from '../kv.ts'
-import { GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftReceiptSchema,
-  type GithubDraftCandidate, type GithubDraftLocalProof, type GithubDraftObservation, type GithubDraftReceipt } from './github-draft-contract.ts'
+import { GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHistorySchema, GithubDraftReceiptSchema,
+  type GithubDraftCandidate, type GithubDraftHistory, type GithubDraftLocalProof, type GithubDraftObservation, type GithubDraftReceipt } from './github-draft-contract.ts'
 
 export type RemoteDraftRequest = GithubDraftCandidate & { operationId: string }
 export type DraftBranchScope = z.infer<typeof GithubDraftBranchesSchema>
@@ -66,6 +66,12 @@ const activeBranches = new Map<string, Promise<void>>()
 export class DraftError extends Error {
   constructor(message: string, readonly httpStatus?: number) { super(message) }
 }
+
+/** The remote response identifies a competing PR or a different owner of the known PR number. */
+class DraftOwnershipConflict extends DraftError {}
+
+/** GitHub could not return a verifiable response to the owner's API request. */
+class DraftApiFailure extends DraftError {}
 
 export async function deliverRemoteDraft(owner: RemoteDraftOwner, input: RemoteDraftRequest,
   prepareSource?: (request: RemoteDraftRequest) => Promise<void>): Promise<GithubDraftReceipt> {
@@ -134,7 +140,7 @@ function apiFor(commands: Commands, request: DraftBranchScope, login: string): A
     if (!sameName(configuredLogin(commands, request), login)) throw new DraftError('管理部的 GitHub 连接账号已变化。')
     try { return await commands.api(schema, path, ...flags) } catch (error) {
       const status = error instanceof CliError && error.code && error.code >= 400 && error.code < 600 ? error.code : undefined
-      throw new DraftError('GitHub 未能确认' + label + (status ? '（HTTP ' + status + '）' : '') + '。', status)
+      throw new DraftApiFailure('GitHub 未能确认' + label + (status ? '（HTTP ' + status + '）' : '') + '。', status)
     }
   }
 }
@@ -247,24 +253,37 @@ function belongs(op: DraftOperation, pr: Pull): boolean {
   return op.step.kind === 'observed' && op.step.actual.number === pr.number || pr.body?.split(/\r?\n/).includes(op.marker) === true
 }
 
-async function observe(store: Store, api: Api, op: DraftOperation, prNumber: number): Promise<Pull> {
+async function ownedPull(api: Api, op: DraftOperation, prNumber: number): Promise<Pull> {
   const pr = await api(pull, 'pulls/' + prNumber, 'PR #' + prNumber + ' 的实际状态')
-  if (pr.number !== prNumber || !belongs(op, pr)) throw new DraftError('读回的 PR 与本工单或管理部仓库的归属不符。')
-  save(store, op, { kind: 'observed', actual: { number: pr.number, url: pr.html_url, state: pr.state, draft: pr.draft,
-    head: pr.head.ref, headSha: pr.head.sha, base: pr.base.ref, baseSha: pr.base.sha } })
+  if (pr.number !== prNumber || !belongs(op, pr)) throw new DraftOwnershipConflict('读回的 PR 与本工单或管理部仓库的归属不符。')
   return pr
 }
 
-async function locate(store: Store, api: Api, op: DraftOperation, reconcileOnly = false): Promise<Pull | undefined> {
+function observation(pr: Pull): Observation {
+  return { number: pr.number, url: pr.html_url, state: pr.state, draft: pr.draft, head: pr.head.ref, headSha: pr.head.sha,
+    base: pr.base.ref, baseSha: pr.base.sha }
+}
+
+async function observe(store: Store, api: Api, op: DraftOperation, prNumber: number): Promise<Pull> {
+  const pr = await ownedPull(api, op, prNumber)
+  save(store, op, { kind: 'observed', actual: observation(pr) })
+  return pr
+}
+
+async function findOwnedPull(api: Api, op: DraftOperation, fetchNumber: (number: number) => Promise<Pull>, reconcileOnly: boolean): Promise<Pull | undefined> {
   const known = op.step.kind === 'reported' ? op.step.number : op.step.kind === 'observed' ? op.step.actual.number : undefined
-  const prior = known === undefined ? undefined : await observe(store, api, op, known)
+  const prior = known === undefined ? undefined : await fetchNumber(known)
   if (prior && reconcileOnly) return prior
   const related = await relatedPulls(api, op.request, op.repositoryId)
   const owned = related.filter(pr => belongs(op, pr))
-  if (owned.length > 1 || (known !== undefined && owned.some(pr => pr.number !== known))) throw new DraftError('此工单的远端 PR 归属有冲突。')
-  const found = prior ?? (owned[0] && await observe(store, api, op, owned[0].number))
-  if (!reconcileOnly && related.some(pr => pr.state === 'open' && !belongs(op, pr))) throw new DraftError('来源分支已有其他工单的 PR。')
+  if (owned.length > 1 || (known !== undefined && owned.some(pr => pr.number !== known))) throw new DraftOwnershipConflict('此工单的远端 PR 归属有冲突。')
+  const found = prior ?? (owned[0] && await fetchNumber(owned[0].number))
+  if (!reconcileOnly && related.some(pr => pr.state === 'open' && !belongs(op, pr))) throw new DraftOwnershipConflict('来源分支已有其他工单的 PR。')
   return found
+}
+
+function locate(store: Store, api: Api, op: DraftOperation, reconcileOnly = false): Promise<Pull | undefined> {
+  return findOwnedPull(api, op, n => observe(store, api, op, n), reconcileOnly)
 }
 
 async function relatedPulls(api: Api, request: DraftBranchScope, repositoryId: number) {
@@ -384,6 +403,7 @@ async function confirmAdvance(api: Api, request: RemoteDraftRequest, actual: str
         throw new DraftError('无法核清已部分纳入目标分支后的剩余文件差异。')
     }
   } catch (error) {
+    if (error instanceof DraftApiFailure) throw new DraftApiFailure(details + error.message, error.httpStatus)
     throw new DraftError(details + (error instanceof DraftError ? error.message : '无法核清变更范围。'))
   }
 }
@@ -458,4 +478,128 @@ async function deliver(owner: RemoteDraftOwner, request: RemoteDraftRequest): Pr
     const detail = error instanceof DraftError ? error.message : '管理部未能完成远端草稿交付核验。'
     throw new DraftError(detail + ' ' + evidence(op))
   }
+}
+
+type HistoricalOwner = { store: Pick<Store, 'get'>; commands: Commands }
+type PullRead = { actual?: Observation; conflict?: string; incomplete?: string }
+
+function knownPull(op?: DraftOperation): Observation | undefined {
+  return op?.step.kind === 'observed' ? op.step.actual : undefined
+}
+
+function historyResult(operationId: string, state: GithubDraftHistory['state'], message: string,
+  refs?: DraftRefRead, pr?: Observation): GithubDraftHistory {
+  const view = pr && { number: pr.number, url: pr.url, state: pr.state, draft: pr.draft, headSha: pr.headSha, baseSha: pr.baseSha }
+  return GithubDraftHistorySchema.parse({ operationId, state, message,
+    ...(refs && { actualHeadSha: refs.headSha, actualBaseSha: refs.baseSha }), ...(view && { pull: view }) })
+}
+
+async function confirmHistoryConnection(commands: Commands, request: DraftBranchScope, identity: DraftIdentity) {
+  if (await actualAccount(commands, request, identity.login) !== identity.accountId) throw new DraftError('管理部的 GitHub 连接账号已变化。')
+  const connected = apiFor(commands, request, identity.login)
+  const api: Api = (schema, path, label, ...flags) => {
+    if (flags.some(flag => flag !== '--paginate' && flag !== '--slurp')) throw new DraftError('历史核实仅支持读取 GitHub 状态。')
+    return connected(schema, path, label, '--method', 'GET', ...flags)
+  }
+  await origin(api, request, identity.repositoryId)
+  return api
+}
+
+async function readIssuedPull(commands: Commands, original: DraftOperation): Promise<PullRead> {
+  const api = await confirmHistoryConnection(commands, original.request, original)
+  const op = { ...original }, result: PullRead = {}
+  try {
+    await findOwnedPull(api, op, async n => {
+      const pr = await ownedPull(api, op, n)
+      result.actual = observation(pr)
+      // Only this lookup learns the independently observed repository/number; the active operation belongs to its writer.
+      op.step = { kind: 'observed', actual: result.actual }
+      return pr
+    }, false)
+  } catch (error) {
+    if (error instanceof DraftOwnershipConflict) result.conflict = error.message
+    else result.incomplete = error instanceof DraftError ? error.message : '管理部暂时无法重新核实远端 PR。'
+  }
+  await confirmHistoryConnection(commands, original.request, original)
+  return result
+}
+
+function matchingActions(one: DraftPush, two: DraftOperation): boolean {
+  const a = one.request, b = two.request
+  return one.repositoryId === two.repositoryId && one.accountId === two.accountId && sameName(one.login, two.login) &&
+    a.operationId === b.operationId && sameName(a.repository, b.repository) && a.head === b.head && a.base === b.base &&
+    a.candidateSha === b.candidateSha && a.baseSha === b.baseSha
+}
+
+function priorPush(push?: DraftPush): string {
+  if (!push) return ''
+  if (push.step === 'observed') return '此前已从 GitHub 读回来源分支指向候选 ' + push.request.candidateSha + '。'
+  if (push.step === 'conflict') return '管理部此前登记了来源分支更新冲突。'
+  return '管理部已登记推送请求。'
+}
+
+function sourceConflict(request: RemoteDraftRequest, refs?: DraftRefRead, push?: DraftPush, pr?: Observation): string | undefined {
+  if (push?.step === 'conflict') return '已登记的来源更新发生冲突。'
+  if (pr && (pr.head !== request.head || pr.base !== request.base || pr.headSha !== request.candidateSha ||
+      pr.state !== 'open' || !pr.draft)) return '读回的 PR 状态、分支或版本与本工单的草稿交付不符。'
+  if (!refs) return
+  const pendingAtOriginal = push?.step === 'submitted' && refs.headSha === push.expectedHead && !pr
+  if (refs.headSha !== request.candidateSha && !pendingAtOriginal) return '来源分支与本工单已登记的版本不符。'
+  if (refs.baseSha === null) return '本工单的目标分支已不存在。'
+  if (pr && pr.baseSha !== refs.baseSha) return '读回的 PR 目标版本与当前目标分支不符。'
+}
+
+async function historyTargetConflict(commands: Commands, request: RemoteDraftRequest, identity: DraftIdentity, base: string) {
+  const api = await confirmHistoryConnection(commands, request, identity)
+  let conflict: string | undefined
+  try { await confirmAdvance(api, request, base) } catch (error) {
+    if (error instanceof DraftApiFailure) throw error
+    conflict = error instanceof DraftError ? error.message : '无法核清新目标的交付范围。'
+  }
+  await confirmHistoryConnection(commands, request, identity)
+  return conflict
+}
+
+/** Look up only writes already registered by this owner. No lease, mutable store or new remote action is needed. */
+export async function observeIssuedDraft(owner: HistoricalOwner, operationId: string): Promise<GithubDraftHistory> {
+  if (!GithubDraftHistorySchema.shape.operationId.safeParse(operationId).success) throw new DraftError('原工单的交付身份无效。')
+  const savedPush = owner.store.get(draftPushes(operationId)), savedDraft = owner.store.get(operations(operationId))
+  const push = savedPush?.step === 'prepared' ? undefined : savedPush
+  const draft = savedDraft?.step.kind === 'registered' ? undefined : savedDraft
+  const action = push ?? draft
+  if (!action) return historyResult(operationId, 'unissued', '管理部没有为本工单发出分支推送或创建草稿的登记。')
+  if (action.request.operationId !== operationId || push && draft && !matchingActions(push, draft))
+    return historyResult(operationId, 'conflict', '管理部既有写入登记的工单、候选或连接身份不一致。')
+  const request = action.request, scope = { repository: request.repository, head: request.head, base: request.base }
+  const pullRead: Promise<PullRead> = draft ? readIssuedPull(owner.commands, draft) : Promise.resolve({})
+  const [source, pulls] = await Promise.allSettled([readDraftRefs(owner.commands, scope, action), pullRead])
+  const refs = source.status === 'fulfilled' ? source.value.observation : undefined
+  const currentPull = pulls.status === 'fulfilled' ? pulls.value.actual : undefined
+  const pr = currentPull ?? knownPull(draft)
+  const parts = [request.repository + ' 的来源分支 ' + request.head + '，目标分支 ' + request.base +
+    '。工单绑定候选 ' + request.candidateSha + '，目标基线 ' + request.baseSha + '。']
+  if (push) parts.push('推送登记的来源原值为 ' + (push.expectedHead ?? '不存在') + '。' + priorPush(push))
+  if (refs) parts.push('本次读回来源 ' + (refs.headSha ?? '不存在') + '，目标 ' + (refs.baseSha ?? '不存在') + '。')
+  else if (push?.lastRead) parts.push('上次读回来源 ' + (push.lastRead.headSha ?? '不存在') + '，目标 ' + (push.lastRead.baseSha ?? '不存在') + '。')
+  if (currentPull) parts.push('本次读回' + (currentPull.state === 'closed' ? '已关闭的' : currentPull.draft ? '草稿' : '正式') +
+    ' PR #' + currentPull.number + ' ' + currentPull.url + '，来源 ' + currentPull.headSha + '，目标 ' + currentPull.baseSha + '。')
+  else parts.push(evidence(draft))
+  const conflict = (pulls.status === 'fulfilled' && pulls.value.conflict) || sourceConflict(request, refs, push, currentPull)
+  const failed = new Set<string>()
+  for (const read of [source, pulls]) if (read.status === 'rejected')
+    failed.add(read.reason instanceof DraftError ? read.reason.message : '管理部暂时无法重新核实远端状态。')
+  if (pulls.status === 'fulfilled' && pulls.value.incomplete) failed.add(pulls.value.incomplete)
+  parts.push(...failed)
+  if (conflict) return historyResult(operationId, 'conflict', parts.join('') + conflict, refs, pr)
+  if (!refs || failed.size) return historyResult(operationId, 'unavailable', parts.join(''), refs, pr)
+  if (refs.baseSha !== null && refs.baseSha !== request.baseSha && refs.headSha === request.candidateSha &&
+    draft?.receipt?.observedBaseSha !== refs.baseSha) {
+    try {
+      const target = await historyTargetConflict(owner.commands, request, action, refs.baseSha)
+      if (target) return historyResult(operationId, 'conflict', parts.join('') + target, refs, pr)
+    } catch (error) { return historyResult(operationId, 'unavailable', parts.join('') +
+      (error instanceof DraftError ? error.message : '管理部无法重新核实目标分支的范围。'), refs, pr) }
+  }
+  const state = currentPull ? 'pull' : push && refs.headSha === request.candidateSha ? 'pushed' : 'pending'
+  return historyResult(operationId, state, parts.join(''), refs, pr)
 }

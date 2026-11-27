@@ -9,7 +9,7 @@ import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type Proce
 import { GithubDraftObservationSchema } from '../src/process-runtime/github-draft-contract.ts'
 import { controlledNative, routeOriginal, acceptOriginalReview } from './fixtures/native-ports.ts'
 
-it('returns the development worker’s verified draft to the original group order when only management has a GitHub connection', async () => {
+it.each(['normal', 'lost response and cancelled'] as const)('returns management’s remote facts to the original group order (%s)', async scenario => {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'delegated-github-draft-')))
   const order = '请在 acme/widgets 从 feature/filters 到 main 开一个草稿 PR。'
   const repository = { id: 291, full_name: 'acme/widgets', html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
@@ -17,9 +17,11 @@ it('returns the development worker’s verified draft to the original group orde
   const url = 'https://github.com/acme/widgets/pull/31'
   const makePull = (body: string) => ({ number: 31, body, html_url: url, state: 'open', draft: true, user: { login: 'management-bot' }, head, base })
   const pulls: ReturnType<typeof makePull>[] = [], writers: string[] = []
+  let offline = false
   const external = vi.spyOn(Commands.prototype, 'run').mockImplementation(async function (this: Commands, program, args) {
     expect(this.deployment.github?.login).toBe('management-bot')
     expect(program).toBe(process.execPath)
+    if (offline) throw new Error('Simulated connection loss')
     const [path, query] = String(args[1]).split('?')
     if (path === 'repos/acme/widgets') return JSON.stringify(repository)
     if (path === 'user') return JSON.stringify({ login: 'management-bot', id: 71 })
@@ -27,7 +29,9 @@ it('returns the development worker’s verified draft to the original group orde
     if (ref) return JSON.stringify({ name: ref.ref, commit: { sha: ref.sha } })
     if (path === 'repos/acme/widgets/pulls' && args.includes('POST')) {
       writers.push(this.deployment.stateDir)
-      const pr = makePull(args.find(arg => arg.startsWith('body='))!.slice(5)); pulls.push(pr); return JSON.stringify(pr)
+      const pr = makePull(args.find(arg => arg.startsWith('body='))!.slice(5)); pulls.push(pr)
+      if (scenario !== 'normal') { offline = true; throw new Error('Response lost after GitHub stored the draft') }
+      return JSON.stringify(pr)
     }
     if (path === 'repos/acme/widgets/pulls' && query) return JSON.stringify(args.includes('--slurp') ? [pulls] : pulls)
     if (path === 'repos/acme/widgets/pulls/31') return JSON.stringify(pulls[0])
@@ -59,6 +63,7 @@ it('returns the development worker’s verified draft to the original group orde
       },
       deliverGithubDraft: request => broker.deliver(peers.get(id), 1, request),
       inspectGithubDraft: input => broker.inspect(peers.get(id), 1, input),
+      readGithubDraftHistory: input => broker.history(peers.get(id), 1, input),
       authorizeGithubDraft: input => broker.authorize(peers.get(id), 1, input),
     }
     const native = controlledNative(async turn => {
@@ -87,6 +92,9 @@ it('returns the development worker’s verified draft to the original group orde
     const node = createProcessRuntime(config, host, { native: native.native })
     peers.set(id, { config, phase: 'running', generation: 1, peer: { call(name, input) {
       if (name === 'githubDraft.binding') return node.githubDraftBinding(input)
+      if (name === 'githubDraft.remember') return node.rememberGithubDraft(input)
+      if (name === 'githubDraft.historyBinding') return node.githubDraftHistoryBinding(input)
+      if (name === 'githubDraft.observe') return node.observeGithubDraftHistory(input)
       if (name === 'githubDraft.perform') return node.performGithubDraft(input)
       if (name === 'githubDraft.inspect') return node.inspectGithubDraftBranches(input)
       throw new Error('Unexpected private method: ' + name)
@@ -113,7 +121,7 @@ it('returns the development worker’s verified draft to the original group orde
     for (const id of [...ids].reverse()) await open(id).ready
     const group = nodes.get('group')!
     await group.chat({ id: 'original', text: order })
-    await vi.waitFor(async () => {
+    if (scenario === 'normal') await vi.waitFor(async () => {
       expect(nativeErrors.flat().map(String)).toEqual([])
       const state = await group.state()
       expect(state.tickets[0]?.ended).toBeDefined()
@@ -121,6 +129,29 @@ it('returns the development worker’s verified draft to the original group orde
         JSON.stringify({ workers, writers, events: state.events.items.map(event => ({ kind: event.kind, text: event.text })) }))
         .toEqual(expect.arrayContaining([expect.stringContaining(url)]))
     }, { timeout: 12000, interval: 60 })
+    else {
+      await vi.waitFor(() => expect(pulls).toHaveLength(1), { timeout: 12000 })
+      const workRef = (await group.state()).events.items[0]?.workRef
+      if (!workRef) throw new Error('The group did not retain its original work reference')
+      const get = (node: ProcessRuntime) => node.gatewayRequest({ operation: 'query', input: { operation: 'get', workRef } })
+      const { targetToken } = await get(group) as { targetToken: string }
+      const stop = '停止这张草稿交付工单'
+      expect(await group.gatewayRequest({ operation: 'submit', input: { operation: 'stop', targetToken,
+        request: { quote: stop, summary: stop } }, origin: { source: 'user', conversationId: 'process:group', selectedWorkRef: workRef,
+        userMessageId: 'stop-draft', text: stop, at: new Date().toISOString() } })).toMatchObject({ status: 'queued' })
+      await vi.waitFor(async () => expect((await group.state()).tickets[0]?.ended?.outcome).toBe('stopped'), { timeout: 15000 })
+      for (const id of ids) await nodes.get(id)!.close()
+      offline = false
+      for (const id of [...ids].reverse()) await open(id).ready
+      const reopened = nodes.get('group')!
+      await vi.waitFor(async () => {
+        const detail = await get(reopened)
+        expect(detail).toMatchObject({ status: 'stopped' })
+        expect(JSON.stringify(detail)).toContain(url)
+        const events = (await reopened.state()).events.items.filter(event => event.workRef === workRef && event.text.includes(url))
+        expect(events).toHaveLength(1)
+      }, { timeout: 25000, interval: 150 })
+    }
     expect(dispatches).toEqual(['group/management', 'management/development'])
     expect(workers).toEqual(['development'])
     expect(writers).toEqual([configs.management.stateDir])
@@ -129,4 +160,4 @@ it('returns the development worker’s verified draft to the original group orde
     try { for (const id of ids) await nodes.get(id)?.close() }
     finally { external.mockRestore(); rmSync(directory, { recursive: true, force: true }) }
   }
-}, 24000)
+}, 60000)

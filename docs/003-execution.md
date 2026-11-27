@@ -87,6 +87,8 @@ For a candidate already on GitHub, the first branch inspection binds the source 
 
 For development in the ticket's local checkout, the worker prepares the project and explicitly selects the files for each commit. The host records which commits belong to that ticket. A draft order also authorizes pushing its registered commit to the named source branch unless the user restricted the order to versions already on the remote. Delivery reads the selected Git objects. Staged, unstaged and untracked changes stay in the development checkout. The management department checks the original source tip before creating or fast-forwarding that branch and returns the draft through the same review path.
 
+Before a push or draft creation can reach GitHub, the group records the connection owner, original order and fixed versions. If the response is lost, the group can ask the same management department to read GitHub again. The task details show the latest observation and preserve the last verified result during a connection failure. An interrupted or stopped order can report a branch that was pushed, a draft that was opened or a version conflict in its original conversation. Resuming a write requires a current assignment and the original order's current authorization.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

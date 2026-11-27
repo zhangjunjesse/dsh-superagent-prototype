@@ -36,6 +36,17 @@ export const GithubDraftLocalProofSchema = z.object({ operationId: z.string().re
   expectedHead: sha.nullable(), commits: z.array(sha).min(1), pack }).strict()
 export type GithubDraftLocalProof = z.infer<typeof GithubDraftLocalProofSchema>
 
+const operationId = z.string().regex(/^[a-f0-9]{64}$/)
+export const GithubDraftHistoryRegistrationSchema = candidate.extend({ operationId, ownerInstanceId: id, ticketId: id, workRef: id }).strict().refine(distinct)
+export type GithubDraftHistoryRegistration = z.infer<typeof GithubDraftHistoryRegistrationSchema>
+export const GithubDraftHistorySchema = z.object({
+  operationId, state: z.enum(['unissued', 'pending', 'pushed', 'pull', 'conflict', 'unavailable']),
+  message: z.string().min(1).max(6000), actualHeadSha: sha.nullable().optional(), actualBaseSha: sha.nullable().optional(),
+  pull: z.object({ number: z.number().int().positive().safe(), url: z.string().url(),
+    state: z.enum(['open', 'closed']), draft: z.boolean(), headSha: sha, baseSha: sha }).strict().optional(),
+}).strict().refine(value => value.state !== 'pull' || value.pull !== undefined)
+export type GithubDraftHistory = z.infer<typeof GithubDraftHistorySchema>
+
 /** The two owners independently attest both sides of the persisted delegation. */
 export const GithubDraftLinkSchema = z.object({
   delegationId: id, parentInstanceId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,

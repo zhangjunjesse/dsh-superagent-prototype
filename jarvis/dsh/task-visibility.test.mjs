@@ -109,6 +109,20 @@ test('exact conversation references include old messages and reject another conv
   assert.throws(() => f.tasks.detail('JW-work-0', new URLSearchParams('conversationId=conversation-a')), error => error.status === 404);
 });
 
+test('original task details retain their own GitHub readback with the owning organization stopped', t => {
+  const f = fixture(t), { workRef } = work(f, 'draft', { ticketId: 'draft' });
+  f.stores.root.tickets.save(ticket('draft', { ended: { outcome: 'stopped', by: 'human', reason: '已停止', at: later } }));
+  const url = 'https://github.com/acme/widget/pull/19', registration = { workRef, ticketId: 'draft', repository: 'acme/widget' };
+  const history = { registration, summary: '管理部已读回原草稿。', checkedAt: later, latest: { pull: { number: 19, url } } };
+  const saved = f.ledgers.root.work(workRef);
+  f.ledgers.root.db.prepare('UPDATE work_links SET value=? WHERE work_ref=?').run(JSON.stringify({ ...saved,
+    githubDraftHistory: [history, { ...history, registration: { ...registration, ticketId: 'other' }, summary: '别单回执' }] }), workRef);
+  f.phases.set('root', 'stopped');
+  const item = f.tasks.detail(workRef, new URLSearchParams('conversationId=conversation-a')).item;
+  assert.deepEqual(item.githubDraftHistory, [{ summary: history.summary, url, checkedAt: later }]);
+  assert.equal(f.tasks.list(new URLSearchParams('conversationId=conversation-a')).items[0].githubDraftHistory, undefined);
+});
+
 test('fixed delegated identities expose the actual child Worker while root remains a proxy, and both share the JW trace', t => {
   const f = fixture(t), task = delegated(f);
   const root = f.tasks.detail(task.workRef, new URLSearchParams('conversationId=conversation-a')).item;
