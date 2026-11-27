@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createProcessRuntime, effectiveWorkerTools, type ProcessRuntime, type ProcessRun, type ProcessHost, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
-import { controlledNative, processRunOf, routeOriginal } from './fixtures/native-ports.ts'
+import { controlledNative, originalText, processRunOf, routeOriginal } from './fixtures/native-ports.ts'
 
 const roots: string[] = [], runtimes: ProcessRuntime[] = []
 afterEach(async () => {
@@ -26,6 +26,7 @@ function pair(options: { worker?: (request: ProcessRun, context: Context) => Pro
   const calls: { instance: string; request: ProcessRun }[] = [], transport: DelegationRequest[] = [], stops: string[] = []
   const catalogReads: { instance: string; targets: ProcessRuntimeConfig['delegationTargets'] }[] = []
   const nodes = {} as Record<'parent' | 'child', ProcessRuntime>
+  const nativeErrors = {} as Record<'parent' | 'child', unknown[]>
   const nativePorts = {} as Record<'parent' | 'child', ReturnType<typeof controlledNative>['native']>
   const waits = new Map<string, () => void>(); let dropped = false, heldQuery = false
   const open = (id: 'parent' | 'child') => {
@@ -62,9 +63,14 @@ function pair(options: { worker?: (request: ProcessRun, context: Context) => Pro
     }
     const native = controlledNative(async turn => {
       if (!turn.text.startsWith('{')) return
-      const input = JSON.parse(turn.text)
+      let text = turn.text, input = JSON.parse(text)
+      if (turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id && input.read && input.chars) {
+        // Source identity can make the input exceed the unchanged 1500-character delivery page.
+        // Follow the same official full-input resource that the actual model receives.
+        text = await originalText(turn, input.read); input = JSON.parse(text)
+      }
       if (turn.policy.role === 'orchestrator' && !['candidate', 'result_review'].includes(input.kind) || turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id) return
-      const request = processRunOf(turn, turn.policy); calls.push({ instance: id, request })
+      const request = processRunOf({ ...turn, text }, turn.policy); calls.push({ instance: id, request })
       if (turn.policy.role === 'orchestrator') {
         await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
         return
@@ -76,7 +82,7 @@ function pair(options: { worker?: (request: ProcessRun, context: Context) => Pro
         else await call('orchestrator_report', { state: 'ready', summary: `${id}: verified marker evidence` })
       }
     }, { cancel: sessionId => { if (sessionId.startsWith('worker-')) { const sessionKey = `worker:${sessionId.slice('worker-'.length)}`; stops.push(sessionKey); waits.get(sessionKey)?.() } } })
-    nativePorts[id] = native.native
+    nativePorts[id] = native.native; nativeErrors[id] = native.errors
     const runtime = createProcessRuntime(configs[id], host, { native: native.native }); nodes[id] = runtime; runtimes.push(runtime); return runtime
   }
   open('child'); open('parent')
@@ -97,7 +103,7 @@ function pair(options: { worker?: (request: ProcessRun, context: Context) => Pro
     expect(result.status).toBe('complete')
     return result
   }
-  return { nodes, calls, transport, stops, waits, configs, open, until, control, nativePorts, catalogReads }
+  return { nodes, calls, transport, stops, waits, configs, open, until, control, nativePorts, catalogReads, nativeErrors }
 }
 
 describe('single-hop SuperJarvis delegation', () => {
@@ -231,6 +237,52 @@ describe('single-hop SuperJarvis delegation', () => {
     await h.until(state => state.tickets[0]?.ended?.outcome === 'completed')
     expect((await h.nodes.child.state()).tickets).toHaveLength(1)
   }, 10000) // Initial work and appended input each traverse the original asynchronous admission mechanism.
+
+  it.each(['append', 'answer'] as const)('exposes the actual admitted user %s through a bounded read while keeping the machine author nonhuman', async operation => {
+    let turns = 0, verified = false
+    const choice = 'Choose ended; keep the current processing rule.'
+    const h = pair({ worker: async (request, { call }) => {
+      if (++turns === 1) {
+        await call('orchestrator_report', { state: 'blocked', summary: 'Waiting for the actual user choice.',
+          ...(operation === 'answer' ? { human_action: 'Keep the last department or show ended?' } : {}) })
+        return
+      }
+      const card = JSON.parse(request.text), material = card.delegation.source_inputs[0]
+      const result = await call('orchestrator_read', { resource: material.read, limit: 8000 })
+      expect(result.text).toBe(`${operation}: ${choice}`)
+      expect(result.source_input).toMatchObject({ human: true, actor: { source: 'jarvis' }, origin_instance_id: 'parent',
+        origin: { userMessageId: expect.stringContaining(`${operation}-`), conversationId: expect.any(String) } })
+      const machine = await call('orchestrator_read', { resource: `trigger/${card.trigger_id}`, limit: 8000 })
+      expect(machine.human).toBe(false)
+      expect(machine.actor).toBe('parent')
+      expect(machine.delegation.source_inputs[0].read).toBe(material.read)
+      await call('orchestrator_report', { state: 'ready', summary: `Verified original user choice: ${result.text}` })
+      verified = true
+    } })
+    try {
+      await h.nodes.parent.chat({ id: 'choice-original', text: 'Prepare the bounded requirements; retain my choice.' })
+      await h.until(state => {
+        expect(h.nativeErrors.parent).toEqual([]); expect(h.nativeErrors.child).toEqual([])
+        return state.tickets[0]?.assignments.at(-1)?.report?.state === 'blocked'
+      })
+      await h.control(operation, choice)
+      await h.until(state => {
+        expect(h.nativeErrors.parent).toEqual([])
+        expect(h.nativeErrors.child).toEqual([])
+        if (state.delegations.outgoing[0]?.error) throw new Error(state.delegations.outgoing[0]!.error)
+        return verified && state.tickets[0]?.ended?.outcome === 'completed'
+      })
+    } catch (error) {
+      const parent = await h.nodes.parent.state(), child = await h.nodes.child.state()
+      throw new Error(JSON.stringify({ turns, verified, parentTickets: parent.tickets, childTickets: child.tickets,
+        parentDelegations: parent.delegations.outgoing, childDelegations: child.delegations.incoming,
+        nativeErrors: h.nativeErrors }), { cause: error })
+    }
+    const child = (await h.nodes.child.state()).tickets
+    expect(child).toHaveLength(1); expect(child[0]?.inputs.filter(input => input.kind === 'trigger')).toHaveLength(1)
+    // Polling can replay the exact same command while its Core receipt is pending; it cannot create another input.
+    expect(new Set(h.transport.filter(request => request.operation === operation).map(request => JSON.stringify(request))).size).toBe(1)
+  }, 10000)
 
   it('does not consume the parent ordinary worker capacity while a child waits', async () => {
     const h = pair({ worker: async (_request, { call }) => { await call('orchestrator_report', { state: 'blocked', summary: 'Waiting for clarification' }) } })

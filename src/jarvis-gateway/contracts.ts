@@ -21,6 +21,8 @@ export interface UserTurn {
   /** Persisted UI reply selection. A model-generated search result is not a user selection. */
   selectedWorkRef?: string; selectedQuestionId?: string
   source: 'user' | 'background'
+  /** Host-attested native conversation identity; absent only on older stored turns. */
+  generation?: number; sessionId?: string
 }
 export interface Target {
   token: string; workRef: string; ticketId: string; revision: number; decisionId: string

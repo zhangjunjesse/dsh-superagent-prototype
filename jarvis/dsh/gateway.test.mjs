@@ -327,13 +327,14 @@ test('high-level tools use only the current persisted human turn and retain dura
   const h = harness(t, { service }); await h.runtime.ready();
   h.setResponder(async ({ tools, signal }) => {
     const result = await tools.get('jarvis_work_submit').execute({ operation: 'append', request: { quote: '补充要求', summary: '补充' },
-      selectedWorkRef: 'forged-work', userMessageId: 'forged-message' }, { signal });
+      selectedWorkRef: 'forged-work', userMessageId: 'forged-message', generation: 999, sessionId: 'forged-native-session' }, { signal });
     assert.equal(result.status, 'queued'); return '已收到交办，后台继续处理。';
   });
   await h.runtime.chat({ id: 'trusted-user-1', text: '补充要求', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1' }, () => {}, new AbortController().signal);
   assert.equal(submissions.length, 1);
   assert.deepEqual(submissions[0].origin, { conversationId: h.runtime.store.sessionBinding().conversationId, userMessageId: 'trusted-user-1',
-    text: '补充要求', at: h.runtime.store.turn('trusted-user-1').createdAt, source: 'user', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1' });
+    text: '补充要求', at: h.runtime.store.turn('trusted-user-1').createdAt, source: 'user', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1',
+    generation: h.runtime.store.turn('trusted-user-1').generation, sessionId: h.runtime.store.turn('trusted-user-1').dshSessionId });
   assert.equal(h.runtime.store.turn('trusted-user-1').gatewayReceipts[0].workRef, 'JW-work-1');
   const submit = h.registrations.get(h.runtime.agent.id).get('jarvis_work_submit');
   h.runtime.active = { kind: 'background', turn: { id: 'trusted-user-1', source: 'gateway' } };

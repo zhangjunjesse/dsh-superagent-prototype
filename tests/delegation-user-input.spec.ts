@@ -1,0 +1,107 @@
+import { describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { Store } from '../src/app/store.ts'
+import { Engine, latestAssignment, type Policy } from '../src/core/index.ts'
+import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
+import { DelegationTaskContextSchema, delegationSourceInputText, delegationTaskCard } from '../src/sources/delegation-context.ts'
+import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
+import type { Trigger } from '../src/core/index.ts'
+
+const source = { triggerId: 'human-answer', kind: 'jarvis', actor: { source: 'jarvis', id: 'actual-user' },
+  human: true, at: '2026-11-27T06:29:33Z', text: '选‘已结束’。办理中的规则照旧。' }
+const evidence = { instanceId: 'group', ticketId: 'original-ticket', decisionId: 'original-decision', inputId: 'actual-input',
+  commandId: 'actual-command', operation: 'append', source }
+const context = { scope: 'Original request only; final choice remains with the user.', strength: 'explicit', assignment: '',
+  source: { ...source, triggerId: 'original', text: 'Compare the two options first; wait for my choice.' }, sourceInputs: [evidence] }
+const request = { targetInstanceId: 'management', delegationId: 'bound-delegation', parentTicketId: 'original-ticket',
+  parentAssignmentId: 'original-assignment', parentDecisionId: 'original-decision', operation: 'submit', commandId: 'submit',
+  text: 'Prepare the requirements.', tools: ['read'], path: ['group'], taskContext: context }
+
+describe('verified real-user input material on a fixed delegation', () => {
+  it('snapshots an applied user choice on the first assignment before its child is created, without treating a model note as a choice', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'delegation-source-input-')), store = new Store(join(directory, 'core.sqlite'))
+    try {
+      const policy: Policy = { version: 'test-policy', paused: false, evalTimeoutMs: 60000,
+        gate: trigger => trigger.human ? { admissible: true, strength: 'explicit', basis: { via: 'listed' } }
+          : { admissible: false, reason: 'not_human' }, revalidate: () => true, admitsInferred: () => false }
+      const engine = new Engine({ repo: store, policy: () => policy, scope: { scope: () => ({ listened: true, observed: false }) },
+        assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+        outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined } })
+      const original: Trigger = { id: 'original', source: 'jarvis', actor: source.actor, human: true, addressed: 'direct', at: source.at,
+        threads: [{ source: 'jarvis', id: 'original' }], text: 'Compare first; I will choose later.', meta: {} }
+      engine.receive(original)
+      const accepted = engine.decide(original.id, { kind: 'accept', title: 'Requirements', scope: 'The original requirements only', reason: 'Actual user request.' })
+      const ticket = store.tickets.get(accepted.ticketId!)!
+      const answer: Trigger = { ...original, id: 'real-choice', threads: [{ source: 'jarvis', id: 'real-choice' }], text: source.text,
+        dispatch: { operation: 'append', commandId: 'real-command', payloadHash: 'real-payload', expectedInitialRecipients: [],
+          targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } }
+      engine.receive(answer); engine.attach(ticket.id, answer.id)
+      engine.note(ticket.id, 'A model says the user chose some other option.')
+      const current = store.tickets.get(ticket.id)!, assignment = latestAssignment(current)!
+      expect(current.assignments).toHaveLength(1)
+      const proxy = new DelegationExecutor({ instanceId: 'group', workerTools: ['read'], delegationTargets: [{ instanceId: 'management',
+        organizationName: 'Management', description: 'Prepare the bounded requirements', tools: ['read'] }] }, store, engine,
+        async () => { throw new Error('This snapshot test never sends a remote request') }, () => false, () => true)
+      proxy.select(original.id, 'management'); proxy.start(current, assignment)
+      const request = proxy.list()[0]!.request
+      expect(request.taskContext?.sourceInputs).toHaveLength(1)
+      expect(request.taskContext?.sourceInputs?.[0]).toMatchObject({ instanceId: 'group', ticketId: current.id,
+        decisionId: current.decisionId, source: { triggerId: answer.id, human: true, actor: source.actor, text: source.text } })
+      expect(request.taskContext?.assignment).not.toContain('some other option')
+      expect(DelegationRequestSchema.safeParse(request).success).toBe(true)
+    } finally {
+      store.close(); expect(resolve(dirname(directory))).toBe(resolve(tmpdir())); expect(basename(directory)).toMatch(/^delegation-source-input-/)
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+  it('keeps an earlier accepted user choice distinct from the original source and the parent routing note', () => {
+    const parsed = DelegationTaskContextSchema.parse(context)
+    expect(parsed).toHaveProperty('sourceInputs', [evidence])
+    const trigger: Trigger = { id: 'machine-trigger', source: 'delegation', actor: { source: 'delegation', id: 'group' },
+      human: false, addressed: 'direct', threads: [{ source: 'delegation', id: 'machine-trigger' }], at: source.at,
+      text: 'Prepare the requirements.', meta: { taskContext: parsed } }
+    const card = delegationTaskCard(trigger)
+    expect(card).toMatchObject({ source_inputs: [{ origin_instance_id: 'group', origin_ticket_id: 'original-ticket',
+      actor: source.actor, human: true, chars: source.text.length, read: 'delegation/machine-trigger/input/0' }] })
+    expect(card?.source_inputs?.[0]).not.toHaveProperty('decisionId')
+    expect(trigger.human).toBe(false)
+    expect(parsed.source.text).toBe(context.source.text)
+  })
+
+  it('rejects input material from an unrelated parent ticket or a changed decision binding', () => {
+    expect(DelegationRequestSchema.safeParse(request).success).toBe(true)
+    for (const invalid of [{ ticketId: 'other-ticket' }, { decisionId: 'other-decision' }, { instanceId: 'unrelated' }])
+      expect(DelegationRequestSchema.safeParse({ ...request, taskContext: { ...context,
+        sourceInputs: [{ ...evidence, ...invalid }] } }).success).toBe(false)
+  })
+
+  it('does not upgrade a department message to a human input or accept a command with changed quoted text', () => {
+    expect(DelegationTaskContextSchema.safeParse({ ...context, sourceInputs: [{ ...evidence,
+      source: { ...source, human: false, kind: 'delegation' } }] }).success).toBe(false)
+    const control = { ...request, operation: 'append', commandId: 'append', text: source.text, inputContext: evidence }
+    expect(DelegationRequestSchema.safeParse(control).success).toBe(true)
+    expect(DelegationRequestSchema.safeParse({ ...control, text: 'Unrelated new authorization' }).success).toBe(false)
+  })
+
+  it('continues reading historical bindings without inventing missing user material', () => {
+    const { sourceInputs: _unused, ...legacy } = context
+    expect(DelegationRequestSchema.safeParse({ ...request, taskContext: legacy }).success).toBe(true)
+    expect(DelegationTaskContextSchema.parse(legacy)).not.toHaveProperty('sourceInputs')
+  })
+
+  it('retains host-attested conversation generation and the full original message behind a paged read', () => {
+    const originalMessage = 'Current real user message: ' + source.text + ' ' + 'Additional user context. '.repeat(200)
+    const material = { ...evidence, source: { ...source, origin: { deploymentId: 'actual-deployment', principalId: source.actor.id,
+      conversationId: 'actual-chat', userMessageId: 'actual-message', generation: 3, sessionId: 'actual-native-session', originalMessage } } }
+    const parsed = DelegationTaskContextSchema.parse({ ...context, sourceInputs: [material] })
+    const trigger: Trigger = { id: 'machine', source: 'delegation', actor: { source: 'delegation', id: 'group' }, human: false,
+      addressed: 'direct', threads: [{ source: 'delegation', id: 'machine' }], at: source.at, text: 'Bounded task', meta: { taskContext: parsed } }
+    expect(delegationSourceInputText(parsed.sourceInputs![0]!)).toBe(originalMessage)
+    expect(delegationTaskCard(trigger)?.source_inputs?.[0]).toMatchObject({ origin: { generation: 3, sessionId: 'actual-native-session' } })
+    expect(JSON.stringify(delegationTaskCard(trigger))).not.toContain(originalMessage)
+    expect(DelegationTaskContextSchema.safeParse({ ...context, sourceInputs: [{ ...material, source: { ...material.source,
+      origin: { ...material.source.origin, principalId: 'different-user' } } }] }).success).toBe(false)
+  })
+})

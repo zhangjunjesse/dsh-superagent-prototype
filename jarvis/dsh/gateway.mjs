@@ -406,6 +406,7 @@ export class JarvisGateway {
       persisted.dshSessionId !== agent.id || agent.id !== binding.dshSessionId || persisted.conversationId !== binding.conversationId ||
       persisted.generation !== binding.generation) return undefined;
     return { conversationId: persisted.conversationId, userMessageId: persisted.id, text: persisted.user, at: persisted.createdAt,
+      generation: persisted.generation, sessionId: persisted.dshSessionId,
       source: 'user', ...(persisted.selectedWorkRef ? { selectedWorkRef: persisted.selectedWorkRef } : {}),
       ...(persisted.selectedQuestionId ? { selectedQuestionId: persisted.selectedQuestionId } : {}) };
   }

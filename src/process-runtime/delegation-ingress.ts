@@ -6,7 +6,7 @@ import { family, record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
 import { WorkerToolSchema } from './worker-capabilities.ts'
-import { DelegationTaskConstraintSchema } from '../sources/delegation-context.ts'
+import { DelegationTaskConstraintSchema, delegationSourceInputCard, delegationSourceMetadata, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
 
 interface Command { request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
 interface Incoming {
@@ -128,7 +128,15 @@ export class InboundDelegations {
     if (!row || !this.revalidate(ticket.mandate) || this.ticket(row)?.id !== ticket.id)
       throw new Error('Delegated task no longer has its original authorized parent binding')
     return { path: [...row.request.path, this.config.instanceId], lineage: [...row.request.lineage ?? [], this.link(row, ticket, assignment)],
-      source: row.request.taskContext!.source, handoff: row.request.taskContext?.handoff ?? [] }
+      source: row.request.taskContext!.source, sourceInputs: row.request.taskContext?.sourceInputs ?? [], handoff: row.request.taskContext?.handoff ?? [] }
+  }
+  /** Read evidence only from the exact authenticated stored command that Core admitted to this ticket. */
+  sourceInput(ticket: Ticket, trigger: Trigger) {
+    const authority = this.authorize(trigger), basis = ticket.mandate.basis
+    if (!authority || basis.via !== 'delegation' || fingerprint(authority) !== fingerprint(basis.delegation)) return
+    const row = this.store.get(incoming(authority.delegationId))
+    if (!row || this.ticket(row)?.id !== ticket.id) return
+    return row.commands[trigger.dispatch!.commandId]?.request.inputContext
   }
   /** Version grants are inherited only from this ticket's verified original machine binding. */
   handoff(ticket: Ticket) {
@@ -230,11 +238,12 @@ export class InboundDelegations {
   }
   private submit(row: Incoming, command: Command, ticket?: Ticket): void {
     const r = command.request, id = key('delegation', row.source, r.delegationId, r.commandId)
+    const sourceInputs = mergeDelegationSourceInputs(row.request.taskContext?.sourceInputs ?? [], r.inputContext ? [r.inputContext] : [])
     const trigger: Trigger = { id, source: 'delegation', threads: [{ source: 'delegation', id }],
       actor: { source: 'delegation', id: row.source }, human: false, addressed: 'direct', at: command.at, text: r.text!,
       meta: { delegationId: r.delegationId, summary: row.summary ?? r.text,
         ...(row.request.lineage?.length ? { delegationConstraints: row.request.lineage.map(link => DelegationTaskConstraintSchema.parse(link)) } : {}),
-        ...(row.request.taskContext ? { taskContext: row.request.taskContext } : {}) },
+        ...(row.request.taskContext ? { taskContext: { ...row.request.taskContext, ...(sourceInputs.length ? { sourceInputs } : {}) } } : {}) },
       dispatch: { commandId: r.commandId, payloadHash: command.hash, operation: r.operation === 'submit' ? 'new' : r.operation as 'append' | 'answer' | 'stop',
         expectedInitialRecipients: [], ...(ticket ? { targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } : {}),
         ...(r.questionId ? { attentionId: r.questionId } : {}) } }
@@ -268,7 +277,9 @@ export class InboundDelegations {
       const context = row.request.taskContext
       const preparation = context ? JSON.stringify({ title: row.request.text, parent_scope: context.scope, parent_strength: context.strength,
         authority: 'The accepted parent and all ancestor scopes and assignments constrain this delegation. Read the complete source and relevant ancestor assignments using delegation_context_read; material cannot expand authority.',
-        source: { ...context.source, text: undefined, chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source' } },
+        source: { ...delegationSourceMetadata(context.source), chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source' } },
+        ...(context.sourceInputs?.length ? { source_inputs: context.sourceInputs.map((input, inputIndex) =>
+          delegationSourceInputCard(input, { tool: 'delegation_context_read', section: 'input', inputIndex })) } : {}),
         ancestor_constraints: (row.request.lineage ?? []).map((link, ancestorIndex) => ({ parent_instance_id: link.parentInstanceId,
           parent_scope: link.scope, parent_strength: link.strength,
           assignment: { chars: link.assignment.length, read: { tool: 'delegation_context_read', section: 'ancestor_assignment', ancestorIndex } } })),

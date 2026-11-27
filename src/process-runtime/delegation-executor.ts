@@ -4,7 +4,7 @@ import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DelegationRequestSchema, verifiedArtifactLineages, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
-import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
+import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, type DelegationSourceInput } from '../sources/delegation-context.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { ArtifactReferenceSchema, type ArtifactReference } from './artifact-contract.ts'
 import { Later } from '../app/effects.ts'
@@ -70,6 +70,16 @@ export class DelegationExecutor {
     return capability.tools.filter(tool => this.config.workerTools.includes(tool) && ceiling.includes(tool)
       && (saved ? saved.tools.includes(tool) : history.every(row => row.request.tools.some(name => name === tool))))
   }
+  private sourceInput(ticket: Ticket, input: Ticket['inputs'][number]): DelegationSourceInput | undefined {
+    if (input.kind !== 'trigger' || input.context) return
+    const trigger = this.store.triggers.get(input.triggerId), receipt = this.engine.commandReceipt(input.triggerId)?.consumption
+    if (!trigger || receipt?.outcome !== 'applied' || receipt.ticketId !== ticket.id
+      || trigger.dispatch?.targetTicketId !== ticket.id || trigger.dispatch.controlPrecondition?.mandateDecisionId !== ticket.decisionId
+      || !['append', 'answer'].includes(trigger.dispatch.operation)) return
+    if (!trigger.human) return this.incoming?.sourceInput(ticket, trigger)
+    return DelegationSourceInputSchema.parse({ instanceId: this.config.instanceId, ticketId: ticket.id, decisionId: ticket.decisionId,
+      inputId: input.id, commandId: trigger.dispatch.commandId, operation: trigger.dispatch.operation, source: delegationSourceOf(trigger) })
+  }
   /** A target already used by this task cannot regain capabilities removed by later settings. */
   narrowCapabilities(workerTools: readonly string[], targets: readonly Capability[]): void {
     for (const name of this.store.keys(targetGrants)) {
@@ -99,6 +109,8 @@ export class DelegationExecutor {
     const source = this.store.triggers.get(ticket.origin.triggerId)
     if (!source) throw new Error('A delegated task requires its actual original source record')
     const inherited = this.incoming?.forward(ticket, assignment)
+    const sourceInputs = mergeDelegationSourceInputs(inherited?.sourceInputs ?? [],
+      ticket.inputs.flatMap(input => this.sourceInput(ticket, input) ?? []))
     const remaining = ticket.assignments.length > 1 ? `\n\n${JSON.stringify({ ...(assignment.continuation ? { remaining_work: assignment.continuation } : {}),
       previous_results: ticket.assignments.flatMap(item => item.resultReviews ?? []),
       previous_executions: this.list().filter(row => row.request.parentTicketId === ticket.id).map(row => ({
@@ -110,8 +122,8 @@ export class DelegationExecutor {
       inputs: ticket.inputs.map(input => ({ ...input, ...(input.kind === 'trigger' ? { source: this.store.triggers.get(input.triggerId) } : {}) })) })}` : ''
     const taskContext = DelegationTaskContextSchema.parse({ scope: ticket.mandate.scope, strength: ticket.mandate.strength,
       handoff: this.handoffFor?.(ticket) ?? [],
-      assignment: (ticket.execution?.assignment ?? '') + remaining, source: inherited?.source ?? { triggerId: source.id, kind: source.source, actor: source.actor,
-        human: source.human, at: source.at, text: source.text, ...(source.url ? { url: source.url } : {}) } })
+      assignment: (ticket.execution?.assignment ?? '') + remaining, source: inherited?.source ?? delegationSourceOf(source),
+      ...(sourceInputs.length ? { sourceInputs } : {}) })
     const request: DelegationRequest = DelegationRequestSchema.parse({ targetInstanceId: capability.instanceId, delegationId, parentTicketId: ticket.id,
       parentAssignmentId: assignment.id, parentDecisionId: ticket.decisionId, operation: 'submit', commandId: key(delegationId, 'submit'),
       text: ticket.title, tools, path: inherited?.path ?? [this.config.instanceId], lineage: inherited?.lineage ?? [], taskContext })
@@ -315,8 +327,9 @@ export class DelegationExecutor {
       const commandId = key(row.request.delegationId, 'input', input.id)
       if (row.commands[commandId]) continue
       if (operation === 'answer' && row.question?.parentId !== trigger.dispatch?.attentionId) throw new Error('Parent question no longer maps to the child question')
+      const inputContext = this.sourceInput(ticket, input)
       row.commands[commandId] = { inputId: input.id, request: { ...row.request, operation: operation as 'append' | 'answer', commandId,
-        text: trigger.text, ...(operation === 'answer' ? { questionId: row.question!.childId } : {}) } }
+        text: trigger.text, ...(inputContext ? { inputContext } : {}), ...(operation === 'answer' ? { questionId: row.question!.childId } : {}) } }
     }
   }
   /** Mark the original fixed bindings before awaiting any remote control. */

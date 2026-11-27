@@ -39,7 +39,7 @@ for (const mode of ['foreground', 'core']) test('real Native and Core preserve t
   const closeParticipants = async () => { if (participantsClosed) return; participantsClosed = true; await daily.close(); await manager.close(); };
   f.beforeClose(closeParticipants);
   const stages = new Map(), workerStages = new Map(), routed = new Set(), errors = [];
-  let workRef, originalReceipt, answerReceipt, leafRead, rootQuestionId, finished = false;
+  let workRef, originalReceipt, answerReceipt, leafRead, leafSourceProof, sourceInputRead, rootQuestionId, finished = false;
   const leaf = manager.instance('requirements'), coreFile = join(leaf.config.stateDir, 'orchestrator.sqlite');
   f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => { errors.push({ sessionId: agent.id, error: error.message }); trace('native-error', errors.at(-1)); }));
   const findAnswerInput = ticketId => {
@@ -116,10 +116,22 @@ for (const mode of ['foreground', 'core']) test('real Native and Core preserve t
     if (!actualInput) return yield* reply('等待原用户决定，未自行定稿。');
     if (workerStep === 1) { workerStages.set(ticketId, 2); return yield* call('orchestrator_read', { resource: 'trigger/' + actualInput.id, offset: 0, limit: 8000 }); }
     if (workerStep === 2) {
-      leafRead = textOf(lastTool); assert.ok(leafRead.includes(answer)); workerStages.set(ticketId, 3);
+      const trigger = JSON.parse(textOf(lastTool)); assert.equal(trigger.human, false);
+      const input = trigger.delegation?.source_inputs?.find(input => input.origin?.userMessageId === mode + '-frozen-native-answer');
+      assert.ok(input, 'The normal Worker read must expose the actual user source, not only machine text');
+      sourceInputRead = input.read; workerStages.set(ticketId, 3);
+      return yield* call('orchestrator_read', { resource: sourceInputRead, offset: 0, limit: 8000 });
+    }
+    if (workerStep === 3) {
+      leafSourceProof = JSON.parse(textOf(lastTool)); leafRead = leafSourceProof.text;
+      assert.equal(leafRead, answer); assert.equal(leafSourceProof.source_input.human, true);
+      assert.equal(leafSourceProof.source_input.origin_instance_id, 'root');
+      assert.equal(leafSourceProof.source_input.origin.userMessageId, mode + '-frozen-native-answer');
+      assert.equal(leafSourceProof.source_input.origin.generation, daily.store.turn(mode + '-frozen-native-answer').generation);
+      assert.equal(leafSourceProof.source_input.origin.sessionId, daily.sessionId()); workerStages.set(ticketId, 4);
       return yield* call('write', { file_path: 'requirements.md', content: '# 需求与验收\n\n' + answer + '\n甲牵头、乙参与时，此处只显示甲。\n' });
     }
-    if (workerStep === 3) { workerStages.set(ticketId, 4); return yield* call('orchestrator_report', { state: 'ready',
+    if (workerStep === 4) { workerStages.set(ticketId, 5); return yield* call('orchestrator_report', { state: 'ready',
       summary: '已读取本单原人工决定并按只显示牵头部门定稿。', artifacts: [{ path: 'requirements.md', title: '原决定定稿' }] }); }
     return yield* reply('原单成果已回报。');
   });
@@ -151,10 +163,12 @@ for (const mode of ['foreground', 'core']) test('real Native and Core preserve t
     const command = record(join(manager.instance('root').config.stateDir, 'jarvis-gateway.sqlite'), 'commands', answerReceipt.commandId);
     assert.equal(command.origin.source, 'user'); assert.equal(command.origin.text, answer); assert.equal(command.origin.selectedWorkRef, workRef);
     assert.equal(command.origin.userMessageId, mode + '-frozen-native-answer');
+    assert.equal(command.origin.generation, daily.store.turn(mode + '-frozen-native-answer').generation);
+    assert.equal(command.origin.sessionId, daily.sessionId());
     assert.equal(command.questionId, mode === 'core' ? rootQuestionId : undefined);
     const output = readFileSync(join(states[2].tickets[0].execution.directory, 'requirements.md'), 'utf8'); assert.ok(output.includes(answer));
     save('evidence', { mode, original, answer, question, originalReceipt, answerReceipt, command, states,
-      originalConversationTurns: daily.store.turns(), actualLeafNativeRead: leafRead, output, errors,
+      originalConversationTurns: daily.store.turns(), actualLeafNativeRead: leafRead, actualLeafSourceProof: leafSourceProof, sourceInputRead, output, errors,
       realDshAgentLoop: true, realCoreAndBothIpcDelegationHops: true, directDatabaseBusinessWrites: 0,
       controlledAdapterCalls: f.modelCalls.length, externalModelRequests: 0, productionContacted: false });
     finished = true;
