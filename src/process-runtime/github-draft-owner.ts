@@ -42,6 +42,7 @@ interface DraftOperation {
 }
 const operations = family<DraftOperation>('process-runtime:github-draft-owner:')
 export type DraftIdentity = { repositoryId: number; accountId: number; login: string }
+export type DraftRefRead = { headSha: string | null; baseSha: string | null }
 type BranchBinding = { repositoryId: number; accountId: number; observation: GithubDraftObservation }
 const observedBranches = family<BranchBinding>('process-runtime:github-draft-observed-branches:')
 export type DraftPush = DraftIdentity & {
@@ -50,8 +51,9 @@ export type DraftPush = DraftIdentity & {
   pack: GithubDraftLocalProof['pack']
   commitsDigest: string
   objectsDigest: string
-  step: 'prepared' | 'submitted' | 'observed'
-  lastRead?: Pick<GithubDraftObservation, 'headSha' | 'baseSha'>
+  step: 'prepared' | 'submitted' | 'observed' | 'conflict'
+  pushBaseSha?: string
+  lastRead?: DraftRefRead
 }
 export const draftPushes = family<DraftPush>('process-runtime:github-draft-push:')
 const remoteCandidates = family<string, [number, string, string]>('process-runtime:github-draft-candidate-owner:',
@@ -150,22 +152,29 @@ async function readBranch(api: Api, ref: string, role: '来源' | '目标'): Pro
   return result.commit.sha
 }
 
-/** Bracket both named refs with the connection's immutable account and repository identities. */
-export async function readDraftBranches(commands: Commands, input: DraftBranchScope, expected?: DraftIdentity) {
+/** An issued source update can be observed independently even if somebody has since deleted the target. */
+export async function readDraftRefs(commands: Commands, input: DraftBranchScope, expected?: DraftIdentity) {
   const parsed = GithubDraftBranchesSchema.safeParse(input)
   if (!parsed.success) throw new DraftError('要查询的仓库、来源分支或目标分支无效。')
   const request = parsed.data, login = configuredLogin(commands, request), api = apiFor(commands, request, login)
   const account = await actualAccount(commands, request, login), repo = await origin(api, request, expected?.repositoryId)
   if (expected && (account !== expected.accountId || !sameName(login, expected.login))) throw new DraftError('管理部的 GitHub 连接账号已变化。')
-  const headSha = await readBranch(api, request.head, '来源').catch(error => {
+  function missing(error: unknown): null {
     if (error instanceof DraftError && error.httpStatus === 404) return null
     throw error
-  })
-  const baseSha = await readBranch(api, request.base, '目标')
+  }
+  const headSha = await readBranch(api, request.head, '来源').catch(missing)
+  const baseSha = await readBranch(api, request.base, '目标').catch(missing)
   const current = await origin(api, request, repo.id)
   if (await actualAccount(commands, request, login) !== account) throw new DraftError('管理部的 GitHub 连接账号已变化。')
   return { identity: { repositoryId: repo.id, accountId: account, login }, writable: current.permissions.push,
     observation: { ...request, headSha, baseSha } }
+}
+
+export async function readDraftBranches(commands: Commands, input: DraftBranchScope, expected?: DraftIdentity) {
+  const state = await readDraftRefs(commands, input, expected), baseSha = state.observation.baseSha
+  if (baseSha === null) throw new DraftError('GitHub 未能确认目标分支 ' + input.base + '（HTTP 404）。', 404)
+  return { ...state, observation: { ...state.observation, baseSha } }
 }
 
 export function bindDraftBranches(store: Store, operationId: string, identity: DraftIdentity, observation: GithubDraftObservation) {
@@ -215,7 +224,7 @@ function register(store: Store, request: RemoteDraftRequest, repositoryId: numbe
   return store.atomic(() => {
     const bound = store.get(observedBranches(request.operationId))
     if (bound && (bound.repositoryId !== repositoryId || bound.accountId !== accountId ||
-      bound.observation.head !== request.head || bound.observation.base !== request.base ||
+      !sameName(bound.observation.repository, request.repository) || bound.observation.head !== request.head || bound.observation.base !== request.base ||
       bound.observation.baseSha !== request.baseSha || (bound.observation.headSha !== request.candidateSha &&
         !pushedHead(store, request.operationId, { repositoryId, accountId, login }, bound.observation, request.candidateSha))))
       throw new DraftError('此次请求与原工单首次已绑定的远端候选、目标基线或连接不符。')
@@ -274,10 +283,16 @@ export async function checkDraftPushDestination(owner: RemoteDraftOwner, request
   }
 }
 
-export function claimDraftCandidate(store: Store, request: RemoteDraftRequest, repositoryId: number): void {
+export function claimDraftCandidate(store: Store, request: RemoteDraftRequest, repositoryId: number): boolean {
   const claim = remoteCandidates(repositoryId, request.head, request.candidateSha), prior = store.get(claim)
   if (prior !== undefined && prior !== request.operationId) throw new DraftError('该远端来源分支的这个候选版本已由其他工单登记。')
   store.set(claim, request.operationId)
+  return prior === undefined
+}
+
+export function releaseUnwrittenCandidate(store: Store, request: RemoteDraftRequest, repositoryId: number): void {
+  const claim = remoteCandidates(repositoryId, request.head, request.candidateSha)
+  if (store.get(claim) === request.operationId) store.delete(claim)
 }
 
 async function reconcile(owner: RemoteDraftOwner, op: DraftOperation): Promise<Pull | undefined> {

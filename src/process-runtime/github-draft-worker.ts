@@ -24,6 +24,10 @@ function sameBranches(first: Branches, second: Branches): boolean {
   return first.repository.toLowerCase() === second.repository.toLowerCase() && first.head === second.head && first.base === second.base
 }
 
+function branchKey(request: AssignmentBinding & Branches): string {
+  return key(request.ticketId, request.assignmentId, request.repository.toLowerCase(), request.head, request.base)
+}
+
 export function githubDraftSummary(receipt: GithubDraftReceipt): string {
   return `草稿 PR #${receipt.number} · ${receipt.url}\n来源 ${receipt.repository} / ${receipt.head} · ${receipt.candidateSha}\n目标 ${receipt.base} · 交付基线 ${receipt.baseSha} · 远端读回 ${receipt.observedBaseSha}`
 }
@@ -72,30 +76,52 @@ export class GithubDraftWorker {
     this.runtime().store.atomic(() => { if (this.current(binding)) this.report(binding.ticketId, 'blocked', `${summary}\n${reason}`) })
   }
 
+  private async prepareCheckout(binding: AssignmentBinding, branches: Branches, signal: AbortSignal) {
+    const context = this.localContext(binding, signal), request = { ...branches, ...binding }
+    try {
+      const seed = GithubDraftSeedSchema.safeParse(await this.host.prepareGithubDraft!(request))
+      context.check()
+      if (!seed.success || !sameBranches(branches, seed.data)) throw new Error('The checkout source does not match the authorized repository and branches')
+      const remote = this.runtime().store.get(candidates(branchKey(request)))
+      if (remote && (remote.candidateSha !== seed.data.headSha || remote.baseSha !== seed.data.baseSha))
+        throw new Error('The checkout source differs from the bound remote branch observation')
+      const { worktree, headSha, baseSha } = await this.local().prepare({ ...seed.data, ...context })
+      context.check()
+      return { worktree, headSha, baseSha }
+    } catch (error) {
+      if (!signal.aborted) this.blocked(binding, '草稿 PR 工作区准备受阻。', error)
+      throw error
+    }
+  }
+
+  private requestDelivery(request: GithubDraftRequest): Promise<GithubDraftReceipt> {
+    const { store } = this.runtime(), { ticketId, repository, head, base, candidateSha, baseSha } = request
+    const fromCheckout = store.atomic(() => {
+      if (!this.current(request)) throw new Error('The draft request no longer belongs to the current development assignment')
+      const local = this.local(), prepared = local.hasWorkspace(ticketId, repository, head, base)
+      if (prepared) {
+        if (!this.host.deliverLocalGithubDraft) throw new Error('The management connection cannot deliver this ticket’s local candidate')
+        local.assertCandidate(request)
+      } else if (!this.host.deliverGithubDraft) throw new Error('The management connection cannot deliver a remote candidate for this ticket')
+      const scope = branchKey(request)
+      // The first remote observation can be the ancestor of a new local commit. Freeze the submitted version across both paths.
+      const bindings = prepared ? [deliveries(scope)] : [candidates(scope), deliveries(scope)]
+      for (const binding of bindings) {
+        const prior = store.get(binding)
+        if (prior && (prior.candidateSha !== candidateSha || prior.baseSha !== baseSha))
+          throw new Error('This assignment already bound a different draft candidate or target baseline')
+        if (!prior) store.set(binding, { candidateSha, baseSha })
+      }
+      return prepared
+    })
+    return fromCheckout ? this.host.deliverLocalGithubDraft!(request) : this.host.deliverGithubDraft!(request)
+  }
+
   private async deliverBound(request: GithubDraftRequest): Promise<GithubDraftReceipt> {
-    const { store } = this.runtime(), { ticketId, assignmentId, repository, head, base, candidateSha, baseSha } = request
+    const { store } = this.runtime(), { ticketId, assignmentId, candidateSha, baseSha } = request
     let receipt: GithubDraftReceipt
     try {
-      const local = store.atomic(() => {
-        if (!this.current(request)) throw new Error('The draft request no longer belongs to the current development assignment')
-        const fromCheckout = this.local().hasWorkspace(ticketId, repository, head, base)
-        if (fromCheckout) {
-          if (!this.host.deliverLocalGithubDraft) throw new Error('The management connection cannot deliver this ticket’s local candidate')
-          this.local().assertCandidate(request)
-        } else if (!this.host.deliverGithubDraft) throw new Error('The management connection cannot deliver a remote candidate for this ticket')
-        const scope = key(ticketId, assignmentId, repository.toLowerCase(), head, base)
-        // The first inspected remote H can be the parent of the ticket's new C. Only a delivery attempt freezes both paths.
-        const bindings = fromCheckout ? [deliveries(scope)] : [candidates(scope), deliveries(scope)]
-        for (const binding of bindings) {
-          const prior = store.get(binding)
-          if (prior && (prior.candidateSha !== candidateSha || prior.baseSha !== baseSha))
-            throw new Error('This assignment already bound a different draft candidate or target baseline')
-          if (!prior) store.set(binding, { candidateSha, baseSha })
-        }
-        return fromCheckout
-      })
-      const result = local ? await this.host.deliverLocalGithubDraft!(request) : await this.host.deliverGithubDraft!(request)
-      const readback = GithubDraftReceiptSchema.safeParse(result)
+      const readback = GithubDraftReceiptSchema.safeParse(await this.requestDelivery(request))
       if (!readback.success || !sameBranches(request, readback.data)
         || readback.data.candidateSha !== candidateSha || readback.data.baseSha !== baseSha)
         throw new Error('Read-back draft receipt does not match the requested candidate or baseline')
@@ -128,15 +154,18 @@ export class GithubDraftWorker {
       execute: async (branches, signal) => {
         signal.throwIfAborted()
         if (!this.current(binding)) throw new Error('The branch inspection no longer belongs to the current development assignment')
-        const result = GithubDraftObservationSchema.safeParse(await this.host.inspectGithubDraft!({ ...branches, ...binding }))
+        const request = { ...branches, ...binding }, result = GithubDraftObservationSchema.safeParse(await this.host.inspectGithubDraft!(request))
         signal.throwIfAborted()
         if (!this.current(binding)) throw new Error('The branch inspection no longer belongs to the current development assignment')
         if (!result.success || !sameBranches(branches, result.data))
           throw new Error('Remote branch observation does not match the authorized repository and branches')
-        const { headSha, baseSha } = result.data
-        if (headSha) {
+        const { headSha, baseSha } = result.data, local = this.local()
+        if (local.hasWorkspace(ticket.id, branches.repository, branches.head, branches.base)) {
+          // The owner can read back our published commit after a lost acknowledgement. Keep the checkout's original seed intact.
+          local.assertObservation(ticket.id, result.data)
+        } else if (headSha) {
           const { store } = this.runtime()
-          const fixed = candidates(key(ticket.id, assignment.id, branches.repository.toLowerCase(), branches.head, branches.base))
+          const fixed = candidates(branchKey(request))
           store.atomic(() => {
             const prior = store.get(fixed)
             if (prior && (prior.candidateSha !== headSha || prior.baseSha !== baseSha))
@@ -152,24 +181,7 @@ export class GithubDraftWorker {
       workerInstructions: 'For local changes, prepare the authorized branches, edit files inside the returned worktree, then call orchestrator_commit_github_draft with the changed file paths. Deliver the returned candidateSha with the prepared baseSha.',
       description: 'Prepare this ticket’s editable Git checkout from the management connection. Returns the worktree relative to the ticket directory, the bound target baseSha, and the original headSha (null for a new source branch). Reopening this checkout preserves local changes.',
       schema: GithubDraftBranchesSchema,
-      execute: async (branches, signal) => {
-        const context = this.localContext(binding, signal)
-        try {
-          const seed = GithubDraftSeedSchema.safeParse(await this.host.prepareGithubDraft!({ ...branches, ...binding }))
-          context.check()
-          if (!seed.success || !sameBranches(branches, seed.data)) throw new Error('The checkout source does not match the authorized repository and branches')
-          const scope = key(ticket.id, assignment.id, branches.repository.toLowerCase(), branches.head, branches.base)
-          const remote = this.runtime().store.get(candidates(scope))
-          if (remote && (remote.candidateSha !== seed.data.headSha || remote.baseSha !== seed.data.baseSha))
-            throw new Error('The checkout source differs from the bound remote branch observation')
-          const { worktree, headSha, baseSha } = await this.local().prepare({ ...seed.data, ...context })
-          context.check()
-          return { worktree, headSha, baseSha }
-        } catch (error) {
-          if (!signal.aborted) this.blocked(binding, '草稿 PR 工作区准备受阻。', error)
-          throw error
-        }
-      },
+      execute: (branches, signal) => this.prepareCheckout(binding, branches, signal),
     }))
     if (this.host.prepareGithubDraft || this.host.deliverLocalGithubDraft) tools.push(tool({
       name: 'orchestrator_commit_github_draft', requiresAssignment: true,

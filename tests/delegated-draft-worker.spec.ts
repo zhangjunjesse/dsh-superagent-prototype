@@ -110,7 +110,8 @@ it('delivers the registered local commit from the Worker checkout after observin
   const { stateDir } = nodes.development.config, source = join(stateDir, 'fixture-source'), packs = join(stateDir, 'github-draft-packs')
   mkdirSync(source); mkdirSync(packs, { recursive: true })
   const git = (cwd: string, args: string[], data?: string) => execFileSync('git', ['-c', 'user.name=Development', '-c', 'user.email=dev@example.test', ...args],
-    { cwd, input: data, windowsHide: true, env: gitEnv({ GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }) })
+    { cwd, input: data, windowsHide: true, env: gitEnv({ XDG_CONFIG_HOME: join(stateDir, 'fixture-git-config'),
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }) })
   git(source, ['init', '-q', '-b', 'main', '--template='])
   writeFileSync(join(source, 'feature.txt'), 'original\n'); writeFileSync(join(source, 'private.txt'), 'unmodified\n')
   git(source, ['add', '.']); git(source, ['commit', '-q', '-m', 'baseline'])
@@ -152,6 +153,14 @@ it('delivers the registered local commit from the Worker checkout after observin
   await expect(worker.tool(toolName, { ...submit, candidate_sha: candidate.candidateSha })).rejects.toThrow()
   expect(deliverLocal).not.toHaveBeenCalled()
   await expect(worker.tool(toolName, submit)).rejects.toThrow('first acknowledgement was lost')
+  await vi.waitFor(async () => expect((await nodes.group.state()).events.items.some(event =>
+    event.kind === 'failure' && event.text.includes('first acknowledgement was lost'))).toBe(true), { timeout: 6000 })
+  // Management recognizes the already-issued push and reads its C while keeping the checkout seed's original source H.
+  const pushed = { ...branches, headSha: candidateSha, baseSha }
+  inspect.mockResolvedValueOnce({ ...pushed, headSha: 'e'.repeat(40) }).mockResolvedValue(pushed)
+  await expect(worker.tool('orchestrator_inspect_github_draft', branches)).rejects.toThrow()
+  await expect(worker.tool('orchestrator_inspect_github_draft', branches)).resolves.toEqual(pushed)
+  await expect(worker.tool('orchestrator_prepare_github_draft', branches)).resolves.toEqual(prepared)
   await expect(worker.tool(toolName, submit)).resolves.toEqual(verified)
   expect(deliverLocal.mock.calls).toEqual(Array(2).fill([{ ...branches, ...binding, candidateSha, baseSha }]))
   expect(remote).not.toHaveBeenCalled(); expect(status()).toBe(before)
