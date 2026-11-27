@@ -148,6 +148,20 @@ it.each([
 })
 
 const exampleDraft = '请在 acme/widget 从 feature/login 到 main 开一个草稿 PR'
+const afterDevelopment = '请研发部修复登录，做完后把这次改动开成草稿 PR。仓库 acme/widgets，来源分支 feature/login，目标分支 main。'
+
+it('requires the promised draft when the user specifies its repository and branches after the request', async () => {
+  const h = fixture(), order = await h.open(afterDevelopment)
+  expect(h.gateway.service.draftGrant(order.ticketId)).toMatchObject({ repository: 'acme/widgets', head: 'feature/login', base: 'main' })
+  expect(h.gateway.service.draftRequirement(order.ticketId)).toMatchObject({ repository: 'acme/widgets' })
+})
+
+it('keeps a previously unrecognized draft open without giving the old order new write permission', async () => {
+  const h = fixture(), order = await h.historical(afterDevelopment, { kind: 'unverified', reason: '未识别的交付要求' })
+  await h.restart()
+  expect(() => h.gateway.service.draftRequirement(order.ticketId)).toThrow(/未识别/)
+  expect(() => h.gateway.service.draftGrant(order.ticketId)).toThrow(/未识别/)
+})
 it.each(['请管理部派研发部', '请让研发管理部安排研发部'])('keeps a draft endpoint when the user delegates through management: %s', async route => {
   const h = fixture(), order = route + '修复登录按钮。' + exampleDraft + '。'
   const work = await h.open(order)

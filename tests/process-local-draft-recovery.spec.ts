@@ -41,6 +41,10 @@ it.each(['stopped', 'read-only', 'retained'] as const)('reconciles the original 
     }
     expect(result.retryError).not.toBe('')
     if (scenario === 'stopped') expect(result.status).toBe('stopped')
+    else {
+      expect(result.status).not.toBe('stopped')
+      expect(result.retryError).toMatch(/只读|撤销/)
+    }
     expect(result.attempts).toEqual([push])
     expect(result.receipts).toEqual([])
     expect(result.history).toMatchObject({ registration: { repository: 'acme/widgets', head: 'feature/filters', base: 'main',

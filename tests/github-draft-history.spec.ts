@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { deliverRemoteDraft, draftPushes, observeIssuedDraft, type DraftPush } from '../src/process-runtime/github-draft-owner.ts'
+import { deliverRemoteDraft, draftPushes, inspectDraftBranches, observeIssuedDraft, type DraftPush } from '../src/process-runtime/github-draft-owner.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
 const op = '1'.repeat(64), C = 'a'.repeat(40), B = 'b'.repeat(40), H = '0'.repeat(40), other = 'c'.repeat(40)
@@ -17,7 +17,8 @@ function fixture() {
   const deployment = testDeployment({ stateDir: root }), commands = new Commands(() => deployment, {}, new AbortController().signal)
   const repo = { id: 701, full_name: request.repository, html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
   const account = { login, id: 7 }, refs = new Map([[request.head, C], [request.base, B]])
-  const effects = { posts: 0, closed: false, losePost: false, hiddenRefs: false, compareOffline: false, beforeList() {} }
+  const branchErrors = new Map<string, number>()
+  const effects = { posts: 0, closed: false, losePost: false, hiddenRefs: false, compareOffline: false, beforeList() {}, beforeBranch(_name: string) {} }
   function pull(number: number, body: string) {
     return { number, body, user: { ...account }, html_url: repo.html_url + '/pull/' + number, state: 'open', draft: true,
       head: { repo: { ...repo }, ref: request.head, sha: C }, base: { repo: { ...repo }, ref: request.base, sha: B } }
@@ -33,6 +34,8 @@ function fixture() {
     if (path.startsWith('branches/')) {
       if (effects.hiddenRefs) throw new CliError('private scope diagnostic', 403)
       const name = decodeURIComponent(path.slice(9)), sha = refs.get(name)
+      effects.beforeBranch(name)
+      if (branchErrors.has(name)) throw new CliError('private provider diagnostic', branchErrors.get(name))
       if (!sha) throw new CliError('unavailable private data', 404)
       return JSON.stringify({ name, commit: { sha } })
     }
@@ -65,7 +68,7 @@ function fixture() {
     store.set(draftPushes(op), record)
     return record
   }
-  return { owner, history, pushRecord, run, refs, pulls, effects, account, repo, pull,
+  return { owner, history, pushRecord, run, refs, pulls, effects, account, repo, pull, branchErrors,
     restart() { store.close(); store = new Store(database) } }
 }
 
@@ -118,6 +121,7 @@ it.each(['offline', 'new account', 'new repository'] as const)('preserves the la
   else f.repo.id++
   const result = await f.history()
   expect(result.state).toBe('unavailable')
+  expect(result).toHaveProperty('pullRead', 'cached')
   expect(result.pull).toMatchObject({ url: receipt.url, number: 17, headSha: C, baseSha: B })
   expect(result.message).toContain('最近一次从 GitHub 读回')
   expect(result.message).not.toContain('private')
@@ -162,9 +166,51 @@ it('independently confirms an issued PR while the original account is unable to 
   f.effects.hiddenRefs = true
   const result = await f.history()
   expect(result).toMatchObject({ state: 'unavailable', pull: { number: 17, headSha: C, baseSha: B } })
+  expect(result).toHaveProperty('pullRead', 'current')
   expect(result.message).toContain('本次读回草稿')
   expect(result).not.toHaveProperty('actualHeadSha')
   expect(f.effects.posts).toBe(1)
+})
+
+it.each([
+  ['head', true, 'unavailable'], ['head', false, 'conflict'],
+  ['base', true, 'unavailable'], ['base', false, 'unavailable'],
+] as const)('retains the independently read sibling when %s returns 503 (sibling exists %s)', async (failing, exists, expectedState) => {
+  const f = fixture(), failed = failing === 'head' ? request.head : request.base, sibling = failing === 'head' ? request.base : request.head
+  f.pushRecord('submitted', null)
+  f.branchErrors.set(failed, 503)
+  if (!exists) f.refs.delete(sibling)
+  const result = await f.history()
+  expect(result.state).toBe(expectedState)
+  expect(result).not.toHaveProperty(failing === 'head' ? 'actualHeadSha' : 'actualBaseSha')
+  expect(result).toHaveProperty(failing === 'head' ? 'actualBaseSha' : 'actualHeadSha', exists ? f.refs.get(sibling) : null)
+  expect(result.message).toContain(failing === 'head' ? '来源待核实' : '目标待核实')
+  expect(result.message).toContain('HTTP 503')
+  expect(result.message).not.toContain('private')
+  expect(f.effects.posts).toBe(0)
+})
+
+it.each(['repository', 'account'] as const)('withholds a partial read if the original %s changes before verification', async identity => {
+  const f = fixture()
+  f.pushRecord('submitted', null)
+  f.branchErrors.set(request.base, 503)
+  f.effects.beforeBranch = name => {
+    if (name !== request.base) return
+    if (identity === 'repository') f.repo.id++
+    else f.account.id++
+  }
+  const result = await f.history()
+  expect(result.state).toBe('unavailable')
+  expect(result).not.toHaveProperty('actualHeadSha')
+  expect(result).not.toHaveProperty('actualBaseSha')
+  expect(f.effects.posts).toBe(0)
+})
+
+it.each(['head', 'base'] as const)('requires a complete read before ordinary delivery when %s is unavailable', async failing => {
+  const f = fixture()
+  f.branchErrors.set(request[failing], 503)
+  await expect(inspectDraftBranches(f.owner().commands, { repository: request.repository, head: request.head, base: request.base })).rejects.toThrow('HTTP 503')
+  expect(f.effects.posts).toBe(0)
 })
 
 it('checks the advanced target against the bound baseline while reading an issued PR', async () => {

@@ -1,4 +1,5 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
@@ -9,7 +10,7 @@ import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type Proce
 import { GithubDraftObservationSchema } from '../src/process-runtime/github-draft-contract.ts'
 import { controlledNative, routeOriginal, acceptOriginalReview } from './fixtures/native-ports.ts'
 
-it.each(['normal', 'lost response and cancelled'] as const)('returns management’s remote facts to the original group order (%s)', async scenario => {
+it.each(['normal', 'lost response and cancelled', 'file review'] as const)('returns management’s remote facts to the original group order (%s)', async scenario => {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'delegated-github-draft-')))
   const order = '请在 acme/widgets 从 feature/filters 到 main 开一个草稿 PR。'
   const repository = { id: 291, full_name: 'acme/widgets', html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
@@ -17,7 +18,10 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
   const url = 'https://github.com/acme/widgets/pull/31'
   const makePull = (body: string) => ({ number: 31, body, html_url: url, state: 'open', draft: true, user: { login: 'management-bot' }, head, base })
   const pulls: ReturnType<typeof makePull>[] = [], writers: string[] = []
-  let offline = false
+  let offline = false, requestedVerification = false
+  const fileText = 'Reviewed contents.\n', fileBytes = Buffer.from(fileText)
+  const blob = createHash('sha1').update('blob '+fileBytes.length+'\0').update(fileBytes).digest('hex')
+  const candidateTree = '4'.repeat(40), baselineTree = '5'.repeat(40)
   const external = vi.spyOn(Commands.prototype, 'run').mockImplementation(async function (this: Commands, program, args) {
     expect(this.deployment.github?.login).toBe('management-bot')
     expect(program).toBe(process.execPath)
@@ -27,10 +31,16 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
     if (path === 'user') return JSON.stringify({ login: 'management-bot', id: 71 })
     const ref = [head, base].find(item => path === 'repos/acme/widgets/branches/' + encodeURIComponent(item.ref))
     if (ref) return JSON.stringify({ name: ref.ref, commit: { sha: ref.sha } })
+    for (const [sha, tree] of [[head.sha, candidateTree], [base.sha, baselineTree]]) {
+      if (path === 'repos/acme/widgets/git/commits/'+sha) return JSON.stringify({sha,tree:{sha:tree}})
+      if (path === 'repos/acme/widgets/git/trees/'+tree) return JSON.stringify({sha:tree,truncated:false,
+        tree: tree === candidateTree ? [{path:'release.md',type:'blob',mode:'100644',sha:blob,size:fileBytes.length}] : []})
+    }
+    if (path === 'repos/acme/widgets/git/blobs/'+blob) return JSON.stringify({sha:blob,size:fileBytes.length,encoding:'base64',content:fileBytes.toString('base64')})
     if (path === 'repos/acme/widgets/pulls' && args.includes('POST')) {
       writers.push(this.deployment.stateDir)
       const pr = makePull(args.find(arg => arg.startsWith('body='))!.slice(5)); pulls.push(pr)
-      if (scenario !== 'normal') { offline = true; throw new Error('Response lost after GitHub stored the draft') }
+      if (scenario === 'lost response and cancelled') { offline = true; throw new Error('Response lost after GitHub stored the draft') }
       return JSON.stringify(pr)
     }
     if (path === 'repos/acme/widgets/pulls' && query) return JSON.stringify(args.includes('--slurp') ? [pulls] : pulls)
@@ -64,6 +74,7 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
       deliverGithubDraft: request => broker.deliver(peers.get(id), 1, request),
       inspectGithubDraft: input => broker.inspect(peers.get(id), 1, input),
       readGithubDraftHistory: input => broker.history(peers.get(id), 1, input),
+      readDeliveredGithubFile: input => broker.readDeliveredFile(peers.get(id), 1, input),
       authorizeGithubDraft: input => broker.authorize(peers.get(id), 1, input),
     }
     const native = controlledNative(async turn => {
@@ -71,12 +82,25 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
       const card = JSON.parse(turn.text)
       if (turn.policy.role === 'orchestrator') {
         if (card.kind === 'candidate') await routeOriginal(turn, order, child)
-        if (card.kind === 'result_review' && card.producer_state === 'completed') await acceptOriginalReview(turn, '核实草稿交付。')
+        if (card.kind === 'result_review' && (card.producer_state === 'completed' ||
+          id === 'management' && requestedVerification && card.summary === '已核实用户要求的文档。')) {
+          if (scenario === 'file review' && id === 'management' && !requestedVerification) {
+            requestedVerification = true
+            await turn.tool('orchestrator_result_review',{ticket_id:card.ticket_id, assignment_id:card.assignment_id, review_id:card.review_id,
+              decision:{kind:'continue',summary:'已收到草稿，请在固定版本核验文件。',instructions:'核验 release.md 的实际内容，再回报。'}})
+          } else await acceptOriginalReview(turn, '核实草稿交付。')
+        }
         return
       }
       if (!card.ticket_id) return
       workers.push(id)
       const branches = { repository: repository.full_name, head: head.ref, base: base.ref }
+      if (id === 'management' && requestedVerification) {
+        expect(await turn.tool('orchestrator_read_delivered_github_file',{...branches,candidate_sha:head.sha,path:'release.md'}))
+          .toMatchObject({path:'release.md',text:fileText,blobSha:blob})
+        await turn.tool('orchestrator_report',{state:'ready',summary:'已核实用户要求的文档。'})
+        return
+      }
       const observation = GithubDraftObservationSchema.parse(await turn.tool('orchestrator_inspect_github_draft', branches))
       expect(observation.headSha).toBe(head.sha)
       await turn.tool('orchestrator_deliver_github_draft', { repository: repository.full_name, head: head.ref, base: base.ref,
@@ -95,6 +119,8 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
       if (name === 'githubDraft.remember') return node.rememberGithubDraft(input)
       if (name === 'githubDraft.historyBinding') return node.githubDraftHistoryBinding(input)
       if (name === 'githubDraft.observe') return node.observeGithubDraftHistory(input)
+      if (name === 'githubDraft.fileBinding') return node.githubDraftFileBinding(input)
+      if (name === 'githubDraft.readIssuedFile') return node.readDeliveredGithubFile(input)
       if (name === 'githubDraft.perform') return node.performGithubDraft(input)
       if (name === 'githubDraft.inspect') return node.inspectGithubDraftBranches(input)
       throw new Error('Unexpected private method: ' + name)
@@ -121,14 +147,14 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
     for (const id of [...ids].reverse()) await open(id).ready
     const group = nodes.get('group')!
     await group.chat({ id: 'original', text: order })
-    if (scenario === 'normal') await vi.waitFor(async () => {
+    if (scenario !== 'lost response and cancelled') await vi.waitFor(async () => {
       expect(nativeErrors.flat().map(String)).toEqual([])
       const state = await group.state()
-      expect(state.tickets[0]?.ended).toBeDefined()
+      expect(state.tickets[0]?.ended, JSON.stringify({workers,requestedVerification,dispatches})).toBeDefined()
       expect(state.events.items.filter(event => event.kind === 'result').map(event => event.text),
         JSON.stringify({ workers, writers, events: state.events.items.map(event => ({ kind: event.kind, text: event.text })) }))
         .toEqual(expect.arrayContaining([expect.stringContaining(url)]))
-    }, { timeout: 12000, interval: 60 })
+    }, { timeout: 20000, interval: 60 })
     else {
       await vi.waitFor(() => expect(pulls).toHaveLength(1), { timeout: 12000 })
       const workRef = (await group.state()).events.items[0]?.workRef
@@ -153,7 +179,7 @@ it.each(['normal', 'lost response and cancelled'] as const)('returns management�
       }, { timeout: 25000, interval: 150 })
     }
     expect(dispatches).toEqual(['group/management', 'management/development'])
-    expect(workers).toEqual(['development'])
+    expect(workers).toEqual(scenario === 'file review' ? ['development','management'] : ['development'])
     expect(writers).toEqual([configs.management.stateDir])
     expect(pulls).toHaveLength(1)
   } finally {

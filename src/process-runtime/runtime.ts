@@ -31,10 +31,12 @@ import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidate
   type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
 import { deliverRemoteDraft, inspectDraftBranches, observeIssuedDraft } from './github-draft-owner.ts'
 import { GithubDraftHistoryTracker } from './github-draft-history.ts'
+import { DeliveredGithubFileOwnerRequestSchema, readDeliveredGithubFile, type DeliveredGithubFile, type DeliveredGithubFileRequest } from './github-draft-file.ts'
 import { GithubDraftHistoryRegistrationSchema, GithubDraftHistorySchema, type GithubDraftHistory } from './github-draft-contract.ts'
 import { deliverLocalDraft, prepareDraftSeed } from './github-draft-push.ts'
 export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema } from './github-draft-contract.ts'
 export { GithubDraftHistorySchema } from './github-draft-contract.ts'
+export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './github-draft-file.ts'
 export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
@@ -80,6 +82,7 @@ export interface ProcessHost {
   prepareGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftSeed>
   deliverLocalGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
   inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
+  readDeliveredGithubFile?(input: DeliveredGithubFileRequest): Promise<DeliveredGithubFile>
   readGithubDraftHistory?(input: { operationId: string }): Promise<GithubDraftHistory>
   authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
 }
@@ -461,12 +464,20 @@ export class ProcessRuntime {
   }
   /** Each running owner attests its own incoming and outgoing assignments from the current Core records. */
   githubDraftBinding(raw: unknown) {
+    return this.boundGithubDraft(raw, false)
+  }
+  githubDraftFileBinding(raw: unknown) {
+    return this.boundGithubDraft(raw, true)
+  }
+  private boundGithubDraft(raw: unknown, fileRead: boolean) {
     this.available()
     const { request, ticketId, assignmentId, child } = GithubDraftHopSchema.parse(raw)
     const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'running' ||
-      ticket.mandate.strength !== 'explicit' || !this.original.canRequestGithubDraft(ticket) || this.original.capabilityDrain.frozen)
-      throw new Error('The original ticket has no active write-capable assignment for draft delivery')
+      ticket.mandate.strength !== 'explicit' || this.original.capabilityDrain.frozen ||
+      !(fileRead ? this.original.canReadDeliveredGithubFile(ticket) : this.original.canRequestGithubDraft(ticket)))
+      throw new Error(fileRead ? 'The original ticket has no active read-capable assignment for file verification' :
+        'The original ticket has no active write-capable assignment for draft delivery')
     if (child) {
       const binding = this.delegated.list().find(row => row.request.delegationId === child.delegationId)
       if (!binding || !this.delegated.remote(ticket, assignment) || binding.stopped || binding.finished || binding.handoff || binding.replacement ||
@@ -489,6 +500,18 @@ export class ProcessRuntime {
         childInstanceId, childTicketId, childAssignmentId, childDecisionId }) }
     }
     if (!child) throw new Error('A parent connection requires an admitted delegated ticket')
+    if (fileRead) {
+      const requirement = this.gateway.draftRequirement(ticketId)
+      if (!requirement || requirement.ticketId !== ticketId || requirement.decisionId !== ticket.decisionId ||
+          requirement.repository.toLowerCase() !== request.repository.toLowerCase() || requirement.head !== request.head || requirement.base !== request.base)
+        throw new Error('本集团原单没有与文件核验相符的已授权交付。')
+      const operationId = githubDraftOperationId(this.config.instanceId, requirement.workRef, request.repository, request.head, request.base)
+      const registration = this.draftHistory.lookup(operationId)
+      if (!registration || registration.operationId !== operationId || registration.ticketId !== ticketId || registration.workRef !== requirement.workRef ||
+          registration.repository.toLowerCase() !== request.repository.toLowerCase() || registration.head !== request.head || registration.base !== request.base)
+        throw new Error('本集团原单尚未登记指定仓库及分支的交付。')
+      return { operationId, registration }
+    }
     const grant = this.gateway.draftGrant(ticketId)
     if (grant.decisionId !== ticket.decisionId || grant.repository.toLowerCase() !== request.repository.toLowerCase() ||
       grant.head !== request.head || grant.base !== request.base || grant.draft !== true)
@@ -519,6 +542,14 @@ export class ProcessRuntime {
       githubDraftOperationId(groupInstanceId, record.workRef, record.repository, record.head, record.base) !== record.operationId)
       throw new Error('The recorded observation belongs to another original order or connection owner')
     return GithubDraftHistorySchema.parse(await observeIssuedDraft({ store: this.store, commands: this.original.runtime.commands }, record.operationId))
+  }
+  async readDeliveredGithubFile(raw: unknown) {
+    this.available()
+    const { groupInstanceId, registration, path } = DeliveredGithubFileOwnerRequestSchema.parse(raw)
+    if (registration.ownerInstanceId !== this.config.instanceId ||
+        githubDraftOperationId(groupInstanceId, registration.workRef, registration.repository, registration.head, registration.base) !== registration.operationId)
+      throw new Error('文件读取指向其他原工单或连接所属方。')
+    return readDeliveredGithubFile({ store: this.store, commands: this.original.runtime.commands }, registration, path)
   }
   async inspectGithubDraftBranches(raw: unknown) {
     this.available()
@@ -609,7 +640,9 @@ export class ProcessRuntime {
     const paths = snapshot.ticketId ? this.delegated.artifactLineages(snapshot.ticketId).map(path =>
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
     const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
+    const file = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftFileVerification(snapshot.ticketId, snapshot.assignmentId)
     return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId), ...(receipt && { githubDraftReceipt: receipt }),
+      ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
       ...(snapshot.lineage ? { lineage: [...snapshot.lineage, ...(downstream && downstream.lineage || [])] } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }

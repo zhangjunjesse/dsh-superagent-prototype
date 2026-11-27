@@ -1,5 +1,6 @@
 /** The development organization owns local Git evidence. Only certified Git objects cross to the connection owner. */
 import { spawn } from 'node:child_process'
+import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
 import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -10,16 +11,18 @@ import { executable } from '../deployment.ts'
 import { GithubDraftBranchSchema } from '../github-draft-refs.ts'
 import { workerBin } from '../infra/environment.ts'
 import { family } from '../kv.ts'
+import { draftEvidenceLimits, GithubDraftFileEvidenceSchema, isDraftFileText, type GithubDraftFileEvidence } from './delegation-contract.ts'
 import { GithubDraftSeedSchema, type GithubDraftCandidate, type GithubDraftLocalProof, type GithubDraftObservation, type GithubDraftSeed } from './github-draft-contract.ts'
 
 type Actor = { ticketId: string; assignmentId: string; directory: string; check?(): void }
 type Candidate = GithubDraftCandidate & { ticketId: string }
 type Pack = GithubDraftSeed['seed']
+type ChangedPath = GithubDraftFileEvidence['changes'][number]
 type Head = { ref: string; sha: string }
 type CommitEvidence = { ticketId: string; operationId: string; assignmentId: string; tree: string; parent: string }
 type PendingCommit = { id: string; from: Head; candidateSha: string; paths: string[]; message: string; before: string; after: string }
 type Workspace = GithubDraftSeed & { ticketId: string; directory: string; storage?: string; windowsLongPaths?: boolean; path: string; identity: string; gitIdentity: string;
-  pending?: PendingCommit; last?: { candidateSha: string; paths: string[]; message: string }; frozen?: { sha: string; proof: GithubDraftLocalProof } }
+  pending?: PendingCommit; last?: { candidateSha: string; paths: string[]; message: string }; frozen?: { sha: string; proof: GithubDraftLocalProof; evidence?: GithubDraftFileEvidence } }
 const workspaces = family<Workspace>('process-runtime:github-draft-local:workspace:')
 const prepared = family<Workspace>('process-runtime:github-draft-local:prepared:')
 const receipts = family<CommitEvidence, [string, string]>('process-runtime:github-draft-local:commit:', (ticket, sha) => JSON.stringify([ticket, sha]))
@@ -32,6 +35,11 @@ function objectId(value: string): string {
   return value
 }
 function ids(raw: string): string[] { return raw.trim() ? raw.trim().split(/\r?\n/).map(objectId) : [] }
+/** Render repository-controlled paths and text as single-line JSON data, including Markdown and directional delimiters. */
+export function quoteDraftFileData(value: string): string {
+  return JSON.stringify(value).replace(/[<>`[\]\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu,
+    character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'))
+}
 function atOrInside(root: string, item: string): boolean {
   const path = relative(root, item)
   return !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)
@@ -100,6 +108,10 @@ class LocalGit {
   constructor(private readonly stateDir: string) {}
 
   run(cwd: string, args: string[], io: GitIO = {}): Promise<string> {
+    return this.read(cwd, args, io).then(bytes => bytes.toString('utf8').trimEnd())
+  }
+
+  read(cwd: string, args: string[], io: GitIO = {}, prefixBytes?: number): Promise<Buffer> {
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? process.env.Path, GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
       GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_TERMINAL_PROMPT: '0',
       GIT_LITERAL_PATHSPECS: '1', GIT_AUTHOR_NAME: 'SuperJarvis Worker', GIT_COMMITTER_NAME: 'SuperJarvis Worker',
@@ -115,10 +127,16 @@ class LocalGit {
       const input = typeof io.input === 'number' ? io.input : 'pipe'
       const child = spawn(program, [...options, ...args], { cwd, env, windowsHide: true, timeout: 180_000, stdio: [input, io.output ?? 'pipe', 'ignore'] })
       const chunks: Buffer[] = []; let bytes = 0
-      child.stdout?.on('data', (chunk: Buffer) => { bytes += chunk.length; if (bytes > 128 * 1024 * 1024) child.kill(); else chunks.push(chunk) })
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (prefixBytes !== undefined) {
+          if (bytes < prefixBytes) chunks.push(chunk.subarray(0, prefixBytes - bytes))
+        } else if (bytes + chunk.length > 128 * 1024 * 1024) child.kill()
+        else chunks.push(chunk)
+        bytes += chunk.length
+      })
       child.stdin?.on('error', none); child.stdin?.end(typeof io.input === 'string' ? io.input : undefined)
       child.once('error', () => reject(new Error('本地 Git 进程无法启动。')))
-      child.once('close', code => code === 0 && bytes <= 128 * 1024 * 1024 ? resolveResult(Buffer.concat(chunks).toString('utf8').trimEnd())
+      child.once('close', code => code === 0 && (prefixBytes !== undefined || bytes <= 128 * 1024 * 1024) ? resolveResult(Buffer.concat(chunks))
         : reject(new Error(`本单 Git ${args[0]} 未完成，已保留现有内容。`)))
     })
   }
@@ -336,11 +354,54 @@ export class GithubDraftLocal {
     return { pack, name }
   }
 
+  frozenEvidence(input: Candidate, operationId: string): GithubDraftFileEvidence | undefined {
+    const row = this.store.get(workspaces(input.ticketId))
+    if (row?.operationId !== operationId || row.frozen?.sha !== input.candidateSha || row.baseSha !== input.baseSha ||
+      row.repository.toLowerCase() !== input.repository.toLowerCase() || row.head !== input.head || row.base !== input.base) return
+    return row.frozen.evidence
+  }
+
+  private async fileEvidence(row: Workspace, candidateSha: string): Promise<GithubDraftFileEvidence> {
+    const repo = this.repo(row), limit = 64 * 1024
+    const raw = await this.git.read(repo, ['diff-tree', '--raw', '-r', '-z', '--no-abbrev', '--no-commit-id', '--no-renames', '--no-ext-diff',
+      '--no-textconv', '--ignore-submodules=none', row.baseSha, candidateSha, '--'], {}, limit + 1)
+    const changes: ChangedPath[] = []
+    let truncated = raw.length > limit, remaining: number = draftEvidenceLimits.totalTextBytes
+    // With rename detection disabled each record is one ASCII header and one byte path, both NUL terminated.
+    for (let start = 0; start < raw.length;) {
+      const headerEnd = raw.indexOf(0, start), end = headerEnd < 0 ? -1 : raw.indexOf(0, headerEnd + 1)
+      if (end < 0 || changes.length >= draftEvidenceLimits.files) { truncated = true; break }
+      const fields = /^:(\d{6}) (\d{6}) ([0-9a-f]{40}) ([0-9a-f]{40}) ([ADMT])$/.exec(raw.toString('ascii', start, headerEnd))
+      if (!fields) throw new Error('无法核实本单 Git 提交的变更记录。')
+      const name = raw.subarray(headerEnd + 1, end); start = end + 1
+      const path = name.toString('utf8')
+      if (!isUtf8(name) || Buffer.byteLength(quoteDraftFileData(path)) > draftEvidenceLimits.pathBytes) { truncated = true; continue }
+      const entry = (mode: string, sha: string) => mode === '000000' ? null : { mode: mode as NonNullable<ChangedPath['after']>['mode'], sha }
+      const change: ChangedPath = { path, status: fields[5] as ChangedPath['status'], before: entry(fields[1]!, fields[3]!), after: entry(fields[2]!, fields[4]!) }
+      changes.push(change)
+      if (change.after?.mode !== '100644' && change.after?.mode !== '100755') continue
+      const size = Number(await this.git.run(repo, ['cat-file', '-s', change.after.sha])); change.bytes = size
+      if (size > draftEvidenceLimits.textBytes || size > remaining) continue
+      const blob = await this.git.read(repo, ['cat-file', 'blob', change.after.sha], {}, draftEvidenceLimits.textBytes + 1)
+      if (blob.length !== size) throw new Error('本单冻结 Git 文件的字节数无法核实。')
+      const text = blob.toString('utf8'), quotedBytes = Buffer.byteLength(quoteDraftFileData(text))
+      if (isUtf8(blob) && isDraftFileText(text) && quotedBytes <= remaining) {
+        change.untrustedText = text; remaining -= quotedBytes
+      }
+    }
+    return GithubDraftFileEvidenceSchema.parse({ baseSha: row.baseSha, candidateSha, changes, truncated })
+  }
+
   async exportCandidate(input: Actor & GithubDraftCandidate): Promise<GithubDraftLocalProof> {
     return this.exclusive(input.ticketId, async () => {
       const row = this.workspace(input); this.assertCandidate(input)
       if (row.frozen && existsSync(packFile(this.packs, row.frozen.proof.pack))) {
-        closeSync(verifiedPack(this.packs, row.frozen.proof.pack)); input.check?.(); return row.frozen.proof
+        closeSync(verifiedPack(this.packs, row.frozen.proof.pack))
+        if (!row.frozen.evidence) {
+          row.frozen.evidence = await this.fileEvidence(row, input.candidateSha)
+          input.check?.(); this.store.set(workspaces(row.ticketId), row)
+        }
+        input.check?.(); return row.frozen.proof
       }
       const commits = await this.ownedRange(row, input.candidateSha)
       if (!commits.length) throw new Error('候选相对原单基线没有已登记的新增提交。')
@@ -354,7 +415,8 @@ export class GithubDraftLocal {
         input.check?.(); installFile(join(stage, 'candidate.pack'), path)
         closeSync(verifiedPack(this.packs, pack))
         const proof = { operationId: row.operationId, expectedHead: row.headSha, commits, pack }
-        input.check?.(); this.store.set(workspaces(row.ticketId), { ...row, frozen: { sha: input.candidateSha, proof } }); return proof
+        const evidence = row.frozen?.evidence ?? await this.fileEvidence(row, input.candidateSha)
+        input.check?.(); this.store.set(workspaces(row.ticketId), { ...row, frozen: { sha: input.candidateSha, proof, evidence } }); return proof
       } finally { rmSync(stage, { recursive: true, force: true }) }
     })
   }

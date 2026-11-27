@@ -12,7 +12,7 @@ import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnap
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { lockSync } from 'proper-lockfile';
 import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
-  GithubDraftHistorySchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig } from '../../lib/process-runtime.js';
+  GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
@@ -789,6 +789,7 @@ export class ProcessManager {
       'githubDraft.prepare': async input => GithubDraftSeedSchema.parse(await this.githubDrafts.prepare(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
       'githubDraft.deliverLocal': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliverLocal(item, generation, GithubDraftRequestSchema.parse(input))),
       'githubDraft.inspectRequest': async input => GithubDraftObservationSchema.parse(await this.githubDrafts.inspect(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
+      'githubDraft.readDeliveredFile': async input => DeliveredGithubFileSchema.parse(await this.githubDrafts.readDeliveredFile(item, generation, DeliveredGithubFileRequestSchema.parse(input))),
       'githubDraft.authorize': input => this.githubDrafts.authorize(item, generation, input),
       'githubDraft.history': async input => GithubDraftHistorySchema.parse(await this.githubDrafts.history(item, generation, input)),
       'artifact.transfer': input => this.readArtifact(item, generation, input),

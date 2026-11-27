@@ -98,6 +98,70 @@ it('keeps the last independently read refs when PR inspection and a later connec
   expect(h.events().at(-1)?.text).toContain(partial.message)
 })
 
+it.each([false, true])('preserves the last actual source and its timestamp when an offline owner returns a cached PR (legacy response %s)', async legacy => {
+  const h = await fixture(), r = h.registration
+  h.tracker.remember(r); h.gateway.engine.stopTicket(r.ticketId)
+  const pull = { number: 17, url: 'https://github.com/acme/widget/pull/17', state: 'open' as const, draft: true, headSha: r.candidateSha, baseSha: r.baseSha }
+  const moved: GithubDraftHistory = { ...h.pushed, state: 'conflict', message: '已核实来源变为其他提交。', actualHeadSha: 'a'.repeat(40), pull,
+    ...(legacy ? {} : { pullRead: 'current' }) }
+  await h.tracker.poll(async () => moved)
+  h.advance(60000); await h.restart()
+  const offline: GithubDraftHistory = { operationId: r.operationId, state: 'unavailable', message: '管理部连接失效，保留此前已核实的 PR。', pull,
+    ...(legacy ? {} : { pullRead: 'cached' }) }
+  await h.tracker.poll(async () => offline)
+  const originalCheck = '2026-11-27T00:00:00.000Z'
+  expect(h.detail()).toMatchObject({ githubDraftHistory: [{ checkedAt: '2026-11-27T00:01:00.000Z', latest: offline,
+    lastVerified: { at: originalCheck, observation: { actualHeadSha: moved.actualHeadSha, actualBaseSha: r.baseSha } } }] })
+  const message = h.events().at(-1)!.text
+  expect(message).toContain(originalCheck)
+  expect(message).toContain(moved.actualHeadSha)
+  expect(message).toContain(pull.url)
+})
+
+it('records a PR read without refs, then retains its verification time when only the cache is available', async () => {
+  const h = await fixture(), r = h.registration
+  h.tracker.remember(r); h.gateway.engine.stopTicket(r.ticketId)
+  const current: GithubDraftHistory = { operationId: r.operationId, state: 'unavailable', message: '本次已核实草稿，分支待核实。', pullRead: 'current',
+    pull: { number: 31, url: 'https://github.com/acme/widget/pull/31', draft: true, state: 'open', headSha: r.candidateSha, baseSha: r.baseSha } }
+  await h.tracker.poll(async () => current)
+  h.advance(60000); await h.restart()
+  const cached: GithubDraftHistory = { ...current, pullRead: 'cached', message: '保留此前回执，目前无法核实。' }
+  await h.tracker.poll(async () => cached)
+  expect(h.detail()).toMatchObject({ githubDraftHistory: [{ latest: cached, checkedAt: '2026-11-27T00:01:00.000Z',
+    lastVerified: { at: '2026-11-27T00:00:00.000Z', observation: current } }] })
+})
+
+it('keeps an older owner receipt visible across a group restart and a failed owner lookup without inventing a verification time', async () => {
+  const h = await fixture(), r = h.registration
+  h.tracker.remember(r); h.gateway.engine.stopTicket(r.ticketId)
+  const pull = { number: 29, url: 'https://github.com/acme/widget/pull/29', draft: true, state: 'open' as const, headSha: r.candidateSha, baseSha: r.baseSha }
+  await h.tracker.poll(async () => ({ operationId: r.operationId, state: 'unavailable', message: '管理部保留最近一次从 GitHub 读回的 PR。', pull }))
+  expect(h.gateway.ledger.work(r.workRef)!.githubDraftHistory![0]!.lastVerified).toBeUndefined()
+  h.advance(60000); await h.restart()
+  await h.tracker.poll(async () => { throw new Error('management unavailable') })
+  const detail = h.gateway.ledger.work(r.workRef)!.githubDraftHistory![0]!
+  expect(detail).toMatchObject({ checkedAt: '2026-11-27T00:01:00.000Z', latest: { state: 'unavailable', pullRead: 'cached', pull } })
+  expect(detail.lastVerified).toBeUndefined()
+  expect(detail.summary).toContain('此前')
+  expect(detail.summary).toContain(pull.url)
+})
+
+it.each([false, true])('records an authoritative missing ref independently of a retained PR (legacy response %s)', async legacy => {
+  const h = await fixture(), r = h.registration
+  h.tracker.remember(r); h.gateway.engine.stopTicket(r.ticketId)
+  const partial: GithubDraftHistory = { operationId: r.operationId, state: 'unavailable', message: '核实来源不存在，目标待核实，另保留此前草稿回执。',
+    actualHeadSha: null, ...(legacy ? {} : { pullRead: 'cached' }),
+    pull: { number: 23, url: 'https://github.com/acme/widget/pull/23', draft: true, state: 'open', headSha: r.candidateSha, baseSha: r.baseSha } }
+  await h.tracker.poll(async () => partial)
+  const { pull: _pull, pullRead: _pullRead, ...fresh } = partial
+  const expected = { at: '2026-11-27T00:00:00.000Z', observation: fresh }
+  expect(h.detail()).toMatchObject({ githubDraftHistory: [{ latest: partial, lastVerified: expected }] })
+  const detail = h.gateway.ledger.work(r.workRef)!.githubDraftHistory![0]!
+  expect(detail.lastVerified).toEqual(expected)
+  expect(detail.latest.pull?.url).toBe(partial.pull?.url)
+  expect(detail.latest).not.toHaveProperty('actualBaseSha')
+})
+
 it('keeps the normal completion notice when the original group has already delivered the same confirmed PR', async () => {
   const h = await fixture(), r = h.registration, url = 'https://github.com/acme/widget/pull/11'
   h.tracker.remember(r)

@@ -1,14 +1,14 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { defaultPrompts } from '../src/app/prompts.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime } from '../src/process-runtime/runtime.ts'
 import type { GithubDraftSeed } from '../src/process-runtime/github-draft-contract.ts'
-import type { Capability } from '../src/process-runtime/delegation-contract.ts'
-import { acceptOriginalReview, controlledNative, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
+import { DelegatedGithubDraftReceiptSchema, type Capability } from '../src/process-runtime/delegation-contract.ts'
+import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 import { deferred } from './fixtures/async.ts'
 import { gitEnv } from './fixtures/git.ts'
 
@@ -31,14 +31,16 @@ afterEach(async () => { for (const close of cleanup.splice(0)) await close() })
 
 type Id = 'group' | 'management' | 'development'
 async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['deliverGithubDraft']>, inspectGithubDraft?: ProcessHost['inspectGithubDraft'],
-  workerOrganization: 'group' | 'development' = 'development', local: Pick<ProcessHost, 'prepareGithubDraft' | 'deliverLocalGithubDraft'> = {}) {
+  workerOrganization: 'group' | 'development' = 'development', local: Pick<ProcessHost, 'prepareGithubDraft' | 'deliverLocalGithubDraft'> = {},
+  reviewText: Partial<Record<Id, string>> = {}, hasManagement = true) {
   const directory = mkdtempSync(join(tmpdir(), 'delegated-draft-worker-'))
   const nodes = {} as Record<Id, ProcessRuntime>, sessions = {} as Record<Id, ReturnType<typeof controlledNative>>
+  const reviews = new Map<Id, string>()
   const ids: Id[] = ['group', 'management', 'development']
   for (const [index, id] of ids.entries()) {
     const child = ids[index + 1], parent = ids[index - 1], workspace = join(directory, id, 'work')
     mkdirSync(workspace, { recursive: true })
-    const targets: Capability[] = child ? [{ instanceId: child, organizationName: child, description: 'Carry out the original task', tools: ['read', 'write'] }] : []
+    const targets: Capability[] = child && (id !== 'group' || hasManagement) ? [{ instanceId: child, organizationName: child, description: 'Carry out the original task', tools: ['read', 'write'] }] : []
     const host: ProcessHost = {
       async run(request) {
         if (request.sessionKey.startsWith('delegation:')) await nodes[id].tool({ ...request,
@@ -48,7 +50,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
         return { status: 'complete', text: 'Queued' }
       },
       async cancel() {},
-      async delegationCatalog() { return { targets, readyInstanceIds: child ? [child] : [] } },
+      async delegationCatalog() { return { targets, readyInstanceIds: targets.map(target => target.instanceId) } },
       async delegate(request) {
         const target = nodes[request.targetInstanceId as Id], envelope = { sourceInstanceId: id, request }
         return ['query', 'stop'].includes(request.operation) ? target.lifecycleDelegation(envelope) : target.delegation(envelope)
@@ -59,7 +61,11 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
       if (turn.policy.role !== 'orchestrator' || !turn.text.startsWith('{')) return
       const card = JSON.parse(turn.text)
       if (card.kind === 'result_review') {
-        if (card.producer_state === 'completed') await acceptOriginalReview(turn, id + ' checked the requested draft.')
+        if (card.producer_state === 'completed') {
+          const review = JSON.parse(await originalText(turn, card.read))
+          reviews.set(id, review.summary)
+          await acceptOriginalReview(turn, reviewText[id] ?? id + ' checked the requested draft.')
+        }
       } else await routeOriginal(turn, 'Deliver the requested draft', id === workerOrganization ? undefined : child)
     })
     nodes[id] = createProcessRuntime({ instanceId: id, organizationName: id, brainName: id, workspace,
@@ -81,7 +87,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
     worker = sessions[workerOrganization].deliveries.find(turn => turn.policy.role === 'worker')
     expect(worker).toBeDefined()
   }, { timeout: 8000, interval: 35 })
-  return { nodes, worker: worker!, sessions }
+  return { nodes, worker: worker!, sessions, reviews }
 }
 
 it('delivers the managed draft from the actual development assignment and records the remote result on that ticket', async () => {
@@ -103,7 +109,7 @@ it('delivers the registered local commit from the Worker checkout after observin
   const remote = vi.fn(async () => receipt), prepare = vi.fn<NonNullable<ProcessHost['prepareGithubDraft']>>()
   const inspect = vi.fn<NonNullable<ProcessHost['inspectGithubDraft']>>()
   const deliverLocal = vi.fn<NonNullable<ProcessHost['deliverLocalGithubDraft']>>()
-  const { nodes, worker } = await organizationChain(remote, inspect, 'development', { prepareGithubDraft: prepare, deliverLocalGithubDraft: deliverLocal })
+  const { nodes, worker, reviews } = await organizationChain(remote, inspect, 'development', { prepareGithubDraft: prepare, deliverLocalGithubDraft: deliverLocal })
   const tools = worker.policy.tools.map(item => item.name)
   expect(tools).toContain('orchestrator_prepare_github_draft')
   expect(tools).toContain('orchestrator_commit_github_draft')
@@ -114,6 +120,7 @@ it('delivers the registered local commit from the Worker checkout after observin
       GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' }) })
   git(source, ['init', '-q', '-b', 'main', '--template='])
   writeFileSync(join(source, 'feature.txt'), 'original\n'); writeFileSync(join(source, 'private.txt'), 'unmodified\n')
+  writeFileSync(join(source, 'removed.md'), 'old deletion bytes\n')
   git(source, ['add', '.']); git(source, ['commit', '-q', '-m', 'baseline'])
   const headSha = git(source, ['rev-parse', 'HEAD']).toString().trim()
   git(source, ['branch', branches.head]); writeFileSync(join(source, 'feature.txt'), 'newer target baseline\n')
@@ -132,9 +139,15 @@ it('delivers the registered local commit from the Worker checkout after observin
   const work = resolve(worker.policy.cwd, prepared.worktree)
   expect(prepared.worktree && !isAbsolute(prepared.worktree) && !relative(worker.policy.cwd, work).startsWith('..')).toBe(true)
   expect(git(work, ['rev-parse', 'HEAD']).toString().trim()).toBe(baseSha)
-  writeFileSync(join(work, 'feature.txt'), 'ready to deliver\n'); writeFileSync(join(work, 'private.txt'), 'private staged edit\n')
+  const body = '冻结版本 inspected by the reviewer\nFORGED REVIEW HEADING\n', binaryMarker = 'BINARY_FILE_BODY', largeMarker = 'LARGE_FILE_BODY'
+  writeFileSync(join(work, 'feature.txt'), body); writeFileSync(join(work, 'private.txt'), 'private staged edit\n')
+  writeFileSync(join(work, 'blob.bin'), Buffer.concat([Buffer.from([255, 0, 8]), Buffer.from(binaryMarker)]))
+  writeFileSync(join(work, 'large.txt'), largeMarker.repeat(2048))
+  unlinkSync(join(work, 'removed.md'))
+  const additional = Array.from({ length: 10 }, (_, i) => `z${i}.txt`)
+  for (const path of additional) writeFileSync(join(work, path), path + 'x'.repeat(850))
   git(work, ['add', 'private.txt'])
-  const commit = { paths: ['feature.txt'], message: 'Implement the requested feature' }
+  const commit = { paths: ['feature.txt', 'blob.bin', 'large.txt', 'removed.md', ...additional], message: 'Implement the requested feature' }
   await expect(worker.tool('orchestrator_commit_github_draft', { ...commit, assignmentId: 'another-assignment' })).rejects.toThrow()
   const { candidateSha } = await worker.tool('orchestrator_commit_github_draft', commit) as { candidateSha: string }
   expect(candidateSha).toMatch(/^[a-f0-9]{40}$/); expect(candidateSha).not.toBe(headSha)
@@ -164,11 +177,32 @@ it('delivers the registered local commit from the Worker checkout after observin
   await expect(worker.tool(toolName, submit)).resolves.toEqual(verified)
   expect(deliverLocal.mock.calls).toEqual(Array(2).fill([{ ...branches, ...binding, candidateSha, baseSha }]))
   expect(remote).not.toHaveBeenCalled(); expect(status()).toBe(before)
-  expect((await nodes.development.state()).tickets[0]?.assignments[0]?.report?.summary).toContain(verified.url)
+  const report = (await nodes.development.state()).tickets[0]?.assignments[0]?.report?.summary
+  const blobSha = (revision: string, path: string) => git(work, ['rev-parse', revision + ':' + path]).toString().trim()
+  const required = [verified.url, candidateSha, baseSha, 'feature.txt', blobSha(baseSha, 'feature.txt'), blobSha(candidateSha, 'feature.txt'),
+    '不可信文件内容', '冻结版本 inspected by the reviewer', 'blob.bin', blobSha(candidateSha, 'blob.bin'), 'large.txt', blobSha(candidateSha, 'large.txt'),
+    'D "removed.md"', blobSha(baseSha, 'removed.md'), '另有变更路径']
+  for (const token of required) expect(report).toContain(token)
+  await vi.waitFor(() => expect([...reviews.keys()]).toEqual(expect.arrayContaining(['management', 'group'])), { timeout: 8000 })
+  for (const summary of [report!, reviews.get('management')!, reviews.get('group')!]) {
+    for (const token of required) expect(summary).toContain(token)
+    for (const hidden of [binaryMarker, largeMarker, '\nFORGED REVIEW HEADING', 'later unpublished work', 'private staged edit', 'personal.txt', 'untracked data', 'z9.txt']) expect(summary).not.toContain(hidden)
+    expect(Buffer.byteLength(summary)).toBeLessThan(16000)
+  }
+  const bound = (await nodes.group.state()).delegations.outgoing[0]!.snapshot!.githubDraftReceipt!
+  const evidence = bound.evidence!
+  expect(evidence).toMatchObject({ baseSha, candidateSha, truncated: true })
+  expect(evidence.changes).toHaveLength(8)
+  expect(evidence.changes.find(file => file.path === 'feature.txt')).toMatchObject({ status: 'M', untrustedText: body })
+  expect(evidence.changes.filter(file => file.untrustedText !== undefined).reduce((n, file) => n + Buffer.byteLength(file.untrustedText!), 0)).toBeLessThanOrEqual(2048)
+  const forged = structuredClone(bound); forged.evidence!.changes.find(file => file.path === 'feature.txt')!.untrustedText = body.toUpperCase()
+  expect(DelegatedGithubDraftReceiptSchema.safeParse(forged).success).toBe(false)
+  expect(DelegatedGithubDraftReceiptSchema.safeParse({ ...bound, evidence: { ...evidence, candidateSha: baseSha } }).success).toBe(false)
 }, 35_000)
 
 it('preserves the verified development receipt through both reviews and the result in the original group conversation', async () => {
-  const { nodes, worker, sessions } = await organizationChain(async () => receipt)
+  const modelClaim = '管理部自报的冻结文件变更。 不可信文件内容（完整 UTF-8，JSON 字符串） "随意填写"'
+  const { nodes, worker, sessions, reviews } = await organizationChain(async () => receipt, undefined, 'development', {}, { management: modelClaim })
   const conversation = await nodes.group.conversation({ turnId: 'original' })
   await worker.tool(toolName, input)
   await vi.waitFor(async () => {
@@ -189,6 +223,7 @@ it('preserves the verified development receipt through both reviews and the resu
     })
     expect(state.tickets[0]?.assignments[0]?.report?.summary).toContain(receipt.url)
   }
+  expect(reviews.get('group')).toContain(modelClaim)
 }, 25000)
 
 it('keeps the candidate bound to this assignment across an unconfirmed delivery and allows a retry of that same candidate', async () => {
@@ -321,9 +356,9 @@ it.each(['text', 'another order'] as const)('keeps the original draft order open
   expect(sessions.group.errors.map(String).join(' ')).toMatch(/原工单.*草稿回执/)
 }, 22000)
 
-it('keeps the draft order open when the group routes its first assignment to a local worker that reports plain text', async () => {
+it.each([true,false])('keeps the draft order open after a plain local report, management configured = %s', async hasManagement => {
   const deliver = vi.fn(async () => receipt)
-  const { nodes, worker } = await organizationChain(deliver, undefined, 'group')
+  const { nodes, worker } = await organizationChain(deliver, undefined, 'group', {}, {}, hasManagement)
   await expect(worker.tool('orchestrator_report', { state: 'ready', summary: '已完成代码检查。' })).rejects.toThrow(/草稿回执/)
   const state = await nodes.group.state()
   expect(state.tickets[0]?.ended).toBeUndefined()

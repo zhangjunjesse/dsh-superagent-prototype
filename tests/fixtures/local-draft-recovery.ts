@@ -110,6 +110,7 @@ const nodes = new Map<Id, ProcessRuntime>(), natives = new Map<Id, Native>()
 const peers = new Map<Id, { config: ProcessRuntimeConfig; phase: string; generation: number; peer: { call(name: string, input: unknown): unknown } }>()
 const broker = new DelegatedGithubDrafts((id: Id) => peers.get(id), () => false)
 let originalWorker: NativeTurn | undefined
+let changeTrigger = ''
 function submitCandidate() { return { ...branches, base_sha: checkpoint.baseSha, candidate_sha: checkpoint.candidateSha } }
 function open(id: Id) {
   const i = ids.indexOf(id), child = ids[i + 1], parent = ids[i - 1], workspace = join(root, id, 'work')
@@ -124,8 +125,10 @@ function open(id: Id) {
       else if (request.text === order) await call('jarvis_work_submit', { operation: 'new', request: { quote: order, summary: order } })
       else if (request.text === stop || request.text === restrict) {
         const detail = await call('jarvis_work_query', { operation: 'get', workRef: checkpoint.workRef }) as { targetToken: string }
-        await call('jarvis_work_submit', { operation: request.text === stop ? 'stop' : 'append', targetToken: detail.targetToken,
-          request: { quote: request.text, summary: request.text } })
+        const result = await call('jarvis_work_submit', { operation: request.text === stop ? 'stop' : 'append', targetToken: detail.targetToken,
+          request: { quote: request.text, summary: request.text } }) as { status: string; commandId: string; workRef: string }
+        assert.equal(result.status, 'queued'); assert.equal(result.workRef, checkpoint.workRef)
+        changeTrigger = 'jarvis:' + result.commandId
       }
       return { status: 'complete', text: '已处理原工单。' }
     },
@@ -162,6 +165,7 @@ function open(id: Id) {
   })
   const previous = checkpoint.admissions[id]
   if (previous) {
+    // DSH is a separate service. Restore its idle Sessions and delivery receipts, leaving task and grant recovery to the runtime.
     for (const sid of previous.sessions) native.sessions.set(sid, { id: sid, status: 'idle' })
     const holds = native.native.sessions.holds
     native.native.sessions.holds = async (sid, request) => previous.deliveries.includes(sid + ':' + request) || await holds(sid, request)
@@ -225,7 +229,7 @@ async function run() {
     if (scenario !== 'retained') {
       await group.chat({ id: 'change', text: scenario === 'stopped' ? stop : restrict, selectedWorkRef: checkpoint.workRef })
       await until(async () => { const ticket = (await group.state()).tickets[0]!
-        return scenario === 'stopped' ? ticket.ended?.outcome === 'stopped' : ticket.inputs.some(input => JSON.stringify(input).includes(restrict))
+        return scenario === 'stopped' ? ticket.ended?.outcome === 'stopped' : ticket.inputs.some(input => input.kind === 'trigger' && input.triggerId === changeTrigger)
       }, 'group applying the restriction')
     }
     for (const [id, native] of natives) checkpoint.admissions[id] = { sessions: [...native.sessions.keys()], deliveries: native.deliveries.map(t => t.sessionId + ':' + t.requestId) }
@@ -235,7 +239,7 @@ async function run() {
 
   const detail = () => group.gatewayRequest({ operation: 'query', input: { operation: 'get', workRef: checkpoint.workRef } }) as
     Promise<{ status: string; githubDraftHistory?: DraftHistoryView[] }>
-  const events = async () => (await group.state()).events.items.filter(e => e.conversationId === checkpoint.conversation && e.workRef === checkpoint.workRef)
+  const events = async () => (await group.feedback({ cursor: 0, limit: 50 })).items.filter(e => e.conversationId === checkpoint.conversation && e.workRef === checkpoint.workRef)
   const api = natives.get('development')!.api(), deliver = 'orchestrator_deliver_github_draft'
   let retryError = ''
   try {
@@ -243,7 +247,10 @@ async function run() {
     assert.equal(policy.ticketId, checkpoint.ticketId); assert.equal(policy.assignmentId, checkpoint.assignmentId)
     await api.authorize(checkpoint.sessionId, 'tool', deliver)
     await api.tool(checkpoint.sessionId, deliver, submitCandidate(), new AbortController().signal, policy.assignmentId)
-  } catch (error) { retryError = String(error) }
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error
+    retryError = String(error)
+  }
   if (scenario === 'retained' && retryError) throw new Error('Retained original assignment retry failed: ' + retryError)
   if (scenario === 'retained') await until(async () => (await events()).some(e => e.kind === 'result' && e.text.includes(repository.html_url + '/pull/31')), 'original verified group result')
   else await until(async () => (await detail()).githubDraftHistory?.[0]?.latest.state === 'pushed' &&

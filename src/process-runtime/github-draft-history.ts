@@ -19,12 +19,18 @@ function describe(registration: GithubDraftHistoryRegistration, observation: Git
   if (observation.actualHeadSha !== undefined) lines.push(`远端来源 ${observation.actualHeadSha ?? '不存在'}`)
   if (observation.actualBaseSha !== undefined) lines.push(`远端目标 ${observation.actualBaseSha ?? '不存在'}`)
   const pr = observation.pull
-  if (pr) lines.push(`${pr.draft ? '草稿' : '正式'} PR #${pr.number}（${pr.state === 'open' ? '打开' : '已关闭'}） ${pr.url}`, `PR 来源 ${pr.headSha} · 目标 ${pr.baseSha}`)
+  if (pr) lines.push(`${observation.pullRead === 'cached' ? '此前保存的' : ''}${pr.draft ? '草稿' : '正式'} PR #${pr.number}（${pr.state === 'open' ? '打开' : '已关闭'}） ${pr.url}`,
+    `PR 来源 ${pr.headSha} · 目标 ${pr.baseSha}`)
   return lines.join('\n')
 }
 
-function confirmed(value: GithubDraftHistory): boolean {
-  return value.state === 'pushed' || !!value.pull || value.actualHeadSha !== undefined || value.actualBaseSha !== undefined
+function verifiedFacts(value: GithubDraftHistory): GithubDraftHistory | undefined {
+  // Older owners certified a fresh PR in the successful pull state. Its presence alone could also mean a cached receipt.
+  const currentPull = value.pull && (value.pullRead === 'current' || value.state === 'pull')
+  if (!currentPull && value.actualHeadSha === undefined && value.actualBaseSha === undefined && value.state !== 'pushed') return
+  if (!value.pull || currentPull) return value
+  const { pull: _pull, pullRead: _pullRead, ...fresh } = value
+  return fresh
 }
 
 /** Reconciles the original group's registered GitHub operations without issuing writes or changing a ticket's business state. */
@@ -80,6 +86,10 @@ export class GithubDraftHistoryTracker {
       observation = { operationId: r.operationId, state: 'unavailable', message: '管理部暂时无法核实本单 GitHub 远端状态，稍后将继续核对。' }
     }
     if (this.closed) return
+    if (observation.state === 'unavailable' && !observation.pull) {
+      const previousPull = prior?.latest.pull ?? prior?.lastVerified?.observation.pull
+      if (previousPull) observation = { ...observation, pull: previousPull, pullRead: 'cached' }
+    }
     this.record(due, work, observation)
   }
 
@@ -88,9 +98,10 @@ export class GithubDraftHistoryTracker {
     const now = this.clock(), at = new Date(now).toISOString(), changed = !prior || fingerprint(prior.latest) !== fingerprint(latest)
     const since = changed ? now : due.since, attempts = changed ? 0 : due.attempts + 1, revision = due.revision + Number(changed)
     const checkedAt = previouslyChecked ?? at
-    const lastVerified = confirmed(latest) ? { observation: latest, at: checkedAt } : prior?.lastVerified
+    const fresh = verifiedFacts(latest)
+    const lastVerified = fresh ? { observation: fresh, at: checkedAt } : prior?.lastVerified
     let summary = describe(r, latest)
-    if (lastVerified && !confirmed(latest)) summary += `\n上次核实（${lastVerified.at}）\n${describe(r, lastVerified.observation)}`
+    if (lastVerified && !fresh) summary += `\n上次核实（${lastVerified.at}）\n${describe(r, lastVerified.observation)}`
     const view: DraftHistoryView = { registration: r, latest, checkedAt, summary, ...(lastVerified && { lastVerified }) }
     const ticket = this.store.tickets.get(r.ticketId), report = ticket && latestAssignment(ticket)?.report
     const alreadyDelivered = latest.state === 'pull' && ticket?.ended?.outcome === 'completed' && report?.state === 'ready' &&

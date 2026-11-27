@@ -42,9 +42,11 @@ export type GithubDraftHistoryRegistration = z.infer<typeof GithubDraftHistoryRe
 export const GithubDraftHistorySchema = z.object({
   operationId, state: z.enum(['unissued', 'pending', 'pushed', 'pull', 'conflict', 'unavailable']),
   message: z.string().min(1).max(6000), actualHeadSha: sha.nullable().optional(), actualBaseSha: sha.nullable().optional(),
+  pullRead: z.enum(['current', 'cached']).optional(),
   pull: z.object({ number: z.number().int().positive().safe(), url: z.string().url(),
     state: z.enum(['open', 'closed']), draft: z.boolean(), headSha: sha, baseSha: sha }).strict().optional(),
-}).strict().refine(value => value.state !== 'pull' || value.pull !== undefined)
+}).strict().refine(value => value.state !== 'pull' || value.pull !== undefined && value.pullRead !== 'cached')
+  .refine(value => !value.pullRead || value.pull !== undefined)
 export type GithubDraftHistory = z.infer<typeof GithubDraftHistorySchema>
 
 /** The two owners independently attest both sides of the persisted delegation. */

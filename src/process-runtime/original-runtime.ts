@@ -19,7 +19,8 @@ import * as github from '../sources/github.ts'
 import * as feishu from '../sources/feishu.ts'
 import { InboundDelegations, type DelegationLimit } from './delegation-ingress.ts'
 import { DelegationExecutor } from './delegation-executor.ts'
-import { CapabilitySchema, DelegationCatalogSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, type Capability } from './delegation-contract.ts'
+import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type GithubDraftFileVerification, type Capability } from './delegation-contract.ts'
+import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
 import { TaskFiles } from './task-files.ts'
@@ -33,7 +34,7 @@ import { ExplicitRetries } from './explicit-retries.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { ParentRepository } from './parent-repository.ts'
 import { GithubDraftWorker, githubDraftSummary } from './github-draft-worker.ts'
-import { GithubDraftLocal } from './github-draft-local.ts'
+import { GithubDraftLocal, quoteDraftFileData } from './github-draft-local.ts'
 import { githubDraftOperationId } from './github-draft-contract.ts'
 
 const absolute = z.string().refine(isAbsolute)
@@ -70,6 +71,7 @@ const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1),
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
 const localHandoffs = family<{ reviewId: string; evidenceRef: string }, [string]>('process-runtime:local-handoff:')
+const draftFileChecks = family<GithubDraftFileVerification, [string, string]>('process-runtime:github-draft:file-check:', (ticket, assignment) => JSON.stringify([ticket, assignment]))
 
 /** Validate adopted identities against the actual locked Store rather than trusting transport observations. */
 function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption: OriginalAdoption): void {
@@ -166,7 +168,7 @@ export class OriginalProcess {
         expectedMasterId: adoption?.masterId,
         workerTools: ticket => effectiveWorkerTools(this.workerCapabilities(ticket).tools).names,
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
-        parentRepository, githubDraft: this.githubDraftWorker,
+        parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
         prepareTicket: ticket => {
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
           parentRepository.bind(ticket)
@@ -193,8 +195,13 @@ export class OriginalProcess {
             verifyCompletion: (ticket, assignment) => this.verifyOriginalDraftResult(ticket, assignment),
             acceptedSummary: (ticket, assignment, summary) => {
               const draft = this.githubDraftReceipt(ticket.id, assignment.id)
-              if (!draft) return summary
-              const evidence = githubDraftSummary(draft.receipt)
+              let evidence: string
+              if (draft) evidence = githubDraftSummary(draft.receipt, draft.evidence)
+              else {
+                const verified = this.githubDraftFileVerification(ticket.id, assignment.id)
+                if (!verified) return summary
+                evidence = `${githubDraftSummary(verified.receipt)}\n已核验文件 ${quoteDraftFileData(verified.path)} · blob ${verified.blobSha} · ${verified.bytes} 字节`
+              }
               return summary.includes(evidence) ? summary : `${summary}\n\n${evidence}`
             },
             context: (ticket, assignment) => {
@@ -351,12 +358,41 @@ export class OriginalProcess {
     return { tools: forReview ? reviewGrantSet(tools, saved?.tools) : tools, skills }
   }
   /** The current organization, ticket grant and inbound capability ceiling all restrict remote delivery. */
-  canRequestGithubDraft(ticket: Ticket): boolean {
+  private activeDraftAssignment(ticket: Ticket): boolean {
     const assignment = latestAssignment(ticket)
     return !this.options.managementOnly && !this.draining && !this.closing && !this.capabilityDrain.frozen && !this.runtime.store.settings().paused
       && liveTicket(ticket) && assignment?.state === 'running' && !this.localCleanup.has(assignment.id) && ticket.mandate.strength === 'explicit'
       && !this.retries.pending(ticket) && !this.departments.held(ticket)
-      && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
+  }
+  canRequestGithubDraft(ticket: Ticket): boolean {
+    return this.activeDraftAssignment(ticket) && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
+  }
+  canReadDeliveredGithubFile(ticket: Ticket): boolean {
+    return this.activeDraftAssignment(ticket) && this.workerCapabilities(ticket).tools.includes('read')
+  }
+  private draftFileTools(ticket: Ticket) {
+    const assignment = latestAssignment(ticket), read = this.host.readDeliveredGithubFile
+    if (!read || !assignment || ticket.mandate.basis.via !== 'delegation' || this.delegated.remote(ticket, assignment) || !this.canReadDeliveredGithubFile(ticket)) return []
+    return [deliveredGithubFileTool({ ticketId: ticket.id, assignmentId: assignment.id }, async request => {
+      const file = DeliveredGithubFileSchema.parse(await read(request))
+      const current = this.runtime.store.tickets.get(ticket.id)
+      if (!current || latestAssignment(current)?.id !== assignment.id || !this.canReadDeliveredGithubFile(current) || this.delegated.remote(current))
+        throw new Error('The file verification is no longer assigned to this worker')
+      if (file.path !== request.path || file.receipt.candidateSha !== request.candidateSha || file.receipt.head !== request.head ||
+          file.receipt.base !== request.base || file.receipt.repository.toLowerCase() !== request.repository.toLowerCase())
+        throw new Error('The returned file does not match this order and candidate')
+      const proof = GithubDraftFileVerificationSchema.parse({ instanceId: this.config.instanceId, ticketId: current.id,
+        assignmentId: assignment.id, receipt: file.receipt, path: file.path, blobSha: file.blobSha, bytes: file.bytes })
+      this.runtime.store.set(draftFileChecks(ticket.id, assignment.id), proof)
+      return file
+    })]
+  }
+  githubDraftFileVerification(ticketId: string, assignmentId: string): GithubDraftFileVerification | undefined {
+    const ticket = this.runtime.store.tickets.get(ticketId), current = ticket && latestAssignment(ticket)
+    if (!ticket || current?.id !== assignmentId) return
+    if (!this.delegated.remote(ticket, current)) return this.runtime.store.get(draftFileChecks(ticketId, assignmentId))
+    const downstream = this.delegated.result(ticketId)
+    return downstream && verifiedGithubDraftFileCheck(downstream)
   }
   private isGithubDraftWorker(ticket: Ticket): boolean {
     const assignment = latestAssignment(ticket)
@@ -373,11 +409,14 @@ export class OriginalProcess {
   }
   /** A delegated draft order is accepted against its original user request and the actual producer's remote receipt. */
   private verifyOriginalDraftResult(ticket: Ticket, assignment: Assignment): void {
-    if (ticket.mandate.basis.via === 'delegation' ||
-      (!this.config.delegationTargets?.length && !this.delegated.remote(ticket, assignment))) return
+    if (ticket.mandate.basis.via === 'delegation') return
     const required = this.gateway.draftRequirement(ticket.id)
     if (!required) return
-    const receipt = this.githubDraftReceipt(ticket.id, assignment.id)?.receipt
+    const checked = this.delegated.remote(ticket, assignment) && this.delegated.result(ticket.id)?.status === 'completed'
+      ? this.githubDraftFileVerification(ticket.id, assignment.id)?.receipt : undefined
+    const registered = checked && this.ledger.draftRegistration(checked.operationId)
+    const receipt = this.githubDraftReceipt(ticket.id, assignment.id)?.receipt ??
+      (registered?.ticketId === ticket.id && registered.candidateSha === checked?.candidateSha && registered.baseSha === checked?.baseSha ? checked : undefined)
     if (!receipt || required.ticketId !== ticket.id || required.decisionId !== ticket.decisionId
       || receipt.repository.toLowerCase() !== required.repository.toLowerCase() || receipt.head !== required.head || receipt.base !== required.base
       || receipt.operationId !== githubDraftOperationId(this.config.instanceId, required.workRef, required.repository, required.head, required.base))

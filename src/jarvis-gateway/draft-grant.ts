@@ -106,6 +106,8 @@ interface DraftHistory { current?: DraftGrant; requirement?: DraftRequirement; r
 /** A previous host's interpretation can narrow the current grant, never override the user's actual words. */
 function effectiveOrder(command: Command): DraftInstruction | undefined {
   const recorded = command.draftInstruction
+  if ((!recorded || recorded.kind === 'unverified' && !recorded.requested) && asksForDraft(command.origin.text, actionInClause))
+    return { kind: 'unverified', requested: true, reason: recorded?.reason ?? '历史草稿交办尚无可核实的授权。' }
   if (recorded?.kind !== 'grant') return recorded
   const checked = draftInstruction(command.origin, command.quote, command.target)
   if (checked.kind === 'grant' && checked.scope.repository.toLowerCase() === recorded.scope.repository.toLowerCase() &&
@@ -164,7 +166,10 @@ export function draftRequirement(ledger: GatewayLedger, backend: SuperagentBacke
   const ticket = backend.ticket(ticketId)
   if (!ticket) throw new Error('无法核实原工单。')
   const commands = ledger.workCommands(ticket.origin.triggerId)
-  if (!commands.some(({ draftInstruction: order }) => order?.kind === 'grant' || (order?.kind === 'unverified' && order.requested))) return
+  if (!commands.some(command => {
+    const order = effectiveOrder(command)
+    return order?.kind === 'grant' || order?.kind === 'unverified' && order.requested
+  })) return
   const history = draftHistory(commands, backend, ticket)
   if (!history.requirement) throw new Error(history.reason)
   return history.requirement

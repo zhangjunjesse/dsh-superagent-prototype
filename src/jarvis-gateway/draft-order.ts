@@ -57,7 +57,7 @@ export function asksForDraft(text: string, draftAction: RegExp): boolean {
     if (/示例|举例|假设|\b(?:example|sample)\b/iu.test(value)) return false
     return value.split(/然后|最后|\b(?:and\s+)?then\s+/iu).some(part => {
       const clause = part.trim()
-      return /^(?:请|麻烦|在|仓库|开|创建|发起|提交|交付要求|please\b|open\b|create\b|raise\b|make\b)/iu.test(clause)
+      return /^(?:请|麻烦|在|仓库|把|将|做完后|完成后|开|创建|发起|提交|交付要求|please\b|open\b|create\b|raise\b|make\b)/iu.test(clause)
         && !/不要|禁止|不允许|\b(?:not|never)\b/iu.test(clause) && draftAction.test(clause)
     })
   })
@@ -89,5 +89,6 @@ export function deliveryInstruction(text: string): string {
     }
     start = end.index + end[0].length
   }
-  return hasTask ? text.slice(start).trimStart() : text
+  if (!hasTask) return text
+  return text.slice(start).trimStart().replace(/^(?:做完后|完成后)(?=(?:请)?(?:把|将)(?:本次|这次|本工单)(?:的)?(?:改动|修改|变更|提交)(?:开成|开为))/u, '')
 }

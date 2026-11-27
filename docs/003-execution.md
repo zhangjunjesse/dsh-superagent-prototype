@@ -89,6 +89,8 @@ For development in the ticket's local checkout, the worker prepares the project 
 
 Before a push or draft creation can reach GitHub, the group records the connection owner, original order and fixed versions. If the response is lost, the group can ask the same management department to read GitHub again. The task details show the latest observation and preserve the last verified result during a connection failure. An interrupted or stopped order can report a branch that was pushed, a draft that was opened or a version conflict in its original conversation. Resuming a write requires a current assignment and the original order's current authorization.
 
+Local draft receipts include a bounded list of changes from the committed tree. A reviewer can compare the filenames, object IDs and small text files with the user's request. If further verification is needed, an assigned worker can inspect a changed file at the draft's original commit through the connection owner. The group records who checked the file and keeps the original development delivery on the same order.
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

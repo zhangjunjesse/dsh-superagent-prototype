@@ -404,6 +404,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/github-draft-local.ts` | Prepares a ticket's working checkout, records the commits its worker creates and exports the frozen candidate's objects |
 | `src/process-runtime/github-draft-push.ts` | Prepares the repository objects for development and verifies the received commit history and source branch before pushing through the management connection |
 | `src/process-runtime/github-draft-history.ts` | Records an in-flight delivery on the original group order and reconciles the management connection's observations with its conversation |
+| `src/process-runtime/github-draft-file.ts` | Reads a changed file at the issued draft's fixed commit and verifies its Git blob through the original management connection |
 | `src/process-runtime/parent-repository.ts`, `parent-repository-objects.ts` | Reads the selected version of the parent repository for an authorized ticket through bounded Git object access |
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
 | `src/process-runtime/artifact-contract.ts` | Producer, assignment, digest and chunk bounds for versioned handoff files |
@@ -488,6 +489,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/github-draft-owner.spec.ts` | Connection owner identity, remote branch observations, draft creation and recovery after an uncertain write |
 | `tests/github-draft-local.spec.ts`, `github-draft-push.spec.ts` | Commit ownership, dirty checkout preservation, exact Git object transfer, conditional source pushes and recovery |
 | `tests/github-draft-history.spec.ts`, `github-draft-history-tracker.spec.ts` | Read-only observations after a lost response, durable group registration, original conversation updates and retry scheduling |
+| `tests/github-draft-file.spec.ts` | Reads changed files through the original draft connection, including text, binary objects, size bounds and connection identity |
 | `tests/process-local-draft-recovery.spec.ts` | Three-department recovery after a source branch is pushed and the draft has yet to be opened |
 | `tests/panel-parent-repository.spec.tsx`, `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
 | `tests/process-department-waits.spec.ts` | Waiting before execution or after partial delivery, matching a newly ready direct department and resuming the same ticket |
