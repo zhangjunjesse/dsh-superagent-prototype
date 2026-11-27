@@ -28,11 +28,14 @@ const noMergeOrRelease = /^(?:(?:不要|不得|不允许|禁止|不)(?:合并|�
 const connective = /^(?:[,，;；。、]|\s+|请(?:帮我|你)?|麻烦(?:帮我|你)?|please\b|(?:交付(?:要求|方式)?|delivery(?:\s+(?:instructions?|requirement))?)\s*[:：]|(?:把|将|为)(?:本次|这次|本工单|这个工单)(?:的)?(?:修改|改动|变更|提交)|for\s+(?:this|the)\s+(?:change|ticket)\b|并且|并|但是|但|且|也|最后|然后|(?:and|but|then)\b)/iu
 const unquote = (value: string) => value.replace(/^\x60(.*)\x60$/u, '$1')
 
-/** Only connective words and explicit scope fields can precede the imperative. */
+// Courtesy phrases can identify a requested outcome even when the complete wording still needs clarification.
+const courtesy = /^(?:帮我|替我|帮忙|烦请|顺便|也请|(?:also|kindly)\b)\s*/iu
+
+/** Only recognized request modifiers and explicit scope fields can precede the imperative. */
 function startsDraft(clause: string): boolean {
   while (clause) {
     if (action.test(clause)) return true
-    const prefix = connective.exec(clause) ?? fieldNames.map(name => scopeFields[name].exec(clause)).find(Boolean)
+    const prefix = connective.exec(clause) ?? courtesy.exec(clause) ?? fieldNames.map(name => scopeFields[name].exec(clause)).find(Boolean)
     if (!prefix) break
     clause = clause.slice(prefix[0].length)
   }

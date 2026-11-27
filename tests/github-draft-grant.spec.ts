@@ -182,6 +182,15 @@ it('rechecks the original words of a historical unverified draft requirement bef
   expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow()
 })
 
+it.each([
+  '请在 acme/widgets 从 feature/login 到 main 帮我开一个草稿 PR。',
+  'Please also open a draft PR in acme/widgets from feature/login to main.',
+])('retains an explicit draft endpoint with a courtesy phrase in the delivery instruction: %s', async text => {
+  const h = fixture(), work = await h.open(text)
+  expect(() => h.gateway.service.draftGrant(work.ticketId)).toThrow()
+  expect(() => h.gateway.service.draftRequirement(work.ticketId)).toThrow(/核实/)
+})
+
 it.each(['请管理部派研发部', '请让研发管理部安排研发部'])('keeps a draft endpoint when the user delegates through management: %s', async route => {
   const h = fixture(), order = route + '修复登录按钮。' + exampleDraft + '。'
   const work = await h.open(order)
