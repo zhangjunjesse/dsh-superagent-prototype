@@ -699,7 +699,7 @@ export class JarvisRuntime {
     const binding = this.store.sessionBinding();
     for (const field of ['selectedWorkRef', 'selectedQuestionId']) if (!old && input[field] !== undefined &&
       (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 200)) throw new UserError('任务回复关联不正确');
-    const promptSnapshot = this.promptSettings.snapshot('user');
+    const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
       assistant: '', status: 'streaming', error: '', createdAt: old?.createdAt || new Date().toISOString(), attempt: (old?.attempt || 0) + 1,
       ...(input.submissionId ? { submissionId: input.submissionId } : {}),
@@ -754,7 +754,7 @@ export class JarvisRuntime {
       operationSignal.throwIfAborted();
       this.assertLease(lease);
       timer = setTimeout(() => { timedOut = true; cancel(); }, Number(config.timeout) * 1000);
-      await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: [{ type: 'text', text: old ? `继续完成上次未完成的回复，先检查已有结果，避免重复已成功的操作。原请求：${text}` : text }], mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
+      await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: [{ type: 'text', text }], mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
       accepted = true;
       await agent.whenIdle();
       await this.ctx.sessionPersistence.flush();

@@ -7,7 +7,7 @@ import { Store } from '../store.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
-import { GatewayLedger } from '../../lib/jarvis-gateway.js';
+import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
 import { createHash } from 'node:crypto';
 
 function harness(t, options = {}) {
@@ -154,6 +154,47 @@ test('high-level tools use only the current persisted human turn and retain dura
   assert.equal(submissions.length, 1);
   h.runtime.saveTool({ revision: h.runtime.policy.revision, name: 'jarvis_work_submit', allowed: false });
   assert.equal((await submit.execute({ operation: 'new' }, {})).status, 'denied');
+});
+
+for (const alreadyQueued of [false, true]) test(`regenerating a selected task interrupted ${alreadyQueued ? 'after' : 'before'} enqueue leaves one original append`, async t => {
+  const h = harness(t);
+  const identity = { deploymentId: 'fixture', principalId: 'fixture-user' };
+  const ledger = new GatewayLedger(join(h.directory, 'gateway.sqlite'), identity);
+  h.cleanup(() => ledger.close());
+  const ticket = { id: 'existing-ticket', decisionId: 'existing-decision', assignments: [] };
+  const service = new GatewayService(ledger, { available: () => true, ticket: id => id === ticket.id ? ticket : undefined, related: () => [] }, identity);
+  h.setService(service);
+  await h.runtime.ready();
+  const binding = h.runtime.store.sessionBinding();
+  const seed = service.submit({ operation: 'new', request: { quote: '创建任务', summary: '创建任务' } }, {
+    source: 'user', userMessageId: 'previous-user', conversationId: binding.conversationId, text: '创建任务', at: new Date().toISOString() });
+  const command = ledger.command(seed.commandId).command;
+  ledger.settle(command.id, { commandId: command.id, payloadHash: command.hash, outcome: 'applied', ticketId: ticket.id });
+  const request = { id: 'daily-selected-retry', text: '请核对已有交付。', selectedWorkRef: seed.workRef };
+  const receipts = [];
+  let attempt = 0;
+  h.setResponder(async ({ tools, input, signal }) => {
+    attempt++;
+    if (attempt === 1 && !alreadyQueued) throw new Error('reply interrupted before enqueue');
+    const work = await tools.get('jarvis_work_query').execute({ operation: 'get', workRef: seed.workRef }, { signal });
+    const receipt = await tools.get('jarvis_work_submit').execute({ operation: 'append', targetToken: work.targetToken,
+      request: { quote: input.content[0].text, summary: '核对已有交付' } }, { signal });
+    receipts.push(receipt);
+    if (attempt === 1) throw new Error('reply interrupted after enqueue');
+    return '已收到';
+  });
+  const chat = input => h.runtime.chat(input, () => {}, new AbortController().signal);
+  await chat(request);
+  assert.equal(h.runtime.store.turn(request.id).status, 'failed');
+  await chat({ id: request.id, retry: true });
+  assert.deepEqual(receipts.map(r => r.status), alreadyQueued ? ['queued', 'replayed'] : ['queued']);
+  assert.equal(receipts.at(-1).commandId, receipts[0].commandId);
+  const stored = ledger.command(receipts[0].commandId).command;
+  assert.equal(stored.quote, request.text);
+  assert.equal(stored.origin.selectedWorkRef, seed.workRef);
+  assert.equal(stored.origin.userMessageId, request.id);
+  assert.deepEqual(ledger.claim(Date.now() + 1000).map(row => row.command.id), [stored.id]);
+  assert.equal(h.runtime.store.turn(request.id).gatewayReceipts[0].commandId, stored.id);
 });
 
 test('daily native conversation awaits organization task RPC and retains its authoritative receipt', async t => {
