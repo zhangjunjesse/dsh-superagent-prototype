@@ -1,0 +1,400 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, expect, it, vi } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { Engine, type Policy } from '../src/core/index.ts'
+import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
+import type { DelegationEnvelope } from '../src/process-runtime/delegation-contract.ts'
+import { InboundDelegations } from '../src/process-runtime/delegation-ingress.ts'
+import { createProcessRuntime, type ProcessHost, type ProcessRun, type ProcessRunResult, type ProcessRuntime, type ProcessRuntimeOptions } from '../src/process-runtime/runtime.ts'
+import { controlledNative, routeOriginal } from './fixtures/native-ports.ts'
+
+const roots: string[] = [], owners: ProcessRuntime[] = []
+afterEach(async () => {
+  vi.restoreAllMocks()
+  await Promise.all(owners.splice(0).map(owner => owner.close()))
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+
+const envelope: DelegationEnvelope = { sourceInstanceId: 'parent', request: {
+  targetInstanceId: 'child', delegationId: 'bound-delegation', parentTicketId: 'original-ticket',
+  parentAssignmentId: 'original-assignment', parentDecisionId: 'original-decision', operation: 'submit',
+  commandId: 'original-submit', text: 'Read the original bounded file.', tools: ['read', 'write'], path: ['parent'],
+} }
+const summary = 'Read only the bounded file and report its heading.'
+const toolCall = { sessionId: 'native-session', turn: 2, callId: 'save-1' }
+function deadline(request: ProcessRun, kind: 'prepared' | 'empty'): ProcessRunResult {
+  const { sessionKey, requestId } = request, { sessionId, turn, callId } = toolCall
+  const turnBinding = { sessionKey, requestId, sessionId, turn }
+  return { status: 'failed', text: '', error: 'DSH request deadline exceeded', preparationDeadline: kind === 'empty'
+    ? { kind, ...turnBinding } : { kind, ...turnBinding, callId, summary } }
+}
+function save(owner: ProcessRuntime, request: ProcessRun, text = summary, call = toolCall) {
+  return owner.tool({ ...request, name: 'delegation_prepare', args: { summary: text }, preparationCall: call })
+}
+const wait = (check: () => unknown) => vi.waitFor(check, { timeout: 3500, interval: 25 })
+function fixture(run: (request: ProcessRun, owner: ProcessRuntime) => Promise<ProcessRunResult>, ports: Pick<ProcessHost, 'preparationReceipt'> = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'delegation-preparation-')); roots.push(directory)
+  const workspace = join(directory, 'workspace'); mkdirSync(workspace)
+  const requests: ProcessRun[] = [], scopes: string[][] = [], cancelled: Parameters<ProcessHost['cancel']>[0][] = []
+  const open = (options: Omit<ProcessRuntimeOptions, 'native'> = {}, allowedParents = ['parent']) => {
+    const native = controlledNative(async turn => {
+      if (!turn.text.startsWith('{')) return
+      if (turn.policy.role === 'orchestrator') await routeOriginal(turn, 'Read bounded file')
+      else {
+        scopes.push(turn.policy.allowedTools)
+        await turn.tool('orchestrator_report', { state: 'blocked', summary: 'Waiting for the bounded file.' })
+      }
+    })
+    const owner: ProcessRuntime = createProcessRuntime({ instanceId: 'child', organizationName: 'Child', brainName: 'Child',
+      stateDir: join(directory, 'state'), workspace, model: { provider: 'fixture', model: 'test' }, maxWorkers: 1,
+      allowedParents, workerTools: ['read', 'write'] }, {
+      ...ports, run: async request => { requests.push(request); return run(request, owner) },
+      cancel: async input => { cancelled.push(input); return { cancelled: true } },
+    }, { ...options, native: native.native })
+    owners.push(owner)
+    return owner
+  }
+  return { owner: open(), open, requests, scopes, cancelled, directory }
+}
+function database<T>(directory: string, read: (db: DatabaseSync) => T, readOnly = true): T {
+  const db = new DatabaseSync(join(directory, 'state', 'orchestrator.sqlite'), { readOnly })
+  try { return read(db) } finally { db.close() }
+}
+const inboundKey = 'process-delegation:in:' + envelope.request.delegationId
+function waitingForRetry(directory: string) {
+  return wait(() => expect(database(directory, db => db.prepare("SELECT json_extract(value,'$.preparation.retryAt') AS due FROM kv WHERE key=?").get(inboundKey)?.due)).toEqual(expect.any(Number)))
+}
+function timeOffset() {
+  const clock = Date.now.bind(Date)
+  let offset = 0
+  vi.spyOn(Date, 'now').mockImplementation(() => clock() + offset)
+  return (ms: number) => { offset += ms }
+}
+
+it('admits one original child ticket after a proven prepared deadline, duplicate submit and owner restart', async () => {
+  const h = fixture(async (request, owner) => {
+    expect(await save(owner, request)).toEqual({ prepared: true })
+    return deadline(request, 'prepared')
+  })
+  await Promise.all([h.owner.delegation(envelope), h.owner.delegation(envelope)])
+  await wait(async () => expect((await h.owner.state()).tickets).toHaveLength(1))
+  const snapshot = await h.owner.delegation(envelope)
+  expect(snapshot.ticketId).toBeTruthy()
+  expect(snapshot.receipts[envelope.request.commandId]).toBe('applied')
+  await h.owner.close()
+  const reopened = h.open()
+  expect((await reopened.delegation(envelope)).ticketId).toBe(snapshot.ticketId)
+  expect((await reopened.state()).tickets).toHaveLength(1)
+  expect(h.requests).toHaveLength(1)
+})
+
+it('rejects mismatched tool evidence, stale successes, generic timeouts and cancellation even when a summary exists', async () => {
+  const fields = ['sessionKey', 'requestId', 'sessionId', 'turn', 'callId', 'summary', 'no-call-id', 'no-save',
+    'empty-after-save', 'earlier-save', 'ordinary-timeout', 'cancelled', 'unsettled IPC'] as const
+  const h = fixture(async (request, owner) => {
+    const scenario = request.text
+    if (scenario === 'unsettled IPC') throw new Error('Pending Session RPC result is unknown')
+    if (scenario === 'no-call-id') await owner.tool({ ...request, name: 'delegation_prepare', args: { summary } })
+    else if (scenario !== 'no-save') await save(owner, request)
+    if (scenario === 'earlier-save') await save(owner, request, summary, { ...toolCall, callId: 'save-2' })
+    const result = deadline(request, scenario === 'empty-after-save' ? 'empty' : 'prepared')
+    if (scenario === 'ordinary-timeout') return { status: 'failed', text: '', error: result.error }
+    if (scenario === 'cancelled') return { ...result, status: 'cancelled' }
+    if (fields.slice(0, 6).some(field => field === scenario))
+      Object.assign(result.preparationDeadline!, { [scenario]: scenario === 'turn' ? 3 : 'a different value' })
+    return result
+  })
+  for (const scenario of fields) await h.owner.delegation({ sourceInstanceId: 'parent',
+    request: { ...envelope.request, delegationId: scenario, commandId: 'submit-' + scenario, text: scenario } })
+  await wait(async () => expect((await h.owner.state()).delegations.incoming.filter(row => row.status === 'failed')).toHaveLength(fields.length))
+  expect((await h.owner.state()).tickets).toHaveLength(0)
+  expect(h.requests).toHaveLength(fields.length)
+})
+
+it('resumes a durably scheduled empty preparation in a fresh session on the same command', async () => {
+  const advance = timeOffset()
+  let calls = 0
+  const h = fixture(async (request, owner) => {
+    if (++calls === 1) return deadline(request, 'empty')
+    await save(owner, request); return deadline(request, 'prepared')
+  })
+  await h.owner.delegation(envelope); await waitingForRetry(h.directory)
+  await h.owner.close()
+  const reopened = h.open()
+  const pending = await reopened.delegation(envelope)
+  expect(pending).toMatchObject({ status: 'pending', receipts: { 'original-submit': 'pending' } })
+  expect(h.requests).toHaveLength(1)
+  advance(1100)
+  await wait(async () => expect((await reopened.state()).tickets).toHaveLength(1))
+  expect((await reopened.delegation(envelope)).receipts).toEqual({ 'original-submit': 'applied' })
+  expect(h.requests).toHaveLength(2)
+  expect(h.requests[1]!.sessionKey).not.toBe(h.requests[0]!.sessionKey)
+  expect(h.requests[1]!.requestId).not.toBe(h.requests[0]!.requestId)
+  expect(h.requests.map(request => request.text)).toEqual([envelope.request.text, envelope.request.text])
+})
+
+it.each(['attempts', 'remaining window'] as const)('exhausts %s across owner restarts without starting another model turn', async limit => {
+  const advance = timeOffset()
+  const h = fixture(async request => deadline(request, 'empty'))
+  await h.owner.delegation(envelope); await waitingForRetry(h.directory)
+  await h.owner.close(); const reopened = h.open()
+  if (limit === 'attempts') {
+    advance(1100); await wait(() => expect(h.requests).toHaveLength(2)); await waitingForRetry(h.directory)
+    advance(2100)
+  } else advance(201_000)
+  await wait(async () => expect((await reopened.delegation(envelope)).status).toBe('failed'))
+  await reopened.close(); advance(301_000)
+  const ended = h.open()
+  expect((await ended.delegation(envelope)).status).toBe('failed')
+  expect((await ended.state()).tickets).toHaveLength(0)
+  expect(h.requests).toHaveLength(limit === 'attempts' ? 3 : 1)
+  expect(new Set(h.requests.map(request => request.sessionKey)).size).toBe(h.requests.length)
+})
+
+it.each(['parent', 'maintenance'] as const)('delivers a %s stop to the exact retried session and fences its late prepared result', async source => {
+  const advance = timeOffset(), release = Promise.withResolvers<void>(), saved = Promise.withResolvers<void>()
+  let calls = 0
+  const h = fixture(async (request, owner) => {
+    if (++calls === 1) return deadline(request, 'empty')
+    await save(owner, request); saved.resolve(); await release.promise
+    return deadline(request, 'prepared')
+  })
+  try {
+    await h.owner.delegation(envelope); await waitingForRetry(h.directory); advance(1100); await saved.promise
+    await expect(save(h.owner, h.requests[0]!)).rejects.toThrow('active session invocation')
+    let stopping: Promise<unknown>
+    if (source === 'parent') stopping = h.owner.lifecycleDelegation({ ...envelope,
+      request: { ...envelope.request, operation: 'stop', commandId: 'stop-original', text: 'Stop the original assignment.' } })
+    else {
+      await h.owner.capabilitiesHold({ held: true, operationId: 'confirmed' })
+      const frozen = await h.owner.capabilitiesFreeze({ operationId: 'confirmed' })
+      stopping = h.owner.capabilitiesStop({ operationId: 'confirmed', fingerprint: frozen.fingerprint })
+    }
+    const { sessionKey, requestId } = h.requests[1]!
+    await wait(() => expect(h.cancelled).toContainEqual({ sessionKey, requestId }))
+    release.resolve(); await stopping
+    await wait(async () => expect((await h.owner.delegation(envelope)).status).toBe('stopped'))
+    expect((await h.owner.state()).tickets).toHaveLength(0)
+    expect(h.requests).toHaveLength(2)
+  } finally { release.resolve() }
+})
+
+it.each([{ remaining: [] }, { remaining: ['read'] }])('rechecks the permanently narrowed grant $remaining after frozen preparation and owner restart', async ({ remaining }) => {
+  const saved = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const h = fixture(async (request, owner) => {
+    await save(owner, request); saved.resolve(); await release.promise
+    return deadline(request, 'prepared')
+  })
+  try {
+    await h.owner.delegation(envelope); await saved.promise
+    await h.owner.capabilitiesHold({ held: true, operationId: 'narrow' })
+    await h.owner.capabilitiesFreeze({ operationId: 'narrow' }); release.resolve()
+    await wait(async () => expect((await h.owner.state()).active).toHaveLength(0))
+    expect((await h.owner.state()).tickets).toHaveLength(0)
+    await h.owner.close()
+    const management = h.open({ managementOnly: true })
+    for (const tools of [remaining, ['read', 'write']]) {
+      await management.capabilitiesConfigure({ operationId: 'narrow', workerTools: ['read', 'write'], workerSkills: [],
+        delegationTargets: [], delegationLimits: [{ sourceInstanceId: 'parent', tools }] })
+    }
+    await management.capabilitiesHold({ held: false, operationId: 'narrow' }); await management.close()
+    const resumed = h.open()
+    if (remaining.length) {
+      await wait(() => expect(h.scopes).toHaveLength(1))
+      expect(h.scopes[0]).toContain('read'); expect(h.scopes[0]).not.toContain('write')
+      expect((await resumed.state()).tickets).toHaveLength(1)
+    } else {
+      await wait(async () => expect((await resumed.delegation(envelope)).status).toBe('failed'))
+      expect((await resumed.state()).tickets).toHaveLength(0)
+    }
+    expect(h.requests).toHaveLength(1)
+  } finally { release.resolve() }
+})
+
+it.each(['stop', 'revoke'] as const)('refuses a late Router decision after %s on the actual queued preparation trigger', async fence => {
+  const directory = mkdtempSync(join(tmpdir(), 'delegation-preparation-')); roots.push(directory)
+  const store = new Store(join(directory, 'core.sqlite'))
+  const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60000, gate: () => ({ admissible: false, reason: 'not_human' }),
+    revalidate: () => true, admitsInferred: () => false }
+  const worker = vi.fn()
+  let ingress: InboundDelegations
+  const engine = new Engine({ repo: store, policy: () => policy, scope: { scope: () => ({ listened: true, observed: false }) },
+    assessor: { request: vi.fn() }, outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined },
+    executor: { start: worker, deliver: vi.fn(), stop: vi.fn() },
+    delegation: { authorize: trigger => ingress.authorize(trigger), revalidate: mandate => ingress.revalidate(mandate) } })
+  ingress = new InboundDelegations({ instanceId: 'child', workerTools: ['read', 'write'], allowedParents: ['parent'] }, store, engine, {
+    prepare: async (id, text, invocation) => {
+      ingress.prepare(id, summary, invocation, toolCall)
+      return deadline({ ...invocation, text, role: 'jarvis', systemPrompt: '' }, 'prepared')
+    }, cancel: async () => ({ cancelled: true }),
+  })
+  try {
+    await ingress.receive(envelope); ingress.tick(); await ingress.idle(envelope.request.delegationId)
+    const trigger = store.triggers.byCommand('delegation', envelope.request.commandId)!
+    engine.evaluateDue()
+    const candidate = engine.candidate(trigger.id)!
+    expect(candidate.triggers.map(item => item.id)).toEqual([trigger.id])
+    if (fence === 'stop') await ingress.receiveLifecycle({ ...envelope, request: { ...envelope.request,
+      operation: 'stop', commandId: 'stop-original', text: 'Stop this assignment before a worker starts.' } })
+    else ingress.configureCapabilityLimits([{ sourceInstanceId: 'parent', tools: [] }], ['read', 'write'])
+    const accept = () => engine.decide(trigger.id, { evalId: candidate.evalId, kind: 'accept',
+      title: 'Read', scope: 'Read the file', reason: 'Received the original candidate.' })
+    if (fence === 'stop') expect(accept()).toMatchObject({ kind: 'ignore' })
+    else expect(accept).toThrow()
+    expect(engine.commandReceipt(trigger.id)?.consumption?.outcome).toBe(fence === 'stop' ? 'ignored' : 'denied')
+    expect(store.tickets.list()).toHaveLength(0); expect(worker).not.toHaveBeenCalled()
+  } finally { await ingress.close(); store.close() }
+})
+
+it.each(['settled request', 'host-only receipt', 'stop during recovery', 'repeat disconnect', 'close during recovery', 'unknown request',
+  'only legacy summary', 'changed summary', 'changed command', 'removed parent', 'previously failed'] as const)(
+  'recovers the exact durable checkpoint with %s', async mode => {
+    const saved = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+    const inspecting = Promise.withResolvers<void>(), finishRead = Promise.withResolvers<void>()
+    let requestsChecked = 0
+    const h = fixture(async (request, owner) => {
+      await save(owner, request); saved.resolve(); await release.promise
+      return deadline(request, 'prepared')
+    }, { preparationReceipt: async input => {
+      requestsChecked++
+      const request = h.requests[0]!
+      expect(input).toEqual({ sessionKey: request.sessionKey, requestId: request.requestId,
+        requestHash: fingerprint([request.role, request.text, request.systemPrompt]) })
+      if (requestsChecked === 1 && ['stop during recovery', 'repeat disconnect', 'close during recovery'].includes(mode)) {
+        inspecting.resolve(); await finishRead.promise
+      }
+      return mode === 'unknown request' ? null : deadline(request, 'prepared').preparationDeadline!
+    },
+    })
+    try {
+      await h.owner.delegation(envelope); await saved.promise
+      await h.owner.capabilitiesHold({ held: true, operationId: 'checkpoint' })
+      await h.owner.capabilitiesFreeze({ operationId: 'checkpoint' })
+      // These are the real durable records between the tool response and return of the model turn.
+      const checkpoint = database(h.directory, db => ({
+        incoming: String(db.prepare('SELECT value FROM kv WHERE key=?').get(inboundKey)!.value),
+        request: db.prepare("SELECT key,value FROM kv WHERE key LIKE 'process-runtime:request:%'").get()!,
+      }))
+      release.resolve(); await wait(async () => expect((await h.owner.state()).active).toHaveLength(0))
+      await h.owner.close()
+      database(h.directory, db => {
+        const update = db.prepare('UPDATE kv SET value=? WHERE key=?')
+        if (['unknown request', 'host-only receipt', 'stop during recovery', 'repeat disconnect', 'close during recovery'].includes(mode))
+          update.run(checkpoint.request.value!, checkpoint.request.key!)
+        // Restore the incoming record just before its business completion write, or its identified historical variant.
+        const row = JSON.parse(checkpoint.incoming)
+        if (mode === 'only legacy summary') delete row.preparation
+        if (mode === 'changed summary') row.summary = 'A different persisted summary'
+        if (mode === 'changed command') row.commands[envelope.request.commandId].request.parentDecisionId = 'different-decision'
+        if (mode === 'previously failed') row.phase = 'failed'
+        update.run(JSON.stringify(row), inboundKey)
+      }, false)
+      const resumed = h.open({}, mode === 'removed parent' ? ['another-parent'] : ['parent'])
+      await resumed.capabilitiesHold({ held: false, operationId: 'checkpoint' })
+      if (mode === 'repeat disconnect' || mode === 'close during recovery') {
+        await inspecting.promise
+        const finished = mode === 'repeat disconnect' ? resumed.hostDisconnected() : resumed.close()
+        finishRead.resolve(); await finished
+        const finalOwner = h.open()
+        if (mode === 'repeat disconnect') {
+          await wait(async () => expect((await finalOwner.state()).tickets).toHaveLength(1))
+          expect((await finalOwner.delegation(envelope)).receipts).toEqual({ 'original-submit': 'applied' })
+        } else {
+          expect((await finalOwner.delegation(envelope)).status).toBe('failed')
+          expect((await finalOwner.state()).tickets).toHaveLength(0)
+        }
+      } else if (mode === 'stop during recovery') {
+        await inspecting.promise
+        const stopped = resumed.lifecycleDelegation({ ...envelope, request: { ...envelope.request,
+          operation: 'stop', commandId: 'stop-before-receipt', text: 'Stop before receipt lookup completes.' } })
+        await wait(() => expect(h.cancelled).toHaveLength(1))
+        finishRead.resolve()
+        expect(await stopped).toMatchObject({ status: 'stopped', executionStopped: true })
+        expect((await resumed.state()).tickets).toHaveLength(0)
+      } else if (mode === 'settled request' || mode === 'host-only receipt') {
+        await wait(async () => expect((await resumed.state()).tickets).toHaveLength(1))
+        expect((await resumed.delegation(envelope)).receipts).toEqual({ 'original-submit': 'applied' })
+      } else {
+        await wait(async () => expect((await resumed.state()).delegations.incoming[0]?.status).toBe('failed'))
+        expect((await resumed.state()).tickets).toHaveLength(0)
+      }
+      expect(h.requests).toHaveLength(1)
+      const reads = ['unknown request', 'host-only receipt', 'stop during recovery', 'close during recovery'].includes(mode) ? 1 : 0
+      expect(requestsChecked).toBe(mode === 'repeat disconnect' ? 2 : reads)
+    } finally { release.resolve(); finishRead.resolve() }
+  })
+
+it.each(['prepared', 'empty', 'absent', 'mismatched', 'unreachable', 'stopped', 'ordinary failure'] as const)(
+  'reads only a settled original host receipt after a lost response (%s)', async mode => {
+    const inspecting = Promise.withResolvers<void>(), finishRead = Promise.withResolvers<void>(), advance = timeOffset()
+    let reads = 0, calls = 0
+    const h = fixture(async (request, owner) => {
+      if (++calls > 1) { await save(owner, request); return { status: 'complete', text: 'Saved during the next authorized preparation.' } }
+      if (mode !== 'empty') await save(owner, request)
+      if (mode === 'ordinary failure') return { status: 'failed', text: '', error: 'The host confirmed a provider failure' }
+      throw new Error('Session response IPC disconnected')
+    }, { preparationReceipt: async input => {
+      reads++; inspecting.resolve()
+      if (mode === 'stopped') await finishRead.promise
+      if (mode === 'unreachable') throw new Error('Receipt IPC disconnected')
+      const request = h.requests[0]!
+      expect(input).toEqual({ sessionKey: request.sessionKey, requestId: request.requestId,
+        requestHash: fingerprint([request.role, request.text, request.systemPrompt]) })
+      if (mode === 'absent') return null
+      const proof = deadline(request, mode === 'empty' ? 'empty' : 'prepared').preparationDeadline!
+      return mode === 'mismatched' ? { ...proof, requestId: 'different-request' } : proof
+    } })
+    try {
+      await h.owner.delegation(envelope)
+      if (mode === 'stopped') {
+        await inspecting.promise
+        await expect(save(h.owner, h.requests[0]!)).rejects.toThrow('active session invocation')
+        const stopping = h.owner.lifecycleDelegation({ ...envelope, request: { ...envelope.request, operation: 'stop',
+          commandId: 'stop-during-lookup', text: 'Stop the original task before the receipt returns.' } })
+        await wait(() => expect(h.cancelled).toHaveLength(1))
+        finishRead.resolve(); expect(await stopping).toMatchObject({ status: 'stopped', executionStopped: true })
+      } else if (mode === 'prepared' || mode === 'empty') {
+        if (mode === 'empty') { await waitingForRetry(h.directory); advance(1100) }
+        await wait(async () => expect((await h.owner.state()).tickets).toHaveLength(1))
+        expect((await h.owner.delegation(envelope)).receipts).toEqual({ 'original-submit': 'applied' })
+      } else {
+        await wait(async () => expect((await h.owner.delegation(envelope)).status).toBe('failed'))
+      }
+      expect((await h.owner.state()).tickets).toHaveLength(mode === 'prepared' || mode === 'empty' ? 1 : 0)
+      expect(calls).toBe(mode === 'empty' ? 2 : 1); expect(reads).toBe(mode === 'ordinary failure' ? 0 : 1)
+    } finally { finishRead.resolve() }
+  })
+
+it.each(['host disconnected', 'administrative close', 'parent stopped', 'lifecycle draining'] as const)(
+  'handles an unacknowledged saved tool on %s without treating an intentional stop as a lost response', async mode => {
+    const toolSaved = Promise.withResolvers<void>(), lostReply = Promise.withResolvers<void>()
+    let reads = 0
+    const h = fixture(async (request, owner) => {
+      await save(owner, request); toolSaved.resolve(); await lostReply.promise
+      throw new Error('Original host response disconnected')
+    }, { preparationReceipt: async () => {
+      reads++
+      return deadline(h.requests[0]!, 'prepared').preparationDeadline!
+    } })
+    try {
+      await h.owner.delegation(envelope); await toolSaved.promise
+      if (mode === 'parent stopped') await h.owner.delegation({ ...envelope, request: { ...envelope.request,
+        operation: 'stop', commandId: 'parent-stopped', text: 'Stop this exact task.' } })
+      if (mode === 'lifecycle draining') await h.owner.drainDelegations()
+      const closing = mode === 'administrative close' ? h.owner.close() : h.owner.hostDisconnected()
+      lostReply.resolve(); await closing
+      expect(reads).toBe(0)
+      const restarted = h.open()
+      if (mode === 'host disconnected') {
+        await wait(async () => expect((await restarted.state()).tickets).toHaveLength(1))
+        expect((await restarted.delegation(envelope)).receipts).toEqual({ 'original-submit': 'applied' })
+      } else {
+        await wait(async () => expect((await restarted.delegation(envelope)).status).toBe(mode === 'parent stopped' ? 'stopped' : 'failed'))
+        expect((await restarted.state()).tickets).toHaveLength(0)
+      }
+      expect(reads).toBe(mode === 'host disconnected' ? 1 : 0); expect(h.requests).toHaveLength(1)
+    } finally { lostReply.resolve() }
+  })

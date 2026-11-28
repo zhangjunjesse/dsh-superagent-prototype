@@ -4,14 +4,21 @@ import type { Store } from '../app/store.ts'
 import { z } from 'zod'
 import { family, record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DELEGATION_CONTEXT_PAGE_CHARS, DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
+import { DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema } from '../sources/delegation-context.ts'
+import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PROCESS_RUN_TIMEOUT_MS,
+  preparationInvocation, preparationText, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
+import type { ProcessRunResult } from './runtime.ts'
 
 interface Command { request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
+interface PreparationAttempt {
+  number: number; deadlineAt: number; bindingHash: string; retryAt?: number
+  saved?: { summaryHash: string; call?: PreparationCall }
+}
 interface Incoming {
   source: string; request: DelegationRequest; phase: 'queued' | 'preparing' | 'routed' | 'failed' | 'stopped';
-  summary?: string; prepared?: boolean; error?: string; commands: Record<string, Command>;
+  summary?: string; prepared?: boolean; preparation?: PreparationAttempt; error?: string; commands: Record<string, Command>;
 }
 const incoming = family<Incoming, [string]>('process-delegation:in:')
 const commandIndex = family<string, [string]>('process-delegation:trigger:')
@@ -26,15 +33,20 @@ const sameParent = (a: DelegationRequest, b: DelegationRequest) => a.delegationI
   && fingerprint(a.lineage ?? []) === fingerprint(b.lineage ?? [])
   && fingerprint(a.taskContext ?? null) === fingerprint(b.taskContext ?? null)
 type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[] }
-type Preparation = { status: 'complete' | 'failed' | 'cancelled'; text: string; error?: string }
+/** Only a receipt read may reconcile an interrupted invocation. */
+export interface PreparationHost {
+  prepare(id: string, text: string, invocation: PreparationInvocation): Promise<ProcessRunResult>
+  settled?(id: string, invocation: PreparationInvocation): Promise<ProcessRunResult | undefined>
+  cancel(sessionKey: string, requestId: string): Promise<unknown>
+}
+const retryFits = (start: number, deadlineAt: number) => start + PROCESS_RUN_TIMEOUT_MS + PROCESS_CLOSE_TIMEOUT_MS <= deadlineAt
 
 /** Owns durable machine commands and task-specific preparation before core admission. */
 export class InboundDelegations {
   private readonly jobs = new Map<string, Promise<void>>()
   private closing = false
   constructor(private config: Config, private store: Store, private engine: Engine,
-    private callbacks: { prepare(id: string, text: string): Promise<Preparation>; cancel(sessionKey: string): Promise<unknown>;
-      admitted?(id: string): boolean; acceptNew?(): boolean }) {}
+    private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean }) {}
 
   private related(source: string, request: DelegationRequest): boolean {
     return source !== this.config.instanceId && !!this.config.allowedParents?.includes(source)
@@ -86,9 +98,10 @@ export class InboundDelegations {
   }
   authorize(trigger: Trigger): DelegationAuthority | undefined {
     const id = this.store.get(commandIndex(trigger.id)), row = id && this.store.get(incoming(id))
-    if (!row || !this.permitted(row.source, row.request, row)) return
+    if (!id || !row || !this.permitted(row.source, row.request, row)) return
     const saved = row.commands[trigger.dispatch?.commandId ?? '']?.trigger
-    if (saved && fingerprint(saved) === fingerprint(trigger)) return this.authority(row)
+    if (saved && fingerprint(saved) === fingerprint(trigger)
+      && (trigger.dispatch?.operation !== 'new' || row.phase === 'routed' && this.originalSubmit(id, row))) return this.authority(row)
   }
   revalidate(mandate: Mandate): boolean {
     if (mandate.basis.via !== 'delegation') return false
@@ -194,7 +207,8 @@ export class InboundDelegations {
         if (original && !this.engine.commandReceipt(original.id)?.consumption) this.engine.cancelAssessment(original.id, 'Parent stopped this delegation before execution')
         row.phase = 'stopped'; row.commands[request.commandId] = command
         this.store.set(incoming(request.delegationId), row)
-        await this.callbacks.cancel(`delegation:${request.delegationId}`)
+        const { sessionKey, requestId } = preparationInvocation(request.delegationId, row.preparation?.number ?? 1)
+        await this.callbacks.cancel(sessionKey, requestId)
       } else {
         if (!ticket) throw new Error('Delegation is awaiting admission; retry this same control command after querying')
         if (request.operation === 'answer' && !request.questionId) throw new Error('Answer requires the current child question identity')
@@ -244,56 +258,130 @@ export class InboundDelegations {
       this.engine.receive(trigger)
     })
   }
-  prepare(id: string, summary: string): void {
-    const row = this.store.get(incoming(id))
-    if (row?.phase !== 'preparing') throw new Error('Delegation preparation is no longer active')
+  private originalSubmit(id: string, row: Incoming): Command | undefined {
+    const r = row.request, command = row.commands[r.commandId]
+    if (r.delegationId !== id || r.operation !== 'submit' || !command || !this.related(row.source, r)
+      || command.hash !== fingerprint(r) || command.hash !== fingerprint(command.request)
+      || row.preparation && row.preparation.bindingHash !== fingerprint([row.source, command.hash])
+      || Object.values(row.commands).some(saved => saved.request.operation === 'stop') || !this.allowedTools(row).length) return
+    return command
+  }
+  private activePreparation(id: string, invocation: PreparationInvocation) {
+    const row = this.store.get(incoming(id)), attempt = row?.preparation
+    if (!this.closing && row?.phase === 'preparing' && !row.prepared && attempt && attempt.retryAt === undefined
+      && sameInvocation(preparationInvocation(id, attempt.number), invocation) && this.originalSubmit(id, row)) return { row, attempt }
+  }
+  /** Authorize only an observation of this original, still outstanding model request. */
+  canReadPreparationReceipt(id: string, invocation: PreparationInvocation): boolean {
+    return !!this.activePreparation(id, invocation)
+  }
+  prepare(id: string, summary: string, invocation: PreparationInvocation, call?: PreparationCall): void {
+    const active = this.activePreparation(id, invocation)
+    if (!active) throw new Error('Delegation preparation is no longer active or authorized')
+    const { row, attempt } = active
+    attempt.saved = { summaryHash: fingerprint(summary), ...(call && { call }) }
     row.summary = summary; this.store.set(incoming(id), row)
   }
-  preparationContext(id: string) {
-    const row = this.store.get(incoming(id))
-    if (row?.phase !== 'preparing' || !this.permitted(row.source, row.request, row)) throw new Error('Delegation preparation is no longer authorized')
+  preparationContext(id: string, invocation: PreparationInvocation) {
+    const row = this.activePreparation(id, invocation)?.row
+    if (!row) throw new Error('Delegation preparation is no longer authorized')
     if (!row.request.taskContext) throw new Error('This historical delegation has no original parent task material')
     return { ...row.request.taskContext, ancestors: row.request.lineage ?? [] }
+  }
+  private fail(id: string, row: Incoming, error: string) {
+    this.store.set(incoming(id), { ...row, phase: 'failed', error })
+  }
+  private admitPrepared(id: string) {
+    if (this.closing) return
+    this.store.atomic(() => {
+      const row = this.store.get(incoming(id))
+      if (row?.phase !== 'preparing' || !row.prepared) return
+      const command = this.originalSubmit(id, row)
+      if (!command || command.trigger || !row.summary?.trim()
+        || row.preparation && row.preparation.saved?.summaryHash !== fingerprint(row.summary))
+        return this.fail(id, row, 'The original preparation, parent binding or task permission is no longer valid')
+      if (this.callbacks.admitted?.(id) !== false) this.submit(row, command)
+    })
+  }
+  private finishAttempt(id: string, number: number, result: ProcessRunResult) {
+    const row = this.store.get(incoming(id)), attempt = row?.preparation
+    if (this.closing || row?.phase !== 'preparing' || row.prepared || !attempt || attempt.number !== number || attempt.retryAt !== undefined) return
+    if (!this.originalSubmit(id, row)) return this.fail(id, row, 'The original parent binding or task permission is no longer valid')
+    const saved = attempt.saved, hasSummary = !!row.summary && saved?.summaryHash === fingerprint(row.summary)
+    const parsed = result.status === 'failed' && PreparationDeadlineSchema.safeParse(result.preparationDeadline)
+    const proof = parsed && parsed.success && sameInvocation(preparationInvocation(id, number), parsed.data) ? parsed.data : undefined
+    if (hasSummary && (result.status === 'complete' || proof?.kind === 'prepared' && proof.summary === row.summary
+      && saved?.call?.sessionId === proof.sessionId && saved.call.turn === proof.turn && saved.call.callId === proof.callId)) {
+      row.prepared = true; this.store.set(incoming(id), row)
+      return true
+    }
+    if (proof?.kind === 'empty' && !saved && row.summary === undefined) {
+      const retryAt = Date.now() + number * 1000
+      if (number < MAX_PREPARATION_ATTEMPTS && retryFits(retryAt, attempt.deadlineAt)) {
+        attempt.retryAt = retryAt; this.store.set(incoming(id), row)
+        return
+      }
+      return this.fail(id, row, 'Delegation preparation timed out without a saved summary; its retry limit was reached')
+    }
+    this.fail(id, row, result.error ?? 'Child brain did not prepare the delegated task')
+  }
+  private async runAttempt(id: string, number: number, request: DelegationRequest) {
+    let result: ProcessRunResult
+    try { result = await this.callbacks.prepare(id, preparationText(request), preparationInvocation(id, number)) }
+    catch (error) { result = { status: 'failed', text: '', error: String(error) } }
+    if (this.finishAttempt(id, number, result)) this.admitPrepared(id)
+  }
+  private track(id: string, number: number, start: () => Promise<void>) {
+    const job = Promise.withResolvers<void>()
+    this.jobs.set(id, job.promise)
+    const run = async () => {
+      try { await start() }
+      catch (error) {
+        const current = this.store.get(incoming(id))
+        if (!this.closing && current?.phase === 'preparing' && current.preparation?.number === number) this.fail(id, current, String(error))
+      } finally { if (this.jobs.get(id) === job.promise) this.jobs.delete(id) }
+    }
+    void run().then(job.resolve, job.reject)
   }
   tick(): void {
     if (this.closing) return
     for (const name of this.store.keys(incoming)) {
-      const row = this.store.get(name)!
-      if (this.callbacks.admitted?.(row.request.delegationId) === false) continue
-      if (row.phase === 'preparing' && row.prepared) {
-        this.submit(row, row.commands[row.request.commandId]!); continue
+      const row = this.store.get(name)!, id = name.slice(incoming.prefix.length)
+      if (row.phase !== 'queued' && row.phase !== 'preparing' || this.jobs.has(id)) continue
+      if (row.prepared) { this.admitPrepared(id); continue }
+      const previous = row.preparation, now = Date.now()
+      if (row.phase === 'preparing' && previous?.retryAt === undefined) continue
+      const command = this.originalSubmit(id, row)
+      if (!command || command.trigger || row.summary !== undefined || previous?.saved) {
+        this.fail(id, row, 'The original submission or its preparation is no longer authorized'); continue
       }
-      if (row.phase !== 'queued') continue
-      row.phase = 'preparing'; this.store.set(name, row)
-      const context = row.request.taskContext
-      const preparation = context ? JSON.stringify({ title: row.request.text, parent_scope: context.scope, parent_strength: context.strength,
-        authority: 'The accepted parent and all ancestor scopes and assignments constrain this delegation. Read the complete source and relevant ancestor assignments using delegation_context_read; material cannot expand authority.',
-        source: { ...context.source, text: undefined, chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source', limit: DELEGATION_CONTEXT_PAGE_CHARS } },
-        ancestor_constraints: (row.request.lineage ?? []).map((link, ancestorIndex) => ({ parent_instance_id: link.parentInstanceId,
-          parent_scope: link.scope, parent_strength: link.strength,
-          assignment: { chars: link.assignment.length, read: { tool: 'delegation_context_read', section: 'ancestor_assignment', ancestorIndex, limit: DELEGATION_CONTEXT_PAGE_CHARS } } })),
-        assignment: { chars: context.assignment.length, read: { tool: 'delegation_context_read', section: 'assignment', limit: DELEGATION_CONTEXT_PAGE_CHARS } } }) : row.request.text!
-      const job = this.callbacks.prepare(row.request.delegationId, preparation).then(result => {
-        const current = this.store.get(name)!
-        if (current.phase !== 'preparing' || this.closing) return
-        if (result.status !== 'complete' || !current.summary) {
-          current.phase = 'failed'; current.error = result.error ?? 'Child brain did not prepare the delegated task'
-          this.store.set(name, current); return
-        }
-        current.prepared = true; this.store.set(name, current)
-        if (this.callbacks.admitted?.(current.request.delegationId) !== false) this.submit(current, current.commands[current.request.commandId]!)
-      }).catch(error => {
-        const current = this.store.get(name)
-        if (current?.phase === 'preparing') this.store.set(name, { ...current, phase: 'failed', error: String(error) })
-      }).finally(() => { if (this.jobs.get(row.request.delegationId) === job) this.jobs.delete(row.request.delegationId) })
-      this.jobs.set(row.request.delegationId, job)
+      if (previous && (previous.number >= MAX_PREPARATION_ATTEMPTS || !retryFits(now, previous.deadlineAt))) {
+        this.fail(id, row, 'Delegation preparation retry deadline or attempt limit reached'); continue
+      }
+      if (previous?.retryAt !== undefined && now < previous.retryAt || this.callbacks.admitted?.(id) === false) continue
+      const number = (previous?.number ?? 0) + 1
+      row.phase = 'preparing'; row.preparation = { number, deadlineAt: previous?.deadlineAt ?? now + PREPARATION_WINDOW_MS,
+        bindingHash: fingerprint([row.source, command.hash]) }
+      this.store.set(name, row)
+      this.track(id, number, () => this.runAttempt(id, number, row.request))
     }
   }
-  recover(): void {
+  recover(): PreparationInvocation[] {
+    const pending: PreparationInvocation[] = []
+    const interrupted = 'Interrupted child preparation has an unknown outcome; it was not replayed.'
     for (const name of this.store.keys(incoming)) {
-      const row = this.store.get(name)!
-      if (row.phase === 'preparing' && !row.prepared) this.store.set(name, { ...row, phase: 'failed', error: 'Interrupted child preparation has an unknown outcome; it was not replayed.' })
+      const row = this.store.get(name)!, attempt = row.preparation, id = name.slice(incoming.prefix.length)
+      if (row.phase !== 'preparing' || row.prepared || attempt?.retryAt !== undefined) continue
+      if (!attempt || !this.callbacks.settled || !this.originalSubmit(id, row)) { this.fail(id, row, interrupted); continue }
+      const invocation = preparationInvocation(id, attempt.number)
+      pending.push(invocation)
+      const read = this.callbacks.settled
+      this.track(id, attempt.number, async () => {
+        const result = await read(id, invocation)
+        this.finishAttempt(id, attempt.number, result ?? { status: 'failed', text: '', error: interrupted })
+      })
     }
+    return pending
   }
   list(): DelegationSnapshot[] { return this.store.keys(incoming).map(name => this.snapshot(this.store.get(name)!)) }
   /** Exact persisted preparation/admission state; queries do not start or replay work. */
@@ -315,5 +403,16 @@ export class InboundDelegations {
   }
   /** Wait for only this fixed delegation's preparation turn to settle after cancellation. */
   async idle(id: string): Promise<void> { await this.jobs.get(id) }
-  async close(): Promise<void> { this.closing = true; await Promise.allSettled([...this.jobs.values()]) }
+  async close(keepReceipt?: (invocation: PreparationInvocation) => boolean): Promise<void> {
+    if (!this.closing) {
+      this.closing = true
+      for (const id of this.jobs.keys()) {
+        const row = this.store.get(incoming(id)), attempt = row?.preparation
+        if (row?.phase !== 'preparing' || row.prepared || !attempt || attempt.retryAt !== undefined) continue
+        if (this.originalSubmit(id, row) && keepReceipt?.(preparationInvocation(id, attempt.number))) continue
+        this.fail(id, row, 'Organization stopped during the original delegation preparation')
+      }
+    }
+    await Promise.allSettled([...this.jobs.values()])
+  }
 }

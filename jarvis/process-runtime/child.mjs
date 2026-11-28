@@ -23,6 +23,7 @@ async function initialize(config, managementOnly = false) {
           config.instanceId === 'root' && input.role === 'jarvis' && input.sessionKey === 'jarvis'
             ? CONVERSATION_RPC_TIMEOUT_MS : undefined),
         cancel: input => peer.call('session.cancel', input, 15000),
+        preparationReceipt: input => peer.call('session.preparationReceipt', input, 15000),
         // Lifecycle cleanup must remain available after ordinary native
         // admission is revoked, including a management-only recovery owner.
         delegate: input => managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input),
@@ -99,8 +100,10 @@ const peer = new ProcessPeer(process, {
   },
 });
 process.once('disconnect', () => {
+  const lostHost = !closing;
   closing = true;
-  // A lost host cannot finish a model/tool request. Leave durable work for explicit recovery.
   const deadline = setTimeout(() => process.exit(1), 5000);
-  Promise.resolve(runtime?.close({ preserveDepartmentWaits: true })).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
+  // A prior authenticated close keeps its stop semantics even if its acknowledgement was lost.
+  const stopped = lostHost ? runtime?.hostDisconnected() : runtime?.close({ preserveDepartmentWaits: true });
+  Promise.resolve(stopped).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
 });

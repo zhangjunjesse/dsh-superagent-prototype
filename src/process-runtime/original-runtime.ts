@@ -17,7 +17,7 @@ import { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { jarvisKind, SourceBackend } from '../jarvis-gateway/source.ts'
 import * as github from '../sources/github.ts'
 import * as feishu from '../sources/feishu.ts'
-import { InboundDelegations, type DelegationLimit } from './delegation-ingress.ts'
+import { InboundDelegations, type DelegationLimit, type PreparationHost } from './delegation-ingress.ts'
 import { DelegationExecutor } from './delegation-executor.ts'
 import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type GithubDraftFileVerification, type Capability } from './delegation-contract.ts'
 import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
@@ -27,7 +27,7 @@ import { TaskFiles } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
 import { CapabilityDrain, type CapabilityHold } from './capability-drain.ts'
-import type { ProcessHost, ProcessRunResult, ProcessRuntimeConfig } from './runtime.ts'
+import type { ProcessHost, ProcessRuntimeConfig } from './runtime.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { DepartmentWaits } from './department-waits.ts'
 import { ExplicitRetries } from './explicit-retries.ts'
@@ -66,7 +66,6 @@ export interface ProcessRuntimeOptions {
   /** Stage-only observation of the original setup and native Session initialization. */
   startup?: StartupObserver;
 }
-type Preparation = { prepare(id: string, text: string): Promise<ProcessRunResult>; cancel(sessionKey: string): Promise<unknown> }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
@@ -134,7 +133,7 @@ export class OriginalProcess {
     this.readyTargets = new Set()
   }
 
-  constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: Preparation) {
+  constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: PreparationHost) {
     if (!options?.native) throw new Error('The original complete task runtime requires its shared DSH native ports')
     const directory = realpathSync.native(config.stateDir), workspace = realpathSync.native(config.workspace)
     const marker = join(directory, 'process-instance.json'), ownership = { instanceId: config.instanceId, workspace }
@@ -316,7 +315,7 @@ export class OriginalProcess {
       const kind = jarvisKind(ledger, identity)
       this.unregister = runtime.sources.register(kind)
       this.inbound = new InboundDelegations(config, runtime.store, runtime.engine,
-        { ...preparation, admitted: id => this.capabilityDrain.prepare(id), acceptNew: () => this.delegationReady() })
+        { ...preparation, admitted: id => this.delegationReady(id), acceptNew: () => this.delegationReady() })
       if (options.delegationLimits) this.inbound.configureTopology(options.delegationLimits)
       this.delegated = new DelegationExecutor(config, runtime.store, runtime.engine, host.delegate?.bind(host),
         () => this.capabilityDrain?.frozen ?? false, id => this.readyTargets.has(id), ticket => this.workerCapabilities(ticket).tools, this.inbound,
@@ -545,9 +544,10 @@ export class OriginalProcess {
     this.readyTargets = new Set(catalog.readyInstanceIds)
   }
   /** The original admission owner is available without consuming or disturbing current work. */
-  delegationReady(): boolean {
+  delegationReady(admittedId?: string): boolean {
     const available = !this.options.managementOnly && !this.draining && !this.closing && !this.runtime.lifetime.aborted
-      && this.runtime.configured() && !this.runtime.store.settings().paused && !this.capabilityDrain.operationId && !this.capabilityDrain.frozen
+      && this.runtime.configured() && !this.runtime.store.settings().paused
+      && (admittedId === undefined ? !this.capabilityDrain.operationId && !this.capabilityDrain.frozen : this.capabilityDrain.prepare(admittedId))
     if (!available) return false
     try { return [this.config.stateDir, this.config.workspace, executionRoot(this.runtime.store.settings(), this.runtime.machine.stateDir)]
       .every(directory => statSync(directory).isDirectory()) }
@@ -582,6 +582,7 @@ export class OriginalProcess {
     this.departments.reconcile(ticket => this.departmentTargets(ticket))
   }
   close(): Promise<void> { return this.closing ??= this.shutdown() }
+  get shuttingDown(): boolean { return this.draining }
   /** Fence original admission and drain the original pass/source owners without closing their Store. */
   beginShutdown(): Promise<void> {
     this.draining = true

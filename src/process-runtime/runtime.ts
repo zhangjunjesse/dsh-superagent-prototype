@@ -14,6 +14,8 @@ import type { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { QuerySchema, SubmitSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
 import { CapabilitySchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
+import { PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
+export { PROCESS_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS } from './delegation-preparation.ts'
 import type { DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
@@ -69,10 +71,12 @@ export interface ProcessRun {
   tools?: string[]
   workspace?: string
 }
-export interface ProcessRunResult { text: string; status: 'complete' | 'failed' | 'cancelled'; error?: string }
+export interface ProcessRunResult { text: string; status: 'complete' | 'failed' | 'cancelled'; error?: string; preparationDeadline?: PreparationDeadline }
 export interface ProcessHost {
   run(request: ProcessRun): Promise<ProcessRunResult>
   cancel(request: { sessionKey: string; requestId?: string }): Promise<unknown>
+  /** Read the exact already-settled preparation from this owner's bridge journal, without starting a Session. */
+  preparationReceipt?(input: PreparationInvocation & { requestHash: string }): Promise<PreparationDeadline | null>
   delegate?(request: DelegationRequest): Promise<DelegationSnapshot>
   /** Authenticated host observation; model tools cannot supply a catalog or readiness. */
   delegationCatalog?(): Promise<DelegationCatalog>
@@ -88,6 +92,7 @@ export interface ProcessHost {
 }
 export interface ProcessToolCall {
   sessionKey: string; role: ProcessRole; requestId: string; name: string; args: unknown
+  preparationCall?: PreparationCall
 }
 export interface ProcessTurn {
   id: string; user: string; assistant: string; at: string; status: 'running' | ProcessRunResult['status']
@@ -97,7 +102,7 @@ export interface ProcessTurn {
 interface RequestRecord extends ProcessRunResult {
   sessionKey: string; role: ProcessRole; requestId: string; hash: string; needsRetry?: boolean; progressSequence?: number
 }
-interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; partialText?: string }
+interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; checkingReceipt?: boolean; partialText?: string }
 const turns = family<ProcessTurn, [string]>('process-runtime:turn:')
 const requests = family<Omit<RequestRecord, 'status'> & { status: 'running' | ProcessRunResult['status'] }, [string]>('process-runtime:request:')
 const ConfigSchema = z.object({
@@ -158,6 +163,8 @@ export class ProcessRuntime {
   private readonly taskFiles: TaskFiles
   private readonly board = new HealthBoard()
   private readonly active = new Map<string, ActiveRequest>()
+  private readonly disconnectedPreparations = new Set<string>()
+  private lostHost = false
   private readonly chatting = new Map<string, Promise<ProcessTurn>>()
   private readonly conversationId: string
   private timer?: ReturnType<typeof setInterval>
@@ -171,9 +178,10 @@ export class ProcessRuntime {
     mkdirSync(config.stateDir, { recursive: true, mode: 0o700 })
     this.conversationId = `process:${config.instanceId}`
     this.original = new OriginalProcess(config, host, options, {
-      prepare: (id, text) => this.run({ sessionKey: `delegation:${id}`, role: 'jarvis', requestId: `prepare:${id}`, delegationId: id, text,
+      prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,
         systemPrompt: `ROLE: delegation-brain\n你是${JSON.stringify(config.brainName)}，属于${JSON.stringify(config.organizationName)}。当前上下文仅属于这一条上级机器委派。使用 delegation_prepare 总结原任务目标和完成标准，保留范围，不扩大权限。不执行任务、不调用用户交办工具、不向其他实例继续委派。执行须由本实例 Router 准入。` }),
-      cancel: sessionKey => this.host.cancel({ sessionKey }),
+      settled: (id, invocation) => this.settledPreparation(id, invocation),
+      cancel: (sessionKey, requestId) => this.host.cancel({ sessionKey, requestId }),
     })
     const original = this.original
     this.store = original.runtime.store; this.engine = original.runtime.engine
@@ -214,10 +222,10 @@ export class ProcessRuntime {
     })().finally(() => { this.ticking = undefined })
   }
   private recover(): void {
-    this.inbound.recover()
+    const checking = new Set(this.inbound.recover().map(({ sessionKey, requestId }) => requests(key(sessionKey, requestId))))
     for (const name of this.store.keys(requests)) {
       const request = this.store.get(name)!
-      if (request.status === 'running') this.store.set(name, { ...request, status: 'failed', error: interrupted, needsRetry: true })
+      if (request.status === 'running' && !checking.has(name)) this.store.set(name, { ...request, status: 'failed', error: interrupted, needsRetry: true })
     }
     for (const name of this.store.keys(turns)) {
       const turn = this.store.get(name)!
@@ -348,7 +356,8 @@ export class ProcessRuntime {
     const old = this.store.get(name)
     if (old) {
       if (old.hash !== hash) throw new Error('Session request identity conflicts with its persisted payload')
-      return { text: old.text, status: old.status === 'running' ? 'failed' : old.status, error: old.error ?? (old.status === 'running' ? interrupted : undefined) }
+      return { text: old.text, status: old.status === 'running' ? 'failed' : old.status, error: old.error ?? (old.status === 'running' ? interrupted : undefined),
+        ...(request.delegationId && old.status === 'failed' && old.preparationDeadline && { preparationDeadline: old.preparationDeadline }) }
     }
     if (this.active.has(request.sessionKey)) throw new Error('A session already has an active invocation')
     this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running' })
@@ -356,27 +365,64 @@ export class ProcessRuntime {
     let result: ProcessRunResult
     try { result = await this.host.run({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, text: request.text, systemPrompt: request.systemPrompt,
       ...(request.tools ? { tools: request.tools } : {}), ...(request.workspace ? { workspace: request.workspace } : {}) }) }
-    catch (error) { result = { status: 'failed', text: '', error: fault(error) } }
-    if (this.stopping) result = { ...result, status: 'failed', error: interrupted }
+    catch (error) {
+      result = { status: 'failed', text: '', error: fault(error) }
+      if (request.delegationId) {
+        request.checkingReceipt = true
+        result = await this.hostPreparationResult(request.delegationId, request, hash) ?? result
+      }
+    }
+    if (this.stopping) result = { text: result.text, status: 'failed', error: interrupted }
+    else if (request.delegationId && request.cancelRequested) result = { text: result.text, status: 'cancelled' }
     if (request.sessionKey === 'jarvis' && request.role === 'jarvis' && request.origin?.source === 'user' &&
       result.status === 'complete' && !result.text.trim()) result = { ...result, status: 'failed', text: '', error: noVisibleReply }
     const partial = this.closed ? undefined : this.store.get(name), partialText = partial?.text ?? request.partialText
     if (result.status !== 'complete' && !result.text && partialText) result = { ...result, text: partialText }
-    if (!this.closed) this.store.set(name, { ...partial, sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, ...result,
+    if (!this.closed && !this.disconnectedPreparations.has(name)) this.store.set(name, { ...partial, sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, ...result,
       ...(result.status !== 'complete' ? { needsRetry: true } : {}) })
     if (this.active.get(request.sessionKey) === request) this.active.delete(request.sessionKey)
+    return result
+  }
+  private async hostPreparationResult(id: string, invocation: PreparationInvocation, requestHash: string): Promise<ProcessRunResult | undefined> {
+    const { sessionKey, requestId } = invocation
+    const authorized = () => {
+      if (this.stopping || this.closed || this.active.get(sessionKey)?.cancelRequested || !this.inbound.canReadPreparationReceipt(id, invocation)) return false
+      const row = this.store.get(requests(key(sessionKey, requestId)))
+      return row?.status === 'running' && row.role === 'jarvis' && sameInvocation(row, invocation) && row.hash === requestHash
+    }
+    if (!this.host.preparationReceipt || !authorized()) return
+    let receipt: PreparationDeadline | null
+    try { receipt = await this.host.preparationReceipt({ sessionKey, requestId, requestHash }) } catch { return }
+    const proof = PreparationDeadlineSchema.safeParse(receipt)
+    if (proof.success && sameInvocation(proof.data, invocation) && authorized())
+      return { text: '', status: 'failed', error: 'DSH preparation deadline confirmed by the original host receipt', preparationDeadline: proof.data }
+  }
+  private async settledPreparation(id: string, invocation: PreparationInvocation): Promise<ProcessRunResult | undefined> {
+    const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
+    if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return
+    if (saved.status !== 'running')
+      return { status: saved.status, text: saved.text, error: saved.error, preparationDeadline: saved.preparationDeadline }
+    const result = await this.hostPreparationResult(id, invocation, saved.hash) ?? { text: saved.text, status: 'failed', error: interrupted } satisfies ProcessRunResult
+    if (!this.closed && !this.disconnectedPreparations.has(name)) {
+      const current = this.store.get(name)
+      if (current?.status === 'running' && current.hash === saved.hash && sameInvocation(current, invocation))
+        this.store.set(name, { ...current, ...result, needsRetry: true })
+    }
     return result
   }
 
   async tool(call: ProcessToolCall): Promise<unknown> {
     this.available()
     const request = this.active.get(call.sessionKey)
-    if (!request || request.cancelRequested || request.role !== call.role || request.requestId !== call.requestId) throw new Error('Tool call is not bound to an active session invocation')
+    if (!request || request.cancelRequested || request.checkingReceipt || request.role !== call.role || request.requestId !== call.requestId) throw new Error('Tool call is not bound to an active session invocation')
     if (request.delegationId && call.role === 'jarvis' && call.name === 'delegation_prepare') {
-      const input = PrepareSchema.parse(call.args); this.inbound.prepare(request.delegationId, input.summary); return { prepared: true }
+      const input = PrepareSchema.parse(call.args)
+      const source = call.preparationCall === undefined ? undefined : PreparationCallSchema.parse(call.preparationCall)
+      this.inbound.prepare(request.delegationId, input.summary, request, source)
+      return { prepared: true }
     }
     if (request.delegationId && call.role === 'jarvis' && call.name === 'delegation_context_read') {
-      const input = PreparationReadSchema.parse(call.args), context = this.inbound.preparationContext(request.delegationId)
+      const input = PreparationReadSchema.parse(call.args), context = this.inbound.preparationContext(request.delegationId, request)
       const ancestor = input.ancestorIndex === undefined ? undefined : context.ancestors[input.ancestorIndex]
       if (input.section === 'ancestor_assignment' && !ancestor) throw new Error('Unknown delegation ancestor constraint')
       return textPage(`delegation:${request.delegationId}:${input.section}${input.ancestorIndex === undefined ? '' : `:${input.ancestorIndex}`}`,
@@ -860,12 +906,25 @@ export class ProcessRuntime {
     const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
     return this.closing ??= this.shutdown(preserveDepartmentWaits).catch(error => { this.closing = undefined; throw error })
   }
+  /** The authenticated IPC owner vanished. Keep only its exact pending preparations available for read-only reconciliation. */
+  hostDisconnected(): Promise<void> {
+    if (this.closing) return this.closing
+    this.lostHost = !this.stopping && !this.original.shuttingDown
+    return this.close({ preserveDepartmentWaits: true })
+  }
   private async shutdown(preserveDepartmentWaits = false): Promise<void> {
     this.stopping = true; clearInterval(this.timer)
+    const preparations = this.inbound.close(invocation => {
+      if (!this.lostHost || this.active.get(invocation.sessionKey)?.cancelRequested) return false
+      const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
+      if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return false
+      if (saved.status === 'running') this.disconnectedPreparations.add(name)
+      return true
+    })
     this.draftHistory.close()
     await Promise.all([this.original.beginShutdown(),
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
-    await this.inbound.close()
+    await preparations
     await this.ticking
     if (!this.options.managementOnly) await this.drainDelegations({ preserveDepartmentWaits })
     await this.original.close(); this.closed = true

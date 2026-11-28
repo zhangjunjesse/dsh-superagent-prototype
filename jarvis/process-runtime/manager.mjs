@@ -783,6 +783,11 @@ export class ProcessManager {
         } });
       },
       'session.cancel': input => bridge.cancel(input),
+      'session.preparationReceipt': input => {
+        if (this.closing || item.generation !== generation || item.child !== child || item.bridge !== bridge ||
+            !['starting', 'running'].includes(item.phase)) return null;
+        return bridge.preparationReceipt?.(input) ?? null;
+      },
       'delegation.catalog': () => this.delegationCatalog(item, generation),
       'delegation.send': input => this.delegate(item, generation, input),
       'githubDraft.deliver': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliver(item, generation, GithubDraftRequestSchema.parse(input))),

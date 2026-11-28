@@ -409,6 +409,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
 | `src/process-runtime/artifact-contract.ts` | Producer, assignment, digest and chunk bounds for versioned handoff files |
 | `src/process-runtime/delegation-ingress.ts` | Durable authenticated child ingress, isolated preparation, core admission and command receipts |
+| `src/process-runtime/delegation-preparation.ts` | Preparation request identities, deadline receipts, retry limits and original task material |
 | `src/process-runtime/delegation-executor.ts` | Fixed parent Assignment to child binding, proxy controls, result reconciliation and completion fences |
 | `src/process-runtime/explicit-retries.ts` | Persists the user's retry request until the original assignment confirms cleanup and Core can start its replacement |
 | `src/jarvis-gateway/contracts.ts` | Submit/query schemas, trusted user-turn identity, immutable commands and targets, feedback delivery contracts, reference matching and stable hashes |
@@ -468,6 +469,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-legacy-continuation.spec.ts` | Reopens a pre-versioning local result in its original task directory while requiring verified versions for transfer |
 | `tests/task-files-recovery.spec.ts` | Covers snapshot publication under disk errors, interruption and concurrent writers, plus bounded reads and invalidation during transfer |
 | `tests/delegation-stop-fence.spec.ts` | Confirms stops after a rejected or unknown first submit and prevents a delayed submit from starting the cancelled work |
+| `tests/delegation-preparation.spec.ts` | Checks that saved summaries admit a child once, empty attempts retry within bounds, and cancelled or unauthorized work stops |
 | `tests/original-management.spec.ts` | Full original management dispatcher through an organization owner, real settings/prompts and management-only lifecycle |
 | `tests/local-organization-setup.spec.ts` | Original Setup and deployment for local work without mandatory GitHub, preserving configured source checks |
 | `tests/startup-stages.spec.ts`, `tests/deployment-concurrency.spec.ts` | Startup phase reporting and concurrent GitHub account and repository validation |
