@@ -254,6 +254,7 @@ it.each(['settled request', 'host-only receipt', 'stop during recovery', 'repeat
   'recovers the exact durable checkpoint with %s', async mode => {
     const saved = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
     const inspecting = Promise.withResolvers<void>(), finishRead = Promise.withResolvers<void>()
+    const advance = mode === 'unknown request' ? timeOffset() : undefined
     let requestsChecked = 0
     const h = fixture(async (request, owner) => {
       await save(owner, request); saved.resolve(); await release.promise
@@ -266,7 +267,8 @@ it.each(['settled request', 'host-only receipt', 'stop during recovery', 'repeat
       if (requestsChecked === 1 && ['stop during recovery', 'repeat disconnect', 'close during recovery'].includes(mode)) {
         inspecting.resolve(); await finishRead.promise
       }
-      return mode === 'unknown request' ? null : deadline(request, 'prepared').preparationDeadline!
+      if (advance) { advance(301_000); return null }
+      return deadline(request, 'prepared').preparationDeadline!
     },
     })
     try {
@@ -397,4 +399,56 @@ it.each(['host disconnected', 'administrative close', 'parent stopped', 'lifecyc
       }
       expect(reads).toBe(mode === 'host disconnected' ? 1 : 0); expect(h.requests).toHaveLength(1)
     } finally { lostReply.resolve() }
+  })
+
+it.each(['prepared', 'empty', 'parent stopped', 'host disconnected', 'expired across restart', 'settled while offline',
+  '3611 checkpoint', 'parent removed', 'unknown', 'mismatched receipt'] as const)(
+  'reconciles a late preparation receipt on the same command (%s)', async mode => {
+    const advance = timeOffset(), firstRead = Promise.withResolvers<void>()
+    let state: 'pending' | 'settled' = 'pending', reads = 0, calls = 0
+    const h = fixture(async (request, owner) => {
+      if (++calls > 1) { await save(owner, request); return { status: 'complete', text: 'Saved for the authorized empty retry.' } }
+      if (mode !== 'empty') await save(owner, request)
+      throw Object.assign(new Error('IPC session.run timed out; outcome must be checked before retry'), { code: 'PROCESS_RPC_FAILED' })
+    }, { preparationReceipt: async input => {
+      reads++
+      const request = h.requests[0]!
+      expect(input).toEqual({ sessionKey: request.sessionKey, requestId: request.requestId, requestHash: fingerprint([request.role, request.text, request.systemPrompt]) })
+      firstRead.resolve()
+      const proof = deadline(request, mode === 'empty' ? 'empty' : 'prepared').preparationDeadline!
+      if (mode === 'mismatched receipt') return { ...proof, requestId: 'some-other-request' }
+      if (state === 'pending' || mode === 'unknown') return null // 3611 returns null until its exact request settles.
+      return proof
+    } })
+    await h.owner.delegation(envelope); await firstRead.promise
+    let owner = h.owner
+    if (mode === 'host disconnected' || mode === 'expired across restart' || mode === 'settled while offline' ||
+      mode === '3611 checkpoint' || mode === 'parent removed') {
+      await owner.hostDisconnected()
+      if (mode === 'expired across restart' || mode === 'settled while offline') advance(301_000)
+      if (mode === '3611 checkpoint') database(h.directory, db => {
+        db.prepare("UPDATE kv SET value=json_remove(value,'$.receiptDeadlineAt') WHERE key LIKE 'process-runtime:request:%'").run()
+      }, false)
+      if (mode !== 'expired across restart' && mode !== '3611 checkpoint') state = 'settled'
+      owner = h.open({}, mode === 'parent removed' ? [] : ['parent'])
+      if (mode === '3611 checkpoint') { await wait(() => expect(reads).toBeGreaterThan(1)); state = 'settled' }
+    } else if (mode === 'parent stopped') {
+      expect(await owner.lifecycleDelegation({ ...envelope, request: { ...envelope.request,
+        commandId: 'stop-late-receipt', operation: 'stop', text: 'Stop the original delegated task.' } })).toMatchObject({ status: 'stopped' })
+      state = 'settled'
+    } else if (mode === 'unknown') advance(301_000)
+    else state = 'settled'
+    if (mode === 'empty') { await waitingForRetry(h.directory); advance(1100) }
+    const success = mode === 'prepared' || mode === 'empty' || mode === 'host disconnected' || mode === 'settled while offline' || mode === '3611 checkpoint'
+    if (success) {
+      await wait(async () => expect((await owner.state()).tickets).toHaveLength(1))
+      const ticket = (await owner.delegation(envelope)).ticketId
+      expect(ticket).toBeTruthy(); expect((await owner.delegation(envelope)).ticketId).toBe(ticket)
+    } else {
+      await wait(async () => expect((await owner.state()).delegations.incoming[0]?.status).toBe(mode === 'parent stopped' ? 'stopped' : 'failed'))
+      expect((await owner.state()).tickets).toHaveLength(0)
+    }
+    expect(calls).toBe(mode === 'empty' ? 2 : 1)
+    expect(new Set(h.requests.map(r => r.requestId)).size).toBe(calls)
+    if (mode === 'mismatched receipt' || mode === 'parent stopped' || mode === 'parent removed') expect(reads).toBe(1)
   })

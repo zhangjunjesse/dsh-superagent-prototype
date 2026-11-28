@@ -182,10 +182,11 @@ test('only drained native preparation deadlines carry a confirmed business save 
   }
 });
 
-for (const loss of ['none', 'kill', 'disconnect', 'stop']) test(loss === 'none' ? 'private child-process IPC persists the retry save and submits the original command to Router once'
+for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) test(loss === 'none' ? 'private child-process IPC persists the retry save and submits the original command to Router once'
+  : loss === 'late settlement' ? 'the child recovers a late host settlement after its real session.run IPC timer expires'
   : loss === 'stop' ? 'an authenticated child stop during a dropped reply fences the saved summary on restart'
   : 'dropped IPC replies reconcile a drained retry and a saved summary after child ' + loss, { skip: !available, timeout: loss === 'kill' ? 55_000 : 35_000 }, async t => {
-  const lost = loss !== 'none';
+  const late = loss === 'late settlement', lost = loss !== 'none' && !late;
   const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
   const directory = resolve('.artifacts/delegation/preparation-deadline-ipc');
   mkdirSync(directory, { recursive: true });
@@ -209,7 +210,7 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop']) test(loss === 'none' 
     }
   });
   const manager = new ProcessManager(host.ctx, { rootDir, instances }, { nativeFactory: native.factory,
-    ...(lost ? { entry: fileURLToPath(new URL('./preparation-receipt-fixture-child.mjs', import.meta.url)) } : {}), bridgeFactory: (config, relay) => {
+    ...(lost || late ? { entry: fileURLToPath(new URL('./preparation-receipt-fixture-child.mjs', import.meta.url)) } : {}), bridgeFactory: (config, relay) => {
     const bridge = new DshBridge(host.ctx, config, async call => {
       const result = await relay(call); calls.push({ call, result }); return result;
     });
@@ -241,6 +242,12 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop']) test(loss === 'none' 
       assert.deepEqual(options.tools.map(tool => tool.name).sort(), ['delegation_context_read', 'delegation_prepare']);
       const step = (modelSteps.get(binding.sessionKey) ?? 0) + 1; modelSteps.set(binding.sessionKey, step);
       if (binding.sessionKey.startsWith('delegation-retry:') && step === 1) return yield* saveSummary('retry-save', goal);
+      if (late && binding.sessionKey.startsWith('delegation-retry:')) {
+        const requestId = child.bridge.active.get(binding.sessionKey).input.requestId;
+        child.child.send({ type: 'expire-dropped-preparation-response', requestId });
+        // Keep the real turn open until its business child has read the old bridge's still-pending ledger.
+        await t.waitFor(() => assert.ok(lookups.some(query => query.request.requestId === requestId && query.receipt === null)), { timeout: 5000 });
+      }
       assert.ok(timers.has(binding.sessionKey));
       timers.get(binding.sessionKey)();
       if (!options.signal.aborted) await new Promise(done => options.signal.addEventListener('abort', done, { once: true }));
@@ -340,6 +347,11 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop']) test(loss === 'none' 
     assert.equal(lookups[0].generation, originalGeneration); assert.equal(lookups[1].generation, owner.generation);
     assert.notEqual(owner.generation, originalGeneration); assert.equal(new Set(pids).size, 3);
     assert.equal(staleLookup(lookups[1].request), null);
+  } else if (late) {
+    assert.equal(lookups[0].receipt, null);
+    assert.deepEqual(lookups.at(-1).receipt, evidence[1]);
+    assert.ok(lookups.every(q => q.request.requestId === evidence[1].requestId && q.generation === originalGeneration));
+    assert.equal(owner.generation, originalGeneration);
   } else assert.deepEqual(lookups, []);
   assert.deepEqual([...modelSteps.values()], [1, 2]);
   writeFileSync(join(rootDir, 'result.json'), JSON.stringify({ pids, calls, evidence, dropped, lookups, candidates, workers,

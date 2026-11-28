@@ -271,9 +271,9 @@ export class InboundDelegations {
     if (!this.closing && row?.phase === 'preparing' && !row.prepared && attempt && attempt.retryAt === undefined
       && sameInvocation(preparationInvocation(id, attempt.number), invocation) && this.originalSubmit(id, row)) return { row, attempt }
   }
-  /** Authorize only an observation of this original, still outstanding model request. */
-  canReadPreparationReceipt(id: string, invocation: PreparationInvocation): boolean {
-    return !!this.activePreparation(id, invocation)
+  /** The original deadline is available only while this exact preparation and its parent grant are still current. */
+  preparationReceiptDeadline(id: string, invocation: PreparationInvocation): number | undefined {
+    return this.activePreparation(id, invocation)?.attempt.deadlineAt
   }
   prepare(id: string, summary: string, invocation: PreparationInvocation, call?: PreparationCall): void {
     const active = this.activePreparation(id, invocation)
