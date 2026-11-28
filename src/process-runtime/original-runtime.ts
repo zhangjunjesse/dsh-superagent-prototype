@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { Runtime } from '../app/runtime.ts'
-import { latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket } from '../core/index.ts'
+import { latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { RuntimeNativePorts } from '../app/runtime-ports.ts'
 import type { Machine } from '../deployment.ts'
 import type { StartupObserver } from '../setup.ts'
@@ -319,7 +319,7 @@ export class OriginalProcess {
       if (options.delegationLimits) this.inbound.configureTopology(options.delegationLimits)
       this.delegated = new DelegationExecutor(config, runtime.store, runtime.engine, host.delegate?.bind(host),
         () => this.capabilityDrain?.frozen ?? false, id => this.readyTargets.has(id), ticket => this.workerCapabilities(ticket).tools, this.inbound,
-        ticket => this.handoffArtifacts(ticket), () => this.refreshDelegationCatalog())
+        ticket => this.handoffArtifacts(ticket), () => this.refreshDelegationCatalog(), (ticket, input, source) => this.originalAppend(ticket, input, source))
       this.departments = new DepartmentWaits(config, runtime.store, runtime.engine, runtime.sessions,
         id => !runtime!.effects.pending('relay', id) && options.native.sessions.current(runtime!.masterId)?.status !== 'running')
       this.capabilityDrain = new CapabilityDrain(runtime, this.inbound,
@@ -347,6 +347,18 @@ export class OriginalProcess {
     } catch (error) {
       this.unregister?.(); ledger?.close(); void runtime?.stop(); throw error
     }
+  }
+  /** Recover the full source text only for the exact user command the Core applied to this input. It is context, never a new grant. */
+  private originalAppend(ticket: Ticket, input: TicketInput, trigger?: Trigger): string | undefined {
+    const dispatch = trigger?.dispatch
+    if (!trigger?.human || trigger.source !== 'jarvis' || dispatch?.operation !== 'append' || dispatch.targetTicketId !== ticket.id
+      || dispatch.controlPrecondition?.mandateDecisionId !== ticket.decisionId) return
+    const command = this.ledger.command(dispatch.commandId)?.command, receipt = this.runtime.engine.commandReceipt(trigger.id)?.consumption
+    if (receipt?.outcome !== 'applied' || receipt.ticketId !== ticket.id || receipt.inputId !== input.id
+      || receipt.commandId !== dispatch.commandId || receipt.payloadHash !== dispatch.payloadHash || command?.hash !== receipt.payloadHash
+      || command.operation !== 'append' || command.triggerId !== trigger.id || command.target?.ticketId !== ticket.id
+      || command.target.decisionId !== ticket.decisionId || command.origin.source !== 'user' || command.quote !== trigger.text) return
+    return command.origin.text
   }
   /** Existing task grants can only narrow; changing instance settings never grants an old task new tools or skills. */
   private workerCapabilities(ticket: Ticket, forReview = false) {
