@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DelegatedGithubDrafts } from './github-draft.mjs';
+import { DelegatedGithubDrafts, requestDraftAuthorization } from './github-draft.mjs';
+import { ProcessPeer } from './ipc.mjs';
 
 const candidate = { repository: 'acme/widgets', head: 'feature/filters', base: 'main', candidateSha: 'a'.repeat(40), baseSha: 'b'.repeat(40) };
 const request = { ...candidate, ticketId: 'dev-ticket', assignmentId: 'dev-assignment' };
@@ -14,7 +16,7 @@ const link = (parent, child) => ({
   childTicketId: child + '-ticket', childAssignmentId: child + '-assignment', childDecisionId: child + '-decision',
 });
 
-function organizations(beforeCreate = () => {}) {
+function organizations(beforeCreate = () => {}, authorize = (broker, owner, input) => broker.authorize(owner, 1, input)) {
   let broker, cancelled = false;
   const writes = [], parents = { dev: 'management', management: 'group' }, instances = new Map();
   for (const [id, child] of [['group', 'management'], ['management', 'dev'], ['dev', null]]) {
@@ -36,7 +38,7 @@ function organizations(beforeCreate = () => {}) {
       assert.equal(method, 'githubDraft.perform');
       assert.equal(id, 'management');
       beforeCreate(() => { cancelled = true; }, instances);
-      await broker.authorize(item, 1, { token: input.token, phase: 'create' });
+      await authorize(broker, item, { token: input.token, phase: 'create' });
       writes.push(input.operationId);
       return { ...candidate, number: 31, url: 'https://github.com/acme/widgets/pull/31',
         draft: true, observedBaseSha: candidate.baseSha, operationId: input.operationId };
@@ -52,6 +54,40 @@ test('a department delivers through its actual parent and a replay retains the o
   const receipt = await team.deliver();
   assert.equal(receipt.url, 'https://github.com/acme/widgets/pull/31');
   assert.equal((await team.deliver()).operationId, receipt.operationId);
+});
+
+test('a slow three-department authorization can finish both inspect and create, and still observes revocation', async t => {
+  for (const revokeAt of [undefined, 24_000]) await t.test(revokeAt ? 'group revokes during the check' : 'all departments confirm', async s => {
+    s.mock.timers.enable({ apis: ['setTimeout'] });
+    const team = organizations((revoke, instances) => {
+      if (revokeAt) setTimeout(revoke, revokeAt);
+      for (const item of instances.values()) {
+        const call = item.peer.call.bind(item.peer);
+        item.peer.call = async (method, ...args) => {
+          if (method === 'githubDraft.binding') await new Promise(resolve => setTimeout(resolve, 11_000));
+          return call(method, ...args);
+        };
+      }
+    }, async (broker, owner, input) => {
+      const channel = new EventEmitter();
+      channel.connected = true;
+      channel.send = (message, callback) => queueMicrotask(() => { channel.emit('message', message); callback(); });
+      const peer = new ProcessPeer(channel, { 'githubDraft.authorize': value => broker.authorize(owner, 1, value) });
+      try {
+        await requestDraftAuthorization(peer, { token: input.token, phase: 'inspect' });
+        await requestDraftAuthorization(peer, input);
+      } finally { peer.close(); }
+    });
+    const result = revokeAt ? assert.rejects(team.deliver(), /revoked/) : team.deliver();
+    const settled = Promise.allSettled([result]);
+    for (let elapsed = 0; elapsed <= 100_000; elapsed += 1_000) {
+      await new Promise(resolve => setImmediate(resolve));
+      s.mock.timers.tick(1_000);
+    }
+    const [outcome] = await settled;
+    if (outcome.status === 'rejected') throw outcome.reason;
+    assert.equal(team.writes.length, revokeAt ? 0 : 1);
+  });
 });
 
 test('the original group cancelling after inspection prevents the management connection from creating a draft', async () => {

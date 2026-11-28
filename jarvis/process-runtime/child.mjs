@@ -1,6 +1,7 @@
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { createProcessRuntime } from '../../lib/process-runtime.js';
 import { NativeTransport } from './native-transport.mjs';
+import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
@@ -34,7 +35,7 @@ async function initialize(config, managementOnly = false) {
         inspectGithubDraft: input => peer.call('githubDraft.inspectRequest', input, 180000),
         readDeliveredGithubFile: input => peer.call('githubDraft.readDeliveredFile', input, 180000),
         readGithubDraftHistory: input => peer.call('githubDraft.history', input, 120000),
-        authorizeGithubDraft: input => peer.call('githubDraft.authorize', input, 30000),
+        authorizeGithubDraft: input => requestDraftAuthorization(peer, input),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {

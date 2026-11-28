@@ -1,6 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { transferDraftPack } from './github-draft-pack.mjs';
 
+const inspectTimeoutMs = 120_000;
+const deliveryTimeoutMs = 240_000;
+
+// The owner rechecks the live bindings up to the group, once per hop. A write
+// also registers its intent and rechecks the chain before it can proceed.
+export function requestDraftAuthorization(peer, input) {
+  return peer.call('githubDraft.authorize', input, input.phase === 'inspect' ? inspectTimeoutMs : deliveryTimeoutMs);
+}
+
 /** Routes a bound worker request to its direct parent's connection. No credential crosses an instance boundary. */
 export class DelegatedGithubDrafts {
   #pending = new Map();
@@ -54,7 +63,7 @@ export class DelegatedGithubDrafts {
   inspect(source, generation, request) {
     const { repository, head, base } = request;
     return this.#withOrder(source, generation, request, (owner, lease) =>
-      owner.peer.call('githubDraft.inspect', { branches: { repository, head, base }, ...lease }, 120000));
+      owner.peer.call('githubDraft.inspect', { branches: { repository, head, base }, ...lease }, inspectTimeoutMs));
   }
   async readDeliveredFile(source, generation, { ticketId, assignmentId, repository, head, base, candidateSha, path }) {
     const request = { ticketId, assignmentId, repository, head, base };
@@ -83,13 +92,13 @@ export class DelegatedGithubDrafts {
   }
   deliver(source, generation, request) {
     return this.#withOrder(source, generation, request, (owner, lease) =>
-      owner.peer.call('githubDraft.perform', { request, ...lease }, 240000));
+      owner.peer.call('githubDraft.perform', { request, ...lease }, deliveryTimeoutMs));
   }
   prepare(source, generation, request) {
     const { repository, head, base } = request;
     return this.#withOrder(source, generation, request, async (owner, lease, authorize) => {
       await authorize();
-      const result = await owner.peer.call('githubDraft.seed', { branches: { repository, head, base }, ...lease }, 240000);
+      const result = await owner.peer.call('githubDraft.seed', { branches: { repository, head, base }, ...lease }, deliveryTimeoutMs);
       if (result.operationId !== lease.operationId) throw Error('The project checkout belongs to a different order');
       await transferDraftPack(owner.item.config.stateDir, source.config.stateDir, result.seed, authorize);
       return result;
@@ -101,7 +110,7 @@ export class DelegatedGithubDrafts {
       const proof = await source.peer.call('githubDraft.export', { request, operationId: lease.operationId }, 240000);
       if (proof.operationId !== lease.operationId) throw Error('The local commit belongs to a different order');
       await transferDraftPack(source.config.stateDir, owner.item.config.stateDir, proof.pack, authorize);
-      return owner.peer.call('githubDraft.performLocal', { request, proof, ...lease }, 240000);
+      return owner.peer.call('githubDraft.performLocal', { request, proof, ...lease }, deliveryTimeoutMs);
     });
   }
   async authorize(owner, generation, input, registerWrite = true) {
