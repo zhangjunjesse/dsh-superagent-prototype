@@ -1,6 +1,7 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
 import { mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Engine, Ticket } from '../core/index.ts'
 import { key, latestAssignment, liveTicket } from '../core/index.ts'
@@ -14,7 +15,7 @@ import type { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { QuerySchema, SubmitSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
 import { CapabilitySchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
-import { PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
+import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
 export { PROCESS_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS } from './delegation-preparation.ts'
 import type { DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
@@ -101,6 +102,8 @@ export interface ProcessTurn {
 }
 interface RequestRecord extends ProcessRunResult {
   sessionKey: string; role: ProcessRole; requestId: string; hash: string; needsRetry?: boolean; progressSequence?: number
+  /** Fixed at model admission so restarts share one window for reading this attempt's receipt. */
+  receiptDeadlineAt?: number
 }
 interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; checkingReceipt?: boolean; partialText?: string }
 const turns = family<ProcessTurn, [string]>('process-runtime:turn:')
@@ -360,7 +363,8 @@ export class ProcessRuntime {
         ...(request.delegationId && old.status === 'failed' && old.preparationDeadline && { preparationDeadline: old.preparationDeadline }) }
     }
     if (this.active.has(request.sessionKey)) throw new Error('A session already has an active invocation')
-    this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running' })
+    this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running',
+      ...(request.delegationId && { receiptDeadlineAt: Date.now() + PREPARATION_WINDOW_MS }) })
     this.active.set(request.sessionKey, request)
     let result: ProcessRunResult
     try { result = await this.host.run({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, text: request.text, systemPrompt: request.systemPrompt,
@@ -369,7 +373,10 @@ export class ProcessRuntime {
       result = { status: 'failed', text: '', error: fault(error) }
       if (request.delegationId) {
         request.checkingReceipt = true
-        result = await this.hostPreparationResult(request.delegationId, request, hash) ?? result
+        // Older peers report the local IPC timer through this existing error contract. It grants only additional reads.
+        const timedOut = error instanceof Error && 'code' in error && error.code === 'PROCESS_RPC_FAILED' &&
+          error.message === 'IPC session.run timed out; outcome must be checked before retry'
+        result = await this.hostPreparationResult(request.delegationId, request, hash, timedOut) ?? result
       }
     }
     if (this.stopping) result = { text: result.text, status: 'failed', error: interrupted }
@@ -383,26 +390,44 @@ export class ProcessRuntime {
     if (this.active.get(request.sessionKey) === request) this.active.delete(request.sessionKey)
     return result
   }
-  private async hostPreparationResult(id: string, invocation: PreparationInvocation, requestHash: string): Promise<ProcessRunResult | undefined> {
-    const { sessionKey, requestId } = invocation
-    const authorized = () => {
-      if (this.stopping || this.closed || this.active.get(sessionKey)?.cancelRequested || !this.inbound.canReadPreparationReceipt(id, invocation)) return false
-      const row = this.store.get(requests(key(sessionKey, requestId)))
-      return row?.status === 'running' && row.role === 'jarvis' && sameInvocation(row, invocation) && row.hash === requestHash
+  private async hostPreparationResult(id: string, invocation: PreparationInvocation, requestHash: string, waitForSettlement: boolean): Promise<ProcessRunResult | undefined> {
+    const { sessionKey, requestId } = invocation, name = requests(key(sessionKey, requestId))
+    const deadline = () => {
+      if (this.stopping || this.closed || this.active.get(sessionKey)?.cancelRequested) return
+      const attemptDeadline = this.inbound.preparationReceiptDeadline(id, invocation), row = this.store.get(name)
+      if (attemptDeadline !== undefined && row?.status === 'running' && row.role === 'jarvis' && sameInvocation(row, invocation) && row.hash === requestHash)
+        return row.receiptDeadlineAt ?? attemptDeadline
     }
-    if (!this.host.preparationReceipt || !authorized()) return
-    let receipt: PreparationDeadline | null
-    try { receipt = await this.host.preparationReceipt({ sessionKey, requestId, requestHash }) } catch { return }
-    const proof = PreparationDeadlineSchema.safeParse(receipt)
-    if (proof.success && sameInvocation(proof.data, invocation) && authorized())
-      return { text: '', status: 'failed', error: 'DSH preparation deadline confirmed by the original host receipt', preparationDeadline: proof.data }
+    if (!this.host.preparationReceipt) return
+    const localLimit = performance.now() + PREPARATION_WINDOW_MS
+    let interval = 250
+    for (;;) {
+      const until = deadline()
+      if (until === undefined || !Number.isSafeInteger(until)) return
+      let receipt: PreparationDeadline | null
+      try { receipt = await this.host.preparationReceipt({ sessionKey, requestId, requestHash }) }
+      catch { if (!waitForSettlement) return; receipt = null }
+      if (deadline() !== until) return
+      if (receipt !== null) {
+        const proof = PreparationDeadlineSchema.safeParse(receipt)
+        if (proof.success && sameInvocation(proof.data, invocation))
+          return { text: '', status: 'failed', error: 'DSH preparation deadline confirmed by the original host receipt', preparationDeadline: proof.data }
+        return
+      }
+      // The 3611 bridge returns null both before a late settlement and for an unknown request. Neither admits work.
+      // A restarted owner may read a proof already on disk even after expiry, but never renews the wait.
+      const remaining = Math.min(until - Date.now(), localLimit - performance.now())
+      if (!waitForSettlement || remaining <= 0) return
+      await delay(Math.min(interval, remaining))
+      interval = Math.min(2000, interval * 2)
+    }
   }
   private async settledPreparation(id: string, invocation: PreparationInvocation): Promise<ProcessRunResult | undefined> {
     const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
     if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return
     if (saved.status !== 'running')
       return { status: saved.status, text: saved.text, error: saved.error, preparationDeadline: saved.preparationDeadline }
-    const result = await this.hostPreparationResult(id, invocation, saved.hash) ?? { text: saved.text, status: 'failed', error: interrupted } satisfies ProcessRunResult
+    const result = await this.hostPreparationResult(id, invocation, saved.hash, true) ?? { text: saved.text, status: 'failed', error: interrupted } satisfies ProcessRunResult
     if (!this.closed && !this.disconnectedPreparations.has(name)) {
       const current = this.store.get(name)
       if (current?.status === 'running' && current.hash === saved.hash && sameInvocation(current, invocation))
