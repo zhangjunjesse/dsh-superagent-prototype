@@ -42,7 +42,9 @@ A long command goes on as a background job: keep working, or end your turn, as t
 Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
 To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.
-Use blocked only when implementation actually cannot proceed and a human must act, never merely because an unfinished PR exists.
+Report blocked when no further authorized work on this assignment can proceed until someone supplies a prerequisite.
+On a delegated ticket, if another department can supply it under the existing mandate, report blocked and omit human_action. Put the specific question, the applicable revision or input, and the evidence needed to resume in summary so the parent can assign the work.
+When only the ticket owner can supply a decision, permission or resource, put that request in human_action. An unfinished PR alone is not a reason to ask the owner to act.
 When the work ends with nothing for a human to do (not reproduced, not a defect, a decision already tracked elsewhere, no request), report dropped: it closes the ticket without a message, and a person's later message on its threads resumes it.
 Call orchestrator_report with progress, ready, blocked, failed or dropped; include changes, tests actually run, risks, and the actual ticket PR number when available.
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
