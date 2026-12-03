@@ -45,7 +45,9 @@ The main Session can read affected part names in `orchestrator_read prompts`, un
 
 A delegated Worker that needs another department's evidence reports `blocked` with the question, revision and required evidence in its summary. If the department can resolve an earlier question for the owner, the Worker clears it with `human_action: null` in the same report. Omission retains any pending question. The parent continues the same Ticket with a ready department and sends the evidence back to the requester.
 
-For a test-report assignment, the Worker registers the completed report and evidence with `ready` and `artifacts`, including when the candidate fails. A missing prerequisite that prevents testing calls for `blocked`. The parent checks the verdict and revision. A report-only request can end with negative findings. A request for a passing implementation requires fixes and independent verification of the corrected candidate.
+For a test-report assignment, the Worker reports `ready` with the tested revision, verdict and evidence in `summary`, including when the candidate fails. SuperJarvis organizations expose `artifacts` on `orchestrator_report` to register the files. In the ordinary DSH plugin, omit that field and include the verified local report path in `summary`. If required checks or the requested file access are unavailable, report `blocked` with the missing prerequisite.
+
+The parent checks the verdict and revision. For a report-only request, accept the complete report with its findings, including failures. Keep any follow-up within the requested testing scope. Assign corrective development only when the original request requires a passing candidate and authorizes repairs. Independently verify each corrected revision.
 
 The default instructions live in `runtime/work` and `runtime/dispatch`. Review any local overrides of those parts against the new defaults. For existing SuperJarvis departments, the [handoff script](../scripts/department-handoffs.ts) prepares the following additions to the role overrides, team skill and installed Worker skill.
 
@@ -58,7 +60,7 @@ The default instructions live in `runtime/work` and `runtime/dispatch`. Review a
 | `sj-independent-test` | Worker |
 
 1. For each department, save its current `GET prompts` response as `prompts.json` and back up the matching installed `SKILL.md`. Use the current revision and the department's own skill directory.
-2. From the repository root, run `node scripts/department-handoffs.ts prompts.json SKILL.md handoff-draft` with a fresh output directory. The script requires the listed role overrides and matching team skill. It updates unchanged handoff sections from `0ec09b9` and stops for review if the section has local edits. Review both draft files, especially any local instructions about blocked work.
+2. From the repository root, run `node scripts/department-handoffs.ts prompts.json SKILL.md handoff-draft` with a fresh output directory. The script requires the listed role overrides and matching team skill. It updates unchanged handoff sections from `0ec09b9` and `470641a` and stops for review if the section has local edits. Review both draft files, especially any local instructions about blocked work.
 3. While the department is idle, preview the `config` from `request.json` through `POST prompts/preview`. Check the assembled prompts and skill. Save the complete request through the same department's `PUT prompts`. A revision conflict requires a new export and draft.
 4. Install the generated `SKILL.md` alongside its existing resources. Read back the saved revision and check the installed skill before resuming work. If the file update fails, restore the backed-up file and save the previous prompt configuration against the latest revision. Use the same two steps to roll back.
 

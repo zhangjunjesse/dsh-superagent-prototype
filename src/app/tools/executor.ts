@@ -24,6 +24,23 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
+function reportSchema(host: ExecutorToolsHost) {
+  const schema = z.object({
+    state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
+    summary: z.string().min(1),
+    human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
+    question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
+    pr_number: z.number().int().positive().nullish().describe(host.github.configured() && host.github.deployment.github
+      ? `The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
+      : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
+    reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
+    artifacts: z.array(ArtifactSchema).max(20).optional().describe('With ready: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
+    missing_department: DepartmentRequirementSchema.optional().describe('Remaining original work requires a missing direct department. Preserve partial verified artifacts and wait under this task; the owner will re-evaluate actual readiness, responsibility and all required permissions without another user message.'),
+  }).strict()
+  const supported: z.ZodType<z.infer<typeof schema>> = host.reportArtifacts ? schema : schema.omit({ artifacts: true })
+  return supported
+}
+
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
   return [
@@ -78,22 +95,12 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     tool({
       name: 'orchestrator_report',
       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
-      schema: z.object({
-        state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
-        summary: z.string().min(1),
-        human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
-        question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-        pr_number: z.number().int().positive().nullish().describe(host.github.configured() && host.github.deployment.github
-          ? `The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
-          : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
-        reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
-        artifacts: z.array(ArtifactSchema).max(20).optional().describe('With ready: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
-        missing_department: DepartmentRequirementSchema.optional().describe('Remaining original work requires a missing direct department. Preserve partial verified artifacts and wait under this task; the owner will re-evaluate actual readiness, responsibility and all required permissions without another user message.'),
-      }).strict(),
+      schema: reportSchema(host),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        if (args.artifacts?.length && ((args.state !== 'ready' && !args.missing_department) || !host.reportArtifacts)) throw new Error('Verified local artifacts require a ready or missing-department report in a task-file-enabled organization')
+        const { artifacts } = args
+        if (artifacts?.length && ((args.state !== 'ready' && !args.missing_department) || !host.reportArtifacts)) throw new Error('Verified local artifacts require a ready or missing-department report in a task-file-enabled organization')
         if (args.missing_department && (!host.reportMissingDepartment || args.human_action || args.reply_to_trigger_id || args.pr_number))
           throw new Error('A missing department uses its bound automatic wait, without an unrelated human question, answer or PR claim')
         if (args.pr_number != null && (!host.github.configured() || !host.github.deployment.github)) throw new Error('This organization has no verified GitHub repository and account; a local result cannot claim a pull request')
@@ -102,7 +109,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const artifactText = args.artifacts?.length ? host.reportArtifacts!(ticketId, args.artifacts) : ''
+          const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts) : ''
           if (args.missing_department) {
             const wait = host.reportMissingDepartment!(ticketId, args.missing_department, args.summary + (artifactText ? `\n\n${artifactText}` : ''))
             return { reported: true, notification: 'orchestrator', department_wait: wait }

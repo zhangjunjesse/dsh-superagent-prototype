@@ -46,8 +46,18 @@ describe('department handoffs', () => {
       expect(preview.worker.includes(heading)).toBe(worker)
       expect(preview.worker).toContain('human_action: null')
       expect(preview.worker).toContain('Omitting human_action preserves')
-      expect(preview.worker).toContain('report ready with artifacts even when the candidate fails')
+      expect(preview.worker).toContain('report ready even when the candidate fails')
+      expect(preview.worker).toContain('If orchestrator_report lists artifacts')
+      expect(preview.worker).toContain('omit artifacts and include the verified local report path in summary')
       expect(preview.orchestrator).toContain('A ready test report')
+      if (name === 'sj-rd-management') {
+        for (const instructions of [preview.orchestrator, preview.skills[name]!, skill]) {
+          expect(instructions).toContain('仅要求测试并出具报告')
+          expect(instructions).toContain('不得派研发整改')
+          expect(instructions).toContain('只有原任务要求产品验收通过')
+          expect(instructions).not.toContain('测试失败或未测则带证据和缺口续派')
+        }
+      }
       if (name === 'sj-requirements') expect(preview.skills[name]).toContain('human_action: null')
       if (name === 'sj-independent-test') expect(preview.skills[name]).toContain('报告完成')
       expect(preview.orchestrator).toContain('continue the same ticket')
