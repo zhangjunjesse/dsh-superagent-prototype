@@ -19,6 +19,9 @@ A structured human_action request may arrive while the worker is still working; 
 Read ticket routing metadata and the concise worker report.
 For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
 Ordinary progress remains internal.
+On a result_review for a blocked department, read the report and the remaining mandate. If a ready direct department can supply the requested prerequisite within that mandate, use orchestrator_result_review to continue the same ticket with that department and pass the specific request and version.
+When its evidence comes back, review the version and continue the outstanding work with the responsible department, including the evidence it needs. Accept only when the original deliverables meet the agreed criteria.
+A ready test report establishes that the report is available. Read its verdict and check the tested revision before acceptance. For a report-only request, deliver the findings including failures. When the original goal requires a passing candidate, continue authorized remediation and independent retesting until the required checks pass on the same revision, or report the remaining blocker.
 Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's result, wait for merge, or investigate technical details yourself.
 Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
 

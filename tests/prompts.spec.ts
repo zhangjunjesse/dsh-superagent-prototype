@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { prepareHandoffs } from '../scripts/department-handoffs.ts'
 import { Store } from '../src/app/store.ts'
 import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
@@ -20,6 +21,75 @@ function withStore(body: (store: Store, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'prompts-')); const store = new Store(join(dir, 'db'))
   try { body(store, dir) } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 }
+
+describe('department handoffs', () => {
+  const heading = '## 跨部门取证与版本交接'
+  const installed = (name: string) => '---\r\nname: ' + name + '\r\ndescription: Role\r\n---\r\n\r\nLocal instructions'
+  const team = (name: string) => ({
+    ...defaultPrompts(), skills: { [name]: 'Team procedure', other: 'Keep me' },
+    overrides: { 'runtime/orchestrator': { text: 'Manage' }, 'runtime/worker': { text: 'Execute' } }
+  })
+
+  it.each([
+    ['sj-group-intake', true, false],
+    ['sj-rd-management', true, false],
+    ['sj-requirements', true, true],
+    ['sj-development', false, true],
+    ['sj-independent-test', false, true],
+  ] as const)('previews and saves only the intended parts for %s', (name, brain, worker) => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const before = prompts.save(team(name), 0, 'panel')
+      const { request, skill } = prepareHandoffs(before, installed(name))
+      const preview = prompts.preview(request.config)
+      expect(preview.orchestrator.includes(heading)).toBe(brain)
+      expect(preview.worker.includes(heading)).toBe(worker)
+      expect(preview.worker).toContain('human_action: null')
+      expect(preview.worker).toContain('Omitting human_action preserves')
+      expect(preview.worker).toContain('report ready even when the candidate fails')
+      expect(preview.worker).toContain('If orchestrator_report lists artifacts')
+      expect(preview.worker).toContain('omit artifacts and include the verified local report path in summary')
+      expect(preview.orchestrator).toContain('A ready test report')
+      if (name === 'sj-rd-management') {
+        for (const instructions of [preview.orchestrator, preview.skills[name]!, skill]) {
+          expect(instructions).toContain('仅要求测试并出具报告')
+          expect(instructions).toContain('不得派研发整改')
+          expect(instructions).toContain('只有原任务要求产品验收通过')
+          expect(instructions).not.toContain('测试失败或未测则带证据和缺口续派')
+        }
+      }
+      if (name === 'sj-requirements') expect(preview.skills[name]).toContain('human_action: null')
+      if (name === 'sj-independent-test') expect(preview.skills[name]).toContain('报告完成')
+      expect(preview.orchestrator).toContain('continue the same ticket')
+      expect(preview.skills.other).toBe('Keep me')
+      expect(preview.skills[name]).toContain(heading)
+      expect(skill.replaceAll('\r\n', '\n')).toContain('Local instructions' + preview.skills[name]!.slice('Team procedure'.length))
+      const saved = prompts.save(request.config, request.baseRevision, 'panel')
+      expect(prompts.version(before.revision).config).toEqual(before.config)
+      expect(prepareHandoffs(saved, skill)).toEqual({ request: { baseRevision: saved.revision, config: saved.config }, skill })
+      expect(() => prompts.save(request.config, request.baseRevision, 'panel')).toThrow('version changed')
+    })
+  })
+
+  it('upgrades the previously installed test procedure across the role and both skill copies', () => {
+    const name = 'sj-independent-test'
+    const previous = '收到送测委派后先读取交接材料，记录实际取得的候选标识、版本与验收清单。确保运行的是该版本后独立执行，用实际输入和可观察输出逐项记录预期、实际、通过、失败或未测。通过 ready 登记达到本次测试派工终点的报告与证据，报告明确结论，失败可形成已完成的测试报告。缺少候选、规格或权限以致无法开始或完成测试时，用 blocked 向管理部交待具体缺口和恢复条件。复测须核对新的候选版本。'
+    const section = '\n\n' + heading + '\n\n' + previous + '\n'
+    const config = team(name)
+    config.overrides['runtime/worker'].text += section
+    config.skills[name] += section
+    const upgraded = prepareHandoffs({ revision: 5, config }, installed(name) + section.replaceAll('\n', '\r\n'))
+    expect(upgraded).toEqual(prepareHandoffs({ revision: 5, config: team(name) }, installed(name)))
+  })
+
+  it('rejects the wrong file and preserves a locally edited handoff section', () => {
+    const current = { revision: 3, config: team('sj-development') }
+    expect(() => prepareHandoffs(current, installed('sj-requirements'))).toThrow('matching department skill')
+    const edited = installed('sj-development') + '\n\n' + heading + '\n\nLocal changes'
+    expect(() => prepareHandoffs(current, edited)).toThrow('Review the existing handoff section')
+    expect(current.config).toEqual(team('sj-development'))
+  })
+})
 
 it('saves team sections and skills as versions that survive a restart, with history and rollback', () => {
   const dir = mkdtempSync(join(tmpdir(), 'prompt-config-'))

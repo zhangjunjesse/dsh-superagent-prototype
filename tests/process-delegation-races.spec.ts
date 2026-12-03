@@ -154,6 +154,28 @@ describe('delegation completion fences', () => {
     } finally { executor.dispose() }
   })
 
+  it('allows a local continuation to withdraw a question without changing its blocker summary', async () => {
+    const h = fixture(async request => childSnapshot(request, { status: 'completed', summary: 'Partial repair.',
+      ...(request.operation === 'stop' ? { executionStopped: true } : {}) }))
+    await h.proxy.tick()
+    const { id } = h.current(), first = latestAssignment(h.current())!, review = first.resultReviews!.at(-1)!
+    await h.proxy.prepareReview(id, first.id, review.id)
+    h.engine.resolveResultReview(id, first.id, review.id, { kind: 'continue', summary: 'Missing validation.', instructions: 'Validate the repair.' })
+    const blocker = { state: 'blocked' as const, summary: 'Need evidence of the tested revision.' }
+    const question = 'Which revision was tested?'
+    h.engine.report(id, { ...blocker, question })
+    h.engine.report(id, blocker)
+    expect(h.current().attention?.question).toBe(question)
+    h.engine.report(id, { ...blocker, question: null })
+    expect(h.current().attention).toBeUndefined()
+    const latest = latestAssignment(h.current())!
+    expect(latest.report).toMatchObject(blocker)
+    const next = latest.resultReviews!.at(-1)!
+    h.engine.resolveResultReview(id, latest.id, next.id, { kind: 'continue', summary: 'Development can supply the revision.',
+      instructions: 'Return the exact tested revision.', targetInstanceId: 'child' })
+    expect(latestAssignment(h.current())!.id).not.toBe(latest.id)
+  })
+
   it('continues a partial result locally on the same mandate and reviews the validation before completion', async () => {
     const h = fixture(async request => childSnapshot(request, { status: 'completed', summary: 'Revision abc is repaired; validation is still required.',
       ...(request.operation === 'stop' ? { executionStopped: true } : {}) }))

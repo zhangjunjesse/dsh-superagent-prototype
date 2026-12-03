@@ -399,6 +399,28 @@ it('shows a candidate with its thread\'s tickets open first, the tickets it reac
   expect(relaysOf('candidate').at(-1)).toMatchObject({ related_tickets: [], tickets_total: 0, referenced_tickets: [{ ticket_id: a.id }] })
 })
 
+it('rejects attachments in ordinary DSH and delivers a failed check as a ready report with its local path', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 验证修复并提交测试报告'))
+  const tool = h.tools.get(sessionId)?.get('orchestrator_report')
+  expect(tool).toHaveProperty('parameters.properties.summary')
+  expect(tool).not.toHaveProperty('parameters.properties.artifacts')
+
+  const path = 'reports/regression.md'
+  const summary = `回归验证未通过，登录用例仍然失败。本地报告：${path}`
+  const result = `ticket/${ticket.id}/result`
+  await expect(h.runTool(sessionId, 'orchestrator_report', {
+    state: 'ready', summary, artifacts: [{ path }],
+  })).rejects.toThrow()
+  await h.runtime.idle()
+  expect(await read(result)).toMatchObject({ text: '' })
+  expect(relaysOf('worker_report')).toHaveLength(0)
+
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary })
+  await h.runtime.idle()
+  expect(await read(result)).toMatchObject({ text: summary })
+  expect(relaysOf('worker_report')).toEqual([expect.objectContaining({ state: 'ready', summary, read: result })])
+})
+
 it('relays a worker\'s report with its ticket card and the start of its summary, and a question with the card alone', async () => {
   const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
