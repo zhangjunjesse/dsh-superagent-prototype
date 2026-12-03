@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { prepareHandoffs } from '../scripts/department-handoffs.ts'
 import { Store } from '../src/app/store.ts'
 import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
@@ -20,6 +21,49 @@ function withStore(body: (store: Store, dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), 'prompts-')); const store = new Store(join(dir, 'db'))
   try { body(store, dir) } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 }
+
+describe('department handoffs', () => {
+  const heading = '## 跨部门取证与版本交接'
+  const installed = (name: string) => '---\r\nname: ' + name + '\r\ndescription: Role\r\n---\r\n\r\nLocal instructions'
+  const team = (name: string) => ({
+    ...defaultPrompts(), skills: { [name]: 'Team procedure', other: 'Keep me' },
+    overrides: { 'runtime/orchestrator': { text: 'Manage' }, 'runtime/worker': { text: 'Execute' } }
+  })
+
+  it.each([
+    ['sj-group-intake', true, false],
+    ['sj-rd-management', true, false],
+    ['sj-requirements', true, true],
+    ['sj-development', false, true],
+    ['sj-independent-test', false, true],
+  ] as const)('previews and saves only the intended parts for %s', (name, brain, worker) => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const before = prompts.save(team(name), 0, 'panel')
+      const { request, skill } = prepareHandoffs(before, installed(name))
+      const preview = prompts.preview(request.config)
+      expect(preview.orchestrator.includes(heading)).toBe(brain)
+      expect(preview.worker.includes(heading)).toBe(worker)
+      expect(preview.worker).toContain('report blocked and omit human_action')
+      expect(preview.orchestrator).toContain('continue the same ticket')
+      expect(preview.skills.other).toBe('Keep me')
+      expect(preview.skills[name]).toContain(heading)
+      expect(skill.replaceAll('\r\n', '\n')).toContain('Local instructions' + preview.skills[name]!.slice('Team procedure'.length))
+      const saved = prompts.save(request.config, request.baseRevision, 'panel')
+      expect(prompts.version(before.revision).config).toEqual(before.config)
+      expect(prepareHandoffs(saved, skill)).toEqual({ request: { baseRevision: saved.revision, config: saved.config }, skill })
+      expect(() => prompts.save(request.config, request.baseRevision, 'panel')).toThrow('version changed')
+    })
+  })
+
+  it('rejects the wrong file and preserves a locally edited handoff section', () => {
+    const current = { revision: 3, config: team('sj-development') }
+    expect(() => prepareHandoffs(current, installed('sj-requirements'))).toThrow('matching department skill')
+    const edited = installed('sj-development') + '\n\n' + heading + '\n\nLocal changes'
+    expect(() => prepareHandoffs(current, edited)).toThrow('Review the existing handoff section')
+    expect(current.config).toEqual(team('sj-development'))
+  })
+})
 
 it('saves team sections and skills as versions that survive a restart, with history and rollback', () => {
   const dir = mkdtempSync(join(tmpdir(), 'prompt-config-'))

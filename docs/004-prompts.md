@@ -41,6 +41,25 @@ An override records which built-in text it was based on. Upgrades preserve the t
 
 The main Session can read affected part names in `orchestrator_read prompts`, under `default_changed`.
 
+### Updating department handoffs
+
+A delegated Worker that needs another department's evidence reports `blocked` with the question, revision and required evidence in its summary. It omits `human_action` when the existing mandate covers the work. The parent reviews the result and continues the same Ticket with a ready department. It sends the evidence back to the requesting department and checks the candidate revision against the independent test report before acceptance.
+
+The default instructions live in `runtime/work` and `runtime/dispatch`. Review any local overrides of those parts against the new defaults. For existing SuperJarvis departments, the [handoff script](../scripts/department-handoffs.ts) prepares the following additions to the role overrides, team skill and installed Worker skill.
+
+| Installed skill | Prompt receiving the addition |
+| --- | --- |
+| `sj-group-intake` | Orchestrator |
+| `sj-rd-management` | Orchestrator |
+| `sj-requirements` | Orchestrator and Worker |
+| `sj-development` | Worker |
+| `sj-independent-test` | Worker |
+
+1. For each department, save its current `GET prompts` response as `prompts.json` and back up the matching installed `SKILL.md`. Use the current revision and the department's own skill directory.
+2. From the repository root, run `node scripts/department-handoffs.ts prompts.json SKILL.md handoff-draft` with a fresh output directory. The script requires the listed role overrides and matching team skill. It writes a local draft. Review both files, especially any local instructions about blocked work.
+3. While the department is idle, preview the `config` from `request.json` through `POST prompts/preview`. Check the assembled prompts and skill. Save the complete request through the same department's `PUT prompts`. A revision conflict requires a new export and draft.
+4. Install the generated `SKILL.md` alongside its existing resources. Read back the saved revision and check the installed skill before resuming work. If the file update fails, restore the backed-up file and save the previous prompt configuration against the latest revision. Use the same two steps to roll back.
+
 ## Assembly and precedence
 
 The system prompt is assembled in this order:
