@@ -68,7 +68,9 @@ export class ResultReviews extends EnginePart {
     const contextRef = this.context(ticket, assignment), previous = assignment.resultReviews?.at(-1)
     const recovering = !!recovery && assignment.report?.state === recovery.state && assignment.report.summary === recovery.summary
       && assignment.report.at === recovery.at
-    if (previous?.evidenceRef === evidenceRef && previous.contextRef === contextRef && previous.summary === summary
+    // The same blocker can be handed off after its human question becomes obsolete.
+    const clearsAttention = !!ticket.attention && (report?.question === null || report?.state === 'ready')
+    if (!clearsAttention && previous?.evidenceRef === evidenceRef && previous.contextRef === contextRef && previous.summary === summary
       && (previous.decision || assignment.report?.summary === summary)) {
       // Recovered transport does not revoke an already committed judgement about this exact evidence and request.
       if (recovering && previous.decision?.kind === 'accept' && !ticket.delivery && !ticket.attention && !ticket.undelivered.length)
@@ -80,10 +82,10 @@ export class ResultReviews extends EnginePart {
     const id = key('result-review', ticketId, assignmentId, evidenceRef, contextRef, ...previous ? [previous.id] : [])
     if (assignment.state === 'pending') this.assignments.started(ticketId, assignmentId)
     // Blocked delivery remains visible; the owner can arrange remaining work with the undelivered input intact.
-    const blocked = !!ticket.delivery || !!ticket.attention || report?.state === 'blocked' || report?.state === 'failed'
+    const blocked = !!ticket.delivery || (!!ticket.attention && !clearsAttention) || report?.state === 'blocked' || report?.state === 'failed'
       || !recovering && (assignment.report?.state === 'blocked' || assignment.report?.state === 'failed')
     this.assignments.report(ticketId, { ...report, state: report?.state === 'failed' ? 'failed' : blocked ? 'blocked' : 'waiting', summary,
-      question: report?.question ?? ticket.attention?.question ?? null })
+      question: clearsAttention ? null : report?.question })
     ;({ ticket, assignment } = this.current(ticketId, assignmentId))
     const review: ResultReview = { id, evidenceRef, contextRef, summary, at: this.now() }
     assignment.resultReviews = [...assignment.resultReviews ?? [], review]

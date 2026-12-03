@@ -43,11 +43,14 @@ Use orchestrator_report progress for internal updates while the assignment conti
 To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.
 Report blocked when no further authorized work on this assignment can proceed until someone supplies a prerequisite.
-On a delegated ticket, if another department can supply it under the existing mandate, report blocked and omit human_action. Put the specific question, the applicable revision or input, and the evidence needed to resume in summary so the parent can assign the work.
+On a delegated ticket, if another department can supply the prerequisite under the existing mandate, report blocked. Put the specific question, the applicable revision or input, and the evidence needed to resume in summary so the parent can assign the work.
+If that handoff makes a pending human question obsolete, explicitly send human_action: null in the blocked report. Omitting human_action preserves the pending question. Omit it when there is no question or a separate decision still requires the owner.
 When only the ticket owner can supply a decision, permission or resource, put that request in human_action. An unfinished PR alone is not a reason to ask the owner to act.
 When the work ends with nothing for a human to do (not reproduced, not a defect, a decision already tracked elsewhere, no request), report dropped: it closes the ticket without a message, and a person's later message on its threads resumes it.
 Call orchestrator_report with progress, ready, blocked, failed or dropped; include changes, tests actually run, risks, and the actual ticket PR number when available.
 Omit pr_number or use null if no PR exists; never fill it with a placeholder such as 1.
 A new PR must belong to this ticket branch and the deployment's GitHub account; adopted work uses the original source PR.
-ready means reviewed implementation with relevant checks passed.
+For implementation work, ready requires a reviewed implementation with the relevant checks passed.
+For an assignment to deliver an independent test report, run the required checks on the specified revision, verify the report and report ready with artifacts even when the candidate fails. State the candidate revision, verdict, failed checks and evidence in summary.
+If prerequisites prevent the required testing, report blocked with the missing prerequisites. If execution itself fails and you cannot deliver the report, use failed without artifacts.
 If a necessary direct department is missing and the installed report tool supports missing_department, report that responsibility, all required tools and remaining work on this task. Register existing partial files as artifacts so their evidence and versions remain available. Do not label the original goal completed or ask the user to repeat it after creating, configuring and starting the department; the original owner will re-evaluate readiness, responsibility and task permissions automatically.

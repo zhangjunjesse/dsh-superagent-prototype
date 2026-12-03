@@ -219,6 +219,26 @@ describe('single-hop SuperJarvis delegation', () => {
     expect(h.transport.filter(r => r.operation === 'answer').every(r => r.questionId === before.attention!.id)).toBe(true)
   }, 10000) // Two complete original Gateway/Executor admissions; each state wait still has its four-second deadline.
 
+  it('keeps an omitted child question on blocked and sends the blocker for parent review after explicit clearing', async () => {
+    const question = 'Which file should I read?', blocker = 'The selected file is missing.'
+    let turns = 0
+    const h = pair({ worker: async (_request, { call }) => {
+      if (++turns === 1) {
+        await call('orchestrator_report', { state: 'progress', summary: 'Checking inputs.', human_action: question })
+        await call('orchestrator_report', { state: 'blocked', summary: 'Waiting for the file name.' })
+      } else await call('orchestrator_report', { state: 'blocked', summary: blocker, human_action: null })
+    } })
+    await h.nodes.parent.chat({ id: 'file-check', text: 'Check the requested file.' })
+    const waiting = await h.until(state => state.delegations.outgoing[0]?.snapshot?.summary === 'Waiting for the file name.')
+    expect(waiting.tickets[0]?.attention?.question).toBe(question)
+    expect(waiting.tickets[0]?.assignments[0]?.resultReviews?.at(-1)).toBeUndefined()
+    await h.control('append', 'Check marker.txt.')
+    const reviewed = await h.until(state => !!state.tickets[0]?.assignments[0]?.resultReviews?.length)
+    expect(reviewed.tickets[0]?.attention).toBeUndefined()
+    expect(reviewed.tickets[0]?.assignments[0]?.resultReviews?.at(-1)).toMatchObject({ summary: expect.stringContaining(blocker) })
+    expect(reviewed.tickets[0]?.ended).toBeUndefined()
+  }, 10000)
+
   it('appends within the same binding', async () => {
     let turns = 0
     const h = pair({ worker: async (request, { call }) => {

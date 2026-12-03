@@ -44,7 +44,12 @@ describe('department handoffs', () => {
       const preview = prompts.preview(request.config)
       expect(preview.orchestrator.includes(heading)).toBe(brain)
       expect(preview.worker.includes(heading)).toBe(worker)
-      expect(preview.worker).toContain('report blocked and omit human_action')
+      expect(preview.worker).toContain('human_action: null')
+      expect(preview.worker).toContain('Omitting human_action preserves')
+      expect(preview.worker).toContain('report ready with artifacts even when the candidate fails')
+      expect(preview.orchestrator).toContain('A ready test report')
+      if (name === 'sj-requirements') expect(preview.skills[name]).toContain('human_action: null')
+      if (name === 'sj-independent-test') expect(preview.skills[name]).toContain('报告完成')
       expect(preview.orchestrator).toContain('continue the same ticket')
       expect(preview.skills.other).toBe('Keep me')
       expect(preview.skills[name]).toContain(heading)
@@ -54,6 +59,17 @@ describe('department handoffs', () => {
       expect(prepareHandoffs(saved, skill)).toEqual({ request: { baseRevision: saved.revision, config: saved.config }, skill })
       expect(() => prompts.save(request.config, request.baseRevision, 'panel')).toThrow('version changed')
     })
+  })
+
+  it('upgrades the previously installed test procedure across the role and both skill copies', () => {
+    const name = 'sj-independent-test'
+    const previous = '收到送测委派后先读取交接材料，记录实际取得的候选标识、版本与验收清单。确保运行的是该版本后独立执行，用实际输入和可观察输出逐项记录预期、实际、通过、失败或未测。通过 ready 登记达到本次测试派工终点的报告与证据，报告明确结论，失败可形成已完成的测试报告。缺少候选、规格或权限以致无法开始或完成测试时，用 blocked 向管理部交待具体缺口和恢复条件。复测须核对新的候选版本。'
+    const section = '\n\n' + heading + '\n\n' + previous + '\n'
+    const config = team(name)
+    config.overrides['runtime/worker'].text += section
+    config.skills[name] += section
+    const upgraded = prepareHandoffs({ revision: 5, config }, installed(name) + section.replaceAll('\n', '\r\n'))
+    expect(upgraded).toEqual(prepareHandoffs({ revision: 5, config: team(name) }, installed(name)))
   })
 
   it('rejects the wrong file and preserves a locally edited handoff section', () => {

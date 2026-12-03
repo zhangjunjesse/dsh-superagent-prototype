@@ -111,6 +111,35 @@ describe('complete original application in an organization process', () => {
     expect(controlled.errors).toEqual([])
   })
 
+  it('rejects files on failed but registers a completed independent test report with a failing verdict on ready', async () => {
+    const started = Promise.withResolvers<NativeTurn>(), release = Promise.withResolvers<void>()
+    const controlled = controlledNative(async turn => {
+      if (!turn.text.startsWith('{')) return
+      const input = JSON.parse(turn.text)
+      if (turn.policy.role === 'orchestrator') { if (input.kind === 'candidate') await originalRoute(turn, input); return }
+      started.resolve(turn); await release.promise
+    })
+    const runtime = createProcessRuntime(configuration(), host, { native: controlled.native }); runtimes.push(runtime)
+    try {
+      const quote = 'Independently test the marker and provide the report.'
+      const response = await runtime.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote, summary: quote } },
+        origin: origin('independent-test', quote) }) as { workRef: string }
+      const detail = () => runtime.gatewayRequest({ operation: 'query', input: { operation: 'get', workRef: response.workRef } })
+      const worker = await started.promise, summary = 'Independent test complete. FAIL: marker missing.'
+      const artifacts = [{ path: 'validation.txt', title: 'Independent test report' }]
+      await worker.authorize('write')
+      writeFileSync(join(worker.policy.cwd, 'validation.txt'), summary)
+      await expect(worker.tool('orchestrator_report', { state: 'failed', summary, artifacts })).rejects.toThrow('require a ready')
+      // A queued Gateway work link also has no files. Wait for the actual ticket before checking the rejected registration.
+      await vi.waitFor(async () => expect(await detail()).toHaveProperty('targetToken'), { timeout: 4000 })
+      expect(await detail()).toMatchObject({ artifacts: [] })
+      await worker.tool('orchestrator_report', { state: 'ready', summary, artifacts })
+      expect(await detail()).toMatchObject({ result: { state: 'ready', summary: expect.stringContaining(summary) },
+        artifacts: [{ title: 'Independent test report', url: expect.stringContaining('/artifacts/') }] })
+    } finally { release.resolve(); await controlled.idle() }
+    expect(controlled.errors).toEqual([])
+  })
+
   it('uses original routing, execution, prompt revisions, source feedback and verified files without GitHub', async () => {
     const config = configuration(), workers: NativeTurn[] = []
     const controlled = controlledNative(async turn => {

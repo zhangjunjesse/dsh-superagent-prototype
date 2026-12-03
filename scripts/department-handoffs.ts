@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import type { PromptConfig, PromptVersion } from '../src/app/prompts.ts'
@@ -10,16 +11,29 @@ const roles = new Map<string, ('orchestrator' | 'worker')[]>([
   ['sj-independent-test', ['worker']],
 ])
 
-function append(text: string, instructions: string): string {
+// Only replace exact, LF-normalized procedure bodies from 0ec09b9. Local edits require review.
+const previousBodies = new Map([
+  ['sj-requirements.worker', 'a2abcab27ad11b8c7132139d259d2e1a0fba5d21a2ef3515e3fd33880915fe4b'],
+  ['sj-requirements', 'c65409c3bc00bf70575aa7cf55ee4744674890156cb64611732ada83dd2926c0'],
+  ['sj-independent-test.worker', 'd40a27b771a0ce0a987235cfe1ca570aae515f03363ab1dc5160cf8198c3fd8f'],
+])
+
+function append(text: string, instructions: string, key: string): string {
   const heading = '## 跨部门取证与版本交接'
-  const section = heading + '\n\n' + instructions
+  const prefix = heading + '\n\n'
+  const section = prefix + instructions
   const normalized = text.replaceAll('\r\n', '\n')
   const start = normalized.indexOf(heading)
+  let addition = '\n\n' + section + '\n'
   if (start !== -1) {
-    if (normalized.slice(start).trimEnd() !== section) throw new Error('Review the existing handoff section before updating')
-    return text
+    const current = normalized.slice(start).trimEnd()
+    if (current === section) return text
+    if (!current.startsWith(prefix) || createHash('sha256').update(current.slice(prefix.length)).digest('hex') !== previousBodies.get(key)) {
+      throw new Error('Review the existing handoff section before updating')
+    }
+    addition = section + '\n'
+    text = text.slice(0, text.indexOf(heading))
   }
-  const addition = '\n\n' + section + '\n'
   return text + (text.includes('\r\n') ? addition.replaceAll('\n', '\r\n') : addition)
 }
 
@@ -37,12 +51,13 @@ export function prepareHandoffs(current: Pick<PromptVersion, 'revision' | 'confi
     const file = new URL('../prompts/departments/' + name + '.' + role + '.md', import.meta.url)
     const text = readFileSync(file, 'utf8').replaceAll('\r\n', '\n').trim()
     if (!text) throw new Error('Empty handoff instructions for ' + name)
-    override.text = append(override.text, text)
+    override.text = append(override.text, text, name + '.' + role)
     instructions.push(text)
   }
   const procedure = instructions.join('\n\n')
-  config.skills[name] = append(config.skills[name]!, procedure)
-  return { request: { config, baseRevision: current.revision }, skill: append(skillText, procedure) }
+  const key = targets.length === 1 ? name + '.' + targets[0] : name
+  config.skills[name] = append(config.skills[name]!, procedure, key)
+  return { request: { config, baseRevision: current.revision }, skill: append(skillText, procedure, key) }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
