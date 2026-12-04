@@ -1,5 +1,21 @@
 # SuperJarvis 项目约束与协作依据
 
+## Agent skills
+
+### Issue tracker
+
+本仓库的开发工单和规格使用 GitHub Issues，操作约定见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+工单分类使用五个默认标签，含义见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+全仓共用一份术语表，架构决策集中记录。阅读规则见 `docs/agents/domain.md`。
+
+并行研发、交接、合并或发布前，先读 [版本协作与发布核对](docs/agents/version-workflow.md)。
+
 ## 已有组织更换直属上级（2026-11-23 开发分支，尚未部署）
 
 组织信息的「直属上级」通过 `PUT /jarvis/api/system` 的 `update:{id,changes:{parent}}` 进入安全移动门禁，成功返回 `saved.effect: "immediate"`。相关旧工单、等待人工、取消/原生清理和活动会话全部收尾后才能移动；身份、权限、工作区、历史绑定及成果保持。

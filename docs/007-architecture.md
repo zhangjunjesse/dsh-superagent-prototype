@@ -472,6 +472,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-legacy-continuation.spec.ts` | Reopens a pre-versioning local result in its original task directory while requiring verified versions for transfer |
 | `tests/task-files-recovery.spec.ts` | Covers snapshot publication under disk errors, interruption and concurrent writers, plus bounded reads and invalidation during transfer |
 | `tests/delegation-stop-fence.spec.ts` | Confirms stops after a rejected or unknown first submit and prevents a delayed submit from starting the cancelled work |
+| `tests/delegation-user-input.spec.ts` | Checks that admitted user decisions survive delegation, with paged access to the original message |
 | `tests/delegation-preparation.spec.ts` | Checks that saved summaries admit a child once, empty attempts retry within bounds, and cancelled or unauthorized work stops |
 | `tests/original-management.spec.ts` | Full original management dispatcher through an organization owner, real settings/prompts and management-only lifecycle |
 | `tests/local-organization-setup.spec.ts` | Original Setup and deployment for local work without mandatory GitHub, preserving configured source checks |
@@ -496,7 +497,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/github-draft-history.spec.ts`, `github-draft-history-tracker.spec.ts` | Read-only observations after a lost response, durable group registration, original conversation updates and retry scheduling |
 | `tests/github-draft-file.spec.ts` | Reads changed files through the original draft connection, including text, binary objects, size bounds and connection identity |
 | `tests/process-local-draft-recovery.spec.ts` | Three-department recovery after a source branch is pushed and the draft has yet to be opened |
-| `tests/panel-parent-repository.spec.tsx`, `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
+| `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
 | `tests/process-department-waits.spec.ts` | Waiting before execution or after partial delivery, matching a newly ready direct department and resuming the same ticket |
 | `tests/process-handoff.spec.ts` | Verified producer cleanup, retries and handoff of immutable files to a different authorized Worker |
 | `tests/process-topology.spec.ts` | Idle and busy organization moves, frozen admission and restart with the committed parent |
