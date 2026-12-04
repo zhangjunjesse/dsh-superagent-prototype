@@ -370,7 +370,9 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-effective-tools > div { display: grid; grid-template-columns: minmax(100px, 170px) minmax(0, 1fr); gap: 12px; }
 .dt-effective-tools :is(dt, dd) { margin: 0; overflow-wrap: anywhere; }
 .dt-effective-tools small { display: block; color: var(--dsw-alias-label-tertiary); margin-top: 3px; }
-@container (max-width: 480px) { .dt-effective-tools > div { grid-template-columns: 1fr; gap: 3px; } }
+@container (max-width: 480px) {
+  .dt-effective-tools > div { grid-template-columns: 1fr; gap: 3px; }
+}
 .dt-migration-record { border: 1px solid var(--dsw-alias-border-l3); padding: 12px; border-radius: 10px; min-width: 0; }
 .dt-migration-field { min-width: 0; padding: 10px 0; border-top: 1px solid var(--dsw-alias-border-l2); }
 .dt-configuration-migrations summary { cursor: pointer; overflow-wrap: anywhere; margin-bottom: 8px; }

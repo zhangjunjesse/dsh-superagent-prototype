@@ -201,7 +201,8 @@ it('shows the GitHub Source\'s switches for what it receives across the reposito
     ['Receive new pull requests in the repository', 'false'], ['Receive comments in the repository', 'false'],
     ['Receive the default branch\'s CI', 'true']])
   await click(find('Receive comments in the repository', '[role="switch"]'))
-  await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  const receiving = github.querySelector<HTMLFormElement>('form[aria-label="Receiving messages"]')!
+  await act(async () => { receiving.requestSubmit() }); await settle()
   expect(server.settings.sources.github!.config).toMatchObject({ observeIssues: true, observeComments: true, observeCi: true })
   await click(find(en['term.eval'], '.dt-settings-link'))
   await click(find(en['source.github'], '.dt-subtab'))

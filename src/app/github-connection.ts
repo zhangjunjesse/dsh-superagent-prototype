@@ -77,6 +77,7 @@ const ERRORS: Record<GithubConnectionErrorCode, string> = {
   interrupted: 'The connection was interrupted by a service restart. Reconnect to continue.',
   'state-storage': 'Connection progress could not be saved. Check the state directory and try again.',
 }
+/** Maps a connection failure to a public message without exposing provider output. */
 class ConnectionFailure extends Error {
   constructor(readonly code: GithubConnectionErrorCode) { super(ERRORS[code]) }
 }

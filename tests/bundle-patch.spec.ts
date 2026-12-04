@@ -29,8 +29,11 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent-jarvis-gateway', 'dsh-superagent-jarvis', 'dsh-superagent-jarvis-panel',
-    'dsh-superagent-jarvis-preset', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
+    'dsh-superagent-original-panel', 'dsh-superagent-jarvis-preset', 'dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
     'dsh-superagent-router-preset'])
+  expect(rows.find(row => row.id === 'dsh-superagent-original-panel')).toMatchObject({
+    name: './node_modules/dsh-superagent/jarvis/dsh/superagent-panel/index.mjs', disabled: true,
+  })
   for (const id of ['dsh-superagent-jarvis-gateway','dsh-superagent-jarvis','dsh-superagent-jarvis-panel','dsh-superagent-jarvis-preset']) {
     expect(rows.find(row => row.id === id)?.disabled, `${id} requires explicit activation`).toBe(true)
   }
