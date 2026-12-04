@@ -368,6 +368,8 @@ export class Tickets extends EnginePart {
   end(ticketId: string, by: TicketEndBy, outcome: TicketOutcome, at = this.now(), reason?: string): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
+    const current = latestAssignment(ticket)
+    if (current && (outcome === 'completed' || outcome === 'merged')) this.options.resultReview?.verifyCompletion?.(ticket, current)
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
     const until = readUntil(ticket)

@@ -6,9 +6,9 @@ import { ApiError } from './api.ts'
 import { usePanel } from './provider.tsx'
 import { errorText, type T } from './text.ts'
 import { Button } from './controls.tsx'
+import { isRecord } from './guards.ts'
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
-const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
 const LIST_KEYS = ['id', 'chatId']
 const named = (list: unknown[], field: string) =>
   list.every(item => isRecord(item) && typeof item[field] === 'string') && new Set(list.map(item => (item as Record<string,

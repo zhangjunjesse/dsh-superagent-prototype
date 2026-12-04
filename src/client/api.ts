@@ -1,9 +1,10 @@
 /** Same-origin client and polling hook for the orchestrator management API. */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { Api, ApiRequest, ApiResponse } from '../app/api.ts'
+import type { Api as RuntimeApi, ApiRequest as RuntimeApiRequest } from '../app/api.ts'
 import { USER_ERRORS, type UserErrorCode } from '../core/errors.ts'
 import type { TicketStage } from '../core/stage.ts'
 import type { SetupProblem } from '../setup.ts'
+import { isRecord } from './guards.ts'
 
 /** Host rejection identified by a structured user error code and interpolation values. */
 export interface UserFailure { code: UserErrorCode; values: Record<string, string> }
@@ -29,6 +30,33 @@ export interface ApiMessages {
 }
 /** A fixed same-origin engine endpoint. An omitted scope retains the original panel's API. */
 export interface ApiScope { base: string; csrf?: string }
+
+/** The organization's project reference is separate from its GitHub receiving and publishing connection. */
+export interface ParentRepositoryView {
+  revision: number
+  parent: { id: string; name: string; repository: string | null; unavailable?: true } | null
+  selected: { parentId: string; repository: string; commit: string } | null
+}
+const nonempty = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+/** Validate the response without adding a runtime package to the standalone browser bundle. */
+export function isParentRepositoryView(value: unknown): value is ParentRepositoryView {
+  if (!isRecord(value) || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0) return false
+  const { parent, selected } = value
+  if (parent !== null && (!isRecord(parent) || !nonempty(parent.id) || !nonempty(parent.name)
+    || !(parent.repository === null || nonempty(parent.repository))
+    || !(parent.unavailable === undefined || parent.unavailable === true))) return false
+  return selected === null || isRecord(selected) && nonempty(selected.parentId) && nonempty(selected.repository)
+    && typeof selected.commit === 'string' && /^[a-f\d]{40}$/.test(selected.commit)
+}
+export type ParentRepositoryInput = { revision: number } & (
+  { parentId: string; repository: string } | { parentId: null; repository: null })
+interface OrganizationApi {
+  'GET parent-repository': { response: ParentRepositoryView }
+  'PUT parent-repository': { body: ParentRepositoryInput; response: ParentRepositoryView }
+}
+type Api = RuntimeApi & OrganizationApi
+type ApiRequest<K extends keyof Api> = K extends keyof RuntimeApi ? RuntimeApiRequest<K> : Omit<Api[K], 'response'>
+export type ApiResponse<K extends keyof Api> = Api[K]['response']
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
 
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
@@ -125,7 +153,6 @@ export function caller(messages: () => ApiMessages, target?: ApiScope): Call {
 
 export type StateView = ApiResponse<'GET state'>
 export type SetupView = StateView['setup']
-export type { ApiResponse }
 export type SettingsView = ApiResponse<'GET settings'>
 export type Settings = { [B in keyof SettingsView['blocks']]: SettingsView['blocks'][B]['value'] }
 export type SourceView = SettingsView['sources'][number]

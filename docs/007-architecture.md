@@ -298,6 +298,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
+| `src/github-draft-refs.ts` | Validates repository and short branch names at the user-order and delivery boundaries |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
@@ -397,12 +398,22 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/worker-capabilities.ts` | Shared supported Worker tool and selected-skill configuration schemas |
 | `src/process-runtime/capability-drain.ts` | Durable configuration admission holds, exact active-work projection and confirmed stopping through the original Runtime and Engine |
 | `src/process-runtime/delegation-contract.ts` | Machine commands, direct capability catalogs, linked assignments and the ancestry of verified results |
+| `src/process-runtime/github-draft-contract.ts` | Identifies a delegated draft by its original order and branch pair, and validates requests, remote observations and receipts |
+| `src/process-runtime/github-draft-worker.ts` | Binds the development assignment to its candidate, requests delivery and records the verified receipt |
+| `src/process-runtime/github-draft-owner.ts` | Uses the connection owner's identity to verify refs, create or recover the authorized draft, and read back its versions |
+| `src/process-runtime/github-draft-local.ts` | Prepares a ticket's working checkout, records the commits its worker creates and exports the frozen candidate's objects |
+| `src/process-runtime/github-draft-push.ts` | Prepares the repository objects for development and verifies the received commit history and source branch before pushing through the management connection |
+| `src/process-runtime/github-draft-history.ts` | Records an in-flight delivery on the original group order and reconciles the management connection's observations with its conversation |
+| `src/process-runtime/github-draft-file.ts` | Reads a changed file at the issued draft's fixed commit and verifies its Git blob through the original management connection |
+| `src/process-runtime/parent-repository.ts`, `parent-repository-objects.ts` | Reads the selected version of the parent repository for an authorized ticket through bounded Git object access |
 | `src/process-runtime/department-waits.ts` | Original ticket waits, durable readiness notifications and authority checks before a department can take over |
 | `src/process-runtime/artifact-contract.ts` | Producer, assignment, digest and chunk bounds for versioned handoff files |
 | `src/process-runtime/delegation-ingress.ts` | Durable authenticated child ingress, isolated preparation, core admission and command receipts |
+| `src/process-runtime/delegation-preparation.ts` | Preparation request identities, deadline receipts, retry limits and original task material |
 | `src/process-runtime/delegation-executor.ts` | Fixed parent Assignment to child binding, proxy controls, result reconciliation and completion fences |
 | `src/process-runtime/explicit-retries.ts` | Persists the user's retry request until the original assignment confirms cleanup and Core can start its replacement |
 | `src/jarvis-gateway/contracts.ts` | Submit/query schemas, trusted user-turn identity, immutable commands and targets, feedback delivery contracts, reference matching and stable hashes |
+| `src/jarvis-gateway/draft-grant.ts`, `draft-order.ts` | Resolves the user's delivery instruction and ties it to the original admitted order and later decisions |
 | `src/jarvis-gateway/ledger.ts` | Gateway-owned SQLite command transport, stable work associations, feedback deduplication and recoverable notification batches; does not own Ticket lifecycle |
 | `src/jarvis-gateway/source.ts` | Jarvis Source/Channel and the public constrained SourceContext backend; translates commands and ingests typed Outbox feedback |
 | `src/jarvis-gateway/pump.ts` | Bounded durable command delivery and receipt reconciliation, with current actionable-state compensation for feedback |
@@ -415,6 +426,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/overview.tsx` | The overview |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/github-connection.tsx` | GitHub connection form, Token erasure, attempt polling/cancellation, advanced CLI selection and separately saved receiving preferences |
+| `src/client/parent-repository.tsx`, `guards.ts` | Parent repository selection and version display, with a shared shape check for browser JSON |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
 | `src/client/organization.tsx` | Embeds the original complete SettingsPage in the selected organization with scoped API, navigation and Session bridge |
@@ -457,6 +469,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-legacy-continuation.spec.ts` | Reopens a pre-versioning local result in its original task directory while requiring verified versions for transfer |
 | `tests/task-files-recovery.spec.ts` | Covers snapshot publication under disk errors, interruption and concurrent writers, plus bounded reads and invalidation during transfer |
 | `tests/delegation-stop-fence.spec.ts` | Confirms stops after a rejected or unknown first submit and prevents a delayed submit from starting the cancelled work |
+| `tests/delegation-preparation.spec.ts` | Checks that saved summaries admit a child once, empty attempts retry within bounds, and cancelled or unauthorized work stops |
 | `tests/original-management.spec.ts` | Full original management dispatcher through an organization owner, real settings/prompts and management-only lifecycle |
 | `tests/local-organization-setup.spec.ts` | Original Setup and deployment for local work without mandatory GitHub, preserving configured source checks |
 | `tests/startup-stages.spec.ts`, `tests/deployment-concurrency.spec.ts` | Startup phase reporting and concurrent GitHub account and repository validation |
@@ -472,6 +485,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-delegation-races.spec.ts` | Late input and rejected-control completion fences, stop during missing-query, transport failure visibility and recovery |
 | `tests/process-result-review.spec.ts` | Original native main Session judges a partial repair, continues local or child validation, checks the actual file revision, retains evidence and accepts before the original Channel receives a result |
 | `tests/process-multilevel-delegation.spec.ts` | Two-hop admission with ancestor authority, leaf execution, management review and restart without duplicate delivery |
+| `tests/process-github-draft.spec.ts` | Draft delivery through three organizations with a connection at the management department and a verified receipt on the original group order |
+| `tests/delegated-draft-worker.spec.ts` | Worker assignment binding, remote version inspection, retries and receipt propagation through review |
+| `tests/github-draft-grant.spec.ts` | Original user instructions, supplementary decisions, revocation and durable delivery scope |
+| `tests/github-draft-owner.spec.ts` | Connection owner identity, remote branch observations, draft creation and recovery after an uncertain write |
+| `tests/github-draft-local.spec.ts`, `github-draft-push.spec.ts` | Commit ownership, dirty checkout preservation, exact Git object transfer, conditional source pushes and recovery |
+| `tests/github-draft-history.spec.ts`, `github-draft-history-tracker.spec.ts` | Read-only observations after a lost response, durable group registration, original conversation updates and retry scheduling |
+| `tests/github-draft-file.spec.ts` | Reads changed files through the original draft connection, including text, binary objects, size bounds and connection identity |
+| `tests/process-local-draft-recovery.spec.ts` | Three-department recovery after a source branch is pushed and the draft has yet to be opened |
+| `tests/panel-parent-repository.spec.tsx`, `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
 | `tests/process-department-waits.spec.ts` | Waiting before execution or after partial delivery, matching a newly ready direct department and resuming the same ticket |
 | `tests/process-handoff.spec.ts` | Verified producer cleanup, retries and handoff of immutable files to a different authorized Worker |
 | `tests/process-topology.spec.ts` | Idle and busy organization moves, frozen admission and restart with the committed parent |

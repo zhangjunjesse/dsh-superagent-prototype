@@ -1,6 +1,7 @@
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { createProcessRuntime } from '../../lib/process-runtime.js';
 import { NativeTransport } from './native-transport.mjs';
+import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
@@ -23,10 +24,18 @@ async function initialize(config, managementOnly = false) {
           config.instanceId === 'root' && input.role === 'jarvis' && input.sessionKey === 'jarvis'
             ? CONVERSATION_RPC_TIMEOUT_MS : undefined),
         cancel: input => peer.call('session.cancel', input, 15000),
+        preparationReceipt: input => peer.call('session.preparationReceipt', input, 15000),
         // Lifecycle cleanup must remain available after ordinary native
         // admission is revoked, including a management-only recovery owner.
         delegate: input => managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input),
         delegationCatalog: () => peer.call('delegation.catalog', {}, 15000),
+        deliverGithubDraft: input => peer.call('githubDraft.deliver', input, 250000),
+        prepareGithubDraft: input => peer.call('githubDraft.prepare', input, 550000),
+        deliverLocalGithubDraft: input => peer.call('githubDraft.deliverLocal', input, 550000),
+        inspectGithubDraft: input => peer.call('githubDraft.inspectRequest', input, 180000),
+        readDeliveredGithubFile: input => peer.call('githubDraft.readDeliveredFile', input, 180000),
+        readGithubDraftHistory: input => peer.call('githubDraft.history', input, 120000),
+        authorizeGithubDraft: input => requestDraftAuthorization(peer, input),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {
@@ -58,6 +67,17 @@ const peer = new ProcessPeer(process, {
   tool: input => requireRuntime().tool(input),
   delegation: input => requireRuntime().delegation(input),
   'delegation.readiness': input => runtime ? runtime.delegationReadiness(input) : { ready: false },
+  'githubDraft.binding': input => requireRuntime().githubDraftBinding(input),
+  'githubDraft.fileBinding': input => requireRuntime().githubDraftFileBinding(input),
+  'githubDraft.readIssuedFile': input => requireRuntime().readDeliveredGithubFile(input),
+  'githubDraft.remember': input => requireRuntime().rememberGithubDraft(input),
+  'githubDraft.historyBinding': input => requireRuntime().githubDraftHistoryBinding(input),
+  'githubDraft.observe': input => requireRuntime().observeGithubDraftHistory(input),
+  'githubDraft.perform': input => requireRuntime().performGithubDraft(input),
+  'githubDraft.inspect': input => requireRuntime().inspectGithubDraftBranches(input),
+  'githubDraft.seed': input => requireRuntime().prepareGithubDraftSeed(input),
+  'githubDraft.export': input => requireRuntime().exportGithubDraftCandidate(input),
+  'githubDraft.performLocal': input => requireRuntime().performLocalGithubDraft(input),
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),
   'artifact.authorize': input => requireRuntime().authorizeArtifact(input),
@@ -81,8 +101,10 @@ const peer = new ProcessPeer(process, {
   },
 });
 process.once('disconnect', () => {
+  const lostHost = !closing;
   closing = true;
-  // A lost host cannot finish a model/tool request. Leave durable work for explicit recovery.
   const deadline = setTimeout(() => process.exit(1), 5000);
-  Promise.resolve(runtime?.close({ preserveDepartmentWaits: true })).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
+  // A prior authenticated close keeps its stop semantics even if its acknowledgement was lost.
+  const stopped = lostHost ? runtime?.hostDisconnected() : runtime?.close({ preserveDepartmentWaits: true });
+  Promise.resolve(stopped).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
 });

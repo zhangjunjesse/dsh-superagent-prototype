@@ -3,7 +3,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ConsumptionReceipt } from '../core/index.ts'
-import { fingerprint, type Command, type CommandRecord, type Delivery, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
+import { fingerprint, type Command, type CommandRecord, type Delivery, type DraftHistoryView, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
+import type { GithubDraftHistoryRegistration } from '../process-runtime/github-draft-contract.ts'
+
+export interface ScheduledDraftRead {
+  registration: GithubDraftHistoryRegistration; since: number; attempts: number; revision: number; notified: boolean
+}
 
 /** Owns only command transport, stable associations and recoverable notification delivery. */
 export class GatewayLedger {
@@ -25,6 +30,7 @@ export class GatewayLedger {
             transport TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0,
             error TEXT, consumption TEXT);
           CREATE INDEX IF NOT EXISTS commands_due ON commands(due, lease_until) WHERE consumption IS NULL;
+          CREATE INDEX IF NOT EXISTS commands_work ON commands(json_extract(value,'$.workRef'));
           CREATE TABLE IF NOT EXISTS work_links (work_ref TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, semantic_key TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL,
@@ -32,6 +38,9 @@ export class GatewayLedger {
           CREATE INDEX IF NOT EXISTS events_pending ON events(conversation_id, batch_id);
           CREATE TABLE IF NOT EXISTS source_messages (id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, event_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS deliveries (batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, state TEXT NOT NULL, value TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS github_draft_reads (operation_id TEXT PRIMARY KEY, registration TEXT NOT NULL,
+            since INTEGER NOT NULL, due INTEGER, attempts INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, notified INTEGER NOT NULL DEFAULT 0);
+          CREATE INDEX IF NOT EXISTS github_draft_due ON github_draft_reads(due) WHERE due IS NOT NULL;
         `)
         this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('identity', JSON.stringify(identity))
         this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('schema', '1')
@@ -39,6 +48,29 @@ export class GatewayLedger {
     } catch (error) { this.db.close(); throw error }
   }
   close(): void { this.db.close() }
+  draftRegistration(operationId: string): GithubDraftHistoryRegistration | undefined {
+    const row = this.db.prepare('SELECT registration FROM github_draft_reads WHERE operation_id=?').get(operationId)
+    return row ? JSON.parse(String(row.registration)) : undefined
+  }
+  registerDraftRead(registration: GithubDraftHistoryRegistration, now: number): void {
+    this.db.prepare('INSERT INTO github_draft_reads(operation_id,registration,since,due) VALUES (?,?,?,?)')
+      .run(registration.operationId, JSON.stringify(registration), now, now)
+  }
+  nextDraftRead(now: number): ScheduledDraftRead | undefined {
+    const row = this.db.prepare('SELECT registration,since,attempts,revision,notified FROM github_draft_reads WHERE due<=? ORDER BY due,operation_id LIMIT 1').get(now)
+    return row ? { registration: JSON.parse(String(row.registration)), since: Number(row.since), attempts: Number(row.attempts),
+      revision: Number(row.revision), notified: !!row.notified } : undefined
+  }
+  saveDraftRead(work: WorkLink, view: DraftHistoryView, schedule: { due: number | null; since: number; attempts: number; revision: number; notified: boolean }, event?: GatewayEvent): void {
+    this.atomic(() => {
+      const operationId = view.registration.operationId
+      this.db.prepare('UPDATE github_draft_reads SET due=?,since=?,attempts=?,revision=?,notified=? WHERE operation_id=?')
+        .run(schedule.due, schedule.since, schedule.attempts, schedule.revision, Number(schedule.notified), operationId)
+      const current = this.work(work.workRef)!
+      this.saveWork({ ...current, githubDraftHistory: [...(current.githubDraftHistory ?? []).filter(item => item.registration.operationId !== operationId), view] })
+      if (event) this.receiveEvent(event.id, { operationId, observation: view.latest }, event)
+    })
+  }
   private depth = 0
   atomic<T>(work: () => T): T {
     const name = `gateway_${this.depth++}`
@@ -52,6 +84,11 @@ export class GatewayLedger {
     return row ? { command: JSON.parse(String(row.value)), transport: row.transport as CommandRecord['transport'], attempts: Number(row.attempts),
       due: Number(row.due), leaseUntil: Number(row.lease_until), ...(row.error ? { error: String(row.error) } : {}),
       ...(row.consumption ? { consumption: JSON.parse(String(row.consumption)) } : {}) } : undefined
+  }
+  workCommands(originTriggerId: string): Command[] {
+    return this.db.prepare("SELECT value FROM commands WHERE json_extract(value,'$.workRef')=" +
+      "(SELECT json_extract(value,'$.workRef') FROM commands WHERE trigger_id=?) ORDER BY rowid")
+      .all(originTriggerId).map(row => JSON.parse(String(row.value)))
   }
   enqueue(command: Command): 'queued' | 'replayed' | 'conflict' {
     return this.atomic(() => {

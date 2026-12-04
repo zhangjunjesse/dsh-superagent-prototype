@@ -1,8 +1,13 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import { ArtifactVersionSchema } from './artifact-contract.ts'
+import { GithubDraftReceiptSchema } from './github-draft-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
+
+/** Maximum UTF-16 characters per authorized delegation-context read. */
+export const DELEGATION_CONTEXT_PAGE_CHARS = 8000
 
 const id = z.string().min(1).max(200)
 export const CapabilitySchema = z.object({
@@ -75,6 +80,36 @@ export const VerifiedArtifactSchema = z.object({ instanceId: id, ticketId: id, t
     && (!item.version || !!item.assignmentId && item.url === prefix + path)
 }, 'Artifact URL does not match its fixed instance and ticket')
 export type VerifiedArtifact = z.infer<typeof VerifiedArtifactSchema>
+export const draftEvidenceLimits = { files: 8, pathBytes: 320, textBytes: 1024, totalTextBytes: 2048 } as const
+export const isDraftFileText = (value: string): boolean => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(value)
+const objectSha = z.string().regex(/^[a-f0-9]{40}$/)
+const gitEntry = z.object({ mode: z.enum(['100644', '100755', '120000', '160000']), sha: objectSha }).strict()
+const changedPath = z.object({ path: z.string().min(1).max(draftEvidenceLimits.pathBytes).refine(path => Buffer.byteLength(path) <= draftEvidenceLimits.pathBytes), status: z.enum(['A', 'M', 'D', 'T']),
+  before: gitEntry.nullable(), after: gitEntry.nullable(), bytes: z.number().int().nonnegative().safe().optional(),
+  untrustedText: z.string().max(draftEvidenceLimits.textBytes).optional() }).strict().refine(change => {
+  if ((change.status === 'A') !== (change.before === null) || (change.status === 'D') !== (change.after === null)) return false
+  const regular = change.after?.mode === '100644' || change.after?.mode === '100755'
+  if (regular !== (change.bytes !== undefined)) return false
+  const text = change.untrustedText
+  if (text === undefined) return true
+  const size = Buffer.byteLength(text)
+  return regular && size === change.bytes && size <= draftEvidenceLimits.textBytes && isDraftFileText(text) &&
+    createHash('sha1').update(`blob ${size}\0`).update(text).digest('hex') === change.after?.sha
+})
+export const GithubDraftFileEvidenceSchema = z.object({ baseSha: objectSha, candidateSha: objectSha, truncated: z.boolean(),
+  changes: z.array(changedPath).max(draftEvidenceLimits.files) }).strict().refine(evidence =>
+  evidence.changes.reduce((sum, file) => sum + Buffer.byteLength(file.untrustedText ?? ''), 0) <= draftEvidenceLimits.totalTextBytes)
+export type GithubDraftFileEvidence = z.infer<typeof GithubDraftFileEvidenceSchema>
+export const DelegatedGithubDraftReceiptSchema = z.object({
+  instanceId: id, ticketId: id, assignmentId: id, receipt: GithubDraftReceiptSchema, evidence: GithubDraftFileEvidenceSchema.optional(),
+}).strict().refine(value => !value.evidence || value.evidence.baseSha === value.receipt.baseSha && value.evidence.candidateSha === value.receipt.candidateSha,
+  'Committed file evidence does not match the verified draft versions')
+export type DelegatedGithubDraftReceipt = z.infer<typeof DelegatedGithubDraftReceiptSchema>
+/** A later assignment can verify a file in the issued draft without becoming the draft's producer. */
+export const GithubDraftFileVerificationSchema = z.object({ instanceId: id, ticketId: id, assignmentId: id,
+  receipt: GithubDraftReceiptSchema, path: z.string().min(1).max(4096), blobSha: z.string().regex(/^[a-f0-9]{40}$/),
+  bytes: z.number().int().nonnegative().safe() }).strict()
+export type GithubDraftFileVerification = z.infer<typeof GithubDraftFileVerificationSchema>
 /** Immutable missing responsibility, reported by the organization bound to the actual receiving assignment. */
 export const DepartmentWaitSchema = z.object({
   id, ownerInstanceId: id, ownerOrganizationName: z.string().min(1).max(200), ticketId: id, assignmentId: id, decisionId: id, reviewId: id,
@@ -89,6 +124,8 @@ export interface DelegationSnapshot {
   receipts: Record<string, 'pending' | 'applied' | 'denied' | 'conflict' | 'unavailable' | 'ignored'>;
   /** Produced by the child's actual TaskFiles index, never inferred from a model summary. */
   artifacts?: VerifiedArtifact[];
+  githubDraftReceipt?: DelegatedGithubDraftReceipt;
+  githubDraftFileVerification?: GithubDraftFileVerification;
   /** Lifecycle controls acknowledge the bound native turn and background work have drained. */
   executionStopped?: boolean;
   /** Current receiving binding followed by the verified downstream bindings, in execution order. */
@@ -97,6 +134,22 @@ export interface DelegationSnapshot {
   artifactLineages?: DelegationLink[][];
   /** Current missing departments from actual owners on this immutable task path. */
   departmentWaits?: DepartmentWait[];
+}
+/** Only the last currently bound producer can supply a draft receipt for this task. */
+export function verifiedGithubDraftReceipt(snapshot: DelegationSnapshot): DelegatedGithubDraftReceipt | undefined {
+  if (snapshot.githubDraftReceipt === undefined) return
+  const bound = DelegatedGithubDraftReceiptSchema.parse(snapshot.githubDraftReceipt), producer = verifiedDelegationLineage(snapshot).at(-1)
+  if (!producer || producer.childInstanceId !== bound.instanceId || producer.childTicketId !== bound.ticketId
+    || producer.childAssignmentId !== bound.assignmentId)
+    throw new Error('Draft receipt does not belong to the current delegated producer')
+  return bound
+}
+export function verifiedGithubDraftFileCheck(snapshot: DelegationSnapshot): GithubDraftFileVerification | undefined {
+  if (!snapshot.githubDraftFileVerification) return
+  const check = GithubDraftFileVerificationSchema.parse(snapshot.githubDraftFileVerification), verifier = verifiedDelegationLineage(snapshot).at(-1)
+  if (!verifier || verifier.childInstanceId !== check.instanceId || verifier.childTicketId !== check.ticketId ||
+    verifier.childAssignmentId !== check.assignmentId) throw new Error('File verification does not belong to the current reviewing assignment')
+  return check
 }
 export function verifiedDepartmentWaits(snapshot: DelegationSnapshot): DepartmentWait[] {
   const waits = z.array(DepartmentWaitSchema).max(60).parse(snapshot.departmentWaits ?? [])

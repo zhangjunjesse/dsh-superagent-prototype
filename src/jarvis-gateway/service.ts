@@ -1,8 +1,9 @@
 /** Submission validation and bounded projections, with explicit dependencies and no execution loop. */
 import { latestAssignment, ticketStage, type Ticket } from '../core/index.ts'
-import { boundedText, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
+import { boundedText, commandFingerprint, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
   type SuperagentBackend, type Target, type UserTurn, type WorkLink } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
+import { currentDraftGrant, draftInstruction, draftRequirement } from './draft-grant.ts'
 
 /** Connects one trusted local principal to their Gateway work; model input never supplies identity. */
 export class GatewayService {
@@ -13,6 +14,10 @@ export class GatewayService {
     return this.options.resumeCompletedCommands === true && ticket.ended?.outcome === 'completed' && ticket.ended.by !== 'human'
       && (this.options.canResumeCompleted?.(ticket) ?? true)
   }
+  /** Called by the host against the original group ticket immediately before each write. */
+  draftGrant(ticketId: string) { return currentDraftGrant(this.ledger, this.backend, ticketId) }
+  /** Only the original result reviewer consumes this historical scope; it conveys no permission to write. */
+  draftRequirement(ticketId: string) { return draftRequirement(this.ledger, this.backend, ticketId) }
   submit(raw: unknown, origin: UserTurn): SubmitResult {
     if (origin.source !== 'user') return { status: 'denied', reason: '后台反馈没有用户交办权限。' }
     const parsed = SubmitSchema.safeParse(raw)
@@ -49,9 +54,11 @@ export class GatewayService {
     if (references.some(url => !userReferences.has(referenceIdentity(url)))) return { status: 'denied', reason: '资料引用必须来自当前用户消息中的完整链接。' }
     const workRef = target?.workRef ?? `JW-${id.slice(3,15)}`
     // A changed model summary is not a different authorization or a second action slot.
-    const hash = fingerprint([this.identity, origin.userMessageId, origin.text, input.operation, input.request.quote,
-      target ? [target.workRef,target.ticketId,target.revision,target.decisionId] : null, questionId ?? null, references])
     const old = this.ledger.command(id)
+    const evidence = { identity: this.identity, origin, operation: input.operation, quote: input.request.quote, references,
+      ...(target ? { target } : {}), ...(questionId ? { questionId } : {}),
+      draftInstruction: old ? old.command.draftInstruction : draftInstruction(origin, input.request.quote, target) }
+    const hash = commandFingerprint(evidence)
     if (old) return old.command.hash === hash
       ? { status: 'replayed', commandId: id, workRef: old.command.workRef, receivedAt: old.command.receivedAt }
       : { status: 'conflict', reason: '这条用户消息已登记另一项操作，不能在重试中改目标或操作。' }
@@ -70,9 +77,8 @@ export class GatewayService {
     } else if (references.length && this.backend.related(references).length) {
       return { status: 'unsupported', reason: '该资料已关联到底座现有任务；首期不自动接管或另建重复任务。' }
     }
-    const command: Command = { id, hash, triggerId: `jarvis:${id}`, threadId: id, workRef, identity: this.identity,
-      origin: structuredClone(origin), operation: input.operation, quote: input.request.quote, summary: input.request.summary,
-      references, ...(target ? { target } : {}), ...(questionId ? { questionId } : {}), receivedAt: new Date(this.clock()).toISOString() }
+    const command: Command = { ...evidence, id, hash, triggerId: `jarvis:${id}`, threadId: id, workRef,
+      origin: structuredClone(origin), summary: input.request.summary, receivedAt: new Date(this.clock()).toISOString() }
     const result = this.ledger.enqueue(command)
     return result === 'conflict' ? { status: 'conflict', reason: '任务关联在提交时已改变。' }
       : { status: result, commandId: id, workRef, receivedAt: command.receivedAt }
@@ -104,7 +110,8 @@ export class GatewayService {
   private project(work: WorkLink, detail: boolean) {
     const record = this.ledger.command(work.commandId)
     const ticket = work.ticketId && this.backend.available() ? this.backend.ticket(work.ticketId) : undefined
-    const head = { workRef: work.workRef, title: work.title, ...(record ? { receivedAt: record.command.receivedAt } : {}) }
+    const head = { workRef: work.workRef, title: work.title, ...(record ? { receivedAt: record.command.receivedAt } : {}),
+      ...(detail && work.githubDraftHistory?.length ? { githubDraftHistory: work.githubDraftHistory } : {}) }
     if (!ticket) {
       const reason = record?.consumption?.reason ?? record?.error
       return { ...head, status: work.ticketId ? 'unavailable' : record?.consumption?.outcome ?? (record?.transport === 'rejected' ? 'rejected' : 'queued'),

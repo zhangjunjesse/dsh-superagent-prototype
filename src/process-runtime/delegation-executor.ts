@@ -1,9 +1,9 @@
 /** Proxy executor: persistent bindings and polling, without occupying a local Worker slot. */
-import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTransport, type Assignment, type ResultReviewDecision, type Ticket } from '../core/index.ts'
+import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTransport, type Assignment, type ResultReviewDecision, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DelegationRequestSchema, verifiedArtifactLineages, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
+import { DelegationRequestSchema, verifiedArtifactLineages, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
 import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { ArtifactReferenceSchema, type ArtifactReference } from './artifact-contract.ts'
@@ -19,7 +19,7 @@ export interface DelegationBinding {
   handoff?: { reviewId: string; evidenceRef: string; stopping: boolean; queried?: DelegationSnapshot; stopAttempted?: boolean; stopped?: DelegationSnapshot;
     error?: string; retryAt?: number; failures?: number; recoveryGeneration?: number };
   /** An accepted ordinary retry fences inputs to the old producer until its scoped cleanup has settled. */
-  replacement?: { operationId: string; stopped?: DelegationSnapshot };
+  replacement?: { operationId: string; stopped?: DelegationSnapshot; followupInputId?: string; needsDecision?: true };
 }
 const selections = family<string, [string]>('process-delegation:route:')
 type Binding = DelegationBinding
@@ -27,7 +27,14 @@ const outgoing = family<Binding, [string]>('process-delegation:out:')
 const targetGrants = family<{ ticketId: string; target: string; tools: string[] }, [string]>('process-delegation:target-grant:')
 // Keep this exact legacy projection recognizable after restart, including rows whose error/hash were already cleared.
 const TRANSPORT_UNAVAILABLE = 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.'
+const NO_CHILD_TICKET = 'The failed child has no receiving ticket. Its pending input could not be delivered.'
 type Config = { instanceId: string; workerTools: string[]; delegationTargets?: Capability[] }
+
+function admissionRejected(snapshot: DelegationSnapshot, commandId: string): boolean {
+  const receipt = snapshot.receipts[commandId]
+  return snapshot.status === 'failed' && !snapshot.ticketId && !snapshot.assignmentId
+    && !!receipt && ['denied', 'conflict', 'unavailable', 'ignored'].includes(receipt)
+}
 
 /** Keeps one parent Assignment bound to one child and reconciles its commands and evidence. */
 export class DelegationExecutor {
@@ -39,7 +46,8 @@ export class DelegationExecutor {
     private send?: (request: DelegationRequest) => Promise<DelegationSnapshot>, private frozen: () => boolean = () => false,
     private ready: (instanceId: string) => boolean = () => false,
     private toolsFor?: (ticket: Ticket) => readonly string[], private incoming?: InboundDelegations,
-    private handoffFor?: (ticket: Ticket) => ArtifactReference[], private prepareRecovery?: () => Promise<void>) {}
+    private handoffFor?: (ticket: Ticket) => ArtifactReference[], private prepareRecovery?: () => Promise<void>,
+    private originalAppend?: (ticket: Ticket, input: TicketInput, trigger?: Trigger) => string | undefined) {}
 
   /** Stored selection outlives catalog readiness; retries cannot move an existing task. */
   selected(triggerId: string): string | undefined { return this.store.get(selections(triggerId)) }
@@ -107,7 +115,11 @@ export class DelegationExecutor {
         executionStopped: row.snapshot?.executionStopped === true,
       })),
       retry_guidance: 'Continue from retained evidence and the actual current state. Prior execution may have made changes even without registered artifacts; inspect before repeating side effects.',
-      inputs: ticket.inputs.map(input => ({ ...input, ...(input.kind === 'trigger' ? { source: this.store.triggers.get(input.triggerId) } : {}) })) })}` : ''
+      inputs: ticket.inputs.map(input => {
+        if (input.kind !== 'trigger') return input
+        const source = this.store.triggers.get(input.triggerId), originalMessage = this.originalAppend?.(ticket, input, source)
+        return { ...input, source, ...(originalMessage && originalMessage !== source?.text && { originalMessage }) }
+      }) })}` : ''
     const taskContext = DelegationTaskContextSchema.parse({ scope: ticket.mandate.scope, strength: ticket.mandate.strength,
       handoff: this.handoffFor?.(ticket) ?? [],
       assignment: (ticket.execution?.assignment ?? '') + remaining, source: inherited?.source ?? { triggerId: source.id, kind: source.source, actor: source.actor,
@@ -129,8 +141,9 @@ export class DelegationExecutor {
   owns(ticket: Ticket): boolean { return this.remote(ticket) }
   /** A result identity includes its actual producer and artifact references, never the child's completion word alone. */
   private evidence(snapshot: DelegationSnapshot): string {
+    const draft = verifiedGithubDraftReceipt(snapshot), file = verifiedGithubDraftFileCheck(snapshot)
     return fingerprint([snapshot.delegationId, snapshot.childInstanceId, snapshot.ticketId, snapshot.assignmentId,
-      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot)])
+      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot), ...draft ? [draft] : [], ...file ? [file] : []])
   }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
@@ -153,7 +166,7 @@ export class DelegationExecutor {
     }
     const query = await this.send({ ...initial.request, operation: 'query', commandId: key(initial.request.delegationId, operationId, 'query'), text: undefined })
     let row = reload(); this.verify(row, query)
-    if (this.missingBeforeSubmit(row, query)) return { query, stopped: this.stoppedSnapshot(row, query), current: !!this.current(row) && !row.stopped }
+    if (!row.replacement?.followupInputId && this.missingBeforeSubmit(row, query)) return { query, stopped: this.stoppedSnapshot(row, query), current: !!this.current(row) && !row.stopped }
     // Cancellation supersedes a continuation's result checks, but still drains only this fixed producer.
     if (this.current(row) && !row.stopped) beforeStop?.(query)
     row = reload()
@@ -168,7 +181,8 @@ export class DelegationExecutor {
     const name = this.name(ticket.id, assignment.id), row = this.store.get(name)
     if (!row || row.request.parentDecisionId !== ticket.decisionId) throw new Error('The original retry producer binding is unavailable')
     if (row.replacement && row.replacement.operationId !== operationId) throw new Error('The original assignment already has another retry intent')
-    this.store.set(name, { ...row, replacement: row.replacement ?? { operationId } })
+    // A contradictory read-back requires a fresh explicit decision before cleanup may stop a live producer.
+    this.store.set(name, { ...row, replacement: row.replacement?.needsDecision ? { operationId } : row.replacement ?? { operationId } })
   }
   retryReady(ticket: Ticket, assignment: Assignment, operationId: string): boolean {
     const row = this.store.get(this.name(ticket.id, assignment.id))
@@ -180,7 +194,19 @@ export class DelegationExecutor {
   async prepareRetry(ticketId: string, assignmentId: string, operationId: string): Promise<boolean> {
     const name = this.name(ticketId, assignmentId), before = this.store.get(name)
     if (!before || before.replacement?.operationId !== operationId) throw new Error('No explicit retry is bound to the original producer')
-    const { stopped, current } = await this.confirmStopped(ticketId, assignmentId, key('retry', operationId))
+    if (before.replacement.needsDecision) throw new Later('Awaiting an explicit retry of the changed child execution')
+    const cleanupId = key('retry', operationId)
+    const { stopped, current } = await this.confirmStopped(ticketId, assignmentId, cleanupId, query => {
+      if (!before.replacement?.followupInputId || admissionRejected(query, before.request.commandId)) return
+      const stopId = key(before.request.delegationId, cleanupId, 'stop')
+      if (query.status === 'stopped' && !query.ticketId && query.receipts[stopId] === 'applied') return
+      const retained = this.store.get(name)!
+      this.store.atomic(() => {
+        this.store.set(name, { ...retained, replacement: { ...before.replacement!, needsDecision: true } })
+        this.engine.deliveryFailed(ticketId, assignmentId, 'The child admission outcome changed. Inspect the original execution before retrying.')
+      })
+      throw new Later('Child admission failure is no longer confirmed')
+    })
     const row = this.store.get(name)!
     this.store.set(name, { ...row, finished: true, snapshot: stopped,
       replacement: { operationId, stopped }, error: undefined, retryAt: undefined })
@@ -306,6 +332,8 @@ export class DelegationExecutor {
       throw new Error('Child lineage changed the accepted parent scope or grant')
     verifiedDelegationArtifacts(snapshot)
     verifiedDepartmentWaits(snapshot)
+    verifiedGithubDraftReceipt(snapshot)
+    verifiedGithubDraftFileCheck(snapshot)
   }
   private controls(row: Binding, ticket: Ticket): void {
     for (const input of ticket.inputs.filter(input => ticket.undelivered.includes(input.id))) {
@@ -408,13 +436,20 @@ export class DelegationExecutor {
       this.store.set(this.name(ticket.id, assignmentId), row)
       if (snapshot.status !== 'completed') this.engine.report(ticket.id, { state: snapshot.status === 'blocked' ? 'blocked' : 'failed', summary: snapshot.summary, question: null })
       const summary = `${snapshot.summary}\n\n${JSON.stringify({ producer: { instanceId: snapshot.childInstanceId,
-        ticketId: snapshot.ticketId, assignmentId: snapshot.assignmentId }, evidence_ref: evidence, artifacts: verifiedDelegationArtifacts(snapshot) })}`
+        ticketId: snapshot.ticketId, assignmentId: snapshot.assignmentId }, evidence_ref: evidence, artifacts: verifiedDelegationArtifacts(snapshot),
+        ...(snapshot.githubDraftReceipt && { githubDraftReceipt: snapshot.githubDraftReceipt }),
+        ...(snapshot.githubDraftFileVerification && { githubDraftFileVerification: snapshot.githubDraftFileVerification }) })}`
       const priorReport = latestAssignment(ticket)?.report
       const recovery = snapshot.status === 'completed' && priorReport?.state === 'blocked' && priorReport.summary === TRANSPORT_UNAVAILABLE
         ? { ...priorReport, state: 'blocked' as const } : undefined
       row.reviewId = this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery).id
     } else if (repeated) return
     else if (['blocked', 'failed', 'stopped'].includes(snapshot.status)) {
+      const previous = latestAssignment(ticket)?.report
+      // A transport interruption can clear the cached hash. Re-reading the identical refusal is not a new failure after the person's input.
+      if (previous?.state === 'failed' && previous.summary === snapshot.summary && admissionRejected(snapshot, row.request.commandId)) {
+        row.reportHash = hash; return
+      }
       this.engine.report(ticket.id, { state: snapshot.status === 'blocked' ? 'blocked' : 'failed',
         summary: snapshot.summary ?? `Child delegation ${snapshot.status}`, question: snapshot.question?.text ?? null })
       const attention = this.store.tickets.get(ticket.id)?.attention
@@ -423,6 +458,34 @@ export class DelegationExecutor {
       ? `Waiting for required departments: ${snapshot.departmentWaits.map(wait => wait.responsibility).join('; ')}`
       : snapshot.ticketId ? 'Child accepted the task and is executing.' : 'Waiting for child admission.', question: null })
     row.reportHash = hash
+  }
+  /** A terminal rejection without a child ticket cannot consume a later append. Its human author can resume the original work. */
+  private recoverUndeliveredAppend(row: Binding, snapshot: DelegationSnapshot): void {
+    if (snapshot.status !== 'failed' || snapshot.ticketId || snapshot.assignmentId) return
+    const ticket = this.current(row), report = ticket && latestAssignment(ticket)?.report
+    if (!ticket || ticket.delivery && ticket.delivery.error !== NO_CHILD_TICKET || !report || !['blocked', 'failed'].includes(report.state)) return
+    const pending = Object.values(row.commands).filter(command => command.request.operation === 'append' && !command.settled)
+    const inputs = ticket.inputs.filter(input => ticket.undelivered.includes(input.id) && pending.some(command => command.inputId === input.id))
+    if (!inputs.length) return
+    const assignmentId = row.request.parentAssignmentId
+    if (!ticket.delivery) this.engine.deliveryFailed(ticket.id, assignmentId, NO_CHILD_TICKET)
+    if (row.accepted || !admissionRejected(snapshot, row.request.commandId) || this.frozen()) return
+    const followup = inputs.find(input => {
+      if (input.kind !== 'trigger' || !input.human || input.context || input.at <= report.at) return false
+      const source = this.store.triggers.get(input.triggerId)
+      return !!source && source.at > report.at && !!this.originalAppend?.(ticket, input, source)
+    })
+    const target = this.config.delegationTargets?.find(target => target.instanceId === row.request.targetInstanceId)
+    if (!followup || !target || !this.targetTools(ticket, target).length) return
+    try {
+      this.engine.retryTicket(ticket.id)
+      const name = this.name(ticket.id, assignmentId), accepted = this.store.get(name)
+      if (accepted?.replacement) this.store.set(name, { ...accepted, replacement: { ...accepted.replacement, followupInputId: followup.id } })
+    }
+    catch (error) {
+      // The original policy or admission fence can reject recovery. Keep a truthful, actionable failure.
+      this.engine.deliveryFailed(ticket.id, assignmentId, `The child could not receive the follow-up. ${String(error)}`)
+    }
   }
   async tick(): Promise<void> {
     if (!this.send) return
@@ -491,7 +554,11 @@ export class DelegationExecutor {
           if (this.pollSuperseded(row) || row.stopped) continue
           this.store.atomic(() => { this.apply(row, snapshot); this.store.set(name, row) })
         }
-        delete row.error; delete row.retryAt; delete row.failures; this.store.set(name, row)
+        delete row.error; delete row.retryAt; delete row.failures
+        this.store.atomic(() => {
+          this.store.set(name, row)
+          if (!row.stopped) this.recoverUndeliveredAppend(row, snapshot)
+        })
       } catch (error) {
         const latest = this.store.get(name)!
         if (this.pollSuperseded(latest)) continue

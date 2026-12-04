@@ -12,7 +12,7 @@ const installedRequire = createRequire(join(installed, 'package.json'));
 const load = name => import(pathToFileURL(installedRequire.resolve(name)));
 export const available = existsSync(join(installed, 'package.json'));
 
-export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, realCapabilities = false, searchCapabilities = false, pwshTimeoutMs = 5000 } = {}) {
+export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, businessTool, realCapabilities = false, searchCapabilities = false, pwshTimeoutMs = 5000 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'original-native-host-'));
   let rootContext, cleanup;
   t.after(async () => {
@@ -31,7 +31,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
   symlinkSync(fileURLToPath(new URL('../../skills/', import.meta.url)), join(modules, 'skills'), 'junction');
   mkdirSync(join(modules, 'jarvis/process-runtime'), { recursive: true });
   for (const name of ['native-host.mjs', 'native-wire.mjs', 'native-transport.mjs', 'native-journal.mjs', 'native-environment.mjs', 'worker-execution.mjs', 'ipc.mjs',
-    'manager.mjs', 'control.mjs', 'capability-applications.mjs', 'child.mjs', 'dsh-bridge.mjs', 'reply-progress.mjs', 'original-adoption.mjs', 'startup-progress.mjs']) copyFileSync(new URL(name, import.meta.url), join(modules, 'jarvis/process-runtime', name));
+    'manager.mjs', 'control.mjs', 'parent-repository.mjs', 'capability-applications.mjs', 'child.mjs', 'dsh-bridge.mjs', 'preparation-deadline.mjs', 'reply-progress.mjs', 'original-adoption.mjs', 'startup-progress.mjs']) copyFileSync(new URL(name, import.meta.url), join(modules, 'jarvis/process-runtime', name));
   const [cordis, scopeModule, promptModule, toolsModule, agentsModule, sessionModule, projectionModule, loopModule, llmModule, persistence, skillsModule, transportModule, hostModule, coreModule] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'), load('@deepseek-ai/dsh-system-prompt'), load('@deepseek-ai/dsh-tools'),
     load('@deepseek-ai/dsh-agent'), load('@deepseek-ai/dsh-session'), load('@deepseek-ai/dsh-session-projection'), load('@deepseek-ai/dsh-agent-loop'),
@@ -212,7 +212,7 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       if (host.capabilityHold?.operationId !== operationId || !host.capabilityHold.frozen || host.closed || host.closing) throw new Error('Native capability stop has no frozen maintenance owner');
     },
     capabilityFrozen: () => Boolean(host.capabilityHold?.frozen),
-    tool: async (_id, name, args) => ({ name, args, business: true }), event: event => observed.push(event),
+    tool: businessTool ?? (async (_id, name, args) => ({ name, args, business: true })), event: event => observed.push(event),
   };
   if (!managementOnly) transport.sessions.install(callbacks);
   let host = new hostModule.NativeHost(ctx, config, hostPeer, { managementOnly, isCurrent: () => current });

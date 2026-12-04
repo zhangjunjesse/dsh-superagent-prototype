@@ -1,5 +1,5 @@
 /** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
 import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
@@ -59,11 +59,11 @@ function SourceCard({ source }: { source: SourceView }) {
   </form>
 }
 
-export function SourceSettings({ focus }: { focus?: string }) {
+export function SourceSettings({ focus, githubAddon }: { focus?: string; githubAddon?: ReactNode }) {
   const { sources } = useSettings().settings
   useEffect(() => { if (focus) document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' }) }, [focus])
   return <div className="dt-form">
-    {sources.map(source => source.id === 'github' && source.installed ? <GithubSourceCard key={source.id} source={source} />
+    {sources.map(source => source.id === 'github' && source.installed ? <GithubSourceCard key={source.id} source={source} addon={githubAddon} />
       : <SourceCard key={source.id} source={source} />)}
     <ConfigHistory blocks={['source:']} />
   </div>

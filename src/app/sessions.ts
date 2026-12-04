@@ -135,11 +135,13 @@ export class Sessions {
           return this.host.authorizeCapabilityStop(operationId)
         },
         capabilityFrozen: () => Boolean(this.host.executionHeld?.()),
-        tool: async (id, name, args, signal) => {
+        tool: async (id, name, args, signal, assignmentId) => {
           this.authorizeNative(id, 'tool', name)
           const ticket = this.ticketForId(id)
           const definition = this.host.tools({ id: id as SessionId }, ticket).find(tool => tool.name === name)
           if (!definition) throw new Error('Tool is not registered for this Session')
+          if (ticket && (assignmentId !== undefined || definition.requiresAssignment) && (!assignmentId || latestAssignment(ticket)?.id !== assignmentId))
+            throw new Error('Worker tool invocation belongs to an obsolete or unknown assignment')
           signal.throwIfAborted()
           return definition.execute(definition.schema.parse(args), signal)
         },
@@ -314,13 +316,15 @@ export class Sessions {
     const version = this.versionFor(sessionId, bind), settings = this.host.store.settings()
     const prompt = this.host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', ticket ? this.host.environment(ticket) : undefined)
     const ceiling = ticket && this.host.workerTools?.(ticket)
+    const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
+    const instructions = ticket ? tools.flatMap(tool => tool.workerInstructions ? [tool.workerInstructions] : []).join('\n') : ''
     return { sessionId, role: master ? 'orchestrator' : 'worker', ...(ticket ? { ticketId: ticket.id, assignmentId: latestAssignment(ticket)?.id } : {}),
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
-      prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}`,
+      prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}${instructions ? '\n' + instructions : ''}`,
       complete: master, skillDirectory: this.host.skillDirectory?.() ?? this.host.masterDirectory ?? '',
       skills: this.skillsFor(version), environment: this.host.nativeEnvironment?.() ?? {},
       ...(ticket && this.host.workerSkills ? { selectedSkills: [...this.host.workerSkills(ticket)] } : {}),
-      tools: this.host.tools({ id: sessionId as SessionId }, ticket).map(tool => ({ name: tool.name, description: tool.description,
+      tools: tools.map(tool => ({ name: tool.name, description: tool.description,
         parameters: JSON.parse(JSON.stringify(z.toJSONSchema(tool.schema))) as Record<string, unknown> })),
       allowedTools: master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
         : WORK_TOOLS.filter(name => !ceiling || ceiling.includes(name)),

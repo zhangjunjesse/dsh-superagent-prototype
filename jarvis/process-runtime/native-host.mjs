@@ -543,7 +543,8 @@ export class NativeHost {
       const business = descendant ? [] : policy.tools;
       binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const nativeFiles = binding.role === 'worker' ? [...inherited].filter(([name]) => fileTools.has(name)) : [];
-      const signature = nativeHash([business, nativeFiles.map(([name]) => name)]);
+      const assignmentId = policy.assignmentId;
+      const signature = nativeHash([business, nativeFiles.map(([name]) => name), assignmentId]);
       if (signature !== binding.toolSignature) {
         for (const dispose of [...binding.toolDisposers.splice(0), ...binding.fileDisposers.splice(0)]) dispose();
         binding.ownedToolNames = new Set([...business.map(tool => tool.name), ...nativeFiles.map(([name]) => name)]);
@@ -551,7 +552,7 @@ export class NativeHost {
           output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
             const text = { type: 'text', text: JSON.stringify(value) }; return value?.image ? [text, { type: 'image', attachment: value.image }] : [text];
           } }, execute: (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
-            return this.owner('tool', { sessionId: binding.id, name: definition.name, args }, execution.signal); } }));
+            return this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }) }, execution.signal); } }));
         for (const [name, definition] of nativeFiles) binding.fileDisposers.push(scope.tools.register({ ...definition,
           execute: async (args, execution) => {
             await this.owner('authorize', { sessionId: binding.parent ?? binding.id, operation: 'tool', toolName: name }, execution.signal);

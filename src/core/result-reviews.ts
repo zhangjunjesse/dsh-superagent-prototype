@@ -61,6 +61,10 @@ export class ResultReviews extends EnginePart {
     if (!assignment || assignment.id !== assignmentId || assignment.state === 'ended') throw new UserError('assignmentEnded')
     return { ticket, assignment }
   }
+  private reportAcceptance(ticket: Ticket, assignment: Assignment, judgement: string): Ticket {
+    const summary = this.options.resultReview?.acceptedSummary?.(ticket, assignment, judgement) ?? judgement
+    return this.assignments.report(ticket.id, { state: 'ready', summary, question: null })
+  }
   /** The trusted executor supplies an evidence identity after checking its actual producer binding. */
   stage(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, report?: WorkerReport, recovery?: ResultReportRecovery): ResultReview {
     if (!evidenceRef.trim() || !summary.trim()) throw new Error('Result review requires evidence identity and summary')
@@ -74,7 +78,7 @@ export class ResultReviews extends EnginePart {
       && (previous.decision || assignment.report?.summary === summary)) {
       // Recovered transport does not revoke an already committed judgement about this exact evidence and request.
       if (recovering && previous.decision?.kind === 'accept' && !ticket.delivery && !ticket.attention && !ticket.undelivered.length)
-        this.assignments.report(ticketId, { state: 'ready', summary: previous.decision.summary, question: null })
+        this.reportAcceptance(ticket, assignment, previous.decision.summary)
       return previous
     }
     // The same evidence can return after a newer report or a transport failure. Restore its report and relay atomically
@@ -114,7 +118,7 @@ export class ResultReviews extends EnginePart {
     this.options.resultReview?.authorize?.(ticket, assignment, decision)
     review.decision = { ...decision, at: this.now() }
     this.repo.tickets.save(ticket)
-    if (decision.kind === 'accept') return this.assignments.report(ticketId, { state: 'ready', summary: decision.summary, question: null })
+    if (decision.kind === 'accept') return this.reportAcceptance(ticket, assignment, decision.summary)
     const next = this.tickets.continueReviewed(ticket, assignment, review.id, decision.instructions, decision.targetInstanceId)
     review.decision.assignmentId = next.id
     this.repo.tickets.save(ticket)

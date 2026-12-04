@@ -28,7 +28,7 @@ function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
       prompt: async (input, signal) => {
         const agent = agents.get(input.sessionId), events = agent.session.snapshotEvents(), turn = events.filter(event => event.type === 'turn/start').length + 1;
         events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
-        const text = await responder({ agent, signal, turn });
+        const text = await responder({ agent, signal, turn, input });
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
     } };
@@ -37,6 +37,27 @@ function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
   return { runtime, ctx, dir, sections, cleanups, setResponder: value => { responder = value; }, setService: value => { service = value; },
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text() };
 }
+
+test('regenerating an ordinary reply preserves user text and scopes recovery guidance to that attempt', async t => {
+  const f = fixture(t);
+  await f.runtime.ready();
+  const seen = [];
+  f.setResponder(({ input }) => {
+    seen.push({ content: input.content, system: f.compose() });
+    if (seen.length === 1) throw new Error('interrupted before the answer');
+    return '好的';
+  });
+  const chat = input => f.runtime.chat(input, () => {}, new AbortController().signal);
+  const first = { id: 'ordinary-retry-001', text: '怎么查看进度？' };
+  await chat(first);
+  await chat({ id: first.id, retry: true });
+  await chat({ id: 'ordinary-next-001', text: '谢谢' });
+  assert.deepEqual(seen.map(item => item.content), [first.text, first.text, '谢谢'].map(text => [{ type: 'text', text }]));
+  assert.doesNotMatch(seen[0].system, /先检查已有结果/);
+  assert.match(seen[1].system, /先检查已有结果/);
+  assert.doesNotMatch(seen[2].system, /先检查已有结果/);
+  assert.equal(f.runtime.store.turn(first.id).status, 'complete');
+});
 
 test('role defaults initialize once; previews do not persist; saving and restoring defaults keep their own revision', async t => {
   const f = fixture(t); await f.runtime.ready();
@@ -182,6 +203,17 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   assert.match(renderPrompt(actual[0]), /Use the read tool/);
   f.setResponder(async ({ agent }) => { assert.match(renderPrompt(await agent.compose()), /Installed DSH next role/); return 'next native reply'; });
   await f.runtime.chat({ id: 'installed-turn-two', text: 'second native input' }, () => {}, new AbortController().signal);
+  const retryPrompts = [];
+  f.setResponder(async ({ agent, input }) => {
+    retryPrompts.push({ system: renderPrompt(await agent.compose()), content: input.content });
+    if (retryPrompts.length === 1) throw new Error('interrupted before reply');
+    return 'recovered reply';
+  });
+  await f.runtime.chat({ id: 'installed-retry-turn', text: '查看当前进度' }, () => {}, new AbortController().signal);
+  await f.runtime.chat({ id: 'installed-retry-turn', retry: true }, () => {}, new AbortController().signal);
+  assert.deepEqual(retryPrompts[1].content, retryPrompts[0].content);
+  assert.doesNotMatch(retryPrompts[0].system, /先检查已有结果/);
+  assert.match(retryPrompts[1].system, /先检查已有结果/);
   let reserved = false; const binding = f.runtime.store.sessionBinding();
   const manifest = { batchId: 'native-background-batch', deliveryId: 'native-background-delivery', generation: binding.generation, sessionId: binding.dshSessionId, events: [] };
   f.setService({ submit() {}, query() {}, ledger: { reserve: () => reserved ? null : (reserved = true, manifest), saveDelivery() {}, pendingCount: () => 0, deliveries: () => [] } });

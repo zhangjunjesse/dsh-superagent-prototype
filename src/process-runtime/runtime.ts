@@ -1,6 +1,7 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
 import { mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Engine, Ticket } from '../core/index.ts'
 import { key, latestAssignment, liveTicket } from '../core/index.ts'
@@ -12,8 +13,10 @@ import type { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
 import type { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { QuerySchema, SubmitSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
-import { CapabilitySchema, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
+import { CapabilitySchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
+import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
+export { PROCESS_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS } from './delegation-preparation.ts'
 import type { DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
@@ -25,6 +28,18 @@ import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
 import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
+import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
+  GithubDraftReceiptSchema, GithubDraftRequestSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
+  type GithubDraftSeed, type GithubDraftInspectionRequest, type GithubDraftObservation,
+  type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
+import { deliverRemoteDraft, inspectDraftBranches, observeIssuedDraft } from './github-draft-owner.ts'
+import { GithubDraftHistoryTracker } from './github-draft-history.ts'
+import { DeliveredGithubFileOwnerRequestSchema, readDeliveredGithubFile, type DeliveredGithubFile, type DeliveredGithubFileRequest } from './github-draft-file.ts'
+import { GithubDraftHistoryRegistrationSchema, GithubDraftHistorySchema, type GithubDraftHistory } from './github-draft-contract.ts'
+import { deliverLocalDraft, prepareDraftSeed } from './github-draft-push.ts'
+export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema } from './github-draft-contract.ts'
+export { GithubDraftHistorySchema } from './github-draft-contract.ts'
+export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './github-draft-file.ts'
 export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
@@ -39,7 +54,8 @@ export { SourceRegistry } from '../sources/registry.ts'
 export { Commands } from '../infra/commands.ts'
 export { githubKind } from '../sources/github.ts'
 export { feishuKind } from '../sources/feishu.ts'
-export { runAsWorker } from '../infra/environment.ts'
+export { agentVariables, credentialHelper, runAsWorker, withoutDirectory, workerBin } from '../infra/environment.ts'
+export { executable } from '../deployment.ts'
 export { Store } from '../app/store.ts'
 
 export type ProcessRole = 'jarvis' | 'router' | 'worker'
@@ -56,18 +72,28 @@ export interface ProcessRun {
   tools?: string[]
   workspace?: string
 }
-export interface ProcessRunResult { text: string; status: 'complete' | 'failed' | 'cancelled'; error?: string }
+export interface ProcessRunResult { text: string; status: 'complete' | 'failed' | 'cancelled'; error?: string; preparationDeadline?: PreparationDeadline }
 export interface ProcessHost {
   run(request: ProcessRun): Promise<ProcessRunResult>
   cancel(request: { sessionKey: string; requestId?: string }): Promise<unknown>
+  /** Read the exact already-settled preparation from this owner's bridge journal, without starting a Session. */
+  preparationReceipt?(input: PreparationInvocation & { requestHash: string }): Promise<PreparationDeadline | null>
   delegate?(request: DelegationRequest): Promise<DelegationSnapshot>
   /** Authenticated host observation; model tools cannot supply a catalog or readiness. */
   delegationCatalog?(): Promise<DelegationCatalog>
   /** Private host transfer. Source authorization and producer registration are checked by the actual business owners. */
   readArtifact?(input: ArtifactRead & { ticketId: string; assignmentId: string }): Promise<ArtifactChunk>
+  deliverGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
+  prepareGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftSeed>
+  deliverLocalGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
+  inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
+  readDeliveredGithubFile?(input: DeliveredGithubFileRequest): Promise<DeliveredGithubFile>
+  readGithubDraftHistory?(input: { operationId: string }): Promise<GithubDraftHistory>
+  authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
 }
 export interface ProcessToolCall {
   sessionKey: string; role: ProcessRole; requestId: string; name: string; args: unknown
+  preparationCall?: PreparationCall
 }
 export interface ProcessTurn {
   id: string; user: string; assistant: string; at: string; status: 'running' | ProcessRunResult['status']
@@ -76,8 +102,10 @@ export interface ProcessTurn {
 }
 interface RequestRecord extends ProcessRunResult {
   sessionKey: string; role: ProcessRole; requestId: string; hash: string; needsRetry?: boolean; progressSequence?: number
+  /** Fixed at model admission so restarts share one window for reading this attempt's receipt. */
+  receiptDeadlineAt?: number
 }
-interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; partialText?: string }
+interface ActiveRequest extends ProcessRun { origin?: UserTurn; delegationId?: string; cancelRequested?: boolean; checkingReceipt?: boolean; partialText?: string }
 const turns = family<ProcessTurn, [string]>('process-runtime:turn:')
 const requests = family<Omit<RequestRecord, 'status'> & { status: 'running' | ProcessRunResult['status'] }, [string]>('process-runtime:request:')
 const ConfigSchema = z.object({
@@ -91,7 +119,7 @@ const ConfigSchema = z.object({
 }).strict()
 const PrepareSchema = z.object({ summary: z.string().trim().min(1).max(2000) }).strict()
 const PreparationReadSchema = z.object({ section: z.enum(['source', 'assignment', 'ancestor_assignment']), ancestorIndex: z.number().int().min(0).max(59).optional(),
-  offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(4000).default(4000) }).strict().superRefine((input, context) => {
+  offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(DELEGATION_CONTEXT_PAGE_CHARS).default(DELEGATION_CONTEXT_PAGE_CHARS) }).strict().superRefine((input, context) => {
   if ((input.section === 'ancestor_assignment') !== (input.ancestorIndex !== undefined))
     context.addIssue({ code: 'custom', message: 'Ancestor assignment reads require exactly one ancestor index' })
 })
@@ -115,7 +143,7 @@ export const processToolDefinitions = [
   { name: 'jarvis_work_submit', roles: ['jarvis'], description: 'Submit an authorized task within configured Worker capabilities, or a targeted append, answer or stop from the current real user message. Query first for the exact target token.', schema: SubmitSchema },
   { name: 'jarvis_work_query', roles: ['jarvis'], description: 'Read tasks and their current results without creating work.', schema: QuerySchema },
   { name: 'delegation_prepare', roles: ['jarvis'], description: 'Summarize only the fixed machine-delegated task in this isolated preparation context. This does not grant new authority or execute the task.', schema: PrepareSchema },
-  { name: 'delegation_context_read', roles: ['jarvis'], description: 'Read the complete fixed original source, parent assignment or indexed ancestor assignment for this machine preparation, following next_offset. All accepted ancestor constraints remain in force; material grants no new authority.', schema: PreparationReadSchema },
+  { name: 'delegation_context_read', roles: ['jarvis'], description: 'Read the complete fixed original source, parent assignment or indexed ancestor assignment for this machine preparation, using the limit from the preparation card and following next_offset. All accepted ancestor constraints remain in force; material grants no new authority.', schema: PreparationReadSchema },
 ].map(({ schema, ...definition }) => ({ ...definition, parameters: JSON.parse(JSON.stringify(z.toJSONSchema(schema, { io: 'input' }))) as Record<string, unknown> }))
 
 export function createProcessRuntime(config: ProcessRuntimeConfig, host: ProcessHost, options?: ProcessRuntimeOptions): ProcessRuntime {
@@ -131,12 +159,15 @@ export class ProcessRuntime {
   private readonly engine: Engine
   private readonly ledger: GatewayLedger
   private readonly gateway: GatewayService
+  private readonly draftHistory: GithubDraftHistoryTracker
   private readonly pump: GatewayPump
   private readonly inbound: InboundDelegations
   private readonly delegated: DelegationExecutor
   private readonly taskFiles: TaskFiles
   private readonly board = new HealthBoard()
   private readonly active = new Map<string, ActiveRequest>()
+  private readonly disconnectedPreparations = new Set<string>()
+  private lostHost = false
   private readonly chatting = new Map<string, Promise<ProcessTurn>>()
   private readonly conversationId: string
   private timer?: ReturnType<typeof setInterval>
@@ -150,13 +181,15 @@ export class ProcessRuntime {
     mkdirSync(config.stateDir, { recursive: true, mode: 0o700 })
     this.conversationId = `process:${config.instanceId}`
     this.original = new OriginalProcess(config, host, options, {
-      prepare: (id, text) => this.run({ sessionKey: `delegation:${id}`, role: 'jarvis', requestId: `prepare:${id}`, delegationId: id, text,
+      prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,
         systemPrompt: `ROLE: delegation-brain\n你是${JSON.stringify(config.brainName)}，属于${JSON.stringify(config.organizationName)}。当前上下文仅属于这一条上级机器委派。使用 delegation_prepare 总结原任务目标和完成标准，保留范围，不扩大权限。不执行任务、不调用用户交办工具、不向其他实例继续委派。执行须由本实例 Router 准入。` }),
-      cancel: sessionKey => this.host.cancel({ sessionKey }),
+      settled: (id, invocation) => this.settledPreparation(id, invocation),
+      cancel: (sessionKey, requestId) => this.host.cancel({ sessionKey, requestId }),
     })
     const original = this.original
     this.store = original.runtime.store; this.engine = original.runtime.engine
     this.ledger = original.ledger; this.gateway = original.gateway; this.pump = original.pump
+    this.draftHistory = new GithubDraftHistoryTracker(this.store, this.ledger, this.gateway)
     this.inbound = original.inbound; this.delegated = original.delegated; this.taskFiles = original.taskFiles
     this.ready = original.ready.then(() => {
       if (this.stopping || options.managementOnly) return
@@ -173,6 +206,8 @@ export class ProcessRuntime {
   }
   private async tick(): Promise<void> {
     if (this.stopping || this.closed) return
+    if (this.host.readGithubDraftHistory) void this.draftHistory.poll(record =>
+      this.host.readGithubDraftHistory!({ operationId: record.operationId })).catch(error => this.pumpHealth.set({ state: 'error', detail: fault(error) }))
     return this.ticking ??= (async () => {
       this.inbound.tick(); await this.pump.tick(); await this.delegated.tick()
       await this.original.reconcileDepartments()
@@ -190,10 +225,10 @@ export class ProcessRuntime {
     })().finally(() => { this.ticking = undefined })
   }
   private recover(): void {
-    this.inbound.recover()
+    const checking = new Set(this.inbound.recover().map(({ sessionKey, requestId }) => requests(key(sessionKey, requestId))))
     for (const name of this.store.keys(requests)) {
       const request = this.store.get(name)!
-      if (request.status === 'running') this.store.set(name, { ...request, status: 'failed', error: interrupted, needsRetry: true })
+      if (request.status === 'running' && !checking.has(name)) this.store.set(name, { ...request, status: 'failed', error: interrupted, needsRetry: true })
     }
     for (const name of this.store.keys(turns)) {
       const turn = this.store.get(name)!
@@ -324,35 +359,95 @@ export class ProcessRuntime {
     const old = this.store.get(name)
     if (old) {
       if (old.hash !== hash) throw new Error('Session request identity conflicts with its persisted payload')
-      return { text: old.text, status: old.status === 'running' ? 'failed' : old.status, error: old.error ?? (old.status === 'running' ? interrupted : undefined) }
+      return { text: old.text, status: old.status === 'running' ? 'failed' : old.status, error: old.error ?? (old.status === 'running' ? interrupted : undefined),
+        ...(request.delegationId && old.status === 'failed' && old.preparationDeadline && { preparationDeadline: old.preparationDeadline }) }
     }
     if (this.active.has(request.sessionKey)) throw new Error('A session already has an active invocation')
-    this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running' })
+    this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running',
+      ...(request.delegationId && { receiptDeadlineAt: Date.now() + PREPARATION_WINDOW_MS }) })
     this.active.set(request.sessionKey, request)
     let result: ProcessRunResult
     try { result = await this.host.run({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, text: request.text, systemPrompt: request.systemPrompt,
       ...(request.tools ? { tools: request.tools } : {}), ...(request.workspace ? { workspace: request.workspace } : {}) }) }
-    catch (error) { result = { status: 'failed', text: '', error: fault(error) } }
-    if (this.stopping) result = { ...result, status: 'failed', error: interrupted }
+    catch (error) {
+      result = { status: 'failed', text: '', error: fault(error) }
+      if (request.delegationId) {
+        request.checkingReceipt = true
+        // Older peers report the local IPC timer through this existing error contract. It grants only additional reads.
+        const timedOut = error instanceof Error && 'code' in error && error.code === 'PROCESS_RPC_FAILED' &&
+          error.message === 'IPC session.run timed out; outcome must be checked before retry'
+        result = await this.hostPreparationResult(request.delegationId, request, hash, timedOut) ?? result
+      }
+    }
+    if (this.stopping) result = { text: result.text, status: 'failed', error: interrupted }
+    else if (request.delegationId && request.cancelRequested) result = { text: result.text, status: 'cancelled' }
     if (request.sessionKey === 'jarvis' && request.role === 'jarvis' && request.origin?.source === 'user' &&
       result.status === 'complete' && !result.text.trim()) result = { ...result, status: 'failed', text: '', error: noVisibleReply }
     const partial = this.closed ? undefined : this.store.get(name), partialText = partial?.text ?? request.partialText
     if (result.status !== 'complete' && !result.text && partialText) result = { ...result, text: partialText }
-    if (!this.closed) this.store.set(name, { ...partial, sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, ...result,
+    if (!this.closed && !this.disconnectedPreparations.has(name)) this.store.set(name, { ...partial, sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, ...result,
       ...(result.status !== 'complete' ? { needsRetry: true } : {}) })
     if (this.active.get(request.sessionKey) === request) this.active.delete(request.sessionKey)
+    return result
+  }
+  private async hostPreparationResult(id: string, invocation: PreparationInvocation, requestHash: string, waitForSettlement: boolean): Promise<ProcessRunResult | undefined> {
+    const { sessionKey, requestId } = invocation, name = requests(key(sessionKey, requestId))
+    const deadline = () => {
+      if (this.stopping || this.closed || this.active.get(sessionKey)?.cancelRequested) return
+      const attemptDeadline = this.inbound.preparationReceiptDeadline(id, invocation), row = this.store.get(name)
+      if (attemptDeadline !== undefined && row?.status === 'running' && row.role === 'jarvis' && sameInvocation(row, invocation) && row.hash === requestHash)
+        return row.receiptDeadlineAt ?? attemptDeadline
+    }
+    if (!this.host.preparationReceipt) return
+    const localLimit = performance.now() + PREPARATION_WINDOW_MS
+    let interval = 250
+    for (;;) {
+      const until = deadline()
+      if (until === undefined || !Number.isSafeInteger(until)) return
+      let receipt: PreparationDeadline | null
+      try { receipt = await this.host.preparationReceipt({ sessionKey, requestId, requestHash }) }
+      catch { if (!waitForSettlement) return; receipt = null }
+      if (deadline() !== until) return
+      if (receipt !== null) {
+        const proof = PreparationDeadlineSchema.safeParse(receipt)
+        if (proof.success && sameInvocation(proof.data, invocation))
+          return { text: '', status: 'failed', error: 'DSH preparation deadline confirmed by the original host receipt', preparationDeadline: proof.data }
+        return
+      }
+      // The 3611 bridge returns null both before a late settlement and for an unknown request. Neither admits work.
+      // A restarted owner may read a proof already on disk even after expiry, but never renews the wait.
+      const remaining = Math.min(until - Date.now(), localLimit - performance.now())
+      if (!waitForSettlement || remaining <= 0) return
+      await delay(Math.min(interval, remaining))
+      interval = Math.min(2000, interval * 2)
+    }
+  }
+  private async settledPreparation(id: string, invocation: PreparationInvocation): Promise<ProcessRunResult | undefined> {
+    const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
+    if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return
+    if (saved.status !== 'running')
+      return { status: saved.status, text: saved.text, error: saved.error, preparationDeadline: saved.preparationDeadline }
+    const result = await this.hostPreparationResult(id, invocation, saved.hash, true) ?? { text: saved.text, status: 'failed', error: interrupted } satisfies ProcessRunResult
+    if (!this.closed && !this.disconnectedPreparations.has(name)) {
+      const current = this.store.get(name)
+      if (current?.status === 'running' && current.hash === saved.hash && sameInvocation(current, invocation))
+        this.store.set(name, { ...current, ...result, needsRetry: true })
+    }
     return result
   }
 
   async tool(call: ProcessToolCall): Promise<unknown> {
     this.available()
     const request = this.active.get(call.sessionKey)
-    if (!request || request.cancelRequested || request.role !== call.role || request.requestId !== call.requestId) throw new Error('Tool call is not bound to an active session invocation')
+    if (!request || request.cancelRequested || request.checkingReceipt || request.role !== call.role || request.requestId !== call.requestId) throw new Error('Tool call is not bound to an active session invocation')
     if (request.delegationId && call.role === 'jarvis' && call.name === 'delegation_prepare') {
-      const input = PrepareSchema.parse(call.args); this.inbound.prepare(request.delegationId, input.summary); return { prepared: true }
+      const input = PrepareSchema.parse(call.args)
+      const source = call.preparationCall === undefined ? undefined : PreparationCallSchema.parse(call.preparationCall)
+      this.inbound.prepare(request.delegationId, input.summary, request, source)
+      return { prepared: true }
     }
     if (request.delegationId && call.role === 'jarvis' && call.name === 'delegation_context_read') {
-      const input = PreparationReadSchema.parse(call.args), context = this.inbound.preparationContext(request.delegationId)
+      const input = PreparationReadSchema.parse(call.args), context = this.inbound.preparationContext(request.delegationId, request)
       const ancestor = input.ancestorIndex === undefined ? undefined : context.ancestors[input.ancestorIndex]
       if (input.section === 'ancestor_assignment' && !ancestor) throw new Error('Unknown delegation ancestor constraint')
       return textPage(`delegation:${request.delegationId}:${input.section}${input.ancestorIndex === undefined ? '' : `:${input.ancestorIndex}`}`,
@@ -438,6 +533,146 @@ export class ProcessRuntime {
       ...this.delegated.artifacts(ticketId)]
     return [...new Map(artifacts.map(item => [item.url, item])).values()]
   }
+  /** Each running owner attests its own incoming and outgoing assignments from the current Core records. */
+  githubDraftBinding(raw: unknown) {
+    return this.boundGithubDraft(raw, false)
+  }
+  githubDraftFileBinding(raw: unknown) {
+    return this.boundGithubDraft(raw, true)
+  }
+  private boundGithubDraft(raw: unknown, fileRead: boolean) {
+    this.available()
+    const { request, ticketId, assignmentId, child } = GithubDraftHopSchema.parse(raw)
+    const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+    if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'running' ||
+      ticket.mandate.strength !== 'explicit' || this.original.capabilityDrain.frozen ||
+      !(fileRead ? this.original.canReadDeliveredGithubFile(ticket) : this.original.canRequestGithubDraft(ticket)))
+      throw new Error(fileRead ? 'The original ticket has no active read-capable assignment for file verification' :
+        'The original ticket has no active write-capable assignment for draft delivery')
+    if (child) {
+      const binding = this.delegated.list().find(row => row.request.delegationId === child.delegationId)
+      if (!binding || !this.delegated.remote(ticket, assignment) || binding.stopped || binding.finished || binding.handoff || binding.replacement ||
+        child.parentInstanceId !== this.config.instanceId || child.parentTicketId !== ticketId ||
+        child.parentAssignmentId !== assignmentId || child.parentDecisionId !== ticket.decisionId ||
+        binding.request.parentTicketId !== ticketId || binding.request.parentAssignmentId !== assignmentId ||
+        binding.request.parentDecisionId !== ticket.decisionId || binding.request.targetInstanceId !== child.childInstanceId ||
+        (binding.snapshot?.ticketId && binding.snapshot.ticketId !== child.childTicketId))
+        throw new Error('The parent no longer delegates this task to the requesting department')
+    } else if (ticketId !== request.ticketId || assignmentId !== request.assignmentId || this.delegated.remote(ticket, assignment)) {
+      throw new Error('Only the local worker currently carrying this delegated ticket can deliver its draft')
+    }
+    const inherited = this.inbound.forward(ticket, assignment)
+    if (inherited) {
+      const current = inherited.lineage.at(-1)!
+      const { delegationId, parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId,
+        childInstanceId, childTicketId, childAssignmentId, childDecisionId } = current
+      if (!this.config.allowedParents?.includes(parentInstanceId)) throw new Error('The original parent relationship was removed')
+      return { parent: GithubDraftLinkSchema.parse({ delegationId, parentInstanceId, parentTicketId, parentAssignmentId, parentDecisionId,
+        childInstanceId, childTicketId, childAssignmentId, childDecisionId }) }
+    }
+    if (!child) throw new Error('A parent connection requires an admitted delegated ticket')
+    if (fileRead) {
+      const requirement = this.gateway.draftRequirement(ticketId)
+      if (!requirement || requirement.ticketId !== ticketId || requirement.decisionId !== ticket.decisionId ||
+          requirement.repository.toLowerCase() !== request.repository.toLowerCase() || requirement.head !== request.head || requirement.base !== request.base)
+        throw new Error('本集团原单没有与文件核验相符的已授权交付。')
+      const operationId = githubDraftOperationId(this.config.instanceId, requirement.workRef, request.repository, request.head, request.base)
+      const registration = this.draftHistory.lookup(operationId)
+      if (!registration || registration.operationId !== operationId || registration.ticketId !== ticketId || registration.workRef !== requirement.workRef ||
+          registration.repository.toLowerCase() !== request.repository.toLowerCase() || registration.head !== request.head || registration.base !== request.base)
+        throw new Error('本集团原单尚未登记指定仓库及分支的交付。')
+      return { operationId, registration }
+    }
+    const grant = this.gateway.draftGrant(ticketId)
+    if (grant.decisionId !== ticket.decisionId || grant.repository.toLowerCase() !== request.repository.toLowerCase() ||
+      grant.head !== request.head || grant.base !== request.base || grant.draft !== true)
+      throw new Error('The repository or branches do not match the user grant on the group ticket')
+    return { operationId: githubDraftOperationId(this.config.instanceId, grant.workRef, request.repository, request.head, request.base),
+      allowPush: grant.allowPush }
+  }
+  rememberGithubDraft(raw: unknown) {
+    const { hop, ownerInstanceId, operationId } = z.object({ hop: GithubDraftHopSchema, ownerInstanceId: z.string().min(1),
+      operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    const binding = this.githubDraftBinding(hop)
+    if (binding.operationId !== operationId) throw new Error('The original order no longer authorizes this delivery')
+    const { workRef } = this.gateway.draftGrant(hop.ticketId)
+    const { ticketId: _worker, assignmentId: _assignment, ...candidate } = GithubDraftRequestSchema.parse(hop.request)
+    this.draftHistory.remember({ ...candidate, operationId, ownerInstanceId, ticketId: hop.ticketId, workRef })
+    return { registered: true }
+  }
+  githubDraftHistoryBinding(raw: unknown) {
+    this.available()
+    const { operationId } = z.object({ operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    return this.draftHistory.lookup(operationId) ?? null
+  }
+  async observeGithubDraftHistory(raw: unknown) {
+    this.available()
+    const { groupInstanceId, record } = z.object({ groupInstanceId: z.string().min(1),
+      record: GithubDraftHistoryRegistrationSchema }).strict().parse(raw)
+    if (record.ownerInstanceId !== this.config.instanceId ||
+      githubDraftOperationId(groupInstanceId, record.workRef, record.repository, record.head, record.base) !== record.operationId)
+      throw new Error('The recorded observation belongs to another original order or connection owner')
+    return GithubDraftHistorySchema.parse(await observeIssuedDraft({ store: this.store, commands: this.original.runtime.commands }, record.operationId))
+  }
+  async readDeliveredGithubFile(raw: unknown) {
+    this.available()
+    const { groupInstanceId, registration, path } = DeliveredGithubFileOwnerRequestSchema.parse(raw)
+    if (registration.ownerInstanceId !== this.config.instanceId ||
+        githubDraftOperationId(groupInstanceId, registration.workRef, registration.repository, registration.head, registration.base) !== registration.operationId)
+      throw new Error('文件读取指向其他原工单或连接所属方。')
+    return readDeliveredGithubFile({ store: this.store, commands: this.original.runtime.commands }, registration, path)
+  }
+  async inspectGithubDraftBranches(raw: unknown) {
+    this.available()
+    const { branches, operationId, token } = z.object({ branches: GithubDraftBranchesSchema,
+      operationId: z.string().regex(/^[a-f0-9]{64}$/), token: z.string().uuid() }).strict().parse(raw)
+    return GithubDraftObservationSchema.parse(await inspectDraftBranches(this.original.runtime.commands, branches,
+      { store: this.store, operationId, authorize: () => this.authorizeDraftPhase(token, 'inspect') }))
+  }
+  private async authorizeDraftPhase(token: string, phase: 'inspect' | 'create' | 'push'): Promise<void> {
+    this.available()
+    const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
+    if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
+  }
+  private draftOwner(token: string) {
+    return { store: this.store, commands: this.original.runtime.commands,
+      authorize: (_: unknown, phase: 'inspect' | 'create' | 'push') => this.authorizeDraftPhase(token, phase) }
+  }
+  async prepareGithubDraftSeed(raw: unknown) {
+    this.available()
+    const { branches, operationId, token } = z.object({ branches: GithubDraftBranchesSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
+      token: z.string().uuid() }).strict().parse(raw)
+    return GithubDraftSeedSchema.parse(await prepareDraftSeed(this.draftOwner(token), branches, operationId))
+  }
+  async exportGithubDraftCandidate(raw: unknown) {
+    this.available()
+    const { request, operationId } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/) }).strict().parse(raw)
+    const check = () => { this.githubDraftBinding({ request, ticketId: request.ticketId, assignmentId: request.assignmentId }) }
+    check()
+    const ticket = this.store.tickets.get(request.ticketId)
+    if (!ticket?.execution?.directory) throw new Error('The active development order has no original workspace')
+    const proof = GithubDraftLocalProofSchema.parse(await this.original.githubDraftLocal.exportCandidate({ ...request, directory: ticket.execution.directory, check }))
+    check()
+    if (proof.operationId !== operationId) throw new Error('The committed objects belong to a different original order')
+    return proof
+  }
+  async performLocalGithubDraft(raw: unknown) {
+    this.available()
+    const { request, proof, operationId, token } = z.object({ request: GithubDraftRequestSchema, proof: GithubDraftLocalProofSchema,
+      operationId: z.string().regex(/^[a-f0-9]{64}$/), token: z.string().uuid() }).strict().parse(raw)
+    if (proof.operationId !== operationId) throw new Error('The verified local candidate belongs to a different original order')
+    const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
+    return GithubDraftReceiptSchema.parse(await deliverLocalDraft(this.draftOwner(token), { ...candidate, operationId }, proof))
+  }
+  /** Only called by the authenticated supervisor in the connection owner's process. */
+  async performGithubDraft(raw: unknown) {
+    this.available()
+    const { request, operationId, token } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
+      token: z.string().uuid() }).strict().parse(raw)
+    const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
+    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft(this.draftOwner(token),
+      { ...GithubDraftCandidateSchema.parse(candidate), operationId }))
+  }
   /** The host checks this again for every transfer chunk; a model cannot supply an additional handoff grant. */
   authorizeArtifact(raw: unknown): { authorized: true } {
     const input = ArtifactTransferSchema.parse(raw)
@@ -475,7 +710,10 @@ export class ProcessRuntime {
     const downstream = snapshot.ticketId && this.delegated.result(snapshot.ticketId)
     const paths = snapshot.ticketId ? this.delegated.artifactLineages(snapshot.ticketId).map(path =>
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
-    return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId),
+    const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
+    const file = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftFileVerification(snapshot.ticketId, snapshot.assignmentId)
+    return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId), ...(receipt && { githubDraftReceipt: receipt }),
+      ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
       ...(snapshot.lineage ? { lineage: [...snapshot.lineage, ...(downstream && downstream.lineage || [])] } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }
@@ -693,11 +931,25 @@ export class ProcessRuntime {
     const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
     return this.closing ??= this.shutdown(preserveDepartmentWaits).catch(error => { this.closing = undefined; throw error })
   }
+  /** The authenticated IPC owner vanished. Keep only its exact pending preparations available for read-only reconciliation. */
+  hostDisconnected(): Promise<void> {
+    if (this.closing) return this.closing
+    this.lostHost = !this.stopping && !this.original.shuttingDown
+    return this.close({ preserveDepartmentWaits: true })
+  }
   private async shutdown(preserveDepartmentWaits = false): Promise<void> {
     this.stopping = true; clearInterval(this.timer)
+    const preparations = this.inbound.close(invocation => {
+      if (!this.lostHost || this.active.get(invocation.sessionKey)?.cancelRequested) return false
+      const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
+      if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return false
+      if (saved.status === 'running') this.disconnectedPreparations.add(name)
+      return true
+    })
+    this.draftHistory.close()
     await Promise.all([this.original.beginShutdown(),
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
-    await this.inbound.close()
+    await preparations
     await this.ticking
     if (!this.options.managementOnly) await this.drainDelegations({ preserveDepartmentWaits })
     await this.original.close(); this.closed = true

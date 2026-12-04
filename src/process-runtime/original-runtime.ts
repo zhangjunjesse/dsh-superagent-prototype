@@ -4,7 +4,7 @@ import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { Runtime } from '../app/runtime.ts'
-import { latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket } from '../core/index.ts'
+import { latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { RuntimeNativePorts } from '../app/runtime-ports.ts'
 import type { Machine } from '../deployment.ts'
 import type { StartupObserver } from '../setup.ts'
@@ -17,20 +17,25 @@ import { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { jarvisKind, SourceBackend } from '../jarvis-gateway/source.ts'
 import * as github from '../sources/github.ts'
 import * as feishu from '../sources/feishu.ts'
-import { InboundDelegations, type DelegationLimit } from './delegation-ingress.ts'
+import { InboundDelegations, type DelegationLimit, type PreparationHost } from './delegation-ingress.ts'
 import { DelegationExecutor } from './delegation-executor.ts'
-import { CapabilitySchema, DelegationCatalogSchema, verifiedDepartmentWaits, type Capability } from './delegation-contract.ts'
+import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationSchema, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type GithubDraftFileVerification, type Capability } from './delegation-contract.ts'
+import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
 import { TaskFiles } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
 import { CapabilityDrain, type CapabilityHold } from './capability-drain.ts'
-import type { ProcessHost, ProcessRunResult, ProcessRuntimeConfig } from './runtime.ts'
+import type { ProcessHost, ProcessRuntimeConfig } from './runtime.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { DepartmentWaits } from './department-waits.ts'
 import { ExplicitRetries } from './explicit-retries.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
+import { ParentRepository } from './parent-repository.ts'
+import { GithubDraftWorker, githubDraftSummary } from './github-draft-worker.ts'
+import { GithubDraftLocal, quoteDraftFileData } from './github-draft-local.ts'
+import { githubDraftOperationId } from './github-draft-contract.ts'
 
 const absolute = z.string().refine(isAbsolute)
 const machineDefaults = z.object({
@@ -61,11 +66,11 @@ export interface ProcessRuntimeOptions {
   /** Stage-only observation of the original setup and native Session initialization. */
   startup?: StartupObserver;
 }
-type Preparation = { prepare(id: string, text: string): Promise<ProcessRunResult>; cancel(sessionKey: string): Promise<unknown> }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
 const localHandoffs = family<{ reviewId: string; evidenceRef: string }, [string]>('process-runtime:local-handoff:')
+const draftFileChecks = family<GithubDraftFileVerification, [string, string]>('process-runtime:github-draft:file-check:', (ticket, assignment) => JSON.stringify([ticket, assignment]))
 
 /** Validate adopted identities against the actual locked Store rather than trusting transport observations. */
 function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption: OriginalAdoption): void {
@@ -88,6 +93,8 @@ function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption
 /** Owns no replacement task loop: all local business rules are the original Runtime's. */
 export class OriginalProcess {
   readonly runtime: Runtime
+  private readonly githubDraftWorker: GithubDraftWorker
+  readonly githubDraftLocal: GithubDraftLocal
   readonly ledger: GatewayLedger
   readonly gateway: GatewayService
   readonly pump: GatewayPump
@@ -126,7 +133,7 @@ export class OriginalProcess {
     this.readyTargets = new Set()
   }
 
-  constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: Preparation) {
+  constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: PreparationHost) {
     if (!options?.native) throw new Error('The original complete task runtime requires its shared DSH native ports')
     const directory = realpathSync.native(config.stateDir), workspace = realpathSync.native(config.workspace)
     const marker = join(directory, 'process-instance.json'), ownership = { instanceId: config.instanceId, workspace }
@@ -145,6 +152,10 @@ export class OriginalProcess {
     const machine: Machine = { stateDir: directory, promptMaxChars: reference(defaults.promptMaxChars), admissionContextMaxPages: reference(defaults.admissionContextMaxPages), admissionContextTimeoutMs: reference(defaults.admissionContextTimeoutMs) }
     let ledger: GatewayLedger | undefined, runtime: Runtime | undefined
     try {
+      const parentRepository = new ParentRepository({ stateDir: directory, store: () => runtime!.store,
+        parents: () => config.allowedParents ?? [], canRead: ticket => this.workerCapabilities(ticket).tools.includes('read') })
+      this.githubDraftWorker = new GithubDraftWorker(config.instanceId, () => this.runtime,
+        ticket => this.isGithubDraftWorker(ticket), host, () => this.githubDraftLocal)
       // Verify the actual paired Gateway identity before the original application
       // can initialize Sessions, Sources or effects, including schema-default Sources.
       this.ledger = ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity)
@@ -156,8 +167,10 @@ export class OriginalProcess {
         expectedMasterId: adoption?.masterId,
         workerTools: ticket => effectiveWorkerTools(this.workerCapabilities(ticket).tools).names,
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
+        parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
         prepareTicket: ticket => {
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
+          parentRepository.bind(ticket)
           return ticket
         },
         localTicket: ticket => !this.delegated.remote(ticket) && !this.departments?.held(ticket) && !this.retries?.pending(ticket),
@@ -178,6 +191,18 @@ export class OriginalProcess {
             frozen: () => this.draining || this.capabilityDrain.frozen },
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
+            verifyCompletion: (ticket, assignment) => this.verifyOriginalDraftResult(ticket, assignment),
+            acceptedSummary: (ticket, assignment, summary) => {
+              const draft = this.githubDraftReceipt(ticket.id, assignment.id)
+              let evidence: string
+              if (draft) evidence = githubDraftSummary(draft.receipt, draft.evidence)
+              else {
+                const verified = this.githubDraftFileVerification(ticket.id, assignment.id)
+                if (!verified) return summary
+                evidence = `${githubDraftSummary(verified.receipt)}\n已核验文件 ${quoteDraftFileData(verified.path)} · blob ${verified.blobSha} · ${verified.bytes} 字节`
+              }
+              return summary.includes(evidence) ? summary : `${summary}\n\n${evidence}`
+            },
             context: (ticket, assignment) => {
               const capabilities = this.workerCapabilities(ticket, true)
               return { delegation: this.delegated.reviewContext(ticket, assignment, capabilities.tools), capabilities }
@@ -191,6 +216,7 @@ export class OriginalProcess {
                   throw new Error('The original Worker execution has not been verified stopped for this result')
               }
               this.delegated.authorizeReview(ticket, assignment, decision)
+              if (decision.kind === 'accept') this.verifyOriginalDraftResult(ticket, assignment)
             },
             request: (ticket, assignment, review) => {
               // A retained department wait resumes through its original ready/resume path after the new review CAS is staged.
@@ -282,17 +308,18 @@ export class OriginalProcess {
                 maxWorkers: config.maxWorkers, directory: workspace } }) })
         },
       })
+      this.githubDraftLocal = new GithubDraftLocal(runtime.store, directory)
       this.taskFiles = new TaskFiles(directory, workspace, { executionDirectory: id => runtime!.store.tickets.get(id)?.execution?.directory,
         assignmentId: id => runtime!.store.tickets.get(id)?.assignments.at(-1)?.id,
         assignmentExists: (id, assignmentId) => runtime!.store.tickets.get(id)?.assignments.some(item => item.id === assignmentId) ?? false })
       const kind = jarvisKind(ledger, identity)
       this.unregister = runtime.sources.register(kind)
       this.inbound = new InboundDelegations(config, runtime.store, runtime.engine,
-        { ...preparation, admitted: id => this.capabilityDrain.prepare(id), acceptNew: () => this.delegationReady() })
+        { ...preparation, admitted: id => this.delegationReady(id), acceptNew: () => this.delegationReady() })
       if (options.delegationLimits) this.inbound.configureTopology(options.delegationLimits)
       this.delegated = new DelegationExecutor(config, runtime.store, runtime.engine, host.delegate?.bind(host),
         () => this.capabilityDrain?.frozen ?? false, id => this.readyTargets.has(id), ticket => this.workerCapabilities(ticket).tools, this.inbound,
-        ticket => this.handoffArtifacts(ticket), () => this.refreshDelegationCatalog())
+        ticket => this.handoffArtifacts(ticket), () => this.refreshDelegationCatalog(), (ticket, input, source) => this.originalAppend(ticket, input, source))
       this.departments = new DepartmentWaits(config, runtime.store, runtime.engine, runtime.sessions,
         id => !runtime!.effects.pending('relay', id) && options.native.sessions.current(runtime!.masterId)?.status !== 'running')
       this.capabilityDrain = new CapabilityDrain(runtime, this.inbound,
@@ -321,6 +348,18 @@ export class OriginalProcess {
       this.unregister?.(); ledger?.close(); void runtime?.stop(); throw error
     }
   }
+  /** Recover the full source text only for the exact user command the Core applied to this input. It is context, never a new grant. */
+  private originalAppend(ticket: Ticket, input: TicketInput, trigger?: Trigger): string | undefined {
+    const dispatch = trigger?.dispatch
+    if (!trigger?.human || trigger.source !== 'jarvis' || dispatch?.operation !== 'append' || dispatch.targetTicketId !== ticket.id
+      || dispatch.controlPrecondition?.mandateDecisionId !== ticket.decisionId) return
+    const command = this.ledger.command(dispatch.commandId)?.command, receipt = this.runtime.engine.commandReceipt(trigger.id)?.consumption
+    if (receipt?.outcome !== 'applied' || receipt.ticketId !== ticket.id || receipt.inputId !== input.id
+      || receipt.commandId !== dispatch.commandId || receipt.payloadHash !== dispatch.payloadHash || command?.hash !== receipt.payloadHash
+      || command.operation !== 'append' || command.triggerId !== trigger.id || command.target?.ticketId !== ticket.id
+      || command.target.decisionId !== ticket.decisionId || command.origin.source !== 'user' || command.quote !== trigger.text) return
+    return command.origin.text
+  }
   /** Existing task grants can only narrow; changing instance settings never grants an old task new tools or skills. */
   private workerCapabilities(ticket: Ticket, forReview = false) {
     const stored = this.runtime.store.get(workerCapabilities(ticket.id)), saved = stored && WorkerCapabilityBindingSchema.parse(stored)
@@ -328,6 +367,71 @@ export class OriginalProcess {
       .filter(tool => this.config.workerTools.includes(tool) && (!saved || saved.tools.some(name => name === tool)))
     const skills = (this.config.workerSkills ?? []).filter(skill => !saved || saved.skills.includes(skill))
     return { tools: forReview ? reviewGrantSet(tools, saved?.tools) : tools, skills }
+  }
+  /** The current organization, ticket grant and inbound capability ceiling all restrict remote delivery. */
+  private activeDraftAssignment(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket)
+    return !this.options.managementOnly && !this.draining && !this.closing && !this.capabilityDrain.frozen && !this.runtime.store.settings().paused
+      && liveTicket(ticket) && assignment?.state === 'running' && !this.localCleanup.has(assignment.id) && ticket.mandate.strength === 'explicit'
+      && !this.retries.pending(ticket) && !this.departments.held(ticket)
+  }
+  canRequestGithubDraft(ticket: Ticket): boolean {
+    return this.activeDraftAssignment(ticket) && this.workerCapabilities(ticket).tools.some(tool => ['write', 'edit', 'bash', 'pwsh'].includes(tool))
+  }
+  canReadDeliveredGithubFile(ticket: Ticket): boolean {
+    return this.activeDraftAssignment(ticket) && this.workerCapabilities(ticket).tools.includes('read')
+  }
+  private draftFileTools(ticket: Ticket) {
+    const assignment = latestAssignment(ticket), read = this.host.readDeliveredGithubFile
+    if (!read || !assignment || ticket.mandate.basis.via !== 'delegation' || this.delegated.remote(ticket, assignment) || !this.canReadDeliveredGithubFile(ticket)) return []
+    return [deliveredGithubFileTool({ ticketId: ticket.id, assignmentId: assignment.id }, async request => {
+      const file = DeliveredGithubFileSchema.parse(await read(request))
+      const current = this.runtime.store.tickets.get(ticket.id)
+      if (!current || latestAssignment(current)?.id !== assignment.id || !this.canReadDeliveredGithubFile(current) || this.delegated.remote(current))
+        throw new Error('The file verification is no longer assigned to this worker')
+      if (file.path !== request.path || file.receipt.candidateSha !== request.candidateSha || file.receipt.head !== request.head ||
+          file.receipt.base !== request.base || file.receipt.repository.toLowerCase() !== request.repository.toLowerCase())
+        throw new Error('The returned file does not match this order and candidate')
+      const proof = GithubDraftFileVerificationSchema.parse({ instanceId: this.config.instanceId, ticketId: current.id,
+        assignmentId: assignment.id, receipt: file.receipt, path: file.path, blobSha: file.blobSha, bytes: file.bytes })
+      this.runtime.store.set(draftFileChecks(ticket.id, assignment.id), proof)
+      return file
+    })]
+  }
+  githubDraftFileVerification(ticketId: string, assignmentId: string): GithubDraftFileVerification | undefined {
+    const ticket = this.runtime.store.tickets.get(ticketId), current = ticket && latestAssignment(ticket)
+    if (!ticket || current?.id !== assignmentId) return
+    if (!this.delegated.remote(ticket, current)) return this.runtime.store.get(draftFileChecks(ticketId, assignmentId))
+    const downstream = this.delegated.result(ticketId)
+    return downstream && verifiedGithubDraftFileCheck(downstream)
+  }
+  private isGithubDraftWorker(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket)
+    if (!assignment || ticket.mandate.basis.via !== 'delegation' || !this.canRequestGithubDraft(ticket) || this.delegated.remote(ticket, assignment)) return false
+    // Legacy delegations and replaced admissions can have a read grant without an authenticated path back to the original task.
+    try { return !!this.inbound.forward(ticket, assignment) } catch { return false }
+  }
+  githubDraftReceipt(ticketId: string, assignmentId: string) {
+    const ticket = this.runtime.store.tickets.get(ticketId), current = ticket && latestAssignment(ticket)
+    if (!ticket || current?.id !== assignmentId) return
+    if (!this.delegated.remote(ticket, current)) return this.githubDraftWorker.receipt(ticketId, assignmentId)
+    const downstream = this.delegated.result(ticketId)
+    return downstream && verifiedGithubDraftReceipt(downstream)
+  }
+  /** A delegated draft order is accepted against its original user request and the actual producer's remote receipt. */
+  private verifyOriginalDraftResult(ticket: Ticket, assignment: Assignment): void {
+    if (ticket.mandate.basis.via === 'delegation') return
+    const required = this.gateway.draftRequirement(ticket.id)
+    if (!required) return
+    const checked = this.delegated.remote(ticket, assignment) && this.delegated.result(ticket.id)?.status === 'completed'
+      ? this.githubDraftFileVerification(ticket.id, assignment.id)?.receipt : undefined
+    const registered = checked && this.ledger.draftRegistration(checked.operationId)
+    const receipt = this.githubDraftReceipt(ticket.id, assignment.id)?.receipt ??
+      (registered?.ticketId === ticket.id && registered.candidateSha === checked?.candidateSha && registered.baseSha === checked?.baseSha ? checked : undefined)
+    if (!receipt || required.ticketId !== ticket.id || required.decisionId !== ticket.decisionId
+      || receipt.repository.toLowerCase() !== required.repository.toLowerCase() || receipt.head !== required.head || receipt.base !== required.base
+      || receipt.operationId !== githubDraftOperationId(this.config.instanceId, required.workRef, required.repository, required.head, required.base))
+      throw new Error('原工单尚未收到与本次交办、仓库及分支相符的已验证草稿回执。请让研发部在原工单交付并回传。')
   }
   /** Legacy files may stay in their original local workspace, but are never evidence for a transfer. */
   handoffArtifacts(ticket: Ticket, localAssignment?: Assignment): ArtifactReference[] {
@@ -452,9 +556,10 @@ export class OriginalProcess {
     this.readyTargets = new Set(catalog.readyInstanceIds)
   }
   /** The original admission owner is available without consuming or disturbing current work. */
-  delegationReady(): boolean {
+  delegationReady(admittedId?: string): boolean {
     const available = !this.options.managementOnly && !this.draining && !this.closing && !this.runtime.lifetime.aborted
-      && this.runtime.configured() && !this.runtime.store.settings().paused && !this.capabilityDrain.operationId && !this.capabilityDrain.frozen
+      && this.runtime.configured() && !this.runtime.store.settings().paused
+      && (admittedId === undefined ? !this.capabilityDrain.operationId && !this.capabilityDrain.frozen : this.capabilityDrain.prepare(admittedId))
     if (!available) return false
     try { return [this.config.stateDir, this.config.workspace, executionRoot(this.runtime.store.settings(), this.runtime.machine.stateDir)]
       .every(directory => statSync(directory).isDirectory()) }
@@ -489,6 +594,7 @@ export class OriginalProcess {
     this.departments.reconcile(ticket => this.departmentTargets(ticket))
   }
   close(): Promise<void> { return this.closing ??= this.shutdown() }
+  get shuttingDown(): boolean { return this.draining }
   /** Fence original admission and drain the original pass/source owners without closing their Store. */
   beginShutdown(): Promise<void> {
     this.draining = true

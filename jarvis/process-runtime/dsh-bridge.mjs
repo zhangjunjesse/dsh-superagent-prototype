@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative } from '../../lib/process-runtime.js';
+import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative,
+  PROCESS_RUN_TIMEOUT_MS as RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS as CLOSE_TIMEOUT_MS } from '../../lib/process-runtime.js';
+import { confirmsPreparation, preparationCall, preparationDeadline, preparationRequest, preparationSession, validSavedDeadline } from './preparation-deadline.mjs';
 import { observeReply } from './reply-progress.mjs';
 import { loadWorkerSkills, executeWorkerTool } from './worker-execution.mjs';
 
@@ -10,8 +12,6 @@ const nativeNames = new Set(WORKER_TOOL_NAMES);
 const claims = new Set();
 const agentOwners = new WeakMap();
 const lifecycleGuards = new WeakMap();
-const CLOSE_TIMEOUT_MS = 10000;
-const RUN_TIMEOUT_MS = 90000;
 const deadlineError = 'DSH request deadline exceeded; tools are closed and this Session is quarantined';
 const hash = value => createHash('sha256').update(value).digest('hex');
 const identity = (...parts) => hash(JSON.stringify(parts));
@@ -26,7 +26,7 @@ const messageId = (namespace, sessionKey, requestId) => `sjp:${identity(namespac
 const failed = error => ({ text: '', status: 'failed', error });
 const tools = Object.fromEntries(processToolDefinitions.map(({ name, description, parameters }) => [name, { description, parameters }]));
 const roleTools = Object.fromEntries([...roles].map(role => [role, processToolDefinitions.filter(tool => tool.roles.includes(role) && tool.name !== 'delegation_prepare').map(tool => tool.name)]));
-const businessTools = binding => binding.role === 'jarvis' && binding.sessionKey.startsWith('delegation:') ? ['delegation_prepare', 'delegation_context_read'] : roleTools[binding.role];
+const businessTools = binding => binding.role === 'jarvis' && preparationSession(binding.sessionKey) ? ['delegation_prepare', 'delegation_context_read'] : roleTools[binding.role];
 
 function bridgeIdentity(config) {
   string(config?.instanceId, 'instanceId');
@@ -47,6 +47,8 @@ function validateBridgeState(state, owner) {
       row.messageId !== messageId(owner.namespace, row.sessionKey, row.requestId) || state.sessions[hash(row.sessionKey)]?.role !== row.role ||
       !/^[a-f0-9]{64}$/.test(row.fingerprint || '') || row.tools !== undefined && (row.role !== 'worker' || !Array.isArray(row.tools) || row.tools.some(name => !nativeNames.has(name))) || row.state === 'settled' && (!object(row.result) ||
         !['complete', 'failed', 'cancelled'].includes(row.result.status) || typeof row.result.text !== 'string')) throw new Error('Invalid persisted request binding');
+    if (row.result?.preparationDeadline !== undefined && !validSavedDeadline(row.result.preparationDeadline, row, state.sessions[hash(row.sessionKey)]))
+      throw new Error('Invalid persisted preparation deadline binding');
     if (row.conversationModel !== undefined) {
       if (owner.instanceId !== 'root' || row.role !== 'jarvis' || row.sessionKey !== 'jarvis') throw new Error('Invalid conversation model snapshot binding');
       row.conversationModel = conversationModelSnapshot(row.conversationModel);
@@ -245,7 +247,10 @@ export class DshBridge {
     renameSync(temporary, this.file);
   }
 
-  setCapabilityHold(hold) { this.capabilityHold = hold ? { ...hold } : undefined; }
+  setCapabilityHold(hold) {
+    this.capabilityHold = hold ? { ...hold } : undefined;
+    if (hold?.frozen) for (const active of this.active.values()) active.externalStop = true;
+  }
   async configureCapabilities({ operationId, workerTools, workerSkills }) {
     if (this.capabilityHold?.operationId !== operationId || !this.capabilityHold.frozen) throw new Error('Bridge configuration requires its frozen maintenance owner');
     if (JSON.stringify([workerTools, workerSkills]) === JSON.stringify([this.config.workerTools, this.config.workerSkills])) return;
@@ -284,10 +289,27 @@ export class DshBridge {
     const confirmed = typeof expected === 'string' ? this.capabilitySnapshots?.get(expected) : expected;
     if (!confirmed || this.capabilityActivity().work.some(item => !confirmed.work.some(work => work.id === item.id && work.kind === item.kind))) throw Object.assign(new Error('Bridge capability work changed; confirmation is required'), { status: 409 });
     const active = [...new Set([...this.active.values(), ...[...this.invocations.values()].map(item => item.active)])];
-    for (const item of active) { item.cancelled = true; item.controller.abort(); item.agent?.cancel({ kind: 'user' }); }
+    for (const item of active) { item.externalStop = true; item.cancelled = true; item.controller.abort(); item.agent?.cancel({ kind: 'user' }); }
     await Promise.all([...active.map(item => item.done), ...this.executionTasks]);
     await this.drainJobs();
     return this.capabilityActivity();
+  }
+
+  /** Reconcile an interrupted private IPC response from this owner's durable ledger only. */
+  preparationReceipt(input) {
+    if (this.closed || !object(input) || Object.keys(input).length !== 3) return null;
+    const { sessionKey, requestId, requestHash } = input;
+    if (typeof sessionKey !== 'string' || sessionKey.length > 200 || typeof requestId !== 'string' || requestId.length > 200 ||
+        typeof requestHash !== 'string' || !/^[a-f0-9]{64}$/.test(requestHash) || !preparationRequest({ role: 'jarvis', sessionKey, requestId }) ||
+        this.active.has(sessionKey)) return null;
+    try {
+      const state = validateBridgeState(JSON.parse(readFileSync(this.file, 'utf8')), {
+        instanceId: this.config.instanceId, namespace: this.namespace, workspace: this.config.workspace,
+      });
+      const row = state.requests[identity(sessionKey, requestId)], binding = state.sessions[hash(sessionKey)];
+      if (row?.fingerprint !== requestHash || !validSavedDeadline(row.result?.preparationDeadline, row, binding)) return null;
+      return row.result.preparationDeadline;
+    } catch { return null; }
   }
 
   async run(input, { onProgress, admissionOperationId } = {}) {
@@ -296,6 +318,7 @@ export class DshBridge {
     string(input?.sessionKey, 'sessionKey'); string(input?.requestId, 'requestId');
     string(input?.text, 'text', 100000); string(input?.systemPrompt, 'systemPrompt', 200000);
     if (!roles.has(input.role)) throw new Error('Invalid Session role');
+    if (input.sessionKey.startsWith('delegation-retry:') && !preparationRequest(input)) throw new Error('Invalid delegation preparation retry binding');
     if (input.tools !== undefined && (input.role !== 'worker' || !Array.isArray(input.tools) || input.tools.some(name => !nativeNames.has(name) || !this.config.workerTools.includes(name)))) throw new Error('Request tools must be a subset of this instance Worker capabilities');
     if (input.workspace !== undefined) {
       if (input.role !== 'worker' || !isAbsolute(input.workspace)) throw new Error('Only Worker requests may select a managed task directory');
@@ -322,8 +345,19 @@ export class DshBridge {
     this.state.sessions[hash(sessionKey)] = binding;
     const done = Promise.withResolvers(), active = { input: Object.freeze({ ...input, ...(requestTools === undefined ? {} : { tools: requestTools }) }), binding,
       ...(conversationModel === undefined ? {} : { conversationModel }), controller: new AbortController(), cancelled: false, admitted: false, done: done.promise };
+    if (preparationRequest(active.input)) active.preparation = { attempts: 0, successes: 0 };
     this.active.set(sessionKey, active);
-    const work = this.perform(active, key, fingerprint, previous, onProgress).finally(() => {
+    const work = this.perform(active, key, fingerprint, previous, onProgress).then(outcome => {
+      if (!active.row || !active.preparation) return outcome;
+      if (active.expired) {
+        outcome = failed(deadlineError);
+        // A failed evidence read can never authorize a retry or a Router candidate.
+        try { const receipt = preparationDeadline(this, active); if (receipt) outcome.preparationDeadline = receipt; } catch {}
+      }
+      const settled = this.settle(active.row, outcome);
+      if (settled.preparationDeadline) active.deadlineResult = settled;
+      return settled;
+    }).finally(() => {
       if (this.active.get(sessionKey) === active) this.active.delete(sessionKey);
       done.resolve();
     });
@@ -334,9 +368,21 @@ export class DshBridge {
     const expired = Symbol('deadline'); let timer, drainTimer;
     const deadline = new Promise(resolveDeadline => {
       timer = setTimeout(() => {
+        let cause = { kind: 'user' };
+        if (active.preparation && active.admitted && !active.cancelled && !active.externalStop && !this.closed &&
+            active.agent?.status === 'running' && !active.agent.inbox.nextTurn.length && !active.agent.inbox.nextStep.length) {
+          try {
+            const cutoff = active.agent.session.snapshotEvents().at(-1)?.seq;
+            if (Number.isSafeInteger(cutoff)) {
+              active.preparation.cutoff = cutoff;
+              active.preparation.deadlineCause = 'superjarvis-preparation-deadline:' + randomUUID();
+              cause = { kind: 'hook', reason: active.preparation.deadlineCause };
+            }
+          } catch { /* Without a cutoff this remains an ordinary quarantined failure. */ }
+        }
         active.expired = true; active.cancelled = true; active.controller.abort(); active.binding.blocked = true;
         try { this.save(); } catch { /* In-memory gates stay closed even if persistence is unavailable. */ }
-        try { active.agent?.cancel({ kind: 'user' }); } catch { /* The immutable tool gate is already closed. */ }
+        try { active.agent?.cancel(cause); } catch { /* The immutable tool gate is already closed. */ }
         resolveDeadline(expired);
       }, active.conversationModel?.timeoutMs ?? RUN_TIMEOUT_MS);
     });
@@ -344,7 +390,8 @@ export class DshBridge {
       const value = await Promise.race([work, deadline]);
       if (value !== expired) return value;
       // Returning a timeout must not release a still-running request's scope or Worker slot.
-      await Promise.race([active.done, new Promise(resolveDrain => { drainTimer = setTimeout(resolveDrain, CLOSE_TIMEOUT_MS); })]);
+      await Promise.race([active.done, new Promise(resolveDrain => { drainTimer = setTimeout(() => { active.drainTimedOut = true; resolveDrain(); }, CLOSE_TIMEOUT_MS); })]);
+      if (!active.drainTimedOut && active.deadlineResult) return active.deadlineResult;
       return failed(deadlineError);
     } finally { clearTimeout(timer); clearTimeout(drainTimer); }
   }
@@ -357,6 +404,9 @@ export class DshBridge {
     const row = this.state.requests[key] = { sessionKey, requestId, role, fingerprint, ...(active.input.tools === undefined ? {} : { tools: [...active.input.tools] }),
       ...(active.conversationModel === undefined ? {} : { conversationModel: active.conversationModel }), state: 'pending', messageId: messageId(this.namespace, sessionKey, requestId) };
     active.row = row; this.save();
+    // Only a delegation preparation needs to settle after the final preview has drained.
+    // Ordinary requests persist their completed answer before progress delivery can time out.
+    const finishTurn = outcome => active.preparation ? outcome : this.settle(row, outcome);
     let finishProgress = async () => {};
     try {
       const agent = active.agent = await this.ensure(binding);
@@ -364,12 +414,12 @@ export class DshBridge {
         agent.cancel({ kind: 'user' }); await agent.whenIdle();
         binding.blocked = true; throw new Error('Recovered Session contained unowned work and was quarantined');
       }
-      if (this.closed || active.cancelled) return this.settle(row, active.expired ? failed(deadlineError) : { text: '', status: 'cancelled' });
+      if (this.closed || active.cancelled) return finishTurn(active.expired ? failed(deadlineError) : { text: '', status: 'cancelled' });
       if (role === 'worker') {
         active.skills = await loadWorkerSkills(agent.ctx, this.config.workspace, this.config.workerSkills);
         row.skills = active.skills; row.model = this.modelFor(role); this.save();
       }
-      if (this.closed || active.cancelled) return this.settle(row, { text: '', status: 'cancelled' });
+      if (this.closed || active.cancelled) return finishTurn({ text: '', status: 'cancelled' });
       active.admitted = true;
       const progress = active.conversationModel?.stream === false && typeof onProgress === 'function'
         ? update => onProgress({ ...update, stream: false }) : onProgress;
@@ -379,26 +429,32 @@ export class DshBridge {
           ...(active.input.tools === undefined ? {} : { tools: active.input.tools }) }) }));
       await this.ctx.sessionPersistence.flush();
       await agent.whenIdle(); await this.ctx.sessionPersistence.flush();
-      if (active.expired) return this.settle(row, failed(deadlineError));
+      if (active.expired) { active.drainedTurn = true; return finishTurn(failed(deadlineError)); }
       const events = agent.session.snapshotEvents(), outcome = result(events, row.messageId, row.tools);
       if (!outcome) {
         // DSH can be cancelled in model middleware before committing the user
         // message. No bridge tool can execute before that exact turn input is
         // committed, so this attempt has a known cancelled outcome.
-        if (active.cancelled && !events.some(event => event.type === 'user/message' && event.data.id === row.messageId)) return this.settle(row, { text: '', status: 'cancelled' });
-        binding.blocked = true; return this.settle(row, failed('DSH request settlement is unknown; it will not replay'));
+        if (active.cancelled && !events.some(event => event.type === 'user/message' && event.data.id === row.messageId)) return finishTurn({ text: '', status: 'cancelled' });
+        binding.blocked = true; return finishTurn(failed('DSH request settlement is unknown; it will not replay'));
       }
       if (active.cancelled && outcome.status !== 'complete') outcome.status = 'cancelled';
-      return this.settle(row, outcome);
+      return finishTurn(outcome);
     } catch (error) {
       if (active.agent) { active.agent.cancel({ kind: 'user' }); await active.agent.whenIdle(); }
       await this.ctx.sessionPersistence.flush();
-      return this.settle(row, active.expired ? failed(deadlineError) : active.cancelled ? { text: '', status: 'cancelled' } : failed(String(error.message || error)));
-    } finally { await finishProgress(); }
+      return finishTurn(active.expired ? failed(deadlineError) : active.cancelled ? { text: '', status: 'cancelled' } : failed(String(error.message || error)));
+    } finally {
+      // Closing the invocation gate precedes a potentially slow final reply preview.
+      active.admitted = false;
+      await finishProgress();
+    }
   }
 
   settle(row, outcome) {
-    row.state = 'settled'; row.result = outcome; this.save();
+    row.state = 'settled'; row.result = outcome;
+    try { this.save(); }
+    catch (error) { row.state = 'pending'; delete row.result; throw error; }
     return structuredClone(outcome);
   }
 
@@ -548,8 +604,19 @@ export class DshBridge {
       execute: async (args, execution) => {
         return this.executeInvocation(binding, agent, execution, async active => {
           validate(tools[name].parameters, args);
-          const value = json(await this.onTool({ sessionKey: binding.sessionKey, role: binding.role, requestId: active.input.requestId, name, args: json(args) }));
+          const preparation = name === 'delegation_prepare' && active.preparation;
+          let call;
+          if (preparation) {
+            preparation.attempts++;
+            call = preparationCall(this, active, execution, args);
+          }
+          const value = json(await this.onTool({ sessionKey: binding.sessionKey, role: binding.role, requestId: active.input.requestId, name, args: json(args),
+            ...(call ? { preparationCall: call } : {}) }));
           this.currentRequest(binding, agent, active); execution.signal.throwIfAborted();
+          if (call && confirmsPreparation(value)) {
+            preparation.successes++;
+            preparation.lastSaved = { ...call, summary: args.summary.trim() };
+          }
           if (name === 'orchestrator_report' && value?.reported === true && value.outcome === 'completed') active.terminal = true;
           return object(value) ? value : { value };
         });
@@ -570,7 +637,9 @@ export class DshBridge {
     string(sessionKey, 'sessionKey');
     if (requestId !== undefined) string(requestId, 'requestId');
     const active = this.active.get(sessionKey);
-    if (!active || requestId !== undefined && active.input.requestId !== requestId || active.cancelled) return { cancelled: false };
+    if (!active || requestId !== undefined && active.input.requestId !== requestId) return { cancelled: false };
+    active.externalStop = true;
+    if (active.cancelled) return { cancelled: false };
     active.cancelled = true; active.controller.abort(); active.agent?.cancel({ kind: 'user' });
     return { cancelled: true };
   }
