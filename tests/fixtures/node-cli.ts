@@ -1,7 +1,7 @@
 import { realpathSync, writeFileSync } from 'node:fs'
 import { powershellQuote } from '../../src/infra/command-line.ts'
 
-/** Launch the same fixture through the platform's real CLI entry point. */
+/** Write a CLI fixture and return its platform-specific entry point. */
 export function nodeCli(file: string, body = ''): string {
   if (process.platform === 'win32') {
     writeFileSync(file + '.cjs', body)
