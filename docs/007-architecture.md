@@ -501,6 +501,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/handoff-recovery.spec.ts` | Reopens the original handoff after a crash or lost reply and cancels only its bound execution |
 | `tests/handoff-session-recovery.spec.ts` | Restores the original review Session and resumes the handoff, including work waiting for a department |
 | `tests/explicit-retry-safety.spec.ts` | Verifies that a retry survives restart and late replies without running two producers or stopping the new Worker |
+| `tests/followup-after-admission.spec.ts` | Checks that a human follow-up can resume a failed child admission on the same ticket, preserve the full request, and respect cancellation and changed permissions |
 | `tests/process-live-routing.spec.ts` | Live child discovery, readiness at selection and admission, and continuity of existing assignments |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
