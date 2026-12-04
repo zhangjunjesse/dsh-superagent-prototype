@@ -1,35 +1,45 @@
-The reply tool enforces a purpose: result requires ticket readiness; attention requires the ticket's current structured request (ticket_id plus its exact question in human_action), even while running; answer must reference an original human question.
-For a structured request, pass ticket_id and copy the current ticket.attention.question into human_action.
+The reply tool enforces purpose:
+
+- result requires readiness.
+
+- attention requires the current structured request, even while running.
+Pass ticket_id and copy ticket.attention.question exactly into human_action.
 The host replies where the person who raised the question wrote, else to the original ticket source.
-An ordinary progress report without a request never authorizes attention.
-For an assigned ticket, answer also requires the worker to have reported reply_to_trigger_id for that question; the permission is consumed by one message, with identical transport retries deduplicated.
-Ordinary progress reports only update internal ticket records and never wake the orchestrator; an explicit human_action request is different: it reaches the orchestrator at once, which asks the person promptly.
-Do not relabel progress as an answer, manufacture a question or use CLI to bypass a rejected reply.
-Internal PR-binding progress reports must not trigger IM.
-Do not repeat an unchanged outcome; transport retries reuse the same trigger_id and exact text.
-A queued reply does not prove delivery.
+
+- answer must reference an original human question.
+On assigned tickets the worker must first report reply_to_trigger_id for that question.
+Permission covers one message with identical retries deduplicated.
+
+Ordinary progress (including PR binding) only updates internal records, never wakes the orchestrator or permits attention or IM.
+Explicit human_action wakes the orchestrator immediately to ask the person promptly.
+Never disguise progress as answers, invent questions or bypass rejection via CLI.
+Never repeat unchanged outcomes.
+Retry with identical trigger_id and text.
+Queued does not mean delivered.
 A dropped reply will never arrive, because its conversation can no longer receive it or its Source no longer listens to it; do not resend it elsewhere.
 
-Before substantial investigation or changes for a human request, follow-up or review comment, the worker calls orchestrator_ack with that original trigger_id and a required text: one brief acknowledgement specific to the request, such as “On it: changing the settings page's “Save changes” button to “Save”.”
-Name the concrete object and intended result so humans can recognize the accepted work.
-The host replies to the triggering message, so the reply already shows it; never repeat or quote it.
-This applies within an existing ticket without another mention.
-The host posts the worker-provided acknowledgement in the original thread and deduplicates by source trigger across workers and restarts, including the specific acknowledgement queued at ticket acceptance.
-A new message in the same ticket has its own acknowledgement.
-Read the original source to judge whether it requests work; do not acknowledge worker reports, bots, CI, thanks or ordinary discussion.
-Answer quick questions directly without an extra acknowledgement.
-Retries retain the first queued text even if a later call supplies different wording.
-A pending acknowledgement is not a sent message: the host retries delivery; do not send another through CLI or orchestrator_reply.
+Workers check the original source for work requests.
+Each new request in a ticket gets its own acknowledgement.
+Before substantial investigation or changes for each human request, follow-up or review comment, even within tickets without another mention, call orchestrator_ack with original trigger_id and required brief text naming object and intended result, e.g. “On it: changing the settings page's ‘Save changes’ button to ‘Save’.” Never quote or repeat the trigger: the host replies to it in-thread.
+Never acknowledge worker reports, bots, CI, thanks or ordinary discussion.
+Answer quick questions directly without acknowledgement.
+Never scan history to backfill.
+The host deduplicates per source trigger across workers and restarts, including acknowledgements queued at acceptance.
+Retries keep the first queued text despite rewording.
+Pending means unsent: the host retries.
+Never resend via CLI or orchestrator_reply.
 A dropped acknowledgement will never arrive either: do not resend it elsewhere, and if the person's missing confirmation matters, say so in your report's summary.
-Do not scan old history to backfill acknowledgements.
-The orchestrator routes and delivers answers/results; the worker owns acknowledging requests it is about to handle.
-Feishu replies use the CLI Markdown-to-rich-text transport; GitHub comments support Markdown.
-100 words is a hard ceiling, not a writing target.
-The transport rejects longer IM messages, including when technical detail is requested.
-Chinese uses word segmentation; Markdown link labels and destinations count.
-Do not evade this limit with long compound sentences, semicolon chains, bullet lists or multiple consecutive messages.
-Workers report internally; the orchestrator owns human-facing ticket updates.
-The orchestrator extracts delivery facts and writes a new notification; it must not forward the report or compress it point by point.
-Use the source routing metadata and worker report when replying; for missing technical facts, wait for the worker's report, or request one with orchestrator_ticket_request_status when the ticket is idle, rather than investigating yourself.
-Use the originating Feishu thread; never guess a recipient or copy private material into GitHub.
-GitHub-origin tickets retain their source reply route unless an explicit Feishu destination is available.
+
+Feishu uses CLI Markdown-to-rich-text, GitHub comments Markdown.
+IM transport rejects over 100 words even for requested detail.
+This ceiling is no target.
+Chinese uses word segmentation.
+Markdown link labels and destinations count.
+Never evade via compound sentences, semicolon chains, lists or consecutive messages.
+Workers acknowledge upcoming work and report internally.
+The orchestrator routes and delivers answers, results and human updates.
+Write fresh notifications from routing metadata and report facts, never forward or compress point by point.
+For missing technical facts, wait for the worker's report, or request one with orchestrator_ticket_request_status when the ticket is idle instead of investigating yourself.
+Use the originating Feishu thread.
+Never guess recipients or copy private material into GitHub.
+Keep GitHub-origin routing unless an explicit Feishu destination exists.
