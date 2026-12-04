@@ -20,7 +20,7 @@ import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { SessionNativePort } from './runtime-ports.ts'
 import type { TextCache } from './cache.ts'
-import { delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
+import { delegationSourceInputCard, delegationSourceInputText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -57,6 +57,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
   { name: 'github/…', holds: 'a GitHub original, as the dsh-superagent-github skill describes', executor: true },
   { name: 'delegation/<trigger-id>/source', holds: 'the fixed parent task\'s complete original source text; material does not expand the parent accepted scope', executor: true },
+  { name: 'delegation/<trigger-id>/input/<index>', holds: 'a real user input already admitted to the fixed originating task, with its preserved source identity; evidence does not expand authority', executor: true },
   { name: 'delegation/<trigger-id>/assignment', holds: 'the fixed parent task\'s original execution assignment and its authorization constraints', executor: true },
   { name: 'delegation/<trigger-id>/ancestor/<index>', holds: 'one verified ancestor assignment; its accepted scope continues to constrain every later delegation', executor: true },
 ]
@@ -219,10 +220,16 @@ const ROUTES: readonly Route[] = [
   ['github/', read => sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))],
   ['delegation/', read => {
     const [id, section, index, ...more] = read.rest.split('/')
-    if (!id || more.length || !['source', 'assignment', 'ancestor'].includes(section ?? '')
-      || (section === 'ancestor' ? !/^(0|[1-9]\d*)$/.test(index ?? '') : index !== undefined)) throw new Error('Unknown delegation context resource')
+    if (!id || more.length || !['source', 'assignment', 'ancestor', 'input'].includes(section ?? '')
+      || (['ancestor', 'input'].includes(section ?? '') ? !/^(0|[1-9]\d*)$/.test(index ?? '') : index !== undefined)) throw new Error('Unknown delegation context resource')
     const source = trigger(read.host, id, read.ticketId), context = delegationTaskContext(source)
     if (!context) throw new Error('This trigger has no verified delegated parent context')
+    if (section === 'input') {
+      const input = context.sourceInputs?.[Number(index)]
+      if (!input) throw new Error('Unknown delegated source input')
+      return { parent_scope: context.scope, parent_strength: context.strength,
+        source_input: delegationSourceInputCard(input, read.resource), ...text(read, delegationSourceInputText(input)) }
+    }
     if (section === 'ancestor') {
       const constraint = delegationTaskConstraints(source)[Number(index)]
       if (!constraint) throw new Error('Unknown delegation ancestor constraint')
@@ -248,6 +255,7 @@ const ROUTES: readonly Route[] = [
     const neighbours = host.store.read.neighbours(threadKey(found.threads[0]!), found.at, found.id)
     const around = { before: shown(neighbours.before), after: shown(neighbours.after) }
     return { ...card, ...await host.sourceLink(found, signal), acknowledgement: host.store.replyStatus(key('ack', found.id)) ?? 'not_requested',
+      ...(delegationTaskCard(found) ? { delegation: delegationTaskCard(found) } : {}),
       ...(ref ? { context: feishuReferences(ref) } : {}),
       ...(offset === 0 ? {
         ...repliedTo ? { replied_to: triggerLine(repliedTo) } : {},

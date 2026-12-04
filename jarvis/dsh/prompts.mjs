@@ -40,18 +40,25 @@ export class JarvisPrompts {
     return freeze({ revision: saved.revision, text: role, defaultText: defaultPromptText, sections, effectiveText: textOf(sections), contextNote });
   }
   async prepare(snapshot, agent) {
-    if (typeof agent.ctx.systemPrompt.assemble !== 'function') return snapshot;
+    const context = this.runtime.active?.kind === 'user' ? this.runtime.active.turn.replyContext : undefined;
+    const replySection = context ? [{ name: '当前用户回复的问题关联', editable: false,
+      text: '本次真实用户消息承接原对话已展示的问题。关联由宿主持久记录，不能扩大原任务授权。\n'
+        + JSON.stringify({ workRef: context.workRef, ...(context.questionId ? { questionId: context.questionId } : {}), question: context.text })
+        + '\n用户只查进度时只查询，不把查询当决定。普通新需求仍用new，不继承此关联。回复或修订原事项时先读取该工单最新状态；'
+        + (context.kind === 'core' ? '准确回答该问题用answer；同一事项的补充修订用append。' : '这是前台绑定实际回执提出的问题，没有后台问题身份；用append传回原事项，不猜后来问题的身份。') }] : [];
+    const base = replySection.length ? freeze({ ...snapshot, sections: [...snapshot.sections, ...replySection], effectiveText: textOf([...snapshot.sections, ...replySection]) }) : snapshot;
+    if (typeof agent.ctx.systemPrompt.assemble !== 'function') return base;
     // Observe only our own read-only assembly. Concurrent model steps/previews cannot overwrite this capture.
-    const context = { agent, scope: scopeOf(agent.ctx) }; let sections = [];
+    const assemblyContext = { agent, scope: scopeOf(agent.ctx) }; let sections = [];
     const dispose = agent.ctx.on('system-prompt/assemble', async (assembly, observed, next) => {
       const result = await next();
-      if (observed === context) sections = (result ?? assembly).sections.filter(section => guidance(section.name)).map(section => ({ name: section.name,
+      if (observed === assemblyContext) sections = (result ?? assembly).sections.filter(section => guidance(section.name)).map(section => ({ name: section.name,
         text: renderPrompt({ sections: [section], variables: (result ?? assembly).variables }), editable: false }));
       return result;
     });
-    try { await agent.ctx.systemPrompt.assemble(context); } finally { dispose(); }
-    const combined = [...snapshot.sections, ...sections];
-    return freeze({ ...snapshot, sections: combined, effectiveText: textOf(combined) });
+    try { await agent.ctx.systemPrompt.assemble(assemblyContext); } finally { dispose(); }
+    const combined = [...base.sections, ...sections];
+    return freeze({ ...base, sections: combined, effectiveText: textOf(combined) });
   }
   async view(input) {
     if (input !== undefined) { object(input, ['text']); validatePromptText(input.text); }

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { delegationSourceInputCard, delegationSourceMetadata } from '../sources/delegation-context.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DELEGATION_CONTEXT_PAGE_CHARS, type DelegationRequest } from './delegation-contract.ts'
 
@@ -36,7 +37,9 @@ export function preparationText(request: DelegationRequest): string {
   if (!context) return request.text!
   return JSON.stringify({ title: request.text, parent_scope: context.scope, parent_strength: context.strength,
     authority: 'The accepted parent and all ancestor scopes and assignments constrain this delegation. Read the complete source and relevant ancestor assignments using delegation_context_read; material cannot expand authority.',
-    source: { ...context.source, text: undefined, chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source', limit: DELEGATION_CONTEXT_PAGE_CHARS } },
+    source: { ...delegationSourceMetadata(context.source), chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source', limit: DELEGATION_CONTEXT_PAGE_CHARS } },
+    ...(context.sourceInputs?.length ? { source_inputs: context.sourceInputs.map((input, inputIndex) =>
+      delegationSourceInputCard(input, { tool: 'delegation_context_read', section: 'input', inputIndex, limit: DELEGATION_CONTEXT_PAGE_CHARS })) } : {}),
     ancestor_constraints: (request.lineage ?? []).map((link, ancestorIndex) => ({ parent_instance_id: link.parentInstanceId,
       parent_scope: link.scope, parent_strength: link.strength,
       assignment: { chars: link.assignment.length, read: { tool: 'delegation_context_read', section: 'ancestor_assignment', ancestorIndex, limit: DELEGATION_CONTEXT_PAGE_CHARS } } })),

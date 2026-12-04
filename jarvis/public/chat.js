@@ -12,6 +12,8 @@
   let instance = null, startingInstance = false, startError = '', stateSyncError = false, stateRequest = null, activeStream = null;
   let chatRevision = 0;
   let draftRevision = 0, selectionRevision = 0, restoredDraftId = null;
+  let automaticReplyContext = null, cancelReplyContext = false;
+  const dismissedReplyContexts = new Set();
   const outbox = new Map(), outboxKey = 'jarvis.chat.outbox:' + location.pathname;
   const nodes = new Map();
   const taskCards = new Map(), taskItems = new Map(), taskErrors = new Map(), taskDetails = new Map(), taskDetailRequests = new Map();
@@ -59,7 +61,7 @@
   function matchesSubmission(turn, entry, fromStream = false) {
     const payload = entry.payload;
     return turn?.id === payload.id && turn.user === payload.text &&
-      ['selectedWorkRef', 'selectedQuestionId'].every(key => turn[key] === payload[key]) &&
+      ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].every(key => turn[key] === payload[key]) &&
       (!payload.binding || (turn.conversationId === undefined || turn.conversationId === payload.binding.conversationId) &&
         (turn.generation === undefined || turn.generation === payload.binding.generation)) &&
       (!payload.retry || turn.submissionId === payload.submissionId || turn.submissionIds?.includes(payload.submissionId) || fromStream && turn.submissionId === undefined);
@@ -94,6 +96,7 @@
   }
   const currentTaskRefs = () => [...new Set(turns.flatMap(turn => taskReferences(turn).map(ref => ref.workRef)))];
   function resetTaskContext(binding = null) {
+    automaticReplyContext = null; cancelReplyContext = false; dismissedReplyContexts.clear();
     taskEpoch++; clearTimeout(taskTimer); taskTimer = null; taskRequest = null; taskRequestedRefs = '';
     taskBinding = binding; taskItems.clear(); taskErrors.clear(); taskDetails.clear(); taskDetailRequests.clear();
     taskRecords.clear(); taskRecordRequests.clear(); taskRecordsRead.clear();
@@ -846,7 +849,7 @@
     selection = { selectedWorkRef: ref.workRef, ...(ref.questionId ? { selectedQuestionId: ref.questionId } : {}) };
     const label = document.createElement('span'); label.textContent = `关于 ${ref.workRef}`;
     const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '×'; clear.setAttribute('aria-label','取消任务关联');
-    clear.addEventListener('click', clearSelection);
+    clear.addEventListener('click', () => clearSelection({ dismiss: true }));
     replyContext.replaceChildren(label,clear); replyContext.hidden = false; input.focus();
   }
   // The overview spans conversations. Only the current chat can supply a reply target.
@@ -880,7 +883,21 @@
     if (select) selectWork(target);
     return { label: question ? '回答问题' : '继续此任务' };
   };
-  function clearSelection() { selectionRevision++; restoredDraftId = null; selection = null; replyContext.hidden = true; replyContext.replaceChildren(); }
+  function clearSelection({ dismiss = false } = {}) {
+    if (dismiss) { cancelReplyContext = true; if (automaticReplyContext) dismissedReplyContexts.add(automaticReplyContext.id); }
+    selectionRevision++; restoredDraftId = null; selection = null; replyContext.hidden = true; replyContext.replaceChildren();
+  }
+  function syncReplyContext(context) {
+    automaticReplyContext = context && typeof context.id === 'string' && typeof context.workRef === 'string' ? context : null;
+    if (selection) return;
+    if (!automaticReplyContext || dismissedReplyContexts.has(automaticReplyContext.id)) {
+      replyContext.hidden = true; replyContext.replaceChildren(); return;
+    }
+    const label = document.createElement('span'); label.textContent = '正在回复刚才的问题'; label.title = context.text || '';
+    const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '×'; clear.setAttribute('aria-label', '取消问题关联');
+    clear.addEventListener('click', () => clearSelection({ dismiss: true }));
+    replyContext.replaceChildren(label, clear); replyContext.hidden = false;
+  }
   function syncQuestions(states) {
     if (!Array.isArray(states)) return false;
     const current = new Map(states.map(item => [item.workRef, item.questionId]));
@@ -913,6 +930,7 @@
           for (const item of page.items) replaceTurn(item.turn);
           notificationCursor = page.nextCursor ?? notificationCursor;
           const questionsChanged = syncQuestions(page.questionStates);
+          syncReplyContext(page.replyContext);
           if (page.items.length || questionsChanged) render();
         }
       }
@@ -968,6 +986,7 @@
       busy = Boolean(activeId);
     }
     syncNotificationStatus(state);
+    syncReplyContext(state.replyContext);
     controls();
     if (changed || busyBefore !== busy || availableBefore !== canChat()) render();
   }
@@ -1049,7 +1068,7 @@
     const entry = { payload, scope: sendScope(), phase: 'sending' };
     outbox.set(payload.id, entry); saveOutbox();
     // Consume only this submission. A later receipt never clears a newer draft or task selection.
-    if (consumeDraft) { input.value = ''; clearSelection(); restoredDraftId = null; }
+    if (consumeDraft) { input.value = ''; clearSelection(); cancelReplyContext = false; restoredDraftId = null; }
     const submittedSelectionRevision = selectionRevision;
     viewRevision++;
     const stream = { revision: viewRevision, scope: entry.scope, payload, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false };
@@ -1103,7 +1122,8 @@
     const text = input.value.trim();
     if (!text) return;
     const restored = outbox.get(restoredDraftId);
-    submit(restored?.scope === sendScope() && restored.payload.text === text ? restored.payload : { id: crypto.randomUUID(), text, ...selection }, { consumeDraft: true });
+    submit(restored?.scope === sendScope() && restored.payload.text === text ? restored.payload : { id: crypto.randomUUID(), text, ...selection,
+      ...(cancelReplyContext ? { cancelReplyContext: true } : {}) }, { consumeDraft: true });
   });
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); byId('composer').requestSubmit(); }
@@ -1159,6 +1179,7 @@
   restoreOutbox();
   for (const turn of turns) confirmSubmission(turn);
   syncNotificationStatus(jarvis.state);
+  syncReplyContext(jarvis.state.replyContext);
   controls(); render();
   if (busy || visiblePending().length) followActive(); else scheduleStatePoll();
   syncNotifications();

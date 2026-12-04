@@ -17,7 +17,7 @@ export function assertChatSubmission(input, binding) {
 export function replaysChatTurn(turn, input) {
   if (!turn) return false;
   if ((!input.retry || input.text !== undefined) && (typeof input.text !== 'string' || input.text.trim() !== turn.user) ||
-    ['selectedWorkRef', 'selectedQuestionId'].some(key => (!input.retry || input[key] !== undefined) && input[key] !== turn[key])) throw new UserError('消息标识已属于其他内容，请重新读取对话', 409);
+    ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].some(key => (!input.retry || input[key] !== undefined) && input[key] !== turn[key])) throw new UserError('消息标识已属于其他内容，请重新读取对话', 409);
   return !input.retry || Boolean(input.submissionId && (turn.submissionId === input.submissionId || turn.submissionIds?.includes(input.submissionId)));
 }
 

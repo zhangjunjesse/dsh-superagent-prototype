@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { WorkerToolSchema } from './worker-capabilities.ts'
-import { DelegationTaskContextSchema } from '../sources/delegation-context.ts'
+import { DelegationSourceInputSchema, DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import { ArtifactVersionSchema } from './artifact-contract.ts'
 import { GithubDraftReceiptSchema } from './github-draft-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
@@ -61,6 +61,8 @@ export const DelegationRequestSchema = z.object({
   lineage: LineageSchema.optional(),
   /** Optional only for persisted requests from the previous version. Every new proxy start supplies it. */
   taskContext: DelegationTaskContextSchema.optional(),
+  /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
+  inputContext: DelegationSourceInputSchema.optional(),
 }).strict().superRefine((request, context) => {
   const links = request.lineage ?? [], last = links.at(-1)
   if (new Set(request.path).size !== request.path.length || request.path.includes(request.targetInstanceId)
@@ -69,6 +71,13 @@ export const DelegationRequestSchema = z.object({
     || last && (last.childTicketId !== request.parentTicketId || last.childAssignmentId !== request.parentAssignmentId
       || last.childDecisionId !== request.parentDecisionId || request.tools.some(tool => !last.tools.includes(tool))))
     context.addIssue({ code: 'custom', message: 'Delegation path does not match its immutable task lineage' })
+  const origins = [...links.map(link => ({ instanceId: link.parentInstanceId, ticketId: link.parentTicketId, decisionId: link.parentDecisionId })),
+    { instanceId: request.path.at(-1), ticketId: request.parentTicketId, decisionId: request.parentDecisionId }]
+  for (const input of [...request.taskContext?.sourceInputs ?? [], ...request.inputContext ? [request.inputContext] : []])
+    if (!origins.some(origin => origin.instanceId === input.instanceId && origin.ticketId === input.ticketId && origin.decisionId === input.decisionId))
+      context.addIssue({ code: 'custom', message: 'User input does not belong to the fixed accepted task lineage' })
+  if (request.inputContext && (!['append', 'answer'].includes(request.operation) || request.text !== request.inputContext.source.text))
+    context.addIssue({ code: 'custom', message: 'User input evidence does not match the delegated control text' })
 })
 export type DelegationRequest = z.infer<typeof DelegationRequestSchema>
 export interface DelegationEnvelope { sourceInstanceId: string; request: DelegationRequest }

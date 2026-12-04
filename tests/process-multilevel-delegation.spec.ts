@@ -1,22 +1,23 @@
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
-import { controlledNative, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
+import { controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 
 const cleanup: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanup.splice(0)) await close() })
 
 function organizationChain(leaf?: (turn: NativeTurn) => Promise<void>, configure?: (configs: Record<string, ProcessRuntimeConfig>) => void,
-  route?: (instance: string, turn: NativeTurn) => Promise<boolean>) {
+  route?: (instance: string, turn: NativeTurn) => Promise<boolean>, choice?: string) {
   const directory = mkdtempSync(join(tmpdir(), 'multilevel-delegation-'))
   const ids = ['group', 'management', 'development'] as const
   type Id = typeof ids[number]
   const nodes = {} as Record<Id, ProcessRuntime>, configs = {} as Record<Id, ProcessRuntimeConfig>
   const transport: { source: Id; request: DelegationRequest }[] = [], calls: { instance: Id; role: string; text: string }[] = []
   const native = {} as Record<Id, ReturnType<typeof controlledNative>>
+  const originalWorks = new Map<Id, string>()
   for (const [index, id] of ids.entries()) {
     const child = ids[index + 1], parent = ids[index - 1], workspace = join(directory, id, 'work')
     mkdirSync(workspace, { recursive: true }); writeFileSync(join(workspace, 'marker.txt'), `${id}-marker`)
@@ -42,7 +43,17 @@ function organizationChain(leaf?: (turn: NativeTurn) => Promise<void>, configure
           }
           await call('delegation_prepare', { summary: `Complete only the original authorized goal in ${id}.` })
         } else if (request.text === 'hello while waiting') return { status: 'complete', text: 'Hello, the task is still tracked.' }
-        else await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
+        else if (request.text === choice) {
+          const workRef = originalWorks.get(id); expect(workRef).toBeTypeOf('string')
+          const target = await call('jarvis_work_query', { operation: 'get', workRef })
+          const submitted = await call('jarvis_work_submit', { operation: target.question ? 'answer' : 'append', targetToken: target.targetToken,
+            ...(target.question ? { questionToken: target.question.id } : {}),
+            request: { quote: request.text, summary: request.text } })
+          expect(submitted.status).toBe('queued')
+        } else {
+          const submitted = await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
+          if (submitted.workRef) originalWorks.set(id, submitted.workRef)
+        }
         return { status: 'complete', text: 'Queued' }
       },
       async cancel() {},
@@ -59,9 +70,15 @@ function organizationChain(leaf?: (turn: NativeTurn) => Promise<void>, configure
     }
     native[id] = controlledNative(async turn => {
       if (!turn.text.startsWith('{')) return
-      const input = JSON.parse(turn.text)
+      let input = JSON.parse(turn.text)
+      if (turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id && input.read && input.chars) {
+        const text = await originalText(turn, input.read); input = JSON.parse(text); turn = { ...turn, text }
+      }
       if (turn.policy.role === 'orchestrator') {
         if (input.kind === 'result_review') {
+          // A reply can overtake the old blocked snapshot. Defer that partial review;
+          // the existing completion checks below still govern the later completed producer.
+          if (input.producer_state && !['completed', 'waiting'].includes(input.producer_state)) return
           const read = async (resource: string) => {
             let text = '', offset = 0
             for (;;) {
@@ -86,6 +103,8 @@ function organizationChain(leaf?: (turn: NativeTurn) => Promise<void>, configure
         const target = config.delegationTargets?.[0]?.instanceId
         expect(input.execution_targets.map((item: { instanceId: string }) => item.instanceId)).toEqual(target ? [target] : [])
         await routeOriginal(turn, `${id} bounded task`, target)
+      } else if (input.trigger_id) {
+        if (leaf) await leaf(turn)
       } else if (input.ticket_id) {
         calls.push({ instance: id, role: 'worker', text: turn.text })
         expect(id).toBe('development')
@@ -205,4 +224,51 @@ describe('nested organization delegation through the complete original runtimes'
     expect(h.transport.filter(call => call.request.operation === 'submit')).toHaveLength(2)
     expect(restored.events.items.filter(event => event.kind === 'result')).toHaveLength(1)
   }, 10000) // Three complete original admissions and two asynchronous IPC polling hops.
+
+  it('preserves the original user choice and fixed identity through both authenticated machine hops', async () => {
+    const choice = '选‘已结束’。办理中的规则照旧。', seen: unknown[] = []
+    const began = Date.now(), proofDirectory = join(process.cwd(), '.artifacts/delegation-user-input')
+    mkdirSync(proofDirectory, { recursive: true })
+    const stamp = (phase: string) => appendFileSync(join(proofDirectory, 'multilevel-timing.jsonl'), JSON.stringify({ began, phase, elapsedMs: Date.now() - began }) + '\n')
+    stamp('starting')
+    let deliveries = 0
+    const h = organizationChain(async turn => {
+      const card = JSON.parse(turn.text)
+      if (++deliveries === 1) {
+        await turn.tool('orchestrator_report', { state: 'blocked', summary: 'Original user choice is required.', human_action: '保留最后部门，还是显示已结束？' })
+        return
+      }
+      const input = card.delegation.source_inputs[0], result = await turn.tool('orchestrator_read', { resource: input.read, limit: 8000 }) as any
+      expect(result.text).toBe(choice)
+      expect(result.source_input).toMatchObject({ human: true, actor: { source: 'jarvis', id: 'local-user' }, origin_instance_id: 'group',
+        origin: { conversationId: 'process:group', userMessageId: 'actual-choice' } })
+      const trigger = await turn.tool('orchestrator_read', { resource: `trigger/${card.trigger_id}`, limit: 8000 }) as any
+      expect(trigger).toMatchObject({ human: false, actor: 'management' })
+      seen.push(result.source_input)
+      stamp('leaf-verified-original-source')
+      await turn.authorize('write'); writeFileSync(join(turn.policy.cwd, 'result.txt'), 'Verified development-marker')
+      await turn.tool('orchestrator_report', { state: 'ready', summary: 'Verified development-marker and original user choice.',
+        artifacts: [{ path: 'result.txt', title: 'Verified original choice' }] })
+    }, undefined, undefined, choice)
+    await h.nodes.group.chat({ id: 'original-choice-request', text: 'Read the original marker and produce the authorized result after I choose.' })
+    const waiting = await h.until(state => !!state.tickets[0]?.attention)
+    stamp('original-group-question')
+    if (!('items' in waiting.works)) throw new Error('Missing original Gateway projection')
+    const original = waiting.works.items![0] as { workRef: string }
+    await h.nodes.group.chat({ id: 'actual-choice', text: choice, selectedWorkRef: original.workRef, selectedQuestionId: waiting.tickets[0]!.attention!.id })
+    stamp('actual-choice-submitted')
+    await h.until(() => seen.length === 1)
+    const completed = await h.until(state => state.tickets[0]?.ended?.outcome === 'completed')
+    stamp('original-completed')
+    expect(seen).toHaveLength(1)
+    const commands = h.transport.filter(row => row.request.operation === 'answer')
+    expect(new Set(commands.map(row => row.source))).toEqual(new Set(['group', 'management']))
+    for (const command of commands) expect(command.request.inputContext).toMatchObject({ instanceId: 'group',
+      ticketId: completed.tickets[0]!.id, source: { human: true, text: choice, actor: { source: 'jarvis', id: 'local-user' } } })
+    const last = commands.find(row => row.source === 'management')!
+    await expect(h.nodes.development.delegation({ sourceInstanceId: 'management', request: { ...last.request,
+      inputContext: { ...last.request.inputContext!, source: { ...last.request.inputContext!.source,
+        origin: { ...last.request.inputContext!.source.origin!, userMessageId: 'forged-message' } } } } })).rejects.toThrow('different content')
+    expect((await h.nodes.development.state()).tickets).toHaveLength(1)
+  }, 10000)
 })

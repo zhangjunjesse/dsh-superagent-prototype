@@ -75,6 +75,196 @@ async function notificationHarness(t, options = {}) {
 const missing = () => ({ state: 'missing', admitted: false, pending: false, consumed: false, assistantCommitted: false });
 const completed = text => ({ state: 'completed', admitted: true, pending: false, consumed: true, assistantCommitted: true, assistantText: text });
 const hash = text => createHash('sha256').update(text).digest('hex');
+
+async function trustedReplyHarness(t) {
+  const h = harness(t), identity = { deploymentId: 'reply-fixture', principalId: 'human' };
+  const ledger = new GatewayLedger(join(h.directory, 'reply-gateway.sqlite'), identity), tickets = new Map(); h.cleanup(() => ledger.close());
+  const backend = { available: () => true, ticket: id => tickets.get(id), related: () => [],
+    submit: async () => {}, receipt: () => ({ state: 'missing' }) };
+  const service = new GatewayService(ledger, backend, identity); h.setService(service); await h.runtime.ready(); h.runtime.gateway.pause('reply-fixture');
+  const binding = () => h.runtime.store.sessionBinding(); let sequence = 0;
+  const attachTicket = workRef => {
+    const id = 'ticket-' + workRef, at = new Date().toISOString();
+    const ticket = { id, decisionId: 'decision-' + workRef, title: '按原文整理需求', createdAt: at, updatedAt: at,
+      assignments: [{ id: 'assignment-' + workRef, state: 'running', createdAt: at, startedAt: at }], inputs: [], undelivered: [] };
+    tickets.set(id, ticket); ledger.saveWork({ ...ledger.work(workRef), ticketId: id }); return ticket;
+  };
+  const addWork = () => {
+    const n = ++sequence, text = '原始任务-' + n;
+    const result = service.submit({ operation: 'new', request: { quote: text, summary: text } },
+      { source: 'user', conversationId: binding().conversationId, userMessageId: 'original-work-' + n, text, at: new Date().toISOString() });
+    assert.equal(result.status, 'queued'); return { workRef: result.workRef, ticket: attachTicket(result.workRef) };
+  };
+  const showQuestion = (work, text = '联办时请选择：A 只显示牵头部门；B 并列全部部门。', id = 'question-' + ++sequence) => {
+    work.ticket.attention = { id, question: text };
+    const event = { id: 'question-event-' + sequence, semanticKey: 'question-semantic-' + sequence, workRef: work.workRef,
+      conversationId: binding().conversationId, kind: 'question', attentionId: id, text, at: new Date().toISOString(), actionable: true };
+    ledger.receiveEvent(event.id, event, event);
+    const delivery = ledger.reserve(binding().conversationId, binding().generation, binding().dshSessionId);
+    return h.runtime.gateway.project(delivery, text);
+  };
+  return { ...h, service, ledger, tickets, addWork, attachTicket, showQuestion };
+}
+
+test('trusted shown Core question accepts the next actual human answer without a literal work number', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work);
+  // Another live task is not an invitation to choose the most recent or unique work.
+  h.addWork(); let result;
+  h.setResponder(async ({ tools, signal }) => {
+    const target = h.service.query({ operation: 'get', workRef: work.workRef });
+    result = await tools.get('jarvis_work_submit').execute({ operation: 'answer', targetToken: target.targetToken,
+      questionToken: target.question.id, request: { quote: '选只显示牵头部门', summary: '按用户选择只显示牵头部门' } }, { signal });
+    return '已按原问题登记决定。';
+  });
+  await h.runtime.chat({ id: 'shown-core-direct-answer', text: '选只显示牵头部门，其他参与方不列在这个位置。' }, () => {}, new AbortController().signal);
+  assert.equal(result.status, 'queued');
+  const command = h.ledger.command(result.commandId).command;
+  assert.equal(command.origin.selectedWorkRef, work.workRef); assert.equal(command.origin.selectedQuestionId, work.ticket.attention.id);
+  assert.equal(command.origin.userMessageId, 'shown-core-direct-answer');
+});
+
+test('trusted group-first question binds its canonical presentation to the actual accepted receipt before Core has a question', async t => {
+  const h = await trustedReplyHarness(t), question = '办结后选 A 保留最后承办部门，还是选 B 显示“已结束”？'; let created, result;
+  h.setResponder(async ({ tools, signal }) => {
+    created = await tools.get('jarvis_work_submit').execute({ operation: 'new', request: { quote: '先列选项等我决定',
+      summary: '整理承办部门需求，选完再定稿', question } }, { signal }); return '已交办，等待你的决定。';
+  });
+  await h.runtime.chat({ id: 'group-first-original-turn', text: '整理承办部门需求。先列选项等我决定，可以写文档。' }, () => {}, new AbortController().signal);
+  assert.equal(created.status, 'queued'); const actual = h.attachTicket(created.workRef);
+  assert.equal(actual.attention, undefined); assert.ok(h.runtime.store.turn('group-first-original-turn').assistant.includes(question));
+  h.setResponder(async ({ tools, signal }) => {
+    const target = h.service.query({ operation: 'get', workRef: created.workRef });
+    result = await tools.get('jarvis_work_submit').execute({ operation: 'append', targetToken: target.targetToken,
+      request: { quote: '选‘已结束’', summary: '办结后显示已结束，办理中规则照旧' } }, { signal }); return '原决定已传回。';
+  });
+  await h.runtime.chat({ id: 'group-first-frozen-choice', text: '选‘已结束’。办理中的规则照旧。' }, () => {}, new AbortController().signal);
+  assert.equal(result.status, 'queued'); assert.equal(h.ledger.command(result.commandId).command.target.workRef, created.workRef);
+  assert.equal(h.ledger.command(result.commandId).command.origin.selectedQuestionId, undefined);
+});
+
+async function actualReply(h, { id, text = '选 A', work, operation = 'answer', input = {}, beforeSubmit }) {
+  let result;
+  h.setResponder(async ({ tools, signal }) => {
+    await beforeSubmit?.(); const target = h.service.query({ operation: 'get', workRef: work.workRef });
+    result = await tools.get('jarvis_work_submit').execute({ operation, ...(operation === 'new' ? {} : { targetToken: target.targetToken }),
+      ...(operation === 'answer' ? { questionToken: target.question.id } : {}), request: { quote: text, summary: text } }, { signal });
+    return result.status === 'queued' ? '原选择已登记。' : '已保留实际提交状态。';
+  });
+  await h.runtime.chat({ id, text, ...input }, () => {}, new AbortController().signal); return result;
+}
+
+test('trusted reply binding requires an actually presented question even with one real waiting work', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); work.ticket.attention = { id: 'unshown-question', question: '选 A 还是 B？' };
+  const result = await actualReply(h, { id: 'unshown-question-answer', work });
+  assert.equal(result.status, 'needs_clarification'); assert.equal(h.runtime.store.turn('unshown-question-answer').replyContext, undefined);
+});
+
+test('trusted reply binding refuses two presented questions instead of choosing the latest task', async t => {
+  const h = await trustedReplyHarness(t), a = h.addWork(), b = h.addWork(); h.showQuestion(a); h.showQuestion(b);
+  const result = await actualReply(h, { id: 'ambiguous-two-questions', work: b });
+  assert.equal(result.status, 'needs_clarification'); assert.equal(h.runtime.store.turn('ambiguous-two-questions').replyContext, undefined);
+});
+
+test('trusted question context leaves an ordinary new task independent', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work);
+  const result = await actualReply(h, { id: 'ordinary-independent-task', text: '另做一份本地欢迎页', work, operation: 'new' });
+  assert.equal(result.status, 'queued'); assert.notEqual(result.workRef, work.workRef);
+  const command = h.ledger.command(result.commandId).command; assert.equal(command.origin.selectedWorkRef, undefined); assert.equal(command.operation, 'new');
+});
+
+test('trusted progress lookup does not answer or consume the question before the original sorting amendment', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work, '时间相同时按编号还是更新时间排序？');
+  h.setResponder(async ({ tools, signal }) => { const current = await tools.get('jarvis_work_query').execute({ operation: 'get', workRef: work.workRef }, { signal });
+    assert.equal(current.question.id, work.ticket.attention.id); return '原排序需求仍在等待你的决定。'; });
+  const before = h.service.query({ operation: 'search', query: '', cursor: 0, limit: 20 }).items.length;
+  await h.runtime.chat({ id: 'sorting-progress-only', text: '这张排序需求现在到哪一步了？' }, () => {}, new AbortController().signal);
+  assert.equal(h.runtime.store.turn('sorting-progress-only').gatewayReceipts, undefined);
+  const text = '改一下，主排序换成最后更新时间倒序，撤回按创建时间的要求。时间相同时按工单编号升序。只整理文档。';
+  const result = await actualReply(h, { id: 'sorting-original-amendment', text, work, operation: 'append' });
+  assert.equal(result.status, 'queued'); assert.equal(result.workRef, work.workRef);
+  const command = h.ledger.command(result.commandId).command; assert.equal(command.origin.text, text); assert.equal(command.operation, 'append');
+  assert.equal(command.origin.selectedQuestionId, undefined);
+  assert.equal(h.service.query({ operation: 'search', query: '', cursor: 0, limit: 20 }).items.length, before);
+});
+
+test('trusted question cancellation stays cancelled while explicit user selection still works', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work);
+  let result = await actualReply(h, { id: 'cancel-shown-question', work, input: { cancelReplyContext: true } });
+  assert.equal(result.status, 'needs_clarification');
+  result = await actualReply(h, { id: 'after-question-cancel', work }); assert.equal(result.status, 'needs_clarification');
+  result = await actualReply(h, { id: 'explicit-select-after-cancel', work,
+    input: { selectedWorkRef: work.workRef, selectedQuestionId: work.ticket.attention.id } }); assert.equal(result.status, 'queued');
+});
+
+test('an actual explicitly selected answer also retires its shown question context', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work);
+  const result = await actualReply(h, { id: 'manual-answer-to-shown-question', work,
+    input: { selectedWorkRef: work.workRef, selectedQuestionId: work.ticket.attention.id } });
+  assert.equal(result.status, 'queued'); assert.equal(h.runtime.gateway.replyContextView(), null);
+  const later = await actualReply(h, { id: 'later-unrelated-bare-answer', work });
+  assert.equal(later.status, 'needs_clarification');
+});
+
+test('trusted frozen reply cannot borrow a new question that appeared during its native turn', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work, '原问题选 A 或 B？', 'original-question');
+  const result = await actualReply(h, { id: 'question-changed-during-reply', work, beforeSubmit() {
+    work.ticket.attention = { id: 'replacement-question', question: '原问题选 A 或 B？' };
+  } });
+  assert.equal(result.status, 'conflict'); assert.equal(h.runtime.store.turn('question-changed-during-reply').replyContext.questionId, 'original-question');
+});
+
+test('trusted same-text replacement question must be presented under its own identity before automatic reply', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work, '请选择 A 或 B', 'first-question');
+  work.ticket.attention = { id: 'new-same-text-question', question: '请选择 A 或 B' };
+  const result = await actualReply(h, { id: 'unshown-same-text-replacement', work }); assert.equal(result.status, 'needs_clarification');
+});
+
+test('trusted shown question grants no authority to a different model target', async t => {
+  const h = await trustedReplyHarness(t), a = h.addWork(), b = h.addWork(); h.showQuestion(a);
+  b.ticket.attention = { id: 'other-unshown-question', question: '另一问题选什么？' };
+  const result = await actualReply(h, { id: 'model-misdirected-target', work: b }); assert.equal(result.status, 'needs_clarification');
+});
+
+test('trusted reply presentation cannot cross its original native session or conversation generation', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(), shown = h.showQuestion(work);
+  h.runtime.store.updateTurn({ ...shown, dshSessionId: 'another-native-session', generation: shown.generation + 1 });
+  const result = await actualReply(h, { id: 'foreign-session-question-reply', work }); assert.equal(result.status, 'needs_clarification');
+});
+
+test('trusted reply context cannot be supplied in a raw chat body by a model or client', async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); work.ticket.attention = { id: 'unshown-forged-target', question: '请选择' };
+  const result = await actualReply(h, { id: 'forged-automatic-chat-context', work, input: { replyContext: { id: 'forged', kind: 'core',
+    workRef: work.workRef, questionId: work.ticket.attention.id }, gatewayReplyIntent: { input: { operation: 'answer' } } } });
+  assert.equal(result.status, 'needs_clarification'); assert.equal(h.runtime.store.turn('forged-automatic-chat-context').replyContext, undefined);
+  assert.equal(h.runtime.store.turn('forged-automatic-chat-context').gatewayReplyIntent, undefined);
+});
+
+for (const committed of [true, false]) test('trusted reply retry reconciles the original question after ' + (committed ? 'a lost committed receipt' : 'a pre-commit failure'), async t => {
+  const h = await trustedReplyHarness(t), work = h.addWork(); h.showQuestion(work, '请选择 A 或 B', 'retry-original-question');
+  const target = h.service.query({ operation: 'get', workRef: work.workRef });
+  const args = { operation: 'answer', targetToken: target.targetToken, questionToken: target.question.id, request: { quote: '选 A', summary: '选 A' } };
+  const originalSubmit = h.service.submit.bind(h.service); let first;
+  h.service.submit = (input, origin) => { if (committed) first = originalSubmit(input, origin); throw new Error('controlled transport reply lost'); };
+  h.setResponder(async ({ tools, signal }) => { await tools.get('jarvis_work_submit').execute(args, { signal }); return '不应提前确认'; });
+  await h.runtime.chat({ id: 'reply-retry-' + committed, text: '选 A' }, () => {}, new AbortController().signal);
+  assert.equal(h.runtime.store.turn('reply-retry-' + committed).status, 'failed');
+  assert.ok(h.runtime.store.turn('reply-retry-' + committed).gatewayReplyIntent);
+  work.ticket.attention = { id: 'later-question', question: '另一项新问题？' }; h.service.submit = originalSubmit;
+  let result; h.setResponder(async ({ tools, signal }) => { result = await tools.get('jarvis_work_submit').execute(args, { signal }); return '已核对原提交状态。'; });
+  await h.runtime.chat({ id: 'reply-retry-' + committed, retry: true }, () => {}, new AbortController().signal);
+  assert.equal(result.status, committed ? 'replayed' : 'conflict');
+  if (committed) { assert.equal(result.commandId, first.commandId); assert.equal(h.ledger.command(result.commandId).command.questionId, 'retry-original-question'); }
+  assert.equal(work.ticket.attention.id, 'later-question');
+});
+
+test('trusted foreground question is never published when its underlying user request is denied', async t => {
+  const h = await trustedReplyHarness(t); let result;
+  h.setResponder(async ({ tools, signal }) => { result = await tools.get('jarvis_work_submit').execute({ operation: 'new',
+    request: { quote: '不在真实输入内', summary: '无授权任务', question: '请选择 A 或 B' } }, { signal }); return '未交办。'; });
+  await h.runtime.chat({ id: 'denied-question-presentation', text: '只是打个招呼' }, () => {}, new AbortController().signal);
+  assert.equal(result.status, 'denied'); assert.equal(h.runtime.store.turn('denied-question-presentation').presentedQuestions, undefined);
+  assert.equal(h.runtime.gateway.replyContextView(), null);
+});
 function queuedMessage(item) {
   return { id: 'jarvis-gateway:' + item.deliveryId, role: 'user', source: { kind: 'jarvis-gateway', form: 'relay', deliveryId: item.deliveryId },
     content: [{ type: 'text', text: notificationText(item) }] };
@@ -137,13 +327,14 @@ test('high-level tools use only the current persisted human turn and retain dura
   const h = harness(t, { service }); await h.runtime.ready();
   h.setResponder(async ({ tools, signal }) => {
     const result = await tools.get('jarvis_work_submit').execute({ operation: 'append', request: { quote: '补充要求', summary: '补充' },
-      selectedWorkRef: 'forged-work', userMessageId: 'forged-message' }, { signal });
+      selectedWorkRef: 'forged-work', userMessageId: 'forged-message', generation: 999, sessionId: 'forged-native-session' }, { signal });
     assert.equal(result.status, 'queued'); return '已收到交办，后台继续处理。';
   });
   await h.runtime.chat({ id: 'trusted-user-1', text: '补充要求', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1' }, () => {}, new AbortController().signal);
   assert.equal(submissions.length, 1);
   assert.deepEqual(submissions[0].origin, { conversationId: h.runtime.store.sessionBinding().conversationId, userMessageId: 'trusted-user-1',
-    text: '补充要求', at: h.runtime.store.turn('trusted-user-1').createdAt, source: 'user', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1' });
+    text: '补充要求', at: h.runtime.store.turn('trusted-user-1').createdAt, source: 'user', selectedWorkRef: 'JW-selected', selectedQuestionId: 'attention-1',
+    generation: h.runtime.store.turn('trusted-user-1').generation, sessionId: h.runtime.store.turn('trusted-user-1').dshSessionId });
   assert.equal(h.runtime.store.turn('trusted-user-1').gatewayReceipts[0].workRef, 'JW-work-1');
   const submit = h.registrations.get(h.runtime.agent.id).get('jarvis_work_submit');
   h.runtime.active = { kind: 'background', turn: { id: 'trusted-user-1', source: 'gateway' } };

@@ -4,6 +4,7 @@ import { ModelDiscovery } from './model-discovery.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
 import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.mjs';
 import { JarvisPrompts } from './prompts.mjs';
+import { showForegroundQuestions } from './reply-context.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName } from './read-capabilities.mjs';
 import { createHash } from 'node:crypto';
 
@@ -658,7 +659,7 @@ export class JarvisRuntime {
   async state() {
     return { runtime: 'dsh', promptManagement: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
       models: await this.modelDiscovery.catalog(), turns: this.gateway.viewTurns(this.store.turns()), active: this.active?.turn?.id || null,
-      activeSource: this.active?.kind || null,
+      activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(),
       instance: this.instanceState(),
       binding: this.store.sessionBinding(), gateway: this.gateway.connected(), pendingNotifications: this.gateway.pending(), ...this.gateway.notificationStatus() };
   }
@@ -699,15 +700,16 @@ export class JarvisRuntime {
     const binding = this.store.sessionBinding();
     for (const field of ['selectedWorkRef', 'selectedQuestionId']) if (!old && input[field] !== undefined &&
       (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 200)) throw new UserError('任务回复关联不正确');
+    if (!old && input.cancelReplyContext !== undefined && typeof input.cancelReplyContext !== 'boolean') throw new UserError('问题回复取消标记不正确');
     const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
       assistant: '', status: 'streaming', error: '', createdAt: old?.createdAt || new Date().toISOString(), attempt: (old?.attempt || 0) + 1,
       ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || old?.submissionId || old?.submissionIds?.length ? {
         submissionIds: [...new Set([...(old?.submissionIds || []), ...(old?.submissionId ? [old.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}),
-      ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'gatewayReceipts'].flatMap(field => {
+      ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext', 'gatewayReceipts', 'presentedQuestions', 'replyContext', 'gatewayReplyIntent'].flatMap(field => {
         const value = old ? old[field] : input[field];
-        return value === undefined || field === 'gatewayReceipts' && !old ? [] : [[field, value]];
+        return value === undefined || ['gatewayReceipts', 'presentedQuestions', 'replyContext', 'gatewayReplyIntent'].includes(field) && !old ? [] : [[field, value]];
       })) };
     const unsub = [];
     let timer, accepted = false, stored = false, endReason, stopped = false, timedOut = false, agentForTurn;
@@ -719,6 +721,11 @@ export class JarvisRuntime {
     try {
       const agent = agentForTurn = await this.ensureAgent(); this.assertLease(lease); operationSignal.throwIfAborted();
       await this.gateway.prepareUser(agent, lease); this.assertLease(lease); operationSignal.throwIfAborted();
+      if (!old && !turn.selectedWorkRef) {
+        const context = await this.gateway.captureReplyContext(turn.cancelReplyContext, lease);
+        if (context) turn.replyContext = context;
+      }
+      this.assertLease(lease); operationSignal.throwIfAborted();
       active.promptSnapshot = await this.promptSettings.prepare(promptSnapshot, agent);
       this.assertLease(lease); operationSignal.throwIfAborted();
       const config = this.model().value;
@@ -769,7 +776,7 @@ export class JarvisRuntime {
       if (accepted) { cancel(); await agentForTurn.whenIdle(); }
     } finally {
       clearTimeout(timer); signal.removeEventListener('abort', cancel); unsub.forEach(dispose => dispose());
-      try { if (stored) { this.store.updateTurn(turn); emit({ type: 'done', turn }); } }
+      try { if (stored) { showForegroundQuestions(turn); this.store.updateTurn(turn); emit({ type: 'done', turn }); } }
       finally { if (this.active === active) this.active = null; finished.resolve(); this.gateway.kick().catch(() => {}); }
     }
   }
