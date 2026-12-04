@@ -1,31 +1,59 @@
 /** Tests for scripts/dsh-superagent using a temporary checkout path with spaces and stubbed ps, tmux, and dsh binaries. */
-import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, utimesSync, writeFileSync }
   from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { EOL, tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 
+const windows = process.platform === 'win32'
+const python = windows ? 'python' : 'python3'
+function gitTools() {
+  const matches = execFileSync('where.exe', ['git.exe'], { encoding: 'utf8' }).trim().split(/\r?\n/)
+  for (const match of matches) {
+    const bin = join(dirname(match), '..', 'usr', 'bin')
+    if (['bash', 'ps', 'sleep', 'sh'].every(tool => existsSync(join(bin, tool + '.exe')))) return bin
+  }
+  throw new Error('Service script tests require Git for Windows with Git Bash')
+}
+const gitBin = windows ? gitTools() : ''
+const runner = windows ? [join(import.meta.dirname, 'fixtures', 'service-windows.py')] : []
 let root: string
 let server: Server | undefined
 let sleepers: ChildProcess[] = []
+const launchFailures: Error[] = []
 const control = (profile: string) => join(root, '.artifacts', 'control', 'profiles', profile)
-const program = (name: string, body: string) => writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+const program = (name: string, body: string) => writeFileSync(join(root, 'bin', windows ? name + '.sh' : name), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
 /** Spawn a dummy process whose PID can be listed by the fake ps binary; ignoreInterrupt simulates a hung graceful stop. */
 function sleeper(ignoreInterrupt = false): number {
-  const [program, args] = ignoreInterrupt ? ['sh', ['-c', 'trap "" INT; exec sleep 60']] as const : ['sleep', ['60']] as const
-  const child = spawn(program, [...args], { stdio: 'ignore' })
+  const program = ignoreInterrupt ? 'sh' : 'sleep'
+  // An MSYS exec can replace the Windows PID. Keep the shell alive until cleanup.
+  const wait = windows ? 'while [ "$SECONDS" -lt 60 ]; do /usr/bin/sleep 0.25; done' : 'exec sleep 60'
+  const args = ignoreInterrupt ? ['-c', 'trap "" INT; ' + wait] : ['60']
+  const child = spawn(windows ? join(gitBin, program + '.exe') : program, args, { stdio: 'ignore' })
   sleepers.push(child)
-  return child.pid!
+  if (child.pid === undefined) {
+    child.once('error', error => launchFailures.push(error))
+    throw new Error(`Could not start ${program} fixture`)
+  }
+  return child.pid
 }
 const service = (pid: number, profile = 'superagent') => `${pid} node node /opt/my tools/dsh --profile ${profile} --no-open`
 /** Write active process lines (`pid ucomm args`) for the fake ps binary. Entries prefixed with `after:<pid> ` appear only after that PID exits. */
 const processes = (...lines: string[]) => writeFileSync(join(root, 'ps.txt'), lines.map(line => `${line}\n`).join(''))
 const started = (...lines: string[]) => writeFileSync(join(root, 'ps-started.txt'), lines.map(line => `${line}\n`).join(''))
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'service script '))
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'service script ')))
+  // Git Bash signals MSYS process IDs. Node and native Python see Windows process IDs.
+  if (windows) writeFileSync(join(root, 'bash-env'), `kill() {
+  local pid winpid
+  while read -r pid _ _ winpid _; do
+    if [[ $winpid == "$2" ]]; then builtin kill "$1" "$pid"; return; fi
+  done < <(/usr/bin/ps -a)
+  return 1
+}`)
   mkdirSync(join(root, 'scripts')); mkdirSync(join(root, 'bin'))
   copyFileSync(join(import.meta.dirname, '..', 'scripts', 'dsh-superagent'), join(root, 'scripts', 'dsh-superagent'))
   processes()
@@ -46,12 +74,20 @@ afterEach(() => {
   for (const child of sleepers) child.kill()
   sleepers = []
   rmSync(root, { recursive: true, force: true })
+  if (launchFailures.length) throw new AggregateError(launchFailures.splice(0), 'Could not launch service fixtures')
 })
 function run(...args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  return new Promise(resolve => execFile('python3', [join(root, 'scripts', 'dsh-superagent'), ...args],
-    { env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
+  const shell = windows ? { SERVICE_BASH: join(gitBin, 'bash.exe'), BASH_ENV: join(root, 'bash-env').replaceAll('\\', '/'),
+    PATHEXT: '.SH;' + process.env.PATHEXT } : {}
+  const PATH = [join(root, 'bin'), gitBin, process.env.PATH].filter(Boolean).join(delimiter)
+  return new Promise((resolve, reject) => execFile(python, [...runner, join(root, 'scripts', 'dsh-superagent'), ...args],
+    { env: { ...process.env, ...shell, PATH, DSH_SUPERAGENT_PROFILE: '', DSH_SUPERAGENT_URL: '' },
       timeout: 20_000 },
-    (error, stdout, stderr) => resolve({ code: typeof error?.code === 'number' ? error.code : 0, stdout, stderr })))
+    (error, stdout, stderr) => {
+      const code = error ? error.code : 0
+      if (typeof code !== 'number') return reject(error)
+      resolve({ code, stdout: stdout.replaceAll('\r\n', '\n'), stderr })
+    }))
 }
 const READY = { health: { runtime: { state: 'ready', detail: '' } }, setup: { problem: null, feishuProblem: null } }
 /** Start a mock HTTP server that returns 503 until tmux launches the service (unless always is true). */
@@ -91,12 +127,13 @@ it('records the service PID at start, and still refuses a second instance the sc
   started(service(pid))
   const start = await run('start', '--url', url, '--timeout', '10')
   expect(start).toMatchObject({ code: 0, stdout: expect.stringContaining(`"pids": [\n    ${pid}\n  ]`) })
-  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}\n`)
+  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}${EOL}`)
   const tmux = readFileSync(join(root, 'tmux.log'), 'utf8').split('---\n').find(call => call.startsWith('new-session'))!.split('\n')
   // The checkout's path, which has a space, is one argument, and the log path inside it is quoted for the shell.
   const checkout = realpathSync(root)
   expect(tmux).toEqual(expect.arrayContaining(['-P', '-F', '#{pane_pid}', '-c', checkout]))
-  const log = new RegExp(`>> '${checkout}/\\.artifacts/dsh-superagent-superagent-\\d{8}-\\d{6}-\\d+\\.log' 2>&1$`)
+  const path = join(checkout, '.artifacts', 'dsh-superagent-superagent-').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const log = new RegExp(`>> '${path}\\d{8}-\\d{6}-\\d+\\.log' 2>&1$`)
   expect(tmux.find(word => word.startsWith('umask 077; exec '))).toMatch(log)
   const second = sleeper()
   started(service(pid), `${second} node node /opt/dsh --profile superagent`)
@@ -169,9 +206,10 @@ it('restarts the service, and a restart whose graceful stop timed out does not k
   started(service(pid))
   const restarted = await run('restart', '--url', url, '--timeout', '10', '--stop-timeout', '5')
   expect(restarted).toMatchObject({ code: 0, stdout: expect.stringContaining('dsh-superagent stopped.') })
+  expect(() => process.kill(old, 0)).toThrow()
   expect(restarted.stdout).not.toContain('Automatic recovery is paused')
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(false)
-  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}\n`)
+  expect(readFileSync(join(control('superagent'), 'service.pid'), 'utf8')).toBe(`${pid}${EOL}`)
   // A service that does not stop in time is left running, and the next check may restart it.
   rmSync(join(root, 'launched'))
   processes(service(sleeper(true)))
@@ -182,13 +220,24 @@ it('restarts the service, and a restart whose graceful stop timed out does not k
 it('refuses a second control operation while one holds the profile\'s lock', async () => {
   mkdirSync(control('superagent'), { recursive: true })
   const held = join(root, 'held')
-  const holder = spawn('python3', ['-c', `import fcntl, pathlib, time
+  const holder = spawn(python, ['-c', `import os, pathlib, time
 lock = open(${JSON.stringify(join(control('superagent'), 'operation.lock'))}, 'a')
-fcntl.flock(lock, fcntl.LOCK_EX)
+if os.name == 'nt':
+    import msvcrt
+    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+else:
+    import fcntl
+    fcntl.flock(lock, fcntl.LOCK_EX)
 pathlib.Path(${JSON.stringify(held)}).touch()
 time.sleep(30)`], { stdio: 'ignore' })
   sleepers.push(holder)
-  while (!existsSync(held)) await new Promise(resolve => setTimeout(resolve, 50))
+  let launchError: Error | undefined
+  holder.once('error', error => { launchError = error })
+  while (!existsSync(held)) {
+    if (launchError) throw launchError
+    if (holder.exitCode !== null) throw new Error(`Lock holder exited with code ${holder.exitCode}`)
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
   expect(await run('status')).toMatchObject({ code: 1,
     stderr: expect.stringContaining('Another dsh-superagent control operation is in progress') })
 }, 20_000)
@@ -228,7 +277,9 @@ it('does not signal a process that took the recorded service PID, and keeps a st
   expect(() => process.kill(other, 0)).not.toThrow()
   // A service that does not stop in time keeps the stop, so recovery does not start it again.
   rmSync(join(control('superagent'), 'manually-stopped'))
-  processes(service(sleeper(true)))
+  const hung = sleeper(true)
+  processes(service(hung))
   expect(await run('stop', '--stop-timeout', '1')).toMatchObject({ code: 1, stderr: expect.stringContaining('Graceful stop timed out') })
+  expect(() => process.kill(hung, 0)).not.toThrow()
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(true)
 }, 20_000)
