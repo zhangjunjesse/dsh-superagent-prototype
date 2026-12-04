@@ -11,16 +11,17 @@ import { SettingsProvider } from './settings-kit.tsx'
 import { SourceSettings } from './source.tsx'
 
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution']
-export function SettingsPage({ group, query, state, deploymentForm, machineApi, executionAddon, promptsAddon, githubAddon, keepMounted = false }: {
+export function SettingsPage({ group, query, state, deploymentForm, machineApi, executionAddon, promptsAddon, githubAddon, githubAccountLink, keepMounted = false }: {
   group: SettingsGroup; query: { source?: string; version?: string }; state: StateView; deploymentForm: DeploymentForm
-  machineApi?: boolean; executionAddon?: ReactNode; promptsAddon?: ReactNode; githubAddon?: ReactNode; keepMounted?: boolean
+  machineApi?: boolean; executionAddon?: ReactNode; promptsAddon?: ReactNode; githubAddon?: ReactNode; githubAccountLink?: ReactNode; keepMounted?: boolean
 }) {
   const { t, navigate } = usePanel()
   const [visited, setVisited] = useState<SettingsGroup[]>([group])
   if (keepMounted && !visited.includes(group)) setVisited([...visited, group])
   const content = (current: SettingsGroup) => {
     switch (current) {
-      case 'source': return <SettingsProvider><SourceSettings githubAddon={githubAddon} {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
+      case 'source': return <SettingsProvider><SourceSettings githubAddon={githubAddon} githubAccountLink={githubAccountLink}
+        {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
       case 'eval': return <SettingsProvider><EvalSettings version={query.version} /></SettingsProvider>
       case 'execution': return <><SettingsProvider><ExecutionSettings /></SettingsProvider>{executionAddon}</>
       case 'prompts': return <><PromptsPage />{promptsAddon}</>

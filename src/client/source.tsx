@@ -59,12 +59,19 @@ function SourceCard({ source }: { source: SourceView }) {
   </form>
 }
 
-export function SourceSettings({ focus, githubAddon }: { focus?: string; githubAddon?: ReactNode }) {
+export function SourceSettings({ focus, githubAddon, githubAccountLink }: { focus?: string; githubAddon?: ReactNode; githubAccountLink?: ReactNode }) {
+  const { t } = usePanel()
   const { sources } = useSettings().settings
   useEffect(() => { if (focus) document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' }) }, [focus])
   return <div className="dt-form">
-    {sources.map(source => source.id === 'github' && source.installed ? <GithubSourceCard key={source.id} source={source} addon={githubAddon} />
-      : <SourceCard key={source.id} source={source} />)}
+    {sources.map(source => {
+      if (source.id !== 'github' || !source.installed) return <SourceCard key={source.id} source={source} />
+      if (!githubAccountLink) return <GithubSourceCard key={source.id} source={source} addon={githubAddon} />
+      return <div key={source.id} id={`dt-source-${source.id}`} className="dt-card">
+        <div className="dt-card-head"><span className="dt-card-title">{localized(t, source.title)}</span></div>
+        <Hint>{t('githubDepartmentAccountLinkHint')}</Hint>{githubAccountLink}
+      </div>
+    })}
     <ConfigHistory blocks={['source:']} />
   </div>
 }

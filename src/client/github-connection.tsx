@@ -1,5 +1,5 @@
 /** GitHub account connection and the separately saved, non-secret receiving preferences. */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { GithubConnectionInput, GithubConnectionView } from '../app/github-connection.ts'
 import type { SourceView } from './api.ts'
 import { Button, DisclosureRow, Icon, Input, SegmentedControl, StateDot, Switch, Tag, type DotState } from './controls.tsx'
@@ -147,14 +147,15 @@ function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, vie
   </>
 }
 
-function GithubConnection({ source }: { source: SourceView }) {
-  const { t, restart } = usePanel()
+function GithubConnection({ source, department = false }: { source: SourceView; department?: boolean }) {
+  const { t, restart, trackDraft } = usePanel()
   const { running, reload: reloadState } = usePanelData()
   const { reload } = useSettings()
   const connection = useConnection(), { view } = connection
-  const [repository, setRepository] = useState(String(source.value.config.repository ?? ''))
+  const savedRepository = String(source.value.config.repository ?? '')
+  const [repository, setRepository] = useState(savedRepository)
   const [repositoryEdited, setRepositoryEdited] = useState(false)
-  const [method, setMethod] = useState<GithubConnectionInput['method']>(source.value.config.repository && source.value.config.cli
+  const [method, setMethod] = useState<GithubConnectionInput['method']>(department || source.value.config.repository && source.value.config.cli
     ? 'existing' : 'token')
   // Credentials deliberately bypass useBlockDraft: they never enter browser storage or a settings/history payload.
   const [token, setToken] = useState(''), [cli, setCli] = useState('')
@@ -170,16 +171,28 @@ function GithubConnection({ source }: { source: SourceView }) {
     if (completed.current === `${job.id}:${job.status}`) return
     completed.current = `${job.id}:${job.status}`
     if (job.status === 'connected') {
-      setRepositoryEdited(false); setCli('')
+      setRepositoryEdited(false); setCli(''); setToken('')
       if (job.restarting && (activeJob.current === job.id || startedHere.current)) restart()
     }
     activeJob.current = ''; startedHere.current = false
     void Promise.allSettled([reload(), reloadState()])
   }, [job?.id, job?.status, job?.restarting, reload, reloadState, restart])
   const busy = connection.requesting || working(view)
+  const dirty = repositoryEdited && repository !== savedRepository || token.length > 0 || cli.length > 0
+  const draftId = useId()
+  const discard = useCallback(() => {
+    setRepository(savedRepository); setRepositoryEdited(false); setToken(''); setCli('')
+    setMethod(department || savedRepository && source.value.config.cli ? 'existing' : 'token')
+  }, [savedRepository, source.value.config.cli, department])
+  useEffect(() => {
+    // Credentials stay in component memory; the organization guard tracks activity, never the field values.
+    trackDraft(draftId, { dirty, busy, discard })
+    return () => trackDraft(draftId, undefined)
+  }, [trackDraft, draftId, dirty, busy, discard])
   const canConnect = view?.available && !busy && repository.trim() && (method === 'existing' || token.trim())
   return <section className="dt-github-connection" aria-label={t('githubConnectionHeading')}>
     <ConnectionStatus source={source} view={view} error={connection.error} refresh={connection.refresh} />
+    {department && <Hint>{t('githubDepartmentPermissions')}</Hint>}
     <form className="dt-github-connect-form" autoComplete="off" onSubmit={event => {
       event.preventDefault()
       if (!canConnect) return
@@ -189,7 +202,8 @@ function GithubConnection({ source }: { source: SourceView }) {
       void connection.connect(input)
     }}>
       <Fields disabled={busy || !view?.available}>
-        <Field label={t('githubConnectionRepository')} note={t('githubConnectionRepositoryHint')}>
+        <Field label={t(department ? 'githubDepartmentRepository' : 'githubConnectionRepository')}
+          note={t(department ? 'githubDepartmentRepositoryHint' : 'githubConnectionRepositoryHint')}>
           <Input autoComplete="off" spellCheck={false} value={repository} required placeholder="https://github.com/owner/repository"
             onChange={event => { setRepositoryEdited(true); setRepository(event.target.value) }} />
         </Field>
@@ -204,7 +218,8 @@ function GithubConnection({ source }: { source: SourceView }) {
             onClick={() => { if (job) void connection.cancel(job.id) }}>{t('cancel')}</Button>}
           <Button type="submit" variant="primary" disabled={!canConnect} aria-busy={busy} icon={<Icon name={busy ? 'running' : 'shield'} />}
             className={busy ? 'dt-btn-busy' : undefined}>{t(busy ? job?.status === 'saving' ? 'githubConnectionSaving'
-              : 'githubConnectionChecking' : view?.connection.configured ? 'githubConnectionUpdate' : 'githubConnectionConnect')}</Button>
+              : 'githubConnectionChecking' : department ? 'githubDepartmentAccountSave'
+                : view?.connection.configured ? 'githubConnectionUpdate' : 'githubConnectionConnect')}</Button>
         </div>
       </div>
     </form>
@@ -214,7 +229,7 @@ function GithubConnection({ source }: { source: SourceView }) {
 const receivingConfig = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config)
   .filter(([key]) => key !== 'repository' && key !== 'cli'))
 
-export function GithubSourceCard({ source, addon }: { source: SourceView; addon?: ReactNode }) {
+export function GithubSourceCard({ source, addon, department = false }: { source: SourceView; addon?: ReactNode; department?: boolean }) {
   const { t } = usePanel()
   const [advanced, setAdvanced] = useState(false)
   const saved = { enabled: source.value.enabled, config: receivingConfig(source.value.config) }
@@ -225,11 +240,11 @@ export function GithubSourceCard({ source, addon }: { source: SourceView; addon?
   const field = (spec: typeof fields[number]) => <SourceField key={spec.key} field={spec} value={draft.value.config[spec.key]}
     saved={saved.config[spec.key]} fact={source.facts[spec.key]} labels={source.labels}
     onChange={next => draft.edit({ ...draft.value, config: { ...draft.value.config, [spec.key]: next } })} />
-  return <div id={`dt-source-${source.id}`} className="dt-card dt-github-card">
-    <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
+  return <div id={department ? 'dt-department-github-source' : `dt-source-${source.id}`} className="dt-card dt-github-card">
+    {department ? <Hint>{t('githubDepartmentAccountHint')}</Hint> : <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
       <span className="dt-card-title">{localized(t, source.title)}</span></div><Hint>{t('githubConnectionCardHint')}</Hint></div>
-      <span className="dt-github-brand"><Icon name="pull" size={22} /></span></div>
-    <GithubConnection source={source} />
+      <span className="dt-github-brand"><Icon name="pull" size={22} /></span></div>}
+    <GithubConnection source={source} department={department} />
     {addon}
     <form className="dt-github-receiving" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
       <Fields disabled={draft.busy}>
@@ -244,4 +259,21 @@ export function GithubSourceCard({ source, addon }: { source: SourceView; addon?
       <SaveBar {...draft} onDiscard={draft.discard} />
     </form>
   </div>
+}
+
+/** The complete department account and receiving settings, separate from project resources. Requires SettingsProvider. */
+export function DepartmentGithubAccount({ open, onOpenChange }: { open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const { t } = usePanel()
+  const { sources } = useSettings().settings
+  const source = sources.find(item => item.id === 'github')
+  const [expanded, setExpanded] = useState(false)
+  const shown = open ?? expanded
+  const [visited, setVisited] = useState(shown)
+  if (shown && !visited) setVisited(true)
+  return <section id="dt-department-github-account" className="dt-department-github-account">
+    <DisclosureRow icon={<Icon name="user" />} title={t('githubDepartmentAccountHeading')} open={shown}
+      onToggle={() => { setExpanded(!shown); onOpenChange?.(!shown) }} />
+    <div hidden={!shown}><div className="dt-disclosure-body">{visited && (source?.installed ? <GithubSourceCard source={source} department />
+      : <Hint>{t('githubConnectionError.source-unavailable')}</Hint>)}</div></div>
+  </section>
 }

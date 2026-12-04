@@ -1,0 +1,39 @@
+.dt-parent-repository { display: flex; flex-direction: column; gap: 16px; min-width: 0; padding: 20px 22px; border: 1px solid var(--dsw-alias-border-l3, #e3e7ed); border-radius: 16px; background: var(--dsw-alias-bg-module, #fff); }
+.dt-parent-repository h3, .dt-parent-repository h4 { margin: 0; font-size: 15px; line-height: 23px; font-weight: 600; }
+.dt-project-heading { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.dt-project-mark { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 38px; height: 38px; border-radius: 11px; background: var(--dsw-alias-bg-module-platform, #f1f4f8); color: var(--dsw-alias-label-secondary, #526176); }
+.dt-project-heading-copy { flex: 1; min-width: 0; }
+.dt-project-heading > .dt-actions { flex: none; flex-wrap: wrap; }
+.dt-project-choices { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding-top: 14px; border-top: 1px solid var(--dsw-alias-border-l3, #e3e7ed); }
+.dt-project-choice { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-width: 0; padding: 14px 16px; border: 1px solid var(--dsw-alias-border-l3, #e3e7ed); border-radius: 12px; }
+.dt-project-choice-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 13px; line-height: 20px; overflow-wrap: anywhere; }
+.dt-project-choice-copy strong { font-weight: 500; }
+.dt-project-choice-copy > span { color: var(--dsw-alias-label-secondary, #526176); }
+.dt-project-choice > .dt-actions { flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+.dt-project-choice .dt-btn { max-width: 100%; height: auto; min-height: 28px; padding-block: 5px; white-space: normal; }
+.dt-project-choice > .dt-btn { min-height: 36px; }
+.dt-project-access { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l3, #e3e7ed); }
+.dt-project-access > div { min-width: 0; }
+.dt-project-access-label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; line-height: 20px; color: var(--dsw-alias-label-secondary, #526176); }
+.dt-project-access[data-state='denied'] .dt-project-access-label, .dt-project-access[data-state='unavailable'] .dt-project-access-label { color: var(--dsw-alias-state-warn-primary, #a66a13); }
+.dt-project-message { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; padding: 12px 14px; border-left: 3px solid var(--dsw-alias-state-warn-primary, #a66a13); border-radius: 4px 10px 10px 4px; background: var(--dsw-alias-bg-module-platform, #f6f8fa); font-size: 13px; line-height: 21px; }
+.dt-project-message strong { font-weight: 500; }
+.dt-project-message .dt-error { margin: 0; overflow-wrap: anywhere; }
+.dt-project-current { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.dt-project-current-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.dt-project-current-head h4 { flex: 1; min-width: 160px; font-size: 17px; line-height: 25px; overflow-wrap: anywhere; }
+.dt-parent-repository-facts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr); gap: 10px 24px; margin: 0; font-size: 13px; line-height: 21px; }
+.dt-parent-repository-facts > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.dt-parent-repository-facts dt { color: var(--dsw-alias-label-tertiary, #76808f); }
+.dt-parent-repository-facts dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.dt-parent-repository-facts code { font-family: var(--dsw-alias-font-family-mono, monospace); overflow-wrap: anywhere; }
+.dt-parent-repository-selection { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px 16px; border-radius: 12px; background: var(--dsw-alias-bg-module-platform, #f6f8fa); }
+.dt-parent-repository-actions { flex-wrap: wrap; }
+@container (max-width: 640px) {
+  .dt-parent-repository { padding: 16px; }
+  .dt-parent-repository-facts { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .dt-project-heading { flex-wrap: wrap; }
+  .dt-project-heading > .dt-actions { margin-left: auto; }
+  .dt-project-choice { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .dt-project-choice > .dt-actions { justify-content: flex-start; }
+}
