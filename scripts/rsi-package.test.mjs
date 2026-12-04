@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { activate, repair } from './rsi-package.mjs'
+
+test('changes only observed direct exclusions and preserves unrelated settings and formatting', () => {
+  const source = '{\r\n  "files": ["!jarvis/dsh/*.test.mjs", "!jarvis/operation-logs/*.test.mjs"], "name": "demo"\r\n}\r\n'
+  const next = repair(source, ['jarvis/dsh/a/one.test.mjs', 'jarvis/dsh/b/c/two.test.mjs'])
+  assert.equal(next, source.replace('dsh/*', 'dsh/**/*'))
+  assert.equal(repair(next, []), next)
+})
+
+test('refuses to invent missing exclusions or rewrite another field', () => {
+  const file = 'jarvis/dsh/other/new.test.mjs'
+  assert.throws(() => repair('{"files":[]}', [file]))
+  assert.throws(() => repair('{"files":[]}', ['jarvis/unknown/nested/new.test.mjs']))
+  assert.throws(() => repair('{"other":"!jarvis/dsh/*.test.mjs","files":["!jarvis/dsh/*.test.mjs"]}', [file]))
+})
+
+test('an unsuccessful restart restores the prior selection before returning the failure', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'rsi-switch-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const pointer = join(dir, 'active.json')
+  writeFileSync(pointer, '"before"')
+  const active = () => JSON.parse(readFileSync(pointer, 'utf8'))
+  assert.throws(() => activate(dir, 'candidate', path => {
+    assert.equal(path, join(dir, 'candidate', 'package'))
+    assert.equal(active(), 'candidate')
+    throw new Error('unhealthy')
+  }), /unhealthy/)
+  assert.equal(active(), 'before')
+  activate(dir, 'candidate', () => assert.equal(active(), 'candidate'))
+  assert.equal(active(), 'candidate')
+})

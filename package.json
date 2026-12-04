@@ -44,6 +44,8 @@
     "jarvis/store.mjs",
     "jarvis/config.mjs",
     "jarvis/vault.mjs",
+    "scripts/rsi-package.mjs",
+    "scripts/rsi-package-health.mjs",
     "jarvis/DSH-INTEGRATION.md"
   ],
   "dsh": {
@@ -64,6 +66,8 @@
     "manifestVersion": 1
   },
   "scripts": {
+    "rsi:package": "node scripts/rsi-package.mjs",
+    "test:rsi": "node --test scripts/rsi-package.test.mjs scripts/rsi-package.e2e.mjs",
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
