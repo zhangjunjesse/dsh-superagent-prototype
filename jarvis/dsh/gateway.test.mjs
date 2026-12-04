@@ -270,6 +270,34 @@ function queuedMessage(item) {
     content: [{ type: 'text', text: notificationText(item) }] };
 }
 
+test('registered submission explains reference provenance and preserves the Gateway optional-reference path', async t => {
+  const h = harness(t), identity = { deploymentId: 'reference-contract', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(h.directory, 'reference-contract.sqlite'), identity);
+  h.cleanup(() => ledger.close());
+  h.setService(new GatewayService(ledger, { available: () => true, related: () => [], ticket: () => undefined }, identity));
+  await h.runtime.ready();
+  const submit = h.registrations.get(h.runtime.agent.id).get('jarvis_work_submit');
+  for (const text of [submit.description, submit.parameters.properties.references.description]) {
+    assert.match(text, /当前用户原文.*完整.*https?:|当前用户原文.*完整.*HTTP/);
+    assert.match(text, /附件|文件路径/);
+    assert.match(text, /省略\s*references/);
+  }
+  assert.ok(!submit.parameters.required.includes('references'));
+  const input = { operation: 'new', request: { quote: '调查两项依赖', summary: '调查依赖并登记待决事项' } };
+  h.setResponder(async ({ tools, signal }) => {
+    const definition = tools.get('jarvis_work_submit');
+    assert.equal((await definition.execute({ ...input, references: ['file:///workspace/attachment.json'] }, { signal })).status, 'denied');
+    assert.equal((await definition.execute(input, { signal })).status, 'queued');
+    return '已登记';
+  });
+  await h.runtime.chat({ id: 'reference-without-links', text: '调查两项依赖' }, () => {}, new AbortController().signal);
+  h.setResponder(async ({ tools, signal }) => {
+    const result = await tools.get('jarvis_work_submit').execute({ ...input, references: ['https://example.invalid/task/1'] }, { signal });
+    assert.equal(result.status, 'queued'); return '已登记';
+  });
+  await h.runtime.chat({ id: 'reference-from-current-user', text: '调查两项依赖 https://example.invalid/task/1' }, () => {}, new AbortController().signal);
+});
+
 test('a daily user can look up organizational ownership with a saved custom role and disconnected Gateway', async t => {
   const name = 'jarvis_organization_directory';
   let reads = 0;
