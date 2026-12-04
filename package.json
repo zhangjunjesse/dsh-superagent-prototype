@@ -33,7 +33,7 @@
     "prompts",
     "skills",
     "jarvis/dsh",
-    "!jarvis/dsh/*.test.mjs",
+    "!jarvis/dsh/**/*.test.mjs",
     "!jarvis/dsh/*fixture*.mjs",
     "jarvis/process-runtime",
     "!jarvis/process-runtime/*.test.mjs",
