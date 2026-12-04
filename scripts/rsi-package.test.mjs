@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { activate, repair } from './rsi-package.mjs'
+import { activate, repair, writeBack } from './rsi-package.mjs'
 
 test('changes only observed direct exclusions and preserves unrelated settings and formatting', () => {
   const source = '{\r\n  "files": ["!jarvis/dsh/*.test.mjs", "!jarvis/operation-logs/*.test.mjs"], "name": "demo"\r\n}\r\n'
@@ -33,4 +33,21 @@ test('an unsuccessful restart restores the prior selection before returning the 
   assert.equal(active(), 'before')
   activate(dir, 'candidate', () => assert.equal(active(), 'candidate'))
   assert.equal(active(), 'candidate')
+})
+
+test('if the final receipt cannot be saved, restore both the manifest and selection', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'rsi-receipt-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const manifest = join(dir, 'package.json')
+  const pointer = join(dir, 'active.json')
+  writeFileSync(manifest, 'old')
+  writeFileSync(pointer, '"before"')
+  assert.throws(() => activate(dir, 'candidate', () => {
+    writeBack(dir, manifest, 'old', 'new', () => {
+      assert.equal(readFileSync(manifest, 'utf8'), 'new')
+      throw new Error('disk full')
+    })
+  }), /disk full/)
+  assert.equal(readFileSync(manifest, 'utf8'), 'old')
+  assert.equal(readFileSync(pointer, 'utf8'), '"before"')
 })

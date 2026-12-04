@@ -62,12 +62,29 @@ export function repair(source, leaks) {
 
 export function activate(dir, version, verify) {
   const pointer = join(dir, 'active.json')
-  const previous = read(pointer)
+  const previous = join(dir, 'previous.json')
+  replace(previous, read(pointer))
   replace(pointer, JSON.stringify(version))
   try {
     return verify(join(dir, json(pointer), 'package'))
   } catch (error) {
-    replace(pointer, previous)
+    renameSync(previous, pointer)
+    throw error
+  }
+}
+
+export function writeBack(dir, manifest, original, next, save) {
+  const backup = join(dir, 'original.json')
+  const pending = join(dir, 'pending.json')
+  writeFileSync(backup, original, { flag: 'wx' })
+  writeFileSync(pending, next, { flag: 'wx' })
+  assert.equal(sha(read(manifest)), sha(original), 'Source changed during evaluation')
+  renameSync(pending, manifest)
+  try {
+    save('applied')
+  } catch (error) {
+    assert.equal(sha(read(manifest)), sha(next), 'Source changed during rollback')
+    renameSync(backup, manifest)
     throw error
   }
 }
@@ -84,7 +101,7 @@ function cycle(root, dir, apply, record, save) {
   replace(pointer, JSON.stringify('before'))
   record.health = health(before)
   save('observed')
-  if (!record.before.leaks.length) return 'unchanged'
+  if (!record.before.leaks.length) return save('unchanged')
   if (record.check) throw new Error('Test modules found in the package')
 
   const source = join(dir, 'source')
@@ -111,10 +128,8 @@ function cycle(root, dir, apply, record, save) {
       assert.deepEqual(replay.before, expected)
       assert.deepEqual(replay.health, record.health)
       record.replay = replay.dir
-      if (apply) {
-        assert.equal(sha(read(manifest)), sha(original), 'Source changed during evaluation')
-        replace(manifest, next)
-      }
+      if (apply) writeBack(dir, manifest, original, next, save)
+      else save('isolated')
     })
   } catch (error) {
     assert.equal(json(pointer), 'before')
@@ -122,7 +137,6 @@ function cycle(root, dir, apply, record, save) {
     record.rollbackVerified = true
     throw error
   }
-  return apply ? 'applied' : 'isolated'
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
@@ -142,7 +156,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   save('started')
   try {
-    save(cycle(root, dir, record.apply, record, save))
+    cycle(root, dir, record.apply, record, save)
   } catch (error) {
     record.error = error.message
     save(record.rollbackVerified ? 'rolled-back' : 'failed')
