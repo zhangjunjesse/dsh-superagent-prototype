@@ -12,7 +12,7 @@ import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnap
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { lockSync } from 'proper-lockfile';
 import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
-  GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig } from '../../lib/process-runtime.js';
+  GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig, Store } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
@@ -39,7 +39,8 @@ function normalized(config, rootDir) {
   for (const path of [config.stateDir, config.workspace]) {
     if (typeof path !== 'string' || !isAbsolute(path) || !within(rootDir, resolve(path))) throw new Error('Instance directories must stay within runtime root');
   }
-  const stateDir = directory(config.stateDir), workspace = directory(config.workspace);
+  Store.ensureDirectory(config.stateDir);
+  const stateDir = realpathSync(config.stateDir), workspace = directory(config.workspace);
   if (!within(rootDir, stateDir) || !within(rootDir, workspace)) throw new Error('Instance directories must stay within runtime root');
   if (within(stateDir, workspace) || within(workspace, stateDir)) throw new Error('Instance state and workspace must be separate');
   const model = config.model;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative,
+import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative, Store,
   PROCESS_RUN_TIMEOUT_MS as RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS as CLOSE_TIMEOUT_MS } from '../../lib/process-runtime.js';
 import { confirmsPreparation, preparationCall, preparationDeadline, preparationRequest, preparationSession, validSavedDeadline } from './preparation-deadline.mjs';
 import { observeReply } from './reply-progress.mjs';
@@ -208,7 +208,7 @@ export class DshBridge {
     if (typeof onTool !== 'function') throw new Error('A bound business tool callback is required');
     if (conversationModel !== undefined && typeof conversationModel !== 'function') throw new Error('A synchronous conversation model provider is required');
     for (const key of ['stateDir', 'workspace']) if (!isAbsolute(config[key] || '')) throw new Error(`${key} must be absolute`);
-    mkdirSync(config.stateDir, { recursive: true });
+    Store.ensureDirectory(config.stateDir);
     // Native sync and promise realpath must agree on Windows long paths (8.3 aliases differ otherwise).
     const stateDir = realpathSync.native(config.stateDir), workspace = realpathSync.native(config.workspace);
     if (within(stateDir, workspace) || within(workspace, stateDir)) throw new Error('State and workspace directories must be separate');

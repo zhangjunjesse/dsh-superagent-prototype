@@ -1,11 +1,10 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
-import { mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import type { Engine, Ticket } from '../core/index.ts'
 import { key, latestAssignment, liveTicket } from '../core/index.ts'
-import type { Store } from '../app/store.ts'
+import { Store } from '../app/store.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { family } from '../kv.ts'
 import { RoleModelSchema } from '../policy.ts'
@@ -182,7 +181,7 @@ export class ProcessRuntime {
   private readonly pumpHealth = this.board.claim('process-pump')
 
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, private readonly options: ProcessRuntimeOptions) {
-    mkdirSync(config.stateDir, { recursive: true, mode: 0o700 })
+    Store.ensureDirectory(config.stateDir)
     this.conversationId = `process:${config.instanceId}`
     this.original = new OriginalProcess(config, host, options, {
       prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,

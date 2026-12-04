@@ -1,7 +1,8 @@
 /** SQLite persistence for domain aggregates, key-value state, settings history, and the channel outbox. */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import { chmodSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmdirSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
@@ -49,6 +50,28 @@ export { SCHEMA_VERSION }
  * The Engine mutates domain aggregates inside `atomic` transactions while Sources, views, and the Outbox read state or update their own records.
  */
 export class Store implements Repositories {
+  /** Protect new state before SQLite can create the database, WAL or shared memory. Preserve existing directory ownership. */
+  static ensureDirectory(path: string) {
+    if (process.platform !== 'win32') {
+      mkdirSync(path, { recursive: true, mode: 0o700 })
+      return
+    }
+    if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) return
+    const system = join(process.env.SystemRoot!, 'System32')
+    const identity = execFileSync(join(system, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true, encoding: 'utf8' })
+    const sid = /"(S-1-[0-9-]+)"\s*$/.exec(identity)?.[1]
+    if (!sid) throw new Error('Cannot determine the Windows account for private state')
+    const parent = dirname(path)
+    mkdirSync(parent, { recursive: true })
+    const staged = mkdtempSync(join(parent, '.state-'))
+    try {
+      execFileSync(join(system, 'icacls.exe'), [staged, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { windowsHide: true })
+      renameSync(staged, path)
+    } catch (error) {
+      rmdirSync(staged)
+      if (!statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw error
+    }
+  }
   readonly db: DatabaseSync
   /**
    * Opens or creates the SQLite database at `path`, migrating supported schemas in a single transaction.
@@ -56,7 +79,7 @@ export class Store implements Repositories {
    * @throws When the schema is invalid, older than `OLDEST_SCHEMA`, newer than `SCHEMA_VERSION`, or migration fails; domain data is unchanged and the SQLite handle is closed so a later attempt can reopen it.
    */
   constructor(path: string, private readonly report: (error: unknown) => void = () => {}) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    Store.ensureDirectory(dirname(path))
     this.db = new DatabaseSync(path)
     this.read = storeReads(this.db)
     try {
