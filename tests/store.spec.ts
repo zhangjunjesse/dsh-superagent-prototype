@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -248,8 +249,25 @@ it('lists in the same order in SQLite and in memory, and undoes a failed nested 
 
 it('creates the state directory for its owner alone, and the database readable by its owner alone', () => {
   const path = join(directory, 'state', 'orchestrator.sqlite')
-  new Store(path).close()
-  expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
+  const store = new Store(path)
+  try {
+    if (process.platform !== 'win32') {
+      expect([statSync(dirname(path)).mode & 0o777, statSync(path).mode & 0o777]).toEqual([0o700, 0o600])
+      return
+    }
+    const actual = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+      foreach ($name in @($env:STORE_DIR, $env:STORE_DB, "$env:STORE_DB-wal", "$env:STORE_DB-shm")) {
+        $acl = if ($name -eq $env:STORE_DIR) { [IO.Directory]::GetAccessControl($name) } else { [IO.File]::GetAccessControl($name) }
+        $rules = @($acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if ($rules.Count -eq 1 -and $rules[0].IdentityReference -eq $sid -and
+            $rules[0].AccessControlType -eq 'Allow' -and $rules[0].FileSystemRights -eq 'FullControl') { 'private' }
+        else { 'unexpected access' }
+      }
+    `], { encoding: 'utf8', windowsHide: true, env: { ...process.env, STORE_DIR: dirname(path), STORE_DB: path } })
+    expect(actual.trim().split(/\r?\n/)).toEqual(['private', 'private', 'private', 'private'])
+  } finally { store.close() }
 })
 
 it('reads `%` and `_` in a key prefix and a search query as written, not as patterns', () => {
