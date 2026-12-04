@@ -46,6 +46,7 @@
     "jarvis/vault.mjs",
     "scripts/rsi-package.mjs",
     "scripts/rsi-package-health.mjs",
+    "scripts/rsi-research.mjs",
     "jarvis/DSH-INTEGRATION.md"
   ],
   "dsh": {
@@ -67,7 +68,9 @@
   },
   "scripts": {
     "rsi:package": "node scripts/rsi-package.mjs",
+    "rsi:observe": "node scripts/rsi-research.mjs",
     "test:rsi": "node --test scripts/rsi-package.test.mjs scripts/rsi-package.e2e.mjs",
+    "test:rsi:native": "node --test scripts/rsi-research.native.mjs",
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

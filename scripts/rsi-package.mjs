@@ -89,7 +89,24 @@ export function writeBack(dir, manifest, original, next, save) {
   }
 }
 
-function cycle(root, dir, apply, record, save) {
+export function applyProposal(original, request, proposal) {
+  assert.deepEqual(Object.keys(proposal).sort(), ['id', 'replacements'])
+  assert.equal(proposal.id, request.id, 'Proposal belongs to another observation')
+  assert.ok(Array.isArray(proposal.replacements) && proposal.replacements.length > 0 && proposal.replacements.length <= 3)
+  let next = original
+  for (const change of proposal.replacements) {
+    assert.deepEqual(Object.keys(change).sort(), ['from', 'to'])
+    assert.equal(typeof change.from, 'string')
+    assert.equal(typeof change.to, 'string')
+    const updated = next.replace(JSON.stringify(change.from), () => JSON.stringify(change.to))
+    assert.notEqual(sha(updated), sha(next), 'Proposed rule not found')
+    next = updated
+  }
+  assert.equal(sha(next), sha(repair(original, request.leaks)), 'Proposal exceeds the observed repair scope')
+  return next
+}
+
+async function cycle(root, dir, apply, record, save, research) {
   const manifest = join(root, 'package.json')
   const original = read(manifest)
   const before = join(dir, 'before', 'package')
@@ -104,9 +121,24 @@ function cycle(root, dir, apply, record, save) {
   if (!record.before.leaks.length) return save('unchanged')
   if (record.check) throw new Error('Test modules found in the package')
 
+  let next
+  if (research) {
+    const id = sha(JSON.stringify([record.baseArchive, sha(original)]))
+    const request = { id, leaks: record.before.leaks, files: JSON.parse(original).files }
+    record.observationId = id
+    const result = await research(structuredClone(request), event => {
+      record.research = event
+      save('researching')
+    })
+    if (result.pending) return save(result.pending)
+    next = applyProposal(original, request, result.proposal)
+    assert.equal(sha(read(manifest)), sha(original), 'Manifest changed during research')
+    assert.equal(pack(root, join(dir, 'recheck')), record.baseArchive, 'Package changed during research')
+  } else {
+    next = repair(original, record.before.leaks)
+  }
   const source = join(dir, 'source')
   cpSync(before, source, { recursive: true })
-  const next = repair(original, record.before.leaks)
   writeFileSync(join(source, 'package.json'), next)
   record.candidateArchive = pack(source, join(dir, 'candidate'))
   const candidate = join(dir, 'candidate', 'package')
@@ -139,16 +171,14 @@ function cycle(root, dir, apply, record, save) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2)
-  assert.ok(!args.length || (args.length === 1 && ['--apply', '--check'].includes(args[0])), 'Expected --apply or --check')
+export async function runPackageCycle({ root, apply = false, check = false, research }) {
   assert.match(process.env.npm_execpath ?? '', /npm-cli\.js$/, 'Use npm run rsi:package')
-  const root = process.cwd()
+  root = resolve(root)
   const parent = join(root, '.artifacts', 'rsi-package')
   mkdirSync(parent, { recursive: true })
   const dir = mkdtempSync(join(parent, 'run-'))
   const start = Date.now()
-  const record = { dir, started: new Date(start).toISOString(), apply: args[0] === '--apply', check: args[0] === '--check' }
+  const record = { dir, started: new Date(start).toISOString(), apply, check }
   function save(status) {
     record.status = status
     record.elapsedMs = Date.now() - start
@@ -156,11 +186,18 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   save('started')
   try {
-    cycle(root, dir, record.apply, record, save)
+    await cycle(root, dir, record.apply, record, save, research)
   } catch (error) {
     record.error = error.message
     save(record.rollbackVerified ? 'rolled-back' : 'failed')
-    process.exitCode = 1
   }
+  return record
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2)
+  assert.ok(!args.length || (args.length === 1 && ['--apply', '--check'].includes(args[0])), 'Expected --apply or --check')
+  const record = await runPackageCycle({ root: process.cwd(), apply: args[0] === '--apply', check: args[0] === '--check' })
+  if (record.error) process.exitCode = 1
   console.log(JSON.stringify(record))
 }

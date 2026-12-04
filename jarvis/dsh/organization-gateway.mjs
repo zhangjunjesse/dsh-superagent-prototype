@@ -143,6 +143,9 @@ export class OrganizationGateway {
     if (this.closed || !this.manager?.gateway) return Promise.reject(new Error('Organization task engine is unavailable'));
     return this.manager.gateway(owner, input);
   }
+  operationOwner(messageId) {
+    return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
+  }
   async submit(raw, origin) {
     const id = origin?.userMessageId;
     if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
@@ -158,7 +161,7 @@ export class OrganizationGateway {
     if (origin.selectedQuestionId && input.operation !== 'answer') return { status: 'needs_clarification', reason: '当前消息正在回答一个具体问题；请使用该问题的准确关联。' };
     if (origin.selectedWorkRef && input.operation === 'new') return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
     if (!origin.conversationId || typeof origin.text !== 'string' || !origin.text.includes(input.request.quote)) return { status: 'denied', reason: '要求必须引用当前真实用户消息中的原文。' };
-    const prior = this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(origin.userMessageId)?.owner;
+    const prior = this.operationOwner(origin.userMessageId);
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
     let owner;
     if (previousLegacy) owner = 'legacy';

@@ -3,7 +3,20 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { activate, repair, writeBack } from './rsi-package.mjs'
+import { activate, applyProposal, repair, writeBack } from './rsi-package.mjs'
+
+test('a delivery is scoped to one observation and cannot change a second field or omit the fix', () => {
+  const source = '{"name":"keep","files":["!jarvis/dsh/*.test.mjs","!jarvis/operation-logs/*.test.mjs"]}'
+  const request = { id: 'observation', leaks: ['jarvis/dsh/panel/client.test.mjs'] }
+  const fix = { from: '!jarvis/dsh/*.test.mjs', to: '!jarvis/dsh/**/*.test.mjs' }
+  const submit = (replacements, id = request.id) => applyProposal(source, request, { id, replacements })
+  assert.equal(submit([fix]), source.replace('dsh/*', 'dsh/**/*'))
+  assert.throws(() => submit([fix], 'other'), /another observation/)
+  assert.throws(() => submit([]))
+  assert.throws(() => submit([{ ...fix, to: '!jarvis/dsh/**' }]), /scope/)
+  assert.throws(() => submit([fix, { from: 'keep', to: 'changed' }]), /scope/)
+  assert.throws(() => submit([{ ...fix, extra: true }]))
+})
 
 test('changes only observed direct exclusions and preserves unrelated settings and formatting', () => {
   const source = '{\r\n  "files": ["!jarvis/dsh/*.test.mjs", "!jarvis/operation-logs/*.test.mjs"], "name": "demo"\r\n}\r\n'
