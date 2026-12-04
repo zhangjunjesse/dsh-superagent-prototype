@@ -573,7 +573,7 @@ export class OriginalProcess {
         const identity = `${work.workRef}:department:${wait.id}`
         this.ledger.receiveEvent(`department:${wait.id}`, wait, { id: identity, semanticKey: identity, workRef: work.workRef,
           conversationId: work.conversationId, kind: 'message', at: wait.at, actionable: true,
-          text: `缺少所需职责：${wait.responsibility}。请在“${wait.ownerOrganizationName}”（${wait.ownerInstanceId}）下创建直属部门，配置职责及必要工具权限（${wait.requiredTools.join('、')}）并启动。原工单保留，核对就绪和授权后将自动继续，无需再发消息。` })
+          text: `原工单正在等待“${wait.ownerOrganizationName}”（${wait.ownerInstanceId}）下能承担以下职责的直属部门就绪：${wait.responsibility}。所需工具：${wait.requiredTools.join('、')}。如已有对应部门，请检查运行状态和工具权限。如尚未设置，可创建并配置该部门。部门就绪后会在原工单核对职责和授权，符合条件时自动继续。` })
       }
       if (works.length < 20) break
     }
