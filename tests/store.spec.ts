@@ -248,7 +248,16 @@ it('lists in the same order in SQLite and in memory, and undoes a failed nested 
 })
 
 it('creates the state directory for its owner alone, and the database readable by its owner alone', () => {
-  const path = join(directory, 'state', 'orchestrator.sqlite')
+  checkPrivateStore(join(directory, 'state', 'orchestrator.sqlite'))
+})
+
+it('keeps a new state directory private when its configured path ends in a dot segment', () => {
+  const state = join(directory, 'state')
+  Store.ensureDirectory(state + '/.')
+  checkPrivateStore(join(state, 'orchestrator.sqlite'))
+})
+
+function checkPrivateStore(path: string) {
   const store = new Store(path)
   try {
     if (process.platform !== 'win32') {
@@ -268,7 +277,7 @@ it('creates the state directory for its owner alone, and the database readable b
     `], { encoding: 'utf8', windowsHide: true, env: { ...process.env, STORE_DIR: dirname(path), STORE_DB: path } })
     expect(actual.trim().split(/\r?\n/)).toEqual(['private', 'private', 'private', 'private'])
   } finally { store.close() }
-})
+}
 
 it('reads `%` and `_` in a key prefix and a search query as written, not as patterns', () => {
   const store = new Store(join(directory, 'orchestrator.sqlite'))
