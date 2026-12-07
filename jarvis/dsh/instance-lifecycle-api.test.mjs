@@ -82,12 +82,17 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
     replaceManager: async () => { await manager.close(); manager = createManager(); } };
 }
 
-function developmentFailure(workspace) {
+function developmentFailure(workspace, { reviewed = false } = {}) {
   for (const file of ['scripts/rsi-observation.mjs', 'jarvis/dsh/rsi-evidence.mjs']) {
     mkdirSync(join(workspace, dirname(file)), { recursive: true });
     copyFileSync(new URL('../../' + file, import.meta.url), join(workspace, file));
   }
-  writeFileSync(join(workspace, 'scripts/rsi-metrics.test.mjs'), `
+  if (reviewed) {
+    const source = 'scripts/rsi-metrics.mjs', suite = 'scripts/rsi-metrics.test.mjs';
+    writeFileSync(join(workspace, source), readFileSync(new URL('../../' + source, import.meta.url), 'utf8')
+      .replaceAll('\r\n', '\n').replace('spent > units(maximum)', 'spent >= units(maximum)'));
+    copyFileSync(new URL('../../' + suite, import.meta.url), join(workspace, suite));
+  } else writeFileSync(join(workspace, 'scripts/rsi-metrics.test.mjs'), `
     import assert from 'node:assert/strict';
     import { appendFileSync } from 'node:fs';
     import test from 'node:test';
@@ -151,6 +156,70 @@ test('RSI suggestions expose only an authenticated, read-only investigation prev
   const disabled = await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_submit', allowed: false });
   assert.equal(disabled.status, 200);
   assert.deepEqual(await get(path), empty);
+});
+
+test('RSI preview reads only the explicitly selected scope without submitting work', async t => {
+  const f = await fixture(t);
+  const { config } = f.runtime;
+  const { workspace } = config;
+  f.runtime.gateway.connectOrganization(f.manager, join(workspace, 'organization-gateway.sqlite'));
+  await f.manager.start('root');
+  const id = developmentFailure(workspace, { reviewed: true });
+  const path = '/rsi/preview?id=' + id;
+  const state = await (await f.request('/state')).json();
+  const basic = prepareResearch(workspace, id).request.text;
+  assert.doesNotMatch(basic, /RSI-SOURCE|RSI-VERIFY|RSI-AUTO-REPAIR/);
+  assert.deepEqual(await (await f.request('/rsi/suggestions')).json(), { suggestions: [{ id, text: basic, sourceAvailable: true }] });
+  for (const mode of ['verify', 'repair']) {
+    const response = await f.request(path + '&mode=' + mode);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    const preview = await response.json();
+    assert.deepEqual(preview, { id, mode, text: prepareResearch(workspace, id, true, mode === 'repair').request.text });
+    assert.equal(preview.text.includes('[RSI-AUTO-REPAIR/'), mode === 'repair');
+    assert.doesNotMatch(preview.text, /spent >= units/);
+  }
+  const after = await (await f.request('/state')).json();
+  assert.deepEqual(after.binding, state.binding);
+  assert.deepEqual(after.turns, state.turns);
+  assert.deepEqual((await f.runtime.gateway.organization.query({ operation: 'search' })).items, []);
+  assert.equal(f.calls, 0);
+});
+
+test('RSI preview rejects ambiguous requests, lost access and stale evidence', async t => {
+  const f = await fixture(t);
+  const { config } = f.runtime;
+  const { workspace } = config;
+  f.runtime.gateway.connectOrganization(f.manager, join(workspace, 'organization-gateway.sqlite'));
+  await f.manager.start('root');
+  const id = developmentFailure(workspace, { reviewed: true });
+  const preview = '/rsi/preview?';
+  const query = 'id=' + id + '&mode=verify';
+  const path = preview + query;
+  assert.equal((await f.request(path, 'GET', undefined, { cookie: '' })).status, 401);
+  assert.equal((await f.request(path, 'GET', undefined, { 'sec-fetch-site': 'cross-site' })).status, 403);
+  assert.equal((await f.request(path, 'POST')).status, 405);
+  for (const invalid of [query + '&mode=repair', query + '&id=' + id, query + '&autoRepair=true',
+    'id=' + id, 'mode=repair', 'id=' + id + '&mode=auto', 'id=' + id.toUpperCase() + '&mode=repair',
+    'id=' + id.slice(1) + '&mode=verify']) {
+    assert.equal((await f.request(preview + invalid)).status, 400, invalid);
+  }
+  config.systemManagement = false;
+  assert.equal((await f.request(path)).status, 403);
+  delete config.systemManagement;
+  const file = join(workspace, 'scripts/rsi-metrics.mjs');
+  const source = readFileSync(file);
+  writeFileSync(file, 'private changed content');
+  const stale = await f.request(path);
+  assert.equal(stale.status, 409);
+  assert.doesNotMatch(await stale.text(), /private changed content|jarvis-lifecycle-api|AssertionError|[a-f0-9]{64}/);
+  writeFileSync(file, source);
+  assert.equal((await f.request(path)).status, 200);
+  const { revision } = await (await f.request('/tools')).json();
+  assert.equal((await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_submit', allowed: false })).status, 200);
+  assert.equal((await f.request(path)).status, 403);
+  assert.deepEqual((await f.runtime.gateway.organization.query({ operation: 'search' })).items, []);
+  assert.equal(f.calls, 0);
 });
 
 test('daily HTTP admission follows the real instance lifecycle and preserves the original session across restart', { timeout: 15000 }, async t => {

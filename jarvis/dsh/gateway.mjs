@@ -2,6 +2,7 @@ import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
 import { OrganizationGateway } from './organization-gateway.mjs';
+import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
 
@@ -482,7 +483,7 @@ export class JarvisGateway {
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
     let issue, snapshot;
     const autoRepair = origin.text?.includes('[RSI-AUTO-REPAIR/');
-    if (origin.text?.includes(observationPrefix) || autoRepair) {
+    if (origin.text?.includes(observationPrefix) || autoRepair || /\[RSI-(?:SOURCE|VERIFY)\//.test(origin.text)) {
       const denied = { status: 'denied', reason: '观测交办需要当前工作区的有效记录、完整授权原文和固定的研发范围。' };
       const match = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(origin.text);
       if (!match) return denied;
@@ -500,6 +501,7 @@ export class JarvisGateway {
       try {
         const withSource = origin.text.includes('[RSI-SOURCE/');
         const prepared = prepareResearch(this.runtime.config.workspace, match[1], withSource, autoRepair);
+        if (prepared.source === 'development' && withSource && !canVerifyResearchSource(prepared.snapshot)) return denied;
         const { request } = prepared;
         if (origin.text !== request.text) return denied;
         const retry = service.pendingResearchDispatch(request.issue, origin)

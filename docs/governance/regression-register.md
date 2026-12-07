@@ -71,3 +71,9 @@ scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目�
 基线 7c02d1e 的聊天页未单独标示模型声称交办却没有回执，重复授权返回 resumed 后也未在该轮次保存原工单关联。当前仅在已核实的研发交办中记录 resumed，保持原命令、编号及时间，不消耗任务回复上下文。用户消息下方只从已持久化的新建任务回执生成状态。
 
 jarvis/chat-send-ui.test.mjs 核对中断、重放、无回执及无关消息，scripts/rsi-intake.test.mjs 检查原消息与重发消息，scripts/rsi-intake.native.mjs 核对四轮页面交互、同一观测、真实用户来源及唯一父子单。隔离仓同级 round15 保留原始记录及独立复验。
+
+## 第十六轮开发建议的源码授权
+
+基线 ad804b9 没有源码预览。新增入口后，独立评审还发现三个缺口。绕过页面可交办未审查版本，残缺的源码标记可按普通请求处理，页面刷新会丢失有效授权草稿。网关现复核开发快照和授权原文，页面按观测与资格保留或撤销草稿。
+
+scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及原场景兼容。jarvis/dsh/instance-lifecycle-api.test.mjs 检查身份、重复参数和过期请求。jarvis/chat-send-ui.test.mjs 检查异步切换及草稿。scripts/rsi-intake.native.mjs 分别核对仅复验与允许一次自动返修的拒收、工单、交付版本和复验结果。

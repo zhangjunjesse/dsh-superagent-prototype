@@ -26,6 +26,16 @@ function reviewed(text: string) {
   return expression && sha(normalized.replace(comparison, '<comparison>')) === contextHash ? expression[0] : undefined
 }
 
+function reviewedComparison([source, suite]: ResearchSource['files']) {
+  return sha(lf(suite.content)) === suiteHash ? reviewed(source.content) : undefined
+}
+
+/** Preview and execution must agree on the exact pinned source and original test scope. */
+export function canVerifyResearchSource(snapshot: unknown): boolean {
+  const parsed = ResearchSourceSchema.safeParse(snapshot)
+  return parsed.success && !!reviewedComparison(parsed.data.files)
+}
+
 // Truth values for left < right, left == right, left > right, respectively.
 const relations = new Map([['<', '100'], ['<=', '110'], ['===', '010'], ['!==', '101'], ['>=', '011'], ['>', '001']])
 
@@ -56,9 +66,9 @@ function proposeRepair(original: string, from: string, text: string, previous: r
 export function verifyResearchCandidate(snapshot: ResearchSource, candidate: Buffer, previous: readonly string[] = []): ResearchVerdict {
   const parsed = ResearchSourceSchema.safeParse(snapshot)
   if (!parsed.success) return reject('Invalid research snapshot')
-  const [source, suite] = parsed.data.files
-  const original = reviewed(source.content)
-  if (!original || sha(lf(suite.content)) !== suiteHash) return reject('Source or tests outside reviewed metrics-v1 scope')
+  const [, suite] = parsed.data.files
+  const original = reviewedComparison(parsed.data.files)
+  if (!original) return reject('Source or tests outside reviewed metrics-v1 scope')
   const candidateDigest = sha(candidate)
   const text = candidate.toString('utf8')
   const proposed = reviewed(text)

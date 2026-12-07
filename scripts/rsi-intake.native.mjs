@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { JSDOM } from 'jsdom'
 import { JarvisRuntime } from '../jarvis/dsh/runtime.mjs'
 import { createJarvisHandler } from '../jarvis/dsh/index.mjs'
-import { researchSummary } from '../jarvis/dsh/rsi-intake.mjs'
+import { prepareResearch, researchSummary } from '../jarvis/dsh/rsi-intake.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -217,9 +217,15 @@ function routeAndRead(f, sources, delivery, chat) {
 
 // Only login and model choices are controlled. The page sends the actual chat
 // request and the installed agent loop supplies the user event and tool call.
-test('chat submits a discovered failure through a native user turn and retains the original receipt on repeat',
+for (const mode of ['investigate', 'verify', 'repair']) test(mode === 'investigate'
+  ? 'chat submits a discovered failure through a native user turn and retains the original receipt on repeat'
+  : 'chat source delivery through explicit ' + mode + ' preview and native development',
   { timeout: 38000 }, async t => {
-    const { root } = observationWorkspace(t)
+    const withSource = mode !== 'investigate', autoRepair = mode === 'repair'
+    const trusted = readFileSync(implementation, 'utf8').replaceAll('\r\n', '\n')
+    const regression = trusted.replace('spent > units(maximum)', 'spent >= units(maximum)')
+    const originalTests = readFileSync(suite, 'utf8')
+    const { root } = observationWorkspace(t, withSource ? regression : undefined)
     runDevelopment(root)
     const ledger = join(root, '.artifacts/rsi-observations')
     const files = readdirSync(ledger)
@@ -228,16 +234,25 @@ test('chat submits a discovered failure through a native user turn and retains t
     assert.equal(record.source, 'development')
     assert.equal(record.status, 'reproduced')
     assert.equal(record.attempts.length, 2)
-    const { f, manager, sources, ids } = await nativeTeam(t)
+    const { request, snapshot } = prepareResearch(root, record.id, withSource, autoRepair)
+    const { f, manager, sources, ids, delivery } = await nativeTeam(t, withSource ? request : undefined)
+    const errors = []
+    f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
     const daily = new JarvisRuntime(f.ctx, { workspace: root, dataFile: join(f.directory, 'daily.sqlite') })
     f.beforeClose(() => daily.close())
     daily.gateway.connectOrganization(manager, join(f.directory, 'daily-gateway.sqlite'))
-    let action = 'claim'
+    let action = withSource ? 'submit' : 'claim'
     const results = []
-    routeAndRead(f, sources, undefined, {
+    if (delivery) delivery.query = async () => {
+      await until(() => results[0]?.workRef, 'Missing user receipt')
+      return daily.gateway.service().query({ operation: 'get', workRef: results[0].workRef })
+    }
+    routeAndRead(f, sources, delivery, {
       sessionId: () => daily.sessionId(),
       *respond(tools, messages) {
-        const last = messages.findLastIndex(message => message.role === 'user')
+        // DSH can append its runtime context as a separate user-role message.
+        const last = messages.findLastIndex(message => message.role === 'user' &&
+          !textOf(message).startsWith('Current runtime context.'))
         const quote = textOf(messages[last])
         if (!quote.startsWith('[RSI-RESEARCH/')) return yield* reply('已收到通知。')
         if (action === 'claim') return yield* reply('已交办 JW-FAKE。')
@@ -256,7 +271,7 @@ test('chat submits a discovered failure through a native user turn and retains t
     await daily.ready()
     const csrf = randomUUID()
     const ctx = { webServer: {}, connection: { requestRejection: req => req.headers.cookie === 'session=local' ? undefined : 401 } }
-    const server = createServer(createJarvisHandler(ctx, daily, { csrf }))
+    const server = createServer(createJarvisHandler(ctx, daily, { csrf, system: { manager } }))
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     f.beforeClose(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
     ctx.webServer.port = server.address().port
@@ -272,6 +287,10 @@ test('chat submits a discovered failure through a native user turn and retains t
     const { suggestions } = await api('/api/rsi/suggestions')
     assert.equal(suggestions.length, 1)
     assert.equal(suggestions[0].id, record.id)
+    assert.doesNotMatch(suggestions[0].text, /RSI-SOURCE|RSI-AUTO-REPAIR/)
+    if (withSource) assert.equal(suggestions[0].sourceAvailable, true)
+    const preview = '[data-rsi-preview="' + mode + '"]'
+    const fill = '[data-rsi-fill="' + mode + '"]'
     let browser
     const browserErrors = []
     if (process.env.JARVIS_RSI_BROWSER === '1') {
@@ -297,11 +316,23 @@ test('chat submits a discovered failure through a native user turn and retains t
           state, close: () => tab.close(),
           async fill() {
             await tab.locator('#rsi-suggestions summary').click()
-            await tab.locator('#rsi-suggestions button').click()
+            if (withSource) {
+              await tab.locator(preview).click()
+              await tab.locator(fill).waitFor()
+              assert.equal(await tab.locator('#input').inputValue(), '')
+            }
+            await tab.locator(fill).click()
             return tab.locator('#input').inputValue()
           },
           submit: () => tab.locator('#send-message').click(),
           notices: () => tab.locator('#thread .research-dispatch').allTextContents(),
+          async download(path) {
+            const link = tab.locator('#thread .task-artifact a').filter({ hasText: '下载' }).first()
+            assert.equal(await link.getAttribute('href'), path)
+            const [download] = await Promise.all([tab.waitForEvent('download'), link.click()])
+            assert.equal(await download.failure(), null)
+            return readFileSync(await download.path())
+          },
         }
       }
       const dom = new JSDOM(html, { url: origin + '/jarvis/', runScripts: 'outside-only', pretendToBeVisual: true })
@@ -323,17 +354,27 @@ test('chat submits a discovered failure through a native user turn and retains t
         async fill() {
           await until(() => !find('#rsi-suggestions').hidden, 'Investigation unavailable')
           find('#rsi-suggestions summary').click()
-          find('#rsi-suggestions button').click()
+          if (withSource) {
+            find(preview).click()
+            await until(() => find(fill), 'No source preview')
+            assert.equal(find('#input').value, '')
+          }
+          find(fill).click()
           return find('#input').value
         },
         submit: () => find('#send-message').click(),
         notices: () => [...find('#thread').querySelectorAll('.research-dispatch')].map(node => node.textContent),
+        async download(path) {
+          const link = find('#thread .task-artifact a[href$="?download=1"]')
+          assert.equal(link.getAttribute('href'), path)
+          return Buffer.from(await (await local(link.href)).arrayBuffer())
+        },
       }
     }
     const send = async count => {
       const chat = await page()
       const text = await chat.fill()
-      assert.equal(text, suggestions[0].text)
+      assert.equal(text, request.text)
       assert.match(text, /^\[RSI-RESEARCH\/[a-f0-9]{64}\]/)
       assert.equal(byUser(daily.store.turns()).length, count - 1)
       await chat.submit()
@@ -354,6 +395,35 @@ test('chat submits a discovered failure through a native user turn and retains t
       }, 'Missing live dispatch notice')
       await chat.close()
       return turn
+    }
+    if (withSource) {
+      const turn = await send(1)
+      assert.deepEqual(results.map(r => r.status), ['queued'])
+      const [receipt] = turn.gatewayReceipts
+      assert.equal(receipt.workRef, results[0].workRef)
+      assert.equal(receipt.commandId, results[0].commandId)
+      let reopened
+      await checkDelivery(t, { f, manager, delivery, sources, errors, request, queued: { receipt },
+        root, id: record.id, trusted, regression, originalTests, autoRepair,
+        async download(artifact) {
+          const { instanceId, ticketId, assignmentId, version, downloadUrl } = artifact
+          reopened = await page()
+          const bytes = await reopened.download(downloadUrl)
+          assert.equal(bytes.length, version.size)
+          assert.equal(sha(bytes), version.sha256)
+          return { id: record.id, workRef: receipt.workRef, artifact: { instanceId, ticketId, assignmentId, version },
+            sourceDigest: snapshot.digest, sha256: sha(bytes), content: bytes.toString('utf8') }
+        },
+      })
+      const [saved] = byUser(reopened.state.turns)
+      assert.equal(saved.user, request.text)
+      assert.deepEqual(saved.gatewayReceipts, [receipt])
+      assert.equal(saved.artifacts.length, 1)
+      assert.equal(saved.artifacts[0].version.sha256, sha(trusted))
+      assert.deepEqual(browserErrors, [])
+      t.diagnostic(JSON.stringify({ controlled: true, browser: browser?.version() ?? 'JSDOM', mode,
+        observation: record.id, user: saved.id, workRef: receipt.workRef, candidate: saved.artifacts[0].version.sha256 }))
+      return
     }
     const claim = await send(1)
     assert.equal(claim.gatewayReceipts?.length ?? 0, 0)
@@ -714,6 +784,14 @@ async function verifyDelivery(t, autoRepair, interrupt = false) {
     assert.equal(assignments[0].id, delivery.initial.assignmentId)
     assert.equal(assignments[0].report?.state, 'ready', JSON.stringify(assignments[0].report))
   }
+  await checkDelivery(t, { f, manager, delivery, sources, errors, request, queued, root, id,
+    trusted, regression, originalTests, autoRepair, interrupt,
+    download: () => readResearchCandidate({ gateway, agent, id, root, workRef }) })
+}
+
+async function checkDelivery(t, { f, manager, delivery, sources, errors, request, queued, root, id,
+  trusted, regression, originalTests, autoRepair, interrupt = false, download }) {
+  const { workRef } = queued.receipt
   let detail
   await until(async () => {
     detail = await delivery.query()
@@ -757,7 +835,7 @@ async function verifyDelivery(t, autoRepair, interrupt = false) {
     assert.equal(error.session, 'worker-' + artifact.ticketId)
     assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
   }
-  const candidate = await readResearchCandidate({ gateway, agent, id, root, workRef })
+  const candidate = await download(artifact)
   assert.equal(candidate.sha256, artifact.version.sha256)
   assert.equal(candidate.content, trusted)
   assert.equal(candidate.sha256, sha(trusted))

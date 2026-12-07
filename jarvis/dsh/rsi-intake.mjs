@@ -31,7 +31,7 @@ export function prepareResearch(root, id, withSource = false, autoRepair = false
   assert.equal(typeof autoRepair, 'boolean')
   assert.ok(!autoRepair || withSource, 'Automatic repair requires verified source access')
   const inputs = researchInputs(root, id, withSource)
-  return { request: researchRequest(inputs, autoRepair ? 'repair' : 'current'), snapshot: inputs.snapshot }
+  return { request: researchRequest(inputs, autoRepair ? 'repair' : 'current'), snapshot: inputs.snapshot, source: inputs.source }
 }
 
 function observationRecord(root, id) {
@@ -61,10 +61,27 @@ export async function developmentSuggestions(root) {
     try {
       const id = currentDevelopment(root, scenario)
       const { request } = prepareResearch(root, id)
-      suggestions.push({ id, text: request.text })
+      const suggestion = { id, text: request.text }
+      if (scenario === 'metrics') {
+        try {
+          const { canVerifyResearchSource } = await import('../../lib/process-runtime.js')
+          if (canVerifyResearchSource(researchInputs(root, id, true).snapshot)) suggestion.sourceAvailable = true
+        } catch { /* Basic investigations do not require a source verifier. */ }
+        if (currentDevelopment(root, scenario) !== id) continue
+      }
+      suggestions.push(suggestion)
     } catch { /* No active, verifiable failure in this scenario. */ }
   }
   return suggestions
+}
+
+export async function developmentPreview(root, id, mode) {
+  assert.ok(mode === 'verify' || mode === 'repair')
+  const { canVerifyResearchSource } = await import('../../lib/process-runtime.js')
+  assert.equal(currentDevelopment(root, 'metrics'), id)
+  const { request, snapshot } = prepareResearch(root, id, true, mode === 'repair')
+  assert.ok(canVerifyResearchSource(snapshot))
+  return { id, mode, text: request.text }
 }
 
 export function currentObservation(root, id, retry) {
@@ -97,7 +114,7 @@ function researchInputs(root, id, withSource) {
     (!target || (item.name === target.name && item.signature === target.signature)))
   assert.ok(repeated && selected.file === file && selected.name === repeated.name &&
     selected.line === repeated.line && selected.signature === repeated.signature)
-  return { id, scenario, file, testHash: record.testHash, repeated, snapshot }
+  return { id, source, scenario, file, testHash: record.testHash, repeated, snapshot }
 }
 
 function researchRequest({ id, scenario, file, testHash, repeated, snapshot }, mode) {

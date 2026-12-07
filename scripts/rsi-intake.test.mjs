@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { commandId } from '../lib/jarvis-gateway.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -212,6 +212,53 @@ test('an unfinished development run hides old findings and a late finish cannot 
   assert.deepEqual((await developmentSuggestions(root)).map(item => item.id), [current])
   assert.equal(JSON.parse(invoke('--recheck', first.id).stdout).status, 'reproduced')
   assert.deepEqual((await developmentSuggestions(root)).map(item => item.id), [current])
+})
+
+test('source preview requires a current reviewed development failure and keeps each authorization separate', async t => {
+  const { root, record: scenario } = fixture(t)
+  const { developmentPreview, developmentSuggestions, prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const unreviewed = development(root)
+  assert.equal((await developmentSuggestions(root))[0].sourceAvailable, undefined)
+  const implementation = 'scripts/rsi-metrics.mjs', suite = 'scripts/rsi-metrics.test.mjs'
+  const before = readFileSync(implementation, 'utf8').replaceAll('\r\n', '\n')
+    .replace('spent > units(maximum)', 'spent >= units(maximum)')
+  writeFileSync(join(root, implementation), before)
+  copyFileSync(suite, join(root, suite))
+  const { id } = development(root)
+  const [basic] = await developmentSuggestions(root)
+  assert.deepEqual(basic, { id, text: prepareResearch(root, id).request.text, sourceAvailable: true })
+  for (const mode of ['verify', 'repair']) {
+    const preview = await developmentPreview(root, id, mode)
+    const expected = prepareResearch(root, id, true, mode === 'repair').request
+    assert.deepEqual(preview, { id, mode, text: expected.text })
+    assert.equal(preview.text.includes('[RSI-AUTO-REPAIR/'), mode === 'repair')
+    assert.ok(!preview.text.includes(before))
+    for (const other of [scenario.id, unreviewed.id]) await assert.rejects(developmentPreview(root, other, mode))
+  }
+  for (const mode of [undefined, true, 'auto', 'verify ']) await assert.rejects(developmentPreview(root, id, mode))
+  const later = development(root)
+  await assert.rejects(developmentPreview(root, id, 'repair'))
+  writeFileSync(join(root, implementation), before + '\n// unreviewed')
+  await assert.rejects(developmentPreview(root, later.id, 'verify'))
+  const outside = development(root)
+  assert.equal((await developmentSuggestions(root))[0].sourceAvailable, undefined)
+  await assert.rejects(developmentPreview(root, outside.id, 'repair'))
+})
+
+test('the live gateway refuses out-of-scope development snapshots and incomplete authorization markers', async t => {
+  const f = await organization(t)
+  const { prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const { id } = development(f.root)
+  const { request } = prepareResearch(f.root, id, true)
+  const variants = [request.text, request.text.split('\n').slice(1).join('\n'),
+    prepareResearch(f.root, id, true, true).request.text, '[RSI-VERIFY/metrics-v1]\n调查问题']
+  for (const [i, text] of variants.entries()) {
+    f.turn('scope-' + i, text)
+    const result = await f.direct({ operation: 'new', request: { quote: text, summary: request.summary } })
+    assert.equal(result.status, 'denied', 'variant ' + i)
+  }
+  assert.deepEqual(f.calls, [])
+  assert.equal(f.gateway.organization.db.prepare('SELECT count(*) AS n FROM research_sources').get().n, 0)
 })
 
 test('a missing or damaged newer run cannot revive an older failure', async t => {

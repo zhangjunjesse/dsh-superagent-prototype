@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JarvisRuntime } from './runtime.mjs';
-import { developmentSuggestions } from './rsi-intake.mjs';
+import { developmentPreview, developmentSuggestions } from './rsi-intake.mjs';
 import { captureConversationModel } from './conversation-model.mjs';
 import { UserError } from '../config.mjs';
 import { SystemControl, SystemControlError } from '../process-runtime/control.mjs';
@@ -21,7 +21,7 @@ export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPe
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
-const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions']);
+const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview']);
 const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'settings.js', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req, limit = 100000) {
@@ -167,13 +167,24 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       }
       if (req.method === 'GET' && path === '/api/health') return json(res, 200, { ready: true, app: 'jarvis', runtime: 'dsh', pid: process.pid });
       if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf, ...(tasks ? { tasksAvailable: true } : {}) });
-      if (path === '/api/rsi/suggestions') {
+      if (path === '/api/rsi/suggestions' || path === '/api/rsi/preview') {
         if (req.method !== 'GET') throw new UserError('研发建议只支持读取', 405);
         const workspace = runtime.config?.workspace;
-        const suggestions = typeof workspace === 'string' && isAbsolute(workspace) &&
-          runtime.config.systemManagement !== false && runtime.allowed('jarvis_work_submit')
-          ? await developmentSuggestions(workspace) : [];
-        return json(res, 200, { suggestions });
+        const available = typeof workspace === 'string' && isAbsolute(workspace) &&
+          runtime.config.systemManagement !== false && runtime.allowed('jarvis_work_submit');
+        if (path === '/api/rsi/suggestions') {
+          return json(res, 200, { suggestions: available ? await developmentSuggestions(workspace) : [] });
+        }
+        if (!available) throw new UserError('当前不能预览研发交办', 403);
+        const params = new URL(req.url, `http://${host}`).searchParams;
+        const id = params.get('id'), mode = params.get('mode');
+        if (params.size !== 2 || !/^[a-f0-9]{64}$/.test(id) || !['verify', 'repair'].includes(mode)) {
+          throw new UserError('研发预览参数不正确', 400);
+        }
+        const preview = await developmentPreview(workspace, id, mode).catch(() => {
+          throw new UserError('研发建议已失效或超出可预览范围，请刷新', 409);
+        });
+        return json(res, 200, preview);
       }
       if (req.method === 'GET' && path === '/api/notifications') {
         const parameters = new URL(req.url, `http://${host}`).searchParams;
