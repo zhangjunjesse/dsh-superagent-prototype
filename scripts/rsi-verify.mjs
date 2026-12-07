@@ -8,6 +8,7 @@ import { applyProposal } from './rsi-package.mjs'
 const sha = data => createHash('sha256').update(data).digest('hex')
 const json = file => JSON.parse(readFileSync(file, 'utf8'))
 function only(items) {
+  assert.ok(Array.isArray(items))
   assert.equal(items.length, 1)
   return items[0]
 }
@@ -49,6 +50,40 @@ function verifyTar(bytes, files) {
   }
   assert.ok(tar.length >= offset + 1024 && tar.subarray(offset).every(byte => byte === 0), 'Invalid tar ending')
   assert.equal(remaining.size, 0, 'Incomplete package archive')
+}
+
+// Reconstruct the static responses of jarvis/dsh/index.mjs without executing evidence.
+// This binds the probe receipt to archived bytes, not to the availability of a live server.
+function verifyHealth(directory, hashes, receipt) {
+  const files = new Map(hashes)
+  function read(name) {
+    assert.ok(files.has(name), 'Missing health asset: ' + name)
+    const data = readFileSync(join(directory, name))
+    assert.equal(sha(data), files.get(name))
+    const text = data.toString('utf8')
+    assert.ok(text.trim())
+    return text
+  }
+  const html = read('jarvis/public/index.html')
+    .replaceAll('href="/', 'href="/jarvis/').replaceAll('src="/', 'src="/jarvis/')
+    .replace('<script src="/jarvis/settings.js">', '<script src="/jarvis/dsh-tools.js"></script>\n<script src="/jarvis/settings.js">')
+  const assets = new Set(['/jarvis/organization.js'])
+  for (const [, ref] of html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)=["']([^"']+)["']/gi)) {
+    const url = new URL(ref, 'http://127.0.0.1/jarvis/')
+    assert.equal(url.origin, 'http://127.0.0.1')
+    assert.match(url.pathname, /^\/jarvis\/[\w.-]+\.(css|js)$/)
+    assets.add(url.pathname + url.search)
+  }
+  for (const file of ['ui.css', 'chat.js', 'dsh-tools.js']) assert.ok(assets.has('/jarvis/' + file))
+  const paths = ['/jarvis/', ...[...assets].sort()]
+  assert.deepEqual(receipt.files, paths)
+  const digest = createHash('sha256')
+  for (const path of paths) {
+    const name = path.split('?')[0].slice('/jarvis/'.length)
+    const data = !name ? html : read(name === 'organization.js' ? 'lib/organization.js' : 'jarvis/public/' + name)
+    digest.update(JSON.stringify([path, Buffer.byteLength(data)])).update(data)
+  }
+  assert.equal(receipt.digest, digest.digest('hex'))
 }
 
 // Replay creates its own ledger inside the extracted candidate. It was never part of the package.
@@ -94,6 +129,11 @@ assert.equal(version.sha256, sha(bytes))
 assert.equal(version.size, bytes.length)
 assert.match(version.bundle, /^[a-f0-9]{64}$/)
 assert.equal(queued.research.receipt.status, 'queued')
+assert.equal(queued.status, 'waiting-for-work')
+assert.equal(queued.apply, false)
+assert.equal(queued.check, false)
+assert.equal(result.apply, true)
+assert.equal(result.check, false)
 assert.ok(['replayed', 'resumed'].includes(receipt.status))
 assert.equal(queued.research.receipt.workRef, receipt.workRef)
 assert.equal(queued.research.receipt.commandId, receipt.commandId)
@@ -136,8 +176,10 @@ for (const error of errors) {
   assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
 }
 
-function verifyRepack(path) {
+function verifyRepack(path, check) {
   const replay = json(join(path, 'result.json'))
+  assert.equal(replay.apply, false)
+  assert.equal(replay.check, check)
   assert.equal(replay.status, 'unchanged')
   assert.deepEqual(replay.before, candidate)
   assert.deepEqual(replay.health, health)
@@ -159,8 +201,7 @@ assert.ok(posix.dirname(recorded).endsWith('/.artifacts/rsi-package'))
 assert.deepEqual(json(join(dir, 'result.json')), result)
 const beforeHashes = verifyTree(join(dir, 'before', 'package'), before)
 assert.equal(archive(join(dir, 'before'), beforeHashes), baseArchive)
-assert.ok(Array.isArray(health.files) && health.files[0] === '/jarvis/')
-assert.match(health.digest, /^[a-f0-9]{64}$/)
+verifyHealth(join(dir, 'before', 'package'), beforeHashes, health)
 assert.ok(!existsSync(join(runs, 'pending-apply.json')), 'Unresolved transaction')
 if (legacy) assert.ok(!Object.hasOwn(result, 'transaction') && !Object.hasOwn(result, 'writtenArchive')
   && !existsSync(join(dir, 'written')), 'Current evidence cannot use legacy mode')
@@ -207,7 +248,7 @@ function applied() {
   assert.equal(posix.dirname(replay), recorded + '/candidate/package/.artifacts/rsi-package')
   const replayDir = join(dir, 'candidate', 'package', '.artifacts', 'rsi-package', runName(replay))
   assert.equal(json(join(replayDir, 'result.json')).dir, result.replay)
-  verifyRepack(replayDir)
+  verifyRepack(replayDir, true)
   const trial = posix.basename(posix.join(recorded, '../../..')).startsWith('rsi-trial-')
   const rebuiltTrial = trial || existsSync(join(root, 'verified.json'))
   if (rebuiltTrial) {
@@ -216,7 +257,7 @@ function applied() {
     })
     const rebuilt = readdirSync(runs).filter(name => name.startsWith('run-'))
       .map(name => join(runs, name)).filter(path => json(join(path, 'result.json')).status === 'unchanged')
-    verifyRepack(only(rebuilt))
+    verifyRepack(only(rebuilt), false)
   }
   return { ...proof, leaks: [before.leaks.length, candidate.leaks.length], archive: candidateArchive,
     replay: true, rebuilt: rebuiltTrial, writtenVerified: !legacy }
@@ -291,27 +332,30 @@ function channel(folder) {
     }
     const call = json(join(folder, turn.nonce + '.json'))
     const { tool, args } = call
+    // Check recorded responses against the worker's strict action contract, never the supplied schema.
+    assert.deepEqual(call, { tool, args })
     calls.push(tool)
     if (tool === 'orchestrator_read') {
       assert.ok([source, assignment].includes(args.resource))
-      assert.equal(args.offset, 0)
-      assert.equal(args.limit, 8000)
+      assert.deepEqual(args, { resource: args.resource, offset: 0, limit: 8000 })
     } else if (tool === 'write') {
       assert.ok(seen.has(source) && seen.has(assignment))
-      assert.equal(args.file_path, artifact.version.path)
+      assert.deepEqual(args, { file_path: artifact.version.path, content: args.content })
+      assert.ok(typeof args.content === 'string' && args.content.length && Buffer.byteLength(args.content) <= 16384)
       assert.ok(++revision <= 3)
       content = args.content
       checked = false
     } else if (tool === 'read') {
       assert.ok(content)
-      assert.equal(args.file_path, artifact.version.path)
+      assert.deepEqual(args, { file_path: artifact.version.path })
     } else {
       assert.equal(tool, 'orchestrator_report')
       assert.ok(checked, 'Latest revision missing successful read-back')
-      assert.equal(args.state, 'ready')
-      assert.ok(args.summary.includes(request.id))
+      const { title } = only(args.artifacts)
+      assert.ok(typeof title === 'string' && title.length > 0 && title.length <= 100)
+      assert.deepEqual(args, { state: 'ready', summary: args.summary, artifacts: [{ path: artifact.version.path, title }] })
+      assert.ok(typeof args.summary === 'string' && args.summary.length <= 500 && args.summary.includes(request.id))
       assert.ok(only(ticket.assignments).report.summary.includes(args.summary))
-      assert.equal(only(args.artifacts).path, artifact.version.path)
       assert.ok(!existsSync(join(folder, (i + 1) + '.json')), 'Extra turn after report')
       return Buffer.from(content)
     }

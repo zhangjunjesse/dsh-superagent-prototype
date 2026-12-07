@@ -21,9 +21,30 @@ function fixture(t, rejected = false, options = {}) {
   const from = '!jarvis/dsh/*.test.mjs'
   const to = (options.overbroad ?? rejected) ? '!jarvis/dsh/**' : '!jarvis/dsh/**/*.test.mjs'
   const original = JSON.stringify({ files: [from] })
+  const assets = {
+    'jarvis/public/index.html': '<link href="/ui.css"><script src="/chat.js"></script><script src="/settings.js"></script>',
+    'jarvis/public/chat.js': 'chat()',
+    'jarvis/public/dsh-tools.js': 'tools()',
+    'lib/organization.js': 'export { mountSuperagentSettings }',
+    'jarvis/public/settings.js': 'settings()',
+    'jarvis/public/ui.css': 'body{margin:0}',
+  }
+  const responses = [
+    ['/jarvis/', '<link href="/jarvis/ui.css"><script src="/jarvis/chat.js"></script><script src="/jarvis/dsh-tools.js"></script>\n<script src="/jarvis/settings.js"></script>'],
+    ['/jarvis/chat.js', assets['jarvis/public/chat.js']],
+    ['/jarvis/dsh-tools.js', assets['jarvis/public/dsh-tools.js']],
+    ['/jarvis/organization.js', assets['lib/organization.js']],
+    ['/jarvis/settings.js', assets['jarvis/public/settings.js']],
+    ['/jarvis/ui.css', assets['jarvis/public/ui.css']],
+  ]
+  const digest = createHash('sha256')
+  for (const [url, data] of responses) digest.update(JSON.stringify([url, Buffer.byteLength(data)])).update(data)
+  const runtime = Object.keys(assets).sort().map(name => [name, sha(assets[name])])
+  for (const [name, data] of Object.entries(assets)) put('package/' + name, data)
   function pack(files, ...paths) {
     put('package/package.json', { files })
-    return execFileSync('tar', ['--format', 'ustar', '-czf', '-', 'package/package.json', ...paths], { cwd: root })
+    return execFileSync('tar', ['--format', 'ustar', '-czf', '-', 'package/package.json',
+      ...Object.keys(assets).map(name => 'package/' + name), ...paths], { cwd: root })
   }
   const leak = 'jarvis/dsh/panel/x.test.mjs'
   put('package/' + leak, 'test')
@@ -32,9 +53,11 @@ function fixture(t, rejected = false, options = {}) {
   const baseArchive = sha(base)
   const candidateArchive = sha(packed)
   const id = sha(JSON.stringify([baseArchive, sha(original)]))
-  const before = { count: 2, leaks: [leak], runtime: sha('[]') }
-  const candidate = { count: 1, leaks: [], runtime: before.runtime }
-  const health = options.noHealth ? undefined : { files: ['/jarvis/'], digest: sha('page') }
+  const before = { count: runtime.length + 2, leaks: [leak], runtime: sha(JSON.stringify(runtime)) }
+  const candidate = { count: runtime.length + 1, leaks: [], runtime: before.runtime }
+  const health = options.noHealth ? undefined : {
+    files: options.files ?? responses.map(([url]) => url), digest: options.digest ?? digest.digest('hex'),
+  }
   const request = { id, leaks: before.leaks, files: [from], text: 'research ' + id }
   const proposal = { id, replacements: [{ from, to }] }
   const reply = JSON.stringify(proposal)
@@ -43,7 +66,7 @@ function fixture(t, rejected = false, options = {}) {
   const artifact = { ...producer, version }
   const evidence = { evidence_ref: 'ev', producer, artifacts: [artifact] }
   const receipt = { workRef: 'work-ref', commandId: 'cmd', status: 'queued' }
-  const queued = { research: { receipt, request }, baseArchive, before, health }
+  const queued = { status: 'waiting-for-work', apply: false, check: false, research: { receipt, request }, baseArchive, before, health }
   const ended = { outcome: 'completed' }
   const owner = { id: 'owner', state: 'ended', report: { state: 'ready', summary: id },
     resultReviews: [{ decision: { kind: 'accept', summary: id }, summary: JSON.stringify(evidence), evidenceRef: 'ev' }] }
@@ -57,7 +80,7 @@ function fixture(t, rejected = false, options = {}) {
   const dir = '.artifacts/rsi-package/run-main'
   const replay = dir + '/candidate/package/.artifacts/rsi-package/run-replay'
   const result = { dir: '/old/rsi-native-example/' + dir, replay: '/old/rsi-native-example/' + replay,
-    status: 'applied', observationId: id, before, candidate, baseArchive, candidateArchive, writtenArchive: candidateArchive,
+    status: 'applied', apply: options.apply ?? true, check: false, observationId: id, before, candidate, baseArchive, candidateArchive, writtenArchive: candidateArchive,
     health, research: { request, receipt: { ...receipt, status: 'replayed' }, artifact, proposal, status: 'completed',
       resultRef: 'ticket/parent/report/owner' } }
   if (options.noWritten) delete result.writtenArchive
@@ -65,8 +88,8 @@ function fixture(t, rejected = false, options = {}) {
     const next = sha(JSON.stringify({ files: [to] }))
     result.transaction = {
       id: 'current', original: sha(original), next,
-      before: sha(JSON.stringify([[leak, sha('test')], ['package.json', sha(original)]])),
-      candidate: sha(JSON.stringify([['package.json', next]])),
+      before: sha(JSON.stringify([[leak, sha('test')], ...runtime, ['package.json', sha(original)]])),
+      candidate: sha(JSON.stringify([...runtime, ['package.json', next]])),
       ...options.transaction,
     }
   }
@@ -80,6 +103,9 @@ function fixture(t, rejected = false, options = {}) {
   put(dir + '/result.json', result)
   put(dir + '/active.json', JSON.stringify(rejected ? 'before' : 'candidate'))
   put(dir + '/before/a.tgz', base)
+  for (const stage of rejected ? ['before'] : ['before', 'candidate', ...options.noWritten ? [] : ['written']]) {
+    for (const [name, data] of Object.entries(assets)) put(dir + '/' + stage + '/package/' + name, data)
+  }
   put(dir + '/before/package/package.json', original)
   put(dir + '/before/package/' + before.leaks[0], 'test')
   const run = (...args) => spawnSync(process.execPath, [cli, 'native-result.json', ...args], { cwd: root, encoding: 'utf8' })
@@ -97,7 +123,8 @@ function fixture(t, rejected = false, options = {}) {
   put(dir + '/candidate/package/package.json', { files: [to] })
   put('package.json', { files: [to] })
   put(replay + '/before/a.tgz', packed)
-  put(replay + '/result.json', { dir: result.replay, status: 'unchanged', before: candidate, health, baseArchive: candidateArchive })
+  put(replay + '/result.json', { dir: result.replay, apply: false, check: options.replayCheck ?? true,
+    status: 'unchanged', before: candidate, health, baseArchive: candidateArchive })
   return { run, put, dir, id, reply }
 }
 
@@ -142,6 +169,20 @@ test('channel verification binds the report to the latest reviewed reply and rej
   const passed = verify()
   assert.equal(passed.status, 0, passed.stderr)
   assert.deepEqual(JSON.parse(passed.stdout).calls, actions.map(call => call.tool))
+  for (const [index, mutate] of [
+    [6, a => { delete a.args.artifacts[0].title }],
+    [6, a => { a.args.artifacts[0].title = 'x'.repeat(101) }],
+    [6, a => { a.args.artifacts[0].extra = true }],
+    [2, a => { a.args.unknown = true }],
+    [3, a => { a.extra = true }],
+  ]) {
+    const call = structuredClone(actions[index])
+    mutate(call)
+    const path = 'channel/' + turns[index].nonce + '.json'
+    put(path, call)
+    assert.equal(verify().status, 1, String(mutate))
+    put(path, actions[index])
+  }
   put('channel/5.json', { ...turns[4], review: { ...turns[4].review, status: 'eligible' } })
   assert.equal(verify().status, 1)
   put('channel/5.json', turns[4])
@@ -177,8 +218,12 @@ for (const [label, options] of [
   ['a duplicated tar entry', { extra: ['package/package.json'] }],
   ['a forged transaction snapshot', { transaction: { candidate: sha('different') } }],
   ['missing health evidence across every receipt', { noHealth: true }],
+  ['an incomplete health asset list across every receipt', { files: ['/jarvis/'] }],
+  ['a consistent health digest unrelated to package bytes', { digest: sha('other') }],
   ['an overbroad applied proposal', { overbroad: true }],
   ['missing write-back evidence', { noWritten: true }],
+  ['an applied result in observation mode', { apply: false }],
+  ['a replay without check mode', { replayCheck: false }],
 ]) {
   test('verifier rejects ' + label, t => {
     const { run } = fixture(t, false, options)
