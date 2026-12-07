@@ -77,8 +77,8 @@ function observe(t, regression) {
   return { root, id: record.id }
 }
 
-async function until(predicate, message) {
-  const deadline = Date.now() + 10000
+async function until(predicate, message, timeout = 10000) {
+  const deadline = Date.now() + timeout
   while (!(await predicate())) {
     assert.ok(Date.now() < deadline, message)
     await delay(100)
@@ -183,6 +183,8 @@ function routeAndRead(f, sources, delivery, chat) {
     const step = steps.get(key) ?? 0
     steps.set(key, step + 1)
     const last = messages.findLast(message => message.role === 'tool')
+    if (has('orchestrator_report')) assert.equal(has('research_propose_candidate'), delivery?.drafting === true,
+      'Native proposal tool must match the original draft authorization')
     if (delivery && has('orchestrator_report') && last?.isError) return yield* delivery.repair(last, step)
     assert.notEqual(last?.isError, true, textOf(last))
     if (has('delegation_prepare')) {
@@ -217,13 +219,15 @@ function routeAndRead(f, sources, delivery, chat) {
 
 // Only login and model choices are controlled. The page sends the actual chat
 // request and the installed agent loop supplies the user event and tool call.
-for (const mode of ['investigate', 'verify', 'repair']) test(mode === 'investigate'
+for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === 'investigate'
   ? 'chat submits a discovered failure through a native user turn and retains the original receipt on repeat'
   : 'chat source delivery through explicit ' + mode + ' preview and native development',
-  { timeout: 38000 }, async t => {
+  { timeout: mode === 'draft' ? 55000 : 38000 }, async t => {
     const withSource = mode !== 'investigate', autoRepair = mode === 'repair'
     const trusted = readFileSync(implementation, 'utf8').replaceAll('\r\n', '\n')
-    const regression = trusted.replace('spent > units(maximum)', 'spent >= units(maximum)')
+    // Reverse the operands for draft mode so restoring the checkout bytes cannot satisfy this case.
+    const regression = trusted.replace('spent > units(maximum)',
+      mode === 'draft' ? 'units(maximum) <= spent' : 'spent >= units(maximum)')
     const originalTests = readFileSync(suite, 'utf8')
     const { root } = observationWorkspace(t, withSource ? regression : undefined)
     runDevelopment(root)
@@ -234,7 +238,12 @@ for (const mode of ['investigate', 'verify', 'repair']) test(mode === 'investiga
     assert.equal(record.source, 'development')
     assert.equal(record.status, 'reproduced')
     assert.equal(record.attempts.length, 2)
-    const { request, snapshot } = prepareResearch(root, record.id, withSource, autoRepair)
+    if (mode === 'draft') {
+      assert.deepEqual(record.attempts.map(a => [a.counts.tests, a.counts.passed, a.counts.failed]), [[10, 8, 2], [10, 8, 2]])
+      t.diagnostic(JSON.stringify({ observed: record.attempts.map(a => a.counts), input: sha(regression) }))
+    }
+    const { request, snapshot } = prepareResearch(root, record.id, withSource, mode === 'draft' ? mode : autoRepair)
+    assert.equal(request.text.includes('[RSI-DRAFT/metrics-v1]'), mode === 'draft')
     const { f, manager, sources, ids, delivery } = await nativeTeam(t, withSource ? request : undefined)
     const errors = []
     f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
@@ -287,7 +296,7 @@ for (const mode of ['investigate', 'verify', 'repair']) test(mode === 'investiga
     const { suggestions } = await api('/api/rsi/suggestions')
     assert.equal(suggestions.length, 1)
     assert.equal(suggestions[0].id, record.id)
-    assert.doesNotMatch(suggestions[0].text, /RSI-SOURCE|RSI-AUTO-REPAIR/)
+    assert.doesNotMatch(suggestions[0].text, /RSI-SOURCE|RSI-AUTO-REPAIR|RSI-DRAFT/)
     if (withSource) assert.equal(suggestions[0].sourceAvailable, true)
     const preview = '[data-rsi-preview="' + mode + '"]'
     const fill = '[data-rsi-fill="' + mode + '"]'
@@ -419,7 +428,7 @@ for (const mode of ['investigate', 'verify', 'repair']) test(mode === 'investiga
       assert.equal(saved.user, request.text)
       assert.deepEqual(saved.gatewayReceipts, [receipt])
       assert.equal(saved.artifacts.length, 1)
-      assert.equal(saved.artifacts[0].version.sha256, sha(trusted))
+      assert.equal(saved.artifacts[0].version.sha256, delivery.reviewVerification.candidateDigest)
       assert.deepEqual(browserErrors, [])
       t.diagnostic(JSON.stringify({ controlled: true, browser: browser?.version() ?? 'JSDOM', mode,
         observation: record.id, user: saved.id, workRef: receipt.workRef, candidate: saved.artifacts[0].version.sha256 }))
@@ -581,12 +590,13 @@ test('controlled worker refuses stale, inconsistent or ambiguous proposals befor
 function controlledDelivery(request, manager) {
   const path = 'rsi-metrics.mjs'
   const automatic = request.text.includes('[RSI-AUTO-REPAIR/metrics-v1]')
+  const drafting = request.text.includes('[RSI-DRAFT/metrics-v1]')
   let candidate, verified
   return {
-    request,
+    request, drafting,
     async *repair(last, step) {
       const feedback = textOf(last)
-      if (automatic) {
+      if (automatic || drafting) {
         this.failedReport = feedback
         return yield* reply('初稿已拒收，停止。')
       }
@@ -627,6 +637,31 @@ function controlledDelivery(request, manager) {
       if (step === 1) return yield* reply('orchestrator_read', {
         resource: card.trigger.delegation.assignment.read, offset: 0, limit: 8000,
       })
+      if (drafting) {
+        if (step === 2) return yield* reply('research_propose_candidate', {})
+        if (step === 3) {
+          const proposal = JSON.parse(output)
+          assert.equal(proposal.status, 'proposed')
+          assert.ok(request.text.includes('[RSI-SOURCE/' + proposal.sourceDigest + ']'))
+          candidate = proposal.content
+          verified = sha(candidate)
+          assert.equal(verified, proposal.candidateDigest)
+          const [child, detail] = await Promise.all([manager.state('development'), this.query()])
+          const [ticket] = child.tickets
+          assert.equal(existsSync(join(ticket.execution.directory, path)), false, 'Proposal wrote a file')
+          assert.equal(ticket.ended, undefined)
+          assert.equal(ticket.assignments[0].report, undefined)
+          assert.deepEqual(detail.artifacts, [])
+          return yield* reply('write', { file_path: path, content: candidate })
+        }
+        if (step === 4) return yield* reply('read', { file_path: path })
+        if (step !== 5) return yield* reply('候选已提交。')
+        assert.equal(readLines(output), candidate)
+        return yield* reply('orchestrator_report', {
+          state: 'ready', summary: '产品初稿，待独立复验 ' + request.id,
+          artifacts: [{ path, title: '指标限额判断候选' }],
+        })
+      }
       if (step === 2) return yield* reply('read', { file_path: 'rsi-source/' + implementation })
       if (step === 3) {
         const source = readLines(output)
@@ -735,6 +770,38 @@ async function automaticEvidence(f, manager, delivery, interrupt) {
   return { rejected: { ...initial, at: rejectedAt, feedback: reason, unregistered }, proposal, nativeCalls }
 }
 
+async function draftEvidence(f, artifact, verification) {
+  const session = 'worker-' + artifact.ticketId
+  const { events } = await f.ctx.sessionController.inspect(session)
+  const calls = events.filter(e => e.type === 'tool/call')
+  assert.deepEqual(calls.map(call => call.data.name),
+    ['orchestrator_read', 'orchestrator_read', 'research_propose_candidate', 'write', 'read', 'orchestrator_report'])
+  const nativeCalls = calls.map(({ data }) => {
+    const results = events.filter(e => e.type === 'tool/result' && e.data.message.toolCallId === data.callId)
+    assert.equal(results.length, 1)
+    const { message } = results[0].data
+    assert.notEqual(message.isError, true, textOf(message))
+    return { session, name: data.name, callId: data.callId, turn: data.turn, step: data.step,
+      args: JSON.parse(data.arguments), result: textOf(message) }
+  })
+  const [, , propose, write, read, report] = nativeCalls
+  assert.deepEqual(propose.args, {})
+  const { content, ...proposal } = JSON.parse(propose.result)
+  assert.equal(proposal.status, 'proposed')
+  assert.equal(proposal.sourceDigest, verification.sourceDigest)
+  assert.equal(proposal.candidateDigest, sha(content))
+  assert.equal(proposal.candidateDigest, artifact.version.sha256)
+  assert.deepEqual(write.args, { file_path: artifact.version.path, content })
+  assert.deepEqual(read.args, { file_path: artifact.version.path })
+  assert.equal(readLines(read.result), content)
+  assert.equal(report.args.state, 'ready')
+  assert.deepEqual(report.args.artifacts.map(a => a.path), [artifact.version.path])
+  const reported = JSON.parse(report.result)
+  assert.equal(reported.reported, true)
+  assert.deepEqual(reported.researchVerification, verification)
+  return { proposal, nativeCalls }
+}
+
 async function verifyDelivery(t, autoRepair, interrupt = false) {
   assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
   const { intakeObservation, readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
@@ -799,25 +866,29 @@ async function checkDelivery(t, { f, manager, delivery, sources, errors, request
     assert.equal(detail.workRef, workRef)
     for (const error of errors.slice(interrupt ? 1 : 0)) assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
     return detail.status === 'completed'
-  }, 'Snapshot work did not complete')
+  }, 'Snapshot work did not complete', delivery.drafting ? 30000 : undefined)
   await Promise.all([...f.ctx.agents.list()].map(agent => agent.whenIdle()))
   t.diagnostic(JSON.stringify({ controlled: true, id, detail, errors }))
   assert.equal(detail.originalRequest, request.text)
   assert.equal(detail.artifacts.length, 1)
   const [artifact] = detail.artifacts
-  const { rejected, proposal, nativeCalls } = autoRepair ? await automaticEvidence(f, manager, delivery, interrupt) : delivery
-  assert.ok(rejected, 'Work completed without rejecting the failing candidate ' + artifact.version.sha256)
-  assert.equal(rejected.workRef, workRef)
-  assert.equal(rejected.sha256, sha(regression.replace('spent >= units(maximum)', 'spent < units(maximum)')))
-  assert.notEqual(artifact.version.sha256, rejected.sha256)
-  assert.equal(proposal.baseDigest, rejected.sha256)
-  assert.equal(proposal.candidateDigest, artifact.version.sha256)
-  assert.equal(artifact.ticketId, rejected.ticketId)
-  assert.equal(artifact.assignmentId, rejected.assignmentId)
+  const evidence = delivery.drafting ? await draftEvidence(f, artifact, delivery.reviewVerification)
+    : autoRepair ? await automaticEvidence(f, manager, delivery, interrupt) : delivery
+  const { rejected, proposal, nativeCalls } = evidence
+  if (!delivery.drafting) {
+    assert.ok(rejected, 'Work completed without rejecting the failing candidate ' + artifact.version.sha256)
+    assert.equal(rejected.workRef, workRef)
+    assert.equal(rejected.sha256, sha(regression.replace('spent >= units(maximum)', 'spent < units(maximum)')))
+    assert.notEqual(artifact.version.sha256, rejected.sha256)
+    assert.equal(proposal.baseDigest, rejected.sha256)
+    assert.equal(proposal.candidateDigest, artifact.version.sha256)
+    assert.equal(artifact.ticketId, rejected.ticketId)
+    assert.equal(artifact.assignmentId, rejected.assignmentId)
+  }
   const parent = await manager.state('root')
   const child = await manager.state('development')
   assert.equal(parent.tickets.length, 1)
-  assert.equal(parent.tickets[0].id, rejected.parentId)
+  if (rejected) assert.equal(parent.tickets[0].id, rejected.parentId)
   assert.equal(parent.tickets[0].origin.triggerId, 'jarvis:' + queued.receipt.commandId)
   assert.equal(parent.tickets[0].ended?.outcome, 'completed')
   assert.equal(child.tickets.length, 1)
@@ -837,8 +908,16 @@ async function checkDelivery(t, { f, manager, delivery, sources, errors, request
   }
   const candidate = await download(artifact)
   assert.equal(candidate.sha256, artifact.version.sha256)
-  assert.equal(candidate.content, trusted)
-  assert.equal(candidate.sha256, sha(trusted))
+  if (delivery.drafting) {
+    const comparison = /units\(maximum\) (?:<=?|>=?|===|!==) spent/g
+    assert.equal([...candidate.content.matchAll(comparison)].length, 1)
+    assert.equal(candidate.content.replace(comparison, '<comparison>'), regression.replace(comparison, '<comparison>'))
+    assert.notEqual(candidate.sha256, sha(regression))
+    assert.notEqual(candidate.sha256, sha(trusted))
+  } else {
+    assert.equal(candidate.content, trusted)
+    assert.equal(candidate.sha256, sha(trusted))
+  }
   assert.equal(readFileSync(join(child.tickets[0].execution.directory, artifact.version.path), 'utf8'), candidate.content)
   assert.equal(child.tickets[0].assignments.length, 1)
   const [assignment] = child.tickets[0].assignments
@@ -860,7 +939,7 @@ async function checkDelivery(t, { f, manager, delivery, sources, errors, request
   assert.equal(verification.candidateDigest, candidate.sha256)
   assert.equal(verification.testDigest, sha(originalTests))
   assert.equal(verification.tests, 10)
-  const times = { rejected: rejected.at, started: verification.started, finished: verification.finished,
+  const times = { ...(rejected && { rejected: rejected.at }), started: verification.started, finished: verification.finished,
     ready: assignment.report.at, childEnded: child.tickets[0].ended.at, parentEnded: parent.tickets[0].ended.at }
   const sequence = Object.values(times).map(value => Date.parse(value))
   assert.ok(sequence.every((time, i) => Number.isFinite(time) && (!i || time >= sequence[i - 1])), JSON.stringify(times))
@@ -868,7 +947,8 @@ async function checkDelivery(t, { f, manager, delivery, sources, errors, request
   t.diagnostic(JSON.stringify({ rejected, verification, times }))
 
   mkdirSync('.artifacts', { recursive: true })
-  const clean = mkdtempSync(join('.artifacts', autoRepair ? 'rsi-auto-candidate-' : 'rsi-candidate-'))
+  const clean = mkdtempSync(join('.artifacts', delivery.drafting ? 'rsi-draft-candidate-'
+    : autoRepair ? 'rsi-auto-candidate-' : 'rsi-candidate-'))
   t.diagnostic(clean)
   writeFileSync(join(clean, 'delivery.json'), JSON.stringify({ controlled: true, id, request, receipt: queued.receipt,
     detail, errors, sources, rejected, proposal, nativeCalls, verification, reviewVerification: delivery.reviewVerification, times, candidate }, null, 2))
@@ -891,6 +971,7 @@ async function checkDelivery(t, { f, manager, delivery, sources, errors, request
   assert.equal(after.attempts.length, 1)
   assert.ok(Date.parse(after.attempts[0].started) >= Date.parse(times.parentEnded))
   assert.equal(after.attempts[0].counts.passed, after.inventory.length)
+  if (delivery.drafting) assert.deepEqual([after.attempts[0].counts.tests, after.attempts[0].counts.failed], [10, 0])
   t.diagnostic(JSON.stringify({ candidate: candidate.sha256, tests: after.testHash, after: after.attempts[0].counts }))
   assert.equal(readFileSync(join(root, implementation), 'utf8'), regression)
   assert.equal(readFileSync(join(root, suite), 'utf8'), originalTests)

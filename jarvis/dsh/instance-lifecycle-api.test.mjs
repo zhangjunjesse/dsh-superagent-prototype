@@ -170,12 +170,13 @@ test('RSI preview reads only the explicitly selected scope without submitting wo
   const basic = prepareResearch(workspace, id).request.text;
   assert.doesNotMatch(basic, /RSI-SOURCE|RSI-VERIFY|RSI-AUTO-REPAIR/);
   assert.deepEqual(await (await f.request('/rsi/suggestions')).json(), { suggestions: [{ id, text: basic, sourceAvailable: true }] });
-  for (const mode of ['verify', 'repair']) {
+  for (const mode of ['verify', 'repair', 'draft']) {
     const response = await f.request(path + '&mode=' + mode);
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     const preview = await response.json();
-    assert.deepEqual(preview, { id, mode, text: prepareResearch(workspace, id, true, mode === 'repair').request.text });
+    assert.deepEqual(preview, { id, mode, text: prepareResearch(workspace, id, true, mode).request.text });
+    assert.equal(preview.text.includes('[RSI-DRAFT/metrics-v1]'), mode === 'draft');
     assert.equal(preview.text.includes('[RSI-AUTO-REPAIR/'), mode === 'repair');
     assert.doesNotMatch(preview.text, /spent >= units/);
   }

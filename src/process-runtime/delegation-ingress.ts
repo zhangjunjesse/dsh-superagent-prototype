@@ -182,6 +182,14 @@ export class InboundDelegations {
     const source = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source
     return !!source && source.text === source.origin?.originalMessage && hasAutoRepairGrant(source.text)
   }
+  researchDraftAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const source = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source
+    if (!source || source.text !== source.origin?.originalMessage || !this.researchVerificationAuthorized(ticket)) return false
+    const markers = source.text.split(/\r?\n/).filter(line => line.startsWith('[RSI-DRAFT/'))
+    return markers.length === 1 && markers[0] === '[RSI-DRAFT/metrics-v1]'
+  }
   /** Version grants are inherited only from this ticket's verified original machine binding. */
   handoff(ticket: Ticket) {
     if (ticket.mandate.basis.via !== 'delegation') return []

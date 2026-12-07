@@ -73,6 +73,7 @@ export interface RuntimeOptions {
   workerSkills?(ticket: Ticket): readonly string[]
   parentRepository?: ExecutorToolsHost['parentRepository']
   githubDraft?: ExecutorToolsHost['githubDraft']
+  researchTools?: ExecutorToolsHost['researchTools']
   engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry'>
   /** Freezes launches/continuations for an exact forced-stop confirmation; replies remain available. */
   executionHeld?(): boolean
@@ -244,7 +245,7 @@ export class Runtime extends Service implements SourceHost {
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
-        parentRepository: options.parentRepository, githubDraft: options.githubDraft,
+        parentRepository: options.parentRepository, githubDraft: options.githubDraft, researchTools: options.researchTools,
         prepareTarget: options.routing?.prepare, selectTarget: options.routing?.select, prepareReview: options.routing?.prepareReview,
         prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
         waitForDepartment: options.waitForDepartment,

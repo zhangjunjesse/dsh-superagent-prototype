@@ -127,6 +127,7 @@ function sourcePreview(mode) {
     '[RSI-SOURCE/' + 'b'.repeat(64) + ']',
     '[RSI-VERIFY/metrics-v1]',
     '授权在本地临时目录用原测试复验候选。仅限已审查的度量模块与测试版本，候选只可调整累计值和限额的比较表达式。其他代码禁止执行。验收通过前不得结单。',
+    ...(mode === 'draft' ? ['[RSI-DRAFT/metrics-v1]', '授权首任研发执行者用原测试复现问题，逐一试验此比较表达式的六种运算。只有一种结果通过全部原测试时才生成初稿，仍需在原工单写入并上报复验。'] : []),
     ...(mode === 'repair' ? [
       '[RSI-AUTO-REPAIR/metrics-v1]',
       '仅当首任指派首次交付被拒收、仍具备 read 和 write 权限且有唯一修订建议时，授权在原工单目录自动替换被拒收的 rsi-metrics.mjs，按原测试重验并在原指派上报。最多自动返修一次，累计三次失败仍须停止。禁止修改源库。',
@@ -139,7 +140,7 @@ function sourcePreview(mode) {
   ].join('\n') };
 }
 const reviewedBackend = () => ({ state: stateFor(), readSuggestions: () => ({ suggestions: [reviewed] }), preview: sourcePreview });
-for (const mode of ['verify', 'repair']) test('source preview requires explicit selection, fill and send for ' + mode, async t => {
+for (const mode of ['verify', 'repair', 'draft']) test('source preview requires explicit selection, fill and send for ' + mode, async t => {
   const backend = reviewedBackend();
   backend.respond = payload => {
     const turn = persisted(payload, { status: 'complete', assistant: '收到' });
@@ -175,11 +176,11 @@ test('source preview rejects false availability, wrong mode, changed terms and i
   const backend = reviewedBackend();
   backend.readSuggestions = () => ({ suggestions: [false, 'true', 1, null, true].map(sourceAvailable => ({ ...reviewed, sourceAvailable })) });
   const ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
-  assert.equal(panel.querySelectorAll('[data-rsi-preview]').length, 2);
+  assert.equal(panel.querySelectorAll('[data-rsi-preview]').length, 3);
   const valid = sourcePreview('verify');
   for (const response of [
     null, { ...valid, id: 'f'.repeat(64) }, { ...valid, mode: 'repair' },
-    { ...valid, text: sourcePreview('repair').text },
+    { ...valid, text: sourcePreview('repair').text }, { ...valid, text: sourcePreview('draft').text },
     ...[
       ['[RSI-SOURCE/', '[RSI-SOURCE/x'], ['[RSI-VERIFY/metrics-v1]', ''],
       ['[RSI-VERIFY/metrics-v1]', '[RSI-VERIFY/metrics-v1]\n[RSI-VERIFY/metrics-v1]'],
@@ -261,7 +262,7 @@ test('source previews never answer a task, cross sessions or replace user edits'
   assert.equal(ui.calls.length, 0);
 });
 
-for (const mode of ['verify', 'repair']) test('source preview draft survives a fresh matching suggestion only while still eligible for ' + mode, async t => {
+for (const mode of ['verify', 'repair', 'draft']) test('source preview draft survives a fresh matching suggestion only while still eligible for ' + mode, async t => {
   const backend = reviewedBackend(), ui = await open(t, { backend });
   const panel = ui.byId('rsi-suggestions');
   panel.querySelector('[data-rsi-preview="' + mode + '"]').click(); await delay(0);

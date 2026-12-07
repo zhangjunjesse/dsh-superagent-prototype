@@ -59,6 +59,8 @@ export interface NativeSourceContext {
 }
 
 export interface SessionNativePort {
+  /** Attest that the original live native Worker can still read and write during a draft search. */
+  assertResearchDraftAccess?(sessionId: string, assignmentId: string, signal: AbortSignal): Promise<void>;
   /** Installation is scoped to one durable instance binding and is released on owner shutdown. */
   install(callbacks: NativeSessionCallbacks): () => void;
   /** New/rebound Agents publish their actual restored snapshot through the ordered event journal;

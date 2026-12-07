@@ -27,11 +27,13 @@ function validateAttempt(attempt, record, inputs) {
   for (const field of ['skipped', 'cancelled', 'todo', 'suites']) assert.equal(counts[field], 0)
 }
 
-export function prepareResearch(root, id, withSource = false, autoRepair = false) {
-  assert.equal(typeof autoRepair, 'boolean')
-  assert.ok(!autoRepair || withSource, 'Automatic repair requires verified source access')
+export function prepareResearch(root, id, withSource = false, scope = false) {
+  // Older callers use a boolean for the optional repair grant.
+  const mode = typeof scope === 'boolean' ? (scope ? 'repair' : 'verify') : scope
+  assert.ok(['verify', 'repair', 'draft'].includes(mode))
+  assert.ok(mode === 'verify' || withSource, 'Draft and repair require verified source access')
   const inputs = researchInputs(root, id, withSource)
-  return { request: researchRequest(inputs, autoRepair ? 'repair' : 'current'), snapshot: inputs.snapshot, source: inputs.source }
+  return { request: researchRequest(inputs, mode), snapshot: inputs.snapshot, source: inputs.source }
 }
 
 function observationRecord(root, id) {
@@ -76,10 +78,10 @@ export async function developmentSuggestions(root) {
 }
 
 export async function developmentPreview(root, id, mode) {
-  assert.ok(mode === 'verify' || mode === 'repair')
+  assert.ok(['verify', 'repair', 'draft'].includes(mode))
   const { canVerifyResearchSource } = await import('../../lib/process-runtime.js')
   assert.equal(currentDevelopment(root, 'metrics'), id)
-  const { request, snapshot } = prepareResearch(root, id, true, mode === 'repair')
+  const { request, snapshot } = prepareResearch(root, id, true, mode)
   assert.ok(canVerifyResearchSource(snapshot))
   return { id, mode, text: request.text }
 }
@@ -90,7 +92,7 @@ export function currentObservation(root, id, retry) {
     if (record.source !== 'development') return true
     const latest = currentDevelopment(root, record.scenario)
     if (latest === id) return true
-    return !!retry && prepareResearch(root, latest, retry.withSource, retry.autoRepair).request.issue === retry.issue
+    return !!retry && prepareResearch(root, latest, retry.withSource, retry.mode ?? retry.autoRepair).request.issue === retry.issue
   } catch { return false }
 }
 
@@ -123,7 +125,7 @@ function researchRequest({ id, scenario, file, testHash, repeated, snapshot }, m
   // Do not forward test names, assertion text or any other free-form evidence to the organization.
   const issue = sha(JSON.stringify([file, testHash, repeated.line, repeated.column, repeated.signature,
     ...(snapshot ? [snapshot.digest] : []), ...(snapshot && verify ? ['metrics-v1'] : []),
-    ...(autoRepair ? ['auto-repair/metrics-v1'] : [])]))
+    ...(autoRepair ? ['auto-repair/metrics-v1'] : []), ...(mode === 'draft' ? ['draft/metrics-v1'] : [])]))
   const text = [
     observationPrefix + id + ']',
     ...(snapshot ? [
@@ -132,6 +134,8 @@ function researchRequest({ id, scenario, file, testHash, repeated, snapshot }, m
         '[RSI-VERIFY/metrics-v1]',
         '授权在本地临时目录用原测试复验候选。仅限已审查的度量模块与测试版本，候选只可调整累计值和限额的比较表达式。其他代码禁止执行。验收通过前不得结单。',
       ] : []),
+      ...(mode === 'draft' ? ['[RSI-DRAFT/metrics-v1]',
+        '授权首任研发执行者用原测试复现问题，逐一试验此比较表达式的六种运算。只有一种结果通过全部原测试时才生成初稿，仍需在原工单写入并上报复验。'] : []),
       ...(autoRepair ? [
         '[RSI-AUTO-REPAIR/metrics-v1]',
         '仅当首任指派首次交付被拒收、仍具备 read 和 write 权限且有唯一修订建议时，授权在原工单目录自动替换被拒收的 rsi-metrics.mjs，按原测试重验并在原指派上报。最多自动返修一次，累计三次失败仍须停止。禁止修改源库。'
@@ -147,8 +151,9 @@ function researchRequest({ id, scenario, file, testHash, repeated, snapshot }, m
   return { id, issue, text, summary: researchSummary }
 }
 
-export async function intakeObservation({ root, id, gateway, agent, withSource = false, autoRepair = false }) {
-  const { request } = prepareResearch(root, id, withSource, autoRepair)
+export async function intakeObservation({ root, id, gateway, agent, withSource = false, autoRepair = false, mode }) {
+  assert.ok(mode === undefined || !autoRepair)
+  const { request } = prepareResearch(root, id, withSource, mode ?? autoRepair)
   if (!gateway && !agent) return { status: 'awaiting-authorization', request }
   const origin = gateway.origin(agent)
   assert.ok(origin?.text === request.text && !origin.selectedWorkRef && !origin.selectedQuestionId,
@@ -168,7 +173,7 @@ export async function readResearchCandidate({ root, id, workRef, gateway, agent 
   const inputs = researchInputs(root, id, true)
   const { snapshot } = inputs
   const latest = researchRequest(inputs, 'current')
-  const candidates = [latest, researchRequest(inputs, 'repair'), researchRequest(inputs, 'legacy')]
+  const candidates = [latest, researchRequest(inputs, 'repair'), researchRequest(inputs, 'draft'), researchRequest(inputs, 'legacy')]
   function authorize(bound) {
     runtime.assertLease(lease)
     const origin = gateway.origin(agent)

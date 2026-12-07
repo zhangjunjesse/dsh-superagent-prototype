@@ -12,6 +12,7 @@ export class NativeTransport {
     this.wire = new NativeWire(peer, 'native.owner', 'native.host', (method, input, signal) => this.callback(method, input, signal));
     const call = (method, input, signal) => this.wire.call(method, input, signal);
     this.sessions = {
+      assertResearchDraftAccess: (sessionId, assignmentId, signal) => call('assertResearchDraftAccess', { sessionId, assignmentId }, signal),
       install: callbacks => {
         if (this.managementOnly || this.callbacks) throw new Error('Native Session callbacks cannot be installed');
         this.callbacks = callbacks;

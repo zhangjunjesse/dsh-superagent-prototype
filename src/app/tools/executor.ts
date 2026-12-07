@@ -23,6 +23,7 @@ export interface ExecutorToolsHost {
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
   readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
+  researchTools?(ticket: Ticket): Tool[]
   prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean, nativeFileAssignment?: string, summary?: string):
     { blocked: string } | ResearchReceipt | undefined
   reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt): string
@@ -52,6 +53,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   return [
     ...(host.parentRepository?.tools(ticket) ?? []),
     ...(host.githubDraft?.tools(ticket) ?? []),
+    ...(host.researchTools?.(ticket) ?? []),
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
       true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
     tool({

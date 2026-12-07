@@ -178,7 +178,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (!available) throw new UserError('当前不能预览研发交办', 403);
         const params = new URL(req.url, `http://${host}`).searchParams;
         const id = params.get('id'), mode = params.get('mode');
-        if (params.size !== 2 || !/^[a-f0-9]{64}$/.test(id) || !['verify', 'repair'].includes(mode)) {
+        if (params.size !== 2 || !/^[a-f0-9]{64}$/.test(id) || !['verify', 'repair', 'draft'].includes(mode)) {
           throw new UserError('研发预览参数不正确', 400);
         }
         const preview = await developmentPreview(workspace, id, mode).catch(() => {

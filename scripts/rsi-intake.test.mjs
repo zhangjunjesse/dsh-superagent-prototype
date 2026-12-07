@@ -227,9 +227,12 @@ test('source preview requires a current reviewed development failure and keeps e
   const { id } = development(root)
   const [basic] = await developmentSuggestions(root)
   assert.deepEqual(basic, { id, text: prepareResearch(root, id).request.text, sourceAvailable: true })
-  for (const mode of ['verify', 'repair']) {
+  const issues = new Set()
+  for (const mode of ['verify', 'repair', 'draft']) {
     const preview = await developmentPreview(root, id, mode)
-    const expected = prepareResearch(root, id, true, mode === 'repair').request
+    const expected = prepareResearch(root, id, true, mode).request
+    issues.add(expected.issue)
+    assert.equal(preview.text.includes('[RSI-DRAFT/metrics-v1]'), mode === 'draft')
     assert.deepEqual(preview, { id, mode, text: expected.text })
     assert.equal(preview.text.includes('[RSI-AUTO-REPAIR/'), mode === 'repair')
     assert.ok(!preview.text.includes(before))
@@ -237,6 +240,7 @@ test('source preview requires a current reviewed development failure and keeps e
   }
   for (const mode of [undefined, true, 'auto', 'verify ']) await assert.rejects(developmentPreview(root, id, mode))
   const later = development(root)
+  assert.equal(issues.size, 3)
   await assert.rejects(developmentPreview(root, id, 'repair'))
   writeFileSync(join(root, implementation), before + '\n// unreviewed')
   await assert.rejects(developmentPreview(root, later.id, 'verify'))
@@ -251,7 +255,8 @@ test('the live gateway refuses out-of-scope development snapshots and incomplete
   const { id } = development(f.root)
   const { request } = prepareResearch(f.root, id, true)
   const variants = [request.text, request.text.split('\n').slice(1).join('\n'),
-    prepareResearch(f.root, id, true, true).request.text, '[RSI-VERIFY/metrics-v1]\n调查问题']
+    prepareResearch(f.root, id, true, true).request.text, '[RSI-VERIFY/metrics-v1]\n调查问题',
+    prepareResearch(f.root, id, true, 'draft').request.text, '[RSI-DRAFT/metrics-v1]\n调查问题']
   for (const [i, text] of variants.entries()) {
     f.turn('scope-' + i, text)
     const result = await f.direct({ operation: 'new', request: { quote: text, summary: request.summary } })

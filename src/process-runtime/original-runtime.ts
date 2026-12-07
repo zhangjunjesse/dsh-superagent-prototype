@@ -6,6 +6,7 @@ import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 
 import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { Runtime } from '../app/runtime.ts'
+import { tool } from '../app/tools/tool.ts'
 import { latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { RuntimeNativePorts } from '../app/runtime-ports.ts'
 import type { Machine } from '../deployment.ts'
@@ -27,6 +28,7 @@ import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
 import { researchReceipts, verifyAppliedRepair, type ResearchReceipt, type ResearchRejection } from './research-receipt.ts'
 import { verifyResearchCandidate, type ResearchRepair } from './research-verification.ts'
+import { ResearchDraftSearches } from './research-draft-worker.ts'
 import { TaskFiles, type ArtifactInput } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
@@ -124,6 +126,7 @@ export class OriginalProcess {
   private readyTargets = new Set<string>()
   private catalogRefresh?: Promise<void>
   private readonly localCleanup = new Map<string, { context: string; settled: boolean; work: Promise<boolean> }>()
+  private readonly researchDrafts: ResearchDraftSearches
 
   /** Settle a catalog read admitted before the host fenced the graph. */
   async freezeTopology(operationId: string): Promise<void> {
@@ -144,6 +147,7 @@ export class OriginalProcess {
   }
 
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: PreparationHost) {
+    this.researchDrafts = new ResearchDraftSearches(config.maxWorkers)
     if (!options?.native) throw new Error('The original complete task runtime requires its shared DSH native ports')
     const directory = realpathSync.native(config.stateDir), workspace = realpathSync.native(config.workspace)
     const marker = join(directory, 'process-instance.json'), ownership = { instanceId: config.instanceId, workspace }
@@ -178,6 +182,7 @@ export class OriginalProcess {
         workerTools: ticket => effectiveWorkerTools(this.workerCapabilities(ticket).tools).names,
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
         parentRepository, githubDraft: { tools: ticket => [...this.githubDraftWorker.tools(ticket), ...this.draftFileTools(ticket)] },
+        researchTools: ticket => this.researchDraftTools(ticket),
         prepareTicket: ticket => {
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
           parentRepository.bind(ticket)
@@ -462,11 +467,47 @@ export class OriginalProcess {
     const downstream = this.delegated.result(ticketId)
     return downstream && verifiedGithubDraftReceipt(downstream)
   }
-  private canRepairResearch(ticket: Ticket): boolean {
+  private originalResearchWorker(ticket: Ticket): boolean {
     const tools = this.workerCapabilities(ticket).tools
     return ticket.assignments.length === 1 && this.activeExplicitAssignment(ticket)
       && !this.capabilityDrain.operationId && !this.delegated.remote(ticket)
-      && tools.includes('read') && tools.includes('write') && this.inbound.researchAutoRepairAuthorized(ticket)
+      && tools.includes('read') && tools.includes('write')
+  }
+  private canRepairResearch(ticket: Ticket): boolean {
+    return this.originalResearchWorker(ticket) && this.inbound.researchAutoRepairAuthorized(ticket)
+  }
+  private researchDraftSource(ticket: Ticket, assignmentId: string) {
+    if (ticket.assignments[0]?.id !== assignmentId || this.config.instanceId !== 'development'
+      || !this.inbound.researchDraftAuthorized(ticket) || !this.originalResearchWorker(ticket)
+      || this.runtime.store.get(researchFailures(assignmentId))?.length || this.runtime.store.get(researchReceipts(assignmentId))
+      || this.taskFiles.links(this.config.instanceId, ticket.id).length) return
+    try { return this.inbound.researchSource(ticket) } catch { return }
+  }
+  private researchDraftTools(ticket: Ticket) {
+    const assignment = latestAssignment(ticket)
+    const sessions = this.options.native.sessions
+    const assertNativeAccess = sessions.assertResearchDraftAccess?.bind(sessions)
+    if (!assignment || !assertNativeAccess || !this.researchDraftSource(ticket, assignment.id)) return []
+    const currentSource = () => {
+      const current = this.runtime.store.tickets.get(ticket.id)
+      const snapshot = current && this.researchDraftSource(current, assignment.id)
+      if (!snapshot) throw new Error('The original Worker is no longer authorized to request a research draft')
+      this.taskFiles.assertResearchInputs(ticket.id, snapshot)
+      return snapshot
+    }
+    const instruction = 'Call research_propose_candidate with {} for a draft from the original inputs. If proposed, write the returned content to rsi-metrics.mjs with native write, then submit the usual ready report with that artifact.'
+    return [tool({ name: 'research_propose_candidate', description: instruction,
+      schema: z.strictObject({}), requiresAssignment: true,
+      execute: async (_args, signal, nativeAssignment) => {
+        if (nativeAssignment !== assignment.id) throw new Error('Research drafts require original native Worker read and write access')
+        const snapshot = currentSource()
+        return this.researchDrafts.run(assignment.id, snapshot, signal, async trialSignal => {
+          await assertNativeAccess(`worker-${ticket.id}`, assignment.id, trialSignal)
+          trialSignal.throwIfAborted()
+          if (currentSource().digest !== snapshot.digest) throw new Error('Original research source changed')
+        })
+      },
+    })]
   }
   /** A normal executor resume may immediately replace the original assignment. Ask
    * the existing native Worker to attest its live access before that can happen. */

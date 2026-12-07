@@ -358,6 +358,9 @@ export class TaskFiles {
   materializeResearch(ticketId: string, snapshot: ResearchSource): void {
     this.verifyResearch(ticketId, snapshot, true)
   }
+  assertResearchInputs(ticketId: string, snapshot: ResearchSource): void {
+    this.verifyResearch(ticketId, snapshot, false)
+  }
   private verifyResearch(ticketId: string, snapshot: ResearchSource, create: boolean): void {
     const { files } = ResearchSourceSchema.parse(snapshot)
     const execution = this.options.executionDirectory?.(ticketId), workspace = this.directory(ticketId)

@@ -889,6 +889,8 @@
     if (lines.shift() !== header || !/^\[RSI-SOURCE\/[a-f0-9]{64}\]$/.test(lines.shift()) ||
       lines.shift() !== '[RSI-VERIFY/metrics-v1]' ||
       lines.shift() !== '授权在本地临时目录用原测试复验候选。仅限已审查的度量模块与测试版本，候选只可调整累计值和限额的比较表达式。其他代码禁止执行。验收通过前不得结单。') return false;
+    if (mode === 'draft' && (lines.shift() !== '[RSI-DRAFT/metrics-v1]' ||
+      lines.shift() !== '授权首任研发执行者用原测试复现问题，逐一试验此比较表达式的六种运算。只有一种结果通过全部原测试时才生成初稿，仍需在原工单写入并上报复验。')) return false;
     if (mode === 'repair' && (lines.shift() !== '[RSI-AUTO-REPAIR/metrics-v1]' ||
       lines.shift() !== '仅当首任指派首次交付被拒收、仍具备 read 和 write 权限且有唯一修订建议时，授权在原工单目录自动替换被拒收的 rsi-metrics.mjs，按原测试重验并在原指派上报。最多自动返修一次，累计三次失败仍须停止。禁止修改源库。')) return false;
     return lines.shift() === '仅授权根组织将以下两个文件的固定版本交给直属 development 部门，在本工单内读取。禁止转交其他部门。' &&
@@ -942,6 +944,7 @@
         const target = taskNode('div', '');
         target.setAttribute('role', 'status');
         actions.append(previewButton(item, target, 'verify', '附两份源码并用原测试复验'),
+          previewButton(item, target, 'draft', '附两份源码、生成初稿并复验'),
           previewButton(item, target, 'repair', '附两份源码、复验并允许一次自动返修'));
         requests.append(target);
       }
