@@ -2,7 +2,7 @@ import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
 import { OrganizationGateway } from './organization-gateway.mjs';
-import { observationPrefix, researchRequest, researchSummary } from './rsi-intake.mjs';
+import { observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
@@ -68,7 +68,7 @@ export class JarvisGateway {
   service() { return this.organization ?? this.legacyService(); }
   connectOrganization(manager, dataFile, { adoptedRoot } = {}) {
     if (this.organization instanceof OrganizationGateway) {
-      this.organization.manager = manager;
+      this.organization.connectManager(manager);
       return;
     }
     const legacy = () => this.legacyService();
@@ -480,7 +480,7 @@ export class JarvisGateway {
     }
     let input = question === undefined ? args : { ...args, request: Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question')) };
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
-    let issue;
+    let issue, snapshot;
     if (origin.text?.includes(observationPrefix)) {
       const denied = { status: 'denied', reason: '观测交办需要当前工作区的有效记录、完整授权原文和固定的研发范围。' };
       const match = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(origin.text);
@@ -495,8 +495,10 @@ export class JarvisGateway {
         Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
         Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
       try {
-        const request = researchRequest(this.runtime.config.workspace, match[1]);
+        const prepared = prepareResearch(this.runtime.config.workspace, match[1], origin.text.includes('[RSI-SOURCE/'));
+        const { request } = prepared;
         if (origin.text !== request.text) return denied;
+        snapshot = prepared.snapshot;
         issue = request.issue;
         input = { operation: 'new', request: { quote: request.text, summary: request.summary } };
       } catch { return denied; }
@@ -505,7 +507,7 @@ export class JarvisGateway {
       turn.gatewayReplyIntent = { replyContextId: bound.replyContextId, input: structuredClone(input) };
       this.runtime.store.updateTurn(turn);
     }
-    const result = await service.submit(input, origin, issue);
+    const result = await service.submit(input, origin, issue, snapshot);
     // A receipt for already committed work belongs to its original turn even if
     // stop revoked the lease during the RPC. Preserve that evidence, never resend.
     if ((result.status === 'queued' || result.status === 'replayed') && this.runtime.active === active) {

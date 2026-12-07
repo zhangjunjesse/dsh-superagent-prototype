@@ -1,8 +1,10 @@
 /** Durable task directories and verified deliverables; neither model text nor URLs grant file access. */
+import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
+import { ResearchSourceSchema, type ResearchSource } from './delegation-contract.ts'
 import { ArtifactVersionSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead, type ArtifactReference, type ArtifactVerification, type HandoffFile } from './artifact-contract.ts'
 
 export const ArtifactSchema = z.object({ path: z.string().min(1).max(1000), title: z.string().trim().min(1).max(200).optional() }).strict()
@@ -98,18 +100,27 @@ export class TaskFiles {
     this.index.tasks[ticketId] = { workspace: canonical, artifacts: [] }; this.save()
     return canonical
   }
-  register(ticketId: string, raw: ArtifactInput[]): ArtifactInput[] {
+  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
+    if (research) {
+      this.verifyResearch(ticketId, research, false)
+      if (artifacts.length !== 1 || artifacts[0]?.path !== 'rsi-metrics.mjs')
+        throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
+    }
     const verified = artifacts.map(item => {
       if (isAbsolute(item.path) || item.path.includes('\0') || item.path.includes(':') || item.path.includes('\\')) throw new Error('Deliverable path must be relative to this task directory')
       const path = realpathSync.native(resolve(workspace, item.path))
       if (!within(workspace, path) || !statSync(path).isFile()) throw new Error('Deliverable must be a file inside this task directory')
+      if (research && join(workspace, item.path) !== path) throw new Error('Research candidate was redirected')
       return { path: relative(workspace, path).split(sep).join('/'), ...(item.title ? { title: item.title } : {}) }
     })
     const assignmentId = this.options.assignmentId?.(ticketId)
     if (this.options.assignmentId && !assignmentId) throw new Error('Artifact has no current execution assignment')
-    const captured = verified.map(item => { const bytes = readFileSync(resolve(workspace, item.path)); return { item, bytes,
-      version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } } })
+    const captured = verified.map(item => {
+      const file = resolve(workspace, item.path)
+      const bytes = research ? this.readResearchCandidate(file, research) : readFileSync(file)
+      return { item, bytes, version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } }
+    })
     const bundle = createHash('sha256').update(JSON.stringify(captured.map(item => item.version).sort((a, b) => a.path.localeCompare(b.path)))).digest('hex')
     const task = this.index.tasks[ticketId]!, versions = [...task.versions ?? []]
     if (assignmentId) for (const { item, bytes, version: capturedVersion } of captured) {
@@ -122,6 +133,24 @@ export class TaskFiles {
     this.save({ ...this.index, tasks: { ...this.index.tasks, [ticketId]: updated } })
     this.index.tasks[ticketId] = updated
     return verified
+  }
+  private readResearchCandidate(file: string, snapshot: ResearchSource): Buffer {
+    const state = lstatSync(file, { bigint: true })
+    if (!state.isFile() || state.nlink !== 1n || state.size < 1n || state.size > 128n * 1024n)
+      throw new Error('Invalid research candidate size or link')
+    const descriptor = openSync(file, 'r')
+    try {
+      const stamp = fileStamp(state)
+      if (fileStamp(fstatSync(descriptor, { bigint: true })) !== stamp) throw new Error('Research candidate was replaced')
+      const bytes = Buffer.alloc(Number(state.size))
+      if (readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length
+        || fileStamp(lstatSync(file, { bigint: true })) !== stamp || relative(file, realpathSync.native(file)) !== '')
+        throw new Error('Research candidate changed during capture')
+      if (bytes.includes(0) || !isUtf8(bytes)
+        || snapshot.files.some(input => bytes.equals(Buffer.from(input.content))))
+        throw new Error('Research candidate must be changed UTF-8 source')
+      return bytes
+    } finally { closeSync(descriptor) }
   }
   private versionFile(ticketId: string, artifact: Pick<VersionedArtifact, 'assignmentId' | 'version'>): string {
     return join(this.versionsRoot, createHash('sha256').update(ticketId).digest('hex'),
@@ -236,6 +265,34 @@ export class TaskFiles {
     const bytes = this.versionRange(artifact.ticketId, found, offset, limit, verifiedStamp), end = offset + bytes.length
     return { chunk: { data: bytes.toString('base64'), nextOffset: end < found.version.size ? end : null },
       verification: { artifact, file, stamp: this.verifiedVersions.get(file)! } }
+  }
+  /** Only the verified ticket receives inputs. Replays may complete missing files but never replace existing ones. */
+  materializeResearch(ticketId: string, snapshot: ResearchSource): void {
+    this.verifyResearch(ticketId, snapshot, true)
+  }
+  private verifyResearch(ticketId: string, snapshot: ResearchSource, create: boolean): void {
+    const { files } = ResearchSourceSchema.parse(snapshot)
+    const execution = this.options.executionDirectory?.(ticketId), workspace = this.directory(ticketId)
+    if (!execution || relative(execution, workspace) !== '' || lstatSync(execution).isSymbolicLink())
+      throw new Error('Research requires the original unlinked execution directory')
+    const scripts = join(workspace, 'rsi-source', 'scripts')
+    if (create) this.secureDirectory(workspace, scripts)
+    const verify = (file: string, content: string) => {
+      const state = lstatSync(file, { throwIfNoEntry: false })
+      if (!state) return false
+      if (!state.isFile() || state.nlink !== 1 || state.size !== Buffer.byteLength(content)
+        || relative(file, realpathSync.native(file)) !== '' || !readFileSync(file).equals(Buffer.from(content)))
+        throw new Error('Research input changed or linked')
+      return true
+    }
+    const pending = files.filter(item => !verify(join(workspace, 'rsi-source', item.path), item.content))
+    if (!create && pending.length) throw new Error('Research input missing')
+    for (const item of pending) {
+      const file = join(workspace, 'rsi-source', item.path)
+      this.secureDirectory(workspace, scripts)
+      writeFileSync(file, item.content, { flag: 'wx', mode: 0o400, flush: true })
+      if (!verify(file, item.content)) throw new Error('Research input missing')
+    }
   }
   /** The business owner imports authorized bytes into this ticket before its Worker starts, including read-only Workers. */
   async materialize(ticketId: string, artifacts: ArtifactReference[], read: (input: ArtifactRead) => Promise<ArtifactChunk>): Promise<HandoffFile[]> {

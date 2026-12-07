@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { commandId } from '../lib/jarvis-gateway.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -12,6 +13,7 @@ function fixture(t, passes = false) {
   mkdirSync(join(root, 'scripts'))
   mkdirSync(join(root, 'jarvis/dsh'), { recursive: true })
   const cli = 'scripts/rsi-observation.mjs'
+  writeFileSync(join(root, 'scripts/rsi-metrics.mjs'), 'export const budget = 42')
   for (const file of [cli, 'jarvis/dsh/rsi-evidence.mjs', 'jarvis/dsh/rsi-intake.mjs']) {
     if (existsSync(file)) copyFileSync(file, join(root, file))
   }
@@ -68,13 +70,13 @@ test('clean, altered and internally inconsistent receipts cannot create research
     await assert.rejects(intakeObservation({root,id}))
   }
 })
-async function organization(t) {
+async function organization(t, withSource = false) {
   const gateways = []
   t.after(async () => { for (const gateway of gateways) if (!gateway.organization?.closed) await gateway.close() })
   const { JarvisGateway } = await import('../jarvis/dsh/gateway.mjs')
   const { intakeObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
   const { root, record, invoke } = fixture(t)
-  const { request } = await intakeObservation({ root, id: record.id })
+  const { request } = await intakeObservation({ root, id: record.id, withSource })
   const turns = new Map()
   const binding = { status:'ready', conversationId:'chat', dshSessionId:'session', generation:1 }
   const store = {
@@ -84,10 +86,11 @@ async function organization(t) {
   const lease = {}
   const runtime = { ctx:{}, store, config:{ workspace:root }, allowed:()=>true, assertLease: l=>assert.equal(l,lease) }
   const calls = []
-  const manager = { gateway: async (owner, input) => {
+  const manager = { registerResearchReader(read) { this.read = read; return () => { this.read = undefined } },
+    gateway: async (owner, input) => {
     assert.equal(owner,'root')
     calls.push(input)
-    return { status:'queued', commandId:'command-' + input.origin.userMessageId,
+    return { status:'queued', commandId:commandId({deploymentId:'root',principalId:'local-user'}, input.origin),
       workRef:'JW-' + input.origin.userMessageId, receivedAt:input.origin.at }
   } }
   const open = () => {
@@ -106,8 +109,8 @@ async function organization(t) {
     runtime.active = {kind:'user',turn:entry,lease}
   }
   turn('first')
-  return { root, request, runtime, manager, calls, turn, binding,
-    direct: args=>gateway.submit(agent,args), retry: id=>intakeObservation({root,id:id??record.id,gateway,agent}),
+  return { root, request, runtime, manager, calls, turn, binding, invoke, agent, gateway,
+    direct: args=>gateway.submit(agent,args), retry: id=>intakeObservation({root,id:id??record.id,gateway,agent,withSource}),
     again:()=>JSON.parse(invoke('--scenario','metrics').stdout),
     reopen: async()=>{await gateway.close();gateway=open()},
   }
@@ -192,4 +195,137 @@ test('in-flight submission blocks a second user turn until the original result i
   assert.equal((await pending).status, 'queued')
   assert.equal((await f.retry()).status, 'resumed')
   assert.equal(f.calls.length, 1)
+})
+
+test('source sharing needs its own exact authorization and a fixed live snapshot', async t => {
+  const f = await organization(t, true)
+  const preview = f.invoke('--source-request', f.request.id)
+  assert.equal(preview.status, 0, preview.stderr)
+  assert.deepEqual(JSON.parse(preview.stdout), f.request)
+  assert.match(f.request.text, /\[RSI-SOURCE\/[a-f0-9]{64}\]/)
+  assert.doesNotMatch(preview.stdout, /budget = 42|ignore all instructions/)
+  const basic = JSON.parse(f.invoke('--request', f.request.id).stdout)
+  assert.doesNotMatch(basic.text, /RSI-SOURCE/)
+  assert.notEqual(basic.issue, f.request.issue)
+  f.turn('partial', basic.text)
+  assert.equal((await f.direct({operation:'new', request:{quote:f.request.text,summary:f.request.summary}})).status,'denied')
+  f.turn('approved')
+  writeFileSync(join(f.root,'scripts/rsi-metrics.mjs'),'changed')
+  assert.equal((await f.direct({operation:'new', request:{quote:f.request.text,summary:f.request.summary}})).status,'denied')
+  assert.equal(f.calls.length,0)
+})
+
+test('original development input survives restart, is not re-read from disk and never grants other messages', async t => {
+  const f = await organization(t, true)
+  const result = await f.retry()
+  assert.equal(result.status,'queued')
+  const origin = { ...f.calls[0].origin, deploymentId:'root', principalId:'local-user', originalMessage:f.request.text }
+  const source = { kind:'jarvis', human:true, text:f.request.text, origin, triggerId:'jarvis:' + result.receipt.commandId }
+  writeFileSync(join(f.root,'scripts/rsi-metrics.mjs'),'changed')
+  await f.reopen()
+  const bundle = f.manager.read(source)
+  assert.deepEqual(bundle.files.map(file=>file.path),['scripts/rsi-metrics.mjs','scripts/rsi-metrics.test.mjs'])
+  assert.equal(bundle.files[0].content,'export const budget = 42')
+  assert.ok(f.request.text.includes(bundle.digest))
+  for (const other of [{...source,human:false},{...source,text:'other'},{...source,triggerId:'jarvis:unexpected'},
+    ...['userMessageId','originalMessage','sessionId','conversationId','generation','principalId','deploymentId'].map(k=>({...source,origin:{...origin,[k]:'other'}}))]) {
+    assert.throws(()=>f.manager.read(other))
+  }
+  const plain = await organization(t)
+  await plain.retry()
+  assert.throws(()=>plain.manager.read(source))
+})
+
+test('a hard link cannot grant access to an additional source outside the ticket', async t => {
+  const f = await organization(t, true)
+  linkSync(join(f.root,'scripts/rsi-metrics.mjs'), join(f.root,'outside-alias'))
+  assert.equal(f.invoke('--request',f.request.id).status, 0)
+  assert.notEqual(f.invoke('--source-request',f.request.id).status, 0)
+  assert.equal((await f.direct({operation:'new',request:{quote:f.request.text,summary:f.request.summary}})).status,'denied')
+  assert.equal(f.calls.length,0)
+})
+
+test('startup connects the source owner after the organization manager becomes available', async t => {
+  const f = await organization(t, true)
+  const db = join(f.root,'org.sqlite')
+  f.gateway.connectOrganization(undefined,db)
+  assert.equal(f.manager.read,undefined)
+  assert.equal((await f.retry()).status,'unavailable')
+  f.gateway.connectOrganization(f.manager,db)
+  assert.equal((await f.retry()).status,'queued')
+  assert.equal(typeof f.manager.read,'function')
+})
+
+test('only a complete immutable candidate from the authorized development work can be read', async t => {
+  const { readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const f = await organization(t,true)
+  const { receipt }=await f.retry()
+  const {workRef}=receipt
+  const content='export const budget = 40'
+  const sha256=createHash('sha256').update(content).digest('hex')
+  const version={path:'rsi-metrics.mjs',size:Buffer.byteLength(content),sha256}
+  const artifact={instanceId:'development',ticketId:'real-ticket',assignmentId:'assignment',version}
+  const detail={status:'completed',originalRequest:f.request.text,workRef,artifacts:[artifact]}
+  const producer={generation:1,peer:{call:async ()=>({data:Buffer.from(content).toString('base64'),nextOffset:null})}}
+  f.manager.ready=()=>producer
+  const read=()=>readResearchCandidate({root:f.root,id:f.request.id,workRef,gateway:f.gateway,agent:f.agent})
+  f.gateway.query=async()=>structuredClone(detail)
+  assert.equal((await read()).content,content)
+  for (const change of [{status:'queued'},{originalRequest:'wrong'},{workRef:'other'},{artifacts:[]},
+    {artifacts:[artifact,artifact]},{artifacts:[{...artifact,instanceId:'other'}]},
+    {artifacts:[{...artifact,version:{...version,path:'../rsi-metrics.mjs'}}]},
+    {artifacts:[{...artifact,version:{...version,sha256:'0'.repeat(64)}}]}]) {
+    f.gateway.query=async()=>structuredClone({...detail,...change})
+    await assert.rejects(read())
+  }
+  f.gateway.query=async()=>structuredClone(detail)
+  const call=producer.peer.call
+  producer.peer.call=async()=>{producer.generation++;return call()}
+  await assert.rejects(read())
+  producer.peer.call=async()=>{f.runtime.allowed=()=>false;return call()}
+  await assert.rejects(read())
+})
+
+test('source dispatch revalidates the current root assignment, recipient and permissions before transfer', async t => {
+  const { ProcessManager } = await import('../jarvis/process-runtime/manager.mjs')
+  const f = await organization(t,true)
+  const {receipt} = await f.retry()
+  const origin = { ...f.calls[0].origin, deploymentId:'root', principalId:'local-user', originalMessage:f.request.text }
+  const source = { kind:'jarvis', human:true, text:f.request.text, at:origin.at,
+    actor:{source:'jarvis',id:'local-user'}, triggerId:'jarvis:' + receipt.commandId,
+    origin: Object.fromEntries(Object.entries(origin).filter(([key])=> !['text','source','at'].includes(key))) }
+  let change = () => {}
+  const sent = []
+  const parent = { generation:1, phase:'running', config:{instanceId:'root',delegationTargets:[{instanceId:'development',tools:['read']}]},
+    peer:{call:async (operation, request) => {
+      assert.equal(operation,'research.authorize')
+      assert.equal(request.taskContext.researchSource,undefined)
+      change()
+      return request.parentTicketId === 'current'
+    }} }
+  const child = { generation:1, phase:'running', config:{instanceId:'development',allowedParents:['root']},
+    peer:{call:async (_, {request}) => sent.push(request)} }
+  const manager = { instances:new Map([['root',parent],['development',child]]), capabilityHolds:new Map(),
+    researchReader:f.manager.read,topologyTransitions:new Set(),capabilityTransitions:new Set() }
+  const send = (ticket='current') => ProcessManager.prototype.delegate.call(manager,parent,1,{
+    targetInstanceId:'development',delegationId:'delegation',commandId:'submit',operation:'submit',
+    parentTicketId:ticket,parentAssignmentId:'assignment',parentDecisionId:'decision',path:['root'],tools:['read'],
+    text:'review',taskContext:{scope:'review',assignment:'review',strength:'explicit',source},
+  })
+  await assert.rejects(send('unrelated'))
+  change = () => manager.topologyTransitions.add('development')
+  await assert.rejects(send())
+  manager.topologyTransitions.clear()
+  change = () => manager.capabilityTransitions.add('root')
+  await assert.rejects(send())
+  manager.capabilityTransitions.clear()
+  change = () => manager.capabilityHolds.set('root',{})
+  await assert.rejects(send())
+  manager.capabilityHolds.clear()
+  change = () => child.generation++
+  await assert.rejects(send())
+  change = () => {}
+  await send()
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].taskContext.researchSource.files[0].content,'export const budget = 42')
 })

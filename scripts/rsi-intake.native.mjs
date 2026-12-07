@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -10,14 +10,17 @@ import { JarvisGateway } from '../jarvis/dsh/gateway.mjs'
 import { available, nativeFixture } from '../jarvis/process-runtime/native-host-fixture.mjs'
 import { Store } from '../jarvis/store.mjs'
 
-function observe(t) {
+function observe(t, regression) {
   const root = mkdtempSync(join(tmpdir(), 'rsi-native-intake-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'scripts'))
   mkdirSync(join(root, 'jarvis/dsh'), { recursive: true })
   const cli = 'scripts/rsi-observation.mjs'
   for (const path of [cli, 'jarvis/dsh/rsi-evidence.mjs']) copyFileSync(path, join(root, path))
-  writeFileSync(join(root, 'scripts/rsi-metrics.test.mjs'), `
+  if (regression) {
+    writeFileSync(join(root, implementation), regression)
+    copyFileSync(suite, join(root, suite))
+  } else writeFileSync(join(root, 'scripts/rsi-metrics.test.mjs'), `
     import assert from 'node:assert/strict'
     import test from 'node:test'
     test('budget exceeds limit', () => assert.ok(20 <= 10))
@@ -31,6 +34,10 @@ function observe(t) {
   assert.equal(record.attempts.length, 2)
   assert.equal(record.selected.file, 'scripts/rsi-metrics.test.mjs')
   t.diagnostic(JSON.stringify({ id: record.id, selected: record.selected }))
+  if (regression) {
+    assert.equal(record.selected.name, 'comparison counts failed attempts against each task budget and time limit')
+    t.diagnostic(JSON.stringify({ before: record.attempts.map(a => a.counts) }))
+  }
   return { root, id: record.id }
 }
 
@@ -42,7 +49,7 @@ async function until(predicate, message) {
   }
 }
 
-async function organization(t, root) {
+async function organization(t, root, request) {
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities: true, inherited: [], local: [], allowedTools: [] })
   const Manager = await f.managerClass()
   const rootDir = join(f.directory, 'organizations')
@@ -50,13 +57,13 @@ async function organization(t, root) {
   const instances = ids.map(instanceId => ({
     instanceId, organizationName: instanceId, brainName: instanceId + ' brain',
     stateDir: join(rootDir, instanceId, 'state'), workspace: join(rootDir, instanceId, 'work'),
-    model: f.config.model, maxWorkers: 1, workerTools: ['read'],
+    model: f.config.model, maxWorkers: 1, workerTools: request ? ['read', 'write'] : ['read'],
     ...(instanceId === 'root' ? { children: ['development'] } : { parents: ['root'] }),
   }))
   const manager = new Manager(f.ctx, { rootDir, instances })
   f.beforeClose(() => manager.close())
   const sources = []
-  routeAndRead(f, sources)
+  routeAndRead(f, sources, request && controlledDelivery(request, manager))
   for (const id of ids) await manager.start(id)
   const store = new Store(join(f.directory, 'conversation.sqlite'))
   const { conversationId, generation, dshSessionId } = store.initializeSessionBinding()
@@ -98,8 +105,8 @@ function* reply(text, args) {
 const textOf = message => typeof message?.content === 'string' ? message.content
   : (message?.content ?? []).map(block => block.text ?? '').join('')
 
-// Only routing and reading are scripted. Do not report completion or invent a repair.
-function routeAndRead(f, sources) {
+// The original read-only case never reports completion. Only the controlled delivery case can write.
+function routeAndRead(f, sources, delivery) {
   const steps = new Map()
   const summary = '调查指标测试重复失败并交付验证证据'
   f.setResponder(async function* ({ tools = [], messages, sessionId }) {
@@ -123,6 +130,8 @@ function routeAndRead(f, sources) {
         section: 'ancestor_assignment', ancestorIndex: step - 1, offset: 0,
       })
       if (step === ancestors + 1) return yield* reply('delegation_prepare', { summary })
+    } else if (delivery && has('orchestrator_route') && card.kind === 'result_review') {
+      return yield* delivery.review(card, step)
     } else if (has('orchestrator_route') && card.kind === 'candidate' && !step) {
       const delegate = card.execution_targets?.some(target => target.instanceId === 'development')
       return yield* reply('orchestrator_route', { decisions: [{
@@ -136,7 +145,9 @@ function routeAndRead(f, sources) {
         const original = JSON.parse(textOf(last))
         assert.equal(original.resource, resource)
         sources.push({ session: sessionId, text: original.text })
+        if (delivery) assert.equal(original.text, delivery.request.text)
       }
+      if (delivery) return yield* delivery.worker(card, step, textOf(last))
     }
     yield* reply('已保留原请求。')
   })
@@ -189,4 +200,162 @@ test('authorized metrics failure reaches native development once with the origin
   t.diagnostic(JSON.stringify({ disabled: denied.status, malformed: malformed.status, generation: gateway.origin(agent).generation,
     queued: queued.receipt, replay: replay.receipt, repeat: repeat.receipt,
     root: parent.tickets[0].id, development: child.tickets[0].id, sources }))
+})
+
+const implementation = 'scripts/rsi-metrics.mjs'
+const suite = 'scripts/rsi-metrics.test.mjs'
+const sha = content => createHash('sha256').update(content).digest('hex')
+
+// Installed DSH displays numbered lines without their original line terminators.
+function readLines(output) {
+  const lines = [...output.matchAll(/^(\d+): (.*)$/gm)]
+  assert.ok(lines.length && output.includes('(End of file - total ' + lines.length + ' lines)'), 'Incomplete native read')
+  return lines.map(([, number, line], i) => {
+    assert.equal(Number(number), i + 1)
+    return line + '\n'
+  }).join('')
+}
+
+// Controlled model responses exercise transport, not autonomous diagnosis or acceptance.
+function controlledDelivery(request, manager) {
+  const path = 'rsi-metrics.mjs'
+  let candidate, verified
+  return {
+    request,
+    *worker(card, step, output) {
+      if (step === 1) return yield* reply('orchestrator_read', {
+        resource: card.trigger.delegation.assignment.read, offset: 0, limit: 8000,
+      })
+      if (step === 2) return yield* reply('read', { file_path: 'rsi-source/' + implementation })
+      if (step === 3) {
+        const source = readLines(output)
+        assert.ok(request.text.includes(implementation + ' SHA-256 ' + sha(source)))
+        candidate = source.replace('spent >= units(maximum)', 'spent > units(maximum)')
+        assert.notEqual(candidate, source)
+        return yield* reply('read', { file_path: 'rsi-source/' + suite })
+      }
+      if (step === 4) {
+        assert.equal(readLines(output), readFileSync(suite, 'utf8').replaceAll('\r\n', '\n'))
+        return yield* reply('write', { file_path: path, content: candidate })
+      }
+      if (step === 5) return yield* reply('read', { file_path: path })
+      if (step === 6) {
+        assert.equal(readLines(output), candidate)
+        verified = sha(candidate)
+        return yield* reply('orchestrator_report', {
+          state: 'ready', summary: '受控边界修复候选，待独立复验 ' + request.id,
+          artifacts: [{ path, title: '指标限额判断候选' }],
+        })
+      }
+      yield* reply('已提交候选。')
+    },
+    async *review(card, step) {
+      const resources = [card.read, card.original_request, card.original_assignment, card.inputs, card.history]
+      if (step < resources.length) return yield* reply('orchestrator_read', { resource: resources[step], offset: 0, limit: 8000 })
+      assert.ok(verified)
+      if (step > resources.length) return yield* reply('已提交复核。')
+      const ticket = (await manager.state('root')).tickets.find(t => t.id === card.ticket_id)
+      const assignment = ticket.assignments.find(a => a.id === card.assignment_id)
+      const review = assignment.resultReviews.find(r => r.id === card.review_id)
+      assert.equal(review.evidenceRef, card.evidence_ref)
+      assert.ok(review.summary.includes(request.id))
+      const evidence = JSON.parse(review.summary.trimEnd().split('\n').at(-1))
+      assert.equal(evidence.evidence_ref, review.evidenceRef)
+      assert.equal(evidence.artifacts.length, 1)
+      assert.equal(evidence.artifacts[0].version.sha256, verified)
+      return yield* reply('orchestrator_result_review', {
+        ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
+        decision: { kind: 'accept', summary: '受控复核，仅确认候选交付 ' + request.id },
+      })
+    },
+  }
+}
+
+test('controlled native development delivers a source candidate for independent retest', { timeout: 36000 }, async t => {
+  assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
+  const { intakeObservation, readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
+  // Use the same LF representation as DSH read. Preserve the original test bytes.
+  const trusted = readFileSync(implementation, 'utf8').replaceAll('\r\n', '\n')
+  const originalTests = readFileSync(suite, 'utf8')
+  const regression = trusted.replace('spent > units(maximum)', 'spent >= units(maximum)')
+  assert.notEqual(regression, trusted)
+  const observation = { ...observe(t, regression), withSource: true }
+  const { root, id } = observation
+  const preview = await intakeObservation(observation)
+  assert.equal(preview.status, 'awaiting-authorization')
+  const { request } = preview
+  assert.ok(request.text.includes(implementation + ' SHA-256 ' + sha(regression)))
+  assert.ok(request.text.includes(suite + ' SHA-256 ' + sha(originalTests)))
+  const { gateway, agent, turn, manager, f, sources } = await organization(t, root, request)
+  const errors = []
+  f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
+  turn('approve-snapshot', request.text)
+  const queued = await intakeObservation({ ...observation, gateway, agent })
+  assert.equal(queued.status, 'queued')
+  const { workRef } = queued.receipt
+  let detail
+  await until(async () => {
+    detail = await gateway.query({ operation: 'get', workRef })
+    assert.equal(detail.workRef, workRef)
+    for (const error of errors) assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
+    return detail.status === 'completed'
+  }, 'Snapshot work did not complete')
+  await Promise.all([...f.ctx.agents.list()].map(agent => agent.whenIdle()))
+  t.diagnostic(JSON.stringify({ controlled: true, id, detail, errors }))
+  assert.equal(detail.originalRequest, request.text)
+  assert.equal(detail.artifacts.length, 1)
+  const [artifact] = detail.artifacts
+  const parent = await manager.state('root')
+  const child = await manager.state('development')
+  assert.equal(parent.tickets.length, 1)
+  assert.equal(parent.tickets[0].origin.triggerId, 'jarvis:' + queued.receipt.commandId)
+  assert.equal(parent.tickets[0].ended?.outcome, 'completed')
+  assert.equal(child.tickets.length, 1)
+  assert.equal(child.tickets[0].ended?.outcome, 'completed')
+  const input = join(child.tickets[0].execution.directory, 'rsi-source')
+  assert.equal(readFileSync(join(input, implementation), 'utf8'), regression)
+  assert.equal(readFileSync(join(input, suite), 'utf8'), originalTests)
+  assert.equal(artifact.instanceId, 'development')
+  assert.equal(artifact.ticketId, child.tickets[0].id)
+  assert.equal(artifact.version.path, 'rsi-metrics.mjs')
+  assert.deepEqual(sources, [{ session: 'worker-' + artifact.ticketId, text: request.text }])
+  // The native loop can request another turn after report. Only that ended worker may be refused.
+  const settled = errors.length
+  for (const error of errors) {
+    assert.equal(error.session, 'worker-' + artifact.ticketId)
+    assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
+  }
+  const candidate = await readResearchCandidate({ gateway, agent, id, root, workRef })
+  assert.equal(candidate.sha256, artifact.version.sha256)
+  assert.equal(candidate.content, trusted)
+  assert.equal(candidate.sha256, sha(trusted))
+
+  mkdirSync('.artifacts', { recursive: true })
+  const clean = mkdtempSync(join('.artifacts', 'rsi-candidate-'))
+  t.diagnostic(clean)
+  writeFileSync(join(clean, 'delivery.json'), JSON.stringify({ controlled: true, id, request, receipt: queued.receipt,
+    detail, errors, sources, candidate }, null, 2))
+  mkdirSync(join(clean, 'scripts'))
+  writeFileSync(join(clean, implementation), candidate.content)
+  writeFileSync(join(clean, suite), originalTests)
+  const record = '.artifacts/rsi-observations/' + id + '.json'
+  mkdirSync(join(clean, '.artifacts/rsi-observations'), { recursive: true })
+  mkdirSync(join(clean, 'jarvis/dsh'), { recursive: true })
+  const cli = 'scripts/rsi-observation.mjs'
+  for (const path of [record, cli, 'jarvis/dsh/rsi-evidence.mjs']) copyFileSync(join(root, path), join(clean, path))
+  const result = spawnSync(process.execPath, [cli, '--recheck', id], {
+    cwd: clean, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  })
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  const after = JSON.parse(result.stdout)
+  assert.equal(after.previous, id)
+  assert.equal(after.testHash, sha(originalTests))
+  assert.equal(after.status, 'clean')
+  assert.equal(after.attempts.length, 1)
+  assert.equal(after.attempts[0].counts.passed, after.inventory.length)
+  t.diagnostic(JSON.stringify({ candidate: candidate.sha256, tests: after.testHash, after: after.attempts[0].counts }))
+  assert.equal(readFileSync(join(root, implementation), 'utf8'), regression)
+  assert.equal(readFileSync(join(root, suite), 'utf8'), originalTests)
+  assert.deepEqual(readdirSync(join(root, 'scripts')).sort(), ['rsi-metrics.mjs', 'rsi-metrics.test.mjs', 'rsi-observation.mjs'])
+  assert.equal(f.errors.length, settled)
 })

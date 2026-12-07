@@ -1,0 +1,230 @@
+import { createHash } from 'node:crypto'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
+import { createProcessRuntime, type ProcessRuntime } from '../src/process-runtime/runtime.ts'
+import { TaskFiles } from '../src/process-runtime/task-files.ts'
+import { controlledNative, routeOriginal } from './fixtures/native-ports.ts'
+
+const sha = (text: string) => createHash('sha256').update(text).digest('hex')
+function requestFor(content = '原始输入\r\n') {
+  const files = [content, 'original test'].map((content, index) => ({
+    path: index ? 'scripts/rsi-metrics.test.mjs' : 'scripts/rsi-metrics.mjs', content, sha256: sha(content),
+  }))
+  const digest = sha(JSON.stringify(files.map(file => [file.path, file.sha256])))
+  const text = '[RSI-RESEARCH/' + sha('id') + ']\n[RSI-SOURCE/' + digest + ']\nRead the authorized files.'
+  return { targetInstanceId: 'development', delegationId: 'job', commandId: 'submit', operation: 'submit',
+    parentTicketId: 'task', parentAssignmentId: 'work', parentDecisionId: 'decision',
+    path: ['root'], tools: ['read'], text: 'Review metrics',
+    taskContext: { scope: 'Review metrics', strength: 'explicit', assignment: 'Read source', researchSource: { files, digest },
+      source: { triggerId: 'jarvis:command', kind: 'jarvis', actor: { source: 'jarvis', id: 'user' }, human: true,
+        at: '2026-01-01T00:00:00Z', text, origin: { deploymentId: 'root', principalId: 'user', conversationId: 'chat',
+          userMessageId: 'msg', originalMessage: text } } } }
+}
+
+const roots: string[] = []
+function temporary() {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'research-source-'))
+  roots.push(root)
+  return root
+}
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }) })
+
+it('delivers only the authorized files before native worker execution and keeps controls free of source bytes', async () => {
+  const root = temporary(), workspace = join(root, 'workspace')
+  mkdirSync(workspace)
+  const request = DelegationRequestSchema.parse(requestFor())
+  const { researchSource, ...taskContext } = request.taskContext!
+  let runtime: ProcessRuntime, received: string[] | undefined
+  const native = controlledNative(async turn => {
+    expect(turn.text).not.toContain('原始输入')
+    if (!turn.text.startsWith('{')) return
+    if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
+    received = researchSource!.files.map(file => readFileSync(join(turn.policy.cwd, 'rsi-source', file.path), 'utf8'))
+    await turn.tool('orchestrator_report', { state: 'ready', summary: 'verified inputs' })
+  })
+  runtime = createProcessRuntime({ instanceId: 'development', organizationName: 'development', brainName: 'dev',
+    stateDir: join(root, 'state'), workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
+    maxWorkers: 1, allowedParents: ['root'] }, {
+    async run(input) {
+      expect(input.text).not.toContain('原始输入')
+      await runtime.tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId,
+        name: 'delegation_prepare', args: { summary: 'Read source' } })
+      return { status: 'complete', text: 'ack' }
+    },
+    async cancel() {},
+  }, { native: native.native })
+  try {
+    await runtime.delegation({ sourceInstanceId: 'root', request })
+    await runtime.delegation({ sourceInstanceId: 'root', request })
+    await vi.waitFor(() => expect(received).toEqual(['原始输入\r\n', 'original test']), { timeout: 4000 })
+    const query = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
+      operation: 'query', commandId: 'query', taskContext } })
+    expect(query.ticketId).toBeTruthy()
+    expect(JSON.stringify(query)).not.toContain('原始输入')
+    expect(JSON.stringify(await runtime.state())).not.toContain('原始输入')
+    expect(native.errors).toEqual([])
+  } finally { await runtime.close() }
+})
+
+it('requires an exact original human authorization and a complete bounded digest-bound pair', () => {
+  const valid = requestFor('x'.repeat(128 * 1024))
+  expect(DelegationRequestSchema.safeParse(valid).success).toBe(true)
+  const request = requestFor(), context = request.taskContext, { source, researchSource } = context
+  const [first, second] = researchSource.files
+  const sourceVariants = [
+    { ...source, human: false }, { ...source, kind: 'delegation' }, { ...source, origin: undefined },
+    { ...source, actor: { ...source.actor, source: 'local' } }, { ...source, actor: { ...source.actor, id: 'other' } },
+    { ...source, origin: { ...source.origin, originalMessage: source.text + ' trailing text' } },
+    ...['prefix' + source.text, source.text.replace('[RSI-SOURCE/', 'see [RSI-SOURCE/'),
+      source.text.replace(researchSource.digest, sha('other')), source.text + '\n[RSI-SOURCE/' + researchSource.digest + ']']
+      .map(text => ({ ...source, text, origin: { ...source.origin, originalMessage: text } })),
+  ]
+  const snapshotVariants = [{ ...researchSource, extra: true }, { ...researchSource, digest: sha('other') },
+    ...[[first], [second, first], [first, second, second], [{ ...first, content: 'changed' }, second],
+      [{ ...first, extra: true }, second], [{ ...first, path: '../rsi-metrics.mjs' }, second]]
+      .map(files => ({ ...researchSource, files }))]
+  for (const invalid of [
+    requestFor('测'.repeat(44000)), requestFor('\ud800'),
+    ...['query', 'stop', 'append', 'answer'].map(operation => ({ ...request, operation })),
+    { ...request, targetInstanceId: 'review' }, { ...request, path: ['other'] }, { ...request, tools: ['write'] },
+    ...sourceVariants.map(source => ({ ...request, taskContext: { ...context, source } })),
+    ...snapshotVariants.map(researchSource => ({ ...request, taskContext: { ...context, researchSource } })),
+  ]) expect(DelegationRequestSchema.safeParse(invalid).success).toBe(false)
+})
+
+function storage() {
+  const root = temporary(), workspace = join(root, 'work'), execution = join(workspace, 'ticket')
+  mkdirSync(execution, { recursive: true })
+  const files = new TaskFiles(root, workspace, { executionDirectory: id => id === 'ticket' ? execution : undefined })
+  const snapshot = DelegationRequestSchema.parse(requestFor()).taskContext!.researchSource!
+  const deliver = () => files.materializeResearch('ticket', snapshot)
+  return { root, execution, files, snapshot, deliver, inputs: join(execution, 'rsi-source'), scripts: join(execution, 'rsi-source', 'scripts') }
+}
+
+it('resumes an identical partial delivery, keeps inputs separate and refuses conflicting retries', () => {
+  const { execution, files, snapshot, deliver, scripts } = storage()
+  mkdirSync(scripts, { recursive: true })
+  const first = join(scripts, 'rsi-metrics.mjs')
+  writeFileSync(first, snapshot.files[0].content)
+  deliver()
+  deliver()
+  expect(readFileSync(join(scripts, 'rsi-metrics.test.mjs'), 'utf8')).toBe('original test')
+  expect(() => files.register('ticket', [{ path: 'rsi-source/scripts/rsi-metrics.mjs' }], snapshot)).toThrow('separate')
+  writeFileSync(join(execution, 'rsi-metrics.mjs'), 'candidate')
+  expect(files.register('ticket', [{ path: 'rsi-metrics.mjs' }], snapshot)).toEqual([{ path: 'rsi-metrics.mjs' }])
+  writeFileSync(first, 'conflict')
+  expect(deliver).toThrow('changed or linked')
+  expect(readFileSync(first, 'utf8')).toBe('conflict')
+  expect(() => files.register('ticket', [{ path: 'rsi-metrics.mjs' }], snapshot)).toThrow('changed or linked')
+  expect(() => files.materializeResearch('other', snapshot)).toThrow()
+})
+
+it.each(['execution', 'inputs', 'scripts'] as const)('rejects a redirected %s directory before writing', key => {
+  const fixture = storage(), outside = temporary()
+  if (key === 'execution') rmSync(fixture.execution, { recursive: true })
+  if (key === 'scripts') mkdirSync(fixture.inputs)
+  symlinkSync(outside, fixture[key], 'junction')
+  expect(fixture.deliver).toThrow()
+  for (const path of ['rsi-source', 'scripts', 'rsi-metrics.mjs']) expect(existsSync(join(outside, path))).toBe(false)
+})
+
+it('refuses a hard link even when its bytes match and preflights both files before writing', () => {
+  const { root, deliver, scripts } = storage()
+  mkdirSync(scripts, { recursive: true })
+  const other = join(root, 'other')
+  writeFileSync(other, 'original test')
+  linkSync(other, join(scripts, 'rsi-metrics.test.mjs'))
+  expect(deliver).toThrow('changed or linked')
+  expect(existsSync(join(scripts, 'rsi-metrics.mjs'))).toBe(false)
+})
+
+it('authorizes only a live root submit from the actual original ticket and rejects replaced request fields', async () => {
+  const root = temporary(), workspace = join(root, 'workspace'), text = requestFor().taskContext.source.text
+  mkdirSync(workspace)
+  const targets = [{ instanceId: 'development', organizationName: 'dev', description: 'Review metrics', tools: ['read' as const] }]
+  const native = controlledNative(async turn => {
+    if (turn.text.startsWith('{')) await routeOriginal(turn, 'Review metrics', 'development')
+  })
+  let runtime: ProcessRuntime, sent: unknown, allowed: boolean | undefined
+  runtime = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root-brain',
+    stateDir: join(root, 'state'), workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
+    maxWorkers: 1, delegationTargets: targets }, {
+    async run(input) {
+      await runtime.tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId,
+        name: 'jarvis_work_submit', args: { operation: 'new', request: { quote: text, summary: 'Review metrics' } } })
+      return { status: 'complete', text: 'ack' }
+    },
+    async cancel() {},
+    async delegationCatalog() { return { targets, readyInstanceIds: ['development'] } },
+    async delegate(request) {
+      if (request.operation === 'submit') {
+        sent = request
+        allowed = runtime.authorizeResearch(request)
+      }
+      return { delegationId: request.delegationId, parentTicketId: request.parentTicketId,
+        parentAssignmentId: request.parentAssignmentId, childInstanceId: request.targetInstanceId,
+        status: request.operation === 'stop' ? 'stopped' : sent ? 'pending' : 'missing', receipts: {}, executionStopped: request.operation === 'stop' }
+    },
+  }, { native: native.native })
+  try {
+    await runtime.chat({ id: 'research', text })
+    await vi.waitFor(() => expect(sent).toBeDefined(), { timeout: 4000 })
+    expect(allowed).toBe(true)
+    const request = DelegationRequestSchema.parse(sent)
+    for (const change of [{ text: 'forged' }, { parentTicketId: 'wrong' }, { parentDecisionId: 'wrong' },
+      { parentAssignmentId: 'wrong' }, { targetInstanceId: 'other' }, { operation: 'query' },
+      { taskContext: { ...request.taskContext, assignment: 'forged' } }])
+      expect(runtime.authorizeResearch({ ...request, ...change })).toBe(false)
+    expect(runtime.authorizeResearch(null)).toBe(false)
+    expect(native.errors).toEqual([])
+  } finally { await runtime.close() }
+  expect(runtime.authorizeResearch(sent)).toBe(false)
+})
+
+it('stops an in-flight research preparation through the confirmed capability change without resending source bytes', async () => {
+  const root = temporary(), workspace = join(root, 'workspace')
+  mkdirSync(workspace)
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>()
+  const envelope = { sourceInstanceId: 'root', request: DelegationRequestSchema.parse(requestFor()) }
+  const runtime = createProcessRuntime({ instanceId: 'development', organizationName: 'development', brainName: 'dev',
+    stateDir: join(root, 'state'), workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
+    maxWorkers: 1, allowedParents: ['root'] }, {
+    async run() { started.resolve(); await release.promise; return { status: 'cancelled', text: '' } },
+    async cancel() { release.resolve() },
+  }, { native: controlledNative().native })
+  try {
+    await runtime.delegation(envelope)
+    await started.promise
+    const operationId = 'revoke'
+    await runtime.capabilitiesHold({ held: true, operationId })
+    const frozen = await runtime.capabilitiesFreeze({ operationId })
+    await runtime.capabilitiesStop({ operationId, fingerprint: frozen.fingerprint })
+    expect((await runtime.delegation(envelope)).status).toBe('stopped')
+    expect((await runtime.state()).tickets).toEqual([])
+  } finally { release.resolve(); await runtime.close() }
+})
+
+it('publishes only one new bounded UTF-8 root candidate and refuses aliases, links or copies of either input', () => {
+  const { execution, files, snapshot, deliver } = storage()
+  deliver()
+  const path = 'rsi-metrics.mjs', candidate = join(execution, path)
+  const publish = (...paths: string[]) => files.register('ticket', paths.map(path => ({ path })), snapshot)
+  writeFileSync(candidate, 'candidate')
+  writeFileSync(join(execution, 'other.mjs'), 'other')
+  for (const paths of [[], ['other.mjs'], [path, 'other.mjs'], ['./' + path], ['rsi-source/../' + path]])
+    expect(() => publish(...paths)).toThrow()
+  for (const content of ['', 'x'.repeat(128 * 1024 + 1), 'nul\0', Buffer.from([0xff]), ...snapshot.files.map(file => file.content)]) {
+    writeFileSync(candidate, content)
+    expect(() => publish(path)).toThrow()
+  }
+  writeFileSync(candidate, 'candidate')
+  linkSync(candidate, join(execution, 'alias'))
+  expect(() => publish(path)).toThrow()
+  rmSync(candidate)
+  symlinkSync(join(execution, 'other.mjs'), candidate, 'file')
+  expect(() => publish(path)).toThrow()
+  expect(files.links('development', 'ticket')).toEqual([])
+})

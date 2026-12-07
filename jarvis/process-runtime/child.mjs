@@ -81,6 +81,7 @@ const peer = new ProcessPeer(process, {
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),
   'artifact.authorize': input => requireRuntime().authorizeArtifact(input),
+  'research.authorize': input => requireRuntime().authorizeResearch(input),
   'artifact.read': input => runtime.readArtifact(input),
   'artifact.readForHost': input => runtime.readArtifactForHost(input),
   management: input => requireRuntime().management(input),

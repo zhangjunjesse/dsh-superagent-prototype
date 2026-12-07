@@ -12,7 +12,7 @@ import type { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
 import type { GatewayPump } from '../jarvis-gateway/pump.ts'
 import { QuerySchema, SubmitSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
-import { CapabilitySchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
+import { CapabilitySchema, DelegationRequestSchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
 export { PROCESS_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS } from './delegation-preparation.ts'
@@ -25,7 +25,7 @@ import type { ManagementRequest } from '../app/http.ts'
 import { originalConfigurationMigrations } from './original-config.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
-import { delegationSourceInputCard, delegationSourceInputText } from '../sources/delegation-context.ts'
+import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText } from '../sources/delegation-context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
 import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
 import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
@@ -702,6 +702,24 @@ export class ProcessRuntime {
     const { verification, ...input } = ArtifactHostReadSchema.parse(raw)
     if (input.artifact.instanceId !== this.config.instanceId) throw new Error('Artifact producer identity does not match this owner')
     return this.taskFiles.readForHost(input, verification)
+  }
+  /** The host asks during the outbound submit itself. Never pump or accept a reconstructed model request. */
+  authorizeResearch(raw: unknown): boolean {
+    if (this.closed || this.stopping || this.config.instanceId !== 'root') return false
+    const parsed = DelegationRequestSchema.safeParse(raw)
+    if (!parsed.success) return false
+    const request = parsed.data, source = request.taskContext?.source
+    if (request.operation !== 'submit' || request.targetInstanceId !== 'development' || request.path.length !== 1
+      || request.path[0] !== 'root' || !request.tools.includes('read') || request.taskContext?.researchSource
+      || !source?.human || source.kind !== 'jarvis' || source.origin?.originalMessage !== source.text
+      || !/^\[RSI-RESEARCH\/[a-f0-9]{64}\]/.test(source.text) || !/^\[RSI-SOURCE\/[a-f0-9]{64}\]$/m.test(source.text)) return false
+    const row = this.delegated.list().find(item => item.request.delegationId === request.delegationId)
+    if (!row?.submitAttempted || row.stopped || row.finished || fingerprint(row.request) !== fingerprint(request)) return false
+    const ticket = this.store.tickets.get(request.parentTicketId), assignment = ticket && latestAssignment(ticket)
+    if (!ticket || !liveTicket(ticket) || ticket.decisionId !== request.parentDecisionId || ticket.origin.triggerId !== source.triggerId
+      || assignment?.id !== request.parentAssignmentId || assignment.state === 'ended') return false
+    const trigger = this.store.triggers.get(ticket.origin.triggerId)
+    return !!trigger && fingerprint(delegationSourceOf(trigger)) === fingerprint(source)
   }
   async delegation(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
     await this.ready

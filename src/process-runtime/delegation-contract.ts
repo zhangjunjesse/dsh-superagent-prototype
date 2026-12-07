@@ -51,6 +51,20 @@ const LineageSchema = z.array(DelegationLinkSchema).max(60).superRefine((links, 
   }
 })
 
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
+const sourceFile = <P extends string>(path: P) => z.strictObject({
+  path: z.literal(path), sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  content: z.string().refine(text => text.isWellFormed() && Buffer.byteLength(text) <= 128 * 1024),
+}).refine(file => sha256(file.content) === file.sha256, 'Research file digest mismatch')
+
+/** The host supplies these bytes only on the authenticated first hop, never via model context. */
+export const ResearchSourceSchema = z.strictObject({
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  files: z.tuple([sourceFile('scripts/rsi-metrics.mjs'), sourceFile('scripts/rsi-metrics.test.mjs')]),
+}).refine(snapshot => snapshot.digest === sha256(JSON.stringify(snapshot.files.map(file => [file.path, file.sha256]))),
+  'Research snapshot digest mismatch')
+export type ResearchSource = z.infer<typeof ResearchSourceSchema>
+
 /** The host binds sourceInstanceId; model tool arguments cannot set any identity or grant. */
 export const DelegationRequestSchema = z.object({
   targetInstanceId: id, delegationId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,
@@ -60,10 +74,19 @@ export const DelegationRequestSchema = z.object({
   /** Completed receiving bindings preceding this send; absent only for old single-hop records. */
   lineage: LineageSchema.optional(),
   /** Optional only for persisted requests from the previous version. Every new proxy start supplies it. */
-  taskContext: DelegationTaskContextSchema.optional(),
+  taskContext: DelegationTaskContextSchema.extend({ researchSource: ResearchSourceSchema.optional() }).optional(),
   /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
   inputContext: DelegationSourceInputSchema.optional(),
 }).strict().superRefine((request, context) => {
+  if (request.taskContext?.researchSource) {
+    const { source, researchSource } = request.taskContext
+    const markers = source.text.split(/\r?\n/).filter(line => line.startsWith('[RSI-SOURCE/'))
+    if (request.operation !== 'submit' || request.targetInstanceId !== 'development' || request.path.length !== 1
+      || request.path[0] !== 'root' || !request.tools.includes('read') || !source.human || source.kind !== 'jarvis'
+      || source.actor.source !== 'jarvis' || source.origin?.principalId !== source.actor.id || source.origin.originalMessage !== source.text
+      || !/^\[RSI-RESEARCH\/[a-f0-9]{64}\]/.test(source.text) || markers.length !== 1 || markers[0] !== `[RSI-SOURCE/${researchSource.digest}]`)
+      context.addIssue({ code: 'custom', message: 'Research source requires the original authorized development submission' })
+  }
   const links = request.lineage ?? [], last = links.at(-1)
   if (new Set(request.path).size !== request.path.length || request.path.includes(request.targetInstanceId)
     || links.length !== request.path.length - 1 || links.some((link, index) => link.parentInstanceId !== request.path[index]

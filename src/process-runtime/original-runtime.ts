@@ -176,7 +176,13 @@ export class OriginalProcess {
         localTicket: ticket => !this.delegated.remote(ticket) && !this.departments?.held(ticket) && !this.retries?.pending(ticket),
         prepareHandoff: async (ticket, assignment) => {
           this.delegated.assertReplacement(ticket, assignment)
-          return this.taskFiles.materialize(ticket.id, this.handoffArtifacts(ticket, assignment), async input => {
+          const artifacts = this.handoffArtifacts(ticket, assignment)
+          const snapshot = this.inbound.researchSource(ticket)
+          if (snapshot) {
+            if (!this.workerCapabilities(ticket).tools.includes('read')) throw new Error('Research source requires Worker read access')
+            this.taskFiles.materializeResearch(ticket.id, snapshot)
+          }
+          return this.taskFiles.materialize(ticket.id, artifacts, async input => {
             // TaskFiles verifies this local task's original registration and digest.
             if (input.artifact.instanceId === config.instanceId && input.artifact.ticketId === ticket.id) return this.taskFiles.read(input)
             if (!host.readArtifact) throw new Error('The authenticated artifact transfer is unavailable')
@@ -273,7 +279,8 @@ export class OriginalProcess {
           },
         }),
         reportArtifacts: (ticketId, artifacts) => {
-          this.taskFiles.register(ticketId, artifacts)
+          const ticket = runtime!.store.tickets.get(ticketId)
+          this.taskFiles.register(ticketId, artifacts, ticket && this.inbound.researchSource(ticket))
           return this.taskFiles.links(config.instanceId, ticketId).map(item => `- ${item.title.replace(/[\[\]\\\r\n]/g, ' ')}：[打开](${item.url}) · [下载](${item.downloadUrl})${item.version ? ` · SHA-256 ${item.version.sha256}` : ''}`).join('\n')
         },
         waitForDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),

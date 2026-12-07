@@ -50,12 +50,15 @@ export class OrganizationGateway {
   constructor({ dataFile, manager, legacy, binding, adoptedRoot }) {
     mkdirSync(dirname(dataFile), { recursive: true });
     this.manager = manager; this.legacy = adoptedRoot ? () => undefined : legacy; this.binding = binding;
+    this.rootIdentity = adoptedRoot?.identity ?? { deploymentId: 'root', principalId: 'local-user' };
     this.db = new DatabaseSync(dataFile);
     try { this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS operations (message_id TEXT PRIMARY KEY, owner TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS research_requests (issue TEXT PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
         conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
         command_id TEXT, work_ref TEXT, received_at TEXT);
+      CREATE TABLE IF NOT EXISTS research_sources (issue TEXT PRIMARY KEY REFERENCES research_requests(issue) ON DELETE CASCADE,
+        authorization TEXT NOT NULL, snapshot TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS works (work_ref TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT NOT NULL,
         title TEXT NOT NULL, received_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, work_ref TEXT NOT NULL);
@@ -77,11 +80,43 @@ export class OrganizationGateway {
       } });
       this.rememberConversation(binding().conversationId);
       if (this.directLedger) this.indexAdoptedWorks();
+      this.connectManager(manager);
     } catch (error) { this.directLedger?.close(); this.feedbackLedger?.close(); this.db.close(); throw error; }
     this.closed = false;
     this.submitting = new Set();
   }
   get ledger() { return this.deliveryLedgers; }
+  connectManager(manager) {
+    this.removeResearchReader?.();
+    this.removeResearchReader = undefined;
+    this.manager = manager;
+    this.removeResearchReader = manager?.registerResearchReader?.(source => {
+      if (manager !== this.manager) throw new Error('Research source owner changed');
+      return this.researchSource(source);
+    });
+  }
+  matchesResearchWork(issue, workRef, origin, authorization) {
+    const row = this.db.prepare(`SELECT r.*, s.authorization FROM research_requests r
+      JOIN research_sources s ON r.issue=s.issue WHERE r.issue=? AND r.work_ref=?`).get(issue, workRef);
+    return !!row && row.authorization === authorization && row.conversation_id === origin.conversationId &&
+      row.session_id === origin.sessionId && row.generation === origin.generation &&
+      this.operationOwner(row.message_id) === 'root' && this.work(workRef)?.owner === 'root';
+  }
+  researchSource(source) {
+    const origin = source?.origin;
+    const row = !this.closed && origin && this.db.prepare(`SELECT r.*, s.authorization, s.snapshot FROM research_requests r
+      JOIN research_sources s ON s.issue=r.issue WHERE r.message_id=?`).get(origin.userMessageId);
+    if (!row || source.kind !== 'jarvis' || source.human !== true || row.authorization !== source.text ||
+      origin.originalMessage !== source.text || row.conversation_id !== origin.conversationId ||
+      row.generation !== origin.generation || row.session_id !== origin.sessionId ||
+      this.operationOwner(row.message_id) !== 'root' ||
+      origin.deploymentId !== this.rootIdentity.deploymentId || origin.principalId !== this.rootIdentity.principalId ||
+      source.triggerId !== 'jarvis:' + commandId(this.rootIdentity, origin) ||
+      (row.command_id && source.triggerId !== 'jarvis:' + row.command_id)) {
+      throw new Error('No matching authorized research snapshot');
+    }
+    return JSON.parse(row.snapshot);
+  }
   indexAdoptedWorks() {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -149,14 +184,14 @@ export class OrganizationGateway {
   operationOwner(messageId) {
     return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
   }
-  async submit(raw, origin, issue) {
+  async submit(raw, origin, issue, snapshot) {
     const id = origin?.userMessageId;
     if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
     this.submitting.add(id);
-    try { return await this.submitOnce(raw, origin, issue); }
+    try { return await this.submitOnce(raw, origin, issue, snapshot); }
     finally { this.submitting.delete(id); }
   }
-  async submitOnce(raw, origin, issue) {
+  async submitOnce(raw, origin, issue, snapshot) {
     const parsed = SubmitSchema.safeParse(raw);
     if (!parsed.success) return { status: 'needs_clarification', reason: '交办参数不完整或超出支持范围。' };
     const input = parsed.data, legacy = this.legacy();
@@ -167,6 +202,7 @@ export class OrganizationGateway {
     const prior = this.operationOwner(origin.userMessageId);
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
     if (issue && (previousLegacy || (prior && prior !== 'root'))) return conflict();
+    if (snapshot && (!issue || !this.removeResearchReader)) return unavailable();
     let owner;
     if (previousLegacy) owner = 'legacy';
     else if (input.operation === 'new') owner = 'root';
@@ -201,6 +237,12 @@ export class OrganizationGateway {
         }
         if (row.message_id !== userMessageId) return conflict();
       }
+    }
+    if (snapshot) {
+      const encoded = JSON.stringify(snapshot);
+      this.db.prepare('INSERT OR IGNORE INTO research_sources VALUES (?,?,?)').run(issue, origin.text, encoded);
+      const stored = this.db.prepare('SELECT * FROM research_sources WHERE issue=?').get(issue);
+      if (stored.authorization !== origin.text || stored.snapshot !== encoded) return conflict();
     }
     // Commit the destination before IPC; an uncertain result can never be retried against another engine.
     this.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(origin.userMessageId, owner);
@@ -298,6 +340,7 @@ export class OrganizationGateway {
   }
   async close() {
     this.closed = true;
+    this.removeResearchReader?.();
     await this.syncing?.catch(() => {});
     this.directLedger?.close();
     this.feedbackLedger.close();
