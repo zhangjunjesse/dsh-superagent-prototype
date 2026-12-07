@@ -80,7 +80,7 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test && pnpm build && pnpm check:rsi"
+    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm check:rsi"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

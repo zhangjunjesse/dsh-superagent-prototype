@@ -59,7 +59,7 @@
 
 ## 研发检查与证据复核
 
-构建后用 `pnpm check:rsi` 串行执行专项。根命令 `pnpm check` 在类型检查、常规测试、构建成功后调用它。缺少原生依赖、缺失必需套件、空套件、跳过或待办均不能通过。单跑 `npm run test:rsi` 不含全部专项。
+构建后用 `pnpm check:rsi` 串行执行专项。根命令 `pnpm check` 先做类型检查并构建运行包，再运行依赖构建产物的常规测试，最后运行 RSI 专项。缺少原生依赖、缺失必需套件、空套件、跳过或待办均不能通过。单跑 `npm run test:rsi` 不含全部专项。
 
 运行 `npm run --silent rsi:verify -- <native-result.json> --channel <通道目录>` 复核实时交付，文件交付改用 `--reply <原稿>`。越界拒收另加 `--expect-rejected`。复核读取本地工单、工具记录和实包，不执行包内代码，不能证明文件来源或模型身份。
 

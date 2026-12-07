@@ -400,6 +400,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/worker-capabilities.ts` | Shared supported Worker tool and selected-skill configuration schemas |
 | `src/process-runtime/capability-drain.ts` | Durable configuration admission holds, exact active-work projection and confirmed stopping through the original Runtime and Engine |
 | `src/process-runtime/delegation-contract.ts` | Machine commands, direct capability catalogs, linked assignments and the ancestry of verified results |
+| `src/process-runtime/research-draft-worker.ts` | Shares one draft search per research assignment, reuses a completed proposal and rechecks the caller's authority before returning it |
+| `src/process-runtime/research-verification.ts` | Runs the original metrics tests against reviewed comparison changes, searches for a unique passing draft and records candidate verification results |
+| `src/process-runtime/research-receipt.ts` | Verifies a child's test receipt against the authorized inputs, assignment and delivered file, and checks automatic repair evidence against the earlier rejection |
 | `src/process-runtime/github-draft-contract.ts` | Identifies a delegated draft by its original order and branch pair, and validates requests, remote observations and receipts |
 | `src/process-runtime/github-draft-worker.ts` | Binds the development assignment to its candidate, requests delivery and records the verified receipt |
 | `src/process-runtime/github-draft-owner.ts` | Uses the connection owner's identity to verify refs, create or recover the authorized draft, and read back its versions |
@@ -468,6 +471,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-original-config.spec.ts` | Exact legacy defaults/custom text, original versions, conflict archives, idempotence and transactional migration failure |
 | `tests/process-engine-settings.spec.ts` | Original saved prompts in native role policies, legacy archives, task files and completed local work continuation after restart |
 | `tests/process-delegation-artifacts.spec.ts` | Fixed child provenance and verified local artifacts across the original parent/child execution chain |
+| `tests/research-source.spec.ts` | Checks authorized source delivery, interrupted preparation and publication of the exact candidate, including refusal of links and substituted files |
+| `tests/research-draft-worker.spec.ts` | Checks that draft searches return a proposal to the original Worker and handle concurrent callers, cancellation, retries and lost authority |
+| `tests/research-verification.spec.ts` | Exercises comparison search and verification against the original tests, including failed cases, ambiguous repairs, changed inputs, authorization and cancellation |
+| `tests/research-receipt.spec.ts` | Checks parent acceptance against the child's candidate and execution receipt, including the grant and matching rejection required for automatic repair |
+| `tests/research-repair-crash.spec.ts` | Exercises file recovery and cleanup after interrupted repairs, including repeated crashes, concurrent edits and lost or replaced links |
+| `tests/research-restart.spec.ts` | Checks that restart resumes the original ready report, detects candidate replacement and preserves evidence when an interrupted ticket cannot recover |
 | `tests/original-task-files.spec.ts` | Historical Core directory authority and deliverable bindings without moving files or trusting an index as authorization |
 | `tests/process-legacy-continuation.spec.ts` | Reopens a pre-versioning local result in its original task directory while requiring verified versions for transfer |
 | `tests/task-files-recovery.spec.ts` | Covers snapshot publication under disk errors, interruption and concurrent writers, plus bounded reads and invalidation during transfer |

@@ -7,7 +7,10 @@ import test from 'node:test'
 
 test('default check builds before serial npm package, worker, recovery and native checks, and fails on skips', t => {
   const manifest = JSON.parse(readFileSync('package.json'))
-  assert.match(manifest.scripts.check, /pnpm build && pnpm check:rsi$/)
+  // The management integration tests import Jarvis through its compiled gateway.
+  assert.deepEqual(manifest.scripts.check.split(/\s*&&\s*/), [
+    'pnpm typecheck', 'pnpm build', 'pnpm test', 'pnpm check:rsi',
+  ])
   const cwd = mkdtempSync(join(tmpdir(), 'rsi-gate-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
