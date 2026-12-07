@@ -49,6 +49,7 @@ export interface SessionsHost {
   localTicket?(ticket: Ticket): boolean
   /** Freeze new model requests and input deliveries while an exact stop set is confirmed. */
   executionHeld?(): boolean
+  beforeWorkerFile?(ticket: Ticket, nativeFileAssignment?: string): void
   /** Independent of execution admission: permits only exact frozen-owner receipt cancellation. */
   authorizeCapabilityStop?(operationId: string): void
 }
@@ -128,7 +129,13 @@ export class Sessions {
       if (this.nativeDispose) return
       this.nativeDispose = this.host.native.install({
         policy: (id, bind) => this.nativePolicy(id, bind),
-        authorize: (id, operation, tool) => this.authorizeNative(id, operation, tool),
+        authorize: (id, operation, tool, file) => {
+          this.authorizeNative(id, operation, tool)
+          if (operation === 'tool' && file) {
+            const ticket = this.ticketForId(id)
+            if (ticket) this.host.beforeWorkerFile?.(ticket, file.nativeFileAccess === true ? file.assignmentId : undefined)
+          }
+        },
         authorizeCapabilityStop: operationId => {
           if (this.host.closing() || this.host.lifetime.aborted) throw new Error('Superagent is stopping')
           if (!this.host.authorizeCapabilityStop) throw new Error('Native delivery cancellation has no capability maintenance owner')

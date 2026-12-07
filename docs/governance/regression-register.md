@@ -49,3 +49,7 @@ scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目�
 ## 第十一轮自动替换与授权
 
 新旧原文不能混用。scripts/rsi-intake.test.mjs 拒绝无观测前缀的返修标记和擅自追加权限。tests/research-source.spec.ts 覆盖原生工具缺失、无写权限、第二次上报、换派、链接、输入变化、写前并发改动、错误建议再拒收。先记 attempted，写入返回后才记 applied，手工补交同摘要不得误记自动成功。tests/research-receipt.spec.ts 核对授权、时序及从登记字节重建的初稿。scripts/rsi-intake.native.mjs 同时保留建议和自动两条原生路径，后者验证只需一次初稿写入和上报。
+
+## 第十二轮替换中断、清理重入和同摘要冲突
+
+先持久化唯一操作标识和拒收，再取得 SQLite 写锁操作文件。修订与临时稿同一文件且原稿可核时，记录 applied 及文件身份。提交后清理，禁止用同摘要的新文件替代原修订。独立评审复现清理中断后同摘要抢占及临时稿尚在但备份消失两个漏洞，均已纳入 tests/research-repair-crash.spec.ts。tests/research-restart.spec.ts 强杀真实业务进程并重开原库，覆盖正常对账和权限、冲突阻断。tests/research-source.spec.ts 验证原生文件访问和上报重入。scripts/rsi-intake.native.mjs 经统一 RSI 门禁核对已存在的原生 Worker、有效指派与工具权限，恢复期间不派发模型任务。

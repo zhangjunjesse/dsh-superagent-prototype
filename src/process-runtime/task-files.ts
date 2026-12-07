@@ -21,6 +21,8 @@ interface TaskFilesOptions {
 }
 const within = (root: string, path: string) => { const part = relative(root, path); return !isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`) }
 const fileStamp = (stat: BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(':')
+// Link removal changes ctime and nlink. The underlying file identity must survive both.
+const repairIdentity = (stat: BigIntStats) => [stat.dev, stat.ino, stat.birthtimeNs].join(':')
 
 /** Keeps task files and deliverables bound to the authoritative Core execution directory. */
 export class TaskFiles {
@@ -107,13 +109,17 @@ export class TaskFiles {
       throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
     return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot)
   }
-  /** Claim the rejected file before replacement. Never overwrite a concurrent arrival. */
-  applyResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair): void {
+  private repairPaths(ticketId: string, assignmentId: string, snapshot: ResearchSource, operationId: string) {
+    if (this.options.assignmentId?.(ticketId) !== assignmentId) throw new Error('Research assignment changed')
+    this.verifyResearch(ticketId, snapshot, false)
+    const file = join(this.directory(ticketId), 'rsi-metrics.mjs')
+    const stage = file + '.' + z.uuid().parse(operationId) + '.tmp'
+    return { file, stage, backup: stage + '.rejected' }
+  }
+  /** Both names must survive until the owner durably records which inode won. */
+  applyResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair, operationId: string): void {
     const path = 'rsi-metrics.mjs'
-    const checkAssignment = () => {
-      if (this.options.assignmentId?.(ticketId) !== assignmentId) throw new Error('Research assignment changed')
-    }
-    checkAssignment()
+    const { file, stage, backup } = this.repairPaths(ticketId, assignmentId, snapshot, operationId)
     const base = this.researchCandidate(ticketId, [{path}], snapshot)
     const text = base.toString('utf8')
     const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
@@ -121,25 +127,63 @@ export class TaskFiles {
       || text.indexOf(repair.from) !== text.lastIndexOf(repair.from)) throw new Error('Research repair base changed')
     const updated = text.replace(repair.from, () => repair.to)
     if (updated === text || digest(updated) !== repair.candidateDigest) throw new Error('Research repair digest mismatch')
-    const file = join(this.directory(ticketId), path)
-    const stage = file + '.' + randomUUID() + '.tmp', backup = stage + '.rejected'
     writeFileSync(stage, updated, { flag: 'wx', mode: 0o600, flush: true })
-    try {
-      checkAssignment()
-      if (file !== join(this.directory(ticketId), path) || !this.researchCandidate(ticketId, [{path}], snapshot).equals(base))
-        throw new Error('Research repair target changed')
-      renameSync(file, backup)
-      try {
-        if (!this.readResearchCandidate(backup, snapshot).equals(base)) throw new Error('Research repair target changed')
-        linkSync(stage, file)
-      } catch (error) {
-        // If another writer took the path, keep the displaced bytes for recovery.
-        try { linkSync(backup, file) } catch { throw new Error('Research repair conflict. Recover ' + backup) }
-        rmSync(backup)
-        throw error
+    if (this.repairPaths(ticketId, assignmentId, snapshot, operationId).file !== file ||
+      lstatSync(backup, {throwIfNoEntry:false}) || !this.researchCandidate(ticketId, [{path}], snapshot).equals(base))
+      throw new Error('Research repair target changed')
+    renameSync(file, backup)
+    if (!this.readResearchCandidate(backup, snapshot).equals(base)) throw new Error('Research repair target changed')
+    linkSync(stage, file)
+  }
+  recoverResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair,
+    operationId: string, committedIdentity?: string): {state:'applied'; identity:string} | {state:'restored' | 'unconfirmed'} {
+    const { file, stage, backup } = this.repairPaths(ticketId, assignmentId, snapshot, operationId)
+    const stat = (path: string) => lstatSync(path, { bigint:true, throwIfNoEntry:false })
+    const live = stat(file), next = stat(stage), old = stat(backup)
+    const same = (a?: BigIntStats, b?: BigIntStats) => !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.ino !== 0n
+    const conflict = () => new Error('Research repair conflict. Preserve candidate and recovery files for ' + operationId)
+    const verify = (path: string, digest: string, links = 1n) => {
+      const bytes = this.readResearchCandidate(path, snapshot, links)
+      if (createHash('sha256').update(bytes).digest('hex') !== digest) throw conflict()
+      return bytes.toString('utf8')
+    }
+    if (committedIdentity !== undefined || same(live, next)) {
+      // Committed cleanup always removes the stage first. A missing backup while
+      // the stage still exists cannot have been caused by our own recovery.
+      if (!live || (next && (!old || !same(live, next)))) throw conflict()
+      const identity = repairIdentity(live)
+      if (committedIdentity !== undefined && committedIdentity !== identity) throw conflict()
+      const content = verify(file, repair.candidateDigest, next ? 2n : 1n)
+      if (!repair.to || !content.includes(repair.to) || content.indexOf(repair.to) !== content.lastIndexOf(repair.to) ||
+        createHash('sha256').update(content.replace(repair.to, () => repair.from)).digest('hex') !== repair.baseDigest)
+        throw conflict()
+      if (next) verify(stage, repair.candidateDigest, 2n)
+      if (old) verify(backup, repair.baseDigest)
+      if (committedIdentity) {
+        if (next) rmSync(stage)
+        verify(file, repair.candidateDigest)
+        if (repairIdentity(lstatSync(file,{bigint:true})) !== identity) throw conflict()
+        if (old) rmSync(backup)
       }
+      return {state:'applied',identity}
+    }
+    if (next) verify(stage, repair.candidateDigest)
+    if (old) {
+      if (live && !same(live, old)) throw conflict()
+      verify(backup, repair.baseDigest, live ? 2n : 1n)
+      if (!live) linkSync(backup, file)
+      verify(file, repair.baseDigest, 2n)
+      if (!same(stat(file), stat(backup))) throw conflict()
       rmSync(backup)
-    } finally { rmSync(stage, {force:true}) }
+    } else if (!next) {
+      // An attempt may have failed before creating any file. Never attribute a manual replacement.
+      if (!live) throw conflict()
+      const bytes = this.readResearchCandidate(file, snapshot)
+      if (createHash('sha256').update(bytes).digest('hex') !== repair.baseDigest) return {state:'unconfirmed'}
+    }
+    verify(file, repair.baseDigest)
+    if (next) rmSync(stage)
+    return {state:'restored'}
   }
   register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
@@ -177,9 +221,9 @@ export class TaskFiles {
     this.index.tasks[ticketId] = updated
     return verified
   }
-  private readResearchCandidate(file: string, snapshot: ResearchSource): Buffer {
+  private readResearchCandidate(file: string, snapshot: ResearchSource, links = 1n): Buffer {
     const state = lstatSync(file, { bigint: true })
-    if (!state.isFile() || state.nlink !== 1n || state.size < 1n || state.size > 128n * 1024n)
+    if (!state.isFile() || state.nlink !== links || state.size < 1n || state.size > 128n * 1024n)
       throw new Error('Invalid research candidate size or link')
     const descriptor = openSync(file, 'r')
     try {

@@ -10,6 +10,30 @@ import { JarvisGateway } from '../jarvis/dsh/gateway.mjs'
 import { available, nativeFixture } from '../jarvis/process-runtime/native-host-fixture.mjs'
 import { Store } from '../jarvis/store.mjs'
 
+test('repair recovery reopens only the original Worker and attests to both live native file tools without delivery',
+  { timeout: 12000 }, async t => {
+    assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
+    const f = await nativeFixture(t, { allowedTools: ['read','write'] })
+    const { sessionId, role, cwd, assignmentId } = f.policy()
+    const recover = (id = assignmentId) => f.transport.sessions.ensure({
+      sessionId, role, cwd, title: 'Recovery', model: f.config.model, recoverAssignmentId: id,
+    })
+    await assert.rejects(recover(), /existing|original/i)
+    assert.equal(f.ctx.agents.get(sessionId), undefined)
+    await f.ensure()
+    await f.restartNative()
+    const seen = [], original = f.transport.callbacks.authorize
+    f.transport.callbacks.authorize = (...args) => { if (args[3]) seen.push(args[3]); return original(...args); }
+    await assert.rejects(recover('obsolete'), /assignment/i)
+    await recover()
+    assert.deepEqual(seen, [{assignmentId, nativeFileAccess:true}])
+    f.setPolicy({allowedTools:['read']})
+    await assert.rejects(recover(), /permission|access/i)
+    assert.equal(seen.length, 1)
+    assert.equal(f.modelCalls.length, 0)
+    assert.equal(f.toolCalls.length, 0)
+  })
+
 function observe(t, regression) {
   const root = mkdtempSync(join(tmpdir(), 'rsi-native-intake-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))

@@ -76,6 +76,8 @@ export interface RuntimeOptions {
   engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry'>
   /** Freezes launches/continuations for an exact forced-stop confirmation; replies remain available. */
   executionHeld?(): boolean
+  beforeWorkerFile?(ticket: Ticket, nativeFileAssignment?: string): void
+  beforeWorkerResume?(): Promise<void>
   /** Exact owner check for durable cancellation of an already staged/accepted native input. */
   authorizeCapabilityStop?(operationId: string): void
   scope?: EngineOptions['scope']
@@ -176,7 +178,8 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         native: options.native?.sessions, masterDirectory: options.masterDirectory ?? machine.stateDir, workerTools: options.workerTools, workerSkills: options.workerSkills,
         nativeEnvironment: () => setup.workerEnvironment, skillDirectory: () => executionRoot(store.settings(), machine.stateDir),
-        localTicket: options.localTicket, executionHeld: options.executionHeld, authorizeCapabilityStop: options.authorizeCapabilityStop,
+        localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile,
+        authorizeCapabilityStop: options.authorizeCapabilityStop,
         sourceContext: (sessionId, triggerId) => {
           const trigger = store.triggers.get(triggerId)
           if (!trigger || sessionId !== masterId) throw new Error('Source context is not owned by this assessment Session')
@@ -308,6 +311,8 @@ export class Runtime extends Service implements SourceHost {
     await this.options.startup?.({ stage: 'finalizing', status: 'running' })
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
+    if (this.closing()) return
+    await this.options.beforeWorkerResume?.()
     if (this.closing()) return
     this.executor.resume()
     this.passes.start()

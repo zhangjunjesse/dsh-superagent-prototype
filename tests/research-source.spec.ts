@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -111,7 +111,8 @@ it('only replaces the exact rejected file of the current assignment once, never 
   deliver()
   const path = join(execution, 'rsi-metrics.mjs'), base = 'x < y', target = 'x > y'
   const change = { from: '<', to: '>', baseDigest:sha(base), candidateDigest:sha(target) }
-  const apply = (patch = change, id = 'attempt') => files.applyResearchRepair('ticket', id, snapshot, patch)
+  const operationId = randomUUID()
+  const apply = (patch = change, id = 'attempt') => files.applyResearchRepair('ticket', id, snapshot, patch, operationId)
   writeFileSync(path, base)
   expect(() => apply(change, 'previous')).toThrow()
   expect(() => apply({...change,candidateDigest:sha('other')})).toThrow()
@@ -125,6 +126,9 @@ it('only replaces the exact rejected file of the current assignment once, never 
   expect(() => apply()).toThrow()
   rmSync(alias)
   apply()
+  const result = files.recoverResearchRepair('ticket','attempt',snapshot,change,operationId)
+  if (result.state !== 'applied') throw new Error('Expected applied candidate')
+  files.recoverResearchRepair('ticket','attempt',snapshot,change,operationId,result.identity)
   expect(readFileSync(path,'utf8')).toBe(target)
   expect(() => apply()).toThrow()
   expect(files.links('development','ticket')).toEqual([])
@@ -271,7 +275,8 @@ it('publishes only one new bounded UTF-8 root candidate and refuses aliases, lin
   expect(files.links('development', 'ticket')).toEqual([])
 })
 
-it.each(['repair', 'exhaust', 'legacy', 'auto', 'readOnly', 'wrongRepair', 'noGrant', 'missingNative', 'secondReport', 'stale', 'replacement'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
+it.each(['repair', 'exhaust', 'legacy', 'auto', 'readOnly', 'wrongRepair', 'noGrant', 'missingNative', 'secondReport', 'stale', 'replacement',
+  'recoverReport', 'recoverFile'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
   const code = readFileSync('scripts/rsi-metrics.mjs', 'utf8'), suite = readFileSync('scripts/rsi-metrics.test.mjs', 'utf8')
   const expression = 'spent > units(maximum)'
   const input = requestFor(code.replace(expression, mode === 'wrongRepair' ? 'spent <= units(maximum)' : 'spent >= units(maximum)'), suite, true)
@@ -305,7 +310,31 @@ it.each(['repair', 'exhaust', 'legacy', 'auto', 'readOnly', 'wrongRepair', 'noGr
       if (mode === 'secondReport') await expect(report()).rejects.toThrow('one separate')
       const first = code.replace(expression, mode === 'wrongRepair' ? 'spent !== units(maximum)' : 'spent < units(maximum)')
       writeFileSync(candidate, first)
-      if (mode === 'auto') {
+      if (mode === 'recoverReport' || mode === 'recoverFile') {
+        const apply = TaskFiles.prototype.applyResearchRepair
+        const interrupted = vi.spyOn(TaskFiles.prototype,'applyResearchRepair').mockImplementationOnce(function(this:TaskFiles,...args) {
+          apply.call(this,...args)
+          throw new Error('interrupted after linking')
+        })
+        try { await expect(report([{path}])).rejects.toThrow('interrupted after linking') }
+        finally { interrupted.mockRestore() }
+        const file = lstatSync(candidate, {bigint:true})
+        expect(readFileSync(candidate,'utf8')).toBe(code)
+        if (mode === 'recoverFile') {
+          const authorize = (assignmentId: string, nativeFileAccess: boolean) =>
+            Promise.resolve().then(() => native.api().authorize(turn.sessionId, 'tool', 'write', {assignmentId,nativeFileAccess}))
+          await expect(authorize('expired',true)).rejects.toThrow()
+          await expect(authorize(turn.policy.assignmentId!,false)).rejects.toThrow()
+          expect(lstatSync(candidate).nlink).toBe(2)
+          await authorize(turn.policy.assignmentId!,true)
+          await authorize(turn.policy.assignmentId!,true)
+          expect(lstatSync(candidate).nlink).toBe(1)
+        }
+        expect(await report([{path}])).toMatchObject({reported:true, researchVerification:{
+          candidateDigest:sha(code), autoRepair:{baseDigest:sha(first), candidateDigest:sha(code)} }})
+        expect(lstatSync(candidate,{bigint:true}).ino).toBe(file.ino)
+        expect(lstatSync(candidate).nlink).toBe(1)
+      } else if (mode === 'auto') {
         expect(await report([{path}])).toMatchObject({reported:true, researchVerification:{
           candidateDigest:sha(code), autoRepair:{ baseDigest:sha(first),candidateDigest:sha(code),reason:expect.stringContaining('6/10') } }})
         expect(readFileSync(candidate,'utf8')).toBe(code)
@@ -389,7 +418,7 @@ it.each(['repair', 'exhaust', 'legacy', 'auto', 'readOnly', 'wrongRepair', 'noGr
     expect(native.errors).toEqual([])
     const result = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
       operation: 'query', commandId: 'query', taskContext } })
-    if (mode === 'auto') {
+    if (mode === 'auto' || mode === 'recoverReport' || mode === 'recoverFile') {
       expect(result).toMatchObject({status:'completed',researchVerification:{candidateDigest:sha(code), autoRepair:{candidateDigest:sha(code)}}})
       expect(result.artifacts?.map(item => item.version?.sha256)).toEqual([sha(code)])
       return

@@ -1,5 +1,6 @@
 /** Composition of the original complete application in an independent organization owner. */
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { Context } from '@deepseek-ai/cordis'
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -71,7 +72,9 @@ export interface ProcessRuntimeOptions {
 }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
-type ResearchFailure = ResearchRejection & { sourceDigest: string; testDigest: string; failedComparison?: string }
+type ResearchFailure = ResearchRejection & {
+  sourceDigest: string; testDigest: string; failedComparison?: string; pendingOperation?: string; appliedIdentity?: string
+}
 const researchFailures = family<ResearchFailure[]>('process-runtime:research-failures:')
 const researchSummary = (receipt: ResearchReceipt) => 'RSI-VERIFY/metrics-v1 ' + JSON.stringify(receipt)
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
@@ -181,6 +184,9 @@ export class OriginalProcess {
         },
         localTicket: ticket => !this.delegated.remote(ticket) && !this.departments?.held(ticket) && !this.retries?.pending(ticket),
         prepareHandoff: async (ticket, assignment) => {
+          const original = ticket.assignments[0]
+          if (original && runtime!.store.get(researchFailures(original.id))?.[0]?.pendingOperation)
+            throw new Error('Research recovery must finish before handing off this workspace')
           this.delegated.assertReplacement(ticket, assignment)
           const artifacts = this.handoffArtifacts(ticket, assignment)
           const snapshot = this.inbound.researchSource(ticket)
@@ -196,6 +202,8 @@ export class OriginalProcess {
           })
         },
         executionHeld: () => this.draining || (this.capabilityDrain?.frozen ?? false),
+        beforeWorkerFile: (ticket, assignment) => this.reconcileResearch(ticket, assignment),
+        beforeWorkerResume: () => this.recoverResearchBeforeRestart(),
         authorizeCapabilityStop: operationId => this.capabilityDrain.authorizeStop(operationId),
         engine: { resumeCompletedCommands: true,
           retry: { request: (ticket, assignment, eligible) => this.retries.request(ticket, assignment, eligible) },
@@ -447,8 +455,78 @@ export class OriginalProcess {
       && !this.capabilityDrain.operationId && !this.delegated.remote(ticket)
       && tools.includes('read') && tools.includes('write') && this.inbound.researchAutoRepairAuthorized(ticket)
   }
+  /** A normal executor resume may immediately replace the original assignment. Ask
+   * the existing native Worker to attest its live access before that can happen. */
+  private async recoverResearchBeforeRestart(): Promise<void> {
+    const { store, engine } = this.runtime
+    for (const ticket of store.tickets.open()) {
+      const first = ticket.assignments[0]
+      if (!first || !store.get(researchFailures(first.id))?.[0]?.pendingOperation) continue
+      try {
+        if (!ticket.execution?.directory || !this.canRepairResearch(ticket)) throw new Error('Recovery authority unavailable')
+        await this.options.native.sessions.ensure({ sessionId: `worker-${ticket.id}`, role: 'worker',
+          cwd: ticket.execution.directory, title: ticket.title, model: store.settings().executor.model, recoverAssignmentId: first.id })
+        if (store.get(researchFailures(first.id))?.[0]?.pendingOperation) throw new Error('Recovery was not acknowledged')
+      } catch (error) {
+        // Keep the original attempt and its files intact. A conflict in one workspace
+        // must not prevent unrelated tickets in the organization from starting.
+        const current = store.tickets.get(ticket.id)
+        const reason = error instanceof Error ? error.message : ''
+        const detail = /permission|authority|authorization|file access/i.test(reason) ? 'original file permissions unavailable'
+          : /conflict|candidate|input changed|digest|identity/i.test(reason) ? 'file conflict'
+          : 'original Worker or recovery evidence unavailable'
+        if (current && liveTicket(current) && latestAssignment(current)?.id === first.id && latestAssignment(current)?.state === 'running'
+          && store.get(researchFailures(first.id))?.[0]?.pendingOperation && !this.closing)
+          engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` })
+      }
+    }
+  }
+  /** The rejection is durable before any move. Keep the link proving ownership until
+   * the applied record commits, then clean up in a second, independently repeatable step. */
+  private reconcileResearch(ticket: Ticket, nativeFileAssignment?: string, begin?: string): void {
+    const first = ticket.assignments[0]
+    if (!first) return
+    const store = this.runtime.store, key = researchFailures(first.id)
+    const operation = begin ?? store.get(key)?.[0]?.pendingOperation
+    if (!operation) return
+    const settle = (start: boolean) => store.atomic(() => {
+      const failures = store.get(key), failure = failures?.[0]
+      if (!failures || !failure || failure.pendingOperation !== operation) {
+        if (start) throw new Error('Research repair already reconciled')
+        return false
+      }
+      const current = store.tickets.get(ticket.id)
+      if (!current || first.id !== nativeFileAssignment || latestAssignment(current)?.id !== first.id
+        || !this.canRepairResearch(current) || !this.inbound.researchVerificationAuthorized(current))
+        throw new Error('Research recovery requires the original active file permissions')
+      const snapshot = this.inbound.researchSource(current), repair = failure.repair
+      if (!snapshot || !repair || failures.length !== 1 || failure.sourceDigest !== snapshot.digest ||
+        failure.testDigest !== snapshot.files[1].sha256 || failure.candidateDigest !== repair.baseDigest ||
+        (failure.automatic !== 'attempted' && failure.automatic !== 'applied'))
+        throw new Error('Research recovery evidence changed')
+      // Acquire the SQLite writer before touching disk, including when two owners race to recover.
+      store.set(key, failures)
+      if (start) {
+        if (failure.automatic !== 'attempted') throw new Error('Research repair already applied')
+        this.taskFiles.applyResearchRepair(ticket.id, first.id, snapshot, repair, operation)
+      }
+      const applied = failure.automatic === 'applied'
+      if (applied !== !!failure.appliedIdentity) throw new Error('Missing research repair file identity')
+      const result = this.taskFiles.recoverResearchRepair(ticket.id, first.id, snapshot, repair, operation, failure.appliedIdentity)
+      if (start && result.state !== 'applied') throw new Error('Research repair did not reach the candidate')
+      const cleanup = !applied && result.state === 'applied'
+      if (cleanup) {
+        failure.automatic = 'applied'
+        failure.appliedIdentity = result.identity
+      } else delete failure.pendingOperation
+      store.set(key, failures)
+      return cleanup
+    })
+    if (settle(!!begin)) settle(false)
+  }
   private prepareResearch(ticket: Ticket, artifacts: ArtifactInput[], ready: boolean,
     nativeFileAssignment?: string, expectedRepair?: ResearchRepair): ResearchReceipt | { blocked: string } | undefined {
+    this.reconcileResearch(ticket, nativeFileAssignment)
     const snapshot = this.inbound.researchSource(ticket)
     if (!snapshot) return
     const assignment = latestAssignment(ticket)
@@ -490,17 +568,16 @@ export class OriginalProcess {
       && current && latestAssignment(current)?.id === assignment.id && this.canRepairResearch(current)
     const failure: ResearchFailure = { at: new Date().toISOString(), reason, sourceDigest: snapshot.digest,
       testDigest: snapshot.files[1].sha256, ...(candidateDigest && { candidateDigest }),
-      ...(failedComparison && { failedComparison }), ...(repair && { repair }), ...(attempt && {automatic:'attempted'}) }
-    failures.push(failure)
-    store.set(key, failures)
-    if (failures.length >= 3) return { blocked: reason + '. ' + limit }
-    if (attempt && repair && current) {
-      // Persist the rejection and spend the single automatic attempt before changing any file.
-      if (this.inbound.researchSource(current)?.digest !== snapshot.digest || !this.inbound.researchVerificationAuthorized(current))
-        return { blocked: 'Research authorization changed before repair.' }
-      this.taskFiles.applyResearchRepair(ticket.id, assignment.id, snapshot, repair)
-      failure.automatic = 'applied'
+      ...(failedComparison && { failedComparison }), ...(repair && { repair }),
+      ...(attempt && {automatic:'attempted', pendingOperation:randomUUID()}) }
+    store.atomic(() => {
+      if (!isDeepStrictEqual(store.get(key) ?? [], failures)) throw new Error('Research attempts changed during verification')
+      failures.push(failure)
       store.set(key, failures)
+    })
+    if (failures.length >= 3) return { blocked: reason + '. ' + limit }
+    if (failure.pendingOperation && repair && current) {
+      this.reconcileResearch(current, nativeFileAssignment, failure.pendingOperation)
       return this.prepareResearch(current, artifacts, true, nativeFileAssignment, repair)
     }
     throw new Error(reason + '. Repair and report again on this assignment. Attempts remaining: ' + (3 - failures.length)

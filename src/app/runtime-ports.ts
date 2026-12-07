@@ -41,7 +41,8 @@ export interface NativeSessionCallbacks {
   /** Called before each real prompt assembly; bind=true persists its original prompt revision. */
   policy(sessionId: string, bind: boolean): Promise<NativeSessionPolicy> | NativeSessionPolicy;
   /** Validate against the actual owner before native execution, never a copied Ticket. */
-  authorize(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string): Promise<void> | void;
+  authorize(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string,
+    fileInvocation?: { assignmentId?: string; nativeFileAccess: boolean }): Promise<void> | void;
   /** Synchronously authorize receipt cancellation; the transport writes its terminal receipt without an await. */
   authorizeCapabilityStop(operationId: string): void;
   /** Synchronous owner state for atomic receipt arbitration; never grants execution authority. */
@@ -63,7 +64,8 @@ export interface SessionNativePort {
   /** New/rebound Agents publish their actual restored snapshot through the ordered event journal;
    * its owner acknowledgment precedes this return, so a separate history read cannot overwrite newer events.
    */
-  ensure(input: { sessionId: string; cwd: string; title: string; role: 'orchestrator' | 'worker'; model: RoleModel | null }): Promise<NativeSession>;
+  ensure(input: { sessionId: string; cwd: string; title: string; role: 'orchestrator' | 'worker'; model: RoleModel | null;
+    recoverAssignmentId?: string }): Promise<NativeSession>;
   /** Conservative host observation for display/slot accounting; absence/uncertainty must not grant admission. */
   current(sessionId: string): NativeSession | undefined;
   holds(sessionId: string, requestId: string): Promise<boolean>;
