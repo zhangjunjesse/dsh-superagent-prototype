@@ -20,7 +20,7 @@ async function waitForDevelopment(manager) {
   assert.fail('Development did not confirm admission before submission')
 }
 
-export async function deliver(t, { root, request, propose, worker, resume = false }) {
+export async function deliver(t, { root, request, propose, worker, resume = false, afterDelivery }) {
   assert.notEqual(Boolean(worker), Boolean(propose))
   const manifest = join(root, 'package.json')
   const old = readFileSync(manifest, 'utf8')
@@ -52,9 +52,9 @@ export async function deliver(t, { root, request, propose, worker, resume = fals
   const agent = { id: dshSessionId, session: { snapshotEvents: () => [
     { type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
   ] } }
-  function startTurn(id) {
+  function startTurn(id, text = request.text) {
     const turn = { id, source: 'user', requestId: id, createdAt: new Date().toISOString(),
-      user: request.text, conversationId, generation, dshSessionId }
+      user: text, conversationId, generation, dshSessionId }
     store.addTurn(turn)
     runtime.active = { kind: 'user', turn, lease }
   }
@@ -112,5 +112,10 @@ export async function deliver(t, { root, request, propose, worker, resume = fals
     assert.equal(error.session, 'worker-' + states[1].tickets[0].id)
     assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
   }
+  if (afterDelivery) await afterDelivery({
+    result, options, startTurn, manager, errors,
+    settle: () => Promise.all([...f.ctx.agents.list()].map(agent => agent.whenIdle())),
+    respond: (next, proposal) => installResponder(f, manager, next, proposal),
+  })
   return result
 }

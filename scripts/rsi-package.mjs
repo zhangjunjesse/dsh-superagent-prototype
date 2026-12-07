@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const read = path => readFileSync(path, 'utf8')
 const json = path => JSON.parse(read(path))
 const sha = data => createHash('sha256').update(data).digest('hex')
 const probe = fileURLToPath(new URL('./rsi-package-health.mjs', import.meta.url))
+const health = path => JSON.parse(run(process.execPath, [probe, path], path))
 const run = (command, args, cwd) => execFileSync(command, args, {
   cwd, timeout: 15000, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
 })
 
 function replace(path, data) {
-  const temp = path + '.tmp-' + process.pid
-  writeFileSync(temp, data, { flag: 'wx' })
-  renameSync(temp, path)
+  const temp = path + '.tmp-' + randomUUID()
+  try {
+    writeFileSync(temp, data, { flag: 'wx', flush: true })
+    renameSync(temp, path)
+  } catch (error) {
+    undo(error, () => rmSync(temp, { force: true }))
+  }
 }
 
 function pack(root, dir) {
@@ -31,14 +36,35 @@ function pack(root, dir) {
   return sha(readFileSync(tarball))
 }
 
-function inspect(dir) {
-  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+function packageFiles(dir) {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter(file => file.isFile())
     .map(file => join(file.parentPath, file.name).slice(dir.length + 1).replaceAll('\\', '/')).sort()
+}
+
+function snapshot(dir) {
+  // The self-check creates its own receipts under .artifacts after activation.
+  return sha(JSON.stringify(packageFiles(dir).filter(file => !file.startsWith('.artifacts/'))
+    .map(file => [file, sha(readFileSync(join(dir, file)))])))
+}
+
+function inspect(dir) {
+  const files = packageFiles(dir)
   const leaks = files.filter(file => /^jarvis\/.*\.test\.mjs$/.test(file))
   const runtime = files.filter(file => file !== 'package.json' && !leaks.includes(file))
     .map(file => [file, sha(readFileSync(join(dir, file)))])
   return { count: files.length, leaks, runtime: sha(JSON.stringify(runtime)) }
+}
+
+function replaceRule(source, from, to) {
+  // Use the original JSON token, including any escapes. Never reformat unrelated settings.
+  const tokens = []
+  JSON.parse(source, (key, value, context) => {
+    if (value === from) tokens.push(context.source)
+    return value
+  })
+  assert.equal(tokens.length, 1, 'Proposal exceeds the observed repair scope: ambiguous exclusion')
+  return source.replace(tokens[0], () => JSON.stringify(to))
 }
 
 export function repair(source, leaks) {
@@ -53,14 +79,21 @@ export function repair(source, leaks) {
     assert.ok(manifest.files.includes(rule), 'Missing direct exclusion for ' + file)
     const replacement = prefix + '**/*.test.mjs'
     manifest.files[manifest.files.indexOf(rule)] = replacement
-    source = source.replace(JSON.stringify(rule), JSON.stringify(replacement))
+    source = replaceRule(source, rule, replacement)
     revised.add(rule)
   }
   assert.deepEqual(JSON.parse(source), manifest)
   return source
 }
 
-export function activate(dir, version, verify) {
+function undo(error, restore) {
+  try { restore() } catch (failure) {
+    throw new AggregateError([error, failure], error.message + '; recovery: ' + failure.message)
+  }
+  throw error
+}
+
+export function activate(dir, version, verify, beforeUndo) {
   const pointer = join(dir, 'active.json')
   const previous = join(dir, 'previous.json')
   replace(previous, read(pointer))
@@ -68,49 +101,144 @@ export function activate(dir, version, verify) {
   try {
     return verify(join(dir, json(pointer), 'package'))
   } catch (error) {
-    renameSync(previous, pointer)
-    throw error
+    beforeUndo?.(error)
+    undo(error, () => renameSync(previous, pointer))
   }
 }
 
-export function writeBack(dir, manifest, original, next, save) {
+export function writeBack(dir, manifest, original, next, save, beforeUndo) {
   const backup = join(dir, 'original.json')
   const pending = join(dir, 'pending.json')
-  writeFileSync(backup, original, { flag: 'wx' })
-  writeFileSync(pending, next, { flag: 'wx' })
+  writeFileSync(backup, original, { flag: 'wx', flush: true })
+  writeFileSync(pending, next, { flag: 'wx', flush: true })
   assert.equal(sha(read(manifest)), sha(original), 'Source changed during evaluation')
   renameSync(pending, manifest)
   try {
     save('applied')
   } catch (error) {
-    assert.equal(sha(read(manifest)), sha(next), 'Source changed during rollback')
-    renameSync(backup, manifest)
-    throw error
+    beforeUndo?.(error)
+    undo(error, () => {
+      assert.equal(sha(read(manifest)), sha(next), 'Source changed during rollback')
+      assert.equal(sha(read(backup)), sha(original), 'Original backup changed')
+      replace(manifest, original)
+    })
   }
+}
+
+// Only wildcard path components are allowed. A recursive arm must still cover
+// direct tests. npm pack independently checks the actual files left in the archive.
+function recursiveTestGlob(prefix, rule) {
+  if (!rule.startsWith(prefix) || !rule.endsWith('.test.mjs')) return false
+  const glob = rule.slice(prefix.length, -'.test.mjs'.length)
+  const union = glob.startsWith('{') && glob.endsWith('}') && glob.includes(',')
+  const arms = union ? glob.slice(1, -1).split(',') : [glob]
+  return arms.every(arm => /^(?:\*{1,2}\/)*\*$/.test(arm)) &&
+    arms.some(arm => /^(?:\*\*\/)+\*$/.test(arm))
 }
 
 export function applyProposal(original, request, proposal) {
   assert.deepEqual(Object.keys(proposal).sort(), ['id', 'replacements'])
   assert.equal(proposal.id, request.id, 'Proposal belongs to another observation')
   assert.ok(Array.isArray(proposal.replacements) && proposal.replacements.length > 0 && proposal.replacements.length <= 3)
+  const scope = 'Proposal exceeds the observed repair scope'
+  const manifest = JSON.parse(original)
+  assert.ok(Array.isArray(manifest.files), scope + ': missing files array')
+  const allowed = new Map(request.leaks.map(file => {
+    const match = /^jarvis\/(dsh|process-runtime|operation-logs)\/(?:[^/]+\/)+[^/]+\.test\.mjs$/.exec(file)
+    assert.ok(match && !file.split('/').some(part => part === '.' || part === '..'), scope)
+    const prefix = '!jarvis/' + match[1] + '/'
+    return [prefix + '*.test.mjs', prefix]
+  }))
   let next = original
   for (const change of proposal.replacements) {
     assert.deepEqual(Object.keys(change).sort(), ['from', 'to'])
     assert.equal(typeof change.from, 'string')
     assert.equal(typeof change.to, 'string')
-    const updated = next.replace(JSON.stringify(change.from), () => JSON.stringify(change.to))
-    assert.notEqual(sha(updated), sha(next), 'Proposed rule not found')
-    next = updated
+    const prefix = allowed.get(change.from)
+    assert.ok(prefix, scope + ': unexpected or repeated exclusion ' + change.from)
+    allowed.delete(change.from)
+    const index = manifest.files.indexOf(change.from)
+    assert.ok(index >= 0 && index === manifest.files.lastIndexOf(change.from), scope + ': missing or ambiguous exclusion')
+    assert.ok(recursiveTestGlob(prefix, change.to), scope + ': expected a recursive test exclusion in ' + prefix)
+    manifest.files[index] = change.to
+    next = replaceRule(next, change.from, change.to)
   }
-  assert.equal(sha(next), sha(repair(original, request.leaks)), 'Proposal exceeds the observed repair scope')
+  assert.equal(allowed.size, 0, scope + ': missing affected module')
+  assert.deepEqual(JSON.parse(next), manifest, scope + ': changes must be confined to files')
   return next
 }
 
-async function cycle(root, dir, apply, record, save, research) {
+function verifyRollback(dir, manifest, originalHash, record) {
+  assert.equal(json(join(dir, 'active.json')), 'before')
+  assert.equal(sha(read(manifest)), originalHash, 'Original manifest not restored')
+  const before = join(dir, 'before', 'package')
+  if (record.transaction) assert.equal(snapshot(before), record.transaction.before, 'Original package changed')
+  assert.deepEqual(inspect(before), record.before)
+  assert.deepEqual(health(before), record.health)
+  record.rollbackVerified = true
+}
+
+function verifyActive(dir, manifest, record) {
+  assert.equal(json(join(dir, 'active.json')), 'candidate', 'Candidate no longer active')
+  const candidate = join(dir, 'candidate/package')
+  assert.equal(snapshot(candidate), record.transaction.candidate, 'Committed candidate has changed')
+  assert.deepEqual(health(candidate), record.health)
+  assert.equal(record.writtenArchive, record.candidateArchive)
+  for (const stage of ['candidate', 'written']) {
+    const archives = readdirSync(join(dir, stage)).filter(file => file.endsWith('.tgz'))
+    assert.equal(archives.length, 1)
+    assert.equal(sha(readFileSync(join(dir, stage, archives[0]))), record.candidateArchive)
+  }
+  assert.equal(sha(read(manifest)), record.transaction.next, 'Committed manifest has changed')
+}
+
+function recover(root, parent, journal) {
+  const pending = json(journal)
+  assert.match(pending.run, /^run-[a-zA-Z0-9_-]+$/)
+  const dir = join(parent, pending.run)
+  const receipt = join(dir, 'result.json')
+  const record = json(receipt)
+  assert.equal(record.dir, dir)
+  assert.equal(record.apply, true)
+  assert.equal(record.check, false)
+  assert.ok(record.transaction?.id, 'Missing update transaction')
+  assert.deepEqual(record.transaction, pending.transaction)
+  assert.ok(['verified', 'applied', 'rolled-back', 'recovery-required'].includes(record.status), 'Unknown update stage')
+  const manifest = join(root, 'package.json')
+  const pointer = join(dir, 'active.json')
+  const current = sha(read(manifest))
+  if (record.status === 'applied') {
+    assert.equal(pack(root, join(dir, 'resume-' + randomUUID())), record.candidateArchive)
+    verifyActive(dir, manifest, record)
+    rmSync(journal)
+    return record
+  }
+  record.rollbackVerified = false
+  record.error = record.error ?? pending.error ?? 'Interrupted package update'
+  try {
+    assert.ok(['before', 'candidate'].includes(json(pointer)), 'Unknown active version')
+    if (current !== record.transaction.original) {
+      assert.equal(current, record.transaction.next, 'External manifest change; recovery blocked')
+      const backup = read(join(dir, 'original.json'))
+      assert.equal(sha(backup), record.transaction.original, 'Invalid recovery backup')
+      replace(manifest, backup)
+    }
+    replace(pointer, JSON.stringify('before'))
+    verifyRollback(dir, manifest, record.transaction.original, record)
+    record.status = 'rolled-back'
+  } catch (error) {
+    record.status = 'recovery-required'
+    record.error += '; recovery: ' + error.message
+  }
+  replace(receipt, JSON.stringify(record, null, 2))
+  if (record.rollbackVerified) rmSync(journal)
+  return record
+}
+
+async function cycle(root, dir, apply, record, save, research, journal) {
   const manifest = join(root, 'package.json')
   const original = read(manifest)
   const before = join(dir, 'before', 'package')
-  const health = path => JSON.parse(run(process.execPath, [probe, path], dir))
   record.baseArchive = pack(root, join(dir, 'before'))
   assert.deepEqual(json(join(before, 'package.json')), JSON.parse(original))
   record.before = inspect(before)
@@ -131,7 +259,16 @@ async function cycle(root, dir, apply, record, save, research) {
       save('researching')
     })
     if (result.pending) return save(result.pending)
-    next = applyProposal(original, request, result.proposal)
+    if (result.invalidJson) {
+      record.rejection = 'Invalid JSON. Submit a UTF-8 JSON proposal for the same observation.'
+      throw new Error(record.rejection)
+    }
+    try {
+      next = applyProposal(original, request, result.proposal)
+    } catch (error) {
+      record.rejection = 'Proposal format or scope invalid. Change only the observed exclusion rules.'
+      throw error
+    }
     assert.equal(sha(read(manifest)), sha(original), 'Manifest changed during research')
     assert.equal(pack(root, join(dir, 'recheck')), record.baseArchive, 'Package changed during research')
   } else {
@@ -150,32 +287,84 @@ async function cycle(root, dir, apply, record, save, research) {
     assert.deepEqual(health(path), record.health)
     return observed
   }
-  record.candidate = verify(candidate)
+  try {
+    record.candidate = verify(candidate)
+  } catch (error) {
+    if (research && error.code === 'ERR_ASSERTION') {
+      record.rejection = 'Package verification failed. Remove only observed tests and preserve all runtime files and health checks.'
+    }
+    throw error
+  }
+  if (apply) record.transaction = {
+    id: randomUUID(), original: sha(original), next: sha(next), before: snapshot(before), candidate: snapshot(candidate),
+  }
   save('verified')
+  if (apply) replace(journal, JSON.stringify({ run: basename(dir), transaction: record.transaction }))
+  function beforeUndo(error) {
+    if (!apply) return
+    // A second crash may interrupt either restoration before the final receipt exists.
+    try {
+      replace(journal, JSON.stringify({ ...json(journal), error: error.message }))
+    } catch (failure) {
+      error.message += '; journal: ' + failure.message
+    }
+  }
   try {
     activate(dir, 'candidate', path => {
       verify(path)
       const replay = JSON.parse(run(process.execPath, [join(path, 'scripts/rsi-package.mjs'), '--check'], path))
       assert.equal(replay.status, 'unchanged')
+      assert.equal(replay.baseArchive, record.candidateArchive)
       assert.deepEqual(replay.before, expected)
       assert.deepEqual(replay.health, record.health)
       record.replay = replay.dir
-      if (apply) writeBack(dir, manifest, original, next, save)
-      else save('isolated')
-    })
+      if (!apply) return save('isolated')
+      writeBack(dir, manifest, original, next, status => {
+        record.writtenArchive = pack(root, join(dir, 'written'))
+        assert.equal(record.writtenArchive, record.candidateArchive, 'Written package differs from verified candidate')
+        verify(join(dir, 'written', 'package'))
+        verifyActive(dir, manifest, record)
+        save(status)
+      }, beforeUndo)
+    }, beforeUndo)
   } catch (error) {
-    assert.equal(json(pointer), 'before')
-    assert.deepEqual(health(before), record.health)
-    record.rollbackVerified = true
-    throw error
+    record.rollbackVerified = false
+    undo(error, () => verifyRollback(dir, manifest, sha(original), record))
   }
 }
 
 export async function runPackageCycle({ root, apply = false, check = false, research }) {
+  assert.ok(typeof apply === 'boolean' && typeof check === 'boolean' && !(apply && check), 'Invalid package mode')
   assert.match(process.env.npm_execpath ?? '', /npm-cli\.js$/, 'Use npm run rsi:package')
   root = resolve(root)
   const parent = join(root, '.artifacts', 'rsi-package')
   mkdirSync(parent, { recursive: true })
+  // Checks must not observe a partial write. Process exit releases the lock but keeps the journal.
+  const { DatabaseSync } = await import('node:sqlite')
+  const owner = new DatabaseSync(join(parent, 'writer.sqlite'))
+  try {
+    try {
+      owner.exec('BEGIN IMMEDIATE')
+    } catch (error) {
+      if (error.errcode === 5) return { status: 'busy', error: 'Another package update is running' }
+      throw error
+    }
+    return await runOnce(root, parent, apply, check, research)
+  } finally {
+    owner.close()
+  }
+}
+
+async function runOnce(root, parent, apply, check, research) {
+  const journal = join(parent, 'pending-apply.json')
+  if (existsSync(journal)) {
+    if (!apply) return { status: 'recovery-required', error: 'Unresolved package update; reconcile before checking' }
+    try {
+      return recover(root, parent, journal)
+    } catch (error) {
+      return { status: 'recovery-required', error: error.message, rollbackVerified: false }
+    }
+  }
   const dir = mkdtempSync(join(parent, 'run-'))
   const start = Date.now()
   const record = { dir, started: new Date(start).toISOString(), apply, check }
@@ -186,11 +375,33 @@ export async function runPackageCycle({ root, apply = false, check = false, rese
   }
   save('started')
   try {
-    await cycle(root, dir, record.apply, record, save, research)
+    await cycle(root, dir, record.apply, record, save, research, journal)
   } catch (error) {
     record.error = error.message
-    save(record.rollbackVerified ? 'rolled-back' : 'failed')
+    try {
+      save(record.rollbackVerified === false ? 'recovery-required' : record.rollbackVerified ? 'rolled-back' : 'failed')
+      if (record.rejection && record.research?.status === 'completed') {
+        const { request, receipt, artifact } = record.research
+        const attempt = request.revision?.attempt ?? 1
+        replace(join(parent, 'requests', request.id + '.rejected.json'), JSON.stringify({
+          attempt, run: basename(dir), workRef: receipt.workRef, sha256: artifact.version.sha256, reason: record.rejection,
+        }))
+      }
+    } catch (receiptError) {
+      record.error += '; receipt: ' + receiptError.message
+      if (apply && existsSync(journal)) {
+        record.status = 'recovery-required'
+        record.rollbackVerified = false
+        try {
+          replace(journal, JSON.stringify({ ...json(journal), error: record.error }))
+        } catch (journalError) {
+          record.error += '; journal: ' + journalError.message
+        }
+      }
+      return record
+    }
   }
+  if (apply && (record.status === 'applied' || record.rollbackVerified)) rmSync(journal)
   return record
 }
 

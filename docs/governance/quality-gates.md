@@ -6,6 +6,8 @@
 
 ## 开工与接续
 
+接续 RSI 时逐项核对[前四轮质量复盘的 24 项问题](rsi-review-tracker.md)，用本轮证据更新对应状态和余项。
+
 1. 查[产品需求](product-requirements.md)和[能力矩阵](capability-matrix.md)，将用户目标与当前版本对齐。记录原需求、当前缺口、新增产品能力、证明方法、完成后仍有的差距。缺一项不得把 Goal 列为正式研发里程碑。
 2. 查[已知限制](known-limitations.md)、[临时方案](temporary-solutions.md)和[防复发记录](regression-register.md)。明确受影响入口、权限、依赖、数据、验证和回退边界。已有完整能力必须保留。
 3. 实现前按[验收标准](acceptance-criteria.md)固定成功、失败、不变项、禁止副作用及验证方法。涉及 RSI 或能力提升时，同步固定[跨代对比方案](rsi-benchmarks.md)。

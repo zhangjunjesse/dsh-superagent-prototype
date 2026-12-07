@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
+import { applyProposal } from './rsi-package.mjs'
 
 const file = z.literal('rsi-package.json')
 const action = z.discriminatedUnion('tool', [
@@ -37,21 +38,41 @@ async function receive(path, deadline, signal) {
   return JSON.parse(readFileSync(path, 'utf8'))
 }
 
+const maxRevisions = 3
+const maxTools = 12
+
+function reviewDraft(content, request, revision) {
+  const draft = { revision, remaining: maxRevisions - revision, sha256: createHash('sha256').update(content).digest('hex') }
+  try {
+    // Only the observed rules are available here. The host still checks the full manifest and package.
+    applyProposal(JSON.stringify({ files: request.files }), request, JSON.parse(content))
+    return { ...draft, status: 'eligible' }
+  } catch (error) {
+    const reason = error instanceof SyntaxError ? 'Invalid JSON'
+      : /^(Proposal exceeds the observed repair scope|Proposal belongs to another observation|Proposed rule not found)/.test(error.message)
+        ? error.message : 'Invalid proposal format. Check id and the from/to replacements against the request.'
+    return { ...draft, status: draft.remaining ? 'revise' : 'stopped', reason }
+  }
+}
+
 export function workerChannel(folder, request) {
   mkdirSync(folder)
   let session, previous, content, verified
   const seen = new Set()
   let turn = 0
+  let revision = 0
   const deadline = Date.now() + 300000
   const controller = new AbortController()
   return {
     close: () => controller.abort(),
     get reply() { return verified },
     async next(sessionId, delegation, result) {
+      controller.signal.throwIfAborted()
       session ??= sessionId
       assert.equal(sessionId, session)
       const source = delegation.original_source.read
       const assignment = delegation.assignment.read
+      let review
       if (previous?.tool === 'orchestrator_read') {
         const data = JSON.parse(result)
         assert.equal(data.resource, previous.args.resource)
@@ -59,20 +80,41 @@ export function workerChannel(folder, request) {
         seen.add(data.resource)
       }
       if (previous?.tool === 'read') {
-        assert.ok(content.split(/\r?\n/).every(line => result.includes(line)), 'Read-back mismatch')
-        verified = content
+        const lines = content.replace(/\r?\n$/, '').split(/\r?\n/)
+        const numbered = lines.map((line, i) => (i + 1) + ': ' + line).join('\n')
+        const view = result.replaceAll('\r\n', '\n')
+        const header = /^<path>[^<>\n]*[\\/]rsi-package\.json<\/path>\n<type>file<\/type>\n<content>\n/.exec(view)
+        assert.ok(header && view.slice(header[0].length) === numbered +
+          '\n\n(End of file - total ' + lines.length + ' lines)\n</content>', 'Read-back mismatch')
+        review = reviewDraft(content, request, revision)
+        verified = review.status === 'eligible' ? content : undefined
       }
       if (previous?.tool === 'orchestrator_report') return
-      assert.ok(++turn <= 12, 'Worker tool budget exhausted')
+      turn++
+      // A final receipt may follow the last tool. It cannot open a new turn.
+      const revisionsExhausted = review?.status === 'stopped'
+      if (turn > maxTools && !revisionsExhausted) {
+        const reason = ['Worker tool budget exhausted', review?.reason].filter(Boolean).join(': ')
+        review = { ...review, revision, remaining: 0, status: 'stopped', reason }
+      }
+      const context = { session, turn, source, assignment, review, previous: previous?.tool, result: previous && result }
+      if (review?.status === 'stopped') {
+        verified = undefined
+        controller.abort()
+        publish(join(folder, turn + '.json'), context)
+        assert.fail(revisionsExhausted ? 'Worker revision budget exhausted: ' + review.reason : review.reason)
+      }
       const nonce = randomUUID()
-      publish(join(folder, turn + '.json'), { session, turn, nonce, source, assignment,
-        task: '读取原文与委派要求，完成原文要求的文件，复读核对。提交报告时在 summary 中包含完整观测编号。',
-        tools: z.toJSONSchema(action), previous: previous?.tool, result: previous && result })
+      publish(join(folder, turn + '.json'), { ...context, nonce,
+        task: '读取原文与委派要求，完成原文要求的文件，复读核对。最多写入三版。review 为 revise 时按原因修订并重新写入、复读。只有 eligible 可提交报告，summary 中须包含完整观测编号。最终以宿主实包验收为准。',
+        tools: z.toJSONSchema(action) })
       const response = await receive(join(folder, nonce + '.json'), deadline, controller.signal)
       const { tool, args } = action.parse(response)
       if (tool === 'orchestrator_read') assert.ok([source, assignment].includes(args.resource))
       if (tool === 'write') {
         assert.ok(seen.has(source) && seen.has(assignment), 'Read both authorized resources first')
+        assert.ok(revision < maxRevisions, 'Worker revision budget exhausted')
+        revision++
         content = args.content
         verified = undefined
       }
@@ -90,10 +132,16 @@ export function workerChannel(folder, request) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [folder, index, input] = process.argv.slice(2)
   const turn = Number(index)
-  assert.ok(Number.isInteger(turn) && turn > 0 && turn <= 12)
+  assert.ok(Number.isInteger(turn) && turn > 0 && turn <= maxTools + 1)
   const prompt = await receive(join(folder, turn + '.json'), Date.now() + 20000)
   assert.equal(prompt.turn, turn)
-  assert.match(prompt.nonce, /^[a-f0-9-]{36}$/)
+  if (prompt.review?.status === 'stopped') {
+    assert.equal(prompt.nonce, undefined)
+    assert.ok(!input, 'Worker budget exhausted')
+  } else {
+    assert.ok(turn <= maxTools, 'Worker tool budget exhausted')
+    assert.match(prompt.nonce, /^[a-f0-9-]{36}$/)
+  }
   if (!input) console.log(JSON.stringify(prompt))
   else {
     const call = action.parse(JSON.parse(input))

@@ -1,10 +1,29 @@
 import assert from 'node:assert/strict'
+import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { runPackageCycle } from './rsi-package.mjs'
+
+function rejectedDelivery(root, observation) {
+  const parent = join(root, '.artifacts', 'rsi-package')
+  const file = join(parent, 'requests', observation.id + '.rejected.json')
+  if (!existsSync(file)) return
+  const prior = JSON.parse(readFileSync(file, 'utf8'))
+  assert.match(prior.run, /^run-[\w-]+$/)
+  const rejected = JSON.parse(readFileSync(join(parent, prior.run, 'result.json'), 'utf8'))
+  assert.equal(rejected.status, 'failed')
+  assert.equal(rejected.observationId, observation.id)
+  assert.equal(rejected.research.status, 'completed')
+  assert.equal(prior.attempt, rejected.research.request.revision?.attempt ?? 1)
+  assert.ok([1, 2, 3].includes(prior.attempt))
+  assert.equal(prior.reason, rejected.rejection)
+  assert.equal(prior.workRef, rejected.research.receipt.workRef)
+  assert.equal(prior.sha256, rejected.research.artifact.version.sha256)
+  return { attempt: prior.attempt + 1, workRef: prior.workRef, sha256: prior.sha256, reason: prior.reason }
+}
 
 function describe(observation) {
   const text = [
@@ -52,13 +71,18 @@ async function readDelivery(manager, detail, developerId) {
   assert.equal(chunk.nextOffset, null)
   assert.equal(bytes.length, version.size)
   assert.equal(createHash('sha256').update(bytes).digest('hex'), version.sha256)
-  return { artifact, proposal: JSON.parse(bytes.toString('utf8')) }
+  return { artifact, bytes }
 }
 
 export function researchPackage({ root, gateway, agent, developerId, apply = false, waitMs = 0 }) {
   assert.ok(Number.isSafeInteger(waitMs) && waitMs >= 0 && waitMs <= 30000)
   return runPackageCycle({ root, apply, research: async (observation, report) => {
-    const request = describe(observation)
+    const revision = rejectedDelivery(root, observation)
+    if (revision?.attempt > 3) {
+      report({ observation, rejected: revision.workRef, reason: revision.reason })
+      return { pending: 'revision-limit' }
+    }
+    const request = describe(revision ? { ...observation, revision } : observation)
     report({ request })
     if (!gateway && !agent) return { pending: 'awaiting-authorization' }
     const origin = gateway.origin(agent)
@@ -70,7 +94,20 @@ export function researchPackage({ root, gateway, agent, developerId, apply = fal
     manager.ready('root')
     manager.ready(developerId)
     const lease = gateway.runtime.active.lease
-    const { messageId, release } = bindOrigin(root, request.id, origin)
+    let binding = request.id
+    if (revision) {
+      const first = join(root, '.artifacts', 'rsi-package', 'requests', request.id + '.json')
+      const [conversation] = JSON.parse(readFileSync(first, 'utf8'))
+      assert.equal(conversation, origin.conversationId, 'Revision belongs to another conversation')
+      const prior = await gateway.query({ operation: 'get', workRef: revision.workRef }, lease)
+      assert.equal(prior.workRef, revision.workRef)
+      assert.equal(prior.status, 'completed')
+      const { artifact } = await readDelivery(manager, prior, developerId)
+      assert.equal(artifact.version.sha256, revision.sha256, 'Rejected delivery changed')
+      gateway.runtime.assertLease(lease)
+      binding = createHash('sha256').update(request.text).digest('hex')
+    }
+    const { messageId, release } = bindOrigin(root, binding, origin)
     let receipt
     if (messageId === origin.userMessageId) {
       receipt = await gateway.submit(agent, {
@@ -94,9 +131,18 @@ export function researchPackage({ root, gateway, agent, developerId, apply = fal
       assert.equal(detail.workRef, receipt.workRef)
       if (detail.status === 'completed') {
         assert.equal(detail.originalRequest, request.text)
-        const { artifact, proposal } = await readDelivery(manager, detail, developerId)
+        const { artifact, bytes } = await readDelivery(manager, detail, developerId)
         gateway.runtime.assertLease(lease)
         assert.equal(gateway.organization?.manager, manager, 'Organization changed during research')
+        let proposal
+        try {
+          if (!isUtf8(bytes)) throw new SyntaxError('Invalid UTF-8')
+          proposal = JSON.parse(bytes.toString('utf8'))
+        } catch (error) {
+          if (!(error instanceof SyntaxError)) throw error
+          report({ request, receipt, status: detail.status, resultRef: detail.result?.ref, artifact })
+          return { invalidJson: true }
+        }
         report({ request, receipt, status: detail.status, resultRef: detail.result?.ref, artifact, proposal })
         return { proposal }
       }

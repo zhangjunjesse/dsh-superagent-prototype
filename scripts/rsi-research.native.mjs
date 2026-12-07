@@ -7,8 +7,10 @@ import { deliver } from './rsi-organization.fixture.mjs'
 import { researchPackage } from './rsi-research.mjs'
 import { controlledProposal } from './rsi-research.fixture.mjs'
 
-for (const overbroad of [false, true]) {
-  test(overbroad ? 'independent acceptance rejects a completed native ticket that would remove runtime files'
+for (const mode of ['accept', 'reject', 'revise']) {
+  const overbroad = mode !== 'accept'
+  test(mode === 'revise' ? 'a rejected completed ticket requires fresh authorization and delivers a distinct revision once'
+    : overbroad ? 'independent acceptance rejects a completed native ticket that would remove runtime files'
     : 'an authorized observation reaches native development once, survives replay and passes independent acceptance',
   { timeout: 49000 }, async t => {
     assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
@@ -30,11 +32,50 @@ for (const overbroad of [false, true]) {
     const request = observation.research.request
     assert.deepEqual(request.leaks, leaked.sort())
     const result = await deliver(t, { root, request, resume: overbroad,
+      afterDelivery: mode !== 'revise' ? undefined : async ({ result, options, startTurn, respond, manager, settle, errors }) => {
+        assert.equal(result.status, 'failed')
+        assert.match(result.error, /scope/)
+        assert.equal(readFileSync(manifest, 'utf8'), old)
+        const observed = await researchPackage({ root })
+        assert.equal(observed.status, 'awaiting-authorization')
+        const next = observed.research.request
+        assert.equal(next.id, request.id)
+        assert.equal(next.revision?.workRef, result.research.receipt.workRef)
+        assert.equal(next.revision.sha256, result.research.artifact.version.sha256)
+        assert.match(next.revision.reason, /scope/)
+        assert.notEqual(next.text, request.text)
+        const stale = await researchPackage({ ...options, apply: true })
+        assert.match(stale.error, /authorization/)
+        assert.equal((await manager.state('development')).tickets.length, 1)
+        respond(next, source => controlledProposal(source, next, false))
+        startTurn('authorize-revision', next.text)
+        const queued = await researchPackage(options)
+        assert.equal(queued.research.receipt.status, 'queued', queued.error)
+        assert.notEqual(queued.research.receipt.workRef, next.revision.workRef)
+        startTurn('resume-revision', next.text)
+        const fixed = await researchPackage({ ...options, apply: true, waitMs: 15000 })
+        assert.equal(fixed.status, 'applied', fixed.error)
+        assert.equal(fixed.research.receipt.workRef, queued.research.receipt.workRef)
+        assert.notEqual(fixed.research.artifact.version.sha256, next.revision.sha256)
+        assert.equal(readFileSync(manifest, 'utf8'), good)
+        assert.deepEqual(fixed.candidate.leaks, [])
+        await settle()
+        const states = await Promise.all(['root', 'development'].map(org => manager.state(org)))
+        writeFileSync(join(root, 'revision-result.json'), JSON.stringify({ observed, queued, fixed, states, errors }, null, 2))
+        for (const state of states) {
+          assert.equal(state.tickets.length, 2)
+          assert.ok(state.tickets.every(ticket => ticket.ended?.outcome === 'completed'))
+        }
+        for (const error of errors) {
+          assert.ok(states[1].tickets.some(ticket => error.session === 'worker-' + ticket.id))
+          assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
+        }
+      },
       propose: source => controlledProposal(source, request, overbroad) })
     assert.equal(result.status, overbroad ? 'failed' : 'applied', result.error ?? JSON.stringify(result.research))
     if (overbroad) {
       assert.match(result.error, /scope/)
-      assert.equal(readFileSync(manifest, 'utf8'), old)
+      assert.equal(readFileSync(manifest, 'utf8'), mode === 'revise' ? good : old)
       assert.equal(JSON.parse(readFileSync(join(result.dir, 'active.json'))), 'before')
       return
     }
