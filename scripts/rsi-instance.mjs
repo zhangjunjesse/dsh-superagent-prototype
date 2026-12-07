@@ -123,12 +123,13 @@ export function launchTrialHost(root, phase) {
     timeout: 25000, windowsHide: true, encoding: 'utf8',
   })
   assert.equal(child.status, 0, child.error?.message ?? child.stderr)
-  const report = json(join(root, phase + '.json'))
+  const bytes = readFileSync(join(root, phase + '.json'))
+  const report = JSON.parse(bytes)
   assert.equal(report.pid, child.pid)
   if (installation.trial) {
     assert.equal(report.launchId, launchId, 'Mismatched launch identity')
     assert.equal(report.installationId, installation.trial.id, 'Mismatched installation identity')
-    const stamp = { launchId, pid: child.pid, installationId: installation.trial.id, reportDigest: sha(JSON.stringify(report)) }
+    const stamp = { launchId, pid: child.pid, installationId: installation.trial.id, reportDigest: sha(bytes) }
     writeFileSync(join(root, phase + '.launch.json'), JSON.stringify(stamp),
       { flag: 'wx', flush: true })
   }
@@ -140,7 +141,9 @@ function verifyLaunch(root, report, installationId) {
   assert.equal(report.installationId, installationId, 'Mismatched installation identity')
   const { reportDigest, ...stamp } = json(join(root, report.phase + '.launch.json'))
   assert.deepEqual(stamp, { launchId, pid, installationId }, 'Mismatched launch identity')
-  assert.equal(sha(JSON.stringify(report)), reportDigest, 'Host receipt changed after launch')
+  const bytes = readFileSync(join(root, report.phase + '.json'))
+  assert.equal(sha(bytes), reportDigest, 'Host receipt changed after launch')
+  assert.deepEqual(JSON.parse(bytes), report, 'Host receipt changed after reading')
 }
 
 function verifyObservation(root, report, active, evidence) {

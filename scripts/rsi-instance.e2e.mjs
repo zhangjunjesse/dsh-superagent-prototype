@@ -249,6 +249,9 @@ test('installed metrics compare changes on the exact budget and survives restart
     assert.equal(json(join(root, 'active.json')), 'before')
     assert.equal(existsSync(join(root, 'candidate.json')), false)
   }
+  writeFileSync(path, JSON.stringify(before) + '\n')
+  assert.throws(() => switchTrial(root), /receipt changed/)
+  assert.equal(json(join(root, 'active.json')), 'before')
   writeFileSync(path, JSON.stringify(before))
   assert.throws(() => switchTrial(root, () => ({ passed: true })), /host launcher/)
   assert.equal(switchTrial(root).status, 'candidate-verified')
