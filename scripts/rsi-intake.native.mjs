@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -73,7 +74,7 @@ async function until(predicate, message) {
   }
 }
 
-async function organization(t, root, request) {
+async function organization(t, root, request, interrupt = false) {
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities: true, inherited: [], local: [], allowedTools: [] })
   const Manager = await f.managerClass()
   const rootDir = join(f.directory, 'organizations')
@@ -85,6 +86,24 @@ async function organization(t, root, request) {
     ...(instanceId === 'root' ? { children: ['development'] } : { parents: ['root'] }),
   }))
   const manager = new Manager(f.ctx, { rootDir, instances })
+  if (interrupt) {
+    const entry = manager.entry
+    manager.entry = join(f.directory, 'crash-after-link.mjs')
+    writeFileSync(manager.entry, `
+      import fs from 'node:fs'
+      import { syncBuiltinESMExports } from 'node:module'
+      const link = fs.linkSync
+      fs.linkSync = (from, to) => {
+        link(from, to)
+        if (to.endsWith('rsi-metrics.mjs') && from.startsWith(to + '.') && from.endsWith('.tmp') && fs.existsSync(from + '.rejected')) {
+          fs.writeFileSync(${JSON.stringify(join(f.directory, 'linked.json'))}, JSON.stringify({ pid: process.pid, to }), { flag: 'wx' })
+          process.kill(process.pid, 'SIGKILL')
+        }
+      }
+      syncBuiltinESMExports()
+      await import(${JSON.stringify(pathToFileURL(entry).href)})
+    `)
+  }
   f.beforeClose(() => manager.close())
   const sources = []
   const delivery = request && controlledDelivery(request, manager)
@@ -383,8 +402,10 @@ test('controlled native development rejects a failing candidate and verifies the
   { timeout: 36000 }, t => verifyDelivery(t, false))
 test('native automatic repair completes one failing ready report without worker revision or resubmission',
   { timeout: 36000 }, t => verifyDelivery(t, true))
+test('native restart rechecks the linked repair and completes the original assignment without resubmission',
+  { timeout: 58000 }, t => verifyDelivery(t, true, true))
 
-async function automaticEvidence(f, manager, delivery) {
+async function automaticEvidence(f, manager, delivery, interrupt) {
   const initial = delivery.initial
   const { rejectedAt, reason, ...proposal } = delivery.reviewVerification.autoRepair
   assert.match(reason, /^Original tests failed: 6\/10 /)
@@ -409,6 +430,11 @@ async function automaticEvidence(f, manager, delivery) {
     const results = events.filter(e => e.type === 'tool/result' && e.data.message.toolCallId === callId)
     assert.equal(results.length, 1)
     const { message } = results[0].data
+    if (interrupt && name === 'orchestrator_report') {
+      assert.equal(message.isError, true)
+      assert.match(textOf(message), /^Error: Instance process (disconnected|exited|is not connected)$/)
+      return { session, name, callId, turn, step, interrupted: true, error: textOf(message) }
+    }
     assert.notEqual(message.isError, true, textOf(message))
     if (name === 'write') return { session, name, callId, turn, step, sha256: sha(draft.content) }
     const result = JSON.parse(textOf(message))
@@ -419,7 +445,7 @@ async function automaticEvidence(f, manager, delivery) {
   return { rejected: { ...initial, at: rejectedAt, feedback: reason, unregistered }, proposal, nativeCalls }
 }
 
-async function verifyDelivery(t, autoRepair) {
+async function verifyDelivery(t, autoRepair, interrupt = false) {
   assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
   const { intakeObservation, readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
   // Use the same LF representation as DSH read. Preserve the original test bytes.
@@ -436,7 +462,7 @@ async function verifyDelivery(t, autoRepair) {
   assert.equal(request.text.includes('[RSI-AUTO-REPAIR/metrics-v1]'), autoRepair)
   assert.ok(request.text.includes(implementation + ' SHA-256 ' + sha(regression)))
   assert.ok(request.text.includes(suite + ' SHA-256 ' + sha(originalTests)))
-  const { gateway, agent, turn, manager, f, sources, delivery } = await organization(t, root, request)
+  const { gateway, agent, turn, manager, f, sources, delivery } = await organization(t, root, request, interrupt)
   const errors = []
   f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
   turn('approve-snapshot', request.text)
@@ -444,12 +470,36 @@ async function verifyDelivery(t, autoRepair) {
   assert.equal(queued.status, 'queued')
   const { workRef } = queued.receipt
   delivery.query = () => gateway.query({ operation: 'get', workRef })
+  if (interrupt) {
+    const marker = join(f.directory, 'linked.json')
+    const owner = manager.ready('development')
+    const pid = owner.child.pid
+    await until(() => existsSync(marker), 'Repair never reached the link')
+    await owner.exited
+    const linked = JSON.parse(readFileSync(marker, 'utf8'))
+    assert.equal(linked.pid, pid)
+    assert.equal(lstatSync(linked.to).nlink, 2)
+    const lock = owner.config.stateDir + '.lock'
+    const elapsed = Date.now() - lstatSync(lock).mtimeMs
+    assert.deepEqual(errors, [{ session: 'worker-' + delivery.initial.ticketId, message: 'Instance process is not connected' }])
+    assert.equal(delivery.failedReport, undefined)
+    await delay(Math.max(0, 30500 - elapsed))
+    await manager.start('development')
+    assert.notEqual(manager.ready('development').child.pid, pid)
+    t.diagnostic(JSON.stringify({ pid, replacement: manager.ready('development').child.pid, elapsed, errors }))
+    assert.equal(lstatSync(linked.to).nlink, 1)
+    const state = await manager.state('development')
+    const assignments = state.tickets[0].assignments
+    assert.equal(assignments.length, 1, JSON.stringify(assignments.map(a => [a.id, a.state, a.report?.state])))
+    assert.equal(assignments[0].id, delivery.initial.assignmentId)
+    assert.equal(assignments[0].report?.state, 'ready', JSON.stringify(assignments[0].report))
+  }
   let detail
   await until(async () => {
     detail = await delivery.query()
     assert.equal(delivery.failedReport, undefined, delivery.failedReport)
     assert.equal(detail.workRef, workRef)
-    for (const error of errors) assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
+    for (const error of errors.slice(interrupt ? 1 : 0)) assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
     return detail.status === 'completed'
   }, 'Snapshot work did not complete')
   await Promise.all([...f.ctx.agents.list()].map(agent => agent.whenIdle()))
@@ -457,7 +507,7 @@ async function verifyDelivery(t, autoRepair) {
   assert.equal(detail.originalRequest, request.text)
   assert.equal(detail.artifacts.length, 1)
   const [artifact] = detail.artifacts
-  const { rejected, proposal, nativeCalls } = autoRepair ? await automaticEvidence(f, manager, delivery) : delivery
+  const { rejected, proposal, nativeCalls } = autoRepair ? await automaticEvidence(f, manager, delivery, interrupt) : delivery
   assert.ok(rejected, 'Work completed without rejecting the failing candidate ' + artifact.version.sha256)
   assert.equal(rejected.workRef, workRef)
   assert.equal(rejected.sha256, sha(regression.replace('spent >= units(maximum)', 'spent < units(maximum)')))
@@ -483,7 +533,7 @@ async function verifyDelivery(t, autoRepair) {
   assert.deepEqual(sources, [{ session: 'worker-' + artifact.ticketId, text: request.text }])
   // The native loop can request another turn after report. Only that ended worker may be refused.
   const settled = errors.length
-  for (const error of errors) {
+  for (const error of errors.slice(interrupt ? 1 : 0)) {
     assert.equal(error.session, 'worker-' + artifact.ticketId)
     assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
   }

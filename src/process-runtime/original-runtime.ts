@@ -74,6 +74,7 @@ const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1),
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
 type ResearchFailure = ResearchRejection & {
   sourceDigest: string; testDigest: string; failedComparison?: string; pendingOperation?: string; appliedIdentity?: string
+  pendingReady?: { operation: string; summary: string; artifacts: ArtifactInput[]; reportAt?: string; deliveredAt?: string }
 }
 const researchFailures = family<ResearchFailure[]>('process-runtime:research-failures:')
 const researchSummary = (receipt: ResearchReceipt) => 'RSI-VERIFY/metrics-v1 ' + JSON.stringify(receipt)
@@ -294,7 +295,8 @@ export class OriginalProcess {
             }
           },
         }),
-        prepareResearch: (ticket, artifacts, ready, nativeFileAssignment) => this.prepareResearch(ticket, artifacts, ready, nativeFileAssignment),
+        prepareResearch: (ticket, artifacts, ready, nativeFileAssignment, summary) =>
+          this.prepareResearch(ticket, artifacts, ready, nativeFileAssignment, undefined, summary),
         reportArtifacts: (ticketId, artifacts, receipt) => {
           const ticket = runtime!.store.tickets.get(ticketId)
           if (!ticket) throw new Error('Missing artifact ticket')
@@ -302,8 +304,19 @@ export class OriginalProcess {
           if (snapshot && (!receipt || receipt.sourceDigest !== snapshot.digest || receipt.ticketId !== ticketId
             || receipt.assignmentId !== latestAssignment(ticket)?.id || !this.inbound.researchVerificationAuthorized(ticket)))
             throw new Error('Missing current research verification')
-          this.taskFiles.register(ticketId, artifacts, snapshot, receipt?.candidateDigest)
-          if (receipt) runtime!.store.set(researchReceipts(receipt.assignmentId), receipt)
+          const applied = receipt?.autoRepair && runtime!.store.get(researchFailures(receipt.assignmentId))?.[0]
+          if (receipt?.autoRepair && (!applied?.appliedIdentity || applied.automatic !== 'applied'
+            || applied.repair?.candidateDigest !== receipt.candidateDigest)) throw new Error('Research repair identity unavailable')
+          this.taskFiles.register(ticketId, artifacts, snapshot, receipt?.candidateDigest, applied?.appliedIdentity)
+          if (receipt) {
+            const { store } = runtime!
+            store.set(researchReceipts(receipt.assignmentId), receipt)
+            const key = researchFailures(receipt.assignmentId), failures = store.get(key)
+            if (failures?.[0]?.pendingReady) {
+              delete failures[0].pendingReady
+              store.set(key, failures)
+            }
+          }
           const links = this.taskFiles.links(config.instanceId, ticketId).map(item => `- ${item.title.replace(/[\[\]\\\r\n]/g, ' ')}：[打开](${item.url}) · [下载](${item.downloadUrl})${item.version ? ` · SHA-256 ${item.version.sha256}` : ''}`).join('\n')
           return receipt ? links + '\n\n' + researchSummary(receipt) : links
         },
@@ -461,12 +474,32 @@ export class OriginalProcess {
     const { store, engine } = this.runtime
     for (const ticket of store.tickets.open()) {
       const first = ticket.assignments[0]
-      if (!first || !store.get(researchFailures(first.id))?.[0]?.pendingOperation) continue
+      if (!first) continue
+      const key = researchFailures(first.id), failures = store.get(key), failure = failures?.[0]
+      if (!failure?.pendingOperation && !failure?.pendingReady) continue
+      const intent = failure.pendingReady
+      if (intent && (first.report?.at !== intent.reportAt || first.deliveredAt !== intent.deliveredAt)) continue
       try {
         if (!ticket.execution?.directory || !this.canRepairResearch(ticket)) throw new Error('Recovery authority unavailable')
+        // Cleanup may have committed just before the owner died. Require a fresh native
+        // callback to check the same file identity even when both sidecars are gone.
+        if (intent && !failure.pendingOperation && failures) {
+          if (failure.automatic !== 'applied' || !failure.appliedIdentity) throw new Error('Missing repair identity')
+          failure.pendingOperation = intent.operation
+          store.set(key, failures)
+        }
         await this.options.native.sessions.ensure({ sessionId: `worker-${ticket.id}`, role: 'worker',
           cwd: ticket.execution.directory, title: ticket.title, model: store.settings().executor.model, recoverAssignmentId: first.id })
-        if (store.get(researchFailures(first.id))?.[0]?.pendingOperation) throw new Error('Recovery was not acknowledged')
+        const recovered = store.get(key)
+        if (recovered?.[0]?.pendingOperation) throw new Error('Recovery was not acknowledged')
+        if (!intent || !recovered?.[0]?.pendingReady) continue
+        const current = store.tickets.get(ticket.id), active = current && latestAssignment(current)
+        if (!current || !active || active.id !== first.id || !this.canRepairResearch(current)
+          || active.report?.at !== intent.reportAt || active.deliveredAt !== intent.deliveredAt
+          || recovered.length !== 1 || recovered[0].automatic !== 'applied'
+          || !isDeepStrictEqual(recovered[0].pendingReady, intent))
+          throw new Error('Research recovery authority changed')
+        await this.runtime.resumeResearchReport(current, active.id, intent.summary, intent.artifacts)
       } catch (error) {
         // Keep the original attempt and its files intact. A conflict in one workspace
         // must not prevent unrelated tickets in the organization from starting.
@@ -476,7 +509,8 @@ export class OriginalProcess {
           : /conflict|candidate|input changed|digest|identity/i.test(reason) ? 'file conflict'
           : 'original Worker or recovery evidence unavailable'
         if (current && liveTicket(current) && latestAssignment(current)?.id === first.id && latestAssignment(current)?.state === 'running'
-          && store.get(researchFailures(first.id))?.[0]?.pendingOperation && !this.closing)
+          && latestAssignment(current)?.report?.at === first.report?.at
+          && (store.get(key)?.[0]?.pendingOperation || store.get(key)?.[0]?.pendingReady) && !this.closing)
           engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` })
       }
     }
@@ -518,14 +552,17 @@ export class OriginalProcess {
       if (cleanup) {
         failure.automatic = 'applied'
         failure.appliedIdentity = result.identity
-      } else delete failure.pendingOperation
+      } else {
+        delete failure.pendingOperation
+        if (result.state !== 'applied') delete failure.pendingReady
+      }
       store.set(key, failures)
       return cleanup
     })
     if (settle(!!begin)) settle(false)
   }
   private prepareResearch(ticket: Ticket, artifacts: ArtifactInput[], ready: boolean,
-    nativeFileAssignment?: string, expectedRepair?: ResearchRepair): ResearchReceipt | { blocked: string } | undefined {
+    nativeFileAssignment?: string, expectedRepair?: ResearchRepair, summary?: string): ResearchReceipt | { blocked: string } | undefined {
     this.reconcileResearch(ticket, nativeFileAssignment)
     const snapshot = this.inbound.researchSource(ticket)
     if (!snapshot) return
@@ -541,8 +578,11 @@ export class OriginalProcess {
     let reason: string, candidateDigest: string | undefined, failedComparison: string | undefined, repair: ResearchRepair | undefined
     try {
       if (!ready) throw new Error('Research delivery requires a standalone ready report')
-      const candidate = this.taskFiles.researchCandidate(ticket.id, artifacts, snapshot)
+      const pending = failures[0]?.pendingReady && failures[0]
+      const candidate = this.taskFiles.researchCandidate(ticket.id, artifacts, snapshot, pending?.appliedIdentity)
       candidateDigest = createHash('sha256').update(candidate).digest('hex')
+      if (pending && (!pending.appliedIdentity || candidateDigest !== pending.repair?.candidateDigest))
+        return { blocked: 'Research repair file conflict. Preserve the workspace for review.' }
       if (expectedRepair && candidateDigest !== expectedRepair.candidateDigest)
         return { blocked: 'Research repair changed before verification. Review the current assignment.' }
       if (this.taskFiles.links(this.config.instanceId, ticket.id).some(item => item.assignmentId === assignment.id
@@ -561,6 +601,8 @@ export class OriginalProcess {
       if (failures.length < 2 && !failures.some(f => !f.failedComparison && f.reason.startsWith('Original tests failed:')))
         repair = result.repair
     } catch (error) {
+      if (failures[0]?.pendingReady && error instanceof Error && error.message === 'Research candidate identity conflict')
+        return { blocked: 'Research repair file conflict. Preserve the workspace for review.' }
       reason = error instanceof Error && error.message.startsWith('Research') ? error.message : 'Invalid or missing research candidate or inputs'
     }
     const current = store.tickets.get(ticket.id)
@@ -570,8 +612,12 @@ export class OriginalProcess {
       testDigest: snapshot.files[1].sha256, ...(candidateDigest && { candidateDigest }),
       ...(failedComparison && { failedComparison }), ...(repair && { repair }),
       ...(attempt && {automatic:'attempted', pendingOperation:randomUUID()}) }
+    if (failure.pendingOperation && summary && ready) failure.pendingReady = {
+      operation: failure.pendingOperation, summary, artifacts, reportAt: assignment.report?.at, deliveredAt: assignment.deliveredAt,
+    }
     store.atomic(() => {
       if (!isDeepStrictEqual(store.get(key) ?? [], failures)) throw new Error('Research attempts changed during verification')
+      if (failures[0]) delete failures[0].pendingReady
       failures.push(failure)
       store.set(key, failures)
     })

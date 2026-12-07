@@ -4,20 +4,24 @@ import { createProcessRuntime } from '../../src/process-runtime/runtime.ts'
 import { TaskFiles } from '../../src/process-runtime/task-files.ts'
 import { controlledNative, routeOriginal } from './native-ports.ts'
 
-const { config, request, rejected } = JSON.parse(readFileSync(0, 'utf8'))
+const { config, request, rejected, afterCleanup } = JSON.parse(readFileSync(0, 'utf8'))
 const native = controlledNative(async turn => {
   if (!turn.text.startsWith('{')) return
   if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
   const path = 'rsi-metrics.mjs', cwd = turn.policy.cwd
   writeFileSync(join(cwd, path), rejected)
-  const apply = TaskFiles.prototype.applyResearchRepair
-  TaskFiles.prototype.applyResearchRepair = function (...args) {
-    apply.call(this, ...args)
-    // Lose the owner inside its SQLite transaction, before applied can commit.
+  const crash = () => {
     writeFileSync(join(config.stateDir, 'linked.json'), JSON.stringify({
       cwd, sessionId: turn.sessionId, assignmentId: turn.policy.assignmentId, ticketId: turn.policy.ticketId,
     }))
     process.kill(process.pid, 'SIGKILL')
+  }
+  const apply = TaskFiles.prototype.applyResearchRepair
+  TaskFiles.prototype.applyResearchRepair = function (...args) {
+    apply.call(this, ...args)
+    if (!afterCleanup) crash()
+    // The next candidate read occurs after both settlement transactions commit.
+    this.researchCandidate = crash
   }
   await turn.tool('orchestrator_report', { state: 'ready', summary: 'candidate', artifacts: [{ path }] })
 }, { nativeFileAccess: true })

@@ -266,6 +266,13 @@ export class Runtime extends Service implements SourceHost {
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
+  /** Replay only a previously authorized standalone result through the normal report transaction. */
+  async resumeResearchReport(ticket: Ticket, assignmentId: string, summary: string, artifacts: unknown): Promise<void> {
+    this.lifetime.throwIfAborted()
+    const report = executorTools(this.toolHost, ticket).find(tool => tool.name === 'orchestrator_report')
+    if (!report) throw new Error('Worker report unavailable')
+    await report.execute(report.schema.parse({ state: 'ready', summary, artifacts }), this.lifetime, assignmentId)
+  }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }

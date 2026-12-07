@@ -103,11 +103,11 @@ export class TaskFiles {
     this.index.tasks[ticketId] = { workspace: canonical, artifacts: [] }; this.save()
     return canonical
   }
-  researchCandidate(ticketId: string, raw: ArtifactInput[], snapshot: ResearchSource): Buffer {
+  researchCandidate(ticketId: string, raw: ArtifactInput[], snapshot: ResearchSource, identity?: string): Buffer {
     this.verifyResearch(ticketId, snapshot, false)
     if (raw.length !== 1 || raw[0]?.path !== 'rsi-metrics.mjs')
       throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
-    return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot)
+    return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot, 1n, identity)
   }
   private repairPaths(ticketId: string, assignmentId: string, snapshot: ResearchSource, operationId: string) {
     if (this.options.assignmentId?.(ticketId) !== assignmentId) throw new Error('Research assignment changed')
@@ -185,7 +185,7 @@ export class TaskFiles {
     if (next) rmSync(stage)
     return {state:'restored'}
   }
-  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string): ArtifactInput[] {
+  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string, identity?: string): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
     if (research) {
       this.verifyResearch(ticketId, research, false)
@@ -203,7 +203,7 @@ export class TaskFiles {
     if (this.options.assignmentId && !assignmentId) throw new Error('Artifact has no current execution assignment')
     const captured = verified.map(item => {
       const file = resolve(workspace, item.path)
-      const bytes = research ? this.readResearchCandidate(file, research) : readFileSync(file)
+      const bytes = research ? this.readResearchCandidate(file, research, 1n, identity) : readFileSync(file)
       return { item, bytes, version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } }
     })
     if (expectedDigest && captured[0]?.version.sha256 !== expectedDigest)
@@ -221,8 +221,9 @@ export class TaskFiles {
     this.index.tasks[ticketId] = updated
     return verified
   }
-  private readResearchCandidate(file: string, snapshot: ResearchSource, links = 1n): Buffer {
+  private readResearchCandidate(file: string, snapshot: ResearchSource, links = 1n, identity?: string): Buffer {
     const state = lstatSync(file, { bigint: true })
+    if (identity !== undefined && repairIdentity(state) !== identity) throw new Error('Research candidate identity conflict')
     if (!state.isFile() || state.nlink !== links || state.size < 1n || state.size > 128n * 1024n)
       throw new Error('Invalid research candidate size or link')
     const descriptor = openSync(file, 'r')

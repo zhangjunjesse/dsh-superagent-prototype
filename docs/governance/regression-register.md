@@ -53,3 +53,9 @@ scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目�
 ## 第十二轮替换中断、清理重入和同摘要冲突
 
 先持久化唯一操作标识和拒收，再取得 SQLite 写锁操作文件。修订与临时稿同一文件且原稿可核时，记录 applied 及文件身份。提交后清理，禁止用同摘要的新文件替代原修订。独立评审复现清理中断后同摘要抢占及临时稿尚在但备份消失两个漏洞，均已纳入 tests/research-repair-crash.spec.ts。tests/research-restart.spec.ts 强杀真实业务进程并重开原库，覆盖正常对账和权限、冲突阻断。tests/research-source.spec.ts 验证原生文件访问和上报重入。scripts/rsi-intake.native.mjs 经统一 RSI 门禁核对已存在的原生 Worker、有效指派与工具权限，恢复期间不派发模型任务。
+
+## 第十三轮原指派丢失与文件替换
+
+基线 251ec7b 在恢复文件后结束原指派并创建第二个指派。现在首任独立上报请求和拒收记录一起保存，清理后仍能续做，登记回执与报告提交时一并消费请求。重启时重新核权，读取和登记都检查原文件身份。独立评审指出核权后和登记时换入同内容文件曾误报完成，两例均已复现并修复。
+
+构建后运行 node --test --test-name-pattern="native restart rechecks" scripts/rsi-intake.native.mjs，检查原调用断线、原指派唯一、交付复验。运行 pnpm exec vitest run tests/research-restart.spec.ts，覆盖清理前后中断、重复重启、撤权和文件替换。未验证整个宿主自动恢复。原始证据见隔离仓同级 round13。
