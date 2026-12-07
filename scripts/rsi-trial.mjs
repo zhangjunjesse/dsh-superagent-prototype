@@ -76,7 +76,8 @@ if (mode === 'prepare') {
     const replay = JSON.parse(readFileSync(join(result.replay, 'result.json')))
     assert.equal(replay.status, 'unchanged')
     assert.equal(replay.baseArchive, result.candidateArchive)
-    const rebuilt = await researchPackage({ root })
+    const rebuilt = JSON.parse(readFileSync(join(result.rebuilt, 'result.json')))
+    assert.equal(rebuilt.dir, result.rebuilt)
     assert.equal(rebuilt.status, 'unchanged', rebuilt.error)
     assert.equal(rebuilt.baseArchive, result.candidateArchive)
     writeFileSync(join(root, 'verified.json'), JSON.stringify({

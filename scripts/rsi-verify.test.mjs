@@ -84,13 +84,21 @@ function fixture(t, rejected = false, options = {}) {
     health, research: { request, receipt: { ...receipt, status: 'replayed' }, artifact, proposal, status: 'completed',
       resultRef: 'ticket/parent/report/owner' } }
   if (options.noWritten) delete result.writtenArchive
-  if (options.transaction) {
+  if (!rejected && !options.noTransaction && (!options.noWritten || options.transaction)) {
     const next = sha(JSON.stringify({ files: [to] }))
     result.transaction = {
       id: 'current', original: sha(original), next,
       before: sha(JSON.stringify([[leak, sha('test')], ...runtime, ['package.json', sha(original)]])),
       candidate: sha(JSON.stringify([...runtime, ['package.json', next]])),
+      rebuild: 'run-11111111-1111-4111-8111-111111111111',
       ...options.transaction,
+    }
+    if (result.transaction.rebuild) {
+      const rebuilt = '.artifacts/rsi-package/' + result.transaction.rebuild
+      result.rebuilt = '/old/rsi-native-example/' + rebuilt
+      put(rebuilt + '/before/a.tgz', packed)
+      put(rebuilt + '/result.json', { dir: result.rebuilt, parentTransaction: result.transaction.id,
+        apply: false, check: false, status: 'unchanged', before: candidate, health, baseArchive: candidateArchive })
     }
   }
   if (rejected) {
@@ -244,6 +252,28 @@ test('legacy mode identifies old evidence and cannot bypass current transactions
   assert.equal(JSON.parse(proof.stdout).writtenVerified, false)
   const current = fixture(t, false, { noWritten: true, transaction: {} })
   assert.equal(current.run('--reply', 'reply.json', '--legacy').status, 1)
+})
+
+test('removing transaction or source binding cannot downgrade a current proof', t => {
+  for (const options of [{ noTransaction: true }, { transaction: { rebuild: undefined } }]) {
+    const { run } = fixture(t, false, options)
+    assert.equal(run('--reply', 'reply.json').status, 1)
+    const old = run('--reply', 'reply.json', '--pre-recheck')
+    assert.equal(old.status, 0, old.stderr)
+    assert.equal(JSON.parse(old.stdout).sourceBound, false)
+  }
+  assert.equal(fixture(t).run('--reply', 'reply.json', '--pre-recheck').status, 1)
+})
+
+test('the source observation must belong to the same update transaction', t => {
+  const rebuild = 'run-11111111-1111-4111-8111-111111111111'
+  const { run, put } = fixture(t, false, { transaction: { rebuild } })
+  const verify = () => run('--reply', 'reply.json')
+  const result = verify()
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(JSON.parse(result.stdout).rebuilt, true)
+  put('.artifacts/rsi-package/' + rebuild + '/result.json', { parentTransaction: 'unrelated' })
+  assert.equal(verify().status, 1)
 })
 
 test('an applied transaction requires a resolved journal', t => {

@@ -17,7 +17,7 @@ async function inject(root, fault) {
   const write = fs.writeFileSync
   const remove = fs.rmSync
   fs.rmSync = (path, options) => {
-    if (fault === 'committed' && basename(path) === 'pending-apply.json') process.exit(24)
+    if (['committed', 'rebuild-crash'].includes(fault) && basename(path) === 'pending-apply.json') process.exit(24)
     remove(path, options)
   }
   fs.writeFileSync = (path, value, ...options) => {
@@ -26,6 +26,10 @@ async function inject(root, fault) {
     return write(path, value, ...options)
   }
   fs.renameSync = (from, to) => {
+    if (fault === 'rebuild' && basename(to) === 'result.json'
+      && dirname(dirname(to)) === join(root, '.artifacts/rsi-package') && json(from).status === 'unchanged') {
+      throw Error('source recheck receipt refused')
+    }
     if (fault === 'tamper' && basename(to) === 'result.json' && json(from).status === 'applied') {
       write(join(dirname(to), 'before/package/jarvis/dsh/panel/example.test.mjs'), 'altered')
       throw Error('receipt unavailable')
@@ -50,7 +54,10 @@ async function inject(root, fault) {
     }
   }
   syncBuiltinESMExports()
-  console.log(JSON.stringify(await runPackageCycle({ root, apply: true })))
+  const research = !fault.startsWith('rebuild') ? undefined : async ({ id }) => ({
+    proposal: { id, replacements: [{ from: '!jarvis/dsh/*.test.mjs', to: '!jarvis/dsh/**/*.test.mjs' }] },
+  })
+  console.log(JSON.stringify(await runPackageCycle({ root, apply: true, research })))
 }
 
 let clean
@@ -138,6 +145,31 @@ if (process.argv[2] === '--inject') {
     assert.match(result.error, /External manifest change/)
     assert.equal(read(manifest), external)
     assert.equal(result.rollbackVerified, false)
+  })
+
+  test('restarting a committed research update requires its original source recheck receipt', async () => {
+    const { root } = await fixture()
+    run(root, 'rebuild-crash', 24)
+    const parent = join(root, '.artifacts/rsi-package')
+    const journal = join(parent, 'pending-apply.json')
+    const result = json(join(parent, json(journal).run, 'result.json'))
+    const receipt = join(result.rebuilt, 'result.json')
+    const saved = read(receipt)
+    fs.writeFileSync(receipt, JSON.stringify({ ...JSON.parse(saved), status: 'failed' }))
+    assert.equal((await runPackageCycle({ root, apply: true })).status, 'recovery-required')
+    assert.ok(fs.existsSync(journal))
+    fs.writeFileSync(receipt, saved)
+    assert.deepEqual(await runPackageCycle({ root, apply: true }), result)
+  })
+
+  test('the independent source recheck receipt must succeed before a research update commits', async () => {
+    const { root, manifest, original } = await fixture()
+    const result = run(root, 'rebuild')
+    assert.equal(result.status, 'rolled-back', result.error)
+    assert.match(result.error, /source recheck receipt refused/)
+    assert.equal(result.rollbackVerified, true)
+    assert.equal(read(manifest), original)
+    assert.equal(json(join(result.dir, 'active.json')), 'before')
   })
 
   test('late drift during write-back rolls back the manifest without clobbering external edits', async () => {

@@ -113,9 +113,11 @@ function verifyTree(directory, expected, replay = false) {
 
 const [native, mode, input, ...flags] = process.argv.slice(2)
 const legacy = flags.includes('--legacy')
+const preRecheck = flags.includes('--pre-recheck')
 const expect = flags.includes('--expect-rejected')
-assert.ok(native && ['--reply', '--channel'].includes(mode) && input && flags.length === Number(legacy) + Number(expect),
-  'Usage: rsi:verify <native-result.json> (--reply <file|-> | --channel <directory>) [--expect-rejected] [--legacy]')
+assert.ok(native && ['--reply', '--channel'].includes(mode) && input && !(preRecheck && (legacy || expect)) &&
+  flags.length === Number(legacy) + Number(expect) + Number(preRecheck),
+  'Usage: rsi:verify <native-result.json> (--reply <file|-> | --channel <directory>) [--expect-rejected] [--legacy | --pre-recheck]')
 const root = dirname(resolve(native))
 const { queued, result, states, errors } = json(native)
 const calls = []
@@ -229,6 +231,11 @@ function applied() {
   assert.deepEqual(candidate, { ...before, count: before.count - before.leaks.length, leaks: [] })
   const hashes = verifyTree(join(dir, 'candidate', 'package'), candidate, true)
   assert.equal(archive(join(dir, 'candidate'), hashes), candidateArchive)
+  if (preRecheck) assert.ok(!Object.hasOwn(result.transaction ?? {}, 'rebuild'), 'Source-bound evidence cannot be downgraded')
+  if (!legacy && !preRecheck) {
+    assert.match(result.transaction?.rebuild, /^run-[a-f0-9-]{36}$/, 'Missing source recheck transaction')
+    assert.ok(result.rebuilt, 'Missing source recheck path')
+  }
   if (Object.hasOwn(result, 'transaction')) {
     const { transaction } = result
     assert.ok(transaction.id)
@@ -255,12 +262,25 @@ function applied() {
     assert.deepEqual(json(join(root, 'verified.json')), {
       observation: request.id, reply: version.sha256, workRef: receipt.workRef, before, after: candidate, archive: candidateArchive,
     })
-    const rebuilt = readdirSync(runs).filter(name => name.startsWith('run-'))
-      .map(name => join(runs, name)).filter(path => json(join(path, 'result.json')).status === 'unchanged')
-    verifyRepack(only(rebuilt), false)
+    if (!result.rebuilt) {
+      const rebuilt = readdirSync(runs).filter(name => name.startsWith('run-'))
+        .map(name => join(runs, name)).filter(path => json(join(path, 'result.json')).status === 'unchanged')
+      verifyRepack(only(rebuilt), false)
+    }
+  }
+  if (result.transaction?.rebuild) {
+    assert.equal(runName(result.rebuilt.replaceAll('\\', '/')), result.transaction.rebuild)
+    assert.equal(json(join(runs, result.transaction.rebuild, 'result.json')).parentTransaction, result.transaction.id)
+  }
+  if (result.rebuilt) {
+    const path = result.rebuilt.replaceAll('\\', '/')
+    assert.equal(posix.dirname(path), posix.dirname(recorded))
+    const rebuilt = join(runs, runName(path))
+    assert.equal(json(join(rebuilt, 'result.json')).dir, result.rebuilt)
+    verifyRepack(rebuilt, false)
   }
   return { ...proof, leaks: [before.leaks.length, candidate.leaks.length], archive: candidateArchive,
-    replay: true, rebuilt: rebuiltTrial, writtenVerified: !legacy }
+    replay: true, rebuilt: Boolean(result.rebuilt) || rebuiltTrial, writtenVerified: !legacy, sourceBound: !legacy && !preRecheck }
 }
 
 function rejected() {

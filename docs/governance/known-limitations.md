@@ -13,7 +13,8 @@
 
 以下仅适用于隔离研发工作树，前四轮记录仍按当时版本解释。证据在上述工作区的 round5 目录。
 
-- [R1–R3](regression-register.md) 已按包级故障复验。多进程互斥只覆盖经同一工作树打包入口启动的调用，不能锁住编辑器。写回归档和健康复验纳入回退范围。独立客户端在提交后另做审计，审计失败不能假定已自动撤销。
+- [R1–R3](regression-register.md) 已按包级故障复验。多进程互斥只覆盖经同一工作树打包入口启动的调用，不能锁住编辑器。写回归档和健康复验纳入回退范围。独立客户端在提交后另做审计，审计失败不能假定已自动撤销。b8d9daf 新检出复用现有依赖，类型检查、构建和当时的恢复专项 13 项通过，见 clean-recovery-summary.json。此记录不含后续新增的两项源码复验。
+- 后续受控试验见 bound-feedback-verified.json、source-rebuild-red.log、source-rebuild-green.log 和 source-resume-green.log。旧回执和新回执不可混用，见[复核说明](../rsi-package.md)。
 - 真实模型只参与由测试程序给出错误起稿后的修订，见 revision1-proof.json 和 verify-review-replay.log。独立授权的第二组工单使用受控提案，见 revision-after-green2.log 和 revision-final-proof.json。两组各有一次结束后请求被拒。未证实生产授权、无人值守或自由源码开发。绑定已创建但提交无回执时禁止自动重派，仍需核对原工单。
 - 默认检查已串接 RSI 专项。空文件和跳过的反例见 empty-red.log、empty-green.log。归档、权限及旧格式反例见 gate-review5.md。专项通过不代表干净检出、全仓或发布检查通过。
 - 升级仍缺少实际运行实例的版本、历史和任务接管证据，见 instance-plan.md。跨代数据收集和可比基准仍缺失。

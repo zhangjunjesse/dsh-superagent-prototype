@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const read = path => readFileSync(path, 'utf8')
@@ -184,6 +184,23 @@ function verifyActive(dir, manifest, record) {
   assert.equal(snapshot(candidate), record.transaction.candidate, 'Committed candidate has changed')
   assert.deepEqual(health(candidate), record.health)
   assert.equal(record.writtenArchive, record.candidateArchive)
+  if (record.transaction.rebuild) {
+    assert.match(record.transaction.rebuild, /^run-[a-f0-9-]{36}$/)
+    assert.equal(record.rebuilt, join(dirname(dir), record.transaction.rebuild))
+    const rebuilt = json(join(record.rebuilt, 'result.json'))
+    assert.equal(rebuilt.dir, record.rebuilt)
+    assert.equal(rebuilt.parentTransaction, record.transaction.id)
+    assert.equal(rebuilt.status, 'unchanged')
+    assert.equal(rebuilt.apply, false)
+    assert.equal(rebuilt.check, false)
+    assert.equal(rebuilt.baseArchive, record.candidateArchive)
+    assert.deepEqual(rebuilt.before, record.candidate)
+    assert.deepEqual(rebuilt.health, record.health)
+    const folder = join(record.rebuilt, 'before')
+    const archives = readdirSync(folder).filter(file => file.endsWith('.tgz'))
+    assert.equal(archives.length, 1)
+    assert.equal(sha(readFileSync(join(folder, archives[0]))), record.candidateArchive)
+  }
   for (const stage of ['candidate', 'written']) {
     const archives = readdirSync(join(dir, stage)).filter(file => file.endsWith('.tgz'))
     assert.equal(archives.length, 1)
@@ -235,16 +252,36 @@ function recover(root, parent, journal) {
   return record
 }
 
+function observe(root, dir, original) {
+  const before = join(dir, 'before', 'package')
+  const baseArchive = pack(root, join(dir, 'before'))
+  assert.deepEqual(json(join(before, 'package.json')), JSON.parse(original))
+  replace(join(dir, 'active.json'), JSON.stringify('before'))
+  return { baseArchive, before: inspect(before), health: health(before) }
+}
+
+function recheckSource(root, record) {
+  // Keep the original writer lock until a fresh source observation and its receipt agree.
+  const dir = join(dirname(record.dir), record.transaction.rebuild)
+  mkdirSync(dir)
+  const start = Date.now()
+  const observed = observe(root, dir, read(join(root, 'package.json')))
+  assert.equal(observed.baseArchive, record.candidateArchive)
+  assert.deepEqual(observed.before, record.candidate)
+  assert.deepEqual(observed.health, record.health)
+  const receipt = { dir, started: new Date(start).toISOString(), elapsedMs: Date.now() - start,
+    apply: false, check: false, parentTransaction: record.transaction.id, ...observed, status: 'unchanged' }
+  const path = join(dir, 'result.json')
+  replace(path, JSON.stringify(receipt, null, 2))
+  assert.deepEqual(json(path), receipt)
+  return dir
+}
+
 async function cycle(root, dir, apply, record, save, research, journal) {
   const manifest = join(root, 'package.json')
   const original = read(manifest)
   const before = join(dir, 'before', 'package')
-  record.baseArchive = pack(root, join(dir, 'before'))
-  assert.deepEqual(json(join(before, 'package.json')), JSON.parse(original))
-  record.before = inspect(before)
-  const pointer = join(dir, 'active.json')
-  replace(pointer, JSON.stringify('before'))
-  record.health = health(before)
+  Object.assign(record, observe(root, dir, original))
   save('observed')
   if (!record.before.leaks.length) return save('unchanged')
   if (record.check) throw new Error('Test modules found in the package')
@@ -297,6 +334,7 @@ async function cycle(root, dir, apply, record, save, research, journal) {
   }
   if (apply) record.transaction = {
     id: randomUUID(), original: sha(original), next: sha(next), before: snapshot(before), candidate: snapshot(candidate),
+    ...(research && { rebuild: 'run-' + randomUUID() }),
   }
   save('verified')
   if (apply) replace(journal, JSON.stringify({ run: basename(dir), transaction: record.transaction }))
@@ -323,6 +361,7 @@ async function cycle(root, dir, apply, record, save, research, journal) {
         record.writtenArchive = pack(root, join(dir, 'written'))
         assert.equal(record.writtenArchive, record.candidateArchive, 'Written package differs from verified candidate')
         verify(join(dir, 'written', 'package'))
+        if (research) record.rebuilt = recheckSource(root, record)
         verifyActive(dir, manifest, record)
         save(status)
       }, beforeUndo)
