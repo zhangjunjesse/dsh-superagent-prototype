@@ -91,6 +91,10 @@
 
 开发观测开始时在 `.artifacts/rsi-development/` 更新场景的运行标识，完成后写入本次记录编号。新运行尚未结束、已转绿、记录损坏或源码不一致时，不再推荐旧结果。较早启动的测试晚结束也不会覆盖新结果。旧版开发记录缺少登记，须重新运行开发测试。指定场景仍走下方手动入口。此登记依赖受信本机文件系统，不能抵御同时改写登记和证据的本机用户。
 
+**核对系统回执**　发送后查看用户消息下方的状态。“已提交调查”表明网关已返回编号，“已有工单”表示沿用原编号。两者都只证明交办记录存在。若显示“系统未确认交办”，先核对任务列表，不能仅凭模型回复认定已派单或认定派单失败。
+
+**验证聊天链路**　构建后执行 `node --test --test-name-pattern="chat submits a discovered" scripts/rsi-intake.native.mjs`。默认使用 JSDOM。另行设置 `JARVIS_RSI_BROWSER=1`、`JARVIS_CHROME_PATH` 指向 Chrome 可执行文件、`JARVIS_PLAYWRIGHT_MODULE` 指向本机 playwright-core 模块，可用隔离 Chrome 打开真实页面。两种模式均由本地夹具提供登录判断和模型选择，断言实际 DSH 用户事件、回执、父子工单和研发读取原文。
+
 **手动入口**
 
 1. 在受信的本地研发仓库运行上节命令。仅对 reproduced 记录运行 `npm run --silent rsi:diagnose -- --request <记录ID>`。命令只显示请求，不提交。请核对输出中的测试路径、位置和完整 text。摘要不认证记录来源，勿使用外部提供的记录。

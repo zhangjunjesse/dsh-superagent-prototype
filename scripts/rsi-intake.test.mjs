@@ -158,6 +158,9 @@ test('a development suggestion needs the exact current user message and one issu
   assert.equal((await submit()).status, 'replayed')
   f.turn('again', item.text)
   assert.equal((await submit()).status, 'resumed')
+  assert.deepEqual(f.runtime.store.turn('again').gatewayReceipts, [
+    { ...f.runtime.store.turn('approved').gatewayReceipts[0], status: 'resumed' },
+  ])
   assert.equal(f.calls.length, 1)
   assert.equal(f.calls[0].origin.text, item.text)
   assert.deepEqual(f.calls[0].input, { operation: 'new', references: [], request: { quote: item.text, summary: researchSummary } })

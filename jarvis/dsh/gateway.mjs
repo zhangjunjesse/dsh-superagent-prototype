@@ -517,10 +517,11 @@ export class JarvisGateway {
     const result = await service.submit(input, origin, issue, snapshot);
     // A receipt for already committed work belongs to its original turn even if
     // stop revoked the lease during the RPC. Preserve that evidence, never resend.
-    if ((result.status === 'queued' || result.status === 'replayed') && this.runtime.active === active) {
+    const resumedResearch = issue && result.status === 'resumed';
+    if ((result.status === 'queued' || result.status === 'replayed' || resumedResearch) && this.runtime.active === active) {
       // Explicit selection and literal references use their original authorization path. Their actual successful
       // receipt must also retire the matching presentation, so later human input cannot inherit an answered question.
-      const matching = bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
+      const matching = resumedResearch ? [] : bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
         && (context.kind === 'core' ? args.operation === 'answer' && context.questionId === args.questionToken : args.operation === 'append')).map(context => context.id);
       const replyContextId = matching.length === 1 ? matching[0] : undefined;
       const receipt = { status: result.status, commandId: result.commandId, workRef: result.workRef, receivedAt: result.receivedAt,

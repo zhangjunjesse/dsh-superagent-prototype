@@ -65,3 +65,9 @@ scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目�
 基线 42aa09b 不展示开发失败，转绿后的旧消息和绑定任务问题的消息仍可能创建新单。早期扫描实现还会在新记录损坏时退回旧失败，接受改写来源后重算摘要的记录，阻止同一失败再现后的原消息对账。现在按开发运行标识查唯一回执，证据不确定时不推荐；同一问题仍有效且原消息有未确认的交办记录时允许延续原幂等身份。退出任务回复后才能发起调查。页面恢复可见时刷新，迟到响应不能重新展示已解决问题。
 
 回归入口为 scripts/rsi-intake.test.mjs、scripts/rsi-intake.native.mjs、jarvis/dsh/instance-lifecycle-api.test.mjs 和 jarvis/chat-send-ui.test.mjs。后两项新增至 scripts/rsi-gate.mjs，门禁自测验证两套均执行。隔离仓同级 round14 保存红绿日志和独立反例复验。
+
+## 第十五轮无回执误认与恢复原单
+
+基线 7c02d1e 的聊天页未单独标示模型声称交办却没有回执，重复授权返回 resumed 后也未在该轮次保存原工单关联。当前仅在已核实的研发交办中记录 resumed，保持原命令、编号及时间，不消耗任务回复上下文。用户消息下方只从已持久化的新建任务回执生成状态。
+
+jarvis/chat-send-ui.test.mjs 核对中断、重放、无回执及无关消息，scripts/rsi-intake.test.mjs 检查原消息与重发消息，scripts/rsi-intake.native.mjs 核对四轮页面交互、同一观测、真实用户来源及唯一父子单。隔离仓同级 round15 保留原始记录及独立复验。

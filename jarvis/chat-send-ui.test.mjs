@@ -87,6 +87,29 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
 }
 
 const observationId = 'a'.repeat(64);
+test('research dispatch status uses only recorded new-work receipts, including after interruption', async t => {
+  const state = stateFor();
+  const message = { user: '[RSI-RESEARCH/' + observationId + ']\n请调查', assistant: '已交办 JW-FAKE', status: 'complete' };
+  const receipt = { operation: 'new', commandId: 'command', workRef: 'JW-REAL', receivedAt: new Date().toISOString(), status: 'queued' };
+  state.turns = [
+    { ...message, id: 'claim' },
+    { ...message, id: 'failed', status: 'failed' },
+    { ...message, id: 'stopped', status: 'stopped', gatewayReceipts: [receipt] },
+    { ...message, id: 'replayed', gatewayReceipts: [{ ...receipt, status: 'replayed' }] },
+    { ...message, id: 'resume', gatewayReceipts: [{ ...receipt, status: 'resumed' }] },
+    { ...message, id: 'append', gatewayReceipts: [{ ...receipt, operation: 'append' }] },
+    { ...message, id: 'ordinary', user: '普通聊天' },
+    { ...message, id: 'background', source: 'gateway' },
+  ];
+  const ui = await open(t, { backend: { state } });
+  const notices = [...ui.byId('thread').querySelectorAll('.research-dispatch')].map(n => n.textContent);
+  assert.equal(notices.length, 6);
+  for (const i of [0, 1, 5]) assert.match(notices[i], /未确认/);
+  for (const i of [2, 3, 4]) assert.match(notices[i], /JW-REAL/);
+  assert.match(notices[4], /已有工单/);
+  assert.doesNotMatch(notices.join(''), /JW-FAKE/);
+});
+
 const suggestion = { id: observationId, text: `[RSI-RESEARCH/${observationId}]\n调查连续失败\n<img src=x onerror="alert(1)"> & 仅限隔离环境` };
 test('development suggestions are read once, previewed literally and sent only by the user in ordinary chat', async t => {
   const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }),

@@ -738,6 +738,16 @@
           : turn.status === 'streaming' && !turn.assistant ? '已发送，等待回复' : '';
         delivery.hidden = !turn.pending && (turn.status !== 'streaming' || Boolean(turn.assistant));
         user.body.append(delivery);
+        if (!turn.pending && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(turn.user)) {
+          const receipt = turn.gatewayReceipts?.find(row => row.operation === 'new' && row.workRef && row.commandId &&
+            ['queued', 'replayed', 'resumed'].includes(row.status));
+          const label = receipt
+            ? (receipt.status === 'queued' ? '系统回执 · 已提交调查 ' : '系统回执 · 已有工单 ') + receipt.workRef
+            : turn.status === 'streaming' ? '正在等待调查回执' : '系统未确认交办 · 尚未收到调查回执，请先核对任务列表。';
+          const notice = taskNode('p', 'research-dispatch', label);
+          notice.setAttribute('role', 'status');
+          user.body.append(notice);
+        }
         if (turn.pending && turn.pending.phase !== 'sending' && !busy && canChat()) {
           const entry = turn.pending, retry = document.createElement('button');
           retry.type = 'button'; retry.className = 'action secondary'; retry.textContent = '重试发送';

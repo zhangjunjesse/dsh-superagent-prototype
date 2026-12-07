@@ -1,3 +1,9 @@
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { JSDOM } from 'jsdom'
+import { JarvisRuntime } from '../jarvis/dsh/runtime.mjs'
+import { createJarvisHandler } from '../jarvis/dsh/index.mjs'
+import { researchSummary } from '../jarvis/dsh/rsi-intake.mjs'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -35,7 +41,7 @@ test('repair recovery reopens only the original Worker and attests to both live 
     assert.equal(f.toolCalls.length, 0)
   })
 
-function observe(t, regression) {
+function observationWorkspace(t, regression) {
   const root = mkdtempSync(join(tmpdir(), 'rsi-native-intake-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'scripts'))
@@ -50,6 +56,11 @@ function observe(t, regression) {
     import test from 'node:test'
     test('budget exceeds limit', () => assert.ok(20 <= 10))
   `)
+  return { root, cli }
+}
+
+function observe(t, regression) {
+  const { root, cli } = observationWorkspace(t, regression)
   const result = spawnSync(process.execPath, [cli, '--scenario', 'metrics'], {
     cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
   })
@@ -74,7 +85,7 @@ async function until(predicate, message) {
   }
 }
 
-async function organization(t, root, request, interrupt = false) {
+async function nativeTeam(t, request, interrupt = false) {
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities: true, inherited: [], local: [], allowedTools: [] })
   const Manager = await f.managerClass()
   const rootDir = join(f.directory, 'organizations')
@@ -107,6 +118,11 @@ async function organization(t, root, request, interrupt = false) {
   f.beforeClose(() => manager.close())
   const sources = []
   const delivery = request && controlledDelivery(request, manager)
+  return { f, manager, sources, delivery, ids }
+}
+
+async function organization(t, root, request, interrupt = false) {
+  const { f, manager, sources, delivery, ids } = await nativeTeam(t, request, interrupt)
   routeAndRead(f, sources, delivery)
   for (const id of ids) await manager.start(id)
   const store = new Store(join(f.directory, 'conversation.sqlite'))
@@ -150,10 +166,11 @@ const textOf = message => typeof message?.content === 'string' ? message.content
   : (message?.content ?? []).map(block => block.text ?? '').join('')
 
 // The original read-only case never reports completion. Only the controlled delivery case can write.
-function routeAndRead(f, sources, delivery) {
+function routeAndRead(f, sources, delivery, chat) {
   const steps = new Map()
   const summary = '调查指标测试重复失败并交付验证证据'
   f.setResponder(async function* ({ tools = [], messages, sessionId }) {
+    if (chat && sessionId === chat.sessionId()) return yield* chat.respond(tools, messages)
     const has = name => tools.some(tool => tool.name === name)
     let card
     for (const message of [...messages].reverse()) {
@@ -198,6 +215,199 @@ function routeAndRead(f, sources, delivery) {
   })
 }
 
+// Only login and model choices are controlled. The page sends the actual chat
+// request and the installed agent loop supplies the user event and tool call.
+test('chat submits a discovered failure through a native user turn and retains the original receipt on repeat',
+  { timeout: 38000 }, async t => {
+    const { root } = observationWorkspace(t)
+    runDevelopment(root)
+    const ledger = join(root, '.artifacts/rsi-observations')
+    const files = readdirSync(ledger)
+    assert.equal(files.length, 1)
+    const record = JSON.parse(readFileSync(join(ledger, files[0]), 'utf8'))
+    assert.equal(record.source, 'development')
+    assert.equal(record.status, 'reproduced')
+    assert.equal(record.attempts.length, 2)
+    const { f, manager, sources, ids } = await nativeTeam(t)
+    const daily = new JarvisRuntime(f.ctx, { workspace: root, dataFile: join(f.directory, 'daily.sqlite') })
+    f.beforeClose(() => daily.close())
+    daily.gateway.connectOrganization(manager, join(f.directory, 'daily-gateway.sqlite'))
+    let action = 'claim'
+    const results = []
+    routeAndRead(f, sources, undefined, {
+      sessionId: () => daily.sessionId(),
+      *respond(tools, messages) {
+        const last = messages.findLastIndex(message => message.role === 'user')
+        const quote = textOf(messages[last])
+        if (!quote.startsWith('[RSI-RESEARCH/')) return yield* reply('已收到通知。')
+        if (action === 'claim') return yield* reply('已交办 JW-FAKE。')
+        const result = messages.slice(last + 1).find(message => message.role === 'tool')
+        if (!result) {
+          assert.ok(tools.some(tool => tool.name === 'jarvis_work_submit'))
+          return yield* reply('jarvis_work_submit', { operation: 'new', request: {
+            quote: action === 'alter' ? quote + ' 并发布' : quote, summary: researchSummary,
+          } })
+        }
+        results.push(JSON.parse(textOf(result)))
+        return yield* reply('请查看系统回执。')
+      },
+    })
+    for (const id of ids) await manager.start(id)
+    await daily.ready()
+    const csrf = randomUUID()
+    const ctx = { webServer: {}, connection: { requestRejection: req => req.headers.cookie === 'session=local' ? undefined : 401 } }
+    const server = createServer(createJarvisHandler(ctx, daily, { csrf }))
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    f.beforeClose(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
+    ctx.webServer.port = server.address().port
+    const origin = 'http://127.0.0.1:' + ctx.webServer.port
+    async function local(path, options) {
+      const url = new URL(path, origin)
+      assert.equal(url.origin, origin)
+      const response = await fetch(url, { ...options, redirect: 'error', headers: { ...options?.headers, origin, cookie: 'session=local' } })
+      assert.equal(response.status, 200, path)
+      return response
+    }
+    const api = async path => (await local('/jarvis' + path)).json()
+    const { suggestions } = await api('/api/rsi/suggestions')
+    assert.equal(suggestions.length, 1)
+    assert.equal(suggestions[0].id, record.id)
+    let browser
+    const browserErrors = []
+    if (process.env.JARVIS_RSI_BROWSER === '1') {
+      const { chromium } = createRequire(import.meta.url)(process.env.JARVIS_PLAYWRIGHT_MODULE || 'playwright-core')
+      browser = await chromium.launch({ executablePath: process.env.JARVIS_CHROME_PATH,
+        args: ['--disable-background-networking', '--disable-component-update'] })
+      f.beforeClose(() => browser.close())
+    }
+    const html = await (await local('/jarvis/')).text()
+    const script = await (await local('/jarvis/chat.js')).text()
+    const byUser = turns => turns.filter(turn => turn.user?.startsWith('[RSI-RESEARCH/'))
+    async function page() {
+      const state = await api('/api/state')
+      if (browser) {
+        const tab = await browser.newPage({ serviceWorkers: 'block' })
+        tab.setDefaultTimeout(7000)
+        tab.on('pageerror', error => browserErrors.push(error.message))
+        await tab.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort())
+        await tab.context().addCookies([{ name: 'session', value: 'local', url: origin }])
+        await tab.goto(origin + '/jarvis/')
+        await tab.locator('#rsi-suggestions').waitFor()
+        return {
+          state, close: () => tab.close(),
+          async fill() {
+            await tab.locator('#rsi-suggestions summary').click()
+            await tab.locator('#rsi-suggestions button').click()
+            return tab.locator('#input').inputValue()
+          },
+          submit: () => tab.locator('#send-message').click(),
+          notices: () => tab.locator('#thread .research-dispatch').allTextContents(),
+        }
+      }
+      const dom = new JSDOM(html, { url: origin + '/jarvis/', runScripts: 'outside-only', pretendToBeVisual: true })
+      const w = dom.window
+      f.beforeClose(() => w.close())
+      w.jarvis = { state, ready: Promise.resolve(), url: path => '/jarvis' + path, api }
+      w.assistantIdentity = { name: '贾维斯' }
+      w.TextDecoder = TextDecoder
+      w.AbortController = AbortController
+      w.fetch = async (...args) => {
+        try { return await local(...args) }
+        catch (error) { t.diagnostic('HTTP failure: ' + error.message); throw error }
+      }
+      w.eval(script)
+      const find = selector => w.document.querySelector(selector)
+      await until(() => find('#rsi-suggestions button'), 'No development suggestion in chat')
+      return {
+        state, close: () => w.close(),
+        async fill() {
+          await until(() => !find('#rsi-suggestions').hidden, 'Investigation unavailable')
+          find('#rsi-suggestions summary').click()
+          find('#rsi-suggestions button').click()
+          return find('#input').value
+        },
+        submit: () => find('#send-message').click(),
+        notices: () => [...find('#thread').querySelectorAll('.research-dispatch')].map(node => node.textContent),
+      }
+    }
+    const send = async count => {
+      const chat = await page()
+      const text = await chat.fill()
+      assert.equal(text, suggestions[0].text)
+      assert.match(text, /^\[RSI-RESEARCH\/[a-f0-9]{64}\]/)
+      assert.equal(byUser(daily.store.turns()).length, count - 1)
+      await chat.submit()
+      await until(() => {
+        const turn = byUser(daily.store.turns())[count - 1]
+        if (turn && !['streaming', 'complete'].includes(turn.status)) assert.fail(JSON.stringify({
+          count, status: turn.status, error: turn.error, errors: f.errors.map(e => e.message),
+        }))
+        return turn?.status === 'complete'
+      }, 'Chat did not complete: ' + count)
+      const turn = byUser((await api('/api/state')).turns)[count - 1]
+      assert.equal(turn.user, text)
+      assert.ok(daily.agent.session.snapshotEvents().some(event =>
+        event.type === 'user/message' && event.data.source.kind === 'user' && event.data.source.rpcId === turn.requestId))
+      await until(async () => {
+        const notices = await chat.notices()
+        return notices.length === count && notices.at(-1).includes(turn.gatewayReceipts?.[0]?.workRef ?? '未确认')
+      }, 'Missing live dispatch notice')
+      await chat.close()
+      return turn
+    }
+    const claim = await send(1)
+    assert.equal(claim.gatewayReceipts?.length ?? 0, 0)
+    action = 'alter'
+    const denied = await send(2)
+    assert.equal(denied.gatewayReceipts?.length ?? 0, 0)
+    assert.equal(results[0]?.status, 'denied')
+    for (const id of ids) assert.equal((await manager.state(id)).tickets.length, 0)
+    action = 'submit'
+    const first = await send(3)
+    await until(() => sources.length > 0, 'No development read')
+    const again = await send(4)
+    assert.deepEqual(results.map(r => r.status), ['denied', 'queued', 'resumed'])
+    const [receipt] = first.gatewayReceipts
+    assert.equal(receipt.workRef, results[1].workRef)
+    assert.notEqual(again.id, first.id)
+    const [parent, child] = await Promise.all(ids.map(id => manager.state(id)))
+    assert.equal(parent.tickets.length, 1)
+    assert.equal(child.tickets.length, 1)
+    assert.equal(parent.tickets[0].origin.triggerId, 'jarvis:' + receipt.commandId)
+    assert.deepEqual(sources, [{ session: 'worker-' + child.tickets[0].id, text: first.user }])
+    assert.deepEqual(f.errors, [])
+    assert.deepEqual(again.gatewayReceipts, [{ ...receipt, status: 'resumed' }])
+    const reopened = await page()
+    assert.deepEqual(byUser(reopened.state.turns).at(-1).gatewayReceipts, again.gatewayReceipts)
+    const notices = await reopened.notices()
+    assert.deepEqual(browserErrors, [])
+    assert.equal(notices.length, 4)
+    assert.match(notices[0], /未确认/)
+    assert.match(notices[1], /未确认/)
+    assert.ok(!notices[0].includes('JW-FAKE'))
+    assert.ok(notices[2].includes(receipt.workRef) && notices[3].includes(receipt.workRef))
+    assert.match(notices[3], /已有工单/)
+    t.diagnostic(JSON.stringify({ controlled: true, browser: browser?.version() ?? 'JSDOM', workRef: receipt.workRef, commandId: receipt.commandId,
+      observation: record.id, userTurns: [claim.id, denied.id, first.id, again.id], results: results.map(r => r.status),
+      parent: parent.tickets[0].id, child: child.tickets[0].id, notices, reads: sources.length }))
+  })
+
+function runDevelopment(root) {
+  writeFileSync(join(root, 'observe.mjs'), `
+    import { run } from 'node:test'
+    import { watchDevelopment } from './scripts/rsi-observation.mjs'
+    const files = ['scripts/rsi-metrics.test.mjs']
+    const stream = run({ files })
+    const finish = watchDevelopment(stream, files)
+    for await (const event of stream) {}
+    await finish()
+  `)
+  const result = spawnSync(process.execPath, ['observe.mjs'], {
+    cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  })
+  assert.equal(result.status, 0, result.stderr)
+}
+
 for (const source of ['scenario', 'development']) test(source + ': authorized metrics failure reaches native development once with the original request', { timeout: 32000 }, async t => {
   assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
   const observation = observe(t)
@@ -205,19 +415,7 @@ for (const source of ['scenario', 'development']) test(source + ': authorized me
   if (source === 'development') {
     const { root } = observation
     assert.deepEqual(await developmentSuggestions(root), [])
-    writeFileSync(join(root, 'observe.mjs'), `
-      import { run } from 'node:test'
-      import { watchDevelopment } from './scripts/rsi-observation.mjs'
-      const files = ['scripts/rsi-metrics.test.mjs']
-      const stream = run({ files })
-      const finish = watchDevelopment(stream, files)
-      for await (const event of stream) {}
-      await finish()
-    `)
-    const result = spawnSync(process.execPath, ['observe.mjs'], {
-      cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
-    })
-    assert.equal(result.status, 0, result.stderr)
+    runDevelopment(root)
     const suggestions = await developmentSuggestions(root)
     assert.equal(suggestions.length, 1)
     assert.notEqual(suggestions[0].id, observation.id)
