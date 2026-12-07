@@ -37,3 +37,7 @@
 ## 第八轮源码授权和工单归属
 
 普通观测无源码授权。只允许原文列明的度量实现与原测试。独立评审发现仅凭原消息不能排除错工单或错主体、硬链接可把别处内容带入、委派期间组织状态可能改变、执行撤权时可能夹带源码导致停止失败。先由根实例核对实际在办委派，在交接前复核两端世代、组织关系和能力状态。跨进程传输和落盘前校验摘要，后续控制不携带源码。交付限定单一根目录候选，原始输入内容必须保持一致。对应 tests/research-source.spec.ts、scripts/rsi-intake.test.mjs、scripts/rsi-intake.native.mjs 和本机 round8/review-final.log。
+
+## 第九轮先结单后验收
+
+旧实现曾交付错误比较并完成工单。现以 tests/research-verification.spec.ts 验证受信边界和不同正确写法，以 tests/research-source.spec.ts 验证授权、拒收、重试上限与换包，以 tests/research-receipt.spec.ts 检查回执与真实交付的一致性。scripts/rsi-intake.native.mjs 验证错误候选未登记、原指派修订、先验收后结单和事后复查。独立评审发现新授权破坏旧单读回，scripts/rsi-intake.test.mjs 覆盖旧身份只读、禁止重提及新旧原文不能混用。

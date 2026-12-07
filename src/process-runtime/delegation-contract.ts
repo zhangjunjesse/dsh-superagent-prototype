@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema } from '../sources/delegation-context.ts'
+import type { ResearchReceipt } from './research-receipt.ts'
 import { ArtifactVersionSchema } from './artifact-contract.ts'
 import { GithubDraftReceiptSchema } from './github-draft-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
@@ -156,6 +157,7 @@ export interface DelegationSnapshot {
   receipts: Record<string, 'pending' | 'applied' | 'denied' | 'conflict' | 'unavailable' | 'ignored'>;
   /** Produced by the child's actual TaskFiles index, never inferred from a model summary. */
   artifacts?: VerifiedArtifact[];
+  researchVerification?: ResearchReceipt;
   githubDraftReceipt?: DelegatedGithubDraftReceipt;
   githubDraftFileVerification?: GithubDraftFileVerification;
   /** Lifecycle controls acknowledge the bound native turn and background work have drained. */

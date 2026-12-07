@@ -9,6 +9,7 @@ import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
 import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PROCESS_RUN_TIMEOUT_MS,
   preparationInvocation, preparationText, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
+import { researchReceipts } from './research-receipt.ts'
 import type { ProcessRunResult } from './runtime.ts'
 
 interface Command { request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
@@ -168,6 +169,13 @@ export class InboundDelegations {
       || !this.allowedTools(row).includes('read')) throw new Error('Research source authorization is no longer current')
     return DelegationRequestSchema.parse(row.request).taskContext?.researchSource
   }
+  researchVerificationAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const original = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source.origin?.originalMessage
+    const markers = original?.split(/\r?\n/).filter(line => line.startsWith('[RSI-VERIFY/'))
+    return markers?.length === 1 && markers[0] === '[RSI-VERIFY/metrics-v1]'
+  }
   /** Version grants are inherited only from this ticket's verified original machine binding. */
   handoff(ticket: Ticket) {
     if (ticket.mandate.basis.via !== 'delegation') return []
@@ -191,7 +199,9 @@ export class InboundDelegations {
       : ticket?.ended?.outcome === 'completed' ? 'completed'
       : row.phase === 'failed' || rejected || report?.state === 'failed' ? 'failed'
       : report?.state === 'blocked' || ticket?.attention ? 'blocked' : ticket ? 'running' : 'pending'
-    return { delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
+    const researchVerification = status === 'completed' && row.request.taskContext?.researchSource && assignment
+      ? this.store.get(researchReceipts(assignment.id)) : undefined
+    return { ...(researchVerification ? { researchVerification } : {}), delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
       parentAssignmentId: row.request.parentAssignmentId, childInstanceId: this.config.instanceId, status, receipts,
       ...(ticket ? { ticketId: ticket.id, assignmentId: assignment?.id } : {}),
       ...(ticket && assignment && row.request.taskContext ? { lineage: [this.link(row, ticket, assignment)] } : {}),

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -9,12 +10,12 @@ import { TaskFiles } from '../src/process-runtime/task-files.ts'
 import { controlledNative, routeOriginal } from './fixtures/native-ports.ts'
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
-function requestFor(content = '原始输入\r\n') {
-  const files = [content, 'original test'].map((content, index) => ({
+function requestFor(content = '原始输入\r\n', suite = 'original test', verify = false) {
+  const files = [content, suite].map((content, index) => ({
     path: index ? 'scripts/rsi-metrics.test.mjs' : 'scripts/rsi-metrics.mjs', content, sha256: sha(content),
   }))
   const digest = sha(JSON.stringify(files.map(file => [file.path, file.sha256])))
-  const text = '[RSI-RESEARCH/' + sha('id') + ']\n[RSI-SOURCE/' + digest + ']\nRead the authorized files.'
+  const text = '[RSI-RESEARCH/' + sha('id') + ']\n[RSI-SOURCE/' + digest + ']\nRead the authorized files.' + (verify ? '\n[RSI-VERIFY/metrics-v1]' : '')
   return { targetInstanceId: 'development', delegationId: 'job', commandId: 'submit', operation: 'submit',
     parentTicketId: 'task', parentAssignmentId: 'work', parentDecisionId: 'decision',
     path: ['root'], tools: ['read'], text: 'Review metrics',
@@ -43,7 +44,7 @@ it('delivers only the authorized files before native worker execution and keeps 
     if (!turn.text.startsWith('{')) return
     if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
     received = researchSource!.files.map(file => readFileSync(join(turn.policy.cwd, 'rsi-source', file.path), 'utf8'))
-    await turn.tool('orchestrator_report', { state: 'ready', summary: 'verified inputs' })
+    await expect(turn.tool('orchestrator_report', { state: 'ready', summary: 'verified inputs' })).rejects.toThrow('authorization')
   })
   runtime = createProcessRuntime({ instanceId: 'development', organizationName: 'development', brainName: 'dev',
     stateDir: join(root, 'state'), workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
@@ -63,6 +64,7 @@ it('delivers only the authorized files before native worker execution and keeps 
     const query = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
       operation: 'query', commandId: 'query', taskContext } })
     expect(query.ticketId).toBeTruthy()
+    expect(query.status).toBe('blocked')
     expect(JSON.stringify(query)).not.toContain('原始输入')
     expect(JSON.stringify(await runtime.state())).not.toContain('原始输入')
     expect(native.errors).toEqual([])
@@ -120,6 +122,17 @@ it('resumes an identical partial delivery, keeps inputs separate and refuses con
   expect(readFileSync(first, 'utf8')).toBe('conflict')
   expect(() => files.register('ticket', [{ path: 'rsi-metrics.mjs' }], snapshot)).toThrow('changed or linked')
   expect(() => files.materializeResearch('other', snapshot)).toThrow()
+})
+
+it('rejects a candidate replaced between verification and publication before registering any version', () => {
+  const { execution, files, snapshot, deliver } = storage()
+  deliver()
+  const artifacts = [{ path: 'rsi-metrics.mjs' }], candidate = join(execution, 'rsi-metrics.mjs')
+  writeFileSync(candidate, 'first')
+  const digest = createHash('sha256').update(files.researchCandidate('ticket', artifacts, snapshot)).digest('hex')
+  writeFileSync(candidate, 'second')
+  expect(() => files.register('ticket', artifacts, snapshot, digest)).toThrow('changed after verification')
+  expect(files.links('development', 'ticket')).toEqual([])
 })
 
 it.each(['execution', 'inputs', 'scripts'] as const)('rejects a redirected %s directory before writing', key => {
@@ -228,3 +241,66 @@ it('publishes only one new bounded UTF-8 root candidate and refuses aliases, lin
   expect(() => publish(path)).toThrow()
   expect(files.links('development', 'ticket')).toEqual([])
 })
+
+it.each(['repair', 'exhaust'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
+  const code = readFileSync('scripts/rsi-metrics.mjs', 'utf8'), suite = readFileSync('scripts/rsi-metrics.test.mjs', 'utf8')
+  const expression = 'spent > units(maximum)'
+  const request = DelegationRequestSchema.parse(requestFor(code.replace(expression, 'spent >= units(maximum)'), suite, true))
+  const { researchSource, ...taskContext } = request.taskContext!
+  const root = temporary(), workspace = join(root, 'workspace'), stateDir = join(root, 'state')
+  mkdirSync(workspace)
+  let runtime: ProcessRuntime, done = false
+  const native = controlledNative(async turn => {
+    if (!turn.text.startsWith('{')) return
+    if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
+    const path = 'rsi-metrics.mjs', candidate = join(turn.policy.cwd, path)
+    const report = (artifacts?: { path: string }[]) => turn.tool('orchestrator_report', { state: 'ready', summary: 'candidate', artifacts })
+    await expect(report()).rejects.toThrow('one separate')
+    writeFileSync(candidate, code.replace(expression, 'spent < units(maximum)'))
+    await expect(report([{ path }])).rejects.toThrow('comparison counts failed attempts')
+    const interim = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
+      operation: 'query', commandId: 'check-rejection', taskContext } })
+    expect(interim.status).not.toBe('completed')
+    expect(interim.artifacts ?? []).toEqual([])
+    expect(interim).not.toHaveProperty('researchVerification')
+    if (mode === 'exhaust') await expect(report([{ path }])).rejects.toThrow('limit')
+    writeFileSync(candidate, code)
+    if (mode === 'repair') {
+      expect(await report([{ path }])).toMatchObject({ reported: true, researchVerification: {
+        assignmentId: turn.policy.assignmentId, ticketId: turn.policy.ticketId, sourceDigest: researchSource!.digest,
+        candidateDigest: sha(code), testDigest: sha(suite), tests: 10, status: 'passed' } })
+    } else await expect(report([{ path }])).rejects.toThrow('limit')
+    done = true
+  })
+  runtime = createProcessRuntime({ instanceId: 'development', organizationName: 'development', brainName: 'dev',
+    stateDir, workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
+    maxWorkers: 1, allowedParents: ['root'] }, {
+    async run(input) {
+      await runtime.tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId,
+        name: 'delegation_prepare', args: { summary: 'Read source' } })
+      return { status: 'complete', text: 'ack' }
+    }, async cancel() {},
+  }, { native: native.native })
+  try {
+    await runtime.delegation({ sourceInstanceId: 'root', request })
+    await vi.waitFor(() => expect(done || native.errors.length > 0).toBe(true), { timeout: 5000 })
+    expect(native.errors).toEqual([])
+    const result = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
+      operation: 'query', commandId: 'query', taskContext } })
+    const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'), { readOnly: true })
+    try {
+      const row = db.prepare('SELECT value FROM kv WHERE key=?').get('process-runtime:research-failures:' + result.assignmentId)
+      const failures = JSON.parse(String(row?.value))
+      expect(failures).toHaveLength(mode === 'repair' ? 2 : 3)
+      expect(failures[1]).toMatchObject({ reason: expect.stringContaining('comparison counts failed attempts'),
+        candidateDigest: sha(code.replace(expression, 'spent < units(maximum)')), testDigest: sha(suite), sourceDigest: researchSource!.digest })
+    } finally { db.close() }
+    if (mode === 'repair') expect(result).toMatchObject({ status: 'completed', researchVerification: {
+      assignmentId: result.assignmentId, ticketId: result.ticketId, candidateDigest: sha(code) } })
+    else {
+      expect(result.status).toBe('blocked')
+      expect(result).not.toHaveProperty('researchVerification')
+      expect(result.artifacts ?? []).toEqual([])
+    }
+  } finally { await runtime.close() }
+}, 10000)

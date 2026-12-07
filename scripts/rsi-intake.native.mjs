@@ -63,7 +63,8 @@ async function organization(t, root, request) {
   const manager = new Manager(f.ctx, { rootDir, instances })
   f.beforeClose(() => manager.close())
   const sources = []
-  routeAndRead(f, sources, request && controlledDelivery(request, manager))
+  const delivery = request && controlledDelivery(request, manager)
+  routeAndRead(f, sources, delivery)
   for (const id of ids) await manager.start(id)
   const store = new Store(join(f.directory, 'conversation.sqlite'))
   const { conversationId, generation, dshSessionId } = store.initializeSessionBinding()
@@ -89,7 +90,7 @@ async function organization(t, root, request) {
   const parent = manager.ready('root')
   await until(async () => (await manager.delegationCatalog(parent, parent.generation)).readyInstanceIds.includes('development'),
     'Development did not confirm admission')
-  return { gateway, agent, turn, manager, store, f, sources }
+  return { gateway, agent, turn, manager, store, f, sources, delivery }
 }
 
 function* reply(text, args) {
@@ -122,6 +123,7 @@ function routeAndRead(f, sources, delivery) {
     const step = steps.get(key) ?? 0
     steps.set(key, step + 1)
     const last = messages.findLast(message => message.role === 'tool')
+    if (delivery && has('orchestrator_report') && last?.isError) return yield* delivery.repair(last, step)
     assert.notEqual(last?.isError, true, textOf(last))
     if (has('delegation_prepare')) {
       if (!step) return yield* reply('delegation_context_read', { section: 'source', offset: 0 })
@@ -222,6 +224,36 @@ function controlledDelivery(request, manager) {
   let candidate, verified
   return {
     request,
+    async *repair(last, step) {
+      const feedback = textOf(last)
+      assert.equal(step, 7, feedback)
+      assert.match(feedback, /Original tests failed: .*not ok 5 - comparison counts failed attempts against each task budget and time limit/)
+      assert.match(feedback, /Repair and report again on this assignment\. Attempts remaining: 2/)
+      const [parent, child, detail] = await Promise.all([manager.state('root'), manager.state('development'), this.query()])
+      for (const state of [parent, child]) {
+        assert.equal(state.tickets.length, 1)
+        assert.equal(state.tickets[0].ended, undefined)
+      }
+      assert.notEqual(detail.status, 'completed')
+      assert.deepEqual(detail.artifacts, [])
+      const ticket = child.tickets[0]
+      assert.equal(child.delegations.incoming.length, 1)
+      assert.equal(child.delegations.incoming[0].status, 'running')
+      assert.equal(child.delegations.incoming[0].researchVerification, undefined)
+      assert.equal(ticket.assignments.length, 1)
+      assert.notEqual(ticket.assignments[0].report?.state, 'ready')
+      const version = { path, sha256: verified, size: Buffer.byteLength(candidate) }
+      const artifact = { instanceId: 'development', ticketId: ticket.id, assignmentId: ticket.assignments[0].id,
+        version: { ...version, bundle: sha(JSON.stringify([version])) } }
+      await assert.rejects(manager.ready('development').peer.call('artifact.read', { artifact, offset: 0, limit: 1 }, 10000),
+        /not a registered version/)
+      this.rejected = { feedback, sha256: verified, at: new Date().toISOString(), workRef: detail.workRef,
+        status: detail.status, artifacts: detail.artifacts, parentId: parent.tickets[0].id,
+        ticketId: ticket.id, assignmentId: ticket.assignments[0].id, unregistered: artifact.version }
+      candidate = candidate.replace('spent < units(maximum)', 'spent > units(maximum)')
+      assert.notEqual(sha(candidate), verified)
+      return yield* reply('write', { file_path: path, content: candidate })
+    },
     *worker(card, step, output) {
       if (step === 1) return yield* reply('orchestrator_read', {
         resource: card.trigger.delegation.assignment.read, offset: 0, limit: 8000,
@@ -230,7 +262,7 @@ function controlledDelivery(request, manager) {
       if (step === 3) {
         const source = readLines(output)
         assert.ok(request.text.includes(implementation + ' SHA-256 ' + sha(source)))
-        candidate = source.replace('spent >= units(maximum)', 'spent > units(maximum)')
+        candidate = source.replace('spent >= units(maximum)', 'spent < units(maximum)')
         assert.notEqual(candidate, source)
         return yield* reply('read', { file_path: 'rsi-source/' + suite })
       }
@@ -238,8 +270,8 @@ function controlledDelivery(request, manager) {
         assert.equal(readLines(output), readFileSync(suite, 'utf8').replaceAll('\r\n', '\n'))
         return yield* reply('write', { file_path: path, content: candidate })
       }
-      if (step === 5) return yield* reply('read', { file_path: path })
-      if (step === 6) {
+      if (step === 5 || step === 8) return yield* reply('read', { file_path: path })
+      if (step === 6 || step === 9) {
         assert.equal(readLines(output), candidate)
         verified = sha(candidate)
         return yield* reply('orchestrator_report', {
@@ -263,6 +295,7 @@ function controlledDelivery(request, manager) {
       assert.equal(evidence.evidence_ref, review.evidenceRef)
       assert.equal(evidence.artifacts.length, 1)
       assert.equal(evidence.artifacts[0].version.sha256, verified)
+      this.reviewVerification = evidence.researchVerification
       return yield* reply('orchestrator_result_review', {
         ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
         decision: { kind: 'accept', summary: '受控复核，仅确认候选交付 ' + request.id },
@@ -271,7 +304,7 @@ function controlledDelivery(request, manager) {
   }
 }
 
-test('controlled native development delivers a source candidate for independent retest', { timeout: 36000 }, async t => {
+test('controlled native development rejects a failing candidate and verifies the repair before completion', { timeout: 36000 }, async t => {
   assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
   const { intakeObservation, readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
   // Use the same LF representation as DSH read. Preserve the original test bytes.
@@ -284,18 +317,20 @@ test('controlled native development delivers a source candidate for independent 
   const preview = await intakeObservation(observation)
   assert.equal(preview.status, 'awaiting-authorization')
   const { request } = preview
+  assert.ok(request.text.includes('[RSI-VERIFY/metrics-v1]'))
   assert.ok(request.text.includes(implementation + ' SHA-256 ' + sha(regression)))
   assert.ok(request.text.includes(suite + ' SHA-256 ' + sha(originalTests)))
-  const { gateway, agent, turn, manager, f, sources } = await organization(t, root, request)
+  const { gateway, agent, turn, manager, f, sources, delivery } = await organization(t, root, request)
   const errors = []
   f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
   turn('approve-snapshot', request.text)
   const queued = await intakeObservation({ ...observation, gateway, agent })
   assert.equal(queued.status, 'queued')
   const { workRef } = queued.receipt
+  delivery.query = () => gateway.query({ operation: 'get', workRef })
   let detail
   await until(async () => {
-    detail = await gateway.query({ operation: 'get', workRef })
+    detail = await delivery.query()
     assert.equal(detail.workRef, workRef)
     for (const error of errors) assert.equal(error.message, 'Ticket ended; new work needs a new authorized ticket')
     return detail.status === 'completed'
@@ -305,9 +340,17 @@ test('controlled native development delivers a source candidate for independent 
   assert.equal(detail.originalRequest, request.text)
   assert.equal(detail.artifacts.length, 1)
   const [artifact] = detail.artifacts
+  const { rejected } = delivery
+  assert.ok(rejected, 'Work completed without rejecting the failing candidate ' + artifact.version.sha256)
+  assert.equal(rejected.workRef, workRef)
+  assert.equal(rejected.sha256, sha(regression.replace('spent >= units(maximum)', 'spent < units(maximum)')))
+  assert.notEqual(artifact.version.sha256, rejected.sha256)
+  assert.equal(artifact.ticketId, rejected.ticketId)
+  assert.equal(artifact.assignmentId, rejected.assignmentId)
   const parent = await manager.state('root')
   const child = await manager.state('development')
   assert.equal(parent.tickets.length, 1)
+  assert.equal(parent.tickets[0].id, rejected.parentId)
   assert.equal(parent.tickets[0].origin.triggerId, 'jarvis:' + queued.receipt.commandId)
   assert.equal(parent.tickets[0].ended?.outcome, 'completed')
   assert.equal(child.tickets.length, 1)
@@ -329,12 +372,36 @@ test('controlled native development delivers a source candidate for independent 
   assert.equal(candidate.sha256, artifact.version.sha256)
   assert.equal(candidate.content, trusted)
   assert.equal(candidate.sha256, sha(trusted))
+  assert.equal(child.tickets[0].assignments.length, 1)
+  const [assignment] = child.tickets[0].assignments
+  assert.equal(assignment.id, artifact.assignmentId)
+  assert.equal(assignment.report.state, 'ready')
+  const line = assignment.report.summary.trimEnd().split('\n').at(-1)
+  assert.match(line, /^RSI-VERIFY\/metrics-v1 /)
+  const verification = JSON.parse(line.slice('RSI-VERIFY/metrics-v1 '.length))
+  assert.equal(child.delegations.incoming.length, 1)
+  assert.equal(child.delegations.incoming[0].status, 'completed')
+  assert.deepEqual(child.delegations.incoming[0].researchVerification, verification)
+  assert.deepEqual(delivery.reviewVerification, verification)
+  assert.equal(verification.status, 'passed')
+  assert.equal(verification.ticketId, artifact.ticketId)
+  assert.equal(verification.assignmentId, artifact.assignmentId)
+  assert.equal(verification.sourceDigest, candidate.sourceDigest)
+  assert.equal(verification.candidateDigest, candidate.sha256)
+  assert.equal(verification.testDigest, sha(originalTests))
+  assert.equal(verification.tests, 10)
+  const times = { rejected: rejected.at, started: verification.started, finished: verification.finished,
+    ready: assignment.report.at, childEnded: child.tickets[0].ended.at, parentEnded: parent.tickets[0].ended.at }
+  const sequence = Object.values(times).map(value => Date.parse(value))
+  assert.ok(sequence.every((time, i) => Number.isFinite(time) && (!i || time >= sequence[i - 1])), JSON.stringify(times))
+  assert.ok(Date.parse(verification.finished) > Date.parse(verification.started))
+  t.diagnostic(JSON.stringify({ rejected, verification, times }))
 
   mkdirSync('.artifacts', { recursive: true })
   const clean = mkdtempSync(join('.artifacts', 'rsi-candidate-'))
   t.diagnostic(clean)
   writeFileSync(join(clean, 'delivery.json'), JSON.stringify({ controlled: true, id, request, receipt: queued.receipt,
-    detail, errors, sources, candidate }, null, 2))
+    detail, errors, sources, rejected, verification, reviewVerification: delivery.reviewVerification, times, candidate }, null, 2))
   mkdirSync(join(clean, 'scripts'))
   writeFileSync(join(clean, implementation), candidate.content)
   writeFileSync(join(clean, suite), originalTests)

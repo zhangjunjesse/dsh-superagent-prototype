@@ -88,6 +88,7 @@ export interface RuntimeOptions {
     select(triggerId: string, target?: string): void
     prepareReview?(ticketId: string, target?: string, assignmentId?: string, reviewId?: string): Promise<void>
   }
+  prepareResearch?: ExecutorToolsHost['prepareResearch']
   reportArtifacts?: ExecutorToolsHost['reportArtifacts']
   prepareHandoff?(ticket: Ticket, assignment: Assignment): Promise<unknown[]>
   waitForDepartment?: MainToolsHost['waitForDepartment']
@@ -242,7 +243,7 @@ export class Runtime extends Service implements SourceHost {
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         parentRepository: options.parentRepository, githubDraft: options.githubDraft,
         prepareTarget: options.routing?.prepare, selectTarget: options.routing?.select, prepareReview: options.routing?.prepareReview,
-        reportArtifacts: options.reportArtifacts,
+        prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
         waitForDepartment: options.waitForDepartment,
         holdForDepartment: options.holdForDepartment, deferDepartment: options.deferDepartment, resumeDepartment: options.resumeDepartment,
         reportMissingDepartment: options.reportMissingDepartment,

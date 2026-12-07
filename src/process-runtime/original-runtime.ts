@@ -1,4 +1,5 @@
 /** Composition of the original complete application in an independent organization owner. */
+import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import { existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -23,7 +24,9 @@ import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationS
 import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
-import { TaskFiles } from './task-files.ts'
+import { researchReceipts, type ResearchReceipt } from './research-receipt.ts'
+import { verifyResearchCandidate } from './research-verification.ts'
+import { TaskFiles, type ArtifactInput } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
 import { CapabilityDrain, type CapabilityHold } from './capability-drain.ts'
@@ -68,6 +71,9 @@ export interface ProcessRuntimeOptions {
 }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
+type ResearchFailure = { at: string; reason: string; sourceDigest: string; testDigest: string; candidateDigest?: string }
+const researchFailures = family<ResearchFailure[]>('process-runtime:research-failures:')
+const researchSummary = (receipt: ResearchReceipt) => 'RSI-VERIFY/metrics-v1 ' + JSON.stringify(receipt)
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
 const localHandoffs = family<{ reviewId: string; evidenceRef: string }, [string]>('process-runtime:local-handoff:')
 const draftFileChecks = family<GithubDraftFileVerification, [string, string]>('process-runtime:github-draft:file-check:', (ticket, assignment) => JSON.stringify([ticket, assignment]))
@@ -197,8 +203,10 @@ export class OriginalProcess {
             frozen: () => this.draining || this.capabilityDrain.frozen },
           delegation: { authorize: trigger => this.inbound?.authorize(trigger), revalidate: mandate => this.inbound?.revalidate(mandate) ?? false },
           resultReview: {
-            verifyCompletion: (ticket, assignment) => this.verifyOriginalDraftResult(ticket, assignment),
+            verifyCompletion: (ticket, assignment) => this.verifyOriginalResult(ticket, assignment),
             acceptedSummary: (ticket, assignment, summary) => {
+              const receipt = runtime!.store.get(researchReceipts(assignment.id))
+              if (receipt) return summary + '\n\n' + researchSummary(receipt)
               const draft = this.githubDraftReceipt(ticket.id, assignment.id)
               let evidence: string
               if (draft) evidence = githubDraftSummary(draft.receipt, draft.evidence)
@@ -222,7 +230,7 @@ export class OriginalProcess {
                   throw new Error('The original Worker execution has not been verified stopped for this result')
               }
               this.delegated.authorizeReview(ticket, assignment, decision)
-              if (decision.kind === 'accept') this.verifyOriginalDraftResult(ticket, assignment)
+              if (decision.kind === 'accept') this.verifyOriginalResult(ticket, assignment)
             },
             request: (ticket, assignment, review) => {
               // A retained department wait resumes through its original ready/resume path after the new review CAS is staged.
@@ -278,10 +286,18 @@ export class OriginalProcess {
             }
           },
         }),
-        reportArtifacts: (ticketId, artifacts) => {
+        prepareResearch: (ticket, artifacts, ready) => this.prepareResearch(ticket, artifacts, ready),
+        reportArtifacts: (ticketId, artifacts, receipt) => {
           const ticket = runtime!.store.tickets.get(ticketId)
-          this.taskFiles.register(ticketId, artifacts, ticket && this.inbound.researchSource(ticket))
-          return this.taskFiles.links(config.instanceId, ticketId).map(item => `- ${item.title.replace(/[\[\]\\\r\n]/g, ' ')}：[打开](${item.url}) · [下载](${item.downloadUrl})${item.version ? ` · SHA-256 ${item.version.sha256}` : ''}`).join('\n')
+          if (!ticket) throw new Error('Missing artifact ticket')
+          const snapshot = this.inbound.researchSource(ticket)
+          if (snapshot && (!receipt || receipt.sourceDigest !== snapshot.digest || receipt.ticketId !== ticketId
+            || receipt.assignmentId !== latestAssignment(ticket)?.id || !this.inbound.researchVerificationAuthorized(ticket)))
+            throw new Error('Missing current research verification')
+          this.taskFiles.register(ticketId, artifacts, snapshot, receipt?.candidateDigest)
+          if (receipt) runtime!.store.set(researchReceipts(receipt.assignmentId), receipt)
+          const links = this.taskFiles.links(config.instanceId, ticketId).map(item => `- ${item.title.replace(/[\[\]\\\r\n]/g, ' ')}：[打开](${item.url}) · [下载](${item.downloadUrl})${item.version ? ` · SHA-256 ${item.version.sha256}` : ''}`).join('\n')
+          return receipt ? links + '\n\n' + researchSummary(receipt) : links
         },
         waitForDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),
         reportMissingDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),
@@ -425,9 +441,57 @@ export class OriginalProcess {
     const downstream = this.delegated.result(ticketId)
     return downstream && verifiedGithubDraftReceipt(downstream)
   }
-  /** A delegated draft order is accepted against its original user request and the actual producer's remote receipt. */
-  private verifyOriginalDraftResult(ticket: Ticket, assignment: Assignment): void {
-    if (ticket.mandate.basis.via === 'delegation') return
+  private prepareResearch(ticket: Ticket, artifacts: ArtifactInput[], ready: boolean): ResearchReceipt | { blocked: string } | undefined {
+    const snapshot = this.inbound.researchSource(ticket)
+    if (!snapshot) return
+    const assignment = latestAssignment(ticket)
+    if (!assignment || assignment.state === 'ended') throw new Error('No active research assignment')
+    const store = this.runtime.store, key = researchFailures(assignment.id)
+    if (!this.inbound.researchVerificationAuthorized(ticket))
+      return { blocked: 'Original verification authorization missing. Escalate for a new authorized research order.' }
+    const failures = store.get(key) ?? []
+    const limit = 'Research verification limit reached. Stop and escalate for review before retrying.'
+    if (failures.length >= 3) return { blocked: limit }
+    store.delete(researchReceipts(assignment.id))
+    let reason: string, candidateDigest: string | undefined
+    try {
+      if (!ready) throw new Error('Research delivery requires a standalone ready report')
+      const candidate = this.taskFiles.researchCandidate(ticket.id, artifacts, snapshot)
+      candidateDigest = createHash('sha256').update(candidate).digest('hex')
+      if (this.taskFiles.links(this.config.instanceId, ticket.id).some(item => item.assignmentId === assignment.id
+        && item.version?.sha256 !== candidateDigest))
+        return { blocked: 'Research version already registered. Escalate for a new assignment before replacing it.' }
+      const result = verifyResearchCandidate(snapshot, candidate)
+      if (result.status === 'passed') return { ...result, ticketId: ticket.id, assignmentId: assignment.id }
+      reason = result.reason
+    } catch (error) {
+      reason = error instanceof Error && error.message.startsWith('Research') ? error.message : 'Invalid or missing research candidate or inputs'
+    }
+    failures.push({ at: new Date().toISOString(), reason, sourceDigest: snapshot.digest,
+      testDigest: snapshot.files[1].sha256, ...(candidateDigest ? { candidateDigest } : {}) })
+    store.set(key, failures)
+    if (failures.length >= 3) return { blocked: reason + '. ' + limit }
+    throw new Error(reason + '. Repair and report again on this assignment. Attempts remaining: ' + (3 - failures.length))
+  }
+  /** Reopen the actual registered bytes for both review acceptance and terminal completion. */
+  private verifyResearchResult(ticket: Ticket, assignment: Assignment): void {
+    const snapshot = this.inbound.researchSource(ticket)
+    if (!snapshot) return
+    const proof = this.runtime.store.get(researchReceipts(assignment.id))
+    const versions = this.taskFiles.links(this.config.instanceId, ticket.id).filter(item => item.assignmentId === assignment.id)
+    const version = versions[0]?.version
+    if (!this.inbound.researchVerificationAuthorized(ticket) || !proof || proof.status !== 'passed' || proof.tests !== 10
+      || proof.ticketId !== ticket.id || proof.assignmentId !== assignment.id || proof.sourceDigest !== snapshot.digest
+      || proof.testDigest !== snapshot.files[1].sha256 || versions.length !== 1 || version?.path !== 'rsi-metrics.mjs'
+      || version.sha256 !== proof.candidateDigest)
+      throw new Error('Research completion requires the verified candidate of this assignment')
+    this.taskFiles.read({ artifact: { instanceId: this.config.instanceId, ticketId: ticket.id, assignmentId: assignment.id, version },
+      offset: 0, limit: 128 * 1024 })
+  }
+  private verifyOriginalResult(ticket: Ticket, assignment: Assignment): void {
+    if (ticket.mandate.basis.via === 'delegation') return this.verifyResearchResult(ticket, assignment)
+    if (this.config.instanceId === 'root')
+      this.delegated.verifyResearchCompletion(ticket, assignment, this.runtime.store.triggers.get(ticket.origin.triggerId))
     const required = this.gateway.draftRequirement(ticket.id)
     if (!required) return
     const checked = this.delegated.remote(ticket, assignment) && this.delegated.result(ticket.id)?.status === 'completed'

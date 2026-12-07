@@ -9,6 +9,7 @@ import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import type { ResearchReceipt } from '../../process-runtime/research-receipt.ts'
 import { ArtifactSchema } from '../../process-runtime/task-files.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
 
@@ -22,7 +23,9 @@ export interface ExecutorToolsHost {
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
   readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
-  reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[]): string
+  prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean):
+    { blocked: string } | ResearchReceipt | undefined
+  reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt): string
   reportMissingDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
   sendReplies(): Promise<void>
 }
@@ -110,11 +113,24 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           throw new Error('A missing department uses its bound automatic wait, without an unrelated human question, answer or PR claim')
         if (args.pr_number != null && (!host.github.configured() || !host.github.deployment.github)) throw new Error('This organization has no verified GitHub repository and account; a local result cannot claim a pull request')
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        // Running original tests must never hold the SQLite write transaction.
+        const research = args.state === 'ready' || artifacts?.length
+          ? host.prepareResearch?.(current, artifacts ?? [], args.state === 'ready' && !args.missing_department
+            && !args.human_action && !args.question_for_trigger_id && !args.reply_to_trigger_id && !pull) : undefined
+        if (research && 'blocked' in research) {
+          host.store.atomic(() => {
+            const report = { state: 'blocked' as const, summary: research.blocked }
+            const relay = reportRelay(host.engine.report(ticketId, report), report)
+            if (relay) host.sessions.relay(relay.id, relay.text)
+          })
+          throw new Error(research.blocked)
+        }
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
-          const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts) : ''
+          const researchVerification = research
+          const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts, researchVerification) : ''
           if (args.missing_department) {
             const wait = host.reportMissingDepartment!(ticketId, args.missing_department, args.summary + (artifactText ? `\n\n${artifactText}` : ''))
             return { reported: true, notification: 'orchestrator', department_wait: wait }
@@ -127,7 +143,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           if (relay) host.sessions.relay(relay.id, relay.text)
           const review = latestAssignment(updated)?.resultReviews?.at(-1)
           const notification = relay || review && !review.decision ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
+          return { reported: true, notification, ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),

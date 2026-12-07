@@ -8,7 +8,7 @@ import { ResearchSourceSchema, type ResearchSource } from './delegation-contract
 import { ArtifactVersionSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead, type ArtifactReference, type ArtifactVerification, type HandoffFile } from './artifact-contract.ts'
 
 export const ArtifactSchema = z.object({ path: z.string().min(1).max(1000), title: z.string().trim().min(1).max(200).optional() }).strict()
-type ArtifactInput = z.infer<typeof ArtifactSchema>
+export type ArtifactInput = z.infer<typeof ArtifactSchema>
 type VersionedArtifact = ArtifactInput & { assignmentId: string; version: z.infer<typeof ArtifactVersionSchema> }
 interface TaskRecord { workspace: string; artifacts: ArtifactInput[]; versions?: VersionedArtifact[] }
 interface FileIndex { version: 1; tasks: Record<string, TaskRecord> }
@@ -100,7 +100,13 @@ export class TaskFiles {
     this.index.tasks[ticketId] = { workspace: canonical, artifacts: [] }; this.save()
     return canonical
   }
-  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource): ArtifactInput[] {
+  researchCandidate(ticketId: string, raw: ArtifactInput[], snapshot: ResearchSource): Buffer {
+    this.verifyResearch(ticketId, snapshot, false)
+    if (raw.length !== 1 || raw[0]?.path !== 'rsi-metrics.mjs')
+      throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
+    return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot)
+  }
+  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
     if (research) {
       this.verifyResearch(ticketId, research, false)
@@ -121,6 +127,8 @@ export class TaskFiles {
       const bytes = research ? this.readResearchCandidate(file, research) : readFileSync(file)
       return { item, bytes, version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } }
     })
+    if (expectedDigest && captured[0]?.version.sha256 !== expectedDigest)
+      throw new Error('Research candidate changed after verification')
     const bundle = createHash('sha256').update(JSON.stringify(captured.map(item => item.version).sort((a, b) => a.path.localeCompare(b.path)))).digest('hex')
     const task = this.index.tasks[ticketId]!, versions = [...task.versions ?? []]
     if (assignmentId) for (const { item, bytes, version: capturedVersion } of captured) {

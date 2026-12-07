@@ -8,6 +8,7 @@ import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSou
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { ArtifactReferenceSchema, type ArtifactReference } from './artifact-contract.ts'
 import { Later } from '../app/effects.ts'
+import { verifyResearchReceipt } from './research-receipt.ts'
 
 export interface DelegationBinding {
   request: DelegationRequest; accepted?: boolean; stopped?: boolean; finished?: boolean;
@@ -155,7 +156,8 @@ export class DelegationExecutor {
   private evidence(snapshot: DelegationSnapshot): string {
     const draft = verifiedGithubDraftReceipt(snapshot), file = verifiedGithubDraftFileCheck(snapshot)
     return fingerprint([snapshot.delegationId, snapshot.childInstanceId, snapshot.ticketId, snapshot.assignmentId,
-      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot), ...draft ? [draft] : [], ...file ? [file] : []])
+      snapshot.status, snapshot.summary, verifiedDelegationArtifacts(snapshot), ...draft ? [draft] : [], ...file ? [file] : [],
+      ...snapshot.researchVerification ? [snapshot.researchVerification] : []])
   }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
@@ -307,6 +309,17 @@ export class DelegationExecutor {
     })
     if (announce) this.recovered.add(name)
   }
+  verifyResearchCompletion(ticket: Ticket, assignment: Assignment, trigger: Trigger | undefined): void {
+    const row = this.store.get(this.name(ticket.id, assignment.id))
+    const text = trigger?.text ?? row?.request.taskContext?.source.text ?? ''
+    if (!text.startsWith('[RSI-RESEARCH/') || !text.includes('[RSI-SOURCE/')) return
+    if (!trigger || !row?.snapshot || row.stopped || row.error || row.request.parentDecisionId !== ticket.decisionId ||
+      row.request.taskContext?.source.text !== text || row.request.taskContext.source.triggerId !== trigger.id ||
+      row.request.parentAssignmentId !== assignment.id || row.request.parentTicketId !== ticket.id)
+      throw new Error('Missing current research assignment')
+    this.verify(row, row.snapshot)
+    verifyResearchReceipt(text, row.snapshot)
+  }
   authorizeReview(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void {
     const ceiling = this.toolsFor?.(ticket) ?? this.config.workerTools
     if (!ceiling.length) throw new Error('The original task has no remaining execution capability')
@@ -450,6 +463,7 @@ export class DelegationExecutor {
       if (snapshot.status !== 'completed') this.engine.report(ticket.id, { state: snapshot.status === 'blocked' ? 'blocked' : 'failed', summary: snapshot.summary, question: null })
       const summary = `${snapshot.summary}\n\n${JSON.stringify({ producer: { instanceId: snapshot.childInstanceId,
         ticketId: snapshot.ticketId, assignmentId: snapshot.assignmentId }, evidence_ref: evidence, artifacts: verifiedDelegationArtifacts(snapshot),
+        ...(snapshot.researchVerification && { researchVerification: snapshot.researchVerification }),
         ...(snapshot.githubDraftReceipt && { githubDraftReceipt: snapshot.githubDraftReceipt }),
         ...(snapshot.githubDraftFileVerification && { githubDraftFileVerification: snapshot.githubDraftFileVerification }) })}`
       const priorReport = latestAssignment(ticket)?.report

@@ -207,6 +207,11 @@ test('source sharing needs its own exact authorization and a fixed live snapshot
   const basic = JSON.parse(f.invoke('--request', f.request.id).stdout)
   assert.doesNotMatch(basic.text, /RSI-SOURCE/)
   assert.notEqual(basic.issue, f.request.issue)
+  assert.ok(f.request.text.split('\n').includes('[RSI-VERIFY/metrics-v1]'))
+  assert.ok(!basic.text.includes('[RSI-VERIFY/'))
+  const old = f.request.text.replace('[RSI-VERIFY/metrics-v1]\n', '')
+  f.turn('old-grant',old)
+  assert.equal((await f.direct({operation:'new',request:{quote:old,summary:f.request.summary}})).status,'denied')
   f.turn('partial', basic.text)
   assert.equal((await f.direct({operation:'new', request:{quote:f.request.text,summary:f.request.summary}})).status,'denied')
   f.turn('approved')
@@ -284,6 +289,38 @@ test('only a complete immutable candidate from the authorized development work c
   await assert.rejects(read())
   producer.peer.call=async()=>{f.runtime.allowed=()=>false;return call()}
   await assert.rejects(read())
+})
+
+test('legacy completed work remains readable only under the original identity and cannot be resubmitted', async t => {
+  const { readResearchCandidate, prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const f = await organization(t,true)
+  const { id } = f.request
+  const { snapshot } = prepareResearch(f.root,id,true)
+  const old = f.request.text.replace(/\[RSI-VERIFY\/metrics-v1\]\n[^\n]+\n/, '')
+  f.turn('legacy',old)
+  assert.equal((await f.direct({operation:'new',request:{quote:old,summary:f.request.summary}})).status,'denied')
+  const record = f.again()
+  const {line,column,signature} = record.attempts[0].cases.find(c=>!c.passed)
+  const sha = value=>createHash('sha256').update(value).digest('hex')
+  const issue = sha(JSON.stringify([record.file,record.testHash,line,column,signature,snapshot.digest]))
+  const workRef='JW-legacy'
+  f.gateway.organization.matchesResearchWork=(key,ref,origin,text)=>
+    key===issue && ref===workRef && origin.conversationId==='chat' && text===old
+  const content='export const budget = 40'
+  const version={path:'rsi-metrics.mjs',size:Buffer.byteLength(content),sha256:sha(content)}
+  const artifact={instanceId:'development',ticketId:'legacy',assignmentId:'assignment',version}
+  const detail={status:'completed',originalRequest:old,workRef,artifacts:[artifact]}
+  f.gateway.query=async()=>detail
+  const producer={generation:1,peer:{call:async()=>({data:Buffer.from(content).toString('base64'),nextOffset:null})}}
+  f.manager.ready=()=>producer
+  const read=()=>readResearchCandidate({root:f.root,id,workRef,gateway:f.gateway,agent:f.agent})
+  assert.equal((await read()).content,content)
+  detail.originalRequest=f.request.text
+  await assert.rejects(read())
+  detail.originalRequest=old
+  detail.status='running'
+  await assert.rejects(read())
+  assert.equal(f.calls.length,0)
 })
 
 test('source dispatch revalidates the current root assignment, recipient and permissions before transfer', async t => {
