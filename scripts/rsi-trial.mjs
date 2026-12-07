@@ -6,10 +6,12 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { researchPackage } from './rsi-research.mjs'
 import { deliver } from './rsi-organization.fixture.mjs'
+import { workerChannel } from './rsi-worker.mjs'
 
 const [mode, file, ...extra] = process.argv.slice(2)
-assert.ok(!extra.length && ((mode === 'prepare' && !file) || (mode === 'deliver' && file)),
-  'npm run rsi:trial -- prepare | deliver <reply.json>')
+const live = mode === 'live'
+assert.ok(!extra.length && ((mode === 'prepare' && !file) || ((mode === 'deliver' || live) && file)),
+  'npm run rsi:trial -- prepare | deliver <reply.json> | live <new-channel-directory>')
 
 async function scenario() {
   const clean = await researchPackage({ root: process.cwd() })
@@ -45,17 +47,26 @@ if (mode === 'prepare') {
   const { root, request } = await scenario()
   console.log(JSON.stringify({ input: join(root, 'request.txt'), id: request.id }))
 } else {
-  assert.ok(statSync(file).isFile() && statSync(file).size <= 16384, 'Expected a small JSON reply')
-  const bytes = readFileSync(file)
-  assert.ok(bytes.length <= 16384 && isUtf8(bytes), 'Expected a UTF-8 reply up to 16 KiB')
-  const reply = bytes.toString('utf8')
-  const proposal = JSON.parse(reply)
+  let reply
+  if (!live) {
+    assert.ok(statSync(file).isFile() && statSync(file).size <= 16384, 'Expected a small JSON reply')
+    const bytes = readFileSync(file)
+    assert.ok(bytes.length <= 16384 && isUtf8(bytes), 'Expected a UTF-8 reply up to 16 KiB')
+    reply = bytes.toString('utf8')
+  }
   const { root, request, observed } = await scenario()
   console.log(root)
-  assert.equal(proposal.id, request.id, 'Reply does not match the current package observation')
-  test('deliver the supplied proposal through the native development ticket', { timeout: 45000 }, async t => {
-    const result = await deliver(t, { root, request, propose: () => reply })
-    const digest = createHash('sha256').update(bytes).digest('hex')
+  if (!live) assert.equal(JSON.parse(reply).id, request.id, 'Reply does not match the current package observation')
+  test('deliver via the native development ticket', { timeout: live ? 380000 : 45000 }, async t => {
+    const worker = live ? workerChannel(resolve(file), request) : undefined
+    const result = await deliver(t, { root, request, worker, propose: live ? undefined : () => reply })
+      .catch(error => {
+        writeFileSync(join(root, 'delivery-error.txt'), error.stack)
+        throw error
+      })
+    if (live) reply = worker.reply
+    const proposal = JSON.parse(reply)
+    const digest = createHash('sha256').update(reply).digest('hex')
     assert.equal(result.research.artifact.version.sha256, digest)
     assert.deepEqual(result.research.proposal, proposal)
     assert.equal(result.status, 'applied', result.error)

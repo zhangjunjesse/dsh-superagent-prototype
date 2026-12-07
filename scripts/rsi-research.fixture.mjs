@@ -38,7 +38,7 @@ function latestCard(messages) {
   }
 }
 
-export function installResponder(f, manager, request, propose) {
+export function installResponder(f, manager, request, propose, worker) {
   const stages = new Map()
   const routed = new Set()
   const summary = '已复读核对 ' + file + '，观测编号 ' + request.id
@@ -103,6 +103,13 @@ export function installResponder(f, manager, request, propose) {
     assert.equal(org, 'development')
     assert.ok(has('read') && has('write'))
     const delegation = card.trigger.delegation
+    if (worker) {
+      const call = await worker.next(sessionId, delegation, textOf(last))
+      if (!call) return yield* emit('已提交研发成果。')
+      assert.ok(has(call.tool))
+      verified = worker.reply
+      return yield* emit(call.tool, call.args)
+    }
     if (!step) return yield* read(delegation.original_source.read)
     if (step === 1) {
       const source = JSON.parse(textOf(last))

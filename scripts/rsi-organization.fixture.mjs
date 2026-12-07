@@ -20,7 +20,8 @@ async function waitForDevelopment(manager) {
   assert.fail('Development did not confirm admission before submission')
 }
 
-export async function deliver(t, { root, request, propose, resume = false }) {
+export async function deliver(t, { root, request, propose, worker, resume = false }) {
+  assert.notEqual(Boolean(worker), Boolean(propose))
   const manifest = join(root, 'package.json')
   const old = readFileSync(manifest, 'utf8')
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities: true, inherited: [], local: [], allowedTools: [] })
@@ -37,7 +38,7 @@ export async function deliver(t, { root, request, propose, resume = false }) {
   f.beforeClose(() => manager.close())
   const errors = []
   f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
-  installResponder(f, manager, request, propose)
+  installResponder(f, manager, request, propose, worker)
   for (const id of ids) await manager.start(id)
   const store = new Store(join(f.directory, 'conversation.sqlite'))
   const { conversationId, generation, dshSessionId } = store.initializeSessionBinding()
@@ -47,6 +48,7 @@ export async function deliver(t, { root, request, propose, resume = false }) {
   const gateway = new JarvisGateway(runtime)
   gateway.connectOrganization(manager, join(f.directory, 'organization.sqlite'))
   f.beforeClose(async () => { await gateway.close(); store.close() })
+  if (worker) f.beforeClose(worker.close)
   const agent = { id: dshSessionId, session: { snapshotEvents: () => [
     { type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
   ] } }
@@ -73,6 +75,21 @@ export async function deliver(t, { root, request, propose, resume = false }) {
     assert.ok(!errors.length, errors[0]?.message)
     assert.ok(Date.now() < deadline, 'Development did not receive the queued work')
     await delay(150)
+  }
+  if (worker) {
+    const until = Date.now() + 320000
+    const workRef = queued.research.receipt.workRef
+    for (;;) {
+      const detail = await gateway.query({ operation: 'get', workRef }, lease)
+      assert.equal(detail.workRef, workRef)
+      if (detail.status === 'completed') break
+      const failure = errors.find(error => error.message !== 'Ticket ended; new work needs a new authorized ticket')
+      assert.ok(!failure, failure?.message)
+      assert.ok(detail.status === 'queued' || ['working', 'idle'].includes(detail.status?.stage)
+        || (detail.status?.stage === 'person' && detail.status.action === 'review'), JSON.stringify(detail.status))
+      assert.ok(Date.now() < until, 'Worker did not finish')
+      await delay(500)
+    }
   }
   if (resume) startTurn('resume-' + request.id)
   const result = await researchPackage({ ...options, waitMs: 20000, apply: true })
