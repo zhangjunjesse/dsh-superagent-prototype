@@ -242,7 +242,7 @@ it('publishes only one new bounded UTF-8 root candidate and refuses aliases, lin
   expect(files.links('development', 'ticket')).toEqual([])
 })
 
-it.each(['repair', 'exhaust'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
+it.each(['repair', 'exhaust', 'legacy'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
   const code = readFileSync('scripts/rsi-metrics.mjs', 'utf8'), suite = readFileSync('scripts/rsi-metrics.test.mjs', 'utf8')
   const expression = 'spent > units(maximum)'
   const request = DelegationRequestSchema.parse(requestFor(code.replace(expression, 'spent >= units(maximum)'), suite, true))
@@ -255,16 +255,38 @@ it.each(['repair', 'exhaust'] as const)('enforces original tests on the same ass
     if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
     const path = 'rsi-metrics.mjs', candidate = join(turn.policy.cwd, path)
     const report = (artifacts?: { path: string }[]) => turn.tool('orchestrator_report', { state: 'ready', summary: 'candidate', artifacts })
-    await expect(report()).rejects.toThrow('one separate')
+    if (mode === 'legacy') {
+      writeFileSync(candidate, code.replace(expression, 'spent !== units(maximum)'))
+      await expect(report([{ path }])).rejects.toThrow('Original tests failed')
+      // Reopen the first rejection in the durable pre-repair format.
+      const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+      try {
+        const key = 'process-runtime:research-failures:' + turn.policy.assignmentId
+        expect(db.prepare("UPDATE kv SET value=json_remove(value,'$[0].failedComparison','$[0].repair') WHERE key=?").run(key).changes).toBe(1)
+      } finally { db.close() }
+    } else await expect(report()).rejects.toThrow('one separate')
     writeFileSync(candidate, code.replace(expression, 'spent < units(maximum)'))
-    await expect(report([{ path }])).rejects.toThrow('comparison counts failed attempts')
+    const rejection = await report([{ path }]).then(() => '', error => String(error))
+    expect(rejection).toContain('comparison counts failed attempts')
+    expect(rejection).toContain('Original tests failed: 6/10')
+    if (mode === 'legacy') expect(rejection).not.toContain('RSI-REPAIR/')
+    else {
+      const suggestion = JSON.parse(rejection.split('RSI-REPAIR/metrics-v1 ')[1]!)
+      expect(suggestion).toEqual({ baseDigest: sha(readFileSync(candidate, 'utf8')), from: 'spent < units(maximum)',
+        to: expression, candidateDigest: sha(code) })
+      if (mode === 'repair') writeFileSync(candidate, readFileSync(candidate, 'utf8').replace(suggestion.from, suggestion.to))
+    }
     const interim = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
       operation: 'query', commandId: 'check-rejection', taskContext } })
     expect(interim.status).not.toBe('completed')
     expect(interim.artifacts ?? []).toEqual([])
     expect(interim).not.toHaveProperty('researchVerification')
-    if (mode === 'exhaust') await expect(report([{ path }])).rejects.toThrow('limit')
-    writeFileSync(candidate, code)
+    if (mode !== 'repair') {
+      const stopped = await report([{ path }]).then(() => '', error => String(error))
+      expect(stopped).toContain('limit')
+      expect(stopped).not.toContain('RSI-REPAIR/')
+      writeFileSync(candidate, code)
+    }
     if (mode === 'repair') {
       expect(await report([{ path }])).toMatchObject({ reported: true, researchVerification: {
         assignmentId: turn.policy.assignmentId, ticketId: turn.policy.ticketId, sourceDigest: researchSource!.digest,
@@ -293,7 +315,13 @@ it.each(['repair', 'exhaust'] as const)('enforces original tests on the same ass
       const failures = JSON.parse(String(row?.value))
       expect(failures).toHaveLength(mode === 'repair' ? 2 : 3)
       expect(failures[1]).toMatchObject({ reason: expect.stringContaining('comparison counts failed attempts'),
+        failedComparison: 'spent < units(maximum)',
         candidateDigest: sha(code.replace(expression, 'spent < units(maximum)')), testDigest: sha(suite), sourceDigest: researchSource!.digest })
+      expect(failures[1].reason).toContain('Original tests failed: 6/10')
+      expect(failures[1].reason).toContain('not ok 10 - no-change controls')
+      if (mode === 'legacy') expect(failures[1]).not.toHaveProperty('repair')
+      else expect(failures[1].repair).toMatchObject({candidateDigest:sha(code)})
+      if (mode !== 'repair') expect(failures[2]).not.toHaveProperty('repair')
     } finally { db.close() }
     if (mode === 'repair') expect(result).toMatchObject({ status: 'completed', researchVerification: {
       assignmentId: result.assignmentId, ticketId: result.ticketId, candidateDigest: sha(code) } })

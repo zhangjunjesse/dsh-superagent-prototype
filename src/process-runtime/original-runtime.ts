@@ -25,7 +25,7 @@ import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-dra
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
 import { researchReceipts, type ResearchReceipt } from './research-receipt.ts'
-import { verifyResearchCandidate } from './research-verification.ts'
+import { verifyResearchCandidate, type ResearchRepair } from './research-verification.ts'
 import { TaskFiles, type ArtifactInput } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
@@ -71,7 +71,8 @@ export interface ProcessRuntimeOptions {
 }
 const WorkerCapabilityBindingSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), tools: z.array(WorkerToolSchema), skills: WorkerSkillsSchema }).strict()
 const workerCapabilities = family<z.infer<typeof WorkerCapabilityBindingSchema>, [string]>('process-runtime:worker-capabilities:')
-type ResearchFailure = { at: string; reason: string; sourceDigest: string; testDigest: string; candidateDigest?: string }
+type ResearchFailure = { at: string; reason: string; sourceDigest: string; testDigest: string; candidateDigest?: string
+  failedComparison?: string; repair?: ResearchRepair }
 const researchFailures = family<ResearchFailure[]>('process-runtime:research-failures:')
 const researchSummary = (receipt: ResearchReceipt) => 'RSI-VERIFY/metrics-v1 ' + JSON.stringify(receipt)
 const localRetryStops = family<{ operationId: string; decisionId: string }, [string]>('process-runtime:local-retry-stop:')
@@ -453,7 +454,7 @@ export class OriginalProcess {
     const limit = 'Research verification limit reached. Stop and escalate for review before retrying.'
     if (failures.length >= 3) return { blocked: limit }
     store.delete(researchReceipts(assignment.id))
-    let reason: string, candidateDigest: string | undefined
+    let reason: string, candidateDigest: string | undefined, failedComparison: string | undefined, repair: ResearchRepair | undefined
     try {
       if (!ready) throw new Error('Research delivery requires a standalone ready report')
       const candidate = this.taskFiles.researchCandidate(ticket.id, artifacts, snapshot)
@@ -461,17 +462,23 @@ export class OriginalProcess {
       if (this.taskFiles.links(this.config.instanceId, ticket.id).some(item => item.assignmentId === assignment.id
         && item.version?.sha256 !== candidateDigest))
         return { blocked: 'Research version already registered. Escalate for a new assignment before replacing it.' }
-      const result = verifyResearchCandidate(snapshot, candidate)
+      const result = verifyResearchCandidate(snapshot, candidate, failures.flatMap(f => f.failedComparison ?? []))
       if (result.status === 'passed') return { ...result, ticketId: ticket.id, assignmentId: assignment.id }
       reason = result.reason
+      failedComparison = result.failedComparison
+      // Older test failures lack the expression needed to rule out an equivalent retry.
+      if (failures.length < 2 && !failures.some(f => !f.failedComparison && f.reason.startsWith('Original tests failed:')))
+        repair = result.repair
     } catch (error) {
       reason = error instanceof Error && error.message.startsWith('Research') ? error.message : 'Invalid or missing research candidate or inputs'
     }
     failures.push({ at: new Date().toISOString(), reason, sourceDigest: snapshot.digest,
-      testDigest: snapshot.files[1].sha256, ...(candidateDigest ? { candidateDigest } : {}) })
+      testDigest: snapshot.files[1].sha256, ...(candidateDigest && { candidateDigest }),
+      ...(failedComparison && { failedComparison }), ...(repair && { repair }) })
     store.set(key, failures)
     if (failures.length >= 3) return { blocked: reason + '. ' + limit }
-    throw new Error(reason + '. Repair and report again on this assignment. Attempts remaining: ' + (3 - failures.length))
+    throw new Error(reason + '. Repair and report again on this assignment. Attempts remaining: ' + (3 - failures.length)
+      + (repair ? '\nUnverified proposal. Apply only to the matching candidate, then report for verification.\nRSI-REPAIR/metrics-v1 ' + JSON.stringify(repair) : ''))
   }
   /** Reopen the actual registered bytes for both review acceptance and terminal completion. */
   private verifyResearchResult(ticket: Ticket, assignment: Assignment): void {

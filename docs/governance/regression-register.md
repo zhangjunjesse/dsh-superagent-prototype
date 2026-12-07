@@ -41,3 +41,7 @@
 ## 第九轮先结单后验收
 
 旧实现曾交付错误比较并完成工单。现以 tests/research-verification.spec.ts 验证受信边界和不同正确写法，以 tests/research-source.spec.ts 验证授权、拒收、重试上限与换包，以 tests/research-receipt.spec.ts 检查回执与真实交付的一致性。scripts/rsi-intake.native.mjs 验证错误候选未登记、原指派修订、先验收后结单和事后复查。独立评审发现新授权破坏旧单读回，scripts/rsi-intake.test.mjs 覆盖旧身份只读、禁止重提及新旧原文不能混用。
+
+## 第十轮消除夹具指定的修订答案和失败数误读
+
+scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目标摘要不符、重复命中时停止。tests/research-verification.spec.ts 覆盖两种方向、并列、等价历史和错误推荐再拒收。tests/research-source.spec.ts 覆盖旧历史缺表达式、重试上限及持久记录。独立重跑发现初稿实际失败六项，旧反馈只列前三导致误报。现在按完整测试清单核对退出码与计数，工具反馈和失败记录保留总数及全部失败项，原生用例核对第十项仍在。

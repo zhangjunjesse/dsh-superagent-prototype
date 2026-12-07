@@ -218,6 +218,32 @@ function readLines(output) {
   }).join('')
 }
 
+function applyProposal(candidate, feedback) {
+  const prefix = 'RSI-REPAIR/metrics-v1 '
+  const line = feedback.trimEnd().split('\n').at(-1)
+  assert.ok(line.startsWith(prefix), 'Missing product repair proposal in ' + feedback)
+  const proposal = JSON.parse(line.slice(prefix.length))
+  const { baseDigest, from, to, candidateDigest } = proposal
+  assert.equal(baseDigest, sha(candidate), 'Repair base digest mismatch')
+  assert.ok(typeof from === 'string' && from.length > 0)
+  assert.equal(typeof to, 'string')
+  const offset = candidate.indexOf(from)
+  assert.ok(offset >= 0 && offset === candidate.lastIndexOf(from), 'Repair must match exactly once')
+  const content = candidate.replace(from, () => to)
+  assert.notEqual(sha(content), baseDigest)
+  assert.equal(sha(content), candidateDigest, 'Repair candidate digest mismatch')
+  return { content, proposal }
+}
+
+test('controlled worker refuses stale, inconsistent or ambiguous proposals before issuing a write', () => {
+  const feedback = proposal => 'Rejected\nRSI-REPAIR/metrics-v1 ' + JSON.stringify(proposal)
+  const proposal = { baseDigest: sha('a'), from: 'a', to: '$&', candidateDigest: sha('$&') }
+  assert.throws(() => applyProposal('ab', feedback(proposal)), /base digest mismatch/)
+  assert.throws(() => applyProposal('a', feedback({ ...proposal, candidateDigest: sha('b') })), /candidate digest mismatch/)
+  assert.throws(() => applyProposal('aa', feedback({ ...proposal, baseDigest: sha('aa') })), /match exactly once/)
+  assert.equal(applyProposal('a', feedback(proposal)).content, '$&')
+})
+
 // Controlled model responses exercise transport, not autonomous diagnosis or acceptance.
 function controlledDelivery(request, manager) {
   const path = 'rsi-metrics.mjs'
@@ -228,6 +254,7 @@ function controlledDelivery(request, manager) {
       const feedback = textOf(last)
       assert.equal(step, 7, feedback)
       assert.match(feedback, /Original tests failed: .*not ok 5 - comparison counts failed attempts against each task budget and time limit/)
+      assert.match(feedback, /Original tests failed: 6\/10 .*not ok 10 - no-change controls cannot inflate autonomous repair rate/)
       assert.match(feedback, /Repair and report again on this assignment\. Attempts remaining: 2/)
       const [parent, child, detail] = await Promise.all([manager.state('root'), manager.state('development'), this.query()])
       for (const state of [parent, child]) {
@@ -250,8 +277,11 @@ function controlledDelivery(request, manager) {
       this.rejected = { feedback, sha256: verified, at: new Date().toISOString(), workRef: detail.workRef,
         status: detail.status, artifacts: detail.artifacts, parentId: parent.tickets[0].id,
         ticketId: ticket.id, assignmentId: ticket.assignments[0].id, unregistered: artifact.version }
-      candidate = candidate.replace('spent < units(maximum)', 'spent > units(maximum)')
+      const { content, proposal } = applyProposal(candidate, feedback)
+      assert.equal(proposal.baseDigest, verified)
+      candidate = content
       assert.notEqual(sha(candidate), verified)
+      this.proposal = proposal
       return yield* reply('write', { file_path: path, content: candidate })
     },
     *worker(card, step, output) {
@@ -340,11 +370,13 @@ test('controlled native development rejects a failing candidate and verifies the
   assert.equal(detail.originalRequest, request.text)
   assert.equal(detail.artifacts.length, 1)
   const [artifact] = detail.artifacts
-  const { rejected } = delivery
+  const { rejected, proposal } = delivery
   assert.ok(rejected, 'Work completed without rejecting the failing candidate ' + artifact.version.sha256)
   assert.equal(rejected.workRef, workRef)
   assert.equal(rejected.sha256, sha(regression.replace('spent >= units(maximum)', 'spent < units(maximum)')))
   assert.notEqual(artifact.version.sha256, rejected.sha256)
+  assert.equal(proposal.baseDigest, rejected.sha256)
+  assert.equal(proposal.candidateDigest, artifact.version.sha256)
   assert.equal(artifact.ticketId, rejected.ticketId)
   assert.equal(artifact.assignmentId, rejected.assignmentId)
   const parent = await manager.state('root')
@@ -401,7 +433,7 @@ test('controlled native development rejects a failing candidate and verifies the
   const clean = mkdtempSync(join('.artifacts', 'rsi-candidate-'))
   t.diagnostic(clean)
   writeFileSync(join(clean, 'delivery.json'), JSON.stringify({ controlled: true, id, request, receipt: queued.receipt,
-    detail, errors, sources, rejected, verification, reviewVerification: delivery.reviewVerification, times, candidate }, null, 2))
+    detail, errors, sources, rejected, proposal, verification, reviewVerification: delivery.reviewVerification, times, candidate }, null, 2))
   mkdirSync(join(clean, 'scripts'))
   writeFileSync(join(clean, implementation), candidate.content)
   writeFileSync(join(clean, suite), originalTests)

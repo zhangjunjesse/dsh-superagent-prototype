@@ -28,6 +28,10 @@ it.each([original, 'units(maximum) < spent'])('executes original tests and binds
 it('rejects a syntactically allowed wrong fix with actual failing case feedback', () => {
   const result = verifyResearchCandidate(snapshot(), Buffer.from(code.replace(original, 'spent < units(maximum)')))
   expect(result).toMatchObject({status:'rejected', reason:expect.stringContaining('comparison counts failed attempts')})
+  if (result.status === 'rejected') {
+    expect(result.reason).toContain('Original tests failed: 6/10')
+    expect([...result.reason.matchAll(/not ok (\d+) - /g)].map(match => match[1])).toEqual(['4','5','6','7','8','10'])
+  }
 }, 20000)
 
 it('does not admit unrelated edits, changed tests, unreviewed inputs or unchanged candidates', () => {
@@ -38,5 +42,37 @@ it('does not admit unrelated edits, changed tests, unreviewed inputs or unchange
     [snapshot(broken, suite + '\n// other tests'), code],
     [snapshot(broken + '\n// other source'), code],
     [{...snapshot(), digest:'0'.repeat(64)}, code],
-  ] as const) expect(verifyResearchCandidate(input, Buffer.from(candidate)).status).toBe('rejected')
+  ] as const) {
+    const result = verifyResearchCandidate(input, Buffer.from(candidate))
+    expect(result.status).toBe('rejected')
+    expect(result).not.toHaveProperty('repair')
+  }
 })
+
+it.each([
+  ['spent >= units(maximum)', 'spent < units(maximum)', original],
+  ['units(maximum) <= spent', 'spent < units(maximum)', 'units(maximum) < spent'],
+  ['spent <= units(maximum)', 'spent !== units(maximum)', 'spent < units(maximum)'],
+])('derives a proposal from %s after rejecting %s, preserving the submitted line endings', (before, from, to) => {
+  const input = snapshot(code.replace(original, before))
+  const base = code.replaceAll('\r\n', '\n').replace(original, from)
+  const result = verifyResearchCandidate(input, Buffer.from(base))
+  expect(result).toMatchObject({status:'rejected', failedComparison:from,
+    repair:{baseDigest:sha(base), from, to, candidateDigest:sha(base.replace(from,to))}})
+  if (to === 'spent < units(maximum)') {
+    const next = verifyResearchCandidate(input, Buffer.from(base.replace(from,to)), [from])
+    expect(next.status).toBe('rejected')
+    expect(next).not.toHaveProperty('repair')
+  }
+}, 20000)
+
+it('does not break ties by operator order and excludes equivalent failures across operand order', () => {
+  const input = snapshot(code.replace(original, 'spent === units(maximum)'))
+  const candidate = Buffer.from(code.replace(original, 'spent !== units(maximum)'))
+  const tied = verifyResearchCandidate(input, candidate)
+  expect(tied.status).toBe('rejected')
+  expect(tied).not.toHaveProperty('repair')
+  expect(verifyResearchCandidate(input, candidate, ['units(maximum) >= spent'])).toMatchObject({
+    status:'rejected', repair:{to:'spent >= units(maximum)'},
+  })
+}, 20000)
