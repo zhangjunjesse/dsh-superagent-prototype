@@ -13,7 +13,8 @@ test('default check builds before serial npm package, worker, recovery and nativ
   mkdirSync(join(cwd, 'scripts'))
   copyFileSync('package.json', join(cwd, 'package.json'))
   copyFileSync('scripts/rsi-gate.mjs', join(cwd, 'scripts/rsi-gate.mjs'))
-  const required = ['package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native', 'gate.test', 'verify.test', 'metrics.test']
+  const required = ['package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native',
+    'gate.test', 'verify.test', 'metrics.test', 'instance.e2e']
   for (const name of required) {
     writeFileSync(join(cwd, 'scripts/rsi-' + name + '.mjs'), `
       import { writeFileSync, unlinkSync, appendFileSync } from 'node:fs'

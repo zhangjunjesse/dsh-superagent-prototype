@@ -6,7 +6,7 @@ import { spec } from 'node:test/reporters'
 // Keep required files explicit so deleting a suite cannot silently remove it from the gate.
 const files = new Set([
   'rsi-gate.test.mjs', 'rsi-verify.test.mjs', 'rsi-package.test.mjs', 'rsi-worker.test.mjs', 'rsi-package.e2e.mjs',
-  'rsi-recovery.test.mjs', 'rsi-research.native.mjs', 'rsi-metrics.test.mjs',
+  'rsi-recovery.test.mjs', 'rsi-research.native.mjs', 'rsi-metrics.test.mjs', 'rsi-instance.e2e.mjs',
 ])
 for (const name of readdirSync('scripts').sort()) {
   if (/^rsi-.*\.(test|native|e2e)\.mjs$/.test(name)) files.add(name)

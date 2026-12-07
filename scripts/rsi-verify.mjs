@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, posix, resolve } from 'node:path'
-import { gunzipSync } from 'node:zlib'
+import { packageEntries } from './rsi-archive.mjs'
 import { applyProposal } from './rsi-package.mjs'
 
 const sha = data => createHash('sha256').update(data).digest('hex')
@@ -15,42 +15,14 @@ function only(items) {
 function archive(dir, files) {
   const name = only(readdirSync(dir).filter(name => name.endsWith('.tgz')))
   const bytes = readFileSync(join(dir, name))
-  if (files) verifyTar(bytes, files)
+  if (files) {
+    const entries = packageEntries(bytes)
+    assert.equal(entries.size, files.length)
+    for (const [path, hash] of files) assert.equal(sha(entries.get(path)), hash)
+  }
   return sha(bytes)
 }
 
-// npm emits regular USTAR entries for this package. Never extract supplied paths or
-// execute code from evidence. Reject unsupported extensions and ambiguous duplicates.
-function verifyTar(bytes, files) {
-  const tar = gunzipSync(bytes, { maxOutputLength: 128 * 1024 * 1024 })
-  const remaining = new Map(files)
-  assert.equal(tar.length % 512, 0)
-  let offset = 0
-  while (tar[offset]) {
-    const header = tar.subarray(offset, offset + 512)
-    const field = (start, length) => header.toString('utf8', start, start + length).split('\0')[0]
-    function octal(start, length) {
-      const value = field(start, length).trim()
-      assert.match(value, /^[0-7]+$/)
-      return Number.parseInt(value, 8)
-    }
-    assert.equal(field(257, 6), 'ustar')
-    assert.equal(header[156], 48, 'Expected a regular file')
-    const sum = header.reduce((total, byte, i) => total + (i >= 148 && i < 156 ? 32 : byte), 0)
-    assert.equal(octal(148, 8), sum, 'Bad tar header checksum')
-    const prefix = field(345, 155)
-    const name = (prefix ? prefix + '/' : '') + field(0, 100)
-    const size = octal(124, 12)
-    offset += 512
-    assert.ok(name.startsWith('package/'))
-    const path = name.slice('package/'.length)
-    assert.equal(sha(tar.subarray(offset, offset + size)), remaining.get(path), 'Unexpected tar entry: ' + name)
-    remaining.delete(path)
-    offset += Math.ceil(size / 512) * 512
-  }
-  assert.ok(tar.length >= offset + 1024 && tar.subarray(offset).every(byte => byte === 0), 'Invalid tar ending')
-  assert.equal(remaining.size, 0, 'Incomplete package archive')
-}
 
 // Reconstruct the static responses of jarvis/dsh/index.mjs without executing evidence.
 // This binds the probe receipt to archived bytes, not to the availability of a live server.

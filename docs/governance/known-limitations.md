@@ -17,4 +17,6 @@
 - 后续受控试验见 bound-feedback-verified.json、source-rebuild-red.log、source-rebuild-green.log 和 source-resume-green.log。旧回执和新回执不可混用，见[复核说明](../rsi-package.md)。
 - 真实模型只参与由测试程序给出错误起稿后的修订，见 revision1-proof.json 和 verify-review-replay.log。独立授权的第二组工单使用受控提案，见 revision-after-green2.log 和 revision-final-proof.json。两组各有一次结束后请求被拒。未证实生产授权、无人值守或自由源码开发。绑定已创建但提交无回执时禁止自动重派，仍需核对原工单。
 - 默认检查已串接 RSI 专项。空文件和跳过的反例见 empty-red.log、empty-green.log。归档、权限及旧格式反例见 gate-review5.md。专项通过不代表干净检出、全仓或发布检查通过。
-- 升级仍缺少实际运行实例的版本、历史和任务接管证据，见 instance-plan.md。跨代数据收集和可比基准仍缺失。
+- 首次外部探针 p6 复制了带重放副本的候选目录，撤回纯发行包结论。p7 从原始归档独立安装，文件 147→142，见 instance-probe/README.md。与下列仓库测试的输入不同。
+- 仓库内 `scripts/rsi-instance.e2e.mjs` 另造一个误收文件，143→142。installed-live1.log 首次未识别实际用户消息，修正本机回显模型后，installed-live3.log 两项通过，installed-reject1.log 五项通过。真实 DSH 宿主加载旧版、候选版，再分别重启候选版或回退旧版。两组各保留三条测试对话，见 installed-summary.log 和 installation-review.md。独立核对覆盖归档、进程记录及 SQLite 历史。模型、授权和停启编排仍受控，未证明真实工单、持久在线、强停后自动恢复、自主触发或跨代提升。
+- 实例实验遇到停机或历史不明会停止并保留实验目录。恢复过程中再次中断、所有回执介质失效、身份认证和外部包安全均不在已验范围。生产实例及其凭据不参与测试。
