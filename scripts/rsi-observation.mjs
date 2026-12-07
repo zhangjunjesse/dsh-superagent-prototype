@@ -136,10 +136,12 @@ export async function recheck(id) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, value, ...extra] = process.argv.slice(2)
-  if (['--request', '--source-request'].includes(mode) && value && !extra.length) {
+  if (['--request', '--source-request', '--repair-request'].includes(mode) && value && !extra.length) {
     assert.equal(realpathSync('.'), checkout)
     const { intakeObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
-    const { request } = await intakeObservation({ root: checkout, id: value, withSource: mode === '--source-request' })
+    const { request } = await intakeObservation({
+      root: checkout, id: value, withSource: mode !== '--request', autoRepair: mode === '--repair-request',
+    })
     console.log(JSON.stringify(request))
   } else if (mode === '--development' && value === undefined) {
     const files = [...scenarios.values()]

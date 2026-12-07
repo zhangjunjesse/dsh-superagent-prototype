@@ -46,7 +46,7 @@ export interface NativeSessionCallbacks {
   authorizeCapabilityStop(operationId: string): void;
   /** Synchronous owner state for atomic receipt arbitration; never grants execution authority. */
   capabilityFrozen(): boolean;
-  tool(sessionId: string, name: string, args: unknown, signal: AbortSignal, assignmentId?: string): Promise<unknown>;
+  tool(sessionId: string, name: string, args: unknown, signal: AbortSignal, assignmentId?: string, nativeFileAccess?: boolean): Promise<unknown>;
   event(event: NativeSessionEvent): void;
   /** Resolved from the actual instance owner for an already-scoped source image read. */
   sourceContext?(sessionId: string, triggerId: string): NativeSourceContext;

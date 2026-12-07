@@ -135,7 +135,7 @@ export class Sessions {
           return this.host.authorizeCapabilityStop(operationId)
         },
         capabilityFrozen: () => Boolean(this.host.executionHeld?.()),
-        tool: async (id, name, args, signal, assignmentId) => {
+        tool: async (id, name, args, signal, assignmentId, nativeFileAccess) => {
           this.authorizeNative(id, 'tool', name)
           const ticket = this.ticketForId(id)
           const definition = this.host.tools({ id: id as SessionId }, ticket).find(tool => tool.name === name)
@@ -143,7 +143,7 @@ export class Sessions {
           if (ticket && (assignmentId !== undefined || definition.requiresAssignment) && (!assignmentId || latestAssignment(ticket)?.id !== assignmentId))
             throw new Error('Worker tool invocation belongs to an obsolete or unknown assignment')
           signal.throwIfAborted()
-          return definition.execute(definition.schema.parse(args), signal)
+          return definition.execute(definition.schema.parse(args), signal, nativeFileAccess && ticket ? assignmentId : undefined)
         },
         event: event => this.nativeEvent(event),
         sourceContext: this.host.sourceContext?.bind(this.host),

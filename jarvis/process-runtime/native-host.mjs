@@ -552,7 +552,11 @@ export class NativeHost {
           output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
             const text = { type: 'text', text: JSON.stringify(value) }; return value?.image ? [text, { type: 'image', attachment: value.image }] : [text];
           } }, execute: (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
-            return this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }) }, execution.signal); } }));
+            const nativeFileAccess = definition.name === 'orchestrator_report' && !!assignmentId && assignmentId === binding.assignmentId
+              && !binding.parent && ['read', 'write'].every(name => nativeFiles.some(([file]) => file === name)
+                && scope.tools.get(name, scopeParentOf(agent)));
+            return this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }),
+              ...(nativeFileAccess && { nativeFileAccess: true }) }, execution.signal); } }));
         for (const [name, definition] of nativeFiles) binding.fileDisposers.push(scope.tools.register({ ...definition,
           execute: async (args, execution) => {
             await this.owner('authorize', { sessionId: binding.parent ?? binding.id, operation: 'tool', toolName: name }, execution.signal);

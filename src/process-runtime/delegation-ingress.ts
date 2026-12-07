@@ -9,7 +9,7 @@ import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
 import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PROCESS_RUN_TIMEOUT_MS,
   preparationInvocation, preparationText, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
-import { researchReceipts } from './research-receipt.ts'
+import { hasAutoRepairGrant, researchReceipts } from './research-receipt.ts'
 import type { ProcessRunResult } from './runtime.ts'
 
 interface Command { request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
@@ -175,6 +175,12 @@ export class InboundDelegations {
     const original = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source.origin?.originalMessage
     const markers = original?.split(/\r?\n/).filter(line => line.startsWith('[RSI-VERIFY/'))
     return markers?.length === 1 && markers[0] === '[RSI-VERIFY/metrics-v1]'
+  }
+  researchAutoRepairAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const source = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source
+    return !!source && source.text === source.origin?.originalMessage && hasAutoRepairGrant(source.text)
   }
   /** Version grants are inherited only from this ticket's verified original machine binding. */
   handoff(ticket: Ticket) {

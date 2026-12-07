@@ -5,6 +5,7 @@ import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, lsta
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { ResearchSourceSchema, type ResearchSource } from './delegation-contract.ts'
+import type { ResearchRepair } from './research-verification.ts'
 import { ArtifactVersionSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead, type ArtifactReference, type ArtifactVerification, type HandoffFile } from './artifact-contract.ts'
 
 export const ArtifactSchema = z.object({ path: z.string().min(1).max(1000), title: z.string().trim().min(1).max(200).optional() }).strict()
@@ -105,6 +106,40 @@ export class TaskFiles {
     if (raw.length !== 1 || raw[0]?.path !== 'rsi-metrics.mjs')
       throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
     return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot)
+  }
+  /** Claim the rejected file before replacement. Never overwrite a concurrent arrival. */
+  applyResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair): void {
+    const path = 'rsi-metrics.mjs'
+    const checkAssignment = () => {
+      if (this.options.assignmentId?.(ticketId) !== assignmentId) throw new Error('Research assignment changed')
+    }
+    checkAssignment()
+    const base = this.researchCandidate(ticketId, [{path}], snapshot)
+    const text = base.toString('utf8')
+    const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
+    if (digest(base) !== repair.baseDigest || !repair.from || !text.includes(repair.from)
+      || text.indexOf(repair.from) !== text.lastIndexOf(repair.from)) throw new Error('Research repair base changed')
+    const updated = text.replace(repair.from, () => repair.to)
+    if (updated === text || digest(updated) !== repair.candidateDigest) throw new Error('Research repair digest mismatch')
+    const file = join(this.directory(ticketId), path)
+    const stage = file + '.' + randomUUID() + '.tmp', backup = stage + '.rejected'
+    writeFileSync(stage, updated, { flag: 'wx', mode: 0o600, flush: true })
+    try {
+      checkAssignment()
+      if (file !== join(this.directory(ticketId), path) || !this.researchCandidate(ticketId, [{path}], snapshot).equals(base))
+        throw new Error('Research repair target changed')
+      renameSync(file, backup)
+      try {
+        if (!this.readResearchCandidate(backup, snapshot).equals(base)) throw new Error('Research repair target changed')
+        linkSync(stage, file)
+      } catch (error) {
+        // If another writer took the path, keep the displaced bytes for recovery.
+        try { linkSync(backup, file) } catch { throw new Error('Research repair conflict. Recover ' + backup) }
+        rmSync(backup)
+        throw error
+      }
+      rmSync(backup)
+    } finally { rmSync(stage, {force:true}) }
   }
   register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)

@@ -23,7 +23,7 @@ export interface ExecutorToolsHost {
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
   readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
-  prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean):
+  prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean, nativeFileAssignment?: string):
     { blocked: string } | ResearchReceipt | undefined
   reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt): string
   reportMissingDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
@@ -104,7 +104,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       name: 'orchestrator_report',
       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
       schema: reportSchema(host),
-      execute: async (args, signal) => {
+      execute: async (args, signal, nativeFileAssignment) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         const { artifacts } = args
@@ -116,7 +116,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         // Running original tests must never hold the SQLite write transaction.
         const research = args.state === 'ready' || artifacts?.length
           ? host.prepareResearch?.(current, artifacts ?? [], args.state === 'ready' && !args.missing_department
-            && !args.human_action && !args.question_for_trigger_id && !args.reply_to_trigger_id && !pull) : undefined
+            && !args.human_action && !args.question_for_trigger_id && !args.reply_to_trigger_id && !pull, nativeFileAssignment) : undefined
         if (research && 'blocked' in research) {
           host.store.atomic(() => {
             const report = { state: 'blocked' as const, summary: research.blocked }

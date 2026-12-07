@@ -70,13 +70,13 @@ test('clean, altered and internally inconsistent receipts cannot create research
     await assert.rejects(intakeObservation({root,id}))
   }
 })
-async function organization(t, withSource = false) {
+async function organization(t, withSource = false, autoRepair = false) {
   const gateways = []
   t.after(async () => { for (const gateway of gateways) if (!gateway.organization?.closed) await gateway.close() })
   const { JarvisGateway } = await import('../jarvis/dsh/gateway.mjs')
   const { intakeObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
   const { root, record, invoke } = fixture(t)
-  const { request } = await intakeObservation({ root, id: record.id, withSource })
+  const { request } = await intakeObservation({ root, id: record.id, withSource, autoRepair })
   const turns = new Map()
   const binding = { status:'ready', conversationId:'chat', dshSessionId:'session', generation:1 }
   const store = {
@@ -110,7 +110,7 @@ async function organization(t, withSource = false) {
   }
   turn('first')
   return { root, request, runtime, manager, calls, turn, binding, invoke, agent, gateway,
-    direct: args=>gateway.submit(agent,args), retry: id=>intakeObservation({root,id:id??record.id,gateway,agent,withSource}),
+    direct: args=>gateway.submit(agent,args), retry: id=>intakeObservation({root,id:id??record.id,gateway,agent,withSource,autoRepair}),
     again:()=>JSON.parse(invoke('--scenario','metrics').stdout),
     reopen: async()=>{await gateway.close();gateway=open()},
   }
@@ -197,6 +197,35 @@ test('in-flight submission blocks a second user turn until the original result i
   assert.equal(f.calls.length, 1)
 })
 
+test('automatic repair needs exact, independent source and repair authorization', async t => {
+  const { intakeObservation, prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const f = await organization(t,true,true)
+  const { id, text, issue, summary } = f.request
+  const marker = '[RSI-AUTO-REPAIR/metrics-v1]'
+  assert.ok(text.split('\n').includes(marker))
+  assert.match(text, /read.*write.*原工单目录.*rsi-metrics\.mjs.*重验.*上报.*一次.*三次/)
+  assert.deepEqual(JSON.parse(f.invoke('--repair-request',id).stdout), f.request)
+  assert.notEqual(f.invoke('--source-request',id,'--repair-request').status,0)
+  const source = prepareResearch(f.root,id,true).request
+  assert.ok(!source.text.includes(marker))
+  assert.notEqual(issue,source.issue)
+  assert.notEqual(issue,prepareResearch(f.root,id).request.issue)
+  await assert.rejects(intakeObservation({root:f.root,id,autoRepair:true}))
+  assert.throws(()=>prepareResearch(f.root,id,true,'false'))
+  for (const quote of [text.slice(text.indexOf('\n')+1),source.text+'\n'+marker, text.replace(marker,''), text+'\n'+marker,
+    text.replace(/\[RSI-VERIFY.*\n/,''), text.replace(/\[RSI-SOURCE.*\n/,''),text.replace('一次','两次')]) {
+    f.turn('forged',quote)
+    assert.equal((await f.direct({operation:'new',request:{quote,summary}})).status,'denied')
+  }
+  f.turn('source',source.text)
+  await assert.rejects(f.retry())
+  assert.equal(f.calls.length,0)
+  assert.equal((await f.direct({operation:'new',request:{quote:source.text,summary}})).status,'queued')
+  f.turn('repair')
+  assert.equal((await f.retry()).status,'queued')
+  assert.equal(f.calls.length,2)
+})
+
 test('source sharing needs its own exact authorization and a fixed live snapshot', async t => {
   const f = await organization(t, true)
   const preview = f.invoke('--source-request', f.request.id)
@@ -261,9 +290,9 @@ test('startup connects the source owner after the organization manager becomes a
   assert.equal(typeof f.manager.read,'function')
 })
 
-test('only a complete immutable candidate from the authorized development work can be read', async t => {
+for (const autoRepair of [false,true]) test('only a complete immutable candidate from the authorized development work can be read, autoRepair=' + autoRepair, async t => {
   const { readResearchCandidate } = await import('../jarvis/dsh/rsi-intake.mjs')
-  const f = await organization(t,true)
+  const f = await organization(t,true,autoRepair)
   const { receipt }=await f.retry()
   const {workRef}=receipt
   const content='export const budget = 40'
@@ -276,7 +305,9 @@ test('only a complete immutable candidate from the authorized development work c
   const read=()=>readResearchCandidate({root:f.root,id:f.request.id,workRef,gateway:f.gateway,agent:f.agent})
   f.gateway.query=async()=>structuredClone(detail)
   assert.equal((await read()).content,content)
-  for (const change of [{status:'queued'},{originalRequest:'wrong'},{workRef:'other'},{artifacts:[]},
+  const { prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const other = prepareResearch(f.root,f.request.id,true,!autoRepair).request
+  for (const change of [{originalRequest:other.text},{status:'queued'},{originalRequest:'wrong'},{workRef:'other'},{artifacts:[]},
     {artifacts:[artifact,artifact]},{artifacts:[{...artifact,instanceId:'other'}]},
     {artifacts:[{...artifact,version:{...version,path:'../rsi-metrics.mjs'}}]},
     {artifacts:[{...artifact,version:{...version,sha256:'0'.repeat(64)}}]}]) {

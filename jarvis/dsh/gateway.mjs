@@ -481,7 +481,8 @@ export class JarvisGateway {
     let input = question === undefined ? args : { ...args, request: Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question')) };
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
     let issue, snapshot;
-    if (origin.text?.includes(observationPrefix)) {
+    const autoRepair = origin.text?.includes('[RSI-AUTO-REPAIR/');
+    if (origin.text?.includes(observationPrefix) || autoRepair) {
       const denied = { status: 'denied', reason: '观测交办需要当前工作区的有效记录、完整授权原文和固定的研发范围。' };
       const match = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(origin.text);
       this.runtime.assertLease(lease);
@@ -495,7 +496,8 @@ export class JarvisGateway {
         Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
         Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
       try {
-        const prepared = prepareResearch(this.runtime.config.workspace, match[1], origin.text.includes('[RSI-SOURCE/'));
+        const prepared = prepareResearch(this.runtime.config.workspace, match[1],
+          origin.text.includes('[RSI-SOURCE/'), autoRepair);
         const { request } = prepared;
         if (origin.text !== request.text) return denied;
         snapshot = prepared.snapshot;

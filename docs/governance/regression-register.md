@@ -45,3 +45,7 @@
 ## 第十轮消除夹具指定的修订答案和失败数误读
 
 scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目标摘要不符、重复命中时停止。tests/research-verification.spec.ts 覆盖两种方向、并列、等价历史和错误推荐再拒收。tests/research-source.spec.ts 覆盖旧历史缺表达式、重试上限及持久记录。独立重跑发现初稿实际失败六项，旧反馈只列前三导致误报。现在按完整测试清单核对退出码与计数，工具反馈和失败记录保留总数及全部失败项，原生用例核对第十项仍在。
+
+## 第十一轮自动替换与授权
+
+新旧原文不能混用。scripts/rsi-intake.test.mjs 拒绝无观测前缀的返修标记和擅自追加权限。tests/research-source.spec.ts 覆盖原生工具缺失、无写权限、第二次上报、换派、链接、输入变化、写前并发改动、错误建议再拒收。先记 attempted，写入返回后才记 applied，手工补交同摘要不得误记自动成功。tests/research-receipt.spec.ts 核对授权、时序及从登记字节重建的初稿。scripts/rsi-intake.native.mjs 同时保留建议和自动两条原生路径，后者验证只需一次初稿写入和上报。

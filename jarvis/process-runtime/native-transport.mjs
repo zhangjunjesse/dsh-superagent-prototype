@@ -158,7 +158,7 @@ export class NativeTransport {
     if (method === 'revokeDelivery') return this.revokeDelivery(input);
     if (method === 'policy') return Promise.resolve(this.callbacks.policy(input.sessionId, input.bind)).then(policy => ({ ...policy, environment: encodeEnvironment(policy.environment) }));
     if (method === 'authorize') return this.callbacks.authorize(input.sessionId, input.operation, input.toolName);
-    if (method === 'tool') return this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId);
+    if (method === 'tool') return this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId, input.nativeFileAccess === true);
     if (method === 'sourceContext') {
       if (!this.callbacks.sourceContext) throw new Error('Source image context is unavailable');
       const context = this.callbacks.sourceContext(input.sessionId, input.triggerId);

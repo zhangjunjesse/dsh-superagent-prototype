@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -97,14 +97,43 @@ it('requires an exact original human authorization and a complete bounded digest
   ]) expect(DelegationRequestSchema.safeParse(invalid).success).toBe(false)
 })
 
-function storage() {
+function storage(assignmentId?: () => string) {
   const root = temporary(), workspace = join(root, 'work'), execution = join(workspace, 'ticket')
   mkdirSync(execution, { recursive: true })
-  const files = new TaskFiles(root, workspace, { executionDirectory: id => id === 'ticket' ? execution : undefined })
+  const files = new TaskFiles(root, workspace, { assignmentId, executionDirectory: id => id === 'ticket' ? execution : undefined })
   const snapshot = DelegationRequestSchema.parse(requestFor()).taskContext!.researchSource!
   const deliver = () => files.materializeResearch('ticket', snapshot)
   return { root, execution, files, snapshot, deliver, inputs: join(execution, 'rsi-source'), scripts: join(execution, 'rsi-source', 'scripts') }
 }
+
+it('only replaces the exact rejected file of the current assignment once, never an alias or changed input', () => {
+  const { execution, files, snapshot, scripts, deliver } = storage(() => 'attempt')
+  deliver()
+  const path = join(execution, 'rsi-metrics.mjs'), base = 'x < y', target = 'x > y'
+  const change = { from: '<', to: '>', baseDigest:sha(base), candidateDigest:sha(target) }
+  const apply = (patch = change, id = 'attempt') => files.applyResearchRepair('ticket', id, snapshot, patch)
+  writeFileSync(path, base)
+  expect(() => apply(change, 'previous')).toThrow()
+  expect(() => apply({...change,candidateDigest:sha('other')})).toThrow()
+  expect(readFileSync(path,'utf8')).toBe(base)
+  writeFileSync(path, 'another version')
+  expect(() => apply()).toThrow()
+  expect(readFileSync(path,'utf8')).toBe('another version')
+  writeFileSync(path,base)
+  const alias = join(execution,'alias')
+  linkSync(path,alias)
+  expect(() => apply()).toThrow()
+  rmSync(alias)
+  apply()
+  expect(readFileSync(path,'utf8')).toBe(target)
+  expect(() => apply()).toThrow()
+  expect(files.links('development','ticket')).toEqual([])
+  writeFileSync(path,base)
+  chmodSync(join(scripts,'rsi-metrics.test.mjs'),0o600)
+  writeFileSync(join(scripts,'rsi-metrics.test.mjs'),'changed')
+  expect(() => apply()).toThrow()
+  expect(readFileSync(path,'utf8')).toBe(base)
+})
 
 it('resumes an identical partial delivery, keeps inputs separate and refuses conflicting retries', () => {
   const { execution, files, snapshot, deliver, scripts } = storage()
@@ -242,10 +271,17 @@ it('publishes only one new bounded UTF-8 root candidate and refuses aliases, lin
   expect(files.links('development', 'ticket')).toEqual([])
 })
 
-it.each(['repair', 'exhaust', 'legacy'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
+it.each(['repair', 'exhaust', 'legacy', 'auto', 'readOnly', 'wrongRepair', 'noGrant', 'missingNative', 'secondReport', 'stale', 'replacement'] as const)('enforces original tests on the same assignment before publication and completion: %s', async mode => {
   const code = readFileSync('scripts/rsi-metrics.mjs', 'utf8'), suite = readFileSync('scripts/rsi-metrics.test.mjs', 'utf8')
   const expression = 'spent > units(maximum)'
-  const request = DelegationRequestSchema.parse(requestFor(code.replace(expression, 'spent >= units(maximum)'), suite, true))
+  const input = requestFor(code.replace(expression, mode === 'wrongRepair' ? 'spent <= units(maximum)' : 'spent >= units(maximum)'), suite, true)
+  const automatic = !['repair', 'exhaust', 'legacy', 'noGrant'].includes(mode)
+  if (automatic) {
+    input.taskContext.source.text += '\n[RSI-AUTO-REPAIR/metrics-v1]'
+    input.taskContext.source.origin.originalMessage = input.taskContext.source.text
+  }
+  if (automatic && mode !== 'readOnly' || mode === 'noGrant') input.tools.push('write')
+  const request = DelegationRequestSchema.parse(input)
   const { researchSource, ...taskContext } = request.taskContext!
   const root = temporary(), workspace = join(root, 'workspace'), stateDir = join(root, 'state')
   mkdirSync(workspace)
@@ -255,6 +291,50 @@ it.each(['repair', 'exhaust', 'legacy'] as const)('enforces original tests on th
     if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
     const path = 'rsi-metrics.mjs', candidate = join(turn.policy.cwd, path)
     const report = (artifacts?: { path: string }[]) => turn.tool('orchestrator_report', { state: 'ready', summary: 'candidate', artifacts })
+    if (automatic || mode === 'noGrant') {
+      if (mode === 'replacement') {
+        // Restore a ticket with an earlier ended assignment. The live Worker is still the latest.
+        const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'))
+        try {
+          const row = db.prepare('SELECT value FROM ticket WHERE id=?').get(turn.policy.ticketId!)
+          const ticket = JSON.parse(String(row?.value))
+          ticket.assignments.unshift({...ticket.assignments[0], id:'previous', state:'ended'})
+          db.prepare('UPDATE ticket SET value=? WHERE id=?').run(JSON.stringify(ticket), ticket.id)
+        } finally { db.close() }
+      }
+      if (mode === 'secondReport') await expect(report()).rejects.toThrow('one separate')
+      const first = code.replace(expression, mode === 'wrongRepair' ? 'spent !== units(maximum)' : 'spent < units(maximum)')
+      writeFileSync(candidate, first)
+      if (mode === 'auto') {
+        expect(await report([{path}])).toMatchObject({reported:true, researchVerification:{
+          candidateDigest:sha(code), autoRepair:{ baseDigest:sha(first),candidateDigest:sha(code),reason:expect.stringContaining('6/10') } }})
+        expect(readFileSync(candidate,'utf8')).toBe(code)
+      } else if (mode === 'stale') {
+        const apply = TaskFiles.prototype.applyResearchRepair
+        const change = vi.spyOn(TaskFiles.prototype,'applyResearchRepair').mockImplementationOnce(function(this:TaskFiles,...args) {
+          writeFileSync(candidate, 'concurrent edit')
+          return apply.call(this,...args)
+        })
+        try { await expect(report([{path}])).rejects.toThrow('base changed') }
+        finally { change.mockRestore() }
+        expect(readFileSync(candidate,'utf8')).toBe('concurrent edit')
+        writeFileSync(candidate,code)
+        const manual = await report([{path}])
+        expect(manual).toMatchObject({reported:true,researchVerification:{candidateDigest:sha(code)}})
+        expect(manual).not.toHaveProperty('researchVerification.autoRepair')
+      } else if (mode === 'wrongRepair') {
+        await expect(report([{path}])).rejects.toThrow('Attempts remaining: 1')
+        expect(readFileSync(candidate,'utf8')).toBe(code.replace(expression, 'spent < units(maximum)'))
+        writeFileSync(candidate,first)
+        await expect(report([{path}])).rejects.toThrow('limit')
+        expect(readFileSync(candidate,'utf8')).toBe(first)
+      } else {
+        await expect(report([{path}])).rejects.toThrow('Attempts remaining: ' + (mode === 'secondReport' ? 1 : 2))
+        expect(readFileSync(candidate,'utf8')).toBe(first)
+      }
+      done = true
+      return
+    }
     if (mode === 'legacy') {
       writeFileSync(candidate, code.replace(expression, 'spent !== units(maximum)'))
       await expect(report([{ path }])).rejects.toThrow('Original tests failed')
@@ -293,9 +373,9 @@ it.each(['repair', 'exhaust', 'legacy'] as const)('enforces original tests on th
         candidateDigest: sha(code), testDigest: sha(suite), tests: 10, status: 'passed' } })
     } else await expect(report([{ path }])).rejects.toThrow('limit')
     done = true
-  })
+  }, { nativeFileAccess: mode !== 'missingNative' })
   runtime = createProcessRuntime({ instanceId: 'development', organizationName: 'development', brainName: 'dev',
-    stateDir, workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
+    stateDir, workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read', 'write'],
     maxWorkers: 1, allowedParents: ['root'] }, {
     async run(input) {
       await runtime.tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId,
@@ -309,6 +389,22 @@ it.each(['repair', 'exhaust', 'legacy'] as const)('enforces original tests on th
     expect(native.errors).toEqual([])
     const result = await runtime.lifecycleDelegation({ sourceInstanceId: 'root', request: { ...request,
       operation: 'query', commandId: 'query', taskContext } })
+    if (mode === 'auto') {
+      expect(result).toMatchObject({status:'completed',researchVerification:{candidateDigest:sha(code), autoRepair:{candidateDigest:sha(code)}}})
+      expect(result.artifacts?.map(item => item.version?.sha256)).toEqual([sha(code)])
+      return
+    }
+    if (mode === 'stale') {
+      expect(result.status).toBe('completed')
+      expect(result.researchVerification).not.toHaveProperty('autoRepair')
+      return
+    }
+    if (automatic || mode === 'noGrant') {
+      expect(result.status).not.toBe('completed')
+      expect(result.artifacts ?? []).toEqual([])
+      expect(result).not.toHaveProperty('researchVerification')
+      return
+    }
     const db = new DatabaseSync(join(stateDir, 'orchestrator.sqlite'), { readOnly: true })
     try {
       const row = db.prepare('SELECT value FROM kv WHERE key=?').get('process-runtime:research-failures:' + result.assignmentId)
