@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,10 +11,16 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const cwd = mkdtempSync(join(tmpdir(), 'rsi-gate-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
+  mkdirSync(join(cwd, 'jarvis/operation-logs'), { recursive: true })
+  mkdirSync(join(cwd, 'jarvis/process-runtime'))
+  writeFileSync(join(cwd, 'jarvis/config.mjs'), '')
+  writeFileSync(join(cwd, 'jarvis/operation-logs/operation-logs.test.mjs'),
+    "import test from 'node:test'; test('log privacy', () => {})")
   copyFileSync('package.json', join(cwd, 'package.json'))
   copyFileSync('scripts/rsi-gate.mjs', join(cwd, 'scripts/rsi-gate.mjs'))
+  copyFileSync('scripts/rsi-observation.mjs', join(cwd, 'scripts/rsi-observation.mjs'))
   const required = ['package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native',
-    'gate.test', 'verify.test', 'metrics.test', 'instance.e2e']
+    'gate.test', 'verify.test', 'metrics.test', 'instance.e2e', 'observation.test']
   for (const name of required) {
     writeFileSync(join(cwd, 'scripts/rsi-' + name + '.mjs'), `
       import { writeFileSync, unlinkSync, appendFileSync } from 'node:fs'
@@ -34,6 +40,32 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const passed = run()
   assert.equal(passed.status, 0, passed.stdout + passed.stderr)
   assert.deepEqual(readFileSync(join(cwd, 'ran'), 'utf8').trim().split('\n').sort(), required.sort())
+  const ledger = join(cwd, '.artifacts/rsi-observations')
+  const reports = () => readdirSync(ledger).map(name => JSON.parse(readFileSync(join(ledger, name))))
+  assert.deepEqual(reports().map(report => report.scenario).sort(), ['metrics', 'operation-logs', 'worker'])
+  assert.ok(reports().every(report => report.status === 'clean' && report.selected === null))
+  const metrics = join(cwd, 'scripts/rsi-metrics.test.mjs')
+  const original = readFileSync(metrics)
+  writeFileSync(metrics, `
+    import test from 'node:test'
+    import assert from 'node:assert/strict'
+    test('unexpected cost', () => assert.equal(2, 1))
+  `)
+  const focused = spawnSync(process.execPath, ['scripts/rsi-observation.mjs', '--development'], {
+    cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, windowsHide: true, encoding: 'utf8', timeout: 10000,
+  })
+  assert.equal(focused.status, 1)
+  const focusedReports = JSON.parse(focused.stdout)
+  assert.deepEqual(focusedReports.map(report => report.scenario).sort(), ['metrics', 'operation-logs', 'worker'])
+  assert.equal(focusedReports.find(report => report.scenario === 'metrics').status, 'reproduced')
+  const existing = new Set(reports().map(report => report.id))
+  const failed = run()
+  assert.equal(failed.status, 1, failed.stdout + failed.stderr)
+  const fault = reports().find(report => !existing.has(report.id) && report.status === 'reproduced')
+  assert.equal(fault.source, 'development')
+  assert.equal(fault.selected.name, 'unexpected cost')
+  assert.equal(fault.attempts.length, 2)
+  writeFileSync(metrics, original)
   writeFileSync(join(cwd, 'scripts/rsi-research.native.mjs'), "import test from 'node:test'; test.skip('DSH missing', () => {})")
   const skipped = run()
   assert.equal(skipped.status, 1, skipped.stdout + skipped.stderr)
@@ -46,4 +78,6 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const missing = run()
   assert.equal(missing.status, 1, missing.stdout + missing.stderr)
   assert.match(missing.stdout + missing.stderr, /rsi-research.native.mjs/)
+  assert.equal(manifest.scripts['rsi:diagnose'], 'node scripts/rsi-observation.mjs')
+  assert.equal(manifest.scripts['test:rsi:observed'], 'node scripts/rsi-observation.mjs --development')
 })

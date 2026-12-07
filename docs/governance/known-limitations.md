@@ -20,3 +20,9 @@
 - 首次外部探针 p6 复制了带重放副本的候选目录，撤回纯发行包结论。p7 从原始归档独立安装，文件 147→142，见 instance-probe/README.md。与下列仓库测试的输入不同。
 - 仓库内 `scripts/rsi-instance.e2e.mjs` 另造一个误收文件，143→142。installed-live1.log 首次未识别实际用户消息，修正本机回显模型后，installed-live3.log 两项通过，installed-reject1.log 五项通过。真实 DSH 宿主加载旧版、候选版，再分别重启候选版或回退旧版。两组各保留三条测试对话，见 installed-summary.log 和 installation-review.md。独立核对覆盖归档、进程记录及 SQLite 历史。模型、授权和停启编排仍受控，未证明真实工单、持久在线、强停后自动恢复、自主触发或跨代提升。
 - 实例实验遇到停机或历史不明会停止并保留实验目录。恢复过程中再次中断、所有回执介质失效、身份认证和外部包安全均不在已验范围。生产实例及其凭据不参与测试。
+
+## 第六轮（2026-12-07）
+
+本机证据位于隔离仓库同级 round6。以 bound-dev-red.json、bound-scenario-red.json、green-*.json、verified.log 和 final-development.json 为准。旧版实现取自 a4812d0，叠加本轮测试和观测器。度量与日志各有四项失败，两次均复现。只替换两个实现文件，原用例全部通过。指定日志场景重复同一测试集，不重复计数。工单对照仅工作树换行符不同。旧版试跑记录未绑定测试清单，不能用作修复证明。
+
+研发入口观测依赖本地受信测试，无法发现没有断言覆盖的问题，也不证明运行身份和未见任务能力。观察到的测试名会保存在本地。日志脱敏仅覆盖已验证格式，不保证任意文本保密。页面测试 jarvis/operation-logs.test.mjs 等待“正在处理”超时，旧版同样 13/14，见 operation-logs-github-ui-head.log。该页面测试独立于归档套件。本轮未执行完整 pnpm check:rsi 或 pnpm check。

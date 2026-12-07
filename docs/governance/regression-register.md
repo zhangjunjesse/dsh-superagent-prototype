@@ -23,3 +23,9 @@
 ## 复盘第 19 项
 
 原先客户端等待写回结束才对源码另行打包。第五轮将重打包、文件与健康核对、子回执持久化放在写回提交之前。拒绝写入子回执时恢复旧清单和指针，提交后重启遇到损坏回执时保留事务并停止。测试见 `scripts/rsi-recovery.test.mjs`。复核器曾在删除事务标记后错误通过，现默认拒绝降级，见 `scripts/rsi-verify.test.mjs`。独立复审 20 项通过，六组变造均拒绝，详见 round5/rebuild-review.md。仅关闭隔离源码重验范围。
+
+## 第六轮回归
+
+- 观测器曾接受同名空测试、声明位置变化、漏项和只有错误码的异常。外部目录还可能在门禁拒绝前执行测试。现在先核对仓库根目录，复查绑定测试摘要、名称和行列。见 scripts/rsi-observation.test.mjs 和 scripts/rsi-gate.test.mjs。
+- 失败或中断的尝试曾使单任务总支出或耗时超过限额，比较仍输出差值。浮点容差还会放过微小超额。见 scripts/rsi-metrics.test.mjs 的限额、十进制、差值及 CLI 原文反例。
+- 操作日志曾把 GitHub CLI 环境变量值写进 SQLite。修复中发现空赋值会吞掉相邻键，限制换行又会漏掉多行值。见 jarvis/operation-logs/operation-logs.test.mjs 的归档、列表、详情、转义和跨行组合测试。仅验证合成输入和新写入的归档，未修改存量记录。

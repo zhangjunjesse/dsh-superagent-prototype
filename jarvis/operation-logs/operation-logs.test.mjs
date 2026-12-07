@@ -64,6 +64,109 @@ test('redacts common authentication headers, env secrets, tokens, embedded JSON/
   const stored=ui.logs.store.db.prepare('SELECT detail FROM entries').all().map(row=>row.detail).join();assert.equal(stored.includes('env-canary'),false);
 });
 
+test('GitHub CLI credentials are redacted in archived tool arguments and stdout while usage remains readable', async t => {
+  const names = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+  const env = Object.fromEntries(names.map((name, i) => [name, `synthetic-argument-${i}`]));
+  const stdout = names.map((name, i) => `tool stdout: ${name}=synthetic-output-${i}`).join('\n');
+  const counts = { maxTokens: 100, tokens: 23, usage: { inputTokens: 12 } };
+  const call = { turn: 1, step: 1, callId: 'github-cli', name: 'pwsh' };
+  const ui = await fixture(t, { events: [
+    event(0, 'tool/call', { ...call, arguments: JSON.stringify({ env, ...counts }) }),
+    event(1, 'tool/result', { turn: 1, step: 1, message: {
+      callId: call.callId, isError: false, content: [{ type: 'text', text: stdout }],
+    } }),
+  ] });
+  const items = await ui.list({});
+  const details = await Promise.all(items.map(item => ui.logs.detail(item.id)));
+  const archived = ui.logs.store.db.prepare('SELECT * FROM entries').all();
+  for (const [surface, rows] of Object.entries({ archived, items, details })) {
+    const leaked = JSON.stringify(rows).match(/synthetic-(?:argument|output)-\d+/g) ?? [];
+    assert.deepEqual([...new Set(leaked)].sort(), [], surface);
+  }
+  const args = details.find(row => row.event === 'tool/call').detail.sessionEvent.data.arguments;
+  const result = details.find(row => row.event === 'tool/result').detail.sessionEvent.data.message;
+  assert.deepEqual(JSON.parse(args), { env: Object.fromEntries(names.map(name => [name, '[REDACTED]'])), ...counts });
+  assert.equal(result.content[0].text, names.map(name => `tool stdout: ${name}=[REDACTED]`).join('\n'));
+});
+
+test('GitHub CLI credential assignments respect quoting and preserve unrelated diagnostics', () => {
+  const diagnostics = { GH_TOKEN_COUNT: 5, GITHUB_TOKENS: 8, GITHUB_ENTERPRISE_TOKEN_STATUS: 'absent', inputTokens: 12 };
+  assert.deepEqual(redact({ ...diagnostics, gh_token: 'synthetic-value' }), { ...diagnostics, gh_token: '[REDACTED]' });
+  assert.equal(redactText(`$env:GITHUB_TOKEN = "offline value"; echo GH_TOKEN_COUNT=5`),
+    '$env:GITHUB_TOKEN = [REDACTED]; echo GH_TOKEN_COUNT=5');
+  assert.equal(redactText("export GH_ENTERPRISE_TOKEN='offline; value' && gh status"),
+    'export GH_ENTERPRISE_TOKEN=[REDACTED] && gh status');
+  assert.equal(redactText('request {"GITHUB_ENTERPRISE_TOKEN":"offline value","tokens":8}'),
+    'request {"GITHUB_ENTERPRISE_TOKEN":[REDACTED],"tokens":8}');
+});
+
+test('archived GitHub CLI assignments keep line boundaries, escaped quotes and explicit environment paths distinct', async t => {
+  const text = [
+    'GH_TOKEN=',
+    'GITHUB_TOKEN = "synthetic-canary"',
+    'GH_TOKEN=',
+    'usage=50',
+    "$env:GH_TOKEN='prefix''synthetic-suffix'; echo done",
+    'env.GITHUB_TOKEN=synthetic-dotted',
+    'process.env.GH_ENTERPRISE_TOKEN="prefix`"synthetic-escaped"; keep=1',
+    'trace.env.GH_TOKEN=label env.GH_TOKEN_COUNT=7',
+  ].join('\n');
+  const ui = await fixture(t, { events: [
+    event(0, 'tool/result', { turn: 1, step: 1, message: {
+      callId: 'env-check', isError: false, content: [{ type: 'text', text }],
+    } }),
+  ] });
+  const [entry] = await ui.list({});
+  const archived = ui.logs.store.db.prepare('SELECT * FROM entries').all();
+  const leaked = JSON.stringify(archived).match(/synthetic-(canary|suffix|dotted|escaped)/g) ?? [];
+  assert.deepEqual([...new Set(leaked)].sort(), [], 'archived tool result');
+  const { detail } = await ui.logs.detail(entry.id);
+  assert.equal(detail.sessionEvent.data.message.content[0].text, [
+    'GH_TOKEN=',
+    'GITHUB_TOKEN = [REDACTED]',
+    'GH_TOKEN=',
+    'usage=50',
+    '$env:GH_TOKEN=[REDACTED]; echo done',
+    'env.GITHUB_TOKEN=[REDACTED]',
+    'process.env.GH_ENTERPRISE_TOKEN=[REDACTED]; keep=1',
+    'trace.env.GH_TOKEN=label env.GH_TOKEN_COUNT=7',
+  ].join('\n'));
+});
+
+test('multiline assignments redact values and escaped line continuations without hiding the next key', async t => {
+  const text = [
+    'password:\n  synthetic-pass',
+    'api_key=\r\n  "synthetic-value"',
+    'request {"token":\n "synthetic-secret","usage":1}',
+    'token\n : synthetic-value',
+    'token=\n\n  synthetic-pass',
+    'password:\n  "synthetic = value"',
+    'password="prefix`\nsynthetic-second"',
+    'GITHUB_TOKEN =\n"synthetic-token"',
+    'password=\nsynthetic-base64==',
+    'GH_TOKEN=\r\nGITHUB_TOKEN = synthetic-next',
+    'GH_TOKEN=\n$env:GITHUB_TOKEN = "synthetic-canary"',
+    'GH_TOKEN=\nGH_TOKEN_COUNT=5',
+    'GH_TOKEN=\ninputTokens=12',
+    'GH_TOKEN=\nexport GH_TOKEN = "synthetic-export"',
+  ].join('\n');
+  const ui = await fixture(t, { events: [
+    event(0, 'tool/result', { turn: 1, step: 1, message: {
+      callId: 'multiline', isError: false, content: [{ type: 'text', text }],
+    } }),
+  ] });
+  const [entry] = await ui.list({});
+  const archived = ui.logs.store.db.prepare('SELECT * FROM entries').all();
+  assert.doesNotMatch(JSON.stringify(archived), /synthetic/i);
+  const result = (await ui.logs.detail(entry.id)).detail.sessionEvent.data.message.content[0].text;
+  assert.ok(result.includes('GH_TOKEN=\r\nGITHUB_TOKEN = [REDACTED]'));
+  assert.ok(result.includes('GH_TOKEN=\n$env:GITHUB_TOKEN = [REDACTED]'));
+  assert.ok(result.includes('GH_TOKEN=\nGH_TOKEN_COUNT=5'));
+  assert.ok(result.includes('GH_TOKEN=\ninputTokens=12'));
+  assert.ok(result.includes('GH_TOKEN=\nexport GH_TOKEN = [REDACTED]'));
+  assert.ok(result.includes('"usage":1'));
+});
+
 test('only captures known Sessions, preserves actual DSH event shape and pairs model/tool errors',async t=>{
   const events=[event(0,'turn/start',{turn:1}),event(1,'user/message',{turn:1,step:1,id:'input-a',source:{kind:'user',rpcId:'request-a'},content:[{type:'text',text:'synthetic input'}]}),
     event(2,'request/header',{header:{config:{provider:'fixture',model:'model-a',maxTokens:80}},reason:'initial'}),event(3,'tool/call',{turn:1,step:1,callId:'call-a',name:'read',arguments:'{"file_path":"fixture.txt"}'}),
