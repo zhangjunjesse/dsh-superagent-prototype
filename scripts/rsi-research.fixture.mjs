@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 
 const file = 'rsi-package.json'
 const scope = '核对实包误收的嵌套测试，仅交付 rsi-package.json 排除规则变更建议'
@@ -16,7 +16,7 @@ function* emit(text, args) {
   yield { type: 'finish', reason: { kind: args ? 'tool-calls' : 'stop' } }
 }
 
-function proposal(source, request, overbroad) {
+export function controlledProposal(source, request, overbroad) {
   assert.equal(source, request.text)
   const { id, leaks, files } = JSON.parse(source.trimEnd().split('\n').at(-1))
   assert.equal(id, request.id)
@@ -26,7 +26,7 @@ function proposal(source, request, overbroad) {
   const from = files.find(rule => rule === '!jarvis/dsh/*.test.mjs')
   assert.ok(from)
   const to = overbroad ? '!jarvis/dsh/**' : from.replace('/*.test.mjs', '/**/*.test.mjs')
-  return JSON.stringify({ id, replacements: [{ from, to }] })
+  return JSON.stringify({ id, replacements: [{ from, to }] }) + '\n'
 }
 
 function latestCard(messages) {
@@ -38,7 +38,7 @@ function latestCard(messages) {
   }
 }
 
-export function installResponder(f, manager, request, overbroad) {
+export function installResponder(f, manager, request, propose) {
   const stages = new Map()
   const routed = new Set()
   const summary = '已复读核对 ' + file + '，观测编号 ' + request.id
@@ -80,7 +80,11 @@ export function installResponder(f, manager, request, overbroad) {
         const review = assignment.resultReviews.find(r => r.id === card.review_id)
         assert.equal(review.evidenceRef, card.evidence_ref)
         assert.ok(review.summary.includes(request.id))
-        assert.equal(verified, proposal(request.text, request, overbroad))
+        assert.ok(verified, 'Development must read back the delivered proposal')
+        const evidence = JSON.parse(review.summary.trimEnd().split('\n').at(-1))
+        assert.equal(evidence.evidence_ref, review.evidenceRef)
+        assert.equal(evidence.artifacts.length, 1)
+        assert.equal(evidence.artifacts[0].version.sha256, createHash('sha256').update(verified).digest('hex'))
         return yield* emit('orchestrator_result_review', {
           ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
           decision: { kind: 'accept', summary },
@@ -103,13 +107,14 @@ export function installResponder(f, manager, request, overbroad) {
     if (step === 1) {
       const source = JSON.parse(textOf(last))
       assert.equal(source.resource, delegation.original_source.read)
-      state.content = proposal(source.text, request, overbroad)
+      assert.equal(source.text, request.text)
+      state.content = propose(source.text)
       return yield* read(delegation.assignment.read)
     }
-    if (step === 2) return yield* emit('write', { file_path: file, content: state.content + '\n' })
+    if (step === 2) return yield* emit('write', { file_path: file, content: state.content })
     if (step === 3) return yield* emit('read', { file_path: file })
     if (step === 4) {
-      assert.ok(textOf(last).includes(state.content), 'Native read did not return the written proposal')
+      assert.ok(state.content.split(/\r?\n/).every(line => textOf(last).includes(line)), 'Native read did not return the written proposal')
       verified = state.content
       return yield* emit('orchestrator_report', { state: 'ready', summary, artifacts: [{ path: file, title: '实包排除规则变更' }] })
     }
