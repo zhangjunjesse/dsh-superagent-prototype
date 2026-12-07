@@ -102,6 +102,12 @@ export class OrganizationGateway {
       row.session_id === origin.sessionId && row.generation === origin.generation &&
       this.operationOwner(row.message_id) === 'root' && this.work(workRef)?.owner === 'root';
   }
+  pendingResearchDispatch(issue, origin) {
+    const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);
+    return !!row && !row.work_ref && row.message_id === origin.userMessageId &&
+      row.conversation_id === origin.conversationId && row.session_id === origin.sessionId &&
+      row.generation === origin.generation && this.operationOwner(row.message_id) === 'root';
+  }
   researchSource(source) {
     const origin = source?.origin;
     const row = !this.closed && origin && this.db.prepare(`SELECT r.*, s.authorization, s.snapshot FROM research_requests r

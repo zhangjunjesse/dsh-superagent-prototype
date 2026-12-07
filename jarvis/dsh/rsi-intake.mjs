@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { observationInputs, scenarios, sha } from './rsi-evidence.mjs'
+import { developmentHead, observationInputs, scenarios, sha } from './rsi-evidence.mjs'
 
 export const observationPrefix = '[RSI-RESEARCH/'
 export const researchSummary = '研发部门调查已复现的测试失败并交付修复与验证证据'
@@ -34,15 +34,52 @@ export function prepareResearch(root, id, withSource = false, autoRepair = false
   return { request: researchRequest(inputs, autoRepair ? 'repair' : 'current'), snapshot: inputs.snapshot }
 }
 
-function researchInputs(root, id, withSource) {
-  assert.equal(typeof withSource, 'boolean')
+function observationRecord(root, id) {
   assert.ok(typeof id === 'string' && hash.test(id), 'Invalid observation ID')
   assert.equal(realpathSync(root), resolve(root), 'Expected a local workspace')
   const path = join(root, '.artifacts/rsi-observations', id + '.json')
   const stat = lstatSync(path)
-  assert.ok(stat.isFile() && stat.size <= 1024 * 1024 && realpathSync(path) === path)
+  assert.ok(stat.isFile() && stat.nlink === 1 && stat.size <= 1024 * 1024 && realpathSync(path) === path)
   const { id: recorded, ...record } = JSON.parse(readFileSync(path, 'utf8'))
   assert.ok(recorded === id && sha(JSON.stringify(record)) === id, 'Observation changed')
+  return record
+}
+
+// Resolve only the observer's current token for each reviewed scenario. A missing,
+// unfinished or corrupted receipt suppresses that scenario, never revives an old one.
+function currentDevelopment(root, scenario) {
+  const { run, id } = developmentHead(root, scenario)
+  const record = observationRecord(root, id)
+  assert.ok(record.run === run && record.source === 'development' && record.scenario === scenario)
+  assert.equal(record.status, 'reproduced')
+  return id
+}
+
+export async function developmentSuggestions(root) {
+  const suggestions = []
+  for (const scenario of scenarios.keys()) {
+    try {
+      const id = currentDevelopment(root, scenario)
+      const { request } = prepareResearch(root, id)
+      suggestions.push({ id, text: request.text })
+    } catch { /* No active, verifiable failure in this scenario. */ }
+  }
+  return suggestions
+}
+
+export function currentObservation(root, id, retry) {
+  try {
+    const record = observationRecord(root, id)
+    if (record.source !== 'development') return true
+    const latest = currentDevelopment(root, record.scenario)
+    if (latest === id) return true
+    return !!retry && prepareResearch(root, latest, retry.withSource, retry.autoRepair).request.issue === retry.issue
+  } catch { return false }
+}
+
+function researchInputs(root, id, withSource) {
+  assert.equal(typeof withSource, 'boolean')
+  const record = observationRecord(root, id)
   const { source, scenario, file, selected, attempts, target } = record
   assert.ok(['development', 'scenario'].includes(source) && scenarios.has(scenario) && scenarios.get(scenario) === file)
   assert.ok(record.status === 'reproduced' && Array.isArray(attempts) && attempts.length === 2)

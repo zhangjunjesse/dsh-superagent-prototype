@@ -96,6 +96,11 @@
   }
   const currentTaskRefs = () => [...new Set(turns.flatMap(turn => taskReferences(turn).map(ref => ref.workRef)))];
   function resetTaskContext(binding = null) {
+    if (taskBinding) {
+      discardSuggestion();
+      requests.replaceChildren();
+      suggestions.hidden = true;
+    }
     automaticReplyContext = null; cancelReplyContext = false; dismissedReplyContexts.clear();
     taskEpoch++; clearTimeout(taskTimer); taskTimer = null; taskRequest = null; taskRequestedRefs = '';
     taskBinding = binding; taskItems.clear(); taskErrors.clear(); taskDetails.clear(); taskDetailRequests.clear();
@@ -812,6 +817,7 @@
     instanceStartError.hidden = !startError;
   }
   function controls() {
+    syncSuggestions();
     byId('conversation-page').dataset.busy = String(busy);
     document.dispatchEvent(new Event('jarvis:activity'));
     send.disabled = busy || !canChat() || !input.value.trim();
@@ -827,6 +833,55 @@
   }
   const replyContext = document.createElement('div'); replyContext.className = 'reply-context'; replyContext.hidden = true;
   byId('composer').prepend(replyContext);
+  const suggestions = byId('rsi-suggestions');
+  const requests = byId('rsi-requests');
+  let suggestionRead = 0;
+  let gatewayConnected = jarvis.state.gateway;
+  let suggestedDraft = null;
+  function canRequestInvestigation() {
+    return gatewayConnected !== false && taskBinding?.status === 'ready' && !selection &&
+      (!automaticReplyContext || dismissedReplyContexts.has(automaticReplyContext.id));
+  }
+  function discardSuggestion() {
+    if (suggestedDraft && input.value === suggestedDraft) {
+      input.value = '';
+      draftRevision++; restoredDraftId = null; send.disabled = true; resizeInput();
+    }
+    suggestedDraft = null;
+  }
+  function syncSuggestions() {
+    const available = canRequestInvestigation();
+    if (!available) discardSuggestion();
+    suggestions.hidden = !available || busy || !canChat() || !!input.value || !suggestions.querySelector('button');
+    if (suggestions.hidden) suggestions.open = false;
+  }
+  async function readSuggestions() {
+    if (jarvis.state.runtime !== 'dsh' || !instance || !taskBinding) return;
+    const epoch = taskEpoch, read = ++suggestionRead;
+    let page;
+    try { page = await jarvis.api('/api/rsi/suggestions'); }
+    catch { return; } // Suggestions are optional and must never block chat.
+    if (epoch !== taskEpoch || read !== suggestionRead || !Array.isArray(page?.suggestions)) return;
+    requests.replaceChildren();
+    let retainDraft = false;
+    for (const item of page.suggestions) {
+      if (typeof item?.id !== 'string' || !/^[a-f0-9]{64}$/.test(item.id) || typeof item.text !== 'string' ||
+        !item.text.startsWith(`[RSI-RESEARCH/${item.id}]\n`) || item.text.slice(1).includes('[RSI-')) continue;
+      const fill = taskNode('button', '', '填入草稿');
+      if (suggestedDraft === item.text) retainDraft = true;
+      fill.type = 'button';
+      fill.addEventListener('click', () => {
+        if (!requests.contains(fill) || epoch !== taskEpoch || suggestions.hidden || input.value) return;
+        input.value = item.text;
+        suggestedDraft = item.text;
+        input.dispatchEvent(new Event('input'));
+        input.focus();
+      });
+      requests.append(taskNode('p', '', item.text), fill);
+    }
+    if (!retainDraft) discardSuggestion();
+    syncSuggestions();
+  }
   const notificationStatus = document.createElement('div'); notificationStatus.className = 'notification-status'; notificationStatus.hidden = true;
   notificationStatus.setAttribute('role', 'status');
   const notificationLabel = document.createElement('span'); notificationLabel.textContent = '有后台消息暂未送达。';
@@ -847,6 +902,7 @@
   function selectWork(ref) {
     selectionRevision++; restoredDraftId = null;
     selection = { selectedWorkRef: ref.workRef, ...(ref.questionId ? { selectedQuestionId: ref.questionId } : {}) };
+    syncSuggestions();
     const label = document.createElement('span'); label.textContent = `关于 ${ref.workRef}`;
     const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '×'; clear.setAttribute('aria-label','取消任务关联');
     clear.addEventListener('click', () => clearSelection({ dismiss: true }));
@@ -886,9 +942,11 @@
   function clearSelection({ dismiss = false } = {}) {
     if (dismiss) { cancelReplyContext = true; if (automaticReplyContext) dismissedReplyContexts.add(automaticReplyContext.id); }
     selectionRevision++; restoredDraftId = null; selection = null; replyContext.hidden = true; replyContext.replaceChildren();
+    syncSuggestions();
   }
   function syncReplyContext(context) {
     automaticReplyContext = context && typeof context.id === 'string' && typeof context.workRef === 'string' ? context : null;
+    syncSuggestions();
     if (selection) return;
     if (!automaticReplyContext || dismissedReplyContexts.has(automaticReplyContext.id)) {
       replyContext.hidden = true; replyContext.replaceChildren(); return;
@@ -960,6 +1018,7 @@
     chatRevision++;
     const availableBefore = canChat(), busyBefore = busy;
     const taskContextChanged = syncTaskContext(state);
+    if (typeof state.gateway === 'boolean') gatewayConnected = state.gateway;
     instance = state.instance || null;
     jarvis.state.instance = instance;
     stateSyncError = false;
@@ -1064,6 +1123,11 @@
     const previous = outbox.get(inputPayload.id);
     if (previous && previous.scope !== sendScope()) return;
     const payload = previous?.payload || { ...inputPayload, submissionId: crypto.randomUUID(), ...(sendBinding() ? { binding: sendBinding() } : {}) };
+    // A restored outbox entry can outlive the page that displayed the suggestion.
+    if (payload.text.startsWith('[RSI-RESEARCH/') && !canRequestInvestigation()) {
+      feedback.textContent = '请在任务交办可用时，退出任务回复后再发送调查请求。';
+      return;
+    }
     const originalText = input.value, originalSelection = selection, originalDraftRevision = draftRevision;
     const entry = { payload, scope: sendScope(), phase: 'sending' };
     outbox.set(payload.id, entry); saveOutbox();
@@ -1128,7 +1192,12 @@
   input.addEventListener('keydown', event => {
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); byId('composer').requestSubmit(); }
   });
-  input.addEventListener('input', () => { draftRevision++; restoredDraftId = null; send.disabled = busy || !canChat() || !input.value.trim(); resizeInput(); });
+  input.addEventListener('input', () => {
+    draftRevision++; restoredDraftId = null;
+    if (input.value !== suggestedDraft) suggestedDraft = null;
+    syncSuggestions();
+    send.disabled = busy || !canChat() || !input.value.trim(); resizeInput();
+  });
   window.addEventListener('resize', resizeInput);
   if (typeof ResizeObserver !== 'undefined') {
     let previousWidth;
@@ -1181,12 +1250,13 @@
   syncNotificationStatus(jarvis.state);
   syncReplyContext(jarvis.state.replyContext);
   controls(); render();
+  readSuggestions();
   if (busy || visiblePending().length) followActive(); else scheduleStatePoll();
   syncNotifications();
   document.addEventListener('jarvis:instance-updated', () => { if (instance) followActive(); });
   document.addEventListener('visibilitychange', () => {
     clearTimeout(pollTimer); clearTimeout(taskTimer); taskTimer = null;
-    if (document.visibilityState !== 'hidden') { syncNotifications(); if (instance || busy) followActive(); refreshTasks(); }
+    if (document.visibilityState !== 'hidden') { syncNotifications(); if (instance || busy) followActive(); refreshTasks(); readSuggestions(); }
   });
   window.addEventListener('hashchange', () => { clearTimeout(taskTimer); taskTimer = null; if (tasksVisible()) refreshTasks(); });
 })();

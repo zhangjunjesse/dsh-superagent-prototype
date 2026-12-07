@@ -59,3 +59,9 @@ scripts/rsi-intake.native.mjs 只按产品返回的建议替换。基底或目�
 基线 251ec7b 在恢复文件后结束原指派并创建第二个指派。现在首任独立上报请求和拒收记录一起保存，清理后仍能续做，登记回执与报告提交时一并消费请求。重启时重新核权，读取和登记都检查原文件身份。独立评审指出核权后和登记时换入同内容文件曾误报完成，两例均已复现并修复。
 
 构建后运行 node --test --test-name-pattern="native restart rechecks" scripts/rsi-intake.native.mjs，检查原调用断线、原指派唯一、交付复验。运行 pnpm exec vitest run tests/research-restart.spec.ts，覆盖清理前后中断、重复重启、撤权和文件替换。未验证整个宿主自动恢复。原始证据见隔离仓同级 round13。
+
+## 第十四轮开发建议、失效记录与丢回执
+
+基线 42aa09b 不展示开发失败，转绿后的旧消息和绑定任务问题的消息仍可能创建新单。早期扫描实现还会在新记录损坏时退回旧失败，接受改写来源后重算摘要的记录，阻止同一失败再现后的原消息对账。现在按开发运行标识查唯一回执，证据不确定时不推荐；同一问题仍有效且原消息有未确认的交办记录时允许延续原幂等身份。退出任务回复后才能发起调查。页面恢复可见时刷新，迟到响应不能重新展示已解决问题。
+
+回归入口为 scripts/rsi-intake.test.mjs、scripts/rsi-intake.native.mjs、jarvis/dsh/instance-lifecycle-api.test.mjs 和 jarvis/chat-send-ui.test.mjs。后两项新增至 scripts/rsi-gate.mjs，门禁自测验证两套均执行。隔离仓同级 round14 保存红绿日志和独立反例复验。

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { prepareResearch } from './rsi-intake.mjs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,6 +82,77 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
     replaceManager: async () => { await manager.close(); manager = createManager(); } };
 }
 
+function developmentFailure(workspace) {
+  for (const file of ['scripts/rsi-observation.mjs', 'jarvis/dsh/rsi-evidence.mjs']) {
+    mkdirSync(join(workspace, dirname(file)), { recursive: true });
+    copyFileSync(new URL('../../' + file, import.meta.url), join(workspace, file));
+  }
+  writeFileSync(join(workspace, 'scripts/rsi-metrics.test.mjs'), `
+    import assert from 'node:assert/strict';
+    import { appendFileSync } from 'node:fs';
+    import test from 'node:test';
+    appendFileSync('runs', 'x');
+    test('private test name', () => assert.equal(2, 1, 'private assertion'));
+  `);
+  writeFileSync(join(workspace, 'observe.mjs'), `
+    import { run } from 'node:test';
+    import { watchDevelopment } from './scripts/rsi-observation.mjs';
+    const files = ['scripts/rsi-metrics.test.mjs'];
+    const stream = run({ files });
+    const finish = watchDevelopment(stream, files);
+    for await (const event of stream) {}
+    console.log(JSON.stringify(await finish()));
+  `);
+  const result = spawnSync(process.execPath, ['observe.mjs'], {
+    cwd: workspace, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', windowsHide: true, timeout: 10000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  const [{ id, status }] = JSON.parse(result.stdout);
+  assert.equal(status, 'reproduced');
+  return id;
+}
+
+test('RSI suggestions expose only an authenticated, read-only investigation preview', async t => {
+  const f = await fixture(t);
+  const { config } = f.runtime;
+  const { workspace } = config;
+  f.runtime.gateway.connectOrganization(f.manager, join(workspace, 'organization-gateway.sqlite'));
+  await f.manager.start('root');
+  const path = '/rsi/suggestions';
+  const get = async url => {
+    const response = await f.request(url);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    return response.json();
+  };
+  const empty = { suggestions: [] };
+  assert.deepEqual(await get(path), empty);
+  const id = developmentFailure(workspace);
+  const { text } = prepareResearch(workspace, id, false, false).request;
+  assert.doesNotMatch(text, /private test name|private assertion|RSI-SOURCE|RSI-AUTO-REPAIR/);
+  const state = await get('/state');
+  for (let i = 0; i < 2; i++) assert.deepEqual(await get(path), { suggestions: [{ id, text }] });
+  assert.equal(readFileSync(join(workspace, 'runs'), 'utf8'), 'xx');
+  const after = await get('/state');
+  assert.deepEqual(after.binding, state.binding);
+  assert.deepEqual(after.turns, state.turns);
+  assert.deepEqual((await f.runtime.gateway.organization.query({ operation: 'search' })).items, []);
+  assert.equal(f.calls, 0);
+  assert.equal((await f.request(path, 'POST')).status, 405);
+  assert.equal((await f.request(path, 'GET', undefined, { 'sec-fetch-site': 'cross-site' })).status, 403);
+  config.systemManagement = false;
+  assert.deepEqual(await get(path), empty);
+  delete config.systemManagement;
+  delete config.workspace;
+  assert.deepEqual(await get(path + '?workspace=' + encodeURIComponent(workspace)), empty);
+  config.workspace = workspace;
+  const { revision } = await get('/tools');
+  const disabled = await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_submit', allowed: false });
+  assert.equal(disabled.status, 200);
+  assert.deepEqual(await get(path), empty);
+});
+
 test('daily HTTP admission follows the real instance lifecycle and preserves the original session across restart', { timeout: 15000 }, async t => {
   const f = await fixture(t), state = () => f.request('/state').then(response => response.json());
   const initial = await state();
@@ -138,6 +211,7 @@ test('DSH login protects directory queries and both views of the persisted reply
   assert.equal((await f.request('/chat', 'POST', { ...question, id: 'missing-csrf' }, { 'x-jarvis-csrf': '' })).status, 403);
 
   const protectedRoutes = [
+    ['/rsi/suggestions'],
     ['/chat', 'POST', { ...question, id: 'unauthenticated-directory' }], ['/state'], ['/notifications?cursor=0'],
     ['/notifications/retry', 'POST', {}], ['/stop', 'POST', { id: question.id }], ['/conversation', 'DELETE'],
   ];

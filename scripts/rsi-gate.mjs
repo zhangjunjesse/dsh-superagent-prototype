@@ -18,7 +18,8 @@ for (const name of readdirSync('scripts').sort()) {
   if (/^rsi-.*\.(test|native|e2e)\.mjs$/.test(name)) files.add(name)
 }
 const paths = Array.from(files, name => 'scripts/' + name)
-paths.push('jarvis/operation-logs/operation-logs.test.mjs')
+paths.push('jarvis/operation-logs/operation-logs.test.mjs', 'jarvis/chat-send-ui.test.mjs',
+  'jarvis/dsh/instance-lifecycle-api.test.mjs')
 const results = run({ files: paths, concurrency: 1 })
 const finish = watchDevelopment(results, paths)
 const missing = new Set(paths.map(file => resolve(file)))

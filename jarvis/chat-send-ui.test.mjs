@@ -45,6 +45,10 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
   if (storage) w.sessionStorage.setItem('jarvis.chat.outbox:' + w.location.pathname, storage);
   w.jarvis = { ready: Promise.resolve(), state: structuredClone(backend.state), url: path => (entryPoint === 'organization' ? '/jarvis' : '') + path,
     async api(path, method = 'GET', body) {
+      if (path === '/api/rsi/suggestions') {
+        (backend.reads ??= []).push(method);
+        return backend.readSuggestions?.() ?? { suggestions: [] };
+      }
       if (path === '/api/state') {
         if (backend.stateError) throw new Error('离线');
         return backend.readState ? backend.readState() : structuredClone(backend.state);
@@ -81,6 +85,155 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
   t.after(() => { w.close(); assert.deepEqual(errors, []); });
   return { w, d, backend, byId, input, enter, calls, button, status, poll, stored };
 }
+
+const observationId = 'a'.repeat(64);
+const suggestion = { id: observationId, text: `[RSI-RESEARCH/${observationId}]\n调查连续失败\n<img src=x onerror="alert(1)"> & 仅限隔离环境` };
+test('development suggestions are read once, previewed literally and sent only by the user in ordinary chat', async t => {
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }),
+    respond(payload) {
+      const turn = persisted(payload, { status: 'complete', assistant: '收到调查请求' });
+      backend.state.turns = [turn];
+      return new Response(JSON.stringify({ type: 'done', turn }) + '\n');
+    } };
+  const ui = await open(t, { backend });
+  await ui.poll();
+  assert.deepEqual(backend.reads, ['GET']);
+  const panel = ui.byId('rsi-suggestions');
+  assert.equal(panel.hidden, false);
+  panel.querySelector('summary').click();
+  assert.match(panel.textContent, /本人发送/);
+  assert.equal(panel.querySelector('p').textContent, suggestion.text);
+  assert.equal(panel.querySelector('img'), null);
+  assert.equal(ui.byId('input').value, '');
+  panel.querySelector('button').click();
+  assert.equal(ui.byId('input').value, suggestion.text);
+  assert.equal(ui.calls.length, 0);
+  ui.byId('send-message').click();
+  await until(() => ui.byId('thread').textContent.includes('收到调查请求'), 'chat response');
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.calls[0].text, suggestion.text);
+  assert.equal(ui.calls[0].selectedWorkRef, undefined);
+  assert.equal(ui.calls[0].selectedQuestionId, undefined);
+});
+
+test('development suggestions never replace drafts or answer tasks, including a question arriving after filling', async t => {
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }) };
+  backend.state.turns = [{ id: 'task-notice', source: 'gateway', role: 'assistant', status: 'complete', assistant: '任务进展',
+    workRefs: [{ workRef: 'JW-first' }] }];
+  const ui = await open(t, { backend });
+  const panel = ui.byId('rsi-suggestions'), fill = panel.querySelector('button');
+  ui.input(' 已写好的草稿 ');
+  fill.click();
+  assert.equal(ui.byId('input').value, ' 已写好的草稿 ');
+  ui.input('');
+  ui.d.querySelector('.work-reference').click();
+  fill.click();
+  assert.equal(ui.byId('input').value, '');
+  ui.d.querySelector('[aria-label="取消任务关联"]').click();
+  fill.click();
+  assert.equal(ui.byId('input').value, suggestion.text);
+  backend.state.replyContext = { id: 'late', workRef: 'JW-first', text: '确认吗？' };
+  await ui.poll();
+  ui.enter();
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.byId('input').value, '');
+  fill.click();
+  assert.equal(ui.byId('input').value, '');
+});
+
+test('development suggestions and unmodified drafts cannot cross a conversation change', async t => {
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }) };
+  const ui = await open(t, { backend });
+  const panel = ui.byId('rsi-suggestions'), oldButton = panel.querySelector('button');
+  oldButton.click();
+  backend.state.binding.generation++;
+  await ui.poll();
+  assert.equal(ui.byId('input').value, '');
+  oldButton.click();
+  assert.equal(ui.byId('input').value, '');
+  assert.equal(panel.hidden, true);
+  assert.equal(ui.calls.length, 0);
+});
+
+test('development suggestions arriving after a switch are ignored without blocking ordinary typing', async t => {
+  const late = deferred();
+  const backend = { state: stateFor(), readSuggestions: () => late.promise };
+  const ui = await open(t, { backend });
+  ui.input('继续写');
+  backend.state.binding.dshSessionId = 'new-session';
+  await ui.poll();
+  late.resolve({ suggestions: [suggestion] }); await delay(0);
+  assert.equal(ui.byId('input').value, '继续写');
+  ui.input('');
+  assert.equal(ui.byId('rsi-suggestions').hidden, true);
+  assert.equal(ui.calls.length, 0);
+});
+
+test('returning to chat retires a resolved suggestion and an older response cannot restore it', async t => {
+  const late = deferred();
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }) };
+  const ui = await open(t, { backend });
+  const panel = ui.byId('rsi-suggestions'), button = panel.querySelector('button');
+  button.click();
+  assert.equal(ui.byId('input').value, suggestion.text);
+  Object.defineProperty(ui.d, 'visibilityState', { value: 'visible' });
+  backend.readSuggestions = () => late.promise;
+  ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
+  backend.readSuggestions = () => ({ suggestions: [] });
+  ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
+  await delay(0);
+  late.resolve({ suggestions: [suggestion] }); await delay(0);
+  button.click();
+  assert.equal(ui.byId('input').value, '');
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.querySelector('button'), null);
+  assert.equal(ui.calls.length, 0);
+});
+
+test('development suggestions cannot be retried as a task answer or used with a disconnected gateway', async t => {
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [suggestion] }),
+    respond: async () => new Response(JSON.stringify({ error: '尚未受理' }), { status: 400 }) };
+  const ui = await open(t, { backend });
+  const panel = ui.byId('rsi-suggestions');
+  panel.querySelector('button').click(); ui.enter();
+  await until(() => ui.button('重试发送'), 'explicit retry');
+  backend.state.replyContext = { id: 'late', workRef: 'JW-first' };
+  await ui.poll();
+  ui.button('重试发送')?.click();
+  assert.equal(ui.calls.length, 1);
+  backend.state.replyContext = null; backend.state.gateway = false;
+  await ui.poll();
+  assert.equal(panel.hidden, true);
+  ui.button('重试发送')?.click();
+  assert.equal(ui.calls.length, 1);
+});
+
+test('development suggestions reject mismatched records and expanded permissions', async t => {
+  const backend = { state: stateFor(), readSuggestions: () => ({ suggestions: [
+    { ...suggestion, id: 'b'.repeat(64) },
+    { ...suggestion, text: '任意消息' },
+    ...['SOURCE', 'VERIFY', 'AUTO-REPAIR'].map(kind => ({ ...suggestion, text: suggestion.text + `\n[RSI-${kind}/extra]` })),
+    suggestion,
+  ] }) };
+  const ui = await open(t, { backend });
+  assert.equal(ui.byId('rsi-suggestions').querySelectorAll('button').length, 1);
+  assert.equal(ui.calls.length, 0);
+});
+
+test('development suggestions remain hidden on lookup failure and ordinary chat still works', async t => {
+  const backend = { state: stateFor(), readSuggestions() { throw new Error('offline'); },
+    respond(payload) {
+      const turn = persisted(payload, { status: 'complete', assistant: '日常回复' });
+      backend.state.turns = [turn];
+      return new Response(JSON.stringify({ type: 'done', turn }) + '\n');
+    } };
+  const ui = await open(t, { backend });
+  assert.equal(ui.byId('rsi-suggestions').hidden, true);
+  ui.input('普通消息'); ui.enter();
+  await until(() => ui.byId('thread').textContent.includes('日常回复'), 'ordinary reply');
+  assert.equal(ui.calls.length, 1);
+  assert.equal(ui.calls[0].text, '普通消息');
+});
 
 test('an automatically presented question is visible without turning a normal chat input into a forged task selection', async t => {
   const backend = { state: stateFor() }; backend.state.replyContext = { id: 'shown-question-context', workRef: 'JW-original', text: '请选择 A 或 B' };

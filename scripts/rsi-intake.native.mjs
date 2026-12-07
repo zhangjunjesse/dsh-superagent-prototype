@@ -198,10 +198,32 @@ function routeAndRead(f, sources, delivery) {
   })
 }
 
-test('authorized metrics failure reaches native development once with the original request', { timeout: 32000 }, async t => {
+for (const source of ['scenario', 'development']) test(source + ': authorized metrics failure reaches native development once with the original request', { timeout: 32000 }, async t => {
   assert.ok(available, 'Set JARVIS_DSH_PACKAGE to the installed DSH package')
   const observation = observe(t)
-  const { intakeObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const { intakeObservation, developmentSuggestions } = await import('../jarvis/dsh/rsi-intake.mjs')
+  if (source === 'development') {
+    const { root } = observation
+    assert.deepEqual(await developmentSuggestions(root), [])
+    writeFileSync(join(root, 'observe.mjs'), `
+      import { run } from 'node:test'
+      import { watchDevelopment } from './scripts/rsi-observation.mjs'
+      const files = ['scripts/rsi-metrics.test.mjs']
+      const stream = run({ files })
+      const finish = watchDevelopment(stream, files)
+      for await (const event of stream) {}
+      await finish()
+    `)
+    const result = spawnSync(process.execPath, ['observe.mjs'], {
+      cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const suggestions = await developmentSuggestions(root)
+    assert.equal(suggestions.length, 1)
+    assert.notEqual(suggestions[0].id, observation.id)
+    observation.id = suggestions[0].id
+    assert.equal((await intakeObservation(observation)).request.text, suggestions[0].text)
+  }
   const preview = await intakeObservation(observation)
   assert.equal(preview.status, 'awaiting-authorization')
   const { request } = preview

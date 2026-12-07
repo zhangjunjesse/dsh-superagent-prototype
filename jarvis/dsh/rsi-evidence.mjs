@@ -11,6 +11,22 @@ export const scenarios = new Map([
 ])
 export const sha = data => createHash('sha256').update(data).digest('hex')
 
+// A run owns its receipt. Finishing an older run cannot publish over a newer one.
+export function developmentHead(root, scenario) {
+  assert.ok(scenarios.has(scenario))
+  function read(name) {
+    const path = resolve(root, '.artifacts/rsi-development', name)
+    const stat = lstatSync(path)
+    assert.ok(stat.isFile() && stat.nlink === 1 && stat.size <= 128 && realpathSync(path) === path)
+    return readFileSync(path, 'utf8')
+  }
+  const run = read(scenario + '.current')
+  assert.match(run, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  const id = read(run + '.receipt')
+  assert.match(id, /^[0-9a-f]{64}$/)
+  return { run, id }
+}
+
 export function observationInputs(root, scenario, capture) {
   const file = scenarios.get(scenario)
   assert.ok(file, 'Unknown observation scenario')

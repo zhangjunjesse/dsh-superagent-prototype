@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { run } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
-import { observationInputs, scenarios, sha } from '../jarvis/dsh/rsi-evidence.mjs'
+import { developmentHead, observationInputs, scenarios, sha } from '../jarvis/dsh/rsi-evidence.mjs'
 
 const ledger = resolve('.artifacts/rsi-observations')
 const checkout = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -86,7 +86,18 @@ function directory() {
   }
 }
 
-async function assess(scenario, source, first, prior) {
+function beginDevelopment(scenario) {
+  directory()
+  const root = resolve('.artifacts/rsi-development')
+  mkdirSync(root, { recursive: true })
+  assert.ok(lstatSync(root).isDirectory() && realpathSync(root) === root)
+  const run = randomUUID(), temp = join(root, run + '.tmp')
+  writeFileSync(temp, run, { flag: 'wx', flush: true })
+  renameSync(temp, join(root, scenario + '.current'))
+  return run
+}
+
+async function assess(scenario, source, first, prior, developmentRun) {
   const attempts = first ? [first] : []
   if (first?.complete && first.counts.failed) attempts.push(await execute(scenario))
   const target = prior?.target ?? prior?.selected
@@ -94,7 +105,7 @@ async function assess(scenario, source, first, prior) {
   const { status, selected } = first && isDeepStrictEqual(inventoryOf(first), inventory)
     ? decision(attempts, target) : { status: 'inconclusive', selected: null }
   const file = scenarios.get(scenario)
-  const record = { run: randomUUID(), source, scenario, file, previous: prior?.id, target, status, attempts,
+  const record = { run: developmentRun ?? randomUUID(), source, scenario, file, previous: prior?.id, target, status, attempts,
     inventory, testHash: prior ? prior.testHash : first.testHash,
     unavailable: first ? undefined : 'Original test source missing or changed',
     selected: selected && { file, name: selected.name, line: selected.line, signature: selected.signature,
@@ -102,15 +113,20 @@ async function assess(scenario, source, first, prior) {
   const id = sha(JSON.stringify(record))
   directory()
   writeFileSync(join(ledger, id + '.json'), JSON.stringify({ id, ...record }), { flag: 'wx', flush: true })
+  if (developmentRun) {
+    const root = resolve('.artifacts/rsi-development')
+    assert.ok(lstatSync(root).isDirectory() && realpathSync(root) === root)
+    writeFileSync(join(root, developmentRun + '.receipt'), id, { flag: 'wx', flush: true })
+  }
   return { id, ...record }
 }
 
 export function watchDevelopment(stream, files) {
   const tracked = [...scenarios].filter(([, file]) => files.includes(file))
-    .map(([scenario]) => [scenario, collect(stream, scenario)])
+    .map(([scenario]) => [scenario, collect(stream, scenario), beginDevelopment(scenario)])
   return async () => {
     const reports = []
-    for (const [scenario, finish] of tracked) reports.push(await assess(scenario, 'development', finish()))
+    for (const [scenario, finish, run] of tracked) reports.push(await assess(scenario, 'development', finish(), undefined, run))
     return reports
   }
 }
@@ -129,9 +145,16 @@ export async function recheck(id) {
   const { id: recorded, ...record } = JSON.parse(readFileSync(path, 'utf8'))
   assert.ok(recorded === id && sha(JSON.stringify(record)) === id, 'Observation changed')
   assert.ok(scenarios.has(record.scenario) && scenarios.get(record.scenario) === record.file)
+  let developmentRun
+  if (record.source === 'development') {
+    // Rechecking historical evidence must not install it as the current run.
+    let head
+    try { head = developmentHead(checkout, record.scenario) } catch {}
+    if (head?.id === id && head.run === record.run) developmentRun = beginDevelopment(record.scenario)
+  }
   const first = existsSync(record.file) && inputs(record.scenario).testHash === record.testHash
     ? await execute(record.scenario) : undefined
-  return assess(record.scenario, record.source, first, { id, ...record })
+  return assess(record.scenario, record.source, first, { id, ...record }, developmentRun)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

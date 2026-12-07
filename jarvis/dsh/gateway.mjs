@@ -2,7 +2,7 @@ import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
 import { OrganizationGateway } from './organization-gateway.mjs';
-import { observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
+import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
@@ -485,21 +485,26 @@ export class JarvisGateway {
     if (origin.text?.includes(observationPrefix) || autoRepair) {
       const denied = { status: 'denied', reason: '观测交办需要当前工作区的有效记录、完整授权原文和固定的研发范围。' };
       const match = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(origin.text);
+      if (!match) return denied;
       this.runtime.assertLease(lease);
       const current = this.origin(agent);
       if (!this.runtime.allowed('jarvis_work_submit') || this.runtime.active !== active ||
         current?.userMessageId !== origin.userMessageId || current.text !== origin.text ||
         current.generation !== origin.generation || current.sessionId !== origin.sessionId ||
         current.conversationId !== origin.conversationId || current.selectedWorkRef || current.selectedQuestionId ||
-        !match || service !== this.organization || origin.selectedWorkRef || origin.selectedQuestionId ||
+        service !== this.organization || origin.selectedWorkRef || origin.selectedQuestionId ||
+        this.runtime.store.turn(origin.userMessageId)?.replyContext ||
         args?.operation !== 'new' || args.request?.quote !== origin.text || args.request.summary !== researchSummary ||
         Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
         Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
       try {
-        const prepared = prepareResearch(this.runtime.config.workspace, match[1],
-          origin.text.includes('[RSI-SOURCE/'), autoRepair);
+        const withSource = origin.text.includes('[RSI-SOURCE/');
+        const prepared = prepareResearch(this.runtime.config.workspace, match[1], withSource, autoRepair);
         const { request } = prepared;
         if (origin.text !== request.text) return denied;
+        const retry = service.pendingResearchDispatch(request.issue, origin)
+          ? { issue: request.issue, withSource, autoRepair } : undefined;
+        if (!currentObservation(this.runtime.config.workspace, match[1], retry)) return denied;
         snapshot = prepared.snapshot;
         issue = request.issue;
         input = { operation: 'new', request: { quote: request.text, summary: request.summary } };

@@ -31,6 +31,11 @@
           <div class="chat-feedback" id="chat-feedback" role="status"></div>
           <div class="chat-confirm" id="chat-confirm" hidden><span>清空后无法恢复此对话。</span><button class="action secondary" id="clear-cancel" type="button">取消</button><button class="action" id="clear-confirm" type="button">清空对话</button></div>
           <form class="composer" id="composer">
+            <details id="rsi-suggestions" hidden>
+              <summary>开发测试连续失败 · 查看调查建议</summary>
+              <small>请核对授权原文。填入草稿后，仍需本人发送才会发起请求。</small>
+                <div id="rsi-requests"></div>
+            </details>
             <label class="sr-only" for="input" id="composer-label">给贾维斯发消息</label>
             <div class="composer-box">
               <textarea id="input" rows="1" placeholder="给贾维斯发消息"></textarea>

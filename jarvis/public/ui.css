@@ -440,6 +440,10 @@ svg { display:block; }
 .task-artifact .work-reference { margin:0; text-decoration:none; }
 .reply-context { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 14px; font-size:13px; color:#52637a; }
 .reply-context[hidden] { display:none; }
+#rsi-suggestions { margin:0 0 10px; padding:8px 14px; max-height:28dvh; overflow:auto; font-size:14px; line-height:1.6; color:#425572; background:#f4f7fc; border-radius:12px; }
+#rsi-suggestions summary { cursor:pointer; font-weight:600; }
+#rsi-suggestions p { white-space:pre-wrap; overflow-wrap:anywhere; margin:10px 0 6px; }
+#rsi-suggestions button { border:1px solid #ccd8ea; background:white; color:inherit; border-radius:8px; padding:5px 12px; cursor:pointer; }
 .reply-context button { border:0; background:transparent; color:inherit; font-size:20px; cursor:pointer; }
 .notification-status { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; max-width:840px; margin:0 auto; padding:8px 24px; color:var(--amber); font-size:14px; }
 .notification-status[hidden] { display:none; }

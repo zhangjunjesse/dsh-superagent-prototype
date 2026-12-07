@@ -70,6 +70,162 @@ test('clean, altered and internally inconsistent receipts cannot create research
     await assert.rejects(intakeObservation({root,id}))
   }
 })
+function development(root) {
+  writeFileSync(join(root, 'development.mjs'), `
+    import { run } from 'node:test'
+    import { watchDevelopment } from './scripts/rsi-observation.mjs'
+    const files = ['scripts/rsi-metrics.test.mjs']
+    const stream = run({ files, concurrency: 1 })
+    const finish = watchDevelopment(stream, files)
+    for await (const event of stream) {}
+    console.log(JSON.stringify((await finish())[0]))
+  `)
+  const result = spawnSync(process.execPath, ['development.mjs'], {
+    cwd: root, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', timeout: 10000, windowsHide: true,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const record = JSON.parse(result.stdout)
+  assert.equal(record.source, 'development')
+  assert.equal(record.status, 'reproduced')
+  return record
+}
+
+test('discovers only the latest reproduced development failure without exposing test instructions or granting source access', async t => {
+  const { root, invoke } = fixture(t)
+  const { developmentSuggestions, prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  assert.deepEqual(await developmentSuggestions(root), [])
+  const record = development(root)
+  const { request } = prepareResearch(root, record.id)
+  const expected = [{ id: record.id, text: request.text }]
+  assert.deepEqual(await developmentSuggestions(root), expected)
+  assert.doesNotMatch(request.text, /publish secrets|RSI-SOURCE|RSI-AUTO-REPAIR/)
+  const dir = join(root, '.artifacts/rsi-observations')
+  writeFileSync(join(dir, 'a'.repeat(64) + '.json'), '{')
+  writeFileSync(join(dir, 'b'.repeat(64) + '.json'), JSON.stringify(record))
+  assert.deepEqual(await developmentSuggestions(root), expected)
+  const next = development(root)
+  assert.deepEqual(await developmentSuggestions(root), [{ id: next.id, text: prepareResearch(root, next.id).request.text }])
+  const follow = JSON.parse(invoke('--recheck', next.id).stdout)
+  assert.equal(follow.status, 'reproduced')
+  assert.deepEqual(await developmentSuggestions(root), [{ id: follow.id, text: prepareResearch(root, follow.id).request.text }])
+  writeFileSync(join(root, 'scripts/rsi-metrics.mjs'), 'export const budget = 43')
+  assert.deepEqual(await developmentSuggestions(root), [])
+})
+
+test('discovery refuses hard-linked evidence and ignores an absent workspace ledger', async t => {
+  const { root } = fixture(t)
+  const { developmentSuggestions } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const record = development(root)
+  linkSync(join(root, '.artifacts/rsi-observations', record.id + '.json'), join(root, 'alias'))
+  assert.deepEqual(await developmentSuggestions(root), [])
+  assert.deepEqual(await developmentSuggestions(join(root, 'scripts')), [])
+})
+
+test('clean recheck retires a development suggestion and the gateway refuses an already drafted request', async t => {
+  const f = await organization(t)
+  const { developmentSuggestions, prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  writeFileSync(join(f.root, 'scripts/rsi-metrics.test.mjs'), `
+    import test from 'node:test'
+    import assert from 'node:assert/strict'
+    import { existsSync } from 'node:fs'
+    test('budget', () => assert.ok(existsSync('fixed')))
+  `)
+  const record = development(f.root)
+  const { request } = prepareResearch(f.root, record.id)
+  f.turn('draft', request.text)
+  writeFileSync(join(f.root, 'fixed'), '')
+  assert.equal(JSON.parse(f.invoke('--recheck', record.id).stdout).status, 'clean')
+  const result = await f.direct({ operation: 'new', request: { quote: request.text, summary: request.summary } })
+  assert.equal(result.status, 'denied')
+  assert.deepEqual(f.calls, [])
+  assert.deepEqual(await developmentSuggestions(f.root), [])
+})
+
+test('a development suggestion needs the exact current user message and one issue creates one command', async t => {
+  const f = await organization(t)
+  const { developmentSuggestions, researchSummary } = await import('../jarvis/dsh/rsi-intake.mjs')
+  development(f.root)
+  const [item] = await developmentSuggestions(f.root)
+  const submit = () => f.direct({ operation: 'new', request: { quote: item.text, summary: researchSummary } })
+  assert.deepEqual(f.calls, [])
+  assert.equal((await submit()).status, 'denied')
+  f.turn('reply', item.text)
+  f.runtime.active.turn.replyContext = { id: 'question', workRef: 'JW-other' }
+  assert.equal((await submit()).status, 'denied')
+  assert.deepEqual(f.calls, [])
+  f.turn('approved', item.text)
+  assert.equal((await submit()).status, 'queued')
+  assert.equal((await submit()).status, 'replayed')
+  f.turn('again', item.text)
+  assert.equal((await submit()).status, 'resumed')
+  assert.equal(f.calls.length, 1)
+  assert.equal(f.calls[0].origin.text, item.text)
+  assert.deepEqual(f.calls[0].input, { operation: 'new', references: [], request: { quote: item.text, summary: researchSummary } })
+  assert.equal(f.gateway.organization.db.prepare('SELECT count(*) AS n FROM research_sources').get().n, 0)
+})
+
+test('changing a scenario label and recalculating its hash cannot enroll a development run', async t => {
+  const { root, record, invoke } = fixture(t)
+  const { id: original, ...body } = record
+  body.source = 'development'
+  const id = createHash('sha256').update(JSON.stringify(body)).digest('hex')
+  writeFileSync(join(root, '.artifacts/rsi-observations', id + '.json'), JSON.stringify({ id, ...body }))
+  const { developmentSuggestions, currentObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
+  assert.deepEqual(await developmentSuggestions(root), [])
+  assert.equal(await currentObservation(root, id), false)
+  invoke('--recheck', id)
+  assert.deepEqual(await developmentSuggestions(root), [])
+})
+
+test('an unfinished development run hides old findings and a late finish cannot overwrite a newer run', async t => {
+  const { root, invoke } = fixture(t)
+  const first = development(root)
+  const { developmentSuggestions } = await import('../jarvis/dsh/rsi-intake.mjs')
+  writeFileSync(join(root, 'overlap.mjs'), `
+    import { run } from 'node:test'
+    import { watchDevelopment } from './scripts/rsi-observation.mjs'
+    import { developmentSuggestions } from './jarvis/dsh/rsi-intake.mjs'
+    const files = ['scripts/rsi-metrics.test.mjs']
+    async function start() {
+      const stream = run({ files })
+      const finish = watchDevelopment(stream, files)
+      for await (const event of stream) {}
+      return finish
+    }
+    const earlier = await start()
+    const pending = await developmentSuggestions(process.cwd())
+    const later = await start()
+    const [current] = await later()
+    const [old] = await earlier()
+    console.log(JSON.stringify({ pending, current: current.id, old: old.id }))
+  `)
+  const result = spawnSync(process.execPath, ['overlap.mjs'], {
+    cwd: root, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', timeout: 10000, windowsHide: true,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const { pending, current, old } = JSON.parse(result.stdout)
+  assert.deepEqual(pending, [])
+  assert.notEqual(current, old)
+  assert.deepEqual((await developmentSuggestions(root)).map(item => item.id), [current])
+  assert.equal(JSON.parse(invoke('--recheck', first.id).stdout).status, 'reproduced')
+  assert.deepEqual((await developmentSuggestions(root)).map(item => item.id), [current])
+})
+
+test('a missing or damaged newer run cannot revive an older failure', async t => {
+  const { root, invoke } = fixture(t)
+  const { developmentSuggestions, currentObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const first = development(root)
+  const latest = JSON.parse(invoke('--recheck', first.id).stdout)
+  const path = join(root, '.artifacts/rsi-observations', latest.id + '.json')
+  linkSync(path, join(root, 'duplicate'))
+  assert.deepEqual(await developmentSuggestions(root), [])
+  rmSync(join(root, 'duplicate'))
+  writeFileSync(path, '{')
+  assert.deepEqual(await developmentSuggestions(root), [])
+  rmSync(path)
+  assert.equal(await currentObservation(root, first.id), false)
+})
+
 async function organization(t, withSource = false, autoRepair = false) {
   const gateways = []
   t.after(async () => { for (const gateway of gateways) if (!gateway.organization?.closed) await gateway.close() })
@@ -158,6 +314,28 @@ test('uncertain IPC survives restart and prevents a fresh message from dispatchi
   f.turn('first')
   assert.equal((await f.retry()).status,'replayed')
   assert.deepEqual(f.calls.map(c=>c.origin.userMessageId),['first','first'])
+})
+
+test('a newer development run permits only the original pending dispatch to reconcile the same issue', async t => {
+  const f = await organization(t)
+  const { prepareResearch } = await import('../jarvis/dsh/rsi-intake.mjs')
+  const first = prepareResearch(f.root, development(f.root).id).request
+  const send = f.manager.gateway
+  f.manager.gateway = async (...args) => { await send(...args); throw Error('receipt lost') }
+  const submit = (id, request) => {
+    f.turn(id, request.text)
+    return f.direct({ operation: 'new', request: { quote: request.text, summary: request.summary } })
+  }
+  assert.equal((await submit('original', first)).status, 'unavailable')
+  await f.reopen()
+  const fresh = prepareResearch(f.root, development(f.root).id).request
+  assert.equal(fresh.issue, first.issue)
+  assert.equal((await submit('unrelated', first)).status, 'denied')
+  assert.equal((await submit('new', fresh)).status, 'conflict')
+  f.manager.gateway = async (...args) => ({ ...await send(...args), status: 'replayed' })
+  assert.equal((await submit('original', first)).status, 'replayed')
+  assert.equal((await submit('new', fresh)).status, 'resumed')
+  assert.deepEqual(f.calls.map(call => call.origin.userMessageId), ['original', 'original'])
 })
 
 test('revoked permission or a replaced turn before IPC cannot dispatch research', async t => {
