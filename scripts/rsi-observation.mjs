@@ -1,35 +1,19 @@
 import assert from 'node:assert/strict'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { run } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
-// Only reviewed local tests may be repeated. Never interpret a log, title or CLI argument as a command.
-const scenarios = new Map([
-  ['metrics', 'scripts/rsi-metrics.test.mjs'],
-  ['worker', 'scripts/rsi-worker.test.mjs'],
-  ['operation-logs', 'jarvis/operation-logs/operation-logs.test.mjs'],
-])
-const sha = data => createHash('sha256').update(data).digest('hex')
+import { observationInputs, scenarios, sha } from '../jarvis/dsh/rsi-evidence.mjs'
+
 const ledger = resolve('.artifacts/rsi-observations')
 const checkout = dirname(dirname(fileURLToPath(import.meta.url)))
 
 function inputs(scenario) {
   assert.equal(realpathSync('.'), checkout, 'Run the observer from its own checkout')
-  const file = scenarios.get(scenario)
-  assert.ok(file, 'Unknown observation scenario')
-  const dirs = scenario === 'operation-logs' ? ['jarvis/operation-logs', 'jarvis/process-runtime'] : ['scripts']
-  const paths = dirs.flatMap(dir => readdirSync(dir).filter(name => name.endsWith('.mjs')).map(name => dir + '/' + name))
-  if (scenario === 'operation-logs') paths.push('jarvis/config.mjs')
-  assert.ok(paths.includes(file), 'Scenario is not available in this checkout')
-  const files = paths.sort().map(path => {
-    assert.ok(lstatSync(path).isFile() && realpathSync(path) === resolve(path), 'Expected local source files')
-    return [path, sha(readFileSync(path))]
-  })
-  return { digest: sha(JSON.stringify([process.version, process.platform, files])),
-    testHash: files.find(([name]) => name === file)[1] }
+  return observationInputs(checkout, scenario)
 }
 
 function collect(stream, scenario, before = inputs(scenario)) {
@@ -152,7 +136,12 @@ export async function recheck(id) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [mode, value, ...extra] = process.argv.slice(2)
-  if (mode === '--development' && value === undefined) {
+  if (mode === '--request' && value && !extra.length) {
+    assert.equal(realpathSync('.'), checkout)
+    const { intakeObservation } = await import('../jarvis/dsh/rsi-intake.mjs')
+    const { request } = await intakeObservation({ root: checkout, id: value })
+    console.log(JSON.stringify(request))
+  } else if (mode === '--development' && value === undefined) {
     const files = [...scenarios.values()]
     for (const scenario of scenarios.keys()) inputs(scenario)
     const stream = run({ files, concurrency: 1, timeout: 30000 })

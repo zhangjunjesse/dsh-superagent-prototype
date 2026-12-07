@@ -53,6 +53,9 @@ export class OrganizationGateway {
     this.db = new DatabaseSync(dataFile);
     try { this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS operations (message_id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS research_requests (issue TEXT PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        command_id TEXT, work_ref TEXT, received_at TEXT);
       CREATE TABLE IF NOT EXISTS works (work_ref TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT NOT NULL,
         title TEXT NOT NULL, received_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, work_ref TEXT NOT NULL);
@@ -146,14 +149,14 @@ export class OrganizationGateway {
   operationOwner(messageId) {
     return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
   }
-  async submit(raw, origin) {
+  async submit(raw, origin, issue) {
     const id = origin?.userMessageId;
     if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
     this.submitting.add(id);
-    try { return await this.submitOnce(raw, origin); }
+    try { return await this.submitOnce(raw, origin, issue); }
     finally { this.submitting.delete(id); }
   }
-  async submitOnce(raw, origin) {
+  async submitOnce(raw, origin, issue) {
     const parsed = SubmitSchema.safeParse(raw);
     if (!parsed.success) return { status: 'needs_clarification', reason: '交办参数不完整或超出支持范围。' };
     const input = parsed.data, legacy = this.legacy();
@@ -163,6 +166,7 @@ export class OrganizationGateway {
     if (!origin.conversationId || typeof origin.text !== 'string' || !origin.text.includes(input.request.quote)) return { status: 'denied', reason: '要求必须引用当前真实用户消息中的原文。' };
     const prior = this.operationOwner(origin.userMessageId);
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
+    if (issue && (previousLegacy || (prior && prior !== 'root'))) return conflict();
     let owner;
     if (previousLegacy) owner = 'legacy';
     else if (input.operation === 'new') owner = 'root';
@@ -178,16 +182,41 @@ export class OrganizationGateway {
         if (legacy.backend.related(input.references).length) return { status: 'unsupported', reason: '该资料已关联到底座现有任务；不自动接管或另建重复任务。' };
       } catch { return { status: 'unavailable', reason: '既有任务的资料关联暂时无法核实，未提交新任务，请稍后重试。' }; }
     }
+    // Reserve before IPC. On a lost acknowledgement only the original command can reconcile it.
+    let reserved = false;
+    if (issue) {
+      const { userMessageId, conversationId, sessionId, generation } = origin;
+      reserved = this.db.prepare(`INSERT OR IGNORE INTO research_requests
+        (issue,message_id,conversation_id,session_id,generation) VALUES (?,?,?,?,?)`)
+        .run(issue, userMessageId, conversationId, sessionId, generation).changes === 1;
+      if (!reserved) {
+        const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);
+        if (!row || row.conversation_id !== conversationId || row.session_id !== sessionId || row.generation !== generation) return conflict();
+        if (row.work_ref) {
+          const work = this.work(row.work_ref);
+          if (work?.owner !== 'root' || work.conversation_id !== conversationId ||
+            this.operationOwner(row.message_id) !== 'root' || !row.command_id || !row.received_at) return conflict();
+          return { status: row.message_id === userMessageId ? 'replayed' : 'resumed',
+            commandId: row.command_id, workRef: row.work_ref, receivedAt: row.received_at };
+        }
+        if (row.message_id !== userMessageId) return conflict();
+      }
+    }
     // Commit the destination before IPC; an uncertain result can never be retried against another engine.
     this.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(origin.userMessageId, owner);
     this.rememberConversation(origin.conversationId);
-    const release = () => { if (!prior && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner); };
+    const release = () => {
+      if (!prior && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner);
+      if (reserved) this.db.prepare('DELETE FROM research_requests WHERE issue=? AND message_id=? AND work_ref IS NULL').run(issue, origin.userMessageId);
+    };
     if (owner !== 'legacy' && this.manager?.status && this.manager.status().instances.find(instance => instance.instanceId === owner)?.phase !== 'running') { release(); return unavailable(); }
     let result;
     try { result = owner === 'legacy' ? await legacy.submit(input, origin) : await this.call(owner, { operation: 'submit', input, origin }); }
     catch { return uncertain(); }
     if (owner !== 'legacy' && ['queued', 'replayed'].includes(result?.status)) {
       this.rememberWork(result.workRef, owner, origin.conversationId, this.work(result.workRef) ? '' : input.request.summary, result.receivedAt);
+      if (issue) this.db.prepare('UPDATE research_requests SET command_id=?,work_ref=?,received_at=? WHERE issue=? AND message_id=?')
+        .run(result.commandId, result.workRef, result.receivedAt, issue, origin.userMessageId);
     } else if (['needs_clarification', 'denied', 'unsupported', 'unavailable'].includes(result?.status)) release();
     return result;
   }

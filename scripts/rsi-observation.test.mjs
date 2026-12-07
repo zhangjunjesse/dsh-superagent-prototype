@@ -14,6 +14,8 @@ function fixture(t, body) {
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
   copyFileSync(cli, join(cwd, cli))
+  mkdirSync(join(cwd, 'jarvis/dsh'), { recursive: true })
+  copyFileSync('jarvis/dsh/rsi-evidence.mjs', join(cwd, 'jarvis/dsh/rsi-evidence.mjs'))
   writeFileSync(join(cwd, implementation), 'export const cost = 2')
   writeFileSync(join(cwd, file), `
     import test from 'node:test'

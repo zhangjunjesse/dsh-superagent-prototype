@@ -19,8 +19,10 @@ test('default check builds before serial npm package, worker, recovery and nativ
   copyFileSync('package.json', join(cwd, 'package.json'))
   copyFileSync('scripts/rsi-gate.mjs', join(cwd, 'scripts/rsi-gate.mjs'))
   copyFileSync('scripts/rsi-observation.mjs', join(cwd, 'scripts/rsi-observation.mjs'))
+  mkdirSync(join(cwd, 'jarvis/dsh'))
+  copyFileSync('jarvis/dsh/rsi-evidence.mjs', join(cwd, 'jarvis/dsh/rsi-evidence.mjs'))
   const required = ['package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native',
-    'gate.test', 'verify.test', 'metrics.test', 'instance.e2e', 'observation.test']
+    'gate.test', 'verify.test', 'metrics.test', 'instance.e2e', 'observation.test', 'intake.test', 'intake.native']
   for (const name of required) {
     writeFileSync(join(cwd, 'scripts/rsi-' + name + '.mjs'), `
       import { writeFileSync, unlinkSync, appendFileSync } from 'node:fs'
@@ -78,6 +80,15 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const missing = run()
   assert.equal(missing.status, 1, missing.stdout + missing.stderr)
   assert.match(missing.stdout + missing.stderr, /rsi-research.native.mjs/)
+  writeFileSync(join(cwd, 'scripts/rsi-research.native.mjs'), "import test from 'node:test'; test('restored', () => {})")
+  for (const suite of ['intake.test', 'intake.native']) {
+    rmSync(join(cwd, 'scripts/rsi-' + suite + '.mjs'))
+  }
+  const noIntake = run()
+  assert.equal(noIntake.status, 1)
+  for (const suite of ['intake.test', 'intake.native']) {
+    assert.ok((noIntake.stdout + noIntake.stderr).includes('No tests passed in ' + join(cwd, 'scripts/rsi-' + suite + '.mjs')))
+  }
   assert.equal(manifest.scripts['rsi:diagnose'], 'node scripts/rsi-observation.mjs')
   assert.equal(manifest.scripts['test:rsi:observed'], 'node scripts/rsi-observation.mjs --development')
 })

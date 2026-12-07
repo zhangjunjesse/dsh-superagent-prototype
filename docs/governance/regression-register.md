@@ -29,3 +29,7 @@
 - 观测器曾接受同名空测试、声明位置变化、漏项和只有错误码的异常。外部目录还可能在门禁拒绝前执行测试。现在先核对仓库根目录，复查绑定测试摘要、名称和行列。见 scripts/rsi-observation.test.mjs 和 scripts/rsi-gate.test.mjs。
 - 失败或中断的尝试曾使单任务总支出或耗时超过限额，比较仍输出差值。浮点容差还会放过微小超额。见 scripts/rsi-metrics.test.mjs 的限额、十进制、差值及 CLI 原文反例。
 - 操作日志曾把 GitHub CLI 环境变量值写进 SQLite。修复中发现空赋值会吞掉相邻键，限制换行又会漏掉多行值。见 jarvis/operation-logs/operation-logs.test.mjs 的归档、列表、详情、转义和跨行组合测试。仅验证合成输入和新写入的归档，未修改存量记录。
+
+## 第七轮交办防重与授权
+
+原通用入口可接收短引用，换轮重提会重复派单。现保留观测消息格式，提交前复核当前用户、租约、工具状态、组织及完整请求，并由网关重建参数。组织 SQLite 在 IPC 前绑定问题与原消息。确认丢失时新消息不得重发。独立评审发现异步期间撤权、替换参数及复制第一次执行冒充复现，已通过原反例复验。对应 scripts/rsi-intake.test.mjs、scripts/rsi-intake.native.mjs 和 round7/review.md。两套测试均在必需清单，移除任一项均失败。
