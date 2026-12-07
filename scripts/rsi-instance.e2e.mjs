@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { syncBuiltinESMExports } from 'node:module'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { promisify } from 'node:util'
 import { runPackageCycle } from './rsi-package.mjs'
 import { installTrial, switchTrial } from './rsi-instance.mjs'
+import * as instance from './rsi-instance.mjs'
 
 const read = file => readFileSync(file, 'utf8')
 const json = file => JSON.parse(read(file))
@@ -200,4 +203,153 @@ test('a rollback missing a confirmed candidate turn is never certified by the co
   assert.ok(result.recoveryError)
   assert.deepEqual(json(join(root, 'update.json')), result)
   assert.throws(() => switchTrial(root, () => assert.fail('unresolved installation must stop')), /EEXIST/)
+})
+
+const sha = content => createHash('sha256').update(content).digest('hex')
+let metricsRelease
+async function metricsTrial(t) {
+  assert.equal(typeof instance.launchTrialHost, 'function', 'The isolated CLI needs a callable host launcher')
+  if (!metricsRelease) {
+    const { prepareMetricsRelease } = await import('./rsi-metrics-release.mjs')
+    const path = 'scripts/rsi-metrics.mjs'
+    const fixed = read(path)
+    const alternate = fixed.replace('spent > units(maximum)', 'units(maximum) < spent')
+    const broken = alternate.replace('units(maximum) < spent', 'units(maximum) <= spent')
+    assert.notEqual(fixed, alternate)
+    const files = [[path, broken], ['scripts/rsi-metrics.test.mjs', read('scripts/rsi-metrics.test.mjs')]]
+      .map(([path, content]) => ({ path, content, sha256: sha(content) }))
+    metricsRelease = prepareMetricsRelease({
+      snapshot: { digest: sha(JSON.stringify(files.map(file => [file.path, file.sha256]))), files },
+      candidate: alternate, candidateDigest: sha(alternate), id: sha('installed-comparison-e2e'),
+      workRef: 'work-host-test', ticketId: 'ticket-host-test', assignmentId: 'assignment-host-test',
+    })
+  }
+  const root = installTrial(metricsRelease)
+  t.diagnostic(root)
+  const before = instance.launchTrialHost(root, 'before')
+  assert.equal(before.observation.response.status, 200)
+  assert.deepEqual(before.observation.response.body, { comparable: false, reasons: ['exceeded budgetUsd'], delta: null })
+  return { root, before }
+}
+
+test('installed metrics compare changes on the exact budget and survives restart; bad or stale baseline receipts block switching', async t => {
+  const { root, before } = await metricsTrial(t)
+  const path = join(root, 'before.json')
+  for (const [edit, reason] of [
+    [r => { r.observation.response.body = { passed: true } }, /observation/],
+    [r => { r.observation.request.before += ' ' }, /probe input/],
+    [r => { r.launchId = 'copied-receipt' }, /launch identity/],
+    [r => { r.turns.length = 0 }, /receipt changed/],
+    [r => { r.childPids = [] }, /receipt changed/],
+  ]) {
+    const bad = structuredClone(before)
+    edit(bad)
+    writeFileSync(path, JSON.stringify(bad))
+    assert.throws(() => switchTrial(root), reason)
+    assert.equal(json(join(root, 'active.json')), 'before')
+    assert.equal(existsSync(join(root, 'candidate.json')), false)
+  }
+  writeFileSync(path, JSON.stringify(before))
+  assert.throws(() => switchTrial(root, () => ({ passed: true })), /host launcher/)
+  assert.equal(switchTrial(root).status, 'candidate-verified')
+  const candidate = json(join(root, 'candidate.json'))
+  const restart = json(join(root, 'restart.json'))
+  for (const report of [candidate, restart]) {
+    assert.deepEqual(report.observation.request, before.observation.request)
+    assert.equal(report.observation.response.body.comparable, true)
+    assert.equal(report.observation.response.body.delta.totalCostUsd, 0)
+  }
+  assert.deepEqual(restart.observation.response, candidate.observation.response)
+  assert.deepEqual(restart.turns.slice(0, -1), candidate.turns)
+})
+
+test('a rejected installed metrics candidate restores the exact old API result and accumulated history', async t => {
+  const { root, before } = await metricsTrial(t)
+  const result = switchTrial(root, undefined, { afterVerify(phase) {
+    if (phase === 'candidate') throw Error('independent post-upgrade check rejected')
+  } })
+  assert.equal(result.status, 'rolled-back', result.error)
+  const candidate = json(join(root, 'candidate.json'))
+  const rollback = json(join(root, 'rollback.json'))
+  assert.deepEqual(candidate.observation.request, before.observation.request)
+  assert.equal(candidate.observation.response.body.comparable, true)
+  assert.deepEqual(rollback.observation.request, before.observation.request)
+  assert.deepEqual(rollback.observation.response, before.observation.response)
+  assert.deepEqual(rollback.turns.slice(0, -1), candidate.turns)
+})
+
+test('changing a stopped candidate receipt with the correct launch identity prevents rollback certification', async t => {
+  const { root } = await metricsTrial(t)
+  const result = switchTrial(root, undefined, { afterVerify(phase) {
+    if (phase !== 'candidate') return
+    const path = join(root, 'candidate.json')
+    const record = json(path)
+    record.turns.pop()
+    record.childPids = []
+    writeFileSync(path, JSON.stringify(record))
+    throw Error('post-upgrade rejection')
+  } })
+  assert.equal(result.status, 'recovery-required')
+  assert.match(result.recoveryError, /receipt changed/)
+  assert.equal(json(join(root, 'active.json')), 'candidate')
+  assert.equal(existsSync(join(root, 'rollback.json')), false)
+})
+test('a deliberate rollback of a verified release preserves its activation and all four same-session turns', async t => {
+  assert.equal(typeof instance.rollbackTrial, 'function', 'Missing deliberate rollback of a verified release')
+  const { root, before } = await metricsTrial(t)
+  const activation = switchTrial(root)
+  assert.equal(activation.status, 'candidate-verified')
+  const original = new Map(['before.json', 'candidate.json', 'restart.json', 'update.json',
+    'before.launch.json', 'candidate.launch.json', 'restart.launch.json'].map(file => [file, read(join(root, file))]))
+  const restart = json(join(root, 'restart.json'))
+  const concurrent = promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { existsSync, readFileSync } from 'node:fs'
+    import { join } from 'node:path'
+    import { setTimeout as sleep } from 'node:timers/promises'
+    import { rollbackTrial } from './scripts/rsi-instance.mjs'
+    const [root, stage] = process.argv.slice(1)
+    const receipt = join(root, 'rollback-operation.json')
+    while (!existsSync(receipt)) await sleep(20)
+    assert.equal(JSON.parse(readFileSync(receipt)).status, 'recovery-required')
+    assert.throws(() => rollbackTrial(root, JSON.parse(readFileSync(join(stage, 'result.json')))), { code: 'EEXIST' })
+  `, root, metricsRelease.dir], { timeout: 15000, windowsHide: true })
+  const result = instance.rollbackTrial(root, metricsRelease)
+  await concurrent
+  assert.equal(result.status, 'rolled-back', result.error)
+  assert.equal(result.transaction, metricsRelease.transaction.id)
+  assert.equal(result.installationId, before.installationId)
+  assert.deepEqual(json(join(root, 'rollback-operation.json')), result)
+  assert.equal(json(join(root, 'active.json')), 'before')
+  const rollback = json(join(root, 'rollback.json'))
+  assert.deepEqual(rollback.observation, before.observation)
+  assert.deepEqual(rollback.turns.slice(0, -1), restart.turns)
+  assert.equal(rollback.sessionId, before.sessionId)
+  assert.equal(rollback.turns.length, 4)
+  assert.equal(rollback.turns.at(-1).status, 'complete')
+  for (const [file, bytes] of original) assert.equal(read(join(root, file)), bytes)
+  assert.throws(() => instance.rollbackTrial(root, metricsRelease), /EEXIST/)
+  assert.deepEqual(json(join(root, 'rollback-operation.json')), result)
+})
+
+test('deliberate rollback refuses a different staged release and detects a changed restart without switching', async t => {
+  assert.equal(typeof instance.rollbackTrial, 'function', 'Missing deliberate rollback of a verified release')
+  const { root } = await metricsTrial(t)
+  const activation = switchTrial(root)
+  assert.equal(activation.status, 'candidate-verified')
+  const other = structuredClone(metricsRelease)
+  other.transaction.id = 'wrong-transaction'
+  assert.throws(() => instance.rollbackTrial(root, other))
+  assert.equal(existsSync(join(root, 'rollback-operation.json')), false)
+  const path = join(root, 'restart.json')
+  const report = json(path)
+  report.turns.shift()
+  writeFileSync(path, JSON.stringify(report))
+  const result = instance.rollbackTrial(root, metricsRelease)
+  assert.equal(result.status, 'recovery-required')
+  assert.match(result.error, /receipt changed/i)
+  assert.deepEqual(json(join(root, 'rollback-operation.json')), result)
+  assert.deepEqual(json(join(root, 'update.json')), activation)
+  assert.equal(json(join(root, 'active.json')), 'candidate')
+  assert.equal(existsSync(join(root, 'rollback.json')), false)
 })

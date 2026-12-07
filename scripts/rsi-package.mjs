@@ -24,14 +24,19 @@ function replace(path, data) {
   }
 }
 
-function pack(root, dir) {
+export function packArchive(root, dir) {
   mkdirSync(dir)
   const [archive] = JSON.parse(run(process.execPath, [
     process.env.npm_execpath, 'pack', '--json', '--offline', '--ignore-scripts',
     '--pack-destination', dir, '--cache', join(dir, 'cache'),
   ], root))
   assert.equal(archive.name, 'dsh-superagent')
-  const tarball = join(dir, archive.filename)
+  assert.equal(archive.filename, basename(archive.filename))
+  return join(dir, archive.filename)
+}
+
+function pack(root, dir) {
+  const tarball = packArchive(root, dir)
   run('tar', ['-xf', tarball], dir)
   return sha(readFileSync(tarball))
 }

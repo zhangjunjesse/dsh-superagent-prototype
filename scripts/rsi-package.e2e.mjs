@@ -14,6 +14,8 @@ const run = (cwd, ...args) => JSON.parse(execFileSync(process.execPath, args, {
 test('the shipped package excludes tests, repairs a deeper regression and recovers from a broken restart', async () => {
   const baseline = run(process.cwd(), 'scripts/rsi-package.mjs', '--check')
   assert.equal(baseline.status, 'unchanged')
+  assert.deepEqual(readFileSync(join(baseline.dir, 'before/package/scripts/rsi-metrics.mjs')),
+    readFileSync('scripts/rsi-metrics.mjs'), 'ship the same metrics CLI that the installed endpoint executes')
   const fixture = mkdtempSync(resolve('.artifacts', 'rsi-case-'))
   cpSync(join(baseline.dir, 'before', 'package'), fixture, { recursive: true })
   const manifest = join(fixture, 'package.json')

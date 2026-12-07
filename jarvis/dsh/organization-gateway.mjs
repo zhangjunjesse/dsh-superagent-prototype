@@ -95,12 +95,18 @@ export class OrganizationGateway {
       return this.researchSource(source);
     });
   }
-  matchesResearchWork(issue, workRef, origin, authorization) {
-    const row = this.db.prepare(`SELECT r.*, s.authorization FROM research_requests r
-      JOIN research_sources s ON r.issue=s.issue WHERE r.issue=? AND r.work_ref=?`).get(issue, workRef);
-    return !!row && row.authorization === authorization && row.conversation_id === origin.conversationId &&
-      row.session_id === origin.sessionId && row.generation === origin.generation &&
-      this.operationOwner(row.message_id) === 'root' && this.work(workRef)?.owner === 'root';
+  matchesResearchWork(issue, workRef, origin, authorization, releaseSnapshot) {
+    if (this.closed) return false;
+    // Historical queries may originate in a later turn. Release evidence must identify the original grant and all its source bytes.
+    const row = this.db.prepare(`SELECT r.message_id, s.snapshot FROM research_requests r
+      JOIN research_sources s ON s.issue=r.issue
+      JOIN operations o ON o.message_id=r.message_id AND o.owner='root'
+      JOIN works w ON w.work_ref=r.work_ref AND w.owner='root' AND w.conversation_id=r.conversation_id
+      WHERE r.issue=? AND r.work_ref=? AND s.authorization=? AND r.conversation_id=? AND r.session_id=? AND r.generation=?
+        AND r.command_id IS NOT NULL AND r.received_at IS NOT NULL`)
+      .get(issue, workRef, authorization, origin.conversationId, origin.sessionId, origin.generation);
+    return !!row && (releaseSnapshot === undefined ||
+      row.message_id === origin.userMessageId && row.snapshot === JSON.stringify(releaseSnapshot));
   }
   pendingResearchDispatch(issue, origin) {
     const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);

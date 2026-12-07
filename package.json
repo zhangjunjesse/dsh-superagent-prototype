@@ -47,6 +47,7 @@
     "scripts/rsi-package.mjs",
     "scripts/rsi-package-health.mjs",
     "scripts/rsi-research.mjs",
+    "scripts/rsi-metrics.mjs",
     "jarvis/DSH-INTEGRATION.md"
   ],
   "dsh": {
@@ -72,6 +73,7 @@
     "rsi:diagnose": "node scripts/rsi-observation.mjs",
     "test:rsi:observed": "node scripts/rsi-observation.mjs --development",
     "rsi:trial": "node scripts/rsi-trial.mjs",
+    "rsi:release": "node scripts/rsi-release-work.mjs",
     "rsi:verify": "node scripts/rsi-verify.mjs",
     "test:rsi": "node --test --test-concurrency=1 scripts/rsi-package.test.mjs scripts/rsi-worker.test.mjs scripts/rsi-package.e2e.mjs",
     "check:rsi": "npm run test:rsi:all",

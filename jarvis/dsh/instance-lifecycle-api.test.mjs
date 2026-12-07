@@ -13,7 +13,7 @@ import { ProcessManager } from '../process-runtime/manager.mjs';
 
 // Real HTTP, daily Store and process lifecycle; model/controller responses are controlled.
 // Actual installed DSH request/tool boundaries have separate native fixture coverage.
-async function fixture(t, { readOrganizationDirectory } = {}) {
+async function fixture(t, { readOrganizationDirectory, onUserMessage } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'jarvis-lifecycle-api-'));
   const agents = new Map(), events = new Map(), started = Promise.withResolvers();
   let calls = 0, held, agent, manager;
@@ -41,6 +41,7 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
         if (slow) held = Promise.withResolvers();
         agent.status = 'working';
         add('turn/start', { turn }); add('user/message', { turn, source: { kind: 'user', rpcId: requestId } });
+        await onUserMessage?.(agent, signal);
         let text = slow ? 'retained partial' : 'completed reply';
         if (readOrganizationDirectory) {
           const directory = await agent.ctx.tools.get('jarvis_organization_directory').execute({}, { agent, signal });
@@ -64,7 +65,7 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
     lifecycleParticipants: { root: runtime },
   });
   manager = createManager();
-  const system = { get: async () => ({ revision: 0, runtime: manager.status() }), action: async (id, action) => { await manager[action](id); return system.get(); } };
+  const system = { get manager() { return manager; }, get: async () => ({ revision: 0, runtime: manager.status() }), action: async (id, action) => { await manager[action](id); return system.get(); } };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'lifecycle-test', system }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); ctx.webServer.port = server.address().port;
   const origin = `http://127.0.0.1:${ctx.webServer.port}`;
@@ -81,6 +82,52 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
   return { request, ctx, started: started.promise, runtime, get manager() { return manager; }, get calls() { return calls; },
     replaceManager: async () => { await manager.close(); manager = createManager(); } };
 }
+
+test('RSI comparison authenticates before accepting ledger text and preserves exact decimal inputs', async t => {
+  const { request, runtime } = await fixture(t);
+  const ledger = (version, elapsedMs) => JSON.stringify({
+    version,
+    conditions: { permissions: 'read', environment: 'fixture', timing: 'full', success: 'verified',
+      guardrails: 'no regressions', retryPolicy: 'once', costBasis: 'all', timeLimitMs: 10, budgetUsd: 1, repeats: 1 },
+    tasks: [{ id: 'example', source: 'fixture', difficulty: 'known', kind: 'known',
+      attempts: [{ evidence: version, outcome: 'success', elapsedMs, costUsd: 1, human: [], script: [], regressions: 0 }] }],
+  });
+  const pair = { before: ledger('before', 10), after: ledger('after', 9) };
+  const ledgerFile = join(runtime.config.workspace, 'valid-after.json');
+  writeFileSync(ledgerFile, pair.after);
+  const post = (body, headers) => request('/rsi/compare', 'POST', body, headers);
+  assert.equal((await post(pair, { cookie: '' })).status, 401);
+  assert.equal((await post(pair, { 'x-jarvis-csrf': '' })).status, 403);
+  assert.equal((await post(pair, { origin: 'https://other.invalid' })).status, 403);
+  assert.equal((await request('/rsi/compare')).status, 405);
+  assert.equal((await post(pair, { 'content-type': 'text/plain' })).status, 415);
+  assert.equal((await post({ before: 'x'.repeat(100000), after: pair.after })).status, 413);
+
+  const response = await post(pair);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { comparable: true, reasons: [], delta: {
+    successRate: 0, solvedRate: 0, firstTryRate: 0, autonomousRate: 0, human: 0, script: 0,
+    regressions: 0, retries: 0, meanTaskMs: -1, totalCostUsd: 0,
+  } });
+  const over = await post({ ...pair, after: ledger('after', 11) });
+  assert.equal(over.status, 200);
+  assert.deepEqual(await over.json(), { comparable: false, reasons: ['exceeded timeLimitMs'], delta: null });
+  for (const body of [
+    { ...pair, after: pair.after.replace('"costUsd":1', '"costUsd":1.00000000000000000001') },
+    { ...pair, before: pair.before.replace('"elapsedMs":10', '"elapsedMs":1e-5000') },
+    { ...pair, after: ledgerFile },
+    { ...pair, before: null }, { ...pair, before: JSON.parse(pair.before) }, { ...pair, command: 'unused' },
+  ]) assert.equal((await post(body)).status, 400);
+});
+
+test('RSI release binding authenticates before reading a user turn or research snapshot', async t => {
+  const f = await fixture(t);
+  const path = '/rsi/release-binding';
+  assert.equal((await f.request(path, 'GET', undefined, { cookie: '' })).status, 401);
+  assert.equal((await f.request(path, 'GET', undefined, { origin: 'https://other.invalid' })).status, 403);
+  assert.equal((await f.request(path, 'POST')).status, 405);
+  assert.equal((await f.request(path)).status, 400);
+});
 
 function developmentFailure(workspace, { reviewed = false } = {}) {
   for (const file of ['scripts/rsi-observation.mjs', 'jarvis/dsh/rsi-evidence.mjs']) {
@@ -117,6 +164,103 @@ function developmentFailure(workspace, { reviewed = false } = {}) {
   assert.equal(status, 'reproduced');
   return id;
 }
+
+test('RSI release binding proves only the original registered user grant in the current session', async t => {
+  let request, receipt, submit = true;
+  const f = await fixture(t, { async onUserMessage(agent, signal) {
+    if (submit) receipt = await agent.ctx.tools.get('jarvis_work_submit').execute({
+      operation: 'new', request: { quote: request.text, summary: request.summary },
+    }, { agent, signal });
+  } });
+  const { workspace } = f.runtime.config, { store, gateway } = f.runtime;
+  gateway.connectOrganization(f.manager, join(workspace, 'organization-gateway.sqlite'));
+  await f.manager.start('root');
+  const forward = f.manager.gateway.bind(f.manager);
+  f.manager.gateway = (owner, input, options) => input.operation === 'submit'
+    ? { status: 'queued', commandId: 'command-' + input.origin.userMessageId,
+      workRef: 'JW-' + input.origin.userMessageId, receivedAt: input.origin.at }
+    : forward(owner, input, options);
+  const id = developmentFailure(workspace, { reviewed: true });
+  const { conversationId } = store.sessionBinding();
+  const get = (args, extra = '') => f.request('/rsi/release-binding?' + new URLSearchParams(args) + extra);
+  const send = async (userMessageId, text) => {
+    const reply = await f.request('/chat', 'POST', { id: userMessageId, text });
+    assert.equal(reply.status, 200);
+    assert.equal(JSON.parse((await reply.text()).trim().split('\n').at(-1)).turn.status, 'complete');
+  };
+  for (const mode of ['verify', 'repair', 'draft']) {
+    const prepared = prepareResearch(workspace, id, true, mode);
+    request = prepared.request;
+    const userMessageId = 'original-' + mode;
+    await send(userMessageId, request.text);
+    assert.equal(receipt.status, 'queued');
+    const { workRef } = receipt;
+    const params = { observation: id, workRef, conversationId, userMessageId };
+    const proof = await get(params);
+    assert.equal(proof.status, 200);
+    assert.equal(proof.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(await proof.json(), { id, workRef, conversationId, userMessageId,
+      issue: request.issue, sourceDigest: prepared.snapshot.digest, mode });
+    if (mode !== 'draft') continue;
+
+    submit = false;
+    await send('copy-of-grant', request.text);
+    for (const changed of [{ userMessageId: 'copy-of-grant' }, { conversationId: 'other-conversation' },
+      { workRef: 'JW-unrelated' }, { observation: '0'.repeat(64) }]) {
+      assert.equal((await get({ ...params, ...changed })).status, 409);
+    }
+    for (const extra of ['&mode=draft', '&workRef=' + workRef, '&workspace=' + encodeURIComponent(workspace)]) {
+      assert.equal((await get(params, extra)).status, 400);
+    }
+    const db = gateway.organization.db;
+    const denyCorrupt = async (sql, ...values) => {
+      db.exec('SAVEPOINT corrupt');
+      try {
+        db.prepare(sql).run(...values);
+        assert.equal((await get(params)).status, 409);
+      } finally { db.exec('ROLLBACK TO corrupt; RELEASE corrupt'); }
+    };
+    await denyCorrupt('DELETE FROM research_sources WHERE issue=?', request.issue);
+    const altered = structuredClone(prepared.snapshot);
+    altered.files[0].content += ' tampered';
+    await denyCorrupt('UPDATE research_sources SET snapshot=? WHERE issue=?', JSON.stringify(altered), request.issue);
+    await denyCorrupt('UPDATE research_sources SET authorization=? WHERE issue=?', 'changed', request.issue);
+    await denyCorrupt('UPDATE research_requests SET generation=generation+1 WHERE issue=?', request.issue);
+    await denyCorrupt('UPDATE research_requests SET session_id=? WHERE issue=?', 'same-generation-other-session', request.issue);
+    await denyCorrupt('UPDATE research_requests SET message_id=? WHERE issue=?', 'copy-of-grant', request.issue);
+    await denyCorrupt('UPDATE works SET owner=? WHERE work_ref=?', 'development', workRef);
+    await denyCorrupt('UPDATE works SET conversation_id=? WHERE work_ref=?', 'other-conversation', workRef);
+    await denyCorrupt('UPDATE operations SET owner=? WHERE message_id=?', 'development', userMessageId);
+    const turn = store.turn(userMessageId);
+    for (const changed of [{ user: 'changed' }, { source: 'gateway' }, { selectedWorkRef: workRef }]) {
+      store.updateTurn({ ...turn, ...changed });
+      assert.equal((await get(params)).status, 409);
+    }
+    store.updateTurn(turn);
+    const binding = store.sessionBinding();
+    for (const changed of [{ status: 'replacing' }, { generation: binding.generation + 1 }, { dshSessionId: 'replacement-session' }]) {
+      store.writeBinding({ ...binding, ...changed }, binding.revision);
+      assert.equal((await get(params)).status, 409);
+    }
+    store.writeBinding(binding, binding.revision);
+    gateway.organization.connectManager(undefined);
+    assert.equal((await get(params)).status, 403);
+    gateway.organization.connectManager(f.manager);
+    f.runtime.config.workspace = join(workspace, 'system');
+    assert.equal((await get(params)).status, 409);
+    f.runtime.config.workspace = workspace;
+    const file = join(workspace, 'scripts/rsi-metrics.mjs'), source = readFileSync(file);
+    writeFileSync(file, 'private changed content');
+    const stale = await get(params);
+    assert.equal(stale.status, 409);
+    assert.doesNotMatch(await stale.text(), /private changed content|jarvis-lifecycle-api|AssertionError|[a-f0-9]{64}/);
+    writeFileSync(file, source);
+    assert.equal((await get(params)).status, 200);
+    const { revision } = await (await f.request('/tools')).json();
+    assert.equal((await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_query', allowed: false })).status, 200);
+    assert.equal((await get(params)).status, 403);
+  }
+});
 
 test('RSI suggestions expose only an authenticated, read-only investigation preview', async t => {
   const f = await fixture(t);

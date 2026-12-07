@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { JarvisRuntime } from './runtime.mjs';
-import { developmentPreview, developmentSuggestions } from './rsi-intake.mjs';
+import { developmentPreview, developmentSuggestions, prepareResearch } from './rsi-intake.mjs';
+import { canVerifyResearchSource } from '../../lib/process-runtime.js';
+import { compareMetricLedgers } from './rsi-compare.mjs';
 import { captureConversationModel } from './conversation-model.mjs';
 import { UserError } from '../config.mjs';
 import { SystemControl, SystemControlError } from '../process-runtime/control.mjs';
@@ -21,7 +23,7 @@ export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPe
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
-const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview']);
+const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
 const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'settings.js', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req, limit = 100000) {
@@ -107,7 +109,8 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       const logsPath = path === '/api/logs' || path.startsWith('/api/logs/');
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
-      if (systemPath || logsPath || promptsPath || tasksPath || dailyConversationPaths.has(path)) {
+      const comparePath = path === '/api/rsi/compare';
+      if (systemPath || logsPath || promptsPath || tasksPath || comparePath || dailyConversationPaths.has(path)) {
         if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('当前宿主未提供 DSH 登录认证', 503);
         const rejection = ctx.connection.requestRejection(req);
         if (rejection !== undefined) throw new UserError(rejection === 401
@@ -167,6 +170,20 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       }
       if (req.method === 'GET' && path === '/api/health') return json(res, 200, { ready: true, app: 'jarvis', runtime: 'dsh', pid: process.pid });
       if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf, ...(tasks ? { tasksAvailable: true } : {}) });
+      if (comparePath) {
+        if (req.method !== 'POST') throw new UserError('指标比较只支持 POST', 405);
+        return json(res, 200, await compareMetricLedgers(await body(req)));
+      }
+      if (path === '/api/rsi/release-binding') {
+        if (req.method !== 'GET') throw new UserError('研发工单授权只支持读取', 405);
+        const params = new URL(req.url, `http://${host}`).searchParams;
+        const id = params.get('observation'), workRef = params.get('workRef');
+        const conversationId = params.get('conversationId'), userMessageId = params.get('userMessageId');
+        if (params.size !== 4 || !/^[a-f0-9]{64}$/.test(id) || !/^JW-[A-Za-z0-9-]{1,196}$/.test(workRef) ||
+          !conversationId || conversationId.length > 196 || /[\u0000-\u001f]/.test(conversationId) ||
+          !/^[a-zA-Z0-9-]{8,80}$/.test(userMessageId)) throw new UserError('研发工单授权参数不正确', 400);
+        return json(res, 200, releaseBinding(runtime, system, { id, workRef, conversationId, userMessageId }));
+      }
       if (path === '/api/rsi/suggestions' || path === '/api/rsi/preview') {
         if (req.method !== 'GET') throw new UserError('研发建议只支持读取', 405);
         const workspace = runtime.config?.workspace;
@@ -233,4 +250,25 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       json(res, known ? error.status : 500, { error: known ? error.message : '服务暂时无法处理请求' });
     }
   };
+}
+
+function releaseBinding(runtime, system, { id, workRef, conversationId, userMessageId }) {
+  const { workspace } = runtime.config;
+  const organization = runtime.gateway.organization;
+  if (!runtime.allowed('jarvis_work_query') || runtime.config.systemManagement === false || !system?.manager ||
+    organization?.manager !== system.manager || !isAbsolute(workspace || '')) throw new UserError('当前不能查询研发工单授权', 403);
+  const denied = new UserError('无法核对原研发工单授权', 409);
+  const binding = runtime.store.sessionBinding(), turn = runtime.store.turn(userMessageId);
+  if (binding?.status !== 'ready' || binding.conversationId !== conversationId || turn?.id !== userMessageId ||
+    turn.source !== 'user' || turn.role === 'assistant' || typeof turn.user !== 'string' ||
+    turn.conversationId !== conversationId || turn.generation !== binding.generation || turn.dshSessionId !== binding.dshSessionId ||
+    turn.selectedWorkRef || turn.selectedQuestionId || turn.replyContext) throw denied;
+  const mode = turn.user.includes('[RSI-DRAFT/') ? 'draft' : turn.user.includes('[RSI-AUTO-REPAIR/') ? 'repair' : 'verify';
+  const origin = { userMessageId, conversationId, sessionId: binding.dshSessionId, generation: binding.generation };
+  try {
+    const { request, snapshot } = prepareResearch(workspace, id, true, mode);
+    if (turn.user !== request.text || !canVerifyResearchSource(snapshot) ||
+      !organization.matchesResearchWork(request.issue, workRef, origin, request.text, snapshot)) throw denied;
+    return { id, workRef, conversationId, userMessageId, sourceDigest: snapshot.digest, issue: request.issue, mode };
+  } catch { throw denied; }
 }

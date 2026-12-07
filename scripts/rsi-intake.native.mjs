@@ -3,9 +3,11 @@ import { createRequire } from 'node:module'
 import { JSDOM } from 'jsdom'
 import { JarvisRuntime } from '../jarvis/dsh/runtime.mjs'
 import { createJarvisHandler } from '../jarvis/dsh/index.mjs'
+import { TaskVisibility } from '../jarvis/dsh/task-visibility.mjs'
 import { prepareResearch, researchSummary } from '../jarvis/dsh/rsi-intake.mjs'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -92,7 +94,7 @@ async function nativeTeam(t, request, interrupt = false) {
   const ids = ['root', 'development']
   const instances = ids.map(instanceId => ({
     instanceId, organizationName: instanceId, brainName: instanceId + ' brain',
-    stateDir: join(rootDir, instanceId, 'state'), workspace: join(rootDir, instanceId, 'work'),
+    stateDir: join(rootDir, 'instances', instanceId, 'state'), workspace: join(rootDir, 'instances', instanceId, 'work'),
     model: f.config.model, maxWorkers: 1, workerTools: request ? ['read', 'write'] : ['read'],
     ...(instanceId === 'root' ? { children: ['development'] } : { parents: ['root'] }),
   }))
@@ -222,7 +224,7 @@ function routeAndRead(f, sources, delivery, chat) {
 for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === 'investigate'
   ? 'chat submits a discovered failure through a native user turn and retains the original receipt on repeat'
   : 'chat source delivery through explicit ' + mode + ' preview and native development',
-  { timeout: mode === 'draft' ? 55000 : 38000 }, async t => {
+  { timeout: mode === 'draft' ? 150000 : 38000 }, async t => {
     const withSource = mode !== 'investigate', autoRepair = mode === 'repair'
     const trusted = readFileSync(implementation, 'utf8').replaceAll('\r\n', '\n')
     // Reverse the operands for draft mode so restoring the checkout bytes cannot satisfy this case.
@@ -280,7 +282,10 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
     await daily.ready()
     const csrf = randomUUID()
     const ctx = { webServer: {}, connection: { requestRejection: req => req.headers.cookie === 'session=local' ? undefined : 401 } }
-    const server = createServer(createJarvisHandler(ctx, daily, { csrf, system: { manager } }))
+    const system = { manager, rootDir: join(f.directory, 'organizations'),
+      nodes: [{ id: 'root', name: 'root' }, { id: 'development', name: 'development', parent: 'root' }] }
+    const tasks = new TaskVisibility({ runtime: daily, system })
+    const server = createServer(createJarvisHandler(ctx, daily, { csrf, system, tasks }))
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     f.beforeClose(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
     ctx.webServer.port = server.address().port
@@ -429,6 +434,54 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
       assert.deepEqual(saved.gatewayReceipts, [receipt])
       assert.equal(saved.artifacts.length, 1)
       assert.equal(saved.artifacts[0].version.sha256, delivery.reviewVerification.candidateDigest)
+      if (mode === 'draft') {
+        const { readReleaseWork } = await import('./rsi-release-work.mjs')
+        const selection = { origin, cookie: 'session=local', root, conversationId: reopened.state.binding.conversationId, workRef: receipt.workRef,
+          id: record.id, candidateDigest: saved.artifacts[0].version.sha256 }
+        await assert.rejects(readReleaseWork({ ...selection, candidateDigest: 'a'.repeat(64) }))
+        const input = await readReleaseWork(selection)
+        assert.deepEqual(input.snapshot, snapshot)
+        assert.equal(sha(input.candidate), selection.candidateDigest)
+        async function releaseCommand(args, cookie) {
+          const { stdout } = await promisify(execFile)(process.execPath, ['scripts/rsi-release-work.mjs', ...args], {
+            env: { ...process.env, JARVIS_RSI_COOKIE: cookie }, windowsHide: true, timeout: 55000,
+          })
+          return JSON.parse(stdout)
+        }
+        const release = await releaseCommand(['stage', origin, root, selection.conversationId,
+          selection.workRef, record.id, selection.candidateDigest], selection.cookie)
+        const read = (dir, name) => JSON.parse(readFileSync(join(dir, name)))
+        const approved = [release.stagedRelease, release.approvalDigest]
+        assert.equal(release.workRef, selection.workRef)
+        assert.equal(release.candidateDigest, selection.candidateDigest)
+        assert.equal(release.sourceDigest, snapshot.digest)
+        assert.equal(release.approvalDigest, sha(readFileSync(join(release.stagedRelease, 'result.json'))))
+        const activation = await releaseCommand(['activate', ...approved])
+        assert.equal(activation.status, 'candidate-verified')
+        assert.equal(activation.approvalDigest, release.approvalDigest)
+        assert.equal(activation.workRef, selection.workRef)
+        const rollback = await releaseCommand(['rollback', ...approved])
+        assert.equal(rollback.status, 'rolled-back')
+        assert.equal(rollback.installationId, activation.installationId)
+        assert.equal(rollback.instance, activation.instance)
+        assert.equal(rollback.workRef, selection.workRef)
+        assert.equal(rollback.transaction, read(release.stagedRelease, 'result.json').transaction.id)
+        const phases = ['before', 'candidate', 'restart', 'rollback'].map(phase => read(activation.instance, phase + '.json'))
+        assert.deepEqual(phases.map(p => p.observation.response.body.comparable), [false, true, true, false])
+        const hashes = phases.map(p => p.observation.modules.map(module => module.sha256))
+        assert.deepEqual(hashes, [[sha(regression)], [selection.candidateDigest], [selection.candidateDigest], [sha(regression)]])
+        for (const [i, phase] of phases.entries()) {
+          assert.equal(phase.installationId, activation.installationId)
+          assert.equal(phase.sessionId, phases[0].sessionId)
+          assert.equal(phase.turns.length, i + 1)
+          assert.deepEqual(phase.turns, phases[3].turns.slice(0, i + 1))
+          assert.deepEqual(phase.observation.request, phases[0].observation.request)
+          assert.equal(phase.stopped, true)
+        }
+        assert.deepEqual(read(release.stagedRelease, 'activation.json'), activation)
+        assert.equal(read(activation.instance, 'rollback-operation.json').status, 'rolled-back')
+        t.diagnostic(JSON.stringify({ ...release, instance: activation.instance, phases: phases.map(p => p.phase) }))
+      }
       assert.deepEqual(browserErrors, [])
       t.diagnostic(JSON.stringify({ controlled: true, browser: browser?.version() ?? 'JSDOM', mode,
         observation: record.id, user: saved.id, workRef: receipt.workRef, candidate: saved.artifacts[0].version.sha256 }))

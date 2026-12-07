@@ -24,7 +24,8 @@ test('default check builds before serial npm package, worker, recovery and nativ
   copyFileSync('scripts/rsi-observation.mjs', join(cwd, 'scripts/rsi-observation.mjs'))
   mkdirSync(join(cwd, 'jarvis/dsh'))
   copyFileSync('jarvis/dsh/rsi-evidence.mjs', join(cwd, 'jarvis/dsh/rsi-evidence.mjs'))
-  const required = ['package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native',
+  const releaseSuites = ['metrics-release.test', 'release-work.test']
+  const required = [...releaseSuites, 'package.test', 'package.e2e', 'recovery.test', 'worker.test', 'research.native',
     'gate.test', 'verify.test', 'metrics.test', 'instance.e2e', 'observation.test', 'intake.test', 'intake.native']
   for (const name of required) {
     writeFileSync(join(cwd, 'scripts/rsi-' + name + '.mjs'), `
@@ -79,6 +80,15 @@ test('default check builds before serial npm package, worker, recovery and nativ
   assert.equal(fault.selected.name, 'unexpected cost')
   assert.equal(fault.attempts.length, 2)
   writeFileSync(metrics, original)
+  for (const suite of releaseSuites) {
+    const file = join(cwd, 'scripts/rsi-' + suite + '.mjs')
+    const contents = readFileSync(file)
+    rmSync(file)
+    const missing = run()
+    assert.equal(missing.status, 1, 'Gate must fail when missing ' + file)
+    assert.ok((missing.stdout + missing.stderr).includes('No tests passed in ' + file), 'Gate must identify ' + file)
+    writeFileSync(file, contents)
+  }
   writeFileSync(join(cwd, 'scripts/rsi-research.native.mjs'), "import test from 'node:test'; test.skip('DSH missing', () => {})")
   const skipped = run()
   assert.equal(skipped.status, 1, skipped.stdout + skipped.stderr)
