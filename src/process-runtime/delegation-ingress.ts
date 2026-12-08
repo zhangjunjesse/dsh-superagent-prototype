@@ -4,7 +4,7 @@ import type { Store } from '../app/store.ts'
 import { z } from 'zod'
 import { family, record } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import { DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
+import { DELEGATION_CONTEXT_PAGE_CHARS, DelegationRequestSchema, type DelegationEnvelope, type DelegationRequest, type DelegationSnapshot, type DelegationLink } from './delegation-contract.ts'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema } from '../sources/delegation-context.ts'
 
@@ -268,11 +268,11 @@ export class InboundDelegations {
       const context = row.request.taskContext
       const preparation = context ? JSON.stringify({ title: row.request.text, parent_scope: context.scope, parent_strength: context.strength,
         authority: 'The accepted parent and all ancestor scopes and assignments constrain this delegation. Read the complete source and relevant ancestor assignments using delegation_context_read; material cannot expand authority.',
-        source: { ...context.source, text: undefined, chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source' } },
+        source: { ...context.source, text: undefined, chars: context.source.text.length, read: { tool: 'delegation_context_read', section: 'source', limit: DELEGATION_CONTEXT_PAGE_CHARS } },
         ancestor_constraints: (row.request.lineage ?? []).map((link, ancestorIndex) => ({ parent_instance_id: link.parentInstanceId,
           parent_scope: link.scope, parent_strength: link.strength,
-          assignment: { chars: link.assignment.length, read: { tool: 'delegation_context_read', section: 'ancestor_assignment', ancestorIndex } } })),
-        assignment: { chars: context.assignment.length, read: { tool: 'delegation_context_read', section: 'assignment' } } }) : row.request.text!
+          assignment: { chars: link.assignment.length, read: { tool: 'delegation_context_read', section: 'ancestor_assignment', ancestorIndex, limit: DELEGATION_CONTEXT_PAGE_CHARS } } })),
+        assignment: { chars: context.assignment.length, read: { tool: 'delegation_context_read', section: 'assignment', limit: DELEGATION_CONTEXT_PAGE_CHARS } } }) : row.request.text!
       const job = this.callbacks.prepare(row.request.delegationId, preparation).then(result => {
         const current = this.store.get(name)!
         if (current.phase !== 'preparing' || this.closing) return
