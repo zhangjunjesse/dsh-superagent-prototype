@@ -147,3 +147,31 @@
 - 选择“附两份源码、复验并允许一次自动返修”，仅在首任指派首次被拒、仍有读写权限且建议唯一时，产品才可在原工单目录自动返修一次。
 
 预览时核对完整授权文字、文件路径和摘要。填入空草稿后仍需主动发送。预览和填入都不会派工。提交时网关重新核对观测、文件和授权，失效时刷新建议。交付后从任务页下载已登记版本。此授权不允许改源库、发布或更新实例。
+
+## 将已验收的度量制品装入隔离实例
+
+在已构建的研发检出根目录运行以下命令。此流程使用本机的 Node 24、npm CLI 和已安装 DSH。操作人选择工单、候选和是否切换版本。安装器只在本检出的 `.artifacts` 下新建 `rsi-isolated` profile，生成独立状态与回执。各阶段使用短时宿主进程，结束后检查退出。研发仓库的 CLI 负责编排，已安装的 Jarvis 插件处理实际对话和度量请求。
+
+**暂存已登记的候选。** 先从获准的隔离宿主取得已登录会话，在当前终端通过环境变量 `JARVIS_RSI_COOKIE` 向此命令提供 Cookie。命令行参数依次是该宿主的回环源地址（`http://127.0.0.1` 加隔离端口）、含原始观测的受信工作区、日常会话 ID、父工单 JW 编号、观测 ID 和已选定制品的完整 SHA-256。以下 PowerShell 变量代表上述实值。4318 端口会被拒绝。
+
+```powershell
+npm run --silent rsi:release -- stage $trialOrigin $sourceWorkspace $conversationId $workRef $observationId $candidateSha256
+```
+
+程序在下载前后向同一宿主核对原始授权消息、当前会话代次、持久登记的源码、已验收父子工单和研发指派，按登记版本下载并核对 SHA-256。它用原测试复验，在当前产品包的基础上生成旧度量模块和候选度量模块两份归档。保留输出中的 `stagedRelease` 和 `approvalDigest`。前者是暂存目录，后者是该目录 `result.json` 原始字节的 SHA-256。研发时的授权只用于核验交付来源。
+
+**选择要安装的暂存回执。** 核对工单、观测、源码、候选与归档摘要后，固定本次选择的目录和回执摘要。用同一工作树执行下列命令。安装时重新打包当前受信产品，对照每个归档文件，复验原测试，再解出已验证的字节。原宿主会话的在线授权在暂存时检查，安装依据已固定的回执和本次操作决定。暂存后撤回授权的自动传播仍待接入。
+
+```powershell
+npm run --silent rsi:release -- activate $stagedRelease $approvalDigest
+```
+
+`candidate-verified` 表示该次安装的旧版、候选版及候选重启均已完成检查。查看暂存目录的 `activation.json` 定位安装目录，再看安装目录的 `update.json`、`before.json`、`candidate.json`、`restart.json` 及同阶段的 `.launch.json`。两套包共用本轮宿主实现，仅度量模块不同。每次均在同一个安装与会话内发起真实聊天，并用相同输入向已登录的 `/jarvis/api/rsi/compare` 发请求。聊天模型为本地回显。
+
+**撤回同一次成功安装。** 核对原暂存回执仍是选定的版本，再单独执行下列命令。
+
+```powershell
+npm run --silent rsi:release -- rollback $stagedRelease $approvalDigest
+```
+
+`rolled-back` 表示旧度量结果恢复，前三次对话完整保留且新增了回退后的对话。安装目录的 `rollback-operation.json` 记录此次主动撤回的结论，`rollback.json` 和 `rollback.launch.json` 记录实际宿主。`activation.json` 与 `update.json` 继续记录当时的升级结论。重新调用会遇到已存在的操作记录。遇到 `recovery-required`、阶段回执缺失或中途退出时，保留目录，核对实际指针、进程、历史和回执，待核实后处理。命令的隔离结果不代表生产发布。

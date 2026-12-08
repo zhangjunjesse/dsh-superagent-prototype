@@ -87,3 +87,9 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 9d284be 的全量检查发现管理测试在构建网关前加载编译产物，架构清单漏记 3 个模块和 6 个测试文件。该 Windows 宿主默认同时运行 15 个测试文件，另有 41 个用例超时。3fefa16 调整根命令的构建顺序并补全架构索引，2e66d01 将 Windows 文件并发上限设为 2，保留全部断言及用例时限。
 
 在 2e66d01 的全新检出，用 Node 24.22.3、pnpm 11.7.0 离线安装锁定依赖后，直接运行 `pnpm check`。类型检查、构建、125 个常规测试文件和 218 项 RSI 专项通过。常规测试 2128 项通过，1 项非 Windows 凭据场景因平台条件跳过。RSI 专项零失败、零跳过，metrics、worker、operation-logs 均为 clean。完整退出码为 0。两次运行分别见隔离仓同级 round17/full-check.log 和 round17/check2/full-check.log，终态见各自 full-check-status.json。
+
+## 第十八轮工单制品与隔离回退
+
+- 授权回执须关联原用户消息、当前会话代次和持久登记。测试覆盖缺少或篡改登记、重用同文、改变会话或代次、失去查询权限。见隔离仓同级 `round18/binding-http-suite.log` 和 `binding-gateway-suite.log`。
+- 安装时从本检出重建受信包，逐文件核对两份归档并重跑原测试。只改无关文件却同步更新归档摘要、调换源码或原套件均有拒绝专项。见 `round18/seal-green-final.log`。
+- 增加候选成功重启后仍可撤回的回归。缺入口的红测见 `round18/deliberate-rollback-red.log`。成功用例核对四次同会话对话、原 HTTP 结果、第一次升级证据保留和另一进程并发撤回拒绝。篡改重启记录时持久登记 `recovery-required`，候选指针保留。见 `round18/deliberate-rollback-race.log`、`round18/deliberate-rollback-refusal.log`。已拒候选的原恢复用例见 `round18/failure-rollback-compatibility.log`。
