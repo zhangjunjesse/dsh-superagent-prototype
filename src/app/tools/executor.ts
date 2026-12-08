@@ -91,7 +91,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
         artifacts: z.array(ArtifactSchema).max(20).optional().describe('With ready: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
-        missing_department: DepartmentRequirementSchema.optional().describe('Remaining original work requires a missing direct department. Preserve partial verified artifacts and wait under this task; the owner will re-evaluate actual readiness, responsibility and all required permissions without another user message.'),
+        missing_department: DepartmentRequirementSchema.optional().describe('Remaining work requires a direct department that is currently unavailable. Preserve partial verified artifacts and wait under this task; the owner will re-evaluate readiness, responsibility and permissions without another user message.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
