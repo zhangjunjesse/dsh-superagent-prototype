@@ -110,7 +110,8 @@ export class GatewayService {
   private project(work: WorkLink, detail: boolean) {
     const record = this.ledger.command(work.commandId)
     const ticket = work.ticketId && this.backend.available() ? this.backend.ticket(work.ticketId) : undefined
-    const head = { workRef: work.workRef, title: work.title, ...(record ? { receivedAt: record.command.receivedAt } : {}) }
+    const head = { workRef: work.workRef, title: work.title, ...(record ? { receivedAt: record.command.receivedAt } : {}),
+      ...(detail && work.githubDraftHistory?.length ? { githubDraftHistory: work.githubDraftHistory } : {}) }
     if (!ticket) {
       const reason = record?.consumption?.reason ?? record?.error
       return { ...head, status: work.ticketId ? 'unavailable' : record?.consumption?.outcome ?? (record?.transport === 'rejected' ? 'rejected' : 'queued'),

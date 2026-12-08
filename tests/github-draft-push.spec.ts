@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
+import { deliverRemoteDraft, inspectDraftBranches } from '../src/process-runtime/github-draft-owner.ts'
 import { deliverLocalDraft, prepareDraftSeed, type LocalDraftOwner } from '../src/process-runtime/github-draft-push.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
@@ -70,6 +71,18 @@ function fixture() {
       const ahead = Number(text(remote, ['rev-list', '--count', to!, '^' + from])), behind = Number(text(remote, ['rev-list', '--count', from!, '^' + to]))
       return JSON.stringify({ base_commit: { sha: from }, merge_base_commit: { sha: base }, ahead_by: ahead, behind_by: behind,
         status: ahead ? behind ? 'diverged' : 'ahead' : behind ? 'behind' : 'identical' })
+    }
+    if (route.startsWith('git/commits/')) {
+      const sha = route.slice('git/commits/'.length)
+      return JSON.stringify({ sha, tree: { sha: text(remote, ['rev-parse', sha + '^{tree}']) } })
+    }
+    if (route.startsWith('git/trees/')) {
+      const sha = route.slice('git/trees/'.length), entries = git(remote, ['ls-tree', '-z', sha]).toString().split('\0').filter(Boolean)
+      const tree = entries.map(entry => {
+        const [object, name] = entry.split('\t'), [mode, type, id] = object!.split(' ')
+        return { path: name, sha: id, mode, type }
+      })
+      return JSON.stringify({ sha, tree, truncated: false })
     }
     if (route === 'pulls' && args.includes('POST')) {
       const created = pr(args.find(value => value.startsWith('body='))!.slice(5))
@@ -144,7 +157,7 @@ it('requires provenance for the complete second-parent history before publishing
   expect([f.branch(scope.head), f.pulls.length]).toEqual([null, 0])
 }, 30000)
 
-it.each(['extra', 'incomplete', 'digest', 'length'] as const)('validates the actual complete pack, including unreachable objects (%s)', async issue => {
+it.each(['extra', 'incomplete', 'digest', 'length', 'tail'] as const)('validates the actual complete pack, including unreachable objects (%s)', async issue => {
   const f = fixture()
   await prepareDraftSeed(f.host(), scope, operationId)
   const extra = git(f.work, ['hash-object', '-w', '--stdin'], 'irrelevant content').toString().trim()
@@ -156,9 +169,23 @@ it.each(['extra', 'incomplete', 'digest', 'length'] as const)('validates the act
     bytes[15] = bytes[15]! ^ 1
     writeFileSync(path, bytes)
   }
+  if (issue === 'tail') {
+    const bytes = Buffer.concat([readFileSync(join(f.packDir, proof.pack.sha256 + '.pack')), Buffer.from('unindexed')])
+    proof.pack = { bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+    writeFileSync(join(f.packDir, proof.pack.sha256 + '.pack'), bytes)
+  }
   await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(issue === 'extra' ? extra : /对象包/)
   expect(f.gitTransport.mock.calls.filter(([value]) => value.args[0] === 'push')).toHaveLength(0)
   expect([f.branch(scope.head), f.pulls.length]).toEqual([null, 0])
+}, 30000)
+
+it('requires a comparable target history before creating the local candidate ref', async () => {
+  const f = fixture()
+  await prepareDraftSeed(f.host(), scope, operationId)
+  const orphan = text(f.work, ['commit-tree', f.request.candidateSha + '^{tree}', '-m', 'unrelated history'])
+  const proof = { ...f.proof(orphan + '\n^' + f.request.baseSha + '\n'), commits: [orphan] }
+  await expect(deliverLocalDraft(f.host(), { ...f.request, candidateSha: orphan }, proof)).rejects.toThrow(/共同历史/)
+  expect(f.branch(scope.head)).toBeNull()
 }, 30000)
 
 it('requires the original source to be an ancestor even when an explicit lease would permit replacing it', async () => {
@@ -232,4 +259,90 @@ it.each(['grant', 'repository', 'account', 'foreign PR'] as const)('rechecks the
   await expect(deliverLocalDraft(f.host(), f.request, f.proof())).rejects.toThrow(/远端提交|账号|写权限|其他工单/)
   expect(f.gitTransport.mock.calls.filter(([value]) => value.args[0] === 'push')).toHaveLength(0)
   expect(f.branch(scope.head)).toBeNull()
+}, 30000)
+
+it('allows a fast-forward from the authenticated source and binds the observed publication to this order', async () => {
+  const f = fixture()
+  git(f.remote, ['update-ref', 'refs/heads/' + scope.head, f.request.baseSha])
+  await prepareDraftSeed(f.host(), scope, operationId)
+  await expect(deliverRemoteDraft(f.host(), f.request)).rejects.toThrow(/已绑定/)
+  await expect(deliverLocalDraft(f.host(), f.request, { ...f.proof(), expectedHead: f.request.baseSha })).resolves.toMatchObject({ number: 17 })
+  const { commands, store } = f.host()
+  await expect(inspectDraftBranches(commands, scope, { store, operationId, authorize: async () => {} })).resolves.toMatchObject({
+    headSha: f.request.candidateSha, baseSha: f.request.baseSha,
+  })
+  await expect(deliverRemoteDraft(f.host(), f.request)).resolves.toMatchObject({ number: 17 })
+  expect(f.pulls).toHaveLength(1)
+}, 30000)
+
+it.each([false, true])('refuses to adopt an outside publication of the exact candidate (during Git negotiation: %s)', async race => {
+  const f = fixture(), ref = 'refs/heads/' + scope.head
+  await prepareDraftSeed(f.host(), scope, operationId)
+  const outside = () => { git(f.work, ['push', f.remote, f.request.candidateSha + ':' + ref]) }
+  if (race) f.network.beforePush = outside
+  else outside()
+  const proof = f.proof()
+  await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(/来源分支期望 不存在/)
+  f.restart()
+  await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(/来源分支期望 不存在/)
+  await expect(deliverRemoteDraft(f.host(), f.request)).rejects.toThrow(/已绑定/)
+  expect(f.branch(scope.head)).toBe(f.request.candidateSha)
+  expect(f.pulls).toHaveLength(0)
+  await expect(deliverRemoteDraft(f.host(), { ...f.request, operationId: 'other-authorized-order' })).resolves.toMatchObject({ number: 17 })
+}, 30000)
+
+it('keeps a recorded source conflict after restart if another caller later puts the candidate there', async () => {
+  const f = fixture(), ref = 'refs/heads/' + scope.head, proof = f.proof()
+  await prepareDraftSeed(f.host(), scope, operationId)
+  f.network.beforePush = () => { git(f.remote, ['update-ref', ref, f.request.baseSha]) }
+  await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(f.request.baseSha)
+  git(f.work, ['push', f.remote, f.request.candidateSha + ':' + ref])
+  f.restart()
+  await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(/来源分支期望 不存在/)
+  expect(f.pulls).toHaveLength(0)
+}, 30000)
+
+it('reports a verified source write when the target disappears during that write', async () => {
+  const f = fixture()
+  await prepareDraftSeed(f.host(), scope, operationId)
+  f.network.afterPush = () => { git(f.remote, ['update-ref', '-d', 'refs/heads/' + scope.base]) }
+  const reason = await deliverLocalDraft(f.host(), f.request, f.proof()).catch((error: Error) => error.message)
+  expect(reason).toContain('已从 GitHub 核实来源分支指向候选 ' + f.request.candidateSha)
+  expect(reason).toContain('目标 不存在')
+  expect(f.pulls).toHaveLength(0)
+}, 30000)
+
+it.each(['unchanged diff', 'partly integrated', 'changed preimage', 'rewritten'] as const)('revalidates the candidate against a moving target before upload (%s)', async update => {
+  const f = fixture(), { baseSha } = f.request
+  await prepareDraftSeed(f.host(), scope, operationId)
+  let tip = f.request.candidateSha, advanced: string, commits = [tip]
+  if (update === 'partly integrated' || update === 'changed preimage') {
+    advanced = tip
+    writeFileSync(join(f.work, update === 'partly integrated' ? 'second.txt' : 'widget.txt'), 'last change')
+    git(f.work, ['add', '.'])
+    git(f.work, ['commit', '-m', 'second own commit'])
+    tip = text(f.work, ['rev-parse', 'HEAD'])
+    commits = [advanced, tip]
+  } else {
+    git(f.work, ['switch', 'main'])
+    if (update === 'rewritten') advanced = text(f.work, ['commit-tree', 'HEAD^{tree}', '-m', 'unrelated new root'])
+    else {
+      git(f.work, ['commit', '--allow-empty', '-m', 'other accepted work'])
+      advanced = text(f.work, ['rev-parse', 'HEAD'])
+    }
+  }
+  git(f.work, ['push', f.remote, '+' + advanced + ':refs/heads/main'])
+  const proof = { ...f.proof(tip + '\n^' + baseSha + '\n'), commits }, request = { ...f.request, candidateSha: tip }
+  const delivery = deliverLocalDraft(f.host(), request, proof)
+  if (update === 'unchanged diff' || update === 'partly integrated') {
+    await expect(delivery).resolves.toMatchObject({ ...request, observedBaseSha: advanced })
+    expect(f.branch(scope.head)).toBe(tip)
+  } else {
+    const result = await delivery.catch((error: Error) => error.message)
+    expect(result).toContain(baseSha)
+    expect(result).toContain(advanced)
+    expect(f.branch(scope.head)).toBeNull()
+    expect(f.gitTransport.mock.calls.filter(([value]) => value.args[0] === 'push')).toHaveLength(0)
+  }
+  expect(f.branch(scope.base)).toBe(advanced)
 }, 30000)

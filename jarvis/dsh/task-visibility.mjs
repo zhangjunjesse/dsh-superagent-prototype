@@ -122,6 +122,19 @@ class TaskRead {
     if (command && (command.id !== work.commandId || command.workRef !== work.workRef || command.origin?.conversationId !== work.conversationId)) { this.failures.add(source.id); return null; }
     return { source, work, command, transport: row.transport, consumption: json(row.consumption), error: row.error };
   }
+  draftHistory(work) {
+    if (!this.detail || !work?.ticketId || !Array.isArray(work.githubDraftHistory)) return {};
+    const rows = [];
+    for (const record of work.githubDraftHistory) {
+      const binding = record?.registration, summary = text(record?.summary, 20000);
+      if (!summary || binding?.ticketId !== work.ticketId || binding.workRef !== work.workRef) continue;
+      const pr = record.latest?.pull ?? record.lastVerified?.observation?.pull;
+      const url = Number.isSafeInteger(pr?.number) && pr.number > 0 && typeof pr.url === 'string' &&
+        pr.url.toLowerCase() === `https://github.com/${binding.repository}/pull/${pr.number}`.toLowerCase() ? pr.url : null;
+      rows.push({ summary, checkedAt: time(record.checkedAt), ...(url && { url }) });
+    }
+    return rows.length ? { githubDraftHistory: rows } : {};
+  }
   workForTicket(source, ticket) {
     if (!source?.gateway || !ticket) return null;
     try {
@@ -251,7 +264,7 @@ class TaskRead {
       progress, ...(ticket.ended?.outcome === 'completed' && decision?.kind === 'accept'
         ? { acceptance: { summary: text(decision.summary), at: time(decision.at) } } : {}),
       receivedAt: time(info?.command?.receivedAt ?? ticket.createdAt),
-      updatedAt, ...(this.detail ? { delegations } : {}),
+      updatedAt, ...(this.detail ? { delegations } : {}), ...(source.id === info?.source.id && info.work.ticketId === ticket.id ? this.draftHistory(info.work) : {}),
       logs: this.logs(source, ticket.id, info) };
   }
   projectWork(info) {
@@ -266,7 +279,7 @@ class TaskRead {
       userMessageId: command?.origin?.userMessageId ?? null, owner: this.org(source), organization: this.org(source), ...state,
       execution: { kind: 'unassigned', instanceId: null, name: null, ticketId: null, workerId: null, assignmentId: null }, assignment: null,
       progress: reason ? { summary: text(reason), at: time(consumption?.at), source: 'command', organizationId: source.id } : null,
-      receivedAt: time(command?.receivedAt), updatedAt: time(consumption?.at), logs: this.logs(source, work.ticketId ?? work.workRef, info) };
+      receivedAt: time(command?.receivedAt), updatedAt: time(consumption?.at), ...this.draftHistory(work), logs: this.logs(source, work.ticketId ?? work.workRef, info) };
   }
   workPage(source, conversationId, refs, limit, cursor, unassigned) {
     if (!source?.gateway) return { items: [], total: 0 };

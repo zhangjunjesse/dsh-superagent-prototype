@@ -1,16 +1,16 @@
 /** The development organization owns local Git evidence. Only certified Git objects cross to the connection owner. */
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, copyFileSync, existsSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { cp } from 'node:fs/promises'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import type { Store } from '../app/store.ts'
 import { executable } from '../deployment.ts'
 import { GithubDraftBranchSchema } from '../github-draft-refs.ts'
 import { workerBin } from '../infra/environment.ts'
 import { family } from '../kv.ts'
-import { GithubDraftSeedSchema, type GithubDraftCandidate, type GithubDraftLocalProof, type GithubDraftSeed } from './github-draft-contract.ts'
+import { GithubDraftSeedSchema, type GithubDraftCandidate, type GithubDraftLocalProof, type GithubDraftObservation, type GithubDraftSeed } from './github-draft-contract.ts'
 
 type Actor = { ticketId: string; assignmentId: string; directory: string; check?(): void }
 type Candidate = GithubDraftCandidate & { ticketId: string }
@@ -18,9 +18,10 @@ type Pack = GithubDraftSeed['seed']
 type Head = { ref: string; sha: string }
 type CommitEvidence = { ticketId: string; operationId: string; assignmentId: string; tree: string; parent: string }
 type PendingCommit = { id: string; from: Head; candidateSha: string; paths: string[]; message: string; before: string; after: string }
-type Workspace = GithubDraftSeed & { ticketId: string; directory: string; path: string; identity: string; gitIdentity: string;
+type Workspace = GithubDraftSeed & { ticketId: string; directory: string; storage?: string; windowsLongPaths?: boolean; path: string; identity: string; gitIdentity: string;
   pending?: PendingCommit; last?: { candidateSha: string; paths: string[]; message: string }; frozen?: { sha: string; proof: GithubDraftLocalProof } }
 const workspaces = family<Workspace>('process-runtime:github-draft-local:workspace:')
+const prepared = family<Workspace>('process-runtime:github-draft-local:prepared:')
 const receipts = family<CommitEvidence, [string, string]>('process-runtime:github-draft-local:commit:', (ticket, sha) => JSON.stringify([ticket, sha]))
 const jobs = new Map<string, Promise<unknown>>()
 const shaPattern = /^[a-f0-9]{40}$/
@@ -69,6 +70,27 @@ function verifiedPack(root: string, pack: Pack): number {
       throw new Error('Git 对象包的长度或 SHA-256 与登记不符。')
     return descriptor
   } catch (error) { closeSync(descriptor); throw error }
+}
+
+/** Publish a complete immutable file with one same-volume link; a power loss cannot expose a partial pack or index. */
+function installFile(source: string, target: string): void {
+  const temp = join(dirname(target), `.sj-${randomUUID()}.tmp`)
+  try {
+    copyFileSync(source, temp, constants.COPYFILE_EXCL)
+    // Git marks .idx files read-only on Windows. Only our private new copy is opened for a durable flush.
+    chmodSync(temp, 0o600)
+    const descriptor = openSync(temp, 'r+')
+    try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
+    try { linkSync(temp, target) } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      physical(target, 'file')
+      const current = openSync(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)), expected = openSync(source, 'r')
+      try {
+        if (fstatSync(current).size !== fstatSync(expected).size || fileProof(current).sha256 !== fileProof(expected).sha256)
+          throw new Error('已存在的 Git 包或索引与本单已核实的对象不一致。')
+      } finally { closeSync(current); closeSync(expected) }
+    }
+  } finally { rmSync(temp, { force: true }) }
 }
 
 type GitIO = { input?: string | number; output?: number; index?: string; worktree?: string; identity?: string }
@@ -133,11 +155,21 @@ export class GithubDraftLocal {
   constructor(private readonly store: Store, stateDir: string) {
     const state = realpathSync.native(stateDir)
     this.root = join(state, 'github-draft-local'); this.packs = join(state, 'github-draft-packs'); this.git = new LocalGit(state)
+    if (process.platform === 'win32') for (const key of store.keys(workspaces)) {
+      const row = store.get<Workspace>(key)
+      if (row && key === workspaces(row.ticketId) && !row.windowsLongPaths) {
+        try { this.upgradeWindowsCheckout(row) } catch { /* A busy or moved historical checkout is rechecked on its own next preparation. */ }
+      }
+    }
   }
 
-  private repo(ticket: string): string { return join(this.root, digest(ticket).slice(0, 32)) }
+  private repo(row: Workspace): string {
+    const name = row.storage ?? digest(row.ticketId).slice(0, 32)
+    if (name !== basename(name) || name === '.' || name === '..') throw new Error('本单受管 Git 仓库位置无效。')
+    const path = join(this.root, name); physical(path, 'directory'); return path
+  }
   private async exclusive<T>(ticket: string, run: () => Promise<T>): Promise<T> {
-    const key = this.repo(ticket), work = (jobs.get(key) ?? Promise.resolve()).catch(none).then(run)
+    const key = JSON.stringify([this.root, ticket]), work = (jobs.get(key) ?? Promise.resolve()).catch(none).then(run)
     jobs.set(key, work)
     try { return await work } catch (error) {
       if (error instanceof Error && 'code' in error) {
@@ -151,6 +183,12 @@ export class GithubDraftLocal {
     const row = this.store.get(workspaces(ticketId))
     return !!row && row.repository.toLowerCase() === repository.toLowerCase() && row.head === head && row.base === base
   }
+  assertObservation(ticketId: string, observation: GithubDraftObservation): void {
+    const row = this.store.get(workspaces(ticketId))
+    if (!row || !this.hasWorkspace(ticketId, observation.repository, observation.head, observation.base) || observation.baseSha !== row.baseSha ||
+      observation.headSha !== row.headSha && !(observation.headSha !== null && observation.headSha === row.frozen?.sha))
+      throw new Error('来源分支或比较基线与本单登记和已冻结的候选不符。')
+  }
   private actor(input: Actor): string {
     input.check?.()
     if (!input.ticketId || !input.assignmentId || !isAbsolute(input.directory)) throw new Error('本地 Git 缺少真实工单、当前派工或执行目录。')
@@ -162,6 +200,7 @@ export class GithubDraftLocal {
   private workspace(input: Actor): Workspace {
     const dir = this.actor(input), row = this.store.get(workspaces(input.ticketId))
     if (!row || relative(row.directory, dir) !== '') throw new Error('当前工单缺少在此目录登记的 Git 检出。')
+    physical(this.root, 'directory'); physical(this.packs, 'directory')
     return row
   }
   private checkout(row: Workspace): string {
@@ -171,40 +210,95 @@ export class GithubDraftLocal {
     return cwd
   }
 
+  /** An old checkout's editable config is copied as data; includes, hooks and other user settings are never executed here. */
+  private upgradeWindowsCheckout(row: Workspace): void {
+    if (process.platform !== 'win32' || row.windowsLongPaths) return
+    const metadata = join(this.checkout(row), '.git'), config = join(metadata, 'config'), before = ordinaryFile(config)
+    const setting = Buffer.from('\n\n[core]\n\tlongpaths = true\n'), source = join(metadata, `sj-longpaths-${digest(row.ticketId).slice(0, 16)}`), lock = config + '.lock'
+    if (!before.subarray(-setting.length).equals(setting)) {
+      const next = Buffer.concat([before, setting])
+      if (!existsSync(source)) synced(source, next)
+      const identity = physical(source, 'file')
+      if (!ordinaryFile(source).equals(next)) throw new Error('检出配置已变化，已保留现有 Windows Git 设置。')
+      try {
+        try { linkSync(source, lock) } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || physical(lock, 'file') !== identity) throw new Error('检出的 Git 配置正由其他命令更新。')
+        }
+        if (!ordinaryFile(config).equals(before)) throw new Error('检出配置已并发变化，已保留现有设置。')
+        renameSync(lock, config)
+      } finally {
+        if (existsSync(lock) && physical(lock, 'file') === identity) unlinkSync(lock)
+        if (existsSync(source) && physical(source, 'file') === identity) unlinkSync(source)
+      }
+    }
+    row.windowsLongPaths = true; this.store.set(workspaces(row.ticketId), row)
+  }
+
+  private samePreparation(row: Workspace, seed: GithubDraftSeed, directory: string): void {
+    if (relative(row.directory, directory) || row.operationId !== seed.operationId || row.baseSha !== seed.baseSha || row.headSha !== seed.headSha ||
+      row.repository.toLowerCase() !== seed.repository.toLowerCase() || row.head !== seed.head || row.base !== seed.base)
+      throw new Error('本单已经绑定其他仓库、分支、版本或执行目录。')
+  }
+  private publishPrepared(row: Workspace, check: () => void) {
+    const target = join(row.directory, row.path), staging = join(row.directory, '.' + row.path + '.preparing')
+    check()
+    if (!existsSync(target)) {
+      if (physical(staging, 'directory') !== row.identity || physical(join(staging, '.git'), 'directory') !== row.gitIdentity)
+        throw new Error('待发布的本单 Git 检出发生变化。')
+      renameSync(staging, target)
+    }
+    this.checkout(row); this.store.atomic(() => { this.store.set(workspaces(row.ticketId), row); this.store.delete(prepared(row.ticketId)) })
+    this.upgradeWindowsCheckout(row)
+    return { baseSha: row.baseSha, headSha: row.headSha, worktree: row.path }
+  }
+
   async prepare(input: Actor & GithubDraftSeed): Promise<{ baseSha: string; headSha: string | null; worktree: string }> {
     return this.exclusive(input.ticketId, async () => {
       const directory = this.actor(input)
       const { ticketId, assignmentId: _assignment, directory: _directory, check, ...raw } = input, seed = GithubDraftSeedSchema.parse(raw)
       const existing = this.store.get(workspaces(ticketId))
       if (existing) {
-        if (relative(existing.directory, directory) || existing.operationId !== seed.operationId || existing.baseSha !== seed.baseSha || existing.headSha !== seed.headSha ||
-          !this.hasWorkspace(ticketId, seed.repository, seed.head, seed.base)) throw new Error('本单已经绑定其他仓库、分支、版本或执行目录。')
-        this.checkout(existing); check?.(); return { baseSha: existing.baseSha, headSha: existing.headSha, worktree: existing.path }
+        this.samePreparation(existing, seed, directory)
+        this.checkout(existing); check?.(); this.upgradeWindowsCheckout(existing); return { baseSha: existing.baseSha, headSha: existing.headSha, worktree: existing.path }
       }
+      const pending = this.store.get(prepared(ticketId))
+      if (pending) { this.samePreparation(pending, seed, directory); return this.publishPrepared(pending, check ?? none) }
       folder(this.root); folder(this.packs)
-      const repo = this.repo(ticketId), stage = mkdtempSync(join(this.root, 'prepare-')), build = join(stage, 'work')
       const descriptor = verifiedPack(this.packs, seed.seed), seedStamp = stamp(descriptor)
+      const repo = mkdtempSync(join(this.root, 'objects-')), stage = mkdtempSync(join(this.root, 'prepare-')), build = join(stage, 'work')
+      const path = `github-project-${randomUUID().slice(0, 12)}`, staging = join(directory, '.' + path + '.preparing')
+      let registered = false, stagingIdentity: string | undefined
       try {
-        // Host-owned preparation is rebuilt from the verified seed if an earlier process died before registering a checkout.
-        folder(repo); await this.git.run(repo, ['init', '--quiet', '--bare', '--template='])
+        await this.git.run(repo, ['init', '--quiet', '--bare', '--template='])
         await this.git.run(repo, ['index-pack', '--stdin', '--strict'], { input: descriptor })
         if (stamp(descriptor) !== seedStamp) throw new Error('工单基础包在导入时已变化。')
-        await this.git.run(repo, ['fsck', '--strict', '--full', '--no-reflogs', '--no-dangling', seed.baseSha, ...(seed.headSha ? [seed.headSha] : [])])
-        for (const id of [seed.baseSha, ...(seed.headSha ? [seed.headSha] : [])])
+        const revisions = [...new Set([seed.baseSha, ...(seed.headSha ? [seed.headSha] : [])])]
+        await this.git.run(repo, ['fsck', '--strict', '--full', '--no-reflogs', '--no-dangling', ...revisions])
+        for (const id of revisions)
           if (await this.git.run(repo, ['cat-file', '-t', id]) !== 'commit') throw new Error('本单基础包缺少已核实的 Git 提交。')
+        const expected = new Set(ids(await this.git.run(repo, ['rev-list', '--objects', '--no-object-names', ...revisions])))
+        const supplied = ids(await this.git.run(repo, ['cat-file', '--batch-all-objects', '--batch-check=%(objectname)']))
+        if (supplied.length !== expected.size || supplied.some(id => !expected.has(id))) throw new Error('Git 基础包含有授权分支历史之外的对象。')
         await this.git.run(repo, ['update-ref', 'refs/heads/seed', seed.baseSha])
         folder(build); await this.git.run(build, ['init', '--quiet', '--template=', '--initial-branch=work'])
+        if (process.platform === 'win32') await this.git.run(build, ['config', '--local', 'core.longpaths', 'true'])
         await cp(join(repo, 'objects'), join(build, '.git', 'objects'), { recursive: true })
         await this.git.run(build, ['reset', '--hard', seed.baseSha])
         check?.()
-        const path = `github-project-${randomUUID().slice(0, 12)}`, target = join(directory, path)
         // No existing file is opened for writing, including an older dirty checkout under this task directory.
-        mkdirSync(target, { mode: 0o700 })
-        for (const name of readdirSync(build)) await cp(join(build, name), join(target, name), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
-        const row: Workspace = { ...seed, ticketId, directory, path, identity: physical(target, 'directory'), gitIdentity: physical(join(target, '.git'), 'directory') }
-        check?.(); this.store.set(workspaces(ticketId), row)
-        return { baseSha: row.baseSha, headSha: row.headSha, worktree: path }
-      } finally { closeSync(descriptor); rmSync(stage, { recursive: true, force: true }) }
+        mkdirSync(staging, { mode: 0o700 }); stagingIdentity = physical(staging, 'directory')
+        for (const name of readdirSync(build)) await cp(join(build, name), join(staging, name), { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true })
+        const row: Workspace = { ...seed, ticketId, directory, storage: basename(repo), path, identity: stagingIdentity,
+          gitIdentity: physical(join(staging, '.git'), 'directory'), ...(process.platform === 'win32' && { windowsLongPaths: true }) }
+        check?.(); this.store.set(prepared(ticketId), row); registered = true
+        return this.publishPrepared(row, check ?? none)
+      } finally {
+        closeSync(descriptor); rmSync(stage, { recursive: true, force: true })
+        if (!registered) {
+          rmSync(repo, { recursive: true, force: true })
+          if (stagingIdentity && existsSync(staging) && physical(staging, 'directory') === stagingIdentity) rmSync(staging, { recursive: true, force: true })
+        }
+      }
     })
   }
 
@@ -212,26 +306,30 @@ export class GithubDraftLocal {
     const row = this.store.get(workspaces(input.ticketId)), receipt = this.store.get(receipts(input.ticketId, objectId(input.candidateSha)))
     if (!row || !this.hasWorkspace(input.ticketId, input.repository, input.head, input.base) || row.baseSha !== input.baseSha ||
       !receipt || receipt.ticketId !== input.ticketId || receipt.operationId !== row.operationId) throw new Error(`缺少本工单对候选 ${input.candidateSha} 的提交产生记录，已阻止上传。`)
+    if (row.pending?.candidateSha === input.candidateSha) throw new Error('本单提交仍待完成本地检出登记，请先恢复原提交。')
     if (row.frozen && row.frozen.sha !== input.candidateSha) throw new Error(`本工单已经冻结候选 ${row.frozen.sha}。`)
   }
 
   private async ownedRange(row: Workspace, candidate: string): Promise<string[]> {
-    const repo = this.repo(row.ticketId), commits = ids(await this.git.run(repo, ['rev-list', '--reverse', '--topo-order', candidate, '^' + row.baseSha]))
-    for (const commit of commits) {
+    const lines = await this.git.run(this.repo(row), ['log', '--reverse', '--topo-order', '--format=%H %T %P', candidate, '^' + row.baseSha])
+    const commits: string[] = []
+    for (const line of lines ? lines.split(/\r?\n/) : []) {
+      const fields = line.split(' '), commit = objectId(fields[0]!)
       const receipt = this.store.get(receipts(row.ticketId, commit))
       if (!receipt || receipt.operationId !== row.operationId || receipt.ticketId !== row.ticketId ||
-        await this.git.run(repo, ['show', '-s', '--format=%T %P', commit]) !== `${receipt.tree} ${receipt.parent}`)
+        fields.length !== 3 || fields[1] !== receipt.tree || fields[2] !== receipt.parent)
         throw new Error(`新增历史含有缺少本单产生记录的提交 ${commit}，已阻止上传。`)
+      commits.push(commit)
     }
     return commits
   }
 
   private async makePack(row: Workspace, sha: string, stage: string): Promise<{ pack: Pack; name: string }> {
-    const repo = this.repo(row.ticketId), list = ids(await this.git.run(repo, ['rev-list', '--objects', '--no-object-names', sha, '^' + row.baseSha]))
+    const repo = this.repo(row), list = ids(await this.git.run(repo, ['rev-list', '--objects', '--no-object-names', sha, '^' + row.baseSha]))
     const path = join(stage, 'candidate.pack'), fd = openSync(path, 'wx+', 0o600)
     let pack: Pack
     try {
-      await this.git.run(repo, ['pack-objects', '--stdout', '--no-reuse-delta', '--no-reuse-object'], { input: list.join('\n') + '\n', output: fd })
+      await this.git.run(repo, ['pack-objects', '--stdout', '--threads=1', '--no-reuse-delta', '--no-reuse-object'], { input: list.join('\n') + '\n', output: fd })
       fsyncSync(fd); pack = fileProof(fd)
     } finally { closeSync(fd) }
     const name = objectId(await this.git.run(repo, ['index-pack', path]))
@@ -241,15 +339,19 @@ export class GithubDraftLocal {
   async exportCandidate(input: Actor & GithubDraftCandidate): Promise<GithubDraftLocalProof> {
     return this.exclusive(input.ticketId, async () => {
       const row = this.workspace(input); this.assertCandidate(input)
-      if (row.frozen) { closeSync(verifiedPack(this.packs, row.frozen.proof.pack)); input.check?.(); return row.frozen.proof }
+      if (row.frozen && existsSync(packFile(this.packs, row.frozen.proof.pack))) {
+        closeSync(verifiedPack(this.packs, row.frozen.proof.pack)); input.check?.(); return row.frozen.proof
+      }
       const commits = await this.ownedRange(row, input.candidateSha)
       if (!commits.length) throw new Error('候选相对原单基线没有已登记的新增提交。')
-      if (row.headSha) await this.git.run(this.repo(row.ticketId), ['merge-base', '--is-ancestor', row.headSha, input.candidateSha])
+      if (row.headSha) await this.git.run(this.repo(row), ['merge-base', '--is-ancestor', row.headSha, input.candidateSha])
         .catch(() => { throw new Error(`本单候选不能从来源分支已绑定的 ${row.headSha} 快进。`) })
       const stage = mkdtempSync(join(this.root, 'export-'))
       try {
         const { pack } = await this.makePack(row, input.candidateSha, stage), path = packFile(this.packs, pack)
-        input.check?.(); if (!existsSync(path)) copyFileSync(join(stage, 'candidate.pack'), path, constants.COPYFILE_EXCL)
+        if (row.frozen && (row.frozen.proof.pack.sha256 !== pack.sha256 || row.frozen.proof.pack.bytes !== pack.bytes ||
+          JSON.stringify(row.frozen.proof.commits) !== JSON.stringify(commits))) throw new Error('本单重新生成的 Git 对象与已冻结的交付证明不符。')
+        input.check?.(); installFile(join(stage, 'candidate.pack'), path)
         closeSync(verifiedPack(this.packs, pack))
         const proof = { operationId: row.operationId, expectedHead: row.headSha, commits, pack }
         input.check?.(); this.store.set(workspaces(row.ticketId), { ...row, frozen: { sha: input.candidateSha, proof } }); return proof
@@ -259,7 +361,8 @@ export class GithubDraftLocal {
 
   async commit(input: Actor & { paths: string[]; message: string }): Promise<{ candidateSha: string }> {
     return this.exclusive(input.ticketId, async () => {
-      const row = this.workspace(input), worktree = this.checkout(row), repo = this.repo(row.ticketId), metadata = join(worktree, '.git')
+      const row = this.workspace(input), worktree = this.checkout(row), repo = this.repo(row), metadata = join(worktree, '.git')
+      this.upgradeWindowsCheckout(row)
       const paths = selectedPaths(input.paths, worktree), message = input.message
       if (!message?.trim() || message.includes('\0')) throw new Error('本单提交需要有效的提交说明。')
       if (row.pending) {
@@ -310,15 +413,23 @@ export class GithubDraftLocal {
       physical(objectPacks, 'directory'); check()
       for (const extension of ['pack', 'idx']) {
         const destination = join(objectPacks, `pack-${name}.${extension}`)
-        if (!existsSync(destination)) copyFileSync(join(stage, 'candidate.' + extension), destination, constants.COPYFILE_EXCL)
-        physical(destination, 'file')
+        installFile(join(stage, 'candidate.' + extension), destination)
       }
-      folder(dirname(ref))
+      let parent = metadata
+      for (const component of op.from.ref.split('/').slice(0, -1)) {
+        parent = join(parent, component)
+        if (!existsSync(parent)) mkdirSync(parent, { mode: 0o700 })
+        physical(parent, 'directory')
+      }
+      const after = ordinaryFile(checkpoint), newRef = Buffer.from(op.candidateSha + '\n')
+      if (digest(after) !== op.after) throw new Error('本单恢复用的暂存区校验不符。')
       // Link a transaction-specific file into each native Git lock slot. After a crash a retry can identify its own exact inode.
       for (const path of [...new Set([join(metadata, 'HEAD'), ref, index])]) {
         const source = join(metadata, `sj-${op.id}-${digest(path).slice(0, 12)}`), lock = path + '.lock'
-        if (!existsSync(source)) synced(source, op.id)
+        const bytes = path === index ? after : path === ref ? newRef : Buffer.from(op.id)
+        if (!existsSync(source)) synced(source, bytes)
         const identity = physical(source, 'file')
+        if (!ordinaryFile(source).equals(bytes)) throw new Error('本单 Git 事务的锁文件已变化。')
         try { linkSync(source, lock) } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || physical(lock, 'file') !== identity) throw new Error('本单检出正由其他 Git 操作更新。')
         }
@@ -328,11 +439,12 @@ export class GithubDraftLocal {
       if (current.ref !== op.from.ref || current.sha !== op.from.sha && current.sha !== op.candidateSha) throw new Error('本地分支已经移动，已保留现状。')
       check()
       if (current.sha === op.from.sha) {
-        const actual = digest(ordinaryFile(index)), after = ordinaryFile(checkpoint)
-        if (digest(after) !== op.after || actual !== op.before && actual !== op.after) throw new Error('本地暂存区已并发变化，已保留现状。')
-        if (actual !== op.after) this.replaceLocked(index, after)
-        this.replaceLocked(ref, Buffer.from(op.candidateSha + '\n'))
+        const actual = digest(ordinaryFile(index))
+        if (actual !== op.before && actual !== op.after) throw new Error('本地暂存区已并发变化，已保留现状。')
+        if (actual !== op.after) renameSync(index + '.lock', index)
+        renameSync(ref + '.lock', ref)
       }
+      if (publicHead(metadata).sha !== op.candidateSha) throw new Error('本单提交未能从检出读回，已保留原提交记录。')
       row.last = { candidateSha: op.candidateSha, paths: op.paths, message: op.message }; delete row.pending
       this.store.set(workspaces(row.ticketId), row)
       rmSync(checkpoint, { force: true })
@@ -343,10 +455,5 @@ export class GithubDraftLocal {
       }
       rmSync(stage, { recursive: true, force: true })
     }
-  }
-  private replaceLocked(file: string, content: Buffer): void {
-    const lock = file + '.lock', descriptor = openSync(lock, 'w')
-    try { writeFileSync(descriptor, content); fsyncSync(descriptor) } finally { closeSync(descriptor) }
-    renameSync(lock, file)
   }
 }

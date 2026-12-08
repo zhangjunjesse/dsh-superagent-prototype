@@ -3,16 +3,16 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
 import { link, lstat, mkdir, mkdtemp, open, realpath, rm, type FileHandle } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { basename, join, relative } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { executable } from '../deployment.ts'
 import { credentialHelper, withoutDirectory, workerBin } from '../infra/environment.ts'
 import { sameName } from '../infra/text.ts'
 import { family } from '../kv.ts'
 import { GithubDraftBranchesSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
-  type GithubDraftLocalProof, type GithubDraftObservation, type GithubDraftReceipt, type GithubDraftSeed } from './github-draft-contract.ts'
+  type GithubDraftLocalProof, type GithubDraftReceipt, type GithubDraftSeed } from './github-draft-contract.ts'
 import { authorizeDraft, bindDraftBranches, checkDraftPushDestination, claimDraftCandidate, deliverRemoteDraft, DraftError, draftPushes,
-  readDraftBranches, withDraftBranch, type DraftBranchScope, type DraftIdentity, type DraftPush, type RemoteDraftOwner,
+  readDraftBranches, readDraftRefs, releaseUnwrittenCandidate, withDraftBranch, type DraftBranchScope, type DraftIdentity, type DraftPush, type DraftRefRead, type RemoteDraftOwner,
   type RemoteDraftRequest } from './github-draft-owner.ts'
 
 type GitTransfer = { directory: string; url: string; args: string[] }
@@ -23,6 +23,7 @@ export interface LocalDraftOwner extends RemoteDraftOwner {
 type Descriptor = GithubDraftSeed['seed']
 type SeedRecord = DraftIdentity & { value: GithubDraftSeed }
 const seeds = family<SeedRecord>('process-runtime:github-draft-seed:')
+const stages = family<string>('process-runtime:github-draft-object-staging:')
 const oid = /^[a-f0-9]{40}$/
 const emptyConfig = process.platform === 'win32' ? 'NUL' : '/dev/null'
 
@@ -34,7 +35,7 @@ class GitFailure extends Error {
 function environment(state: string, network = false): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: withoutDirectory(process.env.PATH ?? '', workerBin(state)),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig, GIT_ATTR_NOSYSTEM: '1', GIT_NO_LAZY_FETCH: '1',
-    GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', GCM_INTERACTIVE: 'never' }
+    GIT_NO_REPLACE_OBJECTS: '1', GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: '', GCM_INTERACTIVE: 'never', LC_ALL: 'C' }
   const system = ['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'SystemDrive']
   const account = ['HOME', 'HOMEDRIVE', 'HOMEPATH', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramFiles', 'ProgramFiles(x86)',
     'ProgramData', 'XDG_CONFIG_HOME', 'GH_CONFIG_DIR', 'HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY',
@@ -56,7 +57,11 @@ function git(state: string, directory: string, args: string[], io: GitIO = {}): 
     const chunks: Buffer[] = []
     child.stdout?.on('data', (chunk: Buffer) => chunks.push(chunk))
     child.once('error', () => reject(new GitFailure(null)))
-    child.once('close', code => code === 0 ? resolve(Buffer.concat(chunks)) : reject(new GitFailure(code)))
+    child.once('close', code => {
+      const output = Buffer.concat(chunks)
+      if (code === 0 || args[0] === 'push' && code === 1 && /^!\t/m.test(output.toString())) resolve(output)
+      else reject(new GitFailure(code))
+    })
     if (typeof io.input === 'string') {
       child.stdin?.on('error', () => { /* A rejected Git input is reported by the child exit. */ })
       child.stdin?.end(io.input)
@@ -73,7 +78,7 @@ async function remoteTransport(owner: LocalDraftOwner, state: string, directory:
   const env = environment(state, true), account = owner.commands.github
   const cli = executable(account.cli, env.PATH ?? '', workerBin(state))
   const config = ['-c', 'protocol.https.allow=always', '-c', 'http.followRedirects=false', '-c', 'http.sslVerify=true',
-    '-c', 'http.extraHeader=', '-c', 'credential.https://github.com.helper=' + credentialHelper(cli)]
+    '-c', 'http.extraHeader=', '-c', 'fetch.fsckObjects=true', '-c', 'credential.https://github.com.helper=' + credentialHelper(cli)]
   // As in the fixed snapshot reader, only import the operator's URL-matched proxy, never global URL rewrites or helpers.
   const proxyEnv = { ...env }
   delete proxyEnv.GIT_CONFIG_GLOBAL
@@ -100,12 +105,23 @@ async function privateDirectory(state: string, name: string): Promise<string> {
   return path
 }
 
-async function withBare<T>(state: string, use: (directory: string) => Promise<T>): Promise<T> {
-  const directory = await mkdtemp(join(await privateDirectory(state, 'github-draft-staging'), 'git-'))
+async function withBare<T>(owner: LocalDraftOwner, state: string, operationId: string, use: (directory: string) => Promise<T>): Promise<T> {
+  const root = await privateDirectory(state, 'github-draft-staging'), key = stages(operationId), prior = owner.store.get(key)
+  // Keep temporary paths short on Windows. The state lock and branch lock let a successor reclaim only its own scratch.
+  if (prior) {
+    if (!/^git-[a-zA-Z0-9]{6}$/.test(prior)) throw new DraftError('已登记的 Git 临时目录名称无效。')
+    const old = join(root, prior), info = await lstat(old).catch(error => { if (error.code !== 'ENOENT') throw error })
+    if (info) {
+      if (!info.isDirectory() || relative(old, await realpath(old)) !== '') throw new DraftError('上次准备的 Git 临时目录位置已变化。')
+      await rm(old, { recursive: true })
+    }
+  }
+  const directory = await mkdtemp(join(root, 'git-'))
+  owner.store.set(key, basename(directory))
   try {
     await git(state, directory, ['init', '--quiet', '--bare', '--template=', '.'])
     return await use(directory)
-  } finally { await rm(directory, { recursive: true, force: true }) }
+  } finally { await rm(directory, { recursive: true, force: true }); owner.store.delete(key) }
 }
 
 async function digest(file: string): Promise<Descriptor> {
@@ -163,11 +179,15 @@ export async function prepareDraftSeed(owner: LocalDraftOwner, branches: DraftBr
       await authorizeDraft(owner, request, 'push')
       const { observation: first } = bindDraftBranches(owner.store, operationId, status.identity, status.observation)
       const push = owner.store.get(draftPushes(operationId))
-      if (first.headSha !== status.observation.headSha && !(push && push.step !== 'prepared' && push.request.candidateSha === status.observation.headSha))
+      if (first.headSha !== status.observation.headSha && !(push && (push.step === 'submitted' || push.step === 'observed') && push.request.candidateSha === status.observation.headSha))
         throw conflict(first.headSha, status.observation.headSha)
       const state = owner.commands.deployment.stateDir, packs = await privateDirectory(state, 'github-draft-packs')
-      if (prior && matches(await digest(join(packs, prior.value.seed.sha256 + '.pack')), prior.value.seed)) return prior.value
-      return await withBare(state, async dir => {
+      if (prior) {
+        const saved = await digest(join(packs, prior.value.seed.sha256 + '.pack')).catch(error => { if (error.code !== 'ENOENT') throw error })
+        if (saved && matches(saved, prior.value.seed)) return prior.value
+        if (saved) throw new DraftError('管理部已登记的初始对象包摘要发生变化。')
+      }
+      return await withBare(owner, state, operationId, async dir => {
         const transport = await remoteTransport(owner, state, dir, scope)
         await transport(fetchArgs(scope, first.headSha !== null))
         const fetched = oidText(await git(state, dir, ['rev-parse', '--verify', 'refs/superjarvis/base^{commit}']))
@@ -214,7 +234,9 @@ async function installPack(state: string, dir: string, descriptor: Descriptor, n
     const result = (await git(state, dir, ['index-pack', '--strict', '--index-version=2', '--stdin'], { input: file })).toString().trim()
     const hash = /^(?:pack\s+)?([a-f0-9]{40})$/.exec(result)?.[1]
     if (!hash) throw new DraftError('管理部无法核实 Git 对象包索引。')
-    return join(dir, 'objects', 'pack', 'pack-' + hash + '.idx')
+    const installed = join(dir, 'objects', 'pack', 'pack-' + hash)
+    if (!matches(await digest(installed + '.pack'), descriptor)) throw new DraftError('Git 对象包包含未被索引的额外数据。')
+    return installed + '.idx'
   } catch { throw new DraftError('Git 对象包校验失败，包内对象或引用不完整。') } finally { await file.close() }
 }
 
@@ -247,8 +269,11 @@ async function verifyObjects(state: string, dir: string, request: RemoteDraftReq
   await installPack(state, dir, seed.seed, 'seed')
   const index = await installPack(state, dir, proof.pack, 'candidate')
   const tip = request.candidateSha, excluded = '^' + seed.baseSha
-  if ((await git(state, dir, ['cat-file', '-t', tip])).toString().trim() !== 'commit') throw new DraftError('候选必须是 Git 提交。')
+  const type = await git(state, dir, ['cat-file', '-t', tip]).catch(() => undefined)
+  if (type?.toString().trim() !== 'commit') throw new DraftError('收到的对象不能证实候选 ' + tip + ' 是完整的 Git 提交。')
   await git(state, dir, ['fsck', '--strict', '--connectivity-only', '--no-reflogs', '--no-dangling', tip, seed.baseSha])
+  const common = await git(state, dir, ['merge-base', '--all', seed.baseSha, tip]).catch(() => undefined)
+  if (!common || !ids(common).length) throw new DraftError('候选 ' + tip + ' 与目标基线 ' + seed.baseSha + ' 没有可核实的共同历史。')
   const commits = new Set(ids(await git(state, dir, ['rev-list', tip, excluded]))), attested = new Set(proof.commits)
   for (const commit of commits) if (!attested.has(commit)) throw new DraftError('新增提交 ' + commit + ' 缺少本工单的产生记录。')
   for (const commit of attested) if (!commits.has(commit)) throw new DraftError('提交 ' + commit + ' 不在本工单候选相对基线的新增历史中。')
@@ -296,9 +321,10 @@ async function verifyTarget(state: string, dir: string, request: RemoteDraftRequ
   }
 }
 
-function rememberRead(owner: LocalDraftOwner, push: DraftPush, current: GithubDraftObservation): DraftPush {
+function rememberRead(owner: LocalDraftOwner, push: DraftPush, current: DraftRefRead): DraftPush {
   const updated = { ...push, lastRead: { headSha: current.headSha, baseSha: current.baseSha } }
   if (push.step === 'submitted' && current.headSha === push.request.candidateSha) updated.step = 'observed'
+  else if (push.step === 'submitted' && current.headSha !== push.expectedHead) updated.step = 'conflict'
   owner.store.set(draftPushes(push.request.operationId), updated)
   return updated
 }
@@ -306,8 +332,8 @@ function rememberRead(owner: LocalDraftOwner, push: DraftPush, current: GithubDr
 function pushEvidence(push?: DraftPush) {
   if (!push || push.step === 'prepared') return '本工单尚未发出分支推送。'
   const action = push.step === 'observed' ? '推送登记后已从 GitHub 核实来源分支指向候选 ' + push.request.candidateSha + '。' :
-    '推送请求已登记，可能已发出，结果尚待核实。'
-  return action + (push.lastRead ? '最近读回来源 ' + (push.lastRead.headSha ?? '不存在') + '，目标 ' + push.lastRead.baseSha + '。' : '')
+    push.step === 'conflict' ? '此次推送已发现冲突，管理部未确认本单完成分支更新。' : '推送请求已登记，可能已发出，结果尚待核实。'
+  return action + (push.lastRead ? '最近读回来源 ' + (push.lastRead.headSha ?? '不存在') + '，目标 ' + (push.lastRead.baseSha ?? '不存在') + '。' : '')
 }
 
 async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest, proof: GithubDraftLocalProof): Promise<void> {
@@ -319,9 +345,17 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
   if (prior && (prior.request.candidateSha !== request.candidateSha || prior.commitsDigest !== commitsDigest || !matches(prior.pack, proof.pack)))
     throw new DraftError('此次本地候选、提交清单或对象包与本工单的推送登记不符。')
   const status = () => readDraftBranches(owner.commands, scope, seed)
+  const readback = () => readDraftRefs(owner.commands, scope, seed)
   if (prior && prior.step !== 'prepared') {
     // Reconcile an issued write while the original connection still matches, even after assignment or grant revocation.
-    const current = await status(), reconciled = rememberRead(owner, prior, current.observation)
+    let current
+    try { current = await readback() } catch (failure) {
+      try { await authorizeDraft(owner, request, 'inspect') } catch (denied) {
+        if (denied instanceof DraftError && failure instanceof DraftError) throw new DraftError(denied.message + ' ' + failure.message)
+      }
+      throw failure
+    }
+    const reconciled = rememberRead(owner, prior, current.observation)
     await authorizeDraft(owner, request, 'inspect')
     if (reconciled.step === 'observed') {
       if (current.observation.headSha !== request.candidateSha) throw conflict(request.candidateSha, current.observation.headSha)
@@ -334,7 +368,7 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
   if (!initial.writable) throw new DraftError('管理部的 GitHub 连接已失去该仓库的写权限。')
   if (initial.observation.headSha !== proof.expectedHead) throw conflict(proof.expectedHead, initial.observation.headSha)
   const state = owner.commands.deployment.stateDir
-  await withBare(state, async dir => {
+  await withBare(owner, state, request.operationId, async dir => {
     const { commits, objectsDigest } = await verifyObjects(state, dir, request, seed.value, proof)
     if (prior && prior.objectsDigest !== objectsDigest) throw new DraftError('管理部重新核实的对象清单与首次推送登记不符。')
     const prepared: DraftPush = prior ?? { ...initial.identity, request, expectedHead: proof.expectedHead,
@@ -354,27 +388,33 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
       await authorizeDraft(owner, request, 'inspect')
     }
     if (proof.expectedHead === request.candidateSha) return
-    const ref = 'refs/heads/' + request.head, submitted: DraftPush = { ...prepared, step: 'submitted' }
+    const ref = 'refs/heads/' + request.head, submitted: DraftPush = { ...prepared, step: 'submitted', pushBaseSha: checked,
+      lastRead: { headSha: proof.expectedHead, baseSha: checked } }
     await authorizeDraft(owner, request, 'push')
-    owner.store.atomic(() => {
-      claimDraftCandidate(owner.store, request, seed.repositoryId)
+    const newClaim = owner.store.atomic(() => {
+      const acquired = claimDraftCandidate(owner.store, request, seed.repositoryId)
       owner.store.set(key, submitted)
+      return acquired
     })
     let report: string | undefined
     try {
       report = await transport(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', '--no-verify',
         '--force-with-lease=' + ref + ':' + (proof.expectedHead ?? ''), 'https://github.com/' + request.repository + '.git', request.candidateSha + ':' + ref])
     } catch { /* Reconcile even after an error: Git may have committed the ref update before the connection closed. */ }
-    if (report?.split(/\r?\n/).some(line => line.startsWith('=\t'))) {
-      // Git reports an up-to-date ref without testing its lease. This invocation observed a concurrent publication.
-      owner.store.set(key, { ...prepared, step: 'prepared' })
-      throw conflict(proof.expectedHead, request.candidateSha)
+    const refused = report !== undefined && /^(?:=\t|!\t[^\t\r\n]+\t\[(?:rejected|remote rejected)\](?: |$))/m.test(report)
+    if (refused) {
+      // Up-to-date skips the lease. Neither that result nor an explicit server rejection owns the external candidate.
+      submitted.step = 'conflict'
+      owner.store.atomic(() => {
+        owner.store.set(key, submitted)
+        if (newClaim) releaseUnwrittenCandidate(owner.store, request, seed.repositoryId)
+      })
     }
-    const current = await status()
+    const current = await readback()
     const settled = rememberRead(owner, submitted, current.observation)
     if (settled.step !== 'observed') {
       if (current.observation.headSha !== proof.expectedHead) throw conflict(proof.expectedHead, current.observation.headSha)
-      throw new DraftError('管理部重新读取了来源分支，尚未见到已绑定的候选提交。')
+      throw new DraftError(refused ? 'Git 拒绝了本次来源分支更新。' : '管理部重新读取了来源分支，尚未见到已绑定的候选提交。')
     }
     await authorizeDraft(owner, request, 'inspect')
   })

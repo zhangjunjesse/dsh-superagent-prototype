@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { ConsumptionReceipt, Ticket, Trigger } from '../core/index.ts'
 import type { DraftInstruction } from './draft-grant.ts'
+import type { GithubDraftHistory, GithubDraftHistoryRegistration } from '../process-runtime/github-draft-contract.ts'
 
 const request = z.object({ quote: z.string().trim().min(1).max(20000), summary: z.string().trim().min(1).max(500) }).strict()
 export const SubmitSchema = z.discriminatedUnion('operation', [
@@ -38,7 +39,11 @@ export interface CommandRecord {
   command: Command; transport: 'queued' | 'delivering' | 'recorded' | 'rejected'
   attempts: number; due: number; leaseUntil: number; error?: string; consumption?: ConsumptionReceipt
 }
-export interface WorkLink { workRef: string; commandId: string; conversationId: string; title: string; ticketId?: string; revision: number }
+export interface DraftHistoryView {
+  registration: GithubDraftHistoryRegistration; latest: GithubDraftHistory; checkedAt: string; summary: string
+  lastVerified?: { observation: GithubDraftHistory; at: string }
+}
+export interface WorkLink { workRef: string; commandId: string; conversationId: string; title: string; ticketId?: string; revision: number; githubDraftHistory?: DraftHistoryView[] }
 export interface GatewayEvent {
   id: string; semanticKey: string; workRef: string; conversationId: string
   kind: 'question' | 'result' | 'failure' | 'receipt' | 'message'

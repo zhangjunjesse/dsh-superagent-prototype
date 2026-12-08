@@ -28,6 +28,11 @@ function organizations(beforeCreate = () => {}) {
         if (id === 'group' && cancelled) throw Error('Original grant revoked');
         return parents[id] ? { parent: link(parents[id], id) } : { operationId: '1'.repeat(64), allowPush: false };
       }
+      if (method === 'githubDraft.remember') {
+        assert.equal(id, 'group'); assert.equal(input.ownerInstanceId, 'management');
+        assert.equal(input.hop.request.candidateSha, candidate.candidateSha);
+        return { registered: true };
+      }
       assert.equal(method, 'githubDraft.perform');
       assert.equal(id, 'management');
       beforeCreate(() => { cancelled = true; }, instances);
@@ -67,11 +72,28 @@ test('removing a direct department relationship prevents a previously dispatched
   assert.deepEqual(team.writes, []);
 });
 
+test('the original group can still check its delivery when the worker and its task have stopped', async () => {
+  const operationId = 'd'.repeat(64), record = { operationId, ownerInstanceId: 'management' }, methods = [];
+  const group = { config:{instanceId:'group'}, generation:2, phase:'running', peer:{ async call(method, args) {
+    assert.equal(method,'githubDraft.historyBinding'); return args.operationId === operationId ? record : null;
+  } } };
+  const owner = { config:{instanceId:'management'}, generation:3, phase:'stopped', peer:{ async call(method, args) {
+    methods.push(method); assert.equal(args.groupInstanceId,'group'); assert.deepEqual(args.record,record);
+    return {operationId,state:'pushed',message:'来源分支已推送。'};
+  } } };
+  const broker = new DelegatedGithubDrafts(id => id === 'management' ? owner : undefined, () => false);
+  assert.equal((await broker.history(group, 2, {operationId})).state, 'unavailable');
+  await assert.rejects(broker.history(group, 2, {operationId:'e'.repeat(64)}), /没有登记/);
+  owner.phase = 'running';
+  assert.equal((await broker.history(group, 2, {operationId})).state, 'pushed');
+  assert.deepEqual(methods,['githubDraft.observe']);
+});
+
 test('the original order supplies the two departments with separate object packs and fences a local upload after withdrawal', async t => {
   const directory = await mkdtemp(join(tmpdir(),'sj-draft-hops-'));
   t.after(() => rm(directory,{recursive:true, force:true}));
   const departments = new Map(), order = 'd'.repeat(64);
-  let allowPush = true, attempts = 0;
+  let allowPush = true, attempts = 0, registrations = 0, restrictOnRegistration = false;
   async function pack(id, bytes) {
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     await writeFile(join(directory,id,'github-draft-packs',sha256+'.pack'), bytes);
@@ -86,6 +108,12 @@ test('the original order supplies the two departments with separate object packs
       delegationTargets:child?[{instanceId:child}]:[]}};
     item.peer = {async call(method, input) {
       if (method === 'githubDraft.binding') return parent ? {parent:link(parent,id)} : {operationId:order,allowPush};
+      if (method === 'githubDraft.remember') {
+        assert.equal(id,'group'); assert.equal(input.operationId,order);
+        registrations++;
+        if (restrictOnRegistration) allowPush = false;
+        return { registered:true };
+      }
       if (method === 'githubDraft.seed') {
         assert.equal(id,'management'); assert.equal(input.operationId,order);
         return {operationId:order,seed:await pack(id,'initial repository tree')};
@@ -104,7 +132,11 @@ test('the original order supplies the two departments with separate object packs
   const dev = departments.get('dev'), seed = await broker.prepare(dev,1,request);
   assert.equal(await read('dev',seed.seed),'initial repository tree');
   assert.deepEqual(await broker.deliverLocal(dev,1,request),{number:7});
-  allowPush = false;
+  assert.equal(registrations,1);
+  restrictOnRegistration = true;
   await assert.rejects(broker.deliverLocal(dev,1,request),/remote commits only/);
+  assert.equal(registrations,2);
+  await assert.rejects(broker.deliverLocal(dev,1,request),/remote commits only/);
+  assert.equal(registrations,2);
   assert.equal(attempts,1);
 });

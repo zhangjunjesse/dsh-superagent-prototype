@@ -31,6 +31,16 @@ const artifactUrl = (name, organization = 'culture', ticketId = 'child-ticket') 
   `/jarvis/api/system/${organization}/artifacts/${ticketId}/` + name.split('/').map(encodeURIComponent).join('/');
 const artifactLine = (title, url) => `- ${title}：[打开](${url}) · [下载](${url}?download=1)`;
 
+test('the stopped original task card shows its verified GitHub facts and working PR link', async t => {
+  const url = 'https://github.com/acme/widget/pull/19', summary = '本单已停止。管理部已核实草稿 PR #19，来源版本 ' + 'a'.repeat(40);
+  const item = task({ status: 'stopped', statusLabel: '已停止', githubDraftHistory: [{ summary, url, checkedAt: '2026-11-18T08:05:00.000Z' }] });
+  const { w } = await openPage(t, { state: visibleState, api: async path => path.startsWith('/api/tasks/') ? taskDetail(item) : taskPage([task()]) });
+  const card = w.document.querySelector('.chat-task-card'); card.querySelector('details').open = true;
+  await until(() => taskPart(card, 'github-draft'), 'remote GitHub history');
+  const part = taskPart(card, 'github-draft'); assert.ok(part.textContent.includes(summary)); assert.equal(part.querySelector('a').href, url);
+  assert.ok(card.textContent.includes('已停止'));
+});
+
 test('expanded group card renders each fixed handoff and only the matching child file', async t => {
   const url = artifactUrl('report.csv', 'research', 'leaf');
   const root = { instanceId: 'root', name: '集团' }, manager = { instanceId: 'manager', name: '管理部' };

@@ -22,7 +22,7 @@ export class DelegatedGithubDrafts {
       seen.add(id);
       const binding = await peer.call('githubDraft.binding', { request, ticketId, assignmentId, ...(child && { child }) }, 15000);
       this.#check(item, current, peer);
-      chain.push({ item, peer, generation: current, ticketId, assignmentId });
+      chain.push({ item, peer, generation: current, ticketId, assignmentId, child });
       if (!binding?.parent) {
         if (chain.length < 2 || typeof binding?.operationId !== 'string' || !/^[a-f0-9]{64}$/.test(binding.operationId) || typeof binding.allowPush !== 'boolean')
           throw new Error('A delegated draft requires an admitted user grant on its original ticket');
@@ -44,7 +44,7 @@ export class DelegatedGithubDrafts {
     const trace = await this.#trace(source, generation, request), owner = trace.chain[1], token = randomUUID();
     this.#pending.set(token, { source, generation, request, trace, owner });
     try {
-      const checkPush = () => this.authorize(owner.item, owner.generation, { token, phase: 'push' });
+      const checkPush = () => this.authorize(owner.item, owner.generation, { token, phase: 'push' }, false);
       return await run(owner, { operationId: trace.operationId, token }, checkPush);
     } finally { this.#pending.delete(token); }
   }
@@ -81,7 +81,7 @@ export class DelegatedGithubDrafts {
       return owner.peer.call('githubDraft.performLocal', { request, proof, ...lease }, 240000);
     });
   }
-  async authorize(owner, generation, input) {
+  async authorize(owner, generation, input, registerWrite = true) {
     const lease = this.#pending.get(input?.token);
     if (!lease || lease.owner.item !== owner || lease.owner.generation !== generation ||
         !['inspect', 'create', 'push'].includes(input.phase)) throw new Error('No active draft delivery for this connection owner');
@@ -90,6 +90,37 @@ export class DelegatedGithubDrafts {
     if (this.#pending.get(input.token) !== lease || !this.#sameTrace(lease.trace, current))
       throw new Error('The original draft delivery execution changed');
     if (input.phase === 'push' && !current.allowPush) throw new Error('The original ticket permits remote commits only');
+    if (registerWrite && input.phase !== 'inspect' && lease.request.candidateSha) {
+      const group = current.chain.at(-1);
+      // The original order must be able to find in-flight writes even if the worker never returns.
+      const ack = await group.peer.call('githubDraft.remember', { hop: { request: lease.request, ticketId: group.ticketId,
+        assignmentId: group.assignmentId, child: group.child }, operationId: current.operationId,
+        ownerInstanceId: owner.config.instanceId }, 15000);
+      if (!ack?.registered) throw new Error('The original group could not record the pending write');
+      for (const entry of current.chain) this.#check(entry.item, entry.generation, entry.peer);
+      const confirmed = await this.#trace(lease.source, lease.generation, lease.request);
+      if (this.#pending.get(input.token) !== lease || !this.#sameTrace(current, confirmed))
+        throw new Error('The original execution changed before the write');
+      if (input.phase === 'push' && !confirmed.allowPush) throw new Error('The original ticket permits remote commits only');
+      return { authorized: true, allowPush: confirmed.allowPush };
+    }
     return { authorized: true, allowPush: current.allowPush };
+  }
+  async history(group, generation, input) {
+    const peer = group.peer;
+    this.#check(group, generation, peer);
+    const record = await peer.call('githubDraft.historyBinding', input, 15000);
+    this.#check(group, generation, peer);
+    if (!record || record.operationId !== input.operationId) throw new Error('原集团工单没有登记这次交付。');
+    const owner = this.instance(record.ownerInstanceId);
+    if (!owner?.peer || owner.phase !== 'running') return { operationId: record.operationId, state: 'unavailable',
+      message: '管理部实例未运行，等待恢复后核对 GitHub。' };
+    const ownerPeer = owner.peer, ownerGeneration = owner.generation;
+    this.#check(owner, ownerGeneration, ownerPeer);
+    const result = await ownerPeer.call('githubDraft.observe', { groupInstanceId: group.config.instanceId, record }, 90000);
+    this.#check(owner, ownerGeneration, ownerPeer);
+    this.#check(group, generation, peer);
+    if (result.operationId !== record.operationId) throw new Error('管理部读回了其他工单的交付记录。');
+    return result;
   }
 }
