@@ -1,15 +1,24 @@
 /** Sanitize before any value reaches the durable index, including embedded JSON and command text. */
-const secretKey = /^(?:authorization|proxyauthorization|cookie|setcookie|password|passwd|pwd|pin|secret|clientsecret|privatekey|credential|credentials|encryptedkey|apikey|accesstoken|refreshtoken|authtoken|targettoken|questiontoken|token|csrf|xjarviscsrf|connectionstring)$/i;
-const normalizedKey = key => String(key).replace(/[^a-z0-9]/gi, '');
+const secretKey = /^(?:authorization|proxyauthorization|cookie|setcookie|password|passwd|pwd|pin|secret|clientsecret|privatekey|credential|credentials|encryptedkey|apikey|accesstoken|refreshtoken|authtoken|targettoken|questiontoken|(?:gh|github)(?:enterprise)?token|token|csrf|xjarviscsrf|connectionstring)$/i;
+const normalizedKey = key => String(key).replace(/^(?:process\.)?env\./i, '').replace(/[^a-z0-9]/gi, '');
 const sensitiveName = name => secretKey.test(normalizedKey(name)) || /(?:password|secret|credential)/i.test(name) || /modelkey$/i.test(normalizedKey(name)) || /(?:api|auth|access|refresh|session|private|csrf).*?(?:key|token)(?:id)?$/i.test(normalizedKey(name));
-const textAssignment = /(?<![a-z0-9_.-])(["']?)([a-z_][a-z0-9_.-]{0,127})\1\s*[:=]\s*/gi;
-const assignmentValue = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;}&\]]+/y;
+const textAssignment = /(?<![a-z0-9_.-])(["']?)([a-z_][a-z0-9_.-]{0,127})\1\s*[:=](\s*)/gi;
+const nextAssignment = /(?:\$env:|export[ \t]+)?(["']?)([a-z_][a-z0-9_.-]{0,127})\1\s*[:=][ \t]*(\d+(?=\s|$))?/iy;
+// PowerShell escapes quotes by doubling them or using a backtick, including line continuations.
+const assignmentValue = /"(?:[^"\\`]|[\\`][\s\S]|"")*"|'(?:[^'\\]|\\[\s\S]|'')*'|[^\s,;}&\]]+/y;
 
 function redactAssignments(text) {
   const parts=[];let cursor=0;
   for(const match of text.matchAll(textAssignment)) {
     if(!sensitiveName(match[2])||match.index<cursor)continue;
-    const start=match.index+match[0].length;assignmentValue.lastIndex=start;
+    const start = match.index + match[0].length;
+    if (/[\r\n\u2028\u2029]/.test(match[3])) {
+      // A blank value must not consume the next credential key. A padded value can itself contain '='.
+      nextAssignment.lastIndex = start;
+      const next = nextAssignment.exec(text);
+      if (next && (sensitiveName(next[2]) || next[3] !== undefined)) continue;
+    }
+    assignmentValue.lastIndex=start;
     const value=assignmentValue.exec(text);if(!value||value[0].startsWith('[REDACTED'))continue;
     parts.push(text.slice(cursor,start),'[REDACTED]');cursor=start+value[0].length;
   }
