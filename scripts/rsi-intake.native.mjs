@@ -249,7 +249,8 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
     const { f, manager, sources, ids, delivery } = await nativeTeam(t, withSource ? request : undefined)
     const errors = []
     f.beforeClose(f.ctx.on('agent/error', ({ agent, error }) => errors.push({ session: agent.id, message: error.message })))
-    const daily = new JarvisRuntime(f.ctx, { workspace: root, dataFile: join(f.directory, 'daily.sqlite') })
+    const dailyConfig = { workspace: root, dataFile: join(f.directory, 'daily.sqlite') }
+    let daily = new JarvisRuntime(f.ctx, dailyConfig)
     f.beforeClose(() => daily.close())
     daily.gateway.connectOrganization(manager, join(f.directory, 'daily-gateway.sqlite'))
     let action = withSource ? 'submit' : 'claim'
@@ -284,8 +285,9 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
     const ctx = { webServer: {}, connection: { requestRejection: req => req.headers.cookie === 'session=local' ? undefined : 401 } }
     const system = { manager, rootDir: join(f.directory, 'organizations'),
       nodes: [{ id: 'root', name: 'root' }, { id: 'development', name: 'development', parent: 'root' }] }
-    const tasks = new TaskVisibility({ runtime: daily, system })
-    const server = createServer(createJarvisHandler(ctx, daily, { csrf, system, tasks }))
+    const handler = () => createJarvisHandler(ctx, daily, { csrf, system, tasks: new TaskVisibility({ runtime: daily, system }) })
+    let serve = handler()
+    const server = createServer((req, res) => serve(req, res))
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
     f.beforeClose(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve) }))
     ctx.webServer.port = server.address().port
@@ -339,6 +341,18 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
             return tab.locator('#input').inputValue()
           },
           submit: () => tab.locator('#send-message').click(),
+          async enter(text) {
+            await tab.locator('#input').fill(text)
+            return tab.locator('#input').inputValue()
+          },
+          async openWork(ref) {
+            await tab.locator('#rsi-suggestions summary').click()
+            const button = tab.locator('[data-rsi-work="' + mode + '"]')
+            assert.ok((await button.innerText()).includes(ref))
+            await button.click()
+            await tab.locator('[data-rsi-work-detail="' + ref + '"]').waitFor()
+            assert.equal(await tab.locator('#input').inputValue(), '')
+          },
           notices: () => tab.locator('#thread .research-dispatch').allTextContents(),
           async download(path) {
             const link = tab.locator('#thread .task-artifact a').filter({ hasText: '下载' }).first()
@@ -377,6 +391,20 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
           return find('#input').value
         },
         submit: () => find('#send-message').click(),
+        enter(text) {
+          const input = find('#input')
+          input.value = text
+          input.dispatchEvent(new w.Event('input', { bubbles: true }))
+          return input.value
+        },
+        async openWork(ref) {
+          find('#rsi-suggestions summary').click()
+          const button = find('[data-rsi-work="' + mode + '"]')
+          assert.ok(button?.textContent.includes(ref), 'Missing accepted research work')
+          button.click()
+          await until(() => find('[data-rsi-work-detail="' + ref + '"]'), 'No detail for selected work')
+          assert.equal(find('#input').value, '')
+        },
         notices: () => [...find('#thread').querySelectorAll('.research-dispatch')].map(node => node.textContent),
         async download(path) {
           const link = find('#thread .task-artifact a[href$="?download=1"]')
@@ -385,9 +413,9 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
         },
       }
     }
-    const send = async count => {
+    const send = async (count, repeatText) => {
       const chat = await page()
-      const text = await chat.fill()
+      const text = repeatText ? await chat.enter(repeatText) : await chat.fill()
       assert.equal(text, request.text)
       assert.match(text, /^\[RSI-RESEARCH\/[a-f0-9]{64}\]/)
       assert.equal(byUser(daily.store.turns()).length, count - 1)
@@ -497,7 +525,20 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
     action = 'submit'
     const first = await send(3)
     await until(() => sources.length > 0, 'No development read')
-    const again = await send(4)
+    // Reopen the actual daily store and organization ledger before reading the prior work.
+    await daily.close()
+    daily = new JarvisRuntime(f.ctx, dailyConfig)
+    daily.gateway.connectOrganization(manager, join(f.directory, 'daily-gateway.sqlite'))
+    await daily.ready()
+    serve = handler()
+    const resumed = await api('/api/rsi/suggestions')
+    assert.deepEqual(resumed.suggestions[0].works, { investigate: first.gatewayReceipts[0].workRef })
+    const previous = await page()
+    await previous.openWork(first.gatewayReceipts[0].workRef)
+    await previous.close()
+    assert.equal(byUser(daily.store.turns()).length, 3)
+    // People can still paste the original request. The server must retain one work item.
+    const again = await send(4, first.user)
     assert.deepEqual(results.map(r => r.status), ['denied', 'queued', 'resumed'])
     const [receipt] = first.gatewayReceipts
     assert.equal(receipt.workRef, results[1].workRef)

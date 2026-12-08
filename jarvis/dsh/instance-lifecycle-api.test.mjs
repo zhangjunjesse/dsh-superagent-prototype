@@ -10,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { ProcessManager } from '../process-runtime/manager.mjs';
+import { TaskVisibility } from './task-visibility.mjs';
+import { GatewayLedger } from '../../lib/jarvis-gateway.js';
 
 // Real HTTP, daily Store and process lifecycle; model/controller responses are controlled.
 // Actual installed DSH request/tool boundaries have separate native fixture coverage.
@@ -66,7 +68,10 @@ async function fixture(t, { readOrganizationDirectory, onUserMessage } = {}) {
   });
   manager = createManager();
   const system = { get manager() { return manager; }, get: async () => ({ revision: 0, runtime: manager.status() }), action: async (id, action) => { await manager[action](id); return system.get(); } };
-  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'lifecycle-test', system }));
+  system.rootDir = config.rootDir;
+  system.nodes = [{ id: 'root', name: 'root' }];
+  const tasks = new TaskVisibility({ runtime, system });
+  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'lifecycle-test', system, tasks }));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); ctx.webServer.port = server.address().port;
   const origin = `http://127.0.0.1:${ctx.webServer.port}`;
   t.after(async () => {
@@ -300,6 +305,90 @@ test('RSI suggestions expose only an authenticated, read-only investigation prev
   const disabled = await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_submit', allowed: false });
   assert.equal(disabled.status, 200);
   assert.deepEqual(await get(path), empty);
+});
+
+test('RSI suggestions recover only readable receipts from each accepted scope in the current daily session', async t => {
+  let request;
+  let submissions = 0;
+  const f = await fixture(t, { async onUserMessage(agent, signal) {
+    const receipt = await agent.ctx.tools.get('jarvis_work_submit').execute({
+      operation: 'new', request: { quote: request.text, summary: request.summary },
+    }, { agent, signal });
+    assert.equal(receipt.status, 'queued');
+  } });
+  const { store, gateway, config } = f.runtime, { workspace } = config;
+  const dbPath = join(workspace, 'organization-gateway.sqlite');
+  gateway.connectOrganization(f.manager, dbPath);
+  await f.manager.start('root');
+  const forward = f.manager.gateway.bind(f.manager);
+  f.manager.gateway = (owner, input, options) => {
+    if (input.operation !== 'submit') return forward(owner, input, options);
+    submissions++;
+    const origin = input.origin, id = origin.userMessageId, workRef = 'JW-' + id;
+    const identity = { deploymentId: 'root', principalId: 'local-user' };
+    const ledger = new GatewayLedger(join(workspace, 'system/instances/root/state/jarvis-gateway.sqlite'), identity);
+    try {
+      ledger.enqueue({ id: 'command-' + id, workRef, origin, identity, receivedAt: origin.at, triggerId: 'trigger-' + id,
+        threadId: 'thread-' + id, operation: 'new', hash: 'hash-' + id, references: [], ...input.input.request });
+    } finally { ledger.close(); }
+    return { status: 'queued', commandId: 'command-' + id, workRef, receivedAt: origin.at };
+  };
+  let id = developmentFailure(workspace, { reviewed: true });
+  const expected = {};
+  const check = async (works = expected) => {
+    const page = await (await f.request('/rsi/suggestions')).json();
+    const entry = { id, text: prepareResearch(workspace, id).request.text, sourceAvailable: true };
+    if (Object.keys(works).length) {
+      assert.deepEqual(page.binding, store.sessionBinding());
+      entry.works = works;
+    } else assert.equal(page.binding, undefined);
+    assert.deepEqual(page.suggestions, [entry]);
+  };
+  await check();
+  for (const mode of ['verify', 'investigate', 'draft', 'repair']) {
+    request = prepareResearch(workspace, id, mode !== 'investigate', mode === 'investigate' ? 'verify' : mode).request;
+    const turnId = 'received-' + mode;
+    const response = await f.request('/chat', 'POST', { id: turnId, text: request.text });
+    assert.equal(JSON.parse((await response.text()).trim().split('\n').at(-1)).turn.status, 'complete');
+    expected[mode] = 'JW-' + turnId;
+    await check();
+  }
+  const turns = store.turns();
+  await gateway.organization.close();
+  gateway.organization = undefined;
+  gateway.connectOrganization(f.manager, dbPath);
+  await check();
+  const previous = id;
+  id = developmentFailure(workspace, { reviewed: true });
+  assert.notEqual(id, previous);
+  await check();
+  const turn = store.turn('received-draft');
+  const { draft, ...other } = expected;
+  store.updateTurn({ ...turn, gatewayReceipts: [] });
+  await check(other);
+  store.updateTurn({ ...turn, user: 'same issue claimed without original authorization' });
+  await check(other);
+  store.updateTurn(turn);
+  const db = gateway.organization.db;
+  for (const change of ['UPDATE works SET owner=\'legacy\' WHERE work_ref=?',
+    'UPDATE research_requests SET generation=generation+1 WHERE work_ref=?']) {
+    db.exec('SAVEPOINT changed');
+    try { db.prepare(change).run(draft); await check(other); }
+    finally { db.exec('ROLLBACK TO changed; RELEASE changed'); }
+  }
+  const binding = store.sessionBinding();
+  for (const changed of [{ conversationId: 'other-conversation' }, { generation: binding.generation + 1 },
+    { dshSessionId: 'other-session' }, { status: 'replacing' }]) {
+    store.writeBinding({ ...binding, ...changed }, binding.revision);
+    await check({});
+  }
+  store.writeBinding(binding, binding.revision);
+  const { revision } = await (await f.request('/tools')).json();
+  assert.equal((await f.request('/tools', 'PUT', { revision, name: 'jarvis_work_query', allowed: false })).status, 200);
+  await check({});
+  assert.deepEqual(store.turns(), turns);
+  assert.equal(submissions, 4);
+  assert.equal(f.calls, 4);
 });
 
 test('RSI preview reads only the explicitly selected scope without submitting work', async t => {

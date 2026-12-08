@@ -53,6 +53,10 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
         (backend.previews ??= []).push([method, path]);
         return backend.preview(new URL(path, url).searchParams.get('mode'));
       }
+      if (path.startsWith('/api/tasks/')) {
+        (backend.details ??= []).push([method, path]);
+        return backend.readDetail(path);
+      }
       if (path === '/api/state') {
         if (backend.stateError) throw new Error('离线');
         return backend.readState ? backend.readState() : structuredClone(backend.state);
@@ -140,6 +144,76 @@ function sourcePreview(mode) {
   ].join('\n') };
 }
 const reviewedBackend = () => ({ state: stateFor(), readSuggestions: () => ({ suggestions: [reviewed] }), preview: sourcePreview });
+const existingRef = 'JW-0123456789ab';
+function existingResearch() {
+  const backend = reviewedBackend();
+  backend.state.tasksAvailable = true;
+  backend.researchPage = { binding, suggestions: [{ ...reviewed, works: { investigate: existingRef, draft: existingRef } }] };
+  backend.readSuggestions = () => backend.researchPage;
+  backend.readDetail = () => ({ binding, conversationId: binding.conversationId,
+    item: { workRef: existingRef, conversationId: binding.conversationId, availability: 'stored',
+      status: 'completed', statusLabel: '已完成', originalRequest: '已登记的历史原文' } });
+  return backend;
+}
+test('existing research selects only the matching scope and opens the bound task detail without writing', async t => {
+  const backend = existingResearch(), ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
+  const work = mode => panel.querySelector('[data-rsi-work="' + mode + '"]');
+  assert.equal(panel.querySelector('[data-rsi-fill="investigate"]'), null);
+  assert.equal(panel.querySelector('[data-rsi-preview="draft"]'), null);
+  assert.ok(panel.querySelector('[data-rsi-preview="repair"]'));
+  assert.ok(panel.querySelector('[data-rsi-preview="verify"]'));
+  assert.ok(work('investigate').textContent.includes(existingRef));
+  work('draft').click();
+  await until(() => panel.querySelector('[data-rsi-work-detail] .chat-task-result'), 'existing work detail');
+  assert.equal(panel.querySelector('[data-rsi-work-detail]').dataset.rsiWorkDetail, existingRef);
+  assert.ok(panel.textContent.includes('已登记的历史原文'));
+  assert.deepEqual(backend.details, [['GET', '/api/tasks/' + existingRef + '?conversationId=daily-conversation']]);
+  assert.equal(ui.byId('input').value, '');
+  assert.equal(ui.calls.length, 0);
+});
+test('existing research never displays a different binding or opens a work without query permission', async t => {
+  const backend = existingResearch();
+  backend.researchPage.binding = { ...binding, generation: binding.generation + 1 };
+  const ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
+  assert.ok(!panel.textContent.includes(existingRef));
+  backend.researchPage.binding = binding;
+  ui.d.dispatchEvent(new ui.w.Event('visibilitychange')); await delay(0);
+  const button = panel.querySelector('[data-rsi-work="draft"]'); assert.ok(button);
+  backend.researchPage = { suggestions: [reviewed] };
+  button.click(); await delay(0);
+  assert.equal(backend.details, undefined);
+  assert.ok(!panel.textContent.includes(existingRef));
+  assert.equal(ui.calls.length, 0);
+});
+test('existing research retires a late detail on permission loss, typing or a conversation switch', async t => {
+  const backend = existingResearch(), ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
+  const page = backend.researchPage, detail = backend.readDetail();
+  for (const change of ['permission', 'typing', 'binding']) {
+    const delayed = deferred();
+    backend.readDetail = () => delayed.promise;
+    backend.researchPage = page;
+    ui.d.dispatchEvent(new ui.w.Event('visibilitychange')); await delay(0);
+    const button = panel.querySelector('[data-rsi-work="draft"]'); assert.ok(button);
+    const count = backend.details?.length ?? 0;
+    button.click(); await until(() => backend.details?.length === count + 1, 'pending work detail');
+    if (change === 'permission') backend.researchPage = { suggestions: [reviewed] };
+    if (change === 'typing') ui.input('保留手写草稿');
+    if (change === 'binding') { backend.state.binding.generation++; await ui.poll(); }
+    delayed.resolve(detail); await delay(0);
+    assert.equal(panel.querySelector('[data-rsi-work-detail]'), null);
+    assert.ok(!panel.textContent.includes('已登记的历史原文'));
+    if (change === 'typing') { assert.equal(ui.byId('input').value, '保留手写草稿'); ui.input(''); }
+  }
+  assert.equal(ui.calls.length, 0);
+});
+test('existing research lacks a work link when the task API is unavailable', async t => {
+  const backend = existingResearch(); backend.state.tasksAvailable = false;
+  const ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
+  assert.equal(panel.querySelector('[data-rsi-work]'), null);
+  assert.equal(panel.querySelector('[data-rsi-preview="draft"]'), null);
+  assert.ok(!panel.textContent.includes(existingRef));
+  assert.ok(panel.querySelector('[data-rsi-preview="repair"]'));
+});
 for (const mode of ['verify', 'repair', 'draft']) test('source preview requires explicit selection, fill and send for ' + mode, async t => {
   const backend = reviewedBackend();
   backend.respond = payload => {
