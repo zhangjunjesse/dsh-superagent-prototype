@@ -1,0 +1,781 @@
+{
+  "version": 1,
+  "rsi": "6418ab2baa59037831b18c355c29506583168abc",
+  "branches": {
+    "codex/accurate-department-wait-guidance": "cfab7b96f8579bf97e7e0e26a58ad79d16ff5ba0",
+    "codex/bounded-delegation-preparation": "cfab7b96f8579bf97e7e0e26a58ad79d16ff5ba0",
+    "codex/c06-coordination-20261202": "270296fd6c9276f178df3455f2673e39bea731f6",
+    "codex/c06-department-handoffs": "098aaaee52e567ddbcfa373afe1ea1bb2b8e91df",
+    "codex/chat-send-feedback": "dc555d7ad521f60de831b2dc2b53df78ef08d9f1",
+    "codex/converge-20261204": "6af123df76ac30770cd8981f0d873661faf0fd9f",
+    "codex/department-parent-repository": "f5591eb538c9306bfcbaea813760ae21e5b1a554",
+    "codex/desktop-click-restore": "17a554d1b90218c7de0b2f1b5a26d8ff8e2bc6a6",
+    "codex/discover-dsh-github-cli": "413e565ab8b99b0b8691b5e3e85dd246f09616a4",
+    "codex/gateway-reference-contract-ed70922c": "33e30b2d34f18cc7d7b83ad5dcf47668ee7daec3",
+    "codex/issue-10-handoff": "644ac832bf780b65f0d2bbcbe73a3033f10063fe",
+    "codex/issue-11-cancel": "c02c27e1e8518eac29c27f539ce35627d494bd78",
+    "codex/issue-12-reparent": "4b21498eec55222e0664a6e3f2a2fafa016452e7",
+    "codex/issue-13-export": "8b28170fa33e2641b7ca44c072ef38a7b2f7eaed",
+    "codex/issue-4-regression-fixes": "7f1707dcd5188e69919eb2c8f4d93f9432bfb0cb",
+    "codex/issue-5-org-tree": "1a11da194bb3428bfd5399c943cac9bc1879cd6d",
+    "codex/issue-5-org-ui": "ba8164b449fe5082d8285fd0bd69f8561261a7c5",
+    "codex/issue-6-acceptance": "6599be4ef57f0ae741de523d69f6fa19b69931f5",
+    "codex/issue-7-multihop": "4e79427a8893449096ed160f0ef5573665200465",
+    "codex/issue-8-trace": "0a91f17fa60cd0900df3d89151bac677d8961a61",
+    "codex/issue-9-department-wait": "3df775f7c9b4d1353b14bf25dce4b69f942c6a82",
+    "codex/jarvis-directory-data": "7695ec5678b40c5be6e1542de525e69814dbfaab",
+    "codex/jarvis-interaction-latency": "864bbd6443e26df5d16d2184b0545d73cd568e35",
+    "codex/jarvis-organization-directory": "ed18726ff3d03fbd1819af000890248012ff0c1f",
+    "codex/multilevel-dispatch": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+    "codex/pr14-accepted-reconnect": "6384d932e85012e0effc25af93973e62624f4ccd",
+    "codex/pr14-artifacts": "9618422f485266ef8f9aec066b7dec02375f1b0f",
+    "codex/pr14-delegation": "169141100ecbdab0d036868d2c1a4beb76804bf2",
+    "codex/pr14-legacy": "ac05e4f85e4eb2a49dc30a6f1bb971ff1e235c3b",
+    "codex/pr14-queued-grant-test": "44edd2be4d4a8efdf5d114b9a664579fd73057b6",
+    "codex/pr14-r2-handoff-test": "101d1fe5544575921a18e658c9ee1887c13d5e25",
+    "codex/pr14-r3-handoff-timeouts": "0e20625786afa4baa9699f5158d69ad1101e67e7",
+    "codex/pr14-r4-lifecycle": "bb513adbbb5c42ea5258235e797c3d7fd19f62be",
+    "codex/preserve-main-20261204": "1d66a2d38975d13d47dde609c81516ceb569ec75",
+    "codex/review-explicit-retry": "573108824e4cfcc3cb77183fccfb3554c1f812f0",
+    "codex/review-handoff-recovery": "fc146fd7fb079cb551b7cb81207423907faa9357",
+    "codex/rsi-handoff-20261208": "6418ab2baa59037831b18c355c29506583168abc",
+    "codex/rsi-package-loop": "22b0a3b79cb4dde63eb955bc293736b4e460a263",
+    "codex/scoped-org-save": "73e9d1ae5ff36e93e363d476bc1ea4e1aac7354b",
+    "codex/spec17-18-remote-draft": "c8e406bf4979cd955363e11bb1f631c22138e24e",
+    "codex/spec17-19-local-draft": "756fe6abcf8ecb513d29aa5a242c853d0964f48d",
+    "codex/spec17-20-delivery-history": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+    "codex/spec17-20-recovery": "0cfea9ab0daa05ef796b5ec491d614f2239c7931",
+    "codex/spec17-append-after-admission-failure": "1873a00a27ee488579741b977f117e018297ca84",
+    "codex/spec17-chat-retry-source": "b09be07da146de39f5bcdf2f4f2039df4b3e443a",
+    "codex/spec17-delegated-draft-pr": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+    "codex/spec17-draft-authorization": "07616cdc74e13ecebf680821087d1bceeb47bd70",
+    "codex/spec17-late-preparation-receipt": "4b3dd8c210a3b2dfdf49cab745d71e830af632b7",
+    "codex/spec17-linked-followup-release": "4c65e40544b8eed6c3757d9eee65ef7d490f1afc",
+    "codex/spec17-log-query-release": "42c3a5e74cc4252326ffffe7d627e9322f2b55b8",
+    "codex/spec17-original-receipt-recovery": "f3197c91bac1a658ec4931f7852b7d9ad81fb456",
+    "codex/spec17-resume-prepared": "3611b57137e31d8160015971840d256925f79da0",
+    "codex/startup-visibility": "a1f07d56475f9feba075af6ae1fea5e054e2f0f9",
+    "codex/team-acceptance-20261127": "7a024a43b4435c16c9308c7701ae80a67e5db94f",
+    "codex/team-long-delegation-4318": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+    "codex/trusted-decision-provenance-20261127": "ad86200ceed38a81b7805e3e5d3e65d4323d3ab3",
+    "codex/trusted-decision-reply-20261127": "9587116cdc249018760e2194395f0c03e1d5ea0e",
+    "main": "b2a466ee3e7262e60d6888826e10373eeae39084"
+  },
+  "worktrees": [
+    {
+      "number": 1,
+      "path": "dsh-superagent-prototype",
+      "head": "1d66a2d38975d13d47dde609c81516ceb569ec75",
+      "branch": "refs/heads/codex/preserve-main-20261204",
+      "code": "c4026003efad9695fa7dc2d43f2f8359b946cb70",
+      "changedFiles": [
+        "AGENTS.md",
+        "src/app/github-connection.ts",
+        "src/client/github-connection.tsx",
+        "src/client/locales.ts",
+        "tests/github-connection.spec.ts",
+        "tests/panel-github-connection.spec.tsx",
+        "GLOSSARY.md",
+        "docs/adr/0001-multilevel-delegation.md",
+        "docs/adr/0002-delegated-github-pr.md",
+        "docs/agents/domain.md",
+        "docs/agents/issue-tracker.md",
+        "docs/agents/triage-labels.md",
+        "docs/governance/acceptance-criteria.md",
+        "docs/governance/capability-matrix.md",
+        "docs/governance/known-limitations.md",
+        "docs/governance/product-requirements.md",
+        "docs/governance/quality-gates.md",
+        "docs/governance/regression-register.md",
+        "docs/governance/rsi-benchmarks.md",
+        "docs/governance/temporary-solutions.md",
+        "src/infra/github-portable.ts",
+        "tests/github-portable.spec.ts"
+      ],
+      "tree": "995c41c8ed26f81ccda1c887f2f95a82f55c9cac"
+    },
+    {
+      "number": 2,
+      "path": ".runtime/c06-coordination-20261202/pr",
+      "head": "098aaaee52e567ddbcfa373afe1ea1bb2b8e91df",
+      "branch": "refs/heads/codex/c06-department-handoffs",
+      "code": "098aaaee52e567ddbcfa373afe1ea1bb2b8e91df",
+      "changedFiles": []
+    },
+    {
+      "number": 3,
+      "path": ".runtime/c06-coordination-20261202/source",
+      "head": "270296fd6c9276f178df3455f2673e39bea731f6",
+      "branch": "refs/heads/codex/c06-coordination-20261202",
+      "code": "270296fd6c9276f178df3455f2673e39bea731f6",
+      "changedFiles": []
+    },
+    {
+      "number": 4,
+      "path": ".runtime/convergence-20261204/integration",
+      "head": "6af123df76ac30770cd8981f0d873661faf0fd9f",
+      "branch": "refs/heads/codex/converge-20261204",
+      "code": "6af123df76ac30770cd8981f0d873661faf0fd9f",
+      "changedFiles": []
+    },
+    {
+      "number": 5,
+      "path": ".runtime/convergence-20261204/main",
+      "head": "b2a466ee3e7262e60d6888826e10373eeae39084",
+      "branch": "refs/heads/main",
+      "code": "b2a466ee3e7262e60d6888826e10373eeae39084",
+      "changedFiles": []
+    },
+    {
+      "number": 6,
+      "path": ".runtime/department-parent-repository",
+      "head": "f5591eb538c9306bfcbaea813760ae21e5b1a554",
+      "branch": "refs/heads/codex/department-parent-repository",
+      "code": "f5591eb538c9306bfcbaea813760ae21e5b1a554",
+      "changedFiles": []
+    },
+    {
+      "number": 7,
+      "path": ".runtime/desktop-click-20261125/entry",
+      "head": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+      "branch": null,
+      "code": "2597f3976f4aa1cfbfc03febcc6264aa38997df1",
+      "changedFiles": [
+        "jarvis/dsh/desktop-entry/client.js",
+        "jarvis/dsh/desktop-entry/client.test.mjs",
+        "jarvis/dsh/desktop-entry/desktop-entry-host.test.mjs",
+        "jarvis/dsh/desktop-entry/index.mjs"
+      ],
+      "tree": "045eaae41a9fa68d4f036d6bdd1f9751438e9610"
+    },
+    {
+      "number": 8,
+      "path": ".runtime/desktop-click-20261125/integration",
+      "head": "17a554d1b90218c7de0b2f1b5a26d8ff8e2bc6a6",
+      "branch": "refs/heads/codex/desktop-click-restore",
+      "code": "17a554d1b90218c7de0b2f1b5a26d8ff8e2bc6a6",
+      "changedFiles": []
+    },
+    {
+      "number": 9,
+      "path": ".runtime/desktop-click-20261125/launcher",
+      "head": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+      "branch": null,
+      "code": "b094bf417b9e7489d9b07aa1cc2e15c48de0cf05",
+      "changedFiles": [
+        "jarvis/dsh/launch-local.mjs",
+        "jarvis/dsh/start.ps1",
+        "jarvis/dsh/start.test.mjs"
+      ],
+      "tree": "6c467a3fc84756b5ccd79722305802f51061c2ea"
+    },
+    {
+      "number": 10,
+      "path": ".runtime/desktop-click-20261125/p2-launch",
+      "head": "888ecab1951bd1b34f3224d9dc1bed6d397b2f52",
+      "branch": null,
+      "code": "604da3927aa3a6370be23b43113cc87d22f7d694",
+      "changedFiles": [
+        "jarvis/dsh/launch-local.mjs",
+        "jarvis/dsh/start.ps1",
+        "jarvis/dsh/start.test.mjs",
+        "jarvis/dsh/listener-identity.ps1",
+        "jarvis/dsh/localized-netstat.fixture.mjs"
+      ],
+      "tree": "187c3a414bead75841d9641d4ba7669a1d6abc58"
+    },
+    {
+      "number": 11,
+      "path": ".runtime/desktop-click-20261125/p2-resume",
+      "head": "888ecab1951bd1b34f3224d9dc1bed6d397b2f52",
+      "branch": null,
+      "code": "d44885a8be6a97f041e54cd29d4151c532ba8516",
+      "changedFiles": [
+        "jarvis/process-runtime/capability-applications.mjs",
+        "jarvis/process-runtime/control.mjs",
+        "jarvis/process-runtime/manager.mjs",
+        "jarvis/process-runtime/root-resume.test.mjs"
+      ],
+      "tree": "eaa1c7342fd3e3054e43e7d60b417d07f19b4bc5"
+    },
+    {
+      "number": 12,
+      "path": ".runtime/desktop-click-20261125/resume",
+      "head": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+      "branch": null,
+      "code": "59de72e7938fd426285e5074cf08b8336f90df28",
+      "changedFiles": [
+        "jarvis/process-runtime/capability-applications.mjs",
+        "jarvis/process-runtime/control.mjs",
+        "jarvis/process-runtime/control.test.mjs",
+        "jarvis/process-runtime/manager.mjs",
+        "jarvis/process-runtime/root-resume.test.mjs"
+      ],
+      "tree": "592b765bd0a9cec0b74dcdfaca88058339c849d3"
+    },
+    {
+      "number": 13,
+      "path": ".runtime/latency-pr-20261122/baseline",
+      "head": "1d66a2d38975d13d47dde609c81516ceb569ec75",
+      "branch": null,
+      "code": "1d66a2d38975d13d47dde609c81516ceb569ec75",
+      "changedFiles": []
+    },
+    {
+      "number": 14,
+      "path": ".runtime/latency-pr-20261122/chat",
+      "head": "dc555d7ad521f60de831b2dc2b53df78ef08d9f1",
+      "branch": "refs/heads/codex/chat-send-feedback",
+      "code": "dc555d7ad521f60de831b2dc2b53df78ef08d9f1",
+      "changedFiles": []
+    },
+    {
+      "number": 15,
+      "path": ".runtime/latency-pr-20261122/cli",
+      "head": "413e565ab8b99b0b8691b5e3e85dd246f09616a4",
+      "branch": "refs/heads/codex/discover-dsh-github-cli",
+      "code": "413e565ab8b99b0b8691b5e3e85dd246f09616a4",
+      "changedFiles": []
+    },
+    {
+      "number": 16,
+      "path": ".runtime/latency-pr-20261122/integration",
+      "head": "864bbd6443e26df5d16d2184b0545d73cd568e35",
+      "branch": "refs/heads/codex/jarvis-interaction-latency",
+      "code": "864bbd6443e26df5d16d2184b0545d73cd568e35",
+      "changedFiles": []
+    },
+    {
+      "number": 17,
+      "path": ".runtime/latency-pr-20261122/merge-review",
+      "head": "613c5ae5e9bc961b8c631f8c69114de21b7f4afc",
+      "branch": null,
+      "code": "613c5ae5e9bc961b8c631f8c69114de21b7f4afc",
+      "changedFiles": []
+    },
+    {
+      "number": 18,
+      "path": ".runtime/latency-pr-20261122/save",
+      "head": "73e9d1ae5ff36e93e363d476bc1ea4e1aac7354b",
+      "branch": "refs/heads/codex/scoped-org-save",
+      "code": "73e9d1ae5ff36e93e363d476bc1ea4e1aac7354b",
+      "changedFiles": []
+    },
+    {
+      "number": 19,
+      "path": ".runtime/latency-pr-20261122/startup",
+      "head": "a1f07d56475f9feba075af6ae1fea5e054e2f0f9",
+      "branch": "refs/heads/codex/startup-visibility",
+      "code": "a1f07d56475f9feba075af6ae1fea5e054e2f0f9",
+      "changedFiles": []
+    },
+    {
+      "number": 20,
+      "path": ".runtime/organization-directory-pr/pr",
+      "head": "ed18726ff3d03fbd1819af000890248012ff0c1f",
+      "branch": "refs/heads/codex/jarvis-organization-directory",
+      "code": "ed18726ff3d03fbd1819af000890248012ff0c1f",
+      "changedFiles": []
+    },
+    {
+      "number": 21,
+      "path": ".runtime/organization-directory-pr/source",
+      "head": "7695ec5678b40c5be6e1542de525e69814dbfaab",
+      "branch": "refs/heads/codex/jarvis-directory-data",
+      "code": "7695ec5678b40c5be6e1542de525e69814dbfaab",
+      "changedFiles": []
+    },
+    {
+      "number": 22,
+      "path": ".runtime/rsi-first-20261204/check17",
+      "head": "9d284be45d9f58c8a328a3100e8aca674cd97813",
+      "branch": null,
+      "code": "9d284be45d9f58c8a328a3100e8aca674cd97813",
+      "changedFiles": []
+    },
+    {
+      "number": 23,
+      "path": ".runtime/rsi-first-20261204/check17b",
+      "head": "2e66d019b16101047cb9189414a9a338858e9b08",
+      "branch": null,
+      "code": "2e66d019b16101047cb9189414a9a338858e9b08",
+      "changedFiles": []
+    },
+    {
+      "number": 24,
+      "path": ".runtime/rsi-first-20261204/check18",
+      "head": "9e6ac578cbf29d77f10f0ed9d5bdf3da78b6fad8",
+      "branch": null,
+      "code": "9e6ac578cbf29d77f10f0ed9d5bdf3da78b6fad8",
+      "changedFiles": []
+    },
+    {
+      "number": 25,
+      "path": ".runtime/rsi-first-20261204/repo",
+      "head": "6418ab2baa59037831b18c355c29506583168abc",
+      "branch": "refs/heads/codex/rsi-handoff-20261208",
+      "code": "6418ab2baa59037831b18c355c29506583168abc",
+      "changedFiles": []
+    },
+    {
+      "number": 26,
+      "path": ".runtime/rsi-first-20261204/round5/clean",
+      "head": "b8d9dafda2f59761a6c9679077ccfd2edcde129f",
+      "branch": null,
+      "code": "b8d9dafda2f59761a6c9679077ccfd2edcde129f",
+      "changedFiles": []
+    },
+    {
+      "number": 27,
+      "path": ".runtime/rsi-first-20261204/round6/replay",
+      "head": "a4812d0a07b31648dd61014fcf6a0d8bf6c580b4",
+      "branch": null,
+      "code": "ebfd5240d3fa65e51e1c0d46493befd07a06725c",
+      "changedFiles": [
+        "jarvis/operation-logs/operation-logs.test.mjs",
+        "jarvis/operation-logs/redact.mjs",
+        "package.json",
+        "scripts/rsi-metrics.mjs",
+        "scripts/rsi-metrics.test.mjs",
+        "scripts/rsi-observation.mjs"
+      ],
+      "tree": "53605f7143726f5b2f29eb5e3c81a515178f996f"
+    },
+    {
+      "number": 28,
+      "path": ".runtime/spec17/chat-retry-source",
+      "head": "b09be07da146de39f5bcdf2f4f2039df4b3e443a",
+      "branch": "refs/heads/codex/spec17-chat-retry-source",
+      "code": "b09be07da146de39f5bcdf2f4f2039df4b3e443a",
+      "changedFiles": []
+    },
+    {
+      "number": 29,
+      "path": ".runtime/spec17/draft-authorization",
+      "head": "07616cdc74e13ecebf680821087d1bceeb47bd70",
+      "branch": "refs/heads/codex/spec17-draft-authorization",
+      "code": "07616cdc74e13ecebf680821087d1bceeb47bd70",
+      "changedFiles": []
+    },
+    {
+      "number": 30,
+      "path": ".runtime/spec17/followup-intake",
+      "head": "1873a00a27ee488579741b977f117e018297ca84",
+      "branch": "refs/heads/codex/spec17-append-after-admission-failure",
+      "code": "1873a00a27ee488579741b977f117e018297ca84",
+      "changedFiles": []
+    },
+    {
+      "number": 31,
+      "path": ".runtime/spec17/integration",
+      "head": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+      "branch": "refs/heads/codex/spec17-delegated-draft-pr",
+      "code": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+      "changedFiles": []
+    },
+    {
+      "number": 32,
+      "path": ".runtime/spec17/issue-18",
+      "head": "c8e406bf4979cd955363e11bb1f631c22138e24e",
+      "branch": "refs/heads/codex/spec17-18-remote-draft",
+      "code": "c8e406bf4979cd955363e11bb1f631c22138e24e",
+      "changedFiles": []
+    },
+    {
+      "number": 33,
+      "path": ".runtime/spec17/issue-19",
+      "head": "756fe6abcf8ecb513d29aa5a242c853d0964f48d",
+      "branch": "refs/heads/codex/spec17-19-local-draft",
+      "code": "756fe6abcf8ecb513d29aa5a242c853d0964f48d",
+      "changedFiles": []
+    },
+    {
+      "number": 34,
+      "path": ".runtime/spec17/issue-20",
+      "head": "0cfea9ab0daa05ef796b5ec491d614f2239c7931",
+      "branch": "refs/heads/codex/spec17-20-recovery",
+      "code": "26f62b1c580e59eaa581f386bc5373aec8eb4ae0",
+      "changedFiles": [
+        "docs/003-execution.md",
+        "docs/007-architecture.md",
+        "jarvis/dsh/task-visibility.mjs",
+        "jarvis/dsh/task-visibility.test.mjs",
+        "jarvis/process-runtime/child.mjs",
+        "jarvis/process-runtime/github-draft.mjs",
+        "jarvis/process-runtime/github-draft.test.mjs",
+        "jarvis/process-runtime/manager.mjs",
+        "jarvis/public/chat.js",
+        "jarvis/task-visibility-ui.test.mjs",
+        "src/jarvis-gateway/contracts.ts",
+        "src/jarvis-gateway/ledger.ts",
+        "src/jarvis-gateway/service.ts",
+        "src/process-runtime/github-draft-contract.ts",
+        "src/process-runtime/github-draft-local.ts",
+        "src/process-runtime/github-draft-owner.ts",
+        "src/process-runtime/github-draft-push.ts",
+        "src/process-runtime/github-draft-worker.ts",
+        "src/process-runtime/runtime.ts",
+        "tests/delegated-draft-worker.spec.ts",
+        "tests/github-draft-local.spec.ts",
+        "tests/github-draft-push.spec.ts",
+        "tests/process-github-draft.spec.ts",
+        "src/process-runtime/github-draft-history.ts",
+        "tests/fixtures/local-draft-recovery.ts",
+        "tests/github-draft-history-tracker.spec.ts",
+        "tests/github-draft-history.spec.ts",
+        "tests/process-local-draft-recovery.spec.ts"
+      ],
+      "tree": "45f6f390f40abe22f21a07f9f76b4b8a024ab42a"
+    },
+    {
+      "number": 35,
+      "path": ".runtime/spec17/late-preparation-receipt",
+      "head": "4b3dd8c210a3b2dfdf49cab745d71e830af632b7",
+      "branch": "refs/heads/codex/spec17-late-preparation-receipt",
+      "code": "4b3dd8c210a3b2dfdf49cab745d71e830af632b7",
+      "changedFiles": []
+    },
+    {
+      "number": 36,
+      "path": ".runtime/spec17/linked-followup-release",
+      "head": "4c65e40544b8eed6c3757d9eee65ef7d490f1afc",
+      "branch": "refs/heads/codex/spec17-linked-followup-release",
+      "code": "4c65e40544b8eed6c3757d9eee65ef7d490f1afc",
+      "changedFiles": []
+    },
+    {
+      "number": 37,
+      "path": ".runtime/spec17/log-query-release",
+      "head": "42c3a5e74cc4252326ffffe7d627e9322f2b55b8",
+      "branch": "refs/heads/codex/spec17-log-query-release",
+      "code": "42c3a5e74cc4252326ffffe7d627e9322f2b55b8",
+      "changedFiles": []
+    },
+    {
+      "number": 38,
+      "path": ".runtime/spec17/prepare-resume",
+      "head": "3611b57137e31d8160015971840d256925f79da0",
+      "branch": "refs/heads/codex/spec17-resume-prepared",
+      "code": "3611b57137e31d8160015971840d256925f79da0",
+      "changedFiles": []
+    },
+    {
+      "number": 39,
+      "path": ".runtime/spec17/qa-18",
+      "head": "7cb5dc32eadcc473fca17a4a77d947bca0e4b8c8",
+      "branch": null,
+      "code": "7cb5dc32eadcc473fca17a4a77d947bca0e4b8c8",
+      "changedFiles": []
+    },
+    {
+      "number": 40,
+      "path": ".runtime/spec17/qa-19",
+      "head": "0cfea9ab0daa05ef796b5ec491d614f2239c7931",
+      "branch": null,
+      "code": "0cfea9ab0daa05ef796b5ec491d614f2239c7931",
+      "changedFiles": []
+    },
+    {
+      "number": 41,
+      "path": ".runtime/spec17/qa-19-r3",
+      "head": "05202af5ee21c57bcd45bd3b6346601571c3f002",
+      "branch": null,
+      "code": "05202af5ee21c57bcd45bd3b6346601571c3f002",
+      "changedFiles": []
+    },
+    {
+      "number": 42,
+      "path": ".runtime/spec17/qa-20-final",
+      "head": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+      "branch": "refs/heads/codex/spec17-20-delivery-history",
+      "code": "8550ba23ff97003d213495f155e87d32b5e5fb19",
+      "changedFiles": []
+    },
+    {
+      "number": 43,
+      "path": ".runtime/spec17/qa-baseline",
+      "head": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "branch": null,
+      "code": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "changedFiles": []
+    },
+    {
+      "number": 44,
+      "path": ".runtime/spec17/receipt-correction",
+      "head": "f3197c91bac1a658ec4931f7852b7d9ad81fb456",
+      "branch": "refs/heads/codex/spec17-original-receipt-recovery",
+      "code": "f3197c91bac1a658ec4931f7852b7d9ad81fb456",
+      "changedFiles": []
+    },
+    {
+      "number": 45,
+      "path": ".runtime/spec4/baseline",
+      "head": "fb733fb16ed2c3320900955b55850fb5b537f647",
+      "branch": null,
+      "code": "fb733fb16ed2c3320900955b55850fb5b537f647",
+      "changedFiles": []
+    },
+    {
+      "number": 46,
+      "path": ".runtime/spec4/fix-pr14-artifacts",
+      "head": "9618422f485266ef8f9aec066b7dec02375f1b0f",
+      "branch": "refs/heads/codex/pr14-artifacts",
+      "code": "9618422f485266ef8f9aec066b7dec02375f1b0f",
+      "changedFiles": []
+    },
+    {
+      "number": 47,
+      "path": ".runtime/spec4/fix-pr14-delegation",
+      "head": "44edd2be4d4a8efdf5d114b9a664579fd73057b6",
+      "branch": "refs/heads/codex/pr14-queued-grant-test",
+      "code": "44edd2be4d4a8efdf5d114b9a664579fd73057b6",
+      "changedFiles": []
+    },
+    {
+      "number": 48,
+      "path": ".runtime/spec4/fix-pr14-delegation-baseline",
+      "head": "e7b764a9c4e5b654ec848ef211ab80d013942dd3",
+      "branch": null,
+      "code": "e7b764a9c4e5b654ec848ef211ab80d013942dd3",
+      "changedFiles": []
+    },
+    {
+      "number": 49,
+      "path": ".runtime/spec4/fix-pr14-legacy",
+      "head": "ac05e4f85e4eb2a49dc30a6f1bb971ff1e235c3b",
+      "branch": "refs/heads/codex/pr14-legacy",
+      "code": "ac05e4f85e4eb2a49dc30a6f1bb971ff1e235c3b",
+      "changedFiles": []
+    },
+    {
+      "number": 50,
+      "path": ".runtime/spec4/integration",
+      "head": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+      "branch": "refs/heads/codex/multilevel-dispatch",
+      "code": "82750ef152f2c60802bd8f844fbe484a71e134ac",
+      "changedFiles": []
+    },
+    {
+      "number": 51,
+      "path": ".runtime/spec4/r2-accepted",
+      "head": "6384d932e85012e0effc25af93973e62624f4ccd",
+      "branch": "refs/heads/codex/pr14-accepted-reconnect",
+      "code": "6384d932e85012e0effc25af93973e62624f4ccd",
+      "changedFiles": []
+    },
+    {
+      "number": 52,
+      "path": ".runtime/spec4/r2-handoff-test",
+      "head": "101d1fe5544575921a18e658c9ee1887c13d5e25",
+      "branch": "refs/heads/codex/pr14-r2-handoff-test",
+      "code": "101d1fe5544575921a18e658c9ee1887c13d5e25",
+      "changedFiles": []
+    },
+    {
+      "number": 53,
+      "path": ".runtime/spec4/r3-shutdown",
+      "head": "0e20625786afa4baa9699f5158d69ad1101e67e7",
+      "branch": "refs/heads/codex/pr14-r3-handoff-timeouts",
+      "code": "0e20625786afa4baa9699f5158d69ad1101e67e7",
+      "changedFiles": []
+    },
+    {
+      "number": 54,
+      "path": ".runtime/spec4/r4-lifecycle",
+      "head": "bb513adbbb5c42ea5258235e797c3d7fd19f62be",
+      "branch": "refs/heads/codex/pr14-r4-lifecycle",
+      "code": "bb513adbbb5c42ea5258235e797c3d7fd19f62be",
+      "changedFiles": []
+    },
+    {
+      "number": 55,
+      "path": ".runtime/spec4/review-explicit-retry",
+      "head": "573108824e4cfcc3cb77183fccfb3554c1f812f0",
+      "branch": "refs/heads/codex/review-explicit-retry",
+      "code": "573108824e4cfcc3cb77183fccfb3554c1f812f0",
+      "changedFiles": []
+    },
+    {
+      "number": 56,
+      "path": ".runtime/spec4/review-handoff",
+      "head": "fc146fd7fb079cb551b7cb81207423907faa9357",
+      "branch": "refs/heads/codex/review-handoff-recovery",
+      "code": "7b2ada7ce82db837e82dc9652b46be9bb2a198d6",
+      "changedFiles": [
+        "tests/handoff-recovery.spec.ts"
+      ],
+      "tree": "4cdd471a53f7e647b4d378cb543eab0e0eff713a"
+    },
+    {
+      "number": 57,
+      "path": ".runtime/spec4/ticket-10",
+      "head": "644ac832bf780b65f0d2bbcbe73a3033f10063fe",
+      "branch": "refs/heads/codex/issue-10-handoff",
+      "code": "644ac832bf780b65f0d2bbcbe73a3033f10063fe",
+      "changedFiles": []
+    },
+    {
+      "number": 58,
+      "path": ".runtime/spec4/ticket-11",
+      "head": "c02c27e1e8518eac29c27f539ce35627d494bd78",
+      "branch": "refs/heads/codex/issue-11-cancel",
+      "code": "c02c27e1e8518eac29c27f539ce35627d494bd78",
+      "changedFiles": []
+    },
+    {
+      "number": 59,
+      "path": ".runtime/spec4/ticket-12",
+      "head": "4b21498eec55222e0664a6e3f2a2fafa016452e7",
+      "branch": "refs/heads/codex/issue-12-reparent",
+      "code": "4b21498eec55222e0664a6e3f2a2fafa016452e7",
+      "changedFiles": []
+    },
+    {
+      "number": 60,
+      "path": ".runtime/spec4/ticket-13",
+      "head": "8b28170fa33e2641b7ca44c072ef38a7b2f7eaed",
+      "branch": "refs/heads/codex/issue-13-export",
+      "code": "8b28170fa33e2641b7ca44c072ef38a7b2f7eaed",
+      "changedFiles": []
+    },
+    {
+      "number": 61,
+      "path": ".runtime/spec4/ticket-5",
+      "head": "1a11da194bb3428bfd5399c943cac9bc1879cd6d",
+      "branch": "refs/heads/codex/issue-5-org-tree",
+      "code": "1a11da194bb3428bfd5399c943cac9bc1879cd6d",
+      "changedFiles": []
+    },
+    {
+      "number": 62,
+      "path": ".runtime/spec4/ticket-5-ui",
+      "head": "ba8164b449fe5082d8285fd0bd69f8561261a7c5",
+      "branch": "refs/heads/codex/issue-5-org-ui",
+      "code": "ba8164b449fe5082d8285fd0bd69f8561261a7c5",
+      "changedFiles": []
+    },
+    {
+      "number": 63,
+      "path": ".runtime/spec4/ticket-6",
+      "head": "6599be4ef57f0ae741de523d69f6fa19b69931f5",
+      "branch": "refs/heads/codex/issue-6-acceptance",
+      "code": "6599be4ef57f0ae741de523d69f6fa19b69931f5",
+      "changedFiles": []
+    },
+    {
+      "number": 64,
+      "path": ".runtime/spec4/ticket-7",
+      "head": "4e79427a8893449096ed160f0ef5573665200465",
+      "branch": "refs/heads/codex/issue-7-multihop",
+      "code": "4e79427a8893449096ed160f0ef5573665200465",
+      "changedFiles": []
+    },
+    {
+      "number": 65,
+      "path": ".runtime/spec4/ticket-8",
+      "head": "0a91f17fa60cd0900df3d89151bac677d8961a61",
+      "branch": "refs/heads/codex/issue-8-trace",
+      "code": "0a91f17fa60cd0900df3d89151bac677d8961a61",
+      "changedFiles": []
+    },
+    {
+      "number": 66,
+      "path": ".runtime/spec4/ticket-9",
+      "head": "3df775f7c9b4d1353b14bf25dce4b69f942c6a82",
+      "branch": "refs/heads/codex/issue-9-department-wait",
+      "code": "3df775f7c9b4d1353b14bf25dce4b69f942c6a82",
+      "changedFiles": []
+    },
+    {
+      "number": 67,
+      "path": ".runtime/spec4/validation-fixes",
+      "head": "7f1707dcd5188e69919eb2c8f4d93f9432bfb0cb",
+      "branch": "refs/heads/codex/issue-4-regression-fixes",
+      "code": "7f1707dcd5188e69919eb2c8f4d93f9432bfb0cb",
+      "changedFiles": []
+    },
+    {
+      "number": 68,
+      "path": ".runtime/team-rollout-20261127/product-fixes/delegation-preparation",
+      "head": "cfab7b96f8579bf97e7e0e26a58ad79d16ff5ba0",
+      "branch": "refs/heads/codex/bounded-delegation-preparation",
+      "code": "bfaf6bba30a6b4b1806dd98586c585e108f5ed3a",
+      "changedFiles": [
+        "src/process-runtime/delegation-contract.ts",
+        "src/process-runtime/delegation-ingress.ts",
+        "src/process-runtime/runtime.ts",
+        "tests/process-delegation.spec.ts"
+      ],
+      "tree": "4238f8955c7abd078d7779a908406b9588b922cd"
+    },
+    {
+      "number": 69,
+      "path": ".runtime/team-rollout-20261127/product-fixes/gateway-reference-contract/baseline",
+      "head": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "branch": null,
+      "code": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "changedFiles": []
+    },
+    {
+      "number": 70,
+      "path": ".runtime/team-rollout-20261127/product-fixes/gateway-reference-contract/worktree",
+      "head": "33e30b2d34f18cc7d7b83ad5dcf47668ee7daec3",
+      "branch": "refs/heads/codex/gateway-reference-contract-ed70922c",
+      "code": "33e30b2d34f18cc7d7b83ad5dcf47668ee7daec3",
+      "changedFiles": []
+    },
+    {
+      "number": 71,
+      "path": ".runtime/team-rollout-20261127/product-fixes/integration",
+      "head": "7a024a43b4435c16c9308c7701ae80a67e5db94f",
+      "branch": "refs/heads/codex/team-acceptance-20261127",
+      "code": "7a024a43b4435c16c9308c7701ae80a67e5db94f",
+      "changedFiles": []
+    },
+    {
+      "number": 72,
+      "path": ".runtime/team-rollout-20261127/product-fixes/prepare-release",
+      "head": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "branch": "refs/heads/codex/team-long-delegation-4318",
+      "code": "ed70922c0a7e4cbce34f7f01f982a8f512a94d98",
+      "changedFiles": []
+    },
+    {
+      "number": 73,
+      "path": ".runtime/team-rollout-20261127/product-fixes/wait-guidance",
+      "head": "cfab7b96f8579bf97e7e0e26a58ad79d16ff5ba0",
+      "branch": "refs/heads/codex/accurate-department-wait-guidance",
+      "code": "a162c16a4e48e828bd418442d88168c7785a173f",
+      "changedFiles": [
+        "jarvis/process-runtime/department-waits-process.test.mjs",
+        "prompts/dispatch.md",
+        "prompts/work.md",
+        "src/app/tools/executor.ts",
+        "src/app/tools/main.ts",
+        "src/process-runtime/original-runtime.ts"
+      ],
+      "tree": "33c67aca4a7cbf0a166748d6be90d223888de12c"
+    },
+    {
+      "number": 74,
+      "path": ".runtime/trusted-decision-provenance-20261127",
+      "head": "ad86200ceed38a81b7805e3e5d3e65d4323d3ab3",
+      "branch": "refs/heads/codex/trusted-decision-provenance-20261127",
+      "code": "ad86200ceed38a81b7805e3e5d3e65d4323d3ab3",
+      "changedFiles": []
+    },
+    {
+      "number": 75,
+      "path": ".runtime/trusted-decision-reply-20261127",
+      "head": "9587116cdc249018760e2194395f0c03e1d5ea0e",
+      "branch": "refs/heads/codex/trusted-decision-reply-20261127",
+      "code": "9587116cdc249018760e2194395f0c03e1d5ea0e",
+      "changedFiles": []
+    }
+  ],
+  "additionalCommits": [
+    "12cc98cc00802a0750c86423e1920f5864455217",
+    "613c5ae5e9bc961b8c631f8c69114de21b7f4afc"
+  ],
+  "privateScratchFiles": 3
+}
