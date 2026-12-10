@@ -1,7 +1,8 @@
+import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
 import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
@@ -145,6 +146,34 @@ function copySkillsTree(sourceWorkspace, targetWorkspace) {
     renameSync(tempSkills, targetSkills);
   } finally {
     if (existsSync(tempSkills)) rmSync(tempSkills, { recursive: true, force: true });
+  }
+}
+
+const execFileAsync = promisify(execFile);
+const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX'];
+
+function cleanGitEnv() {
+  const env = { ...process.env };
+  for (const key of GIT_LOCATION_VARS) delete env[key];
+  return env;
+}
+
+function hasAncestorGit(directory) {
+  let current = dirname(resolve(directory));
+  while (true) {
+    if (existsSync(join(current, '.git'))) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+async function ensureWorkspaceProjectBoundary(workspaceDir) {
+  if (!hasAncestorGit(workspaceDir) || existsSync(join(workspaceDir, '.git'))) return;
+  try {
+    await execFileAsync('git', ['init', '--quiet', '--template=', workspaceDir], { env: cleanGitEnv(), windowsHide: true });
+  } catch (cause) {
+    throw new SystemControlError(500, '无法为新建组织的工作目录初始化项目边界（git init 失败），请检查 git 环境', { cause });
   }
 }
 
@@ -646,7 +675,7 @@ export class SystemControl {
       if (!onlyCopySeed) continue;
       rmSync(instanceDir, { recursive: true, force: true });
       const workspaceDir = join(this.rootDir, 'workspaces', id);
-      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh')) {
+      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh' || name === '.git')) {
         rmSync(workspaceDir, { recursive: true, force: true });
       }
     }
@@ -799,6 +828,7 @@ export class SystemControl {
         mkdirSync(workspaceDir, { recursive: true });
         const sourceNode = this.nodes.find(node => node.id === unit.sourceId);
         copySkillsTree(sourceNode.workspace, workspaceDir);
+        await ensureWorkspaceProjectBoundary(workspaceDir);
         if (unit.seed) {
           atomicConfig(join(stateDir, COPY_SEED_FILE), {
             version: 1,

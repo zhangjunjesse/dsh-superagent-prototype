@@ -2,8 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildCopyPlan, scanWorkspaceSkills } from './organization-copy.mjs';
@@ -520,4 +521,116 @@ test('idleManagement keeps stopped org offline management open while github/conn
   const deadline = Date.now() + 2000;
   while (item.management && Date.now() < deadline) await delay(25);
   assert.equal(item.management, undefined, 'management owner closed promptly after github/connection completed');
+});
+
+function findProjectRootLikeDsh(cwd) {
+  let current = resolve(cwd);
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return resolve(cwd);
+    current = parent;
+  }
+}
+
+function createGitBoundaryControlOptions(resolvedProjectRoots) {
+  return rootDir => ({
+    rootDir,
+    defaultModel,
+    validateModel: async () => true,
+    capabilityCatalog: async workspace => {
+      const projectRoot = findProjectRootLikeDsh(workspace);
+      resolvedProjectRoots?.set(resolve(workspace), projectRoot);
+      const scan = scanWorkspaceSkills(projectRoot);
+      const skills = [...new Set(scan.files.map(file => file.relPath.split('/')[0]))].map(name => ({ name, description: name }));
+      return { tools: ['read', 'glob', 'grep'].map(name => ({ name, available: true })), skills, complete: true };
+    },
+    managerOptions: {
+      entry: fileURLToPath(new URL('./manager-fixture-child.mjs', import.meta.url)),
+      nativeFactory: () => null,
+      bridgeFactory: () => ({ run: async () => ({ text: 'OK', status: 'complete' }), cancel: async () => {}, close: async () => {} }),
+    },
+  });
+}
+
+async function setupBoundaryCopyScenario(t, outer, rootDir, { seedSourceGit = false, resolvedProjectRoots, requestId }) {
+  let control;
+  t.after(async () => {
+    try { await control?.close(); } finally { rmSync(outer, { recursive: true, force: true }); }
+  });
+  control = new SystemControl({}, createGitBoundaryControlOptions(resolvedProjectRoots)(rootDir));
+
+  const srcMgmtWs = join(rootDir, 'workspaces', 'src-mgmt');
+  if (seedSourceGit) mkdirSync(join(srcMgmtWs, '.git'), { recursive: true });
+  mkdirSync(join(srcMgmtWs, '.dsh', 'skills', 'sj-rd-management'), { recursive: true });
+  writeFileSync(join(srcMgmtWs, '.dsh', 'skills', 'sj-rd-management', 'SKILL.md'), '---\nname: sj-rd-management\ndescription: mgmt\n---\n');
+
+  const initial = await control.get({ view: 'topology' });
+  const saved = await control.save({
+    revision: initial.revision,
+    nodes: [
+      ...initial.nodes,
+      { id: 'src-mgmt', parent: 'root', kind: 'instance', name: 'superjarvis-研发管理部', brainName: '贾维斯', concurrency: 4, workerSkills: ['sj-rd-management'], model: defaultModel },
+    ],
+  });
+
+  const copyReq = {
+    requestId,
+    source: 'src-mgmt',
+    parent: 'root',
+    includeDescendants: false,
+    names: { 'src-mgmt': 'TTJF-研发管理部' },
+    repositories: {},
+    replacements: [],
+  };
+  const plan = await control.copyPlan(copyReq);
+  const copied = await control.save({ revision: saved.revision, copy: { ...copyReq, planDigest: plan.digest } });
+  const newMgmtId = copied.saved.units[0].newId;
+  const newMgmtWs = copied.nodes.find(node => node.id === newMgmtId).workspace;
+  return { control, copied, newMgmtWs };
+}
+
+test('saveCopy initializes .git project boundary when an ancestor has .git so project-dsh skill lookup finds copied skills and cleans orphan workspaces', async t => {
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), 'org-copy-git-boundary-')));
+  mkdirSync(join(outer, '.git'));
+  const resolvedProjectRoots = new Map();
+  const { control, copied, newMgmtWs } = await setupBoundaryCopyScenario(t, outer, join(outer, 'home', 'superjarvis'), {
+    seedSourceGit: true,
+    resolvedProjectRoots,
+    requestId: 'req-git-boundary-1',
+  });
+  assert.equal(copied.saved.effect, 'added-stopped');
+  assert.equal(existsSync(join(newMgmtWs, '.git', 'HEAD')), true);
+  assert.equal(resolvedProjectRoots.get(resolve(newMgmtWs)), resolve(newMgmtWs));
+  assert.equal(scanWorkspaceSkills(newMgmtWs).files.some(file => file.relPath === 'sj-rd-management/SKILL.md'), true);
+
+  const orphanState = join(control.rootDir, 'instances', 'unit-orphan-git', 'state');
+  const orphanWs = join(control.rootDir, 'workspaces', 'unit-orphan-git');
+  mkdirSync(orphanState, { recursive: true });
+  mkdirSync(join(orphanWs, '.dsh', 'skills', 'sj-rd-management'), { recursive: true });
+  mkdirSync(join(orphanWs, '.git'), { recursive: true });
+  writeFileSync(join(orphanState, COPY_SEED_FILE), '{}');
+  writeFileSync(join(orphanWs, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  control.cleanupOrphanCopyArtifacts();
+  assert.equal(existsSync(join(control.rootDir, 'instances', 'unit-orphan-git')), false);
+  assert.equal(existsSync(orphanWs), false);
+});
+
+test('saveCopy skips .git initialization when no ancestor directory has .git', async t => {
+  let check = resolve(tmpdir());
+  while (true) {
+    if (existsSync(join(check, '.git'))) {
+      t.skip('tmpdir resides inside a git repository');
+      return;
+    }
+    const parent = dirname(check);
+    if (parent === check) break;
+    check = parent;
+  }
+
+  const outer = realpathSync(mkdtempSync(join(tmpdir(), 'org-copy-no-git-')));
+  const { newMgmtWs } = await setupBoundaryCopyScenario(t, outer, join(outer, 'superjarvis'), {
+    requestId: 'req-no-git-1',
+  });
+  assert.equal(existsSync(join(newMgmtWs, '.git')), false);
 });
