@@ -1,16 +1,19 @@
-import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
 import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
-import { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools, normalizeEngineConfig, defaultEngineConfig } from '../../lib/process-runtime.js';
+import {
+  COPY_SEED_FILE, COPY_SEED_FAILED_FILE, CopySeedSchema, Store, WORKER_TOOL_NAMES, WorkerSkillsSchema,
+  defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig,
+} from '../../lib/process-runtime.js';
 import { buildCopyPlan, collectSubtreeNodes, scanWorkspaceSkills } from './organization-copy.mjs';
 
 const tools = ['read', 'glob', 'grep'];
 // Read-only execution projections may round-trip with an organization form, but are never persisted or applied.
-const nodeKeys = new Set(['id', 'parent', 'kind', 'name', 'brainName', 'description', 'capabilities', 'concurrency', 'workerTools', 'workerSkills', 'roleModels', 'workspace', 'redelegate', 'model', 'engine', 'execution', 'executionError']);
+const nodeKeys = new Set(['id', 'parent', 'kind', 'name', 'brainName', 'description', 'capabilities', 'concurrency', 'workerTools', 'workerSkills', 'roleModels', 'workspace', 'redelegate', 'model', 'engine', 'origin', 'execution', 'executionError']);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const within = (root, path) => { const part = relative(root, path); return part === '' || (!isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`)); };
 const samePath = (first, second) => relative(first, second) === '';
@@ -111,6 +114,35 @@ function managedPath(root, value) {
   return canonical;
 }
 
+function isMatchingCopySeedFile(filePath, instanceId, requestId) {
+  try {
+    const parsed = CopySeedSchema.safeParse(JSON.parse(readFileSync(filePath, 'utf8')));
+    return parsed.success && parsed.data.instanceId === instanceId && parsed.data.requestId === requestId;
+  } catch {
+    return false;
+  }
+}
+
+function copySkillsTree(sourceWorkspace, targetWorkspace) {
+  const scan = scanWorkspaceSkills(sourceWorkspace);
+  if (!scan.exists) return;
+  const targetDsh = join(targetWorkspace, '.dsh');
+  const targetSkills = join(targetDsh, 'skills');
+  const tempSkills = join(targetDsh, `.skills-${randomUUID()}.tmp`);
+  mkdirSync(tempSkills, { recursive: true });
+  try {
+    for (const file of scan.files) {
+      const srcFile = join(sourceWorkspace, '.dsh', 'skills', ...file.relPath.split('/'));
+      const dstFile = join(tempSkills, ...file.relPath.split('/'));
+      mkdirSync(dirname(dstFile), { recursive: true });
+      copyFileSync(srcFile, dstFile);
+    }
+    renameSync(tempSkills, targetSkills);
+  } finally {
+    if (existsSync(tempSkills)) rmSync(tempSkills, { recursive: true, force: true });
+  }
+}
+
 function atomicConfig(file, value) {
   const temporary = `${file}.${randomUUID()}.tmp`;
   let fd;
@@ -197,6 +229,7 @@ export class SystemControl {
       { ...managerOptions, initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: id => this.canRecoverInstance(id),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
+    try { this.cleanupOrphanCopyArtifacts(); } catch { /* Best-effort cleanup of unreferenced staged seeds must not block startup. */ }
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
     this.rootIntent = rootRuntimeIntent(this.rootIntentFile);
     this.initialization = this.restoreRuntime().catch(error => {
@@ -306,11 +339,21 @@ export class SystemControl {
       // Resolve legacy inheritance once; later brain edits and older clients cannot change other roles implicitly.
       const independentModels = Object.fromEntries(['router', 'worker'].map(role => [role,
         modelReference(Object.hasOwn(roleModels, role) ? roleModels[role] : previous?.roleModels?.[role] ?? previous?.model ?? model)]));
+      let origin;
+      if (raw.origin !== undefined) {
+        if (!object(raw.origin) || Object.keys(raw.origin).some(k => !['kind', 'requestId', 'sourceId'].includes(k))
+          || raw.origin.kind !== 'copy' || typeof raw.origin.requestId !== 'string' || !raw.origin.requestId.trim()
+          || raw.origin.requestId.length > 120 || typeof raw.origin.sourceId !== 'string' || !idPattern.test(raw.origin.sourceId)) {
+          throw new SystemControlError(400, '组织复制来源元数据格式无效');
+        }
+        origin = { kind: 'copy', requestId: raw.origin.requestId.trim(), sourceId: raw.origin.sourceId };
+      }
       return { id: raw.id, parent: raw.parent, kind: root ? 'root' : 'instance', name, brainName,
         description: text(raw.description, '职责说明', 1600), capabilities: text(raw.capabilities, '能力标签', 300), concurrency,
         workerTools: [...new Set(workerTools)], workspace: this.workspace(raw.workspace, raw.id),
         model, roleModels: independentModels, engine,
-        ...(raw.workerSkills ? { workerSkills: [...new Set(skillResult.data)] } : {}) };
+        ...(raw.workerSkills ? { workerSkills: [...new Set(skillResult.data)] } : {}),
+        ...(origin ? { origin } : {}) };
     });
     assertOrganizationTree(nodes);
     for (const node of nodes) this.stateDirectory(node.id);
@@ -374,6 +417,7 @@ export class SystemControl {
       else status = 'unavailable';
       return { id: node.id, parentId: node.parent, name: node.name, brainName: node.brainName,
         description: node.description, capabilities: node.capabilities, phase: item?.phase ?? 'unknown',
+        ...(node.origin ? { origin: clone(node.origin) } : {}),
         routing: { candidate, available: Boolean(available), status } };
     }) };
   }
@@ -571,6 +615,41 @@ export class SystemControl {
       units,
     };
   }
+  cleanupOrphanCopyArtifacts() {
+    const instancesRoot = join(this.rootDir, 'instances');
+    if (!existsSync(instancesRoot)) return;
+    const activeIds = new Set((this.nodes ?? []).map(node => node.id));
+    for (const entry of readdirSync(instancesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const id = entry.name;
+      if (!idPattern.test(id) || activeIds.has(id) || Object.hasOwn(this.identities, id) || Object.hasOwn(this.retiredParents, id)) continue;
+      const instanceDir = join(instancesRoot, id);
+      const topEntries = readdirSync(instanceDir);
+      if (topEntries.some(name => name !== 'state')) continue;
+      const stateDir = join(instanceDir, 'state');
+      if (!existsSync(stateDir)) continue;
+      const stateEntries = readdirSync(stateDir);
+      if (!stateEntries.length) continue;
+      const onlyCopySeed = stateEntries.every(name =>
+        name === COPY_SEED_FILE || (name.startsWith(`${COPY_SEED_FILE}.`) && name.endsWith('.tmp')));
+      if (!onlyCopySeed) continue;
+      rmSync(instanceDir, { recursive: true, force: true });
+      const workspaceDir = join(this.rootDir, 'workspaces', id);
+      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh')) {
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
+    }
+  }
+  generateInstanceId(usedIds) {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const candidate = `unit-${Date.now().toString(36)}-${randomBytes(3).toString('hex').slice(0, 5)}`;
+      if (idPattern.test(candidate) && !reservedId.test(candidate) && !usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+    throw new SystemControlError(500, '无法生成唯一的组织实例标识');
+  }
   async copyPlan(request) {
     if (!object(request)) throw new SystemControlError(400, '复制请求格式无效');
     if (request.includeDescendants !== undefined && typeof request.includeDescendants !== 'boolean') {
@@ -653,7 +732,164 @@ export class SystemControl {
       }
     }
   }
+  async saveCopy(input) {
+    await this.initialization;
+    this.assertRevision(input.revision);
+    if (this.saving || this.actions.size) throw new SystemControlError(409, '系统配置保存或实例启停正在进行，请稍后重试');
+    if (!object(input.copy) || typeof input.copy.planDigest !== 'string' || !/^[a-f0-9]{64}$/.test(input.copy.planDigest)) {
+      throw new SystemControlError(400, '组织复制请求缺少有效的计划摘要');
+    }
+    const { planDigest, ...copyRequest } = input.copy;
+    if (typeof copyRequest.requestId === 'string' && this.nodes?.some(node => node.origin?.requestId === copyRequest.requestId.trim())) {
+      throw new SystemControlError(409, '该复制请求已提交，请勿重复提交');
+    }
+    this.saving = true;
+    const stagedPaths = [];
+    let committed = false;
+    try {
+      this.cleanupOrphanCopyArtifacts();
+      const plan = await this.copyPlan(copyRequest);
+      if (plan.digest !== planDigest) throw new SystemControlError(409, '源组织在预览后已修改，请重新预览');
+      this.assertRevision(input.revision);
+
+      const checkedModels = new Set();
+      for (const unit of plan.units) {
+        if (!unit.seed) continue;
+        for (const model of [unit.seed.settings.eval.model, unit.seed.settings.executor.model].filter(Boolean)) {
+          const key = JSON.stringify(model);
+          if (!checkedModels.has(key)) { await this.checkModel(model); checkedModels.add(key); }
+        }
+      }
+
+      const usedIds = new Set([
+        ...(this.nodes ?? []).map(node => node.id),
+        ...Object.keys(this.identities),
+        ...Object.keys(this.retiredParents),
+      ]);
+      for (const dirName of ['instances', 'workspaces']) {
+        const baseDir = join(this.rootDir, dirName);
+        if (!existsSync(baseDir)) continue;
+        for (const entry of readdirSync(baseDir)) usedIds.add(entry);
+      }
+
+      const sourceToNew = new Map();
+      for (const unit of plan.units) sourceToNew.set(unit.sourceId, this.generateInstanceId(usedIds));
+
+      const normalizedRequestId = copyRequest.requestId.trim();
+      for (const unit of plan.units) {
+        const newId = sourceToNew.get(unit.sourceId);
+        const stateDir = this.stateDirectory(newId);
+        const workspaceDir = this.workspace('', newId);
+        if (existsSync(stateDir) && readdirSync(stateDir).length > 0) {
+          throw new SystemControlError(409, '新建组织的状态目录非空，无法安全写入复制配置');
+        }
+        stagedPaths.push(join(this.rootDir, 'instances', newId), workspaceDir);
+        Store.ensureDirectory(stateDir);
+        mkdirSync(workspaceDir, { recursive: true });
+        const sourceNode = this.nodes.find(node => node.id === unit.sourceId);
+        copySkillsTree(sourceNode.workspace, workspaceDir);
+        if (unit.seed) {
+          atomicConfig(join(stateDir, COPY_SEED_FILE), {
+            version: 1,
+            requestId: normalizedRequestId,
+            instanceId: newId,
+            digest: unit.seedDigest,
+            origin: unit.seedOriginMeta,
+            ...unit.seed,
+          });
+        }
+      }
+
+      const newNodes = plan.units.map(unit => {
+        const newId = sourceToNew.get(unit.sourceId);
+        const parent = unit.parentRef.kind === 'external'
+          ? unit.parentRef.id
+          : sourceToNew.get(unit.parentRef.sourceId);
+        const { sourceId, parentRef, ...rest } = unit.node;
+        return {
+          ...clone(rest),
+          id: newId,
+          parent,
+          workspace: '',
+          origin: { kind: 'copy', requestId: normalizedRequestId, sourceId },
+        };
+      });
+
+      const proposed = [...clone(this.nodes ?? []), ...newNodes];
+      const nodes = this.normalizeNodes(proposed);
+      assertUniqueNames(this.nodes ?? [], nodes);
+      const identities = { ...this.identities };
+      const newIdSet = new Set(sourceToNew.values());
+
+      for (const node of nodes) {
+        if (Object.hasOwn(identities, node.id) && !this.nodes?.some(current => current.id === node.id)
+          && this.retiredParents[node.id] !== node.parent) {
+          throw new SystemControlError(409, '已移除的组织必须先恢复到原上级，再等待旧工单结束后移动；不能借删除重加更换归属');
+        }
+        const stateDir = this.stateDirectory(node.id);
+        const entries = existsSync(stateDir) ? readdirSync(stateDir) : [];
+        const hasState = entries.length > 0;
+        if (!Object.hasOwn(identities, node.id) && hasState) {
+          const validStagedSeed = newIdSet.has(node.id)
+            && entries.length === 1 && entries[0] === COPY_SEED_FILE
+            && isMatchingCopySeedFile(join(stateDir, COPY_SEED_FILE), node.id, normalizedRequestId);
+          if (!validStagedSeed) throw new SystemControlError(409, '该实例的状态目录已有未登记数据，请检查原配置，不能自动接管');
+        }
+        if (Object.hasOwn(identities, node.id) && !samePath(identities[node.id], node.workspace) && hasState) {
+          throw new SystemControlError(409, '该实例已有持久状态，不能改指其他工作目录');
+        }
+        identities[node.id] = node.workspace;
+      }
+
+      for (const newId of newIdSet) await this.checkExecution(nodes.find(node => node.id === newId));
+      this.assertRevision(input.revision);
+      const runtime = this.runtimeConfig(nodes);
+      this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
+      const revision = this.revision + 1;
+      const persist = () => this.commitConfiguration({ revision, nodes, identities });
+      await this.manager.reconfigureManaged(runtime, { persist });
+      committed = true;
+      this.nodes = nodes;
+      this.identities = identities;
+      this.revision = revision;
+
+      const followUps = plan.followUps.map(item => {
+        const instanceId = sourceToNew.get(item.sourceId);
+        if (item.kind === 'select-parent-repository') {
+          const parentId = item.parentRef.kind === 'external'
+            ? item.parentRef.id
+            : sourceToNew.get(item.parentRef.sourceId);
+          return { kind: item.kind, instanceId, name: item.name, parentId, repository: item.repository };
+        }
+        return { kind: item.kind, instanceId, name: item.name, repository: item.repository };
+      });
+
+      return {
+        ...await this.get({ view: 'topology' }),
+        view: 'configuration',
+        saved: {
+          effect: 'added-stopped',
+          requestId: normalizedRequestId,
+          units: plan.units.map(unit => ({ sourceId: unit.sourceId, newId: sourceToNew.get(unit.sourceId), name: unit.node.name })),
+          followUps,
+        },
+      };
+    } catch (error) {
+      if (!committed) {
+        for (const path of stagedPaths) rmSync(path, { recursive: true, force: true });
+      }
+      if (error instanceof SystemControlError) throw error;
+      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error });
+      if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
+      throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
+    } finally { this.saving = false; }
+  }
   async save(input) {
+    if (object(input) && Object.keys(input).every(key => ['revision', 'nodes', 'update', 'copy'].includes(key))
+      && ['nodes', 'update', 'copy'].filter(key => Object.hasOwn(input, key)).length === 1
+      && Object.hasOwn(input, 'copy')) {
+      return this.saveCopy(input);
+    }
     await this.initialization;
     const proposed = this.saveNodes(input);
     this.assertRevision(input.revision);
@@ -744,6 +980,9 @@ export class SystemControl {
       // Acknowledged stop intent must survive power loss while native cleanup is still running.
       if (rootStop) intent = this.saveRootIntent(false, true);
       if (action !== 'stop') {
+        if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
+          throw new SystemControlError(409, '复制配置未生效，请在组织设置中重新应用或放弃复制配置后再启动');
+        }
         await this.checkExecution(this.nodes.find(node => node.id === id));
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);

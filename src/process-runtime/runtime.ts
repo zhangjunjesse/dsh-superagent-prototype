@@ -23,7 +23,7 @@ import type { TaskFiles } from './task-files.ts'
 import { OriginalProcess, type ProcessRuntimeOptions } from './original-runtime.ts'
 import type { ManagementRequest } from '../app/http.ts'
 import { originalConfigurationMigrations } from './original-config.ts'
-import { readCopySource } from './copy-seed.ts'
+import { readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText } from '../sources/delegation-context.ts'
@@ -63,6 +63,7 @@ export {
   COPY_SEED_FILE, COPY_SEED_APPLIED_FILE, COPY_SEED_FAILED_FILE, DEFAULT_PROMPT_MAX_CHARS,
   CopyOriginSchema, CopySeedOriginMetaSchema, CopySeedBodySchema, CopySeedSchema,
   canonicalJson, computeCopySeedDigest, sanitizeCopiedSettings, validateCopySeedBody, readCopySource,
+  consumeCopySeed, readCopySeedStatus, reapplyCopySeed, discardCopySeed,
 } from './copy-seed.ts'
 
 export type ProcessRole = 'jarvis' | 'router' | 'worker'
@@ -488,6 +489,9 @@ export class ProcessRuntime {
     await this.ready
     if (request.method === 'GET' && request.path === 'configuration-migrations') return { status: 200, body: { items: originalConfigurationMigrations(this.store, this.config.instanceId) } }
     if (request.method === 'GET' && request.path === 'copy-source') return { status: 200, body: readCopySource(this.original.runtime) }
+    if (request.method === 'GET' && request.path === 'copy-seed/status') return { status: 200, body: readCopySeedStatus(this.original.directory) }
+    if (request.method === 'POST' && request.path === 'copy-seed/reapply') return this.original.reapplyCopySeed()
+    if (request.method === 'POST' && request.path === 'copy-seed/discard') return { status: 200, body: discardCopySeed(this.original.directory) }
     return this.original.runtime.management(request)
   }
 

@@ -3,6 +3,7 @@ import { z } from 'zod'
 import type { Machine } from '../deployment.ts'
 import { LIMITS } from '../limits.ts'
 import { family, record } from '../kv.ts'
+import type { SettingsOrigin } from '../policy.ts'
 import type { Store } from './store.ts'
 import { SettingsConflict } from './settings.ts'
 import { Versions } from './versions.ts'
@@ -18,7 +19,11 @@ export interface MachineSettingsView {
   writable: boolean
   effect: 'next-use'
 }
-interface MachineVersion { revision: number; savedAt: string; values: MachineValues }
+interface MachineVersion {
+  revision: number; savedAt: string; values: MachineValues
+  source?: SettingsOrigin | 'internal' | 'copy'
+  copyOrigin?: { sourceId: string; sourceName: string; requestId: string }
+}
 const pointer = record<number>('machine-settings-revision')
 const history = family<MachineVersion, [number]>('machine-settings-version:')
 const integer = (key: MachineKey) => z.number().int().min(LIMITS[key].min).max(LIMITS[key].max).optional()
@@ -44,11 +49,14 @@ export class MachineSettings {
     const defaults = Object.fromEntries(MACHINE_SETTING_KEYS.map(key => [key, this.base[key].get()])) as Record<MachineKey, number>
     return { revision: current?.revision ?? 0, values, defaults, effective: { ...defaults, ...values }, writable: true, effect: 'next-use' }
   }
-  save(input: unknown, revision: number): MachineSettingsView {
+  save(input: unknown, revision: number,
+    meta?: { source?: SettingsOrigin | 'internal' | 'copy'; copyOrigin?: { sourceId: string; sourceName: string; requestId: string } }): MachineSettingsView {
     const values = MachineValuesSchema.parse(input)
     this.versions.save(next => {
       if (!Number.isSafeInteger(revision) || revision !== next - 1) throw new SettingsConflict('Machine settings changed. Reload before saving.')
-      return { revision: next, savedAt: new Date().toISOString(), values }
+      return { revision: next, savedAt: new Date().toISOString(), values,
+        ...(meta?.source ? { source: meta.source } : {}),
+        ...(meta?.copyOrigin ? { copyOrigin: meta.copyOrigin } : {}) }
     })
     return this.view()
   }

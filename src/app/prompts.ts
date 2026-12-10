@@ -37,6 +37,7 @@ export const PromptConfigSchema = z.object({ communication: z.string(), scope: z
     .describe('Text in place of a built-in part, by its key in prompts/defaults; a part not named follows its built-in text.') }).strict()
 export type PromptConfig = z.infer<typeof PromptConfigSchema>
 export interface PromptVersion { revision: number; previousRevision: number | null; savedAt: string; source: string; config: PromptConfig;
+  copyOrigin?: { sourceId: string; sourceName: string; requestId: string }
   /** Original unmigrated config preserved when differences cannot be compared across schema versions. */
   legacy?: { config: unknown } }
 export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults, skills: {} })
@@ -209,7 +210,8 @@ export class Prompts {
       parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment) },
       skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
   }
-  save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
+  save(value: unknown, baseRevision: number, source: SettingsOrigin | 'copy',
+    meta?: { copyOrigin?: { sourceId: string; sourceName: string; requestId: string } }): PromptVersion {
     const config = this.validate(value)
     return this.store.atomic(() => {
       const previous = this.current()
@@ -221,7 +223,8 @@ export class Prompts {
         const text = builtInParts()[part as PartKey].text
         if (base === builtInBase(text) && this.store.get(KV.prompts.builtIn(base)) === undefined) this.store.set(KV.prompts.builtIn(base), text)
       }
-      return this.versions.save(revision => ({ revision, previousRevision: previous.revision, savedAt: new Date().toISOString(), source, config }))
+      return this.versions.save(revision => ({ revision, previousRevision: previous.revision, savedAt: new Date().toISOString(), source,
+        ...(meta?.copyOrigin ? { copyOrigin: meta.copyOrigin } : {}), config }))
     })
   }
   history(offset = 0, limit = 20) {

@@ -1194,7 +1194,7 @@
   }
   function draftProblems(draft) {
     if (!draft || !Array.isArray(draft.nodes)) return ['此窗口草稿无法读取，原内容已保留。'];
-    const allowed=new Set(['id','parent','kind','name','brainName','description','capabilities','concurrency','workerTools','workerSkills','roleModels','workspace','redelegate','model','engine']);
+    const allowed=new Set(['id','parent','kind','name','brainName','description','capabilities','concurrency','workerTools','workerSkills','roleModels','workspace','redelegate','model','engine','origin']);
     const problems=[];
     if (draft.version!==1) problems.push('此窗口草稿版本暂不支持，原内容已保留。');
     const unknown=Object.keys(draft).filter(key=>!['version','nodes'].includes(key));

@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildCopyPlan, scanWorkspaceSkills } from './organization-copy.mjs';
 import { SystemControl, SystemControlError } from './control.mjs';
 import { createJarvisHandler } from '../dsh/index.mjs';
+import { COPY_SEED_FILE, COPY_SEED_FAILED_FILE } from '../../lib/process-runtime.js';
 
 const artifacts = resolve('.artifacts/organization-copy/unit');
 mkdirSync(artifacts, { recursive: true });
@@ -299,4 +301,196 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
   symlinkSync('/etc/hosts', join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd', 'escape'));
   const symRes = await call('/api/system/copy-plan', { method: 'POST', input: planBody });
   assert.equal(symRes.status, 400);
+});
+
+test('saveCopy commits subtree atomically while keeping running root alive, handles CAS/failures, and cleans orphan seeds safely', async t => {
+  const rootDir = mkdtempSync(join(artifacts, 'save-copy-'));
+  const entry = fileURLToPath(new URL('./manager-fixture-child.mjs', import.meta.url));
+  let allowModel = true;
+  const controlOptions = {
+    rootDir,
+    defaultModel,
+    validateModel: async () => allowModel,
+    capabilityCatalog: async workspace => {
+      const scan = scanWorkspaceSkills(workspace);
+      const skills = [...new Set(scan.files.map(file => file.relPath.split('/')[0]))].map(name => ({ name, description: name }));
+      return { tools: ['read', 'glob', 'grep'].map(name => ({ name, available: true })), skills, complete: true };
+    },
+    managerOptions: {
+      entry,
+      nativeFactory: () => null,
+      bridgeFactory: () => ({ run: async () => ({ text: 'OK', status: 'complete' }), cancel: async () => {}, close: async () => {} }),
+    },
+  };
+  const control = new SystemControl({}, controlOptions);
+  t.after(() => control.close());
+
+  // Seed source skills in their workspace paths before saving nodes with workerSkills.
+  const mgmtWs = join(rootDir, 'workspaces', 'src-mgmt');
+  const devWs = join(rootDir, 'workspaces', 'src-dev');
+  mkdirSync(join(mgmtWs, '.dsh', 'skills', 'sj-rd-management'), { recursive: true });
+  writeFileSync(join(mgmtWs, '.dsh', 'skills', 'sj-rd-management', 'SKILL.md'), '# Management Skill\nSuperJarvis\n');
+  mkdirSync(join(devWs, '.dsh', 'skills', 'sj-dev'), { recursive: true });
+  writeFileSync(join(devWs, '.dsh', 'skills', 'sj-dev', 'SKILL.md'), '# Dev Skill\n');
+  const beforeSkillDigests = {
+    mgmt: scanWorkspaceSkills(mgmtWs).digest,
+    dev: scanWorkspaceSkills(devWs).digest,
+  };
+
+  const initial = await control.get({ view: 'topology' });
+  const saved = await control.save({
+    revision: initial.revision,
+    nodes: [
+      ...initial.nodes,
+      { id: 'src-mgmt', parent: 'root', kind: 'instance', name: 'superjarvis-研发管理部', brainName: '贾维斯', description: 'SuperJarvis 研发管理', capabilities: 'SuperJarvis 协调', concurrency: 4, workerSkills: ['sj-rd-management'], model: defaultModel },
+      { id: 'src-dev', parent: 'src-mgmt', kind: 'instance', name: '研发部', brainName: '贾维斯', description: '研发', capabilities: '开发', concurrency: 2, workerSkills: ['sj-dev'], model: defaultModel },
+    ],
+  });
+
+  // Start root so hot-add preservation is verified.
+  await control.action('root', 'start', saved.revision, { view: 'topology' });
+  const rootBefore = { pid: control.manager.instance('root').child.pid, generation: control.manager.instance('root').generation };
+
+  for (const id of ['src-mgmt', 'src-dev']) {
+    writeFileSync(join(control.stateDirectory(id), 'orchestrator.sqlite'), `sqlite-${id}`);
+  }
+  writeFileSync(join(control.stateDirectory('src-dev'), 'parent-repository.json'), JSON.stringify({
+    revision: 1,
+    selected: { parentId: 'src-mgmt', repository: 'org/src-repo', commit: 'a'.repeat(40) },
+  }));
+
+  let sourceVersion = 1;
+  control.manager.management = async (id, req) => {
+    if (req.method !== 'GET' || req.path !== 'copy-source') return { status: 404, body: { error: 'Not found' } };
+    const ws = saved.nodes.find(n => n.id === id).workspace;
+    return {
+      status: 200,
+      body: {
+        settingsRevision: sourceVersion,
+        settings: {
+          paused: false,
+          sources: {
+            jarvis: { enabled: true, config: { deploymentId: id, principalId: 'local-user' } },
+            ...(id === 'src-mgmt' ? {
+              github: { enabled: true, config: { repository: 'org/src-repo', cli: '/private/gh', pollSeconds: 60, failuresBeforeError: 3, observeIssues: true, observePulls: false, observeComments: false, observeCi: false } },
+            } : {}),
+          },
+          policy: { rules: [], sources: { jarvis: { allowed: [{ id: 'local-user' }], admission: {} } } },
+          eval: { mode: 'observe', timeoutSeconds: 120, model: defaultModel },
+          executor: { model: defaultModel, maxWorkers: id === 'src-mgmt' ? 8 : 4, directory: ws, prepare: 'echo SuperJarvis', blockedCommands: [] },
+        },
+        promptsRevision: 1,
+        prompts: { communication: `${id} SuperJarvis comm`, scope: '', delivery: '', skills: {} },
+        promptBaselines: {},
+        machineRevision: 0,
+        machine: {},
+      },
+    };
+  };
+
+  const copyReq = {
+    requestId: 'req-save-copy-1',
+    source: 'src-mgmt',
+    parent: 'root',
+    includeDescendants: true,
+    names: { 'src-mgmt': 'TTJF-研发管理部', 'src-dev': 'TTJF-研发部' },
+    repositories: { 'org/src-repo': 'org/ttjf-repo' },
+    replacements: [{ from: 'SuperJarvis', to: 'TTJF' }],
+  };
+  const plan = await control.copyPlan(copyReq);
+
+  // 1. Stale planDigest (source changed after preview) returns 409 without staging files.
+  sourceVersion = 2;
+  await assert.rejects(
+    control.save({ revision: control.revision, copy: { ...copyReq, planDigest: plan.digest } }),
+    err => err instanceof SystemControlError && err.status === 409 && err.message.includes('重新预览'),
+  );
+  sourceVersion = 1;
+
+  // 2. Atomic commit failure cleans up staged instance/workspace directories.
+  const realFile = control.file;
+  const blocked = join(control.rootDir, 'blocked-config-dir');
+  mkdirSync(blocked);
+  control.file = blocked;
+  const existingDirsBeforeFail = new Set(readdirSync(join(control.rootDir, 'instances')));
+  await assert.rejects(
+    control.save({ revision: control.revision, copy: { ...copyReq, planDigest: plan.digest } }),
+    err => err.status === 500,
+  );
+  control.file = realFile;
+  assert.deepEqual(new Set(readdirSync(join(control.rootDir, 'instances'))), existingDirsBeforeFail);
+
+  // 3. Stale revision CAS check rejects.
+  await assert.rejects(
+    control.save({ revision: control.revision - 1, copy: { ...copyReq, planDigest: plan.digest } }),
+    err => err instanceof SystemControlError && err.status === 409,
+  );
+
+  // 4. Successful atomic copy commit leaves running root alive and source untouched.
+  const copied = await control.save({ revision: control.revision, copy: { ...copyReq, planDigest: plan.digest } });
+  assert.equal(copied.saved.effect, 'added-stopped');
+  assert.equal(copied.saved.units.length, 2);
+  const newMgmtId = copied.saved.units.find(u => u.sourceId === 'src-mgmt').newId;
+  const newDevId = copied.saved.units.find(u => u.sourceId === 'src-dev').newId;
+  assert.equal(copied.nodes.find(n => n.id === newMgmtId).parent, 'root');
+  assert.equal(copied.nodes.find(n => n.id === newDevId).parent, newMgmtId);
+  assert.deepEqual(copied.nodes.find(n => n.id === newMgmtId).origin, { kind: 'copy', requestId: 'req-save-copy-1', sourceId: 'src-mgmt' });
+  assert.equal(copied.runtime.instances.find(i => i.instanceId === newMgmtId).phase, 'stopped');
+  assert.equal(copied.runtime.instances.find(i => i.instanceId === newDevId).phase, 'stopped');
+  assert.equal(control.manager.instance('root').child.pid, rootBefore.pid);
+  assert.equal(control.manager.instance('root').generation, rootBefore.generation);
+
+  // Verify followUps map source IDs to generated instance IDs.
+  assert.deepEqual(copied.saved.followUps, [
+    { kind: 'connect-github', instanceId: newMgmtId, name: 'TTJF-研发管理部', repository: 'org/ttjf-repo' },
+    { kind: 'enable-github', instanceId: newMgmtId, name: 'TTJF-研发管理部', repository: 'org/ttjf-repo' },
+    { kind: 'select-parent-repository', instanceId: newDevId, name: 'TTJF-研发部', parentId: newMgmtId, repository: 'org/ttjf-repo' },
+  ]);
+
+  // Verify 0o600 seed file and exact byte-for-byte skills copy, and untouched source.
+  const seedPath = join(control.stateDirectory(newMgmtId), COPY_SEED_FILE);
+  assert.equal(existsSync(seedPath), true);
+  assert.equal(statSync(seedPath).mode & 0o777, 0o600);
+  const newMgmtWs = copied.nodes.find(n => n.id === newMgmtId).workspace;
+  assert.equal(scanWorkspaceSkills(newMgmtWs).digest, beforeSkillDigests.mgmt);
+  assert.equal(readFileSync(join(newMgmtWs, '.dsh', 'skills', 'sj-rd-management', 'SKILL.md'), 'utf8'), '# Management Skill\nSuperJarvis\n');
+  assert.equal(scanWorkspaceSkills(mgmtWs).digest, beforeSkillDigests.mgmt);
+  assert.equal(scanWorkspaceSkills(devWs).digest, beforeSkillDigests.dev);
+  assert.equal(readFileSync(join(control.stateDirectory('src-mgmt'), 'orchestrator.sqlite'), 'utf8'), 'sqlite-src-mgmt');
+
+  // 5. Duplicate requestId rejected.
+  await assert.rejects(
+    control.save({ revision: control.revision, copy: { ...copyReq, names: { 'src-mgmt': 'TTJF-研发管理部-2', 'src-dev': 'TTJF-研发部-2' }, planDigest: plan.digest } }),
+    err => err instanceof SystemControlError && err.status === 409,
+  );
+
+  // 6. Action start is blocked if copy-seed.failed.json exists.
+  writeFileSync(join(control.stateDirectory(newDevId), COPY_SEED_FAILED_FILE), JSON.stringify({ version: 1, reason: 'forced test failure' }));
+  await assert.rejects(
+    control.action(newDevId, 'start', control.revision),
+    err => err instanceof SystemControlError && err.status === 409 && err.message.includes('复制配置未生效'),
+  );
+  rmSync(join(control.stateDirectory(newDevId), COPY_SEED_FAILED_FILE));
+
+  // 7. Orphan cleanup deletes unreferenced orphan seed dirs, but preserves soft-deleted orgs in identities/retiredParents!
+  const orphanState = join(control.rootDir, 'instances', 'unit-orphan-123', 'state');
+  const orphanWs = join(control.rootDir, 'workspaces', 'unit-orphan-123', '.dsh', 'skills');
+  mkdirSync(orphanState, { recursive: true });
+  mkdirSync(orphanWs, { recursive: true });
+  writeFileSync(join(orphanState, COPY_SEED_FILE), '{}');
+
+  // Soft-delete newDevId before it ever starts -> moves into retiredParents + identities.
+  const withoutNewDev = copied.nodes.filter(n => n.id !== newDevId);
+  await control.save({ revision: control.revision, nodes: withoutNewDev });
+  assert.equal(existsSync(join(control.stateDirectory(newDevId), COPY_SEED_FILE)), true);
+
+  await control.close();
+  const reopened = new SystemControl({}, controlOptions);
+  t.after(() => reopened.close());
+  await reopened.get({ view: 'topology' });
+
+  // Unreferenced orphan was cleaned; soft-deleted newDevId seed survived!
+  assert.equal(existsSync(join(control.rootDir, 'instances', 'unit-orphan-123')), false);
+  assert.equal(existsSync(join(control.rootDir, 'workspaces', 'unit-orphan-123')), false);
+  assert.equal(existsSync(join(reopened.stateDirectory(newDevId), COPY_SEED_FILE)), true);
 });

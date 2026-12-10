@@ -91,6 +91,22 @@ it('describes and restores the complete history draft including built-in overrid
   expect(server.prompts.current.config).toEqual(historical)
 })
 
+it('shows 复制自 <源组织> in prompt history for revisions created by organization copy', async () => {
+  const copied = {
+    ...promptVersion(1, defaultPrompts()),
+    source: 'copy',
+    copyOrigin: { sourceId: 'src-mgmt', sourceName: 'superjarvis-研发管理部', requestId: 'req-1' },
+  }
+  server.prompts.revision = 1
+  server.prompts.current = copied
+  server.prompts.revisions = [{ ...copied, changed: ['communication'] }]
+  server.promptVersions[1] = copied
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  await click(tab(zh.promptViewHistory))
+  expect(text()).toContain('复制自 superjarvis-研发管理部')
+})
+
 it('keeps the Prompts save bar hidden while a preview loads for an unchanged draft', async () => {
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()

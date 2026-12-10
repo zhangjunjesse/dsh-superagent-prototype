@@ -200,8 +200,10 @@ export function ConfigHistory({ blocks, versions, focus }: { blocks: string[]; v
         {items.length ? <ul className="dt-timeline">{items.map(item => <li key={item.revision} className={item === target
           ? 'dt-event dt-highlight' : 'dt-event'}
           ref={item === target ? scroll : undefined}>
-          <div className="dt-row-title">{t('historyItem', { revision: item.revision, source: valueLabel(t, 'historySource',
-            item.source) })}</div>
+          <div className="dt-row-title">{t('historyItem', { revision: item.revision,
+            source: item.source === 'copy' && item.copyOrigin?.sourceName
+              ? t('historySourceCopyFrom', { name: item.copyOrigin.sourceName })
+              : valueLabel(t, 'historySource', item.source) })}</div>
           <div className="dt-event-foot">{when(item.savedAt, t('lang'))}{item.policyChanged && <> · {t('historyPolicyChanged',
             { version: item.policyVersion.slice(0, 8) })}</>}</div>
           {item.changes === null ? <Hint>{t('historyNoBaseline')}</Hint> : item.changes.length

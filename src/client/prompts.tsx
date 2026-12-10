@@ -272,7 +272,10 @@ function PromptHistory({ view, from, onLoad }: {
     <ul className="dt-list">{[...view.revisions, ...older?.revisions ?? []].map(version => <li key={version.revision} className="dt-row">
       <div className="dt-row-main">
         <div className="dt-row-title">{t('promptHistoryItem', { revision: version.revision, time: version.savedAt
-          ? when(version.savedAt, t('lang')) : t('promptHistoryInitial'), source: valueLabel(t, 'historySource', version.source) })}</div>
+          ? when(version.savedAt, t('lang')) : t('promptHistoryInitial'),
+          source: version.source === 'copy' && version.copyOrigin?.sourceName
+            ? t('historySourceCopyFrom', { name: version.copyOrigin.sourceName })
+            : valueLabel(t, 'historySource', version.source) })}</div>
         <div className="dt-row-meta">{version.changed.length ? t('promptHistoryChanged', { parts: version.changed.map(name =>
           sectionLabel(t, view, name)).join(t('listSeparator')) }) : t('promptHistoryNone')}</div>
       </div>
