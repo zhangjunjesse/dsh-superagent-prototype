@@ -225,6 +225,30 @@
   function canBatchStop(runtime) {
     return ['ready', 'running'].includes(runtime?.phase) || Boolean(runtime?.cleanupPending);
   }
+  function subtreeControlCounts(scopeId) {
+    const entries = scopeId ? flattenHierarchy(scopeId, 0) : flattenHierarchy();
+    let startable = 0, stoppable = 0;
+    for (const { node: item } of entries) {
+      const rt = runtimeOf(item.id);
+      if (canBatchStart(rt)) startable++;
+      if (canBatchStop(rt)) stoppable++;
+    }
+    return { total: entries.length, startable, stoppable };
+  }
+  function branchControlButtonsHtml(id, { compact = false } = {}) {
+    if (!connected() || !service.snapshot?.configured || !id || id === rootId()) return '';
+    const { total, startable, stoppable } = subtreeControlCounts(id);
+    if (total <= 1) return '';
+    const configured = !service.error && !settingsPending() && !service.busy;
+    const parts = [];
+    if (compact || startable > 0) {
+      parts.push(`<button type="button" class="btn secondary${compact ? ' is-compact' : ''}" data-action="branch-batch-request" data-batch-action="start" data-id="${escape(id)}"${!configured || startable === 0 ? ' disabled' : ''}>${icon('play')}<span>启动本分支 (${startable})</span></button>`);
+    }
+    if (compact || stoppable > 0) {
+      parts.push(`<button type="button" class="btn secondary${compact ? ' is-compact' : ''}" data-action="branch-batch-request" data-batch-action="stop" data-id="${escape(id)}"${!configured || stoppable === 0 ? ' disabled' : ''}>${icon('stop')}<span>停止本分支 (${stoppable})</span></button>`);
+    }
+    return parts.join('');
+  }
   function inlineActionButton(id, compact = false) {
     if (!connected() || !service.snapshot?.configured) return '';
     const runtime = runtimeOf(id);
@@ -667,7 +691,7 @@
   }
   function ensureDirectoryRailShell() {
     if (rail.firstElementChild) return;
-    rail.innerHTML = `<div class="org-rail-header"><div class="org-rail-title-row"><h2>组织目录</h2><div class="org-rail-head-actions"><button type="button" class="org-rail-add" data-action="rail-add" title="添加下级 SuperJarvis">${icon('plus')}<span>添加</span></button><button type="button" class="org-rail-collapse" data-action="toggle-org-rail" aria-expanded="true" title="收起或展开组织目录">${icon('sidebar')}</button></div></div><p class="org-rail-summary" data-rail-summary></p></div><div class="org-rail-controls"><label class="org-rail-search">${icon('search')}<input id="org-rail-search" type="search" placeholder="筛选组织名称或职责" autocomplete="off"></label><div class="org-rail-filters" role="group" aria-label="运行状态筛选"><button type="button" data-action="rail-filter" data-id="all" aria-pressed="true">全部</button><button type="button" data-action="rail-filter" data-id="running" aria-pressed="false">运行中</button><button type="button" data-action="rail-filter" data-id="stopped" aria-pressed="false">已停止</button><button type="button" data-action="rail-filter" data-id="issue" aria-pressed="false">异常</button></div><div class="org-rail-batch"><button type="button" class="btn secondary" data-action="batch-request" data-id="start">${icon('play')}<span>全部启动</span></button><button type="button" class="btn secondary" data-action="batch-request" data-id="stop">${icon('stop')}<span>全部停止</span></button></div><div class="org-batch-confirm" id="org-batch-confirm" role="status" hidden></div></div><div class="org-rail-list" id="org-rail-list"></div>`;
+    rail.innerHTML = `<div class="org-rail-header"><div class="org-rail-title-row"><h2>组织目录</h2><div class="org-rail-head-actions"><button type="button" class="org-rail-add" data-action="rail-add" title="添加下级 SuperJarvis">${icon('plus')}<span>添加</span></button><button type="button" class="org-rail-collapse" data-action="toggle-org-rail" aria-expanded="true" title="收起或展开组织目录">${icon('sidebar')}</button></div></div><p class="org-rail-summary" data-rail-summary></p></div><div class="org-rail-controls"><label class="org-rail-search">${icon('search')}<input id="org-rail-search" type="search" placeholder="筛选组织名称或职责" autocomplete="off"></label><div class="org-rail-filters" role="group" aria-label="运行状态筛选"><button type="button" data-action="rail-filter" data-id="all" aria-pressed="true">全部</button><button type="button" data-action="rail-filter" data-id="running" aria-pressed="false">运行中</button><button type="button" data-action="rail-filter" data-id="stopped" aria-pressed="false">已停止</button><button type="button" data-action="rail-filter" data-id="issue" aria-pressed="false">异常</button></div><div class="org-rail-batch"><button type="button" class="btn secondary" data-action="batch-request" data-id="start">${icon('play')}<span>全部启动</span></button><button type="button" class="btn secondary" data-action="batch-request" data-id="stop">${icon('stop')}<span>全部停止</span></button></div><div class="org-rail-branch-batch" id="org-rail-branch-batch" hidden></div><div class="org-batch-confirm" id="org-batch-confirm" role="status" hidden></div></div><div class="org-rail-list" id="org-rail-list"></div>`;
   }
   function syncDirectoryRail() {
     if (!organizationMode() || !connected()) {
@@ -705,16 +729,38 @@
     const batchStopBtn = rail.querySelector('[data-action="batch-request"][data-id="stop"]');
     if (batchStartBtn) batchStartBtn.disabled = !configured || startableCount === 0;
     if (batchStopBtn) batchStopBtn.disabled = !configured || stoppableCount === 0;
+    const activeOrgId = editor && editor.value?.id ? editor.value.id : currentInstanceId;
+    const branchBox = byId('org-rail-branch-batch');
+    if (branchBox) {
+      const showBranch = activeOrgId && activeOrgId !== rootId() && subtreeControlCounts(activeOrgId).total > 1;
+      const branchHtml = showBranch
+        ? `<p class="org-rail-branch-title">当前分支 · ${escape(nameOf(activeOrgId))}</p><div class="org-rail-branch-btns">${branchControlButtonsHtml(activeOrgId, { compact: true })}</div>`
+        : '';
+      if (branchBox._rendered !== branchHtml) {
+        branchBox._rendered = branchHtml;
+        branchBox.innerHTML = branchHtml;
+      }
+      branchBox.hidden = !branchHtml;
+    }
     const batchBox = byId('org-batch-confirm');
     if (batchBox) {
       let batchHtml = '';
       if (batchProgress) {
         const label = batchProgress.action === 'start' ? '启动' : '停止';
-        batchHtml = `<p>正在批量${label}（${batchProgress.done}/${batchProgress.total}）${batchProgress.currentName ? ` · ${escape(batchProgress.currentName)}` : ''}</p>`;
+        const scopePart = batchProgress.scopeName ? `批量${label}「${escape(batchProgress.scopeName)}」分支` : `批量${label}`;
+        batchHtml = `<p>正在${scopePart}（${batchProgress.done}/${batchProgress.total}）${batchProgress.currentName ? ` · ${escape(batchProgress.currentName)}` : ''}</p>`;
       } else if (pendingBatchAction) {
-        const count = pendingBatchAction === 'start' ? startableCount : stoppableCount;
-        const msg = pendingBatchAction === 'start' ? `依次启动 ${count} 个未运行的组织（自上而下）？` : `依次停止 ${count} 个运行中的组织（自下而上）？`;
-        batchHtml = `<p>${escape(msg)}</p><div class="org-batch-actions">${button('确认执行', 'batch-confirm', '', 'primary')}${button('取消', 'batch-cancel', '', 'secondary')}</div>`;
+        const counts = subtreeControlCounts(pendingBatchAction.scopeId);
+        const count = pendingBatchAction.action === 'start' ? counts.startable : counts.stoppable;
+        if (count === 0) {
+          pendingBatchAction = null;
+        } else {
+          const scopeLabel = pendingBatchAction.scopeId ? nameOf(pendingBatchAction.scopeId) : '';
+          const msg = pendingBatchAction.action === 'start'
+            ? (scopeLabel ? `依次启动「${scopeLabel}」及下级共 ${count} 个未运行组织（自上而下）？` : `依次启动 ${count} 个未运行的组织（自上而下）？`)
+            : (scopeLabel ? `依次停止「${scopeLabel}」及下级共 ${count} 个运行中组织（自下而上）？` : `依次停止 ${count} 个运行中的组织（自下而上）？`);
+          batchHtml = `<p>${escape(msg)}</p><div class="org-batch-actions">${button('确认执行', 'batch-confirm', '', 'primary')}${button('取消', 'batch-cancel', '', 'secondary')}</div>`;
+        }
       }
       if (batchBox._rendered !== batchHtml) {
         batchBox._rendered = batchHtml;
@@ -730,7 +776,6 @@
       if (!q) return true;
       return `${org.name} ${org.description || ''} ${org.capabilities || ''} ${org.id}`.toLowerCase().includes(q);
     });
-    const activeOrgId = editor && editor.value?.id ? editor.value.id : currentInstanceId;
     const rowsHtml = filtered.length ? filtered.map(({ node: org, depth }) => {
       const stateAttr = runtimeStateAttr(org.id);
       const selected = org.id === activeOrgId;
@@ -757,7 +802,7 @@
       const guide = blockedGuide(item.id, runtimeOf(item.id));
       const copySource = item.origin ? (item.origin.sourceName || (item.origin.sourceId ? node(item.origin.sourceId)?.name || item.origin.sourceId : '')) : '';
       const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
-      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
+      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}<span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchControlButtonsHtml(item.id)}</span>${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
     }).join('')}</div></div>`;
   }
   function renderOverview() {
@@ -769,7 +814,7 @@
     const bodyHtml = overviewMode === 'list'
       ? renderOverviewList()
       : `<div class="topology-blocked-bar" data-topology-blocked-bar role="status" hidden></div><div class="topology-canvas" id="topology-canvas" role="region" aria-label="执行拓扑画布" tabindex="0"><div class="topology-tree" id="topology-tree" style="zoom:${topologyZoom}"><svg class="topology-links" aria-hidden="true"></svg>${topologyBranch(n)}</div></div><div class="topology-legend"><span class="legend-brain">${icon('brain')}大脑</span><span class="legend-agent">${icon('bots')}普通 Worker</span><span class="legend-instance">${icon('portal')}虚拟入口 · SuperJarvis</span></div><div class="topology-controls">${button('全部展开','topology-expand','','quiet')}${button('收起下级','topology-collapse','','quiet')}<button type="button" class="btn quiet" data-action="topology-zoom-out" aria-label="缩小拓扑">−</button><output id="topology-zoom" aria-label="拓扑缩放比例">${Math.round(topologyZoom*100)}%</output><button type="button" class="btn quiet" data-action="topology-zoom-in" aria-label="放大拓扑">+</button>${button('100%','topology-reset','','quiet')}</div>`;
-    main.innerHTML = `<section class="topology-workspace" aria-label="实例与 Worker 拓扑"><header class="topology-commandbar" data-current-instance="${escape(n.id)}"><div class="topology-context">${breadcrumb()}<h1 id="composition-title" class="sr-only" tabindex="-1">${escape(n.name)}</h1></div>${viewNavigation()}<div class="topology-command-actions">${modeSwitch}${button('实例配置','edit',n.id,'quiet','settings')}${button('添加 SuperJarvis','add-instance','','secondary','plus')}</div></header>${bodyHtml}</section>`;
+    main.innerHTML = `<section class="topology-workspace" aria-label="实例与 Worker 拓扑"><header class="topology-commandbar" data-current-instance="${escape(n.id)}"><div class="topology-context">${breadcrumb()}<h1 id="composition-title" class="sr-only" tabindex="-1">${escape(n.name)}</h1></div>${viewNavigation()}<div class="topology-command-actions">${modeSwitch}<span class="org-branch-actions" data-branch-actions="${escape(n.id)}">${branchControlButtonsHtml(n.id)}</span>${button('实例配置','edit',n.id,'quiet','settings')}${button('添加 SuperJarvis','add-instance','','secondary','plus')}</div></header>${bodyHtml}</section>`;
     if (overviewMode === 'topology') {
       if (organizationMode() && service.snapshot?.configured) {
         for (const brain of main.querySelectorAll('[data-brain-id]')) {
@@ -1238,6 +1283,10 @@
     for (const brain of main.querySelectorAll('[data-brain-id]')) { const s = runtimeStateAttr(brain.dataset.brainId); if (brain.dataset.runtimeState !== s) brain.dataset.runtimeState = s; }
     for (const card of main.querySelectorAll('[data-list-org]')) { const s = runtimeStateAttr(card.dataset.listOrg); if (card.dataset.runtimeState !== s) card.dataset.runtimeState = s; }
     for (const ctrl of main.querySelectorAll('.org-inline-ctrl[data-id]')) syncInlineCtrl(ctrl);
+    for (const el of main.querySelectorAll('[data-branch-actions]')) {
+      const html = branchControlButtonsHtml(el.dataset.branchActions);
+      if (el._rendered !== html) { el._rendered = html; el.innerHTML = html; }
+    }
     for (const label of main.querySelectorAll('[data-brain-runtime]')) { const t = '大脑 · '+runtimeLabel(label.dataset.brainRuntime); if (label.textContent !== t) label.textContent = t; }
     for (const label of main.querySelectorAll('[data-worker-status]')) { const t = workerStatus(label.dataset.workerStatus); if (label.textContent !== t) label.textContent = t; }
     for (const label of main.querySelectorAll('[data-worker-capacity]')) { const t = workerCapacity(node(label.dataset.workerCapacity)); if (label.textContent !== t) label.textContent = t; }
@@ -1366,16 +1415,17 @@
       await refreshService();
     } finally { runtimeControlPoll = null; pendingControl = null; if (poll) clearTimeout(poll.timer); service.busy = false; updateRuntimeStatus(); schedulePoll(); document.dispatchEvent(new Event('jarvis:instance-updated')); }
   }
-  async function runBatchControl(action) {
+  async function runBatchControl(action, scopeId = null) {
     if (!connected() || settingsPending() || service.busy || !service.snapshot.configured) return;
-    const ordered = flattenHierarchy().map(entry => entry.node);
+    const ordered = (scopeId ? flattenHierarchy(scopeId, 0) : flattenHierarchy()).map(entry => entry.node);
     const list = action === 'start'
       ? ordered.filter(n => canBatchStart(runtimeOf(n.id)))
       : ordered.reverse().filter(n => canBatchStop(runtimeOf(n.id)));
+    const scopeName = scopeId ? nameOf(scopeId) : '';
     pendingBatchAction = null;
     if (!list.length) { syncDirectoryRail(); return; }
     service.busy = true; service.epoch++; clearTimeout(service.pollTimer);
-    batchProgress = { action, done: 0, total: list.length, currentName: '', errors: [] };
+    batchProgress = { action, scopeId, scopeName, done: 0, total: list.length, currentName: '', errors: [] };
     updateRuntimeStatus();
     try {
       for (const item of list) {
@@ -1398,9 +1448,13 @@
       }
       const label = action === 'start' ? '启动' : '停止';
       if (batchProgress.errors.length) {
-        announce(`批量${label}完成（${batchProgress.total - batchProgress.errors.length}/${batchProgress.total} 成功）：${batchProgress.errors[0]}`);
+        announce(scopeName
+          ? `「${scopeName}」分支批量${label}完成（${batchProgress.total - batchProgress.errors.length}/${batchProgress.total} 成功）：${batchProgress.errors[0]}`
+          : `批量${label}完成（${batchProgress.total - batchProgress.errors.length}/${batchProgress.total} 成功）：${batchProgress.errors[0]}`);
       } else {
-        announce(`已批量${label} ${batchProgress.total} 个组织`);
+        announce(scopeName
+          ? `已${label}「${scopeName}」分支共 ${batchProgress.total} 个组织`
+          : `已批量${label} ${batchProgress.total} 个组织`);
       }
     } finally {
       pendingControl = null;
@@ -1551,13 +1605,14 @@
     unmountEngine();
     const blockersHtml = renderBlockersPanel(formBlockers);
     const content=embedded?`<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">正在读取完整任务引擎设置…</p></div>`:`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div class="form-blockers" id="form-blockers"${blockersHtml ? '' : ' hidden'}>${blockersHtml}</div><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
+    const branchCtrl = connected() && !editor.isNew ? `<span class="org-branch-actions" data-branch-actions="${escape(n.id)}">${branchControlButtonsHtml(n.id)}</span>` : '';
     const moveBtn = connected() && !editor.isNew && n.kind === 'instance'
       ? `${button('复制…', 'copy-org-open', n.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', n.id, 'secondary', 'move')}`
       : '';
     const copySource = !editor.isNew && n.origin ? (n.origin.sourceName || (n.origin.sourceId ? node(n.origin.sourceId)?.name || n.origin.sourceId : '')) : '';
     const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
     const copyBanner = connected() && !editor.isNew && n.origin ? `<div id="org-copy-status-banner" data-copy-status-org="${escape(n.id)}" hidden></div>` : '';
-    main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<div class="editor-title-row"><h1 id="composition-title" tabindex="-1">${escape(title)}</h1>${originBadge}</div></div><div class="editor-header-actions">${moveBtn}<button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div></div>${copyBanner}<div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
+    main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<div class="editor-title-row"><h1 id="composition-title" tabindex="-1">${escape(title)}</h1>${originBadge}</div></div><div class="editor-header-actions">${branchCtrl}${moveBtn}<button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div></div>${copyBanner}<div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
     if (embedded) mountEngine(n,byId('superagent-engine-host'));
     mountModelPickers();
     if (service.conflict) showConflictReview(service.conflict);
@@ -1948,9 +2003,21 @@
     if (action==='rail-config') { requestEditor(id); return; }
     if (action==='rail-add') { if(state.nodes.filter(n=>n.kind!=='worker').length>=60) { announce(connected()?'系统实例已达容量上限。':'当前配置草稿已达容量上限。'); return; } openEditor(currentInstanceId,true); return; }
     if (action==='rail-start' || action==='rail-stop') { void controlInstance(action.slice(5),id); return; }
-    if (action==='batch-request') { pendingBatchAction=id; syncDirectoryRail(); return; }
+    if (action==='batch-request') { pendingBatchAction={ action: id, scopeId: null }; syncDirectoryRail(); return; }
+    if (action==='branch-batch-request') {
+      const batchAction = target.dataset.batchAction;
+      if (!id || !['start', 'stop'].includes(batchAction)) return;
+      if (railCollapsed) {
+        railCollapsed = false;
+        page.classList.remove('rail-collapsed');
+        rail.querySelector('[data-action="toggle-org-rail"]')?.setAttribute('aria-expanded', 'true');
+      }
+      pendingBatchAction = { action: batchAction, scopeId: id };
+      syncDirectoryRail();
+      return;
+    }
     if (action==='batch-cancel') { pendingBatchAction=null; syncDirectoryRail(); return; }
-    if (action==='batch-confirm') { if (pendingBatchAction) void runBatchControl(pendingBatchAction); return; }
+    if (action==='batch-confirm') { if (pendingBatchAction) void runBatchControl(pendingBatchAction.action, pendingBatchAction.scopeId); return; }
     if (action==='overview-mode') { if (overviewMode===id || !['topology','list'].includes(id)) return; overviewMode=id; render(); return; }
     if (action==='engine-retry') { unmountEngine(); renderEditor(); return; }
     if (action === 'topology-config' || action === 'topology-worker-config') { requestEditor(id,action === 'topology-worker-config'?'access':organizationMode()?'brain':'basic'); return; }

@@ -599,3 +599,78 @@ test('blocked GitHub startup surfaces actionable 等待设置 guidance across ra
   assert.match(ui.query('[data-runtime-summary]').textContent, /日常对话可用/);
 });
 
+test('subtree batch control starts top-down and stops bottom-up without affecting sibling branches', async t => {
+  const fixture = makeFixture({
+    nodes: [
+      makeNode('root', null, { name: '集团中枢' }),
+      makeNode('branch-a', 'root', { name: 'TTJF-研发管理部' }),
+      makeNode('a1', 'branch-a', { name: 'TTJF-需求分析部' }),
+      makeNode('a2', 'branch-a', { name: 'TTJF-研发部' }),
+      makeNode('branch-b', 'root', { name: 'superjarvis-研发管理部' }),
+      makeNode('b1', 'branch-b', { name: '研发部' }),
+    ],
+    instances: [
+      { instanceId: 'root', phase: 'running', pid: 101, generation: 1 },
+      { instanceId: 'branch-a', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'a1', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'a2', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'branch-b', phase: 'running', pid: 201, generation: 1 },
+      { instanceId: 'b1', phase: 'running', pid: 202, generation: 1 },
+    ],
+  });
+  const ui = await openWorkbench(t, { fixture });
+
+  assert.equal(ui.query('#org-rail-branch-batch').hidden, true, 'root org does not render branch batch box');
+
+  ui.action('rail-select', 'branch-a').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'branch-a', 'selected branch-a');
+
+  const branchBox = ui.query('#org-rail-branch-batch');
+  assert.equal(branchBox.hidden, false);
+  assert.match(branchBox.textContent, /当前分支 · TTJF-研发管理部/);
+  const railBranchStart = branchBox.querySelector('[data-batch-action="start"]');
+  const railBranchStop = branchBox.querySelector('[data-batch-action="stop"]');
+  assert.match(railBranchStart.textContent, /启动本分支 \(3\)/);
+  assert.equal(railBranchStart.disabled, false);
+  assert.match(railBranchStop.textContent, /停止本分支 \(0\)/);
+  assert.equal(railBranchStop.disabled, true);
+  assert.ok(ui.query('.topology-command-actions [data-action="branch-batch-request"][data-batch-action="start"]'), 'commandbar renders branch start button');
+
+  railBranchStart.click();
+  const confirmBox = ui.query('#org-batch-confirm');
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /依次启动「TTJF-研发管理部」及下级共 3 个未运行组织（自上而下）？/);
+
+  ui.requests.length = 0;
+  ui.action('batch-confirm').click();
+  await until(() => confirmBox.hidden && ui.query('[data-rail-status="a2"]')?.textContent === '运行中', 'branch-a started');
+  assert.deepEqual(
+    ui.requests.filter(r => r.method === 'POST').map(r => r.path),
+    ['/api/system/branch-a/start', '/api/system/a1/start', '/api/system/a2/start'],
+    'subtree start executes top-down and ignores root and sibling branch-b',
+  );
+  assert.match(ui.query('#composition-toast').textContent, /已启动「TTJF-研发管理部」分支共 3 个组织/);
+  assert.equal(branchBox.querySelector('[data-batch-action="start"]').disabled, true);
+  assert.match(branchBox.querySelector('[data-batch-action="stop"]').textContent, /停止本分支 \(3\)/);
+  assert.equal(branchBox.querySelector('[data-batch-action="stop"]').disabled, false);
+
+  branchBox.querySelector('[data-batch-action="stop"]').click();
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /依次停止「TTJF-研发管理部」及下级共 3 个运行中组织（自下而上）？/);
+
+  ui.requests.length = 0;
+  ui.action('batch-confirm').click();
+  await until(() => confirmBox.hidden && ui.query('[data-rail-status="branch-a"]')?.textContent === '已停止', 'branch-a stopped');
+  assert.deepEqual(
+    ui.requests.filter(r => r.method === 'POST').map(r => r.path),
+    ['/api/system/a2/stop', '/api/system/a1/stop', '/api/system/branch-a/stop'],
+    'subtree stop executes bottom-up and leaves sibling branch-b untouched',
+  );
+  assert.equal(ui.query('[data-rail-status="branch-b"]').textContent, '运行中');
+  assert.equal(ui.query('[data-rail-status="b1"]').textContent, '运行中');
+
+  ui.action('rail-select', 'a1').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'a1', 'selected leaf a1');
+  assert.equal(ui.query('#org-rail-branch-batch').hidden, true, 'leaf org hides branch batch box');
+});
+
