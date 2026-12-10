@@ -5,8 +5,10 @@ import { createServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { buildCopyPlan, scanWorkspaceSkills } from './organization-copy.mjs';
 import { SystemControl, SystemControlError } from './control.mjs';
+import { controlledNativeFactory } from './controlled-native-fixture.mjs';
 import { createJarvisHandler } from '../dsh/index.mjs';
 import { COPY_SEED_FILE, COPY_SEED_FAILED_FILE } from '../../lib/process-runtime.js';
 
@@ -493,4 +495,55 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   assert.equal(existsSync(join(control.rootDir, 'instances', 'unit-orphan-123')), false);
   assert.equal(existsSync(join(control.rootDir, 'workspaces', 'unit-orphan-123')), false);
   assert.equal(existsSync(join(reopened.stateDirectory(newDevId), COPY_SEED_FILE)), true);
+});
+
+test('idleManagement keeps stopped org offline management open while github/connection is active', { timeout: 20000 }, async t => {
+  const rootDir = mkdtempSync(join(artifacts, 'idle-guard-'));
+  let jobStatus = 'checking';
+  let idlePollReads = 0;
+  const native = controlledNativeFactory();
+  const factory = (instance, peer, options) => {
+    const host = native.factory(instance, peer, options);
+    const origCall = host.wire.call.bind(host.wire);
+    return {
+      ...host,
+      wire: {
+        ...host.wire,
+        call: async (method, request) => {
+          if (method === 'management' && request?.method === 'GET' && request?.path === 'github/connection') {
+            idlePollReads++;
+            return { status: 200, body: { available: true, tokenSupported: false, browserSupported: false, cli: 'gh', connection: { repository: '', login: null, managed: false, configured: false }, job: { id: 'job-1', status: jobStatus, message: 'Checking...' } } };
+          }
+          return origCall(method, request);
+        },
+      },
+    };
+  };
+  const control = new SystemControl({}, {
+    rootDir,
+    defaultModel,
+    validateModel: async () => true,
+    managerOptions: { nativeFactory: factory, managementIdleMs: 80 },
+  });
+  t.after(() => control.close());
+
+  const initial = await control.get({ view: 'topology' });
+  await control.save({
+    revision: initial.revision,
+    nodes: [...initial.nodes, { id: 'unit-dept', parent: 'root', kind: 'instance', name: '独立部门', model: defaultModel, workerTools: ['read'] }],
+  });
+
+  const first = await control.management('unit-dept', { method: 'GET', path: 'github/connection' });
+  assert.equal(first.body.job.status, 'checking');
+  const item = control.manager.instance('unit-dept');
+  assert.ok(item.management && item.management.phase === 'ready');
+
+  await delay(260);
+  assert.ok(idlePollReads >= 2, `expected repeated github/connection idle checks, got ${idlePollReads}`);
+  assert.ok(item.management && !item.management.ended && item.management.phase === 'ready', 'management owner stayed open during active github/connection job');
+
+  jobStatus = 'connected';
+  const deadline = Date.now() + 2000;
+  while (item.management && Date.now() < deadline) await delay(25);
+  assert.equal(item.management, undefined, 'management owner closed promptly after github/connection completed');
 });

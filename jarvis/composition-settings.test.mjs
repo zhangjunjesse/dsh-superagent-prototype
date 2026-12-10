@@ -9,7 +9,7 @@ import { createApp } from './server.mjs';
 
 const publicRoot = new URL('./public/', import.meta.url);
 const html = readFileSync(new URL('index.html', publicRoot), 'utf8');
-const files = ['identity', 'layout', 'model-catalog', 'model-picker', 'capabilities', 'composition', 'settings', 'chat'];
+const files = ['identity', 'layout', 'model-catalog', 'model-picker', 'capabilities', 'composition', 'organization-copy', 'settings', 'chat'];
 const scripts = files.map(file => readFileSync(new URL(file + '.js', publicRoot), 'utf8'));
 const legacyDraft = {version:1,nodes:[
   {id:'root',parent:null,kind:'root',name:'集团中枢',description:'统一接收目标，协调交付。',capabilities:'目标协调、结果交付',mode:'local',concurrency:3,depth:2,model:'follow',workspace:'',endpoint:'',credential:'',scope:'',redelegate:true,recovery:true,autostart:false},
@@ -341,7 +341,7 @@ async function openOrganization(t, hash='#settings/model', { systemUnavailable=f
   };
   w.addEventListener('error',event=>{errors.push(String(event.error||event.message));event.preventDefault();});
   t.after(()=>{w.close();assert.deepEqual(errors,[]);});
-  for(const file of ['identity','model-catalog','capabilities','composition','dsh-tools','settings']){
+  for(const file of ['identity','model-catalog','capabilities','composition','organization-copy','dsh-tools','settings']){
     const script=d.createElement('script');script.textContent=readFileSync(new URL(file+'.js',publicRoot),'utf8');d.body.append(script);
   }
   const id=name=>d.getElementById(name);
@@ -1058,4 +1058,249 @@ test('quick-move button refuses silently dropping dirty editor drafts',async t=>
   ui.d.querySelector('[data-action="move-org-open"][data-id="dept"]').click();
   assert.equal(ui.id('org-move-modal'),null);
   assert.match(ui.id('composition-toast').textContent,/请先保存或取消当前编辑草稿/);
+});
+
+test('4-step copy dialog enforces uniqueness/length, updates excludedHits & planDigest, recovers lost response via requestId, and runs ordered follow-ups',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'src-mgmt',parent:'root',name:'superjarvis-研发管理部'},
+    {id:'src-dev',parent:'src-mgmt',name:'研发部'},
+    {id:'existing-other',parent:'root',name:'已有独立组织'},
+  ];
+  const ui=await openOrganization(t,organizationRoute,{tree});
+  const followUpState={
+    connected:new Set(),
+    enabled:new Set(),
+    parentBound:new Set(),
+    started:new Set(),
+  };
+  let planCallCount=0;
+  let commitMode='conflict-then-lost';
+  let lastCreatedIds=[];
+  let putCopyCalls=0;
+
+  ui.backend.hook=async({method,path,body})=>{
+    if(path==='/api/system/src-mgmt/copy-context'&&method==='GET'){
+      return Response.json({
+        available:true,
+        revision:ui.backend.system.revision,
+        source:'src-mgmt',
+        defaultParent:'root',
+        repositories:['org/superjarvis'],
+        units:[
+          {sourceId:'src-mgmt',parentId:'root',name:'superjarvis-研发管理部',hasGithub:true,repository:'org/superjarvis',hasParentRepository:false},
+          {sourceId:'src-dev',parentId:'src-mgmt',name:'研发部',hasGithub:false,repository:null,hasParentRepository:true},
+        ],
+      });
+    }
+    if(path==='/api/system/copy-plan'&&method==='POST'){
+      planCallCount++;
+      const excluded=new Set(body.excludedHits||[]);
+      const hit1='src-mgmt:prompts.communication:0:deadbeef';
+      const hit2='src-mgmt:node.description:5:cafebabe';
+      const hits=[hit1,hit2].map((id,idx)=>({
+        id,
+        sourceId:'src-mgmt',
+        field:idx===0?'prompts.communication':'node.description',
+        fieldLabel:idx===0?'沟通提示词':'组织职责',
+        offset:idx*5,
+        from:'SuperJarvis',
+        to:'TTJF',
+        contextBefore:'关于 ',
+        contextAfter:' 流程',
+        included:!excluded.has(id),
+      }));
+      const digest=`digest-${planCallCount}-${[...excluded].sort().join(',')}`;
+      return Response.json({
+        digest,
+        units:[
+          {sourceId:'src-mgmt',parentRef:{kind:'external',id:body.parent},node:{name:body.names['src-mgmt']},seed:{version:1},skillsDigest:'s1',skillFileCount:12},
+          {sourceId:'src-dev',parentRef:{kind:'copied',sourceId:'src-mgmt'},node:{name:body.names['src-dev']},seed:null,skillsDigest:'s2',skillFileCount:0},
+        ],
+        hits,
+        untouched:[{sourceId:'src-mgmt',locationKind:'skill',location:'.dsh/skills/sj/SKILL.md',from:'SuperJarvis',count:3,contextBefore:'',contextAfter:''}],
+        warnings:[],
+        followUps:[
+          {kind:'connect-github',sourceId:'src-mgmt',name:body.names['src-mgmt'],repository:'org/ttjf'},
+          {kind:'enable-github',sourceId:'src-mgmt',name:body.names['src-mgmt'],repository:'org/ttjf'},
+          {kind:'select-parent-repository',sourceId:'src-dev',name:body.names['src-dev'],parentRef:{kind:'copied',sourceId:'src-mgmt'},repository:'org/ttjf'},
+        ],
+      });
+    }
+    if(path==='/api/system'&&method==='PUT'&&body.copy){
+      putCopyCalls++;
+      if(commitMode==='conflict-then-lost'){
+        commitMode='lost-after-commit';
+        ui.backend.system.revision++;
+        return Response.json({error:'系统配置已在其他位置更新，请刷新后重试'},{status:409});
+      }
+      if(commitMode==='lost-after-commit'){
+        commitMode='done';
+        const reqId=body.copy.requestId;
+        const mgmtNew={id:'copy-mgmt',parent:body.copy.parent,kind:'instance',name:body.copy.names['src-mgmt'],brainName:'贾维斯',description:'',capabilities:'',concurrency:2,workerTools:['read'],workerSkills:[],model:ui.backend.system.nodes[0].model,roleModels:{router:ui.backend.system.nodes[0].model,worker:ui.backend.system.nodes[0].model},origin:{requestId:reqId,sourceId:'src-mgmt',sourceName:'superjarvis-研发管理部'}};
+        const devNew={id:'copy-dev',parent:'copy-mgmt',kind:'instance',name:body.copy.names['src-dev'],brainName:'贾维斯',description:'',capabilities:'',concurrency:2,workerTools:['read'],workerSkills:[],model:ui.backend.system.nodes[0].model,roleModels:{router:ui.backend.system.nodes[0].model,worker:ui.backend.system.nodes[0].model},origin:{requestId:reqId,sourceId:'src-dev',sourceName:'研发部'}};
+        ui.backend.system.revision++;
+        ui.backend.system.nodes=[...ui.backend.system.nodes,mgmtNew,devNew];
+        lastCreatedIds=['copy-mgmt','copy-dev'];
+        return Response.json({error:'Gateway closed unexpectedly'},{status:502});
+      }
+    }
+    const inst=/^\/api\/system\/instances\/([^/]+)\/superagent\/(.+)$/.exec(path);
+    if(inst){
+      const[,instId,sub]=inst;
+      if(sub==='settings'&&method==='GET'){
+        return Response.json({blocks:{'source:github':{revision:3,value:{enabled:followUpState.enabled.has(instId),config:{repository:instId==='copy-mgmt'?'org/ttjf':''}}}}});
+      }
+      if(sub==='settings/source:github'&&method==='PUT'){
+        followUpState.enabled.add(instId);
+        return Response.json({revision:4,value:body.value});
+      }
+      if(sub==='github/connection'&&method==='GET'){
+        const configured=followUpState.connected.has(instId);
+        return Response.json({available:true,tokenSupported:false,browserSupported:false,cli:'gh',connection:{repository:configured?'org/ttjf':'',login:configured?'tester':null,managed:false,configured},job:null});
+      }
+      if(sub==='github/connection'&&method==='POST'){
+        followUpState.connected.add(instId);
+        return Response.json({available:true,tokenSupported:false,browserSupported:false,cli:'gh',connection:{repository:body.repository,login:'tester',managed:false,configured:true},job:{id:'11111111-1111-4111-8111-111111111111',status:'connected',message:'Connected'}});
+      }
+      if(sub==='parent-repository'&&method==='GET'){
+        return Response.json({revision:0,selected:followUpState.parentBound.has(instId)?{parentId:'copy-mgmt',repository:'org/ttjf',commit:'0'.repeat(40)}:null});
+      }
+      if(sub==='parent-repository'&&method==='PUT'){
+        followUpState.parentBound.add(instId);
+        return Response.json({revision:1,selected:{parentId:body.parentId,repository:body.repository,commit:'0'.repeat(40)}});
+      }
+      if(sub==='copy-seed/status'&&method==='GET'){
+        return Response.json({state:'pending'});
+      }
+    }
+    const startMatch=/^\/api\/system\/([^/]+)\/start$/.exec(path);
+    if(startMatch&&method==='POST'){
+      followUpState.started.add(startMatch[1]);
+      return Response.json({...ui.backend.system,available:true});
+    }
+  };
+
+  await until(()=>ui.d.querySelector('[data-action="copy-org-open"][data-id="src-mgmt"]'),'copy button in rail');
+  ui.d.querySelector('[data-action="copy-org-open"][data-id="src-mgmt"]').click();
+  await until(()=>ui.id('org-copy-modal')&&ui.d.querySelector('[data-copy-name="src-mgmt"]'),'copy dialog step 1');
+
+  // Check global uniqueness + 40-char client limit in Step 1
+  const mgmtInput=ui.d.querySelector('[data-copy-name="src-mgmt"]');
+  mgmtInput.value=' 已有独立组织 ';
+  mgmtInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  assert.match(ui.id('org-copy-modal').textContent,/已被「集团中枢 \/ 已有独立组织」使用/);
+  assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
+
+  mgmtInput.value='x'.repeat(41);
+  mgmtInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  assert.match(ui.id('org-copy-modal').textContent,/组织名称最多 40 个字符/);
+  assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
+  assert.equal(ui.d.querySelector('[data-copy-name="src-mgmt"]').maxLength,40);
+
+  // Use prefix generator + repo + replacement rule
+  ui.input('org-copy-prefix','TTJF');
+  ui.d.querySelector('[data-action="copy-apply-prefix"]').click();
+  assert.equal(ui.d.querySelector('[data-copy-name="src-mgmt"]').value,'TTJF-研发管理部');
+  assert.equal(ui.d.querySelector('[data-copy-name="src-dev"]').value,'TTJF-研发部');
+
+  const repoInput=ui.d.querySelector('[data-copy-repo="org/superjarvis"]');
+  repoInput.value='org/ttjf';
+  repoInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+
+  ui.d.querySelector('[data-action="copy-add-replace"]').click();
+  const fromIn=ui.d.querySelector('[data-copy-replace-from="0"]');
+  const toIn=ui.d.querySelector('[data-copy-replace-to="0"]');
+  fromIn.value='SuperJarvis'; fromIn.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  toIn.value='TTJF'; toIn.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+
+  ui.d.querySelector('[data-action="copy-to-preview"]').click();
+  await until(()=>ui.d.querySelectorAll('[data-copy-hit]').length===2,'step 2 hits rendered');
+  assert.match(ui.id('org-copy-modal').textContent,/\.dsh\/skills\/sj\/SKILL\.md/);
+
+  // Hits start checked by default; unchecking one refreshes copy-plan with excludedHits
+  const hitsBeforeReplan=planCallCount;
+  const hitBoxes=[...ui.d.querySelectorAll('[data-copy-hit]')];
+  assert.equal(hitBoxes.every(box=>box.checked),true);
+  hitBoxes[1].checked=false;
+  hitBoxes[1].dispatchEvent(new ui.w.Event('change',{bubbles:true}));
+  await until(()=>{
+    const btn=ui.d.querySelector('[data-action="copy-commit"]');
+    return planCallCount>hitsBeforeReplan&&btn&&!btn.disabled&&!ui.d.querySelectorAll('[data-copy-hit]')[1]?.checked;
+  },'re-planned after excluding hit');
+  const lastPlanReq=ui.requests.filter(r=>r.path==='/api/system/copy-plan').at(-1).body;
+  assert.deepEqual(lastPlanReq.excludedHits,[hitBoxes[1].dataset.copyHit]);
+
+  // Step 3: first commit gets 409 conflict & refreshes to Step 2 preserving exclusions; second commit simulates lost 502 after server write -> recovers via origin.requestId into Step 4!
+  ui.d.querySelector('[data-action="copy-commit"]').click();
+  await until(()=>{
+    const btn=ui.d.querySelector('[data-action="copy-commit"]');
+    return ui.id('org-copy-modal')?.textContent.includes('配置已在其他位置更新')&&btn&&!btn.disabled;
+  },'returned to step 2 after 409');
+  assert.equal(ui.d.querySelectorAll('[data-copy-hit]')[1].checked,false,'exclusion preserved across 409 rebase');
+
+  ui.d.querySelector('[data-action="copy-commit"]').click();
+  await until(()=>ui.d.querySelector('[data-follow-up="connect-github:copy-mgmt"]'),'recovered lost response via requestId into step 4');
+  assert.equal(putCopyCalls,2,'no duplicate retry POST after lost response');
+
+  // Step 4 follow-up ordering: enable-github and select-parent-repository disabled until prerequisites complete!
+  assert.equal(ui.d.querySelector('[data-action="copy-fu-enable"]').disabled,true,'enable-github waits for connect-github');
+  assert.equal(ui.d.querySelector('[data-action="copy-fu-parent-repo"]').disabled,true,'select-parent-repository waits for parent github');
+
+  ui.d.querySelector('[data-action="copy-fu-connect"]').click();
+  await until(()=>followUpState.connected.has('copy-mgmt')&&!ui.d.querySelector('[data-action="copy-fu-enable"]').disabled,'connect-github unlocked enable-github');
+  ui.d.querySelector('[data-action="copy-fu-enable"]').click();
+  await until(()=>followUpState.enabled.has('copy-mgmt')&&!ui.d.querySelector('[data-action="copy-fu-parent-repo"]').disabled,'enable-github unlocked select-parent-repository');
+  ui.d.querySelector('[data-action="copy-fu-parent-repo"]').click();
+  await until(()=>followUpState.parentBound.has('copy-dev'),'select-parent-repository completed');
+
+  // Batch start created orgs
+  ui.d.querySelector('[data-action="copy-start-batch"]').click();
+  await until(()=>lastCreatedIds.every(id=>followUpState.started.has(id)),'all copied orgs started');
+});
+
+test('copied organization displays origin badge and durable failed-seed reapply/discard recovery actions',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'copied-org',parent:'root',name:'TTJF-研发管理部'},
+  ];
+  const ui=await openOrganization(t,organizationRoute+'/copied-org/organization',{tree});
+  ui.backend.system.nodes=ui.backend.system.nodes.map(n=>n.id==='copied-org'?{...n,origin:{requestId:'r1',sourceId:'src-mgmt',sourceName:'superjarvis-研发管理部'}}:n);
+  let seedState={state:'failed',failed:{reason:'SQLITE_READONLY: mock schema failure'}};
+  const actions=[];
+  ui.backend.hook=async({method,path})=>{
+    if(path==='/api/system/instances/copied-org/superagent/copy-seed/status'&&method==='GET'){
+      return Response.json(seedState);
+    }
+    if(path==='/api/system/instances/copied-org/superagent/copy-seed/reapply'&&method==='POST'){
+      actions.push('reapply');
+      seedState={state:'applied'};
+      return Response.json({applied:true});
+    }
+    if(path==='/api/system/instances/copied-org/superagent/copy-seed/discard'&&method==='POST'){
+      actions.push('discard');
+      seedState={state:'none'};
+      return Response.json({discarded:true});
+    }
+    if(/^\/api\/system\/instances\/copied-org\/superagent\/(settings|github\/connection|parent-repository)$/.test(path)){
+      return Response.json({available:false,blocks:{},connection:{configured:false},selected:null});
+    }
+  };
+  await ui.go(organizationRoute);
+  await ui.go(organizationRoute+'/copied-org/organization');
+  await until(()=>ui.id('org-copy-failed-banner'),'failed seed recovery banner rendered');
+  assert.match(ui.id('composition-page').textContent,/复制自 superjarvis-研发管理部/);
+  assert.match(ui.id('org-copy-failed-banner').textContent,/SQLITE_READONLY/);
+
+  ui.d.querySelector('[data-action="copy-seed-reapply"]').click();
+  await until(()=>!ui.id('org-copy-failed-banner'),'reapply cleared failed seed banner');
+  assert.deepEqual(actions,['reapply']);
+
+  // Also test discard path cleanly
+  seedState={state:'failed',failed:{reason:'Corrupt seed digest'}};
+  await ui.w.jarvisCopyUI.syncOrgStatus('copied-org');
+  await until(()=>ui.id('org-copy-failed-banner'),'failed seed banner re-shown for discard test');
+  ui.d.querySelector('[data-action="copy-seed-discard"]').click();
+  await until(()=>!ui.id('org-copy-failed-banner'),'discard cleared failed seed banner');
+  assert.deepEqual(actions,['reapply','discard']);
 });

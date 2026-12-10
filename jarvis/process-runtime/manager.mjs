@@ -196,8 +196,9 @@ export class ProcessManager {
   constructor(ctx, config, { conversationModel, modelCatalog, preset,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
       { preset, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
-    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog }), entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {} } = {}) {
+    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog }), entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000 } = {}) {
     this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
+    this.managementIdleMs = Number.isInteger(managementIdleMs) && managementIdleMs > 0 ? managementIdleMs : 15000;
     this.instances = configuration(config.instances ?? [], this.rootDir); this.closing = false; this.reconfiguring = false;
     this.canRecoverInstance = canRecoverInstance;
     this.onInstanceStarted = onInstanceStarted;
@@ -1095,13 +1096,26 @@ export class ProcessManager {
     } catch (error) { await this.closeManagement(item); throw error; }
   }
   idleManagement(item, owner) {
-    if (item.management !== owner || owner.ended || owner.phase !== 'ready') return;
+    if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
     clearTimeout(owner.idleTimer);
     owner.idleTimer = setTimeout(() => {
-      if (item.management !== owner) return;
+      if (this.closing || item.management !== owner) return;
       if (item.operation) { this.idleManagement(item, owner); return; }
-      void this.exclusive(item, () => this.closeManagement(item), { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
-    }, 15000);
+      void this.exclusive(item, async () => {
+        if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
+        try {
+          const check = await (owner.native
+            ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' })
+            : owner.peer.call('management', { method: 'GET', path: 'github/connection' }, 5000));
+          const status = check?.body?.job?.status;
+          if (status === 'checking' || status === 'saving') {
+            this.idleManagement(item, owner);
+            return;
+          }
+        } catch { /* Fall through to closeManagement when connection check fails. */ }
+        await this.closeManagement(item);
+      }, { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
+    }, this.managementIdleMs);
     owner.idleTimer.unref?.();
   }
   async closeManagement(item) {

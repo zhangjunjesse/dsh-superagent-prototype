@@ -48,7 +48,7 @@ test('department move flows from the real form through authenticated HTTP and pe
     } finally { activeRequests--; }
   };
   w.addEventListener('error', event => { errors.push(String(event.error || event.message)); event.preventDefault(); });
-  for (const file of ['identity', 'model-catalog', 'capabilities', 'composition', 'dsh-tools', 'settings']) {
+  for (const file of ['identity', 'model-catalog', 'capabilities', 'composition', 'organization-copy', 'dsh-tools', 'settings']) {
     const script = d.createElement('script'); script.textContent = readFileSync(new URL(`${file}.js`, publicRoot), 'utf8'); d.body.append(script);
   }
   await until(() => d.getElementById('field-parent'), 'saved department parent field');
@@ -113,7 +113,7 @@ test('quick-move dialog moves subtree via authenticated HTTP and persists across
     } finally { activeRequests--; }
   };
   w.addEventListener('error', event => { errors.push(String(event.error || event.message)); event.preventDefault(); });
-  for (const file of ['identity', 'model-catalog', 'capabilities', 'composition', 'dsh-tools', 'settings']) {
+  for (const file of ['identity', 'model-catalog', 'capabilities', 'composition', 'organization-copy', 'dsh-tools', 'settings']) {
     const script = d.createElement('script'); script.textContent = readFileSync(new URL(`${file}.js`, publicRoot), 'utf8'); d.body.append(script);
   }
   await until(() => {
