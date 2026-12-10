@@ -1045,6 +1045,7 @@
   }
   async function syncNotifications() {
     clearTimeout(notificationTimer);
+    notificationTimer = null;
     // The optional Gateway may become available after this page was opened.
     if (jarvis.state.runtime !== 'dsh' || typeof jarvis.state.gateway !== 'boolean') return;
     try {
@@ -1063,7 +1064,7 @@
         }
       }
     } catch { /* Durable cursor remains unchanged; the next visible poll recovers. */ }
-    finally { notificationTimer = setTimeout(syncNotifications,2500); }
+    finally { if (document.visibilityState !== 'hidden') notificationTimer = setTimeout(syncNotifications, 2500); }
   }
   function resizeInput() {
     // Measure again after wrapping, deletion or sending; empty placeholders never grow the field.
@@ -1325,7 +1326,8 @@
   syncNotifications();
   document.addEventListener('jarvis:instance-updated', () => { if (instance) followActive(); });
   document.addEventListener('visibilitychange', () => {
-    clearTimeout(pollTimer); clearTimeout(taskTimer); taskTimer = null;
+    clearTimeout(pollTimer); clearTimeout(taskTimer); clearTimeout(notificationTimer);
+    pollTimer = null; taskTimer = null; notificationTimer = null;
     if (document.visibilityState !== 'hidden') { syncNotifications(); if (instance || busy) followActive(); refreshTasks(); readSuggestions(); }
   });
   window.addEventListener('hashchange', () => { clearTimeout(taskTimer); taskTimer = null; if (tasksVisible()) refreshTasks(); });

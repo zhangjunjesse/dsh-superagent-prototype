@@ -318,3 +318,37 @@ test('narrow-screen selection brings readable details into view without opening 
   const css = readFileSync(new URL('operation-logs.css', publicRoot), 'utf8');
   assert.match(css, /@media \(max-width:720px\)/); assert.match(css, /grid-template-columns:minmax\(0,1fr\) minmax\(0,1fr\)/);
 });
+
+test('quick filter chips filter logs by level and role, support reset, and search input debounces cleanly', async t => {
+  const ui = await open(t, { rows: [
+    event(4, { role: 'worker', level: 'error', title: 'Worker 失败事件' }),
+    event(3, { role: 'jarvis', level: 'info', title: '贾维斯思考记录' }),
+    event(2, { role: 'worker', level: 'warn', title: 'Worker 警告' }),
+    event(1),
+  ] });
+  await until(() => ui.id('logs-list').children.length === 2);
+  const chip = spec => ui.d.querySelector(`[data-quick-filter="${spec}"]`);
+  const reset = ui.id('logs-reset-filters');
+  assert.equal(chip('all').getAttribute('aria-pressed'), 'true');
+  assert.equal(reset.hidden, true);
+  assert.equal(ui.id('logs-list').querySelector('[data-log-id="4"]').dataset.level, 'error');
+  chip('level:error').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('level') === 'error' && ui.id('logs-list').children.length === 1);
+  assert.equal(ui.id('logs-level').value, 'error');
+  assert.equal(chip('level:error').getAttribute('aria-pressed'), 'true');
+  assert.equal(chip('all').getAttribute('aria-pressed'), 'false');
+  assert.equal(reset.hidden, false);
+  chip('role:worker').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('role') === 'worker');
+  assert.equal(chip('role:worker').getAttribute('aria-pressed'), 'true');
+  reset.click();
+  await until(() => !ui.listRequests().at(-1)?.query.has('level') && !ui.listRequests().at(-1)?.query.has('role') && ui.id('logs-list').children.length === 2);
+  assert.equal(chip('all').getAttribute('aria-pressed'), 'true');
+  assert.equal(reset.hidden, true);
+  const beforeSearch = ui.listRequests().length;
+  ui.input('logs-query', '思考');
+  assert.equal(ui.listRequests().length, beforeSearch, 'search input waits for debounce instead of firing synchronously');
+  await until(() => ui.listRequests().length === beforeSearch + 1 && ui.listRequests().at(-1).query.get('q') === '思考');
+  assert.equal(ui.id('logs-list').children.length, 1);
+  assert.equal(ui.id('logs-list').children[0].querySelector('[data-log-id]').dataset.logId, '3');
+});

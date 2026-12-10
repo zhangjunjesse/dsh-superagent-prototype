@@ -9,10 +9,13 @@ import { usePanel, usePanelData } from './provider.tsx'
 import { errorText } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
 
-export function WorkerCapabilities() {
+export function WorkerCapabilities({ onState }: {
+  onState?: (state: { data: WorkerCapabilitiesView | undefined; error: Error | undefined }) => void
+} = {}) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET worker-capabilities'), [call, restarts])
+  useEffect(() => { onState?.({ data, error }) }, [onState, data, error])
   return data ? <CapabilitiesForm view={data} reload={reload} error={error} /> : <LoadState error={error} loading />
 }
 function CapabilitiesForm({ view, reload, error }: {

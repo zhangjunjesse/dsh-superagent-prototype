@@ -211,7 +211,17 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       if (req.method === 'GET' && path === '/api/tools') return json(res, 200, runtime.tools());
       if (req.method === 'PUT' && path === '/api/tools') return json(res, 200, runtime.saveTool(await body(req)));
       if (req.method === 'PUT' && path === '/api/basic') return json(res, 200, runtime.saveBasic(await body(req)));
-      if (req.method === 'PUT' && path === '/api/model') return json(res, 200, await runtime.saveModel(await body(req)));
+      if (req.method === 'PUT' && path === '/api/model') {
+        const saved = await runtime.saveModel(await body(req));
+        if (typeof system?.syncRootModel === 'function' && saved?.value?.endpoint && saved?.value?.model) {
+          await system.syncRootModel({
+            provider: saved.value.endpoint,
+            model: saved.value.model,
+            ...(saved.value.reasoning && saved.value.reasoning !== 'default' ? { reasoningEffort: saved.value.reasoning } : {}),
+          }).catch(() => {});
+        }
+        return json(res, 200, saved);
+      }
       if (req.method === 'POST' && path === '/api/models/refresh') return json(res, 200, await runtime.refreshModels((await body(req)).force === true));
       if (req.method === 'POST' && path === '/api/stop') return json(res, 200, { stopped: runtime.stop((await body(req)).id) });
       if (req.method === 'DELETE' && path === '/api/conversation') { await runtime.clear(); return json(res, 200, { cleared: true }); }

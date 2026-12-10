@@ -302,3 +302,32 @@ test('updated ordering follows the projection and waits for focus to leave befor
   assert.deepEqual(keys(), ['2', '1']); assert.equal(u.d.activeElement, u.task('1').querySelector('.business-card-heading'));
   u.id('input').focus(); await delay(0); assert.deepEqual(keys(), ['1', '2']);
 });
+
+test('wide overview expand button toggles overview-expanded class and resets when closed', async t => {
+  const u = fixture(t, { rows: [row('1')] });
+  await u.open();
+  const page = u.id('conversation-page'), expand = u.id('context-expand');
+  assert.equal(page.classList.contains('overview-expanded'), false);
+  assert.equal(expand.getAttribute('aria-pressed'), 'false');
+  assert.equal(expand.textContent, '宽屏');
+  expand.click();
+  assert.equal(page.classList.contains('overview-expanded'), true);
+  assert.equal(expand.getAttribute('aria-pressed'), 'true');
+  assert.equal(expand.textContent, '收窄');
+  expand.click();
+  assert.equal(page.classList.contains('overview-expanded'), false);
+  assert.equal(expand.getAttribute('aria-pressed'), 'false');
+  assert.equal(expand.textContent, '宽屏');
+  expand.click();
+  u.id('context-close').click();
+  assert.equal(u.id('context-sidebar').hidden, true);
+  assert.equal(page.classList.contains('overview-expanded'), false);
+  assert.equal(expand.getAttribute('aria-pressed'), 'false');
+  u.id('context-toggle').click();
+  expand.click();
+  assert.equal(page.classList.contains('overview-expanded'), true);
+  u.d.dispatchEvent(new u.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(u.id('context-sidebar').hidden, true);
+  assert.equal(page.classList.contains('overview-expanded'), false);
+  assert.equal(expand.getAttribute('aria-pressed'), 'false');
+});

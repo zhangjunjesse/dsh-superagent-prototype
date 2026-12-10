@@ -27,7 +27,7 @@ async function mount(children: ReactNode = <DepartmentGithubAccount />) {
   })
   await settle()
 }
-async function mountOrganization(focusAccount = false) {
+async function mountOrganization(focusAccount = false, legacyResources = false) {
   const snapshot: ParentRepositoryView = { revision: 3, parent: { id: 'management', name: '管理部', repository: 'group/project' },
     selected: { parentId: 'management', repository: 'group/project', commit: 'a'.repeat(40) } }
   const original = fetch
@@ -43,7 +43,8 @@ async function mountOrganization(focusAccount = false) {
   const container = host
   await act(async () => {
     controller = mountSuperagentSettings(container, { instanceId: 'department', csrf: 'department-csrf',
-      location: { group: 'resources', ...focusAccount ? { source: 'github' } : {} },
+      location: legacyResources ? { group: 'resources', ...focusAccount ? { source: 'github' } : {} }
+        : { group: focusAccount ? 'source' : 'execution', ...focusAccount ? { source: 'github' } : {} },
       onNavigate: location => controller?.update(location) })
   })
   await settle()
@@ -75,6 +76,9 @@ it('requests a Token only when the user explicitly selects that method for an un
   server.setup = { ...server.setup, problem: problemOf('repositoryUnset'), accounts: null }
   await mount()
   await click('本部门 GitHub 账号（可选）')
+  expect(account().querySelector('.dt-github-connect-form')).toBeNull()
+  expect(account().textContent).toContain(zh.githubDepartmentDisabledHint)
+  await click(zh.githubReceivingEnable)
   expect(account().querySelector('input[type="password"]')).toBeNull()
   expect(find(zh.githubConnectionExisting, '[role="tab"]').getAttribute('aria-selected')).toBe('true')
   await click(find(zh.githubConnectionToken, '[role="tab"]'))
@@ -147,21 +151,22 @@ it('opens the controlled account from the project action and allows its owner to
   expect(toggle.getAttribute('aria-expanded')).toBe('false')
 })
 
-it('saves receiving and credentials from the real organization resources entry without mixing their scoped APIs', async () => {
-  const requests = await mountOrganization()
-  expect(find(zh.githubDepartmentAccountHeading, '[data-disclosure-row]').getAttribute('aria-expanded')).toBe('false')
+it('saves receiving and credentials from the consolidated GitHub Source tab without mixing their scoped APIs', async () => {
+  const requests = await mountOrganization(false, true)
+  expect(document.querySelector('.dt-project-current h4')?.textContent).toBe('group/project')
   await click(zh.parentRepositoryChange)
   await click(zh.parentRepositoryConfigureOwn)
-  expect(find(zh.githubDepartmentAccountHeading, '[data-disclosure-row]').getAttribute('aria-expanded')).toBe('true')
+  const githubCard = () => document.getElementById('dt-source-github')!
+  expect(githubCard().closest('[hidden]')).toBeNull()
   await type(field<HTMLInputElement>(zh.githubDepartmentRepository), 'department/notifications')
   await click(find(zh.githubConnectionToken, '[role="tab"]'))
   const password = field<HTMLInputElement>(zh.githubConnectionTokenLabel)
   await type(password, 'ghp_resources_account_secret')
   await click('接收仓库里的新 Issue')
   await click('接收仓库里的评论')
-  await click(find(zh.advanced, '.dt-github-receiving [data-disclosure-row]'))
+  await click(find(zh.advanced, '#dt-source-github .dt-github-receiving [data-disclosure-row]'))
   await type(field<HTMLInputElement>('轮询间隔 / 秒'), '120')
-  await click(find(zh.save, '.dt-github-receiving button'))
+  await click(find(zh.save, '#dt-source-github .dt-github-receiving button'))
   expect(mutations()).toHaveLength(1)
   expect(mutations()[0]).toMatchObject({ path: 'settings/source:github', method: 'PUT', body: { revision: 0,
     value: { config: { repository: 'acme/widgets', cli: 'gh-agent', observeIssues: true, observeComments: true, pollSeconds: 120 } } } })
@@ -179,6 +184,9 @@ it('saves receiving and credentials from the real organization resources entry w
     '/jarvis/api/system/instances/department/superagent/github/connection',
   ])
   expect(writes.every(request => request.headers.get('x-jarvis-csrf') === 'department-csrf')).toBe(true)
+  await act(async () => { controller?.update({ group: 'execution' }) }); await settle()
+  expect(document.querySelector('[data-settings-group="execution"] .dt-parent-repository')).toBeNull()
+  await act(async () => { controller?.update({ group: 'source', source: 'github' }) }); await settle()
   expect(document.querySelector('.dt-project-current h4')?.textContent).toBe('group/project')
 })
 
@@ -243,4 +251,29 @@ it('keeps the outer busy guard throughout submission and verification, then clea
   expect(password.value).toBe('')
   expect(field<HTMLInputElement>(zh.githubConnectionCliLabel).value).toBe('')
   expect(field<HTMLInputElement>(zh.githubDepartmentRepository).value).toBe('department/verified')
+})
+
+it('lets departments disable GitHub in Source settings, hiding details while preserving saved repository config', async () => {
+  let requested = false
+  await mount(<SourceSettings githubAccountLink={<button type="button" onClick={() => { requested = true }}>管理本部门 GitHub 账号</button>} />)
+  await click(find('GitHub', '[role="tab"]'))
+  const github = document.getElementById('dt-source-github')!
+  expect(github.textContent).toContain('管理本部门 GitHub 账号')
+  expect(github.textContent).toContain('acme/widgets')
+  await click('运行来源：GitHub')
+  expect(github.textContent).toContain(zh.githubDepartmentDisabledHint)
+  expect([...github.querySelectorAll('button')].some(button => button.textContent === '管理本部门 GitHub 账号')).toBe(false)
+  await act(async () => { github.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(mutations()).toEqual([{
+    path: 'settings/source:github',
+    method: 'PUT',
+    body: {
+      revision: 0,
+      value: { enabled: false, config: expect.objectContaining({ repository: 'acme/widgets', cli: 'gh-agent' }) },
+    },
+  }])
+  await click('运行来源：GitHub')
+  expect(github.textContent).toContain('管理本部门 GitHub 账号')
+  await click('管理本部门 GitHub 账号')
+  expect(requested).toBe(true)
 })

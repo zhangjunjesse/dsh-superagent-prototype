@@ -99,6 +99,10 @@ describe('setup', () => {
     const output = expect.stringContaining('HTTP 404') as unknown
     await needs('github', 'repositoryUnreadable', { account: 'Agent-Bot', repository: 'acme/widgets', output }, { repository, cli: unreadable })
     await needs('github', 'agentCliNoAccount', {}, { repository, cli: nodeCli(join(dir, 'bin', 'gh-anonymous'), `console.log('{}')`) })
+    if (process.platform !== 'win32') {
+      expect(() => executable('D:\\tools\\gh.ps1', join(dir, 'bin'))).toThrow('is a Windows path and is not an executable file on this system')
+      expect(() => executable('D:\\tools\\gh.ps1', join(dir, 'bin'))).not.toThrow('on PATH')
+    }
     expect(() => executable('nothing-here', join(dir, 'bin'))).toThrow('nothing-here is not an executable file on PATH')
   })
   it('reads the Feishu bot from a bot-only lark-cli, or finds none when the Feishu Source names no CLI', async () => {

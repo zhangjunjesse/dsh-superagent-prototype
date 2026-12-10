@@ -95,6 +95,8 @@ type ConnectionRecord = z.infer<typeof RecordSchema>
 const active = (record: ConnectionRecord | undefined): boolean => record?.status === 'checking' || record?.status === 'saving'
 const sameCli = (left: string, right: string): boolean => process.platform === 'win32'
   ? resolve(left).toLowerCase() === resolve(right).toLowerCase() : resolve(left) === resolve(right)
+const foreignPlatformCli = (value: string): boolean => process.platform !== 'win32'
+  && (/^[A-Za-z]:[\\/]/.test(value) || /\.ps1$/i.test(value))
 
 /** Reject ambiguous URLs before URL parsing can collapse traversal segments. */
 export function normalizeGithubRepository(input: string): string {
@@ -194,13 +196,16 @@ export class GithubConnection {
     await this.initialize()
     const block = this.block(), config = block?.value.config
     const repository = typeof config?.repository === 'string' ? config.repository : ''
-    const cli = typeof config?.cli === 'string' ? config.cli : ''
-    const managed = !!cli && !!await this.credentials.executable(this.host.stateDir, cli)
+    const savedCli = typeof config?.cli === 'string' ? config.cli : ''
+    const managed = !!savedCli && !!await this.credentials.executable(this.host.stateDir, savedCli)
     const selected = this.record?.status === 'connected' ? this.record : this.record?.selected
-    const login = selected?.cli === cli && selected.repository === repository ? selected.login ?? null : null
+    const login = selected?.cli === savedCli && selected.repository === repository ? selected.login ?? null : null
+    const cli = await this.discover(savedCli, true)
+      ?? (savedCli && foreignPlatformCli(savedCli) ? await this.discover('', true) : undefined)
+      ?? null
     return { available: !!block, tokenSupported: this.credentials.supported, browserSupported: false,
-      cli: await this.discover(cli, true) ?? null,
-      connection: { repository, login, managed, configured: !!repository && !!cli }, job: this.publicJob() }
+      cli,
+      connection: { repository, login, managed, configured: !!repository && !!savedCli }, job: this.publicJob() }
   }
   /** Return after recording the attempt, without waiting for network checks or Settings.save. */
   async start(input: GithubConnectionInput): Promise<GithubConnectionView> {
@@ -327,8 +332,13 @@ export class GithubConnection {
     try {
       const before = this.block()
       if (!before || before.revision !== input.revision) throw new ConnectionFailure('settings-conflict')
-      const preferred = input.cli?.trim() || String(before.value.config.cli ?? '')
-      const cli = await this.discover(preferred, input.method === 'token', true, signal)
+      const explicitCli = input.cli?.trim() || ''
+      const savedCli = String(before.value.config.cli ?? '').trim()
+      const preferred = explicitCli || savedCli
+      let cli = await this.discover(preferred, input.method === 'token', true, signal)
+      if (!cli && !explicitCli && savedCli && foreignPlatformCli(savedCli)) {
+        cli = await this.discover('', input.method === 'token', true, signal)
+      }
       signal.throwIfAborted()
       if (!cli) throw new ConnectionFailure('cli-missing')
       if (input.method === 'token') {

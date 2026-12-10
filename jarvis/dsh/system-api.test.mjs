@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { createJarvisHandler, apply, inject } from './index.mjs';
 import { SystemControl, SystemControlError } from '../process-runtime/control.mjs';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -265,3 +265,107 @@ test('invalid instance configuration keeps history/settings readable but rejects
   await apply(ctx, { stateDir: directory, workspace: directory, systemManagement: false });
   assert.equal((await (await fetch(origin + '/state')).json()).basic.value.assistantName, '原会话仍可用');
 });
+
+test('PUT /jarvis/api/model syncs root.model into system-config.json and PUT /jarvis/api/system removes stopped sub-department cleanly', async t => {
+  const artifacts = resolve('.artifacts/multilevel-organization/system-api');
+  mkdirSync(artifacts, { recursive: true });
+  const rootDir = mkdtempSync(join(artifacts, 'sync-delete-'));
+  const modelA = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
+  const control = new SystemControl({}, {
+    rootDir,
+    defaultModel: modelA,
+    validateModel: async m => m.provider === 'controlled' && ['model-a', 'model-b'].includes(m.model),
+  });
+  t.after(async () => { await control.close(); rmSync(rootDir, { recursive: true, force: true }); });
+
+  const initial = await control.get();
+  const saved = await control.save({
+    revision: initial.revision,
+    nodes: [
+      initial.nodes[0],
+      { id: 'research', parent: 'root', kind: 'instance', name: '研发', brainName: '贾维斯', model: modelA },
+    ],
+  });
+  const researchStateDir = join(rootDir, 'instances', 'research', 'state');
+  mkdirSync(researchStateDir, { recursive: true });
+  writeFileSync(join(researchStateDir, 'marker.txt'), 'keep');
+
+  const ctx = { webServer: { port: 0 }, connection: { requestRejection: () => undefined } };
+  const fakeRuntime = {
+    state: async () => ({ runtime: 'dsh' }),
+    saveModel: async input => ({ revision: 1, value: input.value }),
+  };
+  const server = createServer(createJarvisHandler(ctx, fakeRuntime, { csrf: 'test-csrf', system: control }));
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  ctx.webServer.port = server.address().port;
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const callApi = async (path, method, input) => {
+    const res = await fetch(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf' },
+      body: input === undefined ? undefined : JSON.stringify(input),
+    });
+    return { status: res.status, value: await res.json() };
+  };
+
+  const modelSave = await callApi('/api/model', 'PUT', { revision: 0, value: { endpoint: 'controlled', model: 'model-b', reasoning: 'high' } });
+  assert.equal(modelSave.status, 200);
+  const afterSync = await control.get();
+  assert.equal(afterSync.nodes[0].model.model, 'model-b');
+  assert.equal(afterSync.revision, saved.revision + 1);
+  assert.equal(JSON.parse(readFileSync(control.file, 'utf8')).nodes[0].model.model, 'model-b');
+
+  // Remove sub-department 'research' via PUT /api/system while keeping only root.
+  const del = await callApi('/api/system', 'PUT', { revision: afterSync.revision, nodes: [afterSync.nodes[0]] });
+  assert.equal(del.status, 200);
+  assert.deepEqual(del.value.nodes.map(n => n.id), ['root']);
+  const disk = JSON.parse(readFileSync(control.file, 'utf8'));
+  assert.equal(disk.retiredParents.research, 'root');
+  assert.equal(existsSync(join(researchStateDir, 'marker.txt')), true, 'removal preserves disk workspace/state');
+});
+
+test('control.management maps instance lifecycle unavailability to clear 503 messages while keeping unknown errors redacted', async t => {
+  const artifacts = resolve('.artifacts/multilevel-organization/system-api');
+  mkdirSync(artifacts, { recursive: true });
+  const rootDir = mkdtempSync(join(artifacts, 'mgmt-lifecycle-'));
+  const model = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
+  const control = new SystemControl({}, { rootDir, defaultModel: model });
+  t.after(async () => { await control.close(); rmSync(rootDir, { recursive: true, force: true }); });
+  const initial = await control.get();
+  await control.save({ revision: initial.revision, nodes: initial.nodes });
+  const request = await host(t, control);
+
+  let phase = 'failed', cleanupPending = true, errorMessage = 'Instance must be fully stopped for offline management';
+  control.manager.lifecycleState = () => ({ instanceId: 'root', configured: true, phase, generation: 2, cleanupPending });
+  control.manager.management = async () => { throw new Error(errorMessage); };
+
+  assert.deepEqual(await request('/api/system/instances/root/superagent/settings'), {
+    status: 503,
+    value: { error: '实例启动失败或待清理，请前往「部署与运行」查看失败原因或重启实例' },
+  });
+
+  phase = 'starting'; cleanupPending = false;
+  assert.deepEqual(await request('/api/system/instances/root/superagent/settings'), {
+    status: 503,
+    value: { error: '实例正在启动或停止，请稍候重试' },
+  });
+
+  errorMessage = 'Instance changed while managing configuration';
+  assert.deepEqual(await request('/api/system/instances/root/superagent/settings'), {
+    status: 503,
+    value: { error: '实例正在重启或切换状态，请稍候重试' },
+  });
+
+  errorMessage = 'Runtime configuration is changing or closing';
+  assert.deepEqual(await request('/api/system/instances/root/superagent/settings'), {
+    status: 503,
+    value: { error: '实例正在重启或切换状态，请稍候重试' },
+  });
+
+  errorMessage = 'secret internal failure';
+  assert.deepEqual(await request('/api/system/instances/root/superagent/settings'), {
+    status: 500,
+    value: { error: '服务暂时无法处理请求' },
+  });
+});
+

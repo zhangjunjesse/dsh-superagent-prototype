@@ -63,7 +63,7 @@ function client({ items = [], logs = [], page, onRead, state = {}, system = { av
     assert.equal(path.includes('/superagent/'), false, 'business reads must not open a management owner');
     const intercepted = await onRead?.(path);
     if (intercepted !== undefined) return intercepted;
-    if (path === '/api/system') return structuredClone(system);
+    if (path === '/api/system?view=topology') return structuredClone(system);
     const url = new URL(path, 'http://127.0.0.1:4318');
     if (url.pathname === '/api/tasks') {
       const ids = url.searchParams.getAll('organizationId'), cursor = Number(url.searchParams.get('cursor'));
@@ -274,4 +274,11 @@ test('missing organization source is explicitly unavailable rather than an inven
   const c = client({ system: { available: false, nodes: [] } }), result = await module().load(c);
   assert.equal(result.partial, true); assert.equal(result.countComplete, false); assert.equal(result.observedAt, null);
   assert.equal(result.issues[0].code, 'organization-source'); assert.equal(c.calls.length, 1);
+});
+
+test('business overview reads lightweight topology instead of full management settings', async () => {
+  const c = client();
+  await module().load(c);
+  assert.ok(c.calls.some(call => call.path === '/api/system?view=topology'));
+  assert.equal(c.calls.some(call => call.path === '/api/system'), false);
 });

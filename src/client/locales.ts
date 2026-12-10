@@ -281,7 +281,7 @@ const TEXT = {
   parentRepositoryUnfixed: ['未固定版本', 'Version not fixed'],
   parentRepositoryUnfixedHint: ['来自已保存的 GitHub 配置，当前没有为每个工单固定提交版本。', 'From the saved GitHub configuration; a fixed commit is not bound to each task.'],
   parentRepositoryIdentityHint: ['GitHub 消息接收和推送身份仍使用本组织的连接设置。', 'GitHub notifications and publishing still use this organization’s own connection.'],
-  parentRepositoryUnset: ['上级尚未配置项目仓库。', 'The parent has no project repository configured.'],
+  parentRepositoryUnset: ['上级尚未开启或配置项目仓库。', 'The parent has no enabled project repository configured.'],
   parentRepositoryUnavailable: ['暂时无法读取上级仓库。', 'The parent repository is temporarily unavailable.'],
   parentRepositoryNoParent: ['当前组织没有直属上级。', 'This organization has no direct parent.'],
   parentRepositorySelected: ['已选用固定版本', 'Fixed version selected'],
@@ -314,6 +314,8 @@ const TEXT = {
   githubConnectionCliFound: ['已找到 GitHub CLI：{cli}', 'GitHub CLI found: {cli}'],
   githubConnectionCliRetry: ['上次验证未能使用 GitHub CLI。当前已检测到候选路径，请重新验证。也可以在高级设置中选择其他 CLI。', 'The last attempt could not use GitHub CLI. A candidate path is now available. Verify again or select a different CLI in advanced settings.'],
   githubConnectionCliMissing: ['尚未找到 GitHub CLI；可在高级设置指定位置。', 'GitHub CLI was not found. Specify its location in advanced settings.'],
+  githubConnectionForeignCliHint: ['当前保存的是 Windows 环境的 CLI 路径，本机无法直接执行。已检测到本机 GitHub CLI（{cli}），点击下方验证并保存即可自动切换。', 'The saved path is a Windows CLI path and cannot run on this system. Local GitHub CLI ({cli}) was detected; verify and save below to switch.'],
+  githubConnectionForeignCliMissingHint: ['当前保存的是 Windows 环境的 CLI 路径，本机无法直接执行。请在高级设置指定本机 GitHub CLI，或关闭 GitHub 来源。', 'The saved path is a Windows CLI path and cannot run on this system. Specify a local GitHub CLI in advanced settings or turn off the GitHub source.'],
   githubConnectionAdvanced: ['高级：GitHub CLI', 'Advanced: GitHub CLI'],
   githubConnectionCliLabel: ['智能体的 GitHub CLI', 'Agent GitHub CLI'],
   githubConnectionCliHint: ['通常无需填写。留空自动查找；使用已登录账号时沿用当前连接。也可指定命令名或绝对路径。', 'Usually optional. Leave blank to discover GitHub CLI, or keep the current connection when using a signed-in account. You can also specify a command or absolute path.'],
@@ -959,6 +961,12 @@ const TEXT = {
   githubDepartmentPermissions: ['验证会检查该账号对所填仓库的读取、推送和通知访问权限。可操作范围由该账号的 GitHub 权限决定。', 'Verification checks read, push and notification access for the entered repository. This account’s GitHub permissions determine what it can do.'],
   githubDepartmentAccountSave: ['验证并保存本部门账号', 'Verify and save department account'],
   githubDepartmentAccountLinkHint: ['本部门的 GitHub 账号、消息接收和高级选项统一在「连接与资源」中管理。', 'Manage this department’s GitHub account, receiving preferences and advanced options in Connections & resources.'],
+  sourceTabsLabel: ['任务来源列表', 'Task sources'],
+  sourceStatusEnabled: ['已开启', 'Enabled'],
+  sourceStatusDisabled: ['未开启', 'Off'],
+  sourceDisabledHint: ['未开启。开启后可配置详情并接收该来源的消息。', 'Turned off. Enable this source to configure its settings and receive messages.'],
+  sourceNoFieldsHint: ['该来源已开启，无需额外配置。', 'This source is enabled and requires no additional configuration.'],
+  githubDepartmentDisabledHint: ['未开启。本部门不需要 GitHub 时可保持关闭，不参与部署检查；开启后可管理本部门 GitHub 账号与消息接收。', 'Turned off. Keep this off when the department does not need GitHub; it will be skipped by deployment checks. Enable to configure the GitHub account and receiving preferences.'],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

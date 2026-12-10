@@ -365,7 +365,7 @@
     const request = { kind: 'load', client, signal: options.signal }; loads.set(client, request);
     const issues = [];
     let organizations;
-    try { organizations = organizationsFrom(await read(client, '/api/system', request)); }
+    try { organizations = organizationsFrom(await read(client, '/api/system?view=topology', request)); }
     catch (error) { if (error.name === 'AbortError') throw error; return emptyResult([issue('organization-source', '组织经营记录暂不可读取，请重新连接。')]); }
     const tasks = await taskInventory(client, organizations, request, issues), rows = groupTasks(tasks, organizations);
     // Only open, potentially human actions need log verification during inventory; history detail is read when expanded.
@@ -433,8 +433,11 @@
     { key: 'delivered', title: '交付成果', emptyMessage: '目前没有可读取的交付成果。' },
   ];
   const heading = node('div', 'side-heading'), title = node('h2', '', '经营概览'); title.id = 'business-title';
+  const headingActions = node('div', 'side-heading-actions');
+  const expand = node('button', 'context-expand', '宽屏'); expand.id = 'context-expand'; expand.type = 'button';
+  expand.setAttribute('aria-pressed', 'false'); expand.setAttribute('aria-label', '展开宽屏概览');
   const close = node('button', 'icon-button', '×'); close.id = 'context-close'; close.type = 'button';
-  close.setAttribute('aria-label', '收起经营概览'); heading.append(title, close);
+  close.setAttribute('aria-label', '收起经营概览'); headingActions.append(expand, close); heading.append(title, headingActions);
   const toolbar = node('div', 'business-toolbar'), scope = node('span', '', '集团工作');
   const refresh = node('button', 'business-refresh', '刷新'); refresh.type = 'button'; refresh.id = 'business-refresh';
   toolbar.append(scope, refresh);
@@ -745,13 +748,22 @@
       if (request === token) { request = null; updateStatus(); schedule(); }
     }
   }
+  function setExpanded(expanded) {
+    const next = !!expanded && !sidebar.hidden;
+    page.classList.toggle('overview-expanded', next);
+    expand.setAttribute('aria-pressed', String(next));
+    expand.setAttribute('aria-label', next ? '收窄概览宽度' : '展开宽屏概览');
+    text(expand, next ? '收窄' : '宽屏');
+  }
   function setOverview(open, moveFocus = true) {
     sidebar.hidden = !open; page.classList.toggle('overview-open', open); toggle.setAttribute('aria-expanded', String(open));
+    if (!open) setExpanded(false);
     if (moveFocus) (open ? close : toggle).focus();
     clearTimeout(timer); clearTimeout(changeTimer);
     if (open) load();
   }
   toggle.addEventListener('click', () => setOverview(sidebar.hidden)); close.addEventListener('click', () => setOverview(false));
+  expand.addEventListener('click', () => { if (!sidebar.hidden) setExpanded(!page.classList.contains('overview-expanded')); });
   refresh.addEventListener('click', () => {
     if (request) return;
     for (const card of cards.values()) { card.detailFor = null; card.attemptFor = null; }

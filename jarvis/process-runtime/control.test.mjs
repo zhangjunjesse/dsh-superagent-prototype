@@ -681,3 +681,36 @@ test('large graphs bound concurrent capability work while retaining every comple
   assert.equal(Object.keys(snapshot.catalogs).length, saved.nodes.length);
   assert.ok(Object.values(snapshot.catalogs).every(catalog => catalog.complete));
 });
+
+test('syncRootModel updates persisted root.model and manager config while keeping sibling organizations and retiredParents intact', async t => {
+  let allowedModels = new Set(['model-a', 'model-b']);
+  const modelB = { provider: 'controlled', model: 'model-b', reasoningEffort: 'high' };
+  const control = new SystemControl({}, options({
+    validateModel: async model => model.provider === 'controlled' && allowedModels.has(model.model),
+  }));
+  t.after(() => control.close());
+  const initial = await setup(control, [child()]);
+  const updatedRoles = structuredClone(initial.nodes);
+  updatedRoles[0].roleModels = { router: modelB, worker: modelB };
+  const withRoleB = await control.save({ revision: initial.revision, nodes: updatedRoles });
+  const leafRemoved = await control.save({ revision: withRoleB.revision, nodes: [withRoleB.nodes[0]] });
+  assert.deepEqual(leafRemoved.nodes.map(n => n.id), ['root']);
+
+  // Simulate root's persisted model becoming obsolete while default/chat model advances to model-b.
+  allowedModels = new Set(['model-b']);
+  await assert.rejects(() => control.checkExecution(control.nodes[0]), /不可用/);
+
+  const synced = await control.syncRootModel(modelB);
+  assert.equal(synced.synced, true);
+  assert.equal(synced.changed, true);
+  assert.equal(synced.revision, leafRemoved.revision + 1);
+  assert.equal(control.nodes[0].model.model, 'model-b');
+  assert.equal(control.manager.instance('root').config.model.model, 'model-b');
+
+  const disk = JSON.parse(readFileSync(control.file, 'utf8'));
+  assert.equal(disk.revision, synced.revision);
+  assert.equal(disk.nodes[0].model.model, 'model-b');
+  assert.equal(disk.retiredParents.research, 'root', 'syncRootModel preserves retiredParents');
+  await control.checkExecution(control.nodes[0]);
+});
+

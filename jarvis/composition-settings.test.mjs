@@ -430,7 +430,7 @@ test('organization owns the full root Jarvis model form and saves only the actua
   assert.equal(ui.id('settings-form').hidden,false);assert.equal(ui.id('composition-page').hidden,true);
   assert.equal(ui.id('settings-form').querySelector('.model-tabs').hidden,true,'no third navigation level inside model settings');
   assert.equal(ui.id('settings-generation').hidden,false);assert.equal(ui.id('settings-request').hidden,false,'all parameters belong to one model form');
-  assert.match(ui.id('organization-role-header').textContent,/组织信息贾维斯任务引擎连接与资源部署与运行/);
+  assert.match(ui.id('organization-role-header').textContent,/组织信息贾维斯任务引擎部署与运行/);
   const original=structuredClone(ui.backend.system);
   ui.input('setting-model','new-chat-model');ui.id('settings-tab-request').click();ui.input('setting-timeout','300');ui.submit('settings-form');
   await until(()=>ui.backend.state.model.revision===3&&!ui.id('settings-form').inert,'root model saved');
@@ -527,7 +527,7 @@ test('organization engine aliases mount the full settings entry once with a fixe
   await until(()=>ui.engine.current,'full engine mount');
   assert.equal(ui.engine.current.options.instanceId,'child');assert.equal(ui.engine.current.options.csrf,'fixture');
   assert.equal(ui.engine.current.location.group,'source');assert.equal(ui.id('unit-form'),null,'React forms are never nested in the node form');
-  assert.deepEqual([...ui.id('composition-page').querySelectorAll('.editor-nav button')].map(item=>item.textContent),['组织信息','贾维斯','任务引擎','连接与资源','部署与运行']);
+  assert.deepEqual([...ui.id('composition-page').querySelectorAll('.editor-nav button')].map(item=>item.textContent),['组织信息','贾维斯','任务引擎','部署与运行']);
   const original=structuredClone(ui.backend.system);
   for(const [path,group] of [['router','eval'],['worker','execution'],['engine/workspace','execution'],['engine/prompts','prompts'],['engine/deployment','deployment']]){
     await ui.go(organizationRoute+'/child/'+path);assert.equal(ui.engine.current.location.group,group);assert.equal(ui.engine.mounts.length,1);
@@ -555,27 +555,27 @@ test('busy and dirty original settings are reflected by the outer organization l
   assert.equal(record.unmounted,true);assert.equal(record.dirty,false);assert.equal(ui.engine.current.value,'');
 });
 
-test('organization connections mount the real resource page with its own organization and no unrelated save footer',async t=>{
+test('legacy connections routes resolve into engine settings with the selected organization and no unrelated save footer',async t=>{
   const ui=await openOrganization(t,organizationRoute+'/child/connections?source=github&version=4');
   await until(()=>ui.id('composition-page').querySelector('.editor-layout'),'connections');
-  assert.ok(ui.engine.current,'connections mount the existing complete settings entry');
+  assert.ok(ui.engine.current,'legacy connections mount the existing complete settings entry');
   assert.equal(ui.engine.current.options.instanceId,'child');
-  assert.deepEqual(ui.engine.current.location,{group:'resources',source:'github',version:'4'});
-  assert.equal(ui.id('unit-form'),null,'resource editors are not nested in the organization metadata form');
-  assert.equal(ui.id('composition-page').querySelector('.form-footer'),null,'the resource page owns its actual actions');
-  assert.equal(ui.id('composition-page').querySelector('.editor-nav [aria-current="page"]').textContent,'连接与资源');
+  assert.deepEqual(ui.engine.current.location,{group:'source',source:'github',version:'4'});
+  assert.equal(ui.id('unit-form'),null,'engine editors are not nested in the organization metadata form');
+  assert.equal(ui.id('composition-page').querySelector('.form-footer'),null,'the engine page owns its actual actions');
+  assert.equal(ui.id('composition-page').querySelector('.editor-nav [aria-current="page"]').textContent,'任务引擎');
   assert.equal(ui.w.compositionUI.isDirty(),false);
   assert.equal(ui.requests.some(request=>request.method!=='GET'),false);
 });
 
-test('resource navigation preserves the original settings mount and maps source and Worker links to usable engine deep links',async t=>{
+test('resource navigation aliases preserve the original settings mount and resolve onto engine source and execution deep links',async t=>{
   const ui=await openOrganization(t,organizationRoute+'/child/engine/source');await until(()=>ui.engine.current,'engine');
   const record=ui.engine.current;
   record.options.onNavigate({group:'resources'});
   await delay(20);
-  assert.equal(ui.w.location.hash,organizationRoute+'/child/connections');
-  assert.equal(record.location.group,'resources');assert.equal(ui.engine.mounts.length,1);
-  assert.equal(ui.id('composition-page').querySelector('.editor-nav [aria-current="page"]').textContent,'连接与资源');
+  assert.equal(ui.w.location.hash,organizationRoute+'/child/engine/source?source=github');
+  assert.equal(record.location.group,'source');assert.equal(record.location.source,'github');assert.equal(ui.engine.mounts.length,1);
+  assert.equal(ui.id('composition-page').querySelector('.editor-nav [aria-current="page"]').textContent,'任务引擎');
   record.options.onNavigate({group:'source',source:'feishu',version:'7'});
   await until(()=>record.location.source==='feishu','resource source link');
   assert.equal(ui.w.location.hash,organizationRoute+'/child/engine/source?source=feishu&version=7');
@@ -584,20 +584,20 @@ test('resource navigation preserves the original settings mount and maps source 
   await until(()=>record.location.group==='execution','resource Worker link');
   assert.equal(ui.w.location.hash,organizationRoute+'/child/engine/execution');
   record.options.onNavigate({group:'resources',source:'github'});
-  await until(()=>record.location.group==='resources','engine account link');
-  assert.equal(ui.w.location.hash,organizationRoute+'/child/connections?source=github');
+  await until(()=>record.location.group==='source','engine account link');
+  assert.equal(ui.w.location.hash,organizationRoute+'/child/engine/source?source=github');
   assert.equal(record.location.source,'github');
   assert.equal(ui.engine.mounts.length,1);assert.equal(ui.engine.current,record);
   assert.equal(ui.requests.some(request=>request.method!=='GET'),false);
 });
 
-test('resource and engine tabs keep original drafts together and guard leaving or changing organization',async t=>{
+test('legacy connections route shares the engine draft owner and guards leaving or changing organization',async t=>{
   const ui=await openOrganization(t,organizationRoute+'/root/engine/execution');await until(()=>ui.engine.current,'engine');
   const record=ui.engine.current;
   ui.input('engine-contract-input','preserved Worker tool draft');
   await ui.go(organizationRoute+'/root/connections');
-  assert.equal(ui.w.location.hash,organizationRoute+'/root/connections','resource navigation stays inside the same draft owner');
-  assert.equal(record.location.group,'resources');assert.equal(ui.engine.mounts.length,1);
+  assert.equal(ui.w.location.hash,organizationRoute+'/root/connections','legacy alias stays inside the same draft owner');
+  assert.equal(record.location.group,'source');assert.equal(record.location.source,'github');assert.equal(ui.engine.mounts.length,1);
   assert.equal(ui.id('engine-contract-input').value,'preserved Worker tool draft');
   assert.equal(ui.id('settings-unsaved').hidden,true);assert.equal(ui.w.compositionUI.isDirty(),true);
   record.busy=true;
@@ -609,18 +609,18 @@ test('resource and engine tabs keep original drafts together and guard leaving o
   ui.id('settings-stay').click();assert.equal(ui.id('engine-contract-input').value,'preserved Worker tool draft');
   await ui.go(organizationRoute+'/child/connections');
   assert.equal(ui.w.location.hash,organizationRoute+'/root/connections');
-  ui.id('settings-discard').click();await until(()=>ui.engine.current?.options.instanceId==='child','different resource owner');
-  assert.equal(record.unmounted,true);assert.equal(record.dirty,false);assert.equal(ui.engine.current.location.group,'resources');
+  ui.id('settings-discard').click();await until(()=>ui.engine.current?.options.instanceId==='child','different engine owner');
+  assert.equal(record.unmounted,true);assert.equal(record.dirty,false);assert.equal(ui.engine.current.location.group,'source');assert.equal(ui.engine.current.location.source,'github');
 });
 
-test('resource bundle failures retry the real resource entry without an unrelated save form',async t=>{
+test('legacy connections bundle failures retry the real engine entry without an unrelated save form',async t=>{
   const ui=await openOrganization(t,organizationRoute+'/child/organization');await until(()=>ui.id('unit-form'),'metadata');
   ui.engine.fail=true;await ui.go(organizationRoute+'/child/connections');
   await until(()=>ui.id('composition-page').querySelector('.editor-layout'),'connections');
   assert.match(ui.id('composition-page').textContent,/Full settings bundle failed/);
   assert.equal(ui.id('unit-form'),null);assert.equal(ui.id('composition-page').querySelector('.form-footer'),null);
   ui.engine.fail=false;ui.id('composition-page').querySelector('[data-action="engine-retry"]').click();
-  await until(()=>ui.engine.current,'resource retry');assert.equal(ui.engine.current.location.group,'resources');
+  await until(()=>ui.engine.current,'engine retry');assert.equal(ui.engine.current.location.group,'source');assert.equal(ui.engine.current.location.source,'github');
   assert.equal(ui.engine.current.options.instanceId,'child');
 });
 

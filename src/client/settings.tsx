@@ -11,9 +11,9 @@ import { SettingsProvider } from './settings-kit.tsx'
 import { SourceSettings } from './source.tsx'
 
 const STAGE_GROUPS: readonly SettingsGroup[] = ['source', 'eval', 'execution']
-export function SettingsPage({ group, query, state, deploymentForm, machineApi, executionAddon, promptsAddon, githubAddon, githubAccountLink, keepMounted = false }: {
+export function SettingsPage({ group, query, state, deploymentForm, machineApi, executionAddon, promptsAddon, githubAddon, githubAccountLink, githubDepartment = false, keepMounted = false }: {
   group: SettingsGroup; query: { source?: string; version?: string }; state: StateView; deploymentForm: DeploymentForm
-  machineApi?: boolean; executionAddon?: ReactNode; promptsAddon?: ReactNode; githubAddon?: ReactNode; githubAccountLink?: ReactNode; keepMounted?: boolean
+  machineApi?: boolean; executionAddon?: ReactNode; promptsAddon?: ReactNode; githubAddon?: ReactNode; githubAccountLink?: ReactNode; githubDepartment?: boolean; keepMounted?: boolean
 }) {
   const { t, navigate } = usePanel()
   const [visited, setVisited] = useState<SettingsGroup[]>([group])
@@ -21,9 +21,9 @@ export function SettingsPage({ group, query, state, deploymentForm, machineApi, 
   const content = (current: SettingsGroup) => {
     switch (current) {
       case 'source': return <SettingsProvider><SourceSettings githubAddon={githubAddon} githubAccountLink={githubAccountLink}
-        {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
+        githubDepartment={githubDepartment} {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
       case 'eval': return <SettingsProvider><EvalSettings version={query.version} /></SettingsProvider>
-      case 'execution': return <><SettingsProvider><ExecutionSettings /></SettingsProvider>{executionAddon}</>
+      case 'execution': return <SettingsProvider><ExecutionSettings />{executionAddon}</SettingsProvider>
       case 'prompts': return <><PromptsPage />{promptsAddon}</>
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} machineApi={machineApi} />
     }

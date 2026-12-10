@@ -69,9 +69,23 @@ export class Setup {
   }
   /** Defer the restart to the next macrotask so the current HTTP or tool caller receives its response first. */
   restart(): void { setTimeout(this.host.restart, 0) }
+  /** Report whether toggling a Source's enabled state requires re-probing accounts on restart. */
+  needsRestart(before: Settings, after: Settings): boolean {
+    if (this.host.allowLocal && (before.sources.github?.enabled ?? true) !== (after.sources.github?.enabled ?? true)) {
+      if (after.sources.github?.enabled === false ? Boolean(this.resolved?.github)
+        : !this.resolved?.github && Boolean(after.sources.github?.config.repository || after.sources.github?.config.cli)) return true
+    }
+    if ((before.sources.feishu?.enabled ?? true) !== (after.sources.feishu?.enabled ?? true)) {
+      if (after.sources.feishu?.enabled === false ? Boolean(this.resolved?.feishu || this.feishuProblem)
+        : !this.resolved?.feishu && Boolean(after.sources.feishu?.config.cli)) return true
+    }
+    return false
+  }
   /** Verify account CLIs for a modified source block before saving, ignoring setup errors belonging to other blocks. */
   async checkAccounts(block: SettingsBlock, settings: Settings): Promise<void> {
     const { machine } = this.host
+    if (block === 'source:github' && this.host.allowLocal && settings.sources.github?.enabled === false) return
+    if (block === 'source:feishu' && settings.sources.feishu?.enabled === false) return
     const check = block === 'source:feishu' ? resolveFeishuBot(machine, settings.sources.feishu?.config, this.probe())
       : resolveDeployment(machine, settings.sources.github?.config, this.probe(), this.path, this.host.allowLocal)
     await check.catch((error: unknown) => { if (!(error instanceof SetupError) || error.place === block.slice(7)) throw error })
@@ -92,15 +106,19 @@ export class Setup {
     const { context, machine, lifetime } = this.host
     const probe = this.probe()
     await this.host.startup?.({ stage: 'github', status: 'running' })
-    const deployment = await resolveDeployment(machine, settings.sources.github?.config, probe, this.path, this.host.allowLocal)
+    const githubDisabled = this.host.allowLocal && settings.sources.github?.enabled === false
+    const deployment = githubDisabled ? { ...machine, repository: '' }
+      : await resolveDeployment(machine, settings.sources.github?.config, probe, this.path, this.host.allowLocal)
     await this.host.startup?.({ stage: 'github', status: deployment.github ? 'complete' : 'skipped' })
     await this.host.startup?.({ stage: 'sources', status: 'running' })
-    const feishu = await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
-      if (!(error instanceof SetupError)) throw error
-      this.feishuProblem = error.problem
-      context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
-      return undefined
-    })
+    const feishuDisabled = settings.sources.feishu?.enabled === false
+    const feishu = feishuDisabled ? undefined
+      : await resolveFeishuBot(machine, settings.sources.feishu?.config, probe).catch((error: unknown) => {
+        if (!(error instanceof SetupError)) throw error
+        this.feishuProblem = error.problem
+        context.logger.warn('dsh-superagent leaves Feishu out: %s', error.message)
+        return undefined
+      })
     await this.host.startup?.({ stage: 'sources', status: this.feishuProblem ? 'failed' : feishu ? 'complete' : 'skipped' })
     const resolved = { ...deployment, ...(feishu ? { feishu } : {}) }
     const machineProblem = (error: unknown): never => {

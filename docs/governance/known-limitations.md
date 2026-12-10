@@ -80,3 +80,10 @@
 暂存时在线核验已登记且仍匹配当前消息、会话代次和工单的原研发授权。随后操作者固定的暂存回执作为隔离安装依据。安装与主动撤回没有再次向来源宿主查授权。暂存后撤权、跨机器凭据隔离、断电后自动续办和未见候选的任意代码安全都没有验收。
 
 本机证据位于隔离仓同级 `round18`。授权绑定见 `binding-verification.md`，归档核对见 `seal-green-final.log`，合成工单安装的四阶段对话、并发拒绝和篡改拒绝见 `deliberate-rollback-race.log`、`deliberate-rollback-refusal.log`，已拒候选的恢复见 `failure-rollback-compatibility.log`。原生工单、合成工单、独立审查和全量门禁分别按本身的运行记录核对。
+
+## 2026-12-10 SuperJarvis Web UI 重构验收边界
+
+- **活体 `127.0.0.1:4318` 浏览器联测（Headless Chrome 150.0.7871.187）为严格只读验证**：为保护用户现有 `9` 个正式组织状态与历史记录，`run-chrome-acceptance.mjs` 全程未发出任何 `/jarvis/` 非 `GET` 请求；子部门移除、`retiredParents` 留存、409 冲突、批量启停与 `root.model` 写入同步均以 Batch C 隔离自动测试（`org-workbench.test.mjs`、`system-api.test.mjs`、`control.test.mjs`、`reparent.test.mjs`）为准。
+- **既有 `6` 项基线 UI 测试失败独立保留**：`jarvis/operation-logs.test.mjs:237:1`（流式对话期间切回日志页超时）、`jarvis/chat-send-ui.test.mjs` 4 项（`:158:1`, `:174:1`, `:188:1`, `:209:1`）及 `jarvis/composition-runtime.test.mjs:98:1`（`a fixed root parent is not an editable choice`）在 Trunk 基线已失败，本次重构未放宽其断言亦未顺带修改。
+- **DSH 宿主首页上游报错**：访问 `http://127.0.0.1:4318/` 内嵌 DSH 壳层时，上游 `@deepseek` 账号插件输出 `1` 条 `[deepseek-account] account read failed Object` 控制台错误（未登录云端账号预期响应）；独立 `/jarvis/` 与内嵌 SuperJarvis iframe 本身无控制台错误或页面异常。
+- **未执行项**：本轮未执行全仓 `pnpm check`（`vitest run` 与 `pnpm check:rsi`）及活体真实模型多轮生成任务。

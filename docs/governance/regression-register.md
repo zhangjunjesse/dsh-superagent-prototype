@@ -93,3 +93,9 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - 授权回执须关联原用户消息、当前会话代次和持久登记。测试覆盖缺少或篡改登记、重用同文、改变会话或代次、失去查询权限。见隔离仓同级 `round18/binding-http-suite.log` 和 `binding-gateway-suite.log`。
 - 安装时从本检出重建受信包，逐文件核对两份归档并重跑原测试。只改无关文件却同步更新归档摘要、调换源码或原套件均有拒绝专项。见 `round18/seal-green-final.log`。
 - 增加候选成功重启后仍可撤回的回归。缺入口的红测见 `round18/deliberate-rollback-red.log`。成功用例核对四次同会话对话、原 HTTP 结果、第一次升级证据保留和另一进程并发撤回拒绝。篡改重启记录时持久登记 `recovery-required`，候选指针保留。见 `round18/deliberate-rollback-race.log`、`round18/deliberate-rollback-refusal.log`。已拒候选的原恢复用例见 `round18/failure-rollback-compatibility.log`。
+
+## 2026-12-10 UI 性能与配置一致性防线
+
+- **后台轮询唤醒停止组织进程与同步重排**：原 `composition.js` 每 5 秒轮询全量 `/api/system` 且 `layout.js` 每 15 秒轮询全量 `/api/system`，触发管理子进程反复启停与技能扫描；`drawTopologyLinks` 在 `ResizeObserver` 下直接同步交替读写布局。现改为不可见跳过、稳态只请求 `/api/system?view=topology`、任务动态 15 秒节流，以及 `requestAnimationFrame` 合批 Read/Write。回归由 `jarvis/organization-loading.test.mjs`、`jarvis/business-overview-data.test.mjs`、`jarvis/org-workbench.test.mjs` 与活体 25 秒稳态 Chrome 验证（`0` 次全量 `/api/system`、`0` 行 `management-open`）守卫。
+- **日常对话模型与 `system-config.json` `root.model` 断层 & 缺失安全删部**：原 `PUT /jarvis/api/model` 只更新 `jarvis-dsh.sqlite` 而不同步 `root.model`，导致前端换模后启动集团中枢仍报错；且前端无子部门移除入口。现新增 `SystemControl.syncRootModel`（经 `PUT /jarvis/api/model` 联动更新持久与内存配置并保留下级与 `retiredParents`），并在 `[data-org-delete-zone]` 接入下级/运行阻断、内联停机、非脏表单名称确认与 `409` 冲突处理；由 `jarvis/process-runtime/control.test.mjs`、`jarvis/dsh/system-api.test.mjs` 与 `jarvis/org-workbench.test.mjs` 守卫。
+- **HTML 根路径重写与独立宿主入口守卫**：`jarvis/dsh/index.mjs` 会将静态 `index.html` 中的 `href="/` 改写为 `href="/jarvis/`。`DSH 宿主` 导航链接 `[data-dsh-host-link]` 通过 `settings.js` 动态设置 `href = '/'` 并在内嵌 iframe 中自动隐藏，由 `jarvis/ui.test.mjs` 与 `jarvis/dsh/panel/client.test.mjs` 守卫。

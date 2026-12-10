@@ -351,7 +351,7 @@ export class OriginalProcess {
           initializeOriginalConfiguration({ store: original.store, prompts: original.prompts, instanceId: config.instanceId,
             legacyEngine: normalizeEngineConfig(config.engine), source: { reference: `organization:${config.instanceId}:legacy-engine` },
             legacyDefaults: adoption?.legacyDefaults,
-            initialSettings: SettingsSchema.parse({ sources: { jarvis: { enabled: true, config: identity } },
+            initialSettings: SettingsSchema.parse({ sources: { jarvis: { enabled: true, config: identity }, github: { enabled: false, config: {} }, feishu: { enabled: false, config: {} } },
               policy: { sources: { jarvis: { allowed: [{ id: identity.principalId }] } } },
               eval: { model: config.roleModels?.router ?? config.model }, executor: { model: config.roleModels?.worker ?? config.model,
                 maxWorkers: config.maxWorkers, directory: workspace } }) })
