@@ -1207,12 +1207,18 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   assert.equal(ui.d.querySelector('[data-copy-name="src-mgmt"]').value,'TTJF-研发管理部');
   assert.equal(ui.d.querySelector('[data-copy-name="src-dev"]').value,'TTJF-研发部');
 
-  // Target repository is mandatory in Step 1 until filled or child-repo scope is excluded
   assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
+  assert.match(ui.id('org-copy-step1-hint').textContent,/请填写目标 GitHub 仓库/);
 
   const repoInput=ui.d.querySelector('[data-copy-repo="org/superjarvis"]');
-  repoInput.value='org/ttjf';
+  repoInput.value='not-a-valid-repo';
   repoInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
+  assert.match(ui.d.querySelector('[data-copy-repo-row="org/superjarvis"]').textContent,/仓库格式无效/);
+
+  repoInput.value='https://github.com/org/ttjf/';
+  repoInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  assert.equal(ui.d.querySelector('[data-copy-repo-row="org/superjarvis"] .field-error'),null);
   assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,false);
 
   ui.d.querySelector('[data-action="copy-add-replace"]').click();

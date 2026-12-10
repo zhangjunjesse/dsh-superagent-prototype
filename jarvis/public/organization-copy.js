@@ -13,6 +13,25 @@
   const REPO_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
   const newRequestId = () => `copy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+  function normalizeRepositoryInput(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    const pair = /^https?:\/\//i.test(text)
+      ? /^https:\/\/github\.com\/([^/?#]+)\/([^/?#]+?)(?:\.git)?\/?$/i.exec(text)?.slice(1)
+      : /^([^/\s]+)\/([^/\s]+?)(?:\.git)?$/i.exec(text)?.slice(1);
+    const [owner = '', repo = ''] = pair || [];
+    if (!owner || !repo || repo === '.' || repo === '..') return null;
+    const normalized = `${owner}/${repo}`;
+    return REPO_PATTERN.test(normalized) ? normalized : null;
+  }
+
+  function validateRepoInput(raw) {
+    const normalized = normalizeRepositoryInput(raw);
+    if (normalized === '') return '请填写目标 GitHub 仓库（支持 owner/repo 或 GitHub 链接）';
+    if (normalized === null) return '仓库格式无效，请填写 owner/repo 或 https://github.com/owner/repo';
+    return '';
+  }
+
   let copyDialog = null;
   const followUpPolls = new Map();
   let statusEpoch = 0;
@@ -137,10 +156,8 @@
     if (!valid) return [...errors.values()][0];
     if (!dialog.parentId) return '请选择目标上级组织';
     for (const srcRepo of activeRepositories(dialog)) {
-      const value = String(dialog.repositories?.[srcRepo] ?? '').trim();
-      if (!value || !REPO_PATTERN.test(value)) {
-        return `请为源仓库「${srcRepo}」填写有效的目标仓库（owner/repo）`;
-      }
+      const repoErr = validateRepoInput(dialog.repositories?.[srcRepo]);
+      if (repoErr) return `源仓库「${srcRepo}」${repoErr}`;
     }
     for (const row of dialog.replacements || []) {
       const from = String(row.from || '');
@@ -161,8 +178,8 @@
     const activeRepos = new Set(activeRepositories(dialog));
     const repositories = {};
     for (const srcRepo of activeRepos) {
-      const trimmed = String(dialog.repositories?.[srcRepo] ?? '').trim();
-      if (trimmed) repositories[srcRepo] = trimmed;
+      const normalized = normalizeRepositoryInput(dialog.repositories?.[srcRepo]);
+      if (normalized) repositories[srcRepo] = normalized;
     }
     const replacements = (dialog.replacements || [])
       .filter(row => row.from !== '')
@@ -480,9 +497,9 @@
     const state = dialog.followUpStates.get(key);
     if (!state || state.status === 'running') return;
     const { item } = state;
-    const repository = String(state.repository || item.repository || '').trim();
-    if (!REPO_PATTERN.test(repository)) {
-      state.error = '请输入格式为 owner/repo 的 GitHub 仓库。';
+    const repository = normalizeRepositoryInput(state.repository || item.repository);
+    if (!repository) {
+      state.error = '请输入有效的 owner/repo 或 GitHub 仓库链接。';
       renderCopyDialog();
       return;
     }
@@ -677,7 +694,11 @@
     }).join('');
 
     const repoRows = repos.length
-      ? repos.map(srcRepo => `<label class="org-copy-map-row"><span>源仓库 <code>${esc(srcRepo)}</code></span><input type="text" data-copy-repo="${esc(srcRepo)}" value="${esc(dialog.repositories[srcRepo] ?? '')}" placeholder="必填，例如 owner/new-repo" autocomplete="off"></label>`).join('')
+      ? repos.map(srcRepo => {
+          const rawVal = dialog.repositories[srcRepo] ?? '';
+          const repoErr = validateRepoInput(rawVal);
+          return `<div class="org-copy-map-row" data-copy-repo-row="${esc(srcRepo)}"><span>源仓库 <code>${esc(srcRepo)}</code></span><div class="org-copy-unit-dst"><input type="text" data-copy-repo="${esc(srcRepo)}" value="${esc(rawVal)}" placeholder="必填，如 owner/repo 或 GitHub 链接" autocomplete="off">${repoErr ? `<p class="field-error">${esc(repoErr)}</p>` : ''}</div></div>`;
+        }).join('')
       : '<p class="muted">此复制范围未配置 GitHub 仓库。</p>';
 
     const repRows = dialog.replacements.map((row, idx) => `<div class="org-copy-replace-row" data-replace-index="${idx}">
@@ -866,6 +887,7 @@
     } else if (dialog.phase === 'step1') {
       body = step1BodyHtml(dialog);
       const localErr = validateStep1Inputs(dialog);
+      footLeft = `<span id="org-copy-step1-hint" class="${localErr ? 'field-error' : 'muted'}">${esc(localErr || '新建组织默认保持停止，不自动开启未验证来源或凭据。')}</span>`;
       footActions = `<button type="button" class="btn secondary" data-action="copy-dialog-close">取消</button><button type="button" class="btn primary" data-action="copy-to-preview"${dialog.planLoading || localErr ? ' disabled' : ''}>${dialog.planLoading ? '正在生成预览…' : '下一步：预览变更'}</button>`;
     } else if (dialog.phase === 'step2') {
       body = step2BodyHtml(dialog);
@@ -908,10 +930,33 @@
     const nextBtn = modalHost.querySelector(`[data-action="${submitAction}"]`);
     if (nextBtn) nextBtn.disabled = isDisabled(valid);
   }
-  const updateStep1ValidationOnly = () => updateValidationRows(
-    '.org-copy-unit-row', 'data-copy-name', '.org-copy-unit-dst', 'copy-to-preview',
-    () => copyDialog.planLoading || Boolean(validateStep1Inputs(copyDialog)),
-  );
+  const updateStep1ValidationOnly = () => {
+    updateValidationRows(
+      '.org-copy-unit-row', 'data-copy-name', '.org-copy-unit-dst', 'copy-to-preview',
+      () => copyDialog.planLoading || Boolean(validateStep1Inputs(copyDialog)),
+    );
+    for (const row of modalHost.querySelectorAll('[data-copy-repo-row]')) {
+      const srcRepo = row.getAttribute('data-copy-repo-row');
+      const err = validateRepoInput(copyDialog.repositories?.[srcRepo]);
+      let errEl = row.querySelector('.field-error');
+      if (err) {
+        if (!errEl) {
+          errEl = document.createElement('p');
+          errEl.className = 'field-error';
+          row.querySelector('.org-copy-unit-dst')?.append(errEl);
+        }
+        errEl.textContent = err;
+      } else {
+        errEl?.remove();
+      }
+    }
+    const hint = modalHost.querySelector('#org-copy-step1-hint');
+    if (hint) {
+      const localErr = validateStep1Inputs(copyDialog);
+      hint.className = localErr ? 'field-error' : 'muted';
+      hint.textContent = localErr || '新建组织默认保持停止，不自动开启未验证来源或凭据。';
+    }
+  };
   const updateStep2ValidationOnly = () => updateValidationRows(
     '.org-copy-preview-table tbody tr', 'data-copy-plan-name', 'td:nth-child(2)', 'copy-commit',
     valid => copyDialog.planLoading || copyDialog.busy || !valid,
@@ -1087,18 +1132,19 @@
     }
     if (t.dataset.copyRepo) {
       copyDialog.repositories[t.dataset.copyRepo] = t.value;
-      const nextBtn = modalHost.querySelector('[data-action="copy-to-preview"]');
-      if (nextBtn) nextBtn.disabled = copyDialog.planLoading || Boolean(validateStep1Inputs(copyDialog));
+      updateStep1ValidationOnly();
       return;
     }
     if (t.dataset.copyReplaceFrom !== undefined) {
       const idx = Number(t.dataset.copyReplaceFrom);
       if (copyDialog.replacements[idx]) copyDialog.replacements[idx].from = t.value;
+      updateStep1ValidationOnly();
       return;
     }
     if (t.dataset.copyReplaceTo !== undefined) {
       const idx = Number(t.dataset.copyReplaceTo);
       if (copyDialog.replacements[idx]) copyDialog.replacements[idx].to = t.value;
+      updateStep1ValidationOnly();
       return;
     }
     if (t.dataset.copyPlanName) {
