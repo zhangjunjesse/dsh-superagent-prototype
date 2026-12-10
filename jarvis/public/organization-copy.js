@@ -13,6 +13,11 @@
   const REPO_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9_.-]{1,100}$/;
   const newRequestId = () => `copy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
+  function githubSourceBlock(settings) {
+    if (!Array.isArray(settings?.sources)) return null;
+    return settings.sources.find(source => source?.id === 'github') || null;
+  }
+
   function normalizeRepositoryInput(raw) {
     const text = String(raw || '').trim();
     if (!text) return '';
@@ -417,7 +422,7 @@
           h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/github/connection`),
         ]);
         if (copyDialog !== dialog) return;
-        const ghBlock = settings?.blocks?.['source:github'];
+        const ghBlock = githubSourceBlock(settings);
         state.settingsRevision = ghBlock?.revision ?? null;
         state.githubConfig = ghBlock?.value ?? null;
         state.connectionView = conn;
@@ -434,7 +439,7 @@
       } else if (item.kind === 'enable-github') {
         const settings = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/settings`);
         if (copyDialog !== dialog) return;
-        const ghBlock = settings?.blocks?.['source:github'];
+        const ghBlock = githubSourceBlock(settings);
         state.settingsRevision = ghBlock?.revision ?? null;
         state.githubConfig = ghBlock?.value ?? null;
         if (ghBlock?.value?.enabled === true) state.status = 'done';
@@ -508,7 +513,7 @@
     renderCopyDialog();
     try {
       const settings = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/settings`);
-      const ghBlock = settings?.blocks?.['source:github'];
+      const ghBlock = githubSourceBlock(settings);
       if (!ghBlock) throw new Error('目标组织的 GitHub 来源设置不可用。');
       const body = {
         revision: ghBlock.revision,
@@ -564,7 +569,7 @@
     renderCopyDialog();
     try {
       const settings = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(state.item.instanceId)}/superagent/settings`);
-      const ghBlock = settings?.blocks?.['source:github'];
+      const ghBlock = githubSourceBlock(settings);
       if (!ghBlock) throw new Error('目标组织的 GitHub 来源设置不可用。');
       const nextValue = {
         ...ghBlock.value,
@@ -599,7 +604,7 @@
         h.apiClient().api(`/api/system/instances/${encodeURIComponent(parentId)}/superagent/settings`),
         h.apiClient().api(`/api/system/instances/${encodeURIComponent(parentId)}/superagent/github/connection`),
       ]);
-      return Boolean(settings?.blocks?.['source:github']?.value?.enabled && conn?.connection?.configured);
+      return Boolean(githubSourceBlock(settings)?.value?.enabled && conn?.connection?.configured);
     } catch {
       return false;
     }
@@ -1017,7 +1022,7 @@
         h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/parent-repository`).catch(() => null),
       ]);
       if (epoch !== statusEpoch || !host.isConnected) return;
-      const ghBlock = settings?.blocks?.['source:github']?.value;
+      const ghBlock = githubSourceBlock(settings)?.value;
       const hasRepoConfig = Boolean(ghBlock?.config?.repository);
       if (conn?.available && hasRepoConfig && !conn.connection?.configured) {
         items.push(`尚未连接 GitHub 仓库（${ghBlock.config.repository}），请前往「任务引擎 → 来源」完成连接`);

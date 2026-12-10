@@ -1154,7 +1154,7 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
     if(inst){
       const[,instId,sub]=inst;
       if(sub==='settings'&&method==='GET'){
-        return Response.json({blocks:{'source:github':{revision:3,value:{enabled:followUpState.enabled.has(instId),config:{repository:instId==='copy-mgmt'?'org/ttjf':''}}}}});
+        return Response.json({blocks:{policy:{revision:1},eval:{revision:1},executor:{revision:1}},sources:[{id:'github',kind:'github',revision:3,value:{enabled:followUpState.enabled.has(instId),config:{repository:instId==='copy-mgmt'?'org/ttjf':''}}}]});
       }
       if(sub==='settings/source:github'&&method==='PUT'){
         followUpState.enabled.add(instId);
