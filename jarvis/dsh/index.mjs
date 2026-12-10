@@ -144,6 +144,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (!system) throw new UserError(systemError || '当前宿主尚未启用实例管理', 503);
         const managed = /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
         if (managed) {
+          if (req.method === 'PUT' && managed[2] === 'parent-repository') {
+            req.setTimeout?.(660_000);
+            res.setTimeout?.(660_000);
+          }
           const query = new URL(req.url, `http://${host}`).search;
           const response = await system.management(managed[1], { method: req.method, path: managed[2] + query,
             ...['GET', 'HEAD'].includes(req.method) ? {} : { body: await body(req, 4_004_096) } });

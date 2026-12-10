@@ -1316,3 +1316,127 @@ test('copied organization resolves origin name from live node tree and uses real
   await until(()=>!ui.id('org-copy-failed-banner'),'discard cleared failed seed banner');
   assert.deepEqual(actions,['reapply','discard']);
 });
+
+test('copied parent organization banner one-click binds all unbound direct children sequentially',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'src-mgmt',parent:'root',name:'superjarvis-研发管理部'},
+    {id:'copy-mgmt',parent:'root',name:'TTJF-研发管理部'},
+    {id:'copy-req',parent:'copy-mgmt',name:'TTJF-需求分析部'},
+    {id:'copy-dev',parent:'copy-mgmt',name:'TTJF-研发部'},
+  ];
+  const ui=await openOrganization(t,organizationRoute+'/copy-mgmt/organization',{tree});
+  ui.backend.system.nodes=ui.backend.system.nodes.map(n=>{
+    if(['copy-mgmt','copy-req','copy-dev'].includes(n.id)){
+      return{...n,origin:{kind:'copy',requestId:'req-batch',sourceId:'src-mgmt',sourceName:'superjarvis-研发管理部'}};
+    }
+    return n;
+  });
+  const bound=new Map();
+  const putOrder=[];
+  ui.backend.hook=async({method,path,body})=>{
+    const m=/^\/api\/system\/instances\/([^/]+)\/superagent\/(.+)$/.exec(path);
+    if(!m)return;
+    const[,instId,sub]=m;
+    if(sub==='copy-seed/status'&&method==='GET')return Response.json({state:'applied'});
+    if(sub==='settings'&&method==='GET'){
+      return Response.json({
+        blocks:{policy:{revision:1},eval:{revision:1},executor:{revision:1}},
+        sources:[{id:'github',kind:'github',revision:2,value:{enabled:instId==='copy-mgmt',config:{repository:instId==='copy-mgmt'?'org/ttjf':''}}}],
+      });
+    }
+    if(sub==='github/connection'&&method==='GET'){
+      const configured=instId==='copy-mgmt';
+      return Response.json({available:true,tokenSupported:false,browserSupported:false,cli:'gh',connection:{repository:configured?'org/ttjf':'',login:configured?'tester':null,managed:false,configured},job:null});
+    }
+    if(sub==='parent-repository'&&method==='GET'){
+      return Response.json({revision:bound.has(instId)?1:0,selected:bound.get(instId)||null});
+    }
+    if(sub==='parent-repository'&&method==='PUT'){
+      putOrder.push({instId,parentId:body.parentId,repository:body.repository,revision:body.revision});
+      const sel={parentId:body.parentId,repository:body.repository,commit:'a'.repeat(40)};
+      bound.set(instId,sel);
+      return Response.json({revision:1,selected:sel});
+    }
+  };
+  await ui.go(organizationRoute);
+  await ui.go(organizationRoute+'/copy-mgmt/organization');
+  await until(()=>ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]'),'batch bind button visible in parent banner');
+  assert.match(ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]').textContent,/一键为 2 个下级部门绑定上级仓库/);
+  ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]').click();
+  await until(()=>putOrder.length===2&&!ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]'),'all children bound and banner cleared');
+  assert.deepEqual(putOrder,[
+    {instId:'copy-req',parentId:'copy-mgmt',repository:'org/ttjf',revision:0},
+    {instId:'copy-dev',parentId:'copy-mgmt',repository:'org/ttjf',revision:0},
+  ]);
+});
+
+test('copy dialog step 4 offers one-click batch bind when 2+ child parent-repository steps are ready',async t=>{
+  const ui=await openOrganization(t,organizationRoute,{tree:[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'src-mgmt',parent:'root',name:'superjarvis-研发管理部'},
+    {id:'src-req',parent:'src-mgmt',name:'需求分析部'},
+    {id:'src-dev',parent:'src-mgmt',name:'研发部'},
+  ]});
+  const bound=[];
+  ui.backend.hook=async({method,path})=>{
+    if(path==='/api/system/src-mgmt/copy-context'&&method==='GET'){
+      return Response.json({available:true,revision:ui.backend.system.revision,source:'src-mgmt',defaultParent:'root',repositories:[],units:[
+        {sourceId:'src-mgmt',parentId:'root',name:'superjarvis-研发管理部',hasGithub:false,hasParentRepository:false},
+        {sourceId:'src-req',parentId:'src-mgmt',name:'需求分析部',hasGithub:false,hasParentRepository:true},
+        {sourceId:'src-dev',parentId:'src-mgmt',name:'研发部',hasGithub:false,hasParentRepository:true},
+      ]});
+    }
+    if(path==='/api/system/copy-plan'&&method==='POST'){
+      return Response.json({
+        digest:'d'.repeat(64),
+        units:[
+          {sourceId:'src-mgmt',parentRef:{kind:'external',id:'root'},node:{name:'TTJF-研发管理部'},seed:null,skillsDigest:'s1',skillFileCount:0},
+          {sourceId:'src-req',parentRef:{kind:'copied',sourceId:'src-mgmt'},node:{name:'TTJF-需求分析部'},seed:null,skillsDigest:'s2',skillFileCount:0},
+          {sourceId:'src-dev',parentRef:{kind:'copied',sourceId:'src-mgmt'},node:{name:'TTJF-研发部'},seed:null,skillsDigest:'s3',skillFileCount:0},
+        ],
+        hits:[],untouched:[],warnings:[],
+        followUps:[
+          {kind:'select-parent-repository',sourceId:'src-req',name:'TTJF-需求分析部',parentRef:{kind:'copied',sourceId:'src-mgmt'},repository:'org/ttjf'},
+          {kind:'select-parent-repository',sourceId:'src-dev',name:'TTJF-研发部',parentRef:{kind:'copied',sourceId:'src-mgmt'},repository:'org/ttjf'},
+        ],
+      });
+    }
+    if(path==='/api/system'&&method==='PUT'){
+      ui.backend.system.revision++;
+      return Response.json({
+        ...ui.backend.system,
+        saved:{effect:'added-stopped',requestId:'req-fu-all',units:[
+          {sourceId:'src-mgmt',newId:'copy-mgmt',name:'TTJF-研发管理部'},
+          {sourceId:'src-req',newId:'copy-req',name:'TTJF-需求分析部'},
+          {sourceId:'src-dev',newId:'copy-dev',name:'TTJF-研发部'},
+        ],followUps:[
+          {kind:'select-parent-repository',instanceId:'copy-req',name:'TTJF-需求分析部',parentId:'copy-mgmt',repository:'org/ttjf'},
+          {kind:'select-parent-repository',instanceId:'copy-dev',name:'TTJF-研发部',parentId:'copy-mgmt',repository:'org/ttjf'},
+        ]},
+      });
+    }
+    const m=/^\/api\/system\/instances\/([^/]+)\/superagent\/(.+)$/.exec(path);
+    if(m){
+      const[,instId,sub]=m;
+      if(sub==='settings'&&method==='GET'){
+        return Response.json({blocks:{policy:{revision:1},eval:{revision:1},executor:{revision:1}},sources:[{id:'github',kind:'github',revision:1,value:{enabled:true,config:{repository:'org/ttjf'}}}]});
+      }
+      if(sub==='github/connection'&&method==='GET'){
+        return Response.json({available:true,connection:{configured:true,repository:'org/ttjf',login:'tester'},job:null});
+      }
+      if(sub==='parent-repository'&&method==='GET')return Response.json({revision:0,selected:null});
+      if(sub==='parent-repository'&&method==='PUT'){bound.push(instId);return Response.json({revision:1,selected:{parentId:'copy-mgmt',repository:'org/ttjf',commit:'b'.repeat(40)}});}
+    }
+  };
+  await until(()=>ui.d.querySelector('[data-action="copy-org-open"][data-id="src-mgmt"]'),'copy button');
+  ui.d.querySelector('[data-action="copy-org-open"][data-id="src-mgmt"]').click();
+  await until(()=>ui.d.querySelector('[data-action="copy-to-preview"]')?.disabled===false,'step 1 ready');
+  ui.d.querySelector('[data-action="copy-to-preview"]').click();
+  await until(()=>ui.d.querySelector('[data-action="copy-commit"]'),'step 2 ready');
+  ui.d.querySelector('[data-action="copy-commit"]').click();
+  await until(()=>ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]'),'step 4 batch bind button');
+  ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]').click();
+  await until(()=>bound.length===2&&!ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]'),'all step 4 follow-ups bound sequentially');
+  assert.deepEqual(bound,['copy-req','copy-dev']);
+});

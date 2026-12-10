@@ -299,7 +299,7 @@ const TEXT = {
   parentRepositoryRemove: ['改用本组织 GitHub', 'Use own GitHub'],
   parentRepositoryReload: ['重新读取', 'Reload'],
   parentRepositoryLoading: ['正在读取项目来源…', 'Loading project source…'],
-  parentRepositorySaving: ['正在保存上级项目版本…', 'Saving parent project version…'],
+  parentRepositorySaving: ['正在从 GitHub 获取并校验上级仓库版本（大仓库首次获取可能需要数分钟，请勿关闭页面）…', 'Fetching and verifying parent project version (large repositories may take a few minutes on first fetch)…'],
   parentRepositorySaved: ['已保存上级项目的固定版本。', 'The fixed parent project version is saved.'],
   parentRepositoryRemoved: ['已取消选用上级项目仓库。', 'Parent project repository selection removed.'],
   parentRepositoryInvalid: ['上级项目仓库信息不完整，请重新读取。', 'Parent project repository information is incomplete. Reload to try again.'],

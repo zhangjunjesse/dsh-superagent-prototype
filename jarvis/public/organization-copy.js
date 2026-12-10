@@ -38,6 +38,7 @@
   }
 
   let copyDialog = null;
+  let batchBindContext = null;
   const followUpPolls = new Map();
   let statusEpoch = 0;
 
@@ -640,6 +641,28 @@
     renderCopyDialog();
   }
 
+  async function executeAllParentRepositories(dialog) {
+    if (!dialog || dialog.batchParentBusy) return;
+    dialog.batchParentBusy = true;
+    renderCopyDialog();
+    try {
+      const items = dialog.followUps.filter(item => item.kind === 'select-parent-repository');
+      for (const item of items) {
+        if (copyDialog !== dialog) return;
+        const key = followUpKey(item);
+        const state = dialog.followUpStates.get(key);
+        if (!state || state.status === 'done') continue;
+        if (!(await parentGithubReady(dialog, item.parentId))) continue;
+        await executeSelectParentRepository(dialog, key);
+      }
+    } finally {
+      if (copyDialog === dialog) {
+        dialog.batchParentBusy = false;
+        renderCopyDialog();
+      }
+    }
+  }
+
   async function startCopiedBatch(dialog) {
     const h = helpers();
     if (!dialog || dialog.busy || !dialog.savedUnits.length) return;
@@ -845,7 +868,7 @@
             const waitingParent = isCopiedParent && (!isFollowUpDone(dialog, 'connect-github', item.parentId) || !isFollowUpDone(dialog, 'enable-github', item.parentId));
             actionHtml = done
               ? '<span class="status-pill" data-runtime-state="running"><i></i>已绑定上级仓库</span>'
-              : `<button type="button" class="btn secondary" data-action="copy-fu-parent-repo" data-key="${esc(key)}"${running || waitingParent ? ' disabled' : ''}>${running ? '正在绑定…' : waitingParent ? '等待上级 GitHub 就绪' : `绑定上级仓库（${esc(item.repository)}）`}</button>`;
+              : `<button type="button" class="btn secondary" data-action="copy-fu-parent-repo" data-key="${esc(key)}"${running || waitingParent ? ' disabled' : ''}>${running ? '正在获取并校验（大仓库首次可能需要数分钟）…' : waitingParent ? '等待上级 GitHub 就绪' : `绑定上级仓库（${esc(item.repository)}）`}</button>`;
           }
           const titleText = item.kind === 'connect-github' ? `连接 GitHub（${item.repository}）`
             : item.kind === 'enable-github' ? `开启 GitHub 来源（${item.repository}）`
@@ -853,6 +876,21 @@
           return `<li class="org-copy-fu-item" data-follow-up="${esc(key)}"><div class="org-copy-fu-head"><div><strong>${esc(item.name)}</strong><span> · ${esc(titleText)}</span></div>${actionHtml}</div>${state?.error ? `<p class="field-error" role="alert">${esc(state.error)}</p>` : ''}</li>`;
         }).join('')
       : '<p class="muted">没有需要额外执行的 GitHub 或上级仓库衔接步骤，可直接按需启动新建组织。</p>';
+
+    const readyParentFollowUps = dialog.followUps.filter(item => {
+      if (item.kind !== 'select-parent-repository') return false;
+      const state = dialog.followUpStates.get(followUpKey(item));
+      if (!state || state.status === 'done') return false;
+      const isCopiedParent = dialog.savedUnits.some(u => u.newId === item.parentId);
+      return !isCopiedParent || (isFollowUpDone(dialog, 'connect-github', item.parentId) && isFollowUpDone(dialog, 'enable-github', item.parentId));
+    });
+    const batchParentRunning = readyParentFollowUps.some(item => dialog.followUpStates.get(followUpKey(item))?.status === 'running');
+    const batchParentHtml = readyParentFollowUps.length >= 2
+      ? `<div class="org-copy-fu-batch">
+          <button type="button" class="btn primary" data-action="copy-fu-parent-repo-all"${batchParentRunning || dialog.batchParentBusy ? ' disabled' : ''}>${batchParentRunning || dialog.batchParentBusy ? '正在批量获取并绑定上级仓库（大仓库首次可能需要数分钟）…' : `一键绑定全部下级仓库（${readyParentFollowUps.length} 个）`}</button>
+          <span class="muted">首次拉取大仓库可能需要数分钟，后续部门将自动复用本地校验快照，几秒即可完成。</span>
+        </div>`
+      : '';
 
     return `
       ${dialog.notice ? `<div class="org-copy-notice" role="status">${esc(dialog.notice)}</div>` : ''}
@@ -862,6 +900,7 @@
       </div>
       <div class="org-copy-section">
         <h3>后续配置步骤（按依赖顺序）</h3>
+        ${batchParentHtml}
         <ul class="org-copy-fu-list">${fuHtml}</ul>
       </div>`;
   }
@@ -1033,20 +1072,55 @@
         items.push('当前直属上级已变化，建议重新核对上级仓库绑定');
       }
 
+      let batchChildren = [];
+      let batchRepository = '';
+      if (ghBlock?.enabled && ghBlock?.config?.repository && conn?.connection?.configured) {
+        const directChildren = (h.getNodes() || []).filter(child => child.parent === instanceId && child.kind !== 'worker');
+        if (directChildren.length) {
+          const childStates = await Promise.all(directChildren.map(async child => {
+            const pr = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(child.id)}/superagent/parent-repository`).catch(() => null);
+            return { child, pr };
+          }));
+          if (epoch !== statusEpoch || !host.isConnected) return;
+          batchRepository = ghBlock.config.repository;
+          batchChildren = childStates
+            .filter(({ pr }) => !(pr?.selected && pr.selected.parentId === instanceId && pr.selected.repository === batchRepository))
+            .map(({ child }) => ({ id: child.id, name: child.name }));
+          if (batchChildren.length) {
+            items.push(`尚有 ${batchChildren.length} 个直属下级部门未绑定上级仓库（${batchRepository}）`);
+          }
+        }
+      }
+
       if (!items.length) {
+        batchBindContext = null;
         host.hidden = true;
         host.replaceChildren();
         return;
       }
+      batchBindContext = batchChildren.length ? { instanceId, repository: batchRepository, children: batchChildren, busy: false } : null;
       const originName = node.origin.sourceName || h.node(node.origin.sourceId)?.name || node.origin.sourceId || '原组织';
+      const batchBindHtml = batchBindContext
+        ? `<div class="org-copy-batch-bind">
+            <p class="muted">首次拉取大仓库可能需要数分钟，后续部门将自动复用本地校验快照，几秒即可完成。</p>
+            <div class="org-copy-banner-actions">
+              <button type="button" class="btn primary" data-action="copy-sync-children-parent-repo">${h.escape(`一键为 ${batchChildren.length} 个下级部门绑定上级仓库`)}</button>
+            </div>
+            <ul id="org-copy-batch-bind-list" class="org-copy-batch-bind-list">
+              ${batchChildren.map(child => `<li data-child-id="${h.escape(child.id)}"><strong>${h.escape(child.name)}</strong><span class="muted" data-bind-status>等待中</span></li>`).join('')}
+            </ul>
+          </div>`
+        : '';
       host.hidden = false;
       host.innerHTML = `<div class="org-copy-followup-banner" role="status">
         <strong>复制后续待办（复制自 ${h.escape(originName)}）</strong>
         <ul>${items.map(text => `<li>${h.escape(text)}</li>`).join('')}</ul>
+        ${batchBindHtml}
         <a class="org-blocker-link" href="${h.escape(`${h.organizationBase}/${encodeURIComponent(instanceId)}/connections`)}">前往来源与仓库设置</a>
       </div>`;
     } catch (error) {
       if (epoch === statusEpoch && host.isConnected) {
+        batchBindContext = null;
         if (error?.status && error.status >= 400) {
           host.hidden = false;
           host.innerHTML = `<div class="org-copy-failed-banner" role="alert"><div><strong>暂时无法读取复制配置状态</strong><p>${h.escape(error.message || '请前往部署与运行检查实例状态后重试。')}</p></div></div>`;
@@ -1056,6 +1130,65 @@
         }
       }
     }
+  }
+
+  async function handleBatchBindChildren() {
+    const h = helpers();
+    const ctx = batchBindContext;
+    const host = document.getElementById('org-copy-status-banner');
+    if (!h || !ctx || ctx.busy || !ctx.children.length || !host) return;
+    ctx.busy = true;
+    const epochSnapshot = statusEpoch;
+    const btn = host.querySelector('[data-action="copy-sync-children-parent-repo"]');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '正在获取并绑定上级仓库…';
+    }
+    const remaining = [];
+    for (const child of ctx.children) {
+      if (statusEpoch !== epochSnapshot || !host.isConnected) {
+        ctx.busy = false;
+        return;
+      }
+      const row = [...host.querySelectorAll('#org-copy-batch-bind-list [data-child-id]')].find(el => el.dataset.childId === child.id);
+      const statusEl = row?.querySelector('[data-bind-status]');
+      if (statusEl) {
+        statusEl.className = 'muted';
+        statusEl.textContent = '正在获取并校验（大仓库首次可能需要数分钟）…';
+      }
+      try {
+        const current = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(child.id)}/superagent/parent-repository`);
+        await h.apiClient().api(`/api/system/instances/${encodeURIComponent(child.id)}/superagent/parent-repository`, 'PUT', {
+          revision: current.revision,
+          parentId: ctx.instanceId,
+          repository: ctx.repository,
+        });
+        if (statusEpoch === epochSnapshot && statusEl) {
+          statusEl.className = 'status-pill';
+          statusEl.dataset.runtimeState = 'running';
+          statusEl.textContent = '已绑定';
+        }
+      } catch (error) {
+        remaining.push(child);
+        if (statusEpoch === epochSnapshot && statusEl) {
+          statusEl.className = 'field-error';
+          statusEl.textContent = `失败：${error.message || '绑定失败'}`;
+        }
+      }
+    }
+    ctx.busy = false;
+    if (statusEpoch !== epochSnapshot || !host.isConnected) return;
+    ctx.children = remaining;
+    if (!remaining.length) {
+      h.announce('已为全部直属下级部门绑定上级仓库。');
+      await syncOrgStatus(ctx.instanceId);
+      return;
+    }
+    if (btn && btn.isConnected) {
+      btn.disabled = false;
+      btn.textContent = `重试失败的 ${remaining.length} 个下级部门`;
+    }
+    h.announce(`有 ${remaining.length} 个下级部门绑定失败，请查看详情后重试。`);
   }
 
   async function handleSeedRecovery(instanceId, kind) {
@@ -1081,6 +1214,7 @@
     if (action === 'copy-org-open') { void openCopyDialog(id); return; }
     if (action === 'copy-seed-reapply') { void handleSeedRecovery(id, 'reapply'); return; }
     if (action === 'copy-seed-discard') { void handleSeedRecovery(id, 'discard'); return; }
+    if (action === 'copy-sync-children-parent-repo') { void handleBatchBindChildren(); return; }
     if (!copyDialog) return;
 
     if (action === 'copy-dialog-close') { closeCopyDialog(); return; }
@@ -1115,6 +1249,7 @@
     if (action === 'copy-fu-cancel' && key) { void cancelConnectGithub(copyDialog, key); return; }
     if (action === 'copy-fu-enable' && key) { void executeEnableGithub(copyDialog, key); return; }
     if (action === 'copy-fu-parent-repo' && key) { void executeSelectParentRepository(copyDialog, key); return; }
+    if (action === 'copy-fu-parent-repo-all') { void executeAllParentRepositories(copyDialog); return; }
     if (action === 'copy-start-batch') { void startCopiedBatch(copyDialog); return; }
   });
 
@@ -1210,6 +1345,7 @@
   document.addEventListener('jarvis:composition-discard', () => {
     clearFollowUpPolls();
     copyDialog = null;
+    batchBindContext = null;
     statusEpoch++;
     modalHost.hidden = true;
     modalHost.replaceChildren();

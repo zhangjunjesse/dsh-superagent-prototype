@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { SystemControl } from './control.mjs';
@@ -429,4 +430,118 @@ test('disabled parent GitHub source hides saved repository and blocks inheritanc
   assert.deepEqual(await read(fixture), { revision: 0, parent: { id: 'department', name: '研发管理部', repository: null }, selected: null });
   await assert.rejects(save(fixture, 0), error => error.status === 409);
   assert.equal(existsSync(join(fixture.stateDir, 'parent-repository.json')), false);
+});
+
+test('sibling organizations reuse verified local snapshot on matching remote HEAD, fall back on tampered cache or new commit, and enforce configurable fetch timeout', async t => {
+  const fixture = await setup(t);
+  await fixture.control.save({
+    revision: fixture.control.revision,
+    nodes: [
+      ...fixture.control.nodes,
+      { id: 'testing2', parent: 'department', kind: 'instance', name: '测试部门二', model },
+      { id: 'testing3', parent: 'department', kind: 'instance', name: '测试部门三', model },
+      { id: 'testing4', parent: 'department', kind: 'instance', name: '测试部门四', model },
+    ],
+  });
+
+  const lsRemotes = [];
+  const origRun = fixture.control.parentRepositories.run;
+  const repoUrl = `https://github.com/${repository}.git`;
+  fixture.control.parentRepositories.run = async input => {
+    if (input.argv.includes('ls-remote')) {
+      lsRemotes.push({ argv: input.argv, cwd: input.cwd, env: input.env });
+      const args = [input.argv[0], '-c', 'protocol.file.allow=always', ...input.argv.slice(1).map(v => v === repoUrl ? fixture.local : v)];
+      return origRun({ ...input, argv: args });
+    }
+    return origRun(input);
+  };
+
+  // First child fetches from GitHub once (no siblings bound yet).
+  const first = await save(fixture, 0);
+  assert.equal(first.selected.commit, fixture.commit);
+  assert.equal(fixture.transfers.length, 1);
+  assert.equal(lsRemotes.length, 0);
+
+  // Second sibling resolves remote HEAD via ls-remote and reuses first sibling's verified bare cache without a second fetch.
+  const second = await fixture.control.management('testing2', {
+    method: 'PUT',
+    path: 'parent-repository',
+    body: { revision: 0, parentId: 'department', repository },
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.body.selected.commit, fixture.commit);
+  assert.equal(lsRemotes.length, 1);
+  assert.equal(fixture.transfers.length, 1, 'second child must not trigger a redundant network fetch');
+  const cache2 = join(fixture.control.stateDirectory('testing2'), 'parent-repositories', fixture.commit);
+  assert.equal(await git(['--git-dir', cache2, 'show', `${fixture.commit}:source.txt`], fixture.control.stateDirectory('testing2')), 'fixed source');
+
+  // Corrupt existing sibling caches and confirm third child fails closed on tampered copies and falls back to full fetch.
+  for (const siblingId of ['testing', 'testing2']) {
+    const cfg = join(fixture.control.stateDirectory(siblingId), 'parent-repositories', fixture.commit, 'config');
+    writeFileSync(cfg, readFileSync(cfg, 'utf8') + '\n[credential]\n\thelper = !injected-sentinel\n');
+  }
+  const third = await fixture.control.management('testing3', {
+    method: 'PUT',
+    path: 'parent-repository',
+    body: { revision: 0, parentId: 'department', repository },
+  });
+  assert.equal(third.status, 200);
+  assert.equal(third.body.selected.commit, fixture.commit);
+  assert.equal(lsRemotes.length, 2);
+  assert.equal(fixture.transfers.length, 2, 'tampered sibling caches must fall back cleanly to network fetch');
+
+  // Advance remote HEAD so ls-remote observes a newer commit and fourth child fetches it cleanly.
+  writeFileSync(join(fixture.local, 'source.txt'), 'updated fixed source\n');
+  await git(['add', 'source.txt'], fixture.local);
+  await git(['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'advance head'], fixture.local);
+  const newerCommit = await git(['rev-parse', 'HEAD'], fixture.local);
+  assert.notEqual(newerCommit, fixture.commit);
+
+  const fourth = await fixture.control.management('testing4', {
+    method: 'PUT',
+    path: 'parent-repository',
+    body: { revision: 0, parentId: 'department', repository },
+  });
+  assert.equal(fourth.status, 200);
+  assert.equal(fourth.body.selected.commit, newerCommit);
+  assert.equal(lsRemotes.length, 3);
+  assert.equal(fixture.transfers.length, 3, 'newer remote commit must fetch fresh objects instead of reusing stale sibling commit');
+
+  // Verify configurable fetchTimeoutMs aborts stalled fetch with HTTP 503 timeout error.
+  const timeoutRoot = mkdtempSync(join(artifacts, 'timeout-'));
+  const slowControl = new SystemControl({}, {
+    rootDir: timeoutRoot,
+    defaultModel: model,
+    validateModel: async () => true,
+    managerOptions: { entry, nativeFactory: () => null, bridgeFactory: () => ({ close: async () => {} }) },
+    parentRepositoryOptions: {
+      run: origRun,
+      fetchTimeoutMs: 60,
+      fetch: async ({ signal }) => {
+        await delay(5000, undefined, { signal });
+      },
+    },
+  });
+  t.after(() => slowControl.close());
+  const init = await slowControl.get({ view: 'topology' });
+  await slowControl.save({
+    revision: init.revision,
+    nodes: [
+      ...init.nodes,
+      { id: 'department', parent: 'root', kind: 'instance', name: '研发管理部', model },
+      { id: 'testing', parent: 'department', kind: 'instance', name: '测试部门', model },
+    ],
+  });
+  const cliPath = join(timeoutRoot, 'gh-cli');
+  writeFileSync(cliPath, '#!/bin/sh\n', { mode: 0o700 });
+  slowControl.manager.management = async (id, request) => {
+    if (request.path === 'settings') {
+      return { status: 200, body: { sources: [{ id: 'github', kind: 'github', revision: 1, value: { enabled: true, config: { repository, cli: cliPath } } }] } };
+    }
+    return { status: 404, body: {} };
+  };
+  await assert.rejects(
+    slowControl.management('testing', { method: 'PUT', path: 'parent-repository', body: { revision: 0, parentId: 'department', repository } }),
+    error => error.status === 503 && error.message.includes('超时'),
+  );
 });

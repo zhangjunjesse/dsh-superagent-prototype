@@ -1,6 +1,6 @@
 /** Parent account access ends at fetch; a child retains only an immutable commit and its Git objects. */
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
+import { closeSync, cpSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync,
   renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { agentVariables, credentialHelper, executable, runAsWorker, withoutDirectory, workerBin } from '../../lib/process-runtime.js';
@@ -80,20 +80,31 @@ export function parentRepositoryGitEnvironment(stateDir) {
     PATH: withoutDirectory(process.env.PATH ?? '', workerBin(stateDir)) };
 }
 
-function gitArguments(directory, command, helper, cwd) {
-  return ['git', '-c', 'core.longpaths=true', '-c', `core.hooksPath=${join(directory, '.disabled-hooks')}`, '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
+const DEFAULT_FETCH_TIMEOUT_MS = 600_000;
+
+function hardenedNetworkFlags(helper) {
+  return ['-c', 'core.longpaths=true', '-c', 'protocol.allow=never', '-c', 'protocol.https.allow=always',
     '-c', 'http.followRedirects=false', '-c', 'http.extraHeader=', '-c', 'fetch.recurseSubmodules=false', '-c', 'submodule.recurse=false',
-    '-c', 'credential.helper=', ...(helper ? ['-c', `credential.https://github.com.helper=${helper}`] : []),
-    '--git-dir', relative(cwd, directory) || '.', ...command];
+    '-c', 'credential.helper=', ...(helper ? ['-c', `credential.https://github.com.helper=${helper}`] : [])];
 }
 
-async function gitCommand(run, target, args, stateDir, signal, { helper, proxy } = {}) {
-  const argv = gitArguments(target, args, helper, stateDir), env = parentRepositoryGitEnvironment(stateDir);
+function withProxyConfig(argv, env, proxy) {
   if (proxy !== undefined) {
     // A proxy can contain credentials: keep its value out of argv, Git's cache config and caller-visible errors.
     argv.splice(1, 0, '--config-env=http.proxy=SUPERJARVIS_PARENT_REPOSITORY_PROXY');
     env.SUPERJARVIS_PARENT_REPOSITORY_PROXY = proxy;
   }
+  return { argv, env };
+}
+
+function gitArguments(directory, command, helper, cwd) {
+  const [longpathsFlag, longpathsValue, ...restFlags] = hardenedNetworkFlags(helper);
+  return ['git', longpathsFlag, longpathsValue, '-c', `core.hooksPath=${join(directory, '.disabled-hooks')}`, ...restFlags,
+    '--git-dir', relative(cwd, directory) || '.', ...command];
+}
+
+async function gitCommand(run, target, args, stateDir, signal, { helper, proxy } = {}) {
+  const { argv, env } = withProxyConfig(gitArguments(target, args, helper, stateDir), parentRepositoryGitEnvironment(stateDir), proxy);
   return run({ argv, cwd: stateDir, env, signal });
 }
 
@@ -117,6 +128,24 @@ async function userGithubProxy(run, stateDir, url, signal) {
     if (error.exitCode === 1 || error.code === 1) return undefined;
     throw new ParentRepositoryError(503, '无法读取本机 Git 网络代理，请检查用户 Git 配置后重试，原选择保持不变');
   }
+}
+
+/** Resolving remote HEAD keeps proxy and CLI isolation identical to snapshot fetch. */
+export async function resolveRemoteHeadCommit({ run, repository, cli, parentStateDir, signal }) {
+  if (!validRepository(repository) || typeof cli !== 'string' || !cli.trim() || cli.includes('\0')) throw new ParentRepositoryError(400, '上级仓库连接不完整');
+  const environment = parentRepositoryGitEnvironment(parentStateDir);
+  let resolvedCli;
+  try { resolvedCli = executable(cli, environment.PATH ?? '', workerBin(parentStateDir)); }
+  catch { throw new ParentRepositoryError(503, '上级仓库账号暂不可用，请检查上级的 GitHub 连接'); }
+  const url = `https://github.com/${repository}.git`, proxy = await userGithubProxy(run, parentStateDir, url, signal);
+  let output;
+  try {
+    const { argv, env } = withProxyConfig(['git', ...hardenedNetworkFlags(credentialHelper(resolvedCli)), 'ls-remote', url, 'HEAD'], environment, proxy);
+    output = await run({ argv, cwd: parentStateDir, env, signal });
+  } catch { throw transportError(signal); }
+  const commit = /^([a-f0-9]{40})\tHEAD$/m.exec(String(output ?? ''))?.[1];
+  if (!commit || !commitPattern.test(commit)) throw new ParentRepositoryError(502, '仓库没有返回有效的固定版本');
+  return commit;
 }
 
 /** No checkout, template, filter, submodule, remote configuration or persisted credential helper is created. */
@@ -181,8 +210,29 @@ function inputOf(input) {
 }
 
 export class ParentRepositories {
-  constructor(control, { subprocess, run = input => runAsWorker(subprocess, input.argv, input.cwd, input.signal, input.env), fetch = fetchGithubSnapshot } = {}) {
-    this.control = control; this.run = run; this.fetch = fetch; this.pending = new Map(); this.observed = new Map(); this.lifetime = new AbortController();
+  constructor(control, { subprocess, run = input => runAsWorker(subprocess, input.argv, input.cwd, input.signal, input.env),
+    fetch = fetchGithubSnapshot, fetchTimeoutMs = DEFAULT_FETCH_TIMEOUT_MS } = {}) {
+    this.control = control; this.run = run; this.fetch = fetch; this.fetchTimeoutMs = fetchTimeoutMs;
+    this.pending = new Map(); this.observed = new Map(); this.lifetime = new AbortController();
+  }
+  siblingSnapshotCandidates(id, parentId, repository) {
+    const candidates = [];
+    for (const node of this.control.nodes ?? []) {
+      if (node.id === id || node.parent !== parentId || node.kind === 'worker') continue;
+      try {
+        const siblingStateDir = this.control.stateDirectory(node.id);
+        const { selected } = readParentRepository(siblingStateDir);
+        if (!selected || selected.parentId !== parentId || selected.repository !== repository || !commitPattern.test(selected.commit)) continue;
+        const cacheRoot = join(siblingStateDir, 'parent-repositories');
+        if (!existsSync(cacheRoot) || lstatSync(cacheRoot).isSymbolicLink() || !lstatSync(cacheRoot).isDirectory()
+          || !samePath(realpathSync(cacheRoot), resolve(cacheRoot))) continue;
+        const cachePath = join(cacheRoot, selected.commit);
+        if (!existsSync(cachePath) || lstatSync(cachePath).isSymbolicLink() || !lstatSync(cachePath).isDirectory()
+          || !samePath(realpathSync(cachePath), resolve(cachePath))) continue;
+        candidates.push({ commit: selected.commit, cachePath });
+      } catch { /* Ignore unreadable or invalid sibling caches and fall back to network fetch. */ }
+    }
+    return candidates;
   }
   graph(id) {
     const node = this.control.nodes?.find(value => value.id === id);
@@ -260,13 +310,33 @@ export class ParentRepositories {
     }
     if (!source.cli.trim()) throw new ParentRepositoryError(409, '上级仓库尚未连接 GitHub 账号');
     let temporary;
-    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(60_000)]);
+    const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(this.fetchTimeoutMs)]);
     try {
       const root = privateDirectory(join(graph.stateDir, 'parent-repositories'));
       temporary = privateDirectory(join(root, `.fetch-${randomUUID()}`));
-      const commit = await this.fetch({ run: this.run, repository: source.repository, cli: source.cli,
-        parentStateDir: this.control.stateDirectory(graph.parent.id), target: temporary, signal });
-      await verifyParentRepositorySnapshot({ run: this.run, target: temporary, commit, stateDir: graph.stateDir, signal });
+      const parentStateDir = this.control.stateDirectory(graph.parent.id);
+      const candidates = this.fetch === fetchGithubSnapshot ? this.siblingSnapshotCandidates(id, graph.parent.id, source.repository) : [];
+      let commit;
+      if (candidates.length > 0) {
+        const remoteCommit = await resolveRemoteHeadCommit({ run: this.run, repository: source.repository, cli: source.cli, parentStateDir, signal });
+        for (const candidate of candidates) {
+          if (candidate.commit !== remoteCommit) continue;
+          try {
+            cpSync(candidate.cachePath, temporary, { recursive: true, verbatimSymlinks: true });
+            await verifyParentRepositorySnapshot({ run: this.run, target: temporary, commit: remoteCommit, stateDir: graph.stateDir, signal });
+            commit = remoteCommit;
+            break;
+          } catch {
+            if (signal.aborted) throw transportError(signal);
+            removeTemporary(graph.stateDir, temporary);
+            temporary = privateDirectory(join(root, `.fetch-${randomUUID()}`));
+          }
+        }
+      }
+      if (!commit) {
+        commit = await this.fetch({ run: this.run, repository: source.repository, cli: source.cli, parentStateDir, target: temporary, signal });
+        await verifyParentRepositorySnapshot({ run: this.run, target: temporary, commit, stateDir: graph.stateDir, signal });
+      }
       const target = join(root, commit), selected = { parentId: graph.parent.id, repository: source.repository, commit };
       for (let attempt = 0; attempt < 3; attempt++) {
         const duplicate = existsSync(target);
