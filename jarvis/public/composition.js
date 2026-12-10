@@ -389,6 +389,7 @@
     const n = node(currentInstanceId);
     return `${breadcrumb()}<div class="page-heading" data-current-instance="${escape(n.id)}"><div class="title-block"><h1 id="composition-title" tabindex="-1">${escape(n.name)}</h1><p>${escape(n.description)}</p></div><div class="heading-actions">${pill(n)}${button('实例配置','edit',n.id,'secondary','settings')}</div></div>${viewNavigation()}`;
   }
+  const normalizeOrgName = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
   function ancestry(id) {
     const result = []; let current = node(id);
     while (current) { result.unshift(current); current = node(current.parent); }
@@ -1530,7 +1531,11 @@
     if (n.name.trim().length>40) return ['basic','名称请控制在 40 个字符以内。','name'];
     if (!n.brainName.trim() || n.brainName.trim().length>40 || /[\u0000-\u001f\u007f]/.test(n.brainName)) return ['basic','请输入 1–40 个字符的大脑名称。','brainName'];
     if (n.kind!=='root' && (!node(n.parent) || node(n.parent).kind==='worker' || ancestry(n.parent).some(item=>item.id===n.id))) return ['basic','请选择有效的上级，不能形成循环委派。','parent'];
-    if (state.nodes.some(item=>item.kind!=='worker' && item.id!==n.id && item.parent===n.parent && item.name.trim()===n.name.trim())) return ['basic','同一上级下已存在这个名称，请使用不同名称。','name'];
+    const normalizedName = normalizeOrgName(n.name);
+    const previousOrg = editor?.original && editor.original.id === n.id ? editor.original : node(n.id);
+    const nameChanged = editor?.isNew || !previousOrg || normalizeOrgName(previousOrg.name) !== normalizedName;
+    const nameConflict = nameChanged && state.nodes.find(item => item.kind !== 'worker' && item.id !== n.id && normalizeOrgName(item.name) === normalizedName);
+    if (nameConflict) return ['basic', `组织名称「${n.name.trim()}」已被「${ancestry(nameConflict.id).map(a => a.name).join(' / ')}」使用，请使用不同名称。`, 'name'];
     if (connected()) {
       if (!Number.isInteger(n.concurrency)||n.concurrency<1||n.concurrency>16) return ['access','任务并发上限应为 1–16 的整数。','concurrency'];
       for(const role of ['brain','router','worker']) {

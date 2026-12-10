@@ -20,6 +20,40 @@ const metadataKeys = ['name', 'brainName', 'description', 'capabilities'];
 const updateKeys = new Set([...metadataKeys, 'model', 'parent']);
 const scopedKeys = new Set([...metadataKeys, 'model', 'roleModels']);
 
+export const normalizeOrganizationName = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
+
+export function organizationPathLabel(nodes, id) {
+  const byId = new Map((nodes ?? []).map(node => [node.id, node]));
+  const names = [], seen = new Set();
+  let current = byId.get(id);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    names.unshift(current.name || current.id);
+    current = current.parent ? byId.get(current.parent) : null;
+  }
+  return names.join(' / ');
+}
+
+export function assertUniqueNames(previousNodes, nextNodes) {
+  const previousById = new Map((previousNodes ?? []).filter(node => node.kind !== 'worker').map(node => [node.id, node]));
+  const nonWorkers = (nextNodes ?? []).filter(node => node.kind !== 'worker');
+  const byNormalized = new Map();
+  for (const node of nonWorkers) {
+    const key = normalizeOrganizationName(node.name);
+    if (!byNormalized.has(key)) byNormalized.set(key, []);
+    byNormalized.get(key).push(node);
+  }
+  for (const node of nonWorkers) {
+    const previous = previousById.get(node.id);
+    const key = normalizeOrganizationName(node.name);
+    if (previous && normalizeOrganizationName(previous.name) === key) continue;
+    const conflict = (byNormalized.get(key) ?? []).find(other => other.id !== node.id);
+    if (conflict) {
+      throw new SystemControlError(409, `组织名称「${node.name}」已被「${organizationPathLabel(nonWorkers, conflict.id)}」使用`);
+    }
+  }
+}
+
 /** Expected management error whose status may be returned by the host's authenticated HTTP route. */
 export class SystemControlError extends Error {
   constructor(status, message, options) { super(message, options); this.name = 'SystemControlError'; this.status = status; }
@@ -535,6 +569,7 @@ export class SystemControl {
     this.saving = true;
     try {
       const nodes = this.normalizeNodes(proposed), identities = { ...this.identities }, changes = this.nodeChanges(nodes);
+      assertUniqueNames(this.nodes ?? [], nodes);
       const moving = changes.filter(({ node, previous }) => previous && node.parent !== previous.parent);
       // Only the explicit current-organization update can enter the move admission boundary.
       if (moving.length && (!input.update || moving.length !== 1 || moving[0].node.id !== input.update.id)) {

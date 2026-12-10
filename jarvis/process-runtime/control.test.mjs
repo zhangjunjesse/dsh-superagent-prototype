@@ -714,3 +714,56 @@ test('syncRootModel updates persisted root.model and manager config while keepin
   await control.checkExecution(control.nodes[0]);
 });
 
+test('assertUniqueNames enforces global organization name uniqueness while loading legacy duplicates and allowing unrelated saves or moves', async t => {
+  const setupOptions = options(), control = new SystemControl({}, setupOptions);
+  t.after(() => control.close());
+  const saved = await setup(control, [
+    child({ id: 'dept-a', name: 'A部门' }),
+    child({ id: 'dept-b', name: 'B部门' }),
+    child({ id: 'leaf-a', parent: 'dept-a', name: 'TTJF-研发部' }),
+  ]);
+  // Cross-parent duplicate (including case, whitespace and NFKC fullwidth) is rejected with full path.
+  for (const candidate of ['TTJF-研发部', '  ttjf-研发部  ', 'ＴＴＪＦ-研发部', '集团中枢']) {
+    await assert.rejects(
+      control.save({
+        revision: control.revision,
+        nodes: [...saved.nodes, child({ id: 'leaf-b', parent: 'dept-b', name: candidate })],
+      }),
+      error => error instanceof SystemControlError && error.status === 409 && error.message.includes('已被「'),
+      candidate,
+    );
+  }
+  const uniqueAdded = await control.save({
+    revision: control.revision,
+    nodes: [...saved.nodes, child({ id: 'leaf-b', parent: 'dept-b', name: 'SuperJarvis-研发部' })],
+  });
+  assert.ok(uniqueAdded.nodes.some(node => node.id === 'leaf-b'));
+  await control.close();
+
+  // Legacy saved config containing duplicate names across parents must still load and permit unrelated edits and moves.
+  const disk = JSON.parse(readFileSync(join(setupOptions.rootDir, 'system-config.json'), 'utf8'));
+  disk.nodes.find(node => node.id === 'leaf-b').name = 'TTJF-研发部';
+  writeFileSync(join(setupOptions.rootDir, 'system-config.json'), JSON.stringify(disk, null, 2));
+  const reopened = new SystemControl({}, setupOptions);
+  t.after(() => reopened.close());
+  const loaded = await reopened.get({ view: 'topology' });
+  assert.equal(loaded.nodes.filter(node => node.name === 'TTJF-研发部').length, 2);
+
+  // Unrelated model save succeeds without rewriting duplicate names.
+  const modelB = { ...defaultModel, model: 'model-b' };
+  const modelSaved = await reopened.save({ revision: reopened.revision, update: { id: 'dept-a', changes: { model: modelB } } });
+  assert.equal(modelSaved.nodes.find(node => node.id === 'dept-a').model.model, 'model-b');
+
+  // Moving leaf-a without renaming succeeds despite pre-existing duplicate name elsewhere.
+  const moved = await reopened.save({ revision: reopened.revision, update: { id: 'leaf-a', changes: { parent: 'root' } } });
+  assert.equal(moved.nodes.find(node => node.id === 'leaf-a').parent, 'root');
+
+  // Renaming leaf-b to a unique name succeeds; renaming it to an existing name fails.
+  await assert.rejects(
+    reopened.save({ revision: reopened.revision, update: { id: 'leaf-b', changes: { name: 'a部门' } } }),
+    error => error instanceof SystemControlError && error.status === 409 && error.message.includes('集团中枢 / A部门'),
+  );
+  const renamed = await reopened.save({ revision: reopened.revision, update: { id: 'leaf-b', changes: { name: '唯一新研发部' } } });
+  assert.equal(renamed.nodes.find(node => node.id === 'leaf-b').name, '唯一新研发部');
+});
+

@@ -970,3 +970,23 @@ test('child Jarvis model search does not dirty the organization and its saved de
   assert.deepEqual(saved.model,{provider:'desktop:first-fixture',model:'same-model',reasoningEffort:'max'});
   assert.deepEqual(saved.roleModels,original.roleModels);assert.deepEqual(ui.backend.state.model,chat);
 });
+
+test('organization editor checks global name uniqueness across branches with NFKC and case folding',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'dept-a',parent:'root',name:'研发中心'},
+    {id:'leaf-a',parent:'dept-a',name:'TTJF-测试部'},
+    {id:'dept-b',parent:'root',name:'运营中心'},
+  ];
+  const ui=await openOrganization(t,organizationRoute+'/dept-b/organization',{tree});
+  await until(()=>ui.id('field-name'),'dept-b editor');
+  ui.input('field-name',' ｔｔｊｆ-测试部 ');
+  ui.submit('unit-form');
+  await until(()=>ui.id('form-error')&&!ui.id('form-error').hidden,'global name collision error');
+  assert.match(ui.id('form-error').textContent,/已被「集团中枢 \/ 研发中心 \/ TTJF-测试部」使用/);
+  assert.equal(ui.requests.some(r=>r.method==='PUT'),false);
+  ui.input('field-name','唯一运营中心');
+  ui.submit('unit-form');
+  await until(()=>!ui.id('unit-form'),'unique rename saved');
+  assert.equal(ui.backend.system.nodes.find(n=>n.id==='dept-b').name,'唯一运营中心');
+});
