@@ -128,6 +128,31 @@ export interface DefaultChange { part: string; base?: string; previous?: string;
  * Thrown by `Prompts.save` and translated into an HTTP 409 response by the management routes.
  */
 export class PromptConflict extends Error {}
+
+/**
+ * Validate a prompt configuration: an override names a built-in part, holds text and keeps its template's placeholders,
+ * and records the built-in text it was edited from. Overrides matching the current built-in text or removed parts kept
+ * in `savedOverrides` are dropped; length is checked against `maxChars`.
+ */
+export function validatePromptConfig(
+  value: unknown,
+  { savedOverrides = {}, maxChars }: { savedOverrides?: Record<string, { text: string; base?: string }>; maxChars: number },
+): PromptConfig {
+  const { overrides, ...config } = PromptConfigSchema.parse(value)
+  const kept = Object.entries(overrides ?? {}).flatMap(([name, override]) => {
+    const part = builtInPart(name)
+    if (!part && Object.hasOwn(savedOverrides, name)) return []
+    if (!part) throw new UserError('unknownPromptPart', { part: name })
+    if (!override.text.trim()) throw new UserError('promptPartEmpty', { part: name })
+    const missing = (part.placeholders ?? []).filter(placeholder => !override.text.includes(placeholder))
+    if (missing.length) throw new UserError('promptPlaceholders', { part: name, placeholders: missing.join(', ') })
+    const base = override.base ?? (Object.hasOwn(savedOverrides, name) ? savedOverrides[name]!.base : undefined) ?? builtInBase(part.text)
+    return override.text === part.text ? [] : [[name, { text: override.text, base }] as const]
+  })
+  const result: PromptConfig = { ...config, ...kept.length ? { overrides: Object.fromEntries(kept) } : {} }
+  if (JSON.stringify(result).length > maxChars) throw new UserError('promptTooLong', { limit: String(maxChars) })
+  return result
+}
 /**
  * Stores numbered prompt configurations in `Store` via `Versions` and composes role system prompts and skills with the execution environment.
  * `Sessions` reads the composed prompts and skills for orchestrator and worker runs, while management routes and tools validate, preview, and save revisions through it.
@@ -162,22 +187,7 @@ export class Prompts {
    * the built-in text again, and so does one of a part this version no longer has, which the saved version holds.
    */
   validate(value: unknown): PromptConfig {
-    const { overrides, ...config } = PromptConfigSchema.parse(value)
-    const saved = this.current().config.overrides ?? {}
-    const kept = Object.entries(overrides ?? {}).flatMap(([name, override]) => {
-      const part = builtInPart(name)
-      if (!part && Object.hasOwn(saved, name)) return []
-      if (!part) throw new UserError('unknownPromptPart', { part: name })
-      if (!override.text.trim()) throw new UserError('promptPartEmpty', { part: name })
-      const missing = (part.placeholders ?? []).filter(placeholder => !override.text.includes(placeholder))
-      if (missing.length) throw new UserError('promptPlaceholders', { part: name, placeholders: missing.join(', ') })
-      const base = override.base ?? (Object.hasOwn(saved, name) ? saved[name]!.base : undefined) ?? builtInBase(part.text)
-      return override.text === part.text ? [] : [[name, { text: override.text, base }] as const]
-    })
-    const result: PromptConfig = { ...config, ...kept.length ? { overrides: Object.fromEntries(kept) } : {} }
-    const limit = this.maxChars()
-    if (JSON.stringify(result).length > limit) throw new UserError('promptTooLong', { limit: String(limit) })
-    return result
+    return validatePromptConfig(value, { savedOverrides: this.current().config.overrides ?? {}, maxChars: this.maxChars() })
   }
   /**
    * The overrides of `config` whose built-in part changed since the team edited it, by the `base` they were edited from, each

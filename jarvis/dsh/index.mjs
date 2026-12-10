@@ -156,6 +156,12 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
           return json(res, 200, await system.get(view === 'topology' ? { view } : undefined));
         }
         if (path === '/api/system' && req.method === 'PUT') return json(res, 200, await system.save(await body(req, 400000)));
+        if (path === '/api/system/copy-plan' && req.method === 'POST') return json(res, 200, await system.copyPlan(await body(req, 400000)));
+        const copyContextMatch = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/copy-context$/.exec(path);
+        if (copyContextMatch && req.method === 'GET') {
+          const params = new URL(req.url, `http://${host}`).searchParams;
+          return json(res, 200, await system.copyContext(copyContextMatch[1], params.get('includeDescendants') !== 'false'));
+        }
         const promptPreview = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/prompts\/preview$/.exec(path);
         if (promptPreview && req.method === 'POST') return json(res, 200, await system.previewPrompts(promptPreview[1], await body(req, 400000)));
         const match = /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);

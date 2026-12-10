@@ -1,0 +1,302 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer, request as httpRequest } from 'node:http';
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { buildCopyPlan, scanWorkspaceSkills } from './organization-copy.mjs';
+import { SystemControl, SystemControlError } from './control.mjs';
+import { createJarvisHandler } from '../dsh/index.mjs';
+
+const artifacts = resolve('.artifacts/organization-copy/unit');
+mkdirSync(artifacts, { recursive: true });
+const defaultModel = { provider: 'controlled', model: 'model-a', reasoningEffort: 'high' };
+
+function makeSixOrgFixture(rootDir) {
+  const nodes = [
+    { id: 'root', parent: null, kind: 'root', name: '集团中枢', brainName: '贾维斯', description: '统筹协调', capabilities: '', concurrency: 3, workerTools: ['read'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'root') },
+    { id: 'unit-mgmt', parent: 'root', kind: 'instance', name: 'superjarvis-研发管理部', brainName: '贾维斯', description: '承接集团的 SuperJarvis 产品需求。按 SuperJarvis 研发流程协调交付。', capabilities: 'SuperJarvis 研发管理、SuperJarvis 验收', concurrency: 8, workerTools: ['read', 'glob', 'grep'], workerSkills: ['sj-rd-management'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-mgmt') },
+    { id: 'unit-req', parent: 'unit-mgmt', kind: 'instance', name: '需求分析部', brainName: '贾维斯', description: '分析需求', capabilities: '需求分析', concurrency: 4, workerTools: ['read', 'glob', 'grep'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-req') },
+    { id: 'unit-dev', parent: 'unit-mgmt', kind: 'instance', name: '研发部', brainName: '贾维斯', description: '承担研发任务', capabilities: '代码开发', concurrency: 4, workerTools: ['read', 'glob', 'grep', 'edit', 'write', 'bash'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-dev') },
+    { id: 'unit-qa', parent: 'unit-mgmt', kind: 'instance', name: '质量审核部', brainName: '贾维斯', description: '代码审查', capabilities: '质量审核', concurrency: 2, workerTools: ['read', 'glob', 'grep'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-qa') },
+    { id: 'unit-test', parent: 'unit-mgmt', kind: 'instance', name: '测试验收部', brainName: '贾维斯', description: '独立测试', capabilities: '测试验收', concurrency: 2, workerTools: ['read', 'glob', 'grep'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-test') },
+    { id: 'unit-rel', parent: 'unit-mgmt', kind: 'instance', name: '发布运维部', brainName: '贾维斯', description: '发布运维', capabilities: '发布部署', concurrency: 2, workerTools: ['read', 'glob', 'grep'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: join(rootDir, 'workspaces', 'unit-rel') },
+  ];
+  const baseSettings = (id, { paused = false, githubRepo = '', feishuEnabled = false } = {}) => ({
+    paused,
+    sources: {
+      jarvis: { enabled: true, config: { deploymentId: id, principalId: 'local-user' } },
+      ...(githubRepo ? { github: { enabled: true, config: { repository: githubRepo, cli: '/secret/host/gh-wrapper', pollSeconds: 60, failuresBeforeError: 3, observeIssues: true, observePulls: true, observeComments: true, observeCi: true } } } : {}),
+      ...(feishuEnabled ? { feishu: { enabled: true, config: { cli: '/secret/host/lark-wrapper', chats: [], directMessages: true, otherChats: 'none' } } } : {}),
+    },
+    policy: {
+      rules: [{ id: 'copy', name: 'SuperJarvis rule', enabled: true, instruction: 'Follow SuperJarvis rules.' }],
+      sources: { jarvis: { allowed: [{ id: 'local-user' }], admission: {} } },
+    },
+    eval: { mode: 'observe', timeoutSeconds: 120, model: defaultModel },
+    executor: { model: defaultModel, maxWorkers: 4, directory: join(rootDir, 'workspaces', id), prepare: 'echo SuperJarvis', blockedCommands: [] },
+  });
+  const rolloutMarker = id => `<!-- superjarvis-team-rollout:20261127:${id}:brain -->`;
+  const units = {
+    'unit-mgmt': {
+      copySource: {
+        settingsRevision: 8,
+        settings: baseSettings('unit-mgmt', { githubRepo: 'zhangjunjesse/dsh-superagent-prototype', feishuEnabled: true }),
+        promptsRevision: 2,
+        prompts: {
+          communication: `## SuperJarvis 研发管理部负责人\n${rolloutMarker('mgmt-1')}\n${rolloutMarker('mgmt-2')}`,
+          scope: `${rolloutMarker('mgmt-3')}`,
+          delivery: `## SuperJarvis 研发管理部普通 Worker`,
+          skills: { 'sj-rd-management': 'Follow management guide' },
+        },
+        promptBaselines: {},
+        machineRevision: 0,
+        machine: {},
+      },
+      parentRepository: null,
+      skills: {
+        exists: true,
+        files: [{ relPath: 'sj-rd-management/references/confirmed-engine-contract.md', sha256: createHash('sha256').update('contract').digest('hex'), text: 'SuperJarvis platform contract' }],
+        digest: createHash('sha256').update('mgmt-skills').digest('hex'),
+      },
+    },
+    'unit-req': { copySource: { settingsRevision: 1, settings: baseSettings('unit-req'), promptsRevision: 1, prompts: { communication: rolloutMarker('req-1') + rolloutMarker('req-2') + rolloutMarker('req-3'), scope: '', delivery: '', skills: {} }, promptBaselines: {}, machineRevision: 0, machine: {} }, parentRepository: null, skills: { exists: false, files: [], digest: createHash('sha256').update('').digest('hex') } },
+    'unit-dev': { copySource: { settingsRevision: 1, settings: baseSettings('unit-dev'), promptsRevision: 1, prompts: { communication: rolloutMarker('dev-1') + rolloutMarker('dev-2') + rolloutMarker('dev-3'), scope: '', delivery: '', skills: {} }, promptBaselines: {}, machineRevision: 0, machine: {} }, parentRepository: { revision: 1, selected: { parentId: 'unit-mgmt', repository: 'zhangjunjesse/dsh-superagent-prototype', commit: '9e8b519489c4dd46773a7f16a2b9780502424d3a' } }, skills: { exists: false, files: [], digest: createHash('sha256').update('').digest('hex') } },
+    'unit-qa': { copySource: { settingsRevision: 1, settings: baseSettings('unit-qa'), promptsRevision: 1, prompts: { communication: rolloutMarker('qa-1') + rolloutMarker('qa-2') + rolloutMarker('qa-3'), scope: '', delivery: '', skills: {} }, promptBaselines: {}, machineRevision: 0, machine: {} }, parentRepository: null, skills: { exists: false, files: [], digest: createHash('sha256').update('').digest('hex') } },
+    'unit-test': { copySource: { settingsRevision: 1, settings: baseSettings('unit-test'), promptsRevision: 1, prompts: { communication: rolloutMarker('test-1') + rolloutMarker('test-2') + rolloutMarker('test-3'), scope: '', delivery: '', skills: {} }, promptBaselines: {}, machineRevision: 0, machine: {} }, parentRepository: null, skills: { exists: false, files: [], digest: createHash('sha256').update('').digest('hex') } },
+    'unit-rel': { copySource: { settingsRevision: 1, settings: baseSettings('unit-rel'), promptsRevision: 1, prompts: { communication: rolloutMarker('rel-1'), scope: '', delivery: '', skills: {} }, promptBaselines: {}, machineRevision: 0, machine: {} }, parentRepository: null, skills: { exists: false, files: [], digest: createHash('sha256').update('').digest('hex') } },
+  };
+  return {
+    nodes,
+    defaultWorkspaces: Object.fromEntries(nodes.map(n => [n.id, join(rootDir, 'workspaces', n.id)])),
+    units,
+    externalParentGithub: null,
+  };
+}
+
+const fullNames = {
+  'unit-mgmt': 'TTJF-研发管理部',
+  'unit-req': 'TTJF-需求分析部',
+  'unit-dev': 'TTJF-研发部',
+  'unit-qa': 'TTJF-质量审核部',
+  'unit-test': 'TTJF-测试验收部',
+  'unit-rel': 'TTJF-发布运维部',
+};
+
+test('buildCopyPlan produces exact hits, untouched skill warnings, follow-ups, sanitized seeds, and zero credentials', () => {
+  const sourceState = makeSixOrgFixture('/tmp/sj-fixture');
+  const request = {
+    requestId: 'req-copy-6-orgs',
+    source: 'unit-mgmt',
+    parent: 'root',
+    includeDescendants: true,
+    names: fullNames,
+    repositories: { 'zhangjunjesse/dsh-superagent-prototype': 'zhangjunjesse/TTJF' },
+    replacements: [{ from: 'SuperJarvis', to: 'TTJF' }],
+  };
+  const plan = buildCopyPlan(request, sourceState);
+  assert.equal(plan.units.length, 6);
+  assert.equal(plan.units[0].sourceId, 'unit-mgmt');
+  assert.deepEqual(plan.units[0].parentRef, { kind: 'external', id: 'root' });
+  assert.ok(plan.units.slice(1).every(u => u.parentRef.kind === 'copied' && u.parentRef.sourceId === 'unit-mgmt'));
+
+  const nodeHits = plan.hits.filter(h => h.field.startsWith('node.'));
+  const promptHits = plan.hits.filter(h => h.field.startsWith('prompts.'));
+  assert.equal(nodeHits.length, 4);
+  assert.equal(promptHits.length, 2);
+  assert.ok(plan.hits.every(h => h.from === 'SuperJarvis' && h.included === true));
+  // All 15 lowercase superjarvis-team-rollout markers remain untouched.
+  for (const unit of plan.units) {
+    assert.ok(!unit.seed.prompts.communication.includes('TTJF-team-rollout'));
+  }
+  assert.ok(plan.untouched.some(u => u.locationKind === 'skill-file' && u.location.includes('confirmed-engine-contract.md')));
+  assert.ok(plan.untouched.some(u => u.locationKind === 'policy-rule'));
+
+  assert.deepEqual(plan.followUps.map(f => f.kind), ['connect-github', 'enable-github', 'select-parent-repository']);
+  assert.equal(plan.followUps[0].repository, 'zhangjunjesse/TTJF');
+  assert.equal(plan.followUps[2].sourceId, 'unit-dev');
+
+  // Verify credentials/cli are completely stripped from plan.
+  const serialized = JSON.stringify(plan);
+  assert.doesNotMatch(serialized, /gh-wrapper|lark-wrapper/);
+  assert.equal(plan.units[0].seed.settings.sources.github.enabled, false);
+  assert.equal(plan.units[0].seed.settings.sources.feishu.enabled, false);
+  assert.ok(plan.warnings.some(w => w.kind === 'feishu-disabled'));
+
+  // Toggling excludedHits changes digest and leaves that specific occurrence unreplaced.
+  const excludedPlan = buildCopyPlan({ ...request, excludedHits: [promptHits[0].id] }, sourceState);
+  assert.notEqual(excludedPlan.digest, plan.digest);
+  assert.equal(excludedPlan.hits.find(h => h.id === promptHits[0].id).included, false);
+  assert.match(excludedPlan.units[0].seed.prompts.communication, /## SuperJarvis 研发管理部负责人/);
+  assert.match(excludedPlan.units[0].seed.prompts.delivery, /## TTJF 研发管理部普通 Worker/);
+});
+
+test('buildCopyPlan validates missing names, duplicate names, missing repositories, warnings, placeholders, and raised promptMaxChars', () => {
+  const sourceState = makeSixOrgFixture('/tmp/sj-fixture');
+  const baseRequest = {
+    requestId: 'req-val-1',
+    source: 'unit-mgmt',
+    parent: 'root',
+    includeDescendants: true,
+    names: fullNames,
+    repositories: { 'zhangjunjesse/dsh-superagent-prototype': 'zhangjunjesse/TTJF' },
+    replacements: [{ from: 'SuperJarvis', to: 'TTJF' }],
+  };
+
+  // Missing unit name
+  const incompleteNames = { ...fullNames };
+  delete incompleteNames['unit-dev'];
+  assert.throws(() => buildCopyPlan({ ...baseRequest, names: incompleteNames }, sourceState), err => err.status === 400);
+
+  // Duplicate against existing org (case/NFKC folded)
+  assert.throws(
+    () => buildCopyPlan({ ...baseRequest, names: { ...fullNames, 'unit-dev': ' 研发部 ' } }, sourceState),
+    err => err.status === 409 && err.message.includes('已被「'),
+  );
+  // Duplicate inside copied subtree
+  assert.throws(
+    () => buildCopyPlan({ ...baseRequest, names: { ...fullNames, 'unit-req': 'TTJF-同部门', 'unit-dev': 'ｔｔｊｆ-同部门' } }, sourceState),
+    err => err.status === 409 && err.message.includes('重复'),
+  );
+
+  // Missing repository mapping
+  assert.throws(() => buildCopyPlan({ ...baseRequest, repositories: {} }, sourceState), err => err.status === 400);
+
+  // Custom workspace + paused + uninitialized seed: null + capacity > 60
+  const customState = structuredClone(sourceState);
+  customState.nodes.find(n => n.id === 'unit-req').workspace = '/tmp/sj-fixture/custom-req';
+  customState.units['unit-mgmt'].copySource.settings.paused = true;
+  customState.units['unit-rel'].copySource = null;
+  for (let i = 0; i < 50; i++) {
+    customState.nodes.push({ id: `extra-${i}`, parent: 'root', kind: 'instance', name: `额外-${i}`, brainName: '贾维斯', concurrency: 2, workerTools: ['read'], model: defaultModel, roleModels: { router: defaultModel, worker: defaultModel }, workspace: `/tmp/sj-fixture/workspaces/extra-${i}` });
+  }
+  const warned = buildCopyPlan(baseRequest, customState);
+  assert.equal(warned.units.find(u => u.sourceId === 'unit-rel').seed, null);
+  assert.ok(warned.warnings.some(w => w.kind === 'custom-workspace'));
+  assert.ok(warned.warnings.some(w => w.kind === 'source-paused'));
+  assert.ok(warned.warnings.some(w => w.kind === 'capacity-exceeded'));
+
+  // Placeholder removal in override fails validation
+  const placeholderState = makeSixOrgFixture('/tmp/sj-fixture');
+  placeholderState.units['unit-req'].copySource.prompts.overrides = {
+    'runtime/environment': { text: 'CUSTOM_ENV_TAG {variables}' },
+  };
+  assert.throws(
+    () => buildCopyPlan({ ...baseRequest, replacements: [{ from: '{variables}', to: 'VARS' }] }, placeholderState),
+    err => err.status === 400 && err.message.includes('占位符'),
+  );
+
+  // Raised promptMaxChars passes validation when prompt exceeds default 100k
+  const raisedState = makeSixOrgFixture('/tmp/sj-fixture');
+  raisedState.units['unit-req'].copySource.prompts.communication = '甲'.repeat(120_000);
+  assert.throws(() => buildCopyPlan(baseRequest, raisedState), err => err.status === 400 && err.message.includes('长度上限'));
+  raisedState.units['unit-req'].copySource.machine = { promptMaxChars: 200_000 };
+  const raisedPlan = buildCopyPlan(baseRequest, raisedState);
+  assert.equal(raisedPlan.units.find(u => u.sourceId === 'unit-req').seed.machine.promptMaxChars, 200_000);
+});
+
+test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills cleanly, and blocks external copy-source', async t => {
+  const rootDir = mkdtempSync(join(artifacts, 'http-'));
+  const control = new SystemControl({}, {
+    rootDir,
+    defaultModel,
+    validateModel: async () => true,
+    capabilityCatalog: async () => ({ tools: ['read', 'glob', 'grep'].map(n => ({ name: n, available: true })), skills: [], complete: true }),
+  });
+  t.after(() => control.close());
+
+  const initial = await control.get({ view: 'topology' });
+  const saved = await control.save({
+    revision: initial.revision,
+    nodes: [
+      ...initial.nodes,
+      { id: 'mgmt', parent: 'root', kind: 'instance', name: 'superjarvis-研发管理部', brainName: '贾维斯', description: 'SuperJarvis 管理', capabilities: 'SuperJarvis 协同', concurrency: 2, model: defaultModel },
+    ],
+  });
+  const mgmtNode = saved.nodes.find(n => n.id === 'mgmt');
+  const skillFile = join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd', 'SKILL.md');
+  mkdirSync(join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd'), { recursive: true });
+  writeFileSync(skillFile, '# SuperJarvis Skill\n');
+  const beforeSkillDigest = scanWorkspaceSkills(mgmtNode.workspace).digest;
+  // Simulate initialized orchestrator.sqlite with a controlled management responder.
+  writeFileSync(join(control.stateDirectory('mgmt'), 'orchestrator.sqlite'), 'fixture');
+  control.manager.management = async (id, req) => {
+    if (id === 'mgmt' && req.method === 'GET' && req.path === 'copy-source') {
+      return {
+        status: 200,
+        body: {
+          settingsRevision: 3,
+          settings: {
+            paused: false,
+            sources: {
+              jarvis: { enabled: true, config: { deploymentId: 'mgmt', principalId: 'local-user' } },
+              github: { enabled: true, config: { repository: 'org/src', cli: '/private/gh-secret', pollSeconds: 60, failuresBeforeError: 3, observeIssues: true, observePulls: false, observeComments: false, observeCi: false } },
+            },
+            policy: { rules: [], sources: { jarvis: { allowed: [{ id: 'local-user' }], admission: {} } } },
+            eval: { mode: 'observe', timeoutSeconds: 120, model: defaultModel },
+            executor: { model: defaultModel, maxWorkers: 4, directory: mgmtNode.workspace, prepare: '', blockedCommands: [] },
+          },
+          promptsRevision: 1,
+          prompts: { communication: 'SuperJarvis comm', scope: '', delivery: '', skills: {} },
+          promptBaselines: {},
+          machineRevision: 0,
+          machine: {},
+        },
+      };
+    }
+    return { status: 404, body: { error: 'Not found' } };
+  };
+
+  const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'ok' ? undefined : 401 } };
+  const server = createServer(createJarvisHandler(ctx, { state: async () => ({}) }, { csrf: 'csrf-1', system: control }));
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  ctx.webServer.port = server.address().port;
+  t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
+
+  const call = (path, { method = 'GET', input, headers = {} } = {}) => new Promise((res, rej) => {
+    const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
+      method,
+      headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'csrf-1', 'x-test-session': 'ok', ...headers },
+    }, response => {
+      let data = '';
+      response.on('data', chunk => { data += chunk; });
+      response.on('end', () => res({ status: response.statusCode, value: JSON.parse(data) }));
+    });
+    req.on('error', rej);
+    req.end(input ? JSON.stringify(input) : undefined);
+  });
+
+  // External HTTP access to internal copy-source is denied with 404.
+  const leaked = await call('/api/system/instances/mgmt/superagent/copy-source');
+  assert.equal(leaked.status, 404);
+
+  // Auth & CSRF guards on copy-plan.
+  const planBody = {
+    requestId: 'req-http-1',
+    source: 'mgmt',
+    parent: 'root',
+    includeDescendants: true,
+    names: { mgmt: 'TTJF-研发管理部' },
+    repositories: { 'org/src': 'org/dst' },
+    replacements: [{ from: 'SuperJarvis', to: 'TTJF' }],
+  };
+  assert.equal((await call('/api/system/copy-plan', { method: 'POST', input: planBody, headers: { 'x-test-session': '' } })).status, 401);
+  assert.equal((await call('/api/system/copy-plan', { method: 'POST', input: planBody, headers: { 'x-jarvis-csrf': '' } })).status, 403);
+
+  const ctxRes = await call('/api/system/mgmt/copy-context');
+  assert.equal(ctxRes.status, 200);
+  assert.deepEqual(ctxRes.value.repositories, ['org/src']);
+
+  const res = await call('/api/system/copy-plan', { method: 'POST', input: planBody });
+  assert.equal(res.status, 200);
+  assert.equal(res.value.units.length, 1);
+  assert.equal(res.value.hits.length, 3);
+  assert.equal(res.value.untouched[0].location, 'sj-rd/SKILL.md');
+  assert.doesNotMatch(JSON.stringify(res.value), /gh-secret/);
+  assert.equal(scanWorkspaceSkills(mgmtNode.workspace).digest, beforeSkillDigest);
+
+  // Reject symlink inside .dsh/skills.
+  symlinkSync('/etc/hosts', join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd', 'escape'));
+  const symRes = await call('/api/system/copy-plan', { method: 'POST', input: planBody });
+  assert.equal(symRes.status, 400);
+});

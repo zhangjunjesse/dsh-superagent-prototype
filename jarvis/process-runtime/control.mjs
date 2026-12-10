@@ -4,8 +4,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { isDeepStrictEqual } from 'node:util';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
-import { ParentRepositories, ParentRepositoryError } from './parent-repository.mjs';
+import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
 import { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools, normalizeEngineConfig, defaultEngineConfig } from '../../lib/process-runtime.js';
+import { buildCopyPlan, collectSubtreeNodes, scanWorkspaceSkills } from './organization-copy.mjs';
 
 const tools = ['read', 'glob', 'grep'];
 // Read-only execution projections may round-trip with an organization form, but are never persisted or applied.
@@ -470,6 +471,12 @@ export class SystemControl {
       await this.capabilityOperation(() => this.capabilities.action(id, input));
       return { status: 200, body: await this.workerCapabilities(id) };
     }
+    if (String(request.path ?? '').split('?')[0].replace(/\/+$/, '') === 'copy-source') {
+      throw new SystemControlError(404, '未找到此管理操作');
+    }
+    return this.forwardManagement(id, request);
+  }
+  async forwardManagement(id, request) {
     try {
       return await this.manager.management(id, request);
     } catch (error) {
@@ -487,6 +494,91 @@ export class SystemControl {
       }
       throw error;
     }
+  }
+  async readCopySourceSnapshot(id) {
+    if (!existsSync(join(this.stateDirectory(id), 'orchestrator.sqlite'))) return null;
+    const response = await this.forwardManagement(id, { method: 'GET', path: 'copy-source' });
+    if (response.status !== 200) {
+      throw new SystemControlError(response.status || 503, response.body?.error || '暂时无法读取源组织配置');
+    }
+    return response.body;
+  }
+  async collectCopySourceState(sourceId, includeDescendants = true, parentId) {
+    await this.initialization;
+    if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
+    if (!this.nodes) throw new SystemControlError(404, '尚未配置系统组织');
+    const sourceNode = this.nodes.find(node => node.id === sourceId);
+    if (!sourceNode || sourceNode.kind === 'worker') throw new SystemControlError(404, '未找到需要复制的源组织');
+    if (sourceNode.kind === 'root' || sourceNode.id === 'root') throw new SystemControlError(400, '不能复制集团中枢');
+    const targetParentId = parentId === undefined ? sourceNode.parent : parentId;
+    const targetParentNode = typeof targetParentId === 'string' ? this.nodes.find(node => node.id === targetParentId) : undefined;
+    if (!targetParentNode || targetParentNode.kind === 'worker') throw new SystemControlError(400, '指定的目标上级组织无效');
+    const subtree = collectSubtreeNodes(this.nodes, sourceId, includeDescendants);
+    const cache = new Map();
+    const loadCopySource = async id => {
+      if (!cache.has(id)) cache.set(id, await this.readCopySourceSnapshot(id));
+      return cache.get(id);
+    };
+    const unitEntries = [];
+    for (let offset = 0; offset < subtree.length; offset += 4) {
+      const batch = await Promise.all(subtree.slice(offset, offset + 4).map(async node => {
+        const copySource = await loadCopySource(node.id);
+        const parentRepository = readParentRepository(this.stateDirectory(node.id));
+        const skills = scanWorkspaceSkills(node.workspace);
+        return [node.id, { copySource, parentRepository, skills }];
+      }));
+      unitEntries.push(...batch);
+    }
+    const parentCopySource = await loadCopySource(targetParentId);
+    const parentGithub = parentCopySource?.settings?.sources?.github;
+    const externalParentGithub = parentGithub ? {
+      enabled: parentGithub.enabled === true,
+      repository: typeof parentGithub.config?.repository === 'string' && parentGithub.config.repository.trim() ? parentGithub.config.repository.trim() : null,
+      hasCli: typeof parentGithub.config?.cli === 'string' && Boolean(parentGithub.config.cli.trim()),
+    } : null;
+    const defaultWorkspaces = Object.fromEntries(subtree.map(node => [node.id, this.workspace('', node.id)]));
+    return {
+      nodes: clone(this.nodes),
+      defaultWorkspaces,
+      units: Object.fromEntries(unitEntries),
+      externalParentGithub,
+    };
+  }
+  async copyContext(sourceId, includeDescendants = true) {
+    const sourceState = await this.collectCopySourceState(sourceId, includeDescendants !== false);
+    const subtree = collectSubtreeNodes(sourceState.nodes, sourceId, includeDescendants !== false);
+    const repositories = [];
+    const seenRepos = new Set();
+    const units = subtree.map(node => {
+      const unitState = sourceState.units[node.id];
+      const repo = unitState?.copySource?.settings?.sources?.github?.config?.repository?.trim() || '';
+      if (repo && !seenRepos.has(repo)) { seenRepos.add(repo); repositories.push(repo); }
+      return {
+        sourceId: node.id,
+        parentId: node.parent,
+        name: node.name,
+        hasGithub: Boolean(repo),
+        repository: repo || null,
+        hasParentRepository: Boolean(unitState?.parentRepository?.selected),
+      };
+    });
+    return {
+      available: true,
+      revision: this.revision,
+      source: sourceId,
+      defaultParent: subtree[0]?.parent ?? 'root',
+      repositories,
+      units,
+    };
+  }
+  async copyPlan(request) {
+    if (!object(request)) throw new SystemControlError(400, '复制请求格式无效');
+    if (request.includeDescendants !== undefined && typeof request.includeDescendants !== 'boolean') {
+      throw new SystemControlError(400, 'includeDescendants 必须是布尔值');
+    }
+    const includeDescendants = request.includeDescendants !== false;
+    const sourceState = await this.collectCopySourceState(request.source, includeDescendants, request.parent);
+    return buildCopyPlan(request, sourceState);
   }
   previewPrompts(id, input) {
     throw new SystemControlError(410, '旧五段提示词预览已停用，请进入当前组织的任务引擎 → 提示词查看原 Superagent 完整提示词。');
