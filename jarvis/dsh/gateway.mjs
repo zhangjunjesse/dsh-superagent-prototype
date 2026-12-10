@@ -2,12 +2,15 @@ import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
 import { OrganizationGateway } from './organization-gateway.mjs';
+import { canVerifyResearchSource } from '../../lib/process-runtime.js';
+import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
 class QueueDeferred extends Error {}
-const referenceContract = 'references 只收当前用户原文中出现的完整 HTTP/HTTPS 链接；工作目录中的附件或文件路径不是已授权 URL。无符合条件的引用时省略 references。';
+const referenceContract = 'references 只收当前用户原文中出现的完整 HTTP/HTTPS 链接；工作目录中的附件或文件路径不是已授权 URL。无符合条件的引用时省略 references。'
+  + '用户提交完整 [RSI-RESEARCH/编号] 研发授权时只能用 new，quote 逐字引用完整消息，summary 必须为“' + researchSummary + '”，省略其他参数。';
 
 export const gatewayToolNames = new Set(['jarvis_work_query', 'jarvis_work_submit']);
 export function currentInputSource(agent, requestId) {
@@ -66,7 +69,7 @@ export class JarvisGateway {
   service() { return this.organization ?? this.legacyService(); }
   connectOrganization(manager, dataFile, { adoptedRoot } = {}) {
     if (this.organization instanceof OrganizationGateway) {
-      this.organization.manager = manager;
+      this.organization.connectManager(manager);
       return;
     }
     const legacy = () => this.legacyService();
@@ -476,19 +479,53 @@ export class JarvisGateway {
       catch (error) { return { status: 'needs_clarification', reason: error.message }; }
       if (turn.presentedQuestions?.some(context => context.text !== question)) return { status: 'conflict', reason: '此用户回合已登记另一项待决问题，重试不能更换问题。' };
     }
-    const input = question === undefined ? args : { ...args, request: Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question')) };
+    let input = question === undefined ? args : { ...args, request: Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question')) };
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
+    let issue, snapshot;
+    const autoRepair = origin.text?.includes('[RSI-AUTO-REPAIR/');
+    const draft = origin.text?.includes('[RSI-DRAFT/');
+    if (origin.text?.includes(observationPrefix) || autoRepair || draft || /\[RSI-(?:SOURCE|VERIFY)\//.test(origin.text)) {
+      const denied = { status: 'denied', reason: '观测交办需要当前工作区的有效记录、完整授权原文和固定的研发范围。' };
+      const match = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(origin.text);
+      if (!match) return denied;
+      this.runtime.assertLease(lease);
+      const current = this.origin(agent);
+      if (!this.runtime.allowed('jarvis_work_submit') || this.runtime.active !== active ||
+        current?.userMessageId !== origin.userMessageId || current.text !== origin.text ||
+        current.generation !== origin.generation || current.sessionId !== origin.sessionId ||
+        current.conversationId !== origin.conversationId || current.selectedWorkRef || current.selectedQuestionId ||
+        service !== this.organization || origin.selectedWorkRef || origin.selectedQuestionId ||
+        this.runtime.store.turn(origin.userMessageId)?.replyContext ||
+        args?.operation !== 'new' || args.request?.quote !== origin.text || args.request.summary !== researchSummary ||
+        Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
+        Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
+      try {
+        const withSource = origin.text.includes('[RSI-SOURCE/');
+        const mode = draft ? 'draft' : autoRepair ? 'repair' : 'verify';
+        const prepared = prepareResearch(this.runtime.config.workspace, match[1], withSource, mode);
+        if ((draft || prepared.source === 'development') && withSource && !canVerifyResearchSource(prepared.snapshot)) return denied;
+        const { request } = prepared;
+        if (origin.text !== request.text) return denied;
+        const retry = service.pendingResearchDispatch(request.issue, origin)
+          ? { issue: request.issue, withSource, mode } : undefined;
+        if (!currentObservation(this.runtime.config.workspace, match[1], retry)) return denied;
+        snapshot = prepared.snapshot;
+        issue = request.issue;
+        input = { operation: 'new', request: { quote: request.text, summary: request.summary } };
+      } catch { return denied; }
+    }
     if (bound.replyContextId && !turn.gatewayReplyIntent) {
       turn.gatewayReplyIntent = { replyContextId: bound.replyContextId, input: structuredClone(input) };
       this.runtime.store.updateTurn(turn);
     }
-    const result = await service.submit(input, origin);
+    const result = await service.submit(input, origin, issue, snapshot);
     // A receipt for already committed work belongs to its original turn even if
     // stop revoked the lease during the RPC. Preserve that evidence, never resend.
-    if ((result.status === 'queued' || result.status === 'replayed') && this.runtime.active === active) {
+    const resumedResearch = issue && result.status === 'resumed';
+    if ((result.status === 'queued' || result.status === 'replayed' || resumedResearch) && this.runtime.active === active) {
       // Explicit selection and literal references use their original authorization path. Their actual successful
       // receipt must also retire the matching presentation, so later human input cannot inherit an answered question.
-      const matching = bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
+      const matching = resumedResearch ? [] : bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
         && (context.kind === 'core' ? args.operation === 'answer' && context.questionId === args.questionToken : args.operation === 'append')).map(context => context.id);
       const replyContextId = matching.length === 1 ? matching[0] : undefined;
       const receipt = { status: result.status, commandId: result.commandId, workRef: result.workRef, receivedAt: result.receivedAt,

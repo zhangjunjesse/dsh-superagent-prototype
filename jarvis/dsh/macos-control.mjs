@@ -1,0 +1,953 @@
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
+import net from 'node:net';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+export const REPO_ROOT = resolve(SCRIPT_DIR, '../..');
+export const DEFAULT_HOME = join(REPO_ROOT, '.artifacts/jarvis-dsh/home');
+export const LAUNCH_LOCAL = join(SCRIPT_DIR, 'launch-local.mjs');
+export const LAUNCH_AGENT_LABEL = 'com.superjarvis.dsh';
+const START_TIMEOUT_MS = 25_000;
+const STALE_LOCK_MS = 60_000;
+const UNREADABLE_LOCK_GRACE_MS = 5_000;
+
+export class ControlError extends Error {
+  constructor(exitCode, code, message) {
+    super(message);
+    this.exitCode = exitCode;
+    this.code = code;
+  }
+}
+
+export function buildEnv(extra = {}, baseEnv = process.env, nodeExec = process.execPath) {
+  const pathEntries = [
+    dirname(nodeExec),
+    join(homedir(), '.local/bin'),
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+    ...(baseEnv.PATH ? baseEnv.PATH.split(':') : []),
+  ].filter(Boolean);
+  const deduped = [...new Set(pathEntries)];
+  return { ...baseEnv, ...extra, PATH: deduped.join(':') };
+}
+
+export function redactTokens(text) {
+  return String(text ?? '').replace(/([?&]token=)[A-Za-z0-9_-]+/g, '$1<REDACTED>').replace(/\btoken=[A-Za-z0-9_-]+/g, 'token=<REDACTED>');
+}
+
+export function validLaunchUrl(value, port = 4318) {
+  if (typeof value !== 'string') return false;
+  const escapedPort = String(port).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^http://127\\.0\\.0\\.1:${escapedPort}/\\?token=[A-Za-z0-9_-]{43}$`).test(value);
+}
+
+export async function latestLaunchUrl(homePath, port = 4318) {
+  const logPath = join(homePath, 'server.log');
+  if (!existsSync(logPath)) return undefined;
+  const file = await open(logPath, 'r');
+  try {
+    let position = (await file.stat()).size;
+    let remainder = '';
+    while (position > 0) {
+      const size = Math.min(position, 65_536);
+      const buffer = Buffer.alloc(size);
+      position -= size;
+      const { bytesRead } = await file.read(buffer, 0, size, position);
+      const lines = (buffer.subarray(0, bytesRead).toString('utf8') + remainder).split('\n');
+      remainder = position > 0 ? lines.shift() : '';
+      for (let index = lines.length - 1; index >= 0; index--) {
+        const match = /^dsh web: (\S+)\r?$/.exec(lines[index]);
+        if (match && validLaunchUrl(match[1], port)) return match[1];
+      }
+      if (remainder.length > 1024) remainder = '\0';
+    }
+    return undefined;
+  } finally {
+    await file.close();
+  }
+}
+
+export function readLaunchConfig(homePath) {
+  const resolved = resolve(homePath);
+  const launchFile = join(resolved, 'launch.json');
+  if (!existsSync(launchFile)) {
+    throw new ControlError(1, 'missing-config', `未找到配置文件：${launchFile}\n请先运行 node jarvis/dsh/setup-local.mjs 初始化。`);
+  }
+  let config;
+  try {
+    config = JSON.parse(readFileSync(launchFile, 'utf8'));
+  } catch {
+    throw new ControlError(1, 'invalid-config', `配置文件格式无效：${launchFile}`);
+  }
+  const port = Number(config?.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !config.profile || !config.dshPackage) {
+    throw new ControlError(1, 'invalid-config', `启动配置无效（port/profile/dshPackage）：${launchFile}`);
+  }
+  return { homePath: resolved, port, profile: config.profile, dshPackage: config.dshPackage };
+}
+
+export function defaultIsPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+export function defaultProbePort(port, host = '127.0.0.1') {
+  return new Promise(resolveProbe => {
+    const socket = net.connect({ host, port });
+    let settled = false;
+    const finish = inUse => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolveProbe(inUse);
+    };
+    socket.setTimeout(500);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function defaultReadConflictDetail(port) {
+  try {
+    return execFileSync('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function defaultReadPsCommand(pid) {
+  try {
+    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function readRuntimeRecord(homePath) {
+  const runtimeFile = join(homePath, 'runtime.json');
+  if (!existsSync(runtimeFile)) return undefined;
+  try {
+    const record = JSON.parse(readFileSync(runtimeFile, 'utf8'));
+    if (!Number.isSafeInteger(record?.pid) || record.pid <= 0) return undefined;
+    return record;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function inspectState(homePath, deps = {}) {
+  const config = readLaunchConfig(homePath);
+  const {
+    fetchImpl = globalThis.fetch,
+    isPidAlive = defaultIsPidAlive,
+    probePort = defaultProbePort,
+    readConflictDetail = defaultReadConflictDetail,
+  } = deps;
+  const origin = `http://127.0.0.1:${config.port}/`;
+  const jarvisUrl = `${origin}jarvis/`;
+  const runtime = readRuntimeRecord(config.homePath);
+  if (runtime && isPidAlive(runtime.pid)) {
+    let response;
+    try {
+      response = await fetchImpl(`${jarvisUrl}api/health`, {
+        redirect: 'error',
+        signal: AbortSignal.timeout(1500),
+      });
+      if (response.status === 200) {
+        const health = await response.json();
+        if (health?.ready === true && health.app === 'jarvis' && health.runtime === 'dsh' && health.pid === runtime.pid) {
+          return {
+            status: 'running',
+            pid: runtime.pid,
+            startedAt: runtime.startedAt,
+            port: config.port,
+            profile: config.profile,
+            homePath: config.homePath,
+            url: origin,
+            jarvisUrl,
+          };
+        }
+      }
+    } catch {
+      // Fall through to port occupancy probe when health is not yet ready or refused.
+    } finally {
+      await response?.body?.cancel?.().catch(() => {});
+    }
+  }
+  const occupied = await probePort(config.port);
+  if (occupied) {
+    return {
+      status: 'conflict',
+      port: config.port,
+      profile: config.profile,
+      homePath: config.homePath,
+      url: origin,
+      jarvisUrl,
+      runtimePid: runtime?.pid,
+      detail: readConflictDetail(config.port),
+    };
+  }
+  return {
+    status: 'stopped',
+    port: config.port,
+    profile: config.profile,
+    homePath: config.homePath,
+    url: origin,
+    jarvisUrl,
+    stalePid: runtime?.pid,
+  };
+}
+
+export async function verifyLaunchUrl(url, fetchImpl = globalThis.fetch) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(2500),
+    });
+    const cookie = response.headers.get('set-cookie') ?? '';
+    return response.status === 303 && /^dsh-auth-[A-Za-z0-9_-]+=/.test(cookie);
+  } catch {
+    return false;
+  } finally {
+    await response?.body?.cancel?.().catch(() => {});
+  }
+}
+
+export function acquireLock(homePath, deps = {}, retried = false) {
+  const {
+    isPidAlive = defaultIsPidAlive,
+    now = Date.now,
+    lockId = randomUUID(),
+    staleLockMs = STALE_LOCK_MS,
+  } = deps;
+  const lockPath = join(homePath, 'launcher.lock');
+  try {
+    const fd = openSync(lockPath, 'wx');
+    try {
+      writeFileSync(fd, JSON.stringify({ lockId, pid: process.pid, startedAt: new Date(now()).toISOString() }), 'utf8');
+    } finally {
+      closeSync(fd);
+    }
+    return () => {
+      try {
+        const current = JSON.parse(readFileSync(lockPath, 'utf8'));
+        if (current?.lockId === lockId) unlinkSync(lockPath);
+      } catch (error) {
+        if (error?.code !== 'ENOENT') {
+          try { unlinkSync(lockPath); } catch {}
+        }
+      }
+    };
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
+    let stale = false;
+    try {
+      const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
+      const age = now() - Date.parse(existing?.startedAt ?? '');
+      const pidDead = Number.isInteger(existing?.pid) && !isPidAlive(existing.pid);
+      if (pidDead || !Number.isFinite(age) || age > staleLockMs) stale = true;
+    } catch {
+      try {
+        const stat = lstatSync(lockPath);
+        if (now() - stat.mtimeMs > UNREADABLE_LOCK_GRACE_MS) stale = true;
+      } catch {
+        stale = true;
+      }
+    }
+    if (stale && !retried) {
+      try { unlinkSync(lockPath); } catch {}
+      return acquireLock(homePath, deps, true);
+    }
+    return undefined;
+  }
+}
+
+function assertNodeVersion() {
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 22 || (major === 22 && minor < 19)) {
+    throw new ControlError(1, 'node-version', `需要 Node.js 22.19+，当前版本为 ${process.versions.node}`);
+  }
+}
+
+function isLockHeld(homePath, { isPidAlive = defaultIsPidAlive, now = Date.now, staleLockMs = STALE_LOCK_MS } = {}) {
+  const lockPath = join(homePath, 'launcher.lock');
+  if (!existsSync(lockPath)) return false;
+  try {
+    const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const age = now() - Date.parse(existing?.startedAt ?? '');
+    const pidAlive = Number.isInteger(existing?.pid) && isPidAlive(existing.pid);
+    return pidAlive && Number.isFinite(age) && age <= staleLockMs;
+  } catch {
+    try {
+      return now() - lstatSync(lockPath).mtimeMs <= UNREADABLE_LOCK_GRACE_MS;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function startService(homePath, deps = {}) {
+  assertNodeVersion();
+  const resolvedHome = readLaunchConfig(homePath).homePath;
+  const {
+    fetchImpl = globalThis.fetch,
+    isPidAlive = defaultIsPidAlive,
+    probePort = defaultProbePort,
+    spawnImpl = spawn,
+    timeoutMs = START_TIMEOUT_MS,
+  } = deps;
+
+  const initial = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+  if (initial.status === 'running') {
+    const loginUrl = await latestLaunchUrl(resolvedHome, initial.port);
+    if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
+      return {
+        status: 'already-running',
+        pid: initial.pid,
+        port: initial.port,
+        url: initial.url,
+        jarvisUrl: initial.jarvisUrl,
+        loginUrl,
+      };
+    }
+    throw new ControlError(1, 'launch-unavailable', '服务正在运行，但无法校验登录认证入口，请检查 server.log 后重试。');
+  }
+  if (initial.status === 'conflict' && !isLockHeld(resolvedHome, { isPidAlive })) {
+    throw new ControlError(2, 'port-conflict', `${initial.port} 端口已被其他程序占用，请释放端口后重试。${initial.detail ? `\n${initial.detail}` : ''}`);
+  }
+
+  const deadline = Date.now() + timeoutMs;
+  let releaseLock;
+  while (!releaseLock) {
+    releaseLock = acquireLock(resolvedHome, { isPidAlive });
+    if (releaseLock) break;
+    const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+    if (state.status === 'running') {
+      const loginUrl = await latestLaunchUrl(resolvedHome, state.port);
+      if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
+        return {
+          status: 'already-running',
+          pid: state.pid,
+          port: state.port,
+          url: state.url,
+          jarvisUrl: state.jarvisUrl,
+          loginUrl,
+        };
+      }
+    }
+    if (state.status === 'conflict' && !isLockHeld(resolvedHome, { isPidAlive })) {
+      throw new ControlError(2, 'port-conflict', `${state.port} 端口已被其他程序占用。`);
+    }
+    if (Date.now() >= deadline) {
+      throw new ControlError(3, 'start-timeout', '等待另一启动流程超时，请稍后检查服务状态。');
+    }
+    await delay(150);
+  }
+
+  try {
+    const again = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+    if (again.status === 'running') {
+      const loginUrl = await latestLaunchUrl(resolvedHome, again.port);
+      if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
+        return {
+          status: 'already-running',
+          pid: again.pid,
+          port: again.port,
+          url: again.url,
+          jarvisUrl: again.jarvisUrl,
+          loginUrl,
+        };
+      }
+    }
+    if (again.status === 'conflict') {
+      throw new ControlError(2, 'port-conflict', `${again.port} 端口已被其他程序占用。${again.detail ? `\n${again.detail}` : ''}`);
+    }
+
+    const logFd = openSync(join(resolvedHome, 'server.log'), 'a');
+    const errFd = openSync(join(resolvedHome, 'server.err.log'), 'a');
+    let child;
+    let exited = false;
+    let exitCode = null;
+    try {
+      child = spawnImpl(process.execPath, [LAUNCH_LOCAL, resolvedHome], {
+        cwd: REPO_ROOT,
+        env: buildEnv(),
+        detached: true,
+        stdio: ['ignore', logFd, errFd],
+      });
+      child.once('exit', code => {
+        exited = true;
+        exitCode = code ?? 1;
+      });
+      child.unref();
+    } finally {
+      closeSync(logFd);
+      closeSync(errFd);
+    }
+
+    while (Date.now() < deadline) {
+      if (exited) {
+        const postExit = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+        if (postExit.status === 'conflict') {
+          throw new ControlError(2, 'port-conflict', `${postExit.port} 端口已被其他程序占用。${postExit.detail ? `\n${postExit.detail}` : ''}`);
+        }
+        throw new ControlError(1, 'start-failed', `SuperJarvis 启动后意外退出（退出码 ${exitCode}），请查看 ${join(resolvedHome, 'server.err.log')}。`);
+      }
+      const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+      if (state.status === 'running' && state.pid === child.pid) {
+        const loginUrl = await latestLaunchUrl(resolvedHome, state.port);
+        if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
+          return {
+            status: 'started',
+            pid: state.pid,
+            port: state.port,
+            url: state.url,
+            jarvisUrl: state.jarvisUrl,
+            loginUrl,
+          };
+        }
+      }
+      await delay(200);
+    }
+    throw new ControlError(3, 'start-timeout', `SuperJarvis 仍在启动中（PID ${child.pid}），请稍后查看 ${join(resolvedHome, 'server.log')}。`);
+  } finally {
+    releaseLock();
+  }
+}
+
+function isVerifiedJarvisProcess(state, runtime, readPsCommand) {
+  if (state.status === 'running') return state.pid;
+  if (!runtime || !Number.isInteger(runtime.pid)) return undefined;
+  const cmd = readPsCommand(runtime.pid);
+  if (cmd.includes('launch-local.mjs') && cmd.includes(state.homePath)) return runtime.pid;
+  if (cmd.includes('launch-local.mjs') && cmd.includes('@deepseek-ai/dsh')) return runtime.pid;
+  return undefined;
+}
+
+export async function stopService(homePath, deps = {}) {
+  const resolvedHome = readLaunchConfig(homePath).homePath;
+  const {
+    fetchImpl = globalThis.fetch,
+    isPidAlive = defaultIsPidAlive,
+    probePort = defaultProbePort,
+    readPsCommand = defaultReadPsCommand,
+    killPid = (pid, signal) => process.kill(pid, signal),
+    graceMs = 5000,
+  } = deps;
+
+  const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+  const runtime = readRuntimeRecord(resolvedHome);
+  const runtimeFile = join(resolvedHome, 'runtime.json');
+
+  if (state.status === 'stopped') {
+    if (runtime && !isPidAlive(runtime.pid)) {
+      try { unlinkSync(runtimeFile); } catch {}
+    }
+    return { status: 'already-stopped', port: state.port, homePath: resolvedHome };
+  }
+
+  const targetPid = isVerifiedJarvisProcess(state, runtime, readPsCommand);
+  if (!targetPid) {
+    throw new ControlError(2, 'port-conflict', `${state.port} 端口被非 SuperJarvis 进程占用，已拒绝停止外部进程。${state.detail ? `\n${state.detail}` : ''}`);
+  }
+
+  try {
+    killPid(targetPid, 'SIGTERM');
+  } catch (error) {
+    if (error?.code !== 'ESRCH') throw error;
+  }
+
+  const stopDeadline = Date.now() + graceMs;
+  while (isPidAlive(targetPid) && Date.now() < stopDeadline) {
+    await delay(100);
+  }
+  if (isPidAlive(targetPid)) {
+    try {
+      killPid(targetPid, 'SIGKILL');
+    } catch (error) {
+      if (error?.code !== 'ESRCH') throw error;
+    }
+    const killDeadline = Date.now() + 1000;
+    while (isPidAlive(targetPid) && Date.now() < killDeadline) {
+      await delay(50);
+    }
+  }
+
+  const latestRuntime = readRuntimeRecord(resolvedHome);
+  if (latestRuntime?.pid === targetPid) {
+    try { unlinkSync(runtimeFile); } catch {}
+  }
+
+  return { status: 'stopped', pid: targetPid, port: state.port, homePath: resolvedHome };
+}
+
+function escapeAppleScriptString(value) {
+  return String(value).replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('\n', '\\n');
+}
+
+function notifyMac(title, message) {
+  if (process.platform !== 'darwin') return;
+  try {
+    const script = `display notification "${escapeAppleScriptString(message)}" with title "${escapeAppleScriptString(title)}"`;
+    const child = spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch {}
+}
+
+function alertMacWithLogOption(title, message, homePath) {
+  if (process.platform !== 'darwin') return;
+  try {
+    const safeMsg = redactTokens(message);
+    const script = `display dialog "${escapeAppleScriptString(safeMsg)}" with title "${escapeAppleScriptString(title)}" buttons {"查看日志", "确定"} default button "确定" with icon caution`;
+    const out = execFileSync('osascript', ['-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    if (out.includes('button returned:查看日志')) {
+      spawn('open', [homePath], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch {}
+}
+
+function openBrowserUrl(loginUrl, { appMode = false } = {}) {
+  const chromeBin = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const [cmd, args] = appMode && existsSync(chromeBin)
+    ? [chromeBin, [`--app=${loginUrl}`]]
+    : ['open', [loginUrl]];
+  return new Promise((resolveOpen, rejectOpen) => {
+    const child = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    child.once('error', error => rejectOpen(error));
+    child.once('spawn', () => {
+      child.unref();
+      resolveOpen();
+    });
+  });
+}
+
+export function buildOpenTargetUrl(loginUrl, { dshMode = false } = {}) {
+  if (!loginUrl || dshMode) return loginUrl;
+  return loginUrl.includes('#') ? loginUrl : `${loginUrl}#jarvis-fullscreen`;
+}
+
+export async function openService(homePath, options = {}, deps = {}) {
+  const {
+    gui = false,
+    appMode = false,
+    dshMode = false,
+    noBrowser = process.env.SUPERJARVIS_NO_BROWSER === '1',
+  } = options;
+  const { openBrowser = openBrowserUrl, ...serviceDeps } = deps;
+  const resolvedHome = readLaunchConfig(homePath).homePath;
+  try {
+    const preState = await inspectState(resolvedHome, serviceDeps);
+    if (preState.status === 'stopped' && gui && !noBrowser) {
+      notifyMac('SuperJarvis', '正在启动后台服务，就绪后自动打开…');
+    }
+    const result = await startService(resolvedHome, serviceDeps);
+    if (!noBrowser) {
+      await openBrowser(buildOpenTargetUrl(result.loginUrl, { dshMode }), { appMode });
+    }
+    return result;
+  } catch (error) {
+    if (gui && !noBrowser) {
+      alertMacWithLogOption('SuperJarvis 启动失败', error instanceof Error ? error.message : String(error), resolvedHome);
+    }
+    throw error;
+  }
+}
+
+function escapeXml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+export function launchAgentPlistPath() {
+  return join(homedir(), 'Library/LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
+}
+
+export function renderLaunchAgentPlist(homePath, nodeExec = process.execPath) {
+  const resolvedHome = resolve(homePath);
+  const envPath = buildEnv({}, process.env, nodeExec).PATH;
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapeXml(LAUNCH_AGENT_LABEL)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapeXml(nodeExec)}</string>
+    <string>${escapeXml(LAUNCH_LOCAL)}</string>
+    <string>${escapeXml(resolvedHome)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${escapeXml(REPO_ROOT)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${escapeXml(envPath)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>${escapeXml(join(resolvedHome, 'server.log'))}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapeXml(join(resolvedHome, 'server.err.log'))}</string>
+</dict>
+</plist>
+`;
+}
+
+function guiDomain() {
+  return `gui/${process.getuid()}`;
+}
+
+export function autostartStatus() {
+  if (process.platform !== 'darwin') {
+    throw new ControlError(1, 'unsupported-platform', '登录自启仅支持 macOS。');
+  }
+  const plistPath = launchAgentPlistPath();
+  const installed = existsSync(plistPath);
+  const loaded = spawnSync('launchctl', ['print', `${guiDomain()}/${LAUNCH_AGENT_LABEL}`], { stdio: 'ignore' }).status === 0;
+  return { enabled: installed, loaded, plistPath, label: LAUNCH_AGENT_LABEL };
+}
+
+export function setAutostart(homePath, enabled) {
+  if (process.platform !== 'darwin') {
+    throw new ControlError(1, 'unsupported-platform', '登录自启仅支持 macOS。');
+  }
+  const resolvedHome = readLaunchConfig(homePath).homePath;
+  const plistPath = launchAgentPlistPath();
+  const domain = guiDomain();
+  if (!enabled) {
+    spawnSync('launchctl', ['bootout', `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: 'ignore' });
+    if (existsSync(plistPath)) unlinkSync(plistPath);
+    return { enabled: false, loaded: false, plistPath, label: LAUNCH_AGENT_LABEL };
+  }
+  mkdirSync(dirname(plistPath), { recursive: true });
+  const temp = `${plistPath}.${randomUUID()}.tmp`;
+  writeFileSync(temp, renderLaunchAgentPlist(resolvedHome), 'utf8');
+  renameSync(temp, plistPath);
+  spawnSync('launchctl', ['bootout', `${domain}/${LAUNCH_AGENT_LABEL}`], { stdio: 'ignore' });
+  const res = spawnSync('launchctl', ['bootstrap', domain, plistPath], { encoding: 'utf8' });
+  if (res.status !== 0) {
+    throw new ControlError(1, 'launchctl-failed', `注册登录自启失败：${res.stderr || res.stdout || res.status}`);
+  }
+  return { enabled: true, loaded: true, plistPath, label: LAUNCH_AGENT_LABEL };
+}
+
+export async function readRedactedLogs(homePath, lines = 40) {
+  const resolvedHome = readLaunchConfig(homePath).homePath;
+  const tail = async name => {
+    const file = join(resolvedHome, name);
+    if (!existsSync(file)) return '';
+    const text = await readFile(file, 'utf8');
+    return redactTokens(text.split(/\r?\n/).slice(-lines).join('\n').trim());
+  };
+  return {
+    homePath: resolvedHome,
+    serverLog: await tail('server.log'),
+    serverErrLog: await tail('server.err.log'),
+  };
+}
+
+async function runMenu(homePath) {
+  if (process.platform !== 'darwin') {
+    throw new ControlError(1, 'unsupported-platform', '交互菜单仅支持 macOS。');
+  }
+  const state = await inspectState(homePath);
+  const auto = autostartStatus();
+  const toggleAuto = auto.enabled ? '关闭登录自启' : '开启登录自启';
+  const toggleRun = state.status === 'running' ? '停止服务' : '启动服务';
+  const items = ['打开 SuperJarvis', '重启服务', toggleRun, '查看状态', '打开日志目录', toggleAuto];
+  const listLiteral = items.map(item => `"${escapeAppleScriptString(item)}"`).join(', ');
+  const summary = state.status === 'running'
+    ? `运行中（PID ${state.pid}，端口 ${state.port}）`
+    : state.status === 'conflict'
+      ? `端口 ${state.port} 冲突`
+      : `已停止（端口 ${state.port}）`;
+  const script = `choose from list {${listLiteral}} with title "SuperJarvis 管理" with prompt "当前状态：${escapeAppleScriptString(summary)}" default items {"打开 SuperJarvis"}`;
+  const chosen = execFileSync('osascript', ['-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  if (!chosen || chosen === 'false') return 0;
+
+  if (chosen === '打开 SuperJarvis') {
+    await openService(homePath, { gui: true });
+    return 0;
+  }
+  if (chosen === '启动服务') {
+    await startService(homePath);
+    notifyMac('SuperJarvis', '后台服务已启动。');
+    return 0;
+  }
+  if (chosen === '停止服务') {
+    await stopService(homePath);
+    notifyMac('SuperJarvis', '后台服务已停止。');
+    return 0;
+  }
+  if (chosen === '重启服务') {
+    notifyMac('SuperJarvis', '正在重启后台服务…');
+    await stopService(homePath);
+    const started = await startService(homePath);
+    await openBrowserUrl(buildOpenTargetUrl(started.loginUrl));
+    return 0;
+  }
+  if (chosen === '查看状态') {
+    const info = [
+      `状态：${summary}`,
+      `工作区配置：${state.homePath}`,
+      `登录自启：${auto.enabled ? '已开启' : '未开启'}`,
+      `入口地址：${state.url}`,
+    ].join('\n');
+    const dialog = `display dialog "${escapeAppleScriptString(info)}" with title "SuperJarvis 状态" buttons {"确定"} default button "确定"`;
+    execFileSync('osascript', ['-e', dialog], { stdio: 'ignore' });
+    return 0;
+  }
+  if (chosen === '打开日志目录') {
+    spawn('open', [state.homePath], { detached: true, stdio: 'ignore' }).unref();
+    return 0;
+  }
+  if (chosen === toggleAuto) {
+    const next = setAutostart(homePath, !auto.enabled);
+    notifyMac('SuperJarvis', next.enabled ? '已开启登录自启。' : '已关闭登录自启。');
+    return 0;
+  }
+  return 0;
+}
+
+function parseArgs(argv) {
+  const flags = {
+    home: process.env.SUPERJARVIS_HOME || DEFAULT_HOME,
+    gui: false,
+    appMode: false,
+    dshMode: false,
+    noBrowser: process.env.SUPERJARVIS_NO_BROWSER === '1',
+    json: false,
+    printUrl: false,
+    lines: 40,
+  };
+  const positionals = [];
+  for (let index = 0; index < argv.length; index++) {
+    const arg = argv[index];
+    if (arg === '--home') {
+      if (index + 1 >= argv.length) throw new ControlError(1, 'bad-args', '缺少 --home 参数值。');
+      flags.home = argv[++index];
+    } else if (arg === '--lines') {
+      const value = Number(argv[++index]);
+      if (!Number.isInteger(value) || value < 1) throw new ControlError(1, 'bad-args', '--lines 必须为正整数。');
+      flags.lines = value;
+    } else if (arg === '--gui') {
+      flags.gui = true;
+    } else if (arg === '--app') {
+      flags.appMode = true;
+    } else if (arg === '--dsh') {
+      flags.dshMode = true;
+    } else if (arg === '--no-browser') {
+      flags.noBrowser = true;
+    } else if (arg === '--json') {
+      flags.json = true;
+    } else if (arg === '--print-url') {
+      flags.printUrl = true;
+    } else if (arg === '-h' || arg === '--help') {
+      flags.help = true;
+    } else if (arg.startsWith('-')) {
+      throw new ControlError(1, 'bad-args', `未知参数：${arg}`);
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { command: positionals[0] || 'open', subcommand: positionals[1], flags };
+}
+
+function printUsage() {
+  console.log(`用法: superjarvis <command> [options]
+
+命令:
+  open                 确保后台运行并在浏览器打开全屏贾维斯入口（默认）
+  start                仅在后台启动或复用当前实例
+  stop                 安全停止当前 SuperJarvis 后台实例
+  restart              停止后重新启动后台实例
+  status               查看服务与登录自启状态
+  logs                 查看脱敏后的近期运行日志
+  autostart <on|off|status>  管理 macOS 登录自启（LaunchAgent）
+  menu                 打开 macOS 快捷操作菜单
+  run                  在前台运行服务（供调试或 start.sh --foreground 使用）
+
+选项:
+  --home <path>        指定 DSH_HOME 目录（默认 .artifacts/jarvis-dsh/home）
+  --app                使用 Chrome App 独立窗口模式打开（可用时）
+  --dsh                打开 DSH Web 原生主界面（默认打开全屏 /jarvis/）
+  --no-browser         只完成启动校验，不打开浏览器
+  --json               以 JSON 输出状态（不含认证 token）
+  --lines <n>          logs 命令输出的末尾行数（默认 40）`);
+}
+
+function sanitizePublicResult(result) {
+  const { loginUrl: _omitted, ...safe } = result;
+  return safe;
+}
+
+export async function runCli(argv = process.argv.slice(2)) {
+  const { command, subcommand, flags } = parseArgs(argv);
+  if (flags.help || command === 'help') {
+    printUsage();
+    return 0;
+  }
+
+  if (command === 'open') {
+    const result = await openService(flags.home, {
+      gui: flags.gui,
+      appMode: flags.appMode,
+      dshMode: flags.dshMode,
+      noBrowser: flags.noBrowser,
+    });
+    if (flags.json) console.log(JSON.stringify(sanitizePublicResult(result), null, 2));
+    else if (!flags.gui) console.log(`SuperJarvis 就绪（PID ${result.pid}），入口：${flags.dshMode ? result.url : result.jarvisUrl}`);
+    return 0;
+  }
+
+  if (command === 'start') {
+    const result = await startService(flags.home);
+    if (flags.printUrl) console.log(result.loginUrl);
+    else if (flags.json) console.log(JSON.stringify(sanitizePublicResult(result), null, 2));
+    else console.log(`SuperJarvis ${result.status === 'already-running' ? '已在运行' : '已启动'}（PID ${result.pid}），端口 ${result.port}`);
+    return 0;
+  }
+
+  if (command === 'stop') {
+    const result = await stopService(flags.home);
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else if (result.status === 'already-stopped') console.log(`SuperJarvis 已处于停止状态（端口 ${result.port}）`);
+    else console.log(`已停止 SuperJarvis（PID ${result.pid}）`);
+    return 0;
+  }
+
+  if (command === 'restart') {
+    await stopService(flags.home);
+    const result = await startService(flags.home);
+    if (flags.json) console.log(JSON.stringify(sanitizePublicResult(result), null, 2));
+    else console.log(`SuperJarvis 已重启（PID ${result.pid}），端口 ${result.port}`);
+    return 0;
+  }
+
+  if (command === 'status') {
+    const state = await inspectState(flags.home);
+    const auto = process.platform === 'darwin' ? autostartStatus() : { enabled: false, loaded: false };
+    const payload = { ...state, autostart: auto };
+    if (flags.json) console.log(JSON.stringify(payload, null, 2));
+    else {
+      const label = state.status === 'running' ? `运行中（PID ${state.pid}）` : state.status === 'conflict' ? '端口冲突' : '已停止';
+      console.log(`状态：${label}`);
+      console.log(`端口：${state.port}（${state.url}）`);
+      console.log(`配置：${state.homePath}`);
+      console.log(`登录自启：${auto.enabled ? '已开启' : '未开启'}${auto.loaded ? '（已加载）' : ''}`);
+      if (state.detail) console.log(`占用详情：\n${state.detail}`);
+    }
+    return state.status === 'conflict' ? 2 : 0;
+  }
+
+  if (command === 'logs') {
+    const logs = await readRedactedLogs(flags.home, flags.lines);
+    console.log(`=== server.log (${logs.homePath}) ===`);
+    console.log(logs.serverLog || '(空)');
+    console.log('=== server.err.log ===');
+    console.log(logs.serverErrLog || '(空)');
+    return 0;
+  }
+
+  if (command === 'autostart') {
+    if (subcommand === 'on') {
+      const status = setAutostart(flags.home, true);
+      if (flags.json) console.log(JSON.stringify(status, null, 2));
+      else console.log(`已开启登录自启：${status.plistPath}`);
+      return 0;
+    }
+    if (subcommand === 'off') {
+      const status = setAutostart(flags.home, false);
+      if (flags.json) console.log(JSON.stringify(status, null, 2));
+      else console.log('已关闭登录自启。');
+      return 0;
+    }
+    if (!subcommand || subcommand === 'status') {
+      const status = autostartStatus();
+      if (flags.json) console.log(JSON.stringify(status, null, 2));
+      else console.log(`登录自启：${status.enabled ? '已开启' : '未开启'}${status.loaded ? '（已加载）' : ''}（${status.plistPath}）`);
+      return 0;
+    }
+    throw new ControlError(1, 'bad-args', `未知 autostart 子命令：${subcommand}`);
+  }
+
+  if (command === 'menu') {
+    return runMenu(flags.home);
+  }
+
+  if (command === 'run') {
+    assertNodeVersion();
+    const state = await inspectState(flags.home);
+    if (state.status === 'running') {
+      console.log(`SuperJarvis 已在运行（PID ${state.pid}），端口 ${state.port}`);
+      return 0;
+    }
+    if (state.status === 'conflict') {
+      throw new ControlError(2, 'port-conflict', `${state.port} 端口已被其他程序占用。`);
+    }
+    const child = spawnSync(process.execPath, [LAUNCH_LOCAL, state.homePath], {
+      cwd: REPO_ROOT,
+      env: buildEnv(),
+      stdio: 'inherit',
+    });
+    return child.status ?? 1;
+  }
+
+  throw new ControlError(1, 'bad-args', `未知命令：${command}（使用 --help 查看帮助）`);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    process.exitCode = await runCli(process.argv.slice(2));
+  } catch (error) {
+    if (error instanceof ControlError) {
+      console.error(redactTokens(error.message));
+      process.exitCode = error.exitCode;
+    } else {
+      console.error(redactTokens(error instanceof Error ? error.message : String(error)));
+      process.exitCode = 1;
+    }
+  }
+}

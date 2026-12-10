@@ -26,6 +26,12 @@ it('starts an unconfigured repository with a neutral Token form and preserves re
   server.settings.sources.github = { ...source(), enabled: false, config: { repository: '', cli: '' } }
   server.setup = { ...server.setup, problem: problemOf('repositoryUnset'), accounts: null }
   await open()
+  expect(card().textContent).toContain(zh.sourceStatusDisabled)
+  expect(card().textContent).toContain(zh.sourceDisabledHint)
+  expect(card().querySelector('.dt-github-connect-form')).toBeNull()
+  expect(card().querySelector('.dt-github-receiving-options')).toBeNull()
+  expect(find(zh.githubReceivingEnable).getAttribute('aria-checked')).toBe('false')
+  await click(zh.githubReceivingEnable)
   expect(card().textContent).toContain(zh.githubConnectionIntro)
   expect(card().querySelector('.dt-github-status')?.getAttribute('data-state')).toBe('idle')
   expect(card().querySelector('.dt-error')).toBeNull()
@@ -34,9 +40,9 @@ it('starts an unconfigured repository with a neutral Token form and preserves re
   expect(field<HTMLInputElement>(zh.githubConnectionTokenLabel).type).toBe('password')
   expect(card().querySelector('a')?.getAttribute('href')).toBe('https://github.com/settings/tokens/new?scopes=repo&description=Superagent')
   expect(card().querySelector('a')?.textContent).toBe(zh.githubConnectionCreateToken)
-  expect(find(zh.githubReceivingEnable).getAttribute('aria-checked')).toBe('false')
+  expect(find(zh.githubReceivingEnable).getAttribute('aria-checked')).toBe('true')
   expect([...receive().querySelectorAll('[role="switch"]')].map(item => item.getAttribute('aria-checked')))
-    .toEqual(['false', 'false', 'false', 'false', 'false'])
+    .toEqual(['false', 'false', 'false', 'false'])
   expect(card().textContent).not.toMatch(/OAuth|浏览器登录|Demo|演示/)
 })
 
@@ -219,5 +225,24 @@ it('reports a connection API failure with a retry, while leaving receiving prefe
   expect(find(zh.githubConnectionRetry).matches(':disabled')).toBe(false)
   expect(find(zh.githubConnectionConnect, '.dt-github-connect-actions button').matches(':disabled')).toBe(true)
   expect(find(zh.githubReceivingEnable).matches(':disabled')).toBe(false)
-  expect(all('.dt-github-receiving [role="switch"]')).toHaveLength(5)
+  expect(all('.dt-github-receiving [role="switch"]')).toHaveLength(4)
+  expect(card().querySelectorAll('[role="switch"]')).toHaveLength(5)
+})
+
+it('formats foreign Windows CLI setup errors clearly without redundant pending readiness', async () => {
+  const output = 'D:\\work\\state\\gh.ps1 is a Windows path and is not an executable file on this system'
+  server.settings.sources.github = { ...source(), enabled: true, config: { repository: 'acme/widgets', cli: 'D:\\work\\state\\gh.ps1' } }
+  server.setup = { ...server.setup, problem: problemOf('agentCliMissing', { output }), accounts: null }
+  server.githubConnection = connection({ cli: '/usr/bin/gh' })
+  await open()
+  const status = card().querySelector('.dt-github-status')!
+  expect(status.getAttribute('data-state')).toBe('error')
+  expect(status.querySelector('.dt-github-readiness')).toBeNull()
+  expect(status.textContent).not.toContain(zh.githubConnectionDeploymentPending)
+  const setupBox = status.querySelector('.dt-github-setup')!
+  expect(setupBox.textContent).toContain('部署检查未通过：找不到智能体的 GitHub CLI。')
+  expect(setupBox.querySelector('.dt-detail')?.textContent).toBe(output)
+  expect(setupBox.textContent).toContain(zh.githubConnectionForeignCliHint.replace('{cli}', '/usr/bin/gh'))
+  await click(find(zh.githubConnectionAdvanced, '[data-disclosure-row]'))
+  expect(field<HTMLInputElement>(zh.githubConnectionCliLabel).placeholder).toBe('/usr/bin/gh')
 })

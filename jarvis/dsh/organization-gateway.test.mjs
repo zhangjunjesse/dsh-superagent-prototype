@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -290,7 +291,8 @@ test('real child Gateway executes in the configured root engine and imports its 
   const deadline = Date.now() + 6000; let result;
   do {
     await f.bridge.sync(); result = await f.bridge.query({ operation: 'get', workRef: first.workRef });
-    if (result.status === 'completed') break;
+    if (result.status === 'completed' && f.bridge.feedbackLedger.eventPage(origin().conversationId).items
+      .some(event => event.workRef === first.workRef && event.kind === 'result')) break;
     await delay(25);
   } while (Date.now() < deadline);
   if (result.status !== 'completed') console.error('Root fixture projection:', JSON.stringify(result), 'state:', JSON.stringify(await manager.state('root')), 'errors:', controlled.errors);
@@ -395,7 +397,12 @@ test('real parent and child processes return verified child deliverables without
   assert.equal(executions.some(input => input.instanceId === 'root' && input.role === 'worker'), false);
   const artifact = projection.artifacts[0];
   assert.equal(artifact.instanceId, 'studio'); assert.equal(artifact.ticketId, child.tickets[0].id);
-  assert.equal(artifact.url, `/jarvis/api/system/studio/artifacts/${encodeURIComponent(child.tickets[0].id)}/child.html`);
+  const bytes = Buffer.from('<h1>Actual child output</h1>');
+  const version = { path: 'child.html', sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
+  const bundle = createHash('sha256').update(JSON.stringify([version])).digest('hex');
+  assert.equal(artifact.assignmentId, child.tickets[0].assignments.at(-1).id);
+  assert.deepEqual(artifact.version, { ...version, bundle });
+  assert.equal(artifact.url, `/jarvis/api/system/studio/artifacts/${encodeURIComponent(child.tickets[0].id)}/@version/${encodeURIComponent(artifact.assignmentId)}/${bundle}/child.html`);
   assert.equal(artifact.downloadUrl, `${artifact.url}?download=1`);
   assert.equal(readFileSync(join(paths.get('studio'), 'child.html'), 'utf8'), '<h1>Actual child output</h1>');
   assert.deepEqual(gateway.artifactsFor(submission.workRef), projection.artifacts);

@@ -52,9 +52,8 @@ it('keeps Worker tools, installed skills and executor drafts across sources, ful
   await click(capability('review-code'))
   expect(controller!.isDirty()).toBe(true)
   await act(async () => controller!.update({ group: 'resources' })); await settle()
-  expect(document.querySelector('.dt-worker-capabilities')?.closest('[hidden]')).toBeTruthy()
+  expect(document.querySelector('#dt-source-github')?.closest('[hidden]')).toBeNull()
   expect(controller!.isDirty()).toBe(true)
-  await click(zh.resourcesTaskSources)
   await group('source'); await group('prompts'); await click(tab(zh.promptViewFull))
   expect(controller!.isDirty()).toBe(true)
   await group('execution')
@@ -85,10 +84,8 @@ it('shows the newly applied read permission each time the user returns from Work
   expect(badge()).toContain(zh.parentRepositoryReadDenied)
   await click(zh.parentRepositoryOpenTools)
   for (const expected of [zh.parentRepositoryReadAllowed, zh.parentRepositoryReadDenied]) {
-    await act(async () => controller!.update({ group: 'execution' })); await settle()
     await click(capability('读取文件'))
     await saveWithin('.dt-worker-capabilities')
-    await act(async () => controller!.update({ group: 'resources' })); await settle()
     expect(badge()).toContain(expected)
   }
 })

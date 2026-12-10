@@ -12,6 +12,7 @@ export class NativeTransport {
     this.wire = new NativeWire(peer, 'native.owner', 'native.host', (method, input, signal) => this.callback(method, input, signal));
     const call = (method, input, signal) => this.wire.call(method, input, signal);
     this.sessions = {
+      assertResearchDraftAccess: (sessionId, assignmentId, signal) => call('assertResearchDraftAccess', { sessionId, assignmentId }, signal),
       install: callbacks => {
         if (this.managementOnly || this.callbacks) throw new Error('Native Session callbacks cannot be installed');
         this.callbacks = callbacks;
@@ -157,8 +158,8 @@ export class NativeTransport {
     }
     if (method === 'revokeDelivery') return this.revokeDelivery(input);
     if (method === 'policy') return Promise.resolve(this.callbacks.policy(input.sessionId, input.bind)).then(policy => ({ ...policy, environment: encodeEnvironment(policy.environment) }));
-    if (method === 'authorize') return this.callbacks.authorize(input.sessionId, input.operation, input.toolName);
-    if (method === 'tool') return this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId);
+    if (method === 'authorize') return this.callbacks.authorize(input.sessionId, input.operation, input.toolName, input.fileInvocation);
+    if (method === 'tool') return this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId, input.nativeFileAccess === true);
     if (method === 'sourceContext') {
       if (!this.callbacks.sourceContext) throw new Error('Source image context is unavailable');
       const context = this.callbacks.sourceContext(input.sessionId, input.triggerId);

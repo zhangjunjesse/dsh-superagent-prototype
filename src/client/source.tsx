@@ -1,10 +1,10 @@
 /** Source status view (health, filtered Triggers, dropped replies) and Source settings cards. */
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from 'react'
 import type { FieldSpec } from '../sources/kind.ts'
 import { usePoll, type DroppedReply, type SourceStatusRow, type SourceView } from './api.ts'
-import { DisclosureRow, Dot, Icon, InfoTip, Switch, Tag } from './controls.tsx'
+import { DisclosureRow, Dot, Icon, InfoTip, StateDot, Switch, Tag, type DotState } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
-import { GithubSourceCard } from './github-connection.tsx'
+import { GithubSourceCard, receivingConfig } from './github-connection.tsx'
 import { sourceMark } from './marks.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
@@ -31,6 +31,7 @@ function SourceCard({ source }: { source: SourceView }) {
     labels={source.labels}
     refreshLabels={refreshLabels} fact={spec.type === 'fact' || !changed(spec.key) ? source.facts[spec.key] : undefined}
     onChange={next => draft.edit({ ...value, config: { ...value.config, [spec.key]: next } })} />
+  const primary = source.fields.filter(spec => !spec.advanced)
   const advanced = source.fields.filter(spec => spec.advanced)
   return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
     <Fields disabled={draft.busy}>
@@ -38,39 +39,115 @@ function SourceCard({ source }: { source: SourceView }) {
         <div className="dt-row-main">
           <div className="dt-row-title">
             <span className="dt-card-title">{localized(t, source.title)}</span>{description && <InfoTip text={description} />}
-            {!source.installed && <Tag tone="warning">{t('sourceNotInstalled')}</Tag>}
+            {!source.installed ? <Tag tone="warning">{t('sourceNotInstalled')}</Tag>
+              : <Tag tone={value.enabled ? 'success' : 'quiet'}>{t(value.enabled ? 'sourceStatusEnabled' : 'sourceStatusDisabled')}</Tag>}
           </div>
         </div>
         {source.installed && <Switch checked={value.enabled} onChange={enabled => draft.edit({ ...value, enabled })}
           label={t('sourceEnable', { name: localized(t, source.title) })} />}
       </div>
-      {problem && <div className="dt-row-buttons">
-        <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
-      </div>}
-      {!source.installed && <Hint>{t('sourceNotInstalledHint')}</Hint>}
-      {source.installed && source.fields.filter(spec => !spec.advanced).map(field)}
-      {source.installed && advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
-        onToggle={() => setAdvancedOpen(!advancedOpen)}>
-        <div className="dt-disclosure-body">{advanced.map(field)}</div>
-      </DisclosureRow>}
+      {!source.installed ? <Hint>{t('sourceNotInstalledHint')}</Hint>
+        : !value.enabled ? <Hint>{t('sourceDisabledHint')}</Hint>
+        : <>
+          {problem && <div className="dt-row-buttons dt-setup-alert">
+            <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
+          </div>}
+          {source.fields.length === 0 ? <Hint>{description || t('sourceNoFieldsHint')}</Hint> : <>
+            {primary.map(field)}
+            {advanced.length > 0 && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advancedOpen}
+              onToggle={() => setAdvancedOpen(!advancedOpen)}>
+              <div className="dt-disclosure-body">{advanced.map(field)}</div>
+            </DisclosureRow>}
+          </>}
+        </>}
     </Fields>
     <SaveBar {...draft} status={restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
       onDiscard={draft.discard} />
   </form>
 }
 
-export function SourceSettings({ focus, githubAddon, githubAccountLink }: { focus?: string; githubAddon?: ReactNode; githubAccountLink?: ReactNode }) {
+function OrganizationGithubSourceCard({ source, accountLink }: { source: SourceView; accountLink: ReactNode }) {
+  const { t } = usePanel()
+  const { running } = usePanelData()
+  const saved = { enabled: source.value.enabled, config: receivingConfig(source.value.config) }
+  // Match GithubSourceCard's sessionStorage draft schema so toggling stays compatible across mounted views.
+  const draft = useBlockDraft(`source:${source.id}`, saved, source.revision, next => ({ ...next,
+    config: { ...source.value.config, ...receivingConfig(next.config) } }))
+  const enabled = draft.value.enabled
+  const { problem } = source
+  const description = localized(t, source.description)
+  const repository = typeof source.value.config.repository === 'string' ? source.value.config.repository.trim() : ''
+  const restarts = draft.dirty && Boolean(source.value.config.repository || source.value.config.cli)
+  return <form id={`dt-source-${source.id}`} className="dt-card" onSubmit={event => { void draft.submit(event) }}>
+    <Fields disabled={draft.busy}>
+      <div className="dt-card-head">
+        <div className="dt-row-main">
+          <div className="dt-row-title">
+            <span className="dt-card-title">{localized(t, source.title)}</span>{description && <InfoTip text={description} />}
+            <Tag tone={enabled ? 'success' : 'quiet'}>{t(enabled ? 'sourceStatusEnabled' : 'sourceStatusDisabled')}</Tag>
+          </div>
+        </div>
+        <Switch checked={enabled} onChange={next => draft.edit({ ...draft.value, enabled: next })}
+          label={t('sourceEnable', { name: localized(t, source.title) })} />
+      </div>
+      {enabled ? <>
+        {problem && <div className="dt-row-buttons dt-setup-alert">
+          <p className="dt-error" role="status"><SetupMessage problem={problem} lead /></p><CheckSetupButton />
+        </div>}
+        {repository && <div className="dt-github-current"><span className="dt-github-repository"><Icon name="pull" size={15} />{repository}</span></div>}
+        <Hint>{t('githubDepartmentAccountLinkHint')}</Hint>
+        <div className="dt-actions">{accountLink}</div>
+      </> : <Hint>{t('githubDepartmentDisabledHint')}</Hint>}
+    </Fields>
+    <SaveBar {...draft} status={restarts && running > 0 ? t('restartInterrupts', { count: running }) : undefined}
+      onDiscard={draft.discard} />
+  </form>
+}
+
+export function SourceSettings({ focus, githubAddon, githubAccountLink, githubDepartment = false }: {
+  focus?: string; githubAddon?: ReactNode; githubAccountLink?: ReactNode; githubDepartment?: boolean
+}) {
   const { t } = usePanel()
   const { sources } = useSettings().settings
-  useEffect(() => { if (focus) document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' }) }, [focus])
+  const prefix = useId()
+  const [activeId, setActiveId] = useState(() => focus && sources.some(source => source.id === focus) ? focus : sources[0]?.id ?? '')
+  useEffect(() => {
+    if (!focus) return
+    if (sources.some(source => source.id === focus)) setActiveId(focus)
+    document.getElementById(`dt-source-${focus}`)?.scrollIntoView?.({ block: 'start' })
+  }, [focus])
+  const currentId = sources.some(source => source.id === activeId) ? activeId : sources[0]?.id ?? ''
+  const walkTabs = (event: KeyboardEvent<HTMLDivElement>) => {
+    const ids = sources.map(source => source.id)
+    const index = ids.indexOf(currentId)
+    if (index < 0) return
+    const steps: Record<string, number> = { ArrowRight: index + 1, ArrowLeft: index - 1, Home: 0, End: ids.length - 1 }
+    const next = steps[event.key]
+    if (next === undefined) return
+    event.preventDefault()
+    const target = ids[(next + ids.length) % ids.length]!
+    if (target !== currentId) setActiveId(target)
+    const list = event.currentTarget
+    requestAnimationFrame(() => list.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus())
+  }
   return <div className="dt-form">
+    {sources.length > 0 && <div role="tablist" aria-label={t('sourceTabsLabel')} className="dt-source-tabs" onKeyDown={walkTabs}>
+      {sources.map(source => {
+        const selected = source.id === currentId
+        const dotState: DotState = !source.installed ? 'warning' : source.value.enabled && source.problem ? 'error' : source.value.enabled ? 'done' : 'idle'
+        return <button key={source.id} type="button" role="tab" id={`${prefix}-tab-${source.id}`} aria-controls={`${prefix}-panel-${source.id}`}
+          aria-selected={selected} tabIndex={selected ? 0 : -1} className="dt-source-tab" onClick={() => setActiveId(source.id)}>
+          <StateDot state={dotState} />{localized(t, source.title)}
+        </button>
+      })}
+    </div>}
     {sources.map(source => {
-      if (source.id !== 'github' || !source.installed) return <SourceCard key={source.id} source={source} />
-      if (!githubAccountLink) return <GithubSourceCard key={source.id} source={source} addon={githubAddon} />
-      return <div key={source.id} id={`dt-source-${source.id}`} className="dt-card">
-        <div className="dt-card-head"><span className="dt-card-title">{localized(t, source.title)}</span></div>
-        <Hint>{t('githubDepartmentAccountLinkHint')}</Hint>{githubAccountLink}
-      </div>
+      const selected = source.id === currentId
+      const content = source.id !== 'github' || !source.installed ? <SourceCard source={source} />
+        : !githubAccountLink ? <GithubSourceCard source={source} department={githubDepartment} id={`dt-source-${source.id}`} />
+        : <OrganizationGithubSourceCard source={source} accountLink={githubAccountLink} />
+      return <div key={source.id} role="tabpanel" id={`${prefix}-panel-${source.id}`} aria-labelledby={`${prefix}-tab-${source.id}`}
+        hidden={!selected} className="dt-source-panel">{source.id === 'github' && githubAddon}{content}</div>
     })}
     <ConfigHistory blocks={['source:']} />
   </div>

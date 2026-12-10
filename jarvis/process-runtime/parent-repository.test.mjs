@@ -62,8 +62,8 @@ async function setup(t, overrides = {}, longPath = false) {
     { id: 'department', parent: 'root', kind: 'instance', name: '研发管理部', model },
     { id: 'testing', parent: 'department', kind: 'instance', name: '测试部门', model },
     { id: 'other', parent: 'root', kind: 'instance', name: '其他部门', model }] });
-  const source = { id: 'github', kind: 'github', revision: 7, value: { enabled: false, config: { repository, cli: join(rootDir, 'parent-only-gh.ps1') } } };
-  writeFileSync(source.value.config.cli, '# controlled helper: local fixture does not request credentials\n');
+  const source = { id: 'github', kind: 'github', revision: 7, value: { enabled: true, config: { repository, cli: join(rootDir, 'parent-only-gh.ps1') } } };
+  writeFileSync(source.value.config.cli, '# controlled helper: local fixture does not request credentials\n', { mode: 0o700 });
   const bind = () => {
     const original = control.manager.management.bind(control.manager);
     control.manager.management = async (id, request) => {
@@ -421,4 +421,12 @@ test('fixed objects remain fetchable and verifiable in the actual deep Windows s
   assert.ok(pack && join(cache, 'objects', 'pack', pack).length > 300);
   assert.equal(await git(['--git-dir', cache, 'show', `${saved.selected.commit}:source.txt`], fixture.stateDir), 'fixed source');
   assert.ok(fixture.transfers[0].argv.includes('core.longpaths=true'));
+});
+
+test('disabled parent GitHub source hides saved repository and blocks inheritance', async t => {
+  const fixture = await setup(t);
+  fixture.source.value.enabled = false;
+  assert.deepEqual(await read(fixture), { revision: 0, parent: { id: 'department', name: '研发管理部', repository: null }, selected: null });
+  await assert.rejects(save(fixture, 0), error => error.status === 409);
+  assert.equal(existsSync(join(fixture.stateDir, 'parent-repository.json')), false);
 });

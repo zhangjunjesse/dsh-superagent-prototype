@@ -390,3 +390,28 @@ it.skipIf(process.platform !== 'win32')('finds a signed CLI in the desktop regis
   controller.abort()
   expect(await pending).toBeUndefined()
 })
+
+it.skipIf(process.platform === 'win32')('falls back from migrated Windows gh.ps1 settings to local Unix gh while rejecting explicit missing paths', async () => {
+  const f = fixture()
+  const bin = join(f.stateDir, 'unix-bin')
+  mkdirSync(bin)
+  const localGh = join(bin, 'gh')
+  writeFileSync(localGh, '#!/bin/sh\necho "gh version 2.106.1"\n', { mode: 0o755 })
+  vi.stubEnv('PATH', bin)
+  f.state.value.config.cli = 'D:\\Documents\\SuperJarvis\\state\\github-connections\\1268bcf3\\gh.ps1'
+
+  const service = new GithubConnection({ ...f.dependencies, discover: undefined })
+  const view = await service.read()
+  expect(view.cli).toBe(localGh)
+
+  await service.start(f.input({ method: 'existing', cli: '' }))
+  await service.drain()
+  const ok = await service.read()
+  expect(ok.job?.status).toBe('connected')
+  expect(f.runner.mock.calls[0]?.[0]).toBe(localGh)
+  expect(f.state.value.config.cli).toBe(localGh)
+
+  await service.start(f.input({ revision: f.state.revision, method: 'existing', cli: join(f.stateDir, 'explicit-missing-gh') }))
+  await service.drain()
+  expect((await service.read()).job).toMatchObject({ status: 'failed', errorCode: 'cli-missing' })
+})

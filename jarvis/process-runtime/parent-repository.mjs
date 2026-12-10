@@ -160,7 +160,7 @@ export async function verifyParentRepositorySnapshot({ run, target, commit, stat
   const config = await gitCommand(run, target, ['config', '--local', '--no-includes', '--null', '--list'], stateDir, signal);
   const allowed = { 'core.repositoryformatversion': /^[01]$/, 'core.filemode': /^(true|false)$/, 'core.bare': /^true$/,
     'core.logallrefupdates': /^false$/, 'core.symlinks': /^(true|false)$/, 'core.ignorecase': /^(true|false)$/,
-    'extensions.objectformat': /^(sha1|sha256)$/ };
+    'core.precomposeunicode': /^(true|false)$/, 'extensions.objectformat': /^(sha1|sha256)$/ };
   const entries = config.split('\0').filter(Boolean).map(entry => { const index = entry.indexOf('\n'); return [entry.slice(0, index).toLowerCase(), entry.slice(index + 1)]; });
   if (!entries.some(([name, value]) => name === 'core.bare' && value === 'true')
     || entries.some(([name, value]) => !allowed[name]?.test(value))) throw new ParentRepositoryError(409, '仓库缓存包含非托管配置');
@@ -210,7 +210,8 @@ export class ParentRepositories {
     if (typeof repository !== 'string' || repository && !validRepository(repository) || typeof cli !== 'string' || cli.length > 4000 || cli.includes('\0')) {
       throw new ParentRepositoryError(503, '上级的 GitHub 连接配置无效');
     }
-    const source = { revision: block.revision, repository: repository || null, cli };
+    const enabled = block.value.enabled === true;
+    const source = { revision: block.revision, enabled, repository: enabled && repository ? repository : null, cli: enabled ? cli : '' };
     this.observed.set(graph.parent.id, { repository: source.repository, unavailable: false });
     return source;
   }
@@ -254,8 +255,8 @@ export class ParentRepositories {
     }
     const source = await this.source(graph);
     this.assertGraph(graph);
-    if (graph.parent?.id !== input.parentId || source?.repository !== input.repository) {
-      throw new ParentRepositoryError(409, '只能选择当前直属上级已配置的仓库');
+    if (graph.parent?.id !== input.parentId || !source?.enabled || source.repository !== input.repository) {
+      throw new ParentRepositoryError(409, '只能选择当前直属上级已开启并配置的仓库');
     }
     if (!source.cli.trim()) throw new ParentRepositoryError(409, '上级仓库尚未连接 GitHub 账号');
     let temporary;
@@ -272,7 +273,7 @@ export class ParentRepositories {
         if (duplicate) await verifyParentRepositorySnapshot({ run: this.run, target, commit: selected.commit, stateDir: graph.stateDir, signal });
         const current = await this.source(graph);
         this.assertGraph(graph); signal.throwIfAborted();
-        if (current?.revision !== source?.revision || current?.repository !== source?.repository || current?.cli !== source?.cli
+        if (current?.revision !== source?.revision || current?.enabled !== source?.enabled || current?.repository !== source?.repository || current?.cli !== source?.cli
           || readParentRepository(graph.stateDir).revision !== input.revision) throw new ParentRepositoryError(409, '上级连接或仓库选择已变化，请重新读取');
         // No await crosses the final graph/CAS check, cache publication and atomic choice commit.
         if (temporary) {

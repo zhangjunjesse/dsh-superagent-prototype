@@ -47,6 +47,7 @@ export async function acceptOriginalReview(turn: NativeTurn, summary?: string) {
 }
 export function controlledNative(run: (turn: NativeTurn) => Promise<void> = async () => {}, options: {
   beforeDelivery?(input: DeliveryInput, policy: NativeSessionPolicy): Promise<void>;
+  nativeFileAccess?: boolean
   cancel?(sessionId: string): void;
 } = {}) {
   let callbacks: NativeSessionCallbacks | undefined
@@ -84,7 +85,7 @@ export function controlledNative(run: (turn: NativeTurn) => Promise<void> = asyn
         if (typeof input.mode === 'object') return
         const policy = await api().policy(input.sessionId, true)
         const turn: NativeTurn = { sessionId: input.sessionId, requestId: input.requestId, text: input.text, policy,
-          tool: async (name, args) => { await api().authorize(input.sessionId, 'tool', name); return api().tool(input.sessionId, name, args, new AbortController().signal, policy.assignmentId) },
+          tool: async (name, args) => { await api().authorize(input.sessionId, 'tool', name); return api().tool(input.sessionId, name, args, new AbortController().signal, policy.assignmentId, options.nativeFileAccess) },
           authorize: async name => { await api().authorize(input.sessionId, 'tool', name) } }
         deliveries.push(turn); policies.push(turn.policy)
         const pending = Promise.resolve().then(async () => {

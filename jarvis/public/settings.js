@@ -14,6 +14,11 @@
   const promptsPage = byId('prompts-page');
   const promptsUI = window.jarvisPromptsUI;
   form.inert = true; basicForm.inert = true;
+  const showDshHostLink = window.top === window && location.pathname.startsWith('/jarvis/');
+  for (const link of document.querySelectorAll('[data-dsh-host-link]')) {
+    link.href = '/';
+    link.hidden = !showDshHostLink;
+  }
   // The authenticated DSH page can read its organization graph independently
   // of the workspace's slower model and conversation initialization.
   const organizationStartup = compositionUI && location.pathname.startsWith('/jarvis/');
@@ -66,6 +71,19 @@
     byId('settings-connection').querySelector('h2').textContent = '模型服务';
   }
   const organization = dsh && !!compositionUI;
+  if (!organization) {
+    const openSettings = byId('settings-open');
+    if (openSettings) {
+      openSettings.textContent = '设置';
+      openSettings.setAttribute('aria-label', '设置');
+      openSettings.title = '设置';
+    }
+    const orgPill = byId('settings-nav-org-pill');
+    if (orgPill) {
+      orgPill.href = '#settings';
+      orgPill.textContent = '设置';
+    }
+  }
   const organizationBase = '#settings/organization';
   const rootRoleBase = organizationBase+'/root/jarvis/';
   const rootRole = hash => organization && (promptsUI?.isRoute(hash) ? 'prompts' : /^#settings\/organization\/root\/jarvis\/(basic|model|tools|skills)(?:\/[^/]+)?$/.exec(hash)?.[1]);
@@ -77,15 +95,17 @@
     page.classList.add('organization-settings');
     page.querySelector('.settings-rail').hidden=true;
     page.querySelector('.settings-frame').prepend(roleHeader);
-    const home=document.createElement('a'); home.href=organizationBase; home.textContent='组织架构管理'; home.id='organization-home';
-    home.addEventListener('click',event=>{
-      if(location.hash!==organizationBase)return;
-      event.preventDefault(); if(compositionUI.isBusy())return;
-      if(compositionUI.isDirty()) {
-        pendingRoute=organizationBase; byId('settings-unsaved').hidden=false;
-        byId('settings-discard').textContent='放弃修改并继续'; byId('settings-stay').focus();
+    const handleOrgHomeClick = event => {
+      if (location.hash !== organizationBase) return;
+      event.preventDefault(); if (compositionUI.isBusy()) return;
+      if (compositionUI.isDirty()) {
+        pendingRoute = organizationBase; byId('settings-unsaved').hidden = false;
+        byId('settings-discard').textContent = '放弃修改并继续'; byId('settings-stay').focus();
       } else { compositionUI.discard(); compositionUI.render(organizationBase); }
-    });
+    };
+    const home=document.createElement('a'); home.href=organizationBase; home.textContent='组织架构管理'; home.id='organization-home';
+    home.addEventListener('click', handleOrgHomeClick);
+    byId('settings-nav-org-pill')?.addEventListener('click', handleOrgHomeClick);
     page.querySelector('.settings-breadcrumb > span:last-child').replaceWith(home);
     byId('basic-title').textContent='身份'; byId('settings-title').textContent='模型';
     basicForm.querySelector('.settings-eyebrow').textContent='贾维斯';
@@ -97,7 +117,7 @@
   function renderRoleHeader() {
     if (!organization || roleHeader.hidden) return;
     const context=compositionUI.context(), category=rootRole(location.hash);
-    const sections=[['organization','组织信息'],['jarvis/model','贾维斯'],['engine/sources','任务引擎'],['connections','连接与资源'],['runtime','部署与运行']];
+    const sections=[['organization','组织信息'],['jarvis/model','贾维斯'],['engine/sources','任务引擎'],['runtime','部署与运行']];
     const tabs=[['basic','身份'],['model','模型'],['tools','工具'],['skills','技能']];
     if(jarvis.state.promptManagement===true&&promptsUI)tabs.push(['prompts','提示词']);
     roleHeader.innerHTML='<div class="organization-context"><a href="'+organizationBase+'">'+htmlText(context.name)+'</a><span> / </span><strong>'+htmlText(context.brainName)+'</strong></div><p class="organization-purpose">与你对话、理解目标和反馈进展；这里的设置只属于当前组织的贾维斯。</p><nav class="organization-sections" aria-label="实例配置分区">'+sections.map(([path,label])=>'<a href="'+organizationBase+'/root/'+path+'"'+(path.startsWith('jarvis')?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav><nav class="organization-role-tabs" aria-label="贾维斯设置">'+tabs.map(([id,label])=>'<a href="'+rootRoleBase+id+'"'+(id===category?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav>';

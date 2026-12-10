@@ -99,6 +99,7 @@ export interface ParentRepositoryProps {
   readAccess: RepositoryReadAccess
   onOpenTools: () => void
   onOpenConnection: () => void
+  hideWhenNoParent?: boolean
 }
 
 function ParentChoice({ parent, disabled, label, onSelect }: {
@@ -135,7 +136,7 @@ function RepositoryFailure({ state, reload }: { state: Extract<RepositoryState, 
   </div>
 }
 
-export function ParentRepository({ ownRepository, readAccess, onOpenTools, onOpenConnection }: ParentRepositoryProps) {
+export function ParentRepository({ ownRepository, readAccess, onOpenTools, onOpenConnection, hideWhenNoParent = false }: ParentRepositoryProps) {
   const { t } = usePanel()
   const { state, select, remove, reload } = useParentRepository()
   const [changing, setChanging] = useState(false)
@@ -147,6 +148,7 @@ export function ParentRepository({ ownRepository, readAccess, onOpenTools, onOpe
     }
   }, [state, changeButtonId])
   const { view } = state
+  if (hideWhenNoParent && (state.kind === 'loading' && !state.view || state.kind === 'ready' && !state.view.parent && !state.view.selected && !ownRepository)) return null
   const busy = state.kind === 'saving', ready = state.kind === 'ready'
   const selected = view?.selected, parent = view?.parent
   const matches = selected && parent?.id === selected.parentId && (parent.unavailable || parent.repository === selected.repository)

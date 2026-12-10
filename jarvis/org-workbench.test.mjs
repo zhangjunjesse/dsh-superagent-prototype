@@ -1,0 +1,601 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { JSDOM } from 'jsdom';
+
+const html = readFileSync(new URL('./public/index.html', import.meta.url), 'utf8');
+const catalogSource = readFileSync(new URL('./public/model-catalog.js', import.meta.url), 'utf8');
+const compositionSource = readFileSync(new URL('./public/composition.js', import.meta.url), 'utf8');
+
+const validModel = { provider: 'magpie', model: 'agy-tui/gemini-4-neon', reasoningEffort: 'high' };
+const workerModel = { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' };
+
+function makeNode(id, parent = null, overrides = {}) {
+  return {
+    id,
+    parent,
+    kind: parent ? 'instance' : 'root',
+    name: id === 'root' ? '集团中枢' : id,
+    brainName: '贾维斯',
+    description: `${id} 职责`,
+    capabilities: id === 'dev' ? '研发 架构' : '日常协调',
+    concurrency: 3,
+    workerTools: ['read', 'grep'],
+    model: { ...validModel },
+    roleModels: { router: { ...validModel }, worker: { ...workerModel } },
+    execution: { maxWorkers: 4 },
+    ...overrides,
+  };
+}
+
+function makeFixture({
+  nodes = [
+    makeNode('root', null, { name: '集团中枢' }),
+    makeNode('dev', 'root', { name: '研发管理部' }),
+    makeNode('qa', 'dev', { name: '测试验收部' }),
+  ],
+  instances = [
+    { instanceId: 'root', phase: 'running', pid: 101, generation: 2, startup: { state: 'blocked', stage: 'github', elapsedMs: 320, stages: [] } },
+    { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+    { instanceId: 'qa', phase: 'stopped', pid: null, generation: 0 },
+  ],
+  catalogs = {
+    root: {
+      complete: true,
+      tools: [
+        { name: 'read', label: '读取文件', group: '文件', available: true },
+        { name: 'grep', label: '搜索内容', group: '文件', available: true },
+        { name: 'pwsh', label: 'PowerShell', group: '命令', available: false },
+      ],
+      skills: [],
+    },
+  },
+  groups = [
+    { id: 'magpie', name: 'Magpie', models: [{ id: 'agy-tui/gemini-4-neon', name: 'Gemini 4 Neon' }] },
+    { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] },
+  ],
+} = {}) {
+  return {
+    groups,
+    snapshot: {
+      available: true,
+      configured: true,
+      revision: 12,
+      rootId: 'root',
+      nodes,
+      defaults: { model: { ...validModel }, workerTools: ['read'] },
+      catalogs,
+      runtime: { hostPid: 9001, instances },
+    },
+  };
+}
+
+async function until(predicate, label = 'condition') {
+  const deadline = Date.now() + 2500;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('Timed out: ' + label);
+    await delay(5);
+  }
+}
+
+async function openWorkbench(t, { fixture = makeFixture(), handleApi } = {}) {
+  const dom = new JSDOM(html, { url: 'http://127.0.0.1:4318/jarvis/#settings/organization', runScripts: 'dangerously', pretendToBeVisual: true });
+  const w = dom.window, d = w.document, requests = [], errors = [], pollCallbacks = [];
+  w.structuredClone = structuredClone;
+  w.HTMLElement.prototype.scrollIntoView = () => {};
+  w.HTMLElement.prototype.scrollTo = () => {};
+  const origTimeout = w.setTimeout.bind(w);
+  const origClear = w.clearTimeout.bind(w);
+  const pollIds = new Set();
+  let seq = 1;
+  w.setTimeout = (fn, ms, ...args) => {
+    if (ms === 5000) {
+      const id = 90000 + seq++;
+      pollIds.add(id);
+      pollCallbacks.push(() => fn(...args));
+      return id;
+    }
+    return origTimeout(fn, ms, ...args);
+  };
+  w.clearTimeout = id => {
+    if (pollIds.has(id)) pollIds.delete(id);
+    else origClear(id);
+  };
+  w.jarvis = {
+    ready: Promise.resolve(),
+    state: {
+      runtime: 'dsh',
+      csrf: 'test-csrf',
+      tasksAvailable: true,
+      basic: { value: { assistantName: '贾维斯' } },
+      model: { value: { endpoint: 'magpie', model: 'agy-tui/gemini-4-neon', reasoning: 'high' } },
+      models: { groups: fixture.groups },
+    },
+    url: path => '/jarvis' + path,
+    async api(path, method = 'GET', body) {
+      requests.push({ path, method, body: structuredClone(body) });
+      if (handleApi) {
+        const custom = await handleApi(path, method, body, fixture);
+        if (custom !== undefined) return structuredClone(custom);
+      }
+      if (path === '/api/system?view=topology' && method === 'GET') {
+        return {
+          ...structuredClone(fixture.snapshot),
+          view: 'topology',
+          nodes: fixture.snapshot.nodes.map(({ execution, ...rest }) => structuredClone(rest)),
+          catalogs: {},
+        };
+      }
+      if (path === '/api/system' && method === 'GET') {
+        return structuredClone(fixture.snapshot);
+      }
+      if (path.startsWith('/api/tasks?') && method === 'GET') {
+        return { organizations: fixture.snapshot.nodes.map(n => ({ instanceId: n.id, items: [] })) };
+      }
+      const detailMatch = /^\/api\/system\/([^/]+)$/.exec(path);
+      if (detailMatch && method === 'GET') {
+        const id = decodeURIComponent(detailMatch[1]);
+        const rt = fixture.snapshot.runtime.instances.find(i => i.instanceId === id);
+        return { available: true, revision: fixture.snapshot.revision, instanceId: id, runtime: rt, stateAvailable: rt?.phase === 'running', counts: { workersRunning: 0, openTickets: 0 }, lifecycle: [] };
+      }
+      const ctrlMatch = /^\/api\/system\/([^/]+)\/(start|stop|restart)$/.exec(path);
+      if (ctrlMatch && method === 'POST') {
+        const id = decodeURIComponent(ctrlMatch[1]);
+        const action = ctrlMatch[2];
+        const nextPhase = action === 'stop' ? 'stopped' : 'running';
+        const existing = fixture.snapshot.runtime.instances.find(i => i.instanceId === id);
+        if (existing) {
+          existing.phase = nextPhase;
+          existing.pid = action === 'stop' ? null : (existing.pid || 400) + 1;
+          existing.generation = (existing.generation || 0) + (action === 'stop' ? 0 : 1);
+          if (action === 'stop') delete existing.startup;
+        } else {
+          fixture.snapshot.runtime.instances.push({ instanceId: id, phase: nextPhase, pid: 401, generation: 1 });
+        }
+        return { ...structuredClone(fixture.snapshot), view: 'topology', catalogs: {} };
+      }
+      throw new Error(`Unexpected API ${method} ${path}`);
+    },
+  };
+  w.addEventListener('error', e => { errors.push(String(e.error || e.message)); e.preventDefault(); });
+  t.after(() => { w.close(); assert.deepEqual(errors, []); });
+
+  for (const src of [catalogSource, compositionSource]) {
+    const s = d.createElement('script');
+    s.textContent = src;
+    d.body.append(s);
+  }
+  d.getElementById('settings-page').hidden = false;
+  const page = d.getElementById('composition-page');
+  page.hidden = false;
+  w.addEventListener('hashchange', () => w.compositionUI.render(w.location.hash));
+  w.compositionUI.render('#settings/organization');
+  await until(() => page.querySelector('#org-rail-list .org-rail-item'), 'workbench rendered');
+  return {
+    w, d, page, fixture, requests, pollCallbacks,
+    query: sel => page.querySelector(sel),
+    queryAll: sel => [...page.querySelectorAll(sel)],
+    action: (name, id) => page.querySelector(`[data-action="${name}"]${id !== undefined ? `[data-id="${id}"]` : ''}`),
+  };
+}
+
+test('org directory rail filters hierarchically, selects orgs, and respects unsaved editor guard', async t => {
+  const ui = await openWorkbench(t);
+  const rail = ui.query('#org-directory-rail');
+  assert.equal(rail.hidden, false);
+  assert.match(ui.query('[data-rail-summary]').textContent, /3 组织/);
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), ['root', 'dev', 'qa']);
+
+  ui.action('rail-filter', 'running').click();
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), []);
+  ui.action('rail-filter', 'issue').click();
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), ['root']);
+  ui.action('rail-filter', 'stopped').click();
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), ['dev', 'qa']);
+  ui.action('rail-filter', 'all').click();
+
+  const search = ui.query('#org-rail-search');
+  search.focus();
+  search.value = '研发';
+  search.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  assert.equal(ui.d.activeElement, search, 'filtering keeps search input focus');
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), ['dev']);
+
+  search.value = '';
+  search.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  ui.action('rail-select', 'dev').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'dev', 'select dev');
+
+  ui.action('edit', 'dev').click();
+  await until(() => ui.query('#unit-form'), 'open dev editor');
+  const nameField = ui.query('#unit-form [name="name"]');
+  nameField.value = '研发部-未保存草稿';
+  nameField.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+
+  ui.action('rail-select', 'qa').click();
+  assert.ok(ui.query('#leave-request'), 'unsaved edit prompts before switching org from rail');
+  assert.equal(ui.query('#unit-form [name="name"]').value, '研发部-未保存草稿');
+  ui.action('discard').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'qa', 'switched after discard');
+});
+
+test('overview switches cleanly between topology canvas and scannable list view', async t => {
+  const ui = await openWorkbench(t);
+  assert.ok(ui.query('#topology-canvas'), 'topology view is active by default');
+  assert.equal(ui.query('#org-list-view'), null);
+
+  ui.action('overview-mode', 'list').click();
+  const listView = ui.query('#org-list-view');
+  assert.ok(listView, 'list view renders');
+  assert.equal(ui.query('#topology-canvas'), null);
+  assert.equal(ui.queryAll('[data-list-org]').length, 3);
+  assert.match(listView.textContent, /Gemini 4 Neon/);
+  assert.match(listView.textContent, /DeepSeek Flash/);
+  assert.match(listView.textContent, /并发上限 4/);
+
+  ui.action('overview-mode', 'topology').click();
+  assert.ok(ui.query('#topology-canvas'), 'switches back to topology cleanly');
+  assert.equal(ui.query('#org-list-view'), null);
+});
+
+test('inline quick start/stop works without switching org and batch start/stop confirms and reports partial failures', async t => {
+  const fixture = makeFixture();
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (path === '/api/system/qa/start' && method === 'POST') {
+        throw Object.assign(new Error('测试部配置受限'), { status: 400 });
+      }
+      return undefined;
+    },
+  });
+
+  // Inline start dev directly from rail while root remains selected.
+  assert.equal(ui.query('[data-current-instance]').dataset.currentInstance, 'root');
+  ui.action('rail-start', 'dev').click();
+  await until(() => ui.query('[data-rail-status="dev"]')?.textContent === '运行中', 'inline dev start');
+  assert.equal(ui.query('[data-current-instance]').dataset.currentInstance, 'root');
+
+  // Batch start requires confirmation. Reset dev to stopped first.
+  fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').phase = 'stopped';
+  fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').pid = null;
+  await ui.pollCallbacks.at(-1)();
+  assert.equal(ui.query('[data-rail-status="dev"]')?.textContent, '已停止');
+
+  ui.requests.length = 0;
+  ui.action('batch-request', 'start').click();
+  const confirmBox = ui.query('#org-batch-confirm');
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /2 个未运行的组织/);
+
+  ui.action('batch-confirm').click();
+  await until(() => confirmBox.hidden && ui.query('[data-rail-status="dev"]')?.textContent === '运行中', 'batch start done');
+  const startCalls = ui.requests.filter(r => r.method === 'POST').map(r => r.path);
+  assert.deepEqual(startCalls, ['/api/system/dev/start', '/api/system/qa/start'], 'batch start runs top-down and continues past error');
+  assert.match(ui.query('#composition-toast').textContent, /1\/2 成功.*测试部配置受限/);
+
+  // Batch stop runs bottom-up (dev then root).
+  ui.requests.length = 0;
+  ui.action('batch-request', 'stop').click();
+  assert.match(ui.query('#org-batch-confirm').textContent, /2 个运行中的组织/);
+  ui.action('batch-confirm').click();
+  await until(() => ui.query('#org-batch-confirm').hidden && ui.query('[data-rail-status="root"]')?.textContent === '已停止', 'batch stop done');
+  const stopCalls = ui.requests.filter(r => r.method === 'POST').map(r => r.path);
+  assert.deepEqual(stopCalls, ['/api/system/dev/stop', '/api/system/root/stop'], 'batch stop runs children before parent');
+});
+
+test('runtime panel collapses technical facts, displays readiness checklist with deep links, and skips redundant steady-state DOM writes', async t => {
+  const fixture = makeFixture({
+    nodes: [
+      makeNode('root', null, { name: '集团中枢', workerTools: ['read', 'pwsh'], executionError: '缺少工具说明' }),
+      makeNode('dev', 'root', {
+        name: '研发管理部',
+        model: { provider: 'missing-provider', model: 'ghost-model' },
+        roleModels: { router: { ...validModel }, worker: { ...workerModel } },
+        workerTools: ['read'],
+      }),
+    ],
+    instances: [
+      { instanceId: 'root', phase: 'running', pid: 555, generation: 7, startup: { state: 'blocked', stage: 'github', elapsedMs: 250, stages: [] } },
+      { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  const ui = await openWorkbench(t, { fixture });
+
+  ui.query('[data-view="runtime"]').click();
+  await until(() => ui.query('[data-runtime-instance="root"]'), 'root runtime view');
+  const techDetails = ui.query('.runtime-tech-details');
+  assert.ok(techDetails);
+  assert.equal(techDetails.open, false, 'technical diagnostics start collapsed');
+  assert.equal(ui.query('[data-runtime-pid]').textContent, '555');
+  assert.equal(ui.query('[data-runtime-generation]').textContent, '7');
+  assert.equal(ui.query('[data-runtime-host]').textContent, '9001');
+
+  const readiness = ui.query('[data-runtime-readiness]');
+  assert.equal(readiness.hidden, false);
+  assert.match(readiness.textContent, /pwsh/);
+  assert.match(readiness.textContent, /GitHub 连接检查等待设置/);
+  assert.match(readiness.textContent, /缺少工具说明/);
+  assert.ok(readiness.querySelector('a[href="#settings/organization/root/engine/execution"]'));
+  assert.ok(readiness.querySelector('a[href="#settings/organization/root/engine/source?source=github"]'));
+  assert.ok(readiness.querySelector('a[href="#settings/organization/root/engine/execution"]'));
+
+  // Perf gate: steady-state poll without state changes performs 0 extra innerHTML writes on rail list & readiness.
+  const railList = ui.query('#org-rail-list');
+  let railWrites = 0, readinessWrites = 0;
+  const origRailDesc = Object.getOwnPropertyDescriptor(ui.w.Element.prototype, 'innerHTML');
+  Object.defineProperty(railList, 'innerHTML', {
+    get: () => origRailDesc.get.call(railList),
+    set: v => { railWrites++; origRailDesc.set.call(railList, v); },
+  });
+  Object.defineProperty(readiness, 'innerHTML', {
+    get: () => origRailDesc.get.call(readiness),
+    set: v => { readinessWrites++; origRailDesc.set.call(readiness, v); },
+  });
+  await ui.pollCallbacks.at(-1)();
+  await ui.pollCallbacks.at(-1)();
+  assert.equal(railWrites, 0, 'steady-state poll writes 0 rail list updates');
+  assert.equal(readinessWrites, 0, 'steady-state poll writes 0 readiness updates');
+
+  // Check missing model flagged on child org too.
+  ui.action('rail-select', 'dev').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'dev', 'enter dev');
+  ui.query('[data-view="runtime"]').click();
+  await until(() => ui.query('[data-runtime-instance="dev"]'), 'dev runtime view');
+  assert.match(ui.query('[data-runtime-readiness]').textContent, /missing-provider\/ghost-model/);
+  assert.ok(readiness || ui.query('[data-runtime-readiness] a[href="#settings/organization/dev/jarvis"]'));
+});
+
+test('sub-department removal hides from root, enforces hierarchy/running blockers with inline stop, and confirms by typed name without dirtying form', async t => {
+  const fixture = makeFixture();
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method, body) {
+      if (path === '/api/system' && method === 'PUT') {
+        assert.ok(Array.isArray(body.nodes), 'deletion submits full nodes list');
+        fixture.snapshot.nodes = body.nodes.map(n => ({ ...n, execution: { maxWorkers: 4 } }));
+        fixture.snapshot.revision++;
+        return structuredClone(fixture.snapshot);
+      }
+      return undefined;
+    },
+  });
+
+  // Root must never expose sub-department delete zone.
+  ui.action('edit', 'root').click();
+  await until(() => ui.query('#unit-form'), 'open root editor');
+  assert.equal(ui.query('[data-org-delete-zone]'), null);
+  ui.action('cancel-edit').click();
+  await until(() => !ui.query('#unit-form'), 'back to root overview');
+
+  // Dev has child 'qa', so delete is blocked cleanly.
+  ui.action('rail-config', 'dev').click();
+  await until(() => ui.query('#unit-form'), 'open dev editor');
+  const devZone = ui.query('[data-org-delete-zone]');
+  assert.ok(devZone);
+  assert.match(devZone.textContent, /仍有 1 个下级部门（测试验收部）/);
+  assert.equal(ui.action('delete-org-open', 'dev').disabled, true);
+  ui.action('cancel-edit').click();
+  await until(() => !ui.query('#unit-form'), 'back from dev editor');
+
+  // QA has running ancestor? Wait: QA's direct parent is stopped 'dev', make 'dev' running to test active blocker & inline stop.
+  fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').phase = 'running';
+  fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').pid = 777;
+  await ui.pollCallbacks.at(-1)();
+
+  ui.action('rail-config', 'qa').click();
+  await until(() => ui.query('#unit-form'), 'open qa editor');
+  const qaZone = ui.query('[data-org-delete-zone]');
+  assert.match(qaZone.textContent, /移除前需先停止相关运行实例：研发管理部/);
+  assert.equal(ui.action('delete-org-open', 'qa').disabled, true);
+
+  // Stop parent inline from inside the danger zone and confirm blocker clears automatically.
+  ui.action('rail-stop', 'dev').click();
+  await until(() => !ui.action('delete-org-open', 'qa').disabled, 'danger zone unblocks once parent stops');
+
+  // Opening confirm & typing department name must NOT mark #unit-form dirty.
+  ui.action('delete-org-open', 'qa').click();
+  const input = ui.query('#org-delete-confirm-input');
+  const confirmBtn = ui.action('delete-org-confirm', 'qa');
+  assert.equal(confirmBtn.disabled, true);
+  assert.equal(ui.query('#draft-indicator').textContent, '保存当前实例配置');
+
+  input.value = '错误名称';
+  input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  assert.equal(confirmBtn.disabled, true);
+
+  input.value = '测试验收部';
+  input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  assert.equal(confirmBtn.disabled, false);
+  assert.equal(ui.query('#draft-indicator').textContent, '保存当前实例配置', 'typed confirmation never dirties unit form');
+
+  confirmBtn.click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'dev', 'navigated to parent after removal');
+  assert.deepEqual(ui.queryAll('#org-rail-list [data-rail-org]').map(el => el.dataset.railOrg), ['root', 'dev']);
+  assert.match(ui.query('#composition-toast').textContent, /已移除部门「测试验收部」/);
+});
+
+test('sub-department removal handles 409 conflict without losing draft or crashing', async t => {
+  const fixture = makeFixture({
+    instances: [
+      { instanceId: 'root', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'qa', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (path === '/api/system' && method === 'PUT') {
+        fixture.snapshot.revision = 99;
+        throw Object.assign(new Error('系统配置已更新，请重新读取'), { status: 409 });
+      }
+      return undefined;
+    },
+  });
+
+  ui.action('rail-config', 'qa').click();
+  await until(() => ui.query('#unit-form'), 'open qa');
+  ui.action('delete-org-open', 'qa').click();
+  const input = ui.query('#org-delete-confirm-input');
+  input.value = '测试验收部';
+  input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  ui.action('delete-org-confirm', 'qa').click();
+
+  await until(() => !ui.query('#org-delete-error').hidden, 'shows 409 error inside danger zone');
+  assert.match(ui.query('#org-delete-error').textContent, /系统配置已更新/);
+  assert.equal(ui.query('#unit-form').inert, false);
+});
+
+test('topology, list view, readiness check, and editor shortcuts prefer effective execution models and expose 1-click links', async t => {
+  const staleModel = { provider: 'desktop:local-astra62', model: 'codex/gpt-6.2-astra' };
+  const fixture = makeFixture({
+    nodes: [
+      makeNode('root', null, {
+        name: '集团中枢',
+        roleModels: { router: { ...staleModel }, worker: { ...staleModel } },
+        execution: { maxWorkers: 4, evalModel: { ...validModel }, workerModel: { ...workerModel } },
+      }),
+      makeNode('dev', 'root', {
+        name: '研发管理部',
+        roleModels: { router: { ...staleModel }, worker: { ...staleModel } },
+        execution: { maxWorkers: 4, evalModel: { ...validModel }, workerModel: { ...workerModel } },
+      }),
+    ],
+    instances: [
+      { instanceId: 'root', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  const ui = await openWorkbench(t, { fixture });
+
+  const workerModelLine = ui.query('[data-worker-id="workers:root"] [data-worker-model="root"]');
+  assert.ok(workerModelLine, 'topology worker card displays effective worker model');
+  assert.match(workerModelLine.textContent, /DeepSeek Flash/);
+  assert.doesNotMatch(workerModelLine.textContent, /codex/);
+  assert.equal(ui.action('topology-worker-config', 'root').title, '更换 Worker 模型、工具与技能');
+
+  ui.action('overview-mode', 'list').click();
+  const devCard = ui.query('[data-list-org="dev"]');
+  assert.match(devCard.textContent, /DeepSeek Flash/);
+  assert.doesNotMatch(devCard.textContent, /codex/);
+  const devEditLinks = [...devCard.querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
+  assert.deepEqual(devEditLinks, ['#settings/organization/dev/jarvis', '#settings/organization/dev/engine/execution']);
+  const rootEditLinks = [...ui.query('[data-list-org="root"]').querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
+  assert.deepEqual(rootEditLinks, ['#settings/model', '#settings/organization/root/engine/execution']);
+
+  ui.query('[data-view="runtime"][data-instance-id="dev"]').click();
+  await until(() => ui.query('[data-runtime-instance="dev"]'), 'dev runtime view');
+  assert.match(ui.query('[data-runtime-readiness]').textContent, /就绪检查通过/);
+
+  ui.action('rail-config', 'dev').click();
+  await until(() => ui.query('#unit-form'), 'open dev editor');
+  const shortcuts = ui.query('[data-org-model-shortcuts]');
+  assert.ok(shortcuts, 'basic tab renders model shortcuts');
+  const shortcutLinks = [...shortcuts.querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
+  assert.deepEqual(shortcutLinks, [
+    '#settings/organization/dev/jarvis',
+    '#settings/organization/dev/engine/eval',
+    '#settings/organization/dev/engine/execution',
+  ]);
+  assert.match(shortcuts.textContent, /DeepSeek Flash/);
+  assert.match(shortcuts.textContent, /Gemini 4 Neon/);
+});
+
+test('inline start shows instant spinner and loading feedback while POST is in flight and clears on settle', async t => {
+  let release;
+  const fixture = makeFixture({
+    instances: [
+      { instanceId: 'root', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'qa', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  const ui = await openWorkbench(t, {
+    fixture,
+    async handleApi(path, method) {
+      if (path === '/api/system/dev/start' && method === 'POST') {
+        await new Promise(resolve => { release = resolve; });
+        fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').phase = 'running';
+        fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev').pid = 321;
+        return { ...structuredClone(fixture.snapshot), view: 'topology', catalogs: {} };
+      }
+      return undefined;
+    },
+  });
+
+  ui.action('overview-mode', 'list').click();
+  const listCtrl = ui.query('[data-list-org="dev"] [data-action="rail-start"]');
+  assert.ok(listCtrl);
+  listCtrl.click();
+
+  // Synchronous feedback before POST resolves.
+  const railItem = ui.query('[data-rail-org="dev"]');
+  const railBtn = ui.query('[data-rail-org="dev"] [data-action="rail-start"]');
+  assert.equal(listCtrl.classList.contains('is-loading'), true);
+  assert.equal(listCtrl.getAttribute('aria-busy'), 'true');
+  assert.equal(listCtrl.disabled, true);
+  assert.match(listCtrl.textContent, /启动中/);
+  assert.equal(railBtn.classList.contains('is-loading'), true);
+  assert.equal(railBtn.getAttribute('aria-busy'), 'true');
+  assert.equal(ui.query('[data-rail-status="dev"]').textContent, '启动中');
+  assert.equal(railItem.dataset.runtimeState, 'starting');
+  assert.match(ui.query('#composition-toast').textContent, /正在启动 研发管理部/);
+
+  await until(() => typeof release === 'function', 'POST entered handler');
+  release();
+  await until(() => ui.query('[data-rail-status="dev"]')?.textContent === '运行中', 'dev finished starting');
+  const settledCtrl = ui.query('[data-list-org="dev"] .org-inline-ctrl');
+  assert.equal(settledCtrl.classList.contains('is-loading'), false);
+  assert.equal(settledCtrl.hasAttribute('aria-busy'), false);
+  assert.equal(settledCtrl.dataset.action, 'rail-stop');
+  assert.match(ui.query('#composition-toast').textContent, /研发管理部 已启动/);
+});
+
+test('blocked GitHub startup surfaces actionable 等待设置 guidance across rail, list, topology, toast, and runtime panel', async t => {
+  const fixture = makeFixture({
+    instances: [
+      {
+        instanceId: 'root',
+        phase: 'running',
+        pid: 101,
+        generation: 1,
+        startup: {
+          state: 'blocked',
+          stage: 'github',
+          elapsedMs: 404,
+          stages: [
+            { stage: 'process', status: 'complete', durationMs: 390 },
+            { stage: 'github', status: 'blocked', durationMs: 4 },
+          ],
+        },
+      },
+      { instanceId: 'dev', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'qa', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  const ui = await openWorkbench(t, { fixture });
+
+  assert.equal(ui.query('[data-rail-status="root"]').textContent, '等待设置 · 缺 GitHub CLI');
+  const topoBar = ui.query('[data-topology-blocked-bar]');
+  assert.equal(topoBar.hidden, false);
+  assert.match(topoBar.textContent, /集团中枢 · 等待设置/);
+  assert.match(topoBar.textContent, /日常对话正常可用/);
+  assert.equal(topoBar.querySelector('a.org-blocked-cta').getAttribute('href'), '#settings/organization/root/engine/source?source=github');
+
+  ui.action('overview-mode', 'list').click();
+  const listGuide = ui.query('[data-org-blocked-guide="root"]');
+  assert.equal(listGuide.hidden, false);
+  assert.match(listGuide.textContent, /待完成配置/);
+  assert.match(listGuide.textContent, /GitHub 连接未完成/);
+  assert.equal(listGuide.querySelector('a.org-blocked-cta').getAttribute('href'), '#settings/organization/root/engine/source?source=github');
+
+  ui.query('[data-list-org="root"] [data-view="runtime"]').click();
+  await until(() => ui.query('[data-runtime-instance="root"]'), 'root runtime open');
+  const links = [...ui.queryAll('[data-runtime-readiness] .readiness-link')].map(el => el.getAttribute('href'));
+  assert.equal(links.includes('#settings/organization/root/engine/source?source=github'), true);
+  assert.equal(links.includes('#settings/organization/root/engine/deployment'), true);
+  assert.match(ui.query('[data-runtime-summary]').textContent, /日常对话可用/);
+});
+

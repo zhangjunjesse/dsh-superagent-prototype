@@ -1,14 +1,14 @@
 /** Standalone browser entry for an organization's complete original Superagent settings. */
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import type { WorkerCapabilitiesView } from '../app/api.ts'
 import { caller, usePoll } from './api.ts'
 import { Button } from './controls.tsx'
-import { DepartmentGithubAccount } from './github-connection.tsx'
 import { zh, en } from './locales.ts'
 import { PanelProvider, usePanel, usePanelData, type DraftActivity } from './provider.tsx'
 import { SETTINGS_GROUPS, type Route, type SettingsGroup } from './route.ts'
 import { SettingsPage } from './settings.tsx'
-import { ModelPickerContext, SettingsProvider, useSettings, type MountModelPicker } from './settings-kit.tsx'
+import { ModelPickerContext, useSettings, type MountModelPicker } from './settings-kit.tsx'
 import type { T } from './text.ts'
 import { LoadState, SessionButton } from './widgets.tsx'
 import { WorkerCapabilities } from './worker-capabilities.tsx'
@@ -29,53 +29,52 @@ export interface OrganizationSettingsController {
 
 type ChangeLocation = OrganizationSettingsOptions['onNavigate']
 
-function OrganizationProject({ onNavigate, openAccount }: { onNavigate: ChangeLocation; openAccount: () => void }) {
+function normalizeLocation(location: OrganizationSettingsLocation): { group: SettingsGroup; source?: string; version?: string } {
+  if (location.group !== 'resources') return { group: location.group, ...location.source !== undefined ? { source: location.source } : {},
+    ...location.version !== undefined ? { version: location.version } : {} }
+  return { group: 'source', source: location.source ?? 'github', ...location.version !== undefined ? { version: location.version } : {} }
+}
+
+type SharedCapabilities = { data: WorkerCapabilitiesView | undefined; error: Error | undefined }
+
+function OrganizationGithubAddon({ capabilities, onNavigate }: {
+  capabilities: SharedCapabilities | undefined; onNavigate: ChangeLocation
+}) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
   const { settings } = useSettings()
-  const { data, error } = usePoll(() => call('GET worker-capabilities'), [call, restarts], 30_000)
-  const readAccess = error ? 'unavailable' : !data ? 'loading' : data.applied.tools.includes('read') ? 'allowed' : 'denied'
-  const ownRepository = settings.sources.find(source => source.id === 'github')?.value.config.repository
-  return <ParentRepository ownRepository={typeof ownRepository === 'string' ? ownRepository.trim() || null : null}
-    readAccess={readAccess} onOpenConnection={openAccount} onOpenTools={() => onNavigate({ group: 'execution' })} />
-}
-
-function OrganizationResources({ visible, focusAccount, onNavigate }: { visible: boolean; focusAccount: boolean; onNavigate: ChangeLocation }) {
-  const { t } = usePanel()
-  const [accountOpen, setAccountOpen] = useState(focusAccount)
-  const account = useRef<HTMLDivElement>(null)
-  const openConnection = () => {
-    setAccountOpen(true)
-    account.current?.scrollIntoView?.({ block: 'nearest' })
-    account.current?.querySelector<HTMLElement>('[aria-expanded]')?.focus({ preventScroll: true })
-  }
-  useEffect(() => { if (focusAccount) openConnection() }, [focusAccount])
-  return <div className="dt-form dt-organization-resources">
-    {visible && <OrganizationProject onNavigate={onNavigate} openAccount={openConnection} />}
-    <div ref={account}><DepartmentGithubAccount open={accountOpen} onOpenChange={setAccountOpen} /></div>
-    <div><Button onClick={() => onNavigate({ group: 'source' })}>{t('resourcesTaskSources')}</Button></div>
-  </div>
+  const polled = usePoll(() => call('GET worker-capabilities'), [call, restarts])
+  const effective = capabilities && (capabilities.data || capabilities.error) ? capabilities : polled
+  const readAccess = effective.error ? 'unavailable' : !effective.data ? 'loading'
+    : effective.data.applied.tools.includes('read') ? 'allowed' : 'denied'
+  const githubSource = settings.sources.find(source => source.id === 'github')
+  const ownRepository = githubSource?.value.enabled ? githubSource.value.config.repository : ''
+  return <ParentRepository hideWhenNoParent
+    ownRepository={typeof ownRepository === 'string' ? ownRepository.trim() || null : null}
+    readAccess={readAccess}
+    onOpenConnection={() => {
+      onNavigate({ group: 'source', source: 'github' })
+      document.getElementById('dt-source-github')?.scrollIntoView?.({ block: 'start' })
+    }}
+    onOpenTools={() => {
+      onNavigate({ group: 'execution' })
+      document.querySelector('.dt-worker-capabilities')?.scrollIntoView?.({ block: 'start' })
+    }} />
 }
 
 function OrganizationPage({ location, onNavigate }: { location: OrganizationSettingsLocation; onNavigate: ChangeLocation }) {
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
-  const resources = location.group === 'resources'
-  // Keep visited editors mounted within this organization so switching tabs preserves unsaved account and engine edits.
-  const [visitedResources, setVisitedResources] = useState(resources)
-  const [lastEngineGroup, setLastEngineGroup] = useState<SettingsGroup | null>(location.group === 'resources' ? null : location.group)
-  if (resources && !visitedResources) setVisitedResources(true)
-  if (location.group !== 'resources' && location.group !== lastEngineGroup) setLastEngineGroup(location.group)
+  const [capabilities, setCapabilities] = useState<SharedCapabilities>()
+  const handleCapabilities = useCallback((next: SharedCapabilities) => { setCapabilities(next) }, [])
+  const normalized = normalizeLocation(location)
   if (!state) return <><LoadState error={error} loading />{error && <Button onClick={() => { void reload() }}>{t('engineRetry')}</Button>}</>
   return <>{error && <LoadState error={error} loading={false} />}
-    {visitedResources && <div hidden={!resources}><SettingsProvider>
-      <OrganizationResources visible={resources} onNavigate={onNavigate} focusAccount={resources && location.source === 'github'} />
-    </SettingsProvider></div>}
-    {lastEngineGroup && <div hidden={resources}>
-      <div className="dt-actions dt-organization-actions"><SessionButton sessionId={state.masterId} label={t('openMaster')} /></div>
-      <SettingsPage group={lastEngineGroup} query={resources ? {} : location} state={state} deploymentForm={undefined} machineApi
-        keepMounted executionAddon={<WorkerCapabilities />} githubAccountLink={<Button onClick={() => onNavigate({ group: 'resources', source: 'github' })}>{t('resourcesOpenGithubAccount')}</Button>} />
-    </div>}</>
+    <div className="dt-actions dt-organization-actions"><SessionButton sessionId={state.masterId} label={t('openMaster')} /></div>
+    <SettingsPage group={normalized.group} query={normalized} state={state} deploymentForm={undefined} machineApi
+      keepMounted githubDepartment
+      githubAddon={<OrganizationGithubAddon capabilities={capabilities} onNavigate={onNavigate} />}
+      executionAddon={<WorkerCapabilities onState={handleCapabilities} />} /></>
 }
 
 /** The scope and CSRF token are copied at mount; an existing controller cannot be redirected into another organization. */

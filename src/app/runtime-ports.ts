@@ -41,12 +41,13 @@ export interface NativeSessionCallbacks {
   /** Called before each real prompt assembly; bind=true persists its original prompt revision. */
   policy(sessionId: string, bind: boolean): Promise<NativeSessionPolicy> | NativeSessionPolicy;
   /** Validate against the actual owner before native execution, never a copied Ticket. */
-  authorize(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string): Promise<void> | void;
+  authorize(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string,
+    fileInvocation?: { assignmentId?: string; nativeFileAccess: boolean }): Promise<void> | void;
   /** Synchronously authorize receipt cancellation; the transport writes its terminal receipt without an await. */
   authorizeCapabilityStop(operationId: string): void;
   /** Synchronous owner state for atomic receipt arbitration; never grants execution authority. */
   capabilityFrozen(): boolean;
-  tool(sessionId: string, name: string, args: unknown, signal: AbortSignal, assignmentId?: string): Promise<unknown>;
+  tool(sessionId: string, name: string, args: unknown, signal: AbortSignal, assignmentId?: string, nativeFileAccess?: boolean): Promise<unknown>;
   event(event: NativeSessionEvent): void;
   /** Resolved from the actual instance owner for an already-scoped source image read. */
   sourceContext?(sessionId: string, triggerId: string): NativeSourceContext;
@@ -58,12 +59,15 @@ export interface NativeSourceContext {
 }
 
 export interface SessionNativePort {
+  /** Attest that the original live native Worker can still read and write during a draft search. */
+  assertResearchDraftAccess?(sessionId: string, assignmentId: string, signal: AbortSignal): Promise<void>;
   /** Installation is scoped to one durable instance binding and is released on owner shutdown. */
   install(callbacks: NativeSessionCallbacks): () => void;
   /** New/rebound Agents publish their actual restored snapshot through the ordered event journal;
    * its owner acknowledgment precedes this return, so a separate history read cannot overwrite newer events.
    */
-  ensure(input: { sessionId: string; cwd: string; title: string; role: 'orchestrator' | 'worker'; model: RoleModel | null }): Promise<NativeSession>;
+  ensure(input: { sessionId: string; cwd: string; title: string; role: 'orchestrator' | 'worker'; model: RoleModel | null;
+    recoverAssignmentId?: string }): Promise<NativeSession>;
   /** Conservative host observation for display/slot accounting; absence/uncertainty must not grant admission. */
   current(sessionId: string): NativeSession | undefined;
   holds(sessionId: string, requestId: string): Promise<boolean>;

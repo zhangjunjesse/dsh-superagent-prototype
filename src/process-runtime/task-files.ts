@@ -1,12 +1,15 @@
 /** Durable task directories and verified deliverables; neither model text nor URLs grant file access. */
+import { isUtf8 } from 'node:buffer'
 import { createHash, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
+import { ResearchSourceSchema, type ResearchSource } from './delegation-contract.ts'
+import type { ResearchRepair } from './research-verification.ts'
 import { ArtifactVersionSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead, type ArtifactReference, type ArtifactVerification, type HandoffFile } from './artifact-contract.ts'
 
 export const ArtifactSchema = z.object({ path: z.string().min(1).max(1000), title: z.string().trim().min(1).max(200).optional() }).strict()
-type ArtifactInput = z.infer<typeof ArtifactSchema>
+export type ArtifactInput = z.infer<typeof ArtifactSchema>
 type VersionedArtifact = ArtifactInput & { assignmentId: string; version: z.infer<typeof ArtifactVersionSchema> }
 interface TaskRecord { workspace: string; artifacts: ArtifactInput[]; versions?: VersionedArtifact[] }
 interface FileIndex { version: 1; tasks: Record<string, TaskRecord> }
@@ -18,6 +21,8 @@ interface TaskFilesOptions {
 }
 const within = (root: string, path: string) => { const part = relative(root, path); return !isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`) }
 const fileStamp = (stat: BigIntStats) => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs, stat.birthtimeNs].join(':')
+// Link removal changes ctime and nlink. The underlying file identity must survive both.
+const repairIdentity = (stat: BigIntStats) => [stat.dev, stat.ino, stat.birthtimeNs].join(':')
 
 /** Keeps task files and deliverables bound to the authoritative Core execution directory. */
 export class TaskFiles {
@@ -98,18 +103,111 @@ export class TaskFiles {
     this.index.tasks[ticketId] = { workspace: canonical, artifacts: [] }; this.save()
     return canonical
   }
-  register(ticketId: string, raw: ArtifactInput[]): ArtifactInput[] {
+  researchCandidate(ticketId: string, raw: ArtifactInput[], snapshot: ResearchSource, identity?: string): Buffer {
+    this.verifyResearch(ticketId, snapshot, false)
+    if (raw.length !== 1 || raw[0]?.path !== 'rsi-metrics.mjs')
+      throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
+    return this.readResearchCandidate(join(this.directory(ticketId), raw[0].path), snapshot, 1n, identity)
+  }
+  private repairPaths(ticketId: string, assignmentId: string, snapshot: ResearchSource, operationId: string) {
+    if (this.options.assignmentId?.(ticketId) !== assignmentId) throw new Error('Research assignment changed')
+    this.verifyResearch(ticketId, snapshot, false)
+    const file = join(this.directory(ticketId), 'rsi-metrics.mjs')
+    const stage = file + '.' + z.uuid().parse(operationId) + '.tmp'
+    return { file, stage, backup: stage + '.rejected' }
+  }
+  /** Both names must survive until the owner durably records which inode won. */
+  applyResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair, operationId: string): void {
+    const path = 'rsi-metrics.mjs'
+    const { file, stage, backup } = this.repairPaths(ticketId, assignmentId, snapshot, operationId)
+    const base = this.researchCandidate(ticketId, [{path}], snapshot)
+    const text = base.toString('utf8')
+    const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
+    if (digest(base) !== repair.baseDigest || !repair.from || !text.includes(repair.from)
+      || text.indexOf(repair.from) !== text.lastIndexOf(repair.from)) throw new Error('Research repair base changed')
+    const updated = text.replace(repair.from, () => repair.to)
+    if (updated === text || digest(updated) !== repair.candidateDigest) throw new Error('Research repair digest mismatch')
+    writeFileSync(stage, updated, { flag: 'wx', mode: 0o600, flush: true })
+    if (this.repairPaths(ticketId, assignmentId, snapshot, operationId).file !== file ||
+      lstatSync(backup, {throwIfNoEntry:false}) || !this.researchCandidate(ticketId, [{path}], snapshot).equals(base))
+      throw new Error('Research repair target changed')
+    renameSync(file, backup)
+    if (!this.readResearchCandidate(backup, snapshot).equals(base)) throw new Error('Research repair target changed')
+    linkSync(stage, file)
+  }
+  recoverResearchRepair(ticketId: string, assignmentId: string, snapshot: ResearchSource, repair: ResearchRepair,
+    operationId: string, committedIdentity?: string): {state:'applied'; identity:string} | {state:'restored' | 'unconfirmed'} {
+    const { file, stage, backup } = this.repairPaths(ticketId, assignmentId, snapshot, operationId)
+    const stat = (path: string) => lstatSync(path, { bigint:true, throwIfNoEntry:false })
+    const live = stat(file), next = stat(stage), old = stat(backup)
+    const same = (a?: BigIntStats, b?: BigIntStats) => !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.ino !== 0n
+    const conflict = () => new Error('Research repair conflict. Preserve candidate and recovery files for ' + operationId)
+    const verify = (path: string, digest: string, links = 1n) => {
+      const bytes = this.readResearchCandidate(path, snapshot, links)
+      if (createHash('sha256').update(bytes).digest('hex') !== digest) throw conflict()
+      return bytes.toString('utf8')
+    }
+    if (committedIdentity !== undefined || same(live, next)) {
+      // Committed cleanup always removes the stage first. A missing backup while
+      // the stage still exists cannot have been caused by our own recovery.
+      if (!live || (next && (!old || !same(live, next)))) throw conflict()
+      const identity = repairIdentity(live)
+      if (committedIdentity !== undefined && committedIdentity !== identity) throw conflict()
+      const content = verify(file, repair.candidateDigest, next ? 2n : 1n)
+      if (!repair.to || !content.includes(repair.to) || content.indexOf(repair.to) !== content.lastIndexOf(repair.to) ||
+        createHash('sha256').update(content.replace(repair.to, () => repair.from)).digest('hex') !== repair.baseDigest)
+        throw conflict()
+      if (next) verify(stage, repair.candidateDigest, 2n)
+      if (old) verify(backup, repair.baseDigest)
+      if (committedIdentity) {
+        if (next) rmSync(stage)
+        verify(file, repair.candidateDigest)
+        if (repairIdentity(lstatSync(file,{bigint:true})) !== identity) throw conflict()
+        if (old) rmSync(backup)
+      }
+      return {state:'applied',identity}
+    }
+    if (next) verify(stage, repair.candidateDigest)
+    if (old) {
+      if (live && !same(live, old)) throw conflict()
+      verify(backup, repair.baseDigest, live ? 2n : 1n)
+      if (!live) linkSync(backup, file)
+      verify(file, repair.baseDigest, 2n)
+      if (!same(stat(file), stat(backup))) throw conflict()
+      rmSync(backup)
+    } else if (!next) {
+      // An attempt may have failed before creating any file. Never attribute a manual replacement.
+      if (!live) throw conflict()
+      const bytes = this.readResearchCandidate(file, snapshot)
+      if (createHash('sha256').update(bytes).digest('hex') !== repair.baseDigest) return {state:'unconfirmed'}
+    }
+    verify(file, repair.baseDigest)
+    if (next) rmSync(stage)
+    return {state:'restored'}
+  }
+  register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string, identity?: string): ArtifactInput[] {
     const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
+    if (research) {
+      this.verifyResearch(ticketId, research, false)
+      if (artifacts.length !== 1 || artifacts[0]?.path !== 'rsi-metrics.mjs')
+        throw new Error('Research requires one separate root rsi-metrics.mjs candidate')
+    }
     const verified = artifacts.map(item => {
       if (isAbsolute(item.path) || item.path.includes('\0') || item.path.includes(':') || item.path.includes('\\')) throw new Error('Deliverable path must be relative to this task directory')
       const path = realpathSync.native(resolve(workspace, item.path))
       if (!within(workspace, path) || !statSync(path).isFile()) throw new Error('Deliverable must be a file inside this task directory')
+      if (research && join(workspace, item.path) !== path) throw new Error('Research candidate was redirected')
       return { path: relative(workspace, path).split(sep).join('/'), ...(item.title ? { title: item.title } : {}) }
     })
     const assignmentId = this.options.assignmentId?.(ticketId)
     if (this.options.assignmentId && !assignmentId) throw new Error('Artifact has no current execution assignment')
-    const captured = verified.map(item => { const bytes = readFileSync(resolve(workspace, item.path)); return { item, bytes,
-      version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } } })
+    const captured = verified.map(item => {
+      const file = resolve(workspace, item.path)
+      const bytes = research ? this.readResearchCandidate(file, research, 1n, identity) : readFileSync(file)
+      return { item, bytes, version: { path: item.path, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length } }
+    })
+    if (expectedDigest && captured[0]?.version.sha256 !== expectedDigest)
+      throw new Error('Research candidate changed after verification')
     const bundle = createHash('sha256').update(JSON.stringify(captured.map(item => item.version).sort((a, b) => a.path.localeCompare(b.path)))).digest('hex')
     const task = this.index.tasks[ticketId]!, versions = [...task.versions ?? []]
     if (assignmentId) for (const { item, bytes, version: capturedVersion } of captured) {
@@ -122,6 +220,25 @@ export class TaskFiles {
     this.save({ ...this.index, tasks: { ...this.index.tasks, [ticketId]: updated } })
     this.index.tasks[ticketId] = updated
     return verified
+  }
+  private readResearchCandidate(file: string, snapshot: ResearchSource, links = 1n, identity?: string): Buffer {
+    const state = lstatSync(file, { bigint: true })
+    if (identity !== undefined && repairIdentity(state) !== identity) throw new Error('Research candidate identity conflict')
+    if (!state.isFile() || state.nlink !== links || state.size < 1n || state.size > 128n * 1024n)
+      throw new Error('Invalid research candidate size or link')
+    const descriptor = openSync(file, 'r')
+    try {
+      const stamp = fileStamp(state)
+      if (fileStamp(fstatSync(descriptor, { bigint: true })) !== stamp) throw new Error('Research candidate was replaced')
+      const bytes = Buffer.alloc(Number(state.size))
+      if (readSync(descriptor, bytes, 0, bytes.length, 0) !== bytes.length
+        || fileStamp(lstatSync(file, { bigint: true })) !== stamp || relative(file, realpathSync.native(file)) !== '')
+        throw new Error('Research candidate changed during capture')
+      if (bytes.includes(0) || !isUtf8(bytes)
+        || snapshot.files.some(input => bytes.equals(Buffer.from(input.content))))
+        throw new Error('Research candidate must be changed UTF-8 source')
+      return bytes
+    } finally { closeSync(descriptor) }
   }
   private versionFile(ticketId: string, artifact: Pick<VersionedArtifact, 'assignmentId' | 'version'>): string {
     return join(this.versionsRoot, createHash('sha256').update(ticketId).digest('hex'),
@@ -236,6 +353,37 @@ export class TaskFiles {
     const bytes = this.versionRange(artifact.ticketId, found, offset, limit, verifiedStamp), end = offset + bytes.length
     return { chunk: { data: bytes.toString('base64'), nextOffset: end < found.version.size ? end : null },
       verification: { artifact, file, stamp: this.verifiedVersions.get(file)! } }
+  }
+  /** Only the verified ticket receives inputs. Replays may complete missing files but never replace existing ones. */
+  materializeResearch(ticketId: string, snapshot: ResearchSource): void {
+    this.verifyResearch(ticketId, snapshot, true)
+  }
+  assertResearchInputs(ticketId: string, snapshot: ResearchSource): void {
+    this.verifyResearch(ticketId, snapshot, false)
+  }
+  private verifyResearch(ticketId: string, snapshot: ResearchSource, create: boolean): void {
+    const { files } = ResearchSourceSchema.parse(snapshot)
+    const execution = this.options.executionDirectory?.(ticketId), workspace = this.directory(ticketId)
+    if (!execution || relative(execution, workspace) !== '' || lstatSync(execution).isSymbolicLink())
+      throw new Error('Research requires the original unlinked execution directory')
+    const scripts = join(workspace, 'rsi-source', 'scripts')
+    if (create) this.secureDirectory(workspace, scripts)
+    const verify = (file: string, content: string) => {
+      const state = lstatSync(file, { throwIfNoEntry: false })
+      if (!state) return false
+      if (!state.isFile() || state.nlink !== 1 || state.size !== Buffer.byteLength(content)
+        || relative(file, realpathSync.native(file)) !== '' || !readFileSync(file).equals(Buffer.from(content)))
+        throw new Error('Research input changed or linked')
+      return true
+    }
+    const pending = files.filter(item => !verify(join(workspace, 'rsi-source', item.path), item.content))
+    if (!create && pending.length) throw new Error('Research input missing')
+    for (const item of pending) {
+      const file = join(workspace, 'rsi-source', item.path)
+      this.secureDirectory(workspace, scripts)
+      writeFileSync(file, item.content, { flag: 'wx', mode: 0o400, flush: true })
+      if (!verify(file, item.content)) throw new Error('Research input missing')
+    }
   }
   /** The business owner imports authorized bytes into this ticket before its Worker starts, including read-only Workers. */
   async materialize(ticketId: string, artifacts: ArtifactReference[], read: (input: ArtifactRead) => Promise<ArtifactChunk>): Promise<HandoffFile[]> {

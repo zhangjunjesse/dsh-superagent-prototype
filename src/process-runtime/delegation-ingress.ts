@@ -9,6 +9,7 @@ import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
 import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PROCESS_RUN_TIMEOUT_MS,
   preparationInvocation, preparationText, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
+import { hasAutoRepairGrant, researchReceipts } from './research-receipt.ts'
 import type { ProcessRunResult } from './runtime.ts'
 
 interface Command { request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
@@ -27,11 +28,17 @@ export interface DelegationLimit { sourceInstanceId: string; tools: string[] }
 const CapabilityLimitsSchema = z.array(z.object({ sourceInstanceId: z.string().min(1).max(200), tools: z.array(WorkerToolSchema) }).strict())
 const capabilityLimits = record<z.infer<typeof CapabilityLimitsSchema>>('process-delegation:capability-limits')
 const grantedTools = family<z.infer<typeof WorkerToolSchema>[], [string]>('process-delegation:granted-tools:')
+// Only the submit carries host-owned bytes. The original source text still binds their digest on every control.
+function taskMaterial(request: DelegationRequest) {
+  if (!request.taskContext) return
+  const { researchSource: _snapshot, ...material } = request.taskContext
+  return material
+}
 const sameParent = (a: DelegationRequest, b: DelegationRequest) => a.delegationId === b.delegationId && a.parentTicketId === b.parentTicketId
   && a.parentAssignmentId === b.parentAssignmentId && a.parentDecisionId === b.parentDecisionId && a.targetInstanceId === b.targetInstanceId
   && fingerprint(a.tools) === fingerprint(b.tools) && fingerprint(a.path) === fingerprint(b.path)
   && fingerprint(a.lineage ?? []) === fingerprint(b.lineage ?? [])
-  && fingerprint(a.taskContext ?? null) === fingerprint(b.taskContext ?? null)
+  && fingerprint(taskMaterial(a) ?? null) === fingerprint(taskMaterial(b) ?? null)
 type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[] }
 /** Only a receipt read may reconcile an interrupted invocation. */
 export interface PreparationHost {
@@ -140,6 +147,7 @@ export class InboundDelegations {
     const row = this.store.get(incoming(ticket.mandate.basis.delegation.delegationId))
     if (!row || !this.revalidate(ticket.mandate) || this.ticket(row)?.id !== ticket.id)
       throw new Error('Delegated task no longer has its original authorized parent binding')
+    if (row.request.taskContext?.researchSource) throw new Error('Research source cannot be forwarded to another organization')
     return { path: [...row.request.path, this.config.instanceId], lineage: [...row.request.lineage ?? [], this.link(row, ticket, assignment)],
       source: row.request.taskContext!.source, sourceInputs: row.request.taskContext?.sourceInputs ?? [], handoff: row.request.taskContext?.handoff ?? [] }
   }
@@ -150,6 +158,37 @@ export class InboundDelegations {
     const row = this.store.get(incoming(authority.delegationId))
     if (!row || this.ticket(row)?.id !== ticket.id) return
     return row.commands[trigger.dispatch!.commandId]?.request.inputContext
+  }
+  /** Recheck the durable submit and current grant at launch, including after recovery. */
+  researchSource(ticket: Ticket) {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return
+    const id = basis.delegation.delegationId, row = this.store.get(incoming(id))
+    if (!row?.request.taskContext?.researchSource) return
+    if (!this.originalSubmit(id, row) || !this.revalidate(ticket.mandate) || this.ticket(row)?.id !== ticket.id
+      || !this.allowedTools(row).includes('read')) throw new Error('Research source authorization is no longer current')
+    return DelegationRequestSchema.parse(row.request).taskContext?.researchSource
+  }
+  researchVerificationAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const original = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source.origin?.originalMessage
+    const markers = original?.split(/\r?\n/).filter(line => line.startsWith('[RSI-VERIFY/'))
+    return markers?.length === 1 && markers[0] === '[RSI-VERIFY/metrics-v1]'
+  }
+  researchAutoRepairAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const source = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source
+    return !!source && source.text === source.origin?.originalMessage && hasAutoRepairGrant(source.text)
+  }
+  researchDraftAuthorized(ticket: Ticket): boolean {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation') return false
+    const source = this.store.get(incoming(basis.delegation.delegationId))?.request.taskContext?.source
+    if (!source || source.text !== source.origin?.originalMessage || !this.researchVerificationAuthorized(ticket)) return false
+    const markers = source.text.split(/\r?\n/).filter(line => line.startsWith('[RSI-DRAFT/'))
+    return markers.length === 1 && markers[0] === '[RSI-DRAFT/metrics-v1]'
   }
   /** Version grants are inherited only from this ticket's verified original machine binding. */
   handoff(ticket: Ticket) {
@@ -174,7 +213,9 @@ export class InboundDelegations {
       : ticket?.ended?.outcome === 'completed' ? 'completed'
       : row.phase === 'failed' || rejected || report?.state === 'failed' ? 'failed'
       : report?.state === 'blocked' || ticket?.attention ? 'blocked' : ticket ? 'running' : 'pending'
-    return { delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
+    const researchVerification = status === 'completed' && row.request.taskContext?.researchSource && assignment
+      ? this.store.get(researchReceipts(assignment.id)) : undefined
+    return { ...(researchVerification ? { researchVerification } : {}), delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
       parentAssignmentId: row.request.parentAssignmentId, childInstanceId: this.config.instanceId, status, receipts,
       ...(ticket ? { ticketId: ticket.id, assignmentId: assignment?.id } : {}),
       ...(ticket && assignment && row.request.taskContext ? { lineage: [this.link(row, ticket, assignment)] } : {}),
@@ -257,7 +298,7 @@ export class InboundDelegations {
       actor: { source: 'delegation', id: row.source }, human: false, addressed: 'direct', at: command.at, text: r.text!,
       meta: { delegationId: r.delegationId, summary: row.summary ?? r.text,
         ...(row.request.lineage?.length ? { delegationConstraints: row.request.lineage.map(link => DelegationTaskConstraintSchema.parse(link)) } : {}),
-        ...(row.request.taskContext ? { taskContext: { ...row.request.taskContext, ...(sourceInputs.length ? { sourceInputs } : {}) } } : {}) },
+        ...(row.request.taskContext ? { taskContext: { ...taskMaterial(row.request), ...(sourceInputs.length ? { sourceInputs } : {}) } } : {}) },
       dispatch: { commandId: r.commandId, payloadHash: command.hash, operation: r.operation === 'submit' ? 'new' : r.operation as 'append' | 'answer' | 'stop',
         expectedInitialRecipients: [], ...(ticket ? { targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } : {}),
         ...(r.questionId ? { attentionId: r.questionId } : {}) } }
@@ -295,7 +336,7 @@ export class InboundDelegations {
     const row = this.activePreparation(id, invocation)?.row
     if (!row) throw new Error('Delegation preparation is no longer authorized')
     if (!row.request.taskContext) throw new Error('This historical delegation has no original parent task material')
-    return { ...row.request.taskContext, ancestors: row.request.lineage ?? [] }
+    return { ...taskMaterial(row.request)!, ancestors: row.request.lineage ?? [] }
   }
   private fail(id: string, row: Incoming, error: string) {
     this.store.set(incoming(id), { ...row, phase: 'failed', error })
@@ -406,7 +447,7 @@ export class InboundDelegations {
     for (const id of ids) {
       const row = this.store.get(incoming(id))
       if (!row || row.phase === 'stopped' || row.phase === 'failed') continue
-      await this.receive({ sourceInstanceId: row.source, request: { ...row.request, operation: 'stop',
+      await this.receive({ sourceInstanceId: row.source, request: { ...row.request, taskContext: taskMaterial(row.request), operation: 'stop',
         commandId: key(id, 'capability-stop', operationId), text: 'Stopped to apply the confirmed Worker capability change.' } })
     }
   }

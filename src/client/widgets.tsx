@@ -18,7 +18,7 @@ export function SetupMessage({ problem, lead }: { problem: Pick<SetupProblem, 'c
   const text = setupText(t, problem)
   return <>
     {lead ? t('setupProblem', { detail: text }) : text}
-    {problem.values.output && <span className="dt-detail dt-mono dt-clamp">{problem.values.output}</span>}
+    {problem.values.output && <span className="dt-detail dt-mono dt-clamp" title={problem.values.output}>{problem.values.output}</span>}
   </>
 }
 export function Section({ title, count, children, action, hint, badge, icon }: {

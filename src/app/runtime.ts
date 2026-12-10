@@ -73,9 +73,12 @@ export interface RuntimeOptions {
   workerSkills?(ticket: Ticket): readonly string[]
   parentRepository?: ExecutorToolsHost['parentRepository']
   githubDraft?: ExecutorToolsHost['githubDraft']
+  researchTools?: ExecutorToolsHost['researchTools']
   engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry'>
   /** Freezes launches/continuations for an exact forced-stop confirmation; replies remain available. */
   executionHeld?(): boolean
+  beforeWorkerFile?(ticket: Ticket, nativeFileAssignment?: string): void
+  beforeWorkerResume?(): Promise<void>
   /** Exact owner check for durable cancellation of an already staged/accepted native input. */
   authorizeCapabilityStop?(operationId: string): void
   scope?: EngineOptions['scope']
@@ -88,6 +91,7 @@ export interface RuntimeOptions {
     select(triggerId: string, target?: string): void
     prepareReview?(ticketId: string, target?: string, assignmentId?: string, reviewId?: string): Promise<void>
   }
+  prepareResearch?: ExecutorToolsHost['prepareResearch']
   reportArtifacts?: ExecutorToolsHost['reportArtifacts']
   prepareHandoff?(ticket: Ticket, assignment: Assignment): Promise<unknown[]>
   waitForDepartment?: MainToolsHost['waitForDepartment']
@@ -175,7 +179,8 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         native: options.native?.sessions, masterDirectory: options.masterDirectory ?? machine.stateDir, workerTools: options.workerTools, workerSkills: options.workerSkills,
         nativeEnvironment: () => setup.workerEnvironment, skillDirectory: () => executionRoot(store.settings(), machine.stateDir),
-        localTicket: options.localTicket, executionHeld: options.executionHeld, authorizeCapabilityStop: options.authorizeCapabilityStop,
+        localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile,
+        authorizeCapabilityStop: options.authorizeCapabilityStop,
         sourceContext: (sessionId, triggerId) => {
           const trigger = store.triggers.get(triggerId)
           if (!trigger || sessionId !== masterId) throw new Error('Source context is not owned by this assessment Session')
@@ -240,9 +245,9 @@ export class Runtime extends Service implements SourceHost {
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
-        parentRepository: options.parentRepository, githubDraft: options.githubDraft,
+        parentRepository: options.parentRepository, githubDraft: options.githubDraft, researchTools: options.researchTools,
         prepareTarget: options.routing?.prepare, selectTarget: options.routing?.select, prepareReview: options.routing?.prepareReview,
-        reportArtifacts: options.reportArtifacts,
+        prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
         waitForDepartment: options.waitForDepartment,
         holdForDepartment: options.holdForDepartment, deferDepartment: options.deferDepartment, resumeDepartment: options.resumeDepartment,
         reportMissingDepartment: options.reportMissingDepartment,
@@ -262,6 +267,13 @@ export class Runtime extends Service implements SourceHost {
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
+  /** Replay only a previously authorized standalone result through the normal report transaction. */
+  async resumeResearchReport(ticket: Ticket, assignmentId: string, summary: string, artifacts: unknown): Promise<void> {
+    this.lifetime.throwIfAborted()
+    const report = executorTools(this.toolHost, ticket).find(tool => tool.name === 'orchestrator_report')
+    if (!report) throw new Error('Worker report unavailable')
+    await report.execute(report.schema.parse({ state: 'ready', summary, artifacts }), this.lifetime, assignmentId)
+  }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
   /** Resolved deployment; throws while waiting for setup (`!configured()`). */
   get deployment(): Deployment { return this.setup.deployment }
@@ -307,6 +319,8 @@ export class Runtime extends Service implements SourceHost {
     await this.options.startup?.({ stage: 'finalizing', status: 'running' })
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
+    if (this.closing()) return
+    await this.options.beforeWorkerResume?.()
     if (this.closing()) return
     this.executor.resume()
     this.passes.start()

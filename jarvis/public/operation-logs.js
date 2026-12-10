@@ -10,7 +10,7 @@
   const levels = new Map([['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']]);
   const sourceLabels = { ready: '已接入', partial: '部分记录', unavailable: '暂不可用' };
   const filters = { organization: '', role: '', level: '', q: '', trace: '' };
-  let ready = false, supported = false, active = false, automatic = true, timer;
+  let ready = false, supported = false, active = false, automatic = true, timer, searchTimer;
   let items = [], nextCursor = null, total = 0, loaded = false, historyLoaded = false, loading = false, listError = '';
   let listRequest = 0, selectedId = null, selectedDetail = null, detailRequest = 0, detailLoading = false, detailError = '';
   let renderedList = '', renderedCoverage = '';
@@ -45,8 +45,39 @@
       timer = setTimeout(() => loadList(), 5000);
     }
   }
+  function setSelectValue(id, value) {
+    const select = byId(id);
+    if (!select) return;
+    if (value && ![...select.options].some(option => option.value === value)) select.append(new Option(value, value));
+    select.value = value;
+  }
+  function syncQuickChips() {
+    const container = byId('logs-quick-filters');
+    if (!container) return;
+    const activeAny = Boolean(filters.q || filters.organization || filters.role || filters.level || filters.trace);
+    for (const chip of container.querySelectorAll('[data-quick-filter]')) {
+      const spec = chip.dataset.quickFilter;
+      let pressed = false;
+      if (spec === 'all') pressed = !activeAny;
+      else if (spec.startsWith('level:')) pressed = filters.level === spec.slice(6);
+      else if (spec.startsWith('role:')) pressed = filters.role === spec.slice(5);
+      chip.setAttribute('aria-pressed', String(pressed));
+    }
+    const reset = byId('logs-reset-filters');
+    if (reset) reset.hidden = !activeAny;
+  }
+  function clearAllFilters() {
+    clearTimeout(searchTimer);
+    if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');
+    linkedTrace = '';
+    filters.trace = '';
+    byId('logs-query').value = '';
+    for (const id of ['logs-organization-filter', 'logs-role', 'logs-level']) setSelectValue(id, '');
+    applyFilters();
+  }
   function renderControls() {
     byId('logs-count').textContent = !supported && ready ? '运行日志不可用' : loading && !loaded ? '正在读取运行日志…' : loaded ? `匹配 ${total} 条 · 已显示 ${items.length} 条` : '准备读取运行日志';
+    syncQuickChips();
     byId('logs-refresh').disabled = !supported || loading;
     byId('logs-refresh').textContent = historyLoaded ? '返回最新' : '刷新';
     byId('logs-toggle-refresh').disabled = !supported;
@@ -73,6 +104,7 @@
     const rows = items.map(item => {
       const row = node('li'), button = node('button', 'logs-event');
       button.type = 'button'; button.dataset.logId = item.id;
+      button.dataset.level = item.level || 'info';
       if (item.id === selectedId) button.setAttribute('aria-current', 'true');
       const meta = node('span', 'logs-event-meta'), time = node('time', '', dateText(item.at));
       time.dateTime = item.at;
@@ -246,6 +278,7 @@
     renderList(); loadList();
   }
   function showTrace(trace) {
+    clearTimeout(searchTimer);
     if (routeTrace(location.hash) && routeTrace(location.hash) !== trace) {
       history.replaceState(null, '', '#logs?trace=' + encodeURIComponent(trace));
       linkedTrace = trace;
@@ -253,6 +286,7 @@
     filters.trace = trace;
     for (const key of ['q', 'organization', 'role', 'level']) filters[key] = '';
     for (const id of ['logs-query', 'logs-organization-filter', 'logs-role', 'logs-level']) byId(id).value = '';
+    syncQuickChips();
     resetFilterPage();
   }
   function routeTrace(hash) {
@@ -261,9 +295,11 @@
     return params.size === 1 && value && value.length <= 500 && !/[\u0000-\u001f]/.test(value) ? value : '';
   }
   function applyFilters() {
+    clearTimeout(searchTimer);
     filters.q = byId('logs-query').value.trim();
     filters.organization = byId('logs-organization-filter').value;
     filters.role = byId('logs-role').value; filters.level = byId('logs-level').value;
+    syncQuickChips();
     resetFilterPage();
   }
   function updateVisibility() {
@@ -275,7 +311,27 @@
 
   byId('logs-filters').addEventListener('submit', event => { event.preventDefault(); applyFilters(); });
   for (const id of ['logs-organization-filter', 'logs-role', 'logs-level']) byId(id).addEventListener('change', applyFilters);
-  byId('logs-query').addEventListener('search', () => { if (!byId('logs-query').value) applyFilters(); });
+  byId('logs-query').addEventListener('search', () => { clearTimeout(searchTimer); if (!byId('logs-query').value) applyFilters(); });
+  byId('logs-query').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { if (active && visible()) applyFilters(); }, 250);
+  });
+  byId('logs-quick-filters')?.addEventListener('click', event => {
+    if (event.target.closest('#logs-reset-filters')) { clearAllFilters(); return; }
+    const chip = event.target.closest('[data-quick-filter]');
+    if (!chip) return;
+    const spec = chip.dataset.quickFilter;
+    if (spec === 'all') { clearAllFilters(); return; }
+    if (spec.startsWith('level:')) {
+      const target = spec.slice(6);
+      setSelectValue('logs-level', filters.level === target ? '' : target);
+      applyFilters();
+    } else if (spec.startsWith('role:')) {
+      const target = spec.slice(5);
+      setSelectValue('logs-role', filters.role === target ? '' : target);
+      applyFilters();
+    }
+  });
   byId('logs-refresh').addEventListener('click', () => { historyLoaded = false; loadList(); });
   byId('logs-retry').addEventListener('click', () => loadList());
   byId('logs-more').addEventListener('click', () => loadList({ older: true }));
@@ -330,11 +386,13 @@
       }
       updateVisibility(); renderControls();
     },
-    leave() { active = false; clearTimeout(timer); listRequest++; loading = false; },
+    leave() { active = false; clearTimeout(timer); clearTimeout(searchTimer); listRequest++; loading = false; },
   };
   Promise.resolve(client()?.ready).then(() => {
     ready = true; supported = client()?.state?.runtime === 'dsh';
     document.querySelectorAll('[data-operation-logs-link]').forEach(link => { link.hidden = !supported; });
+    const topbarLogs = document.getElementById('topbar-logs-link');
+    if (topbarLogs) topbarLogs.hidden = !supported;
     if (!supported) listError = '当前运行环境暂不支持运行日志。';
     renderControls(); if (visible()) updateVisibility();
   }).catch(() => {

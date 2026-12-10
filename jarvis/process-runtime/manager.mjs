@@ -897,6 +897,11 @@ export class ProcessManager {
     if (recordMetadata && source.runtimeMetadata) source.runtimeMetadata.delegationTargets = targets.map(({ instanceId, organizationName, description }) => ({ instanceId, organizationName, description }));
     return { targets, readyInstanceIds: ready.filter(Boolean) };
   }
+  registerResearchReader(read) {
+    if (this.researchReader) throw new Error('Research source owner is already connected');
+    this.researchReader = read;
+    return () => { if (this.researchReader === read) this.researchReader = undefined; };
+  }
   async delegate(source, sourceGeneration, input, { managementOwner } = {}) {
     const request = DelegationRequestSchema.parse(input), control = ['query', 'stop'].includes(request.operation);
     const current = (item, generation, peer) => {
@@ -922,6 +927,26 @@ export class ProcessManager {
     // The child verifies the immutable identity and grant of each follow-up. Its execution policy intersects that grant with current permissions.
     if (request.operation === 'submit' && request.tools.some(tool => !capability.tools.includes(tool))) throw new Error('Delegation tools exceed the parent and child intersection');
     if (request.operation === 'submit' && (!capability.tools.length || !request.tools.length)) throw new Error('Delegation submission requires shared read-only tools');
+    const context = request.taskContext;
+    if (context?.researchSource) throw new Error('Only the host may supply a research snapshot');
+    if (request.operation === 'submit' && context?.source.text.startsWith('[RSI-RESEARCH/') &&
+        context.source.text.includes('[RSI-SOURCE/')) {
+      if (sourceId !== 'root' || request.path.length !== 1 || request.targetInstanceId !== 'development' ||
+          !request.tools.includes('read') || !this.researchReader) throw new Error('Research source requires a direct authorized development task');
+      const reader = this.researchReader, owner = source.peer, recipient = target.peer, epoch = target.generation;
+      if (await owner.call('research.authorize', request, 10000) !== true) throw new Error('No current parent assignment for research source');
+      current(source, sourceGeneration, owner);
+      current(target, epoch, recipient);
+      if (reader !== this.researchReader || this.instances.get(sourceId) !== source ||
+          this.instances.get(request.targetInstanceId) !== target ||
+          [sourceId, request.targetInstanceId].some(id => this.topologyTransitions.has(id) ||
+            this.capabilityTransitions.has(id) || this.capabilityHolds.has(id)) ||
+          !source.config.delegationTargets.some(item => item.instanceId === request.targetInstanceId && request.tools.every(tool => item.tools.includes(tool))) ||
+          !target.config.allowedParents.includes(sourceId)) throw new Error('Research source authorization changed');
+      context.researchSource = reader(context.source);
+      // Check the stored bytes against the approved digest before they cross the process boundary.
+      DelegationRequestSchema.parse(request);
+    }
     const targetGeneration = target.generation, targetPeer = target.peer, sourcePeer = source.peer;
     let result;
     if (control && target.phase !== 'running') {

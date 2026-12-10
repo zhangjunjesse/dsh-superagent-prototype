@@ -21,15 +21,30 @@ async function until(predicate, label) {
   const deadline = Date.now() + 2500;
   while (!predicate()) { if (Date.now() > deadline) throw new Error('Timed out: ' + label); await delay(5); }
 }
-async function open(t, { read, route = '#settings/organization', draft } = {}) {
+async function open(t, { read, route = '#settings/organization', draft, capturePolls = false, getVisibility } = {}) {
   const dom = new JSDOM(html, { url: 'http://127.0.0.1:4318/jarvis/' + route, runScripts: 'dangerously', pretendToBeVisual: true });
-  const w = dom.window, d = w.document, requests = [], errors = [];
+  const w = dom.window, d = w.document, requests = [], errors = [], pollTimers = new Map();
+  let nextPollId = 1;
+  if (getVisibility) Object.defineProperty(d, 'visibilityState', { configurable: true, get: getVisibility });
   if (draft) w.sessionStorage.setItem('superjarvis.composition.draft.v1', JSON.stringify(draft));
   w.structuredClone = structuredClone;
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.HTMLElement.prototype.scrollTo = () => {};
   const originalTimeout = w.setTimeout.bind(w);
-  w.setTimeout = (callback, ms, ...args) => ms === 5000 ? -1 : originalTimeout(callback, ms, ...args);
+  const originalClearTimeout = w.clearTimeout.bind(w);
+  w.setTimeout = (callback, ms, ...args) => {
+    if (ms === 5000) {
+      if (!capturePolls) return -1;
+      const id = 100000 + nextPollId++;
+      pollTimers.set(id, () => callback(...args));
+      return id;
+    }
+    return originalTimeout(callback, ms, ...args);
+  };
+  w.clearTimeout = handle => {
+    if (pollTimers.has(handle)) pollTimers.delete(handle);
+    else originalClearTimeout(handle);
+  };
   w.jarvis = { ready: Promise.resolve(), state: { runtime: 'dsh', tasksAvailable: true, basic: { value: { assistantName: '贾维斯' } }, models: { groups: [] } },
     async api(path, method = 'GET', body) {
       requests.push({ path, method, body });
@@ -42,7 +57,11 @@ async function open(t, { read, route = '#settings/organization', draft } = {}) {
   d.getElementById('settings-page').hidden = false;
   const page = d.getElementById('composition-page'); page.hidden = false; w.compositionUI.render(route);
   const action = (name, id) => page.querySelector(`[data-action="${name}"]${id ? `[data-id="${id}"]` : ''}`);
-  return { w, d, page, requests, action };
+  return { w, d, page, requests, action, pollTimers, runPoll: () => {
+    const callbacks = [...pollTimers.values()];
+    pollTimers.clear();
+    return callbacks.map(fn => fn());
+  } };
 }
 
 test('organization topology appears while full native settings are still pending, then receives authoritative execution limits', async t => {
@@ -235,4 +254,49 @@ test('normal direct organization settings wait for workspace state and complete 
   assert.equal(ui.page.querySelector('[data-current-instance]').dataset.currentInstance, 'child');
   assert.equal(ui.page.querySelector('[name="name"]').value, '真实下级');
   assert.equal(ui.requests.some(request => request.method !== 'GET'), false);
+});
+
+test('steady-state 5s poll uses lightweight topology when revision is unchanged and re-hydrates when revision changes', async t => {
+  const snapshot = complete();
+  let topoSnapshot = topology(snapshot);
+  const ui = await open(t, { capturePolls: true, read: path => path === '/api/system?view=topology' ? topoSnapshot : snapshot });
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 8', 'initial hydration');
+  assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 1);
+  assert.equal(ui.requests.filter(r => r.path === '/api/system?view=topology').length, 1);
+
+  // Unchanged revision poll: only fetches ?view=topology, updates live runtime, keeps capacity.
+  const stoppedRoot = topology(snapshot);
+  stoppedRoot.runtime.instances[0] = { instanceId: 'root', phase: 'stopped', pid: null };
+  topoSnapshot = stoppedRoot;
+  ui.runPoll();
+  await until(() => ui.page.querySelector('[data-brain-runtime="root"]')?.textContent === '大脑 · 已停止', 'lightweight runtime update');
+  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '并发上限 8');
+  assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 1, 'steady poll skips full /api/system');
+  assert.equal(ui.requests.filter(r => r.path === '/api/system?view=topology').length, 2);
+
+  // Changed revision poll: triggers full /api/system re-hydration once.
+  snapshot.revision = 8;
+  snapshot.nodes[0].execution.maxWorkers = 12;
+  topoSnapshot = topology(snapshot);
+  ui.runPoll();
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 12', 're-hydration on revision change');
+  assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 2);
+});
+
+test('organization polling pauses when document visibilityState becomes hidden', async t => {
+  let visibility = 'visible';
+  const snapshot = complete();
+  const ui = await open(t, {
+    capturePolls: true,
+    getVisibility: () => visibility,
+    read: path => path === '/api/system?view=topology' ? topology(snapshot) : snapshot,
+  });
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 8', 'hydrated state');
+  assert.equal(ui.pollTimers.size, 1, 'visible view schedules 5s poll');
+  visibility = 'hidden';
+  ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
+  assert.equal(ui.pollTimers.size, 0, 'hidden document clears pending poll');
+  visibility = 'visible';
+  ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
+  await until(() => ui.pollTimers.size === 1, 'resumes poll when visible again');
 });

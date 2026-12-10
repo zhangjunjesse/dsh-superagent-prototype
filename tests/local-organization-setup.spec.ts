@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -6,9 +6,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { resolveDeployment } from '../src/deployment.ts'
 import { Setup } from '../src/app/setup.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { agentVariables, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
+import { agentVariables, credentialHelper, workerBin, workerGitConfig, writeEnvironment } from '../src/infra/environment.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { testMachine } from './fixtures/deployment.ts'
+import { nodeCli } from './fixtures/node-cli.ts'
 
 const directories: string[] = []
 const directory = () => { const path = mkdtempSync(join(tmpdir(), 'local-organization-')); directories.push(path); return path }
@@ -61,5 +62,55 @@ describe('local organization deployment', () => {
     expect(setups[0]!.workerEnvironment.GIT_CONFIG_GLOBAL).not.toBe(setups[1]!.workerEnvironment.GIT_CONFIG_GLOBAL)
     expect(process.env).toEqual(before)
     expect(probe).not.toHaveBeenCalled()
+  })
+
+  it('skips GitHub and Feishu probing when disabled, even if stale CLI or repository values remain stored', async () => {
+    const stateDir = directory(), probe = vi.fn()
+    const context = { logger: { warn: vi.fn() } } as unknown as Context
+    const setup = new Setup({ context, machine: testMachine({ stateDir }),
+      lifetime: new AbortController().signal, restart: vi.fn(), native: { probe }, allowLocal: true })
+    const settings = SettingsSchema.parse({
+      sources: {
+        github: { enabled: false, config: { repository: 'acme/widgets', cli: 'D:\\missing\\gh.ps1' } },
+        feishu: { enabled: false, config: { cli: '/missing/lark-cli' } },
+      },
+    })
+    expect(await setup.run(settings)).toBe(true)
+    expect(setup.configured()).toBe(true)
+    expect(setup.problem).toBeUndefined()
+    expect(setup.feishuProblem).toBeUndefined()
+    expect(setup.deployment.repository).toBe('')
+    expect(setup.deployment.github).toBeUndefined()
+    expect(setup.deployment.feishu).toBeUndefined()
+    await expect(setup.checkAccounts('source:github', settings)).resolves.toBeUndefined()
+    await expect(setup.checkAccounts('source:feishu', settings)).resolves.toBeUndefined()
+    expect(probe).not.toHaveBeenCalled()
+  })
+
+  it('reports restart requirements when toggling GitHub only under allowLocal', async () => {
+    const stateDir = directory(), binDir = join(directory(), 'bin')
+    mkdirSync(binDir, { recursive: true })
+    const gh = nodeCli(join(binDir, 'gh'), '')
+    const context = { logger: { warn: vi.fn() } } as unknown as Context
+    const probe = vi.fn(async (argv: string[]) => {
+      if (argv[1] === 'api' && argv[2] === 'user') return JSON.stringify({ login: 'agent-bot', id: 7 })
+      if (argv[1] === 'api') return JSON.stringify({ name: 'acme/widgets', push: true })
+      if (argv[0] === 'git') return [`file:${workerGitConfig(stateDir)}`, credentialHelper(gh), ''].join('\0')
+      throw new Error(`unexpected probe: ${argv.join(' ')}`)
+    })
+    const localSetup = new Setup({ context, machine: testMachine({ stateDir }),
+      lifetime: new AbortController().signal, restart: vi.fn(), native: { probe }, allowLocal: true })
+    const enabled = SettingsSchema.parse({ sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: gh } } } })
+    const disabled = SettingsSchema.parse({ sources: { github: { enabled: false, config: { repository: 'acme/widgets', cli: gh } } } })
+    expect(await localSetup.run(enabled)).toBe(true)
+    expect(localSetup.needsRestart(enabled, disabled)).toBe(true)
+    const cleanLocal = new Setup({ context, machine: testMachine({ stateDir: directory() }),
+      lifetime: new AbortController().signal, restart: vi.fn(), native: { probe: vi.fn() }, allowLocal: true })
+    expect(await cleanLocal.run(disabled)).toBe(true)
+    expect(cleanLocal.needsRestart(disabled, enabled)).toBe(true)
+    const strictSetup = new Setup({ context, machine: testMachine({ stateDir: directory() }),
+      lifetime: new AbortController().signal, restart: vi.fn(), native: { probe } })
+    expect(strictSetup.needsRestart(enabled, disabled)).toBe(false)
+    expect(strictSetup.needsRestart(disabled, enabled)).toBe(false)
   })
 })

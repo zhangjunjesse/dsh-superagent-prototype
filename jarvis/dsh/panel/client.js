@@ -1,6 +1,10 @@
 /* DSH's browser module format; kept as plain JavaScript so the Jarvis entry
    ships with the plugin without requiring a build of the superagent panel. */
 window.__ModuleLoader__.load({ id: 'dsh-superagent-jarvis-panel', factory: require => {
+  if (window.top === window && location.pathname === '/' && location.hash === '#jarvis-fullscreen') {
+    location.replace('/jarvis/');
+    return { inject: [], apply() {} };
+  }
   const { createElement: h, useCallback, useLayoutEffect, useRef } = require('react');
   const PANEL = 'dsh-superagent-jarvis';
 

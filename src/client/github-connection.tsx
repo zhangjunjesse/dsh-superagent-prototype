@@ -10,6 +10,8 @@ import { errorText, localized } from './text.ts'
 import { ActionLink, CheckSetupButton, Hint, SetupMessage } from './widgets.tsx'
 
 const working = (view: GithubConnectionView | undefined) => view?.job?.status === 'checking' || view?.job?.status === 'saving'
+const isWindowsCliPath = (value: unknown): boolean => typeof value === 'string'
+  && (/^[A-Za-z]:[\\/]/.test(value.trim()) || /\.ps1$/i.test(value.trim()))
 
 /** Drops reads that began before a mutation, and resumes polling after reconnecting or returning to this page. */
 function useConnection() {
@@ -77,10 +79,12 @@ function ConnectionStatus({ source, view, error, refresh }: {
   const ready = !!connection?.login && setup?.accounts?.agent === connection.login
     && setup.accounts.repository === connection.repository && !setup.problem
   const job = view?.job
+  const hasSetupProblem = Boolean(source.problem && source.problem.code !== 'repositoryUnset')
+  const statusState: DotState = error && !view ? 'error' : hasSetupProblem && !working(view) ? 'error' : mark.state
   const detail = job?.errorCode === 'cli-missing' && view?.cli ? t('githubConnectionCliRetry')
     : job?.errorCode ? t(`githubConnectionError.${job.errorCode}`) : undefined
-  return <div className="dt-github-status" data-state={error && !view ? 'error' : mark.state} aria-live="polite">
-    <div className="dt-github-status-title"><StateDot state={error && !view ? 'error' : mark.state} />
+  return <div className="dt-github-status" data-state={statusState} aria-live="polite">
+    <div className="dt-github-status-title"><StateDot state={statusState} />
       <strong>{t(error && !view ? 'githubConnectionStatus.unavailable' : `githubConnectionStatus.${mark.status}`)}</strong>
       {connection?.managed && <Tag tone="quiet">{t('githubConnectionProtected')}</Tag>}
     </div>
@@ -93,11 +97,17 @@ function ConnectionStatus({ source, view, error, refresh }: {
     {error && <div className="dt-github-api-error"><p className="dt-error" role="alert">{error}</p>
       <Button variant="outline" size="sm" onClick={() => { void refresh() }}>{t('githubConnectionRetry')}</Button></div>}
     {view && !view.available && <p className="dt-error" role="alert">{t('githubConnectionError.source-unavailable')}</p>}
-    {connection?.configured && <p className="dt-github-readiness" data-ready={ready || undefined}>
+    {connection?.configured && (ready || !hasSetupProblem) && <p className="dt-github-readiness" data-ready={ready || undefined}>
       <StateDot state={ready ? 'done' : 'idle'} />{t(ready ? 'githubConnectionDeploymentReady' : 'githubConnectionDeploymentPending')}
     </p>}
-    {source.problem && source.problem.code !== 'repositoryUnset' && <div className="dt-github-setup">
-      <p className="dt-error"><SetupMessage problem={source.problem} lead /></p><CheckSetupButton />
+    {hasSetupProblem && source.problem && <div className="dt-github-setup">
+      <div className="dt-github-setup-body">
+        <p className="dt-error"><SetupMessage problem={source.problem} lead /></p>
+        {source.problem.code === 'agentCliMissing' && isWindowsCliPath(source.value.config.cli) && <p className="dt-hint">
+          {view?.cli ? t('githubConnectionForeignCliHint', { cli: view.cli }) : t('githubConnectionForeignCliMissingHint')}
+        </p>}
+      </div>
+      <CheckSetupButton />
     </div>}
   </div>
 }
@@ -135,13 +145,14 @@ function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, vie
     </div> : <div className="dt-github-auth">
       <Hint>{t('githubConnectionExistingHint')}</Hint>
     </div>}
-    {view && (!view.connection.configured || method === 'token' && !view.cli)
+    {view && (!view.connection.configured || method === 'token' && !view.cli || (Boolean(source.problem) && Boolean(view.cli)))
       && <p className="dt-hint">{view.cli ? t('githubConnectionCliFound', { cli: view.cli }) : t('githubConnectionCliMissing')}</p>}
     <DisclosureRow icon={<Icon name="settings" />} title={t('githubConnectionAdvanced')} open={advanced}
       onToggle={() => setAdvanced(!advanced)}>
       <div className="dt-disclosure-body"><Field label={t('githubConnectionCliLabel')} note={t('githubConnectionCliHint')}>
         <Input spellCheck={false} autoComplete="off" value={cli}
-          placeholder={String(source.value.config.cli || view?.cli || 'gh')} onChange={event => setCli(event.target.value)} />
+          placeholder={String((!isWindowsCliPath(source.value.config.cli) && source.value.config.cli) || view?.cli || 'gh')}
+          onChange={event => setCli(event.target.value)} />
       </Field></div>
     </DisclosureRow>
   </>
@@ -226,38 +237,50 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
   </section>
 }
 
-const receivingConfig = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config)
+export const receivingConfig = (config: Record<string, unknown>) => Object.fromEntries(Object.entries(config)
   .filter(([key]) => key !== 'repository' && key !== 'cli'))
 
-export function GithubSourceCard({ source, addon, department = false }: { source: SourceView; addon?: ReactNode; department?: boolean }) {
+export function GithubSourceCard({ source, addon, department = false, id }: { source: SourceView; addon?: ReactNode; department?: boolean; id?: string }) {
   const { t } = usePanel()
   const [advanced, setAdvanced] = useState(false)
   const saved = { enabled: source.value.enabled, config: receivingConfig(source.value.config) }
   // Merge only receiving changes into the latest saved connection; a pending draft cannot restore an old account or repository.
   const draft = useBlockDraft(`source:${source.id}`, saved, source.revision, next => ({ ...next,
     config: { ...source.value.config, ...receivingConfig(next.config) } }))
+  const enabled = draft.value.enabled
   const fields = source.fields.filter(field => field.key !== 'repository' && field.key !== 'cli')
   const field = (spec: typeof fields[number]) => <SourceField key={spec.key} field={spec} value={draft.value.config[spec.key]}
     saved={saved.config[spec.key]} fact={source.facts[spec.key]} labels={source.labels}
     onChange={next => draft.edit({ ...draft.value, config: { ...draft.value.config, [spec.key]: next } })} />
-  return <div id={department ? 'dt-department-github-source' : `dt-source-${source.id}`} className="dt-card dt-github-card">
-    {department ? <Hint>{t('githubDepartmentAccountHint')}</Hint> : <div className="dt-card-head"><div className="dt-row-main"><div className="dt-row-title">
-      <span className="dt-card-title">{localized(t, source.title)}</span></div><Hint>{t('githubConnectionCardHint')}</Hint></div>
-      <span className="dt-github-brand"><Icon name="pull" size={22} /></span></div>}
-    <GithubConnection source={source} department={department} />
-    {addon}
-    <form className="dt-github-receiving" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
-      <Fields disabled={draft.busy}>
-        <div className="dt-github-receiving-head"><div><h3>{t('githubReceivingHeading')}</h3><Hint>{t('githubReceivingHint')}</Hint></div>
-          <Switch checked={draft.value.enabled} label={t('githubReceivingEnable')}
-            onChange={enabled => draft.edit({ ...draft.value, enabled })} /></div>
-        <div className="dt-github-receiving-options">{fields.filter(spec => !spec.advanced).map(field)}</div>
-        {fields.some(spec => spec.advanced) && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advanced}
-          onToggle={() => setAdvanced(!advanced)}><div className="dt-disclosure-body">{fields.filter(spec => spec.advanced).map(field)}</div>
-        </DisclosureRow>}
-      </Fields>
+  return <div id={id ?? (department ? 'dt-department-github-source' : `dt-source-${source.id}`)} className="dt-card dt-github-card">
+    <div className="dt-card-head">
+      <div className="dt-row-main">
+        <div className="dt-row-title">
+          <span className="dt-card-title">{localized(t, source.title)}</span>
+          <Tag tone={enabled ? 'success' : 'quiet'}>{t(enabled ? 'sourceStatusEnabled' : 'sourceStatusDisabled')}</Tag>
+        </div>
+        <Hint>{t(department ? 'githubDepartmentAccountHint' : 'githubConnectionCardHint')}</Hint>
+      </div>
+      <Switch checked={enabled} label={t('githubReceivingEnable')}
+        onChange={next => draft.edit({ ...draft.value, enabled: next })} />
+    </div>
+    {enabled ? <>
+      <GithubConnection source={source} department={department} />
+      {addon}
+      <form className="dt-github-receiving" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
+        <Fields disabled={draft.busy}>
+          <div className="dt-github-receiving-head"><div><h3>{t('githubReceivingHeading')}</h3><Hint>{t('githubReceivingHint')}</Hint></div></div>
+          <div className="dt-github-receiving-options">{fields.filter(spec => !spec.advanced).map(field)}</div>
+          {fields.some(spec => spec.advanced) && <DisclosureRow icon={<Icon name="settings" />} title={t('advanced')} open={advanced}
+            onToggle={() => setAdvanced(!advanced)}><div className="dt-disclosure-body">{fields.filter(spec => spec.advanced).map(field)}</div>
+          </DisclosureRow>}
+        </Fields>
+        <SaveBar {...draft} onDiscard={draft.discard} />
+      </form>
+    </> : <form className="dt-github-receiving" data-collapsed="" aria-label={t('githubReceivingHeading')} onSubmit={event => { void draft.submit(event) }}>
+      <Hint>{t(department ? 'githubDepartmentDisabledHint' : 'sourceDisabledHint')}</Hint>
       <SaveBar {...draft} onDiscard={draft.discard} />
-    </form>
+    </form>}
   </div>
 }
 

@@ -14,10 +14,15 @@
   <div class="shell" id="conversation-page">
     <header class="topbar">
       <div class="brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="brand-name"><span data-assistant-name>贾维斯</span><span class="brand-sub">你的工作伙伴</span></div></div>
+      <nav class="app-nav" aria-label="主导航">
+        <span class="app-nav-item" aria-current="page">对话</span>
+        <button class="app-nav-item" id="settings-open" type="button" aria-label="组织架构" title="组织架构管理" aria-controls="settings-page">组织架构</button>
+        <a class="app-nav-item" id="topbar-logs-link" href="#logs" hidden>运行日志</a>
+      </nav>
       <div class="top-status">
         <button class="overview-trigger" id="context-toggle" type="button" aria-label="经营概览" aria-expanded="false" aria-controls="context-sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="6" height="7" rx="2"/><rect x="4" y="14" width="7" height="6" rx="2"/><rect x="14" y="14" width="6" height="6" rx="2"/></svg><span>经营概览</span></button>
+        <a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a>
         <span class="toolbar-divider" aria-hidden="true"></span>
-        <button class="icon-button" id="settings-open" type="button" aria-label="设置" title="设置" aria-controls="settings-page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h9m4 0h3"/><circle cx="10" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg></button>
         <details class="chat-menu" id="conversation-menu"><summary class="icon-button" aria-label="更多选项" title="更多选项"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div class="menu-surface"><button id="reset" type="button">清空对话</button></div></details>
       </div>
     </header>
@@ -31,6 +36,11 @@
           <div class="chat-feedback" id="chat-feedback" role="status"></div>
           <div class="chat-confirm" id="chat-confirm" hidden><span>清空后无法恢复此对话。</span><button class="action secondary" id="clear-cancel" type="button">取消</button><button class="action" id="clear-confirm" type="button">清空对话</button></div>
           <form class="composer" id="composer">
+            <details id="rsi-suggestions" hidden>
+              <summary>开发测试连续失败 · 查看调查建议</summary>
+              <small>请核对授权原文。填入草稿后，仍需本人发送才会发起请求。</small>
+                <div id="rsi-requests"></div>
+            </details>
             <label class="sr-only" for="input" id="composer-label">给贾维斯发消息</label>
             <div class="composer-box">
               <textarea id="input" rows="1" placeholder="给贾维斯发消息"></textarea>
@@ -54,7 +64,7 @@
 
 
 <main class="settings-page" id="settings-page" aria-labelledby="settings-title" hidden>
- <header class="settings-topbar"><div class="settings-breadcrumb"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><strong data-assistant-name>贾维斯</strong><span>/</span><span>设置</span></div><div class="workspace-page-actions"><a class="logs-entry" href="#logs" data-operation-logs-link hidden>运行日志</a><button class="reset" id="settings-back" type="button">返回对话</button></div></header>
+ <header class="settings-topbar"><div class="settings-breadcrumb"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><strong data-assistant-name>贾维斯</strong><span>/</span><span>设置</span></div><div class="workspace-page-actions"><nav class="app-nav" aria-label="主导航"><button class="app-nav-item" id="settings-back" type="button">对话</button><a class="app-nav-item" id="settings-nav-org-pill" href="#settings/organization" aria-current="page">组织架构</a><a class="app-nav-item logs-entry" href="#logs" data-operation-logs-link hidden>运行日志</a></nav><a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a></div></header>
  <div class="unsaved-bar" id="settings-unsaved" role="status" hidden><span>有未保存的修改</span><button class="action secondary" id="settings-stay" type="button">继续编辑</button><button class="action secondary" id="settings-discard" type="button">放弃修改并返回</button></div>
  <div class="settings-frame">
   <nav class="settings-rail" aria-label="设置导航"><p data-assistant-name>贾维斯</p><a id="settings-nav-basic" href="#settings" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></svg><span>基本设置</span></a><a id="settings-nav-model" href="#settings/model"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></svg><span>贾维斯模型</span></a><p class="settings-rail-group">能力管理</p><a id="settings-nav-tools" href="#settings/tools"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 8-4 4 4 4m10-8 4 4-4 4m-4-11-2 14"/></svg><span>工具</span></a><a id="settings-nav-skills" href="#settings/skills"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 9 9l-6 3 6 3 3 6 3-6 6-3-6-3-3-6Z"/></svg><span>技能</span></a><p class="settings-rail-group">系统</p><a id="settings-nav-system" href="#settings/system"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 10v2h11v-2M12 12v3"/></svg><span>系统管理</span></a></nav>
@@ -125,7 +135,7 @@
 </main>
 
 <main class="operation-logs-page" id="operation-logs-page" aria-labelledby="operation-logs-title" hidden>
- <header class="logs-topbar"><div><p class="logs-eyebrow">SuperJarvis</p><h1 id="operation-logs-title" tabindex="-1">运行日志</h1></div><nav class="workspace-page-actions" aria-label="工作区导航"><a id="logs-organization" href="#settings/organization">组织架构管理</a><a href="#">返回对话</a></nav></header>
+ <header class="logs-topbar"><div class="logs-topbar-brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="logs-heading-copy"><p class="logs-eyebrow">SuperJarvis</p><h1 id="operation-logs-title" tabindex="-1">运行日志</h1></div></div><div class="logs-topbar-actions"><nav class="workspace-page-actions app-nav" aria-label="工作区导航"><a class="app-nav-item" href="#">对话</a><a class="app-nav-item" id="logs-organization" href="#settings/organization">组织架构</a><span class="app-nav-item" aria-current="page">运行日志</span></nav><a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a></div></header>
  <div class="logs-workspace">
   <form class="logs-filters" id="logs-filters" role="search" aria-label="筛选运行日志">
    <label class="logs-search"><span>关键词</span><input id="logs-query" name="q" type="search" placeholder="搜索事件、摘要或任务" maxlength="300" autocomplete="off"></label>
@@ -134,6 +144,14 @@
    <label><span>级别</span><select id="logs-level" name="level"><option value="">全部级别</option></select></label>
    <button class="action" type="submit">搜索</button>
   </form>
+  <div class="logs-quick-filters" id="logs-quick-filters" role="group" aria-label="快捷筛选">
+   <button class="logs-chip" type="button" data-quick-filter="all" aria-pressed="true">全部</button>
+   <button class="logs-chip" type="button" data-quick-filter="level:error" aria-pressed="false">仅错误</button>
+   <button class="logs-chip" type="button" data-quick-filter="level:warn" aria-pressed="false">警告</button>
+   <button class="logs-chip" type="button" data-quick-filter="role:worker" aria-pressed="false">Worker</button>
+   <button class="logs-chip" type="button" data-quick-filter="role:jarvis" aria-pressed="false">贾维斯</button>
+   <button class="logs-chip logs-chip-reset" id="logs-reset-filters" type="button" hidden>重置筛选</button>
+  </div>
   <div class="logs-toolbar"><p id="logs-count" role="status">正在连接…</p><div class="logs-trace-filter" id="logs-trace-filter" hidden><span id="logs-trace-label"></span><button class="reset" id="logs-clear-trace" type="button">清除流程筛选</button></div><div class="logs-actions"><span id="logs-refresh-status"></span><button class="action secondary" id="logs-refresh" type="button">刷新</button><button class="action secondary" id="logs-toggle-refresh" type="button" aria-pressed="true">暂停更新</button></div></div>
   <details class="logs-coverage" id="logs-coverage" hidden><summary id="logs-coverage-summary">记录范围</summary><p id="logs-coverage-since"></p><ul id="logs-coverage-sources"></ul></details>
   <div class="logs-error" id="logs-error" role="alert" hidden><span id="logs-error-message"></span><button class="reset" id="logs-retry" type="button">重试</button></div>

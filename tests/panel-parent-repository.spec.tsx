@@ -29,7 +29,7 @@ usePanelServer(unmount)
 beforeEach(() => {
   view = { revision: 4, parent: { id: 'management', name: '管理部', repository: 'acme/project' }, selected: null }
   tip = firstCommit; read = undefined; save = undefined; requests = []
-  server.settings.sources.github = { enabled: false, config: { ...server.settings.sources.github?.config,
+  server.settings.sources.github = { enabled: true, config: { ...server.settings.sources.github?.config,
     repository: 'child/notifications', cli: '/own/account-gh' } }
   const original = fetch
   vi.stubGlobal('fetch', vi.fn(async (...args: Parameters<typeof fetch>) => {
@@ -160,18 +160,12 @@ it('selects and removes a parent project without requiring an own GitHub reposit
   expect(githubWrites()).toEqual([])
 })
 
-it('keeps an empty root project visible and offers account setup without inventing a parent or version', async () => {
+it('hides the parent project card for a top-level organization without a parent or saved selection', async () => {
   view = { revision: 4, parent: null, selected: null }
   server.settings.sources.github = { enabled: false, config: { repository: '', cli: '' } }
   await mount('root')
-  expect(region()?.textContent).toContain(zh.parentRepositoryEmpty)
-  expect(region()?.textContent).not.toContain(firstCommit)
-  await openChoices()
-  expect(region()?.textContent).toContain(zh.parentRepositoryNoParent)
-  expect(region()?.textContent).toContain(zh.parentRepositoryOwnUnset)
-  expect(find(zh.parentRepositorySelect)).toHaveProperty('disabled', true)
-  await click(zh.parentRepositoryConfigureOwn)
-  expect(field<HTMLInputElement>(zh.githubDepartmentRepository).value).toBe('')
+  expect(region()).toBeNull()
+  expect(document.getElementById('dt-source-github')).toBeTruthy()
   expect(writes()).toEqual([])
   expect(githubWrites()).toEqual([])
 })
@@ -182,7 +176,7 @@ it('selects a direct parent snapshot through its scoped API while preserving Git
   expect(region()?.textContent).toContain('管理部')
   expect(region()?.textContent).toContain('acme/project')
   expect(region()?.textContent).toContain(zh.parentRepositoryIdentityHint)
-  expect(region()?.closest('.dt-organization-resources')).toBeTruthy()
+  expect(region()?.closest('[data-settings-group="source"]')).toBeTruthy()
   expect(region()?.closest('#dt-source-github')).toBeNull()
   expect(region()?.closest('form')).toBeNull()
   await openChoices()
@@ -190,7 +184,7 @@ it('selects a direct parent snapshot through its scoped API while preserving Git
   await type(field<HTMLInputElement>(zh.githubDepartmentRepository), 'child/unsaved-repository')
   await click(zh.githubConnectionToken)
   await type(field<HTMLInputElement>(zh.githubConnectionTokenLabel), 'ghp_unsubmitted_own_account')
-  await click(find(zh.githubReceivingEnable, '[role="switch"]'))
+  await click(find('接收仓库里的新 Issue', '[role="switch"]'))
   expect(controller?.isDirty()).toBe(true)
   await click(zh.parentRepositorySelect)
   expect(writes()).toHaveLength(1)
@@ -200,6 +194,12 @@ it('selects a direct parent snapshot through its scoped API while preserving Git
   expect(writes()[0]?.headers.get('x-orchestrator-request')).toBe('1')
   expect(region()?.textContent).toContain(firstCommit)
   expect(region()?.textContent).toContain(zh.parentRepositorySaved)
+  expect(field<HTMLInputElement>(zh.githubDepartmentRepository).value).toBe('child/unsaved-repository')
+  expect(field<HTMLInputElement>(zh.githubConnectionTokenLabel).value).toBe('ghp_unsubmitted_own_account')
+  expect(controller?.isDirty()).toBe(true)
+  await navigate('execution')
+  expect(document.querySelector('[data-settings-group="execution"] .dt-parent-repository')).toBeNull()
+  await navigate('source')
   expect(field<HTMLInputElement>(zh.githubDepartmentRepository).value).toBe('child/unsaved-repository')
   expect(field<HTMLInputElement>(zh.githubConnectionTokenLabel).value).toBe('ghp_unsubmitted_own_account')
   expect(controller?.isDirty()).toBe(true)
@@ -221,7 +221,7 @@ it('keeps a saved commit through reload and navigation, refreshes it only on an 
   expect(region()?.textContent).toContain(nextCommit)
   expect(writes()[0]?.body).toEqual({ revision: 4, parentId: 'management', repository: 'acme/project' })
   await navigate('execution')
-  await navigate('resources')
+  await navigate('source')
   expect(region()?.textContent).toContain(nextCommit)
   expect(writes()).toHaveLength(1)
   unmount(); await mount()
@@ -345,6 +345,7 @@ it('locks repeated actions and settings navigation during a save and releases th
   await click(zh.parentRepositorySelect)
   expect(find(zh.parentRepositoryOpenTools)).toHaveProperty('disabled', true)
   await click(zh.parentRepositoryOpenTools)
+  await click(find(zh['settingsGroup.execution'], '.dt-settings-link'))
   expect(region()?.closest('[hidden]')).toBeNull()
   expect(document.querySelector('[data-settings-group="execution"]')).toBeNull()
   expect(writes()).toHaveLength(1)
@@ -444,4 +445,12 @@ it('renders the same fixed-version and identity boundaries in English', async ()
   await click(en.parentRepositoryChange)
   expect(find(en.parentRepositoryRemove).closest('form')).toBeNull()
   expect(writes()).toEqual([])
+})
+
+it('hides a disabled organization GitHub repository from the project repository card', async () => {
+  server.settings.sources.github = { enabled: false, config: { repository: 'child/hidden-repo', cli: '/own/gh' } }
+  await mount()
+  expect(region()?.textContent).not.toContain('child/hidden-repo')
+  expect(region()?.textContent).toContain(zh.parentRepositoryEmpty)
+  expect(region()?.textContent).toContain(zh.parentRepositoryNoSource)
 })

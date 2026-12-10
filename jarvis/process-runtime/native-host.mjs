@@ -358,6 +358,14 @@ export class NativeHost {
     const live = this.ctx.agents.get(input.sessionId);
     const persisted = await this.ctx.sessionPersistence.stat(input.sessionId);
     const trusted = this.trusted.get(input.sessionId), previous = this.journal.session(input.sessionId);
+    const recovery = input.recoverAssignmentId;
+    if (recovery !== undefined) {
+      this.capabilityAdmission();
+      if (!previous || previous.parent || previous.role !== 'worker' || !persisted || policy.role !== 'worker')
+        throw new Error('Research recovery requires the original existing Worker');
+      if (!recovery || policy.assignmentId !== recovery) throw new Error('Obsolete research recovery assignment');
+      if (!['read', 'write'].every(name => policy.allowedTools.includes(name))) throw new Error('Research file permission changed');
+    }
     if ((persisted || live) && !trusted && !previous) throw new Error('Persisted DSH Session has no verified instance ownership');
     if (trusted && (trusted.role !== policy.role || !samePath(trusted.cwd, policy.cwd) || trusted.ticketId !== policy.ticketId)) throw new Error('Original Session ownership does not match the adoption manifest');
     if (persisted?.header?.cwd && !samePath(persisted.header.cwd, input.cwd)) throw new Error('Persisted native Session has a different workspace');
@@ -371,6 +379,7 @@ export class NativeHost {
     let result = await this.ctx.sessionController.resolveAgent(input.sessionId);
     this.lifecycleAdmission();
     if ('error' in result && result.error.code === 'session/not-found') {
+      if (recovery !== undefined) throw new Error('Original research Worker is unavailable');
       const created = await this.ctx.sessionController.create({ sessionId: input.sessionId, workspaceId: workspace.id, agentPreset: preset });
       if (created.sessionId !== input.sessionId) throw new Error('DSH created a different Session identity');
       result = await this.ctx.sessionController.resolveAgent(input.sessionId);
@@ -389,6 +398,14 @@ export class NativeHost {
     await this.decoratePublished(result.agent);
     const binding = this.bindings.get(input.sessionId);
     if (!binding || binding.agent !== result.agent) throw new Error('DSH Session still belongs to another active owner');
+    if (recovery !== undefined) {
+      this.capabilityAdmission();
+      if (binding.assignmentId !== recovery || binding.parent || !binding.nativeFileAccess?.())
+        throw new Error('Original research Worker lacks file access');
+      await this.owner('authorize', { sessionId: binding.id, operation: 'tool', toolName: 'read',
+        fileInvocation: { assignmentId: recovery, nativeFileAccess: true } });
+      return { id: binding.id, status: binding.agent.status };
+    }
     this.ctx.permissionPresets.set(binding.agent.session, 'danger-full-access');
     await this.ctx.sessionController.rename({ sessionId: input.sessionId, title: input.title });
     await this.ctx.sessionPersistence.flush();
@@ -471,6 +488,7 @@ export class NativeHost {
       // per-call snapshot prevents previews from changing a running request.
       const assembly = await scope.systemPrompt.assemble({ ...context, [preparedAssembly]: { binding, policy, externalSkills } });
       const allowed = context.signal === undefined ? new Set([...policy.allowedTools, ...(descendant ? [] : policy.tools).map(tool => tool.name)]) : binding.effective;
+      if (context.signal === undefined && !binding.nativeFileAccess?.()) allowed.delete('research_propose_candidate');
       return { ...assembly,
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
@@ -540,22 +558,36 @@ export class NativeHost {
         return definition && definition !== inherited.get(name) ? [[name, definition]] : [];
       }));
       const available = new Map([...inherited, ...local]);
-      const business = descendant ? [] : policy.tools;
-      binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const nativeFiles = binding.role === 'worker' ? [...inherited].filter(([name]) => fileTools.has(name)) : [];
+      const hasFilePair = ['read', 'write'].every(name => nativeFiles.some(([file]) => file === name));
+      const business = descendant ? [] : policy.tools.filter(tool => tool.name !== 'research_propose_candidate' || hasFilePair);
+      binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const assignmentId = policy.assignmentId;
       const signature = nativeHash([business, nativeFiles.map(([name]) => name), assignmentId]);
       if (signature !== binding.toolSignature) {
         for (const dispose of [...binding.toolDisposers.splice(0), ...binding.fileDisposers.splice(0)]) dispose();
         binding.ownedToolNames = new Set([...business.map(tool => tool.name), ...nativeFiles.map(([name]) => name)]);
+        const nativeFileAccess = () => !!assignmentId && assignmentId === binding.assignmentId
+          && !binding.parent && ['read', 'write'].every(name => nativeFiles.some(([file]) => file === name)
+            && scope.tools.get(name, scopeParentOf(agent)));
+        binding.nativeFileAccess = nativeFileAccess;
         for (const definition of business) binding.toolDisposers.push(scope.tools.register({ ...definition,
           output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
             const text = { type: 'text', text: JSON.stringify(value) }; return value?.image ? [text, { type: 'image', attachment: value.image }] : [text];
-          } }, execute: (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
-            return this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }) }, execution.signal); } }));
+          } }, execute: async (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
+            const draft = definition.name === 'research_propose_candidate';
+            const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }),
+              ...((draft || definition.name === 'orchestrator_report') && nativeFileAccess() && { nativeFileAccess: true }) }, execution.signal);
+            if (draft) {
+              this.capabilityAdmission(); execution.signal?.throwIfAborted();
+              if (!nativeFileAccess()) throw new Error('Research draft Worker file access changed');
+            }
+            return result; } }));
         for (const [name, definition] of nativeFiles) binding.fileDisposers.push(scope.tools.register({ ...definition,
           execute: async (args, execution) => {
-            await this.owner('authorize', { sessionId: binding.parent ?? binding.id, operation: 'tool', toolName: name }, execution.signal);
+            this.capabilityAdmission(); execution.signal?.throwIfAborted();
+            await this.owner('authorize', { sessionId: binding.parent ?? binding.id, operation: 'tool', toolName: name,
+              fileInvocation: { assignmentId, nativeFileAccess: nativeFileAccess() } }, execution.signal);
             this.capabilityAdmission(); execution.signal?.throwIfAborted();
             if (!scope.tools.get(name, scopeParentOf(agent))) throw new Error('Native tool is restricted outside this instance');
             return executeWorkerTool({ scope, definition, name, args, execution, workspace: binding.cwd,
@@ -804,6 +836,14 @@ export class NativeHost {
       return;
     }
     if (this.managementOnly) throw new Error('Management-only instance cannot start native Sessions or execute work');
+    if (method === 'assertResearchDraftAccess') {
+      this.capabilityAdmission(); signal.throwIfAborted();
+      const binding = this.bindings.get(input.sessionId);
+      if (!binding || binding.parent || binding.role !== 'worker' || !input.assignmentId || binding.assignmentId !== input.assignmentId ||
+          !binding.nativeFileAccess?.() || ![...binding.toolInvocations?.values() ?? []].includes('research_propose_candidate'))
+        throw new Error('Original research Worker no longer has active native file access');
+      return;
+    }
     if (method === 'delegate') {
       const handler = this.wire.peer.handlers['delegation.send'];
       if (!handler) throw new Error('Delegation manager is unavailable');

@@ -50,9 +50,15 @@ export class OrganizationGateway {
   constructor({ dataFile, manager, legacy, binding, adoptedRoot }) {
     mkdirSync(dirname(dataFile), { recursive: true });
     this.manager = manager; this.legacy = adoptedRoot ? () => undefined : legacy; this.binding = binding;
+    this.rootIdentity = adoptedRoot?.identity ?? { deploymentId: 'root', principalId: 'local-user' };
     this.db = new DatabaseSync(dataFile);
     try { this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS operations (message_id TEXT PRIMARY KEY, owner TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS research_requests (issue TEXT PRIMARY KEY, message_id TEXT NOT NULL UNIQUE,
+        conversation_id TEXT NOT NULL, session_id TEXT NOT NULL, generation INTEGER NOT NULL,
+        command_id TEXT, work_ref TEXT, received_at TEXT);
+      CREATE TABLE IF NOT EXISTS research_sources (issue TEXT PRIMARY KEY REFERENCES research_requests(issue) ON DELETE CASCADE,
+        authorization TEXT NOT NULL, snapshot TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS works (work_ref TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation_id TEXT NOT NULL,
         title TEXT NOT NULL, received_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, work_ref TEXT NOT NULL);
@@ -74,11 +80,55 @@ export class OrganizationGateway {
       } });
       this.rememberConversation(binding().conversationId);
       if (this.directLedger) this.indexAdoptedWorks();
+      this.connectManager(manager);
     } catch (error) { this.directLedger?.close(); this.feedbackLedger?.close(); this.db.close(); throw error; }
     this.closed = false;
     this.submitting = new Set();
   }
   get ledger() { return this.deliveryLedgers; }
+  connectManager(manager) {
+    this.removeResearchReader?.();
+    this.removeResearchReader = undefined;
+    this.manager = manager;
+    this.removeResearchReader = manager?.registerResearchReader?.(source => {
+      if (manager !== this.manager) throw new Error('Research source owner changed');
+      return this.researchSource(source);
+    });
+  }
+  matchesResearchWork(issue, workRef, origin, authorization, releaseSnapshot) {
+    if (this.closed) return false;
+    // Historical queries may originate in a later turn. Release evidence must identify the original grant and all its source bytes.
+    const row = this.db.prepare(`SELECT r.message_id, s.snapshot FROM research_requests r
+      JOIN research_sources s ON s.issue=r.issue
+      JOIN operations o ON o.message_id=r.message_id AND o.owner='root'
+      JOIN works w ON w.work_ref=r.work_ref AND w.owner='root' AND w.conversation_id=r.conversation_id
+      WHERE r.issue=? AND r.work_ref=? AND s.authorization=? AND r.conversation_id=? AND r.session_id=? AND r.generation=?
+        AND r.command_id IS NOT NULL AND r.received_at IS NOT NULL`)
+      .get(issue, workRef, authorization, origin.conversationId, origin.sessionId, origin.generation);
+    return !!row && (releaseSnapshot === undefined ||
+      row.message_id === origin.userMessageId && row.snapshot === JSON.stringify(releaseSnapshot));
+  }
+  pendingResearchDispatch(issue, origin) {
+    const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);
+    return !!row && !row.work_ref && row.message_id === origin.userMessageId &&
+      row.conversation_id === origin.conversationId && row.session_id === origin.sessionId &&
+      row.generation === origin.generation && this.operationOwner(row.message_id) === 'root';
+  }
+  researchSource(source) {
+    const origin = source?.origin;
+    const row = !this.closed && origin && this.db.prepare(`SELECT r.*, s.authorization, s.snapshot FROM research_requests r
+      JOIN research_sources s ON s.issue=r.issue WHERE r.message_id=?`).get(origin.userMessageId);
+    if (!row || source.kind !== 'jarvis' || source.human !== true || row.authorization !== source.text ||
+      origin.originalMessage !== source.text || row.conversation_id !== origin.conversationId ||
+      row.generation !== origin.generation || row.session_id !== origin.sessionId ||
+      this.operationOwner(row.message_id) !== 'root' ||
+      origin.deploymentId !== this.rootIdentity.deploymentId || origin.principalId !== this.rootIdentity.principalId ||
+      source.triggerId !== 'jarvis:' + commandId(this.rootIdentity, origin) ||
+      (row.command_id && source.triggerId !== 'jarvis:' + row.command_id)) {
+      throw new Error('No matching authorized research snapshot');
+    }
+    return JSON.parse(row.snapshot);
+  }
   indexAdoptedWorks() {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -143,14 +193,17 @@ export class OrganizationGateway {
     if (this.closed || !this.manager?.gateway) return Promise.reject(new Error('Organization task engine is unavailable'));
     return this.manager.gateway(owner, input);
   }
-  async submit(raw, origin) {
+  operationOwner(messageId) {
+    return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
+  }
+  async submit(raw, origin, issue, snapshot) {
     const id = origin?.userMessageId;
     if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
     this.submitting.add(id);
-    try { return await this.submitOnce(raw, origin); }
+    try { return await this.submitOnce(raw, origin, issue, snapshot); }
     finally { this.submitting.delete(id); }
   }
-  async submitOnce(raw, origin) {
+  async submitOnce(raw, origin, issue, snapshot) {
     const parsed = SubmitSchema.safeParse(raw);
     if (!parsed.success) return { status: 'needs_clarification', reason: '交办参数不完整或超出支持范围。' };
     const input = parsed.data, legacy = this.legacy();
@@ -158,8 +211,10 @@ export class OrganizationGateway {
     if (origin.selectedQuestionId && input.operation !== 'answer') return { status: 'needs_clarification', reason: '当前消息正在回答一个具体问题；请使用该问题的准确关联。' };
     if (origin.selectedWorkRef && input.operation === 'new') return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
     if (!origin.conversationId || typeof origin.text !== 'string' || !origin.text.includes(input.request.quote)) return { status: 'denied', reason: '要求必须引用当前真实用户消息中的原文。' };
-    const prior = this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(origin.userMessageId)?.owner;
+    const prior = this.operationOwner(origin.userMessageId);
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
+    if (issue && (previousLegacy || (prior && prior !== 'root'))) return conflict();
+    if (snapshot && (!issue || !this.removeResearchReader)) return unavailable();
     let owner;
     if (previousLegacy) owner = 'legacy';
     else if (input.operation === 'new') owner = 'root';
@@ -175,16 +230,47 @@ export class OrganizationGateway {
         if (legacy.backend.related(input.references).length) return { status: 'unsupported', reason: '该资料已关联到底座现有任务；不自动接管或另建重复任务。' };
       } catch { return { status: 'unavailable', reason: '既有任务的资料关联暂时无法核实，未提交新任务，请稍后重试。' }; }
     }
+    // Reserve before IPC. On a lost acknowledgement only the original command can reconcile it.
+    let reserved = false;
+    if (issue) {
+      const { userMessageId, conversationId, sessionId, generation } = origin;
+      reserved = this.db.prepare(`INSERT OR IGNORE INTO research_requests
+        (issue,message_id,conversation_id,session_id,generation) VALUES (?,?,?,?,?)`)
+        .run(issue, userMessageId, conversationId, sessionId, generation).changes === 1;
+      if (!reserved) {
+        const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);
+        if (!row || row.conversation_id !== conversationId || row.session_id !== sessionId || row.generation !== generation) return conflict();
+        if (row.work_ref) {
+          const work = this.work(row.work_ref);
+          if (work?.owner !== 'root' || work.conversation_id !== conversationId ||
+            this.operationOwner(row.message_id) !== 'root' || !row.command_id || !row.received_at) return conflict();
+          return { status: row.message_id === userMessageId ? 'replayed' : 'resumed',
+            commandId: row.command_id, workRef: row.work_ref, receivedAt: row.received_at };
+        }
+        if (row.message_id !== userMessageId) return conflict();
+      }
+    }
+    if (snapshot) {
+      const encoded = JSON.stringify(snapshot);
+      this.db.prepare('INSERT OR IGNORE INTO research_sources VALUES (?,?,?)').run(issue, origin.text, encoded);
+      const stored = this.db.prepare('SELECT * FROM research_sources WHERE issue=?').get(issue);
+      if (stored.authorization !== origin.text || stored.snapshot !== encoded) return conflict();
+    }
     // Commit the destination before IPC; an uncertain result can never be retried against another engine.
     this.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(origin.userMessageId, owner);
     this.rememberConversation(origin.conversationId);
-    const release = () => { if (!prior && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner); };
+    const release = () => {
+      if (!prior && !previousLegacy) this.db.prepare('DELETE FROM operations WHERE message_id=? AND owner=?').run(origin.userMessageId, owner);
+      if (reserved) this.db.prepare('DELETE FROM research_requests WHERE issue=? AND message_id=? AND work_ref IS NULL').run(issue, origin.userMessageId);
+    };
     if (owner !== 'legacy' && this.manager?.status && this.manager.status().instances.find(instance => instance.instanceId === owner)?.phase !== 'running') { release(); return unavailable(); }
     let result;
     try { result = owner === 'legacy' ? await legacy.submit(input, origin) : await this.call(owner, { operation: 'submit', input, origin }); }
     catch { return uncertain(); }
     if (owner !== 'legacy' && ['queued', 'replayed'].includes(result?.status)) {
       this.rememberWork(result.workRef, owner, origin.conversationId, this.work(result.workRef) ? '' : input.request.summary, result.receivedAt);
+      if (issue) this.db.prepare('UPDATE research_requests SET command_id=?,work_ref=?,received_at=? WHERE issue=? AND message_id=?')
+        .run(result.commandId, result.workRef, result.receivedAt, issue, origin.userMessageId);
     } else if (['needs_clarification', 'denied', 'unsupported', 'unavailable'].includes(result?.status)) release();
     return result;
   }
@@ -266,6 +352,7 @@ export class OrganizationGateway {
   }
   async close() {
     this.closed = true;
+    this.removeResearchReader?.();
     await this.syncing?.catch(() => {});
     this.directLedger?.close();
     this.feedbackLedger.close();

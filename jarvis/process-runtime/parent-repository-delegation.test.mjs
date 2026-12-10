@@ -77,7 +77,7 @@ test('a department Worker reads the commit selected from its direct parent and r
   await manager.closeManagement(manager.instance('management'));
   const store = new Store(join(stateDir, 'orchestrator.sqlite'));
   const original = store.settings();
-  store.saveSettings({ ...original, sources: { ...original.sources, github: { enabled: false, config: { repository, cli: process.execPath } } } });
+  store.saveSettings({ ...original, sources: { ...original.sources, github: { enabled: true, config: { repository, cli: process.execPath } } } });
   store.close();
   const { body: option } = await selected('GET');
   assert.deepEqual(option.parent, { id: 'management', name: 'management', repository });

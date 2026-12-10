@@ -62,6 +62,9 @@ export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark
 /** Resolve a command name or absolute path to an executable file, ignoring the worker shim directory. */
 export function executable(name: string, path: string, exclude?: string): string {
   const windows = process.platform === 'win32'
+  if (!windows && (/^[A-Za-z]:[\\/]/.test(name) || /^\\\\/.test(name))) {
+    throw new Error(`${name} is a Windows path and is not an executable file on this system`)
+  }
   const absolute = absolutePathPattern()
   const qualified = absolute.test(name)
   if (!qualified && (name.includes('/') || windows && /[\\:]/.test(name))) throw new Error(`${name} must be a command name or an absolute path`)

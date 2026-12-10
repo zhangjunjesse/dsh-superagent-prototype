@@ -33,7 +33,7 @@
     "prompts",
     "skills",
     "jarvis/dsh",
-    "!jarvis/dsh/*.test.mjs",
+    "!jarvis/dsh/**/*.test.mjs",
     "!jarvis/dsh/*fixture*.mjs",
     "jarvis/process-runtime",
     "!jarvis/process-runtime/*.test.mjs",
@@ -44,6 +44,10 @@
     "jarvis/store.mjs",
     "jarvis/config.mjs",
     "jarvis/vault.mjs",
+    "scripts/rsi-package.mjs",
+    "scripts/rsi-package-health.mjs",
+    "scripts/rsi-research.mjs",
+    "scripts/rsi-metrics.mjs",
     "jarvis/DSH-INTEGRATION.md"
   ],
   "dsh": {
@@ -64,10 +68,21 @@
     "manifestVersion": 1
   },
   "scripts": {
+    "rsi:package": "node scripts/rsi-package.mjs",
+    "rsi:observe": "node scripts/rsi-research.mjs",
+    "rsi:diagnose": "node scripts/rsi-observation.mjs",
+    "test:rsi:observed": "node scripts/rsi-observation.mjs --development",
+    "rsi:trial": "node scripts/rsi-trial.mjs",
+    "rsi:release": "node scripts/rsi-release-work.mjs",
+    "rsi:verify": "node scripts/rsi-verify.mjs",
+    "test:rsi": "node --test --test-concurrency=1 scripts/rsi-package.test.mjs scripts/rsi-worker.test.mjs scripts/rsi-package.e2e.mjs",
+    "check:rsi": "npm run test:rsi:all",
+    "test:rsi:all": "node scripts/rsi-gate.mjs",
+    "test:rsi:native": "node --test scripts/rsi-research.native.mjs",
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm test && pnpm build"
+    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm check:rsi"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

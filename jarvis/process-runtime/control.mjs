@@ -436,7 +436,23 @@ export class SystemControl {
       await this.capabilityOperation(() => this.capabilities.action(id, input));
       return { status: 200, body: await this.workerCapabilities(id) };
     }
-    return this.manager.management(id, request);
+    try {
+      return await this.manager.management(id, request);
+    } catch (error) {
+      if (error instanceof SystemControlError) throw error;
+      if (error?.message === 'Instance must be fully stopped for offline management') {
+        const current = this.manager.lifecycleState?.(id) ?? this.manager.status?.().instances?.find(item => item.instanceId === id);
+        if (current?.phase === 'failed' || current?.cleanupPending) {
+          throw new SystemControlError(503, '实例启动失败或待清理，请前往「部署与运行」查看失败原因或重启实例');
+        }
+        throw new SystemControlError(503, '实例正在启动或停止，请稍候重试');
+      }
+      if (error?.message === 'Instance changed while managing configuration'
+        || error?.message === 'Runtime configuration is changing or closing') {
+        throw new SystemControlError(503, '实例正在重启或切换状态，请稍候重试');
+      }
+      throw error;
+    }
   }
   previewPrompts(id, input) {
     throw new SystemControlError(410, '旧五段提示词预览已停用，请进入当前组织的任务引擎 → 提示词查看原 Superagent 完整提示词。');
@@ -570,6 +586,18 @@ export class SystemControl {
       if (/Cannot reassign/.test(error.message)) throw new SystemControlError(409, '已有持久状态的目录不能改指其他实例或工作目录', { cause: error });
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
     } finally { this.saving = false; }
+  }
+  async syncRootModel(model) {
+    await this.initialization;
+    if (this.closing || !this.nodes || this.saving || this.actions.size) return { synced: false };
+    const nextModel = modelReference(model);
+    const root = this.nodes.find(node => node.id === 'root');
+    if (!root || isDeepStrictEqual(root.model, nextModel)) return { synced: true, changed: false };
+    const nextNodes = this.nodes.map(node => node.id === 'root' ? { ...clone(node), model: clone(nextModel) } : clone(node));
+    this.commitConfiguration({ revision: this.revision + 1, nodes: nextNodes, identities: { ...this.identities } });
+    const inst = this.manager.instances.get('root');
+    if (inst?.config) inst.config.model = clone(nextModel);
+    return { synced: true, changed: true, revision: this.revision };
   }
   async action(id, action, revision, { view } = {}) {
     const rootStop = id === 'root' && action === 'stop';
