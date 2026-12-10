@@ -385,3 +385,12 @@ PR-0 和 PR-5 都从主干分出，彼此独立。PR-5 与 PR-0、PR-1、PR-2 �
 - 预建状态目录会跳过 Windows 私有权限设置。本版改用 `Store.ensureDirectory`。
 
 评审同时指出初稿「60 个上限只在页面检查」有误，服务端已有该检查，本版已更正。补充的复制范围、故障行和 PR-5 文件清单也已并入。
+
+## 实现与验证记录（2026-12-10 · feat/organization-copy-move）
+
+- PR-0（`d51a2b2`）：服务端与前端全局组织名称唯一性（NFKC + 小写折叠 + 旧配置兼容 + 无关移动放行）。
+- PR-1（`ba1113e`）：`GET /jarvis/api/system/:id/copy-context`、`POST /jarvis/api/system/copy-plan`、共享 `copy-seed` 校验器与外网 404 屏蔽 `copy-source`。
+- PR-2（`9a54b82`）：原子子树复制提交（`origin` 追溯、私有权限与 `0o600` 种子文件、`.dsh/skills` 原字节复制、孤儿种子安全清理）、SQLite 幂等消费、`copy-seed.failed.json` 启动守卫与离线 `reapply`/`discard`、`copy` 历史标签及「复制自」。
+- PR-5（`1f10975`）：`manager.mjs`、`control.mjs`、`dsh/index.mjs`、`identity.js` 与 `composition.js` 全量结构化阻塞透传、可复用组织树选择器、目录/列表/编辑器「移动到…」入口与分组阻塞跳转。
+- PR-3（`8811c7e`）：`manager.mjs` `idleManagement` 连接期防误关、`organization-copy.js` 四步复制向导、失联按 `origin.requestId` 自动衔接、按依赖顺序引导 `connect-github -> enable-github -> select-parent-repository`、批量启动与失败种子恢复横幅。
+- 冷备份隔离性能与端到端核验见 `.artifacts/organization-copy-verify/REPORT.md`（6 个组织 / 172 个技能文件冷备份实测：`copy-plan` p95 在停止/运行态分别为 68.95ms / 63.32ms，原子提交耗时 312.43ms，活体 `.artifacts/jarvis-dsh/` 哈希未变且 4318 尚未部署）。上节「实测场景」中的真实 Chrome + 外部模型工单端到端链路仍为待完成 L4 验收项。

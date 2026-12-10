@@ -87,3 +87,12 @@
 - **既有 `6` 项基线 UI 测试失败独立保留**：`jarvis/operation-logs.test.mjs:237:1`（流式对话期间切回日志页超时）、`jarvis/chat-send-ui.test.mjs` 4 项（`:158:1`, `:174:1`, `:188:1`, `:209:1`）及 `jarvis/composition-runtime.test.mjs:98:1`（`a fixed root parent is not an editable choice`）在 Trunk 基线已失败，本次重构未放宽其断言亦未顺带修改。
 - **DSH 宿主首页上游报错**：访问 `http://127.0.0.1:4318/` 内嵌 DSH 壳层时，上游 `@deepseek` 账号插件输出 `1` 条 `[deepseek-account] account read failed Object` 控制台错误（未登录云端账号预期响应）；独立 `/jarvis/` 与内嵌 SuperJarvis iframe 本身无控制台错误或页面异常。
 - **未执行项**：本轮未执行全仓 `pnpm check`（`vitest run` 与 `pnpm check:rsi`）及活体真实模型多轮生成任务。
+
+## 2026-12-10 组织复制与快速移动边界（分支 feat/organization-copy-move，尚未部署 4318）
+
+- **不支持跨宿主与模板复制**：当前仅支持在同一 SuperJarvis 宿主内部按组织节点及其可选下级子树复制，不提供跨机打包导入导出或独立模板库。
+- **工作区 `.dsh/skills` 原样复制不改写**：技能目录按原字节与校验摘要复制到副本工作区；复制预览仅标出命中原词的技能文件位置，不自动替换技能文件内容。
+- **凭据与认证不随副本复制**：GitHub Token、GitHub/飞书宿主 CLI 路径及历史登录态均从复制种子剔除。副本默认保持停止，须在创建后按「连接 GitHub → 开启来源 → 绑定上级仓库」顺序显式接入。
+- **macOS 上 GitHub 连接仅支持复用本机 CLI**：安全 Token 存储仅在 Windows 凭据存储路径可用，macOS 环境须选择本机已配置 GitHub CLI。
+- **尚未部署 4318 与实机 L4 验收边界**：全部改动位于分支 `feat/organization-copy-move`，本机 `.artifacts/jarvis-dsh/` 活体目录与既有 `TTJF项目开发` 组织保持未动。冷备份基准测试中模型与原生总线采用受控测试夹具（20 次 stopped/running `copy-plan` p95 分别为 68.95ms / 63.32ms，原子提交 312.43ms），尚缺真实 Chrome + 外部模型下新副本接单并调用 `read_project_repository` 的 L4 实测。
+- **基线测试独立保留**：`jarvis/process-runtime/reparent.test.mjs` 全部 5 项在本分支当前通过；`jarvis/composition-runtime.test.mjs:98`（`a fixed root parent is not an editable choice`）与历史 UI 基线项维持基线既有行为。

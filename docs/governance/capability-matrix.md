@@ -85,3 +85,13 @@ RSI-1、RSI-2 保持 L3。隔离 Chrome 从开发建议分别选择两种源码�
 ## 第十八轮隔离安装与撤回
 
 RSI-2、RSI-3 维持 L3。真实工单查询、研发制品下载、独立原测试复验、整包核对和已安装宿主均有专项。安装专项在同一 profile、同一会话验证旧度量、候选、重启与撤回后的对话及 HTTP 行为。宿主代码相同，变更限于已审查的度量模块。回环登录、选择制品 SHA、选择暂存回执 SHA、启动与撤回由操作人或测试程序驱动，聊天模型为本机回显。原生工单与合成工单的运行须分别关联自己的制品与回执。RSI-1 和 RSI-4 沿用先前评级，完整安装器自主接管、产生下一代及跨代收益仍缺证据。
+
+## 2026-12-10 组织复制与快速移动（分支 feat/organization-copy-move，尚未部署 4318）
+
+| 对应需求与能力 | 证据上限 | 尚缺 |
+|---|---|---|
+| 组织名称全局唯一（不含 Worker，NFKC + 大小写折叠） | L3，服务端及页面单元测试、迁移兼容测试与隔离 HTTP 验证通过 | 真实 4318 宿主发布及多浏览器端在线验收 |
+| 组织子树复制（只读规划、原子提交、懒加载种子、失败恢复、`idleManagement` 保护与四步界面） | L3，Vitest 单元/UI、Node HTTP 端到端与 `.artifacts/jarvis-dsh` 6 组织/172 技能冷备份隔离实测通过 | 尚未部署 4318；未以真实 Chrome 登录并由外部模型执行端到端 `read_project_repository` 工单链路（L4 验收） |
+| 组织快速移动入口与全量结构化阻塞透传 | L3，`reparent-blockers.test.mjs`、`reparent.test.mjs`、JSDOM UI 与 HTTP 端到端验证通过 | 尚未部署 4318；真实 Chrome 下带阻塞工单的实机交互未验收 |
+
+证据边界与未完成项见[已知限制](known-limitations.md)及隔离验证报告 `.artifacts/organization-copy-verify/REPORT.md`。
