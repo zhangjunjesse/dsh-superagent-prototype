@@ -990,3 +990,72 @@ test('organization editor checks global name uniqueness across branches with NFK
   await until(()=>!ui.id('unit-form'),'unique rename saved');
   assert.equal(ui.backend.system.nodes.find(n=>n.id==='dept-b').name,'唯一运营中心');
 });
+
+test('quick-move dialog shows org tree selector, path preview, full grouped blockers, and preserves selection across retry',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'old',parent:'root',name:'旧事业部'},
+    {id:'new',parent:'root',name:'新事业部'},
+    {id:'research',parent:'old',name:'研发中心'},
+    {id:'leaf',parent:'research',name:'测试小组'},
+  ];
+  const blockers=Array.from({length:15},(_,i)=>({
+    kind:'ticket',
+    instanceId:i<8?'research':'old',
+    organization:i<8?'研发中心':'旧事业部',
+    ticketId:`TK-${100+i}`,
+    title:`阻塞任务 ${i+1}`,
+    status:i%2===0?'awaiting_input':'running',
+  }));
+  const ui=await openOrganization(t,organizationRoute,{tree});
+  await until(()=>ui.d.querySelector('[data-action="move-org-open"][data-id="research"]'),'rail quick-move trigger');
+  assert.equal(ui.d.querySelector('[data-action="move-org-open"][data-id="root"]'),null,'root does not expose quick move');
+
+  ui.d.querySelector('[data-action="move-org-open"][data-id="research"]').click();
+  await until(()=>ui.id('org-move-modal'),'quick-move dialog opened');
+
+  // Self and descendant are disabled in tree selector
+  assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="research"]').disabled,true);
+  assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="leaf"]').disabled,true);
+  assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="new"]').disabled,false);
+
+  ui.d.querySelector('[data-action="move-select-parent"][data-id="new"]').click();
+  await until(()=>ui.id('org-move-modal').textContent.includes('集团中枢 / 新事业部 / 研发中心'),'updated target path preview');
+  assert.match(ui.id('org-move-modal').textContent,/集团中枢 \/ 旧事业部 \/ 研发中心/);
+  assert.match(ui.id('org-move-modal').textContent,/1 个下级组织/);
+
+  // Simulate 409 blockers conflict
+  ui.backend.hook=async({method,path})=>{
+    if(method==='PUT'&&path==='/api/system'){
+      return new Response(JSON.stringify({error:'请等待相关组织的旧工单与会话结束后再移动：摘要…；另有 3 项。',blockers}),{status:409,headers:{'Content-Type':'application/json'}});
+    }
+  };
+  ui.d.querySelector('[data-action="move-dialog-confirm"]').click();
+  await until(()=>ui.id('org-move-blockers')&&!ui.id('org-move-blockers').hidden,'blockers panel rendered');
+
+  // Verify ALL 15 blockers are rendered (untruncated) and links exist
+  assert.equal(ui.id('org-move-blockers').querySelectorAll('.org-blocker-item').length,15);
+  assert.ok(ui.id('org-move-blockers').querySelector('a[href="#logs?trace=TK-100"]'),'ticket trace link present');
+  assert.ok(ui.id('org-move-blockers').querySelector('a[href="#settings/organization/research/organization"]'),'org link present');
+  assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="new"]').getAttribute('aria-selected'),'true','selected target preserved after 409');
+  assert.match(ui.d.querySelector('[data-action="move-dialog-confirm"]').textContent,/重试移动/);
+
+  // Clear conflict and retry
+  ui.backend.hook=null;
+  ui.d.querySelector('[data-action="move-dialog-confirm"]').click();
+  await until(()=>!ui.id('org-move-modal'),'move dialog closed after retry');
+  assert.equal(ui.backend.system.nodes.find(n=>n.id==='research').parent,'new');
+});
+
+test('quick-move button refuses silently dropping dirty editor drafts',async t=>{
+  const tree=[
+    {id:'root',parent:null,name:'集团中枢'},
+    {id:'dept',parent:'root',name:'研发中心'},
+  ];
+  const ui=await openOrganization(t,organizationRoute+'/dept/organization',{tree});
+  await until(()=>ui.id('field-name')&&ui.d.querySelector('[data-action="move-org-open"][data-id="dept"]'),'editor header move trigger');
+  ui.input('field-name','未保存名称');
+  ui.d.querySelector('[data-action="move-org-open"][data-id="dept"]').click();
+  assert.equal(ui.id('org-move-modal'),null);
+  assert.match(ui.id('composition-toast').textContent,/请先保存或取消当前编辑草稿/);
+});

@@ -60,7 +60,12 @@ export function assertUniqueNames(previousNodes, nextNodes) {
 
 /** Expected management error whose status may be returned by the host's authenticated HTTP route. */
 export class SystemControlError extends Error {
-  constructor(status, message, options) { super(message, options); this.name = 'SystemControlError'; this.status = status; }
+  constructor(status, message, options) {
+    super(message, options);
+    this.name = 'SystemControlError';
+    this.status = status;
+    if (Array.isArray(options?.blockers)) this.blockers = options.blockers;
+  }
 }
 
 function text(value, name, limit, fallback = '') {
@@ -879,7 +884,7 @@ export class SystemControl {
         for (const path of stagedPaths) rmSync(path, { recursive: true, force: true });
       }
       if (error instanceof SystemControlError) throw error;
-      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error });
+      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
       if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
     } finally { this.saving = false; }
@@ -944,7 +949,7 @@ export class SystemControl {
       return this.get();
     } catch (error) {
       if (error instanceof SystemControlError) throw error;
-      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error });
+      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
       if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
       if (/Cannot reassign/.test(error.message)) throw new SystemControlError(409, '已有持久状态的目录不能改指其他实例或工作目录', { cause: error });
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });

@@ -168,11 +168,24 @@ const confirmedCapabilityWork = (fresh, expected) => fresh.instances.every(item 
   const prior = expected.instances?.find(row => row.instanceId === item.instanceId);
   return prior && prior.ownerId === item.ownerId && prior.generation === item.generation && item.work.every(work => prior.work.some(old => old.id === work.id && old.kind === work.kind));
 });
-const capabilityConflict = message => Object.assign(new Error(message), { status: 409 });
-function topologyBlocked(tasks) {
+const capabilityConflict = (message, blockers) => Object.assign(new Error(message), { status: 409, ...(Array.isArray(blockers) ? { blockers } : {}) });
+function normalizeTopologyBlocker(task, instances, fallbackInstanceId = '', fallbackOrganization = '') {
+  const instanceId = typeof task?.instanceId === 'string' && task.instanceId ? task.instanceId : fallbackInstanceId;
+  const org = instances?.get?.(instanceId)?.config?.organizationName;
+  const organization = typeof task?.organization === 'string' && task.organization
+    ? task.organization
+    : (typeof task?.name === 'string' && task.name ? task.name : (org || fallbackOrganization || instanceId || '未知组织'));
+  const ticketId = typeof task?.ticketId === 'string' && task.ticketId ? task.ticketId : null;
+  const kind = typeof task?.kind === 'string' && task.kind ? task.kind : 'work';
+  const title = String(task?.title || task?.kind || '未结束工作').slice(0, 200);
+  const status = typeof task?.status === 'string' && task.status ? task.status : 'unknown';
+  return { kind, instanceId, organization, ticketId, title, status };
+}
+function topologyBlocked(tasks, instances) {
   const status = { awaiting_input: '等待人工', blocked: '等待处理', stopping: '取消收尾中', running: '执行中', queued: '排队中', preparing: '交接中' };
-  const labels = tasks.slice(0, 12).map(task => `${task.name}：${String(task.title || task.kind || '未结束工作').slice(0, 200)}（${status[task.status] || task.status || '待收尾'}${task.ticketId ? `，工单 ${task.ticketId}` : ''}）`);
-  return capabilityConflict(`请等待相关组织的旧工单与会话结束后再移动：${labels.join('；')}${tasks.length > 12 ? `；另有 ${tasks.length - 12} 项` : ''}。旧工单继续沿原路径处理。`);
+  const blockers = tasks.map(task => normalizeTopologyBlocker(task, instances));
+  const labels = blockers.slice(0, 12).map(task => `${task.organization}：${task.title}（${status[task.status] || task.status || '待收尾'}${task.ticketId ? `，工单 ${task.ticketId}` : ''}）`);
+  return capabilityConflict(`请等待相关组织的旧工单与会话结束后再移动：${labels.join('；')}${blockers.length > 12 ? `；另有 ${blockers.length - 12} 项` : ''}。旧工单继续沿原路径处理。`, blockers);
 }
 
 /** DSH owns this manager; each configured business runtime has its own OS process and durable state. */
@@ -413,23 +426,26 @@ export class ProcessManager {
           owners.push(owner);
           const snapshot = await peer.call('topology.activity', {});
           if (snapshot?.instanceId !== id || !Array.isArray(snapshot.tasks) || typeof snapshot.busy !== 'boolean') throw new Error('Unconfirmed organization topology work');
-          blockers.push(...snapshot.tasks.map(task => ({ ...task, instanceId: id, name: item.config.organizationName })));
+          blockers.push(...snapshot.tasks.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (snapshot.busy && !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
         } else if (item.phase !== 'stopped') throw new Error('Organization topology owner is unavailable');
         for (const port of [native, item.bridge, this.lifecycleParticipants.get(id)]) if (port?.capabilityActivity) {
           const activity = await port.capabilityActivity();
           if (!activity || !Array.isArray(activity.work) || typeof activity.busy !== 'boolean') throw new Error('Unconfirmed native organization work');
-          blockers.push(...activity.work.map(task => ({ ...task, instanceId: id, name: item.config.organizationName })));
+          blockers.push(...activity.work.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (activity.busy && !activity.work.length) throw new Error('Unconfirmed native organization work');
         }
-        for (const task of this.foregroundRequests.values()) if (task.instanceId === id) blockers.push({ ...task, name: item.config.organizationName });
+        for (const task of this.foregroundRequests.values()) if (task.instanceId === id) blockers.push(normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName));
       }
-      if (blockers.length) throw topologyBlocked(blockers);
+      if (blockers.length) throw topologyBlocked(blockers, this.instances);
       for (const owner of owners) {
         owner.prepareSent = true;
         const snapshot = await owner.peer.call('topology.prepare', { operationId });
         owner.prepared = snapshot?.prepared === true;
-        if (snapshot?.busy) throw topologyBlocked(snapshot.tasks.map(task => ({ ...task, name: owner.item.config.organizationName })));
+        if (snapshot?.busy) {
+          if (!Array.isArray(snapshot.tasks) || !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
+          throw topologyBlocked(snapshot.tasks.map(task => normalizeTopologyBlocker(task, this.instances, owner.item.config.instanceId, owner.item.config.organizationName)), this.instances);
+        }
         if (!owner.prepared || snapshot?.instanceId !== owner.item.config.instanceId || !Array.isArray(snapshot.tasks)) throw new Error('Unconfirmed organization topology freeze');
       }
       for (const item of items) {

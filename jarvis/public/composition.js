@@ -33,6 +33,8 @@
     list: '<path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"/>',
     alert: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3.5h.01"/>',
     sidebar: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
+    move: '<path d="M16 3h5v5m-5-5-6 6M8 21H3v-5m5 5 6-6"/>',
+    copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
   };
   const icon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${symbols[name] || symbols.box}</svg>`;
   const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -79,6 +81,7 @@
   const modelPickers = new Map();
   let overviewMode = 'topology', railSearch = '', railFilter = 'all', railCollapsed = false, pendingBatchAction = null, batchProgress = null, pendingControl = null;
   let deleteConfirmOpen = false, deleteConfirmText = '', deleteError = '';
+  let moveDialog = null, formBlockers = [];
   let savedWindowDraft; try { savedWindowDraft=sessionStorage.getItem(STORAGE); } catch { /* unavailable browser storage remains a recoverable save error */ }
   const service = { phase:'idle', snapshot:null, error:'', busy:false, details:new Map(), pollTimer:null, request:null, conflict:null, epoch:0, draftRevision:null,
     clientReady:false, readiness:null, readinessError:'' };
@@ -91,6 +94,11 @@
   rail.setAttribute('aria-label', '组织目录');
   rail.hidden = true;
   page.prepend(rail);
+  const moveModalHost = document.createElement('div');
+  moveModalHost.className = 'org-modal-host';
+  moveModalHost.id = 'org-move-modal-host';
+  moveModalHost.hidden = true;
+  page.append(moveModalHost);
   const containingFrame=window.frameElement;
   const byId = id => page.querySelector('#' + id);
   const node = id => state.nodes.find(n => n.id === id);
@@ -395,6 +403,214 @@
     while (current) { result.unshift(current); current = node(current.parent); }
     return result;
   }
+  const organizationPath = id => ancestry(id).map(item => item.name).join(' / ');
+  function collectSubtreeIds(rootTargetId) {
+    const ids = new Set([rootTargetId]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const item of state.nodes) {
+        if (item.kind !== 'worker' && item.parent && ids.has(item.parent) && !ids.has(item.id)) {
+          ids.add(item.id);
+          changed = true;
+        }
+      }
+    }
+    return ids;
+  }
+  function blockerStatusLabel(status) {
+    return ({ awaiting_input: '等待人工', blocked: '等待处理', stopping: '取消收尾中', running: '执行中', queued: '排队中', preparing: '交接中', paused: '已暂停', unknown: '待收尾' })[status] || status || '待收尾';
+  }
+  function renderBlockersPanel(blockers) {
+    if (!Array.isArray(blockers) || !blockers.length) return '';
+    const groups = new Map();
+    for (const blocker of blockers) {
+      const id = typeof blocker?.instanceId === 'string' && blocker.instanceId ? blocker.instanceId : '';
+      const orgName = node(id)?.name || blocker?.organization || id || '相关组织';
+      const key = `${id}::${orgName}`;
+      if (!groups.has(key)) groups.set(key, { instanceId: id, organization: orgName, items: [] });
+      groups.get(key).items.push(blocker);
+    }
+    const groupsHtml = [...groups.values()].map(group => {
+      const orgHref = group.instanceId ? `${organizationBase}/${encodeURIComponent(group.instanceId)}/organization` : '';
+      const rows = group.items.map(item => {
+        const title = item?.title || item?.kind || '未结束工作';
+        const statusText = blockerStatusLabel(item?.status);
+        const ticketId = typeof item?.ticketId === 'string' && item.ticketId ? item.ticketId : '';
+        const ticketLink = ticketId ? `<a class="org-blocker-link" href="#logs?trace=${encodeURIComponent(ticketId)}" data-action="blocker-navigate">查看工单 ${escape(ticketId)}</a>` : '';
+        return `<li class="org-blocker-item"><span class="org-blocker-main"><strong>${escape(title)}</strong><span class="status-pill pending">${escape(statusText)}</span></span>${ticketLink ? `<span class="org-blocker-links">${ticketLink}</span>` : ''}</li>`;
+      }).join('');
+      const headLink = orgHref ? `<a class="org-blocker-link" href="${escape(orgHref)}" data-action="blocker-navigate">打开组织</a>` : '';
+      return `<section class="org-blocker-group"><header class="org-blocker-group-head"><strong>${escape(group.organization)}（${group.items.length}）</strong>${headLink}</header><ul class="org-blocker-list">${rows}</ul></section>`;
+    }).join('');
+    return `<div class="org-blockers-panel" data-move-blockers role="region" aria-label="阻塞移动的进行中工作"><p class="org-blockers-summary">以下 ${blockers.length} 项进行中工作需收尾后才能移动：</p>${groupsHtml}</div>`;
+  }
+  function treeSelectorRowsHtml({ nodes = state.nodes, selectedId = '', currentParentId = '', disabledReasons = new Map(), searchQuery = '', action = 'move-select-parent' } = {}) {
+    const byParent = new Map();
+    for (const item of nodes) {
+      if (item.kind === 'worker') continue;
+      const key = item.parent || '__root__';
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key).push(item);
+    }
+    const all = [];
+    const pathNames = (id) => {
+      const res = [];
+      let cur = nodes.find(n => n.id === id);
+      while (cur) { res.unshift(cur.name); cur = cur.parent ? nodes.find(n => n.id === cur.parent) : null; }
+      return res.join(' / ');
+    };
+    const walk = (item, depth) => {
+      all.push({ node: item, depth, path: pathNames(item.id) });
+      for (const child of byParent.get(item.id) || []) walk(child, depth + 1);
+    };
+    const rootNode = nodes.find(n => n.id === rootId()) || nodes[0];
+    if (rootNode) walk(rootNode, 0);
+    const q = String(searchQuery || '').trim().toLowerCase();
+    let visibleEntries = all;
+    if (q) {
+      const keepIds = new Set();
+      for (const entry of all) {
+        const hay = `${entry.node.name} ${entry.node.description || ''} ${entry.path}`.toLowerCase();
+        if (hay.includes(q)) {
+          let cur = entry.node;
+          while (cur) {
+            keepIds.add(cur.id);
+            cur = cur.parent ? nodes.find(n => n.id === cur.parent) : null;
+          }
+        }
+      }
+      visibleEntries = all.filter(entry => keepIds.has(entry.node.id));
+    }
+    if (!visibleEntries.length) return '<p class="org-tree-empty">没有匹配的可选上级组织</p>';
+    return visibleEntries.map(({ node: org, depth, path }) => {
+      const reason = disabledReasons instanceof Map ? (disabledReasons.get(org.id) || '') : (typeof disabledReasons === 'function' ? (disabledReasons(org) || '') : '');
+      const selected = org.id === selectedId;
+      const isCurrent = currentParentId && org.id === currentParentId;
+      const statusText = connected() ? runtimeLabel(org.id) : '';
+      const meta = [isCurrent ? '当前上级' : '', statusText, reason].filter(Boolean).join(' · ');
+      return `<button type="button" class="org-tree-option${selected ? ' is-selected' : ''}${reason ? ' is-disabled' : ''}" data-action="${escape(action)}" data-id="${escape(org.id)}" style="--org-depth:${Math.min(depth, 5)}" title="${escape(path)}" aria-selected="${selected}"${reason ? ' disabled' : ''}>${icon(org.kind === 'root' ? 'layers' : 'box')}<span class="org-tree-option-name">${escape(org.name)}</span>${meta ? `<span class="org-tree-option-meta">${escape(meta)}</span>` : ''}</button>`;
+    }).join('');
+  }
+  function renderOrgTreeSelector(opts = {}) {
+    const inputId = opts.inputId || 'org-tree-selector-search';
+    return `<div class="org-tree-selector" data-org-tree-selector><label class="org-tree-search">${icon('search')}<input id="${escape(inputId)}" type="search" value="${escape(opts.searchQuery || '')}" placeholder="筛选目标上级组织" autocomplete="off"></label><div class="org-tree-options" role="listbox" aria-label="目标上级组织">${treeSelectorRowsHtml(opts)}</div></div>`;
+  }
+  function moveDisabledReasons(targetId) {
+    const reasons = new Map();
+    for (const id of collectSubtreeIds(targetId)) {
+      reasons.set(id, id === targetId ? '当前组织' : '当前下级，不可选');
+    }
+    return reasons;
+  }
+  function updateMoveTreeOptions() {
+    if (!moveDialog) return;
+    const optionsEl = moveModalHost.querySelector('.org-tree-options');
+    const n = node(moveDialog.targetId);
+    if (!optionsEl || !n) return;
+    optionsEl.innerHTML = treeSelectorRowsHtml({
+      nodes: state.nodes,
+      selectedId: moveDialog.selectedParentId,
+      currentParentId: n.parent,
+      disabledReasons: moveDisabledReasons(n.id),
+      searchQuery: moveDialog.search,
+      action: 'move-select-parent',
+    });
+  }
+  function closeMoveDialog() {
+    if (moveDialog?.busy) return;
+    moveDialog = null;
+    renderMoveDialog();
+  }
+  function openMoveDialog(id) {
+    if (!connected() || !service.clientReady || service.busy) return;
+    if (editor && (editor.dirty || engineDirty())) {
+      announce('请先保存或取消当前编辑草稿，再移动组织。');
+      return;
+    }
+    const target = node(id);
+    if (!target || target.kind !== 'instance') return;
+    moveDialog = {
+      targetId: id,
+      selectedParentId: target.parent || rootId(),
+      search: '',
+      busy: false,
+      error: '',
+      blockers: [],
+      conflict: false,
+    };
+    renderMoveDialog();
+    moveModalHost.querySelector('#org-move-tree-search')?.focus();
+  }
+  function renderMoveDialog() {
+    if (!moveDialog || !connected()) {
+      moveModalHost.hidden = true;
+      moveModalHost.replaceChildren();
+      return;
+    }
+    const n = node(moveDialog.targetId);
+    moveModalHost.hidden = false;
+    if (!n) {
+      moveModalHost.innerHTML = `<div class="org-modal-backdrop" role="presentation"><div class="org-modal" role="dialog" aria-modal="true" aria-labelledby="org-move-title"><div class="org-modal-head"><h2 id="org-move-title">移动组织</h2>${button('关闭', 'move-dialog-close', '', 'quiet')}</div><p class="field-error" role="alert">此组织已不存在或已在其他位置移除，请刷新后重试。</p><div class="org-modal-foot">${button('关闭', 'move-dialog-close', '', 'secondary')}</div></div></div>`;
+      return;
+    }
+    const disabledReasons = moveDisabledReasons(n.id);
+    const oldPath = organizationPath(n.id);
+    const targetParent = node(moveDialog.selectedParentId);
+    const newPath = targetParent ? `${organizationPath(targetParent.id)} / ${n.name}` : n.name;
+    const descCount = Math.max(0, collectSubtreeIds(n.id).size - 1);
+    const unchanged = !moveDialog.selectedParentId || moveDialog.selectedParentId === n.parent || disabledReasons.has(moveDialog.selectedParentId);
+    const confirmLabel = moveDialog.blockers.length || moveDialog.conflict ? '重试移动' : '确认移动';
+    moveModalHost.innerHTML = `<div class="org-modal-backdrop" role="presentation"><div class="org-modal" id="org-move-modal" role="dialog" aria-modal="true" aria-labelledby="org-move-title"><div class="org-modal-head"><div><h2 id="org-move-title">移动组织 · ${escape(n.name)}</h2><p class="org-modal-sub">${descCount > 0 ? `将连同 ${descCount} 个下级组织一起迁移归属` : '仅移动当前组织归属'}</p></div><button type="button" class="btn quiet" data-action="move-dialog-close"${moveDialog.busy ? ' disabled' : ''}>关闭</button></div><div class="org-modal-body"><dl class="org-move-preview"><div><dt>原路径</dt><dd>${escape(oldPath)}</dd></div><div><dt>新路径</dt><dd>${escape(newPath)}</dd></div></dl>${renderOrgTreeSelector({ nodes: state.nodes, selectedId: moveDialog.selectedParentId, currentParentId: n.parent, disabledReasons, searchQuery: moveDialog.search, action: 'move-select-parent', inputId: 'org-move-tree-search' })}<p class="field-error" id="org-move-error" role="alert"${moveDialog.error ? '' : ' hidden'}>${escape(moveDialog.error)}</p><div id="org-move-blockers"${moveDialog.blockers.length ? '' : ' hidden'}>${renderBlockersPanel(moveDialog.blockers)}</div></div><div class="org-modal-foot"><span class="muted">旧工单与工作区保持不变；新派工按新上级校验</span><div class="org-modal-actions"><button type="button" class="btn secondary" data-action="move-dialog-close"${moveDialog.busy ? ' disabled' : ''}>取消</button><button type="button" class="btn primary" data-action="move-dialog-confirm"${moveDialog.busy || unchanged ? ' disabled' : ''}>${moveDialog.busy ? '正在移动…' : confirmLabel}</button></div></div></div></div>`;
+  }
+  async function confirmMoveDialog() {
+    if (!moveDialog || moveDialog.busy || !connected() || !service.snapshot) return;
+    const n = node(moveDialog.targetId);
+    const nextParent = moveDialog.selectedParentId;
+    if (!n || !nextParent || nextParent === n.parent || moveDisabledReasons(n.id).has(nextParent)) return;
+    const dialog = moveDialog, revision = service.snapshot.revision;
+    dialog.busy = true; dialog.error = ''; dialog.conflict = false;
+    renderMoveDialog();
+    service.busy = true; service.epoch++; clearTimeout(service.pollTimer);
+    try {
+      let snapshot = await apiClient().api('/api/system', 'PUT', { revision, update: { id: n.id, changes: { parent: nextParent } } });
+      const matches = actual => actual?.available && Number.isSafeInteger(actual.revision) && actual.revision >= revision + 1
+        && actual.nodes?.some(item => item.id === n.id && item.parent === nextParent);
+      if (!matches(snapshot)) throw new Error('暂时无法确认组织移动结果，请重新读取后核对。');
+      snapshot = await apiClient().api('/api/system?view=topology');
+      if (!matches(snapshot)) throw new Error('移动后的组织配置已有变化，请重新读取后核对。');
+      snapshot = { ...snapshot, view: service.snapshot?.view || 'configuration' };
+      installSnapshot(snapshot, true);
+      if (editor && editor.value?.id === n.id && !editor.isNew) {
+        editor.revision = snapshot.revision;
+        if (editor.original) editor.original.parent = nextParent;
+        if (!editor.dirty) editor.value.parent = nextParent;
+      }
+      if (moveDialog === dialog) {
+        moveDialog = null;
+        renderMoveDialog();
+      }
+      render();
+      announce(`已将「${n.name}」移动到「${nameOf(nextParent)}」下，新派工按新归属处理。`);
+    } catch (error) {
+      if (moveDialog === dialog) {
+        dialog.error = error.message || '移动组织失败，请重试。';
+        dialog.blockers = Array.isArray(error.blockers) ? error.blockers : [];
+        if (error.status === 409 && !dialog.blockers.length) {
+          dialog.conflict = true;
+          try {
+            const latest = await apiClient().api('/api/system?view=topology');
+            if (latest?.available) installSnapshot(latest, true);
+          } catch { /* Preserve selected target parent on readback error. */ }
+        }
+      }
+    } finally {
+      if (moveDialog === dialog) dialog.busy = false;
+      service.busy = false;
+      renderMoveDialog();
+      schedulePoll();
+    }
+  }
   function render() {
     topologyObserver?.disconnect();
     if (currentView!=='editor') unmountEngine();
@@ -520,7 +736,7 @@
       const guide = blockedGuide(org.id, runtimeOf(org.id));
       const statusText = guide ? `等待设置 · ${guide.shortTag}` : runtimeLabel(org.id);
       const titleText = guide ? `${org.name} · ${guide.shortReason}` : `${org.name} · ${statusText}`;
-      return `<div class="org-rail-item${selected ? ' is-active' : ''}" data-rail-org="${escape(org.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><button type="button" class="org-rail-select" data-action="rail-select" data-id="${escape(org.id)}" title="${escape(titleText)}"${selected ? ' aria-current="true"' : ''}><i class="org-dot" aria-hidden="true"></i><span class="org-rail-name">${escape(org.name)}</span><span class="org-rail-state" data-rail-status="${escape(org.id)}">${escape(statusText)}</span></button><div class="org-rail-item-actions">${inlineActionButton(org.id, true)}<button type="button" class="org-rail-cfg" data-action="rail-config" data-id="${escape(org.id)}" aria-label="设置 ${escape(org.name)}" title="组织设置"${settingsPending() ? ' disabled' : ''}>${icon('settings')}</button></div></div>`;
+      return `<div class="org-rail-item${selected ? ' is-active' : ''}" data-rail-org="${escape(org.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><button type="button" class="org-rail-select" data-action="rail-select" data-id="${escape(org.id)}" title="${escape(titleText)}"${selected ? ' aria-current="true"' : ''}><i class="org-dot" aria-hidden="true"></i><span class="org-rail-name">${escape(org.name)}</span><span class="org-rail-state" data-rail-status="${escape(org.id)}">${escape(statusText)}</span></button><div class="org-rail-item-actions">${inlineActionButton(org.id, true)}${org.kind === 'instance' ? `<button type="button" class="org-rail-move" data-action="move-org-open" data-id="${escape(org.id)}" aria-label="移动 ${escape(org.name)}" title="移动到…"${!service.clientReady ? ' disabled' : ''}>${icon('move')}</button>` : ''}<button type="button" class="org-rail-cfg" data-action="rail-config" data-id="${escape(org.id)}" aria-label="设置 ${escape(org.name)}" title="组织设置"${settingsPending() ? ' disabled' : ''}>${icon('settings')}</button></div></div>`;
     }).join('') : `<p class="org-rail-empty">${allOrgs.length ? '没有匹配的组织' : '暂无组织'}</p>`;
     if (listEl._rendered !== rowsHtml) {
       listEl._rendered = rowsHtml;
@@ -538,7 +754,7 @@
       const workerHref = editorRoute(item.id, 'access');
       const stateAttr = runtimeStateAttr(item.id);
       const guide = blockedGuide(item.id, runtimeOf(item.id));
-      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p></div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
+      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p></div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}${item.kind === 'instance' && connected() ? button('移动到…', 'move-org-open', item.id, 'secondary', 'move') : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
     }).join('')}</div></div>`;
   }
   function renderOverview() {
@@ -1241,7 +1457,7 @@
       captureForm(); showLeaveRequest({ view: 'editor', id, isNew, tab }); return;
     }
     editorReturn = currentView === 'editor' ? editorReturn : currentView;
-    deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = '';
+    deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
     editor = { isNew, value: structuredClone(isNew ? draftFor(id) : node(id)), dirty: false, revision:service.snapshot?.revision };
     if (!editor.value) return;
     editor.value.brainName = brainNameOf(editor.value);
@@ -1330,8 +1546,10 @@
       engineMount.controller?.update(engineLocation()); return;
     }
     unmountEngine();
-    const content=embedded?`<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">正在读取完整任务引擎设置…</p></div>`:`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
-    main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<h1 id="composition-title" tabindex="-1">${escape(title)}</h1></div><button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div><div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
+    const blockersHtml = renderBlockersPanel(formBlockers);
+    const content=embedded?`<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">正在读取完整任务引擎设置…</p></div>`:`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div class="form-blockers" id="form-blockers"${blockersHtml ? '' : ' hidden'}>${blockersHtml}</div><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
+    const moveBtn = connected() && !editor.isNew && n.kind === 'instance' ? button('移动到…', 'move-org-open', n.id, 'secondary', 'move') : '';
+    main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<h1 id="composition-title" tabindex="-1">${escape(title)}</h1></div><div class="editor-header-actions">${moveBtn}<button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div></div><div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
     if (embedded) mountEngine(n,byId('superagent-engine-host'));
     mountModelPickers();
     if (service.conflict) showConflictReview(service.conflict);
@@ -1383,7 +1601,7 @@
       service.conflict = null;
       if (editor === editing) {
         editor = null;
-        deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = '';
+        deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
         currentInstanceId = node(parentId) ? parentId : rootId();
         navigate('overview');
       }
@@ -1605,6 +1823,9 @@
     const nodes=structuredClone(state.nodes).map(configurationNode), index=nodes.findIndex(n=>n.id===value.id);
     if (index<0) nodes.push(value); else nodes[index]=value;
     const form=byId('unit-form'), editing=editor; let committed=false;
+    formBlockers = [];
+    const formBlockersEl = byId('form-blockers');
+    if (formBlockersEl) { formBlockersEl.hidden = true; formBlockersEl.replaceChildren(); }
     form.inert=true; service.busy=true; service.epoch++; clearTimeout(service.pollTimer);
     byId('draft-indicator').textContent='正在保存…';
     try {
@@ -1621,7 +1842,7 @@
         if (!matches(snapshot)) throw new Error('保存后的组织配置已有变化，请重新读取后核对。');
         snapshot={...snapshot,view:'configuration'};
       }
-      installSnapshot(snapshot); service.conflict=null;
+      installSnapshot(snapshot); service.conflict=null; formBlockers = [];
       if (editor===editing) { editor=null; navigate(editorReturn); }
       announce(editing.isNew?'下级 SuperJarvis 已添加，尚未启动；进入下级的运行状态，启动后即可接单。':scoped
         ?Object.hasOwn(changes,'parent')?'组织上级已更新，新派工按新归属处理；原工作区、权限身份和历史保留。':Object.hasOwn(changes,'model')?'组织模型已保存，下次启动后生效。':'组织信息已保存，页面已更新；运行中的大脑与路由信息下次启动后生效。':savedConfigurationText());
@@ -1630,6 +1851,13 @@
       const uncertain=scoped && (!error.status || error.status>=500);
       editor.dirty=true; byId('draft-indicator').textContent=committed?'已保存，回读待确认':uncertain?'保存结果待核对':'更改尚未保存';
       showEditorError(committed?'组织配置已保存，但未能回读确认。更改仍保留，请重新读取后核对。':error.message||'配置保存失败，请重试。');
+      formBlockers = Array.isArray(error.blockers) ? error.blockers : [];
+      const blockersBox = byId('form-blockers');
+      if (blockersBox) {
+        const html = renderBlockersPanel(formBlockers);
+        blockersBox.innerHTML = html;
+        blockersBox.hidden = !html;
+      }
       if (error.status===409) {
         try {
           const latest=await apiClient().api(scoped?'/api/system?view=topology':'/api/system');
@@ -1643,7 +1871,7 @@
   }
   function navigate(view) {
     pendingBatchAction = null;
-    deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = '';
+    deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
     if (organizationMode() && view!=='editor' && location.hash.startsWith(organizationBase)) {
       history.replaceState(null,'',organizationBase); lastRequestedRoute=organizationBase;
       document.dispatchEvent(new Event('jarvis:organization-navigation'));
@@ -1670,6 +1898,14 @@
     if (target.disabled || service.busy || engineBusy()) return;
     if(target.dataset.view) { event.preventDefault(); goTo({view:target.dataset.view,instanceId:target.dataset.instanceId}); return; }
     const {action,id}=target.dataset;
+    if (action==='blocker-navigate') {
+      if (moveDialog && !moveDialog.busy) { moveDialog = null; renderMoveDialog(); }
+      return;
+    }
+    if (action==='move-org-open') { openMoveDialog(id); return; }
+    if (action==='move-dialog-close') { closeMoveDialog(); return; }
+    if (action==='move-select-parent') { if (moveDialog && !moveDialog.busy && id) { moveDialog.selectedParentId = id; renderMoveDialog(); } return; }
+    if (action==='move-dialog-confirm') { void confirmMoveDialog(); return; }
     if (action==='org-tasks-next' || action==='org-tasks-first') {
       const p=taskPage(id), cursor=action==='org-tasks-first'?0:p.data?.nextCursor;
       if (!Number.isInteger(cursor)) return;
@@ -1727,16 +1963,16 @@
       return;
     }
     if(action==='delete-org-cancel') {
-      deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = '';
+      deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
       const zone = main.querySelector('[data-org-delete-zone]');
       if (zone && editor) { const next = deleteOrganizationInnerHtml(editor.value); zone._rendered = next; zone.innerHTML = next; }
       return;
     }
     if(action==='delete-org-confirm') { void deleteOrganization(id); return; }
-    if(action==='cancel-edit') { deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; goTo({view:editorReturn}); }
+    if(action==='cancel-edit') { deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = []; goTo({view:editorReturn}); }
     if(action==='discard') {
       engineMount?.controller?.discard(); unmountEngine();
-      const destination=pendingDestination || {view:editorReturn}; editor=null; pendingDestination=null; service.conflict=null;
+      const destination=pendingDestination || {view:editorReturn}; editor=null; pendingDestination=null; service.conflict=null; formBlockers = [];
       if(destination.view==='editor') openEditor(destination.id,destination.isNew,destination.tab); else goTo(destination);
     }
     if(action==='keep-editing') { pendingDestination=null; byId('leave-request')?.remove(); }
@@ -1748,6 +1984,7 @@
     strip.innerHTML=`<span>还有未保存的更改</span><div>${button('继续编辑','keep-editing','','secondary')}${button('放弃更改','discard','','danger')}</div>`; main.prepend(strip); strip.querySelector('button')?.focus();
   }
   page.addEventListener('input', event=> {
+    if(event.target.id==='org-move-tree-search' && moveDialog) { moveDialog.search = event.target.value; updateMoveTreeOptions(); return; }
     if(event.target.id==='org-rail-search') { railSearch=event.target.value; syncDirectoryRail(); return; }
     if(event.target.id==='org-delete-confirm-input') {
       deleteConfirmText=event.target.value; deleteError='';
@@ -1783,6 +2020,50 @@
   const settingsPage=document.getElementById('settings-page');
   if (settingsPage) visibilityObserver.observe(settingsPage,{attributes:true,attributeFilter:['hidden']});
   if (containingFrame) visibilityObserver.observe(containingFrame,{attributes:true,attributeFilter:['hidden']});
+  moveModalHost.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && moveDialog && !moveDialog.busy) closeMoveDialog();
+  });
+  window.jarvisCompositionHelpers = {
+    page,
+    escape,
+    icon,
+    button,
+    normalizeOrgName,
+    apiClient,
+    connected,
+    settingsPending,
+    organizationMode,
+    organizationBase,
+    rootId,
+    getNodes: () => structuredClone(state.nodes),
+    getSnapshot: () => service.snapshot,
+    node,
+    nameOf,
+    ancestry,
+    organizationPath,
+    flattenHierarchy,
+    runtimeOf,
+    runtimeLabel,
+    runtimeStateAttr,
+    renderOrgTreeSelector,
+    treeSelectorRowsHtml,
+    renderBlockersPanel,
+    installSnapshot,
+    refreshService,
+    render,
+    announce,
+    requestEditor,
+    goTo,
+    isEditorDirty: () => !!(editor?.dirty || engineDirty()),
+    isBusy: () => !!(service.busy || engineBusy() || moveDialog?.busy),
+    setServiceBusy: busy => { service.busy = !!busy; if (!service.busy) schedulePoll(); },
+    selectInstanceAndRefresh: (snapshot, targetId) => {
+      if (snapshot) installSnapshot(snapshot, true);
+      if (targetId && node(targetId)) currentInstanceId = targetId;
+      currentView = 'overview';
+      render();
+    },
+  };
   // The existing settings router owns the page URL and leaving-page guard.
   window.compositionUI = {
     isRoute: hash => { const path=hash.split('?')[0]; return path === '#settings/system' || path===organizationBase || /^#settings\/organization\/[^/]+\/(organization|jarvis|router|worker|engine|connections|runtime)(?:\/.*)?$/.test(path); },
@@ -1807,6 +2088,6 @@
       render();
     },
     isDirty: () => !!editor?.dirty || engineDirty(),
-    discard() { engineMount?.controller?.discard(); unmountEngine(); requestedEditorRoute=null; lastRequestedRoute=null; topologyObserver?.disconnect(); cancelTopologyLinks(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; railCollapsed=false; pendingBatchAction=null; batchProgress=null; collapsedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
+    discard() { engineMount?.controller?.discard(); unmountEngine(); requestedEditorRoute=null; lastRequestedRoute=null; topologyObserver?.disconnect(); cancelTopologyLinks(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; railCollapsed=false; pendingBatchAction=null; batchProgress=null; collapsedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
   };
 })();

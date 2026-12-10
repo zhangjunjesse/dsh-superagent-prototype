@@ -263,7 +263,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
     } catch (error) {
       if (res.headersSent) { res.end(); return; }
       const known = error instanceof UserError || error instanceof SystemControlError;
-      json(res, known ? error.status : 500, { error: known ? error.message : '服务暂时无法处理请求' });
+      json(res, known ? error.status : 500, {
+        error: known ? error.message : '服务暂时无法处理请求',
+        ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
+      });
     }
   };
 }

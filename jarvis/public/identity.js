@@ -16,7 +16,10 @@ const jarvis = {
     const response = await fetch(jarvis.url(path), { method, headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(method === 'GET' ? {} : { 'X-Jarvis-CSRF': jarvis.state.csrf }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const value = await response.json();
     if (!response.ok) {
-      const error = new Error(value.error || '请求失败，请重试'); error.status = response.status; throw error;
+      const error = new Error(value.error || '请求失败，请重试');
+      error.status = response.status;
+      if (Array.isArray(value?.blockers)) error.blockers = value.blockers;
+      throw error;
     }
     return value;
   },
