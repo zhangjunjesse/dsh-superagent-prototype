@@ -109,7 +109,6 @@ test('buildCopyPlan produces exact hits, untouched skill warnings, follow-ups, s
   assert.equal(nodeHits.length, 4);
   assert.equal(promptHits.length, 2);
   assert.ok(plan.hits.every(h => h.from === 'SuperJarvis' && h.included === true));
-  // All 15 lowercase superjarvis-team-rollout markers remain untouched.
   for (const unit of plan.units) {
     assert.ok(!unit.seed.prompts.communication.includes('TTJF-team-rollout'));
   }
@@ -120,14 +119,12 @@ test('buildCopyPlan produces exact hits, untouched skill warnings, follow-ups, s
   assert.equal(plan.followUps[0].repository, 'zhangjunjesse/TTJF');
   assert.equal(plan.followUps[2].sourceId, 'unit-dev');
 
-  // Verify credentials/cli are completely stripped from plan.
   const serialized = JSON.stringify(plan);
   assert.doesNotMatch(serialized, /gh-wrapper|lark-wrapper/);
   assert.equal(plan.units[0].seed.settings.sources.github.enabled, false);
   assert.equal(plan.units[0].seed.settings.sources.feishu.enabled, false);
   assert.ok(plan.warnings.some(w => w.kind === 'feishu-disabled'));
 
-  // Toggling excludedHits changes digest and leaves that specific occurrence unreplaced.
   const excludedPlan = buildCopyPlan({ ...request, excludedHits: [promptHits[0].id] }, sourceState);
   assert.notEqual(excludedPlan.digest, plan.digest);
   assert.equal(excludedPlan.hits.find(h => h.id === promptHits[0].id).included, false);
@@ -147,26 +144,21 @@ test('buildCopyPlan validates missing names, duplicate names, missing repositori
     replacements: [{ from: 'SuperJarvis', to: 'TTJF' }],
   };
 
-  // Missing unit name
   const incompleteNames = { ...fullNames };
   delete incompleteNames['unit-dev'];
   assert.throws(() => buildCopyPlan({ ...baseRequest, names: incompleteNames }, sourceState), err => err.status === 400);
 
-  // Duplicate against existing org (case/NFKC folded)
   assert.throws(
     () => buildCopyPlan({ ...baseRequest, names: { ...fullNames, 'unit-dev': ' 研发部 ' } }, sourceState),
     err => err.status === 409 && err.message.includes('已被「'),
   );
-  // Duplicate inside copied subtree
   assert.throws(
     () => buildCopyPlan({ ...baseRequest, names: { ...fullNames, 'unit-req': 'TTJF-同部门', 'unit-dev': 'ｔｔｊｆ-同部门' } }, sourceState),
     err => err.status === 409 && err.message.includes('重复'),
   );
 
-  // Missing repository mapping
   assert.throws(() => buildCopyPlan({ ...baseRequest, repositories: {} }, sourceState), err => err.status === 400);
 
-  // Custom workspace + paused + uninitialized seed: null + capacity > 60
   const customState = structuredClone(sourceState);
   customState.nodes.find(n => n.id === 'unit-req').workspace = '/tmp/sj-fixture/custom-req';
   customState.units['unit-mgmt'].copySource.settings.paused = true;
@@ -180,7 +172,6 @@ test('buildCopyPlan validates missing names, duplicate names, missing repositori
   assert.ok(warned.warnings.some(w => w.kind === 'source-paused'));
   assert.ok(warned.warnings.some(w => w.kind === 'capacity-exceeded'));
 
-  // Placeholder removal in override fails validation
   const placeholderState = makeSixOrgFixture('/tmp/sj-fixture');
   placeholderState.units['unit-req'].copySource.prompts.overrides = {
     'runtime/environment': { text: 'CUSTOM_ENV_TAG {variables}' },
@@ -190,7 +181,6 @@ test('buildCopyPlan validates missing names, duplicate names, missing repositori
     err => err.status === 400 && err.message.includes('占位符'),
   );
 
-  // Raised promptMaxChars passes validation when prompt exceeds default 100k
   const raisedState = makeSixOrgFixture('/tmp/sj-fixture');
   raisedState.units['unit-req'].copySource.prompts.communication = '甲'.repeat(120_000);
   assert.throws(() => buildCopyPlan(baseRequest, raisedState), err => err.status === 400 && err.message.includes('长度上限'));
@@ -222,7 +212,6 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
   mkdirSync(join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd'), { recursive: true });
   writeFileSync(skillFile, '# SuperJarvis Skill\n');
   const beforeSkillDigest = scanWorkspaceSkills(mgmtNode.workspace).digest;
-  // Simulate initialized orchestrator.sqlite with a controlled management responder.
   writeFileSync(join(control.stateDirectory('mgmt'), 'orchestrator.sqlite'), 'fixture');
   control.manager.management = async (id, req) => {
     if (id === 'mgmt' && req.method === 'GET' && req.path === 'copy-source') {
@@ -270,11 +259,9 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
     req.end(input ? JSON.stringify(input) : undefined);
   });
 
-  // External HTTP access to internal copy-source is denied with 404.
   const leaked = await call('/api/system/instances/mgmt/superagent/copy-source');
   assert.equal(leaked.status, 404);
 
-  // Auth & CSRF guards on copy-plan.
   const planBody = {
     requestId: 'req-http-1',
     source: 'mgmt',
@@ -299,7 +286,6 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
   assert.doesNotMatch(JSON.stringify(res.value), /gh-secret/);
   assert.equal(scanWorkspaceSkills(mgmtNode.workspace).digest, beforeSkillDigest);
 
-  // Reject symlink inside .dsh/skills.
   symlinkSync('/etc/hosts', join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd', 'escape'));
   const symRes = await call('/api/system/copy-plan', { method: 'POST', input: planBody });
   assert.equal(symRes.status, 400);
@@ -349,7 +335,6 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
     ],
   });
 
-  // Start root so hot-add preservation is verified.
   await control.action('root', 'start', saved.revision, { view: 'topology' });
   const rootBefore = { pid: control.manager.instance('root').child.pid, generation: control.manager.instance('root').generation };
 
@@ -401,7 +386,6 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   };
   const plan = await control.copyPlan(copyReq);
 
-  // 1. Stale planDigest (source changed after preview) returns 409 without staging files.
   sourceVersion = 2;
   await assert.rejects(
     control.save({ revision: control.revision, copy: { ...copyReq, planDigest: plan.digest } }),
@@ -409,7 +393,6 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   );
   sourceVersion = 1;
 
-  // 2. Atomic commit failure cleans up staged instance/workspace directories.
   const realFile = control.file;
   const blocked = join(control.rootDir, 'blocked-config-dir');
   mkdirSync(blocked);
@@ -422,13 +405,11 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   control.file = realFile;
   assert.deepEqual(new Set(readdirSync(join(control.rootDir, 'instances'))), existingDirsBeforeFail);
 
-  // 3. Stale revision CAS check rejects.
   await assert.rejects(
     control.save({ revision: control.revision - 1, copy: { ...copyReq, planDigest: plan.digest } }),
     err => err instanceof SystemControlError && err.status === 409,
   );
 
-  // 4. Successful atomic copy commit leaves running root alive and source untouched.
   const copied = await control.save({ revision: control.revision, copy: { ...copyReq, planDigest: plan.digest } });
   assert.equal(copied.saved.effect, 'added-stopped');
   assert.equal(copied.saved.units.length, 2);
@@ -442,14 +423,12 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   assert.equal(control.manager.instance('root').child.pid, rootBefore.pid);
   assert.equal(control.manager.instance('root').generation, rootBefore.generation);
 
-  // Verify followUps map source IDs to generated instance IDs.
   assert.deepEqual(copied.saved.followUps, [
     { kind: 'connect-github', instanceId: newMgmtId, name: 'TTJF-研发管理部', repository: 'org/ttjf-repo' },
     { kind: 'enable-github', instanceId: newMgmtId, name: 'TTJF-研发管理部', repository: 'org/ttjf-repo' },
     { kind: 'select-parent-repository', instanceId: newDevId, name: 'TTJF-研发部', parentId: newMgmtId, repository: 'org/ttjf-repo' },
   ]);
 
-  // Verify 0o600 seed file and exact byte-for-byte skills copy, and untouched source.
   const seedPath = join(control.stateDirectory(newMgmtId), COPY_SEED_FILE);
   assert.equal(existsSync(seedPath), true);
   assert.equal(statSync(seedPath).mode & 0o777, 0o600);
@@ -460,13 +439,11 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   assert.equal(scanWorkspaceSkills(devWs).digest, beforeSkillDigests.dev);
   assert.equal(readFileSync(join(control.stateDirectory('src-mgmt'), 'orchestrator.sqlite'), 'utf8'), 'sqlite-src-mgmt');
 
-  // 5. Duplicate requestId rejected.
   await assert.rejects(
     control.save({ revision: control.revision, copy: { ...copyReq, names: { 'src-mgmt': 'TTJF-研发管理部-2', 'src-dev': 'TTJF-研发部-2' }, planDigest: plan.digest } }),
     err => err instanceof SystemControlError && err.status === 409,
   );
 
-  // 6. Action start is blocked if copy-seed.failed.json exists.
   writeFileSync(join(control.stateDirectory(newDevId), COPY_SEED_FAILED_FILE), JSON.stringify({ version: 1, reason: 'forced test failure' }));
   await assert.rejects(
     control.action(newDevId, 'start', control.revision),
@@ -474,14 +451,12 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   );
   rmSync(join(control.stateDirectory(newDevId), COPY_SEED_FAILED_FILE));
 
-  // 7. Orphan cleanup deletes unreferenced orphan seed dirs, but preserves soft-deleted orgs in identities/retiredParents!
   const orphanState = join(control.rootDir, 'instances', 'unit-orphan-123', 'state');
   const orphanWs = join(control.rootDir, 'workspaces', 'unit-orphan-123', '.dsh', 'skills');
   mkdirSync(orphanState, { recursive: true });
   mkdirSync(orphanWs, { recursive: true });
   writeFileSync(join(orphanState, COPY_SEED_FILE), '{}');
 
-  // Soft-delete newDevId before it ever starts -> moves into retiredParents + identities.
   const withoutNewDev = copied.nodes.filter(n => n.id !== newDevId);
   await control.save({ revision: control.revision, nodes: withoutNewDev });
   assert.equal(existsSync(join(control.stateDirectory(newDevId), COPY_SEED_FILE)), true);
@@ -491,7 +466,6 @@ test('saveCopy commits subtree atomically while keeping running root alive, hand
   t.after(() => reopened.close());
   await reopened.get({ view: 'topology' });
 
-  // Unreferenced orphan was cleaned; soft-deleted newDevId seed survived!
   assert.equal(existsSync(join(control.rootDir, 'instances', 'unit-orphan-123')), false);
   assert.equal(existsSync(join(control.rootDir, 'workspaces', 'unit-orphan-123')), false);
   assert.equal(existsSync(join(reopened.stateDirectory(newDevId), COPY_SEED_FILE)), true);

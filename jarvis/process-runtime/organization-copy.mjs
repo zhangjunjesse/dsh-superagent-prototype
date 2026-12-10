@@ -1,4 +1,3 @@
-/** Pure organization subtree copy planning, text replacement scanning, skill tree inspection, and seed validation. */
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, posix } from 'node:path';
@@ -223,24 +222,14 @@ function formatSeedValidationError(orgName, error) {
   return `组织「${orgName}」的复制配置校验失败：${error?.message || String(error)}`;
 }
 
-/**
- * Pure planner shared by preview (`POST /api/system/copy-plan`) and atomic commit (`PUT /api/system` `{ copy }`).
- * Computes exact copied nodes, sanitized/validated seeds, replacement hits, untouched warnings, follow-ups, and digest.
- */
-export function buildCopyPlan(rawRequest, sourceState) {
-  const nodes = sourceState?.nodes ?? [];
-  const request = validateCopyRequest(rawRequest, nodes);
-  const subtree = collectSubtreeNodes(nodes, request.source, request.includeDescendants);
-  if (!subtree.length) throw new SystemControlError(404, '未找到需要复制的源组织');
-
-  // Validate required names and global uniqueness against existing nodes and within the copied subtree.
+function validateCopyPlanNames(subtree, nodes, requestNames) {
   const nonWorkers = nodes.filter(node => node.kind !== 'worker');
   const existingByNorm = new Map(nonWorkers.map(node => [normalizeOrganizationName(node.name), node]));
   const plannedByNorm = new Map();
   const resolvedNames = new Map();
 
   for (const srcNode of subtree) {
-    const rawName = request.names[srcNode.id];
+    const rawName = requestNames[srcNode.id];
     if (typeof rawName !== 'string' || !rawName.trim() || rawName.includes('\0') || /[\u0000-\u001f\u007f]/.test(rawName)) {
       throw new SystemControlError(400, `请填写「${srcNode.name}」的新组织名称`);
     }
@@ -258,17 +247,33 @@ export function buildCopyPlan(rawRequest, sourceState) {
     plannedByNorm.set(norm, srcNode);
     resolvedNames.set(srcNode.id, trimmed);
   }
+  return { nonWorkers, resolvedNames };
+}
 
-  // Validate required repository mappings for every GitHub repository present in the source subtree.
+function validateCopyPlanRepositories(subtree, sourceState, requestRepositories) {
   for (const srcNode of subtree) {
     const unitState = sourceState.units?.[srcNode.id];
     const sourceRepo = unitState?.copySource?.settings?.sources?.github?.config?.repository?.trim() || '';
     if (!sourceRepo) continue;
-    const mapped = request.repositories[sourceRepo];
+    const mapped = requestRepositories[sourceRepo];
     if (!mapped || !validRepository(mapped)) {
       throw new SystemControlError(400, `请为「${srcNode.name}」的源仓库「${sourceRepo}」指定有效的新仓库（owner/name）`);
     }
   }
+}
+
+/**
+ * Pure planner shared by preview (`POST /api/system/copy-plan`) and atomic commit (`PUT /api/system` `{ copy }`).
+ * Computes exact copied nodes, sanitized/validated seeds, replacement hits, untouched warnings, follow-ups, and digest.
+ */
+export function buildCopyPlan(rawRequest, sourceState) {
+  const nodes = sourceState?.nodes ?? [];
+  const request = validateCopyRequest(rawRequest, nodes);
+  const subtree = collectSubtreeNodes(nodes, request.source, request.includeDescendants);
+  if (!subtree.length) throw new SystemControlError(404, '未找到需要复制的源组织');
+
+  const { nonWorkers, resolvedNames } = validateCopyPlanNames(subtree, nodes, request.names);
+  validateCopyPlanRepositories(subtree, sourceState, request.repositories);
 
   const rules = buildReplacementRules(request.repositories, request.replacements);
   const excludedSet = new Set(request.excludedHits);

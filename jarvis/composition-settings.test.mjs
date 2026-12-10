@@ -1014,7 +1014,6 @@ test('quick-move dialog shows org tree selector, path preview, full grouped bloc
   ui.d.querySelector('[data-action="move-org-open"][data-id="research"]').click();
   await until(()=>ui.id('org-move-modal'),'quick-move dialog opened');
 
-  // Self and descendant are disabled in tree selector
   assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="research"]').disabled,true);
   assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="leaf"]').disabled,true);
   assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="new"]').disabled,false);
@@ -1024,7 +1023,6 @@ test('quick-move dialog shows org tree selector, path preview, full grouped bloc
   assert.match(ui.id('org-move-modal').textContent,/集团中枢 \/ 旧事业部 \/ 研发中心/);
   assert.match(ui.id('org-move-modal').textContent,/1 个下级组织/);
 
-  // Simulate 409 blockers conflict
   ui.backend.hook=async({method,path})=>{
     if(method==='PUT'&&path==='/api/system'){
       return new Response(JSON.stringify({error:'请等待相关组织的旧工单与会话结束后再移动：摘要…；另有 3 项。',blockers}),{status:409,headers:{'Content-Type':'application/json'}});
@@ -1033,14 +1031,12 @@ test('quick-move dialog shows org tree selector, path preview, full grouped bloc
   ui.d.querySelector('[data-action="move-dialog-confirm"]').click();
   await until(()=>ui.id('org-move-blockers')&&!ui.id('org-move-blockers').hidden,'blockers panel rendered');
 
-  // Verify ALL 15 blockers are rendered (untruncated) and links exist
   assert.equal(ui.id('org-move-blockers').querySelectorAll('.org-blocker-item').length,15);
-  assert.ok(ui.id('org-move-blockers').querySelector('a[href="#logs?trace=TK-100"]'),'ticket trace link present');
+  assert.ok(ui.id('org-move-blockers').querySelector('a[href="#logs?trace=ticket%3Aresearch%3ATK-100"]'),'ticket trace link present');
   assert.ok(ui.id('org-move-blockers').querySelector('a[href="#settings/organization/research/organization"]'),'org link present');
   assert.equal(ui.d.querySelector('[data-action="move-select-parent"][data-id="new"]').getAttribute('aria-selected'),'true','selected target preserved after 409');
   assert.match(ui.d.querySelector('[data-action="move-dialog-confirm"]').textContent,/重试移动/);
 
-  // Clear conflict and retry
   ui.backend.hook=null;
   ui.d.querySelector('[data-action="move-dialog-confirm"]').click();
   await until(()=>!ui.id('org-move-modal'),'move dialog closed after retry');
@@ -1075,7 +1071,7 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
     started:new Set(),
   };
   let planCallCount=0;
-  let commitMode='conflict-then-lost';
+  let commitMode='conflict-with-plan-fail';
   let lastCreatedIds=[];
   let putCopyCalls=0;
 
@@ -1094,6 +1090,10 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
       });
     }
     if(path==='/api/system/copy-plan'&&method==='POST'){
+      if(commitMode==='replan-error'){
+        commitMode='lost-after-commit';
+        return Response.json({error:'并发冲突：目标名称已被占用'},{status:409});
+      }
       planCallCount++;
       const excluded=new Set(body.excludedHits||[]);
       const hit1='src-mgmt:prompts.communication:0:deadbeef';
@@ -1129,7 +1129,12 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
     }
     if(path==='/api/system'&&method==='PUT'&&body.copy){
       putCopyCalls++;
-      if(commitMode==='conflict-then-lost'){
+      if(commitMode==='conflict-with-plan-fail'){
+        commitMode='replan-error';
+        ui.backend.system.revision++;
+        return Response.json({error:'系统配置已在其他位置更新，请刷新后重试'},{status:409});
+      }
+      if(commitMode==='conflict-then-ok'){
         commitMode='lost-after-commit';
         ui.backend.system.revision++;
         return Response.json({error:'系统配置已在其他位置更新，请刷新后重试'},{status:409});
@@ -1185,7 +1190,6 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   ui.d.querySelector('[data-action="copy-org-open"][data-id="src-mgmt"]').click();
   await until(()=>ui.id('org-copy-modal')&&ui.d.querySelector('[data-copy-name="src-mgmt"]'),'copy dialog step 1');
 
-  // Check global uniqueness + 40-char client limit in Step 1
   const mgmtInput=ui.d.querySelector('[data-copy-name="src-mgmt"]');
   mgmtInput.value=' 已有独立组织 ';
   mgmtInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
@@ -1198,15 +1202,18 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
   assert.equal(ui.d.querySelector('[data-copy-name="src-mgmt"]').maxLength,40);
 
-  // Use prefix generator + repo + replacement rule
   ui.input('org-copy-prefix','TTJF');
   ui.d.querySelector('[data-action="copy-apply-prefix"]').click();
   assert.equal(ui.d.querySelector('[data-copy-name="src-mgmt"]').value,'TTJF-研发管理部');
   assert.equal(ui.d.querySelector('[data-copy-name="src-dev"]').value,'TTJF-研发部');
 
+  // Target repository is mandatory in Step 1 until filled or child-repo scope is excluded
+  assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,true);
+
   const repoInput=ui.d.querySelector('[data-copy-repo="org/superjarvis"]');
   repoInput.value='org/ttjf';
   repoInput.dispatchEvent(new ui.w.Event('input',{bubbles:true}));
+  assert.equal(ui.d.querySelector('[data-action="copy-to-preview"]').disabled,false);
 
   ui.d.querySelector('[data-action="copy-add-replace"]').click();
   const fromIn=ui.d.querySelector('[data-copy-replace-from="0"]');
@@ -1218,7 +1225,6 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   await until(()=>ui.d.querySelectorAll('[data-copy-hit]').length===2,'step 2 hits rendered');
   assert.match(ui.id('org-copy-modal').textContent,/\.dsh\/skills\/sj\/SKILL\.md/);
 
-  // Hits start checked by default; unchecking one refreshes copy-plan with excludedHits
   const hitsBeforeReplan=planCallCount;
   const hitBoxes=[...ui.d.querySelectorAll('[data-copy-hit]')];
   assert.equal(hitBoxes.every(box=>box.checked),true);
@@ -1231,19 +1237,19 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   const lastPlanReq=ui.requests.filter(r=>r.path==='/api/system/copy-plan').at(-1).body;
   assert.deepEqual(lastPlanReq.excludedHits,[hitBoxes[1].dataset.copyHit]);
 
-  // Step 3: first commit gets 409 conflict & refreshes to Step 2 preserving exclusions; second commit simulates lost 502 after server write -> recovers via origin.requestId into Step 4!
+  // First 409 commit triggers failing copy-plan -> dialog must exit step3 cleanly back to step2 with error & enabled Close
   ui.d.querySelector('[data-action="copy-commit"]').click();
   await until(()=>{
-    const btn=ui.d.querySelector('[data-action="copy-commit"]');
-    return ui.id('org-copy-modal')?.textContent.includes('配置已在其他位置更新')&&btn&&!btn.disabled;
-  },'returned to step 2 after 409');
-  assert.equal(ui.d.querySelectorAll('[data-copy-hit]')[1].checked,false,'exclusion preserved across 409 rebase');
+    const closeBtn=ui.d.querySelector('.org-modal-head [data-action="copy-dialog-close"]');
+    const commitBtn=ui.d.querySelector('[data-action="copy-commit"]');
+    return ui.id('org-copy-error')?.textContent.includes('并发冲突')&&closeBtn&&!closeBtn.disabled&&commitBtn&&!commitBtn.disabled;
+  },'returned to step 2 cleanly even when post-409 replan fails');
+  assert.equal(ui.d.querySelectorAll('[data-copy-hit]')[1].checked,false,'exclusion preserved after 409 replan failure');
 
   ui.d.querySelector('[data-action="copy-commit"]').click();
   await until(()=>ui.d.querySelector('[data-follow-up="connect-github:copy-mgmt"]'),'recovered lost response via requestId into step 4');
   assert.equal(putCopyCalls,2,'no duplicate retry POST after lost response');
 
-  // Step 4 follow-up ordering: enable-github and select-parent-repository disabled until prerequisites complete!
   assert.equal(ui.d.querySelector('[data-action="copy-fu-enable"]').disabled,true,'enable-github waits for connect-github');
   assert.equal(ui.d.querySelector('[data-action="copy-fu-parent-repo"]').disabled,true,'select-parent-repository waits for parent github');
 
@@ -1254,19 +1260,19 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   ui.d.querySelector('[data-action="copy-fu-parent-repo"]').click();
   await until(()=>followUpState.parentBound.has('copy-dev'),'select-parent-repository completed');
 
-  // Batch start created orgs
   ui.d.querySelector('[data-action="copy-start-batch"]').click();
   await until(()=>lastCreatedIds.every(id=>followUpState.started.has(id)),'all copied orgs started');
 });
 
-test('copied organization displays origin badge and durable failed-seed reapply/discard recovery actions',async t=>{
+test('copied organization resolves origin name from live node tree and uses real failed-seed recovery status shape',async t=>{
   const tree=[
     {id:'root',parent:null,name:'集团中枢'},
+    {id:'src-mgmt',parent:'root',name:'superjarvis-研发管理部'},
     {id:'copied-org',parent:'root',name:'TTJF-研发管理部'},
   ];
   const ui=await openOrganization(t,organizationRoute+'/copied-org/organization',{tree});
-  ui.backend.system.nodes=ui.backend.system.nodes.map(n=>n.id==='copied-org'?{...n,origin:{requestId:'r1',sourceId:'src-mgmt',sourceName:'superjarvis-研发管理部'}}:n);
-  let seedState={state:'failed',failed:{reason:'SQLITE_READONLY: mock schema failure'}};
+  ui.backend.system.nodes=ui.backend.system.nodes.map(n=>n.id==='copied-org'?{...n,origin:{kind:'copy',requestId:'r1',sourceId:'src-mgmt'}}:n);
+  let seedState={state:'failed',reason:'SQLITE_READONLY: mock schema failure',failedAt:'2026-12-10T10:00:00Z',origin:{sourceId:'src-mgmt',sourceName:'superjarvis-研发管理部'}};
   const actions=[];
   ui.backend.hook=async({method,path})=>{
     if(path==='/api/system/instances/copied-org/superagent/copy-seed/status'&&method==='GET'){
@@ -1296,10 +1302,10 @@ test('copied organization displays origin badge and durable failed-seed reapply/
   await until(()=>!ui.id('org-copy-failed-banner'),'reapply cleared failed seed banner');
   assert.deepEqual(actions,['reapply']);
 
-  // Also test discard path cleanly
-  seedState={state:'failed',failed:{reason:'Corrupt seed digest'}};
-  await ui.w.jarvisCopyUI.syncOrgStatus('copied-org');
-  await until(()=>ui.id('org-copy-failed-banner'),'failed seed banner re-shown for discard test');
+  seedState={state:'failed',reason:'Corrupt seed digest',failedAt:'2026-12-10T10:01:00Z'};
+  await ui.go(organizationRoute);
+  await ui.go(organizationRoute+'/copied-org/organization');
+  await until(()=>ui.id('org-copy-failed-banner')&&ui.id('org-copy-failed-banner').textContent.includes('Corrupt seed digest'),'failed seed banner re-shown on navigation');
   ui.d.querySelector('[data-action="copy-seed-discard"]').click();
   await until(()=>!ui.id('org-copy-failed-banner'),'discard cleared failed seed banner');
   assert.deepEqual(actions,['reapply','discard']);

@@ -1061,7 +1061,7 @@ export class ProcessManager {
     }, { kind: 'management', queue: true });
   }
   async manageStopped(item, request) {
-    if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || item.phase !== 'stopped') throw new Error('Instance must be fully stopped for offline management');
+    if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
     let owner = item.management;
     if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
     if (!owner) owner = await this.openManagement(item);
@@ -1112,7 +1112,7 @@ export class ProcessManager {
             this.idleManagement(item, owner);
             return;
           }
-        } catch { /* Fall through to closeManagement when connection check fails. */ }
+        } catch {}
         await this.closeManagement(item);
       }, { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
     }, this.managementIdleMs);

@@ -234,7 +234,7 @@ export class SystemControl {
       { ...managerOptions, initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: id => this.canRecoverInstance(id),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
-    try { this.cleanupOrphanCopyArtifacts(); } catch { /* Best-effort cleanup of unreferenced staged seeds must not block startup. */ }
+    this.cleanupOrphanCopyArtifacts();
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
     this.rootIntent = rootRuntimeIntent(this.rootIntentFile);
     this.initialization = this.restoreRuntime().catch(error => {
@@ -624,16 +624,22 @@ export class SystemControl {
     const instancesRoot = join(this.rootDir, 'instances');
     if (!existsSync(instancesRoot)) return;
     const activeIds = new Set((this.nodes ?? []).map(node => node.id));
-    for (const entry of readdirSync(instancesRoot, { withFileTypes: true })) {
+    let entries;
+    try { entries = readdirSync(instancesRoot, { withFileTypes: true }); }
+    catch (error) { if (error?.code === 'ENOENT') return; throw error; }
+    for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const id = entry.name;
       if (!idPattern.test(id) || activeIds.has(id) || Object.hasOwn(this.identities, id) || Object.hasOwn(this.retiredParents, id)) continue;
       const instanceDir = join(instancesRoot, id);
-      const topEntries = readdirSync(instanceDir);
+      let topEntries;
+      try { topEntries = readdirSync(instanceDir); }
+      catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
       if (topEntries.some(name => name !== 'state')) continue;
       const stateDir = join(instanceDir, 'state');
-      if (!existsSync(stateDir)) continue;
-      const stateEntries = readdirSync(stateDir);
+      let stateEntries;
+      try { stateEntries = readdirSync(stateDir); }
+      catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
       if (!stateEntries.length) continue;
       const onlyCopySeed = stateEntries.every(name =>
         name === COPY_SEED_FILE || (name.startsWith(`${COPY_SEED_FILE}.`) && name.endsWith('.tmp')));
@@ -890,9 +896,7 @@ export class SystemControl {
     } finally { this.saving = false; }
   }
   async save(input) {
-    if (object(input) && Object.keys(input).every(key => ['revision', 'nodes', 'update', 'copy'].includes(key))
-      && ['nodes', 'update', 'copy'].filter(key => Object.hasOwn(input, key)).length === 1
-      && Object.hasOwn(input, 'copy')) {
+    if (object(input) && Object.keys(input).every(key => key === 'revision' || key === 'copy') && Object.hasOwn(input, 'copy')) {
       return this.saveCopy(input);
     }
     await this.initialization;

@@ -437,7 +437,8 @@
         const title = item?.title || item?.kind || '未结束工作';
         const statusText = blockerStatusLabel(item?.status);
         const ticketId = typeof item?.ticketId === 'string' && item.ticketId ? item.ticketId : '';
-        const ticketLink = ticketId ? `<a class="org-blocker-link" href="#logs?trace=${encodeURIComponent(ticketId)}" data-action="blocker-navigate">查看工单 ${escape(ticketId)}</a>` : '';
+        const traceQuery = ticketId ? (group.instanceId ? `ticket:${group.instanceId}:${ticketId}` : ticketId) : '';
+        const ticketLink = ticketId ? `<a class="org-blocker-link" href="#logs?trace=${encodeURIComponent(traceQuery)}" data-action="blocker-navigate">查看工单 ${escape(ticketId)}</a>` : '';
         return `<li class="org-blocker-item"><span class="org-blocker-main"><strong>${escape(title)}</strong><span class="status-pill pending">${escape(statusText)}</span></span>${ticketLink ? `<span class="org-blocker-links">${ticketLink}</span>` : ''}</li>`;
       }).join('');
       const headLink = orgHref ? `<a class="org-blocker-link" href="${escape(orgHref)}" data-action="blocker-navigate">打开组织</a>` : '';
@@ -601,7 +602,7 @@
           try {
             const latest = await apiClient().api('/api/system?view=topology');
             if (latest?.available) installSnapshot(latest, true);
-          } catch { /* Preserve selected target parent on readback error. */ }
+          } catch {}
         }
       }
     } finally {
@@ -754,7 +755,8 @@
       const workerHref = editorRoute(item.id, 'access');
       const stateAttr = runtimeStateAttr(item.id);
       const guide = blockedGuide(item.id, runtimeOf(item.id));
-      const originBadge = item.origin?.sourceName ? `<span class="org-origin-badge" title="复制自 ${escape(item.origin.sourceName)}">复制自 ${escape(item.origin.sourceName)}</span>` : '';
+      const copySource = item.origin ? (item.origin.sourceName || (item.origin.sourceId ? node(item.origin.sourceId)?.name || item.origin.sourceId : '')) : '';
+      const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
       return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
     }).join('')}</div></div>`;
   }
@@ -1552,7 +1554,8 @@
     const moveBtn = connected() && !editor.isNew && n.kind === 'instance'
       ? `${button('复制…', 'copy-org-open', n.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', n.id, 'secondary', 'move')}`
       : '';
-    const originBadge = !editor.isNew && n.origin?.sourceName ? `<span class="org-origin-badge" title="复制自 ${escape(n.origin.sourceName)}">复制自 ${escape(n.origin.sourceName)}</span>` : '';
+    const copySource = !editor.isNew && n.origin ? (n.origin.sourceName || (n.origin.sourceId ? node(n.origin.sourceId)?.name || n.origin.sourceId : '')) : '';
+    const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
     const copyBanner = connected() && !editor.isNew && n.origin ? `<div id="org-copy-status-banner" data-copy-status-org="${escape(n.id)}" hidden></div>` : '';
     main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<div class="editor-title-row"><h1 id="composition-title" tabindex="-1">${escape(title)}</h1>${originBadge}</div></div><div class="editor-header-actions">${moveBtn}<button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div></div>${copyBanner}<div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
     if (embedded) mountEngine(n,byId('superagent-engine-host'));

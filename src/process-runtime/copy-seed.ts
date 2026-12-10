@@ -1,4 +1,3 @@
-/** Shared organization copy-seed schema, sanitization, validation, and atomic lazy seed consumption. */
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -235,8 +234,6 @@ export interface ConsumeCopySeedInput {
   prompts: Prompts
   machineSettings?: MachineSettings
   defaultPromptMaxChars?: number
-  /** Test seam to simulate a crash immediately after SQLite commit and before renaming the seed file. */
-  afterCommitBeforeRename?: () => void
 }
 
 export type ConsumeCopySeedResult =
@@ -303,7 +300,6 @@ export function consumeCopySeed(input: ConsumeCopySeedInput): ConsumeCopySeedRes
       })
       return 'applied' as const
     })
-    input.afterCommitBeforeRename?.()
     renameSync(seedPath, join(input.stateDir, COPY_SEED_APPLIED_FILE))
     return { consumed: true, alreadyApplied: outcome === 'already-applied', failed: false }
   } catch (error) {

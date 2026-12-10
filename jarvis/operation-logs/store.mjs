@@ -123,8 +123,10 @@ export class LogStore {
     const where = [], values = [];
     for (const [key,column] of [['organization','organization_id'],['role','role'],['level','level']]) if (query[key]) { where.push(`${column}=?`); values.push(query[key]); }
     if(query.trace){
-      const match=/^work:([^:]+):(.+)$/.exec(query.trace);
-      if(match){where.push("(trace_id=? OR (organization_id=? AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)))");values.push(query.trace,match[1],match[2]);}
+      const workMatch=/^work:([^:]+):(.+)$/.exec(query.trace);
+      const ticketMatch=/^ticket:([^:]+):(.+)$/.exec(query.trace);
+      if(workMatch){where.push("(trace_id=? OR (organization_id=? AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)))");values.push(query.trace,workMatch[1],workMatch[2]);}
+      else if(ticketMatch){where.push("(trace_id=? OR (organization_id=? AND json_extract(entries.refs,'$.ticketId')=?))");values.push(query.trace,ticketMatch[1],ticketMatch[2]);}
       else{where.push('trace_id=?');values.push(query.trace);}
     }
     if (query.q) { where.push("(title LIKE ? ESCAPE '!' OR summary LIKE ? ESCAPE '!' OR trace_id LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!')"); const pattern='%'+query.q.replace(/[!%_]/g,'!$&')+'%'; values.push(pattern,pattern,pattern,pattern); }

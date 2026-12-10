@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { SystemControl } from './control.mjs';
 import { controlledNativeFactory } from './controlled-native-fixture.mjs';
 import { createJarvisHandler } from '../dsh/index.mjs';
+import { LogStore } from '../operation-logs/store.mjs';
 
 const artifacts = resolve('.artifacts/organization-move/blockers');
 mkdirSync(artifacts, { recursive: true });
@@ -125,7 +126,6 @@ test('HTTP reparent conflict returns 12-item text summary and full untruncated s
     await control.action(id, 'start', control.revision, { view: 'topology' });
   }
 
-  // Submit 2 real orchestrator tickets on 'research' (Source 1: topology.activity with ticketId)
   await control.manager.gateway('research', {
     operation: 'submit',
     input: { operation: 'new', request: { quote: 'Research blocker ticket 1', summary: 'Research blocker ticket 1' } },
@@ -137,7 +137,6 @@ test('HTTP reparent conflict returns 12-item text summary and full untruncated s
     origin: { conversationId: 'conv:r2', userMessageId: 'm2', source: 'user', text: 'Research blocker ticket 2', at: new Date().toISOString() },
   });
 
-  // Wait for gateway tickets to appear in research topology.activity
   const deadline = Date.now() + 5000;
   while (Date.now() < deadline) {
     const snap = await control.manager.instance('research').peer.call('topology.activity', {});
@@ -145,7 +144,6 @@ test('HTTP reparent conflict returns 12-item text summary and full untruncated s
     await delay(20);
   }
 
-  // Inject foreground request on 'research' (Source 3: foregroundRequests)
   control.manager.foregroundRequests.set('fg:research-1', {
     instanceId: 'research',
     id: 'conversation:fg1',
@@ -181,7 +179,6 @@ test('HTTP reparent conflict returns 12-item text summary and full untruncated s
   assert.equal(res.status, 409);
   assert.match(res.value.error, /另有 \d+ 项/);
   assert.ok(Array.isArray(res.value.blockers), 'response JSON includes blockers array');
-  // 2 topology.activity + 7 native + 6 bridge + 1 foreground = 16 blockers (>= 15, untruncated)
   assert.ok(res.value.blockers.length >= 16, `expected >=16 untruncated blockers, got ${res.value.blockers.length}`);
   for (const blocker of res.value.blockers) {
     assert.deepEqual(Object.keys(blocker).sort(), ['instanceId', 'kind', 'organization', 'status', 'ticketId', 'title']);
@@ -233,7 +230,6 @@ test('topology.prepare conflict populates instanceId and organization on normali
         instanceId: 'research',
         prepared: false,
         busy: true,
-        // Intentionally omit instanceId and name on raw task to test manager normalization
         tasks: [{ kind: 'delegation', ticketId: 'TK-PREP-42', title: 'Race window delegation', status: 'preparing' }],
       };
     }
@@ -255,4 +251,58 @@ test('topology.prepare conflict populates instanceId and organization on normali
       return true;
     },
   );
+});
+
+test('operation log trace filter matches both delegated and local ticket entries via ticket:<org>:<ticketId>', () => {
+  const dir = mkdtempSync(join(artifacts, 'logs-ticket-trace-'));
+  const store = new LogStore(join(dir, 'logs.sqlite'));
+  try {
+    store.append({
+      at: '2026-12-10T10:00:00Z',
+      organizationId: 'research',
+      organizationName: '基础研究部',
+      role: 'worker',
+      level: 'info',
+      event: 'ticket/start',
+      title: 'Delegated ticket work',
+      summary: 'Running under root delegation trace',
+      traceId: 'work:root:assign-1',
+      refs: { ticketId: 'TK-100', relatedWorkRefs: ['assign-1'] },
+      historical: false,
+      detail: {},
+    }, 's1');
+    store.append({
+      at: '2026-12-10T10:00:01Z',
+      organizationId: 'research',
+      organizationName: '基础研究部',
+      role: 'jarvis',
+      level: 'info',
+      event: 'ticket/direct',
+      title: 'Direct ticket trace',
+      summary: 'Direct ticket trace',
+      traceId: 'ticket:research:TK-100',
+      refs: {},
+      historical: false,
+      detail: {},
+    }, 's2');
+    store.append({
+      at: '2026-12-10T10:00:02Z',
+      organizationId: 'other',
+      organizationName: '其他部',
+      role: 'worker',
+      level: 'info',
+      event: 'ticket/start',
+      title: 'Unrelated org ticket',
+      summary: 'Same ticketId in different org',
+      traceId: 'work:other:assign-2',
+      refs: { ticketId: 'TK-100' },
+      historical: false,
+      detail: {},
+    }, 's3');
+
+    const filtered = store.list({ before: null, limit: 50, organization: '', role: '', level: '', q: '', trace: 'ticket:research:TK-100' });
+    assert.deepEqual(filtered.items.map(row => row.title).sort(), ['Delegated ticket work', 'Direct ticket trace']);
+  } finally {
+    store.close();
+  }
 });

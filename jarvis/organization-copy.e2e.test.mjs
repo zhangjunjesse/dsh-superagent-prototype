@@ -61,13 +61,11 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
   t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
   const api = createHttpCaller(ctx.webServer.port);
 
-  // Seed source skills before saving node with workerSkills.
   const srcMgmtWs = join(rootDir, 'workspaces', 'src-mgmt');
   mkdirSync(join(srcMgmtWs, '.dsh', 'skills', 'sj-rd-management'), { recursive: true });
   writeFileSync(join(srcMgmtWs, '.dsh', 'skills', 'sj-rd-management', 'SKILL.md'), '# SuperJarvis Management Skill\n');
   const srcSkillDigest = scanWorkspaceSkills(srcMgmtWs).digest;
 
-  // Create source 6-org subtree (1 management + 5 child departments) and configure real Settings/Prompts/Skills.
   const initial = await api('/api/system?view=topology');
   const saved = await api('/api/system', {
     method: 'PUT',
@@ -88,7 +86,6 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
 
   const srcMgmtNode = saved.value.nodes.find(n => n.id === 'src-mgmt');
 
-  // Customize source management org through real management APIs (offline management).
   const execRes = await api('/api/system/instances/src-mgmt/superagent/settings/executor', {
     method: 'PUT',
     input: {
@@ -142,23 +139,19 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
   const newMgmtId = commitRes.value.saved.units.find(u => u.sourceId === 'src-mgmt').newId;
   const newChildIds = commitRes.value.saved.units.filter(u => u.sourceId !== 'src-mgmt').map(u => u.newId);
 
-  // Confirm source orchestrator.sqlite, settings, prompts, and skills were unchanged by copy-plan and saveCopy.
   assert.deepEqual(readFileSync(join(control.stateDirectory('src-mgmt'), 'orchestrator.sqlite')), srcSqliteBefore);
   assert.deepEqual((await api('/api/system/instances/src-mgmt/superagent/settings')).value, srcSettingsBefore.value);
   assert.deepEqual((await api('/api/system/instances/src-mgmt/superagent/prompts')).value, srcPromptsBefore.value);
   await control.manager.releaseManagement();
 
-  // Start all 6 new copied organizations!
   for (const id of [newMgmtId, ...newChildIds]) {
     const startRes = await api(`/api/system/${id}/start`, { method: 'POST', input: { revision: commitRes.value.revision } });
     assert.equal(startRes.status, 200, JSON.stringify(startRes.value));
   }
 
-  // Verify seed was consumed and renamed to copy-seed.applied.json.
   assert.equal(existsSync(join(control.stateDirectory(newMgmtId), COPY_SEED_FILE)), false);
   assert.equal(existsSync(join(control.stateDirectory(newMgmtId), COPY_SEED_APPLIED_FILE)), true);
 
-  // Verify Settings, Prompts, History ('copy' + copyOrigin), Skills, and Router catalog on the copied management org!
   const newSettings = await api(`/api/system/instances/${newMgmtId}/superagent/settings`);
   assert.equal(newSettings.status, 200);
   assert.equal(newSettings.value.blocks.executor.value.maxWorkers, 12);
@@ -180,15 +173,11 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
   const newMgmtNode = commitRes.value.nodes.find(n => n.id === newMgmtId);
   assert.equal(scanWorkspaceSkills(newMgmtNode.workspace).digest, srcSkillDigest);
 
-  // Copied management org Router catalog exposes all 5 copied child departments!
   const mgmtOwner = control.manager.instance(newMgmtId);
   const catalog = await control.manager.delegationCatalog(mgmtOwner, mgmtOwner.generation);
   assert.deepEqual(catalog.targets.map(target => target.instanceId).sort(), [...newChildIds].sort());
   assert.deepEqual(catalog.readyInstanceIds.sort(), [...newChildIds].sort());
 
-  // Verify failed-seed recovery flows (reapply & discard) on stopped copied org newMgmtId:
-  // stop children and newMgmtId, inject copy-seed.failed.json, verify start returns 409,
-  // while offline management still opens, copy-seed/status reports failed, and reapply / discard recover.
   for (const id of [...newChildIds, newMgmtId]) {
     const stopRes = await api(`/api/system/${id}/stop`, { method: 'POST', input: { revision: commitRes.value.revision } });
     assert.equal(stopRes.status, 200, JSON.stringify(stopRes.value));
@@ -217,17 +206,21 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
   const recoveredStart = await api(`/api/system/${newMgmtId}/start`, { method: 'POST', input: { revision: commitRes.value.revision } });
   assert.equal(recoveredStart.status, 200, JSON.stringify(recoveredStart.value));
 
-  // Verify discard flow on failed seed unblocks startup while removing copy-seed.failed.json.
+  // Trigger a genuine seed failure during start (phase === 'failed') and verify offline recovery + restart.
   const stopForDiscard = await api(`/api/system/${newMgmtId}/stop`, { method: 'POST', input: { revision: commitRes.value.revision } });
   assert.equal(stopForDiscard.status, 200);
   rmSync(join(control.stateDirectory(newMgmtId), COPY_SEED_APPLIED_FILE), { force: true });
-  writeFileSync(join(control.stateDirectory(newMgmtId), COPY_SEED_FAILED_FILE), JSON.stringify({
-    version: 1,
-    failedAt: new Date().toISOString(),
-    reason: 'Simulated unrecoverable seed failure',
-    origin: mgmtApplied.origin,
-    seed: mgmtApplied,
-  }));
+  writeFileSync(join(control.stateDirectory(newMgmtId), COPY_SEED_FILE), '{invalid-seed-json');
+  const crashedStart = await api(`/api/system/${newMgmtId}/start`, { method: 'POST', input: { revision: commitRes.value.revision } });
+  assert.equal(crashedStart.status, 503);
+  const failedTopo = await api('/api/system?view=topology');
+  assert.equal(failedTopo.value.runtime.instances.find(i => i.instanceId === newMgmtId).phase, 'failed');
+
+  const statusAfterCrash = await api(`/api/system/instances/${newMgmtId}/superagent/copy-seed/status`);
+  assert.equal(statusAfterCrash.status, 200);
+  assert.equal(statusAfterCrash.value.state, 'failed');
+  assert.ok(statusAfterCrash.value.reason && statusAfterCrash.value.reason.length > 0);
+
   const discardRes = await api(`/api/system/instances/${newMgmtId}/superagent/copy-seed/discard`, { method: 'POST', input: {} });
   assert.equal(discardRes.status, 200);
   assert.equal(discardRes.value.discarded, true);
@@ -238,4 +231,5 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
 
   const startAfterDiscard = await api(`/api/system/${newMgmtId}/start`, { method: 'POST', input: { revision: commitRes.value.revision } });
   assert.equal(startAfterDiscard.status, 200, JSON.stringify(startAfterDiscard.value));
+  assert.equal(startAfterDiscard.value.runtime.instances.find(i => i.instanceId === newMgmtId).phase, 'running');
 });

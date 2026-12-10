@@ -1,4 +1,3 @@
-/* Organization subtree copy dialog, sequential post-copy follow-ups, and failed-seed recovery banner. */
 (() => {
   'use strict';
   const helpers = () => window.jarvisCompositionHelpers;
@@ -118,14 +117,29 @@
     return { errors, valid: errors.size === 0 };
   }
 
+  function activeRepositories(dialog) {
+    const units = visibleUnits(dialog);
+    if (!units.length) return [];
+    const seen = new Set();
+    const result = [];
+    for (const unit of units) {
+      const repo = unit.repository?.trim();
+      if (repo && !seen.has(repo)) {
+        seen.add(repo);
+        result.push(repo);
+      }
+    }
+    return result;
+  }
+
   function validateStep1Inputs(dialog) {
     const { errors, valid } = validateUnitNames(dialog);
     if (!valid) return [...errors.values()][0];
     if (!dialog.parentId) return '请选择目标上级组织';
-    for (const [srcRepo, dstRepo] of Object.entries(dialog.repositories || {})) {
-      const value = String(dstRepo || '').trim();
-      if (value && !REPO_PATTERN.test(value)) {
-        return `目标仓库「${srcRepo}」格式无效，请填写 owner/repo`;
+    for (const srcRepo of activeRepositories(dialog)) {
+      const value = String(dialog.repositories?.[srcRepo] ?? '').trim();
+      if (!value || !REPO_PATTERN.test(value)) {
+        return `请为源仓库「${srcRepo}」填写有效的目标仓库（owner/repo）`;
       }
     }
     for (const row of dialog.replacements || []) {
@@ -144,11 +158,11 @@
     for (const unit of units) {
       names[unit.sourceId] = String(dialog.names[unit.sourceId] ?? '').trim();
     }
+    const activeRepos = new Set(activeRepositories(dialog));
     const repositories = {};
-    for (const [srcRepo, dstRepo] of Object.entries(dialog.repositories || {})) {
-      const trimmed = String(dstRepo || '').trim();
-      if (trimmed && trimmed !== srcRepo) repositories[srcRepo] = trimmed;
-      else if (trimmed && dialog.context?.repositories?.includes(srcRepo)) repositories[srcRepo] = trimmed;
+    for (const srcRepo of activeRepos) {
+      const trimmed = String(dialog.repositories?.[srcRepo] ?? '').trim();
+      if (trimmed) repositories[srcRepo] = trimmed;
     }
     const replacements = (dialog.replacements || [])
       .filter(row => row.from !== '')
@@ -190,6 +204,7 @@
       replacements: [],
       excludedHits: [],
       plan: null,
+      planEpoch: 0,
       planLoading: false,
       planStale: false,
       busy: false,
@@ -227,26 +242,29 @@
     const err = validateStep1Inputs(dialog);
     if (err) {
       dialog.error = err;
+      if (dialog.phase === 'step3') dialog.phase = 'step2';
       renderCopyDialog();
       return;
     }
+    const epoch = (dialog.planEpoch = (dialog.planEpoch || 0) + 1);
     dialog.planLoading = true;
     dialog.error = '';
     renderCopyDialog();
     try {
       const payload = buildCopyRequestPayload(dialog);
       const plan = await h.apiClient().api('/api/system/copy-plan', 'POST', payload);
-      if (copyDialog !== dialog) return;
+      if (copyDialog !== dialog || epoch !== dialog.planEpoch) return;
       dialog.plan = plan;
       dialog.planStale = false;
       const validHitIds = new Set((plan.hits || []).map(hit => hit.id));
       dialog.excludedHits = dialog.excludedHits.filter(id => validHitIds.has(id));
       if (moveToStep2) dialog.phase = 'step2';
     } catch (error) {
-      if (copyDialog !== dialog) return;
+      if (copyDialog !== dialog || epoch !== dialog.planEpoch) return;
+      if (dialog.phase === 'step3') dialog.phase = 'step2';
       dialog.error = error.message || '生成复制预览失败，请检查输入后重试。';
     } finally {
-      if (copyDialog === dialog) dialog.planLoading = false;
+      if (copyDialog === dialog && epoch === dialog.planEpoch) dialog.planLoading = false;
       renderCopyDialog();
     }
   }
@@ -287,6 +305,7 @@
       if (copyDialog !== dialog) return;
       if (error.status === 409) {
         dialog.requestId = newRequestId();
+        dialog.phase = 'step2';
         try {
           const ctx = await h.apiClient().api(`/api/system/${encodeURIComponent(dialog.sourceId)}/copy-context?includeDescendants=true`);
           if (copyDialog !== dialog) return;
@@ -300,7 +319,6 @@
           dialog.error = refreshError.message || error.message || '系统配置冲突，请刷新后重试。';
         }
       } else if (!error.status || error.status >= 500) {
-        // Check whether commit landed before response was lost using unique origin.requestId.
         try {
           const topology = await h.apiClient().api('/api/system?view=topology');
           if (copyDialog !== dialog) return;
@@ -322,7 +340,7 @@
             h.announce(`已创建 ${savedUnits.length} 个组织副本。`);
             return;
           }
-        } catch { /* Fall through to retryable error notice. */ }
+        } catch {}
         dialog.phase = 'step2';
         dialog.error = error.message || '提交响应未确认，请重新核对预览后再试。';
       } else {
@@ -411,7 +429,7 @@
           state.status = 'done';
         }
       }
-    } catch { /* Initial follow-up read errors surface cleanly on retry or execute. */ }
+    } catch {}
     renderCopyDialog();
   }
 
@@ -627,7 +645,7 @@
           try {
             topology = await h.apiClient().api('/api/system?view=topology');
             if (Number.isInteger(topology.revision)) revision = topology.revision;
-          } catch { /* Preserve reported start error. */ }
+          } catch {}
         }
         renderCopyDialog();
       }
@@ -644,7 +662,7 @@
     const units = visibleUnits(dialog);
     const { errors } = validateUnitNames(dialog);
     const descCount = Math.max(0, (dialog.context?.units?.length || 1) - 1);
-    const repos = dialog.context?.repositories || [];
+    const repos = activeRepositories(dialog);
 
     const unitRows = units.map(unit => {
       const err = errors.get(unit.sourceId);
@@ -659,7 +677,7 @@
     }).join('');
 
     const repoRows = repos.length
-      ? repos.map(srcRepo => `<label class="org-copy-map-row"><span>源仓库 <code>${esc(srcRepo)}</code></span><input type="text" data-copy-repo="${esc(srcRepo)}" value="${esc(dialog.repositories[srcRepo] ?? '')}" placeholder="目标 owner/repo（留空沿用）" autocomplete="off"></label>`).join('')
+      ? repos.map(srcRepo => `<label class="org-copy-map-row"><span>源仓库 <code>${esc(srcRepo)}</code></span><input type="text" data-copy-repo="${esc(srcRepo)}" value="${esc(dialog.repositories[srcRepo] ?? '')}" placeholder="必填，例如 owner/new-repo" autocomplete="off"></label>`).join('')
       : '<p class="muted">此复制范围未配置 GitHub 仓库。</p>';
 
     const repRows = dialog.replacements.map((row, idx) => `<div class="org-copy-replace-row" data-replace-index="${idx}">
@@ -929,7 +947,7 @@
 
       const items = [];
       if (seedStatus?.state === 'failed') {
-        const reason = seedStatus.failed?.reason || '初始配置未能成功写入数据库，当前组织禁止启动，请重新应用或放弃。';
+        const reason = seedStatus.reason || seedStatus.failed?.reason || '初始配置未能成功写入数据库，当前组织禁止启动，请重新应用或放弃。';
         host.hidden = false;
         host.innerHTML = `<div class="org-copy-failed-banner" id="org-copy-failed-banner" role="alert">
           <div>
@@ -948,40 +966,44 @@
         items.push('初始配置将在首次启动本组织时自动应用');
       }
 
-      try {
-        const [settings, conn, parentRepo] = await Promise.all([
-          h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/settings`).catch(() => null),
-          h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/github/connection`).catch(() => null),
-          h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/parent-repository`).catch(() => null),
-        ]);
-        if (epoch !== statusEpoch || !host.isConnected) return;
-        const ghBlock = settings?.blocks?.['source:github']?.value;
-        const hasRepoConfig = Boolean(ghBlock?.config?.repository);
-        if (conn?.available && hasRepoConfig && !conn.connection?.configured) {
-          items.push(`尚未连接 GitHub 仓库（${ghBlock.config.repository}），请前往「任务引擎 → 来源」完成连接`);
-        } else if (conn?.connection?.configured && !ghBlock?.enabled) {
-          items.push(`GitHub 来源已连接（${ghBlock.config.repository}）但尚未开启`);
-        }
-        if (parentRepo?.selected && parentRepo.selected.parentId !== node.parent) {
-          items.push('当前直属上级已变化，建议重新核对上级仓库绑定');
-        }
-      } catch { /* Keep status banner resilient when individual endpoints are unavailable. */ }
+      const [settings, conn, parentRepo] = await Promise.all([
+        h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/settings`).catch(() => null),
+        h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/github/connection`).catch(() => null),
+        h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/parent-repository`).catch(() => null),
+      ]);
+      if (epoch !== statusEpoch || !host.isConnected) return;
+      const ghBlock = settings?.blocks?.['source:github']?.value;
+      const hasRepoConfig = Boolean(ghBlock?.config?.repository);
+      if (conn?.available && hasRepoConfig && !conn.connection?.configured) {
+        items.push(`尚未连接 GitHub 仓库（${ghBlock.config.repository}），请前往「任务引擎 → 来源」完成连接`);
+      } else if (conn?.connection?.configured && !ghBlock?.enabled) {
+        items.push(`GitHub 来源已连接（${ghBlock.config.repository}）但尚未开启`);
+      }
+      if (parentRepo?.selected && parentRepo.selected.parentId !== node.parent) {
+        items.push('当前直属上级已变化，建议重新核对上级仓库绑定');
+      }
 
       if (!items.length) {
         host.hidden = true;
         host.replaceChildren();
         return;
       }
+      const originName = node.origin.sourceName || h.node(node.origin.sourceId)?.name || node.origin.sourceId || '原组织';
       host.hidden = false;
       host.innerHTML = `<div class="org-copy-followup-banner" role="status">
-        <strong>复制后续待办（复制自 ${h.escape(node.origin.sourceName || '原组织')}）</strong>
+        <strong>复制后续待办（复制自 ${h.escape(originName)}）</strong>
         <ul>${items.map(text => `<li>${h.escape(text)}</li>`).join('')}</ul>
         <a class="org-blocker-link" href="${h.escape(`${h.organizationBase}/${encodeURIComponent(instanceId)}/connections`)}">前往来源与仓库设置</a>
       </div>`;
-    } catch {
+    } catch (error) {
       if (epoch === statusEpoch && host.isConnected) {
-        host.hidden = true;
-        host.replaceChildren();
+        if (error?.status && error.status >= 400) {
+          host.hidden = false;
+          host.innerHTML = `<div class="org-copy-failed-banner" role="alert"><div><strong>暂时无法读取复制配置状态</strong><p>${h.escape(error.message || '请前往部署与运行检查实例状态后重试。')}</p></div></div>`;
+        } else {
+          host.hidden = true;
+          host.replaceChildren();
+        }
       }
     }
   }

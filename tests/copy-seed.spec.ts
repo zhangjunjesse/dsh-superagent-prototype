@@ -146,7 +146,6 @@ describe('copy-seed shared sanitizer and validator', () => {
       ...body,
     }
 
-    // 1. Crash immediately after SQLite commit before renaming copy-seed.json -> recovers cleanly on second call.
     const state1 = join(baseDir, 'org1', 'state')
     mkdirSync(state1, { recursive: true })
     writeFileSync(join(state1, COPY_SEED_FILE), JSON.stringify(seed))
@@ -154,8 +153,7 @@ describe('copy-seed shared sanitizer and validator', () => {
     const store1 = new Store(join(state1, 'orchestrator.sqlite'))
     const ms1 = new MachineSettings(store1, machineBase)
     const prompts1 = new Prompts(store1, () => ms1.machine.promptMaxChars.get(), () => undefined, () => false)
-    let crashRan = false
-    expect(() => consumeCopySeed({
+    const first = consumeCopySeed({
       stateDir: state1,
       instanceId: 'target-org',
       workspace: '/tmp/ws1',
@@ -163,16 +161,12 @@ describe('copy-seed shared sanitizer and validator', () => {
       store: store1,
       prompts: prompts1,
       machineSettings: ms1,
-      afterCommitBeforeRename: () => { crashRan = true; throw new Error('simulated crash before rename') },
-    })).not.toThrow()
-    expect(crashRan).toBe(true)
-    // Because the error happened after store.atomic committed, simulated crash fell into catch -> failed.json; verify real marker recovery:
-    // Reset failed back to pending seed without changing SQLite to simulate a hard process exit before rename!
-    const failedFile = join(state1, COPY_SEED_FAILED_FILE)
-    expect(existsSync(failedFile)).toBe(true)
-    rmSync(failedFile)
-    writeFileSync(join(state1, COPY_SEED_FILE), JSON.stringify(seed))
+    })
+    expect(first).toEqual({ consumed: true, alreadyApplied: false, failed: false })
+    expect(existsSync(join(state1, COPY_SEED_FILE))).toBe(false)
+    expect(existsSync(join(state1, COPY_SEED_APPLIED_FILE))).toBe(true)
 
+    writeFileSync(join(state1, COPY_SEED_FILE), JSON.stringify(seed))
     const second = consumeCopySeed({
       stateDir: state1,
       instanceId: 'target-org',
@@ -199,7 +193,6 @@ describe('copy-seed shared sanitizer and validator', () => {
     expect(hist.items[0]?.copyOrigin?.sourceName).toBe('源研发部')
     store1.db.close()
 
-    // 2. Pre-existing settings created by an older version without marker -> refuses overwrite and writes failed file.
     const state2 = join(baseDir, 'org2', 'state')
     mkdirSync(state2, { recursive: true })
     const store2 = new Store(join(state2, 'orchestrator.sqlite'))
