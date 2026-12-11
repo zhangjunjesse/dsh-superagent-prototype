@@ -39,7 +39,7 @@ async function initialize(config, managementOnly = false) {
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {
-          await peer.call('runtime.startup', update, 5000);
+          await peer.call('runtime.startup', update, 30000);
           if (update.stage === 'finalizing' && update.status === 'complete') startupReady = true;
         },
         restart: () => { void peer.call('runtime.restart').catch(error => { process.stderr.write(`Organization restart request failed: ${error.message}\n`); }); } });

@@ -80,4 +80,32 @@ describe('original startup stage boundaries', () => {
     expect((await runtime.state()).health.runtime?.state).toBe('ready')
     expect(controlled.errors).toEqual([])
   })
+
+  it('closes cleanly and releases state locks when startup progress reporting rejects', async () => {
+    const dir = directory(), stateDir = join(dir, 'state'), workspace = join(dir, 'work'); mkdirSync(workspace)
+    const firstNative = controlledNative()
+    const failed = createProcessRuntime({ instanceId: 'dev', organizationName: 'Dev', brainName: 'Jarvis', stateDir, workspace,
+      model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1 },
+    { run: async () => ({ text: '', status: 'complete' }), cancel: async () => {} },
+    { native: firstNative.native, startup: async event => {
+      if (event.stage === 'github') throw new Error('IPC runtime.startup timed out; outcome must be checked before retry')
+    } })
+    runtimes.push(failed)
+
+    await expect(failed.ready).rejects.toThrow(/IPC runtime\.startup timed out/)
+    await expect(failed.close()).resolves.toBeUndefined()
+    await expect(failed.close()).resolves.toBeUndefined()
+    expect(firstNative.errors).toEqual([])
+
+    const secondNative = controlledNative(), events: StartupProgress[] = []
+    const recovered = createProcessRuntime({ instanceId: 'dev', organizationName: 'Dev', brainName: 'Jarvis', stateDir, workspace,
+      model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1 },
+    { run: async () => ({ text: '', status: 'complete' }), cancel: async () => {} },
+    { native: secondNative.native, startup: event => { events.push(event) } })
+    runtimes.push(recovered)
+
+    await expect(recovered.ready).resolves.toBeUndefined()
+    expect(events.at(-1)).toEqual({ stage: 'finalizing', status: 'complete' })
+    expect(secondNative.errors).toEqual([])
+  })
 })

@@ -796,10 +796,7 @@ export class ProcessRuntime {
     }
     await this.options.native.sessions.flush()
   }
-  /** A stopped management owner can finish persisted controls without starting Sources, Router or Workers. */
-  async drainDelegations(raw: unknown = {}): Promise<void> {
-    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
-    await this.ready
+  private async drainDelegationsInternal(preserveDepartmentWaits = false): Promise<void> {
     await this.original.beginShutdown()
     if (!preserveDepartmentWaits) for (const ticket of this.store.tickets.open()) {
       if (this.original.retries.pending(ticket)) this.engine.stopTicket(ticket.id, 'Owning organization runtime stopped.')
@@ -810,6 +807,12 @@ export class ProcessRuntime {
       await this.stopNativeTicket(ticket.id)
       this.engine.confirmCancellation(ticket.id)
     }
+  }
+  /** A stopped management owner can finish persisted controls without starting Sources, Router or Workers. */
+  async drainDelegations(raw: unknown = {}): Promise<void> {
+    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
+    await this.ready
+    await this.drainDelegationsInternal(preserveDepartmentWaits)
   }
   /** Installs or releases the durable owner admission fence before reporting activity. */
   async capabilitiesHold(raw: unknown) {
@@ -991,7 +994,8 @@ export class ProcessRuntime {
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
     await preparations
     await this.ticking
-    if (!this.options.managementOnly) await this.drainDelegations({ preserveDepartmentWaits })
+    await this.ready.catch(() => {})
+    if (!this.options.managementOnly) await this.drainDelegationsInternal(preserveDepartmentWaits)
     await this.original.close(); this.closed = true
   }
 
