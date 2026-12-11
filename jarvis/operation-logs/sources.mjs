@@ -7,6 +7,16 @@ import { NativeJournal } from '../process-runtime/native-journal.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 
 const PAGE=200;
+const GATEWAY_TABLES=['commands','work_links','events','deliveries'];
+const CORE_TABLES=['ticket','trigger','disposition','decision','outbox','effect'];
+const statPart=(path)=>{
+  if(!path)return 'missing';
+  const st=statSync(path,{bigint:true,throwIfNoEntry:false});
+  return st?`${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`:'missing';
+};
+const fileSignature=(path,sqlite=false)=>sqlite
+  ?`${statPart(path)}|${statPart(path+'-wal')}|${statPart(path+'-journal')}`
+  :statPart(path);
 const within=(root,path)=>{const part=relative(root,path);return part===''||!isAbsolute(part)&&part!=='..'&&!part.startsWith('..'+sep);};
 const parsed=value=>{try{return typeof value==='string'?JSON.parse(value):value;}catch{return {invalidJson:true};}};
 const iso=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
@@ -25,7 +35,8 @@ const sameWorkspace=(first,second)=>{
 
 /** Reads only known application stores and fixed artifacts in the managed instance state tree. */
 export class Sources {
-  constructor(owner) { this.owner=owner; this.store=owner.store; this.links=owner.links; this.sessions=owner.sessions; }
+  constructor(owner) { this.owner=owner; this.store=owner.store; this.links=owner.links; this.sessions=owner.sessions; this.fileSigs=new Map(); }
+  cursorsZero(keys) { return keys.every(key=>this.store.cursor(key)===0); }
   status(id,label,status,detail){this.owner.mark(id,label,status,detail);}
   bind(sessionId,organization,role,refs={}) {
     if(typeof sessionId!=='string'||!sessionId||sessionId.length>500)return;
@@ -196,26 +207,73 @@ export class Sources {
     if(!manager?.instances){this.status('instances','组织运行','unavailable','独立组织运行服务尚未连接。');return;}
     for(const [id,item] of manager.instances) {
       const org=metadata(id,item.config?.organizationName),root=system.rootDir;
+      const itemScope=`${org.organizationName}\0${item.config?.workspace??''}`;
+      const bridgeKey=`bridge:${id}`;
       try{
         let state=item.bridge?.state;
         const file=!state&&this.managedFile(root,id,'dsh-bridge-state.json');
-        if(file){if(statSync(file).size>16*1024*1024)throw new Error('Bridge state exceeds the 16 MiB read limit');state=JSON.parse(readFileSync(file,'utf8'));}
-        if(state)this.validateBridge(state,item,id,root);
-        for(const binding of Object.values(state?.sessions??{})) {
-          const refs={sessionKey:binding.sessionKey,...sessionRefs(binding.sessionKey)};
-          this.bind(binding.sessionId,org,binding.role,refs);
+        const sig=file?`${itemScope}|${fileSignature(file)}`:null;
+        if(file && this.fileSigs.get(bridgeKey)===sig){
+          // Bridge file unchanged; reuse existing session bindings and snapshots.
+        }else{
+          if(file){if(statSync(file).size>16*1024*1024)throw new Error('Bridge state exceeds the 16 MiB read limit');state=JSON.parse(readFileSync(file,'utf8'));}
+          if(state)this.validateBridge(state,item,id,root);
+          for(const binding of Object.values(state?.sessions??{})) {
+            const refs={sessionKey:binding.sessionKey,...sessionRefs(binding.sessionKey)};
+            this.bind(binding.sessionId,org,binding.role,refs);
+          }
+          for(const request of Object.values(state?.requests??{}))this.snapshot('instance','request',`${id}:${request.sessionKey}:${request.requestId}`,request,org,request.role,{...sessionRefs(request.sessionKey),sessionKey:request.sessionKey,requestId:request.requestId,messageId:request.messageId},null);
+          if(file)this.fileSigs.set(bridgeKey,sig); else this.fileSigs.delete(bridgeKey);
         }
-        for(const request of Object.values(state?.requests??{}))this.snapshot('instance','request',`${id}:${request.sessionKey}:${request.requestId}`,request,org,request.role,{...sessionRefs(request.sessionKey),sessionKey:request.sessionKey,requestId:request.requestId,messageId:request.messageId},null);
-      }catch(error){this.status('instances','组织运行','partial','部分桥接记录未读取：'+redactText(error.message));}
-      try{this.nativeSessions(root,id,item,org);}
-      catch(error){this.status('instances','组织运行','partial','部分原生会话关联未读取：'+redactText(error.message));}
-      try{const lifecycle=this.managedFile(root,id,'lifecycle.jsonl');if(lifecycle)this.lifecycle(lifecycle,org);}
-      catch(error){this.status('instances','组织运行','partial','部分生命周期记录未读取：'+redactText(error.message));}
+      }catch(error){this.fileSigs.delete(bridgeKey);this.status('instances','组织运行','partial','部分桥接记录未读取：'+redactText(error.message));}
+      const nativeKey=`native:${id}`;
+      try{
+        const nativeFile=this.managedFile(root,id,'native-host.sqlite'),manifest=this.managedFile(root,id,'original-adoption.json');
+        const sig=(nativeFile||manifest)?`${itemScope}|${fileSignature(nativeFile,true)}|${fileSignature(manifest)}`:null;
+        const ready=sig && this.fileSigs.get(nativeKey)===sig && (!nativeFile || this.store.cursor(`native:${id}:deliveries`)===0);
+        if(!ready){
+          this.nativeSessions(root,id,item,org);
+          if(sig && (!nativeFile || this.store.cursor(`native:${id}:deliveries`)===0))this.fileSigs.set(nativeKey,sig);
+          else this.fileSigs.delete(nativeKey);
+        }
+      }catch(error){this.fileSigs.delete(nativeKey);this.status('instances','组织运行','partial','部分原生会话关联未读取：'+redactText(error.message));}
+      const lifecycleKey=`lifecycle:${id}`;
+      try{
+        const lifecycle=this.managedFile(root,id,'lifecycle.jsonl');
+        if(lifecycle){
+          const st=statSync(lifecycle,{bigint:true,throwIfNoEntry:false});
+          const sig=st?`${org.organizationName}\0${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`:null;
+          const cursorAtEnd=st && BigInt(this.store.cursor('lifecycle:'+lifecycle))===st.size;
+          if(!(sig && cursorAtEnd && this.fileSigs.get(lifecycleKey)===sig)){
+            this.lifecycle(lifecycle,org);
+            if(sig && BigInt(this.store.cursor('lifecycle:'+lifecycle))===st.size)this.fileSigs.set(lifecycleKey,sig);
+            else this.fileSigs.delete(lifecycleKey);
+          }
+        }else this.fileSigs.delete(lifecycleKey);
+      }catch(error){this.fileSigs.delete(lifecycleKey);this.status('instances','组织运行','partial','部分生命周期记录未读取：'+redactText(error.message));}
       for(const [name,kind] of [['jarvis-gateway.sqlite','gateway'],['orchestrator.sqlite','core']]) {
+        const dbKey=`${kind}:${id}`;
         try{
-          const path=this.managedFile(root,id,name);if(!path)continue;
-          const db=new DatabaseSync(path,{readOnly:true});try{if(kind==='gateway')this.gateway(db,org,`gateway:${id}`);else this.coreDatabase(db,org,`core:${id}`);}finally{db.close();}
-        }catch(error){this.status('instances','组织运行','partial','部分组织数据库未读取：'+redactText(error.message));}
+          const path=this.managedFile(root,id,name);
+          if(!path){this.fileSigs.delete(dbKey);continue;}
+          const prefix=`${kind}:${id}`;
+          const cursorKeys=kind==='gateway'
+            ?GATEWAY_TABLES.map(t=>`${prefix}:${t}`)
+            :[...CORE_TABLES.map(t=>`${prefix}:${t}`),`${prefix}:kv`];
+          const sig=`${org.organizationName}\0${fileSignature(path,true)}`;
+          if(this.fileSigs.get(dbKey)===sig && this.cursorsZero(cursorKeys)){
+            if(kind==='gateway')this.status('gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。');
+            else this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
+            continue;
+          }
+          const preMain=statPart(path);
+          const db=new DatabaseSync(path,{readOnly:true});try{if(kind==='gateway')this.gateway(db,org,prefix);else this.coreDatabase(db,org,prefix);}finally{db.close();}
+          if(this.cursorsZero(cursorKeys)){
+            const postSig=`${org.organizationName}\0${fileSignature(path,true)}`;
+            const walSize=statSync(path+'-wal',{throwIfNoEntry:false})?.size;
+            this.fileSigs.set(dbKey,(postSig===sig||(statPart(path)===preMain&&(walSize===undefined||walSize===0)))?postSig:sig);
+          } else this.fileSigs.delete(dbKey);
+        }catch(error){this.fileSigs.delete(dbKey);this.status('instances','组织运行','partial','部分组织数据库未读取：'+redactText(error.message));}
       }
     }
     this.status('instances','组织运行','partial','按既有绑定读取组织会话、桥接状态与生命周期；未启动或无持久记录的组织没有历史。');

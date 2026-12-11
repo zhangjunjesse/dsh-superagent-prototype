@@ -1,5 +1,5 @@
 /** Shared settings context, block draft hook, form controls, Source schema field renderer, and configuration history. */
-import { cloneElement, createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactElement,
+import { cloneElement, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactElement,
   type ReactNode } from 'react'
 import type { ApiResponse } from '../app/api.ts'
 import type { FieldSpec, Localized } from '../sources/kind.ts'
@@ -20,23 +20,73 @@ export function useSettings(): SettingsData {
   if (!value) throw new Error('A settings block rendered outside the settings')
   return value
 }
+interface ModelCatalogState {
+  catalog: ApiResponse<'GET models'> | undefined
+  error: string | undefined
+  ensure: () => void
+  refresh: () => Promise<void>
+}
+const ModelCatalogContext = createContext<ModelCatalogState | undefined>(undefined)
+
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET settings'), [call, restarts])
+  const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
+  const [catalogError, setCatalogError] = useState<string>()
+  const activeRef = useRef(true)
+  const inFlight = useRef<Promise<ApiResponse<'GET models'>> | null>(null)
+  const scopeEpoch = useRef(0)
+  useEffect(() => {
+    activeRef.current = true
+    return () => { activeRef.current = false }
+  }, [])
+  useEffect(() => {
+    scopeEpoch.current += 1
+    inFlight.current = null
+    setCatalog(undefined)
+    setCatalogError(undefined)
+  }, [call, restarts])
+  const fetchCatalog = useCallback(() => {
+    if (!inFlight.current) {
+      const epoch = scopeEpoch.current
+      const pending = call('GET models').then(
+        value => {
+          if (activeRef.current && scopeEpoch.current === epoch) { setCatalog(value); setCatalogError(undefined) }
+          return value
+        },
+        failure => {
+          if (activeRef.current && scopeEpoch.current === epoch) setCatalogError(errorText(failure))
+          throw failure
+        },
+      ).finally(() => { if (inFlight.current === pending) inFlight.current = null })
+      inFlight.current = pending
+    }
+    return inFlight.current
+  }, [call])
+  const ensureCatalog = useCallback(() => {
+    if (!catalog && !catalogError && !inFlight.current) void fetchCatalog().catch(() => {})
+  }, [catalog, catalogError, fetchCatalog])
+  const refreshCatalog = useCallback(async () => { await fetchCatalog() }, [fetchCatalog])
+  const modelCatalogValue = useMemo<ModelCatalogState>(() => ({
+    catalog, error: catalogError, ensure: ensureCatalog, refresh: refreshCatalog,
+  }), [catalog, catalogError, ensureCatalog, refreshCatalog])
   if (!data) return <LoadState error={error} loading />
   return <SettingsContext.Provider value={{ settings: data, reload }}>
-    {error && <LoadState error={error} loading={false} />}
-    {children}
+    <ModelCatalogContext.Provider value={modelCatalogValue}>
+      {error && <LoadState error={error} loading={false} />}
+      {children}
+    </ModelCatalogContext.Provider>
   </SettingsContext.Provider>
 }
 export function useBlockDraft<V>(block: string, saved: V, revision: number, toValue: (draft: V) => unknown = draft => draft) {
-  const { t, call, notify } = usePanel()
+  const { t, call, notify, notifySettingsChanged } = usePanel()
   const { state } = usePanelData()
   const { reload } = useSettings()
   return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
     const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from } })
     notify(t(result.restarting ? 'savedRestarting' : 'saved'))
+    notifySettingsChanged({ kind: 'block', block })
     return result
   } })
 }
@@ -116,13 +166,17 @@ function CatalogModelField({ id, mount, value, catalog, onChange, refresh }: {
 export function ModelField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
   const { t, call } = usePanel()
   const mount = useContext(ModelPickerContext)
-  const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
-  const [error, setError] = useState<string>()
+  const sharedCatalog = useContext(ModelCatalogContext)
+  const [localCatalog, setLocalCatalog] = useState<ApiResponse<'GET models'>>()
+  const [localError, setLocalError] = useState<string>()
   useEffect(() => {
+    if (sharedCatalog) { sharedCatalog.ensure(); return }
     let active = true
-    call('GET models').then(data => { if (active) { setCatalog(data); setError(undefined) } }, failure => { if (active) setError(errorText(failure)) })
+    call('GET models').then(data => { if (active) { setLocalCatalog(data); setLocalError(undefined) } }, failure => { if (active) setLocalError(errorText(failure)) })
     return () => { active = false }
-  }, [call])
+  }, [call, sharedCatalog])
+  const catalog = sharedCatalog ? sharedCatalog.catalog : localCatalog
+  const error = sharedCatalog ? sharedCatalog.error : localError
   const current = { provider: value?.provider ?? '', model: value?.model ?? '', effort: value?.reasoningEffort ?? '' }
   const set = (next: Partial<typeof current>) => {
     const { provider, model, effort } = { ...current, ...next }
@@ -153,7 +207,7 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
       ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>
     {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
     {mount ? <><CatalogModelField id={id} mount={mount} catalog={catalog} value={value} onChange={onChange}
-      refresh={async () => { setCatalog(await call('GET models')); setError(undefined) }} />
+      refresh={sharedCatalog ? sharedCatalog.refresh : async () => { setLocalCatalog(await call('GET models')); setLocalError(undefined) }} />
       <details><summary>{t('modelManualEntry')}</summary>{manual}</details></> : manual}
   </div>
 }
@@ -200,8 +254,10 @@ export function ConfigHistory({ blocks, versions, focus }: { blocks: string[]; v
         {items.length ? <ul className="dt-timeline">{items.map(item => <li key={item.revision} className={item === target
           ? 'dt-event dt-highlight' : 'dt-event'}
           ref={item === target ? scroll : undefined}>
-          <div className="dt-row-title">{t('historyItem', { revision: item.revision, source: valueLabel(t, 'historySource',
-            item.source) })}</div>
+          <div className="dt-row-title">{t('historyItem', { revision: item.revision,
+            source: item.source === 'copy' && item.copyOrigin?.sourceName
+              ? t('historySourceCopyFrom', { name: item.copyOrigin.sourceName })
+              : valueLabel(t, 'historySource', item.source) })}</div>
           <div className="dt-event-foot">{when(item.savedAt, t('lang'))}{item.policyChanged && <> · {t('historyPolicyChanged',
             { version: item.policyVersion.slice(0, 8) })}</>}</div>
           {item.changes === null ? <Hint>{t('historyNoBaseline')}</Hint> : item.changes.length

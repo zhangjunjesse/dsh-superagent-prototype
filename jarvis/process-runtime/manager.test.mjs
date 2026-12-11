@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -444,5 +444,78 @@ test('force retains the original native admission manifest when its visible work
     await manager.start('alpha'); await manager.holdCapabilities(['alpha'], 'original-native-confirmation');
     const confirmed = await manager.capabilityActivity(['alpha']); work = [];
     assert.equal((await manager.cancelCapabilityWork(['alpha'], 'original-native-confirmation', confirmed)).busy, false); assert.equal(settled, true);
+  } finally { await manager.close(); }
+});
+
+test('manageStopped caches GET settings across management close and invalidates on writes, disk mutations, start, and reconfigure', { timeout: 10000 }, async () => {
+  const options = config();
+  let version = 1, openCount = 0;
+  const manager = new ProcessManager({}, options, {
+    entry,
+    bridgeFactory: idleBridge,
+    nativeFactory: () => ({
+      setCapabilityHold() {},
+      close: async () => {},
+      capabilityActivity: async () => ({ busy: false, work: [], fingerprint: 'idle' }),
+      wire: {
+        call: async (method, req) => {
+          assert.equal(method, 'management');
+          if (req.method === 'PUT') { version++; return { status: 200, body: { saved: true, version } }; }
+          return { status: 200, body: { blocks: { eval: { revision: version, value: { model: null } }, executor: { revision: version, value: { model: null, maxWorkers: version + 2 } } }, environment: { root: options.instances[0].workspace } } };
+        },
+      },
+    }),
+  });
+  const origOpen = manager.openManagement.bind(manager);
+  manager.openManagement = async item => { openCount++; return origOpen(item); };
+  try {
+    const dbFile = join(options.instances[0].stateDir, 'orchestrator.sqlite');
+    mkdirSync(options.instances[0].stateDir, { recursive: true });
+    writeFileSync(dbFile, 'sqlite-v1');
+
+    const first = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(first.body.blocks.executor.value.maxWorkers, 3);
+    assert.equal(openCount, 1);
+
+    await manager.closeManagement(manager.instance('alpha'));
+    const second = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(second.body.blocks.executor.value.maxWorkers, 3);
+    assert.equal(openCount, 1, 'unchanged stopped GET settings hits stat-validated cache without respawning management child');
+
+    // Mutating write invalidates cache (PUT opens management once, then after closing, GET re-opens cleanly).
+    await manager.management('alpha', { method: 'PUT', path: 'settings/executor', body: { maxWorkers: 5 } });
+    assert.equal(openCount, 2);
+    await manager.closeManagement(manager.instance('alpha'));
+    const third = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(third.body.blocks.executor.value.maxWorkers, 4);
+    assert.equal(openCount, 3);
+
+    // Direct WAL / SQLite file change on disk invalidates cache even without closing via manager.
+    await manager.closeManagement(manager.instance('alpha'));
+    writeFileSync(dbFile + '-wal', 'wal-mutation');
+    version = 9;
+    const fourth = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(fourth.body.blocks.executor.value.maxWorkers, 11);
+    assert.equal(openCount, 4);
+
+    // Reconfigure clears stopped settings cache.
+    await manager.closeManagement(manager.instance('alpha'));
+    const updated = structuredClone(options.instances);
+    updated[0].organizationName = 'Alpha Renamed';
+    await manager.reconfigureManaged(updated);
+    version = 10;
+    const fifth = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(fifth.body.blocks.executor.value.maxWorkers, 12);
+    assert.equal(openCount, 5);
+
+    // Start + stop clears stopped settings cache (stop itself opens management once to drain delegations).
+    await manager.closeManagement(manager.instance('alpha'));
+    await manager.start('alpha');
+    await manager.stop('alpha');
+    const beforeSixth = openCount;
+    version = 11;
+    const sixth = await manager.management('alpha', { method: 'GET', path: 'settings' });
+    assert.equal(sixth.body.blocks.executor.value.maxWorkers, 13);
+    assert.equal(openCount, beforeSixth + 1);
   } finally { await manager.close(); }
 });

@@ -1,15 +1,20 @@
-import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
-import { ParentRepositories, ParentRepositoryError } from './parent-repository.mjs';
-import { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools, normalizeEngineConfig, defaultEngineConfig } from '../../lib/process-runtime.js';
+import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
+import {
+  COPY_SEED_FILE, COPY_SEED_FAILED_FILE, CopySeedSchema, Store, WORKER_TOOL_NAMES, WorkerSkillsSchema,
+  defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig,
+} from '../../lib/process-runtime.js';
+import { buildCopyPlan, collectSubtreeNodes, scanWorkspaceSkills } from './organization-copy.mjs';
 
 const tools = ['read', 'glob', 'grep'];
 // Read-only execution projections may round-trip with an organization form, but are never persisted or applied.
-const nodeKeys = new Set(['id', 'parent', 'kind', 'name', 'brainName', 'description', 'capabilities', 'concurrency', 'workerTools', 'workerSkills', 'roleModels', 'workspace', 'redelegate', 'model', 'engine', 'execution', 'executionError']);
+const nodeKeys = new Set(['id', 'parent', 'kind', 'name', 'brainName', 'description', 'capabilities', 'concurrency', 'workerTools', 'workerSkills', 'roleModels', 'workspace', 'redelegate', 'model', 'engine', 'origin', 'execution', 'executionError']);
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const within = (root, path) => { const part = relative(root, path); return part === '' || (!isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`)); };
 const samePath = (first, second) => relative(first, second) === '';
@@ -20,9 +25,48 @@ const metadataKeys = ['name', 'brainName', 'description', 'capabilities'];
 const updateKeys = new Set([...metadataKeys, 'model', 'parent']);
 const scopedKeys = new Set([...metadataKeys, 'model', 'roleModels']);
 
+export const normalizeOrganizationName = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
+
+export function organizationPathLabel(nodes, id) {
+  const byId = new Map((nodes ?? []).map(node => [node.id, node]));
+  const names = [], seen = new Set();
+  let current = byId.get(id);
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    names.unshift(current.name || current.id);
+    current = current.parent ? byId.get(current.parent) : null;
+  }
+  return names.join(' / ');
+}
+
+export function assertUniqueNames(previousNodes, nextNodes) {
+  const previousById = new Map((previousNodes ?? []).filter(node => node.kind !== 'worker').map(node => [node.id, node]));
+  const nonWorkers = (nextNodes ?? []).filter(node => node.kind !== 'worker');
+  const byNormalized = new Map();
+  for (const node of nonWorkers) {
+    const key = normalizeOrganizationName(node.name);
+    if (!byNormalized.has(key)) byNormalized.set(key, []);
+    byNormalized.get(key).push(node);
+  }
+  for (const node of nonWorkers) {
+    const previous = previousById.get(node.id);
+    const key = normalizeOrganizationName(node.name);
+    if (previous && normalizeOrganizationName(previous.name) === key) continue;
+    const conflict = (byNormalized.get(key) ?? []).find(other => other.id !== node.id);
+    if (conflict) {
+      throw new SystemControlError(409, `组织名称「${node.name}」已被「${organizationPathLabel(nonWorkers, conflict.id)}」使用`);
+    }
+  }
+}
+
 /** Expected management error whose status may be returned by the host's authenticated HTTP route. */
 export class SystemControlError extends Error {
-  constructor(status, message, options) { super(message, options); this.name = 'SystemControlError'; this.status = status; }
+  constructor(status, message, options) {
+    super(message, options);
+    this.name = 'SystemControlError';
+    this.status = status;
+    if (Array.isArray(options?.blockers)) this.blockers = options.blockers;
+  }
 }
 
 function text(value, name, limit, fallback = '') {
@@ -74,6 +118,63 @@ function managedPath(root, value) {
   const canonical = resolve(realpathSync(ancestor), ...missing);
   if (!within(root, canonical)) throw new SystemControlError(400, '实例目录不能通过链接指向运行数据根目录之外');
   return canonical;
+}
+
+function isMatchingCopySeedFile(filePath, instanceId, requestId) {
+  try {
+    const parsed = CopySeedSchema.safeParse(JSON.parse(readFileSync(filePath, 'utf8')));
+    return parsed.success && parsed.data.instanceId === instanceId && parsed.data.requestId === requestId;
+  } catch {
+    return false;
+  }
+}
+
+function copySkillsTree(sourceWorkspace, targetWorkspace) {
+  const scan = scanWorkspaceSkills(sourceWorkspace);
+  if (!scan.exists) return;
+  const targetDsh = join(targetWorkspace, '.dsh');
+  const targetSkills = join(targetDsh, 'skills');
+  const tempSkills = join(targetDsh, `.skills-${randomUUID()}.tmp`);
+  mkdirSync(tempSkills, { recursive: true });
+  try {
+    for (const file of scan.files) {
+      const srcFile = join(sourceWorkspace, '.dsh', 'skills', ...file.relPath.split('/'));
+      const dstFile = join(tempSkills, ...file.relPath.split('/'));
+      mkdirSync(dirname(dstFile), { recursive: true });
+      copyFileSync(srcFile, dstFile);
+    }
+    renameSync(tempSkills, targetSkills);
+  } finally {
+    if (existsSync(tempSkills)) rmSync(tempSkills, { recursive: true, force: true });
+  }
+}
+
+const execFileAsync = promisify(execFile);
+const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_NAMESPACE', 'GIT_PREFIX'];
+
+function cleanGitEnv() {
+  const env = { ...process.env };
+  for (const key of GIT_LOCATION_VARS) delete env[key];
+  return env;
+}
+
+function hasAncestorGit(directory) {
+  let current = dirname(resolve(directory));
+  while (true) {
+    if (existsSync(join(current, '.git'))) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
+async function ensureWorkspaceProjectBoundary(workspaceDir) {
+  if (!hasAncestorGit(workspaceDir) || existsSync(join(workspaceDir, '.git'))) return;
+  try {
+    await execFileAsync('git', ['init', '--quiet', '--template=', workspaceDir], { env: cleanGitEnv(), windowsHide: true });
+  } catch (cause) {
+    throw new SystemControlError(500, '无法为新建组织的工作目录初始化项目边界（git init 失败），请检查 git 环境', { cause });
+  }
 }
 
 function atomicConfig(file, value) {
@@ -134,6 +235,7 @@ export class SystemControl {
     this.rootIntentFile = join(this.rootDir, 'root-runtime-intent.json');
     this.defaultModel = defaultModel; this.validateModel = validateModel;
     this.capabilityCatalog = capabilityCatalog; this.catalogCache = new Map(); this.catalogRequests = new Map();
+    this.executionViewRequests = new Map();
     this.revision = 0; this.nodes = null; this.identities = {}; this.retiredParents = {}; this.saving = false; this.actions = new Map(); this.closing = false;
     let capabilityApplications = [];
     if (existsSync(this.file)) {
@@ -162,6 +264,7 @@ export class SystemControl {
       { ...managerOptions, initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: id => this.canRecoverInstance(id),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
+    this.cleanupOrphanCopyArtifacts();
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
     this.rootIntent = rootRuntimeIntent(this.rootIntentFile);
     this.initialization = this.restoreRuntime().catch(error => {
@@ -271,11 +374,21 @@ export class SystemControl {
       // Resolve legacy inheritance once; later brain edits and older clients cannot change other roles implicitly.
       const independentModels = Object.fromEntries(['router', 'worker'].map(role => [role,
         modelReference(Object.hasOwn(roleModels, role) ? roleModels[role] : previous?.roleModels?.[role] ?? previous?.model ?? model)]));
+      let origin;
+      if (raw.origin !== undefined) {
+        if (!object(raw.origin) || Object.keys(raw.origin).some(k => !['kind', 'requestId', 'sourceId'].includes(k))
+          || raw.origin.kind !== 'copy' || typeof raw.origin.requestId !== 'string' || !raw.origin.requestId.trim()
+          || raw.origin.requestId.length > 120 || typeof raw.origin.sourceId !== 'string' || !idPattern.test(raw.origin.sourceId)) {
+          throw new SystemControlError(400, '组织复制来源元数据格式无效');
+        }
+        origin = { kind: 'copy', requestId: raw.origin.requestId.trim(), sourceId: raw.origin.sourceId };
+      }
       return { id: raw.id, parent: raw.parent, kind: root ? 'root' : 'instance', name, brainName,
         description: text(raw.description, '职责说明', 1600), capabilities: text(raw.capabilities, '能力标签', 300), concurrency,
         workerTools: [...new Set(workerTools)], workspace: this.workspace(raw.workspace, raw.id),
         model, roleModels: independentModels, engine,
-        ...(raw.workerSkills ? { workerSkills: [...new Set(skillResult.data)] } : {}) };
+        ...(raw.workerSkills ? { workerSkills: [...new Set(skillResult.data)] } : {}),
+        ...(origin ? { origin } : {}) };
     });
     assertOrganizationTree(nodes);
     for (const node of nodes) this.stateDirectory(node.id);
@@ -339,6 +452,7 @@ export class SystemControl {
       else status = 'unavailable';
       return { id: node.id, parentId: node.parent, name: node.name, brainName: node.brainName,
         description: node.description, capabilities: node.capabilities, phase: item?.phase ?? 'unknown',
+        ...(node.origin ? { origin: clone(node.origin) } : {}),
         routing: { candidate, available: Boolean(available), status } };
     }) };
   }
@@ -369,15 +483,35 @@ export class SystemControl {
       catalogs: Object.fromEntries(projected.filter(item => item.catalog).map(item => [item.node.id, item.catalog])), runtime: this.manager.status() };
   }
   /** The original versioned settings remain the only authority after first initialization. */
+  invalidateExecutionView(id) {
+    if (id === undefined) {
+      this.executionViewRequests.clear();
+      return;
+    }
+    this.executionViewRequests.delete(id);
+  }
   async executionView(node) {
-    if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) return { execution: null };
-    try {
-      const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' });
-      const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
-      if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
-      return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
-        directory: value.environment.root, revisions: { eval: evaluation.revision, executor: executor.revision } } };
-    } catch { return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' }; }
+    if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) {
+      return { execution: null };
+    }
+    let pending = this.executionViewRequests.get(node.id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' });
+          const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
+          if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
+          return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
+            directory: value.environment.root, revisions: { eval: evaluation.revision, executor: executor.revision } } };
+        } catch {
+          return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' };
+        }
+      })();
+      this.executionViewRequests.set(node.id, pending);
+      try { return clone(await pending); }
+      finally { if (this.executionViewRequests.get(node.id) === pending) this.executionViewRequests.delete(node.id); }
+    }
+    return clone(await pending);
   }
   async workerCapabilities(id) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -410,7 +544,10 @@ export class SystemControl {
     if (request.path === 'parent-repository') {
       try {
         if (request.method === 'GET') return { status: 200, body: await this.parentRepositories.get(id) };
-        if (request.method === 'PUT') return { status: 200, body: await this.parentRepositories.put(id, request.body) };
+        if (request.method === 'PUT') {
+          this.invalidateExecutionView(id);
+          return { status: 200, body: await this.parentRepositories.put(id, request.body) };
+        }
         throw new ParentRepositoryError(405, '上级仓库选择仅支持读取和保存');
       } catch (error) {
         if (error instanceof ParentRepositoryError) throw new SystemControlError(error.status, error.message);
@@ -424,6 +561,7 @@ export class SystemControl {
         if (!object(input) || Object.keys(input).some(key => !['revision', 'tools', 'skills'].includes(key))
           || !Array.isArray(input.tools) || !Array.isArray(input.skills)) throw new SystemControlError(400, 'Worker 工具与技能设置格式无效');
         this.assertRevision(input.revision);
+        this.invalidateExecutionView(id);
         await this.capabilityOperation(() => this.capabilities.save(id, input));
         return { status: 200, body: await this.workerCapabilities(id) };
       }
@@ -433,9 +571,18 @@ export class SystemControl {
       if (!object(input) || Object.keys(input).some(key => !['revision', 'applicationId', 'action', 'confirmation'].includes(key))
         || typeof input.applicationId !== 'string' || !['cancel', 'retry', 'apply-now'].includes(input.action)
         || input.confirmation !== undefined && typeof input.confirmation !== 'string') throw new SystemControlError(400, 'Worker 设置应用请求格式无效');
+      this.invalidateExecutionView(id);
       await this.capabilityOperation(() => this.capabilities.action(id, input));
       return { status: 200, body: await this.workerCapabilities(id) };
     }
+    if (String(request.path ?? '').split('?')[0].replace(/\/+$/, '') === 'copy-source') {
+      throw new SystemControlError(404, '未找到此管理操作');
+    }
+    return this.forwardManagement(id, request);
+  }
+  async forwardManagement(id, request) {
+    const mutating = Boolean(request?.method && !['GET', 'HEAD'].includes(String(request.method).toUpperCase()));
+    if (mutating) this.invalidateExecutionView(id);
     try {
       return await this.manager.management(id, request);
     } catch (error) {
@@ -452,14 +599,142 @@ export class SystemControl {
         throw new SystemControlError(503, '实例正在重启或切换状态，请稍候重试');
       }
       throw error;
+    } finally {
+      if (mutating) this.invalidateExecutionView(id);
     }
+  }
+  async readCopySourceSnapshot(id) {
+    if (!existsSync(join(this.stateDirectory(id), 'orchestrator.sqlite'))) return null;
+    const response = await this.forwardManagement(id, { method: 'GET', path: 'copy-source' });
+    if (response.status !== 200) {
+      throw new SystemControlError(response.status || 503, response.body?.error || '暂时无法读取源组织配置');
+    }
+    return response.body;
+  }
+  async collectCopySourceState(sourceId, includeDescendants = true, parentId) {
+    await this.initialization;
+    if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
+    if (!this.nodes) throw new SystemControlError(404, '尚未配置系统组织');
+    const sourceNode = this.nodes.find(node => node.id === sourceId);
+    if (!sourceNode || sourceNode.kind === 'worker') throw new SystemControlError(404, '未找到需要复制的源组织');
+    if (sourceNode.kind === 'root' || sourceNode.id === 'root') throw new SystemControlError(400, '不能复制集团中枢');
+    const targetParentId = parentId === undefined ? sourceNode.parent : parentId;
+    const targetParentNode = typeof targetParentId === 'string' ? this.nodes.find(node => node.id === targetParentId) : undefined;
+    if (!targetParentNode || targetParentNode.kind === 'worker') throw new SystemControlError(400, '指定的目标上级组织无效');
+    const subtree = collectSubtreeNodes(this.nodes, sourceId, includeDescendants);
+    const cache = new Map();
+    const loadCopySource = async id => {
+      if (!cache.has(id)) cache.set(id, await this.readCopySourceSnapshot(id));
+      return cache.get(id);
+    };
+    const unitEntries = [];
+    for (let offset = 0; offset < subtree.length; offset += 4) {
+      const batch = await Promise.all(subtree.slice(offset, offset + 4).map(async node => {
+        const copySource = await loadCopySource(node.id);
+        const parentRepository = readParentRepository(this.stateDirectory(node.id));
+        const skills = scanWorkspaceSkills(node.workspace);
+        return [node.id, { copySource, parentRepository, skills }];
+      }));
+      unitEntries.push(...batch);
+    }
+    const parentCopySource = await loadCopySource(targetParentId);
+    const parentGithub = parentCopySource?.settings?.sources?.github;
+    const externalParentGithub = parentGithub ? {
+      enabled: parentGithub.enabled === true,
+      repository: typeof parentGithub.config?.repository === 'string' && parentGithub.config.repository.trim() ? parentGithub.config.repository.trim() : null,
+      hasCli: typeof parentGithub.config?.cli === 'string' && Boolean(parentGithub.config.cli.trim()),
+    } : null;
+    const defaultWorkspaces = Object.fromEntries(subtree.map(node => [node.id, this.workspace('', node.id)]));
+    return {
+      nodes: clone(this.nodes),
+      defaultWorkspaces,
+      units: Object.fromEntries(unitEntries),
+      externalParentGithub,
+    };
+  }
+  async copyContext(sourceId, includeDescendants = true) {
+    const sourceState = await this.collectCopySourceState(sourceId, includeDescendants !== false);
+    const subtree = collectSubtreeNodes(sourceState.nodes, sourceId, includeDescendants !== false);
+    const repositories = [];
+    const seenRepos = new Set();
+    const units = subtree.map(node => {
+      const unitState = sourceState.units[node.id];
+      const repo = unitState?.copySource?.settings?.sources?.github?.config?.repository?.trim() || '';
+      if (repo && !seenRepos.has(repo)) { seenRepos.add(repo); repositories.push(repo); }
+      return {
+        sourceId: node.id,
+        parentId: node.parent,
+        name: node.name,
+        hasGithub: Boolean(repo),
+        repository: repo || null,
+        hasParentRepository: Boolean(unitState?.parentRepository?.selected),
+      };
+    });
+    return {
+      available: true,
+      revision: this.revision,
+      source: sourceId,
+      defaultParent: subtree[0]?.parent ?? 'root',
+      repositories,
+      units,
+    };
+  }
+  cleanupOrphanCopyArtifacts() {
+    const instancesRoot = join(this.rootDir, 'instances');
+    if (!existsSync(instancesRoot)) return;
+    const activeIds = new Set((this.nodes ?? []).map(node => node.id));
+    let entries;
+    try { entries = readdirSync(instancesRoot, { withFileTypes: true }); }
+    catch (error) { if (error?.code === 'ENOENT') return; throw error; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const id = entry.name;
+      if (!idPattern.test(id) || activeIds.has(id) || Object.hasOwn(this.identities, id) || Object.hasOwn(this.retiredParents, id)) continue;
+      const instanceDir = join(instancesRoot, id);
+      let topEntries;
+      try { topEntries = readdirSync(instanceDir); }
+      catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
+      if (topEntries.some(name => name !== 'state')) continue;
+      const stateDir = join(instanceDir, 'state');
+      let stateEntries;
+      try { stateEntries = readdirSync(stateDir); }
+      catch (error) { if (error?.code === 'ENOENT') continue; throw error; }
+      if (!stateEntries.length) continue;
+      const onlyCopySeed = stateEntries.every(name =>
+        name === COPY_SEED_FILE || (name.startsWith(`${COPY_SEED_FILE}.`) && name.endsWith('.tmp')));
+      if (!onlyCopySeed) continue;
+      rmSync(instanceDir, { recursive: true, force: true });
+      const workspaceDir = join(this.rootDir, 'workspaces', id);
+      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh' || name === '.git')) {
+        rmSync(workspaceDir, { recursive: true, force: true });
+      }
+    }
+  }
+  generateInstanceId(usedIds) {
+    for (let attempt = 0; attempt < 32; attempt++) {
+      const candidate = `unit-${Date.now().toString(36)}-${randomBytes(3).toString('hex').slice(0, 5)}`;
+      if (idPattern.test(candidate) && !reservedId.test(candidate) && !usedIds.has(candidate)) {
+        usedIds.add(candidate);
+        return candidate;
+      }
+    }
+    throw new SystemControlError(500, '无法生成唯一的组织实例标识');
+  }
+  async copyPlan(request) {
+    if (!object(request)) throw new SystemControlError(400, '复制请求格式无效');
+    if (request.includeDescendants !== undefined && typeof request.includeDescendants !== 'boolean') {
+      throw new SystemControlError(400, 'includeDescendants 必须是布尔值');
+    }
+    const includeDescendants = request.includeDescendants !== false;
+    const sourceState = await this.collectCopySourceState(request.source, includeDescendants, request.parent);
+    return buildCopyPlan(request, sourceState);
   }
   previewPrompts(id, input) {
     throw new SystemControlError(410, '旧五段提示词预览已停用，请进入当前组织的任务引擎 → 提示词查看原 Superagent 完整提示词。');
   }
   async catalog(workspace, fresh = false) {
     const old = this.catalogCache.get(workspace);
-    if (!fresh && old && Date.now() - old.at < 30000) return clone(old.value);
+    if (!fresh && old && Date.now() - old.at < 120000) return clone(old.value);
     // Save/start validation always performs a fresh inspection; concurrent page reads may share their own in-flight scan.
     if (fresh) {
       const value = await this.capabilityCatalog(workspace);
@@ -527,7 +802,164 @@ export class SystemControl {
       }
     }
   }
+  async saveCopy(input) {
+    await this.initialization;
+    this.assertRevision(input.revision);
+    if (this.saving || this.actions.size) throw new SystemControlError(409, '系统配置保存或实例启停正在进行，请稍后重试');
+    if (!object(input.copy) || typeof input.copy.planDigest !== 'string' || !/^[a-f0-9]{64}$/.test(input.copy.planDigest)) {
+      throw new SystemControlError(400, '组织复制请求缺少有效的计划摘要');
+    }
+    const { planDigest, ...copyRequest } = input.copy;
+    if (typeof copyRequest.requestId === 'string' && this.nodes?.some(node => node.origin?.requestId === copyRequest.requestId.trim())) {
+      throw new SystemControlError(409, '该复制请求已提交，请勿重复提交');
+    }
+    this.saving = true;
+    const stagedPaths = [];
+    let committed = false;
+    try {
+      this.cleanupOrphanCopyArtifacts();
+      const plan = await this.copyPlan(copyRequest);
+      if (plan.digest !== planDigest) throw new SystemControlError(409, '源组织在预览后已修改，请重新预览');
+      this.assertRevision(input.revision);
+
+      const checkedModels = new Set();
+      for (const unit of plan.units) {
+        if (!unit.seed) continue;
+        for (const model of [unit.seed.settings.eval.model, unit.seed.settings.executor.model].filter(Boolean)) {
+          const key = JSON.stringify(model);
+          if (!checkedModels.has(key)) { await this.checkModel(model); checkedModels.add(key); }
+        }
+      }
+
+      const usedIds = new Set([
+        ...(this.nodes ?? []).map(node => node.id),
+        ...Object.keys(this.identities),
+        ...Object.keys(this.retiredParents),
+      ]);
+      for (const dirName of ['instances', 'workspaces']) {
+        const baseDir = join(this.rootDir, dirName);
+        if (!existsSync(baseDir)) continue;
+        for (const entry of readdirSync(baseDir)) usedIds.add(entry);
+      }
+
+      const sourceToNew = new Map();
+      for (const unit of plan.units) sourceToNew.set(unit.sourceId, this.generateInstanceId(usedIds));
+
+      const normalizedRequestId = copyRequest.requestId.trim();
+      for (const unit of plan.units) {
+        const newId = sourceToNew.get(unit.sourceId);
+        const stateDir = this.stateDirectory(newId);
+        const workspaceDir = this.workspace('', newId);
+        if (existsSync(stateDir) && readdirSync(stateDir).length > 0) {
+          throw new SystemControlError(409, '新建组织的状态目录非空，无法安全写入复制配置');
+        }
+        stagedPaths.push(join(this.rootDir, 'instances', newId), workspaceDir);
+        Store.ensureDirectory(stateDir);
+        mkdirSync(workspaceDir, { recursive: true });
+        const sourceNode = this.nodes.find(node => node.id === unit.sourceId);
+        copySkillsTree(sourceNode.workspace, workspaceDir);
+        await ensureWorkspaceProjectBoundary(workspaceDir);
+        if (unit.seed) {
+          atomicConfig(join(stateDir, COPY_SEED_FILE), {
+            version: 1,
+            requestId: normalizedRequestId,
+            instanceId: newId,
+            digest: unit.seedDigest,
+            origin: unit.seedOriginMeta,
+            ...unit.seed,
+          });
+        }
+      }
+
+      const newNodes = plan.units.map(unit => {
+        const newId = sourceToNew.get(unit.sourceId);
+        const parent = unit.parentRef.kind === 'external'
+          ? unit.parentRef.id
+          : sourceToNew.get(unit.parentRef.sourceId);
+        const { sourceId, parentRef, ...rest } = unit.node;
+        return {
+          ...clone(rest),
+          id: newId,
+          parent,
+          workspace: '',
+          origin: { kind: 'copy', requestId: normalizedRequestId, sourceId },
+        };
+      });
+
+      const proposed = [...clone(this.nodes ?? []), ...newNodes];
+      const nodes = this.normalizeNodes(proposed);
+      assertUniqueNames(this.nodes ?? [], nodes);
+      const identities = { ...this.identities };
+      const newIdSet = new Set(sourceToNew.values());
+
+      for (const node of nodes) {
+        if (Object.hasOwn(identities, node.id) && !this.nodes?.some(current => current.id === node.id)
+          && this.retiredParents[node.id] !== node.parent) {
+          throw new SystemControlError(409, '已移除的组织必须先恢复到原上级，再等待旧工单结束后移动；不能借删除重加更换归属');
+        }
+        const stateDir = this.stateDirectory(node.id);
+        const entries = existsSync(stateDir) ? readdirSync(stateDir) : [];
+        const hasState = entries.length > 0;
+        if (!Object.hasOwn(identities, node.id) && hasState) {
+          const validStagedSeed = newIdSet.has(node.id)
+            && entries.length === 1 && entries[0] === COPY_SEED_FILE
+            && isMatchingCopySeedFile(join(stateDir, COPY_SEED_FILE), node.id, normalizedRequestId);
+          if (!validStagedSeed) throw new SystemControlError(409, '该实例的状态目录已有未登记数据，请检查原配置，不能自动接管');
+        }
+        if (Object.hasOwn(identities, node.id) && !samePath(identities[node.id], node.workspace) && hasState) {
+          throw new SystemControlError(409, '该实例已有持久状态，不能改指其他工作目录');
+        }
+        identities[node.id] = node.workspace;
+      }
+
+      for (const newId of newIdSet) await this.checkExecution(nodes.find(node => node.id === newId));
+      this.assertRevision(input.revision);
+      const runtime = this.runtimeConfig(nodes);
+      this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
+      const revision = this.revision + 1;
+      const persist = () => this.commitConfiguration({ revision, nodes, identities });
+      await this.manager.reconfigureManaged(runtime, { persist });
+      committed = true;
+      this.nodes = nodes;
+      this.identities = identities;
+      this.revision = revision;
+      this.invalidateExecutionView();
+
+      const followUps = plan.followUps.map(item => {
+        const instanceId = sourceToNew.get(item.sourceId);
+        if (item.kind === 'select-parent-repository') {
+          const parentId = item.parentRef.kind === 'external'
+            ? item.parentRef.id
+            : sourceToNew.get(item.parentRef.sourceId);
+          return { kind: item.kind, instanceId, name: item.name, parentId, repository: item.repository };
+        }
+        return { kind: item.kind, instanceId, name: item.name, repository: item.repository };
+      });
+
+      return {
+        ...await this.get({ view: 'topology' }),
+        view: 'configuration',
+        saved: {
+          effect: 'added-stopped',
+          requestId: normalizedRequestId,
+          units: plan.units.map(unit => ({ sourceId: unit.sourceId, newId: sourceToNew.get(unit.sourceId), name: unit.node.name })),
+          followUps,
+        },
+      };
+    } catch (error) {
+      if (!committed) {
+        for (const path of stagedPaths) rmSync(path, { recursive: true, force: true });
+      }
+      if (error instanceof SystemControlError) throw error;
+      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
+      if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
+      throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
+    } finally { this.saving = false; }
+  }
   async save(input) {
+    if (object(input) && Object.keys(input).every(key => key === 'revision' || key === 'copy') && Object.hasOwn(input, 'copy')) {
+      return this.saveCopy(input);
+    }
     await this.initialization;
     const proposed = this.saveNodes(input);
     this.assertRevision(input.revision);
@@ -535,6 +967,7 @@ export class SystemControl {
     this.saving = true;
     try {
       const nodes = this.normalizeNodes(proposed), identities = { ...this.identities }, changes = this.nodeChanges(nodes);
+      assertUniqueNames(this.nodes ?? [], nodes);
       const moving = changes.filter(({ node, previous }) => previous && node.parent !== previous.parent);
       // Only the explicit current-organization update can enter the move admission boundary.
       if (moving.length && (!input.update || moving.length !== 1 || moving[0].node.id !== input.update.id)) {
@@ -572,6 +1005,7 @@ export class SystemControl {
       } else if (scoped) this.manager.reconfigureScoped(runtime, { persist });
       else await this.manager.reconfigureManaged(runtime, { persist });
       this.nodes = nodes; this.identities = identities; this.revision = revision;
+      this.invalidateExecutionView();
       if (Object.hasOwn(input, 'update')) {
         // This response acknowledges the atomic commit; it must not wait for unrelated management or capability reads.
         return { ...await this.get({ view: 'topology' }), view: 'configuration',
@@ -581,7 +1015,7 @@ export class SystemControl {
       return this.get();
     } catch (error) {
       if (error instanceof SystemControlError) throw error;
-      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error });
+      if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
       if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
       if (/Cannot reassign/.test(error.message)) throw new SystemControlError(409, '已有持久状态的目录不能改指其他实例或工作目录', { cause: error });
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
@@ -617,6 +1051,9 @@ export class SystemControl {
       // Acknowledged stop intent must survive power loss while native cleanup is still running.
       if (rootStop) intent = this.saveRootIntent(false, true);
       if (action !== 'stop') {
+        if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
+          throw new SystemControlError(409, '复制配置未生效，请在组织设置中重新应用或放弃复制配置后再启动');
+        }
         await this.checkExecution(this.nodes.find(node => node.id === id));
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);
@@ -634,7 +1071,7 @@ export class SystemControl {
     } catch (error) {
       if (error instanceof SystemControlError) throw error;
       throw new SystemControlError(503, '实例运行操作失败，请查看运行状态和服务日志', { cause: error });
-    } finally { if (this.actions.get(id) === operation) this.actions.delete(id); }
+    } finally { this.invalidateExecutionView(id); if (this.actions.get(id) === operation) this.actions.delete(id); }
   }
   async detail(id) {
     const node = this.nodes?.find(node => node.id === id);

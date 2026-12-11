@@ -1,6 +1,6 @@
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
@@ -11,11 +11,15 @@ import { nativeHash } from './native-journal.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { lockSync } from 'proper-lockfile';
-import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
+import { ArtifactHostChunkSchema, ArtifactTransferSchema, COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
   GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig, Store } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
+function statToken(file) {
+  const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` : 'missing';
+}
 const renameWait = new Int32Array(new SharedArrayBuffer(4));
 function replaceAtomic(source, destination) {
   // Windows readers and indexing software can briefly deny replacing an
@@ -168,11 +172,24 @@ const confirmedCapabilityWork = (fresh, expected) => fresh.instances.every(item 
   const prior = expected.instances?.find(row => row.instanceId === item.instanceId);
   return prior && prior.ownerId === item.ownerId && prior.generation === item.generation && item.work.every(work => prior.work.some(old => old.id === work.id && old.kind === work.kind));
 });
-const capabilityConflict = message => Object.assign(new Error(message), { status: 409 });
-function topologyBlocked(tasks) {
+const capabilityConflict = (message, blockers) => Object.assign(new Error(message), { status: 409, ...(Array.isArray(blockers) ? { blockers } : {}) });
+function normalizeTopologyBlocker(task, instances, fallbackInstanceId = '', fallbackOrganization = '') {
+  const instanceId = typeof task?.instanceId === 'string' && task.instanceId ? task.instanceId : fallbackInstanceId;
+  const org = instances?.get?.(instanceId)?.config?.organizationName;
+  const organization = typeof task?.organization === 'string' && task.organization
+    ? task.organization
+    : (typeof task?.name === 'string' && task.name ? task.name : (org || fallbackOrganization || instanceId || '未知组织'));
+  const ticketId = typeof task?.ticketId === 'string' && task.ticketId ? task.ticketId : null;
+  const kind = typeof task?.kind === 'string' && task.kind ? task.kind : 'work';
+  const title = String(task?.title || task?.kind || '未结束工作').slice(0, 200);
+  const status = typeof task?.status === 'string' && task.status ? task.status : 'unknown';
+  return { kind, instanceId, organization, ticketId, title, status };
+}
+function topologyBlocked(tasks, instances) {
   const status = { awaiting_input: '等待人工', blocked: '等待处理', stopping: '取消收尾中', running: '执行中', queued: '排队中', preparing: '交接中' };
-  const labels = tasks.slice(0, 12).map(task => `${task.name}：${String(task.title || task.kind || '未结束工作').slice(0, 200)}（${status[task.status] || task.status || '待收尾'}${task.ticketId ? `，工单 ${task.ticketId}` : ''}）`);
-  return capabilityConflict(`请等待相关组织的旧工单与会话结束后再移动：${labels.join('；')}${tasks.length > 12 ? `；另有 ${tasks.length - 12} 项` : ''}。旧工单继续沿原路径处理。`);
+  const blockers = tasks.map(task => normalizeTopologyBlocker(task, instances));
+  const labels = blockers.slice(0, 12).map(task => `${task.organization}：${task.title}（${status[task.status] || task.status || '待收尾'}${task.ticketId ? `，工单 ${task.ticketId}` : ''}）`);
+  return capabilityConflict(`请等待相关组织的旧工单与会话结束后再移动：${labels.join('；')}${blockers.length > 12 ? `；另有 ${blockers.length - 12} 项` : ''}。旧工单继续沿原路径处理。`, blockers);
 }
 
 /** DSH owns this manager; each configured business runtime has its own OS process and durable state. */
@@ -183,9 +200,11 @@ export class ProcessManager {
   constructor(ctx, config, { conversationModel, modelCatalog, preset,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
       { preset, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
-    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog }), entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {} } = {}) {
+    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog }), entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000 } = {}) {
     this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
+    this.managementIdleMs = Number.isInteger(managementIdleMs) && managementIdleMs > 0 ? managementIdleMs : 15000;
     this.instances = configuration(config.instances ?? [], this.rootDir); this.closing = false; this.reconfiguring = false;
+    this.stoppedSettingsCache = new Map();
     this.canRecoverInstance = canRecoverInstance;
     this.onInstanceStarted = onInstanceStarted;
     this.capabilityHolds = new Map(); this.foregroundRequests = new Map(); this.capabilitySnapshots = new Map(); this.capabilityOwnerId = randomUUID(); this.capabilityStopsStarted = new Set();
@@ -296,7 +315,7 @@ export class ProcessManager {
     }
     // No asynchronous owner calls in this turn: failed recording/commit rolls both in-memory configuration and status back.
     for (const update of updates) update.item.config = update.config;
-    try { this.record(); persist(); }
+    try { this.record(); persist(); this.stoppedSettingsCache.clear(); }
     catch (error) {
       for (const update of updates) update.item.config = update.previous;
       try { this.record(); } catch { /* Retain the original save failure. */ }
@@ -344,6 +363,7 @@ export class ProcessManager {
       this.record();
       // The caller atomically commits its durable configuration in this same synchronous turn.
       persist();
+      this.stoppedSettingsCache.clear();
     } catch (error) {
       this.instances = previous;
       try { this.record(); } catch { /* The previous in-memory configuration remains authoritative until restart. */ }
@@ -413,23 +433,26 @@ export class ProcessManager {
           owners.push(owner);
           const snapshot = await peer.call('topology.activity', {});
           if (snapshot?.instanceId !== id || !Array.isArray(snapshot.tasks) || typeof snapshot.busy !== 'boolean') throw new Error('Unconfirmed organization topology work');
-          blockers.push(...snapshot.tasks.map(task => ({ ...task, instanceId: id, name: item.config.organizationName })));
+          blockers.push(...snapshot.tasks.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (snapshot.busy && !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
         } else if (item.phase !== 'stopped') throw new Error('Organization topology owner is unavailable');
         for (const port of [native, item.bridge, this.lifecycleParticipants.get(id)]) if (port?.capabilityActivity) {
           const activity = await port.capabilityActivity();
           if (!activity || !Array.isArray(activity.work) || typeof activity.busy !== 'boolean') throw new Error('Unconfirmed native organization work');
-          blockers.push(...activity.work.map(task => ({ ...task, instanceId: id, name: item.config.organizationName })));
+          blockers.push(...activity.work.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (activity.busy && !activity.work.length) throw new Error('Unconfirmed native organization work');
         }
-        for (const task of this.foregroundRequests.values()) if (task.instanceId === id) blockers.push({ ...task, name: item.config.organizationName });
+        for (const task of this.foregroundRequests.values()) if (task.instanceId === id) blockers.push(normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName));
       }
-      if (blockers.length) throw topologyBlocked(blockers);
+      if (blockers.length) throw topologyBlocked(blockers, this.instances);
       for (const owner of owners) {
         owner.prepareSent = true;
         const snapshot = await owner.peer.call('topology.prepare', { operationId });
         owner.prepared = snapshot?.prepared === true;
-        if (snapshot?.busy) throw topologyBlocked(snapshot.tasks.map(task => ({ ...task, name: owner.item.config.organizationName })));
+        if (snapshot?.busy) {
+          if (!Array.isArray(snapshot.tasks) || !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
+          throw topologyBlocked(snapshot.tasks.map(task => normalizeTopologyBlocker(task, this.instances, owner.item.config.instanceId, owner.item.config.organizationName)), this.instances);
+        }
         if (!owner.prepared || snapshot?.instanceId !== owner.item.config.instanceId || !Array.isArray(snapshot.tasks)) throw new Error('Unconfirmed organization topology freeze');
       }
       for (const item of items) {
@@ -440,7 +463,7 @@ export class ProcessManager {
       for (const owner of owners) { applied.push(owner); await configure(owner, next); }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
       for (const item of items) item.config = next.get(item.config.instanceId).config;
-      try { this.record(); persist(); committed = true; }
+      try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); }
       catch (error) { for (const [item, config] of originals) item.config = config; this.record(); throw error; }
       for (const owner of owners) if (owner.metadata) owner.metadata.delegationTargets = ownerTargets(owner.item.config, owner.metadata)
         .map(({ instanceId, organizationName, description }) => ({ instanceId, organizationName, description }));
@@ -734,6 +757,7 @@ export class ProcessManager {
   }
   start(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;
@@ -1043,14 +1067,53 @@ export class ProcessManager {
       return value;
     }, { kind: 'management', queue: true });
   }
+  stoppedSettingsSignature(item) {
+    const stateDir = item.config.stateDir;
+    if (!existsSync(join(stateDir, 'orchestrator.sqlite'))) return null;
+    return [
+      item.config.workspace ?? '',
+      item.config.organizationName ?? '',
+      item.config.brainName ?? '',
+      String(item.config.maxWorkers),
+      JSON.stringify(item.config.model ?? null),
+      JSON.stringify(item.config.roleModels ?? null),
+      statToken(join(stateDir, 'orchestrator.sqlite')),
+      statToken(join(stateDir, 'orchestrator.sqlite-wal')),
+      statToken(join(stateDir, 'orchestrator.sqlite-journal')),
+      statToken(join(stateDir, COPY_SEED_FILE)),
+      statToken(join(stateDir, COPY_SEED_FAILED_FILE)),
+    ].join('|');
+  }
   async manageStopped(item, request) {
-    if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || item.phase !== 'stopped') throw new Error('Instance must be fully stopped for offline management');
+    if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
+    const id = item.config.instanceId;
+    const method = String(request?.method ?? 'GET').toUpperCase();
+    const isSettingsRead = method === 'GET' && request?.path === 'settings';
+    const isMutating = method !== 'GET' && method !== 'HEAD';
+    if (isMutating) this.stoppedSettingsCache.delete(id);
+    if (isSettingsRead) {
+      const sig = this.stoppedSettingsSignature(item);
+      const cached = sig ? this.stoppedSettingsCache.get(id) : null;
+      if (cached && cached.sig === sig) return structuredClone(cached.response);
+    }
     let owner = item.management;
     if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
     if (!owner) owner = await this.openManagement(item);
     clearTimeout(owner.idleTimer);
-    try { return await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000)); }
-    finally { this.idleManagement(item, owner); }
+    try {
+      const result = await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000));
+      if (isSettingsRead && result?.status === 200) {
+        const afterSig = this.stoppedSettingsSignature(item);
+        if (afterSig) this.stoppedSettingsCache.set(id, { sig: afterSig, response: structuredClone(result) });
+      }
+      return result;
+    } catch (error) {
+      if (isSettingsRead) this.stoppedSettingsCache.delete(id);
+      throw error;
+    } finally {
+      if (isMutating) this.stoppedSettingsCache.delete(id);
+      this.idleManagement(item, owner);
+    }
   }
   async openManagement(item) {
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
@@ -1079,13 +1142,26 @@ export class ProcessManager {
     } catch (error) { await this.closeManagement(item); throw error; }
   }
   idleManagement(item, owner) {
-    if (item.management !== owner || owner.ended || owner.phase !== 'ready') return;
+    if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
     clearTimeout(owner.idleTimer);
     owner.idleTimer = setTimeout(() => {
-      if (item.management !== owner) return;
+      if (this.closing || item.management !== owner) return;
       if (item.operation) { this.idleManagement(item, owner); return; }
-      void this.exclusive(item, () => this.closeManagement(item), { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
-    }, 15000);
+      void this.exclusive(item, async () => {
+        if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
+        try {
+          const check = await (owner.native
+            ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' })
+            : owner.peer.call('management', { method: 'GET', path: 'github/connection' }, 5000));
+          const status = check?.body?.job?.status;
+          if (status === 'checking' || status === 'saving') {
+            this.idleManagement(item, owner);
+            return;
+          }
+        } catch {}
+        await this.closeManagement(item);
+      }, { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
+    }, this.managementIdleMs);
     owner.idleTimer.unref?.();
   }
   async closeManagement(item) {
@@ -1227,6 +1303,7 @@ export class ProcessManager {
   }
   stop(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id); this.capabilityLifecycle(item, capabilityOperationId);
     this.cancelRestart(item); item.stopEpoch++;
     this.beginStop(item, 'Organization runtime stopped');
@@ -1275,6 +1352,7 @@ export class ProcessManager {
   }
   restart(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;

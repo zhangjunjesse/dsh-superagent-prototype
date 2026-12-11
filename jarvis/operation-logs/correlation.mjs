@@ -15,12 +15,19 @@ export class Correlations {
   }
   remember(org,refs,traceId,visited=new Set()) {
     if(!traceId)return;
+    let changed=false;
     for(const kind of ['ticketId','commandId','triggerId','delegationId']) if(refs[kind]) {
       const key=this.key(org,kind,refs[kind]),old=this.links.get(key);
-      this.links.set(key,{traceId,refs:{...old?.refs,...refs}});
-      this.store.relink(kind,refs[kind],traceId,org);
+      const nextRefs={...old?.refs,...refs};
+      const sameTrace=old?.traceId===traceId;
+      const sameRefs=sameTrace && JSON.stringify(old.refs)===JSON.stringify(nextRefs);
+      if(!sameTrace)this.store.relink(kind,refs[kind],traceId,org);
+      if(!sameRefs){
+        this.links.set(key,{traceId,refs:nextRefs});
+        changed=true;
+      }
     }
-    this.relateRouter(org);
+    if(changed)this.relateRouter(org);
     if(!refs.ticketId || !traceId.startsWith('work:'))return;
     const parentKey=this.key(org,'ticketId',refs.ticketId);
     if(visited.has(parentKey))return;
@@ -58,21 +65,34 @@ export class Correlations {
     for(const turn of this.routerTurns.values())if(turn.organizationId===org){
       for(const triggerId of turn.triggerIds){const work=this.find(org,{triggerId}).refs?.workRef;if(work)turn.workRefs.add(work);}
       for(const commandId of turn.commandIds){const work=this.find(org,{commandId}).refs?.workRef;if(work)turn.workRefs.add(work);}
-      if(turn.nativeTurn!==undefined)this.store.relateTurn(turn.sessionId,turn.nativeTurn,{relatedTriggerIds:[...turn.triggerIds],relatedWorkRefs:[...turn.workRefs]});
+      if(turn.nativeTurn!==undefined){
+        const triggerList=[...turn.triggerIds],workList=[...turn.workRefs];
+        const sig=JSON.stringify([[...triggerList].sort(),[...workList].sort()]);
+        if(turn.lastPersisted!==sig){
+          this.store.relateTurn(turn.sessionId,turn.nativeTurn,{relatedTriggerIds:triggerList,relatedWorkRefs:workList});
+          turn.lastPersisted=sig;
+        }
+      }
     }
   }
   userRequest(org,turn) {
     if(!turn?.requestId)return;
     const refs={userMessageId:turn.id,conversationId:turn.conversationId,generation:turn.generation};
     const works=this.worksByMessage.get(this.key(org,'message',turn.id));if(works)refs.relatedWorkRefs=[...works];
-    this.requests.set(this.key(org,'request',turn.requestId),refs);this.store.attachRequest(org,turn.requestId,refs);
+    const key=this.key(org,'request',turn.requestId),prev=this.requests.get(key);
+    if(prev && JSON.stringify(prev)===JSON.stringify(refs))return;
+    this.requests.set(key,refs);this.store.attachRequest(org,turn.requestId,refs);
   }
   command(org,command,extra={}) {
     const refs={workRef:command.workRef,commandId:command.id,triggerId:command.triggerId,
       userMessageId:command.origin?.userMessageId,conversationId:command.origin?.conversationId,...extra};
     const existing=this.find(org,refs),traceId=existing.traceId?.startsWith('work:')?existing.traceId:`work:${org}:${command.workRef}`;
-    if(command.origin?.userMessageId){const key=this.key(org,'message',command.origin.userMessageId),works=this.worksByMessage.get(key)??new Set();works.add(command.workRef);this.worksByMessage.set(key,works);}
-    this.store.relatedWork(org,command.origin?.userMessageId,command.workRef);
+    let addedWork=false;
+    if(command.origin?.userMessageId){
+      const key=this.key(org,'message',command.origin.userMessageId),works=this.worksByMessage.get(key)??new Set();
+      if(!works.has(command.workRef)){works.add(command.workRef);this.worksByMessage.set(key,works);addedWork=true;}
+    }
+    if(addedWork)this.store.relatedWork(org,command.origin?.userMessageId,command.workRef);
     this.remember(org,refs,traceId); return {traceId,refs};
   }
   event(binding,event) {

@@ -17,7 +17,7 @@ type RepositoryRequest = { kind: 'read' }
   | { kind: 'save'; view: ParentRepositoryView; body: ParentRepositoryInput }
 
 function useParentRepository() {
-  const { call, t, trackDraft } = usePanel()
+  const { call, t, trackDraft, notifySettingsChanged } = usePanel()
   const [state, setState] = useState<RepositoryState>({ kind: 'loading', view: null })
   const mounted = useRef(false), locked = useRef(false), generation = useRef(0)
   const request = useCallback(async (input: RepositoryRequest) => {
@@ -32,12 +32,13 @@ function useParentRepository() {
       if (mounted.current && current === generation.current) {
         const notice = input.kind === 'read' ? '' : t(input.body.parentId === null ? 'parentRepositoryRemoved' : 'parentRepositorySaved')
         setState({ kind: 'ready', view: response, notice })
+        if (input.kind === 'save') notifySettingsChanged({ kind: 'parent-repository' })
       }
     } catch (failure) {
       if (mounted.current && current === generation.current) setState(previous => ({ kind: 'failed', view: previous.view, error: errorText(failure),
         action: input.kind === 'read' ? 'read' : input.body.parentId === null ? 'remove' : input.view.selected ? 'update' : 'select' }))
     } finally { if (current === generation.current) locked.current = false }
-  }, [call, t])
+  }, [call, t, notifySettingsChanged])
   useEffect(() => {
     mounted.current = true
     void request({ kind: 'read' })

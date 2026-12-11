@@ -599,3 +599,167 @@ test('blocked GitHub startup surfaces actionable 等待设置 guidance across ra
   assert.match(ui.query('[data-runtime-summary]').textContent, /日常对话可用/);
 });
 
+test('subtree batch control starts top-down and stops bottom-up without affecting sibling branches', async t => {
+  const fixture = makeFixture({
+    nodes: [
+      makeNode('root', null, { name: '集团中枢' }),
+      makeNode('branch-a', 'root', { name: 'TTJF-研发管理部' }),
+      makeNode('a1', 'branch-a', { name: 'TTJF-需求分析部' }),
+      makeNode('a2', 'branch-a', { name: 'TTJF-研发部' }),
+      makeNode('branch-b', 'root', { name: 'superjarvis-研发管理部' }),
+      makeNode('b1', 'branch-b', { name: '研发部' }),
+    ],
+    instances: [
+      { instanceId: 'root', phase: 'running', pid: 101, generation: 1 },
+      { instanceId: 'branch-a', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'a1', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'a2', phase: 'stopped', pid: null, generation: 0 },
+      { instanceId: 'branch-b', phase: 'running', pid: 201, generation: 1 },
+      { instanceId: 'b1', phase: 'running', pid: 202, generation: 1 },
+    ],
+  });
+  const ui = await openWorkbench(t, { fixture });
+
+  assert.equal(ui.query('#org-rail-branch-batch').hidden, true, 'root org does not render branch batch box');
+
+  ui.action('rail-select', 'branch-a').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'branch-a', 'selected branch-a');
+
+  const branchBox = ui.query('#org-rail-branch-batch');
+  assert.equal(branchBox.hidden, false);
+  assert.match(branchBox.textContent, /当前分支 · TTJF-研发管理部/);
+  const railBranchStart = branchBox.querySelector('[data-batch-action="start"]');
+  const railBranchStop = branchBox.querySelector('[data-batch-action="stop"]');
+  assert.match(railBranchStart.textContent, /启动本分支 \(3\)/);
+  assert.equal(railBranchStart.disabled, false);
+  assert.match(railBranchStop.textContent, /停止本分支 \(0\)/);
+  assert.equal(railBranchStop.disabled, true);
+  assert.ok(ui.query('.topology-command-actions [data-action="branch-batch-request"][data-batch-action="start"]'), 'commandbar renders branch start button');
+
+  railBranchStart.click();
+  const confirmBox = ui.query('#org-batch-confirm');
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /依次启动「TTJF-研发管理部」及下级共 3 个未运行组织（自上而下）？/);
+
+  ui.requests.length = 0;
+  ui.action('batch-confirm').click();
+  await until(() => confirmBox.hidden && ui.query('[data-rail-status="a2"]')?.textContent === '运行中', 'branch-a started');
+  assert.deepEqual(
+    ui.requests.filter(r => r.method === 'POST').map(r => r.path),
+    ['/api/system/branch-a/start', '/api/system/a1/start', '/api/system/a2/start'],
+    'subtree start executes top-down and ignores root and sibling branch-b',
+  );
+  assert.match(ui.query('#composition-toast').textContent, /已启动「TTJF-研发管理部」分支共 3 个组织/);
+  assert.equal(branchBox.querySelector('[data-batch-action="start"]').disabled, true);
+  assert.match(branchBox.querySelector('[data-batch-action="stop"]').textContent, /停止本分支 \(3\)/);
+  assert.equal(branchBox.querySelector('[data-batch-action="stop"]').disabled, false);
+
+  branchBox.querySelector('[data-batch-action="stop"]').click();
+  assert.equal(confirmBox.hidden, false);
+  assert.match(confirmBox.textContent, /依次停止「TTJF-研发管理部」及下级共 3 个运行中组织（自下而上）？/);
+
+  ui.requests.length = 0;
+  ui.action('batch-confirm').click();
+  await until(() => confirmBox.hidden && ui.query('[data-rail-status="branch-a"]')?.textContent === '已停止', 'branch-a stopped');
+  assert.deepEqual(
+    ui.requests.filter(r => r.method === 'POST').map(r => r.path),
+    ['/api/system/a2/stop', '/api/system/a1/stop', '/api/system/branch-a/stop'],
+    'subtree stop executes bottom-up and leaves sibling branch-b untouched',
+  );
+  assert.equal(ui.query('[data-rail-status="branch-b"]').textContent, '运行中');
+  assert.equal(ui.query('[data-rail-status="b1"]').textContent, '运行中');
+
+  ui.action('rail-select', 'a1').click();
+  await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'a1', 'selected leaf a1');
+  assert.equal(ui.query('#org-rail-branch-batch').hidden, true, 'leaf org hides branch batch box');
+});
+
+test('onSettingsChanged, refreshDetail, and model/catalog events immediately refresh list, topology, shortcuts, and readiness without reload', async t => {
+  const newModel = { provider: 'magpie', model: 'codex/gpt-6.2-astra', reasoningEffort: 'high' };
+  const fixture = makeFixture({
+    groups: [
+      { id: 'magpie', name: 'Magpie', models: [
+        { id: 'agy-tui/gemini-4-neon', name: 'Gemini 4 Neon' },
+        { id: 'codex/gpt-6.2-astra', name: 'GPT-6.2 Astra' },
+      ] },
+      { id: 'deepseek-account', name: 'DeepSeek', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }] },
+    ],
+    instances: [
+      { instanceId: 'root', phase: 'running', pid: 101, generation: 2 },
+      { instanceId: 'dev', phase: 'running', pid: 102, generation: 1 },
+      { instanceId: 'qa', phase: 'stopped', pid: null, generation: 0 },
+    ],
+  });
+  let engineOpts;
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (path === '/api/system/dev' && method === 'GET') {
+        const devNode = fixture.snapshot.nodes.find(n => n.id === 'dev');
+        const rt = fixture.snapshot.runtime.instances.find(i => i.instanceId === 'dev');
+        return {
+          available: true,
+          revision: fixture.snapshot.revision,
+          instanceId: 'dev',
+          node: structuredClone(devNode),
+          runtime: structuredClone(rt),
+          stateAvailable: true,
+          counts: { workersRunning: 0, openTickets: 0 },
+          lifecycle: [],
+        };
+      }
+      return undefined;
+    },
+  });
+  ui.w.superagentSettings = {
+    mountSuperagentSettings(_target, opts) {
+      engineOpts = opts;
+      return { update() {}, isDirty: () => false, isBusy: () => false, discard() {}, unmount() {} };
+    },
+  };
+
+  // Navigate to dev embedded engine settings, simulate saving Worker model + maxWorkers + Eval model without bumping revision.
+  ui.w.location.hash = '#settings/organization/dev/engine/execution';
+  await until(() => Boolean(engineOpts), 'embedded engine mounted');
+  const devNode = fixture.snapshot.nodes.find(n => n.id === 'dev');
+  devNode.execution = { evalModel: { ...workerModel }, workerModel: { ...newModel }, maxWorkers: 7, directory: '/tmp/dev' };
+  ui.requests.length = 0;
+
+  engineOpts.onSettingsChanged({ kind: 'block', block: 'executor' });
+  await until(() => ui.requests.some(r => r.path === '/api/system/dev' && r.method === 'GET'), 'refetched /api/system/dev');
+  await delay(10);
+
+  // Switching to basic tab inside editor immediately reflects new Router & Worker models in orgModelShortcuts.
+  ui.w.location.hash = '#settings/organization/dev/organization';
+  await until(() => ui.query('[data-org-worker-model="dev"]'), 'basic tab rendered');
+  assert.match(ui.query('[data-org-worker-model="dev"]').textContent, /GPT-6\.2 Astra/);
+  assert.match(ui.query('[data-org-eval-model="dev"]').textContent, /DeepSeek Flash/);
+
+  // Returning to overview list & topology immediately reflects new Worker model & concurrency without reload.
+  ui.action('cancel-edit').click();
+  await until(() => ui.query('[data-worker-id="workers:dev"]'), 'returned to topology overview');
+  assert.match(ui.query('[data-worker-id="workers:dev"] [data-worker-model="dev"]').textContent, /GPT-6\.2 Astra/);
+  assert.equal(ui.query('[data-worker-id="workers:dev"] [data-worker-capacity="dev"]').textContent, '并发上限 7');
+
+  ui.action('overview-mode', 'list').click();
+  await until(() => ui.query('[data-list-org="dev"]'), 'list view rendered');
+  assert.match(ui.query('[data-list-org="dev"] [data-worker-model="dev"]').textContent, /GPT-6\.2 Astra/);
+  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '并发上限 7');
+
+  // refreshDetail merges detail.node.execution when entering Workers/Runtime view.
+  devNode.execution.maxWorkers = 9;
+  devNode.execution.workerModel = { ...validModel };
+  ui.query('[data-list-org="dev"] [data-view="runtime"]').click();
+  await until(() => ui.query('[data-runtime-instance="dev"]'), 'runtime opened');
+  await until(() => ui.w.jarvisCompositionHelpers.node('dev')?.execution?.maxWorkers === 9, 'refreshDetail merged node execution');
+  ui.action('enter-instance', 'root').click();
+  await until(() => ui.query('[data-list-org="root"]'), 'list re-rendered on root');
+  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '并发上限 9');
+  assert.match(ui.query('[data-list-org="dev"] [data-worker-model="dev"]').textContent, /Gemini 4 Neon/);
+
+  // jarvis:model-updated & jarvis:catalog-updated repaint root data-brain-model immediately.
+  ui.w.jarvis.state.model.value = { endpoint: 'magpie', model: 'codex/gpt-6.2-astra', reasoning: 'high' };
+  ui.d.dispatchEvent(new ui.w.Event('jarvis:model-updated'));
+  await until(() => ui.query('[data-list-org="root"] [data-brain-model="root"]')?.textContent.includes('GPT-6.2 Astra'), 'root brain model repainted');
+});
+

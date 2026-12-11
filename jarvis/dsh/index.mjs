@@ -24,7 +24,7 @@ const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'settings.js', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'settings.js', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
@@ -48,6 +48,23 @@ export async function apply(ctx, config) {
   const runtime = new JarvisRuntime(ctx, { ...config, lifecycleManaged: config.systemManagement !== false,
     dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, { readOrganizationDirectory });
   const csrf = randomBytes(32).toString('hex');
+  let cachedModelCatalog, modelCatalogAt = 0, modelCatalogPending = null;
+  const invalidateModelCatalog = () => { cachedModelCatalog = undefined; modelCatalogAt = 0; };
+  const sharedModelCatalog = async () => {
+    if (runtime.desktopModels) return runtime.desktopModels.catalog();
+    if (cachedModelCatalog && Date.now() - modelCatalogAt < 15000) return structuredClone(cachedModelCatalog);
+    if (!modelCatalogPending) {
+      modelCatalogPending = Promise.resolve()
+        .then(() => ctx.sessionController.modelCatalog())
+        .then(value => {
+          cachedModelCatalog = value;
+          modelCatalogAt = Date.now();
+          return value;
+        })
+        .finally(() => { modelCatalogPending = null; });
+    }
+    return structuredClone(await modelCatalogPending);
+  };
   // Session-switch recovery needs its durable notification ledgers before optional engine management initializes.
   try {
     if (config.systemManagement !== false) runtime.gateway.connectOrganization(undefined, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
@@ -59,7 +76,7 @@ export async function apply(ctx, config) {
       capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis'),
       // Daily conversation settings are captured per user turn, independently of instance execution models.
       managerOptions: { preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
-        modelCatalog: runtime.desktopModels ? () => runtime.desktopModels.catalog() : undefined,
+        modelCatalog: sharedModelCatalog,
         lifecycleParticipants: { root: runtime } },
       defaultModel: () => {
         const value = runtime.model().value;
@@ -93,12 +110,12 @@ export async function apply(ctx, config) {
     }
   });
   const tasks = new TaskVisibility({ runtime, system });
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler: createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks }) }));
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler: createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks, invalidateModelCatalog }) }));
   ctx.logger.info('Jarvis available at /jarvis/');
 }
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
-export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks }) {
+export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks, invalidateModelCatalog }) {
   return async (req, res) => {
     try {
       const host = req.headers.host;
@@ -144,6 +161,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (!system) throw new UserError(systemError || '当前宿主尚未启用实例管理', 503);
         const managed = /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
         if (managed) {
+          if (req.method === 'PUT' && managed[2] === 'parent-repository') {
+            req.setTimeout?.(660_000);
+            res.setTimeout?.(660_000);
+          }
           const query = new URL(req.url, `http://${host}`).search;
           const response = await system.management(managed[1], { method: req.method, path: managed[2] + query,
             ...['GET', 'HEAD'].includes(req.method) ? {} : { body: await body(req, 4_004_096) } });
@@ -156,6 +177,12 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
           return json(res, 200, await system.get(view === 'topology' ? { view } : undefined));
         }
         if (path === '/api/system' && req.method === 'PUT') return json(res, 200, await system.save(await body(req, 400000)));
+        if (path === '/api/system/copy-plan' && req.method === 'POST') return json(res, 200, await system.copyPlan(await body(req, 400000)));
+        const copyContextMatch = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/copy-context$/.exec(path);
+        if (copyContextMatch && req.method === 'GET') {
+          const params = new URL(req.url, `http://${host}`).searchParams;
+          return json(res, 200, await system.copyContext(copyContextMatch[1], params.get('includeDescendants') !== 'false'));
+        }
         const promptPreview = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/prompts\/preview$/.exec(path);
         if (promptPreview && req.method === 'POST') return json(res, 200, await system.previewPrompts(promptPreview[1], await body(req, 400000)));
         const match = /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);
@@ -222,7 +249,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         }
         return json(res, 200, saved);
       }
-      if (req.method === 'POST' && path === '/api/models/refresh') return json(res, 200, await runtime.refreshModels((await body(req)).force === true));
+      if (req.method === 'POST' && path === '/api/models/refresh') {
+        invalidateModelCatalog?.();
+        return json(res, 200, await runtime.refreshModels((await body(req)).force === true));
+      }
       if (req.method === 'POST' && path === '/api/stop') return json(res, 200, { stopped: runtime.stop((await body(req)).id) });
       if (req.method === 'DELETE' && path === '/api/conversation') { await runtime.clear(); return json(res, 200, { cleared: true }); }
       if (req.method === 'POST' && path === '/api/chat') {
@@ -257,7 +287,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
     } catch (error) {
       if (res.headersSent) { res.end(); return; }
       const known = error instanceof UserError || error instanceof SystemControlError;
-      json(res, known ? error.status : 500, { error: known ? error.message : '服务暂时无法处理请求' });
+      json(res, known ? error.status : 500, {
+        error: known ? error.message : '服务暂时无法处理请求',
+        ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
+      });
     }
   };
 }

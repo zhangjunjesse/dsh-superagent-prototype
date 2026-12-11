@@ -23,6 +23,7 @@ import type { TaskFiles } from './task-files.ts'
 import { OriginalProcess, type ProcessRuntimeOptions } from './original-runtime.ts'
 import type { ManagementRequest } from '../app/http.ts'
 import { originalConfigurationMigrations } from './original-config.ts'
+import { readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText } from '../sources/delegation-context.ts'
@@ -58,6 +59,12 @@ export { feishuKind } from '../sources/feishu.ts'
 export { agentVariables, credentialHelper, runAsWorker, withoutDirectory, workerBin } from '../infra/environment.ts'
 export { executable } from '../deployment.ts'
 export { Store } from '../app/store.ts'
+export {
+  COPY_SEED_FILE, COPY_SEED_APPLIED_FILE, COPY_SEED_FAILED_FILE, DEFAULT_PROMPT_MAX_CHARS,
+  CopyOriginSchema, CopySeedOriginMetaSchema, CopySeedBodySchema, CopySeedSchema,
+  canonicalJson, computeCopySeedDigest, sanitizeCopiedSettings, validateCopySeedBody, readCopySource,
+  consumeCopySeed, readCopySeedStatus, reapplyCopySeed, discardCopySeed,
+} from './copy-seed.ts'
 
 export type ProcessRole = 'jarvis' | 'router' | 'worker'
 export interface ProcessRuntimeConfig {
@@ -481,6 +488,10 @@ export class ProcessRuntime {
     if (this.stopping || this.closed) throw new Error('Business runtime is stopping')
     await this.ready
     if (request.method === 'GET' && request.path === 'configuration-migrations') return { status: 200, body: { items: originalConfigurationMigrations(this.store, this.config.instanceId) } }
+    if (request.method === 'GET' && request.path === 'copy-source') return { status: 200, body: readCopySource(this.original.runtime) }
+    if (request.method === 'GET' && request.path === 'copy-seed/status') return { status: 200, body: readCopySeedStatus(this.original.directory) }
+    if (request.method === 'POST' && request.path === 'copy-seed/reapply') return this.original.reapplyCopySeed()
+    if (request.method === 'POST' && request.path === 'copy-seed/discard') return { status: 200, body: discardCopySeed(this.original.directory) }
     return this.original.runtime.management(request)
   }
 
@@ -785,10 +796,7 @@ export class ProcessRuntime {
     }
     await this.options.native.sessions.flush()
   }
-  /** A stopped management owner can finish persisted controls without starting Sources, Router or Workers. */
-  async drainDelegations(raw: unknown = {}): Promise<void> {
-    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
-    await this.ready
+  private async drainDelegationsInternal(preserveDepartmentWaits = false): Promise<void> {
     await this.original.beginShutdown()
     if (!preserveDepartmentWaits) for (const ticket of this.store.tickets.open()) {
       if (this.original.retries.pending(ticket)) this.engine.stopTicket(ticket.id, 'Owning organization runtime stopped.')
@@ -799,6 +807,12 @@ export class ProcessRuntime {
       await this.stopNativeTicket(ticket.id)
       this.engine.confirmCancellation(ticket.id)
     }
+  }
+  /** A stopped management owner can finish persisted controls without starting Sources, Router or Workers. */
+  async drainDelegations(raw: unknown = {}): Promise<void> {
+    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
+    await this.ready
+    await this.drainDelegationsInternal(preserveDepartmentWaits)
   }
   /** Installs or releases the durable owner admission fence before reporting activity. */
   async capabilitiesHold(raw: unknown) {
@@ -980,7 +994,8 @@ export class ProcessRuntime {
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
     await preparations
     await this.ticking
-    if (!this.options.managementOnly) await this.drainDelegations({ preserveDepartmentWaits })
+    await this.ready.catch(() => {})
+    if (!this.options.managementOnly) await this.drainDelegationsInternal(preserveDepartmentWaits)
     await this.original.close(); this.closed = true
   }
 

@@ -30,6 +30,14 @@ export function parseQuery(parameters) {
   return result;
 }
 
+const RELINK_SQL = {
+  ticketId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.ticketId')=? AND trace_id!=?",
+  triggerId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.triggerId')=? AND trace_id!=?",
+  commandId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.commandId')=? AND trace_id!=?",
+  userMessageId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.userMessageId')=? AND trace_id!=?",
+  delegationId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.delegationId')=? AND trace_id!=?",
+};
+
 export class LogStore {
   constructor(file) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -46,9 +54,17 @@ export class LogStore {
       CREATE INDEX IF NOT EXISTS entries_turn_inputs ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),json_extract(refs,'$.sessionSeq')) WHERE event='user/message';
       CREATE INDEX IF NOT EXISTS entries_session_turn ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'))
         WHERE json_extract(refs,'$.sessionId') IS NOT NULL AND json_extract(refs,'$.nativeTurn') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_ticket ON entries(organization_id, json_extract(refs,'$.ticketId')) WHERE json_extract(refs,'$.ticketId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_trigger ON entries(organization_id, json_extract(refs,'$.triggerId')) WHERE json_extract(refs,'$.triggerId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_command ON entries(organization_id, json_extract(refs,'$.commandId')) WHERE json_extract(refs,'$.commandId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_delegation ON entries(organization_id, json_extract(refs,'$.delegationId')) WHERE json_extract(refs,'$.delegationId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_user_message ON entries(organization_id, json_extract(refs,'$.userMessageId')) WHERE json_extract(refs,'$.userMessageId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_org_request ON entries(organization_id, json_extract(refs,'$.requestId')) WHERE json_extract(refs,'$.requestId') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_tool_call ON entries(json_extract(refs,'$.sessionId'), json_extract(refs,'$.callId')) WHERE event='tool/call';
       CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, hash TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS gaps (key TEXT PRIMARY KEY, detail TEXT NOT NULL);`);
+    this.relinkStmts = new Map();
     this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('since', new Date().toISOString());
     this.since = String(this.db.prepare("SELECT value FROM metadata WHERE key='since'").get().value);
   }
@@ -95,9 +111,15 @@ export class LogStore {
     } catch (error) { this.db.exec('ROLLBACK TO log_snapshot; RELEASE log_snapshot'); throw error; }
   }
   relink(field, value, traceId, organizationId) {
-    if (!['ticketId','triggerId','commandId','userMessageId','delegationId'].includes(field)) return;
-    this.db.prepare(`UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,?)=? AND trace_id!=?`)
-      .run(redactText(traceId), organizationId, `$.${field}`, value, redactText(traceId));
+    const sql = RELINK_SQL[field];
+    if (!sql) return;
+    let stmt = this.relinkStmts.get(field);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.relinkStmts.set(field, stmt);
+    }
+    const cleanTrace = redactText(traceId);
+    stmt.run(cleanTrace, organizationId, value, cleanTrace);
   }
   linkTurn(sessionId, turn, refs, traceId) {
     const rows = this.db.prepare("SELECT id,refs FROM entries WHERE json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?").all(sessionId,turn);
@@ -123,8 +145,10 @@ export class LogStore {
     const where = [], values = [];
     for (const [key,column] of [['organization','organization_id'],['role','role'],['level','level']]) if (query[key]) { where.push(`${column}=?`); values.push(query[key]); }
     if(query.trace){
-      const match=/^work:([^:]+):(.+)$/.exec(query.trace);
-      if(match){where.push("(trace_id=? OR (organization_id=? AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)))");values.push(query.trace,match[1],match[2]);}
+      const workMatch=/^work:([^:]+):(.+)$/.exec(query.trace);
+      const ticketMatch=/^ticket:([^:]+):(.+)$/.exec(query.trace);
+      if(workMatch){where.push("(trace_id=? OR (organization_id=? AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)))");values.push(query.trace,workMatch[1],workMatch[2]);}
+      else if(ticketMatch){where.push("(trace_id=? OR (organization_id=? AND json_extract(entries.refs,'$.ticketId')=?))");values.push(query.trace,ticketMatch[1],ticketMatch[2]);}
       else{where.push('trace_id=?');values.push(query.trace);}
     }
     if (query.q) { where.push("(title LIKE ? ESCAPE '!' OR summary LIKE ? ESCAPE '!' OR trace_id LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!')"); const pattern='%'+query.q.replace(/[!%_]/g,'!$&')+'%'; values.push(pattern,pattern,pattern,pattern); }

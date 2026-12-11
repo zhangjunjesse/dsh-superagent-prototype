@@ -1,11 +1,11 @@
 /** Standalone browser entry for an organization's complete original Superagent settings. */
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { WorkerCapabilitiesView } from '../app/api.ts'
 import { caller, usePoll } from './api.ts'
 import { Button } from './controls.tsx'
 import { zh, en } from './locales.ts'
-import { PanelProvider, usePanel, usePanelData, type DraftActivity } from './provider.tsx'
+import { PanelProvider, usePanel, usePanelData, type DraftActivity, type SettingsChangeEvent } from './provider.tsx'
 import { SETTINGS_GROUPS, type Route, type SettingsGroup } from './route.ts'
 import { SettingsPage } from './settings.tsx'
 import { ModelPickerContext, useSettings, type MountModelPicker } from './settings-kit.tsx'
@@ -19,6 +19,7 @@ export interface OrganizationSettingsOptions {
   instanceId: string; csrf: string; location: OrganizationSettingsLocation
   onNavigate: (location: OrganizationSettingsLocation) => void
   onDraftStateChange?: (activity: { dirty: boolean; busy: boolean }) => void
+  onSettingsChanged?: (event: SettingsChangeEvent) => void
   openSession?: (id: string) => Promise<void>; locale?: 'zh' | 'en'
   mountModelPicker?: MountModelPicker
 }
@@ -35,18 +36,23 @@ function normalizeLocation(location: OrganizationSettingsLocation): { group: Set
   return { group: 'source', source: location.source ?? 'github', ...location.version !== undefined ? { version: location.version } : {} }
 }
 
-type SharedCapabilities = { data: WorkerCapabilitiesView | undefined; error: Error | undefined }
+type SharedCapabilities = { data: WorkerCapabilitiesView | undefined; error: Error | undefined; reload: () => Promise<void> }
 
-function OrganizationGithubAddon({ capabilities, onNavigate }: {
-  capabilities: SharedCapabilities | undefined; onNavigate: ChangeLocation
-}) {
+function CapabilitiesPoller({ onUpdate }: { onUpdate: (value: SharedCapabilities) => void }) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
+  const result = usePoll(() => call('GET worker-capabilities'), [call, restarts])
+  useEffect(() => { onUpdate({ data: result.data, error: result.error, reload: result.reload }) },
+    [onUpdate, result.data, result.error, result.reload])
+  return null
+}
+
+function OrganizationGithubAddonView({ capabilities, onNavigate }: {
+  capabilities: SharedCapabilities; onNavigate: ChangeLocation
+}) {
   const { settings } = useSettings()
-  const polled = usePoll(() => call('GET worker-capabilities'), [call, restarts])
-  const effective = capabilities && (capabilities.data || capabilities.error) ? capabilities : polled
-  const readAccess = effective.error ? 'unavailable' : !effective.data ? 'loading'
-    : effective.data.applied.tools.includes('read') ? 'allowed' : 'denied'
+  const readAccess = capabilities.error ? 'unavailable' : !capabilities.data ? 'loading'
+    : capabilities.data.applied.tools.includes('read') ? 'allowed' : 'denied'
   const githubSource = settings.sources.find(source => source.id === 'github')
   const ownRepository = githubSource?.value.enabled ? githubSource.value.config.repository : ''
   return <ParentRepository hideWhenNoParent
@@ -62,19 +68,38 @@ function OrganizationGithubAddon({ capabilities, onNavigate }: {
     }} />
 }
 
+function PolledOrganizationGithubAddon({ onNavigate }: { onNavigate: ChangeLocation }) {
+  const { call } = usePanel()
+  const { restarts } = usePanelData()
+  const polled = usePoll(() => call('GET worker-capabilities'), [call, restarts])
+  return <OrganizationGithubAddonView capabilities={polled} onNavigate={onNavigate} />
+}
+
+function OrganizationGithubAddon({ capabilities, onNavigate }: {
+  capabilities: SharedCapabilities | undefined; onNavigate: ChangeLocation
+}) {
+  return capabilities
+    ? <OrganizationGithubAddonView capabilities={capabilities} onNavigate={onNavigate} />
+    : <PolledOrganizationGithubAddon onNavigate={onNavigate} />
+}
+
 function OrganizationPage({ location, onNavigate }: { location: OrganizationSettingsLocation; onNavigate: ChangeLocation }) {
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
+  const normalized = normalizeLocation(location)
+  const needsCapabilities = normalized.group === 'source' || normalized.group === 'execution'
+  const [capabilitiesActive, setCapabilitiesActive] = useState(needsCapabilities)
+  if (needsCapabilities && !capabilitiesActive) setCapabilitiesActive(true)
   const [capabilities, setCapabilities] = useState<SharedCapabilities>()
   const handleCapabilities = useCallback((next: SharedCapabilities) => { setCapabilities(next) }, [])
-  const normalized = normalizeLocation(location)
   if (!state) return <><LoadState error={error} loading />{error && <Button onClick={() => { void reload() }}>{t('engineRetry')}</Button>}</>
-  return <>{error && <LoadState error={error} loading={false} />}
+  return <>{capabilitiesActive && <CapabilitiesPoller onUpdate={handleCapabilities} />}
+    {error && <LoadState error={error} loading={false} />}
     <div className="dt-actions dt-organization-actions"><SessionButton sessionId={state.masterId} label={t('openMaster')} /></div>
     <SettingsPage group={normalized.group} query={normalized} state={state} deploymentForm={undefined} machineApi
       keepMounted githubDepartment
       githubAddon={<OrganizationGithubAddon capabilities={capabilities} onNavigate={onNavigate} />}
-      executionAddon={<WorkerCapabilities onState={handleCapabilities} />} /></>
+      executionAddon={<WorkerCapabilities shared={capabilities} />} /></>
 }
 
 /** The scope and CSRF token are copied at mount; an existing controller cannot be redirected into another organization. */
@@ -108,7 +133,7 @@ export function mountSuperagentSettings(container: HTMLElement, options: Organiz
   const render = (location: OrganizationSettingsLocation) => {
     if (!mounted || location.group !== 'resources' && !SETTINGS_GROUPS.includes(location.group)) return
     root.render(<PanelProvider t={t} apiScope={apiScope} navigate={navigate} openSession={openSession} portalRoot={portals}
-      onDraftStateChange={changed}><ModelPickerContext.Provider value={options.mountModelPicker}>
+      onDraftStateChange={changed} onSettingsChanged={options.onSettingsChanged}><ModelPickerContext.Provider value={options.mountModelPicker}>
         <OrganizationPage location={{ ...location }} onNavigate={changeLocation} />
       </ModelPickerContext.Provider></PanelProvider>)
   }

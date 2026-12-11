@@ -1317,7 +1317,7 @@ test('composition rejects empty, overlong and duplicate names and invalid parent
   ui.invalid(/40 个字符/, 'name');
   ui.input('name', '  研发  ');
   ui.save();
-  ui.invalid(/同一上级下已存在/, 'name');
+  ui.invalid(/已被「.*」使用/, 'name');
   ui.input('name', '新实例');
   ui.input('parent', 'missing-parent');
   ui.save();

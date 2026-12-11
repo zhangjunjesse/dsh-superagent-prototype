@@ -26,6 +26,7 @@ import { CapabilitySchema, DelegationCatalogSchema, GithubDraftFileVerificationS
 import { deliveredGithubFileTool, DeliveredGithubFileSchema } from './github-draft-file.ts'
 import { EngineConfigSchema, normalizeEngineConfig } from './engine-config.ts'
 import { initializeOriginalConfiguration } from './original-config.ts'
+import { COPY_SEED_FAILED_FILE, consumeCopySeed, reapplyCopySeed } from './copy-seed.ts'
 import { researchReceipts, verifyAppliedRepair, type ResearchReceipt, type ResearchRejection } from './research-receipt.ts'
 import { verifyResearchCandidate, type ResearchRepair } from './research-verification.ts'
 import { ResearchDraftSearches } from './research-draft-worker.ts'
@@ -105,6 +106,9 @@ function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption
 /** Owns no replacement task loop: all local business rules are the original Runtime's. */
 export class OriginalProcess {
   readonly runtime: Runtime
+  readonly directory: string
+  readonly workspace: string
+  readonly identity: { deploymentId: string; principalId: string }
   private readonly githubDraftWorker: GithubDraftWorker
   readonly githubDraftLocal: GithubDraftLocal
   readonly ledger: GatewayLedger
@@ -149,7 +153,7 @@ export class OriginalProcess {
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, readonly options: ProcessRuntimeOptions, preparation: PreparationHost) {
     this.researchDrafts = new ResearchDraftSearches(config.maxWorkers)
     if (!options?.native) throw new Error('The original complete task runtime requires its shared DSH native ports')
-    const directory = realpathSync.native(config.stateDir), workspace = realpathSync.native(config.workspace)
+    const directory = this.directory = realpathSync.native(config.stateDir), workspace = this.workspace = realpathSync.native(config.workspace)
     const marker = join(directory, 'process-instance.json'), ownership = { instanceId: config.instanceId, workspace }
     if (existsSync(marker)) {
       const previous = JSON.parse(readFileSync(marker, 'utf8'))
@@ -160,7 +164,7 @@ export class OriginalProcess {
     }
     const adoption = options.adoption && OriginalAdoptionSchema.parse(options.adoption)
     if (existsSync(join(directory, 'original-adoption.json')) && !adoption) throw new Error('Adopted state requires its host-verified handover record')
-    const identity = adoption?.identity ?? { deploymentId: config.instanceId, principalId: 'local-user' }
+    const identity = this.identity = adoption?.identity ?? { deploymentId: config.instanceId, principalId: 'local-user' }
     const reference = (value: number) => ({ get: () => value as never })
     const defaults = adoption?.machineDefaults ?? { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }
     const machine: Machine = { stateDir: directory, promptMaxChars: reference(defaults.promptMaxChars), admissionContextMaxPages: reference(defaults.admissionContextMaxPages), admissionContextTimeoutMs: reference(defaults.admissionContextTimeoutMs) }
@@ -345,9 +349,25 @@ export class OriginalProcess {
         },
         initialize: original => {
           if (adoption) verifyAdoption(original, config, adoption)
+          if (!options.managementOnly && existsSync(join(directory, COPY_SEED_FAILED_FILE))) {
+            throw new Error('复制配置未生效，请在组织设置中重新应用或放弃复制配置后再启动')
+          }
           const before = original.store.settings().sources.jarvis?.config
           if (before && (before.deploymentId !== undefined && before.deploymentId !== identity.deploymentId
             || before.principalId !== undefined && before.principalId !== identity.principalId)) throw new Error('Persisted Jarvis identity belongs to another principal or deployment')
+          const seedResult = consumeCopySeed({
+            stateDir: directory,
+            instanceId: config.instanceId,
+            workspace,
+            identity,
+            store: original.store,
+            prompts: original.prompts,
+            machineSettings: original.machineSettings,
+            defaultPromptMaxChars: defaults.promptMaxChars,
+          })
+          if (seedResult.failed && !options.managementOnly) {
+            throw new Error(`复制配置未生效：${seedResult.reason}`)
+          }
           initializeOriginalConfiguration({ store: original.store, prompts: original.prompts, instanceId: config.instanceId,
             legacyEngine: normalizeEngineConfig(config.engine), source: { reference: `organization:${config.instanceId}:legacy-engine` },
             legacyDefaults: adoption?.legacyDefaults,
@@ -397,6 +417,16 @@ export class OriginalProcess {
       this.unregister?.(); ledger?.close(); void runtime?.stop(); throw error
     }
   }
+  async reapplyCopySeed() {
+    return reapplyCopySeed({
+      stateDir: this.directory,
+      instanceId: this.config.instanceId,
+      workspace: this.workspace,
+      identity: this.identity,
+      runtime: this.runtime,
+    })
+  }
+
   /** Recover the full source text only for the exact user command the Core applied to this input. It is context, never a new grant. */
   private originalAppend(ticket: Ticket, input: TicketInput, trigger?: Trigger): string | undefined {
     const dispatch = trigger?.dispatch

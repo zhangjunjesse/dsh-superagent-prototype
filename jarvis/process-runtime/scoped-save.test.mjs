@@ -193,3 +193,21 @@ test('an accepted original restart keeps its durable config hash and rejects sco
   assert.equal(control.manager.restartIntent(item).id, accepted.id);
   await control.manager.stop('root');
 });
+
+test('scoped metadata renames enforce global uniqueness across different parents', async t => {
+  const { control } = await setup(t);
+  const base = await control.get({ view: 'topology' });
+  await control.save({
+    revision: base.revision,
+    nodes: [
+      ...base.nodes,
+      { id: 'leaf-a', parent: 'research', kind: 'instance', name: '子部门甲', brainName: '贾维斯', model },
+    ],
+  });
+  await assert.rejects(
+    update(control, 'writing', { name: '  子部门甲 ' }),
+    error => error.status === 409 && error.message.includes('集团中枢 / research / 子部门甲'),
+  );
+  await update(control, 'writing', { name: '子部门乙' });
+  assert.equal(control.nodes.find(node => node.id === 'writing').name, '子部门乙');
+});

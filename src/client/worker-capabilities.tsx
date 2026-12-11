@@ -9,19 +9,33 @@ import { usePanel, usePanelData } from './provider.tsx'
 import { errorText } from './text.ts'
 import { Hint, LoadState, Section } from './widgets.tsx'
 
-export function WorkerCapabilities({ onState }: {
+export type SharedWorkerCapabilities = { data: WorkerCapabilitiesView | undefined; error: Error | undefined; reload: () => Promise<void> }
+
+function PolledWorkerCapabilities({ onState }: {
   onState?: (state: { data: WorkerCapabilitiesView | undefined; error: Error | undefined }) => void
-} = {}) {
+}) {
   const { call } = usePanel()
   const { restarts } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET worker-capabilities'), [call, restarts])
   useEffect(() => { onState?.({ data, error }) }, [onState, data, error])
   return data ? <CapabilitiesForm view={data} reload={reload} error={error} /> : <LoadState error={error} loading />
 }
+
+export function WorkerCapabilities({ shared, onState }: {
+  shared?: SharedWorkerCapabilities
+  onState?: (state: { data: WorkerCapabilitiesView | undefined; error: Error | undefined }) => void
+} = {}) {
+  if (shared) {
+    return shared.data
+      ? <CapabilitiesForm view={shared.data} reload={shared.reload} error={shared.error} />
+      : <LoadState error={shared.error} loading />
+  }
+  return <PolledWorkerCapabilities onState={onState} />
+}
 function CapabilitiesForm({ view, reload, error }: {
   view: WorkerCapabilitiesView; reload: () => Promise<void>; error: Error | undefined
 }) {
-  const { t, call, notify } = usePanel()
+  const { t, call, notify, notifySettingsChanged } = usePanel()
   const { state } = usePanelData()
   const operation = useCapabilityApplication(view, reload)
   const locked = !!view.application && ['waiting', 'applying', 'failed'].includes(view.application.state)
@@ -31,6 +45,7 @@ function CapabilitiesForm({ view, reload, error }: {
       notify(t(result.application?.state === 'waiting' ? 'workerCapabilitiesWaiting'
         : result.application?.state === 'failed' ? 'workerCapabilitiesFailed' : result.application?.state === 'applying'
         ? 'workerCapabilitiesApplying' : 'workerCapabilitiesApplied'))
+      notifySettingsChanged({ kind: 'worker-capabilities' })
       return { revision: result.revision }
     } })
   const catalog = view.catalog
@@ -82,7 +97,7 @@ const different = (view: WorkerCapabilitiesView) => (['tools', 'skills'] as cons
 
 /** Keep the destructive action bound to a fresh, explicitly reviewed server snapshot; conflicts never replay it. */
 function useCapabilityApplication(view: WorkerCapabilitiesView, reload: () => Promise<void>) {
-  const { t, call, trackDraft } = usePanel(), activityId = useId()
+  const { t, call, trackDraft, notifySettingsChanged } = usePanel(), activityId = useId()
   const [busy, setBusy] = useState(false), [error, setError] = useState<string>()
   const [confirmation, setConfirmation] = useState<WorkerCapabilitiesView>()
   const running = useRef(false)
@@ -105,6 +120,7 @@ function useCapabilityApplication(view: WorkerCapabilitiesView, reload: () => Pr
       applicationId: snapshot.application.id, action: kind,
       ...kind === 'apply-now' ? { confirmation: snapshot.application.confirmation } : {} } })
     setConfirmation(undefined)
+    notifySettingsChanged({ kind: 'worker-capabilities' })
     await reload()
   })
   const prepare = () => run(async () => {

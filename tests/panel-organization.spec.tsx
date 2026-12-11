@@ -459,3 +459,46 @@ it('refuses to open immediate-application confirmation for a newly replaced save
   expect(document.querySelector('[role="dialog"]')).toBeNull()
   expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(0)
 })
+
+it('emits onSettingsChanged for engine mutations and shares settings, capabilities, and model catalog reads across stage tabs', async () => {
+  const events: Array<{ kind: string; block?: string }> = []
+  host = document.createElement('div'); document.body.append(host)
+  await act(async () => {
+    controller = mountSuperagentSettings(host!, {
+      instanceId: 'root',
+      csrf: 'organization-csrf',
+      location: { group: 'source' },
+      onNavigate: location => controller!.update(location),
+      onSettingsChanged: event => events.push(event),
+    })
+  })
+  await settle()
+  await group('eval')
+  await group('execution')
+
+  const getCounts = server.requests.filter(r => r.method === 'GET').reduce<Record<string, number>>((acc, r) => {
+    acc[r.path] = (acc[r.path] ?? 0) + 1
+    return acc
+  }, {})
+  expect(getCounts['settings']).toBe(1)
+  expect(getCounts['worker-capabilities']).toBe(1)
+  expect(getCounts['models']).toBe(1)
+
+  await type(field<HTMLInputElement>(zh.maxWorkers), '6')
+  await saveWithin('[data-settings-group="execution"] form')
+  await click(capability('读取文件'))
+  await saveWithin('.dt-worker-capabilities')
+  await group('eval')
+  await type(field<HTMLInputElement>(zh.evalTimeout), '180')
+  await saveWithin('[data-settings-group="eval"] .dt-savebar')
+  await group('prompts')
+  await type(field<HTMLTextAreaElement>(zh.promptBody), 'Updated organization communication')
+  await click(zh.save)
+
+  expect(events).toEqual([
+    { kind: 'block', block: 'executor' },
+    { kind: 'worker-capabilities' },
+    { kind: 'block', block: 'eval' },
+    { kind: 'prompts' },
+  ])
+})
