@@ -18,12 +18,15 @@ export function SettingsPage({ group, query, state, deploymentForm, machineApi, 
   const { t, navigate } = usePanel()
   const [visited, setVisited] = useState<SettingsGroup[]>([group])
   if (keepMounted && !visited.includes(group)) setVisited([...visited, group])
+  const shown = keepMounted ? visited : [group]
+  const stageGroups = shown.filter(item => STAGE_GROUPS.includes(item))
+  const otherGroups = shown.filter(item => !STAGE_GROUPS.includes(item))
   const content = (current: SettingsGroup) => {
     switch (current) {
-      case 'source': return <SettingsProvider><SourceSettings githubAddon={githubAddon} githubAccountLink={githubAccountLink}
-        githubDepartment={githubDepartment} {...query.source ? { focus: query.source } : {}} /></SettingsProvider>
-      case 'eval': return <SettingsProvider><EvalSettings version={query.version} /></SettingsProvider>
-      case 'execution': return <SettingsProvider><ExecutionSettings />{executionAddon}</SettingsProvider>
+      case 'source': return <SourceSettings githubAddon={githubAddon} githubAccountLink={githubAccountLink}
+        githubDepartment={githubDepartment} {...query.source ? { focus: query.source } : {}} />
+      case 'eval': return <EvalSettings version={query.version} />
+      case 'execution': return <><ExecutionSettings />{executionAddon}</>
       case 'prompts': return <><PromptsPage />{promptsAddon}</>
       case 'deployment': return <DeploymentPage setup={state.setup} form={deploymentForm} machineApi={machineApi} />
     }
@@ -37,7 +40,11 @@ export function SettingsPage({ group, query, state, deploymentForm, machineApi, 
     </nav>
     <div className="dt-settings-body">
       <h2 className="dt-settings-title">{t(`settingsGroup.${group}`)}</h2>
-      {(keepMounted ? visited : [group]).map(current => <div key={current} hidden={current !== group}
+      {stageGroups.length > 0 && <SettingsProvider>
+        {stageGroups.map(current => <div key={current} hidden={current !== group}
+          className="dt-settings-group" data-settings-group={current}>{content(current)}</div>)}
+      </SettingsProvider>}
+      {otherGroups.map(current => <div key={current} hidden={current !== group}
         className="dt-settings-group" data-settings-group={current}>{content(current)}</div>)}
     </div>
   </div>

@@ -448,3 +448,61 @@ for(const scenario of ['junction','different','missing-equal'])test(`adopted nat
   assert.equal(ui.opened.includes('adopted-router'),scenario!=='different');
   if(scenario==='different')assert.match(ui.logs.coverage().sources.find(source=>source.id==='instances').detail,/conflicts with adopted ownership/);
 });
+
+test('partial expression indexes cover relink, request, work, and tool queries and unchanged refreshes skip redundant DB rescans', async t => {
+  const ui = await fixture(t, { rows: [{ id: 'turn-1', requestId: 'req-1', dshSessionId: 'known-session', conversationId: 'conv-1', generation: 0 }] });
+  const root = join(ui.directory, 'managed'), stateDir = join(root, 'instances', 'child', 'state'), workspace = join(root, 'workspace');
+  mkdirSync(stateDir, { recursive: true }); mkdirSync(workspace, { recursive: true });
+  const coreFile = join(stateDir, 'orchestrator.sqlite');
+  const childDb = syntheticStore(coreFile);
+  childDb.exec('PRAGMA journal_mode=WAL;');
+  childDb.prepare('INSERT INTO ticket VALUES (?,?)').run('ticket-1', JSON.stringify({ id: 'ticket-1', title: 'Initial task' }));
+  childDb.close();
+  ui.logs.system = { rootDir: root, manager: { instances: new Map([['child', { config: { organizationName: 'Child', workspace } }]]) } };
+  await ui.logs.refresh();
+
+  const plan = (sql, ...params) => ui.logs.store.db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...params).map(row => row.detail).join(' | ');
+  for (const [label, sql, params] of [
+    ['relink ticketId', "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.ticketId')=? AND trace_id!=?", ['w', 'child', 't', 'w']],
+    ['relink triggerId', "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.triggerId')=? AND trace_id!=?", ['w', 'child', 'tr', 'w']],
+    ['relink commandId', "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.commandId')=? AND trace_id!=?", ['w', 'child', 'c', 'w']],
+    ['relink userMessageId', "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.userMessageId')=? AND trace_id!=?", ['w', 'child', 'u', 'w']],
+    ['relink delegationId', "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.delegationId')=? AND trace_id!=?", ['w', 'child', 'd', 'w']],
+    ['relatedWork', "SELECT id,refs FROM entries WHERE organization_id=? AND json_extract(refs,'$.userMessageId')=?", ['root', 'u']],
+    ['attachRequest', "SELECT id,refs FROM entries WHERE organization_id=? AND json_extract(refs,'$.requestId')=?", ['root', 'r']],
+    ['toolName', "SELECT json_extract(refs,'$.toolName') AS name FROM entries WHERE event='tool/call' AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.callId')=? ORDER BY id DESC LIMIT 1", ['s', 'c']],
+  ]) {
+    const detail = plan(sql, ...params);
+    assert.match(detail, /USING INDEX/, `${label}: ${detail}`);
+    assert.doesNotMatch(detail, /\bSCAN entries\b/, `${label}: ${detail}`);
+  }
+
+  let coreDatabaseReads = 0, relinkCalls = 0, attachCalls = 0, relatedCalls = 0, relateTurnCalls = 0;
+  const origCoreDb = ui.logs.sources.coreDatabase.bind(ui.logs.sources);
+  ui.logs.sources.coreDatabase = (...args) => { coreDatabaseReads++; return origCoreDb(...args); };
+  const origRelink = ui.logs.store.relink.bind(ui.logs.store);
+  ui.logs.store.relink = (...args) => { relinkCalls++; return origRelink(...args); };
+  const origAttach = ui.logs.store.attachRequest.bind(ui.logs.store);
+  ui.logs.store.attachRequest = (...args) => { attachCalls++; return origAttach(...args); };
+  const origRelated = ui.logs.store.relatedWork.bind(ui.logs.store);
+  ui.logs.store.relatedWork = (...args) => { relatedCalls++; return origRelated(...args); };
+  const origRelateTurn = ui.logs.store.relateTurn.bind(ui.logs.store);
+  ui.logs.store.relateTurn = (...args) => { relateTurnCalls++; return origRelateTurn(...args); };
+
+  await ui.logs.refresh();
+  assert.equal(coreDatabaseReads, 0, 'unchanged instance SQLite (+WAL) skips re-opening');
+  assert.equal(relinkCalls, 0);
+  assert.equal(attachCalls, 0);
+  assert.equal(relatedCalls, 0);
+  assert.equal(relateTurnCalls, 0);
+  assert.equal(ui.logs.coverage().sources.find(s => s.id === 'core')?.status, 'partial');
+
+  // Mutating the instance WAL triggers immediate rescan & snapshot capture on next refresh.
+  const writer = new DatabaseSync(coreFile);
+  writer.prepare('INSERT INTO ticket VALUES (?,?)').run('ticket-2', JSON.stringify({ id: 'ticket-2', title: 'Updated task' }));
+  writer.close();
+  await ui.logs.refresh();
+  assert.equal(coreDatabaseReads, 1, 'WAL mutation invalidates signature and rescans instance core DB');
+  const childEntries = await ui.list({ organization: 'child' });
+  assert.ok(childEntries.some(row => row.refs?.ticketId === 'ticket-2'));
+});

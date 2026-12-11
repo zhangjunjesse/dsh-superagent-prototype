@@ -7,6 +7,10 @@ import type { Route } from './route.ts'
 import STYLES from './client.css?raw'
 import { errorText, setupText, valueLabel, type T } from './text.ts'
 
+export interface SettingsChangeEvent {
+  kind: 'block' | 'worker-capabilities' | 'parent-repository' | 'github-connection' | 'prompts'
+  block?: string
+}
 export interface PanelContext {
   t: T
   call: Call
@@ -15,6 +19,7 @@ export interface PanelContext {
   backLabel: string
   openSession: (sessionId: string) => Promise<void>
   notify: (text: string) => void
+  notifySettingsChanged: (event: SettingsChangeEvent) => void
   restart: () => void
   trackDraft: (id: string, activity: DraftActivity | undefined) => void
 }
@@ -76,11 +81,12 @@ function Toast({ text, onDone, holdMs = 3000 }: { text: string; onDone: () => vo
 const stay = () => {}
 const noSession = async () => {}
 export function PanelProvider({ t, interval = 5000, openSession = noSession, navigate = stay, back = stay, backLabel = '', apiScope,
-  onDraftStateChange, portalRoot, children }: {
+  onDraftStateChange, onSettingsChanged, portalRoot, children }: {
   t: T; interval?: number; openSession?: (sessionId: string) => Promise<void>; navigate?: PanelContext['navigate']; back?: () => void
   backLabel?: string
   apiScope?: ApiScope
   onDraftStateChange?: (activity: DraftActivity) => void
+  onSettingsChanged?: (event: SettingsChangeEvent) => void
   portalRoot?: HTMLElement
   children: ReactNode
 }) {
@@ -88,6 +94,9 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
   const copy = useRef(t)
   copy.current = t
   const call = useMemo(() => caller(() => messages(copy.current), apiScope), [apiScope?.base, apiScope?.csrf])
+  const settingsListener = useRef(onSettingsChanged)
+  settingsListener.current = onSettingsChanged
+  const notifySettingsChanged = useCallback((event: SettingsChangeEvent) => { settingsListener.current?.(event) }, [])
   const drafts = useRef(new Map<string, DraftActivity>()), draftListener = useRef(onDraftStateChange)
   draftListener.current = onDraftStateChange
   const trackDraft = useCallback((id: string, activity: DraftActivity | undefined) => {
@@ -112,8 +121,8 @@ export function PanelProvider({ t, interval = 5000, openSession = noSession, nav
     const timer = setTimeout(() => setRestarting(undefined), 30_000)
     return () => clearTimeout(timer)
   }, [restarting])
-  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, restart, trackDraft }), [t, call, navigate, back, backLabel,
-    openSession, notify, restart, trackDraft])
+  const context = useMemo(() => ({ t, call, navigate, back, backLabel, openSession, notify, notifySettingsChanged, restart, trackDraft }),
+    [t, call, navigate, back, backLabel, openSession, notify, notifySettingsChanged, restart, trackDraft])
   const data = useMemo(() => ({ state, error, reload, setup: state?.setup, running: state?.load.running ?? 0, restarts }), [state, error,
     reload, restarts])
   return <Panel.Provider value={context}><PanelState.Provider value={data}><PortalRoot.Provider value={portalRoot}>

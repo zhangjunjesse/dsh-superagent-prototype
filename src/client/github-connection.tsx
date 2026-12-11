@@ -159,7 +159,7 @@ function ConnectionMethod({ method, setMethod, token, setToken, cli, setCli, vie
 }
 
 function GithubConnection({ source, department = false }: { source: SourceView; department?: boolean }) {
-  const { t, restart, trackDraft } = usePanel()
+  const { t, restart, trackDraft, notifySettingsChanged } = usePanel()
   const { running, reload: reloadState } = usePanelData()
   const { reload } = useSettings()
   const connection = useConnection(), { view } = connection
@@ -183,11 +183,14 @@ function GithubConnection({ source, department = false }: { source: SourceView; 
     completed.current = `${job.id}:${job.status}`
     if (job.status === 'connected') {
       setRepositoryEdited(false); setCli(''); setToken('')
-      if (job.restarting && (activeJob.current === job.id || startedHere.current)) restart()
+      if (activeJob.current === job.id || startedHere.current) {
+        notifySettingsChanged({ kind: 'github-connection' })
+        if (job.restarting) restart()
+      }
     }
     activeJob.current = ''; startedHere.current = false
     void Promise.allSettled([reload(), reloadState()])
-  }, [job?.id, job?.status, job?.restarting, reload, reloadState, restart])
+  }, [job?.id, job?.status, job?.restarting, reload, reloadState, restart, notifySettingsChanged])
   const busy = connection.requesting || working(view)
   const dirty = repositoryEdited && repository !== savedRepository || token.length > 0 || cli.length > 0
   const draftId = useId()

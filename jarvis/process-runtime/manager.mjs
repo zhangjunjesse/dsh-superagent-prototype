@@ -1,6 +1,6 @@
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
@@ -11,11 +11,15 @@ import { nativeHash } from './native-journal.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 import { lockSync } from 'proper-lockfile';
-import { ArtifactHostChunkSchema, ArtifactTransferSchema, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
+import { ArtifactHostChunkSchema, ArtifactTransferSchema, COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
   GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig, Store } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
+function statToken(file) {
+  const st = statSync(file, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` : 'missing';
+}
 const renameWait = new Int32Array(new SharedArrayBuffer(4));
 function replaceAtomic(source, destination) {
   // Windows readers and indexing software can briefly deny replacing an
@@ -200,6 +204,7 @@ export class ProcessManager {
     this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
     this.managementIdleMs = Number.isInteger(managementIdleMs) && managementIdleMs > 0 ? managementIdleMs : 15000;
     this.instances = configuration(config.instances ?? [], this.rootDir); this.closing = false; this.reconfiguring = false;
+    this.stoppedSettingsCache = new Map();
     this.canRecoverInstance = canRecoverInstance;
     this.onInstanceStarted = onInstanceStarted;
     this.capabilityHolds = new Map(); this.foregroundRequests = new Map(); this.capabilitySnapshots = new Map(); this.capabilityOwnerId = randomUUID(); this.capabilityStopsStarted = new Set();
@@ -310,7 +315,7 @@ export class ProcessManager {
     }
     // No asynchronous owner calls in this turn: failed recording/commit rolls both in-memory configuration and status back.
     for (const update of updates) update.item.config = update.config;
-    try { this.record(); persist(); }
+    try { this.record(); persist(); this.stoppedSettingsCache.clear(); }
     catch (error) {
       for (const update of updates) update.item.config = update.previous;
       try { this.record(); } catch { /* Retain the original save failure. */ }
@@ -358,6 +363,7 @@ export class ProcessManager {
       this.record();
       // The caller atomically commits its durable configuration in this same synchronous turn.
       persist();
+      this.stoppedSettingsCache.clear();
     } catch (error) {
       this.instances = previous;
       try { this.record(); } catch { /* The previous in-memory configuration remains authoritative until restart. */ }
@@ -457,7 +463,7 @@ export class ProcessManager {
       for (const owner of owners) { applied.push(owner); await configure(owner, next); }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
       for (const item of items) item.config = next.get(item.config.instanceId).config;
-      try { this.record(); persist(); committed = true; }
+      try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); }
       catch (error) { for (const [item, config] of originals) item.config = config; this.record(); throw error; }
       for (const owner of owners) if (owner.metadata) owner.metadata.delegationTargets = ownerTargets(owner.item.config, owner.metadata)
         .map(({ instanceId, organizationName, description }) => ({ instanceId, organizationName, description }));
@@ -751,6 +757,7 @@ export class ProcessManager {
   }
   start(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;
@@ -1060,14 +1067,53 @@ export class ProcessManager {
       return value;
     }, { kind: 'management', queue: true });
   }
+  stoppedSettingsSignature(item) {
+    const stateDir = item.config.stateDir;
+    if (!existsSync(join(stateDir, 'orchestrator.sqlite'))) return null;
+    return [
+      item.config.workspace ?? '',
+      item.config.organizationName ?? '',
+      item.config.brainName ?? '',
+      String(item.config.maxWorkers),
+      JSON.stringify(item.config.model ?? null),
+      JSON.stringify(item.config.roleModels ?? null),
+      statToken(join(stateDir, 'orchestrator.sqlite')),
+      statToken(join(stateDir, 'orchestrator.sqlite-wal')),
+      statToken(join(stateDir, 'orchestrator.sqlite-journal')),
+      statToken(join(stateDir, COPY_SEED_FILE)),
+      statToken(join(stateDir, COPY_SEED_FAILED_FILE)),
+    ].join('|');
+  }
   async manageStopped(item, request) {
     if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
+    const id = item.config.instanceId;
+    const method = String(request?.method ?? 'GET').toUpperCase();
+    const isSettingsRead = method === 'GET' && request?.path === 'settings';
+    const isMutating = method !== 'GET' && method !== 'HEAD';
+    if (isMutating) this.stoppedSettingsCache.delete(id);
+    if (isSettingsRead) {
+      const sig = this.stoppedSettingsSignature(item);
+      const cached = sig ? this.stoppedSettingsCache.get(id) : null;
+      if (cached && cached.sig === sig) return structuredClone(cached.response);
+    }
     let owner = item.management;
     if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
     if (!owner) owner = await this.openManagement(item);
     clearTimeout(owner.idleTimer);
-    try { return await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000)); }
-    finally { this.idleManagement(item, owner); }
+    try {
+      const result = await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000));
+      if (isSettingsRead && result?.status === 200) {
+        const afterSig = this.stoppedSettingsSignature(item);
+        if (afterSig) this.stoppedSettingsCache.set(id, { sig: afterSig, response: structuredClone(result) });
+      }
+      return result;
+    } catch (error) {
+      if (isSettingsRead) this.stoppedSettingsCache.delete(id);
+      throw error;
+    } finally {
+      if (isMutating) this.stoppedSettingsCache.delete(id);
+      this.idleManagement(item, owner);
+    }
   }
   async openManagement(item) {
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
@@ -1257,6 +1303,7 @@ export class ProcessManager {
   }
   stop(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id); this.capabilityLifecycle(item, capabilityOperationId);
     this.cancelRestart(item); item.stopEpoch++;
     this.beginStop(item, 'Organization runtime stopped');
@@ -1305,6 +1352,7 @@ export class ProcessManager {
   }
   restart(id, { capabilityOperationId } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;

@@ -235,6 +235,7 @@ export class SystemControl {
     this.rootIntentFile = join(this.rootDir, 'root-runtime-intent.json');
     this.defaultModel = defaultModel; this.validateModel = validateModel;
     this.capabilityCatalog = capabilityCatalog; this.catalogCache = new Map(); this.catalogRequests = new Map();
+    this.executionViewRequests = new Map();
     this.revision = 0; this.nodes = null; this.identities = {}; this.retiredParents = {}; this.saving = false; this.actions = new Map(); this.closing = false;
     let capabilityApplications = [];
     if (existsSync(this.file)) {
@@ -482,15 +483,35 @@ export class SystemControl {
       catalogs: Object.fromEntries(projected.filter(item => item.catalog).map(item => [item.node.id, item.catalog])), runtime: this.manager.status() };
   }
   /** The original versioned settings remain the only authority after first initialization. */
+  invalidateExecutionView(id) {
+    if (id === undefined) {
+      this.executionViewRequests.clear();
+      return;
+    }
+    this.executionViewRequests.delete(id);
+  }
   async executionView(node) {
-    if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) return { execution: null };
-    try {
-      const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' });
-      const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
-      if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
-      return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
-        directory: value.environment.root, revisions: { eval: evaluation.revision, executor: executor.revision } } };
-    } catch { return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' }; }
+    if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) {
+      return { execution: null };
+    }
+    let pending = this.executionViewRequests.get(node.id);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' });
+          const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
+          if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
+          return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
+            directory: value.environment.root, revisions: { eval: evaluation.revision, executor: executor.revision } } };
+        } catch {
+          return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' };
+        }
+      })();
+      this.executionViewRequests.set(node.id, pending);
+      try { return clone(await pending); }
+      finally { if (this.executionViewRequests.get(node.id) === pending) this.executionViewRequests.delete(node.id); }
+    }
+    return clone(await pending);
   }
   async workerCapabilities(id) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -523,7 +544,10 @@ export class SystemControl {
     if (request.path === 'parent-repository') {
       try {
         if (request.method === 'GET') return { status: 200, body: await this.parentRepositories.get(id) };
-        if (request.method === 'PUT') return { status: 200, body: await this.parentRepositories.put(id, request.body) };
+        if (request.method === 'PUT') {
+          this.invalidateExecutionView(id);
+          return { status: 200, body: await this.parentRepositories.put(id, request.body) };
+        }
         throw new ParentRepositoryError(405, '上级仓库选择仅支持读取和保存');
       } catch (error) {
         if (error instanceof ParentRepositoryError) throw new SystemControlError(error.status, error.message);
@@ -537,6 +561,7 @@ export class SystemControl {
         if (!object(input) || Object.keys(input).some(key => !['revision', 'tools', 'skills'].includes(key))
           || !Array.isArray(input.tools) || !Array.isArray(input.skills)) throw new SystemControlError(400, 'Worker 工具与技能设置格式无效');
         this.assertRevision(input.revision);
+        this.invalidateExecutionView(id);
         await this.capabilityOperation(() => this.capabilities.save(id, input));
         return { status: 200, body: await this.workerCapabilities(id) };
       }
@@ -546,6 +571,7 @@ export class SystemControl {
       if (!object(input) || Object.keys(input).some(key => !['revision', 'applicationId', 'action', 'confirmation'].includes(key))
         || typeof input.applicationId !== 'string' || !['cancel', 'retry', 'apply-now'].includes(input.action)
         || input.confirmation !== undefined && typeof input.confirmation !== 'string') throw new SystemControlError(400, 'Worker 设置应用请求格式无效');
+      this.invalidateExecutionView(id);
       await this.capabilityOperation(() => this.capabilities.action(id, input));
       return { status: 200, body: await this.workerCapabilities(id) };
     }
@@ -555,6 +581,8 @@ export class SystemControl {
     return this.forwardManagement(id, request);
   }
   async forwardManagement(id, request) {
+    const mutating = Boolean(request?.method && !['GET', 'HEAD'].includes(String(request.method).toUpperCase()));
+    if (mutating) this.invalidateExecutionView(id);
     try {
       return await this.manager.management(id, request);
     } catch (error) {
@@ -571,6 +599,8 @@ export class SystemControl {
         throw new SystemControlError(503, '实例正在重启或切换状态，请稍候重试');
       }
       throw error;
+    } finally {
+      if (mutating) this.invalidateExecutionView(id);
     }
   }
   async readCopySourceSnapshot(id) {
@@ -704,7 +734,7 @@ export class SystemControl {
   }
   async catalog(workspace, fresh = false) {
     const old = this.catalogCache.get(workspace);
-    if (!fresh && old && Date.now() - old.at < 30000) return clone(old.value);
+    if (!fresh && old && Date.now() - old.at < 120000) return clone(old.value);
     // Save/start validation always performs a fresh inspection; concurrent page reads may share their own in-flight scan.
     if (fresh) {
       const value = await this.capabilityCatalog(workspace);
@@ -893,6 +923,7 @@ export class SystemControl {
       this.nodes = nodes;
       this.identities = identities;
       this.revision = revision;
+      this.invalidateExecutionView();
 
       const followUps = plan.followUps.map(item => {
         const instanceId = sourceToNew.get(item.sourceId);
@@ -974,6 +1005,7 @@ export class SystemControl {
       } else if (scoped) this.manager.reconfigureScoped(runtime, { persist });
       else await this.manager.reconfigureManaged(runtime, { persist });
       this.nodes = nodes; this.identities = identities; this.revision = revision;
+      this.invalidateExecutionView();
       if (Object.hasOwn(input, 'update')) {
         // This response acknowledges the atomic commit; it must not wait for unrelated management or capability reads.
         return { ...await this.get({ view: 'topology' }), view: 'configuration',
@@ -1039,7 +1071,7 @@ export class SystemControl {
     } catch (error) {
       if (error instanceof SystemControlError) throw error;
       throw new SystemControlError(503, '实例运行操作失败，请查看运行状态和服务日志', { cause: error });
-    } finally { if (this.actions.get(id) === operation) this.actions.delete(id); }
+    } finally { this.invalidateExecutionView(id); if (this.actions.get(id) === operation) this.actions.delete(id); }
   }
   async detail(id) {
     const node = this.nodes?.find(node => node.id === id);
