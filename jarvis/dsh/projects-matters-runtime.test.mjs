@@ -1,0 +1,305 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer, request as httpRequest } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
+import { JarvisRuntime } from './runtime.mjs';
+import { createJarvisHandler } from './index.mjs';
+import { mutateProject, getMatterById } from '../projects-matters.mjs';
+
+function dshPmFixture(t, { directoryData, workspace } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-dsh-pm-'));
+  const callbacks = new Map(), agents = new Map(), sections = new Map();
+  let responder = async () => 'synthetic ok';
+  const subscribe = (name, listener) => {
+    const set = callbacks.get(name) ?? new Set();
+    set.add(listener);
+    callbacks.set(name, set);
+    return () => set.delete(listener);
+  };
+  const ctx = {
+    webServer: { port: 0 },
+    connection: { requestRejection: req => req.headers['x-test-login'] === 'yes' ? undefined : 401 },
+    on: subscribe,
+    tools: { get: () => undefined },
+    llm: { resolveCallConfig: async () => ({}) },
+    sessionPersistence: { flush: async () => {} },
+    sessionController: {
+      modelCatalog: async () => ({ groups: [], default: { provider: 'fixture', model: 'fixture' } }),
+      resolveAgent: async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } },
+      create: async ({ sessionId }) => {
+        const events = [], definitions = new Map(), ownSections = new Map();
+        sections.set(sessionId, ownSections);
+        const agent = {
+          id: sessionId,
+          status: 'idle',
+          inbox: { nextTurn: [], nextStep: [] },
+          session: { snapshotEvents: () => events },
+          cancel() { this.status = 'idle'; },
+          whenIdle: async () => {},
+          ctx: {
+            on: subscribe,
+            tools: {
+              schemas: () => [...definitions.values()],
+              guard: () => () => {},
+              register: def => { definitions.set(def.name, def); return () => definitions.delete(def.name); },
+            },
+            systemPrompt: { section: def => { ownSections.set(def.name, def); return () => ownSections.delete(def.name); }, assemble: async () => ({ sections: [], variables: {} }) },
+          },
+        };
+        agents.set(sessionId, agent);
+      },
+      prompt: async (input, signal) => {
+        const agent = agents.get(input.sessionId);
+        const events = agent.session.snapshotEvents();
+        const turn = events.filter(e => e.type === 'turn/start').length + 1;
+        events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
+        const text = await responder({ agent, signal, turn, input });
+        events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
+      },
+    },
+  };
+  const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: workspace ?? dir }, {
+    readOrganizationDirectory: directoryData ? async () => directoryData : undefined,
+  });
+  const tasksMock = {
+    detail: (workRef, params) => ({
+      item: {
+        workRef,
+        organization: { name: 'TTJF-研发管理部' },
+        execution: { name: 'TTJF-质量审核部' },
+        state: { label: '已完成' },
+        request: { summary: `需求 ${params.get('conversationId')}` },
+        logs: { traceId: `work:root:${workRef}` },
+        delegations: [{
+          artifacts: [
+            { title: '合法报告', url: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md', downloadUrl: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md?download=1' },
+            { title: '危险链接', url: 'javascript:alert(1)' },
+          ],
+        }],
+      },
+    }),
+  };
+  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'test-csrf', tasks: tasksMock, invalidateModelCatalog: () => {} }));
+  t.after(async () => {
+    await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
+    await runtime.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return {
+    ctx, runtime, server,
+    setResponder: fn => { responder = fn; },
+    compose: () => sections.get(runtime.agent.id).get('jarvis-role').text(),
+    async listen() {
+      await runtime.ready();
+      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+      ctx.webServer.port = server.address().port;
+    },
+    async api(path, { method = 'GET', input, headers = {} } = {}) {
+      const payload = input === undefined ? undefined : JSON.stringify(input);
+      return new Promise((resolve, reject) => {
+        const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
+          method,
+          headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes', ...headers },
+        }, res => {
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { data += chunk; });
+          res.on('end', () => resolve({ status: res.statusCode, value: res.headers['content-type']?.includes('application/json') ? JSON.parse(data) : data }));
+        });
+        req.on('error', reject);
+        if (payload !== undefined) req.write(payload);
+        req.end();
+      });
+    },
+  };
+}
+
+test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, background rules & safe lazy audit', async t => {
+  const f = dshPmFixture(t, {
+    directoryData: {
+      configured: true,
+      rootId: 'root',
+      revision: 3,
+      organizations: [
+        { id: 'root', parentId: null, name: '集团中枢', phase: 'running', routing: { status: 'self' } },
+        { id: 'dept-ttjf', parentId: 'root', name: 'TTJF-研发管理部', phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
+        { id: 'child-qa', parentId: 'dept-ttjf', name: '质量子组', phase: 'stopped', routing: { status: 'not-target' } },
+      ],
+    },
+  });
+  await f.listen();
+
+  // Auth & CSRF guards
+  assert.equal((await f.api('/api/projects-matters', { headers: { 'x-test-login': 'no' } })).status, 401);
+  assert.equal((await f.api('/api/projects-matters/projects', { method: 'PUT', headers: { 'x-jarvis-csrf': 'wrong' }, input: { revision: 0, action: 'create', name: 'TTJF' } })).status, 403);
+
+  const st = await f.api('/api/state');
+  assert.equal(st.value.projectsMatters, true);
+
+  // Seed a project via API (direct-child organizations exposed, grandchildren excluded)
+  const created = await f.api('/api/projects-matters/projects', {
+    method: 'PUT',
+    input: { revision: 0, action: 'create', id: 'proj-ttjf', name: 'TTJF', defaultOrgId: 'dept-ttjf', guardrails: '不合并 main' },
+  });
+  assert.equal(created.status, 200);
+  assert.deepEqual(created.value.organizations.map(o => o.id), ['dept-ttjf']);
+
+  // Settings prompt view/preview MUST NOT leak active-turn Projects & Matters protocol
+  const settingsView = await f.runtime.prompts();
+  assert.doesNotMatch(settingsView.effectiveText, /jarvis-matter/);
+  const previewView = await f.runtime.previewPrompts({ text: '定制角色' });
+  assert.doesNotMatch(previewView.effectiveText, /jarvis-matter/);
+
+  // Active user turn injects protocol, preserves pure user text in content[0], extracts & strips directive
+  const captured = [];
+  f.setResponder(async ({ input }) => {
+    captured.push({ system: f.compose(), content: input.content });
+    return '已收到，准备方案给你。\n```jarvis-matter\n{"op":"upsert","projectId":"proj-ttjf","title":"iPad 输入适配","workRefs":["JW-FAKE-IGNORED"],"status":"attention","actionType":"decide","needAction":"怎么推进？","options":[{"title":"提交待审 PR","recommended":true}]}\n```';
+  });
+
+  await f.runtime.chat({
+    id: 'dsh-pm-turn-1',
+    text: '孩子端 iPad 打字不便，帮我推进',
+    contextTagIds: ['proj:proj-ttjf'],
+  }, () => {}, new AbortController().signal);
+
+  assert.equal(captured.length, 1);
+  assert.match(captured[0].system, /仅集团贾维斯（root）负责维护用户的「项目与事项」视图/);
+  assert.match(captured[0].system, /```jarvis-matter/);
+  assert.equal(captured[0].content[0].text, '孩子端 iPad 打字不便，帮我推进');
+  assert.match(captured[0].content[1].text, /当前项目 · TTJF/);
+
+  const savedTurn = f.runtime.store.turn('dsh-pm-turn-1');
+  assert.equal(savedTurn.assistant, '已收到，准备方案给你。');
+  assert.ok(savedTurn.matterId);
+  assert.deepEqual(getMatterById(f.runtime.store, savedTurn.matterId).matter.workRefs, []);
+
+  // RSI research turns skip matter protocol injection even during execution
+  const obs = createHash('sha256').update('dsh-rsi').digest('hex');
+  f.setResponder(async () => {
+    captured.push({ rsiSystem: f.compose() });
+    return 'RSI reply';
+  });
+  await f.runtime.chat({ id: 'dsh-rsi-turn-1', text: `[RSI-RESEARCH/${obs}]\nrun checks` }, () => {}, new AbortController().signal);
+  assert.doesNotMatch(captured[1].rsiSystem, /jarvis-matter/);
+
+  // Connect gateway service mock cleanly, then verify background gateway snapshot preserves ["jarvis_work_query"]
+  const binding = f.runtime.store.sessionBinding();
+  const fakeLedger = { deliveries: () => [], saveDelivery() {}, pendingCount: () => 0 };
+  const fakeService = { query: () => ({ items: [] }), submit: () => ({ status: 'queued' }), ledger: fakeLedger };
+  f.runtime.gateway.service = () => fakeService;
+  f.runtime.refreshGatewayTools();
+
+  const bgSnapshot = f.runtime.promptSettings.snapshot('background');
+  assert.match(bgSnapshot.effectiveText, /\["jarvis_work_query"\]/);
+  const bgPrepared = await f.runtime.promptSettings.prepare(bgSnapshot, f.runtime.agent, { turn: { source: 'gateway' }, kind: 'background' });
+  assert.match(bgPrepared.effectiveText, /\["jarvis_work_query"\]/);
+  assert.match(bgPrepared.effectiveText, /当前为后台反馈轮次约束/);
+  const delivery = {
+    batchId: 'batch-pm-1',
+    deliveryId: 'batch-pm-1:1',
+    conversationId: binding.conversationId,
+    generation: binding.generation,
+    sessionId: binding.dshSessionId,
+    events: [{ workRef: 'JW-abc123456789', kind: 'question', attentionId: 'q-pm-1' }],
+  };
+  const notifTurn = f.runtime.gateway.project(
+    delivery,
+    '团队需要确认接口参数，请在回复后继续。\n```jarvis-matter\n{"op":"update","status":"done"}\n```',
+  );
+  assert.equal(notifTurn.assistant, '团队需要确认接口参数，请在回复后继续。');
+  assert.ok(notifTurn.matterId);
+  const bgMatter = getMatterById(f.runtime.store, notifTurn.matterId).matter;
+  assert.equal(bgMatter.status, 'attention', 'background directive done coerced to attention/accept');
+  assert.equal(bgMatter.actionType, 'accept');
+  assert.deepEqual(bgMatter.workRefs, ['JW-abc123456789']);
+
+  // Lazy /audit aggregates verified ticket info + valid artifact URLs only (strips javascript: links)
+  const auditRes = await f.api(`/api/projects-matters/matters/${encodeURIComponent(notifTurn.matterId)}/audit`);
+  assert.equal(auditRes.status, 200);
+  assert.equal(auditRes.value.tickets.length, 1);
+  assert.equal(auditRes.value.tickets[0].traceId, 'work:root:JW-abc123456789');
+  assert.equal(auditRes.value.files.length, 1);
+  assert.equal(auditRes.value.files[0].title, '合法报告');
+
+  // Verify static assets projects-matters.js / projects-matters.css served under strict CSP
+  const pmJs = await new Promise((resolve, reject) => {
+    httpRequest(`http://127.0.0.1:${f.ctx.webServer.port}/jarvis/projects-matters.js`, res => {
+      let body = ''; res.on('data', d => { body += d; }); res.on('end', () => resolve({ status: res.statusCode, csp: res.headers['content-security-policy'], body }));
+    }).on('error', reject).end();
+  });
+  assert.equal(pmJs.status, 200);
+  assert.match(pmJs.csp, /script-src 'self'/);
+  assert.match(pmJs.body, /window\.jarvisProjectsMatters/);
+});
+
+test('runtime & gateway resilience: malformed directives (B1) and reconcile crash recovery (M5)', async t => {
+  const f = await dshPmFixture(t);
+
+  // B1 user chat() with malformed directive fields still completes cleanly without stalling
+  f.setResponder(async () => '已完成梳理。\n```jarvis-matter\n{"op":"upsert","title":"容错单","status":"attention","actionType":"decide","options":["bad"],"acceptanceChecks":[123]}\n```');
+  await f.runtime.chat({ id: 'dsh-b1-user', text: '创建一个容错事项' }, () => {}, new AbortController().signal);
+  const b1Turn = f.runtime.store.turn('dsh-b1-user');
+  assert.equal(b1Turn.status, 'complete');
+  assert.equal(b1Turn.assistant, '已完成梳理。');
+  assert.ok(b1Turn.matterId);
+
+  // B1 gateway.project() with malformed options completes delivery projection cleanly
+  const binding = f.runtime.store.sessionBinding();
+  const savedDeliveries = [];
+  const fakeLedger = { deliveries: () => [], saveDelivery: d => savedDeliveries.push(d), pendingCount: () => 0 };
+  f.runtime.gateway.service = () => ({ query: () => ({ items: [] }), submit: () => ({ status: 'queued' }), ledger: fakeLedger });
+  f.runtime.refreshGatewayTools();
+
+  const b1Notif = f.runtime.gateway.project(
+    {
+      batchId: 'batch-b1-1',
+      deliveryId: 'batch-b1-1:1',
+      conversationId: binding.conversationId,
+      generation: binding.generation,
+      sessionId: binding.dshSessionId,
+      events: [{ workRef: 'JW-b1-notif-1', kind: 'progress' }],
+    },
+    '后台进度说明。\n```jarvis-matter\n{"op":"update","status":"attention","options":["bad"]}\n```',
+  );
+  assert.equal(b1Notif.assistant, '后台进度说明。');
+  assert.equal(savedDeliveries.length, 1);
+
+  // M5 reconcile() crash recovery extracts & persists jarvis-matter when a recovered turn transitions to complete
+  const events = f.runtime.agent.session.snapshotEvents();
+  const nextSeq = events.length;
+  const turnNum = events.filter(e => e.type === 'turn/start').length + 1;
+  const recTurn = {
+    id: 'dsh-reconcile-1',
+    role: 'user',
+    source: 'user',
+    conversationId: binding.conversationId,
+    generation: binding.generation,
+    dshSessionId: f.runtime.agent.id,
+    dshStartSeq: nextSeq,
+    requestId: 'rec-req-1',
+    user: '恢复未落盘事项',
+    assistant: '',
+    status: 'interrupted',
+    error: '',
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+  f.runtime.store.addTurn(recTurn);
+  events.push(
+    { seq: nextSeq, type: 'turn/start', data: { turn: turnNum } },
+    { seq: nextSeq + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: 'rec-req-1' } } },
+    { seq: nextSeq + 2, type: 'assistant/message', data: { turn: turnNum, message: { content: [{ type: 'text', text: '崩溃恢复完成。\n```jarvis-matter\n{"op":"upsert","title":"崩溃恢复出的事项"}\n```' }] } } },
+    { seq: nextSeq + 3, type: 'turn/end', data: { turn: turnNum, reason: { kind: 'completed' } } },
+  );
+
+  f.runtime.reconcile();
+  const reconciled = f.runtime.store.turn('dsh-reconcile-1');
+  assert.equal(reconciled.status, 'complete');
+  assert.equal(reconciled.assistant, '崩溃恢复完成。');
+  assert.ok(reconciled.matterId);
+  assert.equal(getMatterById(f.runtime.store, reconciled.matterId).matter.title, '崩溃恢复出的事项');
+});

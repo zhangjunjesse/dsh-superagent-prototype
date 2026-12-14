@@ -334,6 +334,15 @@ describe('Gateway commands and durable transport', () => {
     expect(context.messages[0]?.text).toBe(text)
     expect(context.body).toMatchObject({request:'请修复登录问题',originalMessage:text})
   })
+  it('exposes the foreground gateway summary in threadContext body when quote differs without replacing originalMessage', async () => {
+    const h = fixture(), text = '再来'
+    const summary = '重新交办：TTJF 孩子端输入问题出方案'
+    const result = h.service().submit({operation:'new',request:{quote:'再来',summary}},h.origin('followup-short',text))
+    if (!('commandId' in result)) throw new Error('receipt missing')
+    const command = h.ledger.command(result.commandId)!.command
+    const context = await jarvisKind(h.ledger,identity).threadContext!.read({} as never,triggerFor(command),'root',undefined,identity)
+    expect(context.body).toMatchObject({request:'再来',originalMessage:text,summary})
+  })
   it('does not report acceptance when the backend is unavailable', () => {
     const h = fixture(); h.offline()
     expect(h.enqueue().status).toBe('unavailable')

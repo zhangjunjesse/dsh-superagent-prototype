@@ -99,3 +99,22 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
 })
+
+it('syncs the live orchestrator session model when saving a changed eval.model, but not on unchanged or executor saves', async () => {
+  h = await startRuntime()
+  const { settings, store, sessions, masterId } = h.runtime
+  const syncSpy = vi.spyOn(sessions, 'syncOrchestratorModel')
+  const masterSession = (h.agents.get(masterId)! as unknown as { session: { append: ReturnType<typeof vi.fn> } }).session
+  const nextEval = { provider: 'magpie', model: 'agy-tui/gemini-4-neon', reasoningEffort: 'high' }
+  const evalBlock = store.settings().eval
+
+  await settings.save('executor', { ...store.settings().executor, model }, store.blockRevision('executor'), 'panel')
+  expect(syncSpy).not.toHaveBeenCalled()
+
+  await settings.save('eval', { ...evalBlock, model: nextEval }, store.blockRevision('eval'), 'panel')
+  expect(syncSpy).toHaveBeenCalledTimes(1)
+  expect(masterSession.append).toHaveBeenCalledWith('model/selection', nextEval)
+
+  await settings.save('eval', { ...store.settings().eval, timeoutSeconds: 90 }, store.blockRevision('eval'), 'panel')
+  expect(syncSpy).toHaveBeenCalledTimes(1)
+})

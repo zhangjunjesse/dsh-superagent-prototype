@@ -3,6 +3,8 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { defaultModel, UserError } from './config.mjs';
+import { ensureContextTagsSetting, sameContextTagIds } from './context-tags.mjs';
+import { ensureProjectsMattersSetting } from './projects-matters.mjs';
 
 // Optional for older clients; new clients pin a submission to its conversation and attempt.
 export function assertChatSubmission(input, binding) {
@@ -17,7 +19,8 @@ export function assertChatSubmission(input, binding) {
 export function replaysChatTurn(turn, input) {
   if (!turn) return false;
   if ((!input.retry || input.text !== undefined) && (typeof input.text !== 'string' || input.text.trim() !== turn.user) ||
-    ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].some(key => (!input.retry || input[key] !== undefined) && input[key] !== turn[key])) throw new UserError('消息标识已属于其他内容，请重新读取对话', 409);
+    ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].some(key => (!input.retry || input[key] !== undefined) && input[key] !== turn[key]) ||
+    (!input.retry || input.contextTagIds !== undefined) && !sameContextTagIds(turn.contextTagIds, input.contextTagIds)) throw new UserError('消息标识已属于其他内容，请重新读取对话', 409);
   return !input.retry || Boolean(input.submissionId && (turn.submissionId === input.submissionId || turn.submissionIds?.includes(input.submissionId)));
 }
 
@@ -32,6 +35,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS session_switches (id TEXT PRIMARY KEY, phase TEXT NOT NULL, value TEXT NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS session_switch_pending ON session_switches((1)) WHERE phase != 'done';`);
     for (const [id, value] of [['basic', { assistantName: '贾维斯' }], ['model', { ...defaultModel, encryptedKey: '' }]]) this.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)').run(id, JSON.stringify(value));
+    ensureContextTagsSetting(this);
+    ensureProjectsMattersSetting(this);
     for (const turn of this.turns()) if (turn.status === 'streaming') this.updateTurn({ ...turn, status: 'interrupted', error: '服务已重启，此次回复未完成' });
   }
   setting(id) {

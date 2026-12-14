@@ -206,11 +206,26 @@ export class Sessions {
     }
     if ('error' in result) throw result.error
     const settings = this.host.store.settings()
-    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model)
+    await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model,
+      { syncExisting: role === 'orchestrator' })
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
+  }
+  /** Syncs the live orchestrator Session's model to the current `eval.model` setting when already loaded. */
+  async syncOrchestratorModel(): Promise<void> {
+    const model = this.host.store.settings().eval.model
+    if (!model || this.host.closing() || this.host.lifetime.aborted) return
+    if (this.host.native) {
+      if (!this.host.native.current(this.host.masterId) || this.host.executionHeld?.()) return
+      await this.host.native.ensure({ sessionId: this.host.masterId, cwd: this.host.masterDirectory ?? '',
+        title: 'dsh-superagent orchestrator', role: 'orchestrator', model })
+      return
+    }
+    const live = this.ctx.agents.get(this.host.masterId as SessionId)
+    if (!live) return
+    await initializeRoleModel(this.ctx, live, model, { syncExisting: true })
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {

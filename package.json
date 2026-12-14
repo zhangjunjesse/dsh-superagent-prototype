@@ -42,6 +42,8 @@
     "!jarvis/operation-logs/*.test.mjs",
     "jarvis/public",
     "jarvis/store.mjs",
+    "jarvis/context-tags.mjs",
+    "jarvis/projects-matters.mjs",
     "jarvis/config.mjs",
     "jarvis/vault.mjs",
     "scripts/rsi-package.mjs",

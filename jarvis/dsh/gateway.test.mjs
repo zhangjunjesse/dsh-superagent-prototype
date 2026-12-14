@@ -841,3 +841,36 @@ test('feedback text is deterministic and bounded without truncating the durable 
   assert.equal(JSON.stringify(events), before); assert.match(first, /query/);
   assert.throws(() => notificationText({ events: [...events, events[0]] }), /batch size/);
 });
+
+test('viewTurns attaches more than 20 verified artifacts only to the latest turn referencing that work', async t => {
+  const h = await notificationHarness(t);
+  const org = 'unit-dev', ticketId = 'ticket-1';
+  const artifacts = Array.from({ length: 25 }, (_, i) => {
+    const url = `/jarvis/api/system/${org}/artifacts/${ticketId}/file-${i + 1}.md`;
+    return { instanceId: org, ticketId, title: `交付项 ${i + 1}`, url, downloadUrl: `${url}?download=1` };
+  });
+  h.runtime.gateway.connectOrganization({
+    async gateway(_owner, input) {
+      if (input.operation === 'events') return { items: [], nextCursor: input.cursor, works: [], questionStates: [] };
+      if (input.operation === 'query') return { workRef: 'JW-root-task', status: 'waiting', artifacts };
+      return { status: 'queued', commandId: 'cmd-1', workRef: 'JW-root-task', receivedAt: '2026-12-13T00:00:00Z' };
+    },
+  }, join(h.directory, 'organization-gateway.sqlite'));
+  clearInterval(h.runtime.gateway.timer); h.runtime.gateway.timer = undefined;
+  const sub = await h.runtime.gateway.service().submit(
+    { operation: 'new', request: { quote: '开始任务', summary: '开始任务' } },
+    { conversationId: h.runtime.store.sessionBinding().conversationId, userMessageId: 't1', text: '开始任务', at: '2026-12-13T00:00:00Z', source: 'user' },
+  );
+  assert.equal(sub.workRef, 'JW-root-task');
+  await h.runtime.gateway.query({ operation: 'get', workRef: 'JW-root-task' });
+
+  const viewed = h.runtime.gateway.viewTurns([
+    { id: 't1', role: 'user', user: '开始任务', assistant: '已入队', status: 'complete', gatewayReceipts: [{ workRef: 'JW-root-task', commandId: 'cmd-1', status: 'queued' }] },
+    { id: 't2', role: 'user', user: '继续', assistant: '已追问', status: 'complete', workRefs: [{ workRef: 'JW-root-task' }] },
+    { id: 'notification:t3', role: 'assistant', source: 'gateway', assistant: '已完成并等待拍板', status: 'complete', workRefs: [{ workRef: 'JW-root-task', questionId: 'q1' }] },
+  ], new Map([['JW-root-task', 'q1']]));
+
+  assert.equal(viewed[0].artifacts, undefined);
+  assert.equal(viewed[1].artifacts, undefined);
+  assert.equal(viewed[2].artifacts.length, 25);
+});

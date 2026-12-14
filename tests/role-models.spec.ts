@@ -63,3 +63,38 @@ it('inherits the host when unset and fails unavailable routes before recording a
   await expect(initializeRoleModel(ctx, agent, { provider: 'unknown', model: 'x' })).rejects.toThrow('unknown provider')
   expect(agent.session.snapshotEvents().some(event => event.type === 'model/selection')).toBe(false)
 })
+
+it('syncs existing orchestrator sessions when syncExisting is true without duplicating matching selections', async () => {
+  const { ctx, agent, resolve, flush, request, record } = await fixture()
+  const stale = { provider: 'jarvis-provider', model: 'deepseek-flash', reasoningEffort: ReasoningEffortId('max') }
+  const next = { provider: 'magpie', model: 'agy-tui/gemini-4-neon', reasoningEffort: ReasoningEffortId('high') }
+  record(stale)
+  await initializeRoleModel(ctx, agent, next, { syncExisting: true })
+  expect(resolve).toHaveBeenCalledTimes(1)
+  expect((await ctx.systemPrompt.assemble()).variables).toMatchObject({ provider: next.provider, model: next.model })
+  expect(await request()).toEqual(next)
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
+  expect(flush).toHaveBeenCalledTimes(1)
+
+  // Calling again with the same effective model is an idempotent no-op.
+  await initializeRoleModel(ctx, agent, next, { syncExisting: true })
+  expect(resolve).toHaveBeenCalledTimes(2)
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
+
+  // A later manual selection or stale pending selection is also replaced when syncExisting is true.
+  const other = { provider: 'desktop:local-astra62', model: 'codex/gpt-6.2-astra', reasoningEffort: ReasoningEffortId('max') }
+  agent.session.append('model/selection', other)
+  await initializeRoleModel(ctx, agent, next, { syncExisting: true })
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection').at(-1)?.data).toEqual(next)
+})
+
+it('uses sessionController.agents.selectForNextRequest when available', async () => {
+  const { ctx, agent, flush } = await fixture()
+  const selectForNextRequest = vi.fn((target, selection) => { target.session.append('model/selection', selection) })
+  ctx.reflect.provide('sessionController', { agents: { selectForNextRequest } })
+  const next = { provider: 'magpie', model: 'agy-tui/gemini-4-neon', reasoningEffort: ReasoningEffortId('high') }
+  await initializeRoleModel(ctx, agent, next, { syncExisting: true })
+  expect(selectForNextRequest).toHaveBeenCalledExactlyOnceWith(agent, next)
+  expect(agent.session.snapshotEvents().filter(event => event.type === 'model/selection')).toHaveLength(1)
+  expect(flush).toHaveBeenCalledOnce()
+})

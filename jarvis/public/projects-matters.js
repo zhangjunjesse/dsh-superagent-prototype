@@ -1,0 +1,1612 @@
+(() => {
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MILESTONES = ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产'];
+  const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
+
+  const byId = id => document.getElementById(id);
+  const el = (tag, className, textValue) => {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (textValue !== undefined && textValue !== null) node.textContent = String(textValue);
+    return node;
+  };
+  const svgEl = (tag, attrs) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    }
+    return node;
+  };
+  function svgIcon(name, size = 14) {
+    const svg = svgEl('svg', {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.9',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    if (name === 'attention') {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('circle', { cx: 12, cy: 12, r: 3.5, fill: 'currentColor', stroke: 'none' }));
+    } else if (name === 'active') {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9, opacity: '0.28' }), svgEl('path', { d: 'M12 3a9 9 0 0 1 9 9' }), svgEl('circle', { cx: 12, cy: 12, r: 2.5, fill: 'currentColor', stroke: 'none' }));
+    } else if (name === 'paused') {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('line', { x1: 10, y1: 9, x2: 10, y2: 15 }), svgEl('line', { x1: 14, y1: 9, x2: 14, y2: 15 }));
+    } else if (name === 'done') {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('path', { d: 'M8.5 12.2l2.4 2.4 4.8-5' }));
+    } else if (name === 'cancelled') {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('line', { x1: 9, y1: 9, x2: 15, y2: 15 }));
+    } else if (name === 'pin') {
+      svg.append(svgEl('path', { d: 'M12 17v5' }), svgEl('path', { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' }));
+    } else if (name === 'chat') {
+      svg.append(svgEl('path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }));
+    } else if (name === 'edit') {
+      svg.append(svgEl('path', { d: 'M12 20h9' }), svgEl('path', { d: 'M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z' }));
+    } else if (name === 'more') {
+      svg.append(svgEl('circle', { cx: 5, cy: 12, r: 1.6, fill: 'currentColor', stroke: 'none' }), svgEl('circle', { cx: 12, cy: 12, r: 1.6, fill: 'currentColor', stroke: 'none' }), svgEl('circle', { cx: 19, cy: 12, r: 1.6, fill: 'currentColor', stroke: 'none' }));
+    } else if (name === 'plus') {
+      svg.append(svgEl('line', { x1: 12, y1: 5, x2: 12, y2: 19 }), svgEl('line', { x1: 5, y1: 12, x2: 19, y2: 12 }));
+    } else if (name === 'refresh') {
+      svg.append(svgEl('path', { d: 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' }), svgEl('path', { d: 'M3 3v5h5' }), svgEl('path', { d: 'M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16' }), svgEl('path', { d: 'M16 16h5v5' }));
+    } else if (name === 'chevron') {
+      svg.append(svgEl('polyline', { points: '9 18 15 12 9 6' }));
+    } else if (name === 'arrowUp') {
+      svg.append(svgEl('line', { x1: 12, y1: 19, x2: 12, y2: 5 }), svgEl('polyline', { points: '5 12 12 5 19 12' }));
+    } else {
+      svg.append(svgEl('circle', { cx: 12, cy: 12, r: 8 }));
+    }
+    return svg;
+  }
+
+  function formatClock(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return '';
+    const now = new Date();
+    const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+    const hh = String(date.getHours()).padStart(2, '0');
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    if (sameDay) return `${hh}:${mm}`;
+    return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  }
+
+  const state = {
+    revision: null,
+    projects: [],
+    matters: [],
+    organizations: [],
+    organizationsAvailable: false,
+    loaded: false,
+    loading: false,
+    error: '',
+    layer1: 'projects',
+    onlyAttention: false,
+    activeProjectTab: 'all',
+    showCreateProject: false,
+    showProjectSettings: false,
+    activeMatterId: null,
+    selectedOptionIdx: 0,
+    stageEditing: false,
+    stageInlineMode: null, // 'pause' | 'cancel' | 'closeEarly' | 'assign' | null
+    pausedExpanded: false,
+    endedExpanded: false,
+    openMenuScope: null, // { zone: 'row' | 'stage', matterId } | null
+    saving: false,
+    auditOpen: false,
+    editDraft: null, // { matterId, title, scope, acceptanceCriteria }
+    newProjDraft: null, // { name, defaultOrgId, guardrails }
+    editProjDraft: null, // { projectId, name, defaultOrgId, guardrails }
+    auditCache: new Map(), // matterId -> { loading, error, data }
+  };
+
+  let toastTimer = null;
+  let refreshTimer = null;
+  let loadPromise = null;
+  let refreshSeq = 0;
+
+  const sidebar = byId('context-sidebar');
+  const toggleBtn = byId('context-toggle');
+  const conversationEl = document.querySelector('section.conversation');
+  if (!sidebar || !conversationEl) return;
+
+  const toastNode = el('div', 'pm-toast');
+  toastNode.id = 'pm-toast';
+  toastNode.setAttribute('role', 'status');
+  toastNode.hidden = true;
+  conversationEl.append(toastNode);
+
+  const sheetOverlay = el('div', 'pm-sheet-overlay');
+  sheetOverlay.id = 'pm-sheet-overlay';
+  sheetOverlay.hidden = true;
+  sheetOverlay.addEventListener('click', event => {
+    if (event.target === sheetOverlay) closeSheet();
+  });
+  conversationEl.append(sheetOverlay);
+
+  let toggleBadge = toggleBtn?.querySelector('.pm-toggle-badge');
+  if (toggleBtn && !toggleBadge) {
+    toggleBadge = el('span', 'pm-toggle-badge');
+    toggleBadge.hidden = true;
+    toggleBtn.append(toggleBadge);
+  }
+
+  function showToast(message) {
+    if (!message) return;
+    toastNode.textContent = message;
+    toastNode.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastNode.hidden = true; }, 2600);
+  }
+
+  function getProject(projectId) {
+    return state.projects.find(p => p.id === projectId) || null;
+  }
+
+  function getMatter(matterId) {
+    return state.matters.find(m => m.id === matterId) || null;
+  }
+
+  function sortedMatters(list) {
+    return [...list].sort((a, b) => {
+      if (Boolean(b.pinned) !== Boolean(a.pinned)) return (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if ((b.priority || 0) !== (a.priority || 0)) return (b.priority || 0) - (a.priority || 0);
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+  }
+
+  function mattersForTab(tabKey) {
+    if (tabKey === 'all') return state.matters;
+    if (tabKey === 'unassigned') return state.matters.filter(m => !m.projectId);
+    return state.matters.filter(m => m.projectId === tabKey);
+  }
+
+  function countAttention(list) {
+    return list.filter(m => m.status === 'attention').length;
+  }
+
+  function findNextAttentionMatter(excludeId) {
+    const scopeList = sortedMatters(mattersForTab(state.activeProjectTab)).filter(m => m.status === 'attention' && m.id !== excludeId);
+    if (scopeList.length) return scopeList[0];
+    const globalList = sortedMatters(state.matters).filter(m => m.status === 'attention' && m.id !== excludeId);
+    return globalList[0] || null;
+  }
+
+  function applyServerSnapshot(data) {
+    if (!data || !Array.isArray(data.projects) || !Array.isArray(data.matters)) return;
+    state.revision = data.revision;
+    state.projects = data.projects;
+    state.matters = data.matters;
+    state.organizations = Array.isArray(data.organizations) ? data.organizations : [];
+    state.organizationsAvailable = Boolean(data.organizationsAvailable);
+    state.loaded = true;
+    state.error = '';
+
+    if (state.activeProjectTab !== 'all' && state.activeProjectTab !== 'unassigned' && !getProject(state.activeProjectTab)) {
+      state.activeProjectTab = 'all';
+      jarvis.contextTags?.setProjectContext?.(null);
+    }
+    if (state.activeProjectTab === 'unassigned' && !mattersForTab('unassigned').length) {
+      state.activeProjectTab = 'all';
+    }
+    if (state.activeMatterId && !getMatter(state.activeMatterId)) {
+      closeSheet({ silent: true });
+    }
+  }
+
+  function emitUpdated() {
+    document.dispatchEvent(new Event('jarvis:matters-updated'));
+  }
+
+  async function refresh({ force = false } = {}) {
+    if (!jarvis.state?.projectsMatters) return { ok: false };
+    if (loadPromise && !force) return loadPromise;
+    const seq = ++refreshSeq;
+    state.loading = true;
+    renderSidebar();
+    const promise = (async () => {
+      try {
+        const data = await jarvis.api('/api/projects-matters');
+        if (seq !== refreshSeq) return { ok: false, stale: true };
+        applyServerSnapshot(data);
+        renderAll();
+        emitUpdated();
+        return { ok: true, data };
+      } catch (error) {
+        if (seq !== refreshSeq) return { ok: false, stale: true };
+        state.error = error.message || '读取项目与事项失败';
+        renderSidebar();
+        return { ok: false, error: state.error };
+      } finally {
+        if (seq === refreshSeq) state.loading = false;
+        if (loadPromise === promise) loadPromise = null;
+      }
+    })();
+    loadPromise = promise;
+    return promise;
+  }
+
+  async function sendMutation(endpoint, payload) {
+    if (state.saving) return { ok: false };
+    if (!Number.isSafeInteger(state.revision)) {
+      await refresh({ force: true });
+      if (!Number.isSafeInteger(state.revision)) return { ok: false };
+    }
+    state.saving = true;
+    renderAll();
+    try {
+      const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
+      applyServerSnapshot(next);
+      emitUpdated();
+      return { ok: true, data: next };
+    } catch (error) {
+      const isCasConflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
+      if (isCasConflict) {
+        state.saving = false;
+        await refresh({ force: true });
+        showToast('状态已在别处更新，已同步最新版本，请再试一次');
+        return { ok: false, conflict: true, error };
+      }
+      showToast(error.message || '保存失败，请重试');
+      return { ok: false, error };
+    } finally {
+      state.saving = false;
+      renderAll();
+    }
+  }
+
+  async function loadAuditForMatter(matterId, { force = false } = {}) {
+    if (!matterId) return;
+    const cached = state.auditCache.get(matterId);
+    if (cached && !force && (cached.loading || cached.data || cached.error)) return;
+    state.auditCache.set(matterId, { loading: true, error: '', data: null });
+    renderSheet();
+    try {
+      const data = await jarvis.api(`/api/projects-matters/matters/${encodeURIComponent(matterId)}/audit`);
+      state.auditCache.set(matterId, { loading: false, error: '', data });
+    } catch (error) {
+      state.auditCache.set(matterId, { loading: false, error: error.message || '读取工单与文件明细失败', data: null });
+    }
+    if (state.activeMatterId === matterId) renderSheet();
+  }
+
+  function closeSheet({ silent = false } = {}) {
+    if (!state.activeMatterId) return;
+    state.activeMatterId = null;
+    state.stageEditing = false;
+    state.editDraft = null;
+    state.stageInlineMode = null;
+    state.openMenuScope = null;
+    state.auditOpen = false;
+    conversationEl.classList.remove('pm-in-matter');
+    sheetOverlay.hidden = true;
+    sheetOverlay.replaceChildren();
+    if (!silent) renderSidebar();
+  }
+
+  function openMatter(matterId, initialInlineMode = null) {
+    const m = getMatter(matterId);
+    if (!m) {
+      refresh({ force: true }).then(() => {
+        if (getMatter(matterId)) openMatter(matterId, initialInlineMode);
+      });
+      return;
+    }
+    state.activeMatterId = m.id;
+    state.stageEditing = false;
+    state.editDraft = null;
+    state.stageInlineMode = initialInlineMode;
+    state.openMenuScope = null;
+    state.auditOpen = false;
+    const recIdx = (m.options || []).findIndex(opt => opt.recommended);
+    state.selectedOptionIdx = recIdx >= 0 ? recIdx : 0;
+    conversationEl.classList.add('pm-in-matter');
+    renderAll();
+    const activeEl = document.activeElement;
+    if (!activeEl || !sheetOverlay.contains(activeEl)) {
+      byId('pm-sheet-back-btn')?.focus?.({ preventScroll: true });
+    }
+  }
+
+  function openInMainChatWithTag(matter, prefillText = '', { bindWork = false } = {}) {
+    if (!matter) return;
+    const proj = getProject(matter.projectId);
+    closeSheet({ silent: true });
+    jarvis.contextTags?.setMatterContext?.(matter, proj);
+    if (bindWork && matter.activeWorkRef && jarvis.selectWork) {
+      jarvis.selectWork({
+        workRef: matter.activeWorkRef,
+        ...(matter.activeQuestionId ? { questionId: matter.activeQuestionId } : {}),
+      });
+    }
+    const input = byId('input');
+    if (input) {
+      if (prefillText) {
+        input.value = prefillText;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      input.focus();
+      if (prefillText) input.setSelectionRange?.(prefillText.length, prefillText.length);
+    }
+    renderSidebar();
+  }
+
+  function selectProjectTab(tabKey) {
+    state.activeProjectTab = tabKey;
+    state.showProjectSettings = false;
+    state.editProjDraft = null;
+    state.openMenuScope = null;
+    const proj = tabKey === 'all' || tabKey === 'unassigned' ? null : getProject(tabKey);
+    jarvis.contextTags?.setProjectContext?.(proj);
+    renderSidebar();
+  }
+
+  async function submitMatterChatNotice(payload, baseToast) {
+    const chatRes = await jarvis.submitFromMatter?.(payload)?.catch?.(() => ({ submitted: false }));
+    if (chatRes?.submitted === false) {
+      showToast(`${baseToast}（主对话当前忙碌或未就绪，请稍后在对话中确认通知团队）`);
+      return;
+    }
+    showToast(baseToast);
+  }
+
+  async function confirmOptionOnMatter(m, idx) {
+    const options = m.options || [];
+    const opt = options[idx] || options[0];
+    const replyText = opt?.replyText || (opt ? `确认按方案「${opt.title}」推进` : '确认继续推进');
+    const res = await sendMutation('/api/projects-matters/matters', {
+      action: 'record_decision',
+      id: m.id,
+      ...(opt ? { optionId: opt.id } : { reason: replyText }),
+    });
+    if (!res.ok) return;
+    await submitMatterChatNotice({
+      matterId: m.id,
+      text: replyText,
+      workRef: m.activeWorkRef,
+      questionId: m.activeQuestionId,
+    }, `已拍板：${opt?.title || '继续推进'}`);
+  }
+
+  async function acceptDoneOnMatter(m) {
+    const milestone = m.targetMilestone || '当前阶段';
+    const res = await sendMutation('/api/projects-matters/matters', { action: 'accept_done', id: m.id });
+    if (!res.ok) return;
+    showToast(`已验收通过「${milestone}」，事项完成`);
+  }
+
+  async function acceptAdvanceOnMatter(m, nextMilestone) {
+    const res = await sendMutation('/api/projects-matters/matters', {
+      action: 'accept_advance',
+      id: m.id,
+      nextMilestone,
+    });
+    if (!res.ok) return;
+    const prev = m.targetMilestone || '当前阶段';
+    await submitMatterChatNotice({
+      matterId: m.id,
+      text: `已验收「${m.title}」的「${prev}」，请继续推进至「${nextMilestone}」。`,
+      workRef: m.activeWorkRef,
+    }, `已验收当前阶段，继续推进至「${nextMilestone}」`);
+  }
+
+  async function closeEarlyOnMatter(m) {
+    const refs = m.workRefs || [];
+    const res = await sendMutation('/api/projects-matters/matters', { action: 'close_early', id: m.id });
+    if (!res.ok) return;
+    state.stageInlineMode = null;
+    if (refs.length) {
+      await submitMatterChatNotice({
+        matterId: m.id,
+        text: `请停止事项「${m.title}」关联工单（${refs.join('、')}）的后续执行，我已提前结项。`,
+        workRef: m.activeWorkRef,
+      }, '已提前结项并请求停止关联工单');
+    } else {
+      showToast('已提前结项');
+    }
+  }
+
+  async function cancelOnMatter(m) {
+    const refs = m.workRefs || [];
+    const res = await sendMutation('/api/projects-matters/matters', { action: 'cancel', id: m.id });
+    if (!res.ok) return;
+    state.stageInlineMode = null;
+    if (refs.length) {
+      await submitMatterChatNotice({
+        matterId: m.id,
+        text: `请取消并停止事项「${m.title}」关联工单（${refs.join('、')}）的后续执行。`,
+        workRef: m.activeWorkRef,
+      }, '已取消该事项');
+    } else {
+      showToast('已取消该事项');
+    }
+  }
+
+  function buildMatterMenu(m, zone) {
+    const menu = el('div', 'pm-menu');
+    menu.setAttribute('role', 'menu');
+    menu.addEventListener('click', ev => ev.stopPropagation());
+
+    const addItem = (label, iconName, danger, onClick) => {
+      const btn = el('button', `pm-menu-item${danger ? ' danger' : ''}`);
+      btn.type = 'button';
+      btn.append(svgIcon(iconName, 13), el('span', '', label));
+      btn.addEventListener('click', () => {
+        state.openMenuScope = null;
+        onClick();
+      });
+      menu.append(btn);
+    };
+
+    if (zone === 'row') {
+      addItem('打开处理浮层', m.status === 'attention' ? 'attention' : 'active', false, () => openMatter(m.id));
+      addItem('在对话中聊', 'chat', false, () => openInMainChatWithTag(m));
+    } else {
+      addItem('修改标题与标准', 'edit', false, () => {
+        state.stageEditing = true;
+        state.editDraft = {
+          matterId: m.id,
+          title: m.title,
+          scope: m.scope || '',
+          acceptanceCriteria: m.acceptanceCriteria || '',
+        };
+        renderSheet();
+      });
+    }
+
+    if (m.status === 'attention' || m.status === 'active') {
+      addItem(m.pinned ? '取消置顶' : '置顶优先', 'pin', false, async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, pinned: !m.pinned });
+        if (res.ok) showToast(!m.pinned ? '已置顶' : '已取消置顶');
+      });
+      addItem('上移优先级', 'arrowUp', false, async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'promote', id: m.id });
+        if (res.ok) showToast('已上移优先级');
+      });
+    }
+
+    addItem(m.projectId ? '调整所属项目…' : '归入项目…', 'plus', false, () => {
+      if (state.activeMatterId === m.id) { state.stageInlineMode = 'assign'; renderSheet(); }
+      else openMatter(m.id, 'assign');
+    });
+
+    if (m.status === 'attention' || m.status === 'active') {
+      addItem('搁置…', 'paused', false, () => {
+        if (state.activeMatterId === m.id) { state.stageInlineMode = 'pause'; renderSheet(); }
+        else openMatter(m.id, 'pause');
+      });
+    } else if (m.status === 'paused') {
+      addItem('恢复推进', 'active', false, async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id });
+        if (res.ok) showToast('已恢复推进');
+      });
+    }
+
+    menu.append(el('div', 'pm-menu-divider'));
+    if (m.status !== 'done' && m.status !== 'cancelled') {
+      addItem('提前结项…', 'done', false, () => {
+        if (state.activeMatterId === m.id) { state.stageInlineMode = 'closeEarly'; renderSheet(); }
+        else openMatter(m.id, 'closeEarly');
+      });
+      addItem('取消事项…', 'cancelled', true, () => {
+        if (state.activeMatterId === m.id) { state.stageInlineMode = 'cancel'; renderSheet(); }
+        else openMatter(m.id, 'cancel');
+      });
+    } else {
+      addItem('重新打开', 'active', false, async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'reopen', id: m.id });
+        if (res.ok) showToast('已重新打开');
+      });
+    }
+
+    return menu;
+  }
+
+  function buildAuditDetailsNode(m) {
+    const drawer = document.createElement('details');
+    drawer.className = 'pm-audit-drawer';
+    drawer.open = state.auditOpen;
+
+    const sum = document.createElement('summary');
+    sum.className = 'pm-audit-summary';
+    sum.append(
+      el('span', '', '底层工单与交付文件'),
+      el('span', 'pm-audit-counts', `${m.ticketCount ?? (m.workRefs?.length || 0)} 工单 · ${m.fileCount ?? 0} 文件`),
+    );
+    drawer.append(sum);
+
+    const body = el('div', 'pm-audit-body');
+    const cached = state.auditCache.get(m.id);
+    if (!m.workRefs?.length) {
+      body.append(el('div', 'pm-audit-note', '当前事项尚未关联底层后台工单。'));
+    } else if (!cached || cached.loading) {
+      body.append(el('div', 'pm-audit-note', '正在读取工单快照与文件清单…'));
+    } else if (cached.error) {
+      const errWrap = el('div', 'pm-audit-note');
+      errWrap.append(document.createTextNode(cached.error + ' '));
+      const retryBtn = el('button', 'pm-text-btn', '重试读取');
+      retryBtn.type = 'button';
+      retryBtn.id = 'pm-audit-retry-btn';
+      retryBtn.addEventListener('click', () => loadAuditForMatter(m.id, { force: true }));
+      errWrap.append(retryBtn);
+      body.append(errWrap);
+    } else {
+      const tickets = cached.data?.tickets || [];
+      const files = cached.data?.files || [];
+      for (const tk of tickets) {
+        const row = el('div', 'pm-ticket-row');
+        const head = el('div', 'pm-ticket-head');
+        head.append(el('span', 'pm-ticket-id', `${tk.workRef}${tk.organizationName ? ` · ${tk.organizationName}` : ''}`));
+        if (tk.traceId) {
+          const logLink = el('a', 'pm-audit-link', '查看日志 →');
+          logLink.href = `#logs?trace=${encodeURIComponent(tk.traceId)}`;
+          head.append(logLink);
+        }
+        row.append(head);
+        if (tk.status || tk.summary) {
+          row.append(el('span', 'pm-audit-note', [tk.status, tk.summary].filter(Boolean).join(' · ')));
+        }
+        body.append(row);
+      }
+      if (files.length) {
+        for (const file of files) {
+          if (!file?.url || !VALID_ARTIFACT_URL.test(file.url)) continue;
+          const dlUrl = typeof file.downloadUrl === 'string' && file.downloadUrl === `${file.url}?download=1`
+            ? file.downloadUrl
+            : `${file.url}?download=1`;
+          const fRow = el('div', 'pm-file-row');
+          fRow.append(el('span', 'pm-file-title', file.title || '交付文件'));
+          const acts = el('span', 'pm-file-actions');
+          const openLink = el('a', 'pm-audit-link', '打开');
+          openLink.href = file.url;
+          openLink.target = '_blank';
+          openLink.rel = 'noopener noreferrer';
+          const dlLink = el('a', 'pm-audit-link', '下载');
+          dlLink.href = dlUrl;
+          dlLink.target = '_blank';
+          dlLink.rel = 'noopener noreferrer';
+          acts.append(openLink, dlLink);
+          fRow.append(acts);
+          body.append(fRow);
+        }
+      } else {
+        body.append(el('div', 'pm-audit-note', '暂无已登记交付文件。'));
+      }
+    }
+
+    drawer.addEventListener('toggle', () => {
+      if (drawer.open === state.auditOpen) return;
+      state.auditOpen = drawer.open;
+      if (drawer.open) loadAuditForMatter(m.id);
+    });
+    drawer.append(body);
+    return drawer;
+  }
+
+  function renderSheet() {
+    if (!sidebar?.isConnected) return;
+    const m = state.activeMatterId ? getMatter(state.activeMatterId) : null;
+    if (!m) {
+      sheetOverlay.hidden = true;
+      sheetOverlay.replaceChildren();
+      conversationEl.classList.remove('pm-in-matter');
+      return;
+    }
+
+    sheetOverlay.hidden = false;
+    conversationEl.classList.add('pm-in-matter');
+    sheetOverlay.replaceChildren();
+
+    const proj = getProject(m.projectId);
+    const nextAttn = findNextAttentionMatter(m.id);
+    const isMenuOpen = state.openMenuScope?.zone === 'stage' && state.openMenuScope.matterId === m.id;
+    const statusLabels = { attention: '需要我', active: '推进中', paused: '已搁置', done: '已完成', cancelled: '已取消' };
+
+    const sheet = el('div', 'pm-matter-sheet');
+    sheet.setAttribute('role', 'dialog');
+    sheet.setAttribute('aria-modal', 'true');
+    sheet.setAttribute('aria-label', m.title);
+    sheet.addEventListener('click', ev => {
+      if (state.openMenuScope && !ev.target.closest('.pm-menu') && !ev.target.closest('#pm-sheet-more-btn')) {
+        state.openMenuScope = null;
+        renderSheet();
+      }
+    });
+
+    // Header
+    const head = el('div', 'pm-sheet-head');
+    const hLeft = el('div', 'pm-sheet-head-left');
+    const backBtn = el('button', 'pm-back-btn');
+    backBtn.type = 'button';
+    backBtn.id = 'pm-sheet-back-btn';
+    backBtn.append(document.createTextNode('‹ 返回 '), el('span', 'pm-kbd', 'Esc'));
+    backBtn.addEventListener('click', () => closeSheet());
+
+    const titleEl = el('h3', 'pm-sheet-title', m.title);
+    const projBtn = el('button', 'pm-proj-chip-btn', `${proj ? proj.name : '未归类'} ▾`);
+    projBtn.type = 'button';
+    projBtn.id = 'pm-sheet-proj-btn';
+    projBtn.addEventListener('click', () => {
+      state.stageInlineMode = state.stageInlineMode === 'assign' ? null : 'assign';
+      renderSheet();
+    });
+
+    const chip = el('span', `pm-status-chip ${m.status}`);
+    chip.append(svgIcon(m.status, 11), el('span', '', statusLabels[m.status] || m.status));
+    hLeft.append(backBtn, titleEl, projBtn, chip);
+
+    const hRight = el('div', 'pm-sheet-head-right');
+    if (m.status === 'attention' || m.status === 'active') {
+      const pinBtn = el('button', `pm-tool-btn${m.pinned ? ' active' : ''}`);
+      pinBtn.type = 'button';
+      pinBtn.id = 'pm-sheet-pin-btn';
+      pinBtn.append(svgIcon('pin', 12), el('span', '', m.pinned ? '已置顶' : '置顶'));
+      pinBtn.addEventListener('click', async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, pinned: !m.pinned });
+        if (res.ok) showToast(!m.pinned ? '已置顶' : '已取消置顶');
+      });
+      hRight.append(pinBtn);
+    }
+
+    const editBtn = el('button', `pm-tool-btn${state.stageEditing ? ' active' : ''}`);
+    editBtn.type = 'button';
+    editBtn.id = 'pm-sheet-edit-btn';
+    editBtn.append(svgIcon('edit', 12), el('span', '', '修改'));
+    editBtn.addEventListener('click', () => {
+      state.stageEditing = !state.stageEditing;
+      state.editDraft = state.stageEditing
+        ? { matterId: m.id, title: m.title, scope: m.scope || '', acceptanceCriteria: m.acceptanceCriteria || '' }
+        : null;
+      renderSheet();
+    });
+    hRight.append(editBtn);
+
+    if (m.status === 'attention' || m.status === 'active') {
+      const pauseBtn = el('button', 'pm-tool-btn', '搁置');
+      pauseBtn.type = 'button';
+      pauseBtn.id = 'pm-sheet-pause-btn';
+      pauseBtn.addEventListener('click', () => {
+        state.stageInlineMode = state.stageInlineMode === 'pause' ? null : 'pause';
+        renderSheet();
+      });
+      hRight.append(pauseBtn);
+    } else if (m.status === 'paused') {
+      const resumeBtn = el('button', 'pm-btn-solid', '恢复推进');
+      resumeBtn.type = 'button';
+      resumeBtn.id = 'pm-sheet-resume-btn';
+      resumeBtn.disabled = state.saving;
+      resumeBtn.addEventListener('click', async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id });
+        if (res.ok) showToast('已恢复推进');
+      });
+      hRight.append(resumeBtn);
+    } else {
+      const reopenBtn = el('button', 'pm-tool-btn', '重新打开');
+      reopenBtn.type = 'button';
+      reopenBtn.id = 'pm-sheet-reopen-btn';
+      reopenBtn.disabled = state.saving;
+      reopenBtn.addEventListener('click', async () => {
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'reopen', id: m.id });
+        if (res.ok) showToast('已重新打开');
+      });
+      hRight.append(reopenBtn);
+    }
+
+    const moreBtn = el('button', 'pm-icon-btn');
+    moreBtn.type = 'button';
+    moreBtn.id = 'pm-sheet-more-btn';
+    moreBtn.title = '更多操作';
+    moreBtn.append(svgIcon('more', 14));
+    moreBtn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      state.openMenuScope = isMenuOpen ? null : { zone: 'stage', matterId: m.id };
+      renderSheet();
+    });
+    hRight.append(moreBtn);
+
+    if (nextAttn) {
+      const nextBtn = el('button', 'pm-next-attn-btn', '下一条待处理 →');
+      nextBtn.type = 'button';
+      nextBtn.id = 'pm-sheet-next-btn';
+      nextBtn.title = `下一条：${nextAttn.title}`;
+      nextBtn.addEventListener('click', () => openMatter(nextAttn.id));
+      hRight.append(nextBtn);
+    }
+    if (isMenuOpen) hRight.append(buildMatterMenu(m, 'stage'));
+
+    head.append(hLeft, hRight);
+    sheet.append(head);
+
+    // Inline Edit Strip
+    if (state.stageEditing) {
+      if (!state.editDraft || state.editDraft.matterId !== m.id) {
+        state.editDraft = { matterId: m.id, title: m.title, scope: m.scope || '', acceptanceCriteria: m.acceptanceCriteria || '' };
+      }
+      const draft = state.editDraft;
+      const editStrip = el('div', 'pm-edit-strip');
+      const grid = el('div', 'pm-edit-grid');
+
+      const eTitle = document.createElement('input');
+      eTitle.id = 'pm-edit-title';
+      eTitle.className = 'pm-input';
+      eTitle.value = draft.title;
+      eTitle.placeholder = '事项标题';
+      eTitle.addEventListener('input', () => { draft.title = eTitle.value; });
+
+      const eCrit = document.createElement('input');
+      eCrit.id = 'pm-edit-criteria';
+      eCrit.className = 'pm-input';
+      eCrit.value = draft.acceptanceCriteria;
+      eCrit.placeholder = '验收标准（例如：提交待审 PR，不合并 main）';
+      eCrit.addEventListener('input', () => { draft.acceptanceCriteria = eCrit.value; });
+
+      const eScope = document.createElement('input');
+      eScope.id = 'pm-edit-scope';
+      eScope.className = 'pm-input full';
+      eScope.value = draft.scope;
+      eScope.placeholder = '目标与边界说明';
+      eScope.addEventListener('input', () => { draft.scope = eScope.value; });
+
+      grid.append(eTitle, eCrit, eScope);
+      editStrip.append(grid);
+
+      const eActs = el('div', 'pm-form-actions');
+      const cancelEditBtn = el('button', 'pm-btn-ghost', '取消');
+      cancelEditBtn.type = 'button';
+      cancelEditBtn.addEventListener('click', () => { state.stageEditing = false; state.editDraft = null; renderSheet(); });
+
+      const saveEditBtn = el('button', 'pm-btn-solid', '保存修改');
+      saveEditBtn.type = 'button';
+      saveEditBtn.id = 'pm-save-edit-btn';
+      saveEditBtn.disabled = state.saving;
+      saveEditBtn.addEventListener('click', async () => {
+        const nt = eTitle.value.trim();
+        if (!nt) { showToast('事项标题不能为空'); eTitle.focus(); return; }
+        const res = await sendMutation('/api/projects-matters/matters', {
+          action: 'update',
+          id: m.id,
+          title: nt,
+          scope: eScope.value.trim(),
+          acceptanceCriteria: eCrit.value.trim(),
+        });
+        if (res.ok) {
+          state.stageEditing = false;
+          state.editDraft = null;
+          showToast('已保存修改');
+          renderAll();
+        }
+      });
+      eActs.append(cancelEditBtn, saveEditBtn);
+      editStrip.append(eActs);
+      sheet.append(editStrip);
+    }
+
+    // Inline Confirm Strip
+    if (state.stageInlineMode) {
+      const strip = el('div', `pm-inline-strip${state.stageInlineMode === 'cancel' ? ' danger' : ''}`);
+      const inner = el('div', 'pm-inline-inner');
+      const btns = el('div', 'pm-inline-btns');
+
+      if (state.stageInlineMode === 'assign') {
+        inner.append(el('span', 'pm-inline-label', '归入项目：'));
+        for (const p of state.projects) {
+          const pBtn = el('button', p.id === m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', p.name);
+          pBtn.type = 'button';
+          pBtn.disabled = state.saving;
+          pBtn.addEventListener('click', async () => {
+            const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, projectId: p.id });
+            if (res.ok) {
+              state.stageInlineMode = null;
+              showToast(`已归入「${p.name}」`);
+            }
+          });
+          btns.append(pBtn);
+        }
+        const unBtn = el('button', !m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', '未归类');
+        unBtn.type = 'button';
+        unBtn.disabled = state.saving;
+        unBtn.addEventListener('click', async () => {
+          const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, projectId: null });
+          if (res.ok) {
+            state.stageInlineMode = null;
+            showToast('已移入「未归类」');
+          }
+        });
+        btns.append(unBtn);
+      } else if (state.stageInlineMode === 'pause') {
+        inner.append(el('span', 'pm-inline-label', '暂缓推进该事项（可随时恢复）：'));
+        const okPause = el('button', 'pm-btn-solid', '确认搁置');
+        okPause.type = 'button';
+        okPause.id = 'pm-confirm-pause-btn';
+        okPause.disabled = state.saving;
+        okPause.addEventListener('click', async () => {
+          const res = await sendMutation('/api/projects-matters/matters', { action: 'pause', id: m.id });
+          if (res.ok) {
+            state.stageInlineMode = null;
+            showToast('已搁置该事项');
+          }
+        });
+        btns.append(okPause);
+      } else if (state.stageInlineMode === 'closeEarly') {
+        const ticketCount = m.ticketCount ?? (m.workRefs?.length || 0);
+        inner.append(el('span', 'pm-inline-label', ticketCount > 0
+          ? `当前仍有 ${ticketCount} 张关联工单推进中，提前结项将请求停止后续执行并保留已有成果，确定结项？`
+          : '确认该事项已自行办完并提前结项？'));
+        const okEarly = el('button', 'pm-btn-solid', ticketCount > 0 ? '停止工单并提前结项' : '确认结项');
+        okEarly.type = 'button';
+        okEarly.id = 'pm-confirm-close-early-btn';
+        okEarly.disabled = state.saving;
+        okEarly.addEventListener('click', () => closeEarlyOnMatter(m));
+        btns.append(okEarly);
+      } else if (state.stageInlineMode === 'cancel') {
+        inner.append(el('span', 'pm-inline-label', '确定取消该事项吗？后续执行将停止并转入已结束。'));
+        const okCancel = el('button', 'pm-btn-solid danger', '确认取消');
+        okCancel.type = 'button';
+        okCancel.id = 'pm-confirm-cancel-btn';
+        okCancel.disabled = state.saving;
+        okCancel.addEventListener('click', () => cancelOnMatter(m));
+        btns.append(okCancel);
+      }
+
+      const closeStrip = el('button', 'pm-btn-ghost', '关闭');
+      closeStrip.type = 'button';
+      closeStrip.addEventListener('click', () => { state.stageInlineMode = null; renderSheet(); });
+      btns.append(closeStrip);
+      inner.append(btns);
+      strip.append(inner);
+      sheet.append(strip);
+    }
+
+    // Two-column Body
+    const body = el('div', 'pm-sheet-body');
+    const actionCol = el('div', 'pm-sheet-action-col');
+
+    if (m.status === 'attention' && m.actionType === 'accept') {
+      const hero = el('div', 'pm-accept-hero');
+      const aLabel = el('div', 'pm-accept-label');
+      aLabel.append(svgIcon('done', 14), el('span', '', `已达「${m.targetMilestone || '当前阶段'}」· 待你验收`));
+      hero.append(aLabel);
+      if (m.needAction) hero.append(el('p', 'pm-decision-prompt', m.needAction));
+
+      const checks = m.acceptanceChecks?.length ? m.acceptanceChecks : ['阶段成果已完成整理，请核对是否达标'];
+      const ul = el('ul', 'pm-accept-checks');
+      for (const item of checks) {
+        const li = el('li', 'pm-accept-check-item');
+        li.append(el('span', 'pm-accept-check-icon', '✓'), el('span', '', item));
+        ul.append(li);
+      }
+      hero.append(ul);
+
+      const foot = el('div', 'pm-action-footer');
+      const doneBtn = el('button', 'pm-btn-solid emerald', '验收通过，事项完成');
+      doneBtn.type = 'button';
+      doneBtn.id = 'pm-accept-done-btn';
+      doneBtn.disabled = state.saving;
+      doneBtn.addEventListener('click', () => acceptDoneOnMatter(m));
+      foot.append(doneBtn);
+
+      const curIdx = MILESTONES.indexOf(m.targetMilestone || '方案设计');
+      const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
+      if (nextMs) {
+        const nextBtn = el('button', 'pm-btn-ghost primary-tint', `满意，推到「${nextMs}」`);
+        nextBtn.type = 'button';
+        nextBtn.id = 'pm-accept-next-btn';
+        nextBtn.disabled = state.saving;
+        nextBtn.addEventListener('click', () => acceptAdvanceOnMatter(m, nextMs));
+        foot.append(nextBtn);
+      }
+
+      const rejectBtn = el('button', 'pm-btn-ghost', '打回修改');
+      rejectBtn.type = 'button';
+      rejectBtn.id = 'pm-reject-btn';
+      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '打回修改：'));
+      foot.append(rejectBtn);
+
+      hero.append(foot);
+      actionCol.append(hero);
+    } else if (m.status === 'attention') {
+      const options = m.options || [];
+      const hRow = el('div', 'pm-hero-head-row');
+      const dLabel = el('div', 'pm-decision-label');
+      dLabel.append(svgIcon('attention', 14), el('span', '', m.actionType === 'clarify' ? '需要你澄清或回复' : '需要你拍板定夺'));
+      hRow.append(dLabel);
+      if (options.length > 0) hRow.append(el('span', 'pm-kbd-guide', '快捷键 1/2/3 选 · ⌘↵ 确认'));
+      actionCol.append(hRow);
+
+      if (m.needAction) actionCol.append(el('p', 'pm-decision-prompt', m.needAction));
+
+      if (options.length > 0) {
+        const list = el('div', 'pm-options-list');
+        options.forEach((opt, idx) => {
+          const selected = state.selectedOptionIdx === idx;
+          const row = el('div', `pm-option-row${selected ? ' is-selected' : ''}`);
+          row.setAttribute('data-option-idx', String(idx));
+          row.addEventListener('click', () => {
+            state.selectedOptionIdx = idx;
+            renderSheet();
+          });
+
+          const left = el('div', 'pm-opt-left');
+          left.append(el('span', 'pm-opt-num', String(idx + 1)));
+          const txt = el('div', 'pm-opt-text');
+          const tLine = el('div', 'pm-opt-title', opt.title);
+          if (opt.recommended) tLine.append(el('span', 'pm-rec-badge', '推荐'));
+          txt.append(tLine);
+          if (opt.desc) txt.append(el('div', 'pm-opt-desc', opt.desc));
+          left.append(txt);
+
+          const quickBtn = el('button', 'pm-opt-confirm-btn', '选用并推进');
+          quickBtn.type = 'button';
+          quickBtn.disabled = state.saving;
+          quickBtn.setAttribute('data-quick-confirm-idx', String(idx));
+          quickBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            confirmOptionOnMatter(m, idx);
+          });
+
+          row.append(left, quickBtn);
+          list.append(row);
+        });
+        actionCol.append(list);
+
+        const foot = el('div', 'pm-action-footer');
+        const discussBtn = el('button', 'pm-btn-ghost', '在对话中聊');
+        discussBtn.type = 'button';
+        discussBtn.id = 'pm-discuss-btn';
+        discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
+        foot.append(discussBtn);
+
+        if (m.involvement === 'auto') {
+          const recIdx = Math.max(0, options.findIndex(opt => opt.recommended));
+          const autoBtn = el('button', 'pm-btn-ghost primary-tint', '按推荐放行');
+          autoBtn.type = 'button';
+          autoBtn.id = 'pm-auto-resolve-btn';
+          autoBtn.disabled = state.saving;
+          autoBtn.addEventListener('click', () => confirmOptionOnMatter(m, recIdx));
+          foot.append(autoBtn);
+        }
+        actionCol.append(foot);
+      } else {
+        const foot = el('div', 'pm-action-footer');
+        const replyBtn = el('button', 'pm-btn-solid', '去主对话回复 →');
+        replyBtn.type = 'button';
+        replyBtn.id = 'pm-reply-in-chat-btn';
+        replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
+        foot.append(replyBtn);
+
+        const resolvedBtn = el('button', 'pm-btn-ghost', '转入推进中');
+        resolvedBtn.type = 'button';
+        resolvedBtn.id = 'pm-mark-resolved-btn';
+        resolvedBtn.disabled = state.saving;
+        resolvedBtn.addEventListener('click', () => confirmOptionOnMatter(m, 0));
+        foot.append(resolvedBtn);
+        actionCol.append(foot);
+      }
+    } else {
+      const hero = el('div', 'pm-status-hero');
+      const heroTitle = m.status === 'active'
+        ? '团队正在推进中，有关键进展或结论时会同步给你'
+        : m.status === 'paused'
+          ? '该事项已暂搁置'
+          : m.status === 'done'
+            ? '该事项已完成并归档'
+            : '该事项已取消';
+      hero.append(el('div', 'pm-status-hero-title', heroTitle));
+      if (m.shortSub) hero.append(el('p', 'pm-status-hero-sub', m.shortSub));
+      const foot = el('div', 'pm-action-footer');
+      const discussBtn = el('button', 'pm-btn-ghost', '在对话中聊');
+      discussBtn.type = 'button';
+      discussBtn.id = 'pm-discuss-btn';
+      discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
+      foot.append(discussBtn);
+      hero.append(foot);
+      actionCol.append(hero);
+    }
+
+    // Right Column: Single-Source Metadata & Collapsed Audit
+    const metaCol = el('div', 'pm-sheet-meta-col');
+
+    const msBlock = el('div', 'pm-meta-block');
+    msBlock.append(el('div', 'pm-meta-label', '做到哪一步'));
+    const msTrack = el('div', 'pm-milestones-track');
+    const targetIdx = MILESTONES.indexOf(m.targetMilestone || '');
+    MILESTONES.forEach((step, idx) => {
+      if (idx > 0) msTrack.append(el('span', 'pm-ms-sep', '→'));
+      const isTarget = step === m.targetMilestone;
+      const isPassed = targetIdx > idx;
+      const pill = el('button', `pm-ms-pill${isTarget ? ' is-target' : ''}${isPassed ? ' is-passed' : ''}`, step);
+      pill.type = 'button';
+      pill.setAttribute('data-milestone', step);
+      pill.disabled = state.saving;
+      pill.addEventListener('click', async () => {
+        if (step === m.targetMilestone) return;
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step });
+        if (res.ok) showToast(`目标阶段已调至「${step}」`);
+      });
+      msTrack.append(pill);
+    });
+    msBlock.append(msTrack);
+    metaCol.append(msBlock);
+
+    const invBlock = el('div', 'pm-meta-block');
+    const invRow = el('div', 'pm-meta-label-row');
+    invRow.append(el('span', 'pm-meta-label', '介入程度'));
+    const invSeg = el('div', 'pm-seg-toggle');
+    for (const [key, label] of [['deep', '重点'], ['auto', '托管']]) {
+      const btn = el('button', `pm-seg-btn${m.involvement === key ? ' active' : ''}`, label);
+      btn.type = 'button';
+      btn.setAttribute('data-involvement', key);
+      btn.setAttribute('aria-pressed', String(m.involvement === key));
+      btn.disabled = state.saving;
+      btn.addEventListener('click', async () => {
+        if (m.involvement === key) return;
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, involvement: key });
+        if (res.ok) showToast(key === 'auto' ? '已切到「托管少打扰」（安全护栏保持锁定）' : '已切回「重点参与」');
+      });
+      invSeg.append(btn);
+    }
+    invRow.append(invSeg);
+    invBlock.append(invRow);
+    metaCol.append(invBlock);
+
+    const critBlock = el('div', 'pm-meta-block');
+    critBlock.append(el('div', 'pm-meta-label', '验收标准'));
+    critBlock.append(el('div', 'pm-contract-value', m.acceptanceCriteria || '未指定固定验收标准，按目标推进并确认'));
+    metaCol.append(critBlock);
+
+    if (m.scope || proj?.guardrails) {
+      const scopeBlock = el('div', 'pm-meta-block');
+      scopeBlock.append(el('div', 'pm-meta-label', '目标与边界'));
+      if (m.scope) scopeBlock.append(el('div', 'pm-scope-text', m.scope));
+      if (proj?.defaultOrgId || proj?.guardrails) {
+        const orgNote = proj.defaultOrgId ? `默认归口：${proj.defaultOrgId}` : '';
+        scopeBlock.append(el('div', 'pm-audit-note', [orgNote, proj.guardrails].filter(Boolean).join(' · ')));
+      }
+      metaCol.append(scopeBlock);
+    }
+
+    const tlBlock = el('div', 'pm-meta-block');
+    tlBlock.append(el('div', 'pm-meta-label', '进展时间线'));
+    const tlList = el('div', 'pm-timeline');
+    for (const item of (m.timeline || []).slice(0, 8)) {
+      const row = el('div', 'pm-tl-row');
+      row.append(
+        el('span', `pm-tl-dot${item.wait ? ' wait' : m.status === 'active' ? ' active' : ''}`),
+        el('span', 'pm-tl-time', formatClock(item.at)),
+        el('span', '', item.text),
+      );
+      tlList.append(row);
+    }
+    if (!m.timeline?.length) tlList.append(el('div', 'pm-audit-note', '暂无时间线记录'));
+    tlBlock.append(tlList);
+    metaCol.append(tlBlock);
+
+    metaCol.append(buildAuditDetailsNode(m));
+
+    body.append(actionCol, metaCol);
+    sheet.append(body);
+    sheetOverlay.append(sheet);
+  }
+
+  function buildMatterRow(m, showProjTag) {
+    const isSelected = state.activeMatterId === m.id;
+    const isMenuOpen = state.openMenuScope?.zone === 'row' && state.openMenuScope.matterId === m.id;
+    const row = el('div', `pm-matter-row status-${m.status}${isSelected ? ' selected' : ''}${isMenuOpen ? ' menu-open' : ''}`);
+    row.setAttribute('data-matter-id', m.id);
+    row.addEventListener('click', () => openMatter(m.id));
+
+    const iconWrap = el('div', `pm-row-icon tone-${m.status}`);
+    iconWrap.append(svgIcon(m.status, 14));
+
+    const main = el('div', 'pm-row-main');
+    const top = el('div', 'pm-row-top');
+    top.append(el('span', 'pm-row-title', m.title));
+    if (showProjTag) {
+      const proj = getProject(m.projectId);
+      if (proj) top.append(el('span', 'pm-mini-badge', proj.name));
+    }
+    if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
+    main.append(top);
+    if (m.shortSub) main.append(el('div', 'pm-row-sub', m.shortSub));
+
+    const right = el('div', 'pm-row-right');
+    if (m.status === 'attention') {
+      const ctaText = m.actionType === 'accept' ? '验收 ›' : m.actionType === 'clarify' ? '澄清 ›' : '拍板 ›';
+      right.append(el('span', 'pm-row-cta', ctaText));
+    } else if (m.updatedAt) {
+      right.append(el('span', 'pm-row-time', formatClock(m.updatedAt)));
+    }
+
+    const moreBtn = el('button', 'pm-row-more-btn');
+    moreBtn.type = 'button';
+    moreBtn.setAttribute('aria-label', '更多操作');
+    moreBtn.append(svgIcon('more', 13));
+    moreBtn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      state.openMenuScope = isMenuOpen ? null : { zone: 'row', matterId: m.id };
+      renderSidebar();
+    });
+    right.append(moreBtn);
+
+    row.append(iconWrap, main, right);
+    if (isMenuOpen) row.append(buildMatterMenu(m, 'row'));
+    return row;
+  }
+
+  function renderTopbarBadge() {
+    if (!toggleBadge) return;
+    const n = countAttention(state.matters);
+    toggleBadge.hidden = n <= 0;
+    if (n > 0) toggleBadge.textContent = String(n);
+  }
+
+  function renderSidebar() {
+    if (!sidebar?.isConnected) return;
+    renderTopbarBadge();
+    if (!jarvis.state?.projectsMatters) return;
+
+    const root = el('div', 'pm-sidebar-root');
+    root.addEventListener('click', ev => {
+      if (state.openMenuScope?.zone === 'row' && !ev.target.closest('.pm-menu') && !ev.target.closest('.pm-row-more-btn')) {
+        state.openMenuScope = null;
+        renderSidebar();
+      }
+    });
+
+    // Layer 1 Bar
+    const l1 = el('div', 'pm-layer1');
+    const l1Tabs = el('div', 'pm-layer1-tabs');
+    for (const [key, label] of [['projects', '项目'], ['ops', '运营']]) {
+      const btn = el('button', `pm-layer1-btn${state.layer1 === key ? ' active' : ''}`, label);
+      btn.type = 'button';
+      btn.id = `pm-tab-${key}`;
+      btn.addEventListener('click', () => {
+        state.layer1 = key;
+        state.openMenuScope = null;
+        renderSidebar();
+      });
+      l1Tabs.append(btn);
+    }
+
+    const l1Acts = el('div', 'pm-layer1-actions');
+    const attnTotal = countAttention(state.matters);
+    if (state.layer1 === 'projects') {
+      const onlyBtn = el('button', `pm-only-attn-btn${state.onlyAttention ? ' active' : ''}`);
+      onlyBtn.type = 'button';
+      onlyBtn.id = 'pm-only-attention-btn';
+      if (attnTotal > 0) onlyBtn.append(el('span', 'pm-attn-dot'));
+      onlyBtn.append(el('span', '', state.onlyAttention ? '只看需要我 ✓' : (attnTotal > 0 ? `待我处理 ${attnTotal}` : '待我处理')));
+      onlyBtn.addEventListener('click', () => {
+        state.onlyAttention = !state.onlyAttention;
+        renderSidebar();
+      });
+      l1Acts.append(onlyBtn);
+    }
+
+    const refBtn = el('button', 'pm-icon-btn');
+    refBtn.type = 'button';
+    refBtn.id = 'pm-refresh-btn';
+    refBtn.title = '刷新项目与事项';
+    refBtn.setAttribute('aria-label', '刷新项目与事项');
+    refBtn.append(svgIcon('refresh', 13));
+    refBtn.addEventListener('click', () => refresh({ force: true }));
+
+    const closeBtn = el('button', 'pm-icon-btn');
+    closeBtn.type = 'button';
+    closeBtn.id = 'context-close';
+    closeBtn.setAttribute('aria-label', '收起项目与事项');
+    closeBtn.textContent = '×';
+    closeBtn.style.fontSize = '19px';
+    closeBtn.addEventListener('click', () => window.jarvisLayout?.setOverview?.(false));
+
+    l1Acts.append(refBtn, closeBtn);
+    l1.append(l1Tabs, l1Acts);
+    root.append(l1);
+
+    if (state.layer1 === 'ops') {
+      const scroller = el('div', 'pm-side-scroll');
+      const box = el('div', 'pm-empty-box');
+      box.append(el('div', 'pm-empty-title', '运营板块暂未开放'));
+      box.append(el('div', 'pm-empty-desc', '先集中管好各个「项目」下的事项进度与关键决策；运营视角后续按真实场景再接。'));
+      scroller.append(box);
+      root.append(scroller);
+      sidebar.replaceChildren(root);
+      sidebar.setAttribute('aria-label', '项目与事项');
+      return;
+    }
+
+    // Layer 2: Project Tabs
+    const tabsBar = el('div', 'pm-project-tabs-bar');
+    const tabsScroll = el('div', 'pm-project-tabs-scroll');
+    const unassignedCount = mattersForTab('unassigned').length;
+    const tabItems = [
+      { key: 'all', name: '全部', attn: countAttention(state.matters) },
+      ...state.projects.map(p => ({ key: p.id, name: p.name, attn: countAttention(mattersForTab(p.id)) })),
+      ...((unassignedCount > 0 || state.activeProjectTab === 'unassigned') ? [{ key: 'unassigned', name: '未归类', attn: countAttention(mattersForTab('unassigned')) }] : []),
+    ];
+    for (const tab of tabItems) {
+      const tBtn = el('button', `pm-proj-tab${state.activeProjectTab === tab.key ? ' active' : ''}`);
+      tBtn.type = 'button';
+      tBtn.setAttribute('data-project-tab', tab.key);
+      tBtn.append(el('span', '', tab.name));
+      if (tab.attn > 0) tBtn.append(el('span', 'pm-tab-badge has-attention', String(tab.attn)));
+      tBtn.addEventListener('click', () => selectProjectTab(tab.key));
+      tabsScroll.append(tBtn);
+    }
+
+    const addBtn = el('button', `pm-proj-add-btn${state.showCreateProject ? ' active' : ''}`);
+    addBtn.type = 'button';
+    addBtn.id = 'pm-add-project-btn';
+    addBtn.title = '新建项目';
+    addBtn.setAttribute('aria-label', '新建项目');
+    addBtn.append(svgIcon('plus', 13));
+    addBtn.addEventListener('click', () => {
+      state.showCreateProject = !state.showCreateProject;
+      state.showProjectSettings = false;
+      state.editProjDraft = null;
+      state.newProjDraft = state.showCreateProject ? { name: '', defaultOrgId: '', guardrails: '' } : null;
+      renderSidebar();
+    });
+    tabsBar.append(tabsScroll, addBtn);
+    root.append(tabsBar);
+
+    // Inline Create Project Drawer
+    if (state.showCreateProject) {
+      if (!state.newProjDraft) state.newProjDraft = { name: '', defaultOrgId: '', guardrails: '' };
+      const npDraft = state.newProjDraft;
+      const form = el('form', 'pm-inline-drawer');
+      form.id = 'pm-create-project-form';
+      form.append(el('span', 'pm-form-label', '新建项目'));
+
+      const nameInput = document.createElement('input');
+      nameInput.id = 'pm-new-proj-name';
+      nameInput.className = 'pm-input';
+      nameInput.placeholder = '项目名称（如：TTJF、SuperJarvis）';
+      nameInput.maxLength = 32;
+      nameInput.value = npDraft.name;
+      nameInput.addEventListener('input', () => { npDraft.name = nameInput.value; });
+
+      const orgSelect = document.createElement('select');
+      orgSelect.id = 'pm-new-proj-org';
+      orgSelect.className = 'pm-select';
+      orgSelect.append(el('option', '', '不固定默认归口部门'));
+      orgSelect.firstChild.value = '';
+      for (const org of state.organizations) {
+        const opt = el('option', '', org.name);
+        opt.value = org.id;
+        orgSelect.append(opt);
+      }
+      orgSelect.value = npDraft.defaultOrgId;
+      orgSelect.addEventListener('change', () => { npDraft.defaultOrgId = orgSelect.value; });
+
+      const guardInput = document.createElement('textarea');
+      guardInput.id = 'pm-new-proj-guard';
+      guardInput.className = 'pm-textarea';
+      guardInput.placeholder = '长期约束与护栏（可选，如：不合并 main、不发布）';
+      guardInput.value = npDraft.guardrails;
+      guardInput.addEventListener('input', () => { npDraft.guardrails = guardInput.value; });
+
+      const acts = el('div', 'pm-form-actions');
+      const cancelBtn = el('button', 'pm-btn-ghost', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.addEventListener('click', () => { state.showCreateProject = false; state.newProjDraft = null; renderSidebar(); });
+      const submitBtn = el('button', 'pm-btn-solid', '创建项目');
+      submitBtn.type = 'submit';
+      submitBtn.id = 'pm-submit-new-proj-btn';
+      submitBtn.disabled = state.saving;
+      acts.append(cancelBtn, submitBtn);
+
+      form.append(nameInput, orgSelect, guardInput, acts);
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const name = nameInput.value.trim();
+        if (!name) { showToast('项目名称不能为空'); nameInput.focus(); return; }
+        const res = await sendMutation('/api/projects-matters/projects', {
+          action: 'create',
+          name,
+          defaultOrgId: orgSelect.value || null,
+          guardrails: guardInput.value.trim(),
+        });
+        if (res.ok) {
+          const created = res.data?.projects?.find(p => p.name === name);
+          state.showCreateProject = false;
+          state.newProjDraft = null;
+          if (created) selectProjectTab(created.id);
+          showToast(`已创建项目「${name}」`);
+        }
+      });
+      root.append(form);
+    }
+
+    // Active Project Meta Strip + Settings Drawer
+    const activeProj = getProject(state.activeProjectTab);
+    if (activeProj) {
+      const strip = el('div', 'pm-proj-strip');
+      const orgObj = activeProj.defaultOrgId ? state.organizations.find(o => o.id === activeProj.defaultOrgId) : null;
+      const summary = [
+        orgObj ? `归口：${orgObj.name}` : (activeProj.defaultOrgId ? `归口：${activeProj.defaultOrgId}` : ''),
+        activeProj.guardrails || '',
+      ].filter(Boolean).join(' · ') || '点击设置可配置默认部门与长期护栏';
+      strip.append(el('span', 'pm-proj-strip-meta', summary));
+      const setBtn = el('button', 'pm-text-btn', state.showProjectSettings ? '收起设置' : '设置');
+      setBtn.type = 'button';
+      setBtn.id = 'pm-proj-settings-btn';
+      setBtn.addEventListener('click', () => {
+        state.showProjectSettings = !state.showProjectSettings;
+        state.showCreateProject = false;
+        state.newProjDraft = null;
+        state.editProjDraft = state.showProjectSettings
+          ? { projectId: activeProj.id, name: activeProj.name, defaultOrgId: activeProj.defaultOrgId || '', guardrails: activeProj.guardrails || '' }
+          : null;
+        renderSidebar();
+      });
+      strip.append(setBtn);
+      root.append(strip);
+
+      if (state.showProjectSettings) {
+        if (!state.editProjDraft || state.editProjDraft.projectId !== activeProj.id) {
+          state.editProjDraft = { projectId: activeProj.id, name: activeProj.name, defaultOrgId: activeProj.defaultOrgId || '', guardrails: activeProj.guardrails || '' };
+        }
+        const epDraft = state.editProjDraft;
+        const sForm = el('form', 'pm-inline-drawer');
+        sForm.id = 'pm-edit-project-form';
+        sForm.append(el('span', 'pm-form-label', `设置项目「${activeProj.name}」`));
+
+        const pName = document.createElement('input');
+        pName.id = 'pm-edit-proj-name';
+        pName.className = 'pm-input';
+        pName.value = epDraft.name;
+        pName.addEventListener('input', () => { epDraft.name = pName.value; });
+
+        const pOrg = document.createElement('select');
+        pOrg.id = 'pm-edit-proj-org';
+        pOrg.className = 'pm-select';
+        pOrg.append(el('option', '', '不固定默认归口部门'));
+        pOrg.firstChild.value = '';
+        for (const org of state.organizations) {
+          const opt = el('option', '', org.name);
+          opt.value = org.id;
+          pOrg.append(opt);
+        }
+        pOrg.value = epDraft.defaultOrgId;
+        pOrg.addEventListener('change', () => { epDraft.defaultOrgId = pOrg.value; });
+
+        const pGuard = document.createElement('textarea');
+        pGuard.id = 'pm-edit-proj-guard';
+        pGuard.className = 'pm-textarea';
+        pGuard.value = epDraft.guardrails;
+        pGuard.placeholder = '默认约束与护栏';
+        pGuard.addEventListener('input', () => { epDraft.guardrails = pGuard.value; });
+
+        const acts = el('div', 'pm-form-actions');
+        const delBtn = el('button', 'pm-text-btn danger', '删除项目');
+        delBtn.type = 'button';
+        delBtn.id = 'pm-delete-proj-btn';
+        delBtn.disabled = state.saving;
+        delBtn.addEventListener('click', async () => {
+          const res = await sendMutation('/api/projects-matters/projects', { action: 'delete', id: activeProj.id });
+          if (res.ok) {
+            state.showProjectSettings = false;
+            state.editProjDraft = null;
+            showToast(`已删除项目「${activeProj.name}」，旗下事项已归入未归类`);
+          }
+        });
+        const saveBtn = el('button', 'pm-btn-solid', '保存');
+        saveBtn.type = 'submit';
+        saveBtn.id = 'pm-save-proj-btn';
+        saveBtn.disabled = state.saving;
+        acts.append(delBtn, saveBtn);
+        sForm.append(pName, pOrg, pGuard, acts);
+        sForm.addEventListener('submit', async ev => {
+          ev.preventDefault();
+          const nm = pName.value.trim();
+          if (!nm) { showToast('项目名称不能为空'); pName.focus(); return; }
+          const res = await sendMutation('/api/projects-matters/projects', {
+            action: 'update',
+            id: activeProj.id,
+            name: nm,
+            defaultOrgId: pOrg.value || null,
+            guardrails: pGuard.value.trim(),
+          });
+          if (res.ok) {
+            state.showProjectSettings = false;
+            state.editProjDraft = null;
+            const updatedProj = getProject(activeProj.id);
+            if (updatedProj) jarvis.contextTags?.setProjectContext?.(updatedProj);
+            showToast('已更新项目设置');
+          }
+        });
+        root.append(sForm);
+      }
+    }
+
+    if (state.error) {
+      const errNode = el('p', 'pm-radar-status', state.error);
+      root.append(errNode);
+    }
+
+    const scroller = el('div', 'pm-side-scroll');
+    const filtered = sortedMatters(mattersForTab(state.activeProjectTab));
+    const attnMatters = filtered.filter(m => m.status === 'attention');
+    const activeMatters = filtered.filter(m => m.status === 'active');
+    const pausedMatters = filtered.filter(m => m.status === 'paused');
+    const endedMatters = filtered.filter(m => m.status === 'done' || m.status === 'cancelled');
+    const showProjTag = state.activeProjectTab === 'all';
+
+    if (!state.loaded && state.loading) {
+      const empty = el('div', 'pm-empty-box');
+      empty.append(el('div', 'pm-empty-title', '正在读取项目与事项…'));
+      scroller.append(empty);
+    } else if (!filtered.length) {
+      const empty = el('div', 'pm-empty-box');
+      empty.append(el('div', 'pm-empty-title', '当前暂无事项'));
+      empty.append(el('div', 'pm-empty-desc', '在左侧与集团贾维斯交代真实工作时，会自动收口到这里；也可先点右上角 + 新建项目。'));
+      scroller.append(empty);
+    } else {
+      if (attnMatters.length) {
+        const sec = document.createElement('section');
+        sec.setAttribute('data-section', 'attention');
+        const headRow = el('div', 'pm-section-head');
+        const t = el('div', 'pm-section-title');
+        t.append(el('span', 'pm-dot attention'), el('span', '', `需要我 · ${attnMatters.length}`));
+        headRow.append(t);
+        sec.append(headRow);
+        const list = el('div', 'pm-matter-group');
+        for (const m of attnMatters) list.append(buildMatterRow(m, showProjTag));
+        sec.append(list);
+        scroller.append(sec);
+      }
+
+      if (!state.onlyAttention && activeMatters.length) {
+        const sec = document.createElement('section');
+        sec.setAttribute('data-section', 'active');
+        const headRow = el('div', 'pm-section-head');
+        const t = el('div', 'pm-section-title');
+        t.append(el('span', 'pm-dot active'), el('span', '', `推进中 · ${activeMatters.length}`));
+        headRow.append(t);
+        sec.append(headRow);
+        const list = el('div', 'pm-matter-group');
+        for (const m of activeMatters) list.append(buildMatterRow(m, showProjTag));
+        sec.append(list);
+        scroller.append(sec);
+      }
+
+      if (state.onlyAttention && !attnMatters.length) {
+        const empty = el('div', 'pm-empty-box');
+        empty.append(el('div', 'pm-empty-title', '暂无需要你处理的事项'));
+        empty.append(el('div', 'pm-empty-desc', '关闭「只看需要我」即可查看进行中的事项。'));
+        scroller.append(empty);
+      }
+
+      if (!state.onlyAttention && pausedMatters.length) {
+        const det = document.createElement('details');
+        det.className = 'pm-collapsed-group';
+        det.setAttribute('data-section', 'paused');
+        det.open = state.pausedExpanded;
+        det.addEventListener('toggle', () => { state.pausedExpanded = det.open; });
+        const sum = document.createElement('summary');
+        sum.className = 'pm-collapsed-summary';
+        const chev = el('span', 'pm-chevron');
+        chev.append(svgIcon('chevron', 12));
+        sum.append(chev, document.createTextNode(`已搁置 · ${pausedMatters.length}`));
+        const body = el('div', 'pm-collapsed-body');
+        for (const m of pausedMatters) body.append(buildMatterRow(m, showProjTag));
+        det.append(sum, body);
+        scroller.append(det);
+      }
+
+      if (!state.onlyAttention && endedMatters.length) {
+        const det = document.createElement('details');
+        det.className = 'pm-collapsed-group';
+        det.setAttribute('data-section', 'ended');
+        det.open = state.endedExpanded;
+        det.addEventListener('toggle', () => { state.endedExpanded = det.open; });
+        const sum = document.createElement('summary');
+        sum.className = 'pm-collapsed-summary';
+        const chev = el('span', 'pm-chevron');
+        chev.append(svgIcon('chevron', 12));
+        sum.append(chev, document.createTextNode(`已结束 · ${endedMatters.length}`));
+        const body = el('div', 'pm-collapsed-body');
+        for (const m of endedMatters) body.append(buildMatterRow(m, showProjTag));
+        det.append(sum, body);
+        scroller.append(det);
+      }
+    }
+
+    root.append(scroller);
+    sidebar.replaceChildren(root);
+    sidebar.setAttribute('aria-label', '项目与事项');
+  }
+
+  function renderAll() {
+    renderSidebar();
+    renderSheet();
+  }
+
+  function findMatterForTurn(turn) {
+    if (!turn) return null;
+    if (typeof turn.matterId === 'string') {
+      const direct = getMatter(turn.matterId);
+      if (direct) return direct;
+    }
+    if (typeof turn.matterSummary?.id === 'string') {
+      const bySummary = getMatter(turn.matterSummary.id);
+      if (bySummary) return bySummary;
+    }
+    const refs = [
+      ...(turn.workRefs || []).map(r => (typeof r === 'string' ? r : r?.workRef)),
+      ...(turn.gatewayReceipts || []).map(r => r?.workRef),
+    ].filter(Boolean);
+    for (const ref of refs) {
+      const found = state.matters.find(m => Array.isArray(m.workRefs) && m.workRefs.includes(ref));
+      if (found) return found;
+    }
+    return null;
+  }
+
+  // Keyboard 1/2/3 option choice & Cmd/Ctrl+Enter quick confirm inside open floating sheet
+  document.addEventListener('keydown', event => {
+    const tagModal = byId('context-tags-modal');
+    if (tagModal && !tagModal.hidden) return;
+    const m = state.activeMatterId ? getMatter(state.activeMatterId) : null;
+    if (!m || m.status !== 'attention') return;
+    const activeEl = document.activeElement;
+    if (activeEl && (['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) || activeEl.isContentEditable)) return;
+
+    const options = m.options || [];
+    if (['1', '2', '3', '4', '5'].includes(event.key) && options.length > 0 && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const idx = Number(event.key) - 1;
+      if (idx < options.length) {
+        event.preventDefault();
+        state.selectedOptionIdx = idx;
+        renderSheet();
+      }
+      return;
+    }
+    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      if (m.actionType === 'accept') acceptDoneOnMatter(m);
+      else if (options.length > 0) confirmOptionOnMatter(m, state.selectedOptionIdx);
+    }
+  });
+
+  function scheduleRefresh() {
+    if (document.visibilityState === 'hidden') return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => { refresh({ force: true }); }, 200);
+  }
+
+  document.addEventListener('jarvis:sidebar-toggled', ev => {
+    if (ev.detail?.open && !state.loading) refresh({ force: !state.loaded });
+  });
+  document.addEventListener('jarvis:turn-completed', () => {
+    state.auditCache.clear();
+    refresh({ force: true });
+  });
+  for (const eventName of ['jarvis:business-updated', 'jarvis:instance-updated']) {
+    document.addEventListener(eventName, scheduleRefresh);
+  }
+
+  window.jarvisProjectsMatters = {
+    refresh,
+    openMatter,
+    closeSheet,
+    isSheetOpen: () => Boolean(state.activeMatterId),
+    getMatter,
+    getProject,
+    findMatterForTurn,
+    getState: () => ({
+      loaded: state.loaded,
+      revision: state.revision,
+      projects: state.projects.slice(),
+      matters: state.matters.slice(),
+      organizations: state.organizations.slice(),
+    }),
+  };
+
+  Promise.resolve(jarvis.ready).then(() => {
+    if (jarvis.state?.projectsMatters) refresh();
+  }, () => {});
+})();

@@ -4,6 +4,17 @@ import { NativeWire } from './native-wire.mjs';
 import { encodeEnvironment } from './native-environment.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+function reviveError(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value) || value instanceof Error) return value;
+  if (typeof value.message !== 'string') return value;
+  const error = new Error(value.message);
+  if (typeof value.name === 'string' && value.name) error.name = value.name;
+  if (value.code !== undefined && value.code !== null && String(value.code)) error.code = String(value.code);
+  const status = typeof value.status === 'number' && Number.isFinite(value.status) ? value.status
+    : typeof value.statusCode === 'number' && Number.isFinite(value.statusCode) ? value.statusCode : undefined;
+  if (status !== undefined) error.status = status;
+  return error;
+}
 export class NativeTransport {
   constructor(peer, config, { managementOnly = false } = {}) {
     this.config = config; this.managementOnly = managementOnly; this.views = new Map(); this.listeners = new Set();
@@ -176,8 +187,9 @@ export class NativeTransport {
       if (seq !== cursor + 1) throw new Error('Native event sequence has a gap');
       if (event.kind === 'status' || event.kind === 'restored') this.views.set(event.sessionId, { id: event.sessionId, status: event.status });
       else if (event.kind === 'disposed') this.views.delete(event.sessionId);
-      this.callbacks.event(event);
-      for (const listener of this.listeners) listener(event);
+      const delivered = event.kind === 'error' ? { ...event, error: reviveError(event.error) } : event;
+      this.callbacks.event(delivered);
+      for (const listener of this.listeners) listener(delivered);
       this.store.set(this.cursorKey, seq);
       return { cursor: seq };
     });

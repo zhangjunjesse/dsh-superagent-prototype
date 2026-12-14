@@ -40,7 +40,7 @@ export class TaskFiles {
     if (this.index.version !== 1 || !this.index.tasks || Array.isArray(this.index.tasks)) throw new Error('Invalid task file index')
     for (const [id, task] of Object.entries(this.index.tasks)) {
       if (!task || !isAbsolute(task.workspace) || !this.authorized(id, existsSync(task.workspace) ? realpathSync.native(task.workspace) : resolve(task.workspace)) || !Array.isArray(task.artifacts)) throw new Error('Invalid task workspace binding')
-      z.array(ArtifactSchema).max(20).parse(task.artifacts)
+      z.array(ArtifactSchema).parse(task.artifacts)
       for (const artifact of task.versions ?? []) {
         ArtifactVersionSchema.parse(artifact.version)
         if (artifact.path !== artifact.version.path || !artifact.assignmentId || this.options.assignmentExists?.(id, artifact.assignmentId) === false) throw new Error('Invalid artifact assignment binding')
@@ -186,7 +186,7 @@ export class TaskFiles {
     return {state:'restored'}
   }
   register(ticketId: string, raw: ArtifactInput[], research?: ResearchSource, expectedDigest?: string, identity?: string): ArtifactInput[] {
-    const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).max(20).parse(raw)
+    const workspace = this.directory(ticketId), artifacts = z.array(ArtifactSchema).parse(raw)
     if (research) {
       this.verifyResearch(ticketId, research, false)
       if (artifacts.length !== 1 || artifacts[0]?.path !== 'rsi-metrics.mjs')

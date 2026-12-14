@@ -5,6 +5,7 @@ import { commandId, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/j
 import { UserError } from '../config.mjs';
 
 const unavailable = () => ({ status: 'unavailable', reason: '当前组织的任务引擎未运行，请先在组织架构管理中配置并启动。' });
+const invalidProjection = () => ({ status: 'unavailable', reason: '任务状态数据校验未通过，暂无法安全读取当前工单。' });
 const conflict = () => ({ status: 'conflict', reason: '任务引用已失效，请重新查询原任务。' });
 const uncertain = () => ({ status: 'unavailable', reason: '任务引擎暂不可联系，本次登记结果尚未确认；请先查询原任务，重试仍会使用同一条消息关联。' });
 
@@ -161,7 +162,7 @@ export class OrganizationGateway {
     if (artifacts !== undefined) this.rememberArtifacts(workRef, owner, artifacts);
   }
   rememberArtifacts(workRef, owner, artifacts) {
-    if (!Array.isArray(artifacts) || artifacts.length > 20 || artifacts.some(item => {
+    if (!Array.isArray(artifacts) || artifacts.some(item => {
       if (!item || typeof item.title !== 'string' || typeof item.url !== 'string' || item.downloadUrl !== `${item.url}?download=1` || /[?#]/.test(item.url)) return true;
       const instanceId = item.instanceId ?? owner;
       if (!/^[a-z][a-z0-9-]{0,47}$/.test(instanceId)) return true;
@@ -277,10 +278,16 @@ export class OrganizationGateway {
   async get(workRef) {
     const work = this.work(workRef);
     if (!work) return this.legacy()?.query?.({ operation: 'get', workRef }) ?? { status: 'not_found' };
+    let projection;
     try {
-      return this.rememberProjection(work.owner, await this.call(work.owner, { operation: 'query', input: { operation: 'get', workRef } }));
+      projection = await this.call(work.owner, { operation: 'query', input: { operation: 'get', workRef } });
     } catch {
       return { workRef, title: work.title, receivedAt: work.received_at, ...unavailable(), canSubmit: false };
+    }
+    try {
+      return this.rememberProjection(work.owner, projection);
+    } catch {
+      return { workRef, title: work.title, receivedAt: work.received_at, ...invalidProjection(), canSubmit: false };
     }
   }
   async query(raw) {

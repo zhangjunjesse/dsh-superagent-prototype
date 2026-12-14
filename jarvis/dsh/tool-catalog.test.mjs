@@ -23,8 +23,8 @@ if (process.env.JARVIS_TOOL_CATALOG_RUNTIME) {
   after(() => removeFixture(directory));
   symlinkSync(fileURLToPath(new URL('../../node_modules/', import.meta.url)), join(directory, 'node_modules'), 'junction');
   symlinkSync(fileURLToPath(new URL('../../lib/', import.meta.url)), join(directory, 'lib'), 'junction');
-  for (const name of ['dsh/runtime.mjs', 'dsh/read-capabilities.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
-    'dsh/desktop-model-client.mjs', 'dsh/desktop-entry/model-protocol.mjs', 'store.mjs', 'config.mjs']) {
+  for (const name of ['dsh/runtime.mjs', 'dsh/read-capabilities.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
+    'dsh/desktop-model-client.mjs', 'dsh/desktop-entry/model-protocol.mjs', 'context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) {
     const target = join(directory, 'jarvis', name); mkdirSync(dirname(target), { recursive: true });
     copyFileSync(name === 'dsh/runtime.mjs' ? resolve(process.env.JARVIS_TOOL_CATALOG_RUNTIME) : new URL('../' + name, import.meta.url), target);
   }

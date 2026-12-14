@@ -5,17 +5,19 @@ import { randomBytes } from 'node:crypto';
 import { Store, assertChatSubmission, replaysChatTurn } from './store.mjs';
 import { vault as systemVault } from './vault.mjs';
 import { parseName, parseModel, UserError } from './config.mjs';
+import { normalizeContextTagIds, readContextTagsView, saveContextTags as persistContextTags, resolveContextTagsSnapshotSync } from './context-tags.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, getMatterById, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from './projects-matters.mjs';
 import { generate, makeRequest } from './model.mjs';
 
 const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
-const assets = { '/operation-logs.js': ['operation-logs.js', 'text/javascript'], '/operation-logs.css': ['operation-logs.css', 'text/css'], '/model-catalog.js': ['model-catalog.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/ui.css': ['ui.css', 'text/css'], '/identity.js': ['identity.js', 'text/javascript'], '/layout.js': ['layout.js', 'text/javascript'], '/settings.js': ['settings.js', 'text/javascript'], '/chat.js': ['chat.js', 'text/javascript'], '/capabilities.js': ['capabilities.js', 'text/javascript'], '/capabilities.css': ['capabilities.css', 'text/css'], '/composition.html': ['composition.html', 'text/html'], '/composition.css': ['composition.css', 'text/css'], '/composition.js': ['composition.js', 'text/javascript'] };
+const assets = { '/operation-logs.js': ['operation-logs.js', 'text/javascript'], '/operation-logs.css': ['operation-logs.css', 'text/css'], '/model-catalog.js': ['model-catalog.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/ui.css': ['ui.css', 'text/css'], '/identity.js': ['identity.js', 'text/javascript'], '/layout.js': ['layout.js', 'text/javascript'], '/projects-matters.js': ['projects-matters.js', 'text/javascript'], '/projects-matters.css': ['projects-matters.css', 'text/css'], '/settings.js': ['settings.js', 'text/javascript'], '/context-tags.js': ['context-tags.js', 'text/javascript'], '/context-tags.css': ['context-tags.css', 'text/css'], '/chat.js': ['chat.js', 'text/javascript'], '/capabilities.js': ['capabilities.js', 'text/javascript'], '/capabilities.css': ['capabilities.css', 'text/css'], '/composition.html': ['composition.html', 'text/html'], '/composition.css': ['composition.css', 'text/css'], '/composition.js': ['composition.js', 'text/javascript'] };
 assets['/prompts.js'] = ['prompts.js', 'text/javascript'];
 assets['/prompts.css'] = ['prompts.css', 'text/css'];
 function json(res, status, body) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); }
-async function readJson(req) {
+async function readJson(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
   const chunks = []; let size = 0;
-  for await (const chunk of req) { size += chunk.length; if (size > 100000) throw new UserError('请求内容过长', 413); chunks.push(chunk); }
+  for await (const chunk of req) { size += chunk.length; if (size > limit) throw new UserError('请求内容过长', 413); chunks.push(chunk); }
   try { const value = JSON.parse(Buffer.concat(chunks).toString('utf8')); if (!value || typeof value !== 'object' || Array.isArray(value)) throw 0; return value; }
   catch { throw new UserError('请求内容不是有效 JSON'); }
 }
@@ -30,7 +32,7 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
   const csrf = randomBytes(32).toString('hex');
   let active = null;
   let origin;
-  const state = () => ({ basic: store.setting('basic'), model: publicModel(store.setting('model')), turns: store.turns(), active: active?.id || null, binding: store.sessionBinding(), csrf });
+  const state = () => ({ contextTags: true, projectsMatters: true, basic: store.setting('basic'), model: publicModel(store.setting('model')), turns: store.turns(), active: active?.id || null, binding: store.sessionBinding(), csrf });
   function authorize(req) {
     if (req.headers.host !== new URL(origin).host) throw new UserError('不允许的访问地址', 403);
     if (req.headers.origin && req.headers.origin !== origin) throw new UserError('不允许跨站访问', 403);
@@ -61,11 +63,19 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     if (!apiKey && new URL(config.endpoint).protocol === 'https:') throw new UserError('请先填写模型访问密钥');
     const user = existing?.user ?? input.text;
     if (typeof user !== 'string' || !user.trim() || user.length > 32000) throw new UserError('请输入 1–32000 个字符的消息');
+    const requestedTagIds = existing ? undefined : normalizeContextTagIds(input.contextTagIds);
+    if (requestedTagIds?.length && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(user.trim())) {
+      throw new UserError('研发调查授权消息不能附带上下文标签，请清空标签后再发送', 400);
+    }
+    const resolvedTags = existing
+      ? { contextTagIds: existing.contextTagIds, contextTags: existing.contextTags }
+      : resolveContextTagsSnapshotSync(store, requestedTagIds);
     const binding = store.sessionBinding();
     const turn = { id: input.id, user: user.trim(), assistant: '', status: 'streaming', error: '', createdAt: existing?.createdAt || new Date().toISOString(), attempt: (existing?.attempt || 0) + 1,
       conversationId: binding.conversationId, generation: binding.generation, ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || existing?.submissionId || existing?.submissionIds?.length ? {
-        submissionIds: [...new Set([...(existing?.submissionIds || []), ...(existing?.submissionId ? [existing.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}) };
+        submissionIds: [...new Set([...(existing?.submissionIds || []), ...(existing?.submissionId ? [existing.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}),
+      ...(resolvedTags.contextTagIds?.length ? { contextTagIds: resolvedTags.contextTagIds, contextTags: resolvedTags.contextTags } : {}) };
     const context = [...store.turns().filter(row => row.id !== turn.id), turn];
     const body = makeRequest(config, store.setting('basic').value.assistantName, context);
     if (existing) store.updateTurn(turn); else store.addTurn(turn);
@@ -101,6 +111,27 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
       clearTimeout(timer);
       res.off('close', disconnect);
       turn.updatedAt = new Date().toISOString();
+      const isResearchTurn = /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test((turn.user || '').trim());
+      if (!isResearchTurn && turn.status === 'complete') {
+        try {
+          const applied = extractAndApplyMatterUpdate(store, {
+            turn,
+            kind: 'user',
+            userText: turn.user,
+            contextTags: turn.contextTags,
+            conversationId: turn.conversationId,
+          });
+          turn.assistant = applied.assistantText;
+          if (applied.matterId) {
+            turn.matterId = applied.matterId;
+            turn.matterSummary = applied.matterSummary;
+          }
+        } catch {
+          if (turn.assistant) turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: false });
+        }
+      } else if (turn.assistant) {
+        turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: turn.status !== 'complete' });
+      }
       store.updateTurn(turn);
       active = null;
       emit({ type: 'done', turn });
@@ -112,6 +143,17 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     const path = new URL(req.url, origin).pathname;
     if (req.method === 'GET' && path === '/api/health') return json(res, 200, { ready: true, app: 'jarvis', pid: process.pid });
     if (req.method === 'GET' && path === '/api/state') return json(res, 200, state());
+    if (req.method === 'GET' && path === '/api/context-tags') return json(res, 200, await readContextTagsView(store));
+    if (req.method === 'PUT' && path === '/api/context-tags') return json(res, 200, await persistContextTags(store, await readJson(req, 2_097_152)));
+    if (req.method === 'GET' && path === '/api/projects-matters') return json(res, 200, await readProjectsMattersView(store));
+    if (req.method === 'PUT' && path === '/api/projects-matters/projects') return json(res, 200, await mutateProject(store, await readJson(req, 1_048_576)));
+    if (req.method === 'PUT' && path === '/api/projects-matters/matters') return json(res, 200, await mutateMatter(store, await readJson(req, 1_048_576)));
+    const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
+    if (auditMatch && req.method === 'GET') {
+      const found = getMatterById(store, auditMatch[1]);
+      if (!found) throw new UserError('未找到目标事项', 404);
+      return json(res, 200, { matterId: found.matter.id, tickets: [], files: [] });
+    }
     if (req.method === 'PUT' && path === '/api/basic') {
       const input = await readJson(req);
       return json(res, 200, store.save('basic', input.revision, { assistantName: parseName(input.value?.assistantName) }));
@@ -142,7 +184,11 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
   const server = createServer((req, res) => {
     route(req, res).catch(error => {
       if (res.headersSent) { res.end(); return; }
-      json(res, error instanceof UserError ? error.status : 500, { error: error instanceof UserError ? error.message : '服务暂时无法处理请求' });
+      const known = error instanceof UserError;
+      json(res, known ? error.status : 500, {
+        error: known ? error.message : '服务暂时无法处理请求',
+        ...(known && typeof error.code === 'string' ? { code: error.code } : {}),
+      });
     });
   });
   return {

@@ -56,3 +56,29 @@ it('keeps registered assignment versions immutable and imports the exact bytes i
   await expect(escaped.materialize('escaped', [artifact], async input => files.read(input))).rejects.toThrow('replaced or linked')
   expect(() => readFileSync(join(workspace, ...imported[0]!.path.split('/').slice(1)))).toThrow()
 })
+
+it('registers, reloads, and links more than 20 verified deliverables while still rejecting invalid paths', () => {
+  const root = mkdtempSync(join(tmpdir(), 'many-task-files-')); roots.push(root)
+  const state = join(root, 'state'), workspace = join(root, 'workspace')
+  for (const path of [state, workspace]) mkdirSync(path)
+  const files = new TaskFiles(state, workspace, {
+    assignmentId: () => 'worker-run-1',
+    assignmentExists: (ticket, assignment) => ticket === 'ticket-many' && assignment === 'worker-run-1',
+  })
+  const dir = files.directory('ticket-many')
+  const inputs = Array.from({ length: 25 }, (_, i) => {
+    const rel = `evidence/item-${String(i + 1).padStart(2, '0')}.log`
+    mkdirSync(join(dir, 'evidence'), { recursive: true })
+    writeFileSync(join(dir, rel), `line-${i + 1}\n`)
+    return { path: rel, title: `Evidence ${i + 1}` }
+  })
+  expect(files.register('ticket-many', inputs)).toHaveLength(25)
+  expect(() => files.register('ticket-many', [{ path: '../outside.txt' }])).toThrow()
+  const reopened = new TaskFiles(state, workspace, {
+    assignmentId: () => 'worker-run-1',
+    assignmentExists: (ticket, assignment) => ticket === 'ticket-many' && assignment === 'worker-run-1',
+  })
+  const links = reopened.links('unit-dev', 'ticket-many')
+  expect(links).toHaveLength(25)
+  expect(links[24]?.url).toContain('item-25.log')
+})

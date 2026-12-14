@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
+import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, transientRetryDelayMs, triggerMessage } from '../src/executor/dsh.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -792,11 +792,188 @@ it('wakes an idle worker for a status request in the slot kept for a person, whi
 })
 it('tells a passing failure of the provider or the network from one that a later try would meet again', () => {
   for (const error of [Object.assign(new Error('x'), { status: 429 }), Object.assign(new Error('x'), { status: 503 }),
-    Object.assign(new Error('connect'), { code: 'ECONNRESET' }), new TypeError('fetch failed'), new Error('getaddrinfo EAI_AGAIN api.example.com')]) {
+    Object.assign(new Error('connect'), { code: 'ECONNRESET' }), new TypeError('fetch failed'), new Error('getaddrinfo EAI_AGAIN api.example.com'),
+    new Error('HTTP 529'),
+    { name: 'LlmError', message: 'upstream 529', status: 529 },
+    { name: 'LlmError', message: 'Our servers are currently overloaded. Please try again later.', code: 'PI_AI_ERROR' },
+    { name: 'Error', message: 'Service Unavailable', status: 503 },
+    { name: 'Error', message: 'Too Many Requests', statusCode: 429 },
+    { name: 'Error', message: 'connect', code: 'ECONNRESET' }]) {
     expect(transient(error)).toBe(true)
   }
-  for (const error of [Object.assign(new Error('x'), { status: 400 }), Object.assign(new Error('x'), { status: 401 }), new Error('context too long'), 'LlmError: offline']) {
+  for (const error of [Object.assign(new Error('x'), { status: 400 }), Object.assign(new Error('x'), { status: 401 }), new Error('context too long'), 'LlmError: offline',
+    { name: 'Error', message: 'Invalid tool schema', status: 400 }]) {
     expect(transient(error)).toBe(false)
+  }
+})
+it('retries serialized transient errors from native IPC and formats non-transient plain error objects instead of reporting [object Object]', async () => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent1 = h.agents.get(one.sessionId)!
+  const relayed1 = h.relays(h.runtime.masterId).length
+  h.ctx.emit('agent/error', { agent: agent1, turn: 1, step: 1,
+    error: { name: 'LlmError', message: 'Our servers are currently overloaded. Please try again later.', code: 'PI_AI_ERROR' } } as never)
+  agent1.status = 'idle'
+  h.ctx.emit('agent/status', { agent: agent1, status: 'idle' } as never)
+  await h.runtime.idle()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report).toBeUndefined()
+  expect(h.relays(h.runtime.masterId)).toHaveLength(relayed1)
+
+  const two = await h.acceptedTicket(feishu('2', '@bot 修二'))
+  const agent2 = h.agents.get(two.sessionId)!
+  h.ctx.emit('agent/error', { agent: agent2, turn: 1, step: 1,
+    error: { name: 'LlmError', message: 'Invalid request payload', code: 'PI_AI_ERROR' } } as never)
+  await h.runtime.idle()
+  const report = latestAssignment(h.runtime.store.tickets.get(two.ticket.id)!)?.report
+  expect(report?.state).toBe('failed')
+  expect(report?.summary).toContain('LlmError: Invalid request payload')
+  expect(report?.summary).not.toContain('[object Object]')
+})
+it('computes transient retry delays honoring server cooldown hints and fallback exponential backoff', () => {
+  const magpieError = {
+    name: 'LlmError',
+    message: '529: {"code":null,"message":"Our servers are currently overloaded. Please try again later. (overloaded: not asked again before 11:46 UTC-5)","param":null,"type":"overloaded_error"}',
+  }
+  const nowSameDay = Date.parse('2026-12-11T16:42:26.802Z')
+  expect(transientRetryDelayMs(magpieError, 1, nowSameDay))
+    .toBe(Date.parse('2026-12-11T16:47:00.000Z') - nowSameDay + 5_000)
+  expect(transientRetryDelayMs(magpieError, 1, Date.parse('2026-12-11T16:46:20.000Z'))).toBe(45_000)
+  expect(transientRetryDelayMs(
+    new Error('overloaded: not asked again before 11:46:30 UTC-5'),
+    1,
+    nowSameDay,
+  )).toBe(Date.parse('2026-12-11T16:46:30.000Z') - nowSameDay + 5_000)
+  expect(transientRetryDelayMs(
+    new Error('overloaded: not asked again before 00:02 UTC-5'),
+    1,
+    Date.parse('2026-12-12T04:58:00.000Z'),
+  )).toBe(5 * 60_000 + 5_000)
+  expect(transientRetryDelayMs(magpieError, 1, Date.parse('2026-12-11T16:47:00.000Z'))).toBe(15_000)
+  expect(transientRetryDelayMs(new Error('Rate limit exceeded, retry after 90 seconds'), 1, nowSameDay)).toBe(95_000)
+  expect(transientRetryDelayMs(new Error('Rate limit exceeded, retry after 30 minutes'), 1, nowSameDay)).toBe(10 * 60_000)
+  expect(transientRetryDelayMs(new Error('overloaded'), 1, nowSameDay)).toBe(15_000)
+  expect(transientRetryDelayMs(new Error('overloaded'), 2, nowSameDay)).toBe(30_000)
+  expect(transientRetryDelayMs(new Error('overloaded'), 3, nowSameDay)).toBe(60_000)
+})
+it('waits past a server not-asked-again-before cooldown before sending a transient retry', async () => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent = h.agents.get(one.sessionId)!
+  const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+  const retryDeliveries = () => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === one.sessionId && call.text.includes('Your last turn failed for a passing reason'))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  try {
+    vi.setSystemTime(new Date('2026-12-11T16:42:26.802Z'))
+    h.ctx.emit('agent/error', {
+      agent,
+      turn: 1,
+      step: 1,
+      error: {
+        name: 'LlmError',
+        message: '529: {"code":null,"message":"Our servers are currently overloaded. Please try again later. (overloaded: not asked again before 11:46 UTC-5)","param":null,"type":"overloaded_error"}',
+      },
+    } as never)
+    await vi.advanceTimersByTimeAsync(218_198)
+    expect(retryDeliveries()).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(retryDeliveries()).toHaveLength(1)
+    expect(latestAssignment(ticket())?.report).toBeUndefined()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+it('resets the passing-failure retry budget after an assistant/message step succeeds during a long multi-step turn', async () => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent = h.agents.get(one.sessionId)!
+  const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+  const retryDeliveries = () => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === one.sessionId && call.text.includes('Your last turn failed for a passing reason'))
+  const fail = () => h.ctx.emit('agent/error', {
+    agent,
+    turn: 1,
+    step: 1,
+    error: { name: 'LlmError', message: 'Our servers are currently overloaded. Please try again later.' },
+  } as never)
+  const progress = () => h.ctx.emit('session/event', (agent as unknown as { session: unknown }).session as never, {
+    type: 'assistant/message',
+    data: { message: { content: [{ type: 'text', text: 'read app.js' }] } },
+  } as never)
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    fail()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(retryDeliveries()).toHaveLength(1)
+    const firstId = retryDeliveries()[0]!.id
+    progress()
+    fail()
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(retryDeliveries()).toHaveLength(2)
+    expect(retryDeliveries()[1]!.id).not.toBe(firstId)
+  } finally {
+    vi.useRealTimers()
+  }
+  fail(); fail()
+  expect(latestAssignment(ticket())?.report).toBeUndefined()
+  progress()
+  fail()
+  await h.runtime.idle()
+  expect(latestAssignment(ticket())?.report).toBeUndefined()
+  fail(); fail(); fail()
+  await vi.waitFor(() => expect(latestAssignment(ticket())?.report).toMatchObject({
+    state: 'failed',
+    summary: expect.stringContaining('overloaded'),
+  }))
+})
+it('keeps server-guided cooldown waits in a separate bounded budget so cooldown rejections do not exhaust the blind retry budget', async () => {
+  const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const two = await h.acceptedTicket(feishu('2', '@bot 修二'))
+  const agent1 = h.agents.get(one.sessionId)!
+  const agent2 = h.agents.get(two.sessionId)!
+  const ticket1 = () => h.runtime.store.tickets.get(one.ticket.id)!
+  const ticket2 = () => h.runtime.store.tickets.get(two.ticket.id)!
+  const retryDeliveries = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
+    .filter(call => call.sessionId === sessionId && call.text.includes('Your last turn failed for a passing reason'))
+  const overloadNoHint = { name: 'LlmError', message: 'Our servers are currently overloaded. Please try again later.', code: 'PI_AI_ERROR' }
+  const cooldownError = (hhmm: string) => ({
+    name: 'LlmError',
+    message: `529: {"code":null,"message":"Our servers are currently overloaded. Please try again later. (overloaded: not asked again before ${hhmm} UTC-5)","param":null,"type":"overloaded_error"}`,
+  })
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  try {
+    vi.setSystemTime(new Date('2026-12-11T17:56:22.000Z'))
+
+    h.ctx.emit('agent/error', { agent: agent1, turn: 1, step: 1, error: overloadNoHint } as never)
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(retryDeliveries(one.sessionId)).toHaveLength(1)
+
+    h.ctx.emit('agent/error', { agent: agent1, turn: 2, step: 1, error: cooldownError('12:57') } as never)
+    await vi.advanceTimersByTimeAsync(Date.parse('2026-12-11T17:58:05.000Z') - Date.now())
+    expect(retryDeliveries(one.sessionId)).toHaveLength(2)
+
+    h.ctx.emit('agent/error', { agent: agent1, turn: 3, step: 1, error: overloadNoHint } as never)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(retryDeliveries(one.sessionId)).toHaveLength(3)
+
+    h.ctx.emit('agent/error', { agent: agent1, turn: 4, step: 1, error: cooldownError('13:00') } as never)
+    expect(latestAssignment(ticket1())?.report).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(Date.parse('2026-12-11T18:01:05.000Z') - Date.now())
+    expect(retryDeliveries(one.sessionId)).toHaveLength(4)
+    expect(latestAssignment(ticket1())?.report).toBeUndefined()
+
+    for (let i = 1; i <= 4; i++) {
+      h.ctx.emit('agent/error', { agent: agent2, turn: i, step: 1, error: cooldownError('13:10') } as never)
+    }
+    expect(latestAssignment(ticket2())?.report).toBeUndefined()
+
+    h.ctx.emit('agent/error', { agent: agent2, turn: 5, step: 1, error: cooldownError('13:10') } as never)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(latestAssignment(ticket2())?.report).toMatchObject({
+      state: 'failed',
+      summary: expect.stringContaining('529'),
+    })
+  } finally {
+    vi.useRealTimers()
   }
 })
 it('reports a worker waiting when its turn ends after a person answered its blocked report', async () => {
