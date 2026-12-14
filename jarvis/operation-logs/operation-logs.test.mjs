@@ -506,3 +506,124 @@ test('partial expression indexes cover relink, request, work, and tool queries a
   const childEntries = await ui.list({ organization: 'child' });
   assert.ok(childEntries.some(row => row.refs?.ticketId === 'ticket-2'));
 });
+
+test('LogStore modes, toolCallPreview masking, pairedCall hydration, recentTraces and pipeline state semantics', async t => {
+  const { LogStore, parseQuery, toolCallPreview } = await import('./store.mjs');
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+
+  const dir = mkdtempSync(join(tmpdir(), 'oplogs-redesign-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new LogStore(join(dir, 'logs.sqlite'));
+  t.after(() => store.close());
+
+  assert.throws(() => parseQuery(new URLSearchParams('mode=bogus')), { status: 400 });
+  assert.equal(parseQuery(new URLSearchParams('')).mode, 'all');
+  assert.equal(parseQuery(new URLSearchParams('mode=key')).mode, 'key');
+  assert.equal(parseQuery(new URLSearchParams('mode=milestones')).mode, 'milestones');
+
+  assert.equal(toolCallPreview('bash', JSON.stringify({ description: 'Store cred', command: "security add-generic-password -s svc -a acc -w 'top-secret-pw'" })), 'Store cred · security add-generic-password -s svc -a acc -w [REDACTED]');
+  assert.equal(toolCallPreview('read', JSON.stringify({ file_path: '/tmp/foo.mjs' })), '/tmp/foo.mjs');
+  assert.equal(toolCallPreview('grep', JSON.stringify({ pattern: 'LogStore', path: 'jarvis/operation-logs' })), 'LogStore @ jarvis/operation-logs');
+  assert.equal(toolCallPreview('orchestrator_report', JSON.stringify({ state: 'completed', summary: 'all green' })), 'completed · all green');
+  assert.equal(toolCallPreview('jarvis_work_submit', JSON.stringify({ operation: 'dispatch', workRef: 'JW-1', request: { summary: 'do work' } })), 'dispatch · JW-1 · do work');
+  assert.doesNotMatch(toolCallPreview('bash', JSON.stringify({ command: 'curl -H "Authorization: Bearer supersecret999" https://x.invalid' })), /supersecret999/);
+
+  const baseMs = Date.now() - 600_000;
+  const iso = offsetMs => new Date(baseMs + offsetMs).toISOString();
+  const baseRec = (overrides) => ({
+    at: iso(overrides.offset || 0), organizationId: 'root', organizationName: '集团中枢',
+    role: 'worker', level: 'info', event: 'assistant/message', title: 'ev', summary: 'ok',
+    traceId: 'work:root:JW-1', refs: {}, historical: false, detail: {}, ...overrides,
+  });
+
+  // Noise events + error-level noise retention + blank vs non-blank assistant messages
+  store.append(baseRec({ offset: 1000, event: 'gateway/command/snapshot', title: '派工', summary: '完成模块重构' }), 'k1');
+  store.append(baseRec({ offset: 2000, event: 'step/start', title: '步骤开始', summary: 'step 1' }), 'k2');
+  store.append(baseRec({ offset: 3000, event: 'step/end', level: 'error', title: '步骤异常', summary: 'boom' }), 'k3');
+  store.append(baseRec({ offset: 4000, event: 'assistant/message', title: '模型回复', summary: 'assistant/message' }), 'k4');
+  store.append(baseRec({ offset: 5000, event: 'assistant/message', title: '模型回复', summary: '真实回复正文' }), 'k5');
+
+  // Paired tool call & result across root and child org (transient error on child followed by success)
+  store.append(baseRec({
+    offset: 6000, organizationId: 'child', organizationName: 'TTJF-研发部', event: 'tool/call', title: '调用工具 · bash', summary: 'npm test',
+    refs: { sessionId: 's-child', callId: 'c-1', toolName: 'bash' },
+    detail: { sessionEvent: { type: 'tool/call', data: { name: 'bash', arguments: JSON.stringify({ command: 'pnpm test' }) } } },
+  }), 'k6');
+  store.append(baseRec({
+    offset: 6500, organizationId: 'child', organizationName: 'TTJF-研发部', level: 'error', event: 'tool/result', title: '工具返回 · bash', summary: 'grep exit 1',
+    refs: { sessionId: 's-child', callId: 'c-1', toolName: 'bash' },
+  }), 'k7');
+  store.append(baseRec({
+    offset: 8000, organizationId: 'child', organizationName: 'TTJF-研发部', level: 'info', event: 'tool/call', title: '调用工具 · read', summary: 'ok.mjs',
+    refs: { sessionId: 's-child', callId: 'c-2', toolName: 'read' },
+    detail: { sessionEvent: { type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ file_path: 'src/ok.mjs' }) } } },
+  }), 'k8');
+  store.append(baseRec({
+    offset: 8250, organizationId: 'child', organizationName: 'TTJF-研发部', level: 'info', event: 'tool/result', title: '工具返回 · read', summary: 'file body',
+    refs: { sessionId: 's-child', callId: 'c-2', toolName: 'read' },
+  }), 'k9');
+
+  const keyRes = store.list(parseQuery(new URLSearchParams('mode=key')), {
+    resolveTraceInfo: ref => ref === 'JW-1' ? { title: '来自事项的标题', status: 'done' } : null,
+  });
+  assert.equal(keyRes.supportsModes, true);
+  assert.equal(keyRes.rawTotal, 9);
+  assert.equal(keyRes.total, 7); // Excludes step/start and blank assistant/message; retains error-level step/end
+  assert.equal(keyRes.foldedCount, 2);
+  assert.ok(keyRes.items.some(item => item.event === 'step/end' && item.level === 'error'));
+  assert.ok(!keyRes.items.some(item => item.summary === 'assistant/message'));
+  const callItem = keyRes.items.find(item => item.event === 'tool/call' && item.refs.callId === 'c-2');
+  assert.equal(callItem.commandPreview, 'src/ok.mjs');
+  const resultItem = keyRes.items.find(item => item.event === 'tool/result' && item.refs.callId === 'c-2');
+  assert.equal(resultItem.pairedCall.toolName, 'read');
+  assert.equal(resultItem.pairedCall.preview, 'src/ok.mjs');
+  assert.equal(resultItem.pairedCall.durationMs, 250);
+
+  const milestoneRes = store.list(parseQuery(new URLSearchParams('mode=milestones')));
+  assert.equal(milestoneRes.total, 4); // gateway/command/snapshot + assistant/message non-blank + 2 error rows
+
+  // Trace metadata & pipeline org state semantics
+  assert.equal(keyRes.traces[0].title, '来自事项的标题');
+  assert.equal(keyRes.traces[0].status, 'done');
+  const traced = store.list(parseQuery(new URLSearchParams('mode=key&trace=work:root:JW-1')));
+  assert.deepEqual(traced.pipeline.map(p => [p.id, p.state, p.errorCount]), [
+    ['root', 'done', 1],
+    ['child', 'done', 1],
+  ]);
+
+  // Last-key error turns org state & inactive trace status to 'error'
+  store.append({
+    at: iso(9000), organizationId: 'qa', organizationName: '质量部', role: 'worker', level: 'error',
+    event: 'tool/result', title: '测试失败', summary: 'assertion failed',
+    traceId: 'work:root:JW-err', refs: {}, historical: false, detail: {},
+  }, 'k-err');
+  const errPipeline = store.tracePipeline('work:root:JW-err');
+  assert.equal(errPipeline[0].state, 'error');
+  assert.equal(store.recentTraces().find(t => t.traceId === 'work:root:JW-err').status, 'error');
+
+  // Outside top-25 fallback & relink cache invalidation
+  for (let i = 0; i < 26; i++) {
+    store.append({
+      at: iso(10_000 + i * 100), organizationId: 'root', organizationName: '集团中枢', role: 'jarvis', level: 'info',
+      event: 'gateway/command/snapshot', title: '最新', summary: `任务 ${i}`,
+      traceId: `work:root:JW-top-${i}`, refs: {}, historical: false, detail: {},
+    }, `k-top-${i}`);
+  }
+  const activeOutsideTop = store.recentTraces('work:root:JW-1').find(t => t.traceId === 'work:root:JW-1');
+  assert.equal(activeOutsideTop.status, 'done', 'activeTrace outside top-25 uses latest.level instead of errorCount > 0');
+
+  store.append({
+    at: iso(20_000), organizationId: 'root', organizationName: '集团中枢', role: 'worker', level: 'info',
+    event: 'tool/result', title: '未关联', summary: 'unlinked', traceId: 'session:root:1',
+    refs: { ticketId: 'tick-relink' }, historical: false, detail: {},
+  }, 'k-relink');
+  store.recentTraces(); // Warm cache at current maxId
+  store.relink('ticketId', 'tick-relink', 'work:root:JW-relinked', 'root');
+  assert.ok(store.recentTraces().some(t => t.traceId === 'work:root:JW-relinked'), 'relink invalidates traceCache on same maxId');
+
+  // EXPLAIN QUERY PLAN verifies partial index entries_work_summary is used
+  const plan = store.db.prepare("EXPLAIN QUERY PLAN SELECT trace_id, COUNT(*) FROM entries WHERE trace_id LIKE 'work:%' GROUP BY trace_id ORDER BY MAX(id) DESC LIMIT 25").all();
+  assert.ok(plan.some(step => /entries_work_summary/.test(step.detail)), 'work trace query uses entries_work_summary partial index');
+});

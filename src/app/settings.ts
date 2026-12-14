@@ -64,8 +64,8 @@ export interface SettingsHost {
   readonly context: Context
   resolveModel?(model: SettingsValue['eval']['model'] & {}): Promise<unknown>
   readonly lifetime: AbortSignal
-  /** Session manager through which the main Session is notified of saved settings. */
-  readonly sessions: Pick<Sessions, 'notify' | 'delivery'>
+  /** Session manager through which the main Session is notified of saved settings and synced on model changes. */
+  readonly sessions: Pick<Sessions, 'notify' | 'delivery'> & { syncOrchestratorModel?(): Promise<void> }
   /** Source host passed to source kinds' policy syncs and label refreshes. */
   readonly sourceHost: SourceHost
   /** Setup state, account/command checks, and restart trigger when setup-read fields change. */
@@ -191,6 +191,9 @@ export class Settings {
     const blocked = settings.executor.blockedCommands
     const changed = blocked.join(' ') !== old.executor.blockedCommands.join(' ')
     if (changed) await this.host.setup.blockCommands(blocked)
+    if (!restarting && block === 'eval' && JSON.stringify(settings.eval.model) !== JSON.stringify(old.eval.model)) {
+      await sessions.syncOrchestratorModel?.()
+    }
     // When restarting, the notice stays pending until after the restart; `setup.restart()` defers until this call returns.
     const delivery = restarting ? 'pending' : await sessions.delivery(`settings:${block}`)
     if (restarting) this.host.setup.restart()

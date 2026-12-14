@@ -5,6 +5,7 @@ import { OrganizationGateway } from './organization-gateway.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
+import { extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from '../projects-matters.mjs';
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
@@ -284,7 +285,7 @@ export class JarvisGateway {
     try {
       agent = await this.runtime.ensureAgent();
       this.authorize(service, binding, active);
-      active.promptSnapshot = await this.runtime.promptSettings.prepare(active.promptSnapshot, agent);
+      active.promptSnapshot = await this.runtime.promptSettings.prepare(active.promptSnapshot, agent, { turn: active.turn, kind: 'background' });
       this.authorize(service, binding, active);
       const existing = this.runtime.store.turn('notification:' + item.batchId);
       if (existing) { service.ledger.saveDelivery({ ...item, state: 'projected', assistantText: existing.assistant }); return true; }
@@ -490,12 +491,13 @@ export class JarvisGateway {
       if (!match) return denied;
       this.runtime.assertLease(lease);
       const current = this.origin(agent);
+      const originTurn = this.runtime.store.turn(origin.userMessageId);
       if (!this.runtime.allowed('jarvis_work_submit') || this.runtime.active !== active ||
         current?.userMessageId !== origin.userMessageId || current.text !== origin.text ||
         current.generation !== origin.generation || current.sessionId !== origin.sessionId ||
         current.conversationId !== origin.conversationId || current.selectedWorkRef || current.selectedQuestionId ||
         service !== this.organization || origin.selectedWorkRef || origin.selectedQuestionId ||
-        this.runtime.store.turn(origin.userMessageId)?.replyContext ||
+        originTurn?.replyContext || originTurn?.contextTagIds?.length || originTurn?.contextTags?.length ||
         args?.operation !== 'new' || args.request?.quote !== origin.text || args.request.summary !== researchSummary ||
         Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
         Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
@@ -558,10 +560,22 @@ export class JarvisGateway {
     return questions;
   }
   viewTurns(turns, questions = this.currentQuestions(turns)) {
-    return turns.map(turn => {
-      const refs = [...(turn.workRefs ?? []), ...(turn.gatewayReceipts ?? [])];
-      const artifacts = typeof this.service()?.artifactsFor === 'function'
-        ? [...new Map(refs.flatMap(ref => this.service().artifactsFor(ref.workRef)).map(item => [item.url, item])).values()] : [];
+    const service = this.service(), readArtifacts = typeof service?.artifactsFor === 'function';
+    const refWork = ref => (typeof ref === 'string' ? ref : ref?.workRef);
+    const lastWorkTurn = new Map();
+    if (readArtifacts) {
+      turns.forEach((turn, index) => {
+        for (const ref of [...(turn.workRefs ?? []), ...(turn.gatewayReceipts ?? [])]) {
+          const workRef = refWork(ref);
+          if (workRef) lastWorkTurn.set(workRef, index);
+        }
+      });
+    }
+    return turns.map((turn, index) => {
+      const refs = readArtifacts ? [...new Set([...(turn.workRefs ?? []), ...(turn.gatewayReceipts ?? [])]
+        .map(refWork).filter(workRef => workRef && lastWorkTurn.get(workRef) === index))] : [];
+      const artifacts = refs.length
+        ? [...new Map(refs.flatMap(workRef => service.artifactsFor(workRef)).map(item => [item.url, item])).values()] : [];
       return { ...turn, ...(turn.workRefs ? { workRefs: turn.workRefs.map(ref => ref.questionId
         ? { ...ref, inactive: questions.get(ref.workRef) !== ref.questionId } : ref) } : {}), ...(artifacts.length ? { artifacts } : {}) };
     });
@@ -570,10 +584,26 @@ export class JarvisGateway {
     const ledger = this.service().ledger;
     const workRefs = [...new Map(delivery.events.map(event => [event.workRef + ':' + (event.attentionId || ''),
       { workRef: event.workRef, ...(event.kind === 'question' && event.attentionId ? { questionId: event.attentionId } : {}) }])).values()];
-    const turn = this.runtime.store.notification({ id: 'notification:' + delivery.batchId, role: 'assistant', source: 'gateway',
+    const rawTurn = { id: 'notification:' + delivery.batchId, role: 'assistant', source: 'gateway',
       conversationId: delivery.conversationId, generation: delivery.generation, dshSessionId: delivery.sessionId,
       batchId: delivery.batchId, deliveryId: delivery.deliveryId, assistant: assistantText,
-      status: 'complete', error: '', createdAt: new Date().toISOString(), workRefs });
+      status: 'complete', error: '', createdAt: new Date().toISOString(), workRefs };
+    try {
+      const applied = extractAndApplyMatterUpdate(this.runtime.store, {
+        turn: rawTurn,
+        kind: 'background',
+        workRefs,
+        conversationId: delivery.conversationId,
+      });
+      rawTurn.assistant = applied.assistantText;
+      if (applied.matterId) {
+        rawTurn.matterId = applied.matterId;
+        rawTurn.matterSummary = applied.matterSummary;
+      }
+    } catch {
+      rawTurn.assistant = stripMatterDirectiveBlock(assistantText || '');
+    }
+    const turn = this.runtime.store.notification(rawTurn);
     ledger.saveDelivery({ ...delivery, assistantText: turn.assistant, state: 'projected' });
     return turn;
   }

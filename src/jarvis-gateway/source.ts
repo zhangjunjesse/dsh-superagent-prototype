@@ -46,8 +46,10 @@ export function jarvisKind(ledger: GatewayLedger, identity: Identity): SourceKin
       read: async (_commands, trigger, part, cursor) => {
         const record = trigger.dispatch && ledger.command(trigger.dispatch.commandId)
         if (!record || cursor || part === 'parent') return { messages: [], body: {} }
+        const summary = record.command.summary.trim()
         return { messages: [{ id: trigger.id, from: record.command.identity.principalId, at: record.command.origin.at, text: record.command.origin.text }],
           body: { request: record.command.quote, originalMessage: record.command.origin.text,
+            ...(summary && summary !== record.command.quote.trim() ? { summary } : {}),
             references: record.command.references, allowedOperation: record.command.operation } }
       },
     },

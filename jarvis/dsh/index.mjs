@@ -16,6 +16,7 @@ import { OperationLogs } from '../operation-logs/index.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 import { registerOriginalManagement } from './original-management.mjs';
 import { TaskVisibility } from './task-visibility.mjs';
+import { getMatterById } from '../projects-matters.mjs';
 
 export const name = 'dsh-superagent-jarvis';
 export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPersistence', 'tools', 'systemPrompt', 'llm', 'webServer', 'connection',
@@ -23,8 +24,8 @@ export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPe
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
-const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'settings.js', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
@@ -126,8 +127,9 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       const logsPath = path === '/api/logs' || path.startsWith('/api/logs/');
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
+      const projectsMattersPath = path === '/api/projects-matters' || path.startsWith('/api/projects-matters/');
       const comparePath = path === '/api/rsi/compare';
-      if (systemPath || logsPath || promptsPath || tasksPath || comparePath || dailyConversationPaths.has(path)) {
+      if (systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
         if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('当前宿主未提供 DSH 登录认证', 503);
         const rejection = ctx.connection.requestRejection(req);
         if (rejection !== undefined) throw new UserError(rejection === 401
@@ -197,6 +199,19 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       }
       if (req.method === 'GET' && path === '/api/health') return json(res, 200, { ready: true, app: 'jarvis', runtime: 'dsh', pid: process.pid });
       if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf, ...(tasks ? { tasksAvailable: true } : {}) });
+      if (path === '/api/context-tags') {
+        if (req.method === 'GET') return json(res, 200, await runtime.contextTags());
+        if (req.method === 'PUT') return json(res, 200, await runtime.saveContextTags(await body(req, 2_097_152)));
+        throw new UserError('不支持此上下文标签操作', 405);
+      }
+      if (projectsMattersPath) {
+        if (path === '/api/projects-matters' && req.method === 'GET') return json(res, 200, await runtime.projectsMatters());
+        if (path === '/api/projects-matters/projects' && req.method === 'PUT') return json(res, 200, await runtime.saveProject(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/matters' && req.method === 'PUT') return json(res, 200, await runtime.saveMatter(await body(req, 1_048_576)));
+        const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
+        if (auditMatch && req.method === 'GET') return json(res, 200, matterAudit(runtime, tasks, auditMatch[1]));
+        throw new UserError('未找到此项目与事项操作', 404);
+      }
       if (comparePath) {
         if (req.method !== 'POST') throw new UserError('指标比较只支持 POST', 405);
         return json(res, 200, await compareMetricLedgers(await body(req)));
@@ -289,6 +304,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
       const known = error instanceof UserError || error instanceof SystemControlError;
       json(res, known ? error.status : 500, {
         error: known ? error.message : '服务暂时无法处理请求',
+        ...(known && typeof error.code === 'string' ? { code: error.code } : {}),
         ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
       });
     }
@@ -305,7 +321,7 @@ function releaseBinding(runtime, system, { id, workRef, conversationId, userMess
   if (binding?.status !== 'ready' || binding.conversationId !== conversationId || turn?.id !== userMessageId ||
     turn.source !== 'user' || turn.role === 'assistant' || typeof turn.user !== 'string' ||
     turn.conversationId !== conversationId || turn.generation !== binding.generation || turn.dshSessionId !== binding.dshSessionId ||
-    turn.selectedWorkRef || turn.selectedQuestionId || turn.replyContext) throw denied;
+    turn.selectedWorkRef || turn.selectedQuestionId || turn.replyContext || turn.contextTagIds?.length || turn.contextTags?.length) throw denied;
   const mode = turn.user.includes('[RSI-DRAFT/') ? 'draft' : turn.user.includes('[RSI-AUTO-REPAIR/') ? 'repair' : 'verify';
   const origin = { userMessageId, conversationId, sessionId: binding.dshSessionId, generation: binding.generation };
   try {
@@ -314,4 +330,70 @@ function releaseBinding(runtime, system, { id, workRef, conversationId, userMess
       !organization.matchesResearchWork(request.issue, workRef, origin, request.text, snapshot)) throw denied;
     return { id, workRef, conversationId, userMessageId, sourceDigest: snapshot.digest, issue: request.issue, mode };
   } catch { throw denied; }
+}
+
+const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
+
+function validArtifactItem(art) {
+  if (!art || typeof art.url !== 'string' || !VALID_ARTIFACT_URL.test(art.url)) return null;
+  const downloadUrl = typeof art.downloadUrl === 'string' && art.downloadUrl === `${art.url}?download=1`
+    ? art.downloadUrl
+    : `${art.url}?download=1`;
+  return {
+    title: typeof art.title === 'string' && art.title.trim() ? art.title.trim() : (typeof art.name === 'string' && art.name.trim() ? art.name.trim() : '交付文件'),
+    url: art.url,
+    downloadUrl,
+  };
+}
+
+function matterAudit(runtime, tasks, matterId) {
+  const found = getMatterById(runtime.store, matterId);
+  if (!found) throw new UserError('未找到目标事项', 404);
+  const { matter } = found;
+  const conversationId = matter.conversationId || runtime.store.sessionBinding()?.conversationId;
+  const params = conversationId ? new URLSearchParams({ conversationId }) : null;
+  const refSet = new Set(matter.workRefs);
+  const tickets = [];
+  const fileMap = new Map();
+
+  for (const workRef of matter.workRefs) {
+    let item = null;
+    if (tasks && params) {
+      try { item = tasks.detail(workRef, params)?.item || null; } catch { item = null; }
+    }
+    tickets.push({
+      workRef,
+      traceId: item?.logs?.traceId || null,
+      organizationName: item?.execution?.name || item?.organization?.name || '',
+      status: item?.state?.label || item?.state?.status || (item ? '' : '暂无实时快照'),
+      summary: item?.result?.summary || item?.request?.summary || '',
+    });
+    if (Array.isArray(item?.delegations)) {
+      for (const del of item.delegations) {
+        if (!Array.isArray(del?.artifacts)) continue;
+        for (const art of del.artifacts) {
+          const clean = validArtifactItem(art);
+          if (clean && !fileMap.has(clean.url)) fileMap.set(clean.url, clean);
+        }
+      }
+    }
+  }
+
+  try {
+    const turns = runtime.gateway?.viewTurns ? runtime.gateway.viewTurns(runtime.store.turns()) : runtime.store.turns();
+    for (const turn of turns) {
+      if (!Array.isArray(turn?.artifacts)) continue;
+      const turnRefs = [
+        ...(turn.workRefs || []).map(r => (typeof r === 'string' ? r : r?.workRef)),
+        ...(turn.gatewayReceipts || []).map(r => r?.workRef),
+      ];
+      if (!turnRefs.some(ref => refSet.has(ref))) continue;
+      for (const art of turn.artifacts) {
+        const clean = validArtifactItem(art);
+        if (clean && !fileMap.has(clean.url)) fileMap.set(clean.url, clean);
+      }
+    }
+  } catch { /* Graceful audit degradation: partial turns cannot block viewing available ticket metadata. */ }
+
+  return { matterId, tickets, files: [...fileMap.values()] };
 }

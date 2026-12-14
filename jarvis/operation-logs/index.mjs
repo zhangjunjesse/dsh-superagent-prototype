@@ -1,4 +1,4 @@
-import { LogStore, parseQuery } from './store.mjs';
+import { LogStore, parseQuery, toolCallPreview } from './store.mjs';
 import { Correlations } from './correlation.mjs';
 import { Sources } from './sources.mjs';
 import { redactText } from './redact.mjs';
@@ -49,7 +49,8 @@ export class OperationLogs {
       const failed=reason==='error'||data.isError||data.result?.isError||data.message?.isError;
       const level=failed?'error':['aborted','blocked','interrupted','max-tokens'].includes(reason)?'warn':event.type==='request/header'||event.type==='system/message'?'debug':'info';
       const name=data.name??data.call?.name??data.toolCall?.name??link.refs.toolName;
-      const summary=textOf(data.content??data.message?.content)||data.error?.message||data.error?.reason||data.reason?.error?.message||reason||name||event.type;
+      const callPreview=event.type==='tool/call'?toolCallPreview(name,data.arguments):'';
+      const summary=callPreview||textOf(data.content??data.message?.content)||data.error?.message||data.error?.reason||data.reason?.error?.message||reason||name||event.type;
       return this.capture({at:at??observedAt,organizationId:binding.organizationId,organizationName:binding.organizationName,role:binding.role,
         level,event:event.type,title:(titles[event.type]??event.type)+(name?' · '+name:''),summary,
         traceId:link.traceId,refs:{...link.refs,sessionSeq:event.seq,observedAt,timeBasis:at?'source':'observed-fallback'},historical,
@@ -110,7 +111,20 @@ export class OperationLogs {
     if(this.detailLimited)sources.push({id:'detail-limit',label:'超大明细',status:'partial',detail:'有单条明细超过 4 MiB；对应记录明确注明未保存正文。'});
     return {since:this.store.since,sources};
   }
-  async list(parameters) { const result=this.store.list(parseQuery(parameters));return {...result,coverage:this.coverage()}; }
+  resolveTraceInfo(workRef) {
+    if (!workRef) return null;
+    try {
+      const matters = this.runtime?.store?.setting?.('projects-matters')?.value?.matters;
+      if (!Array.isArray(matters)) return null;
+      const matter = matters.find(m => Array.isArray(m.workRefs) && m.workRefs.includes(workRef));
+      if (!matter) return null;
+      return {
+        title: matter.title,
+        status: ['active', 'attention'].includes(matter.status) ? 'running' : 'done',
+      };
+    } catch { return null; }
+  }
+  async list(parameters) { const result=this.store.list(parseQuery(parameters), { resolveTraceInfo: workRef => this.resolveTraceInfo(workRef) });return {...result,coverage:this.coverage()}; }
   async detail(id) { return this.store.detail(id); }
   async close() {
     if(this.closed)return;

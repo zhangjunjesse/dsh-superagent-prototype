@@ -10,9 +10,9 @@ async function fixture(t, { realCapabilities = false, legacy = false, isolatedJo
   const daily = join(f.modules, 'jarvis/dsh'); mkdirSync(daily, { recursive: true });
   mkdirSync(join(daily, 'desktop-entry'), { recursive: true });
   for (const name of ['runtime.mjs', 'gateway.mjs', 'gateway-delivery.mjs', 'organization-gateway.mjs', 'model-discovery.mjs', 'desktop-model-client.mjs',
-    'desktop-entry/model-protocol.mjs', 'prompts.mjs', 'read-capabilities.mjs']) copyFileSync(new URL(name, import.meta.url), join(daily, name));
+    'desktop-entry/model-protocol.mjs', 'prompts.mjs', 'read-capabilities.mjs', 'reply-context.mjs', 'rsi-intake.mjs', 'rsi-evidence.mjs']) copyFileSync(new URL(name, import.meta.url), join(daily, name));
   cpSync(new URL('prompts/', import.meta.url), join(daily, 'prompts'), { recursive: true });
-  for (const name of ['store.mjs', 'config.mjs']) copyFileSync(new URL('../' + name, import.meta.url), join(f.modules, 'jarvis', name));
+  for (const name of ['context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) copyFileSync(new URL('../' + name, import.meta.url), join(f.modules, 'jarvis', name));
   let context = f.ctx, jobsProvider, jobsProviderSequence = 0, installJobs;
   if (isolatedJobs) {
     context = f.ctx.isolate('jobs', 'daily-lifecycle-jobs');

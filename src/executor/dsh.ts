@@ -26,8 +26,10 @@ export const workerSessionId = (ticketId: string): string => `worker-${ticketId}
 export const ticketOfSession = (sessionId: string): string | undefined => sessionId.startsWith('worker-') ? sessionId.slice('worker-'.length) : undefined
 /** Maximum runtime for a workspace prepare command. */
 const PREPARE_TIMEOUT_MS = 10 * 60_000
-/** Maximum transient retry attempts for a launch or worker turn, and the initial backoff before resuming a turn. */
-const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
+/** Maximum transient retry attempts for a launch or worker turn, server-guided cooldown waits, and the initial backoff before resuming a turn. */
+const TRANSIENT_TRIES = 3, TRANSIENT_COOLDOWN_TRIES = 4, TRANSIENT_BACKOFF_MS = 15_000
+/** Safety buffer added past a server-reported retry deadline, and maximum delay honored from an error hint. */
+const RETRY_HINT_BUFFER_MS = 5_000, MAX_RETRY_HINT_MS = 10 * 60_000
 /** How long a worker's background work may run on after its turn ended before it is stopped and the worker reported waiting. */
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
@@ -42,16 +44,98 @@ const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ?
  */
 class PrepareFailed extends Error {}
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
-  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
+  'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4]|529)\\b'].join('|'), 'i')
+function errorFields(error: unknown): { name?: string; message?: string; code?: string; status?: number } | undefined {
+  if (error === null || typeof error !== 'object') return undefined
+  const record = error as { name?: unknown; message?: unknown; code?: unknown; status?: unknown; statusCode?: unknown }
+  const status = typeof record.status === 'number' && Number.isFinite(record.status) ? record.status
+    : typeof record.statusCode === 'number' && Number.isFinite(record.statusCode) ? record.statusCode : undefined
+  return {
+    ...(typeof record.name === 'string' && record.name ? { name: record.name } : {}),
+    ...(typeof record.message === 'string' ? { message: record.message } : {}),
+    ...(record.code !== undefined && record.code !== null && String(record.code) ? { code: String(record.code) } : {}),
+    ...(status !== undefined ? { status } : {}),
+  }
+}
+/** Formats Error instances, plain serialized error objects from IPC, or arbitrary thrown values without returning `[object Object]`. */
+export function formatError(error: unknown): string {
+  if (error instanceof Error) return String(error)
+  const fields = errorFields(error)
+  if (fields?.message !== undefined) {
+    const base = fields.name ? `${fields.name}: ${fields.message}` : fields.message
+    return base || fields.name || 'Unknown error'
+  }
+  if (error !== null && typeof error === 'object') {
+    try { return JSON.stringify(error) } catch { return String(error) }
+  }
+  return String(error)
+}
 /**
  * True when an error represents a transient network or model-provider failure: an HTTP 408, 429, or 5xx status, or a
  * connection that was refused, reset, timed out, or could not resolve its host.
  */
 export function transient(error: unknown): boolean {
-  const status = (error as { status?: unknown } | undefined)?.status
-  if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
-  const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
+  const fields = errorFields(error)
+  if (fields?.status !== undefined) return fields.status === 408 || fields.status === 429 || fields.status >= 500
+  const text = fields && (fields.name || fields.message !== undefined || fields.code)
+    ? `${fields.name ?? ''} ${fields.message ?? ''} ${fields.code ?? ''}`
+    : String(error)
   return PASSING.test(text)
+}
+function retryAfterHintMs(error: unknown, nowMs: number): number | undefined {
+  if (error !== null && typeof error === 'object') {
+    const record = error as { retryAfterMs?: unknown; retryAfter?: unknown }
+    if (typeof record.retryAfterMs === 'number' && Number.isFinite(record.retryAfterMs) && record.retryAfterMs > 0) {
+      return Math.ceil(record.retryAfterMs)
+    }
+    if (typeof record.retryAfter === 'number' && Number.isFinite(record.retryAfter) && record.retryAfter > 0) {
+      return Math.ceil(record.retryAfter * 1000)
+    }
+    if (typeof record.retryAfter === 'string') {
+      const trimmed = record.retryAfter.trim()
+      if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const seconds = Number(trimmed)
+        if (seconds > 0) return Math.ceil(seconds * 1000)
+      } else if (trimmed) {
+        const parsed = Date.parse(trimmed)
+        if (Number.isFinite(parsed) && parsed > nowMs) return parsed - nowMs + RETRY_HINT_BUFFER_MS
+      }
+    }
+  }
+  const text = formatError(error)
+  const wallMatch = /\bnot asked again before\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*UTC([+-]\d{1,2})(?::(\d{2}))?\b/i.exec(text)
+  if (wallMatch) {
+    const hasSeconds = wallMatch[3] !== undefined
+    const offsetRaw = wallMatch[4] ?? ''
+    const hour = Number(wallMatch[1]), minute = Number(wallMatch[2]), second = Number(wallMatch[3] ?? 0)
+    const offsetSign = offsetRaw.startsWith('-') ? -1 : 1
+    const offsetHour = Math.abs(Number(offsetRaw)), offsetMinute = Number(wallMatch[5] ?? 0)
+    if (hour <= 23 && minute <= 59 && second <= 59 && offsetHour <= 14 && offsetMinute <= 59) {
+      const offsetMinutes = offsetSign * (offsetHour * 60 + offsetMinute)
+      const localNow = new Date(nowMs + offsetMinutes * 60_000)
+      let targetUtcMs = Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate(), hour, minute, second) - offsetMinutes * 60_000
+      if (!hasSeconds) targetUtcMs += 60_000
+      if (targetUtcMs <= nowMs - 12 * 3_600_000) targetUtcMs += 24 * 3_600_000
+      else if (targetUtcMs > nowMs + 12 * 3_600_000) targetUtcMs -= 24 * 3_600_000
+      const delta = targetUtcMs - nowMs
+      if (delta > 0) return delta + RETRY_HINT_BUFFER_MS
+    }
+  }
+  const relMatch = /\b(?:retry[- ]after|try again in)\s*:?\s*(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?)\b/i.exec(text)
+  if (relMatch) {
+    const value = Number(relMatch[1]), unit = (relMatch[2] ?? '').toLowerCase()
+    const factor = unit.startsWith('ms') || unit.startsWith('millisecond') ? 1
+      : unit.startsWith('m') ? 60_000 : 1000
+    const ms = value * factor
+    if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms) + RETRY_HINT_BUFFER_MS
+  }
+  return undefined
+}
+/** Computes the transient retry delay for `error` at attempt `tries`, honoring server cooldown hints up to `MAX_RETRY_HINT_MS`. */
+export function transientRetryDelayMs(error: unknown, tries: number, nowMs = Date.now()): number {
+  const base = TRANSIENT_BACKOFF_MS * 2 ** Math.max(0, tries - 1)
+  const hint = retryAfterHintMs(error, nowMs)
+  return hint !== undefined && hint > 0 ? Math.max(base, Math.min(hint, MAX_RETRY_HINT_MS)) : base
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
@@ -121,6 +205,15 @@ const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
 /** Returns `text` up to `limit` characters, or a truncated preview with total character count and the resource path to read the full text. */
 const capped = (text: string, limit: number, read: string) =>
   text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length, read }
+/** Non-authoritative context label attached when a foreground Jarvis Gateway summary supplements a short user quote. */
+export const GATEWAY_SUMMARY_NOTE = 'Foreground Jarvis summary of conversation context; background context only and does not expand user authorization beyond text.'
+/** Extracts a bounded Jarvis Gateway summary when it differs from the trigger text, keeping non-Jarvis triggers untouched. */
+export function gatewaySummaryFields(trigger: Trigger): { gateway_summary: string; gateway_summary_note: string } | Record<string, never> {
+  if (trigger.source !== 'jarvis' || typeof trigger.meta.summary !== 'string') return {}
+  const summary = trigger.meta.summary.trim()
+  if (!summary || summary === trigger.text.trim()) return {}
+  return { gateway_summary: summary.slice(0, 500), gateway_summary_note: GATEWAY_SUMMARY_NOTE }
+}
 /**
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
  * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
@@ -128,7 +221,7 @@ const capped = (text: string, limit: number, read: string) =>
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   const delegated = delegationTaskCard(trigger)
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
-    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...gatewaySummaryFields(trigger), ...link, ...(note ? { routing_note: note } : {}),
     ...(delegated ? { delegation: delegated } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
@@ -219,8 +312,10 @@ export class DshExecutor implements Executor {
   private readonly native: ExecutorNativePort
   private readonly disposers: (() => void)[] = []
   private readonly slots: WorkerSlots
-  /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
-  private readonly transient = new Map<string, number>()
+  /** Transient failure counts tried so far (blind attempts vs server-guided cooldown waits): keyed by `assignment.id` or `launch:<assignment.id>`. */
+  private readonly transient = new Map<string, { attempts: number; cooldowns: number }>()
+  /** Monotonic count of transient retry prompts scheduled per assignment so reset budgets never reuse a prompt request ID. */
+  private readonly retryCount = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
   /**
@@ -269,7 +364,7 @@ export class DshExecutor implements Executor {
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
-        throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
+        throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : formatError(error)}`)
       })
     await mkdir(directory, { recursive: true })
     await this.native.verifyDirectory(directory, this.host.lifetime, env)
@@ -293,7 +388,7 @@ export class DshExecutor implements Executor {
       // would treat whatever a failed prepare command left behind in the directory as a prepared workspace; instead the
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
-      if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error)) throw error
+      if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error) !== undefined) throw error
       this.launchFailed(ticketId, assignmentId, error)
     } finally { this.slots.free(ticketId) }
   }
@@ -334,7 +429,7 @@ export class DshExecutor implements Executor {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
           if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) return
-          this.host.engine.deliveryFailed(ticketId, assignment.id, String(error))
+          this.host.engine.deliveryFailed(ticketId, assignment.id, formatError(error))
           throw error
         }
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
@@ -371,7 +466,7 @@ export class DshExecutor implements Executor {
    * A trusted owner that already verified scoped cleanup can retire bookkeeping without issuing a second stop to the reused Session.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string, executionStopped = false): void {
-    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
+    this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`); this.retryCount.delete(assignment.id)
     const report = assignment.report
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
@@ -443,7 +538,7 @@ export class DshExecutor implements Executor {
   private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, String(error))
+    this.failed(ticketId, formatError(error))
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
@@ -536,6 +631,11 @@ export class DshExecutor implements Executor {
       // history: a step that claimed it may be cancelled or fail before, which drops it.
       if (event.kind === 'event') {
         const ticketId = ticketOfSession(event.sessionId), entry = event.event
+        if (entry.type === 'assistant/message' && ticketId !== undefined && !this.host.closing()) {
+          const ticket = this.host.store.tickets.get(ticketId)
+          const assignment = ticket && runningAssignment(ticket)
+          if (assignment) this.transient.delete(assignment.id)
+        }
         if (entry.type !== 'user/message' || ticketId === undefined || entry.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
         const message = entry.data
         const consumed = () => {
@@ -552,11 +652,13 @@ export class DshExecutor implements Executor {
         const ticket = this.ticketOf(agent)
         const assignment = ticket && runningAssignment(ticket)
         if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-        if (this.retries(assignment.id, error)) { this.resumeAfter(ticket.id, assignment.id, error); return }
+        const nowMs = Date.now()
+        const tries = this.retries(assignment.id, error, nowMs)
+        if (tries !== undefined) { this.resumeAfter(ticket.id, assignment.id, error, tries, nowMs); return }
         // The native event cursor commits with this failure report. Deferring it would acknowledge
         // the only durable error before its domain transition and lose that transition on a crash.
-        if (this.host.native) this.failed(ticket.id, String(error))
-        else void this.background(Promise.resolve().then(() => { this.failed(ticket.id, String(error)) }))
+        if (this.host.native) this.failed(ticket.id, formatError(error))
+        else void this.background(Promise.resolve().then(() => { this.failed(ticket.id, formatError(error)) }))
       }
     }))
   }
@@ -590,22 +692,32 @@ export class DshExecutor implements Executor {
   private background(work: Promise<void>): Promise<void> {
     const { health } = this.host
     return work.then(() => { if (health.get()?.state === 'error') health.set({ state: 'ready', detail: 'Worker events are handled', at: now() }) },
-      (error: unknown) => { health.set({ state: 'error', detail: String(error), at: now() }) })
+      (error: unknown) => { health.set({ state: 'error', detail: formatError(error), at: now() }) })
   }
   /**
-   * Checks whether `error` is a transient failure with retry attempts remaining under `key`, mutating `this.transient`:
-   * increments the attempt counter and returns `true` when retrying, or deletes `key` from `this.transient` and returns `false` when non-transient or out of tries.
+   * Checks whether `error` is a transient failure with retry budget remaining under `key`, mutating `this.transient`:
+   * server-guided future cooldown waits use a separate bounded `cooldowns` counter so gate rejections do not consume blind retry attempts.
+   * Returns the 1-based attempt number for backoff calculation, or `undefined` when non-transient or out of budget.
    */
-  private retries(key: string, error: unknown): boolean {
-    const tries = this.transient.get(key) ?? 0
-    if (!transient(error) || tries >= TRANSIENT_TRIES) { this.transient.delete(key); return false }
-    this.transient.set(key, tries + 1)
-    return true
+  private retries(key: string, error: unknown, nowMs = Date.now()): number | undefined {
+    if (!transient(error)) { this.transient.delete(key); return undefined }
+    const state = this.transient.get(key) ?? { attempts: 0, cooldowns: 0 }
+    if (retryAfterHintMs(error, nowMs) !== undefined) {
+      if (state.cooldowns >= TRANSIENT_COOLDOWN_TRIES) { this.transient.delete(key); return undefined }
+      const cooldowns = state.cooldowns + 1
+      this.transient.set(key, { attempts: state.attempts, cooldowns })
+      return cooldowns
+    }
+    if (state.attempts >= TRANSIENT_TRIES) { this.transient.delete(key); return undefined }
+    const attempts = state.attempts + 1
+    this.transient.set(key, { attempts, cooldowns: state.cooldowns })
+    return attempts
   }
-  /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
-  private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
-    const tries = this.transient.get(assignmentId)!
-    const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
+  /** Schedules a worker turn retry with exponential backoff or server-guided cooldown wait after a transient provider or network error. */
+  private resumeAfter(ticketId: string, assignmentId: string, error: unknown, tries: number, nowMs = Date.now()): void {
+    const retrySeq = (this.retryCount.get(assignmentId) ?? 0) + 1
+    this.retryCount.set(assignmentId, retrySeq)
+    const text = `Your last turn failed for a passing reason (${formatError(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
     const go = () => {
       if (this.host.closing()) return
@@ -619,11 +731,11 @@ export class DshExecutor implements Executor {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
-      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue')
+      const sent = this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${retrySeq}`, text, 'queue')
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
-        .catch(failure => { this.failed(ticketId, String(failure)) }))
+        .catch(failure => { this.failed(ticketId, formatError(failure)) }))
     }
-    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+    this.after(transientRetryDelayMs(error, tries, nowMs), go)
   }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {

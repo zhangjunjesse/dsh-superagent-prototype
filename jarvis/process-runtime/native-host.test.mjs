@@ -795,6 +795,29 @@ test('an existing request header prevents role defaults from replacing the durab
   assert.deepEqual(agent.session.snapshotEvents().filter(event => event.type === 'model/selection'), selections);
 });
 
+test('orchestrator Sessions sync their model when ensure provides an updated eval.model over stale request history', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', inherited: [], local: [], allowedTools: [] });
+  await f.ensure();
+  await f.transport.sessions.deliver({ sessionId: f.policy().sessionId, requestId: 'seed-initial-header', text: 'Persist initial orchestrator header', mode: 'queue' });
+  const agent = f.ctx.agents.get(f.policy().sessionId);
+  await agent.whenIdle();
+  assert.equal(f.modelCalls.at(-1).model, 'fixture');
+  const beforeCount = agent.session.snapshotEvents().filter(event => event.type === 'model/selection').length;
+  await f.transport.sessions.ensure({ sessionId: agent.id, cwd: f.policy().cwd, role: 'orchestrator', title: 'Same Orchestrator', model: { provider: 'fixture', model: 'updated-eval' } });
+  const selections = agent.session.snapshotEvents().filter(event => event.type === 'model/selection');
+  assert.equal(selections.length, beforeCount + 1);
+  assert.deepEqual(selections.at(-1).data, { provider: 'fixture', model: 'updated-eval' });
+
+  // Repeated ensure with the same updated model is idempotent.
+  await f.transport.sessions.ensure({ sessionId: agent.id, cwd: f.policy().cwd, role: 'orchestrator', title: 'Same Orchestrator', model: { provider: 'fixture', model: 'updated-eval' } });
+  assert.equal(agent.session.snapshotEvents().filter(event => event.type === 'model/selection').length, beforeCount + 1);
+
+  await f.transport.sessions.deliver({ sessionId: agent.id, requestId: 'synced-eval-turn', text: 'Route with synced model', mode: 'queue' });
+  await agent.whenIdle();
+  assert.equal(f.modelCalls.at(-1).provider, 'fixture');
+  assert.equal(f.modelCalls.at(-1).model, 'updated-eval');
+});
+
 test('closing and reopening the same owned Session releases its exact old binding and installs new guards', { skip: !available, timeout: 12000 }, async t => {
   const f = await nativeFixture(t); await f.ensure();
   const id = f.policy().sessionId, old = f.ctx.agents.get(id);
@@ -847,4 +870,32 @@ test('selected skills use the original current discovery root and preserve full 
   const assembly = await f.assemble(undefined, new AbortController().signal), text = f.promptModule.renderPrompt(assembly);
   assert.ok(text.includes(texts.get(changed)), 'full skill text is retained without the former 120k legacy limit');
   assert.doesNotMatch(text, /Original project skill body/); assert.equal(calls.at(-1), changed);
+});
+
+test('native transport revives serialized agent/error payloads into Error instances with code and status', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t); await f.ensure();
+  const sessionId = f.policy().sessionId, agent = f.ctx.agents.get(sessionId);
+  let received;
+  const unlisten = f.transport.executor.listen(event => {
+    if (event.kind === 'error' && event.sessionId === sessionId) received = event;
+  });
+  t.after(unlisten);
+  f.ctx.emit('agent/error', {
+    agent,
+    turn: 1,
+    step: 1,
+    error: Object.assign(new Error('Our servers are currently overloaded. Please try again later.'), {
+      name: 'LlmError',
+      code: 'PI_AI_ERROR',
+      status: 503,
+    }),
+  });
+  await f.host.pump();
+  assert.ok(received);
+  assert.equal(received.error instanceof Error, true);
+  assert.equal(received.error.name, 'LlmError');
+  assert.equal(received.error.message, 'Our servers are currently overloaded. Please try again later.');
+  assert.equal(received.error.code, 'PI_AI_ERROR');
+  assert.equal(received.error.status, 503);
+  assert.equal(String(received.error), 'LlmError: Our servers are currently overloaded. Please try again later.');
 });

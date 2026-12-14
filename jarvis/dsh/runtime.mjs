@@ -6,6 +6,8 @@ import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.m
 import { JarvisPrompts } from './prompts.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName } from './read-capabilities.mjs';
+import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
@@ -35,6 +37,34 @@ export function parseDshModel(value) {
     if (!result[key] || !Number.isFinite(number) || number < min || number > max || (integer && !Number.isInteger(number))) throw new UserError(`${key} 的数值范围不正确`);
   }
   return result;
+}
+
+function applyMatterToTurn(store, turn, { onlyIfUnlinked = false } = {}) {
+  const isResearchTurn = /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test((turn.user || '').trim());
+  if (!isResearchTurn && turn.status === 'complete' && (!onlyIfUnlinked || !turn.matterId)) {
+    try {
+      const applied = extractAndApplyMatterUpdate(store, {
+        turn,
+        kind: 'user',
+        userText: turn.user,
+        contextTags: turn.contextTags,
+        gatewayReceipts: turn.gatewayReceipts,
+        workRefs: turn.workRefs,
+        conversationId: turn.conversationId,
+      });
+      turn.assistant = applied.assistantText;
+      if (applied.matterId) {
+        turn.matterId = applied.matterId;
+        turn.matterSummary = applied.matterSummary;
+      }
+      return;
+    } catch {
+      // Fall through to stripping the directive block so turn completion never stalls.
+    }
+  }
+  if (turn.assistant) {
+    turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: turn.status !== 'complete' });
+  }
 }
 
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
@@ -656,8 +686,33 @@ export class JarvisRuntime {
   async prompts() { return this.promptSettings.view(); }
   async previewPrompts(input) { return this.promptSettings.preview(input); }
   async savePrompts(input) { return this.promptSettings.save(input); }
+  async contextTags() { return readContextTagsView(this.store, { readOrganizationDirectory: this.readOrganizationDirectory }); }
+  async saveContextTags(input) {
+    if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
+    return persistContextTags(this.store, input, { readOrganizationDirectory: this.readOrganizationDirectory });
+  }
+  async projectsMatters() {
+    return readProjectsMattersView(this.store, {
+      readOrganizationDirectory: this.readOrganizationDirectory,
+      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+    });
+  }
+  async saveProject(input) {
+    if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
+    return mutateProject(this.store, input, {
+      readOrganizationDirectory: this.readOrganizationDirectory,
+      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+    });
+  }
+  async saveMatter(input) {
+    if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
+    return mutateMatter(this.store, input, {
+      readOrganizationDirectory: this.readOrganizationDirectory,
+      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+    });
+  }
   async state() {
-    return { runtime: 'dsh', promptManagement: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
+    return { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
       models: await this.modelDiscovery.catalog(), turns: this.gateway.viewTurns(this.store.turns()), active: this.active?.turn?.id || null,
       activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(),
       instance: this.instanceState(),
@@ -679,6 +734,7 @@ export class JarvisRuntime {
       // Preserve an explicit stop/timeout label while recovering canonical text.
       const explicitTimeout = turn.status === 'interrupted' && turn.error === '回复超时，已停止';
       Object.assign(turn, { assistant: projection.text }, turn.status === 'interrupted' && !explicitTimeout ? resultOf(projection.reason) : {});
+      applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
       this.store.updateTurn(turn);
     }
   }
@@ -696,17 +752,25 @@ export class JarvisRuntime {
     if (input.retry && (!old || this.store.turns().filter(turn => turn.source !== 'gateway' && turn.role !== 'assistant').at(-1)?.id !== input.id || old.status === 'complete')) throw new UserError('只能重试最近一条未完成的回复', 409);
     const text = old?.user ?? input.text;
     if (typeof text !== 'string' || !text.trim() || text.length > 32000) throw new UserError('请输入 1–32000 个字符的消息');
-    // Claim before any await so two browser requests cannot enter the same DSH session.
-    const binding = this.store.sessionBinding();
+    const requestedTagIds = old ? undefined : normalizeContextTagIds(input.contextTagIds);
+    if (requestedTagIds?.length && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(text.trim())) {
+      throw new UserError('研发调查授权消息不能附带上下文标签，请清空标签后再发送', 400);
+    }
     for (const field of ['selectedWorkRef', 'selectedQuestionId']) if (!old && input[field] !== undefined &&
       (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 200)) throw new UserError('任务回复关联不正确');
     if (!old && input.cancelReplyContext !== undefined && typeof input.cancelReplyContext !== 'boolean') throw new UserError('问题回复取消标记不正确');
+    this.assertLease(lease);
+    assertChatSubmission(input, this.store.sessionBinding());
+    this.idle();
+    // Claim before any await so two browser requests cannot enter the same DSH session.
+    const binding = this.store.sessionBinding();
     const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
       assistant: '', status: 'streaming', error: '', createdAt: old?.createdAt || new Date().toISOString(), attempt: (old?.attempt || 0) + 1,
       ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || old?.submissionId || old?.submissionIds?.length ? {
         submissionIds: [...new Set([...(old?.submissionIds || []), ...(old?.submissionId ? [old.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}),
+      ...(old?.contextTagIds?.length ? { contextTagIds: old.contextTagIds, ...(old.contextTags?.length ? { contextTags: old.contextTags } : {}) } : {}),
       ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext', 'gatewayReceipts', 'presentedQuestions', 'replyContext', 'gatewayReplyIntent'].flatMap(field => {
         const value = old ? old[field] : input[field];
         return value === undefined || ['gatewayReceipts', 'presentedQuestions', 'replyContext', 'gatewayReplyIntent'].includes(field) && !old ? [] : [[field, value]];
@@ -726,7 +790,12 @@ export class JarvisRuntime {
         if (context) turn.replyContext = context;
       }
       this.assertLease(lease); operationSignal.throwIfAborted();
-      active.promptSnapshot = await this.promptSettings.prepare(promptSnapshot, agent);
+      if (!old && requestedTagIds?.length) {
+        const resolvedTags = await resolveContextTagsSnapshot(this.store, requestedTagIds, { readOrganizationDirectory: this.readOrganizationDirectory });
+        this.assertLease(lease); operationSignal.throwIfAborted();
+        if (resolvedTags.contextTagIds?.length) Object.assign(turn, resolvedTags);
+      }
+      active.promptSnapshot = await this.promptSettings.prepare(promptSnapshot, agent, { turn });
       this.assertLease(lease); operationSignal.throwIfAborted();
       const config = this.model().value;
       try { await this.ctx.llm.resolveCallConfig(callConfig(config)); } catch { throw new UserError('请先配置可用模型'); }
@@ -761,7 +830,10 @@ export class JarvisRuntime {
       operationSignal.throwIfAborted();
       this.assertLease(lease);
       timer = setTimeout(() => { timedOut = true; cancel(); }, Number(config.timeout) * 1000);
-      await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: [{ type: 'text', text }], mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
+      const promptContent = turn.contextTags?.length
+        ? [{ type: 'text', text }, { type: 'text', text: formatContextTagsForTurnContent(turn.contextTags) }]
+        : [{ type: 'text', text }];
+      await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: promptContent, mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
       accepted = true;
       await agent.whenIdle();
       await this.ctx.sessionPersistence.flush();
@@ -776,7 +848,14 @@ export class JarvisRuntime {
       if (accepted) { cancel(); await agentForTurn.whenIdle(); }
     } finally {
       clearTimeout(timer); signal.removeEventListener('abort', cancel); unsub.forEach(dispose => dispose());
-      try { if (stored) { showForegroundQuestions(turn); this.store.updateTurn(turn); emit({ type: 'done', turn }); } }
+      try {
+        if (stored) {
+          showForegroundQuestions(turn);
+          applyMatterToTurn(this.store, turn);
+          this.store.updateTurn(turn);
+          emit({ type: 'done', turn });
+        }
+      }
       finally { if (this.active === active) this.active = null; finished.resolve(); this.gateway.kick().catch(() => {}); }
     }
   }

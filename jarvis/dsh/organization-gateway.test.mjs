@@ -244,7 +244,10 @@ test('verified artifact links persist independently of model reply text and root
   assert.equal((await reopened.query({ operation: 'get', workRef: result.workRef })).status, 'unavailable');
   assert.deepEqual(reopened.artifactsFor(result.workRef), f.state.artifacts);
   f.state.running = true; f.state.artifacts = [{ title: 'Forged external link', url: 'https://example.test/private', downloadUrl: 'https://example.test/private?download=1' }];
-  assert.equal((await reopened.query({ operation: 'get', workRef: result.workRef })).status, 'unavailable');
+  const invalid = await reopened.query({ operation: 'get', workRef: result.workRef });
+  assert.equal(invalid.status, 'unavailable');
+  assert.match(invalid.reason, /校验未通过/);
+  assert.doesNotMatch(invalid.reason, /任务引擎未运行/);
   assert.equal(reopened.artifactsFor(result.workRef)[0].url, url);
 });
 
@@ -435,4 +438,26 @@ test('native messages over 20k retain their full trusted origin while submitting
   const turn = origin('long-native-input', `Read the marker. ${'一'.repeat(21000)}`);
   const result = await manager.gateway('root', { operation: 'submit', input: { operation: 'new', request: { quote: 'Read the marker.', summary: 'Bounded marker request' } }, origin: turn });
   assert.equal(result.status, 'queued');
+});
+
+test('multilevel tasks with more than 20 verified artifacts sync, query, and deliver questions cleanly', async t => {
+  const f = fixture(t), first = await f.bridge.submit(request(), origin());
+  const orgs = ['unit-a', 'unit-b', 'unit-c'];
+  f.state.artifacts = Array.from({ length: 55 }, (_, index) => {
+    const org = orgs[index % orgs.length], ticketId = `ticket-${org}`;
+    const url = `/jarvis/api/system/${org}/artifacts/${ticketId}/report-${index + 1}.md`;
+    return { instanceId: org, ticketId, title: `交付文件 ${index + 1}`, url, downloadUrl: `${url}?download=1` };
+  });
+  const projection = await f.bridge.query({ operation: 'get', workRef: first.workRef });
+  assert.equal(projection.status, 'working');
+  assert.equal(projection.artifacts.length, 55);
+  assert.equal(f.bridge.artifactsFor(first.workRef).length, 55);
+
+  f.state.events.push({ cursor: 1, id: 'many-artifacts-q1', semanticKey: 'question:many', workRef: first.workRef,
+    conversationId: origin().conversationId, kind: 'question', attentionId: 'question-1', text: '请选择后续方案', at: origin().at, actionable: true });
+  await f.bridge.sync();
+  assert.equal(f.bridge.artifactsFor(first.workRef).length, 55);
+  const delivery = f.bridge.ledger.reserve(origin().conversationId, 1, 'native-session');
+  assert.ok(delivery);
+  assert.equal(await f.bridge.reviewDelivery(delivery), true);
 });

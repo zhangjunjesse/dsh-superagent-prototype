@@ -5,6 +5,7 @@ import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
+import { triggerMessage } from '../src/executor/dsh.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -510,4 +511,42 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
   expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
   expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+})
+
+it('exposes Jarvis gateway_summary and non-authoritative note on trigger reads and triggerMessage when summary differs from text', async () => {
+  const trigger = {
+    id: 'jarvis:jc_short',
+    source: 'jarvis',
+    threads: [{ source: 'jarvis', id: 'jc_short' }],
+    actor: { source: 'jarvis', id: 'local-owner' },
+    human: true,
+    at: '2026-12-11T15:34:49.571Z',
+    text: '再来',
+    meta: { summary: '重新交办：TTJF 孩子端输入问题出方案' },
+  }
+  h.runtime.store.triggers.save(trigger)
+  const page = await read(`trigger/${trigger.id}`)
+  expect(page).toMatchObject({
+    trigger_id: trigger.id,
+    text: '再来',
+    gateway_summary: '重新交办：TTJF 孩子端输入问题出方案',
+    gateway_summary_note: expect.stringContaining('does not expand'),
+  })
+  expect(triggerMessage(trigger, {})).toMatchObject({
+    trigger_id: trigger.id,
+    text: '再来',
+    gateway_summary: '重新交办：TTJF 孩子端输入问题出方案',
+    gateway_summary_note: expect.stringContaining('does not expand'),
+  })
+
+  const same = { ...trigger, id: 'jarvis:jc_same', text: '修复登录', meta: { summary: '修复登录' } }
+  h.runtime.store.triggers.save(same)
+  expect(await read(`trigger/${same.id}`)).not.toHaveProperty('gateway_summary')
+  expect(triggerMessage(same, {})).not.toHaveProperty('gateway_summary')
+
+  const otherSource = feishu('9', '再来')
+  otherSource.meta.summary = '不应展示'
+  h.runtime.store.triggers.save(otherSource)
+  expect(await read(`trigger/${otherSource.id}`)).not.toHaveProperty('gateway_summary')
+  expect(triggerMessage(otherSource, {})).not.toHaveProperty('gateway_summary')
 })

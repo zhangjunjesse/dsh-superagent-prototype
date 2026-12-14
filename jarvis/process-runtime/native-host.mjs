@@ -18,7 +18,19 @@ const samePath = (a, b) => {
   const canonical = value => { const path = realpathSync.native(value); return process.platform === 'win32' ? path.toLowerCase() : path; };
   return canonical(a) === canonical(b);
 };
-const errorValue = error => error instanceof Error ? { name: error.name, message: error.message, ...(error.code ? { code: String(error.code) } : {}) } : error;
+const errorValue = error => {
+  if (error instanceof Error) {
+    const status = typeof error.status === 'number' && Number.isFinite(error.status) ? error.status
+      : typeof error.statusCode === 'number' && Number.isFinite(error.statusCode) ? error.statusCode : undefined;
+    return {
+      name: error.name,
+      message: error.message,
+      ...(error.code !== undefined && error.code !== null && String(error.code) ? { code: String(error.code) } : {}),
+      ...(status !== undefined ? { status } : {}),
+    };
+  }
+  return error;
+};
 const admissionAuthority = policy => ({ role: policy.role, ...(policy.ticketId ? { ticketId: policy.ticketId } : {}), ...(policy.assignmentId ? { assignmentId: policy.assignmentId } : {}) });
 const activityFingerprint = work => nativeHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 const acknowledgedContext = (message, rows) => rows.some(row => row.state === 'acknowledged' && row.hash === nativeHash(row.input) &&
@@ -394,7 +406,7 @@ export class NativeHost {
     // Older native-created Sessions may have a valid cwd but no workspace
     // account. The original registry validates the actual header before attach.
     await workspace.attachSession(input.sessionId);
-    await original.initializeRoleModel(this.ctx, result.agent, input.model);
+    await original.initializeRoleModel(this.ctx, result.agent, input.model, { syncExisting: input.role === 'orchestrator' });
     await this.decoratePublished(result.agent);
     const binding = this.bindings.get(input.sessionId);
     if (!binding || binding.agent !== result.agent) throw new Error('DSH Session still belongs to another active owner');

@@ -235,15 +235,19 @@ test('logs navigation uses the existing draft and in-flight save guards', async 
 });
 
 test('an ongoing chat stream completes while logs are visible and returns without a new chat or stop', async t => {
-  let stream;
+  let stream, turnId;
   const turn = { id: 'stream-turn', user: '继续这项工作', assistant: '', status: 'streaming' };
-  const ui = await open(t, { hash: '', hook: request => request.path === '/api/chat' ? new Response(new ReadableStream({ start(controller) { stream = controller; } })) : undefined });
+  const ui = await open(t, { hash: '', hook: request => {
+    if (request.path !== '/api/chat') return undefined;
+    turnId = request.body.id;
+    return new Response(new ReadableStream({ start(controller) { stream = controller; } }));
+  } });
   ui.input('input', turn.user); ui.submit('composer'); await until(() => stream);
   const send = value => stream.enqueue(new TextEncoder().encode(JSON.stringify(value) + '\n'));
-  send({ type: 'start', turn }); send({ type: 'delta', text: '正在处理' });
+  send({ type: 'start', turn: { ...turn, id: turnId } }); send({ type: 'delta', text: '正在处理' });
   await until(() => ui.id('thread').textContent.includes('正在处理'));
   await ui.go('#logs'); assert.equal(ui.id('conversation-page').hidden, true);
-  send({ type: 'delta', text: '，已经完成。' }); send({ type: 'done', turn: { ...turn, assistant: '正在处理，已经完成。', status: 'complete' } }); stream.close();
+  send({ type: 'delta', text: '，已经完成。' }); send({ type: 'done', turn: { ...turn, id: turnId, assistant: '正在处理，已经完成。', status: 'complete' } }); stream.close();
   await until(() => ui.id('stop-generation').hidden);
   await ui.go(''); assert.match(ui.id('thread').textContent, /已经完成/);
   assert.equal(ui.requests.filter(request => request.path === '/api/chat').length, 1); assert.equal(ui.requests.filter(request => request.path === '/api/stop').length, 0);
@@ -351,4 +355,144 @@ test('quick filter chips filter logs by level and role, support reset, and searc
   await until(() => ui.listRequests().length === beforeSearch + 1 && ui.listRequests().at(-1).query.get('q') === '思考');
   assert.equal(ui.id('logs-list').children.length, 1);
   assert.equal(ui.id('logs-list').children[0].querySelector('[data-log-id]').dataset.logId, '3');
+});
+
+test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail and keyboard controls', async t => {
+  const malicious = '<img src=x onerror="window.xss=true"><script>xss()</script>';
+  const baseTime = '2026-12-14T08:00:00Z';
+  const rows = [
+    event(10, {
+      at: baseTime, organizationId: 'root', organizationName: '集团中枢', role: 'worker', level: 'info',
+      event: 'tool/call', title: '调用工具 · bash', summary: '运行构建检查 · pnpm build',
+      traceId: 'work:root:JW-alpha', refs: { sessionId: 'sess-1', callId: 'call-paired', toolName: 'bash' },
+    }),
+    event(11, {
+      at: '2026-12-14T08:00:02Z', organizationId: 'child', organizationName: malicious, role: 'worker', level: 'info',
+      event: 'tool/result', title: '工具返回 · bash', summary: 'build ok',
+      traceId: 'work:root:JW-alpha', refs: { sessionId: 'sess-1', callId: 'call-paired', toolName: 'bash' },
+      pairedCall: { id: 10, at: baseTime, toolName: 'bash', preview: '运行构建检查 · pnpm build', durationMs: 2000 },
+    }),
+    event(12, {
+      at: '2026-12-14T08:00:05Z', organizationId: 'root', organizationName: '集团中枢', role: 'jarvis', level: 'info',
+      event: 'gateway/command/snapshot', title: '集团下达指令', summary: '完成跨部门联调',
+      traceId: 'work:root:JW-alpha', refs: {},
+    }),
+    event(13, {
+      at: '2026-12-14T07:50:00Z', organizationId: 'child', organizationName: malicious, role: 'worker', level: 'error',
+      event: 'tool/result', title: '工具返回 · bash', summary: 'lint failed',
+      traceId: 'work:child:JW-beta', refs: {},
+    }),
+  ];
+  const traceAlpha = {
+    traceId: 'work:root:JW-alpha', workRef: 'JW-alpha', title: `联调任务 ${malicious}`, status: 'running',
+    rawCount: 10, keyCount: 3, errorCount: 0, warnCount: 0, orgCount: 2,
+    latestId: 12, latestAt: '2026-12-14T08:00:05Z', latestOrgName: '集团中枢', latestTitle: '集团下达指令',
+  };
+  const traceBeta = {
+    traceId: 'work:child:JW-beta', workRef: 'JW-beta', title: '异常排查任务', status: 'error',
+    rawCount: 4, keyCount: 1, errorCount: 1, warnCount: 0, orgCount: 1,
+    latestId: 13, latestAt: '2026-12-14T07:50:00Z', latestOrgName: malicious, latestTitle: '工具返回 · bash',
+  };
+  const ui = await open(t, {
+    rows,
+    hook: request => {
+      if (request.path === '/api/logs') {
+        const mode = request.query.get('mode') || 'all';
+        const trace = request.query.get('trace') || '';
+        const org = request.query.get('organization') || '';
+        const q = request.query.get('q') || '';
+        const matching = rows.filter(r => (!trace || r.traceId === trace) && (!org || r.organizationId === org) && (!q || JSON.stringify(r).includes(q)));
+        const items = matching.map(r => r.id === 10 ? { ...r, commandPreview: `cmd ${malicious}` } : r);
+        const pipeline = trace === 'work:child:JW-beta'
+          ? [{ id: 'child', name: malicious, rawCount: 4, keyCount: 1, errorCount: 1, state: 'error', lastTitle: '失败' }]
+          : trace === 'work:root:JW-alpha'
+            ? [{ id: 'root', name: '集团中枢', rawCount: 6, keyCount: 2, errorCount: 0, state: 'done' }, { id: 'child', name: malicious, rawCount: 4, keyCount: 1, errorCount: 0, state: 'running' }]
+            : [];
+        return Response.json({
+          items, nextCursor: null, total: items.length, rawTotal: items.length + (mode === 'key' ? 7 : 0),
+          foldedCount: mode === 'key' ? 7 : 0, mode, supportsModes: true,
+          organizations: [{ id: 'root', name: '集团中枢' }, { id: 'child', name: malicious }],
+          traces: [traceAlpha, traceBeta], pipeline, coverage,
+        });
+      }
+      if (request.path === '/api/logs/10') {
+        return Response.json({
+          ...rows[0],
+          detail: { provenance: 'event', observedAt: baseTime, sessionEvent: { seq: 10, time: baseTime, type: 'tool/call', data: { name: 'bash', callId: 'call-paired', arguments: JSON.stringify({ command: 'pnpm build', description: '运行构建检查' }) } } },
+        });
+      }
+      if (request.path === '/api/logs/11') {
+        return Response.json({
+          ...rows[1],
+          detail: { provenance: 'event', observedAt: '2026-12-14T08:00:02Z', sessionEvent: { seq: 11, time: '2026-12-14T08:00:02Z', type: 'tool/result', data: { message: { role: 'tool', callId: 'call-paired', content: [{ type: 'text', text: 'build succeeded' }] } } } },
+        });
+      }
+      if (request.path === '/api/logs/12') {
+        return Response.json({ ...rows[2], detail: { provenance: 'snapshot', observedAt: '2026-12-14T08:00:05Z', record: { ok: true } } });
+      }
+      if (request.path === '/api/logs/13') {
+        return Response.json({ ...rows[3], detail: { provenance: 'event', observedAt: '2026-12-14T07:50:00Z', sessionEvent: { seq: 13, type: 'tool/result', data: { message: { role: 'tool', isError: true, content: [{ type: 'text', text: 'lint failed' }] } } } } });
+      }
+      return undefined;
+    },
+  });
+
+  await until(() => ui.listRequests().length >= 1 && ui.id('logs-list').children.length === 3);
+  assert.equal(ui.listRequests().at(-1).query.get('mode'), 'key');
+  assert.equal(ui.id('logs-trace-sidebar').hidden, false);
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('logs-noise-fold').hidden, false);
+  assert.match(ui.id('logs-noise-fold-text').textContent, /7 条/);
+  // Paired tool/call (id 10) is collapsed into paired tool/result (id 11) in key mode without q.
+  assert.equal(ui.id('logs-list').querySelector('[data-log-id="10"]'), null);
+  const pairedRow = ui.id('logs-list').querySelector('[data-log-id="11"]');
+  assert.ok(pairedRow);
+  assert.match(pairedRow.textContent, /bash/);
+  assert.match(pairedRow.textContent, /运行构建检查 · pnpm build/);
+  assert.match(pairedRow.textContent, /2\.0s/);
+  assert.equal(ui.id('logs-count').textContent, '匹配 4 条 · 已显示 3 项动作');
+
+  // Entering q unhides tool/call so exact text search matches remain clickable.
+  ui.input('logs-query', 'bash');
+  await until(() => ui.listRequests().at(-1)?.query.get('q') === 'bash' && ui.id('logs-list').querySelector('[data-log-id="10"]') !== null);
+  assert.match(ui.id('logs-list').querySelector('[data-log-id="10"]').textContent, /xss/);
+  ui.input('logs-query', '');
+  ui.submit('logs-filters');
+  await until(() => !ui.listRequests().at(-1)?.query.get('q') && ui.id('logs-list').querySelector('[data-log-id="11"]') !== null && ui.id('logs-list').querySelector('[data-log-id="10"]') === null);
+
+  // Clicking paired tool/result opens on-demand drawer and loads both input command & output while preserving exact JSON for primary event 11.
+  ui.id('logs-list').querySelector('[data-log-id="11"]').click();
+  await until(() => ui.id('logs-body').classList.contains('has-detail') && !ui.id('logs-export').disabled);
+  assert.match(ui.id('logs-readable').textContent, /配对输入命令 \/ 参数/);
+  assert.match(ui.id('logs-readable').textContent, /pnpm build/);
+  assert.match(ui.id('logs-readable').textContent, /build succeeded/);
+  assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, 11);
+
+  // Keyboard navigation steps down to event 12, and Escape closes the detail drawer.
+  ui.d.body.focus?.();
+  ui.d.dispatchEvent(new ui.w.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+  await until(() => JSON.parse(ui.id('logs-detail-data').textContent || '{}').id === 12);
+  ui.d.dispatchEvent(new ui.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await until(() => !ui.id('logs-body').classList.contains('has-detail'));
+
+  // Trace tabs & collapse toggle work; selecting an unrelated trace closes open detail drawer and shows handoff rail.
+  ui.id('logs-list').querySelector('[data-log-id="11"]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.d.querySelector('[data-trace-tab="error"]').click();
+  assert.equal(ui.id('logs-trace-list').querySelectorAll('[data-pick-trace]').length, 2); // All stream + beta
+  ui.d.querySelector('[data-trace-tab="all"]').click();
+  ui.id('logs-trace-list').querySelector('[data-pick-trace="work:child:JW-beta"]').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('trace') === 'work:child:JW-beta' && !ui.id('logs-handoff-rail').hidden);
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('operation-logs-page').querySelector('img,script'), null);
+
+  // Handoff rail org pill toggles organization filter; sidebar collapse toggles; noise fold switches to mode=all.
+  ui.id('logs-handoff-rail').querySelector('[data-pipeline-org="child"]').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('organization') === 'child' && ui.id('logs-list').children.length === 1);
+  assert.equal(ui.id('logs-organization-filter').value, 'child');
+  ui.id('logs-toggle-sidebar').click();
+  assert.equal(ui.id('logs-trace-sidebar').classList.contains('is-collapsed'), true);
+  ui.id('logs-noise-fold').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('mode') === 'all' && ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  assert.equal(ui.id('logs-noise-fold').hidden, true);
 });

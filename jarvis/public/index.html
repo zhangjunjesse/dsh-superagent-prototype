@@ -9,6 +9,8 @@
   <link rel="stylesheet" href="/composition.css">
   <link rel="stylesheet" href="/operation-logs.css">
   <link rel="stylesheet" href="/prompts.css">
+  <link rel="stylesheet" href="/context-tags.css">
+  <link rel="stylesheet" href="/projects-matters.css">
 </head>
 <body>
   <div class="shell" id="conversation-page">
@@ -20,7 +22,7 @@
         <a class="app-nav-item" id="topbar-logs-link" href="#logs" hidden>运行日志</a>
       </nav>
       <div class="top-status">
-        <button class="overview-trigger" id="context-toggle" type="button" aria-label="经营概览" aria-expanded="false" aria-controls="context-sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="6" height="7" rx="2"/><rect x="4" y="14" width="7" height="6" rx="2"/><rect x="14" y="14" width="6" height="6" rx="2"/></svg><span>经营概览</span></button>
+        <button class="overview-trigger" id="context-toggle" type="button" aria-label="项目与事项" aria-expanded="false" aria-controls="context-sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="6" height="7" rx="2"/><rect x="4" y="14" width="7" height="6" rx="2"/><rect x="14" y="14" width="6" height="6" rx="2"/></svg><span>项目与事项</span></button>
         <a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a>
         <span class="toolbar-divider" aria-hidden="true"></span>
         <details class="chat-menu" id="conversation-menu"><summary class="icon-button" aria-label="更多选项" title="更多选项"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div class="menu-surface"><button id="reset" type="button">清空对话</button></div></details>
@@ -54,7 +56,7 @@
             </div>
           </form>
         </section>
-        <aside class="side-stack" id="context-sidebar" aria-label="集团工作概览" hidden></aside>
+        <aside class="side-stack" id="context-sidebar" aria-label="项目与事项" hidden></aside>
       </div>
     </main>
   </div>
@@ -135,37 +137,77 @@
 </main>
 
 <main class="operation-logs-page" id="operation-logs-page" aria-labelledby="operation-logs-title" hidden>
- <header class="logs-topbar"><div class="logs-topbar-brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="logs-heading-copy"><p class="logs-eyebrow">SuperJarvis</p><h1 id="operation-logs-title" tabindex="-1">运行日志</h1></div></div><div class="logs-topbar-actions"><nav class="workspace-page-actions app-nav" aria-label="工作区导航"><a class="app-nav-item" href="#">对话</a><a class="app-nav-item" id="logs-organization" href="#settings/organization">组织架构</a><span class="app-nav-item" aria-current="page">运行日志</span></nav><a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a></div></header>
- <div class="logs-workspace">
-  <form class="logs-filters" id="logs-filters" role="search" aria-label="筛选运行日志">
-   <label class="logs-search"><span>关键词</span><input id="logs-query" name="q" type="search" placeholder="搜索事件、摘要或任务" maxlength="300" autocomplete="off"></label>
-   <label><span>组织</span><select id="logs-organization-filter" name="organization"><option value="">全部组织</option></select></label>
-   <label><span>角色</span><select id="logs-role" name="role"><option value="">全部角色</option></select></label>
-   <label><span>级别</span><select id="logs-level" name="level"><option value="">全部级别</option></select></label>
-   <button class="action" type="submit">搜索</button>
-  </form>
-  <div class="logs-quick-filters" id="logs-quick-filters" role="group" aria-label="快捷筛选">
-   <button class="logs-chip" type="button" data-quick-filter="all" aria-pressed="true">全部</button>
-   <button class="logs-chip" type="button" data-quick-filter="level:error" aria-pressed="false">仅错误</button>
-   <button class="logs-chip" type="button" data-quick-filter="level:warn" aria-pressed="false">警告</button>
-   <button class="logs-chip" type="button" data-quick-filter="role:worker" aria-pressed="false">Worker</button>
-   <button class="logs-chip" type="button" data-quick-filter="role:jarvis" aria-pressed="false">贾维斯</button>
-   <button class="logs-chip logs-chip-reset" id="logs-reset-filters" type="button" hidden>重置筛选</button>
+ <header class="logs-topbar">
+  <div class="logs-topbar-brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="logs-heading-copy"><p class="logs-eyebrow">SuperJarvis</p><h1 id="operation-logs-title" tabindex="-1">运行日志</h1></div></div>
+  <nav class="workspace-page-actions app-nav" aria-label="工作区导航"><a class="app-nav-item" href="#">对话</a><a class="app-nav-item" id="logs-organization" href="#settings/organization">组织架构</a><span class="app-nav-item" aria-current="page">运行日志</span></nav>
+  <div class="logs-topbar-actions">
+   <span class="logs-live-pill" id="logs-count" role="status">正在连接…</span>
+   <span id="logs-refresh-status" class="logs-refresh-status"></span>
+   <button class="action secondary logs-compact-btn" id="logs-refresh" type="button">刷新</button>
+   <button class="action secondary logs-compact-btn" id="logs-toggle-refresh" type="button" aria-pressed="true">暂停更新</button>
+   <details class="logs-coverage" id="logs-coverage" hidden><summary id="logs-coverage-summary">记录范围</summary><div class="logs-coverage-popover"><p id="logs-coverage-since"></p><ul id="logs-coverage-sources"></ul></div></details>
+   <a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a>
   </div>
-  <div class="logs-toolbar"><p id="logs-count" role="status">正在连接…</p><div class="logs-trace-filter" id="logs-trace-filter" hidden><span id="logs-trace-label"></span><button class="reset" id="logs-clear-trace" type="button">清除流程筛选</button></div><div class="logs-actions"><span id="logs-refresh-status"></span><button class="action secondary" id="logs-refresh" type="button">刷新</button><button class="action secondary" id="logs-toggle-refresh" type="button" aria-pressed="true">暂停更新</button></div></div>
-  <details class="logs-coverage" id="logs-coverage" hidden><summary id="logs-coverage-summary">记录范围</summary><p id="logs-coverage-since"></p><ul id="logs-coverage-sources"></ul></details>
-  <div class="logs-error" id="logs-error" role="alert" hidden><span id="logs-error-message"></span><button class="reset" id="logs-retry" type="button">重试</button></div>
-  <div class="logs-body">
-   <section class="logs-list-panel" aria-label="运行事件"><div class="logs-list-heading"><h2>最新收录</h2><span>按收录顺序</span></div><ol class="logs-list" id="logs-list"></ol><p class="logs-empty" id="logs-empty" role="status" hidden></p><button class="action secondary logs-more" id="logs-more" type="button" hidden>加载更多</button></section>
-   <aside class="logs-detail" id="logs-detail" aria-labelledby="logs-detail-title">
-    <div class="logs-detail-heading"><h2 id="logs-detail-title" tabindex="-1">事件详情</h2><button class="reset" id="logs-close-detail" type="button" hidden>关闭详情</button></div>
-    <div class="logs-detail-actions" id="logs-detail-actions" hidden><button class="action secondary" id="logs-show-trace" type="button" hidden>查看同一流程</button><button class="action secondary" id="logs-export" type="button" disabled>导出选中事件 JSON</button><button class="reset" id="logs-detail-retry" type="button" hidden>重试详情</button></div>
-    <section class="logs-related-work" id="logs-related-work" aria-label="关联任务" hidden></section>
-    <p id="logs-detail-status" role="status">选择一条事件，查看记录详情。</p>
-    <dl class="logs-detail-meta" id="logs-detail-meta" hidden></dl><p class="logs-record-note" id="logs-record-note" hidden></p>
-    <div class="logs-readable" id="logs-readable" hidden></div><p class="logs-detail-summary" id="logs-detail-summary" hidden></p>
-    <details class="logs-raw" id="logs-detail-raw" hidden><summary>原始结构化记录</summary><pre class="logs-detail-json" id="logs-detail-json" tabindex="0"><code id="logs-detail-data"></code></pre></details>
-   </aside>
+ </header>
+ <div class="logs-workspace">
+  <aside class="logs-trace-sidebar" id="logs-trace-sidebar" aria-label="任务流程列表" hidden>
+   <div class="logs-ts-head">
+    <div class="logs-ts-title-row"><span>任务与流程</span><span id="logs-trace-total">0 条</span></div>
+    <div class="logs-ts-tabs" id="logs-trace-tabs" role="tablist" aria-label="按流程状态筛选">
+     <button class="logs-ts-tab" type="button" data-trace-tab="all" aria-pressed="true">全部</button>
+     <button class="logs-ts-tab" type="button" data-trace-tab="running" aria-pressed="false">运行中</button>
+     <button class="logs-ts-tab" type="button" data-trace-tab="error" aria-pressed="false">有报错</button>
+    </div>
+   </div>
+   <div class="logs-ts-list" id="logs-trace-list"></div>
+  </aside>
+  <div class="logs-main-stage">
+   <div class="logs-controls-dock">
+    <div class="logs-controls-row">
+     <button class="action secondary logs-compact-btn" id="logs-toggle-sidebar" type="button" hidden aria-expanded="true" title="收起或展开左侧流程栏">☰ 流程</button>
+     <div class="logs-mode-switch" id="logs-mode-switch" role="group" aria-label="日志去噪视图" hidden>
+      <button class="logs-mode-btn" type="button" data-log-mode="key" aria-pressed="true">关键动作</button>
+      <button class="logs-mode-btn" type="button" data-log-mode="milestones" aria-pressed="false">交接与交付</button>
+      <button class="logs-mode-btn" type="button" data-log-mode="all" aria-pressed="false">完整原始</button>
+     </div>
+     <form class="logs-filters" id="logs-filters" role="search" aria-label="筛选运行日志">
+      <label class="logs-search"><span class="sr-only">关键词</span><input id="logs-query" name="q" type="search" placeholder="搜索命令、文件、输出或任务 (/)" maxlength="300" autocomplete="off"></label>
+      <label><span class="sr-only">组织</span><select id="logs-organization-filter" name="organization" aria-label="组织"><option value="">全部组织</option></select></label>
+      <label><span class="sr-only">角色</span><select id="logs-role" name="role" aria-label="角色"><option value="">全部角色</option></select></label>
+      <label><span class="sr-only">级别</span><select id="logs-level" name="level" aria-label="级别"><option value="">全部级别</option></select></label>
+      <button class="action logs-compact-btn" type="submit">搜索</button>
+     </form>
+    </div>
+    <div class="logs-subbar">
+     <div class="logs-quick-filters" id="logs-quick-filters" role="group" aria-label="快捷筛选">
+      <button class="logs-chip" type="button" data-quick-filter="all" aria-pressed="true">全部</button>
+      <button class="logs-chip" type="button" data-quick-filter="level:error" aria-pressed="false">仅错误</button>
+      <button class="logs-chip" type="button" data-quick-filter="level:warn" aria-pressed="false">警告</button>
+      <button class="logs-chip" type="button" data-quick-filter="role:worker" aria-pressed="false">Worker</button>
+      <button class="logs-chip" type="button" data-quick-filter="role:jarvis" aria-pressed="false">贾维斯</button>
+      <button class="logs-chip logs-chip-reset" id="logs-reset-filters" type="button" hidden>重置筛选</button>
+     </div>
+     <div class="logs-trace-filter" id="logs-trace-filter" hidden><span id="logs-trace-label"></span><button class="reset" id="logs-clear-trace" type="button">清除流程筛选</button></div>
+    </div>
+   </div>
+   <div class="logs-handoff-rail" id="logs-handoff-rail" hidden aria-label="部门接力链路"></div>
+   <div class="logs-error" id="logs-error" role="alert" hidden><span id="logs-error-message"></span><button class="reset" id="logs-retry" type="button">重试</button></div>
+   <div class="logs-body" id="logs-body">
+    <section class="logs-list-panel" aria-label="运行事件">
+     <div class="logs-list-heading"><h2 id="logs-list-heading-title">最新收录</h2><span id="logs-list-heading-sub">按时间倒序</span></div>
+     <button class="logs-noise-fold" id="logs-noise-fold" type="button" hidden><span id="logs-noise-fold-text"></span><span class="logs-noise-fold-cta">切换到完整原始 →</span></button>
+     <ol class="logs-list" id="logs-list"></ol><p class="logs-empty" id="logs-empty" role="status" hidden></p><button class="action secondary logs-more" id="logs-more" type="button" hidden>加载更多</button>
+    </section>
+    <aside class="logs-detail" id="logs-detail" aria-labelledby="logs-detail-title">
+     <div class="logs-detail-heading"><h2 id="logs-detail-title" tabindex="-1">事件详情</h2><div class="logs-detail-nav"><button class="action secondary logs-step-btn" id="logs-prev-detail" type="button" title="上一条 (↑)" hidden>↑</button><button class="action secondary logs-step-btn" id="logs-next-detail" type="button" title="下一条 (↓)" hidden>↓</button><button class="reset" id="logs-close-detail" type="button" hidden>关闭详情</button></div></div>
+     <div class="logs-detail-actions" id="logs-detail-actions" hidden><button class="action secondary" id="logs-show-trace" type="button" hidden>查看同一流程</button><button class="action secondary" id="logs-export" type="button" disabled>导出选中事件 JSON</button><button class="reset" id="logs-detail-retry" type="button" hidden>重试详情</button></div>
+     <section class="logs-related-work" id="logs-related-work" aria-label="关联任务" hidden></section>
+     <p id="logs-detail-status" role="status">选择一条事件，查看记录详情。</p>
+     <dl class="logs-detail-meta" id="logs-detail-meta" hidden></dl><p class="logs-record-note" id="logs-record-note" hidden></p>
+     <div class="logs-readable" id="logs-readable" hidden></div><p class="logs-detail-summary" id="logs-detail-summary" hidden></p>
+     <details class="logs-raw" id="logs-detail-raw" hidden><summary>原始结构化记录</summary><pre class="logs-detail-json" id="logs-detail-json" tabindex="0"><code id="logs-detail-data"></code></pre></details>
+    </aside>
+   </div>
   </div>
  </div>
 </main>
@@ -173,6 +215,7 @@
 
 <script src="/identity.js"></script>
 <script src="/layout.js"></script>
+<script src="/projects-matters.js"></script>
 <script src="/model-catalog.js"></script>
 <script src="/model-picker.js"></script>
 <script src="/capabilities.js"></script>
@@ -181,6 +224,7 @@
 <script src="/operation-logs.js"></script>
 <script src="/prompts.js"></script>
 <script src="/settings.js"></script>
+<script src="/context-tags.js"></script>
 <script src="/chat.js"></script>
 </body>
 </html>

@@ -17,6 +17,9 @@ test('verified deliverables remain openable and downloadable even when the assis
         {title:'invalid',url:'javascript:alert(1)',downloadUrl:'javascript:alert(1)'}]}]},url:path=>path};
   const script=w.document.createElement('script');script.textContent=readFileSync(new URL('./public/chat.js',import.meta.url),'utf8');w.document.body.append(script);
   await delay(20);
+  const drawer = w.document.querySelector('.task-artifacts-drawer');
+  assert.ok(drawer);
+  assert.equal(drawer.open, false);
   const artifacts=w.document.querySelectorAll('.task-artifact');
   assert.equal(artifacts.length,1);
   const links=[...artifacts[0].querySelectorAll('a')];
@@ -153,4 +156,54 @@ test('a still-running older DSH backend is not polled for an endpoint it does no
   const input=w.document.getElementById('input');input.value='原会话继续';input.dispatchEvent(new w.Event('input'));
   assert.equal(calls,0);
   assert.equal(w.document.getElementById('send-message').disabled,false);
+});
+
+test('25 verified artifacts render once on the latest turn inside a default-collapsed drawer that keeps open state across updates', async t => {
+  const dom = new JSDOM(readFileSync(new URL('./public/index.html', import.meta.url), 'utf8'), {
+    url: 'http://127.0.0.1:4318/jarvis/', runScripts: 'dangerously', pretendToBeVisual: true,
+  });
+  const w = dom.window; t.after(() => w.close());
+  const artifacts = Array.from({ length: 25 }, (_, i) => {
+    const url = `/jarvis/api/system/unit-dev/artifacts/ticket-1/file-${i + 1}.md`;
+    return { title: `交付文件 ${i + 1}`, url, downloadUrl: `${url}?download=1` };
+  });
+  let polls = 0;
+  w.assistantIdentity = { name: '贾维斯' };
+  w.jarvis = {
+    ready: Promise.resolve(),
+    state: {
+      runtime: 'dsh', gateway: true, model: { value: { endpoint: 'configured' } }, active: null,
+      turns: [
+        { id: 't1', role: 'user', user: '第一步', assistant: '收到', status: 'complete', workRefs: [{ workRef: 'JW-many' }], artifacts },
+        { id: 't2', role: 'assistant', source: 'gateway', assistant: '全部阶段已完成', status: 'complete', workRefs: [{ workRef: 'JW-many' }], artifacts },
+      ],
+    },
+    url: path => path,
+    api: async path => {
+      if (path.startsWith('/api/notifications')) {
+        polls++;
+        if (polls === 2) {
+          return { items: [{ cursor: 2, turn: { id: 'notification:other', role: 'assistant', source: 'gateway', assistant: '另一条无关提醒', status: 'complete' } }], nextCursor: 2, pending: 0, questionStates: [] };
+        }
+        return { items: [], nextCursor: 1, pending: 0, questionStates: [] };
+      }
+      return {};
+    },
+  };
+  const script = w.document.createElement('script'); script.textContent = readFileSync(new URL('./public/chat.js', import.meta.url), 'utf8');
+  w.document.body.append(script);
+  const until = async check => { const end = Date.now() + 2000; while (!check()) { if (Date.now() > end) throw new Error('UI condition timed out'); await delay(10); } };
+  await until(() => polls >= 1 && w.document.querySelectorAll('.task-artifacts-drawer').length === 1);
+  const drawer = w.document.querySelector('.task-artifacts-drawer');
+  assert.equal(drawer.closest('.message'), w.document.querySelectorAll('.message.jarvis')[1]);
+  assert.equal(drawer.open, false);
+  assert.match(drawer.querySelector('.task-artifacts-summary').textContent, /25/);
+  assert.equal(w.document.querySelectorAll('.task-artifact').length, 25);
+
+  drawer.open = true;
+  drawer.dispatchEvent(new w.Event('toggle'));
+  w.document.dispatchEvent(new w.Event('visibilitychange'));
+  await until(() => w.document.getElementById('thread').textContent.includes('另一条无关提醒'));
+  assert.equal(w.document.querySelectorAll('.task-artifacts-drawer').length, 1);
+  assert.equal(w.document.querySelector('.task-artifacts-drawer').open, true);
 });

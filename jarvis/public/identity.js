@@ -18,6 +18,7 @@ const jarvis = {
     if (!response.ok) {
       const error = new Error(value.error || '请求失败，请重试');
       error.status = response.status;
+      if (typeof value?.code === 'string') error.code = value.code;
       if (Array.isArray(value?.blockers)) error.blockers = value.blockers;
       throw error;
     }
