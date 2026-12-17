@@ -106,6 +106,7 @@
     captureModal: null,
     projectModal: null,
     unsavedModal: null,
+    trashModalOpen: false,
     pendingRouteItemId: null,
     auditCache: new Map(),
     deferredRender: false,
@@ -183,6 +184,17 @@
   });
   pageEl.append(unsavedBackdropEl);
 
+  const trashBackdropEl = el('div', 'ph-modal-backdrop');
+  trashBackdropEl.id = 'ph-trash-backdrop';
+  trashBackdropEl.hidden = true;
+  trashBackdropEl.addEventListener('click', ev => {
+    if (ev.target === trashBackdropEl) {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    }
+  });
+  pageEl.append(trashBackdropEl);
+
   const toastHostEl = el('div', 'ph-toast-host');
   toastHostEl.id = 'ph-toast-host';
   toastHostEl.setAttribute('aria-live', 'polite');
@@ -207,7 +219,7 @@
   function snapshot() {
     const pm = pmBridge();
     if (!pm?.getState) {
-      return { loaded: false, loading: false, error: '', revision: null, projects: [], matters: [], organizations: [] };
+      return { loaded: false, loading: false, error: '', revision: null, projects: [], matters: [], trash: [], organizations: [] };
     }
     return pm.getState();
   }
@@ -527,7 +539,16 @@
     newProjBtn.id = 'ph-new-project-btn';
     newProjBtn.addEventListener('click', () => openProjectModal(null));
 
-    acts.append(capBtn, newProjBtn);
+    const trashLen = Array.isArray(stateSnap.trash) ? stateSnap.trash.length : 0;
+    const trashBtn = el('button', 'ph-btn ph-btn-xs', trashLen > 0 ? `回收站 · ${trashLen}` : '回收站');
+    trashBtn.type = 'button';
+    trashBtn.id = 'ph-trash-btn';
+    trashBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = true;
+      renderTrashModal();
+    });
+
+    acts.append(capBtn, newProjBtn, trashBtn);
     inner.append(list, acts);
     subtabHost.replaceChildren(inner);
   }
@@ -2099,7 +2120,7 @@
     delBtn.id = 'ph-dr-delete';
     delBtn.disabled = isBusy();
     delBtn.addEventListener('click', async () => {
-      const res = await runMutation('/api/projects-matters/matters', { action: 'delete', id: item.id }, `已删除：${item.title}`);
+      const res = await runMutation('/api/projects-matters/matters', { action: 'delete', id: item.id }, `已移入回收站：${item.title}（可在回收站随时还原）`);
       if (res.ok) closeDrawer();
     });
 
@@ -2262,6 +2283,32 @@
     }
 
     const foot = el('div', 'ph-modal-foot');
+    if (draft.editingId) {
+      const existingProj = getProject(draft.editingId, stateSnap);
+      const delProjBtn = el('button', 'ph-btn ph-btn-danger-ghost', '删除项目');
+      delProjBtn.type = 'button';
+      delProjBtn.id = 'ph-pm-delete';
+      delProjBtn.style.marginRight = 'auto';
+      delProjBtn.disabled = isBusy();
+      delProjBtn.addEventListener('click', async () => {
+        const projName = existingProj?.name || draft.name || draft.editingId;
+        const res = await runMutation(
+          '/api/projects-matters/projects',
+          { action: 'delete', id: draft.editingId },
+          `已移入回收站：${projName}（可在回收站随时还原）`,
+        );
+        if (!res.ok) return;
+        if (uiState.activeProjectId === draft.editingId) {
+          const remaining = res.data?.projects || snapshot().projects;
+          uiState.activeProjectId = remaining[0]?.id || '__inbox__';
+          saveUiPrefs();
+        }
+        uiState.projectModal = null;
+        renderProjectModal();
+        renderMain();
+      });
+      foot.append(delProjBtn);
+    }
     const cancelBtn = el('button', 'ph-btn', '取消');
     cancelBtn.type = 'button';
     cancelBtn.id = 'ph-cap-cancel';
@@ -2477,6 +2524,32 @@
     }
 
     const foot = el('div', 'ph-modal-foot');
+    if (draft.editingId) {
+      const existingProj = getProject(draft.editingId, stateSnap);
+      const delProjBtn = el('button', 'ph-btn ph-btn-danger-ghost', '删除项目');
+      delProjBtn.type = 'button';
+      delProjBtn.id = 'ph-pm-delete';
+      delProjBtn.style.marginRight = 'auto';
+      delProjBtn.disabled = isBusy();
+      delProjBtn.addEventListener('click', async () => {
+        const projName = existingProj?.name || draft.name || draft.editingId;
+        const res = await runMutation(
+          '/api/projects-matters/projects',
+          { action: 'delete', id: draft.editingId },
+          `已移入回收站：${projName}（可在回收站随时还原）`,
+        );
+        if (!res.ok) return;
+        if (uiState.activeProjectId === draft.editingId) {
+          const remaining = res.data?.projects || snapshot().projects;
+          uiState.activeProjectId = remaining[0]?.id || '__inbox__';
+          saveUiPrefs();
+        }
+        uiState.projectModal = null;
+        renderProjectModal();
+        renderMain();
+      });
+      foot.append(delProjBtn);
+    }
     const cancelBtn = el('button', 'ph-btn', '取消');
     cancelBtn.type = 'button';
     cancelBtn.id = 'ph-pm-cancel';
@@ -2673,6 +2746,123 @@
     setTimeout(() => stayBtn.focus(), 10);
   }
 
+  function renderTrashModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.trashModalOpen) {
+      trashBackdropEl.hidden = true;
+      trashBackdropEl.replaceChildren();
+      return;
+    }
+    trashBackdropEl.hidden = false;
+    const stateSnap = snapshot();
+    const trash = Array.isArray(stateSnap.trash) ? stateSnap.trash : [];
+
+    const modal = el('div', 'ph-modal');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'ph-trash-title');
+
+    const head = el('div', 'ph-modal-head');
+    const title = el('h3', 'ph-modal-title', '回收站 · 可随时还原已删除项');
+    title.id = 'ph-trash-title';
+    const closeBtn = el('button', 'ph-btn ph-btn-sm', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.id = 'ph-trash-close';
+    closeBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    });
+    head.append(title, closeBtn);
+
+    const body = el('div', 'ph-modal-body');
+    if (!trash.length) {
+      const empty = el('div', 'ph-empty-state', '回收站为空。被删除的项目或事项会先暂存于此，需要时可一键还原。');
+      empty.id = 'ph-trash-empty-state';
+      body.append(empty);
+    } else {
+      const list = el('div', 'ph-trash-list');
+      list.id = 'ph-trash-list';
+      for (const entry of trash) {
+        const isProj = entry.kind === 'project';
+        const label = isProj ? entry.project?.name : entry.matter?.title;
+        const row = el('div', 'ph-trash-row');
+        row.setAttribute('data-ph-trash-id', entry.id);
+
+        const info = el('div', 'ph-trash-info');
+        const headRow = el('div', 'ph-trash-head');
+        const badge = el('span', `ph-pill ${isProj ? 'ph-pill-blue' : 'ph-pill-neutral'}`, isProj ? '项目' : '事项');
+        const nameEl = el('span', 'ph-trash-title', label || entry.id);
+        headRow.append(badge, nameEl);
+
+        const metaParts = [
+          formatClock(entry.deletedAt),
+          entry.deletedBy === 'jarvis' ? '由贾维斯删除' : '手动删除',
+        ].filter(Boolean);
+        if (isProj && entry.detachedMatters?.length) {
+          metaParts.push(`解绑 ${entry.detachedMatters.length} 项事项`);
+        }
+        if (entry.reason) metaParts.push(`原因：${entry.reason}`);
+        const metaEl = el('div', 'ph-trash-meta', metaParts.join(' · '));
+        info.append(headRow, metaEl);
+
+        const acts = el('div', 'ph-trash-acts');
+        const restoreBtn = el('button', 'ph-btn ph-btn-xs ph-btn-primary', '还原');
+        restoreBtn.type = 'button';
+        restoreBtn.setAttribute('data-ph-trash-restore', entry.id);
+        restoreBtn.disabled = isBusy();
+        restoreBtn.addEventListener('click', async () => {
+          const res = await runMutation('/api/projects-matters/trash', { action: 'restore', trashId: entry.id }, `已还原：${label || entry.id}`);
+          if (!res.ok) return;
+          renderTrashModal();
+          renderMain();
+        });
+
+        const purgeBtn = el('button', 'ph-btn ph-btn-xs ph-btn-danger-ghost', '彻底清除');
+        purgeBtn.type = 'button';
+        purgeBtn.setAttribute('data-ph-trash-purge', entry.id);
+        purgeBtn.disabled = isBusy();
+        purgeBtn.addEventListener('click', async () => {
+          const res = await runMutation('/api/projects-matters/trash', { action: 'purge', trashId: entry.id }, `已彻底清除：${label || entry.id}`);
+          if (!res.ok) return;
+          renderTrashModal();
+          renderMain();
+        });
+        acts.append(restoreBtn, purgeBtn);
+
+        row.append(info, acts);
+        list.append(row);
+      }
+      body.append(list);
+    }
+
+    const foot = el('div', 'ph-modal-foot');
+    if (trash.length) {
+      const emptyBtn = el('button', 'ph-btn ph-btn-danger-ghost', '清空回收站');
+      emptyBtn.type = 'button';
+      emptyBtn.id = 'ph-trash-empty';
+      emptyBtn.style.marginRight = 'auto';
+      emptyBtn.disabled = isBusy();
+      emptyBtn.addEventListener('click', async () => {
+        const res = await runMutation('/api/projects-matters/trash', { action: 'empty' }, '已清空回收站');
+        if (!res.ok) return;
+        renderTrashModal();
+        renderMain();
+      });
+      foot.append(emptyBtn);
+    }
+    const doneBtn = el('button', 'ph-btn', '关闭');
+    doneBtn.type = 'button';
+    doneBtn.id = 'ph-trash-done';
+    doneBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    });
+    foot.append(doneBtn);
+
+    modal.append(head, body, foot);
+    trashBackdropEl.replaceChildren(modal);
+  }
+
   document.addEventListener('jarvis:matters-updated', () => {
     syncTopNavBadges();
     uiState.auditCache.clear();
@@ -2687,12 +2877,13 @@
         && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
       if (!activeInDrawer) renderDrawer();
     }
+    if (uiState.trashModalOpen) renderTrashModal();
   });
 
   document.addEventListener('keydown', ev => {
     if (!uiState.active) return;
     if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
-      if (!uiState.captureModal && !uiState.projectModal && !uiState.unsavedModal) {
+      if (!uiState.captureModal && !uiState.projectModal && !uiState.unsavedModal && !uiState.trashModalOpen) {
         ev.preventDefault();
         openCaptureModal();
       }
@@ -2703,6 +2894,12 @@
         ev.preventDefault();
         uiState.unsavedModal = null;
         renderUnsavedModal();
+        return;
+      }
+      if (uiState.trashModalOpen) {
+        ev.preventDefault();
+        uiState.trashModalOpen = false;
+        renderTrashModal();
         return;
       }
       if (uiState.captureModal) {
@@ -2789,6 +2986,7 @@
       uiState.captureModal = null;
       uiState.projectModal = null;
       uiState.unsavedModal = null;
+      uiState.trashModalOpen = false;
       uiState.selectedIds = [];
       uiState.pendingRouteItemId = null;
       uiState.deferredRender = false;
@@ -2799,6 +2997,7 @@
       renderCaptureModal();
       renderProjectModal();
       renderUnsavedModal();
+      renderTrashModal();
       closeDrawer();
       batchBarEl.hidden = true;
       batchBarEl.replaceChildren();

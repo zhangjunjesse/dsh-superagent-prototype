@@ -77,6 +77,7 @@
     revision: null,
     projects: [],
     matters: [],
+    trash: [],
     organizations: [],
     organizationsAvailable: false,
     loaded: false,
@@ -200,6 +201,7 @@
     state.revision = data.revision;
     state.projects = data.projects;
     state.matters = data.matters;
+    state.trash = Array.isArray(data.trash) ? data.trash : [];
     state.organizations = Array.isArray(data.organizations) ? data.organizations : [];
     state.organizationsAvailable = Boolean(data.organizationsAvailable);
     state.loaded = true;
@@ -1719,6 +1721,7 @@
       revision: state.revision,
       projects: state.projects.slice(),
       matters: state.matters.slice(),
+      trash: state.trash.slice(),
       organizations: state.organizations.slice(),
       organizationsAvailable: state.organizationsAvailable,
     }),

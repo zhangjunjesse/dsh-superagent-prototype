@@ -453,6 +453,55 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
   assert.match(persistedDone.timeline[0].text, /^标记为已完成/);
   assert.ok(persistedDone.timeline.some(entry => entry.text === '已完成动效原型走查'));
 
+  // 5f. Trash UI flow: create an external blocked matter -> delete matter & project -> restore both -> verify persistence
+  const setVal2 = (el, val) => {
+    el.value = val;
+    el.dispatchEvent(new p2.w.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  };
+  p2.byId('ph-subtab-projects').click();
+  p2.d.querySelector(`[data-ph-project-tab="${extProjId}"]`).click();
+  p2.byId('ph-global-capture').click();
+  await until(() => !p2.byId('ph-capture-backdrop').hidden && p2.byId('ph-cap-title'), 'capture modal open in extProjId');
+  setVal2(p2.byId('ph-cap-title'), '外部待恢复卡点');
+  setVal2(p2.byId('ph-cap-status'), 'blocked');
+  p2.byId('ph-capture-form').requestSubmit();
+  await until(() => p2.w.jarvisProjectsMatters.getState().matters.some(m => m.title === '外部待恢复卡点'), 'external blocked matter created');
+  const extTarget = p2.w.jarvisProjectsMatters.getState().matters.find(m => m.title === '外部待恢复卡点');
+  assert.equal(extTarget.projectId, extProjId);
+  assert.equal(extTarget.status, 'blocked');
+  await until(() => p2.d.querySelector(`[data-ph-item-id="${extTarget.id}"]`), 'external blocked matter rendered in project view');
+
+  p2.d.querySelector(`[data-ph-item-id="${extTarget.id}"]`).click();
+  await until(() => !p2.byId('ph-detail-backdrop').hidden && p2.byId('ph-dr-delete'), 'drawer open for delete');
+  p2.byId('ph-dr-delete').click();
+  await until(() => p2.byId('ph-trash-btn')?.textContent.includes('回收站 · 1'), 'deleted matter counted in trash button');
+
+  p2.d.querySelector('[data-ph-inner-tab="about"]').click();
+  await until(() => p2.byId('ph-edit-project-btn'), 'about inner tab shows edit project button');
+  p2.byId('ph-edit-project-btn').click();
+  await until(() => !p2.byId('ph-project-backdrop').hidden && p2.byId('ph-pm-delete'), 'project edit modal shows delete button');
+  p2.byId('ph-pm-delete').click();
+  await until(() => p2.byId('ph-trash-btn')?.textContent.includes('回收站 · 2'), 'deleted project counted in trash button');
+  assert.equal(p2.w.jarvisProjectsMatters.getState().projects.some(p => p.id === extProjId), false);
+
+  p2.byId('ph-trash-btn').click();
+  await until(() => !p2.byId('ph-trash-backdrop').hidden && p2.d.querySelectorAll('[data-ph-trash-restore]').length === 2, 'trash modal lists both deleted items');
+  const restoreBtns = [...p2.d.querySelectorAll('[data-ph-trash-restore]')];
+  restoreBtns[0].click(); // restore deleted project first
+  await until(() => p2.d.querySelectorAll('[data-ph-trash-restore]').length === 1, 'project restored from trash');
+  p2.d.querySelector('[data-ph-trash-restore]').click(); // restore deleted matter next
+  await until(() => p2.byId('ph-trash-empty-state'), 'all trash entries restored');
+  p2.byId('ph-trash-close').click();
+  await until(() => p2.byId('ph-trash-backdrop').hidden, 'trash modal closed');
+
+  const p3 = await openPage('#projects');
+  const afterRestore = p3.w.jarvisProjectsMatters.getState();
+  assert.ok(afterRestore.projects.some(p => p.id === extProjId), 'deleted project restored and persisted');
+  const restoredExtMatter = afterRestore.matters.find(m => m.id === extTarget.id);
+  assert.equal(restoredExtMatter?.projectId, extProjId, 'restored matter re-linked to restored project');
+  assert.equal(restoredExtMatter?.status, 'blocked', 'restored matter kept blocked status');
+
   assert.deepEqual(errors, [], 'no uncaught page errors');
   assert.deepEqual(p2.errors, [], 'no uncaught page errors after reload');
+  assert.deepEqual(p3.errors, [], 'no uncaught page errors after trash restore');
 });

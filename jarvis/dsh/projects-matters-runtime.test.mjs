@@ -259,6 +259,7 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
 
 test('runtime & gateway resilience: malformed directives (B1) and reconcile crash recovery (M5)', async t => {
   const f = await dshPmFixture(t);
+  await f.listen();
 
   // B1 user chat() with malformed directive fields still completes cleanly without stalling
   f.setResponder(async () => '已完成梳理。\n```jarvis-matter\n{"op":"upsert","title":"容错单","status":"attention","actionType":"decide","options":["bad"],"acceptanceChecks":[123]}\n```');
@@ -378,4 +379,43 @@ test('runtime & gateway resilience: malformed directives (B1) and reconcile cras
   assert.match(submittedCalls[1].origin.userMessageId, /:JW-auto-prop-1$/);
   assert.equal(submittedCalls[1].origin.userContext.involvement, 'auto');
   assert.equal(submittedCalls[1].origin.userContext.targetMilestone, '更新生产');
+
+  // Direct maintenance via jarvis_projects_write / jarvis_projects_read in genuine user chat turn + HTTP /api/projects-matters/trash
+  f.setResponder(async ({ agent, tools, signal }) => {
+    const writeRes = await tools.get('jarvis_projects_write').execute({
+      operations: [
+        { op: 'create_project', id: 'proj-native', name: '助手托管项目', mode: 'external', goal: '测试对话维护', groups: ['待办'] },
+        { op: 'create_matter', id: 'm-native-1', projectId: 'proj-native', group: '待办', status: 'active', title: '对话创建事项' },
+      ],
+    }, { agent, signal });
+    assert.equal(writeRes.ok, true);
+    const delMatterRes = await tools.get('jarvis_projects_write').execute({
+      op: 'delete_matter',
+      matterId: 'm-native-1',
+      reason: '测试进回收站',
+    }, { agent, signal });
+    assert.equal(delMatterRes.results[0].deleted, true);
+    assert.ok(delMatterRes.results[0].trashId);
+    const readRes = await tools.get('jarvis_projects_read').execute({ view: 'trash' }, { agent, signal });
+    assert.equal(readRes.trashCount, 1);
+    return '已创建项目并将测试事项移入回收站。';
+  });
+  await f.runtime.chat({ id: 'dsh-native-pm-1', text: '帮我新建项目并删掉测试事项' }, () => {}, new AbortController().signal);
+  const midState = await f.api('/api/projects-matters');
+  assert.equal(midState.status, 200);
+  assert.ok(midState.value.projects.some(p => p.id === 'proj-native'));
+  assert.equal(midState.value.matters.some(m => m.id === 'm-native-1'), false);
+  assert.equal(midState.value.trash.length, 1);
+
+  // Restore deleted matter via HTTP PUT /api/projects-matters/trash
+  const trashRestoreHttp = await f.api('/api/projects-matters/trash', {
+    method: 'PUT',
+    input: { revision: midState.value.revision, action: 'restore', trashId: midState.value.trash[0].id },
+  });
+  assert.equal(trashRestoreHttp.status, 200);
+  assert.equal(trashRestoreHttp.value.trash.length, 0);
+  const restoredNativeMatter = trashRestoreHttp.value.matters.find(m => m.id === 'm-native-1');
+  assert.ok(restoredNativeMatter);
+  assert.equal(restoredNativeMatter.projectId, 'proj-native');
+  assert.equal(restoredNativeMatter.group, '待办');
 });

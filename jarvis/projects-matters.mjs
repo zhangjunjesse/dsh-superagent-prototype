@@ -38,10 +38,13 @@ export const LIMITS = Object.freeze({
   maxWorkRefsPerMatter: 20,
   maxTimelineEntries: 50,
   maxTimelineTextChars: 360,
+  maxTrashEntries: 50,
+  maxDeleteReasonChars: 240,
 });
 
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MATTER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TRASH_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ORG_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}$/;
 const TAG_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const WORK_REF_PATTERN = /^JW-[A-Za-z0-9-]{1,196}$/;
@@ -75,7 +78,7 @@ export function detectExplicitInvolvementIntent(rawText) {
 }
 
 export function defaultProjectsMattersValue() {
-  return { projects: [], matters: [] };
+  return { projects: [], matters: [], trash: [] };
 }
 
 function isPlainObject(value) {
@@ -433,7 +436,53 @@ function normalizeState(raw) {
   for (const matter of matters) {
     matter.depIds = matter.depIds.filter(id => id !== matter.id && matterIds.has(id));
   }
-  return { projects, matters };
+  const trash = [];
+  const trashIds = new Set();
+  for (const entry of (Array.isArray(raw?.trash) ? raw.trash : [])) {
+    const clean = normalizeStoredTrashEntry(entry);
+    if (clean && !trashIds.has(clean.id)) {
+      trashIds.add(clean.id);
+      trash.push(clean);
+      if (trash.length >= LIMITS.maxTrashEntries) break;
+    }
+  }
+  return { projects, matters, trash };
+}
+
+function normalizeStoredTrashEntry(raw) {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !TRASH_ID_PATTERN.test(raw.id)) return null;
+  if (raw.kind !== 'project' && raw.kind !== 'matter') return null;
+  const deletedAt = typeof raw.deletedAt === 'string' && raw.deletedAt ? raw.deletedAt : nowIso();
+  const deletedBy = raw.deletedBy === 'jarvis' ? 'jarvis' : 'user';
+  const reason = typeof raw.reason === 'string'
+    ? raw.reason.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxDeleteReasonChars)
+    : '';
+  if (raw.kind === 'matter') {
+    const matter = normalizeStoredMatter(raw.matter, null);
+    if (!matter) return null;
+    const referencedByMatters = normalizeDepIdList(raw.referencedByMatters, LIMITS.maxMatters).filter(id => id !== matter.id);
+    const referencedByProjects = Array.isArray(raw.referencedByProjects)
+      ? [...new Set(raw.referencedByProjects.filter(id => typeof id === 'string' && PROJECT_ID_PATTERN.test(id)))].slice(0, LIMITS.maxProjects)
+      : [];
+    return { id: raw.id, kind: 'matter', deletedAt, deletedBy, reason, matter, referencedByMatters, referencedByProjects };
+  }
+  const project = normalizeStoredProject(raw.project);
+  if (!project) return null;
+  const detachedMatters = [];
+  const seenDetached = new Set();
+  for (const item of (Array.isArray(raw.detachedMatters) ? raw.detachedMatters : [])) {
+    if (!isPlainObject(item) || typeof item.matterId !== 'string' || !MATTER_ID_PATTERN.test(item.matterId) || seenDetached.has(item.matterId)) continue;
+    seenDetached.add(item.matterId);
+    detachedMatters.push({
+      matterId: item.matterId,
+      group: typeof item.group === 'string'
+        ? item.group.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxGroupNameChars)
+        : '',
+      prevStatus: MATTER_STATUSES.includes(item.prevStatus) ? item.prevStatus : 'plan',
+      downgradedToPlan: Boolean(item.downgradedToPlan),
+    });
+  }
+  return { id: raw.id, kind: 'project', deletedAt, deletedBy, reason, project, detachedMatters };
 }
 
 /** Seed the root-only projects-matters setting row in Store without overwriting existing user state. */
@@ -535,6 +584,7 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
     revision,
     projects: state.projects,
     matters,
+    trash: state.trash,
     organizations,
     organizationsAvailable,
     milestones: MILESTONES,
@@ -657,7 +707,7 @@ const MATTER_STATUS_LABELS = Object.freeze({
 });
 
 export async function mutateProject(store, input, options = {}) {
-  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText'];
+  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText', 'reason'];
   rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
   const { revision, action } = input;
   if (!['create', 'update', 'delete', 'add_log'].includes(action)) throw new UserError('不支持的项目操作', 400);
@@ -704,18 +754,37 @@ export async function mutateProject(store, input, options = {}) {
     if (index === -1) throw new UserError('未找到目标项目，请刷新后重试', 404);
 
     if (action === 'delete') {
-      const deletedProject = state.projects[index];
+      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxDeleteReasonChars, '删除原因', { required: false });
+      const deletedProject = structuredClone(state.projects[index]);
+      const detachedMatters = [];
       state.projects.splice(index, 1);
       for (const matter of state.matters) {
         if (matter.projectId === input.id) {
+          const downgradedToPlan = Boolean(deletedProject?.mode === 'external' && !matter.workRefs.length && ['attention', 'active', 'blocked', 'paused'].includes(matter.status));
+          detachedMatters.push({
+            matterId: matter.id,
+            group: matter.group || '',
+            prevStatus: matter.status,
+            downgradedToPlan,
+          });
           matter.projectId = null;
           matter.group = '';
-          if (deletedProject?.mode === 'external' && !matter.workRefs.length && ['attention', 'active', 'blocked', 'paused'].includes(matter.status)) {
+          if (downgradedToPlan) {
             matter.status = 'plan';
           }
           matter.updatedAt = timestamp;
         }
       }
+      const trashEntry = {
+        id: makeId('trash'),
+        kind: 'project',
+        deletedAt: timestamp,
+        deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
+        reason,
+        project: deletedProject,
+        detachedMatters,
+      };
+      state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
       return state;
     }
 
@@ -933,19 +1002,36 @@ export async function mutateMatter(store, input, options = {}) {
     const matter = state.matters[index];
 
     if (action === 'delete') {
+      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxDeleteReasonChars, '删除原因', { required: false });
+      const deletedMatter = structuredClone(matter);
+      const referencedByMatters = [];
+      const referencedByProjects = [];
       state.matters.splice(index, 1);
       for (const m of state.matters) {
         if (Array.isArray(m.depIds) && m.depIds.includes(input.id)) {
+          referencedByMatters.push(m.id);
           m.depIds = m.depIds.filter(d => d !== input.id);
           m.updatedAt = timestamp;
         }
       }
       for (const p of state.projects) {
         if (Array.isArray(p.upstreamDeps) && p.upstreamDeps.includes(input.id)) {
+          referencedByProjects.push(p.id);
           p.upstreamDeps = p.upstreamDeps.filter(d => d !== input.id);
           p.updatedAt = timestamp;
         }
       }
+      const trashEntry = {
+        id: makeId('trash'),
+        kind: 'matter',
+        deletedAt: timestamp,
+        deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
+        reason,
+        matter: deletedMatter,
+        referencedByMatters,
+        referencedByProjects,
+      };
+      state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
       return state;
     }
 
@@ -1256,11 +1342,142 @@ export async function mutateMatter(store, input, options = {}) {
   return readProjectsMattersView(store, options);
 }
 
+/** Restore, purge, or empty soft-deleted projects and matters from the persistent trash bin. */
+export async function mutateTrash(store, input, options = {}) {
+  const allowedKeys = ['revision', 'action', 'trashId'];
+  rejectUnknownKeys(input, allowedKeys, '回收站请求格式不正确');
+  const { revision, action } = input;
+  if (!['restore', 'purge', 'empty'].includes(action)) throw new UserError('不支持的回收站操作', 400);
+
+  saveWithCas(store, revision, state => {
+    const timestamp = nowIso();
+    if (!Array.isArray(state.trash)) state.trash = [];
+
+    if (action === 'empty') {
+      state.trash = [];
+      return state;
+    }
+
+    if (typeof input.trashId !== 'string' || !TRASH_ID_PATTERN.test(input.trashId)) {
+      throw new UserError('回收站条目标识不正确', 400);
+    }
+    const trashIdx = state.trash.findIndex(item => item.id === input.trashId);
+    if (trashIdx === -1) throw new UserError('未找到可还原的回收站记录，请刷新后重试', 404);
+
+    if (action === 'purge') {
+      state.trash.splice(trashIdx, 1);
+      return state;
+    }
+
+    const entry = state.trash[trashIdx];
+    if (entry.kind === 'matter') {
+      if (state.matters.length >= LIMITS.maxMatters) {
+        throw new UserError(`事项数量已达上限 (${LIMITS.maxMatters})，请先清理后再还原`, 400);
+      }
+      const existingMatterIds = new Set(state.matters.map(m => m.id));
+      const validProjectIds = new Set(state.projects.map(p => p.id));
+      const restoredId = existingMatterIds.has(entry.matter.id) ? makeId('m') : entry.matter.id;
+      const restoredProjectId = entry.matter.projectId && validProjectIds.has(entry.matter.projectId) ? entry.matter.projectId : null;
+      const restoredProject = restoredProjectId ? state.projects.find(p => p.id === restoredProjectId) : null;
+      const restoredGroup = restoredProject && restoredProject.groups.includes(entry.matter.group) ? entry.matter.group : '';
+      const restoredMatter = normalizeStoredMatter({
+        ...entry.matter,
+        id: restoredId,
+        projectId: restoredProjectId,
+        group: restoredGroup,
+        depIds: (entry.matter.depIds || []).filter(id => id !== restoredId && existingMatterIds.has(id)),
+        updatedAt: timestamp,
+      }, validProjectIds);
+      pushTimeline(restoredMatter, '从回收站还原该事项', { at: timestamp, workRef: restoredMatter.activeWorkRef || undefined });
+      state.matters.unshift(restoredMatter);
+
+      for (const peerId of (entry.referencedByMatters || [])) {
+        const peer = state.matters.find(m => m.id === peerId);
+        if (!peer || peer.id === restoredMatter.id || peer.depIds.includes(restoredMatter.id)) continue;
+        if (peer.depIds.length >= LIMITS.maxMatterDepIds) continue;
+        try {
+          peer.depIds = validateDepIds(state, peer.id, [...peer.depIds, restoredMatter.id]);
+          peer.updatedAt = timestamp;
+        } catch { /* Ignore cycle/invalid re-link */ }
+      }
+      for (const projId of (entry.referencedByProjects || [])) {
+        const proj = state.projects.find(p => p.id === projId);
+        if (!proj || proj.upstreamDeps.includes(restoredMatter.id)) continue;
+        if (proj.upstreamDeps.length >= LIMITS.maxUpstreamDeps) continue;
+        proj.upstreamDeps = [...proj.upstreamDeps, restoredMatter.id];
+        proj.updatedAt = timestamp;
+      }
+
+      state.trash.splice(trashIdx, 1);
+      return state;
+    }
+
+    // entry.kind === 'project'
+    if (state.projects.length >= LIMITS.maxProjects) {
+      throw new UserError(`项目数量已达上限 (${LIMITS.maxProjects})，请先清理后再还原`, 400);
+    }
+    const existingIds = new Set(state.projects.map(p => p.id));
+    const restoredId = existingIds.has(entry.project.id) ? makeId('proj') : entry.project.id;
+    let restoredName = entry.project.name;
+    const lowerNames = new Set(state.projects.map(p => p.name.toLowerCase()));
+    if (lowerNames.has(restoredName.toLowerCase())) {
+      let resolved = null;
+      for (let n = 1; n <= 99; n++) {
+        const suffix = n === 1 ? '（已还原）' : `（已还原 ${n}）`;
+        const base = restoredName.slice(0, Math.max(1, LIMITS.maxProjectNameChars - suffix.length)).trimEnd();
+        const candidate = `${base}${suffix}`;
+        if (!lowerNames.has(candidate.toLowerCase())) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (!resolved) throw new UserError('已存在同名项目且无法自动重命名，请先重命名后再还原', 409);
+      restoredName = resolved;
+    }
+    const validMatterIds = new Set(state.matters.map(m => m.id));
+    const restoredProject = normalizeStoredProject({
+      ...entry.project,
+      id: restoredId,
+      name: restoredName,
+      upstreamDeps: (entry.project.upstreamDeps || []).filter(id => validMatterIds.has(id)),
+      updatedAt: timestamp,
+    });
+    pushProjectLog(restoredProject, '从回收站还原项目。', { at: timestamp });
+    state.projects.push(restoredProject);
+
+    const detachByMatterId = new Map((entry.detachedMatters || []).map(d => [d.matterId, d]));
+    for (const m of state.matters) {
+      const det = detachByMatterId.get(m.id);
+      if (!det || m.projectId !== null) continue;
+      m.projectId = restoredProject.id;
+      m.group = restoredProject.groups.includes(det.group) ? det.group : '';
+      if (det.downgradedToPlan && m.status === 'plan') {
+        if (['active', 'blocked', 'paused'].includes(det.prevStatus)) {
+          m.status = det.prevStatus;
+        } else if (det.prevStatus === 'attention') {
+          m.status = (m.needAction || m.options?.length) ? 'attention' : 'active';
+        }
+      }
+      pushTimeline(m, `随项目「${restoredProject.name}」从回收站还原归属`, { at: timestamp });
+      m.updatedAt = timestamp;
+    }
+
+    state.trash.splice(trashIdx, 1);
+    return state;
+  });
+
+  return readProjectsMattersView(store, options);
+}
+
 /** Format compact project & matter digest plus structured `jarvis-matter` output protocol for root Jarvis turns only. */
-export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
+export function formatProjectsMattersForPrompt(store, { kind = 'user', canReadProjects = false, canWriteProjects = false } = {}) {
   const { state } = readNormalized(store);
   const projectMap = new Map(state.projects.map(p => [p.id, p]));
   const openMatters = state.matters.filter(m => ['attention', 'active', 'blocked', 'paused'].includes(m.status)).slice(0, 30);
+  const planCount = state.matters.filter(m => m.status === 'plan').length;
+  const ideaCount = state.matters.filter(m => m.status === 'idea').length;
+  const unassignedCount = state.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+  const trashCount = state.trash.length;
 
   const projectLines = state.projects.length
     ? state.projects.map(p => {
@@ -1290,7 +1507,13 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
       '- 纯闲聊、普通咨询、仅查进度或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
       '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或抛出需要用户拍板/澄清的决策选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
       '- 用户明示少打扰/全权定夺/直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（托管少打扰）；该策略会自动透传给后台团队，常规实现与通用交互细节无需阻塞反问。',
+      ...(canReadProjects ? [`- 用户询问项目计划、待归类暂存、依赖关系、项目进展或回收站内容时，先调用 ${projectReadToolName} 按需查询准确 ID 与详情。`] : []),
+      ...(canWriteProjects ? [`- 用户要求记随手记、新建/修改/归类项目或事项、更新外部项目进展/卡点、标完成、设依赖、删除（自动移入回收站可随时还原）或从回收站还原时，直接调用 ${projectWriteToolName} 执行并在回复中简要告知结果（删除时说明已移入回收站可随时还原）；已通过 ${projectWriteToolName} 完成的维护不要再重复输出 \`\`\`jarvis-matter\`\`\` 块。${projectWriteToolName} 不派发后台部门工单，需部门执行时仍调用 jarvis_work_submit。`] : []),
     ].join('\n');
+
+  const extraDigest = kind !== 'background' && (planCount || ideaCount || unassignedCount || trashCount)
+    ? `补充概览：另有待推进计划 ${planCount} 项、备忘与想法 ${ideaCount} 项、未归类开放事项 ${unassignedCount} 项、回收站可还原 ${trashCount} 项。`
+    : '';
 
   return [
     '仅集团贾维斯（root）负责维护用户的「项目与事项」视图，子部门无事项概念。用户在右侧「项目与事项」查看并拍板卡片，主对话只展示你的正文与一行事项锚点，不展示底层工单详情和中间文件条。',
@@ -1300,6 +1523,7 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
     '',
     '当前活跃事项列表：',
     matterLines,
+    ...(extraDigest ? ['', extraDigest] : []),
     '',
     backgroundRules,
     '',
@@ -1730,5 +1954,522 @@ export function extractAndApplyMatterUpdate(store, {
         actionType: appliedMatter.actionType,
       }
       : null,
+  };
+}
+
+export const projectReadToolName = 'jarvis_projects_read';
+export const projectWriteToolName = 'jarvis_projects_write';
+export const projectToolNames = new Set([projectReadToolName, projectWriteToolName]);
+
+const READ_VIEWS = ['summary', 'projects', 'matters', 'project_detail', 'matter_detail', 'trash'];
+const READ_ALLOWED_KEYS = ['view', 'projectId', 'matterId', 'statuses', 'query', 'includeDone', 'limit'];
+
+const PROJECT_WRITE_OPS = [
+  'create_project', 'update_project', 'add_project_log', 'delete_project',
+  'create_matter', 'update_matter', 'assign_matter', 'add_matter_log',
+  'mark_done', 'restore_plan', 'pause_matter', 'resume_matter',
+  'close_early', 'cancel_matter', 'reopen_matter', 'delete_matter',
+  'restore_trash', 'purge_trash',
+];
+const WRITE_OP_SET = new Set(PROJECT_WRITE_OPS);
+const WRITE_OP_ALLOWED_KEYS = [
+  'op', 'id', 'projectId', 'matterId', 'trashId', 'targetProjectId',
+  'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds',
+  'title', 'status', 'group', 'targetGroup', 'targetStatus', 'scope', 'nextAction', 'note',
+  'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned', 'logText', 'reason',
+];
+
+const writeOpSchemaProperties = {
+  op: { type: 'string', enum: PROJECT_WRITE_OPS, description: '要执行的项目管理写操作。' },
+  id: { type: 'string', description: '可选目标或自定义 ID（项目或事项 ID）。' },
+  projectId: { type: 'string', description: '项目操作时表示目标项目 ID；事项 create/update/assign 时表示所属项目 ID（传空字符串 "" 或 "__unassigned__" 表示未归类）。' },
+  matterId: { type: 'string', description: '事项操作时指定目标事项 ID。' },
+  trashId: { type: 'string', description: 'restore_trash / purge_trash 必填，回收站条目 ID。' },
+  targetProjectId: { type: 'string', description: 'assign_matter 目标项目 ID（传空字符串 "" 或 "__unassigned__" 表示移入待归类）。' },
+  name: { type: 'string', description: '项目名称（最多 32 字）。' },
+  mode: { type: 'string', enum: [...PROJECT_MODES], description: '项目推进方式：sj（SuperJarvis 组织）或 external（外部人工推进）。' },
+  defaultOrgId: { type: 'string', description: 'sj 项目默认归口部门 ID（仅直属组织；传空字符串 "" 清除；external 自动清空）。' },
+  goal: { type: 'string', description: '项目一句话目标（最多 500 字）。' },
+  guardrails: { type: 'string', description: '项目默认约束与护栏（最多 1000 字）。' },
+  groups: { type: 'array', items: { type: 'string' }, description: '项目内分类模块名称列表。' },
+  upstreamDeps: { type: 'array', items: { type: 'string' }, description: '项目前置依赖事项 ID 列表。' },
+  defaultTagIds: { type: 'array', items: { type: 'string' }, description: '项目默认附带上下文标签 ID 列表。' },
+  title: { type: 'string', description: '事项标题（最多 80 字）。' },
+  status: { type: 'string', enum: [...MATTER_STATUSES], description: '事项状态（新建仅支持 active/blocked/plan/idea）。' },
+  group: { type: 'string', description: '所属项目内分类模块名。' },
+  targetGroup: { type: 'string', description: 'assign_matter 目标分类模块名。' },
+  targetStatus: { type: 'string', enum: ['plan', 'active', 'idea', 'blocked'], description: 'assign_matter 可选目标状态。' },
+  scope: { type: 'string', description: '事项目标与边界说明。' },
+  nextAction: { type: 'string', description: '事项下一步要求/动作（最多 1000 字）。' },
+  note: { type: 'string', description: '事项重点标注（最多 64 字）。' },
+  depIds: { type: 'array', items: { type: 'string' }, description: '事项前置依赖事项 ID 列表（不可成环）。' },
+  involvement: { type: 'string', enum: [...INVOLVEMENT_MODES], description: '介入程度：deep（重点参与）或 auto（托管少打扰）。' },
+  targetMilestone: { type: 'string', enum: [...MILESTONES], description: '目标完成阶段。' },
+  acceptanceCriteria: { type: 'string', description: '事项验收标准。' },
+  pinned: { type: 'boolean', description: '是否置顶。' },
+  logText: { type: 'string', description: 'add_project_log 或 add_matter_log 的进展记录文本。' },
+  reason: { type: 'string', description: 'delete_project / delete_matter / pause_matter 的可选原因说明。' },
+};
+
+export const projectToolDefinitions = Object.freeze([
+  {
+    name: projectReadToolName,
+    description: '只读查询「项目管理」视图的项目、计划/备忘/卡点/待归类事项、前置依赖、进展日志与可还原回收站列表。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        view: { type: 'string', enum: READ_VIEWS, description: '查询视图，默认 summary。' },
+        projectId: { type: 'string', description: 'project_detail 必填；matters 视图可选筛选，传 "__unassigned__" 查待归类。' },
+        matterId: { type: 'string', description: 'matter_detail 必填，目标事项 ID。' },
+        statuses: { type: 'array', items: { type: 'string', enum: [...MATTER_STATUSES] }, description: 'matters 视图按状态筛选。' },
+        query: { type: 'string', description: '按名称/标题/目标/备注关键词模糊过滤。' },
+        includeDone: { type: 'boolean', description: '是否包含 done/cancelled 事项，默认 true。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '最多返回条数，默认 50，最大 200。' },
+      },
+    },
+  },
+  {
+    name: projectWriteToolName,
+    description: '维护「项目管理」视图的项目、事项、随手记、进展日志、依赖关系、删除（自动移入回收站可随时还原）与还原操作；支持单条 op 或 operations 批量顺序提交。本工具仅管理项目台账，不派发后台部门工单。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ...writeOpSchemaProperties,
+        operations: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: '连续执行多条操作时使用（1–20 条），不可与顶层 op 同时传入。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['op'],
+            properties: writeOpSchemaProperties,
+          },
+        },
+      },
+    },
+  },
+]);
+
+function summarizeProjectBrief(project, matters) {
+  const own = matters.filter(m => m.projectId === project.id);
+  const byStatus = {};
+  for (const s of MATTER_STATUSES) byStatus[s] = 0;
+  for (const m of own) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
+  return {
+    id: project.id,
+    name: project.name,
+    mode: project.mode,
+    defaultOrgId: project.defaultOrgId,
+    groups: project.groups,
+    upstreamDeps: project.upstreamDeps,
+    openCount: own.filter(m => !['done', 'cancelled'].includes(m.status)).length,
+    counts: byStatus,
+    recentLogs: (project.logs || []).slice(0, 3),
+  };
+}
+
+function summarizeMatterBrief(matter) {
+  return {
+    id: matter.id,
+    projectId: matter.projectId,
+    group: matter.group,
+    title: matter.title,
+    status: matter.status,
+    ...(matter.actionType ? { actionType: matter.actionType } : {}),
+    involvement: matter.involvement,
+    targetMilestone: matter.targetMilestone,
+    shortSub: matter.shortSub,
+    nextAction: matter.nextAction,
+    note: matter.note,
+    depIds: matter.depIds,
+    workRefs: matter.workRefs,
+    ticketCount: matter.ticketCount ?? matter.workRefs.length,
+    fileCount: matter.fileCount ?? 0,
+    updatedAt: matter.updatedAt,
+    ...(matter.doneAt ? { doneAt: matter.doneAt } : {}),
+  };
+}
+
+function summarizeTrashBrief(entry) {
+  return {
+    trashId: entry.id,
+    kind: entry.kind,
+    id: entry.kind === 'project' ? entry.project.id : entry.matter.id,
+    name: entry.kind === 'project' ? entry.project.name : undefined,
+    title: entry.kind === 'matter' ? entry.matter.title : undefined,
+    deletedAt: entry.deletedAt,
+    deletedBy: entry.deletedBy,
+    reason: entry.reason,
+    ...(entry.kind === 'project'
+      ? { detachedMattersCount: entry.detachedMatters.length, mode: entry.project.mode }
+      : { projectId: entry.matter.projectId, status: entry.matter.status }),
+  };
+}
+
+function matchesMatterQuery(matter, qLower) {
+  if (!qLower) return true;
+  const hay = `${matter.title} ${matter.scope || ''} ${matter.nextAction || ''} ${matter.note || ''} ${matter.group || ''} ${matter.shortSub || ''}`.toLowerCase();
+  return hay.includes(qLower);
+}
+
+async function executeReadProjectTool(store, rawArgs, options) {
+  const args = rawArgs === undefined ? {} : rawArgs;
+  rejectUnknownKeys(args, READ_ALLOWED_KEYS, '项目查询参数不正确');
+  const view = args.view === undefined ? 'summary' : args.view;
+  if (!READ_VIEWS.includes(view)) throw new UserError('不支持的项目查询视图', 400);
+
+  let limit = 50;
+  if (args.limit !== undefined) {
+    if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200) {
+      throw new UserError('limit 须为 1–200 之间的整数', 400);
+    }
+    limit = args.limit;
+  }
+  const includeDone = args.includeDone === undefined ? true : Boolean(args.includeDone);
+  const qLower = typeof args.query === 'string' && args.query.trim() ? args.query.trim().toLowerCase() : '';
+  const statusFilter = Array.isArray(args.statuses) && args.statuses.length ? new Set(args.statuses) : null;
+  if (statusFilter && [...statusFilter].some(s => !MATTER_STATUSES.includes(s))) {
+    throw new UserError('事项状态筛选值不在可选范围内', 400);
+  }
+
+  const data = await readProjectsMattersView(store, options);
+  const byStatus = {};
+  for (const s of MATTER_STATUSES) byStatus[s] = 0;
+  for (const m of data.matters) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
+  const counts = {
+    projects: data.projects.length,
+    matters: data.matters.length,
+    unassigned: data.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length,
+    trash: data.trash.length,
+    byStatus,
+  };
+
+  if (view === 'project_detail') {
+    if (typeof args.projectId !== 'string' || !PROJECT_ID_PATTERN.test(args.projectId)) {
+      throw new UserError('请提供有效 projectId 查询项目详情', 400);
+    }
+    const project = data.projects.find(p => p.id === args.projectId);
+    if (!project) throw new UserError('未找到目标项目', 404);
+    const filtered = data.matters.filter(m => m.projectId === project.id
+      && (includeDone || !['done', 'cancelled'].includes(m.status))
+      && (!statusFilter || statusFilter.has(m.status))
+      && matchesMatterQuery(m, qLower));
+    return {
+      revision: data.revision,
+      view,
+      project,
+      mattersTotal: filtered.length,
+      matters: filtered.slice(0, limit).map(summarizeMatterBrief),
+      organizations: data.organizations,
+      organizationsAvailable: data.organizationsAvailable,
+    };
+  }
+
+  if (view === 'matter_detail') {
+    if (typeof args.matterId !== 'string' || !MATTER_ID_PATTERN.test(args.matterId)) {
+      throw new UserError('请提供有效 matterId 查询事项详情', 400);
+    }
+    const matter = data.matters.find(m => m.id === args.matterId);
+    if (!matter) throw new UserError('未找到目标事项', 404);
+    const project = matter.projectId ? data.projects.find(p => p.id === matter.projectId) || null : null;
+    return {
+      revision: data.revision,
+      view,
+      matter,
+      project: project ? { id: project.id, name: project.name, mode: project.mode, defaultOrgId: project.defaultOrgId } : null,
+    };
+  }
+
+  if (view === 'trash') {
+    const filteredTrash = data.trash.filter(entry => {
+      if (!qLower) return true;
+      const label = entry.kind === 'project' ? entry.project.name : entry.matter.title;
+      return `${label} ${entry.reason || ''}`.toLowerCase().includes(qLower);
+    });
+    return {
+      revision: data.revision,
+      view,
+      trashCount: data.trash.length,
+      trash: filteredTrash.slice(0, limit).map(summarizeTrashBrief),
+    };
+  }
+
+  if (view === 'projects') {
+    const filteredProjects = data.projects.filter(p => !qLower || `${p.name} ${p.goal || ''} ${p.guardrails || ''}`.toLowerCase().includes(qLower));
+    return {
+      revision: data.revision,
+      view,
+      counts,
+      projects: filteredProjects.slice(0, limit).map(p => summarizeProjectBrief(p, data.matters)),
+      organizations: data.organizations,
+      organizationsAvailable: data.organizationsAvailable,
+    };
+  }
+
+  if (view === 'matters') {
+    const filteredMatters = data.matters.filter(m => {
+      if (args.projectId === '__unassigned__') {
+        if (m.projectId !== null) return false;
+      } else if (typeof args.projectId === 'string' && args.projectId) {
+        if (m.projectId !== args.projectId) return false;
+      }
+      if (!includeDone && ['done', 'cancelled'].includes(m.status)) return false;
+      if (statusFilter && !statusFilter.has(m.status)) return false;
+      return matchesMatterQuery(m, qLower);
+    });
+    return {
+      revision: data.revision,
+      view,
+      counts,
+      totalMatched: filteredMatters.length,
+      matters: filteredMatters.slice(0, limit).map(summarizeMatterBrief),
+    };
+  }
+
+  // view === 'summary'
+  const openMatters = data.matters.filter(m => includeDone
+    ? (!statusFilter || statusFilter.has(m.status))
+    : (!['done', 'cancelled'].includes(m.status) && (!statusFilter || statusFilter.has(m.status))));
+  return {
+    revision: data.revision,
+    view,
+    counts,
+    projects: data.projects.map(p => summarizeProjectBrief(p, data.matters)),
+    openMattersTotal: openMatters.length,
+    openMatters: openMatters.slice(0, limit).map(summarizeMatterBrief),
+    trash: data.trash.slice(0, 10).map(summarizeTrashBrief),
+    organizations: data.organizations,
+    organizationsAvailable: data.organizationsAvailable,
+  };
+}
+
+function pickFields(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return out;
+}
+
+const MATTER_SIMPLE_STATUS_OPS = {
+  mark_done: 'mark_done',
+  restore_plan: 'restore_plan',
+  pause_matter: 'pause',
+  resume_matter: 'resume',
+  close_early: 'close_early',
+  cancel_matter: 'cancel',
+  reopen_matter: 'reopen',
+};
+
+function normalizeOptionalRefArg(value) {
+  return value === '__unassigned__' || value === '' ? null : value;
+}
+
+async function runSingleProjectWriteOp(store, opObj, options) {
+  rejectUnknownKeys(opObj, WRITE_OP_ALLOWED_KEYS, '项目管理写入操作格式不正确');
+  const op = opObj.op;
+  if (typeof op !== 'string' || !WRITE_OP_SET.has(op)) throw new UserError('不支持的项目管理操作类型', 400);
+
+  const revision = store.setting(PROJECTS_MATTERS_SETTING_ID).revision;
+  const toolOptions = { ...options, deletedBy: 'jarvis' };
+
+  if (op === 'create_project') {
+    const id = opObj.id !== undefined ? opObj.id : (opObj.projectId !== undefined ? opObj.projectId : makeId('proj'));
+    const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
+    if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
+    const view = await mutateProject(store, { revision, action: 'create', id, ...fields }, toolOptions);
+    const created = view.projects.find(p => p.id === id);
+    return { view, receipt: { op, id, name: created?.name, mode: created?.mode } };
+  }
+
+  if (op === 'update_project') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
+    if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
+    const view = await mutateProject(store, { revision, action: 'update', id, ...fields }, toolOptions);
+    const updated = view.projects.find(p => p.id === id);
+    return { view, receipt: { op, id, name: updated?.name, mode: updated?.mode } };
+  }
+
+  if (op === 'add_project_log') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const view = await mutateProject(store, { revision, action: 'add_log', id, ...pickFields(opObj, ['logText']) }, toolOptions);
+    return { view, receipt: { op, id } };
+  }
+
+  if (op === 'delete_project') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const view = await mutateProject(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
+    const createdTrash = view.trash[0];
+    return {
+      view,
+      receipt: {
+        op,
+        kind: 'project',
+        id,
+        name: createdTrash?.project?.name,
+        deleted: true,
+        trashId: createdTrash?.id,
+        restorable: true,
+        detachedMattersCount: createdTrash?.detachedMatters?.length ?? 0,
+      },
+    };
+  }
+
+  if (op === 'create_matter') {
+    const id = opObj.id !== undefined ? opObj.id : (opObj.matterId !== undefined ? opObj.matterId : makeId('m'));
+    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
+    const view = await mutateMatter(store, { revision, action: 'create', id, ...fields }, toolOptions);
+    const created = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, projectId: created?.projectId ?? null, title: created?.title, status: created?.status } };
+  }
+
+  if (op === 'update_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const prevInvolvement = typeof id === 'string'
+      ? readNormalized(store).state.matters.find(m => m.id === id)?.involvement
+      : undefined;
+    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
+    const view = await mutateMatter(store, { revision, action: 'update', id, ...fields }, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    if (fields.involvement === 'auto' && prevInvolvement !== 'auto' && updated && !['done', 'cancelled'].includes(updated.status)) {
+      await options.onInvolvementChange?.(updated, view.revision);
+    }
+    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, title: updated?.title, status: updated?.status } };
+  }
+
+  if (op === 'assign_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const rawTarget = opObj.targetProjectId !== undefined ? opObj.targetProjectId : opObj.projectId;
+    const targetProjectId = rawTarget !== undefined ? normalizeOptionalRefArg(rawTarget) : undefined;
+    const payload = { revision, action: 'assign', id, ...(targetProjectId !== undefined ? { targetProjectId } : {}) };
+    if (opObj.targetGroup !== undefined) payload.targetGroup = opObj.targetGroup;
+    else if (opObj.group !== undefined) payload.targetGroup = opObj.group;
+    if (opObj.targetStatus !== undefined) payload.targetStatus = opObj.targetStatus;
+    else if (opObj.status !== undefined) payload.targetStatus = opObj.status;
+    const view = await mutateMatter(store, payload, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, status: updated?.status } };
+  }
+
+  if (op === 'add_matter_log') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const view = await mutateMatter(store, { revision, action: 'add_log', id, ...pickFields(opObj, ['logText']) }, toolOptions);
+    return { view, receipt: { op, id } };
+  }
+
+  if (Object.hasOwn(MATTER_SIMPLE_STATUS_OPS, op)) {
+    const mappedAction = MATTER_SIMPLE_STATUS_OPS[op];
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const payload = { revision, action: mappedAction, id };
+    if (mappedAction === 'pause' && opObj.reason !== undefined) payload.reason = opObj.reason;
+    const view = await mutateMatter(store, payload, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, status: updated?.status } };
+  }
+
+  if (op === 'delete_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const view = await mutateMatter(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
+    const createdTrash = view.trash[0];
+    return {
+      view,
+      receipt: {
+        op,
+        kind: 'matter',
+        id,
+        title: createdTrash?.matter?.title,
+        deleted: true,
+        trashId: createdTrash?.id,
+        restorable: true,
+      },
+    };
+  }
+
+  if (op === 'restore_trash') {
+    const trashId = opObj.trashId !== undefined ? opObj.trashId : opObj.id;
+    const preEntry = typeof trashId === 'string'
+      ? readNormalized(store).state.trash.find(e => e.id === trashId) || null
+      : null;
+    const view = await mutateTrash(store, { revision, action: 'restore', trashId }, toolOptions);
+    const restoredItem = preEntry?.kind === 'project'
+      ? view.projects.at(-1)
+      : preEntry?.kind === 'matter'
+        ? view.matters[0]
+        : null;
+    return {
+      view,
+      receipt: {
+        op,
+        trashId,
+        restored: true,
+        kind: preEntry?.kind || null,
+        id: restoredItem?.id || null,
+        ...(preEntry?.kind === 'project' ? { name: restoredItem?.name } : { title: restoredItem?.title }),
+      },
+    };
+  }
+
+  // op === 'purge_trash'
+  const trashId = opObj.trashId !== undefined ? opObj.trashId : opObj.id;
+  const view = await mutateTrash(store, { revision, action: 'purge', trashId }, toolOptions);
+  return { view, receipt: { op, trashId, purged: true } };
+}
+
+/** Execute native root Jarvis project-management read/write tools via real domain mutations. */
+export async function executeProjectTool(store, name, rawArgs, options = {}) {
+  if (name === projectReadToolName) {
+    return executeReadProjectTool(store, rawArgs, options);
+  }
+  if (name !== projectWriteToolName) {
+    throw new UserError('未知的项目管理工具', 400);
+  }
+  if (!isPlainObject(rawArgs)) throw new UserError('项目管理写入参数格式不正确', 400);
+
+  let opList;
+  if (Object.hasOwn(rawArgs, 'operations')) {
+    rejectUnknownKeys(rawArgs, ['operations'], '批量操作时只能在顶层传入 operations');
+    if (!Array.isArray(rawArgs.operations) || !rawArgs.operations.length || rawArgs.operations.length > 20) {
+      throw new UserError('operations 须包含 1–20 项操作', 400);
+    }
+    opList = rawArgs.operations;
+  } else {
+    opList = [rawArgs];
+  }
+
+  const results = [];
+  let lastView = null;
+  for (let i = 0; i < opList.length; i++) {
+    const opObj = opList[i];
+    if (!isPlainObject(opObj)) {
+      const prefix = results.length ? `前 ${results.length} 项已保存；` : '';
+      throw new UserError(`${prefix}第 ${i + 1} 项操作格式不正确`, 400);
+    }
+    try {
+      const { view, receipt } = await runSingleProjectWriteOp(store, opObj, options);
+      lastView = view;
+      results.push(receipt);
+    } catch (error) {
+      const prefix = results.length ? `前 ${results.length} 项已保存（${results.map(r => r.op).join('、')}）；` : '';
+      const message = error instanceof Error ? error.message : String(error);
+      throw new UserError(`${prefix}${opList.length > 1 ? `第 ${i + 1} 项（${opObj.op || 'unknown'}）失败：` : ''}${message}`, error?.status || 400);
+    }
+  }
+
+  return {
+    ok: true,
+    revision: lastView.revision,
+    results,
+    summary: {
+      projectsCount: lastView.projects.length,
+      mattersCount: lastView.matters.length,
+      trashCount: lastView.trash.length,
+    },
   };
 }

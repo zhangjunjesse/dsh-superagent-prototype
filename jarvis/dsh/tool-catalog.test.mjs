@@ -269,3 +269,35 @@ test('a host without organization management cannot supply a substitute director
     assert.deepEqual(f.calls, []);
   } finally { dispose(); }
 });
+
+test('project management tools expose project_management kind, enforce user-turn & toggle guards cleanly', async t => {
+  const f = await fixture(t);
+  for (const name of ['jarvis_projects_read', 'jarvis_projects_write']) {
+    const row = f.rows().find(tool => tool.name === name);
+    assert.ok(row, 'tool should be offered in settings: ' + name);
+    assert.equal(row.kind, 'project_management');
+    assert.equal(row.allowed, true);
+    assert.ok((await f.wireNames()).has(name), 'enabled tool present in user wire schema: ' + name);
+    assert.equal((await f.execute(name, {})).isError, true, 'unbound native call without user turn is denied');
+    assert.equal((await f.execute(name, {}, f.worker())).isError, true, 'worker cannot invoke root project tool');
+  }
+  f.runtime.active = { kind: 'background' };
+  try {
+    for (const name of ['jarvis_projects_read', 'jarvis_projects_write']) {
+      assert.equal((await f.wireNames()).has(name), false, 'project tools hidden on background turn');
+      assert.equal((await f.execute(name, {})).isError, true, 'project tools denied on background turn');
+    }
+  } finally { f.runtime.active = null; }
+
+  for (const name of ['jarvis_projects_read', 'jarvis_projects_write']) {
+    f.runtime.saveTool({ name, allowed: false, revision: f.runtime.tools().revision });
+    await f.runtime.clear();
+    assert.equal(f.rows().find(tool => tool.name === name)?.allowed, false);
+    assert.equal((await f.wireNames()).has(name), false);
+    assert.equal((await f.execute(name, {})).isError, true);
+    f.runtime.refreshGatewayTools();
+    assert.equal(f.rows().find(tool => tool.name === name)?.allowed, false);
+    f.runtime.saveTool({ name, allowed: true, revision: f.runtime.tools().revision });
+    assert.ok((await f.wireNames()).has(name));
+  }
+});

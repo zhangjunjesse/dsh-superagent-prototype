@@ -6,7 +6,7 @@ import { Store, assertChatSubmission, replaysChatTurn } from './store.mjs';
 import { vault as systemVault } from './vault.mjs';
 import { parseName, parseModel, UserError } from './config.mjs';
 import { normalizeContextTagIds, readContextTagsView, saveContextTags as persistContextTags, resolveContextTagsSnapshotSync } from './context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, getMatterById, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from './projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, getMatterById, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from './projects-matters.mjs';
 import { generate, makeRequest } from './model.mjs';
 
 const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
@@ -148,6 +148,7 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     if (req.method === 'GET' && path === '/api/projects-matters') return json(res, 200, await readProjectsMattersView(store));
     if (req.method === 'PUT' && path === '/api/projects-matters/projects') return json(res, 200, await mutateProject(store, await readJson(req, 1_048_576)));
     if (req.method === 'PUT' && path === '/api/projects-matters/matters') return json(res, 200, await mutateMatter(store, await readJson(req, 1_048_576)));
+    if (req.method === 'PUT' && path === '/api/projects-matters/trash') return json(res, 200, await mutateTrash(store, await readJson(req, 1_048_576)));
     const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
     if (auditMatch && req.method === 'GET') {
       const found = getMatterById(store, auditMatch[1]);

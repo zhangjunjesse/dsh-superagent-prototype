@@ -208,6 +208,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (path === '/api/projects-matters' && req.method === 'GET') return json(res, 200, await runtime.projectsMatters());
         if (path === '/api/projects-matters/projects' && req.method === 'PUT') return json(res, 200, await runtime.saveProject(await body(req, 1_048_576)));
         if (path === '/api/projects-matters/matters' && req.method === 'PUT') return json(res, 200, await runtime.saveMatter(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/trash' && req.method === 'PUT') return json(res, 200, await runtime.saveProjectsTrash(await body(req, 1_048_576)));
         const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
         if (auditMatch && req.method === 'GET') return json(res, 200, matterAudit(runtime, tasks, auditMatch[1]));
         throw new UserError('未找到此项目与事项操作', 404);

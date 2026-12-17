@@ -116,3 +116,20 @@ test('an empty offered catalog invents no tools or placeholder groups', async t 
   assert.equal(f.host.querySelector('#dsh-tool-feedback').textContent, '0 个已允许 · 0 个已提供');
   assert.equal(f.calls.length, 1);
 });
+
+test('project management tools appear under their own group, filter cleanly and toggle persistence', async t => {
+  const tools = ['read', 'jarvis_projects_read', 'jarvis_projects_write', 'jarvis_work_query']
+    .map(name => ({ name, allowed: true, description: 'Tool ' + name, parameters: {} }));
+  const f = fixture(t, { revision: 4, tools }); await f.render();
+  const groups = [...f.host.querySelectorAll('section[aria-label]')];
+  assert.deepEqual(groups.map(g => g.getAttribute('aria-label')), ['读取、查询与计算', '项目管理', '任务控制']);
+  assert.deepEqual([...groups[1].querySelectorAll('[data-dsh-tool]')].map(b => b.dataset.dshTool), ['jarvis_projects_read', 'jarvis_projects_write']);
+  f.search('回收站');
+  assert.deepEqual(f.names(), ['jarvis_projects_read']);
+  f.search('删除还原');
+  assert.deepEqual(f.names(), ['jarvis_projects_write']);
+  f.search('jarvis_projects_');
+  assert.deepEqual(f.names(), ['jarvis_projects_read', 'jarvis_projects_write']);
+  f.button('jarvis_projects_write').click(); await settle();
+  assert.equal(f.button('jarvis_projects_write').getAttribute('aria-checked'), 'false');
+});
