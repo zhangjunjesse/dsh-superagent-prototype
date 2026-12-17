@@ -11,7 +11,7 @@ import { RoleModelSchema } from '../policy.ts'
 import type { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
 import type { GatewayPump } from '../jarvis-gateway/pump.ts'
-import { QuerySchema, SubmitSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
+import { QuerySchema, SubmitSchema, UserContextSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
 import { CapabilitySchema, DelegationRequestSchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
@@ -26,7 +26,7 @@ import { originalConfigurationMigrations } from './original-config.ts'
 import { readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
-import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText } from '../sources/delegation-context.ts'
+import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText, delegationSourceText } from '../sources/delegation-context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
 import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
 import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
@@ -468,7 +468,7 @@ export class ProcessRuntime {
         return { source_input: delegationSourceInputCard(source, resource), ...textPage(resource, delegationSourceInputText(source), input.offset, input.limit) }
       }
       return textPage(`delegation:${request.delegationId}:${input.section}${input.ancestorIndex === undefined ? '' : `:${input.ancestorIndex}`}`,
-        input.section === 'source' ? context.source.text : ancestor?.assignment ?? context.assignment, input.offset, input.limit)
+        input.section === 'source' ? delegationSourceText(context.source) : ancestor?.assignment ?? context.assignment, input.offset, input.limit)
     }
     if (call.role === 'jarvis' && call.sessionKey === 'jarvis') {
       if (call.name === 'jarvis_work_query') { await this.pump.tick(); return this.gateway.query(call.args) }
@@ -502,7 +502,8 @@ export class ProcessRuntime {
     const origin = z.object({ conversationId: z.string().min(1).max(200), userMessageId: z.string().min(1).max(200),
       text: z.string().min(1).max(32000), at: z.string().min(1).max(100), source: z.literal('user'),
       generation: z.number().int().nonnegative().optional(), sessionId: z.string().min(1).max(200).optional(),
-      selectedWorkRef: z.string().min(1).max(200).optional(), selectedQuestionId: z.string().min(1).max(200).optional() }).strict()
+      selectedWorkRef: z.string().min(1).max(200).optional(), selectedQuestionId: z.string().min(1).max(200).optional(),
+      userContext: UserContextSchema.optional() }).strict()
     const request = z.discriminatedUnion('operation', [
       z.object({ operation: z.literal('submit'), input: SubmitSchema, origin }).strict(),
       z.object({ operation: z.literal('query'), input: QuerySchema }).strict(),

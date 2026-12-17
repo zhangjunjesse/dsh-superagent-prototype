@@ -298,7 +298,15 @@ export class OrganizationGateway {
     const count = Number(this.db.prepare("SELECT COUNT(*) AS count FROM works WHERE title LIKE ? ESCAPE '!' OR work_ref LIKE ? ESCAPE '!'").get(match, match).count);
     const selected = this.db.prepare("SELECT work_ref FROM works WHERE title LIKE ? ESCAPE '!' OR work_ref LIKE ? ESCAPE '!' ORDER BY rowid DESC LIMIT ? OFFSET ?")
       .all(match, match, input.limit, input.cursor);
-    const items = await Promise.all(selected.map(work => this.get(work.work_ref)));
+    const compact = item => {
+      if (!item || typeof item !== 'object') return item;
+      const { artifacts: _artifacts, originalRequest: _originalRequest, references: _references, githubDraftHistory: _history, ...summaryRow } = item;
+      if (summaryRow.result && typeof summaryRow.result.summary === 'string' && summaryRow.result.summary.length > 240) {
+        summaryRow.result = { ...summaryRow.result, summary: `${summaryRow.result.summary.slice(0, 240)}…` };
+      }
+      return summaryRow;
+    };
+    const items = (await Promise.all(selected.map(work => this.get(work.work_ref)))).map(compact);
     if (items.length === input.limit && input.cursor + items.length < count) return { items, nextCursor: input.cursor + items.length };
     const legacyCursor = Math.max(0, input.cursor - count), remaining = input.limit - items.length;
     if (!remaining) {

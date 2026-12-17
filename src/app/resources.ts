@@ -1,7 +1,7 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
-import { batchOf, gatewaySummaryFields, inputMessage, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { batchOf, gatewaySummaryFields, inputMessage, triggerMessage, USER_AUTHORIZATION_NOTE, userAuthorizationFields, userAuthorizationText, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
@@ -20,7 +20,7 @@ import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { SessionNativePort } from './runtime-ports.ts'
 import type { TextCache } from './cache.ts'
-import { delegationSourceInputCard, delegationSourceInputText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
+import { delegationSourceInputCard, delegationSourceInputText, delegationSourceText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -235,12 +235,18 @@ const ROUTES: readonly Route[] = [
       if (!constraint) throw new Error('Unknown delegation ancestor constraint')
       return { parent_scope: constraint.scope, parent_strength: constraint.strength, ...text(read, constraint.assignment) }
     }
-    return { parent_scope: context.scope, parent_strength: context.strength, ...text(read, section === 'source' ? context.source.text : context.assignment) }
+    return { parent_scope: context.scope, parent_strength: context.strength, ...text(read, section === 'source' ? delegationSourceText(context.source) : context.assignment) }
   }],
   ['trigger/', async read => {
     const { host, rest, ticketId, offset, signal } = read
-    if (!rest || rest.includes('/')) throw new Error('Unknown context resource')
-    const found = trigger(host, rest, ticketId)
+    const [id, sub, ...more] = rest.split('/')
+    if (!id || more.length || (sub !== undefined && sub !== 'authorization')) throw new Error('Unknown context resource')
+    const found = trigger(host, id, ticketId)
+    if (sub === 'authorization') {
+      const authText = userAuthorizationText(found)
+      if (!authText) throw new Error('This trigger has no user authorization context')
+      return { trigger_id: found.id, user_authorization_note: USER_AUTHORIZATION_NOTE, ...text(read, authText) }
+    }
     const ref = feishuRef(found)
     // Redact decision IDs, other tickets, and unreachable neighbour triggers when a worker session reads a trigger.
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
@@ -259,6 +265,7 @@ const ROUTES: readonly Route[] = [
       ...(ref ? { context: feishuReferences(ref) } : {}),
       ...(offset === 0 ? {
         ...gatewaySummaryFields(found),
+        ...userAuthorizationFields(found),
         ...repliedTo ? { replied_to: triggerLine(repliedTo) } : {},
         around: { ...around.before ? { before: triggerLine(around.before) } : {}, ...around.after ? { after: triggerLine(around.after) } : {} },
       } : {}),

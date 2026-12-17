@@ -11,13 +11,15 @@
   <link rel="stylesheet" href="/prompts.css">
   <link rel="stylesheet" href="/context-tags.css">
   <link rel="stylesheet" href="/projects-matters.css">
+  <link rel="stylesheet" href="/project-hub.css">
 </head>
 <body>
   <div class="shell" id="conversation-page">
     <header class="topbar">
       <div class="brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="brand-name"><span data-assistant-name>贾维斯</span><span class="brand-sub">你的工作伙伴</span></div></div>
       <nav class="app-nav" aria-label="主导航">
-        <span class="app-nav-item" aria-current="page">对话</span>
+        <span class="app-nav-item" aria-current="page">工作台</span>
+        <a class="app-nav-item" id="topbar-projects-link" href="#projects"><span>项目管理</span><span class="nav-badge" id="nav-projects-badge" hidden>0</span></a>
         <button class="app-nav-item" id="settings-open" type="button" aria-label="组织架构" title="组织架构管理" aria-controls="settings-page">组织架构</button>
         <a class="app-nav-item" id="topbar-logs-link" href="#logs" hidden>运行日志</a>
       </nav>
@@ -66,7 +68,7 @@
 
 
 <main class="settings-page" id="settings-page" aria-labelledby="settings-title" hidden>
- <header class="settings-topbar"><div class="settings-breadcrumb"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><strong data-assistant-name>贾维斯</strong><span>/</span><span>设置</span></div><div class="workspace-page-actions"><nav class="app-nav" aria-label="主导航"><button class="app-nav-item" id="settings-back" type="button">对话</button><a class="app-nav-item" id="settings-nav-org-pill" href="#settings/organization" aria-current="page">组织架构</a><a class="app-nav-item logs-entry" href="#logs" data-operation-logs-link hidden>运行日志</a></nav><a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a></div></header>
+ <header class="settings-topbar"><div class="settings-breadcrumb"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><strong data-assistant-name>贾维斯</strong><span>/</span><span>设置</span></div><div class="workspace-page-actions"><nav class="app-nav" aria-label="主导航"><button class="app-nav-item" id="settings-back" type="button">工作台</button><a class="app-nav-item" href="#projects" data-projects-hub-link><span>项目管理</span><span class="nav-badge" data-projects-nav-badge hidden>0</span></a><a class="app-nav-item" id="settings-nav-org-pill" href="#settings/organization" aria-current="page">组织架构</a><a class="app-nav-item logs-entry" href="#logs" data-operation-logs-link hidden>运行日志</a></nav><a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a></div></header>
  <div class="unsaved-bar" id="settings-unsaved" role="status" hidden><span>有未保存的修改</span><button class="action secondary" id="settings-stay" type="button">继续编辑</button><button class="action secondary" id="settings-discard" type="button">放弃修改并返回</button></div>
  <div class="settings-frame">
   <nav class="settings-rail" aria-label="设置导航"><p data-assistant-name>贾维斯</p><a id="settings-nav-basic" href="#settings" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="3"/><path d="M5 21v-2a7 7 0 0 1 14 0v2"/></svg><span>基本设置</span></a><a id="settings-nav-model" href="#settings/model"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="3"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></svg><span>贾维斯模型</span></a><p class="settings-rail-group">能力管理</p><a id="settings-nav-tools" href="#settings/tools"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 8-4 4 4 4m10-8 4 4-4 4m-4-11-2 14"/></svg><span>工具</span></a><a id="settings-nav-skills" href="#settings/skills"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 9 9l-6 3 6 3 3 6 3-6 6-3-6-3-3-6Z"/></svg><span>技能</span></a><p class="settings-rail-group">系统</p><a id="settings-nav-system" href="#settings/system"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.5"/><rect x="14" y="4" width="7" height="6" rx="1.5"/><rect x="8.5" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 10v2h11v-2M12 12v3"/></svg><span>系统管理</span></a></nav>
@@ -139,7 +141,7 @@
 <main class="operation-logs-page" id="operation-logs-page" aria-labelledby="operation-logs-title" hidden>
  <header class="logs-topbar">
   <div class="logs-topbar-brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="logs-heading-copy"><p class="logs-eyebrow">SuperJarvis</p><h1 id="operation-logs-title" tabindex="-1">运行日志</h1></div></div>
-  <nav class="workspace-page-actions app-nav" aria-label="工作区导航"><a class="app-nav-item" href="#">对话</a><a class="app-nav-item" id="logs-organization" href="#settings/organization">组织架构</a><span class="app-nav-item" aria-current="page">运行日志</span></nav>
+  <nav class="workspace-page-actions app-nav" aria-label="工作区导航"><a class="app-nav-item" href="#">工作台</a><a class="app-nav-item" href="#projects" data-projects-hub-link><span>项目管理</span><span class="nav-badge" data-projects-nav-badge hidden>0</span></a><a class="app-nav-item" id="logs-organization" href="#settings/organization">组织架构</a><span class="app-nav-item" aria-current="page">运行日志</span></nav>
   <div class="logs-topbar-actions">
    <span class="logs-live-pill" id="logs-count" role="status">正在连接…</span>
    <span id="logs-refresh-status" class="logs-refresh-status"></span>
@@ -212,6 +214,17 @@
  </div>
 </main>
 
+<main class="projects-page" id="projects-page" aria-labelledby="projects-page-title" hidden>
+ <header class="projects-topbar">
+  <div class="brand"><div class="brand-mark" data-assistant-initial aria-hidden="true">贾</div><div class="brand-name"><span data-assistant-name>贾维斯</span><span class="brand-sub">你的工作伙伴</span></div><h1 class="sr-only" id="projects-page-title" tabindex="-1">项目管理</h1></div>
+  <nav class="workspace-page-actions app-nav" aria-label="主导航"><a class="app-nav-item" href="#">工作台</a><span class="app-nav-item" aria-current="page"><span>项目管理</span><span class="nav-badge" data-projects-nav-badge hidden>0</span></span><a class="app-nav-item" id="projects-organization" href="#settings/organization">组织架构</a><a class="app-nav-item logs-entry" href="#logs" data-operation-logs-link hidden>运行日志</a></nav>
+  <div class="top-status">
+   <a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a>
+  </div>
+ </header>
+ <div class="ph-root" id="ph-root"></div>
+</main>
+
 
 <script src="/identity.js"></script>
 <script src="/layout.js"></script>
@@ -222,6 +235,7 @@
 <script src="/composition.js"></script>
 <script src="/organization-copy.js"></script>
 <script src="/operation-logs.js"></script>
+<script src="/project-hub.js"></script>
 <script src="/prompts.js"></script>
 <script src="/settings.js"></script>
 <script src="/context-tags.js"></script>

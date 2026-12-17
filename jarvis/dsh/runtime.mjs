@@ -706,10 +706,23 @@ export class JarvisRuntime {
   }
   async saveMatter(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
-    return mutateMatter(this.store, input, {
+    const previousInvolvement = input?.action === 'update' && typeof input?.id === 'string'
+      ? this.store.setting('projects-matters')?.value?.matters?.find(item => item?.id === input.id)?.involvement
+      : undefined;
+    const view = await mutateMatter(this.store, input, {
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
     });
+    if (input?.action === 'update' && input?.involvement === 'auto' && previousInvolvement !== 'auto') {
+      const updated = view?.matters?.find(item => item?.id === input.id);
+      if (updated && !['done', 'cancelled'].includes(updated.status)) {
+        const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
+        for (const workRef of refs) {
+          try { await this.gateway.propagateMatterAutonomy?.(updated, workRef, view.revision); } catch {}
+        }
+      }
+    }
+    return view;
   }
   async state() {
     return { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },

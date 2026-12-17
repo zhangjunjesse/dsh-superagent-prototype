@@ -411,4 +411,17 @@ export class TaskVisibility {
       return { available: result.available, observedAt: new Date().toISOString(), conversationId: input.conversationId, binding, item: result.items[0] };
     } finally { reader.close(); }
   }
+  detailByRef(reference) {
+    if (!workId.test(reference)) return null;
+    const reader = new TaskRead(this);
+    try {
+      reader.detail = true;
+      for (const src of [reader.source('root'), reader.legacy()]) {
+        if (!src) continue;
+        const info = reader.work(src, reference);
+        if (info) return reader.projectWork(info);
+      }
+      return null;
+    } finally { reader.close(); }
+  }
 }

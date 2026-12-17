@@ -17,6 +17,20 @@ export const QuerySchema = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('search'), query: z.string().max(300).default(''), cursor: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(20).default(10) }).strict(),
   z.object({ operation: z.literal('get'), workRef: z.string().min(1) }).strict(),
 ])
+export const UserContextTagSchema = z.object({
+  id: z.string().min(1).max(120).optional(),
+  name: z.string().min(1).max(120),
+  categoryName: z.string().min(1).max(120).optional(),
+  kind: z.string().min(1).max(40).optional(),
+  contextText: z.string().min(1).max(4000),
+}).strict()
+export const UserContextSchema = z.object({
+  tags: z.array(UserContextTagSchema).max(10).optional(),
+  involvement: z.enum(['deep', 'auto']).optional(),
+  targetMilestone: z.string().min(1).max(80).optional(),
+}).strict()
+export type UserContextTag = z.infer<typeof UserContextTagSchema>
+export type UserContext = z.infer<typeof UserContextSchema>
 export interface Identity { deploymentId: string; principalId: string }
 export interface UserTurn {
   conversationId: string; userMessageId: string; text: string; at: string
@@ -25,6 +39,8 @@ export interface UserTurn {
   source: 'user' | 'background'
   /** Host-attested native conversation identity; absent only on older stored turns. */
   generation?: number; sessionId?: string
+  /** Host-attested explicit user context tags and matter involvement policy attached to this turn. */
+  userContext?: UserContext
 }
 export interface Target {
   token: string; workRef: string; ticketId: string; revision: number; decisionId: string

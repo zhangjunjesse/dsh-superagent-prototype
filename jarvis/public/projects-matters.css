@@ -382,6 +382,7 @@
   display: inline-flex;
 }
 .pm-row-icon.tone-attention { color: var(--amber); }
+.pm-row-icon.tone-blocked { color: var(--amber); }
 .pm-row-icon.tone-active { color: var(--primary); }
 .pm-row-icon.tone-paused { color: var(--muted); }
 .pm-row-icon.tone-done { color: var(--green); }
@@ -419,6 +420,10 @@
 .pm-mini-badge.pin {
   background: var(--primary-soft);
   color: #1d4ed8;
+}
+.pm-mini-badge.warn {
+  background: #fffbeb;
+  color: #b45309;
 }
 
 .pm-row-sub {
@@ -676,6 +681,7 @@
   gap: 4px;
 }
 .pm-status-chip.attention { background: #fef3c7; color: #b45309; }
+.pm-status-chip.blocked { background: #fef3c7; color: #b45309; }
 .pm-status-chip.active { background: var(--primary-soft); color: #1d4ed8; }
 .pm-status-chip.paused { background: var(--surface); color: var(--text-secondary); }
 .pm-status-chip.done { background: #ecfdf5; color: #047857; }

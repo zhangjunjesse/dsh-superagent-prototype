@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { UserError } from './config.mjs';
 
 export const PROJECTS_MATTERS_SETTING_ID = 'projects-matters';
+export const PROJECT_MODES = Object.freeze(['sj', 'external']);
 export const MILESTONES = Object.freeze(['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
-export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'paused', 'done', 'cancelled']);
+export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'blocked', 'plan', 'idea', 'paused', 'done', 'cancelled']);
 export const ACTION_TYPES = Object.freeze(['decide', 'clarify', 'accept']);
 export const INVOLVEMENT_MODES = Object.freeze(['deep', 'auto']);
 
@@ -11,10 +12,20 @@ export const LIMITS = Object.freeze({
   maxProjects: 30,
   maxMatters: 200,
   maxProjectNameChars: 32,
+  maxProjectGoalChars: 500,
   maxProjectGuardrailsChars: 1000,
   maxProjectDefaultTags: 5,
+  maxProjectGroups: 20,
+  maxGroupNameChars: 32,
+  maxProjectLogs: 50,
+  maxProjectLogChars: 360,
+  maxUpstreamDeps: 10,
   maxMatterTitleChars: 80,
   maxMatterScopeChars: 1000,
+  maxMatterNextActionChars: 1000,
+  maxMatterNoteChars: 64,
+  maxMatterDepIds: 10,
+  maxBatchIds: 8,
   maxCriteriaChars: 500,
   maxNeedActionChars: 500,
   maxShortSubChars: 240,
@@ -40,6 +51,28 @@ const SINGLE_LINE_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
 const RESERVED_PROJECT_IDS = new Set(['all', 'unassigned', 'root']);
 const MATTER_FENCE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*(?:\r?\n([\s\S]*?))?(?:\r?\n?```[ \t]*(?=\r?\n|$)|$)/gi;
 const MATTER_FENCE_COMPLETE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*\r?\n([\s\S]*?)\r?\n?```[ \t]*(?=\r?\n|$)/gi;
+
+export function detectExplicitInvolvementIntent(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const clauses = rawText.split(/[\r\n，。；！？,.;!?]+/).map(c => c.trim()).filter(Boolean);
+  let intent;
+  for (const clause of clauses) {
+    const negatedAuto = /(?:不要|别|勿|不能|不可|取消|关闭|退出|禁止).{0,6}(?:你直接定|直接定|切(?:为|成|到)?托管|托管(?:模式|少打扰)?|少打扰|全权定)/.test(clause);
+    const positiveDeep = !/(?:不要|别|不用|无需|不必).{0,6}(?:先问我|找我确认|让我拍板|由我拍板|重点参与)/.test(clause)
+      && /(?:切回重点|改回重点|重点参与|重要细节问我|先问我|找我确认|让我拍板|由我拍板)/.test(clause);
+    if (positiveDeep) {
+      intent = 'deep';
+      continue;
+    }
+    if (negatedAuto) {
+      if (intent === 'auto') intent = undefined;
+      continue;
+    }
+    const positiveAuto = /(?:你直接定|切(?:为|成|到)?托管|托管少打扰|(?:别|不要|不用|无需)(?:老|事事|总是|每次都?)问我|少打扰|全权定)/.test(clause);
+    if (positiveAuto) intent = 'auto';
+  }
+  return intent;
+}
 
 export function defaultProjectsMattersValue() {
   return { projects: [], matters: [] };
@@ -206,6 +239,70 @@ function pushTimeline(matter, text, { wait = false, workRef = undefined, at = no
   matter.timeline = [entry, ...matter.timeline].slice(0, LIMITS.maxTimelineEntries);
 }
 
+function normalizeProjectGroups(raw, { truncate = false } = {}) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    if (truncate) return [];
+    throw new UserError('分类模块格式不正确', 400);
+  }
+  const slice = truncate ? raw.slice(0, LIMITS.maxProjectGroups) : raw;
+  if (slice.length > LIMITS.maxProjectGroups) {
+    throw new UserError(`分类模块最多设置 ${LIMITS.maxProjectGroups} 个`, 400);
+  }
+  const seen = new Set();
+  const list = [];
+  for (const item of slice) {
+    if (truncate && typeof item !== 'string') continue;
+    const name = cleanSingleLine(item ?? '', LIMITS.maxGroupNameChars, '分类模块名称', { required: !truncate, truncate });
+    if (!name) continue;
+    if (!seen.has(name)) {
+      seen.add(name);
+      list.push(name);
+    }
+  }
+  return list;
+}
+
+function normalizeProjectLogs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const entries = [];
+  for (const item of raw.slice(0, LIMITS.maxProjectLogs)) {
+    if (!isPlainObject(item) || typeof item.text !== 'string') continue;
+    const text = cleanSingleLine(item.text, LIMITS.maxProjectLogChars, '项目进展', { required: false, truncate: true });
+    if (!text) continue;
+    entries.push({
+      id: typeof item.id === 'string' && item.id ? item.id : makeId('plog'),
+      at: typeof item.at === 'string' && item.at ? item.at : nowIso(),
+      text,
+    });
+  }
+  return entries;
+}
+
+function pushProjectLog(project, text, { at = nowIso() } = {}) {
+  if (!project) return;
+  const cleaned = cleanSingleLine(text, LIMITS.maxProjectLogChars, '项目进展', { required: false, truncate: true });
+  if (!cleaned) return;
+  if (!Array.isArray(project.logs)) project.logs = [];
+  const head = project.logs[0];
+  if (head && head.text === cleaned && head.at === at) return;
+  project.logs = [{ id: makeId('plog'), at, text: cleaned }, ...project.logs].slice(0, LIMITS.maxProjectLogs);
+}
+
+function normalizeDepIdList(raw, maxCount) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const list = [];
+  for (const ref of raw) {
+    if (typeof ref === 'string' && MATTER_ID_PATTERN.test(ref) && !seen.has(ref)) {
+      seen.add(ref);
+      list.push(ref);
+      if (list.length >= maxCount) break;
+    }
+  }
+  return list;
+}
+
 function normalizeWorkRefs(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -226,8 +323,15 @@ function normalizeStoredProject(raw) {
   }
   const name = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxProjectNameChars) : '';
   if (!name) return null;
-  const defaultOrgId = typeof raw.defaultOrgId === 'string' && ORG_ID_PATTERN.test(raw.defaultOrgId) ? raw.defaultOrgId : null;
+  const mode = PROJECT_MODES.includes(raw.mode) ? raw.mode : 'sj';
+  const defaultOrgId = mode === 'external'
+    ? null
+    : (typeof raw.defaultOrgId === 'string' && ORG_ID_PATTERN.test(raw.defaultOrgId) ? raw.defaultOrgId : null);
+  const goal = typeof raw.goal === 'string' ? raw.goal.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxProjectGoalChars) : '';
   const guardrails = typeof raw.guardrails === 'string' ? raw.guardrails.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxProjectGuardrailsChars) : '';
+  const groups = normalizeProjectGroups(raw.groups, { truncate: true });
+  const logs = normalizeProjectLogs(raw.logs);
+  const upstreamDeps = normalizeDepIdList(raw.upstreamDeps, LIMITS.maxUpstreamDeps);
   const defaultTagIds = Array.isArray(raw.defaultTagIds)
     ? [...new Set(raw.defaultTagIds.filter(id => typeof id === 'string' && TAG_ID_PATTERN.test(id) && !id.startsWith('org:') && !id.startsWith('proj:') && !id.startsWith('matter:')))].slice(0, LIMITS.maxProjectDefaultTags)
     : [];
@@ -235,8 +339,13 @@ function normalizeStoredProject(raw) {
   return {
     id: raw.id,
     name,
+    mode,
     defaultOrgId,
+    goal,
     guardrails,
+    groups,
+    upstreamDeps,
+    logs,
     defaultTagIds,
     createdAt: stamp,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
@@ -252,16 +361,31 @@ function normalizeStoredMatter(raw, validProjectIds) {
   const actionType = status === 'attention' && ACTION_TYPES.includes(raw.actionType) ? raw.actionType : null;
   const involvement = INVOLVEMENT_MODES.includes(raw.involvement) ? raw.involvement : 'deep';
   const targetMilestone = typeof raw.targetMilestone === 'string' && MILESTONES.includes(raw.targetMilestone) ? raw.targetMilestone : '';
+  const group = projectId && typeof raw.group === 'string'
+    ? raw.group.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxGroupNameChars)
+    : '';
+  const nextAction = typeof raw.nextAction === 'string'
+    ? raw.nextAction.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxMatterNextActionChars)
+    : '';
+  const note = typeof raw.note === 'string'
+    ? raw.note.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxMatterNoteChars)
+    : '';
+  const depIds = normalizeDepIdList(raw.depIds, LIMITS.maxMatterDepIds).filter(id => id !== raw.id);
   const workRefs = normalizeWorkRefs(raw.workRefs);
   const activeWorkRef = typeof raw.activeWorkRef === 'string' && workRefs.includes(raw.activeWorkRef)
     ? raw.activeWorkRef
     : (workRefs[0] ?? null);
   const stamp = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso();
+  const doneAt = status === 'done' && typeof raw.doneAt === 'string' && raw.doneAt ? raw.doneAt : null;
   return {
     id: raw.id,
     projectId,
     title,
+    group,
     scope: typeof raw.scope === 'string' ? raw.scope.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxMatterScopeChars) : '',
+    nextAction,
+    note,
+    depIds,
     involvement,
     targetMilestone,
     acceptanceCriteria: typeof raw.acceptanceCriteria === 'string' ? raw.acceptanceCriteria.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxCriteriaChars) : '',
@@ -278,6 +402,7 @@ function normalizeStoredMatter(raw, validProjectIds) {
     activeQuestionId: status === 'attention' && typeof raw.activeQuestionId === 'string' && raw.activeQuestionId ? raw.activeQuestionId : null,
     conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
     timeline: normalizeTimeline(raw.timeline),
+    doneAt,
     createdAt: stamp,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
   };
@@ -301,6 +426,12 @@ function normalizeState(raw) {
       matterIds.add(clean.id);
       matters.push(clean);
     }
+  }
+  for (const proj of projects) {
+    proj.upstreamDeps = proj.upstreamDeps.filter(id => matterIds.has(id));
+  }
+  for (const matter of matters) {
+    matter.depIds = matter.depIds.filter(id => id !== matter.id && matterIds.has(id));
   }
   return { projects, matters };
 }
@@ -446,10 +577,90 @@ function validateOptionalOrgId(orgId) {
   return orgId;
 }
 
+function validateUpstreamDeps(state, rawDeps) {
+  if (rawDeps === undefined || rawDeps === null) return [];
+  if (!Array.isArray(rawDeps)) throw new UserError('项目前置依赖格式不正确', 400);
+  if (rawDeps.length > LIMITS.maxUpstreamDeps) {
+    throw new UserError(`项目前置依赖最多设置 ${LIMITS.maxUpstreamDeps} 项`, 400);
+  }
+  const validIds = new Set(state.matters.map(m => m.id));
+  const seen = new Set();
+  const list = [];
+  for (const id of rawDeps) {
+    if (typeof id !== 'string' || !MATTER_ID_PATTERN.test(id) || !validIds.has(id)) {
+      throw new UserError('前置依赖指向的事项不存在，请刷新后重试', 400);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      list.push(id);
+    }
+  }
+  return list;
+}
+
+function validateDepIds(state, selfId, rawDeps) {
+  if (rawDeps === undefined || rawDeps === null) return [];
+  if (!Array.isArray(rawDeps)) throw new UserError('事项前置依赖格式不正确', 400);
+  if (rawDeps.length > LIMITS.maxMatterDepIds) {
+    throw new UserError(`事项前置依赖最多设置 ${LIMITS.maxMatterDepIds} 项`, 400);
+  }
+  const byId = new Map(state.matters.map(m => [m.id, m]));
+  const seen = new Set();
+  const list = [];
+  for (const id of rawDeps) {
+    if (typeof id !== 'string' || !MATTER_ID_PATTERN.test(id)) {
+      throw new UserError('前置依赖事项标识格式不正确', 400);
+    }
+    if (selfId && id === selfId) {
+      throw new UserError('前置依赖不能指向事项自身', 400);
+    }
+    if (!byId.has(id)) {
+      throw new UserError('前置依赖指向的事项不存在，请刷新后重试', 400);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      list.push(id);
+    }
+  }
+  if (selfId && byId.has(selfId) && list.length) {
+    const queue = [...list];
+    const visited = new Set(list);
+    while (queue.length) {
+      const curId = queue.shift();
+      if (curId === selfId) {
+        throw new UserError('前置依赖不能形成循环依赖', 400);
+      }
+      const cur = byId.get(curId);
+      for (const upstream of (cur?.depIds || [])) {
+        if (upstream === selfId) {
+          throw new UserError('前置依赖不能形成循环依赖', 400);
+        }
+        if (!visited.has(upstream)) {
+          visited.add(upstream);
+          queue.push(upstream);
+        }
+      }
+    }
+  }
+  return list;
+}
+
+const MATTER_STATUS_LABELS = Object.freeze({
+  attention: '待我处理',
+  active: '正在推进',
+  blocked: '卡点与待定',
+  plan: '计划与需求',
+  idea: '备忘与想法',
+  paused: '已搁置',
+  done: '已完成',
+  cancelled: '已取消',
+});
+
 export async function mutateProject(store, input, options = {}) {
-  rejectUnknownKeys(input, ['revision', 'action', 'id', 'name', 'defaultOrgId', 'guardrails', 'defaultTagIds'], '项目请求格式不正确');
+  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText'];
+  rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
   const { revision, action } = input;
-  if (!['create', 'update', 'delete'].includes(action)) throw new UserError('不支持的项目操作', 400);
+  if (!['create', 'update', 'delete', 'add_log'].includes(action)) throw new UserError('不支持的项目操作', 400);
 
   saveWithCas(store, revision, state => {
     const timestamp = nowIso();
@@ -461,10 +672,28 @@ export async function mutateProject(store, input, options = {}) {
       if (state.projects.some(item => item.id === id)) throw new UserError('项目标识已存在', 409);
       const name = cleanSingleLine(input.name ?? '', LIMITS.maxProjectNameChars, '项目名称');
       assertUniqueProjectName(state.projects, name);
-      const defaultOrgId = validateOptionalOrgId(input.defaultOrgId);
+      const mode = input.mode === undefined ? 'sj' : input.mode;
+      if (!PROJECT_MODES.includes(mode)) throw new UserError('项目推进方式不正确', 400);
+      const defaultOrgId = mode === 'external' ? null : validateOptionalOrgId(input.defaultOrgId);
+      const goal = input.goal === undefined ? '' : cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
       const guardrails = input.guardrails === undefined ? '' : cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+      const groups = normalizeProjectGroups(input.groups);
+      const upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
       const defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
-      state.projects.push({ id, name, defaultOrgId, guardrails, defaultTagIds, createdAt: timestamp, updatedAt: timestamp });
+      state.projects.push({
+        id,
+        name,
+        mode,
+        defaultOrgId,
+        goal,
+        guardrails,
+        groups,
+        upstreamDeps,
+        logs: [{ id: makeId('plog'), at: timestamp, text: '创建项目。' }],
+        defaultTagIds,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
       return state;
     }
 
@@ -475,10 +704,15 @@ export async function mutateProject(store, input, options = {}) {
     if (index === -1) throw new UserError('未找到目标项目，请刷新后重试', 404);
 
     if (action === 'delete') {
+      const deletedProject = state.projects[index];
       state.projects.splice(index, 1);
       for (const matter of state.matters) {
         if (matter.projectId === input.id) {
           matter.projectId = null;
+          matter.group = '';
+          if (deletedProject?.mode === 'external' && !matter.workRefs.length && ['attention', 'active', 'blocked', 'paused'].includes(matter.status)) {
+            matter.status = 'plan';
+          }
           matter.updatedAt = timestamp;
         }
       }
@@ -486,14 +720,37 @@ export async function mutateProject(store, input, options = {}) {
     }
 
     const project = state.projects[index];
+    if (action === 'add_log') {
+      const logText = cleanSingleLine(input.logText ?? '', LIMITS.maxProjectLogChars, '项目进展记录');
+      pushProjectLog(project, logText, { at: timestamp });
+      project.updatedAt = timestamp;
+      return state;
+    }
+
     if (input.name !== undefined) {
       const name = cleanSingleLine(input.name, LIMITS.maxProjectNameChars, '项目名称');
       assertUniqueProjectName(state.projects, name, project.id);
       project.name = name;
     }
-    if (input.defaultOrgId !== undefined) project.defaultOrgId = validateOptionalOrgId(input.defaultOrgId);
+    if (input.mode !== undefined) {
+      if (!PROJECT_MODES.includes(input.mode)) throw new UserError('项目推进方式不正确', 400);
+      project.mode = input.mode;
+      if (project.mode === 'external') project.defaultOrgId = null;
+    }
+    if (input.defaultOrgId !== undefined) {
+      project.defaultOrgId = project.mode === 'external' ? null : validateOptionalOrgId(input.defaultOrgId);
+    }
+    if (input.goal !== undefined) {
+      project.goal = cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
+    }
     if (input.guardrails !== undefined) {
       project.guardrails = cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+    }
+    if (input.groups !== undefined) {
+      project.groups = normalizeProjectGroups(input.groups);
+    }
+    if (input.upstreamDeps !== undefined) {
+      project.upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
     }
     if (input.defaultTagIds !== undefined) project.defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
     project.updatedAt = timestamp;
@@ -501,6 +758,15 @@ export async function mutateProject(store, input, options = {}) {
   });
 
   return readProjectsMattersView(store, options);
+}
+
+function assertDepsSatisfied(state, matter) {
+  const unmet = (matter.depIds || [])
+    .map(depId => state.matters.find(item => item.id === depId))
+    .filter(dep => dep && dep.status !== 'done');
+  if (unmet.length) {
+    throw new UserError(`需先完成前置「${unmet[0].title}」后才能标记完成`, 409);
+  }
 }
 
 function validateProjectRef(state, projectId) {
@@ -520,11 +786,19 @@ function validateMilestone(value) {
 }
 
 export async function mutateMatter(store, input, options = {}) {
-  const allowedKeys = ['revision', 'action', 'id', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
-    'acceptanceCriteria', 'pinned', 'optionId', 'optionIndex', 'nextMilestone', 'reason'];
+  const allowedKeys = [
+    'revision', 'action', 'id', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
+    'acceptanceCriteria', 'pinned', 'status', 'group', 'nextAction', 'note', 'depIds',
+    'logText', 'ids', 'targetProjectId', 'targetGroup', 'targetStatus',
+    'optionId', 'optionIndex', 'nextMilestone', 'reason',
+  ];
   rejectUnknownKeys(input, allowedKeys, '事项请求格式不正确');
   const { revision, action } = input;
-  const actions = ['create', 'update', 'promote', 'pause', 'resume', 'record_decision', 'accept_done', 'accept_advance', 'close_early', 'cancel', 'reopen', 'delete'];
+  const actions = [
+    'create', 'update', 'promote', 'pause', 'resume', 'record_decision',
+    'accept_done', 'accept_advance', 'close_early', 'cancel', 'reopen', 'delete',
+    'add_log', 'mark_done', 'restore_plan', 'batch_dispatch', 'assign',
+  ];
   if (!actions.includes(action)) throw new UserError('不支持的事项操作', 400);
 
   saveWithCas(store, revision, state => {
@@ -535,36 +809,121 @@ export async function mutateMatter(store, input, options = {}) {
       if (state.matters.some(item => item.id === id)) throw new UserError('事项标识已存在', 409);
       const title = cleanSingleLine(input.title ?? '', LIMITS.maxMatterTitleChars, '事项标题');
       const projectId = validateProjectRef(state, input.projectId);
+      const status = input.status === undefined ? 'active' : input.status;
+      if (!['active', 'blocked', 'plan', 'idea'].includes(status)) {
+        throw new UserError('新建事项状态不在可选范围内', 400);
+      }
+      const group = projectId && input.group !== undefined
+        ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        : '';
       const scope = input.scope === undefined ? '' : cleanMultiLine(input.scope, LIMITS.maxMatterScopeChars, '目标与边界');
+      const nextAction = input.nextAction === undefined ? '' : cleanMultiLine(input.nextAction, LIMITS.maxMatterNextActionChars, '下一步动作');
+      const note = input.note === undefined ? '' : cleanSingleLine(input.note, LIMITS.maxMatterNoteChars, '重点标注', { required: false });
+      const depIds = validateDepIds(state, id, input.depIds);
       const involvement = input.involvement === undefined ? 'deep' : input.involvement;
       if (!INVOLVEMENT_MODES.includes(involvement)) throw new UserError('介入程度设置不正确', 400);
       const targetMilestone = validateMilestone(input.targetMilestone) || '方案设计';
       const acceptanceCriteria = input.acceptanceCriteria === undefined ? '' : cleanMultiLine(input.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准');
+      const defaultShortSub = status === 'plan'
+        ? '待下发或推进的计划'
+        : status === 'blocked'
+          ? '存在阻塞卡点，待处理'
+          : status === 'idea'
+            ? '备忘与想法暂存'
+            : '已立项，等待下一步安排';
+      const shortSub = status !== 'active' && nextAction
+        ? nextAction.split(/\r?\n/)[0].slice(0, LIMITS.maxShortSubChars)
+        : defaultShortSub;
+      const createLogText = status === 'idea'
+        ? '速记入暂存或备忘'
+        : status === 'plan'
+          ? '记入计划清单'
+          : status === 'blocked'
+            ? '记为卡点与待定事项'
+            : '创建事项并纳入项目跟进';
       const matter = normalizeStoredMatter({
         id,
         projectId,
         title,
+        group,
         scope,
+        nextAction,
+        note,
+        depIds,
         involvement,
         targetMilestone,
         acceptanceCriteria,
-        status: 'active',
+        status,
         actionType: null,
         pinned: Boolean(input.pinned),
         priority: 0,
         needAction: '',
-        shortSub: '已立项，等待下一步安排',
+        shortSub,
         options: [],
         acceptanceChecks: [],
         workRefs: [],
         activeWorkRef: null,
         activeQuestionId: null,
         conversationId: null,
-        timeline: [{ at: timestamp, text: '创建事项并纳入项目跟进', wait: false }],
+        timeline: [{ at: timestamp, text: createLogText, wait: status === 'blocked' }],
+        doneAt: null,
         createdAt: timestamp,
         updatedAt: timestamp,
       });
       state.matters.unshift(matter);
+      return state;
+    }
+
+    if (action === 'batch_dispatch') {
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > LIMITS.maxBatchIds) {
+        throw new UserError(`批量下发需选择 1–${LIMITS.maxBatchIds} 项事项`, 400);
+      }
+      const uniqueIds = [];
+      const seen = new Set();
+      for (const rawId of input.ids) {
+        if (typeof rawId !== 'string' || !MATTER_ID_PATTERN.test(rawId)) {
+          throw new UserError('事项标识格式不正确', 400);
+        }
+        if (!seen.has(rawId)) {
+          seen.add(rawId);
+          uniqueIds.push(rawId);
+        }
+      }
+      const targets = [];
+      for (const mid of uniqueIds) {
+        const m = state.matters.find(item => item.id === mid);
+        if (!m) throw new UserError('包含不存在的事项，请刷新后重试', 404);
+        const proj = m.projectId ? state.projects.find(p => p.id === m.projectId) : null;
+        if (!proj || proj.mode === 'external') {
+          throw new UserError('只有接入 SuperJarvis 的项目事项才支持下发，请先归入对应项目', 400);
+        }
+        if (m.status === 'attention') {
+          throw new UserError('待你拍板或验收的事项请先处理后再下发', 409);
+        }
+        if (['done', 'cancelled'].includes(m.status)) {
+          throw new UserError('已结束或已取消的事项不能下发', 409);
+        }
+        targets.push({ matter: m, proj });
+      }
+      const groupedTitles = new Map();
+      for (const { matter, proj } of targets) {
+        matter.status = 'active';
+        matter.actionType = null;
+        matter.activeQuestionId = null;
+        matter.needAction = '';
+        matter.options = [];
+        matter.acceptanceChecks = [];
+        matter.doneAt = null;
+        matter.shortSub = '已下发至集团贾维斯承接推进';
+        pushTimeline(matter, '在项目管理中一键下发至集团贾维斯', { at: timestamp });
+        matter.updatedAt = timestamp;
+        if (!groupedTitles.has(proj.id)) groupedTitles.set(proj.id, { proj, titles: [] });
+        groupedTitles.get(proj.id).titles.push(matter.title);
+      }
+      for (const { proj, titles } of groupedTitles.values()) {
+        pushProjectLog(proj, `已下发 ${titles.length} 项需求：${titles.join('、')}`, { at: timestamp });
+        proj.updatedAt = timestamp;
+      }
       return state;
     }
 
@@ -575,6 +934,18 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'delete') {
       state.matters.splice(index, 1);
+      for (const m of state.matters) {
+        if (Array.isArray(m.depIds) && m.depIds.includes(input.id)) {
+          m.depIds = m.depIds.filter(d => d !== input.id);
+          m.updatedAt = timestamp;
+        }
+      }
+      for (const p of state.projects) {
+        if (Array.isArray(p.upstreamDeps) && p.upstreamDeps.includes(input.id)) {
+          p.upstreamDeps = p.upstreamDeps.filter(d => d !== input.id);
+          p.updatedAt = timestamp;
+        }
+      }
       return state;
     }
 
@@ -586,6 +957,15 @@ export async function mutateMatter(store, input, options = {}) {
       }
       if (input.scope !== undefined) {
         matter.scope = cleanMultiLine(input.scope, LIMITS.maxMatterScopeChars, '目标与边界');
+      }
+      if (input.nextAction !== undefined) {
+        matter.nextAction = cleanMultiLine(input.nextAction, LIMITS.maxMatterNextActionChars, '下一步动作');
+      }
+      if (input.note !== undefined) {
+        matter.note = cleanSingleLine(input.note, LIMITS.maxMatterNoteChars, '重点标注', { required: false });
+      }
+      if (input.depIds !== undefined) {
+        matter.depIds = validateDepIds(state, matter.id, input.depIds);
       }
       if (input.acceptanceCriteria !== undefined) {
         matter.acceptanceCriteria = cleanMultiLine(input.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准');
@@ -609,14 +989,117 @@ export async function mutateMatter(store, input, options = {}) {
         matter.pinned = input.pinned;
       }
       if (input.projectId !== undefined) {
-        const nextProj = validateProjectRef(state, input.projectId);
-        if (nextProj !== matter.projectId) {
-          const projName = nextProj ? state.projects.find(p => p.id === nextProj)?.name : '未归类';
-          matter.projectId = nextProj;
-          notes.push(`归入「${projName || '未归类'}」`);
+        const nextProjId = validateProjectRef(state, input.projectId);
+        if (nextProjId !== matter.projectId) {
+          const nextProjObj = nextProjId ? state.projects.find(p => p.id === nextProjId) : null;
+          matter.projectId = nextProjId;
+          if (input.group === undefined) {
+            if (!nextProjObj || !nextProjObj.groups?.includes(matter.group)) matter.group = '';
+          }
+          notes.push(`归入「${nextProjObj?.name || '未归类'}」`);
+        }
+      }
+      if (input.group !== undefined) {
+        matter.group = matter.projectId
+          ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+          : '';
+      }
+      if (input.status !== undefined) {
+        if (!MATTER_STATUSES.includes(input.status)) throw new UserError('事项状态不在可选范围内', 400);
+        if (input.status !== matter.status) {
+          const prevStatus = matter.status;
+          if (input.status === 'done') assertDepsSatisfied(state, matter);
+          matter.status = input.status;
+          if (input.status === 'done') {
+            matter.doneAt = matter.doneAt || timestamp;
+          } else if (prevStatus === 'done') {
+            matter.doneAt = null;
+          }
+          if (input.status !== 'attention') {
+            matter.actionType = null;
+            matter.activeQuestionId = null;
+            matter.needAction = '';
+            matter.options = [];
+            matter.acceptanceChecks = [];
+          }
+          notes.push(`状态调整为「${MATTER_STATUS_LABELS[input.status] || input.status}」`);
         }
       }
       if (notes.length) pushTimeline(matter, notes.join('；'), { at: timestamp });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'assign') {
+      const nextProjId = validateProjectRef(state, input.targetProjectId);
+      const nextProjObj = nextProjId ? state.projects.find(p => p.id === nextProjId) : null;
+      const nextGroup = nextProjId && input.targetGroup !== undefined
+        ? cleanSingleLine(input.targetGroup, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        : '';
+      matter.projectId = nextProjId;
+      matter.group = nextGroup;
+      if (input.targetStatus !== undefined) {
+        if (!['plan', 'active', 'idea', 'blocked'].includes(input.targetStatus)) {
+          throw new UserError('目标状态不在可选范围内', 400);
+        }
+        matter.status = input.targetStatus;
+        matter.doneAt = null;
+        if (matter.status !== 'attention') {
+          matter.actionType = null;
+          matter.activeQuestionId = null;
+          matter.needAction = '';
+          matter.options = [];
+          matter.acceptanceChecks = [];
+        }
+      }
+      pushTimeline(matter, `归入「${nextProjObj?.name || '未归类'}」`, { at: timestamp });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'add_log') {
+      const logText = cleanSingleLine(input.logText ?? '', LIMITS.maxTimelineTextChars, '进展记录');
+      pushTimeline(matter, logText, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'mark_done') {
+      if (['done', 'cancelled'].includes(matter.status)) {
+        throw new UserError('已结束或已取消的事项不能重复完成', 409);
+      }
+      assertDepsSatisfied(state, matter);
+      const prevStatus = matter.status;
+      matter.status = 'done';
+      matter.doneAt = timestamp;
+      matter.actionType = null;
+      matter.activeQuestionId = null;
+      matter.needAction = '';
+      matter.options = [];
+      matter.acceptanceChecks = [];
+      matter.shortSub = '已完成';
+      pushTimeline(matter, `标记为已完成（原处于「${MATTER_STATUS_LABELS[prevStatus] || prevStatus}」）`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `完成「${matter.title}」。`, { at: timestamp });
+      }
+      return state;
+    }
+
+    if (action === 'restore_plan') {
+      if (!['done', 'cancelled', 'paused'].includes(matter.status)) {
+        throw new UserError('只有已完成、已取消或已搁置的事项才能恢复到计划', 409);
+      }
+      matter.status = 'plan';
+      matter.doneAt = null;
+      matter.actionType = null;
+      matter.activeQuestionId = null;
+      matter.needAction = '';
+      matter.options = [];
+      matter.acceptanceChecks = [];
+      matter.shortSub = matter.nextAction ? matter.nextAction.split(/\r?\n/)[0].slice(0, LIMITS.maxShortSubChars) : '已恢复到计划与需求';
+      pushTimeline(matter, '恢复到「计划与需求」', { at: timestamp });
       matter.updatedAt = timestamp;
       return state;
     }
@@ -631,7 +1114,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'pause') {
-      if (!['attention', 'active'].includes(matter.status)) throw new UserError('只有进行中或待处理的事项才能搁置', 409);
+      if (!['attention', 'active', 'blocked', 'plan'].includes(matter.status)) throw new UserError('只有进行中、计划中或待处理的事项才能搁置', 409);
       const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxShortSubChars, '搁置说明', { required: false });
       matter.status = 'paused';
       matter.actionType = null;
@@ -667,6 +1150,10 @@ export async function mutateMatter(store, input, options = {}) {
       matter.shortSub = `已确认方案：${label}`.slice(0, LIMITS.maxShortSubChars);
       pushTimeline(matter, `用户拍板：${label}`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `已拍板「${matter.title}」→ ${label}`, { at: timestamp });
+      }
       return state;
     }
 
@@ -676,6 +1163,7 @@ export async function mutateMatter(store, input, options = {}) {
       }
       const doneMilestone = matter.targetMilestone || '当前阶段';
       matter.status = 'done';
+      matter.doneAt = timestamp;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -684,6 +1172,10 @@ export async function mutateMatter(store, input, options = {}) {
       matter.shortSub = `已验收通过「${doneMilestone}」，事项完成`;
       pushTimeline(matter, `验收通过「${doneMilestone}」，事项完成`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `验收完成「${matter.title}」（${doneMilestone}）。`, { at: timestamp });
+      }
       return state;
     }
 
@@ -714,6 +1206,7 @@ export async function mutateMatter(store, input, options = {}) {
         throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
       }
       matter.status = 'done';
+      matter.doneAt = timestamp;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -722,6 +1215,10 @@ export async function mutateMatter(store, input, options = {}) {
       matter.shortSub = matter.workRefs.length ? '已提前结项并请求停止关联工单' : '用户确认提前结项';
       pushTimeline(matter, matter.shortSub, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `提前结项「${matter.title}」。`, { at: timestamp });
+      }
       return state;
     }
 
@@ -730,6 +1227,7 @@ export async function mutateMatter(store, input, options = {}) {
         throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
       }
       matter.status = 'cancelled';
+      matter.doneAt = null;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -744,6 +1242,7 @@ export async function mutateMatter(store, input, options = {}) {
     if (action === 'reopen') {
       if (!['done', 'cancelled'].includes(matter.status)) throw new UserError('只有已结束或已取消的事项才能重新打开', 409);
       matter.status = 'active';
+      matter.doneAt = null;
       matter.actionType = null;
       matter.shortSub = '已重新打开，等待下一步安排';
       pushTimeline(matter, '用户重新打开该事项', { at: timestamp });
@@ -761,10 +1260,15 @@ export async function mutateMatter(store, input, options = {}) {
 export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
   const { state } = readNormalized(store);
   const projectMap = new Map(state.projects.map(p => [p.id, p]));
-  const openMatters = state.matters.filter(m => !['done', 'cancelled'].includes(m.status)).slice(0, 30);
+  const openMatters = state.matters.filter(m => ['attention', 'active', 'blocked', 'paused'].includes(m.status)).slice(0, 30);
 
   const projectLines = state.projects.length
-    ? state.projects.map(p => `- [${p.id}] ${p.name}${p.defaultOrgId ? `（默认部门: ${p.defaultOrgId}）` : ''}${p.guardrails ? `｜护栏: ${p.guardrails.slice(0, 120)}` : ''}`).join('\n')
+    ? state.projects.map(p => {
+      const modeTag = p.mode === 'external' ? '外部人工推进' : (p.defaultOrgId ? `默认部门: ${p.defaultOrgId}` : 'SuperJarvis');
+      const goalPart = p.goal ? `｜目标: ${p.goal.slice(0, 100)}` : '';
+      const guardPart = p.guardrails ? `｜护栏: ${p.guardrails.slice(0, 120)}` : '';
+      return `- [${p.id}] ${p.name}（${modeTag}）${goalPart}${guardPart}`;
+    }).join('\n')
     : '（暂无已建项目，需要时可归为未归类 null）';
 
   const matterLines = openMatters.length
@@ -785,6 +1289,7 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
       '前台对话规则：',
       '- 纯闲聊、普通咨询、仅查进度或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
       '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或抛出需要用户拍板/澄清的决策选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
+      '- 用户明示少打扰/全权定夺/直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（托管少打扰）；该策略会自动透传给后台团队，常规实现与通用交互细节无需阻塞反问。',
     ].join('\n');
 
   return [
@@ -800,7 +1305,7 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
     '',
     '如需同步事项状态，在回复正文最末尾附加唯一一个如下 JSON 代码块（仅填写需要建立或更新的字段，用户界面会自动剥离此代码块）：',
     '```jarvis-matter',
-    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
+    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|blocked|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
     '```',
   ].join('\n');
 }
@@ -922,7 +1427,8 @@ export function extractAndApplyMatterUpdate(store, {
     : null;
 
   const contextTagsArr = Array.isArray(contextTags) ? contextTags : [];
-  const contextMatterTag = contextTagsArr.find(t => t && t.kind === 'matter' && typeof t.matterId === 'string') || null;
+  const contextMatterTags = contextTagsArr.filter(t => t && t.kind === 'matter' && typeof t.matterId === 'string');
+  const contextMatterTag = contextMatterTags[0] || null;
   const contextProjectTag = contextTagsArr.find(t => t && t.kind === 'project' && typeof t.projectId === 'string') || null;
   const hasNewReceipt = normalizedReceipts.some(r => r.operation === 'new');
   const hasDirectiveWork = Boolean(directive && directive.op !== 'none' && (directive.title || directive.matterId || directive.status || directive.timelineNote || directive.actionType));
@@ -1078,8 +1584,9 @@ export function extractAndApplyMatterUpdate(store, {
                   ? parsedChecks
                   : [matter.targetMilestone ? `已完成「${matter.targetMilestone}」阶段交付，待你验收` : '已完成阶段交付，待你验收'];
               }
-            } else if (nextStatus === 'active' || (kind === 'user' && ['paused', 'done', 'cancelled'].includes(nextStatus))) {
+            } else if (nextStatus === 'active' || nextStatus === 'blocked' || (kind === 'user' && ['paused', 'done', 'cancelled'].includes(nextStatus))) {
               matter.status = nextStatus;
+              matter.doneAt = nextStatus === 'done' ? (matter.doneAt || timestamp) : null;
               matter.actionType = null;
               if (nextStatus !== 'paused') matter.activeQuestionId = null;
               matter.options = [];
@@ -1129,6 +1636,7 @@ export function extractAndApplyMatterUpdate(store, {
               if (/^打回/.test(trimmedUser) && (matter.status === 'attention' || matter.status === 'done')) {
                 const reason = trimmedUser.replace(/^打回(?:修改)?[:：]?\s*/, '') || trimmedUser;
                 matter.status = 'active';
+                matter.doneAt = null;
                 matter.actionType = null;
                 matter.activeQuestionId = null;
                 matter.needAction = '';
@@ -1136,10 +1644,10 @@ export function extractAndApplyMatterUpdate(store, {
                 matter.acceptanceChecks = [];
                 matter.shortSub = `已打回修改：${reason}`.slice(0, LIMITS.maxShortSubChars);
                 pushTimeline(matter, `验收未通过，打回修改：「${reason.slice(0, 120)}」`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
-              } else if (/(你直接定|切托管|少打扰|别老问我|全权定)/.test(trimmedUser)) {
+              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'auto') {
                 matter.involvement = 'auto';
                 pushTimeline(matter, '在主对话切换为「托管少打扰」（安全护栏保持锁定）', { at: timestamp });
-              } else if (/(切回重点|重点参与|重要细节问我)/.test(trimmedUser)) {
+              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'deep') {
                 matter.involvement = 'deep';
                 pushTimeline(matter, '在主对话切换回「重点参与」', { at: timestamp });
               } else if (!normalizedReceipts.length && !hasDirectiveWork && matter.status === 'active') {
@@ -1171,6 +1679,22 @@ export function extractAndApplyMatterUpdate(store, {
           }
 
           matter.updatedAt = timestamp;
+          if (kind === 'user' && contextMatterTags.length > 1) {
+            for (const tag of contextMatterTags) {
+              if (tag.matterId === matter.id) continue;
+              const peer = state.matters.find(m => m.id === tag.matterId);
+              if (!peer) continue;
+              if (authenticRefs.length) {
+                peer.workRefs = normalizeWorkRefs([...authenticRefs, ...peer.workRefs]);
+                peer.activeWorkRef = authenticRefs[0];
+              }
+              if (conversationId && !peer.conversationId) peer.conversationId = conversationId;
+              if (normalizedReceipts.some(r => r.operation === 'new') && authenticRefs.length) {
+                pushTimeline(peer, `已随批量下发交办后台团队推进（${authenticRefs.join('、')}）`, { at: timestamp, workRef: authenticRefs[0] });
+              }
+              peer.updatedAt = timestamp;
+            }
+          }
           store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
           appliedMatter = matter;
         });
@@ -1180,7 +1704,8 @@ export function extractAndApplyMatterUpdate(store, {
         throw error;
       }
     }
-  } catch {
+  } catch (error) {
+    console.error('[projects-matters] extractAndApplyMatterUpdate failed:', error?.message || error);
     return {
       assistantText: cleanedText || stripMatterDirectiveBlock(rawAssistant, { streaming: false }),
       matterId: null,

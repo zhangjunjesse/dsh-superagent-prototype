@@ -18,7 +18,8 @@ export function triggerFor(command: Command): Trigger {
     meta: { ...address, userMessageId: command.origin.userMessageId, references: command.references, summary: command.summary,
       ...(command.origin.generation !== undefined || command.origin.sessionId ? { originalMessage: command.origin.text } : {}),
       ...(command.origin.generation !== undefined ? { turnGeneration: command.origin.generation } : {}),
-      ...(command.origin.sessionId ? { nativeSessionId: command.origin.sessionId } : {}) },
+      ...(command.origin.sessionId ? { nativeSessionId: command.origin.sessionId } : {}),
+      ...(command.origin.userContext ? { userContext: command.origin.userContext } : {}) },
     dispatch: { commandId: command.id, payloadHash: command.hash, operation: command.operation, expectedInitialRecipients: [],
       ...(command.target ? { targetTicketId: command.target.ticketId, bindingRevision: command.target.revision,
         controlPrecondition: { mandateDecisionId: command.target.decisionId } } : {}),
@@ -50,6 +51,7 @@ export function jarvisKind(ledger: GatewayLedger, identity: Identity): SourceKin
         return { messages: [{ id: trigger.id, from: record.command.identity.principalId, at: record.command.origin.at, text: record.command.origin.text }],
           body: { request: record.command.quote, originalMessage: record.command.origin.text,
             ...(summary && summary !== record.command.quote.trim() ? { summary } : {}),
+            ...(record.command.origin.userContext ? { userContext: record.command.origin.userContext } : {}),
             references: record.command.references, allowedOperation: record.command.operation } }
       },
     },

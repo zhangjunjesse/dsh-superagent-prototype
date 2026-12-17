@@ -23,7 +23,6 @@ writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'dsh-profile
   dependencies: { 'dsh-superagent': 'link:' + repo.replaceAll('\\', '/') },
   dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } }, null, 2));
 writeFileSync(join(profile, 'cordis.yml'), '[]\n');
-const plugins = ['time-context', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'skill-filesystem', 'tool-skill', process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash'].map(id => ({ id, name: '@deepseek-ai/dsh-' + id, ...(id === 'tool-fs-search' ? { config: { sampleOverCapGlobResults: false } } : {}) }));
 const windows = process.platform === 'win32';
 const shellGroup = () => ({
   id: 'shell',
@@ -35,17 +34,22 @@ const shellGroup = () => ({
     { id: windows ? 'tool-pwsh' : 'tool-bash', name: windows ? '@deepseek-ai/dsh-tool-pwsh' : '@deepseek-ai/dsh-tool-bash' },
   ],
 });
-const compactionGroup = () => ({
+const compactionGroup = (basicConfig, prunerConfig = { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }) => ({
   id: 'compaction',
   name: 'cordis:group',
   group: true,
   isolate: { compaction: true, toolResultPruner: true },
   config: [
-    { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic' },
+    { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', ...(basicConfig ? { config: basicConfig } : {}) },
     { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
-    { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } },
+    { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: prunerConfig },
   ],
 });
+const plugins = [
+  ...['time-context', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'skill-filesystem', 'tool-skill', process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash']
+    .map(id => ({ id, name: '@deepseek-ai/dsh-' + id, ...(id === 'tool-fs-search' ? { config: { sampleOverCapGlobResults: false } } : {}) })),
+  compactionGroup({ thresholdRatio: 0.4, retainRatio: 0.1, headroomTokens: 16384, maxTokens: 8192 }),
+];
 const superagentPresets = () => [
   {
     id: 'dsh-superagent-worker-preset',
@@ -97,7 +101,10 @@ const superagentPresets = () => [
         { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs', config: { waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 } },
         { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
         { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        compactionGroup(),
+        compactionGroup(
+          { thresholdRatio: 0.35, retainRatio: 0.06, headroomTokens: 16384, maxTokens: 8192 },
+          { thresholdChars: 4096, headChars: 2048, tailChars: 512 },
+        ),
       ],
     },
   },

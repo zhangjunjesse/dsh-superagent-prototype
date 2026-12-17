@@ -190,7 +190,9 @@
         : window.jarvisProjectsMatters?.getProject?.(pid);
       if (!proj) return null;
       const parts = [`涉及项目「${proj.name}」。`];
-      if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+      if (proj.mode === 'external') parts.push('推进方式：外部人工推进项目。');
+      else if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+      if (proj.goal) parts.push(`项目目标：${proj.goal}`);
       if (proj.guardrails) parts.push(`长期约束与护栏：${proj.guardrails}`);
       return {
         id,
@@ -198,7 +200,7 @@
         name: proj.name,
         kind: 'project',
         projectId: proj.id,
-        ...(proj.defaultOrgId ? { orgId: proj.defaultOrgId } : {}),
+        ...(proj.defaultOrgId && proj.mode !== 'external' ? { orgId: proj.defaultOrgId } : {}),
         contextText: parts.join(' '),
       };
     }
@@ -215,6 +217,7 @@
         `当前对话明确围绕事项「${matter.title}」（${projName ? `所属项目：${projName}` : '未归类'}，阶段：${matter.targetMilestone || '未设定'}，介入程度：${matter.involvement === 'auto' ? '托管少打扰' : '重点参与'}）。`,
       ];
       if (Array.isArray(matter.workRefs) && matter.workRefs.length) parts.push(`关联底层工单：${matter.workRefs.join('、')}。`);
+      if (matter.nextAction) parts.push(`下一步要求：${matter.nextAction}`);
       if (matter.scope) parts.push(`目标与边界：${matter.scope}`);
       return {
         id,
@@ -271,6 +274,7 @@
   }
 
   function showTagHover(tag, targetEl) {
+    if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) return;
     if (!targetEl?.isConnected) return;
     const cat = categoryById(tag.categoryId);
     const color = safeColor(cat.color);
@@ -884,6 +888,7 @@
   }
 
   function render() {
+    if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) return;
     renderPreview();
     renderDock();
     renderAttachedStrip();
@@ -1075,6 +1080,7 @@
   }
 
   function renderModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) return;
     if (!modalState) {
       modalRoot.hidden = true;
       modalRoot.replaceChildren();
@@ -1538,6 +1544,9 @@
     const promise = (async () => {
       try {
         const next = await jarvis.api('/api/context-tags');
+        if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) {
+          return { ok: false, error: '' };
+        }
         if (next && Number.isSafeInteger(next.revision) && Array.isArray(next.categories) && Array.isArray(next.tags)) {
           catalog = next;
           catalogLoaded = true;
@@ -1556,6 +1565,9 @@
         render();
         return { ok: false, error: loadError };
       } catch (error) {
+        if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) {
+          return { ok: false, error: '' };
+        }
         loadError = error.message || '读取上下文标签失败';
         render();
         return { ok: false, error: loadError };
@@ -1614,46 +1626,48 @@
     });
   }
 
+  function applyProjectAutoTags(project) {
+    const autoSet = new Set(autoProjectIds);
+    selectedIds = selectedIds.filter(id => !autoSet.has(id));
+    autoProjectIds = [];
+    activeProjectMeta = project && project.id ? { ...project } : null;
+    if (activeProjectMeta) {
+      const candidates = [`proj:${activeProjectMeta.id}`];
+      if (activeProjectMeta.defaultOrgId && catalog.tags.some(t => t.id === `org:${activeProjectMeta.defaultOrgId}`)) {
+        candidates.push(`org:${activeProjectMeta.defaultOrgId}`);
+      }
+      for (const tid of activeProjectMeta.defaultTagIds || []) {
+        if (catalog.tags.some(t => t.id === tid)) candidates.push(tid);
+      }
+      const limit = catalog.limits?.maxAttachedPerTurn || 10;
+      for (const id of candidates) {
+        if (!selectedIds.includes(id) && selectedIds.length < limit) {
+          selectedIds.push(id);
+          autoProjectIds.push(id);
+        }
+      }
+    }
+  }
+
   jarvis.contextTags = {
     getSelectedIds: () => selectedIds.slice(),
     getSelectedSnapshot: () => snapshotForIds(selectedIds),
     resolveSnapshotForIds: snapshotForIds,
     setProjectContext: project => {
-      const autoSet = new Set(autoProjectIds);
-      selectedIds = selectedIds.filter(id => !autoSet.has(id));
-      autoProjectIds = [];
-      activeProjectMeta = project && project.id ? { ...project } : null;
-      if (activeProjectMeta) {
-        const candidates = [`proj:${activeProjectMeta.id}`];
-        if (activeProjectMeta.defaultOrgId && catalog.tags.some(t => t.id === `org:${activeProjectMeta.defaultOrgId}`)) {
-          candidates.push(`org:${activeProjectMeta.defaultOrgId}`);
-        }
-        for (const tid of activeProjectMeta.defaultTagIds || []) {
-          if (catalog.tags.some(t => t.id === tid)) candidates.push(tid);
-        }
-        const limit = catalog.limits?.maxAttachedPerTurn || 10;
-        for (const id of candidates) {
-          if (!selectedIds.includes(id) && selectedIds.length < limit) {
-            selectedIds.push(id);
-            autoProjectIds.push(id);
-          }
-        }
-      }
+      applyProjectAutoTags(project);
       notifyChange();
       render();
     },
     setMatterContext: (matter, project) => {
       selectedIds = selectedIds.filter(id => !id.startsWith('matter:'));
       if (matter && matter.id) {
-        if (activeProjectMeta && matter.projectId !== activeProjectMeta.id) {
-          const autoSet = new Set(autoProjectIds);
-          selectedIds = selectedIds.filter(id => !autoSet.has(id));
-          autoProjectIds = [];
-          activeProjectMeta = null;
+        const resolvedProj = project || (matter.projectId ? window.jarvisProjectsMatters?.getProject?.(matter.projectId) : null);
+        if (resolvedProj && activeProjectMeta?.id !== resolvedProj.id) {
+          applyProjectAutoTags(resolvedProj);
+        } else if (!resolvedProj && activeProjectMeta) {
+          applyProjectAutoTags(null);
         }
-        const projName = project?.name
-          || (matter.projectId ? window.jarvisProjectsMatters?.getProject?.(matter.projectId)?.name : '')
-          || '';
+        const projName = resolvedProj?.name || '';
         activeMatterMeta = { ...matter, projectName: projName };
         const matterTagId = `matter:${matter.id}`;
         const limit = catalog.limits?.maxAttachedPerTurn || 10;
@@ -1666,6 +1680,30 @@
       } else {
         activeMatterMeta = null;
       }
+      notifyChange();
+      render();
+    },
+    setBatchMatterContext: (matters, project) => {
+      selectedIds = selectedIds.filter(id => !id.startsWith('matter:'));
+      const list = Array.isArray(matters) ? matters.filter(m => m && m.id) : [];
+      if (!list.length) {
+        activeMatterMeta = null;
+        notifyChange();
+        render();
+        return;
+      }
+      const targetProj = project || (list[0].projectId ? window.jarvisProjectsMatters?.getProject?.(list[0].projectId) : null);
+      applyProjectAutoTags(targetProj);
+      activeMatterMeta = list.length === 1 ? { ...list[0], projectName: targetProj?.name || '' } : null;
+      const limit = catalog.limits?.maxAttachedPerTurn || 10;
+      const toInsert = [];
+      for (const m of list) {
+        const id = `matter:${m.id}`;
+        if (!toInsert.includes(id) && (selectedIds.length + toInsert.length < limit)) {
+          toInsert.push(id);
+        }
+      }
+      selectedIds = [...toInsert, ...selectedIds].slice(0, limit);
       notifyChange();
       render();
     },

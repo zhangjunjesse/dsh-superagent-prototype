@@ -96,3 +96,9 @@
 - **macOS 上 GitHub 连接仅支持复用本机 CLI**：安全 Token 存储仅在 Windows 凭据存储路径可用，macOS 环境须选择本机已配置 GitHub CLI。
 - **尚未部署 4318 与实机 L4 验收边界**：全部改动位于分支 `feat/organization-copy-move`，本机 `.artifacts/jarvis-dsh/` 活体目录与既有 `TTJF项目开发` 组织保持未动。冷备份基准测试中模型与原生总线采用受控测试夹具（20 次 stopped/running `copy-plan` p95 分别为 68.95ms / 63.32ms，原子提交 312.43ms），尚缺真实 Chrome + 外部模型下新副本接单并调用 `read_project_repository` 的 L4 实测。
 - **基线测试独立保留**：`jarvis/process-runtime/reparent.test.mjs` 全部 5 项在本分支当前通过；`jarvis/composition-runtime.test.mjs:98`（`a fixed root parent is not an editable choice`）与历史 UI 基线项维持基线既有行为。
+
+## 2026-12-17 项目管理（工作台 + 项目视图 | 总览视图）边界记录
+
+- **底层工单提前结项/取消与主对话切换托管策略的既有边界**：工作台浮层「提前结项」/「取消」在主对话忙碌或未就绪时仍以本地更新+提示在对话告知集团贾维斯为准，未直接强停 Core 工单；主对话文本触发的 `involvement` 切换由既有后台流转与 `saveMatter` 同步，本轮未另写旁路写入。
+- **项目管理页面暂未暴露 `defaultTagIds` 与 `priority` 编辑控件**：后端与 `context-tags.js` 已完整支持项目默认附带标签与置顶/上移优先级，`project-hub.js` 本轮保留核心视图简洁度，尚未添加这两个配置项的独立表单控件。
+- **已完成隔离实机自动化、Chrome CDP+CSP 验收与本地 4318 冷备份重启，待活体交互/全仓核验与 PR 合并**：21 组定向 Node 测试（`275/275`）、7 组 Vitest（`140/140`）、`pnpm typecheck && pnpm build`、`scripts/rsi-package-health.mjs`、`npm pack --dry-run`、无头 Chrome CDP+CSP 隔离全流程实测，以及 `127.0.0.1:4318` 冷备份后重启（宿主 PID `56863 -> 98795`、`root` PID `57233 -> 99236`）和 9 项静态资源/CSP/数据保真/`matterAudit` 只读核验均已通过。剩余差距为：尚未在 `4318` 活体页面执行交互写入与外部大模型联测、尚未运行全仓 `pnpm check`；另本机 Node `v22.23.5`（缺少 Node 24 的 `event.entryFile`）下 `jarvis/dsh/instance-lifecycle-api.test.mjs` 5 项 RSI 观测返回 `inconclusive`，以及 macOS 无 `pwsh` 导致 `jarvis/dsh/lifecycle-native.test.mjs:428` 失败属既有环境基线限制。

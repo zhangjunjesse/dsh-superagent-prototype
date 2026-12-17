@@ -5,7 +5,9 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { Engine, latestAssignment, type Policy } from '../src/core/index.ts'
 import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
-import { DelegationTaskContextSchema, delegationSourceInputText, delegationTaskCard } from '../src/sources/delegation-context.ts'
+import { DelegationTaskContextSchema, delegationSourceInputText, delegationSourceOf, delegationSourceText, delegationTaskCard } from '../src/sources/delegation-context.ts'
+import { triggerFor } from '../src/jarvis-gateway/source.ts'
+import { userAuthorizationFields } from '../src/executor/dsh.ts'
 import { preparationText } from '../src/process-runtime/delegation-preparation.ts'
 import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
 import type { Trigger } from '../src/core/index.ts'
@@ -111,5 +113,73 @@ describe('verified real-user input material on a fixed delegation', () => {
     expect(JSON.stringify(delegationTaskCard(trigger))).not.toContain(originalMessage)
     expect(DelegationTaskContextSchema.safeParse({ ...context, sourceInputs: [{ ...material, source: { ...material.source,
       origin: { ...material.source.origin, principalId: 'different-user' } } }] }).success).toBe(false)
+  })
+
+  it('propagates explicit user context tags and auto involvement through trigger, delegation source, and paged source reads without mutating source.text', () => {
+    const rawQuote = 'ai助手的输入框，一进去，录音图标在左侧，输入文字，录音图标跑到右侧了；'
+    const trigger = triggerFor({
+      id: 'jc_test_cmd_1', hash: 'hash_1', triggerId: 'jarvis:jc_test_cmd_1', threadId: 'jc_test_cmd_1', workRef: 'JW-test-1',
+      identity: { deploymentId: 'jarvis-local-4318', principalId: 'local-owner' },
+      origin: {
+        conversationId: 'conv-1', userMessageId: 'msg-1', text: rawQuote, at: '2026-12-14T15:19:35Z', source: 'user',
+        generation: 7, sessionId: 'jarvis-sess-1',
+        userContext: {
+          tags: [
+            { id: 'tag-bug', name: '解决BUG', categoryName: '任务类型', kind: 'custom', contextText: '明确BUG，按BUG处理' },
+            { id: 'tag-prod', name: '推进到生产环境更新', categoryName: '处理方式', kind: 'custom', contextText: '直接推进到提交合并pr一直到上线' },
+          ],
+          involvement: 'auto',
+          targetMilestone: '更新生产',
+        },
+      },
+      operation: 'new', quote: rawQuote, summary: '交办摘要', references: [], receivedAt: '2026-12-14T15:21:09Z',
+    })
+    const authFields = userAuthorizationFields(trigger)
+    expect(authFields).toHaveProperty('user_authorization')
+    expect((authFields as { user_authorization: string }).user_authorization).toContain('推进到生产环境更新')
+    expect((authFields as { user_authorization: string }).user_authorization).toContain('托管少打扰')
+
+    const delegatedSource = delegationSourceOf(trigger)
+    expect(delegatedSource.text).toBe(rawQuote)
+    expect(delegatedSource.origin?.originalMessage).toBe(rawQuote)
+    expect(delegationSourceText(delegatedSource)).toContain(rawQuote)
+    expect(delegationSourceText(delegatedSource)).toContain('[用户显式附带授权与上下文]')
+    expect(delegationSourceText(delegatedSource)).toContain('直接推进到提交合并pr一直到上线')
+    expect(delegationSourceText(delegatedSource)).toContain('托管少打扰')
+
+    const delegatedReq = DelegationRequestSchema.parse({
+      ...request,
+      taskContext: { scope: '修复录音图标跳动', strength: 'explicit', assignment: '统筹修复', source: delegatedSource },
+    })
+    const prep = preparationText(delegatedReq)
+    expect(prep).not.toContain(rawQuote)
+    expect(JSON.parse(prep).source.user_authorization).toEqual({ tag_count: 2, involvement: 'auto', target_milestone: '更新生产' })
+
+    // Long context tags keep involvement=auto and targetMilestone at the head and expose paged authorization read metadata
+    const longTrigger = triggerFor({
+      id: 'jc_test_cmd_long', hash: 'hash_long', triggerId: 'jarvis:jc_test_cmd_long', threadId: 'jc_test_cmd_long', workRef: 'JW-test-long',
+      identity: { deploymentId: 'jarvis-local-4318', principalId: 'local-owner' },
+      origin: {
+        conversationId: 'conv-1', userMessageId: 'msg-long', text: rawQuote, at: '2026-12-14T15:19:35Z', source: 'user',
+        userContext: {
+          tags: [
+            { id: 't1', name: '长上下文A', contextText: 'A'.repeat(2600) },
+            { id: 't2', name: '长上下文B', contextText: 'B'.repeat(2600) },
+          ],
+          involvement: 'auto',
+          targetMilestone: '更新生产',
+        },
+      },
+      operation: 'new', quote: rawQuote, summary: '交办摘要', references: [], receivedAt: '2026-12-14T15:21:09Z',
+    })
+    const longFields = userAuthorizationFields(longTrigger) as {
+      user_authorization: string
+      user_authorization_chars?: number
+      user_authorization_read?: string
+    }
+    expect(longFields.user_authorization.startsWith('[介入策略 · 托管少打扰 (involvement=auto)]')).toBe(true)
+    expect(longFields.user_authorization).toContain('[目标交付阶段] 更新生产')
+    expect(longFields.user_authorization_chars).toBeGreaterThan(4000)
+    expect(longFields.user_authorization_read).toBe('trigger/jarvis:jc_test_cmd_long/authorization')
   })
 })

@@ -1,0 +1,458 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { setTimeout as delay } from 'node:timers/promises';
+import { JSDOM } from 'jsdom';
+import { createApp } from './server.mjs';
+import { extractAndApplyMatterUpdate } from './projects-matters.mjs';
+
+const root = new URL('./public/', import.meta.url);
+
+const SCRIPTS = [
+  'identity',
+  'layout',
+  'projects-matters',
+  'model-catalog',
+  'model-picker',
+  'capabilities',
+  'composition',
+  'organization-copy',
+  'operation-logs',
+  'project-hub',
+  'prompts',
+  'settings',
+  'context-tags',
+  'chat',
+];
+
+async function until(check, label) {
+  const deadline = Date.now() + 7000;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('Timed out: ' + label);
+    await delay(15);
+  }
+}
+
+test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inbox, batch dispatch, drawer deps/logs, overview, XSS, CAS 409 & reload persistence', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-ph-ui-'));
+  const chatBodies = [];
+  let failNextUpstream = false;
+
+  const upstream = createServer(async (req, res) => {
+    let raw = '';
+    for await (const part of req) raw += part;
+    chatBodies.push(JSON.parse(raw));
+    if (failNextUpstream) {
+      failNextUpstream = false;
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: '上游服务暂不可用' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '已收到下发需求，集团贾维斯正在评估与拆解推进。' } }] }) + '\n\n');
+    res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
+
+  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v } });
+  const origin = await app.listen();
+  const modelState = app.store.setting('model');
+  app.store.save('model', modelState.revision, {
+    ...modelState.value,
+    endpoint: `http://127.0.0.1:${upstream.address().port}`,
+    model: 'ph-ui-model',
+    retries: '0',
+  });
+
+  const windows = [];
+  let forceNextConflict = false;
+
+  async function openPage(hash = '') {
+    const html = readFileSync(new URL('index.html', root), 'utf8');
+    const dom = new JSDOM(html, { url: origin + (hash || ''), runScripts: 'dangerously', pretendToBeVisual: true });
+    const w = dom.window;
+    windows.push(w);
+    const errors = [];
+    w.addEventListener('error', ev => {
+      errors.push(String(ev.error || ev.message));
+      ev.preventDefault();
+    });
+    w.fetch = (url, options = {}) => {
+      if (forceNextConflict && String(url).includes('/api/projects-matters/') && options.method === 'PUT') {
+        forceNextConflict = false;
+        return Promise.resolve(new Response(JSON.stringify({ error: '项目与事项已在其他窗口更新' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }));
+      }
+      return fetch(new URL(url, origin), options);
+    };
+    w.structuredClone = structuredClone;
+    w.TextDecoder = TextDecoder;
+    w.Blob = Blob;
+    w.AbortController = AbortController;
+    w.matchMedia = () => ({ matches: false });
+    w.HTMLElement.prototype.scrollTo = () => {};
+    w.HTMLElement.prototype.scrollIntoView = () => {};
+    for (const name of SCRIPTS) {
+      const script = w.document.createElement('script');
+      script.textContent = readFileSync(new URL(name + '.js', root), 'utf8');
+      w.document.body.append(script);
+    }
+    const byId = id => w.document.getElementById(id);
+    const getJarvis = () => w.eval('jarvis');
+    await until(() => (
+      !byId('settings-form')?.inert
+      && w.jarvisProjectsMatters?.getState?.().loaded
+      && w.projectHubUI
+      && getJarvis().state?.csrf
+    ), 'project hub workspace ready');
+    return { w, d: w.document, byId, errors, getJarvis };
+  }
+
+  t.after(async () => {
+    for (const w of windows) {
+      try { w.projectHubUI?.leave?.(); } catch {}
+      try { w.operationLogsUI?.leave?.(); } catch {}
+      try { w.close(); } catch {}
+    }
+    await app.close();
+    upstream.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const p1 = await openPage();
+  const { w, d, byId, errors } = p1;
+  const setVal = (el, val) => {
+    el.value = val;
+    el.dispatchEvent(new w.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  };
+
+  // 1. Existing UI invariants + Topbar navigation & rename
+  assert.equal(d.querySelector('.topbar [data-operation-logs-link]'), null, 'must preserve standalone topbar invariant');
+  assert.ok(d.querySelector('.topbar .app-nav [aria-current="page"]')?.textContent.includes('工作台'));
+  assert.ok(byId('topbar-projects-link'));
+  assert.equal(byId('projects-page').hidden, true);
+  assert.equal(byId('conversation-page').hidden, false);
+
+  byId('topbar-projects-link').click();
+  await until(() => !byId('projects-page').hidden && w.projectHubUI.isActive(), 'navigated to #projects');
+  assert.equal(byId('conversation-page').hidden, true);
+  assert.equal(byId('ph-subtab-projects').getAttribute('aria-selected'), 'true');
+
+  // 2. Create SJ project and External project via Modal
+  byId('ph-new-project-btn').click();
+  await until(() => !byId('ph-project-backdrop').hidden, 'new project modal open');
+  setVal(byId('ph-pm-name'), '天天积分');
+  setVal(byId('ph-pm-mode'), 'sj');
+  setVal(byId('ph-pm-goal'), '打通家长与孩子习惯闭环');
+  setVal(byId('ph-pm-groups'), '家长端, 孩子端');
+  setVal(byId('ph-pm-guardrail'), '保留历史积分记录');
+  byId('ph-project-form').requestSubmit();
+  await until(() => byId('ph-project-backdrop').hidden && d.querySelector('[data-ph-project-tab]')?.textContent.includes('天天积分'), 'SJ project created');
+  const sjProjId = w.jarvisProjectsMatters.getState().projects.find(p => p.name === '天天积分').id;
+
+  byId('ph-new-project-btn').click();
+  await until(() => !byId('ph-project-backdrop').hidden, 'external project modal open');
+  setVal(byId('ph-pm-name'), '线下门店合作');
+  setVal(byId('ph-pm-mode'), 'external');
+  await until(() => !byId('ph-pm-org'), 'external mode hides defaultOrg selector');
+  setVal(byId('ph-pm-goal'), '签约 3 家试点门店');
+  setVal(byId('ph-pm-groups'), '渠道沟通');
+  byId('ph-project-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().projects.length === 2, 'external project created');
+  const extProjId = w.jarvisProjectsMatters.getState().projects.find(p => p.name === '线下门店合作').id;
+
+  // Add a blocked item on the External project via inline form
+  byId('ph-toggle-inline-capture').click();
+  await until(() => byId('ph-inline-form'), 'inline capture open on external project');
+  setVal(byId('ph-inline-title'), '确认合同补充条款');
+  setVal(byId('ph-inline-status'), 'blocked');
+  byId('ph-inline-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().matters.some(m => m.title === '确认合同补充条款'), 'external blocked matter saved');
+  const extBlockedId = w.jarvisProjectsMatters.getState().matters.find(m => m.title === '确认合同补充条款').id;
+
+  // Switch back to SJ project, add a plan item & an idea item
+  d.querySelector(`[data-ph-project-tab="${sjProjId}"]`).click();
+  await until(() => d.querySelector('.ph-sheet-title')?.textContent === '天天积分', 'switched to SJ project');
+  byId('ph-toggle-inline-capture').click();
+  await until(() => byId('ph-inline-form'), 'inline form open on SJ');
+  setVal(byId('ph-inline-title'), '家长端首页状态升级');
+  setVal(byId('ph-inline-status'), 'plan');
+  setVal(byId('ph-inline-group'), '家长端');
+  byId('ph-inline-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().matters.some(m => m.title === '家长端首页状态升级'), 'SJ plan item saved');
+
+  byId('ph-toggle-inline-capture').click();
+  await until(() => byId('ph-inline-form'), 'inline form open for idea');
+  setVal(byId('ph-inline-title'), '增加积分兑换皮肤灵感');
+  setVal(byId('ph-inline-status'), 'idea');
+  byId('ph-inline-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().matters.some(m => m.title === '增加积分兑换皮肤灵感'), 'SJ idea item saved');
+
+  // Verify Radar isolation on Workbench
+  w.location.hash = '';
+  await until(() => byId('projects-page').hidden && !byId('conversation-page').hidden, 'returned to workbench');
+  assert.equal(byId('nav-projects-badge').hidden, false);
+  assert.equal(byId('nav-projects-badge').textContent, '1');
+  if (!byId('context-sidebar').classList.contains('open')) byId('context-toggle').click();
+  await until(() => byId('context-sidebar').textContent.includes('天天积分'), 'Radar displays SJ project');
+  assert.equal(byId('context-sidebar').textContent.includes('线下门店合作'), false, 'external project excluded from Radar');
+  assert.equal(byId('context-sidebar').textContent.includes('家长端首页状态升级'), false, 'plan item excluded from Radar');
+  assert.equal(byId('context-sidebar').textContent.includes('增加积分兑换皮肤灵感'), false, 'idea item excluded from Radar');
+  assert.equal(byId('context-sidebar').textContent.includes('确认合同补充条款'), false, 'external blocked item without workRefs excluded from Radar');
+
+  // 3. Quick Capture (Cmd/Ctrl+K) -> Inbox -> Assign -> Batch Dispatch
+  w.location.hash = '#projects';
+  await until(() => !byId('projects-page').hidden && w.projectHubUI.isActive(), 'back to #projects');
+  w.document.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true }));
+  await until(() => !byId('ph-capture-backdrop').hidden, 'capture modal opened by Cmd+K');
+  setVal(byId('ph-cap-title'), '孩子端加分动效优化');
+  setVal(byId('ph-cap-next'), '保留 0.5 秒轻提示音');
+  setVal(byId('ph-cap-project'), '');
+  setVal(byId('ph-cap-status'), 'idea');
+  byId('ph-capture-form').requestSubmit();
+  await until(() => byId('ph-capture-backdrop').hidden && w.jarvisProjectsMatters.getState().matters.some(m => m.title === '孩子端加分动效优化'), 'captured into inbox');
+  const inboxItemId = w.jarvisProjectsMatters.getState().matters.find(m => m.title === '孩子端加分动效优化').id;
+
+  // Assign from Inbox into SJ project
+  assert.equal(d.querySelector('[data-ph-project-tab="__inbox__"]').getAttribute('aria-selected'), 'true');
+  const inboxRow = d.querySelector(`[data-ph-item-id="${inboxItemId}"]`);
+  const targetSel = inboxRow.querySelector('select[aria-label="选择目标项目"]');
+  setVal(targetSel, sjProjId);
+  const assignBtn = [...d.querySelector(`[data-ph-item-id="${inboxItemId}"]`).querySelectorAll('button')].find(b => b.textContent.trim() === '归入');
+  assignBtn.click();
+  await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.projectId === sjProjId, 'assigned to SJ project');
+
+  // Expand all plan groups on SJ project and batch-select both plans
+  d.querySelector(`[data-ph-project-tab="${sjProjId}"]`).click();
+  await until(() => d.querySelector('.ph-sheet-title')?.textContent === '天天积分', 'on SJ project sheet');
+  const allChecks = () => [...d.querySelectorAll('.ph-plan-row input.ph-row-check[type="checkbox"]')].filter(cb => cb.getAttribute('aria-label')?.startsWith('选择'));
+  await until(() => allChecks().length >= 2, '2 selectable plan checkboxes visible');
+  for (const cb of allChecks()) {
+    cb.checked = true;
+    cb.dispatchEvent(new w.Event('change', { bubbles: true }));
+  }
+  await until(() => !byId('ph-batch-bar').hidden && byId('ph-batch-bar').textContent.includes('已选 2 项'), 'batch bar visible');
+  const chatCallsBefore = chatBodies.length;
+  byId('ph-batch-dispatch').click();
+  await until(() => (
+    chatBodies.length > chatCallsBefore
+    && w.jarvisProjectsMatters.getState().matters.filter(m => m.projectId === sjProjId && m.status === 'active').length >= 2
+    && Boolean(w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.conversationId)
+  ), 'batch dispatch sent real /api/chat and transitioned matters to active');
+  const lastChatPayload = JSON.stringify(chatBodies.at(-1));
+  assert.match(lastChatPayload, /家长端首页状态升级/);
+  assert.match(lastChatPayload, /孩子端加分动效优化/);
+  assert.match(lastChatPayload, /涉及项目「天天积分」/);
+
+  // 4. L3 Drawer edit, dependency lock/unlock, progress log, and mark done
+  d.querySelector(`[data-ph-item-id="${inboxItemId}"]`).click();
+  await until(() => !byId('ph-detail-backdrop').hidden && byId('ph-dr-title')?.value === '孩子端加分动效优化', 'L3 drawer opened');
+
+  // Dynamically toggling #ph-dr-status shows/hides #ph-dr-save-dispatch
+  assert.equal(byId('ph-dr-save-dispatch'), null, 'active item hides save-dispatch initially');
+  setVal(byId('ph-dr-status'), 'plan');
+  await until(() => Boolean(byId('ph-dr-save-dispatch')), 'switching drawer status to plan shows save-dispatch');
+  setVal(byId('ph-dr-status'), 'active');
+  await until(() => !byId('ph-dr-save-dispatch'), 'switching drawer status back to active hides save-dispatch');
+
+  // Test #ph-dr-project reset to '' updates header & group control cleanly, plus acceptanceCriteria save
+  setVal(byId('ph-dr-project'), '');
+  await until(() => byId('ph-drawer-head-title')?.textContent === '待归类 · 事项详情' && byId('ph-dr-group').disabled === true, 'drawer reflects待归类 immediately when project cleared');
+  setVal(byId('ph-dr-project'), sjProjId);
+  await until(() => byId('ph-drawer-head-title')?.textContent.includes('天天积分') && !byId('ph-dr-group').disabled, 'drawer restored to SJ project');
+
+  // Bind predecessor dep on external blocked item, edit note, nextAction, acceptanceCriteria, save, and add log
+  const depCb = [...d.querySelectorAll('#ph-detail-backdrop .ph-dep-opt')]
+    .find(lbl => lbl.textContent.includes('确认合同补充条款'))
+    .querySelector('input[type="checkbox"]');
+  depCb.checked = true;
+  depCb.dispatchEvent(new w.Event('change', { bubbles: true }));
+  setVal(byId('ph-dr-note'), '先对齐音效');
+  setVal(byId('ph-dr-next'), '等待门店条款确认后上线');
+  setVal(byId('ph-dr-criteria'), '音效时长小于 0.5 秒且不打断语音');
+  byId('ph-dr-save').click();
+  await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.note === '先对齐音效', 'drawer changes saved');
+  assert.equal(w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.acceptanceCriteria, '音效时长小于 0.5 秒且不打断语音');
+
+  setVal(byId('ph-dr-log-input'), '已完成动效原型走查');
+  byId('ph-dr-add-log').click();
+  await until(() => (
+    w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.timeline?.[0]?.text === '已完成动效原型走查'
+  ), 'matter progress log added');
+
+  // Verify downstream done button in drawer is blocked until predecessor completes
+  assert.equal(byId('ph-dr-done').disabled, true, 'downstream done blocked while predecessor unmet');
+  byId('ph-close-drawer').click();
+
+  // Switch to Overview View, mark predecessor done, verify unlock + card navigation
+  byId('ph-subtab-overview').click();
+  await until(() => byId('ph-overview-body'), 'overview rendered');
+  const ovExtRow = d.querySelector(`[data-ph-ov-item="${extBlockedId}"]`);
+  assert.ok(ovExtRow);
+  ovExtRow.querySelector('button').click();
+  await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === extBlockedId)?.status === 'done', 'external blocked item completed from overview');
+
+  d.querySelector(`[data-ph-ov-proj="${sjProjId}"]`).click();
+  await until(() => byId('ph-subtab-projects').getAttribute('aria-selected') === 'true' && d.querySelector('.ph-sheet-title')?.textContent === '天天积分', 'overview card row navigated back to SJ project');
+
+  // Verify downstream item is now unlocked and can be marked done -> moves to Done inner tab
+  d.querySelector(`[data-ph-item-id="${inboxItemId}"]`).click();
+  await until(() => !byId('ph-detail-backdrop').hidden && byId('ph-dr-done') && !byId('ph-dr-done').disabled, 'downstream done unlocked after predecessor completed');
+  byId('ph-dr-done').click();
+  await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.status === 'done', 'downstream item marked done');
+  byId('ph-close-drawer').click();
+
+  d.querySelector('[data-ph-inner-tab="done"]').click();
+  await until(() => d.querySelector(`.ph-done-row[data-ph-item-id="${inboxItemId}"]`), 'completed item appears under Done inner tab');
+
+  // 5a. Workbench Radar -> "在项目管理打开 ↗" cross-navigation
+  const activeSjId = w.jarvisProjectsMatters.getState().matters.find(m => m.projectId === sjProjId && m.status === 'active').id;
+  w.location.hash = '';
+  await until(() => !byId('conversation-page').hidden, 'workbench shown');
+  if (!byId('context-sidebar').classList.contains('open')) byId('context-toggle').click();
+  await until(() => d.querySelector(`#context-sidebar [data-matter-id="${activeSjId}"]`), 'dispatched SJ matter visible in Radar');
+  const radarRow = d.querySelector(`#context-sidebar [data-matter-id="${activeSjId}"]`);
+  radarRow.click();
+  await until(() => byId('pm-sheet-open-hub-btn'), 'Radar sheet shows open-in-hub button');
+  byId('pm-sheet-open-hub-btn').click();
+  await until(() => (
+    !byId('projects-page').hidden
+    && w.location.hash === `#projects/item/${activeSjId}`
+    && !byId('ph-detail-backdrop').hidden
+    && byId('ph-dr-title')?.value === w.jarvisProjectsMatters.getState().matters.find(m => m.id === activeSjId).title
+  ), 'cross-navigation opened item drawer in Project Hub');
+  byId('ph-close-drawer').click();
+
+  // 5b. XSS immunity across Project Hub and Workbench Radar
+  const xssTitle = '<img src=x onerror=alert(1)><script>window.__xss=1</script>测试标题';
+  byId('ph-new-project-btn').click();
+  await until(() => !byId('ph-project-backdrop').hidden, 'XSS project modal open');
+  setVal(byId('ph-pm-name'), '<img src=x onerror=1>安全项目');
+  setVal(byId('ph-pm-mode'), 'sj');
+  byId('ph-project-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().projects.some(p => p.name.includes('安全项目')), 'XSS-named project saved');
+  byId('ph-toggle-inline-capture').click();
+  await until(() => byId('ph-inline-form'), 'inline capture on XSS project');
+  setVal(byId('ph-inline-title'), xssTitle);
+  setVal(byId('ph-inline-status'), 'active');
+  byId('ph-inline-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().matters.some(m => m.title.includes('测试标题')), 'XSS-titled matter saved');
+  assert.equal(d.querySelectorAll('#projects-page img, #projects-page script, #context-sidebar img, #context-sidebar script').length, 0);
+  assert.equal(w.__xss, undefined);
+
+  // 5c. CAS 409 toast shows inside Project Hub
+  forceNextConflict = true;
+  byId('ph-subtab-projects').click();
+  const xssMatter = w.jarvisProjectsMatters.getState().matters.find(m => m.title.includes('测试标题'));
+  d.querySelector(`[data-ph-item-id="${xssMatter.id}"]`).click();
+  await until(() => !byId('ph-detail-backdrop').hidden && byId('ph-dr-done'), 'XSS matter drawer opened');
+  byId('ph-dr-done').click();
+  await until(() => byId('ph-toast-host').textContent.includes('已同步最新版本'), 'CAS 409 toast rendered in Project Hub');
+
+  // 5c-1. B4 regression: leaving #projects while L3 drawer is open cleans up #ph-detail-backdrop on re-entry
+  w.location.hash = '';
+  await until(() => !byId('conversation-page').hidden && byId('projects-page').hidden, 'left #projects while drawer open');
+  w.location.hash = '#projects/overview';
+  await until(() => !byId('projects-page').hidden && byId('ph-overview-body'), 're-entered #projects/overview');
+  assert.equal(byId('ph-detail-backdrop').hidden, true, 'drawer backdrop must stay hidden after leave()');
+
+  // 5c-2. B2 regression: '#ph-dr-open-chat' opens Workbench floating sheet after hashchange settles
+  extractAndApplyMatterUpdate(app.store, {
+    turn: { assistant: '已创建关联工单' },
+    kind: 'user',
+    userText: '关联工单',
+    contextTags: [{ id: `matter:${xssMatter.id}`, kind: 'matter', matterId: xssMatter.id, name: xssMatter.title }],
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-ph-99' }],
+    conversationId: 'conv-ph-99',
+  });
+  await w.jarvisProjectsMatters.refresh({ force: true });
+  byId('ph-subtab-projects').click();
+  d.querySelector(`[data-ph-item-id="${xssMatter.id}"]`).click();
+  await until(() => !byId('ph-detail-backdrop').hidden && byId('ph-dr-open-chat'), 'drawer with workRef shows open-in-workbench-sheet button');
+  byId('ph-dr-open-chat').click();
+  await until(() => !byId('conversation-page').hidden && !byId('pm-sheet-overlay').hidden, 'Workbench floating sheet opens after hashchange');
+  await delay(60);
+  assert.equal(byId('pm-sheet-overlay').hidden, false, 'floating sheet must not be immediately closed by hashchange');
+  byId('pm-sheet-back-btn').click();
+
+  // 5c-3. B3 regression: failed /api/chat rolls back dispatched plan instead of leaving fake active status
+  w.location.hash = '#projects';
+  await until(() => !byId('projects-page').hidden, 'back on #projects for dispatch rollback check');
+  d.querySelector(`[data-ph-project-tab="${sjProjId}"]`).click();
+  byId('ph-toggle-inline-capture').click();
+  await until(() => byId('ph-inline-form'), 'inline capture open for rollback item');
+  setVal(byId('ph-inline-title'), '验证下发失败自动回滚');
+  setVal(byId('ph-inline-status'), 'plan');
+  byId('ph-inline-form').requestSubmit();
+  await until(() => w.jarvisProjectsMatters.getState().matters.some(m => m.title === '验证下发失败自动回滚'), 'rollback test plan item created');
+  const rollbackId = w.jarvisProjectsMatters.getState().matters.find(m => m.title === '验证下发失败自动回滚').id;
+  failNextUpstream = true;
+  const rbRow = d.querySelector(`.ph-plan-row[data-ph-item-id="${rollbackId}"]`);
+  const rbDispatchBtn = [...rbRow.querySelectorAll('button')].find(b => b.textContent.trim() === '下发');
+  rbDispatchBtn.click();
+  await until(() => byId('ph-toast-host').textContent.includes('已恢复事项原状态'), 'dispatch failure toast triggered rollback');
+  await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === rollbackId)?.status === 'plan', 'matter status rolled back to plan');
+
+  // Test "带到工作台" transfers matter tag & returns to Workbench with focused composer input
+  d.querySelector(`[data-ph-project-tab]`).click();
+  d.querySelector(`[data-ph-item-id="${xssMatter.id}"]`)?.click();
+  if (!byId('ph-detail-backdrop').hidden && byId('ph-dr-chat')) {
+    byId('ph-dr-chat').click();
+  } else {
+    byId('ph-subtab-projects').click();
+    const xssProj = w.jarvisProjectsMatters.getState().projects.find(p => p.name.includes('安全项目'));
+    d.querySelector(`[data-ph-project-tab="${xssProj.id}"]`).click();
+    d.querySelector(`[data-ph-item-id="${xssMatter.id}"]`).click();
+    await until(() => !byId('ph-detail-backdrop').hidden && byId('ph-dr-chat'), 're-opened XSS drawer');
+    byId('ph-dr-chat').click();
+  }
+  await until(() => !byId('conversation-page').hidden && byId('projects-page').hidden, 'chat button returned to Workbench');
+  await until(() => (
+    !byId('composer-context-strip')?.hidden
+    && byId('composer-context-strip')?.textContent.includes('测试标题')
+    && p1.getJarvis().contextTags.getSelectedIds().includes(`matter:${xssMatter.id}`)
+  ), 'matter context tag attached to Workbench composer');
+  await delay(20);
+  assert.equal(d.activeElement?.id, 'input', 'composer input receives focus after returning to Workbench');
+
+  // 5c-4. I4 regression: dirty draft inside Project Hub prompts unsaved confirmation on leaving
+  w.location.hash = '#projects';
+  await until(() => !byId('projects-page').hidden && w.projectHubUI.isActive(), 'returned to #projects for dirty leave guard');
+  byId('ph-global-capture').click();
+  await until(() => !byId('ph-capture-backdrop').hidden, 'capture modal opened for dirty guard');
+  setVal(byId('ph-cap-title'), '尚未保存的草稿标题');
+  w.location.hash = '';
+  await until(() => !byId('ph-unsaved-backdrop').hidden, 'unsaved leave modal blocks leaving #projects');
+  assert.equal(byId('projects-page').hidden, false);
+  byId('ph-unsaved-discard').click();
+  await until(() => byId('projects-page').hidden && !byId('conversation-page').hidden, 'discarding Project Hub draft completes navigation');
+
+  // 5d. Unsaved settings leave guard blocks navigating directly to #projects
+  w.location.hash = '#settings';
+  await until(() => !byId('settings-page').hidden, 'settings opened');
+  setVal(byId('setting-assistantName'), '临时改名');
+  w.location.hash = '#projects';
+  await until(() => !byId('settings-unsaved').hidden, 'unsaved settings guard blocked route switch to #projects');
+  assert.equal(byId('projects-page').hidden, true);
+  byId('settings-discard').click();
+  await until(() => !byId('projects-page').hidden && byId('settings-page').hidden, 'discarding settings unlocked #projects route');
+
+  // 5e. Reload persistence check with fresh JSDOM against same SQLite
+  const p2 = await openPage('#projects');
+  const persisted = p2.w.jarvisProjectsMatters.getState();
+  assert.ok(persisted.projects.some(p => p.id === sjProjId && p.name === '天天积分'));
+  assert.ok(persisted.projects.some(p => p.id === extProjId && p.mode === 'external'));
+  const persistedDone = persisted.matters.find(m => m.id === inboxItemId);
+  assert.equal(persistedDone.status, 'done');
+  assert.equal(persistedDone.note, '先对齐音效');
+  assert.match(persistedDone.timeline[0].text, /^标记为已完成/);
+  assert.ok(persistedDone.timeline.some(entry => entry.text === '已完成动效原型走查'));
+
+  assert.deepEqual(errors, [], 'no uncaught page errors');
+  assert.deepEqual(p2.errors, [], 'no uncaught page errors after reload');
+});

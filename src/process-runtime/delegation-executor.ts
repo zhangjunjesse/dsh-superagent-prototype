@@ -472,6 +472,8 @@ export class DelegationExecutor {
       row.reviewId = this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery).id
     } else if (repeated) return
     else if (['blocked', 'failed', 'stopped'].includes(snapshot.status)) {
+      const hasPendingControl = !!snapshot.ticketId && Object.values(row.commands).some(command => !command.settled)
+      if (hasPendingControl && snapshot.status !== 'stopped') return
       const previous = latestAssignment(ticket)?.report
       // A transport interruption can clear the cached hash. Re-reading the identical refusal is not a new failure after the person's input.
       if (previous?.state === 'failed' && previous.summary === snapshot.summary && admissionRejected(snapshot, row.request.commandId)) {
