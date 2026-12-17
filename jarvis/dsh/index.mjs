@@ -25,7 +25,7 @@ const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 async function body(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
@@ -208,6 +208,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (path === '/api/projects-matters' && req.method === 'GET') return json(res, 200, await runtime.projectsMatters());
         if (path === '/api/projects-matters/projects' && req.method === 'PUT') return json(res, 200, await runtime.saveProject(await body(req, 1_048_576)));
         if (path === '/api/projects-matters/matters' && req.method === 'PUT') return json(res, 200, await runtime.saveMatter(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/trash' && req.method === 'PUT') return json(res, 200, await runtime.saveProjectsTrash(await body(req, 1_048_576)));
         const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
         if (auditMatch && req.method === 'GET') return json(res, 200, matterAudit(runtime, tasks, auditMatch[1]));
         throw new UserError('未找到此项目与事项操作', 404);
@@ -358,15 +359,20 @@ function matterAudit(runtime, tasks, matterId) {
 
   for (const workRef of matter.workRefs) {
     let item = null;
-    if (tasks && params) {
-      try { item = tasks.detail(workRef, params)?.item || null; } catch { item = null; }
+    if (tasks) {
+      if (params) {
+        try { item = tasks.detail(workRef, params)?.item || null; } catch { item = null; }
+      }
+      if (!item && typeof tasks.detailByRef === 'function') {
+        try { item = tasks.detailByRef(workRef) || null; } catch { item = null; }
+      }
     }
     tickets.push({
       workRef,
       traceId: item?.logs?.traceId || null,
       organizationName: item?.execution?.name || item?.organization?.name || '',
-      status: item?.state?.label || item?.state?.status || (item ? '' : '暂无实时快照'),
-      summary: item?.result?.summary || item?.request?.summary || '',
+      status: item?.statusLabel || item?.status || (item ? '' : '暂无实时快照'),
+      summary: item?.acceptance?.summary || item?.progress?.summary || item?.title || '',
     });
     if (Array.isArray(item?.delegations)) {
       for (const del of item.delegations) {

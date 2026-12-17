@@ -4,7 +4,7 @@ import { renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { UserError } from '../config.mjs';
 import { organizationDirectoryName } from './read-capabilities.mjs';
 import { formatContextTagsForSystemPrompt } from '../context-tags.mjs';
-import { formatProjectsMattersForPrompt } from '../projects-matters.mjs';
+import { formatProjectsMattersForPrompt, projectReadToolName, projectWriteToolName } from '../projects-matters.mjs';
 
 export const MAX_PROMPT_CHARS = 32000;
 export const defaultPromptText = readFileSync(new URL('./prompts/jarvis.md', import.meta.url), 'utf8');
@@ -53,8 +53,13 @@ export class JarvisPrompts {
     const tagSection = contextTags?.length && !snapshot.sections.some(section => section.name === '当前用户主动附带的上下文标签')
       ? [{ name: '当前用户主动附带的上下文标签', editable: false, text: formatContextTagsForSystemPrompt(contextTags) }]
       : [];
+    const effectiveKind = kind || (turn?.source === 'gateway' ? 'background' : 'user');
     const matterSection = turn && !isResearchTurn && !snapshot.sections.some(section => section.name === '项目与事项管理协议')
-      ? [{ name: '项目与事项管理协议', editable: false, text: formatProjectsMattersForPrompt(this.runtime.store, { kind: kind || (turn.source === 'gateway' ? 'background' : 'user') }) }]
+      ? [{ name: '项目与事项管理协议', editable: false, text: formatProjectsMattersForPrompt(this.runtime.store, {
+        kind: effectiveKind,
+        canReadProjects: effectiveKind !== 'background' && this.runtime.allowed(projectReadToolName),
+        canWriteProjects: effectiveKind !== 'background' && this.runtime.allowed(projectWriteToolName),
+      }) }]
       : [];
     const dynamicSections = [...replySection, ...tagSection, ...matterSection];
     const base = dynamicSections.length ? freeze({ ...snapshot, sections: [...snapshot.sections, ...dynamicSections], effectiveText: textOf([...snapshot.sections, ...dynamicSections]) }) : snapshot;

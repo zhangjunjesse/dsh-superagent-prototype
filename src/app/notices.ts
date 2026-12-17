@@ -123,6 +123,7 @@ export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' |
   const review = latestAssignment(ticket)?.resultReviews?.at(-1)
   if (['ready', 'dropped', 'blocked', 'failed'].includes(report.state) && review && !review.decision && review.summary === report.summary) return undefined
   const asked = report.question ? ticket.attention : undefined
+  if (ticket.mandate.basis.via === 'delegation' && !ticket.channels.length && (asked || ticket.ended)) return undefined
   if (asked) {
     return { id: `attention:${ticket.id}:${asked.id}`,
       text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result` }) }

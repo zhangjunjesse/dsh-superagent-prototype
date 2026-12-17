@@ -7,11 +7,11 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
-import { mutateProject, getMatterById } from '../projects-matters.mjs';
+import { detectExplicitInvolvementIntent, mutateProject, getMatterById } from '../projects-matters.mjs';
 
 function dshPmFixture(t, { directoryData, workspace } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-dsh-pm-'));
-  const callbacks = new Map(), agents = new Map(), sections = new Map();
+  const callbacks = new Map(), agents = new Map(), sections = new Map(), agentTools = new Map();
   let responder = async () => 'synthetic ok';
   const subscribe = (name, listener) => {
     const set = callbacks.get(name) ?? new Set();
@@ -32,6 +32,7 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
       create: async ({ sessionId }) => {
         const events = [], definitions = new Map(), ownSections = new Map();
         sections.set(sessionId, ownSections);
+        agentTools.set(sessionId, definitions);
         const agent = {
           id: sessionId,
           status: 'idle',
@@ -56,7 +57,7 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
         const events = agent.session.snapshotEvents();
         const turn = events.filter(e => e.type === 'turn/start').length + 1;
         events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
-        const text = await responder({ agent, signal, turn, input });
+        const text = await responder({ agent, tools: agentTools.get(input.sessionId), signal, turn, input });
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
     },
@@ -64,23 +65,29 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
   const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: workspace ?? dir }, {
     readOrganizationDirectory: directoryData ? async () => directoryData : undefined,
   });
+  let failDetail = false;
+  const buildTaskSnapshot = (workRef, summaryLabel) => ({
+    workRef,
+    title: '测试任务',
+    organization: { name: 'TTJF-研发管理部' },
+    execution: { name: 'TTJF-质量审核部' },
+    status: 'completed',
+    statusLabel: '已完成',
+    progress: { summary: summaryLabel },
+    logs: { traceId: `work:root:${workRef}` },
+    delegations: [{
+      artifacts: [
+        { title: '合法报告', url: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md', downloadUrl: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md?download=1' },
+        { title: '危险链接', url: 'javascript:alert(1)' },
+      ],
+    }],
+  });
   const tasksMock = {
-    detail: (workRef, params) => ({
-      item: {
-        workRef,
-        organization: { name: 'TTJF-研发管理部' },
-        execution: { name: 'TTJF-质量审核部' },
-        state: { label: '已完成' },
-        request: { summary: `需求 ${params.get('conversationId')}` },
-        logs: { traceId: `work:root:${workRef}` },
-        delegations: [{
-          artifacts: [
-            { title: '合法报告', url: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md', downloadUrl: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md?download=1' },
-            { title: '危险链接', url: 'javascript:alert(1)' },
-          ],
-        }],
-      },
-    }),
+    detail: (workRef, params) => {
+      if (failDetail) throw Object.assign(new Error('未找到当前对话的任务'), { status: 404 });
+      return { item: buildTaskSnapshot(workRef, `需求 ${params.get('conversationId')}`) };
+    },
+    detailByRef: workRef => buildTaskSnapshot(workRef, `跨会话回退摘要 ${workRef}`),
   };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'test-csrf', tasks: tasksMock, invalidateModelCatalog: () => {} }));
   t.after(async () => {
@@ -91,6 +98,7 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
   return {
     ctx, runtime, server,
     setResponder: fn => { responder = fn; },
+    setFailDetail: val => { failDetail = Boolean(val); },
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text(),
     async listen() {
       await runtime.ready();
@@ -222,8 +230,21 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
   assert.equal(auditRes.status, 200);
   assert.equal(auditRes.value.tickets.length, 1);
   assert.equal(auditRes.value.tickets[0].traceId, 'work:root:JW-abc123456789');
+  assert.equal(auditRes.value.tickets[0].status, '已完成');
+  assert.match(auditRes.value.tickets[0].summary, /^需求 /);
   assert.equal(auditRes.value.files.length, 1);
   assert.equal(auditRes.value.files[0].title, '合法报告');
+
+  // After conversation reset (tasks.detail 404), matterAudit falls back cleanly to detailByRef
+  f.setFailDetail(true);
+  const fallbackAuditRes = await f.api(`/api/projects-matters/matters/${encodeURIComponent(notifTurn.matterId)}/audit`);
+  f.setFailDetail(false);
+  assert.equal(fallbackAuditRes.status, 200);
+  assert.equal(fallbackAuditRes.value.tickets.length, 1);
+  assert.equal(fallbackAuditRes.value.tickets[0].status, '已完成');
+  assert.equal(fallbackAuditRes.value.tickets[0].summary, '跨会话回退摘要 JW-abc123456789');
+  assert.equal(fallbackAuditRes.value.files.length, 1);
+  assert.equal(fallbackAuditRes.value.files[0].title, '合法报告');
 
   // Verify static assets projects-matters.js / projects-matters.css served under strict CSP
   const pmJs = await new Promise((resolve, reject) => {
@@ -238,6 +259,7 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
 
 test('runtime & gateway resilience: malformed directives (B1) and reconcile crash recovery (M5)', async t => {
   const f = await dshPmFixture(t);
+  await f.listen();
 
   // B1 user chat() with malformed directive fields still completes cleanly without stalling
   f.setResponder(async () => '已完成梳理。\n```jarvis-matter\n{"op":"upsert","title":"容错单","status":"attention","actionType":"decide","options":["bad"],"acceptanceChecks":[123]}\n```');
@@ -302,4 +324,98 @@ test('runtime & gateway resilience: malformed directives (B1) and reconcile cras
   assert.equal(reconciled.assistant, '崩溃恢复完成。');
   assert.ok(reconciled.matterId);
   assert.equal(getMatterById(f.runtime.store, reconciled.matterId).matter.title, '崩溃恢复出的事项');
+
+  // Context tags & involvement='auto' propagate via gateway.submit and live saveMatter toggle (skipping completed workRefs and negated phrases)
+  assert.equal(detectExplicitInvolvementIntent('不要你直接定，先问我'), 'deep');
+  assert.equal(detectExplicitInvolvementIntent('别切托管，我要重点参与'), 'deep');
+  assert.equal(detectExplicitInvolvementIntent('不能全权定夺'), undefined);
+  assert.equal(detectExplicitInvolvementIntent('不要先问我，你直接定'), 'auto');
+
+  const submittedCalls = [];
+  const statusesByRef = new Map([
+    ['JW-done-old', 'completed'],
+    ['JW-auto-prop-1', { stage: 'working' }],
+  ]);
+  f.runtime.gateway.service = () => ({
+    query: ({ workRef }) => ({ workRef, status: statusesByRef.get(workRef) ?? { stage: 'working' }, canSubmit: true, targetToken: `tok:${workRef}` }),
+    submit: (input, originArg) => {
+      submittedCalls.push({ input, origin: originArg });
+      return { status: 'queued', commandId: `jc_${submittedCalls.length}`, workRef: 'JW-auto-prop-1', receivedAt: new Date().toISOString() };
+    },
+    ledger: fakeLedger,
+  });
+  f.runtime.refreshGatewayTools();
+  await f.runtime.saveContextTags({
+    revision: 0,
+    categories: [{ id: 'cat-mode', name: '处理方式', color: 'violet', desc: '测试' }],
+    tags: [{ id: 'tag-prod', categoryId: 'cat-mode', name: '推进到生产', pinned: true, contextText: '直接合并PR并更新生产' }],
+    orgNotes: {},
+  });
+  f.setResponder(async ({ tools, signal }) => {
+    const res = await tools.get('jarvis_work_submit').execute(
+      { operation: 'new', request: { quote: '不要你直接定，先问我；修一下录音图标跳动', summary: '交由研发管理部修复' } },
+      { signal },
+    );
+    assert.equal(res.status, 'queued');
+    return '已立项交办。\n```jarvis-matter\n{"op":"upsert","title":"修复录音图标","targetMilestone":"更新生产","activeWorkRef":"JW-done-old","workRefs":["JW-auto-prop-1","JW-done-old"],"status":"active"}\n```';
+  });
+  await f.runtime.chat(
+    { id: 'dsh-auto-turn-1', text: '不要你直接定，先问我；修一下录音图标跳动', contextTagIds: ['tag-prod'] },
+    () => {},
+    new AbortController().signal,
+  );
+  assert.equal(submittedCalls.length, 1);
+  assert.equal(submittedCalls[0].origin.userContext.tags[0].name, '推进到生产');
+  assert.equal(submittedCalls[0].origin.userContext.tags[0].contextText, '直接合并PR并更新生产');
+  assert.equal(submittedCalls[0].origin.userContext.involvement, undefined, 'negated phrase must never grant involvement=auto');
+
+  const autoTurn = f.runtime.store.turn('dsh-auto-turn-1');
+  assert.ok(autoTurn.matterId);
+  const pmBefore = await f.runtime.projectsMatters();
+  await f.runtime.saveMatter({ revision: pmBefore.revision, action: 'update', id: autoTurn.matterId, involvement: 'auto' });
+  assert.equal(submittedCalls.length, 2, 'switching involvement to auto skips completed workRef and appends only to live workRef');
+  assert.equal(submittedCalls[1].input.operation, 'append');
+  assert.equal(submittedCalls[1].origin.selectedWorkRef, 'JW-auto-prop-1');
+  assert.match(submittedCalls[1].origin.userMessageId, /:JW-auto-prop-1$/);
+  assert.equal(submittedCalls[1].origin.userContext.involvement, 'auto');
+  assert.equal(submittedCalls[1].origin.userContext.targetMilestone, '更新生产');
+
+  // Direct maintenance via jarvis_projects_write / jarvis_projects_read in genuine user chat turn + HTTP /api/projects-matters/trash
+  f.setResponder(async ({ agent, tools, signal }) => {
+    const writeRes = await tools.get('jarvis_projects_write').execute({
+      operations: [
+        { op: 'create_project', id: 'proj-native', name: '助手托管项目', mode: 'external', goal: '测试对话维护', groups: ['待办'] },
+        { op: 'create_matter', id: 'm-native-1', projectId: 'proj-native', group: '待办', status: 'active', title: '对话创建事项' },
+      ],
+    }, { agent, signal });
+    assert.equal(writeRes.ok, true);
+    const delMatterRes = await tools.get('jarvis_projects_write').execute({
+      op: 'delete_matter',
+      matterId: 'm-native-1',
+      reason: '测试进回收站',
+    }, { agent, signal });
+    assert.equal(delMatterRes.results[0].deleted, true);
+    assert.ok(delMatterRes.results[0].trashId);
+    const readRes = await tools.get('jarvis_projects_read').execute({ view: 'trash' }, { agent, signal });
+    assert.equal(readRes.trashCount, 1);
+    return '已创建项目并将测试事项移入回收站。';
+  });
+  await f.runtime.chat({ id: 'dsh-native-pm-1', text: '帮我新建项目并删掉测试事项' }, () => {}, new AbortController().signal);
+  const midState = await f.api('/api/projects-matters');
+  assert.equal(midState.status, 200);
+  assert.ok(midState.value.projects.some(p => p.id === 'proj-native'));
+  assert.equal(midState.value.matters.some(m => m.id === 'm-native-1'), false);
+  assert.equal(midState.value.trash.length, 1);
+
+  // Restore deleted matter via HTTP PUT /api/projects-matters/trash
+  const trashRestoreHttp = await f.api('/api/projects-matters/trash', {
+    method: 'PUT',
+    input: { revision: midState.value.revision, action: 'restore', trashId: midState.value.trash[0].id },
+  });
+  assert.equal(trashRestoreHttp.status, 200);
+  assert.equal(trashRestoreHttp.value.trash.length, 0);
+  const restoredNativeMatter = trashRestoreHttp.value.matters.find(m => m.id === 'm-native-1');
+  assert.ok(restoredNativeMatter);
+  assert.equal(restoredNativeMatter.projectId, 'proj-native');
+  assert.equal(restoredNativeMatter.group, '待办');
 });

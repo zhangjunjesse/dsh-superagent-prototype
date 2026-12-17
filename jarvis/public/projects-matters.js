@@ -29,7 +29,7 @@
       'stroke-linejoin': 'round',
       'aria-hidden': 'true',
     });
-    if (name === 'attention') {
+    if (name === 'attention' || name === 'blocked') {
       svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('circle', { cx: 12, cy: 12, r: 3.5, fill: 'currentColor', stroke: 'none' }));
     } else if (name === 'active') {
       svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9, opacity: '0.28' }), svgEl('path', { d: 'M12 3a9 9 0 0 1 9 9' }), svgEl('circle', { cx: 12, cy: 12, r: 2.5, fill: 'currentColor', stroke: 'none' }));
@@ -77,6 +77,7 @@
     revision: null,
     projects: [],
     matters: [],
+    trash: [],
     organizations: [],
     organizationsAvailable: false,
     loaded: false,
@@ -106,6 +107,10 @@
   let refreshTimer = null;
   let loadPromise = null;
   let refreshSeq = 0;
+  let auditEpoch = 0;
+  let openMatterSeq = 0;
+  let pendingNavOpenMatterId = null;
+  let deferredRefresh = false;
 
   const sidebar = byId('context-sidebar');
   const toggleBtn = byId('context-toggle');
@@ -135,6 +140,10 @@
 
   function showToast(message) {
     if (!message) return;
+    if (window.projectHubUI?.isActive?.() && window.projectHubUI.isRoute?.(location.hash) && window.projectHubUI.showToast) {
+      window.projectHubUI.showToast(message);
+      return;
+    }
     toastNode.textContent = message;
     toastNode.hidden = false;
     clearTimeout(toastTimer);
@@ -157,10 +166,23 @@
     });
   }
 
+  function isRadarProject(p) {
+    return Boolean(p && p.mode !== 'external');
+  }
+
+  function isRadarMatter(m) {
+    if (!m || ['plan', 'idea'].includes(m.status)) return false;
+    if (Array.isArray(m.workRefs) && m.workRefs.length > 0) return true;
+    if (!m.projectId) return true;
+    const proj = getProject(m.projectId);
+    return !proj || proj.mode !== 'external';
+  }
+
   function mattersForTab(tabKey) {
-    if (tabKey === 'all') return state.matters;
-    if (tabKey === 'unassigned') return state.matters.filter(m => !m.projectId);
-    return state.matters.filter(m => m.projectId === tabKey);
+    const radar = state.matters.filter(isRadarMatter);
+    if (tabKey === 'all') return radar;
+    if (tabKey === 'unassigned') return radar.filter(m => !m.projectId);
+    return radar.filter(m => m.projectId === tabKey);
   }
 
   function countAttention(list) {
@@ -170,7 +192,7 @@
   function findNextAttentionMatter(excludeId) {
     const scopeList = sortedMatters(mattersForTab(state.activeProjectTab)).filter(m => m.status === 'attention' && m.id !== excludeId);
     if (scopeList.length) return scopeList[0];
-    const globalList = sortedMatters(state.matters).filter(m => m.status === 'attention' && m.id !== excludeId);
+    const globalList = sortedMatters(state.matters.filter(isRadarMatter)).filter(m => m.status === 'attention' && m.id !== excludeId);
     return globalList[0] || null;
   }
 
@@ -179,14 +201,18 @@
     state.revision = data.revision;
     state.projects = data.projects;
     state.matters = data.matters;
+    state.trash = Array.isArray(data.trash) ? data.trash : [];
     state.organizations = Array.isArray(data.organizations) ? data.organizations : [];
     state.organizationsAvailable = Boolean(data.organizationsAvailable);
     state.loaded = true;
     state.error = '';
 
-    if (state.activeProjectTab !== 'all' && state.activeProjectTab !== 'unassigned' && !getProject(state.activeProjectTab)) {
-      state.activeProjectTab = 'all';
-      jarvis.contextTags?.setProjectContext?.(null);
+    if (state.activeProjectTab !== 'all' && state.activeProjectTab !== 'unassigned') {
+      const activeP = getProject(state.activeProjectTab);
+      if (!activeP || !isRadarProject(activeP)) {
+        state.activeProjectTab = 'all';
+        jarvis.contextTags?.setProjectContext?.(null);
+      }
     }
     if (state.activeProjectTab === 'unassigned' && !mattersForTab('unassigned').length) {
       state.activeProjectTab = 'all';
@@ -209,12 +235,14 @@
     const promise = (async () => {
       try {
         const data = await jarvis.api('/api/projects-matters');
+        if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, stale: true };
         if (seq !== refreshSeq) return { ok: false, stale: true };
         applyServerSnapshot(data);
         renderAll();
         emitUpdated();
         return { ok: true, data };
       } catch (error) {
+        if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, stale: true };
         if (seq !== refreshSeq) return { ok: false, stale: true };
         state.error = error.message || '读取项目与事项失败';
         renderSidebar();
@@ -238,10 +266,13 @@
     renderAll();
     try {
       const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
+      refreshSeq++;
       applyServerSnapshot(next);
+      if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: true, data: next };
       emitUpdated();
       return { ok: true, data: next };
     } catch (error) {
+      if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, error };
       const isCasConflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
       if (isCasConflict) {
         state.saving = false;
@@ -253,7 +284,7 @@
       return { ok: false, error };
     } finally {
       state.saving = false;
-      renderAll();
+      if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) renderAll();
     }
   }
 
@@ -261,18 +292,22 @@
     if (!matterId) return;
     const cached = state.auditCache.get(matterId);
     if (cached && !force && (cached.loading || cached.data || cached.error)) return;
+    const epoch = auditEpoch;
     state.auditCache.set(matterId, { loading: true, error: '', data: null });
     renderSheet();
     try {
       const data = await jarvis.api(`/api/projects-matters/matters/${encodeURIComponent(matterId)}/audit`);
+      if (epoch !== auditEpoch) return;
       state.auditCache.set(matterId, { loading: false, error: '', data });
     } catch (error) {
+      if (epoch !== auditEpoch) return;
       state.auditCache.set(matterId, { loading: false, error: error.message || '读取工单与文件明细失败', data: null });
     }
-    if (state.activeMatterId === matterId) renderSheet();
+    if (epoch === auditEpoch && state.activeMatterId === matterId) renderSheet();
   }
 
   function closeSheet({ silent = false } = {}) {
+    openMatterSeq++;
     if (!state.activeMatterId) return;
     state.activeMatterId = null;
     state.stageEditing = false;
@@ -287,9 +322,12 @@
   }
 
   function openMatter(matterId, initialInlineMode = null) {
+    const seq = ++openMatterSeq;
     const m = getMatter(matterId);
     if (!m) {
       refresh({ force: true }).then(() => {
+        if (seq !== openMatterSeq) return;
+        if (window.projectHubUI?.isActive?.() || !conversationEl?.isConnected || conversationEl.hidden) return;
         if (getMatter(matterId)) openMatter(matterId, initialInlineMode);
       });
       return;
@@ -586,7 +624,7 @@
   }
 
   function renderSheet() {
-    if (!sidebar?.isConnected) return;
+    if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
     const m = state.activeMatterId ? getMatter(state.activeMatterId) : null;
     if (!m) {
       sheetOverlay.hidden = true;
@@ -602,7 +640,7 @@
     const proj = getProject(m.projectId);
     const nextAttn = findNextAttentionMatter(m.id);
     const isMenuOpen = state.openMenuScope?.zone === 'stage' && state.openMenuScope.matterId === m.id;
-    const statusLabels = { attention: '需要我', active: '推进中', paused: '已搁置', done: '已完成', cancelled: '已取消' };
+    const statusLabels = { attention: '需要我', active: '推进中', blocked: '卡点与待定', plan: '计划中', idea: '备忘', paused: '已搁置', done: '已完成', cancelled: '已取消' };
 
     const sheet = el('div', 'pm-matter-sheet');
     sheet.setAttribute('role', 'dialog');
@@ -638,6 +676,17 @@
     hLeft.append(backBtn, titleEl, projBtn, chip);
 
     const hRight = el('div', 'pm-sheet-head-right');
+    if (window.projectHubUI) {
+      const hubBtn = el('button', 'pm-tool-btn', '在项目管理打开 ↗');
+      hubBtn.type = 'button';
+      hubBtn.id = 'pm-sheet-open-hub-btn';
+      hubBtn.addEventListener('click', () => {
+        closeSheet({ silent: true });
+        renderSidebar();
+        location.hash = `#projects/item/${encodeURIComponent(m.id)}`;
+      });
+      hRight.append(hubBtn);
+    }
     if (m.status === 'attention' || m.status === 'active') {
       const pinBtn = el('button', `pm-tool-btn${m.pinned ? ' active' : ''}`);
       pinBtn.type = 'button';
@@ -901,7 +950,7 @@
       const rejectBtn = el('button', 'pm-btn-ghost', '打回修改');
       rejectBtn.type = 'button';
       rejectBtn.id = 'pm-reject-btn';
-      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '打回修改：'));
+      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '打回修改：', { bindWork: Boolean(m.activeWorkRef) }));
       foot.append(rejectBtn);
 
       hero.append(foot);
@@ -988,11 +1037,13 @@
       const hero = el('div', 'pm-status-hero');
       const heroTitle = m.status === 'active'
         ? '团队正在推进中，有关键进展或结论时会同步给你'
-        : m.status === 'paused'
-          ? '该事项已暂搁置'
-          : m.status === 'done'
-            ? '该事项已完成并归档'
-            : '该事项已取消';
+        : m.status === 'blocked'
+          ? '该事项存在阻塞卡点，需先解除后推进'
+          : m.status === 'paused'
+            ? '该事项已暂搁置'
+            : m.status === 'done'
+              ? '该事项已完成并归档'
+              : '该事项已取消';
       hero.append(el('div', 'pm-status-hero-title', heroTitle));
       if (m.shortSub) hero.append(el('p', 'pm-status-hero-sub', m.shortSub));
       const foot = el('div', 'pm-action-footer');
@@ -1108,6 +1159,7 @@
       if (proj) top.append(el('span', 'pm-mini-badge', proj.name));
     }
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
+    if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '卡点'));
     main.append(top);
     if (m.shortSub) main.append(el('div', 'pm-row-sub', m.shortSub));
 
@@ -1136,14 +1188,29 @@
   }
 
   function renderTopbarBadge() {
-    if (!toggleBadge) return;
-    const n = countAttention(state.matters);
-    toggleBadge.hidden = n <= 0;
-    if (n > 0) toggleBadge.textContent = String(n);
+    if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
+    const radarAttn = countAttention(state.matters.filter(isRadarMatter));
+    if (toggleBadge) {
+      toggleBadge.hidden = radarAttn <= 0;
+      if (radarAttn > 0) toggleBadge.textContent = String(radarAttn);
+    }
+    const matterById = new Map(state.matters.map(m => [m.id, m]));
+    const upstreamBlockedProjects = state.projects.filter(p => (
+      Array.isArray(p.upstreamDeps)
+      && p.upstreamDeps.some(depId => {
+        const dep = matterById.get(depId);
+        return dep && dep.status !== 'done';
+      })
+    )).length;
+    const hubAttn = state.matters.filter(m => m.status === 'attention' || m.status === 'blocked').length + upstreamBlockedProjects;
+    for (const badge of document.querySelectorAll('#nav-projects-badge, [data-projects-nav-badge]')) {
+      badge.hidden = hubAttn <= 0;
+      if (hubAttn > 0) badge.textContent = String(hubAttn);
+    }
   }
 
   function renderSidebar() {
-    if (!sidebar?.isConnected) return;
+    if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
     renderTopbarBadge();
     if (!jarvis.state?.projectsMatters) return;
 
@@ -1171,7 +1238,8 @@
     }
 
     const l1Acts = el('div', 'pm-layer1-actions');
-    const attnTotal = countAttention(state.matters);
+    const radarMattersAll = state.matters.filter(isRadarMatter);
+    const attnTotal = countAttention(radarMattersAll);
     if (state.layer1 === 'projects') {
       const onlyBtn = el('button', `pm-only-attn-btn${state.onlyAttention ? ' active' : ''}`);
       onlyBtn.type = 'button';
@@ -1217,13 +1285,14 @@
       return;
     }
 
-    // Layer 2: Project Tabs
+    // Layer 2: Project Tabs (SJ / dispatched projects only; external/plan items live in 项目管理)
     const tabsBar = el('div', 'pm-project-tabs-bar');
     const tabsScroll = el('div', 'pm-project-tabs-scroll');
+    const radarProjects = state.projects.filter(isRadarProject);
     const unassignedCount = mattersForTab('unassigned').length;
     const tabItems = [
-      { key: 'all', name: '全部', attn: countAttention(state.matters) },
-      ...state.projects.map(p => ({ key: p.id, name: p.name, attn: countAttention(mattersForTab(p.id)) })),
+      { key: 'all', name: '全部', attn: countAttention(radarMattersAll) },
+      ...radarProjects.map(p => ({ key: p.id, name: p.name, attn: countAttention(mattersForTab(p.id)) })),
       ...((unassignedCount > 0 || state.activeProjectTab === 'unassigned') ? [{ key: 'unassigned', name: '未归类', attn: countAttention(mattersForTab('unassigned')) }] : []),
     ];
     for (const tab of tabItems) {
@@ -1303,14 +1372,16 @@
         ev.preventDefault();
         const name = nameInput.value.trim();
         if (!name) { showToast('项目名称不能为空'); nameInput.focus(); return; }
+        const clientId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         const res = await sendMutation('/api/projects-matters/projects', {
           action: 'create',
+          id: clientId,
           name,
           defaultOrgId: orgSelect.value || null,
           guardrails: guardInput.value.trim(),
         });
         if (res.ok) {
-          const created = res.data?.projects?.find(p => p.name === name);
+          const created = res.data?.projects?.find(p => p.id === clientId);
           state.showCreateProject = false;
           state.newProjDraft = null;
           if (created) selectProjectTab(created.id);
@@ -1430,7 +1501,7 @@
     const scroller = el('div', 'pm-side-scroll');
     const filtered = sortedMatters(mattersForTab(state.activeProjectTab));
     const attnMatters = filtered.filter(m => m.status === 'attention');
-    const activeMatters = filtered.filter(m => m.status === 'active');
+    const activeMatters = filtered.filter(m => m.status === 'active' || m.status === 'blocked');
     const pausedMatters = filtered.filter(m => m.status === 'paused');
     const endedMatters = filtered.filter(m => m.status === 'done' || m.status === 'cancelled');
     const showProjTag = state.activeProjectTab === 'all';
@@ -1572,16 +1643,53 @@
     }
   });
 
+  function isInlineFormFocused() {
+    const activeEl = document.activeElement;
+    if (!activeEl || !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) return false;
+    return Boolean(activeEl.closest('#pm-create-project-form, #pm-edit-project-form'));
+  }
+
   function scheduleRefresh() {
     if (document.visibilityState === 'hidden') return;
+    if (isInlineFormFocused()) {
+      deferredRefresh = true;
+      return;
+    }
     clearTimeout(refreshTimer);
-    refreshTimer = setTimeout(() => { refresh({ force: true }); }, 200);
+    refreshTimer = setTimeout(() => {
+      if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) refresh({ force: true });
+    }, 200);
   }
+
+  document.addEventListener('focusout', () => {
+    if (deferredRefresh) {
+      setTimeout(() => {
+        if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected && deferredRefresh && !isInlineFormFocused()) {
+          deferredRefresh = false;
+          scheduleRefresh();
+        }
+      }, 0);
+    }
+  });
+
+  window.addEventListener('hashchange', () => {
+    if (!pendingNavOpenMatterId) return;
+    const targetId = pendingNavOpenMatterId;
+    pendingNavOpenMatterId = null;
+    if (!location.hash || location.hash === '#') {
+      setTimeout(() => {
+        if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
+        window.jarvisLayout?.setOverview?.(true, false);
+        openMatter(targetId);
+      }, 0);
+    }
+  });
 
   document.addEventListener('jarvis:sidebar-toggled', ev => {
     if (ev.detail?.open && !state.loading) refresh({ force: !state.loaded });
   });
   document.addEventListener('jarvis:turn-completed', () => {
+    auditEpoch++;
     state.auditCache.clear();
     refresh({ force: true });
   });
@@ -1592,17 +1700,30 @@
   window.jarvisProjectsMatters = {
     refresh,
     openMatter,
+    openMatterAfterNav: id => { pendingNavOpenMatterId = id || null; },
     closeSheet,
     isSheetOpen: () => Boolean(state.activeMatterId),
     getMatter,
     getProject,
     findMatterForTurn,
+    sendMutation,
+    confirmOptionOnMatter,
+    acceptDoneOnMatter,
+    acceptAdvanceOnMatter,
+    openInMainChatWithTag,
+    showToast,
+    isSaving: () => state.saving,
+    getOrganizations: () => state.organizations.slice(),
     getState: () => ({
       loaded: state.loaded,
+      loading: state.loading,
+      error: state.error,
       revision: state.revision,
       projects: state.projects.slice(),
       matters: state.matters.slice(),
+      trash: state.trash.slice(),
       organizations: state.organizations.slice(),
+      organizationsAvailable: state.organizationsAvailable,
     }),
   };
 

@@ -56,6 +56,7 @@
 
   document.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;
+    if (window.projectHubUI?.isActive?.()) return;
     if (menu?.open) {
       menu.open = false;
       menu.querySelector('summary')?.focus();

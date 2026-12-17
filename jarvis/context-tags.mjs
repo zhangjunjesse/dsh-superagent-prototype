@@ -326,7 +326,9 @@ function resolveDynamicProjectOrMatterTag(id, store) {
     const proj = projects.find(item => item && item.id === projectId);
     if (!proj) return null;
     const parts = [`涉及项目「${proj.name}」。`];
-    if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+    if (proj.mode === 'external') parts.push('推进方式：外部人工推进项目。');
+    else if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+    if (proj.goal) parts.push(`项目目标：${proj.goal}`);
     if (proj.guardrails) parts.push(`长期约束与护栏：${proj.guardrails}`);
     return {
       id,
@@ -336,7 +338,7 @@ function resolveDynamicProjectOrMatterTag(id, store) {
       color: 'blue',
       kind: 'project',
       projectId: proj.id,
-      ...(proj.defaultOrgId ? { orgId: proj.defaultOrgId } : {}),
+      ...(proj.defaultOrgId && proj.mode !== 'external' ? { orgId: proj.defaultOrgId } : {}),
       contextText: parts.join(' '),
     };
   }
@@ -350,6 +352,7 @@ function resolveDynamicProjectOrMatterTag(id, store) {
   if (Array.isArray(matter.workRefs) && matter.workRefs.length) {
     parts.push(`关联底层工单：${matter.workRefs.join('、')}。`);
   }
+  if (matter.nextAction) parts.push(`下一步要求：${matter.nextAction}`);
   if (matter.scope) parts.push(`目标与边界：${matter.scope}`);
   return {
     id,

@@ -14,10 +14,17 @@ import {
   readProjectsMattersView,
   mutateProject,
   mutateMatter,
+  mutateTrash,
+  formatProjectsMattersForPrompt,
   stripMatterDirectiveBlock,
   extractAndApplyMatterUpdate,
   findMatterByWorkRef,
   getMatterById,
+  projectReadToolName,
+  projectWriteToolName,
+  projectToolNames,
+  projectToolDefinitions,
+  executeProjectTool,
 } from './projects-matters.mjs';
 
 test('Store seeds projects-matters revision 0 and enforces project/matter CRUD, uniqueness & CAS 409', async t => {
@@ -27,7 +34,7 @@ test('Store seeds projects-matters revision 0 and enforces project/matter CRUD, 
 
   const seeded = store.setting(PROJECTS_MATTERS_SETTING_ID);
   assert.equal(seeded.revision, 0);
-  assert.deepEqual(seeded.value, { projects: [], matters: [] });
+  assert.deepEqual(seeded.value, { projects: [], matters: [], trash: [] });
 
   const view1 = await mutateProject(store, {
     revision: 0,
@@ -472,4 +479,426 @@ test('review regression fixes: B1 malformed directives, I2 background boundaries
   });
   assert.equal(viewWithFiles.matters.find(m => m.id === 'm-live-1').fileCount, 1);
   assert.ok(mOther);
+});
+
+test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan/idea/blocked/depIds cycles, cascade delete, batch_dispatch & dynamic tags', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-hub-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  // External project forces defaultOrgId: null and keeps goal/groups/initial log
+  let view = await mutateProject(store, {
+    revision: 0,
+    action: 'create',
+    id: 'proj-ext',
+    name: '外部商务合作',
+    mode: 'external',
+    defaultOrgId: 'dept-ttjf',
+    goal: '完成一季度渠道签约',
+    groups: ['渠道沟通', '合同法务', '渠道沟通'],
+  });
+  const extProj = view.projects.find(p => p.id === 'proj-ext');
+  assert.equal(extProj.mode, 'external');
+  assert.equal(extProj.defaultOrgId, null);
+  assert.equal(extProj.goal, '完成一季度渠道签约');
+  assert.deepEqual(extProj.groups, ['渠道沟通', '合同法务']);
+  assert.equal(extProj.logs.length, 1);
+  assert.equal(extProj.logs[0].text, '创建项目。');
+
+  // Project add_log
+  view = await mutateProject(store, {
+    revision: view.revision,
+    action: 'add_log',
+    id: 'proj-ext',
+    logText: '与合作方敲定初步分成比例',
+  });
+  assert.equal(view.projects.find(p => p.id === 'proj-ext').logs[0].text, '与合作方敲定初步分成比例');
+
+  // SJ project with mode: sj
+  view = await mutateProject(store, {
+    revision: view.revision,
+    action: 'create',
+    id: 'proj-sj',
+    name: 'TTJF 移动端',
+    mode: 'sj',
+    defaultOrgId: 'dept-ttjf',
+    goal: '完成孩子端与家长端核心体验升级',
+    groups: ['家长端', '孩子端'],
+  });
+  const sjProj = view.projects.find(p => p.id === 'proj-sj');
+  assert.equal(sjProj.mode, 'sj');
+  assert.equal(sjProj.defaultOrgId, 'dept-ttjf');
+
+  // Create matters: plan, blocked, idea, and inbox item
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'create',
+    id: 'm-dep-a',
+    projectId: 'proj-ext',
+    status: 'blocked',
+    group: '渠道沟通',
+    title: '确认最终报价口径',
+    nextAction: '周三前对齐商务条款并发书面报价',
+    note: '关键卡点',
+  });
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'create',
+    id: 'm-sj-plan1',
+    projectId: 'proj-sj',
+    status: 'plan',
+    group: '家长端',
+    title: '优化家长端首页任务卡片',
+    nextAction: '对齐视觉层级并补充状态标记',
+    depIds: ['m-dep-a'],
+  });
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'create',
+    id: 'm-sj-idea1',
+    projectId: 'proj-sj',
+    status: 'idea',
+    title: '加分音效可考虑开关配置',
+  });
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'create',
+    id: 'm-inbox-1',
+    projectId: null,
+    status: 'idea',
+    title: '孩子端加分动效随手记',
+  });
+
+  // Cycle, self-ref, and missing ref checks on depIds
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'update', id: 'm-dep-a', depIds: ['m-dep-a'] }),
+    err => err.status === 400,
+  );
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'update', id: 'm-dep-a', depIds: ['m-sj-plan1'] }),
+    err => err.status === 400,
+  );
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'update', id: 'm-dep-a', depIds: ['m-nonexistent'] }),
+    err => err.status === 400,
+  );
+
+  // Valid upstreamDeps on SJ project; missing ref rejected
+  await assert.rejects(
+    mutateProject(store, { revision: view.revision, action: 'update', id: 'proj-sj', upstreamDeps: ['m-nonexistent'] }),
+    err => err.status === 400,
+  );
+  view = await mutateProject(store, {
+    revision: view.revision,
+    action: 'update',
+    id: 'proj-sj',
+    upstreamDeps: ['m-dep-a'],
+  });
+  assert.deepEqual(view.projects.find(p => p.id === 'proj-sj').upstreamDeps, ['m-dep-a']);
+
+  // Prompt formatting includes external tag + goal + blocked item, excludes plan & idea
+  const promptText = formatProjectsMattersForPrompt(store, { kind: 'user' });
+  assert.match(promptText, /外部商务合作（外部人工推进）｜目标: 完成一季度渠道签约/);
+  assert.match(promptText, /TTJF 移动端（默认部门: dept-ttjf）｜目标: 完成孩子端与家长端核心体验升级/);
+  assert.match(promptText, /\[m-dep-a\]/);
+  assert.doesNotMatch(promptText, /\[m-sj-plan1\]/);
+  assert.doesNotMatch(promptText, /\[m-sj-idea1\]/);
+
+  // Dynamic context tags resolve goal, mode=external without orgId, and nextAction
+  const { contextTags: resolvedTags } = resolveContextTagsSnapshotSync(store, ['proj:proj-ext', 'matter:m-dep-a']);
+  const projTag = resolvedTags.find(t => t.id === 'proj:proj-ext');
+  const matterTag = resolvedTags.find(t => t.id === 'matter:m-dep-a');
+  assert.ok(projTag);
+  assert.match(projTag.contextText, /外部人工推进项目/);
+  assert.match(projTag.contextText, /完成一季度渠道签约/);
+  assert.equal(projTag.orgId, undefined);
+  assert.ok(matterTag);
+  assert.match(matterTag.contextText, /周三前对齐商务条款并发书面报价/);
+
+  // Assign inbox item into SJ project as plan
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'assign',
+    id: 'm-inbox-1',
+    targetProjectId: 'proj-sj',
+    targetGroup: '孩子端',
+    targetStatus: 'plan',
+  });
+  const assigned = view.matters.find(m => m.id === 'm-inbox-1');
+  assert.equal(assigned.projectId, 'proj-sj');
+  assert.equal(assigned.group, '孩子端');
+  assert.equal(assigned.status, 'plan');
+
+  // Matter add_log
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'add_log',
+    id: 'm-sj-plan1',
+    logText: '设计师已给出两套布局草图',
+  });
+  assert.equal(view.matters.find(m => m.id === 'm-sj-plan1').timeline[0].text, '设计师已给出两套布局草图');
+
+  // mark_done & restore_plan
+  view = await mutateMatter(store, { revision: view.revision, action: 'mark_done', id: 'm-sj-idea1' });
+  let doneItem = view.matters.find(m => m.id === 'm-sj-idea1');
+  assert.equal(doneItem.status, 'done');
+  assert.ok(doneItem.doneAt);
+  assert.ok(view.projects.find(p => p.id === 'proj-sj').logs.some(lg => lg.text.includes('加分音效可考虑开关配置')));
+
+  view = await mutateMatter(store, { revision: view.revision, action: 'restore_plan', id: 'm-sj-idea1' });
+  doneItem = view.matters.find(m => m.id === 'm-sj-idea1');
+  assert.equal(doneItem.status, 'plan');
+  assert.equal(doneItem.doneAt, null);
+
+  // mark_done & update to done reject unmet depIds with 409
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'mark_done', id: 'm-sj-plan1' }),
+    err => err.status === 409,
+  );
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'update', id: 'm-sj-plan1', status: 'done' }),
+    err => err.status === 409,
+  );
+
+  // batch_dispatch rejects external project atomically (SJ item remains plan)
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'batch_dispatch', ids: ['m-sj-plan1', 'm-dep-a'] }),
+    err => err.status === 400,
+  );
+  // batch_dispatch enforces maxBatchIds = 8
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'batch_dispatch', ids: Array.from({ length: 9 }, (_, idx) => `m-fake-${idx}`) }),
+    err => err.status === 400,
+  );
+  assert.equal((await readProjectsMattersView(store)).matters.find(m => m.id === 'm-sj-plan1').status, 'plan');
+
+  // batch_dispatch succeeds atomically on SJ matters
+  view = await mutateMatter(store, {
+    revision: view.revision,
+    action: 'batch_dispatch',
+    ids: ['m-sj-plan1', 'm-inbox-1'],
+  });
+  assert.equal(view.matters.find(m => m.id === 'm-sj-plan1').status, 'active');
+  assert.equal(view.matters.find(m => m.id === 'm-inbox-1').status, 'active');
+  assert.ok(view.projects.find(p => p.id === 'proj-sj').logs.some(lg => lg.text.includes('已下发 2 项需求')));
+
+  // batch_dispatch rejects attention items (409) and already-done items (409)
+  const attnTurn = extractAndApplyMatterUpdate(store, {
+    turn: {
+      assistant: '请选择实现方式\n```jarvis-matter\n{"op":"upsert","matterId":"m-sj-plan1","status":"attention","actionType":"decide","needAction":"选一个","options":[{"title":"方案A","recommended":true}]}\n```',
+    },
+    kind: 'user',
+    userText: '继续推进',
+  });
+  assert.equal(attnTurn.matterSummary.status, 'attention');
+  view = await readProjectsMattersView(store);
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'batch_dispatch', ids: ['m-sj-plan1'] }),
+    err => err.status === 409,
+  );
+
+  // User directive sets blocked / done (with doneAt) and '打回' clears doneAt; multi-matter context binds refs across peers
+  const batchSync = extractAndApplyMatterUpdate(store, {
+    turn: {
+      assistant: '已拆分工单\n```jarvis-matter\n{"op":"upsert","matterId":"m-sj-plan1","status":"blocked","timelineNote":"等待接口字段确认"}\n```',
+    },
+    kind: 'user',
+    userText: '一起跟进',
+    contextTags: [
+      { id: 'matter:m-sj-plan1', kind: 'matter', matterId: 'm-sj-plan1', name: 'm-sj-plan1' },
+      { id: 'matter:m-inbox-1', kind: 'matter', matterId: 'm-inbox-1', name: 'm-inbox-1' },
+    ],
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-batch-99' }],
+    conversationId: 'conv-batch-1',
+  });
+  assert.equal(batchSync.matterSummary.status, 'blocked');
+  assert.ok(getMatterById(store, 'm-inbox-1').matter.workRefs.includes('JW-batch-99'));
+  assert.equal(getMatterById(store, 'm-inbox-1').matter.conversationId, 'conv-batch-1');
+
+  extractAndApplyMatterUpdate(store, {
+    turn: {
+      assistant: '已完成\n```jarvis-matter\n{"op":"upsert","matterId":"m-sj-idea1","status":"done"}\n```',
+    },
+    kind: 'user',
+    userText: '关闭该项',
+  });
+  assert.ok(getMatterById(store, 'm-sj-idea1').matter.doneAt);
+  extractAndApplyMatterUpdate(store, {
+    turn: { assistant: '收到，重做修改' },
+    kind: 'user',
+    userText: '打回修改：样式不对',
+    contextTags: [{ id: 'matter:m-sj-idea1', kind: 'matter', matterId: 'm-sj-idea1', name: 'm-sj-idea1' }],
+  });
+  assert.equal(getMatterById(store, 'm-sj-idea1').matter.doneAt, null);
+
+  view = await mutateMatter(store, { revision: (await readProjectsMattersView(store)).revision, action: 'mark_done', id: 'm-sj-idea1' });
+  await assert.rejects(
+    mutateMatter(store, { revision: view.revision, action: 'batch_dispatch', ids: ['m-sj-idea1'] }),
+    err => err.status === 409,
+  );
+
+  // Deleting an external project demotes its un-dispatched blocked/active matters to plan (so they stay out of Radar)
+  view = await mutateProject(store, { revision: view.revision, action: 'delete', id: 'proj-ext' });
+  const detachedExtMatter = view.matters.find(m => m.id === 'm-dep-a');
+  assert.equal(detachedExtMatter.projectId, null);
+  assert.equal(detachedExtMatter.group, '');
+  assert.equal(detachedExtMatter.status, 'plan');
+
+  // Re-create temp dep & test delete matter cleaning depIds and project.upstreamDeps
+  view = await mutateMatter(store, { revision: view.revision, action: 'create', id: 'm-dep-b', projectId: null, status: 'blocked', title: '临时前置' });
+  view = await mutateProject(store, { revision: view.revision, action: 'update', id: 'proj-sj', upstreamDeps: ['m-dep-b'] });
+  view = await mutateMatter(store, { revision: view.revision, action: 'update', id: 'm-sj-plan1', depIds: ['m-dep-b'] });
+  view = await mutateMatter(store, { revision: view.revision, action: 'delete', id: 'm-dep-b' });
+  assert.deepEqual(view.matters.find(m => m.id === 'm-sj-plan1').depIds, []);
+  assert.deepEqual(view.projects.find(p => p.id === 'proj-sj').upstreamDeps, []);
+
+  // Delete project clears child matter projectId and group
+  view = await mutateProject(store, { revision: view.revision, action: 'delete', id: 'proj-sj' });
+  const orphaned = view.matters.find(m => m.id === 'm-inbox-1');
+  assert.equal(orphaned.projectId, null);
+  assert.equal(orphaned.group, '');
+});
+
+test('Trash & Restore: lossless project/matter soft-delete, dep relinking, collision rename, purge & empty', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-trash-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  let v = await readProjectsMattersView(store);
+  v = await mutateProject(store, { revision: v.revision, action: 'create', id: 'p-ext', name: '海外电商', mode: 'external', groups: ['环境'] });
+  v = await mutateProject(store, { revision: v.revision, action: 'create', id: 'p-dep-target', name: '下游项目', mode: 'sj' });
+  v = await mutateMatter(store, { revision: v.revision, action: 'create', id: 'm-kyc', projectId: 'p-ext', group: '环境', status: 'blocked', title: 'KYC 审核', nextAction: '跟进审核' });
+  v = await mutateMatter(store, { revision: v.revision, action: 'create', id: 'm-ip', projectId: 'p-ext', group: '环境', status: 'active', title: '采购住宅 IP', depIds: ['m-kyc'] });
+  v = await mutateProject(store, { revision: v.revision, action: 'update', id: 'p-dep-target', upstreamDeps: ['m-kyc'] });
+
+  // Soft-deleting a matter saves dependency refs & clears live links; restoring re-establishes them
+  v = await mutateMatter(store, { revision: v.revision, action: 'delete', id: 'm-kyc', reason: '误删测试' }, { deletedBy: 'jarvis' });
+  assert.equal(v.matters.some(m => m.id === 'm-kyc'), false);
+  assert.deepEqual(v.matters.find(m => m.id === 'm-ip').depIds, []);
+  assert.deepEqual(v.projects.find(p => p.id === 'p-dep-target').upstreamDeps, []);
+  assert.equal(v.trash.length, 1);
+  assert.equal(v.trash[0].kind, 'matter');
+  assert.equal(v.trash[0].deletedBy, 'jarvis');
+  assert.equal(v.trash[0].reason, '误删测试');
+
+  const kycTrashId = v.trash[0].id;
+  v = await mutateTrash(store, { revision: v.revision, action: 'restore', trashId: kycTrashId });
+  assert.equal(v.trash.length, 0);
+  const restoredKyc = v.matters.find(m => m.id === 'm-kyc');
+  assert.ok(restoredKyc);
+  assert.equal(restoredKyc.projectId, 'p-ext');
+  assert.equal(restoredKyc.group, '环境');
+  assert.ok(restoredKyc.timeline[0].text.includes('从回收站还原'));
+  assert.deepEqual(v.matters.find(m => m.id === 'm-ip').depIds, ['m-kyc']);
+  assert.deepEqual(v.projects.find(p => p.id === 'p-dep-target').upstreamDeps, ['m-kyc']);
+
+  // Soft-deleting external project demotes un-dispatched active/blocked items to plan; restoring re-attaches & restores statuses
+  v = await mutateProject(store, { revision: v.revision, action: 'delete', id: 'p-ext', reason: '整组误删' });
+  assert.equal(v.projects.some(p => p.id === 'p-ext'), false);
+  assert.equal(v.matters.find(m => m.id === 'm-kyc').projectId, null);
+  assert.equal(v.matters.find(m => m.id === 'm-kyc').status, 'plan');
+  assert.equal(v.matters.find(m => m.id === 'm-ip').status, 'plan');
+  const projTrashId = v.trash[0].id;
+  assert.equal(v.trash[0].kind, 'project');
+  assert.equal(v.trash[0].detachedMatters.length, 2);
+
+  // Move one matter to p-dep-target before restoring p-ext: restore must NOT steal already re-assigned matter
+  v = await mutateMatter(store, { revision: v.revision, action: 'assign', id: 'm-ip', targetProjectId: 'p-dep-target' });
+  // Create same-named project to verify collision-safe rename on restore
+  v = await mutateProject(store, { revision: v.revision, action: 'create', id: 'p-dup', name: '海外电商', mode: 'external' });
+  v = await mutateTrash(store, { revision: v.revision, action: 'restore', trashId: projTrashId });
+  const restoredExt = v.projects.find(p => p.id === 'p-ext');
+  assert.ok(restoredExt);
+  assert.match(restoredExt.name, /^海外电商（已还原）$/);
+  const kycBack = v.matters.find(m => m.id === 'm-kyc');
+  assert.equal(kycBack.projectId, 'p-ext');
+  assert.equal(kycBack.group, '环境');
+  assert.equal(kycBack.status, 'blocked');
+  assert.equal(v.matters.find(m => m.id === 'm-ip').projectId, 'p-dep-target', 'must not steal moved matter');
+
+  // Purge single entry & empty trash
+  v = await mutateMatter(store, { revision: v.revision, action: 'delete', id: 'm-kyc' });
+  v = await mutateMatter(store, { revision: v.revision, action: 'delete', id: 'm-ip' });
+  assert.equal(v.trash.length, 2);
+  v = await mutateTrash(store, { revision: v.revision, action: 'purge', trashId: v.trash[0].id });
+  assert.equal(v.trash.length, 1);
+  v = await mutateTrash(store, { revision: v.revision, action: 'empty' });
+  assert.equal(v.trash.length, 0);
+});
+
+test('Native project tools: jarvis_projects_read/write execute single & batch ops, restore trash, and keep background prompts isolated', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-tools-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  assert.equal(projectToolNames.has(projectReadToolName), true);
+  assert.equal(projectToolNames.has(projectWriteToolName), true);
+  assert.equal(projectToolDefinitions.length, 2);
+
+  // Batch create project, pre-req matter, plan matter, add log
+  const batchRes = await executeProjectTool(store, projectWriteToolName, {
+    operations: [
+      { op: 'create_project', id: 'p-tool', name: '工具维护项目', mode: 'external', goal: '对话维护', groups: ['核心'] },
+      { op: 'create_matter', id: 'm-tool-pre', projectId: 'p-tool', group: '核心', status: 'blocked', title: '前置步骤' },
+      { op: 'create_matter', id: 'm-tool-next', projectId: 'p-tool', group: '核心', status: 'plan', title: '后续步骤', depIds: ['m-tool-pre'], nextAction: '等前置完成' },
+      { op: 'create_matter', id: 'm-tool-inbox', projectId: '__unassigned__', status: 'idea', title: '随手想法' },
+      { op: 'add_project_log', projectId: 'p-tool', logText: '完成首批事项梳理' },
+    ],
+  });
+  assert.equal(batchRes.ok, true);
+  assert.equal(batchRes.results.length, 5);
+  assert.deepEqual(batchRes.summary, { projectsCount: 1, mattersCount: 3, trashCount: 0 });
+
+  // mark_done fails when dep is unmet; succeeds after dep is done
+  await assert.rejects(
+    executeProjectTool(store, projectWriteToolName, { op: 'mark_done', matterId: 'm-tool-next' }),
+    err => err.status === 409 && err.message.includes('前置'),
+  );
+  await executeProjectTool(store, projectWriteToolName, {
+    operations: [
+      { op: 'mark_done', matterId: 'm-tool-pre' },
+      { op: 'mark_done', matterId: 'm-tool-next' },
+      { op: 'assign_matter', matterId: 'm-tool-inbox', targetProjectId: 'p-tool', targetGroup: '核心', targetStatus: 'plan' },
+    ],
+  });
+
+  // Delete & read trash & restore via tool
+  const delRes = await executeProjectTool(store, projectWriteToolName, { op: 'delete_matter', matterId: 'm-tool-inbox', reason: '工具直接删除' });
+  const trashId = delRes.results[0].trashId;
+  assert.ok(trashId);
+  assert.equal(delRes.results[0].restorable, true);
+
+  const trashRead = await executeProjectTool(store, projectReadToolName, { view: 'trash' });
+  assert.equal(trashRead.trashCount, 1);
+  assert.equal(trashRead.trash[0].trashId, trashId);
+  assert.equal(trashRead.trash[0].deletedBy, 'jarvis');
+
+  const restoreRes = await executeProjectTool(store, projectWriteToolName, { op: 'restore_trash', trashId });
+  assert.equal(restoreRes.results[0].restored, true);
+  assert.equal(restoreRes.summary.mattersCount, 3);
+  assert.equal(restoreRes.summary.trashCount, 0);
+
+  // Verify read views
+  const summaryView = await executeProjectTool(store, projectReadToolName, {});
+  assert.equal(summaryView.counts.projects, 1);
+  assert.equal(summaryView.counts.matters, 3);
+  const searchView = await executeProjectTool(store, projectReadToolName, { view: 'matters', query: '随手' });
+  assert.equal(searchView.totalMatched, 1);
+  assert.equal(searchView.matters[0].id, 'm-tool-inbox');
+  const detailView = await executeProjectTool(store, projectReadToolName, { view: 'project_detail', projectId: 'p-tool' });
+  assert.ok(detailView.project.logs.some(l => l.text === '完成首批事项梳理'));
+  assert.equal(detailView.project.logs[0].text, '完成「后续步骤」。');
+
+  // Verify unknown operation / keys fail cleanly
+  await assert.rejects(executeProjectTool(store, projectReadToolName, { badKey: 1 }), err => err.status === 400);
+  await assert.rejects(executeProjectTool(store, projectWriteToolName, { op: 'unknown_op' }), err => err.status === 400);
+
+  // Verify prompt gating: user turn sees tools when allowed; background turn NEVER sees project read/write tool names
+  const userPromptWithTools = formatProjectsMattersForPrompt(store, { kind: 'user', canReadProjects: true, canWriteProjects: true });
+  assert.match(userPromptWithTools, /jarvis_projects_read/);
+  assert.match(userPromptWithTools, /jarvis_projects_write/);
+  const userPromptNoTools = formatProjectsMattersForPrompt(store, { kind: 'user', canReadProjects: false, canWriteProjects: false });
+  assert.doesNotMatch(userPromptNoTools, /jarvis_projects_read|jarvis_projects_write/);
+  const bgPrompt = formatProjectsMattersForPrompt(store, { kind: 'background', canReadProjects: true, canWriteProjects: true });
+  assert.doesNotMatch(bgPrompt, /jarvis_projects_read|jarvis_projects_write/);
 });

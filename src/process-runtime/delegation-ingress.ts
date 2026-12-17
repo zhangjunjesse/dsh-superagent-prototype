@@ -1,5 +1,5 @@
 /** Durable machine ingress. It never creates a human UserTurn or writes a Ticket directly. */
-import { Engine, key, latestAssignment, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
+import { Engine, key, latestAssignment, waitsForPerson, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import { z } from 'zod'
 import { family, record } from '../kv.ts'
@@ -209,18 +209,28 @@ export class InboundDelegations {
       ? this.engine.commandReceipt(command.trigger.id)?.consumption?.outcome ?? 'pending'
       : row.phase === 'stopped' ? (command.request.operation === 'stop' ? 'applied' : 'ignored') : row.phase === 'failed' ? 'unavailable' : 'pending'
     const rejected = receipts[row.request.commandId] && !['pending', 'applied'].includes(receipts[row.request.commandId]!)
+    const unanswered = ticket?.attention && !ticket.attention.answeredBy ? ticket.attention : undefined
+    const hasUndeliveredControl = !!ticket && ticket.undelivered.some(id => {
+      const item = ticket.inputs.find(input => input.id === id)
+      return item?.kind === 'trigger' && (item.human || item.delegated) && !item.context
+    })
+    const stalledReport = ticket && report && (report.state === 'blocked' || report.state === 'failed')
+      && waitsForPerson(ticket) && !hasUndeliveredControl ? report : undefined
     const status = row.phase === 'stopped' || ticket?.ended?.outcome === 'stopped' ? 'stopped'
       : ticket?.ended?.outcome === 'completed' ? 'completed'
-      : row.phase === 'failed' || rejected || report?.state === 'failed' ? 'failed'
-      : report?.state === 'blocked' || ticket?.attention ? 'blocked' : ticket ? 'running' : 'pending'
+      : row.phase === 'failed' || rejected || stalledReport?.state === 'failed' ? 'failed'
+      : stalledReport?.state === 'blocked' || unanswered ? 'blocked' : ticket ? 'running' : 'pending'
+    const summary = status === 'running' && report && (report.state === 'blocked' || report.state === 'failed')
+      ? row.error
+      : report?.summary ?? row.error
     const researchVerification = status === 'completed' && row.request.taskContext?.researchSource && assignment
       ? this.store.get(researchReceipts(assignment.id)) : undefined
     return { ...(researchVerification ? { researchVerification } : {}), delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
       parentAssignmentId: row.request.parentAssignmentId, childInstanceId: this.config.instanceId, status, receipts,
       ...(ticket ? { ticketId: ticket.id, assignmentId: assignment?.id } : {}),
       ...(ticket && assignment && row.request.taskContext ? { lineage: [this.link(row, ticket, assignment)] } : {}),
-      ...(report?.summary || row.error ? { summary: report?.summary ?? row.error } : {}),
-      ...(ticket?.attention && !ticket.attention.answeredBy ? { question: { id: ticket.attention.id, text: ticket.attention.question } } : {}) }
+      ...(summary ? { summary } : {}),
+      ...(unanswered ? { question: { id: unanswered.id, text: unanswered.question } } : {}) }
   }
   async receive(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
     const request = DelegationRequestSchema.parse(envelope.request), source = envelope.sourceInstanceId

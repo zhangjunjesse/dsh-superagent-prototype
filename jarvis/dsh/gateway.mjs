@@ -5,7 +5,7 @@ import { OrganizationGateway } from './organization-gateway.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
-import { extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from '../projects-matters.mjs';
+import { detectExplicitInvolvementIntent, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from '../projects-matters.mjs';
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
@@ -402,6 +402,86 @@ export class JarvisGateway {
     try { result = await service.query(args); } catch { this.runtime.assertLease(lease); return { status: 'needs_clarification', reason: '查询参数不正确。' }; }
     this.runtime.assertLease(lease); return result;
   }
+  extractUserContext(persisted, workRefOverride) {
+    const rawText = typeof persisted?.user === 'string' ? persisted.user : '';
+    if (rawText.includes(observationPrefix) || /\[RSI-(?:AUTO-REPAIR|DRAFT|SOURCE|VERIFY)\//.test(rawText)) return undefined;
+    const tags = Array.isArray(persisted?.contextTags)
+      ? persisted.contextTags
+        .filter(tag => tag && typeof tag.name === 'string' && tag.name.trim() && typeof tag.contextText === 'string' && tag.contextText.trim())
+        .slice(0, 10)
+        .map(tag => ({
+          ...(typeof tag.id === 'string' && tag.id.trim() ? { id: tag.id.trim().slice(0, 120) } : {}),
+          name: tag.name.trim().slice(0, 120),
+          ...(typeof tag.categoryName === 'string' && tag.categoryName.trim() ? { categoryName: tag.categoryName.trim().slice(0, 120) } : {}),
+          ...(typeof tag.kind === 'string' && tag.kind.trim() ? { kind: tag.kind.trim().slice(0, 40) } : {}),
+          contextText: tag.contextText.trim().slice(0, 4000),
+        }))
+      : [];
+    const tagIds = Array.isArray(persisted?.contextTagIds) ? persisted.contextTagIds : [];
+    const matterTagId = tagIds.find(id => typeof id === 'string' && id.startsWith('matter:'));
+    const explicitMatterId = matterTagId ? matterTagId.slice('matter:'.length) : undefined;
+    const targetWorkRef = workRefOverride || persisted?.selectedWorkRef;
+    let matchedMatter;
+    try {
+      const pm = this.runtime.store.setting('projects-matters')?.value;
+      const matters = Array.isArray(pm?.matters) ? pm.matters : [];
+      if (explicitMatterId) matchedMatter = matters.find(item => item?.id === explicitMatterId);
+      if (!matchedMatter && targetWorkRef) {
+        matchedMatter = matters.find(item => item && !['done', 'cancelled'].includes(item.status)
+          && (item.activeWorkRef === targetWorkRef || (Array.isArray(item.workRefs) && item.workRefs.includes(targetWorkRef))));
+      }
+    } catch {}
+    const turnIntent = detectExplicitInvolvementIntent(rawText);
+    const effectiveInvolvement = turnIntent ?? matchedMatter?.involvement;
+    const involvement = effectiveInvolvement === 'auto' ? 'auto' : undefined;
+    const targetMilestone = typeof matchedMatter?.targetMilestone === 'string' && matchedMatter.targetMilestone.trim()
+      ? matchedMatter.targetMilestone.trim().slice(0, 80)
+      : undefined;
+    if (!tags.length && !involvement && !targetMilestone) return undefined;
+    return {
+      ...(tags.length ? { tags } : {}),
+      ...(involvement ? { involvement } : {}),
+      ...(targetMilestone ? { targetMilestone } : {}),
+    };
+  }
+  enrichOriginForWork(origin, workRef) {
+    if (!origin || !workRef) return origin;
+    const persisted = this.runtime.store.turn(origin.userMessageId);
+    if (!persisted) return origin;
+    const userContext = this.extractUserContext(persisted, workRef);
+    return userContext ? { ...origin, userContext } : origin;
+  }
+  async propagateMatterAutonomy(matter, workRef, revision) {
+    if (!matter || matter.involvement !== 'auto' || ['done', 'cancelled'].includes(matter.status) || !workRef || !this.runtime.allowed('jarvis_work_submit')) return;
+    const service = this.service();
+    const binding = this.runtime.store.sessionBinding();
+    if (!service?.query || !service?.submit || binding?.status !== 'ready') return;
+    const current = await service.query({ operation: 'get', workRef });
+    const isLiveStatus = current?.status && typeof current.status === 'object'
+      ? ['working', 'idle', 'person'].includes(current.status.stage)
+      : typeof current?.status === 'string' && ['working', 'running'].includes(current.status);
+    if (!current || !isLiveStatus || !current.canSubmit || !current.targetToken || current.question) return;
+    const noteText = '用户已将该事项切换为「托管少打扰」模式：在既定范围与交付终点内，代码可查证的缺陷修复方向、常规实现细节与通用交互取舍由承办团队按推荐方案自主决策推进并留痕说明，无需阻塞等待用户拍板（安全护栏保持锁定）。';
+    await service.submit(
+      { operation: 'append', targetToken: current.targetToken, request: { quote: noteText, summary: noteText } },
+      {
+        conversationId: matter.conversationId || binding.conversationId,
+        userMessageId: `matter-auto:${matter.id}:${revision}:${workRef}`,
+        text: noteText,
+        at: new Date().toISOString(),
+        source: 'user',
+        ...(Number.isInteger(binding.generation) ? { generation: binding.generation } : {}),
+        ...(binding.dshSessionId ? { sessionId: binding.dshSessionId } : {}),
+        selectedWorkRef: workRef,
+        userContext: {
+          involvement: 'auto',
+          ...(typeof matter.targetMilestone === 'string' && matter.targetMilestone.trim()
+            ? { targetMilestone: matter.targetMilestone.trim().slice(0, 80) }
+            : {}),
+        },
+      },
+    );
+  }
   origin(agent) {
     const { active, store } = this.runtime;
     try { this.runtime.assertLease(active?.lease); } catch { return undefined; }
@@ -410,10 +490,12 @@ export class JarvisGateway {
     if (!persisted || !currentInputSource(agent, active.turn.requestId).user || binding.status !== 'ready' || persisted.source !== 'user' || persisted.requestId !== active.turn.requestId ||
       persisted.dshSessionId !== agent.id || agent.id !== binding.dshSessionId || persisted.conversationId !== binding.conversationId ||
       persisted.generation !== binding.generation) return undefined;
+    const userContext = this.extractUserContext(persisted);
     return { conversationId: persisted.conversationId, userMessageId: persisted.id, text: persisted.user, at: persisted.createdAt,
       generation: persisted.generation, sessionId: persisted.dshSessionId,
       source: 'user', ...(persisted.selectedWorkRef ? { selectedWorkRef: persisted.selectedWorkRef } : {}),
-      ...(persisted.selectedQuestionId ? { selectedQuestionId: persisted.selectedQuestionId } : {}) };
+      ...(persisted.selectedQuestionId ? { selectedQuestionId: persisted.selectedQuestionId } : {}),
+      ...(userContext ? { userContext } : {}) };
   }
   replyContexts() { return pendingReplyContexts(this.runtime.store.turns(), this.runtime.store.sessionBinding()); }
   replyContextView() { const contexts = this.replyContexts(); return contexts.length === 1 ? contexts[0] : null; }
@@ -443,8 +525,8 @@ export class JarvisGateway {
         return { result: { status: 'conflict', reason: '这条用户回复已经固定原问题和操作，重试不能改目标或问题。' } };
       // Reconcile the same durable command using its original tokens. A committed duplicate is a read; an uncommitted stale
       // question is still refused by the unchanged Core/Gateway check. Never rebind this human input to a newer question.
-      return { origin: { ...origin, selectedWorkRef: context.workRef,
-        ...(args.operation === 'answer' ? { selectedQuestionId: context.questionId } : {}) }, replyContextId: context.id };
+      return { origin: this.enrichOriginForWork({ ...origin, selectedWorkRef: context.workRef,
+        ...(args.operation === 'answer' ? { selectedQuestionId: context.questionId } : {}) }, context.workRef), replyContextId: context.id };
     }
     const source = this.replyContexts().find(row => row.id === context.id);
     if (!source || JSON.stringify(source) !== JSON.stringify(context)) return { result: { status: 'conflict', reason: '原问题的回复关联已改变，请查看当前问题。' } };
@@ -462,8 +544,8 @@ export class JarvisGateway {
       return { result: { status: 'conflict', reason: '这条回复对应的是另一项已展示的问题；前台问题没有后台问题身份时请按原单追加，不得借用后来问题的身份。' } };
     const otherReferences = [...origin.text.matchAll(/JW-[a-zA-Z0-9-]+/g)].map(match => match[0]).filter(ref => ref !== context.workRef);
     if (otherReferences.length) return { origin };
-    return { origin: { ...origin, selectedWorkRef: context.workRef,
-      ...(args.operation === 'answer' ? { selectedQuestionId: context.questionId } : {}) }, replyContextId: context.id };
+    return { origin: this.enrichOriginForWork({ ...origin, selectedWorkRef: context.workRef,
+      ...(args.operation === 'answer' ? { selectedQuestionId: context.questionId } : {}) }, context.workRef), replyContextId: context.id };
   }
   async submit(agent, args, lease = this.runtime.active?.lease ?? this.runtime.captureLease()) {
     this.runtime.assertLease(lease);

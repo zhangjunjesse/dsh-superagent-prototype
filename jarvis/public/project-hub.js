@@ -1,0 +1,3015 @@
+(() => {
+  'use strict';
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const MILESTONES = ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产'];
+  const MAX_BATCH_DISPATCH = 8;
+  const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
+  const UI_STORAGE_KEY = 'jarvis.projectHub.ui';
+  const STATUS_LABELS = Object.freeze({
+    attention: '待我处理',
+    active: '推进中',
+    blocked: '卡点与待定',
+    plan: '计划与需求',
+    idea: '备忘与想法',
+    paused: '已搁置',
+    done: '已完成',
+    cancelled: '已取消',
+  });
+
+  const pageEl = document.getElementById('projects-page');
+  const rootEl = document.getElementById('ph-root');
+  if (!pageEl || !rootEl) return;
+
+  const pmBridge = () => window.jarvisProjectsMatters;
+  const client = () => window.jarvis || (typeof jarvis === 'undefined' ? null : jarvis);
+
+  function el(tag, className, textValue) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (textValue !== undefined && textValue !== null) node.textContent = String(textValue);
+    return node;
+  }
+
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    }
+    return node;
+  }
+
+  function svgIcon(kind, size = 14) {
+    const svg = svgEl('svg', {
+      width: size,
+      height: size,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': '1.9',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'aria-hidden': 'true',
+    });
+    if (kind === 'plus') {
+      svg.append(svgEl('line', { x1: 12, y1: 5, x2: 12, y2: 19 }), svgEl('line', { x1: 5, y1: 12, x2: 19, y2: 12 }));
+    } else if (kind === 'bolt') {
+      svg.append(svgEl('polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' }));
+    } else {
+      svg.append(svgEl('polyline', { points: '9 18 15 12 9 6' }));
+    }
+    return svg;
+  }
+
+  function loadUiPrefs() {
+    try {
+      const raw = localStorage.getItem(UI_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            activeSubTab: parsed.activeSubTab === 'overview' ? 'overview' : 'projects',
+            activeProjectId: typeof parsed.activeProjectId === 'string' ? parsed.activeProjectId : '',
+            expandedGroups: parsed.expandedGroups && typeof parsed.expandedGroups === 'object' ? parsed.expandedGroups : {},
+          };
+        }
+      }
+    } catch { /* Ignore unavailable localStorage */ }
+    return { activeSubTab: 'projects', activeProjectId: '', expandedGroups: {} };
+  }
+
+  const savedPrefs = loadUiPrefs();
+  function saveUiPrefs() {
+    try {
+      localStorage.setItem(UI_STORAGE_KEY, JSON.stringify({
+        activeSubTab: uiState.activeSubTab,
+        activeProjectId: uiState.activeProjectId,
+        expandedGroups: uiState.expandedGroups,
+      }));
+    } catch { /* Ignore unavailable localStorage */ }
+  }
+
+  const uiState = {
+    active: false,
+    activeSubTab: savedPrefs.activeSubTab,
+    activeProjectId: savedPrefs.activeProjectId,
+    innerTab: 'work',
+    inlineCaptureOpen: false,
+    inlineDraft: { title: '', status: 'plan', group: '' },
+    inboxDraft: { title: '', nextAction: '' },
+    projLogDraft: '',
+    selectedIds: [],
+    inboxTargets: {},
+    expandedGroups: savedPrefs.expandedGroups,
+    drawerItemId: null,
+    drawerDraft: null,
+    captureModal: null,
+    projectModal: null,
+    unsavedModal: null,
+    trashModalOpen: false,
+    pendingRouteItemId: null,
+    auditCache: new Map(),
+    deferredRender: false,
+    submitting: false,
+  };
+
+  function makeClientId(prefix) {
+    return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  }
+
+  function safeDecode(value) {
+    try { return decodeURIComponent(value); } catch { return value; }
+  }
+
+  function formatClock(iso) {
+    if (!iso) return '';
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso);
+    const now = new Date();
+    const sameDay = date.getFullYear() === now.getFullYear() && date.getMonth() === now.getMonth() && date.getDate() === now.getDate();
+    const hh = String(date.getHours()).padStart(2, '0');
+    const mm = String(date.getMinutes()).padStart(2, '0');
+    if (sameDay) return `今天 ${hh}:${mm}`;
+    return `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  }
+
+  // Scaffold persistent layers inside #projects-page so background refreshes don't clobber modals/drawers
+  const subtabHost = el('div', 'ph-subtab-bar');
+  const mainBodyHost = el('div', 'ph-main-body');
+  rootEl.replaceChildren(subtabHost, mainBodyHost);
+
+  const batchBarEl = el('div', 'ph-batch-bar');
+  batchBarEl.id = 'ph-batch-bar';
+  batchBarEl.hidden = true;
+  pageEl.append(batchBarEl);
+
+  const drawerBackdropEl = el('div', 'ph-drawer-backdrop');
+  drawerBackdropEl.id = 'ph-detail-backdrop';
+  drawerBackdropEl.hidden = true;
+  drawerBackdropEl.addEventListener('click', ev => {
+    if (ev.target === drawerBackdropEl) closeDrawer();
+  });
+  pageEl.append(drawerBackdropEl);
+
+  const captureBackdropEl = el('div', 'ph-modal-backdrop');
+  captureBackdropEl.id = 'ph-capture-backdrop';
+  captureBackdropEl.hidden = true;
+  captureBackdropEl.addEventListener('click', ev => {
+    if (ev.target === captureBackdropEl) {
+      uiState.captureModal = null;
+      renderCaptureModal();
+    }
+  });
+  pageEl.append(captureBackdropEl);
+
+  const projectBackdropEl = el('div', 'ph-modal-backdrop');
+  projectBackdropEl.id = 'ph-project-backdrop';
+  projectBackdropEl.hidden = true;
+  projectBackdropEl.addEventListener('click', ev => {
+    if (ev.target === projectBackdropEl) {
+      uiState.projectModal = null;
+      renderProjectModal();
+    }
+  });
+  pageEl.append(projectBackdropEl);
+
+  const unsavedBackdropEl = el('div', 'ph-modal-backdrop');
+  unsavedBackdropEl.id = 'ph-unsaved-backdrop';
+  unsavedBackdropEl.hidden = true;
+  unsavedBackdropEl.addEventListener('click', ev => {
+    if (ev.target === unsavedBackdropEl) {
+      uiState.unsavedModal = null;
+      renderUnsavedModal();
+    }
+  });
+  pageEl.append(unsavedBackdropEl);
+
+  const trashBackdropEl = el('div', 'ph-modal-backdrop');
+  trashBackdropEl.id = 'ph-trash-backdrop';
+  trashBackdropEl.hidden = true;
+  trashBackdropEl.addEventListener('click', ev => {
+    if (ev.target === trashBackdropEl) {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    }
+  });
+  pageEl.append(trashBackdropEl);
+
+  const toastHostEl = el('div', 'ph-toast-host');
+  toastHostEl.id = 'ph-toast-host';
+  toastHostEl.setAttribute('aria-live', 'polite');
+  pageEl.append(toastHostEl);
+  let toastTimer = null;
+
+  function showToast(msg) {
+    if (!msg) return;
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active) {
+      pmBridge()?.showToast?.(msg);
+      return;
+    }
+    clearTimeout(toastTimer);
+    const toast = el('div', 'ph-toast', msg);
+    toastHostEl.replaceChildren(toast);
+    toastTimer = setTimeout(() => {
+      if (toastHostEl.isConnected && toastHostEl.contains(toast)) toast.remove();
+    }, 2800);
+  }
+
+  function snapshot() {
+    const pm = pmBridge();
+    if (!pm?.getState) {
+      return { loaded: false, loading: false, error: '', revision: null, projects: [], matters: [], trash: [], organizations: [] };
+    }
+    return pm.getState();
+  }
+
+  function getProject(projectId, stateSnap = snapshot()) {
+    return stateSnap.projects.find(p => p.id === projectId) || null;
+  }
+
+  function getMatter(matterId, stateSnap = snapshot()) {
+    return stateSnap.matters.find(m => m.id === matterId) || null;
+  }
+
+  function isBusy() {
+    return uiState.submitting || Boolean(pmBridge()?.isSaving?.());
+  }
+
+  function getUnmetDeps(matter, stateSnap = snapshot()) {
+    if (!matter || !Array.isArray(matter.depIds) || !matter.depIds.length) return [];
+    return matter.depIds
+      .map(id => getMatter(id, stateSnap))
+      .filter(dep => dep && dep.status !== 'done');
+  }
+
+  function getProjectStats(project, stateSnap = snapshot()) {
+    const list = stateSnap.matters.filter(m => m.projectId === project.id);
+    const decisions = list.filter(m => m.status === 'attention');
+    const active = list.filter(m => m.status === 'active');
+    const blocked = list.filter(m => m.status === 'blocked');
+    const paused = list.filter(m => m.status === 'paused');
+    const plan = list.filter(m => m.status === 'plan');
+    const idea = list.filter(m => m.status === 'idea');
+    const done = list.filter(m => m.status === 'done' || m.status === 'cancelled');
+    const upstreamBlocked = (project.upstreamDeps || [])
+      .map(id => getMatter(id, stateSnap))
+      .filter(dep => dep && dep.status !== 'done');
+    return {
+      totalOpen: decisions.length + active.length + blocked.length + paused.length + plan.length + idea.length,
+      decisions,
+      active,
+      blocked,
+      paused,
+      plan,
+      idea,
+      done,
+      upstreamBlocked,
+    };
+  }
+
+  function countGlobalAttention(stateSnap = snapshot()) {
+    const matterAttn = stateSnap.matters.filter(m => m.status === 'attention' || m.status === 'blocked').length;
+    const upstreamProjects = stateSnap.projects.filter(p => (
+      Array.isArray(p.upstreamDeps)
+      && p.upstreamDeps.some(depId => {
+        const dep = getMatter(depId, stateSnap);
+        return dep && dep.status !== 'done';
+      })
+    )).length;
+    return matterAttn + upstreamProjects;
+  }
+
+  function getPlanBuckets(project, stats) {
+    const groups = Array.isArray(project.groups) ? project.groups : [];
+    const buckets = [];
+    const consumedIds = new Set();
+
+    for (const grp of groups) {
+      const itemsInGrp = stats.plan.filter(m => m.group === grp);
+      if (itemsInGrp.length > 0) {
+        itemsInGrp.forEach(m => consumedIds.add(m.id));
+        buckets.push({ key: grp, name: grp, kind: 'plan', items: itemsInGrp });
+      }
+    }
+
+    const remaining = stats.plan.filter(m => !consumedIds.has(m.id));
+    if (remaining.length > 0) {
+      const byExtra = new Map();
+      for (const m of remaining) {
+        const k = m.group || '常规计划';
+        if (!byExtra.has(k)) byExtra.set(k, []);
+        byExtra.get(k).push(m);
+      }
+      for (const [k, arr] of byExtra.entries()) {
+        buckets.push({ key: k, name: k, kind: 'plan', items: arr });
+      }
+    }
+
+    if (stats.idea.length > 0) {
+      buckets.push({ key: '__ideas__', name: '备忘与想法', kind: 'idea', items: stats.idea });
+    }
+    return buckets;
+  }
+
+  function isGroupExpanded(project, groupKey, defaultExpandAll) {
+    const mapKey = `${project.id}::${groupKey}`;
+    if (typeof uiState.expandedGroups[mapKey] === 'boolean') return uiState.expandedGroups[mapKey];
+    return defaultExpandAll;
+  }
+
+  function setGroupExpanded(projectId, groupKey, expanded) {
+    uiState.expandedGroups[`${projectId}::${groupKey}`] = Boolean(expanded);
+    saveUiPrefs();
+  }
+
+  function ensureValidActiveProject(stateSnap = snapshot()) {
+    if (uiState.activeProjectId === '__inbox__') return;
+    if (getProject(uiState.activeProjectId, stateSnap)) return;
+    if (stateSnap.projects.length > 0) {
+      uiState.activeProjectId = stateSnap.projects[0].id;
+    } else {
+      uiState.activeProjectId = '';
+    }
+  }
+
+  function orgLabel(orgId, stateSnap = snapshot()) {
+    if (!orgId) return '自动路由';
+    const found = stateSnap.organizations.find(o => o.id === orgId);
+    return found ? found.name : orgId;
+  }
+
+  async function runMutation(endpoint, payload, successToast) {
+    const pm = pmBridge();
+    if (!pm?.sendMutation || isBusy()) return { ok: false };
+    uiState.submitting = true;
+    renderMain();
+    try {
+      const res = await pm.sendMutation(endpoint, payload);
+      if (res.ok && successToast) showToast(successToast);
+      return res;
+    } finally {
+      uiState.submitting = false;
+      renderMain();
+    }
+  }
+
+  async function dispatchItemsToJarvis(rawItems, project) {
+    const pm = pmBridge();
+    const cl = client();
+    const list = Array.isArray(rawItems) ? rawItems : [];
+    const items = list.slice(0, MAX_BATCH_DISPATCH);
+    if (!pm || !project || project.mode === 'external' || !items.length) {
+      showToast('请先归入支持 SuperJarvis 执行的项目后再下发');
+      return;
+    }
+    if (list.length > MAX_BATCH_DISPATCH) {
+      showToast(`单次下发上限为 ${MAX_BATCH_DISPATCH} 项，本次仅下发前 ${MAX_BATCH_DISPATCH} 项`);
+    }
+
+    const text = items.length === 1
+      ? [
+        `请承接项目「${project.name}」的以下事项并推进执行：`,
+        `标题：${items[0].title}`,
+        items[0].group ? `所属模块：${items[0].group}` : '',
+        items[0].nextAction ? `下一步要求：${items[0].nextAction}` : '',
+        items[0].scope ? `目标与边界：${items[0].scope}` : '',
+        items[0].acceptanceCriteria ? `验收标准：${items[0].acceptanceCriteria}` : '',
+        items[0].note ? `特别注意：${items[0].note}` : '',
+      ].filter(Boolean).join('\n')
+      : [
+        `请承接项目「${project.name}」的以下 ${items.length} 项需求并评估推进：`,
+        ...items.map((it, idx) => `${idx + 1}. ${it.title}${it.nextAction ? `（要求：${it.nextAction}）` : ''}${it.note ? `［注意：${it.note}］` : ''}`),
+      ].join('\n');
+
+    const extraTagIds = [`proj:${project.id}`];
+    if (project.defaultOrgId && cl?.contextTags?.resolveSnapshotForIds?.([`org:${project.defaultOrgId}`])?.length) {
+      extraTagIds.push(`org:${project.defaultOrgId}`);
+    }
+
+    if (!cl?.canSubmitFromMatter?.()) {
+      uiState.selectedIds = [];
+      closeDrawer();
+      location.hash = '';
+      if (items.length === 1) {
+        pm.openInMainChatWithTag?.(items[0], text);
+      } else {
+        cl?.contextTags?.setBatchMatterContext?.(items, project);
+        const inp = document.getElementById('input');
+        if (inp) {
+          const prevVal = inp.value.trim();
+          inp.value = prevVal ? `${prevVal}\n\n${text}` : text;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+      setTimeout(() => document.getElementById('input')?.focus(), 0);
+      pm.showToast?.('工作台当前忙碌或未配置/未启动，已将需求带入工作台输入框');
+      return;
+    }
+
+    const prevItems = items.map(it => ({
+      id: it.id,
+      status: it.status,
+      workRefCount: Array.isArray(it.workRefs) ? it.workRefs.length : 0,
+    }));
+    const res = await runMutation('/api/projects-matters/matters', {
+      action: 'batch_dispatch',
+      ids: items.map(it => it.id),
+    });
+    if (!res.ok) return;
+
+    uiState.selectedIds = uiState.selectedIds.filter(id => !items.some(it => it.id === id));
+    if (uiState.drawerItemId && items.some(it => it.id === uiState.drawerItemId)) {
+      uiState.drawerDraft = null;
+    }
+
+    const submitTagIds = [...extraTagIds];
+    for (const it of items) {
+      if (submitTagIds.length >= 10) break;
+      const tid = `matter:${it.id}`;
+      if (!submitTagIds.includes(tid)) submitTagIds.push(tid);
+    }
+
+    let rolledBack = false;
+    const rollbackItems = async reason => {
+      if (rolledBack) return;
+      rolledBack = true;
+      if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+      let restoredAny = false;
+      for (const prev of prevItems) {
+        const current = getMatter(prev.id);
+        const curWorkCount = Array.isArray(current?.workRefs) ? current.workRefs.length : 0;
+        if (!current || current.status !== 'active' || curWorkCount > prev.workRefCount) continue;
+        let r = await pm.sendMutation('/api/projects-matters/matters', {
+          action: 'update',
+          id: prev.id,
+          status: prev.status,
+        });
+        if (!r?.ok && r?.conflict) {
+          const refreshed = getMatter(prev.id);
+          const refreshedCount = Array.isArray(refreshed?.workRefs) ? refreshed.workRefs.length : 0;
+          if (refreshed && refreshed.status === 'active' && refreshedCount <= prev.workRefCount) {
+            r = await pm.sendMutation('/api/projects-matters/matters', {
+              action: 'update',
+              id: prev.id,
+              status: prev.status,
+            });
+          }
+        }
+        if (r?.ok) restoredAny = true;
+      }
+      if (restoredAny) {
+        showToast(`工作台未受理下发（${reason || '对话未启动'}），已恢复事项原状态`);
+        renderMain();
+        if (uiState.drawerItemId) renderDrawer();
+      }
+    };
+
+    const chatRes = await cl.submitFromMatter({
+      ...(items.length === 1 ? { matterId: items[0].id } : {}),
+      contextTagIds: submitTagIds,
+      text,
+    });
+
+    const admission = chatRes?.admitted
+      ? await chatRes.admitted
+      : { ok: chatRes?.submitted !== false, error: '工作台当前忙碌' };
+    if (!admission?.ok) {
+      await rollbackItems(admission?.error || '对话未启动');
+      return;
+    }
+
+    showToast(`已下发 ${items.length} 项到工作台，集团贾维斯正在派工推进`);
+    if (uiState.drawerItemId) renderDrawer();
+    chatRes?.settled?.then?.(outcome => {
+      if (outcome && outcome.ok === false && !outcome.hasWork) {
+        rollbackItems(outcome.error || '对话执行失败');
+      }
+    })?.catch?.(() => {});
+  }
+
+  /* ======================== RENDER SUBTAB HEADER ======================== */
+  function renderSubtabHeader(stateSnap) {
+    const attnCount = countGlobalAttention(stateSnap);
+    const inner = el('div', 'ph-subtab-inner');
+    const list = el('div', 'ph-subtab-list');
+    list.setAttribute('role', 'tablist');
+    list.setAttribute('aria-label', '项目管理子视图');
+
+    const projTab = el('button', 'ph-subtab-btn', '项目视图');
+    projTab.type = 'button';
+    projTab.id = 'ph-subtab-projects';
+    projTab.setAttribute('role', 'tab');
+    projTab.setAttribute('aria-selected', String(uiState.activeSubTab === 'projects'));
+    projTab.addEventListener('click', () => {
+      uiState.activeSubTab = 'projects';
+      saveUiPrefs();
+      renderMain();
+    });
+
+    const ovTab = el('button', 'ph-subtab-btn');
+    ovTab.type = 'button';
+    ovTab.id = 'ph-subtab-overview';
+    ovTab.setAttribute('role', 'tab');
+    ovTab.setAttribute('aria-selected', String(uiState.activeSubTab === 'overview'));
+    ovTab.append(el('span', '', '总览视图'));
+    if (attnCount > 0) {
+      const badge = el('span', 'nav-badge', String(attnCount));
+      badge.id = 'ph-overview-badge';
+      ovTab.append(badge);
+    }
+    ovTab.addEventListener('click', () => {
+      uiState.activeSubTab = 'overview';
+      uiState.selectedIds = [];
+      saveUiPrefs();
+      renderMain();
+    });
+
+    list.append(projTab, ovTab);
+
+    const acts = el('div', 'ph-subtab-actions');
+    const capBtn = el('button', 'ph-btn ph-btn-xs ph-btn-primary');
+    capBtn.type = 'button';
+    capBtn.id = 'ph-global-capture';
+    capBtn.append(el('span', '', '+ 随手记'), el('span', 'ph-kbd-hint', '⌘K'));
+    capBtn.addEventListener('click', () => openCaptureModal());
+
+    const newProjBtn = el('button', 'ph-btn ph-btn-xs', '+ 新建项目');
+    newProjBtn.type = 'button';
+    newProjBtn.id = 'ph-new-project-btn';
+    newProjBtn.addEventListener('click', () => openProjectModal(null));
+
+    const trashLen = Array.isArray(stateSnap.trash) ? stateSnap.trash.length : 0;
+    const trashBtn = el('button', 'ph-btn ph-btn-xs', trashLen > 0 ? `回收站 · ${trashLen}` : '回收站');
+    trashBtn.type = 'button';
+    trashBtn.id = 'ph-trash-btn';
+    trashBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = true;
+      renderTrashModal();
+    });
+
+    acts.append(capBtn, newProjBtn, trashBtn);
+    inner.append(list, acts);
+    subtabHost.replaceChildren(inner);
+  }
+
+  /* ======================== RENDER PROJECT VIEW ======================== */
+  function buildProjectTabsBar(stateSnap) {
+    const wrap = el('div', 'ph-project-tabs-wrap');
+    const inner = el('div', 'ph-project-tabs-inner');
+    inner.id = 'ph-project-tabs';
+    inner.setAttribute('role', 'tablist');
+    inner.setAttribute('aria-label', '项目标签');
+
+    for (const proj of stateSnap.projects) {
+      const stats = getProjectStats(proj, stateSnap);
+      const isSelected = uiState.activeProjectId === proj.id;
+      const hasWarn = stats.decisions.length > 0 || stats.blocked.length > 0 || stats.upstreamBlocked.length > 0;
+      const dotClass = proj.mode !== 'external'
+        ? 'ph-dot-blue'
+        : (hasWarn ? 'ph-dot-amber' : 'ph-dot-muted');
+
+      const btn = el('button', 'ph-proj-tab');
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-ph-project-tab', proj.id);
+      btn.setAttribute('aria-selected', String(isSelected));
+      const dot = el('span', `ph-dot ${dotClass}`);
+      dot.setAttribute('aria-hidden', 'true');
+      btn.append(dot, el('span', '', proj.name));
+      if (hasWarn && proj.mode !== 'external') {
+        const warn = el('span', 'ph-proj-tab-warn');
+        warn.title = '有待处理事项';
+        btn.append(warn);
+      }
+      btn.append(el('span', 'ph-proj-tab-count', String(stats.totalOpen)));
+      btn.addEventListener('click', () => {
+        uiState.activeProjectId = proj.id;
+        uiState.innerTab = 'work';
+        uiState.inlineCaptureOpen = false;
+        uiState.selectedIds = [];
+        uiState.projLogDraft = '';
+        saveUiPrefs();
+        renderMain();
+      });
+      inner.append(btn);
+    }
+
+    const inboxCount = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+    const inboxSelected = uiState.activeProjectId === '__inbox__';
+    const inboxBtn = el('button', 'ph-proj-tab');
+    inboxBtn.type = 'button';
+    inboxBtn.setAttribute('role', 'tab');
+    inboxBtn.setAttribute('data-ph-project-tab', '__inbox__');
+    inboxBtn.setAttribute('aria-selected', String(inboxSelected));
+    const inboxDot = el('span', 'ph-dot ph-dot-muted');
+    inboxDot.setAttribute('aria-hidden', 'true');
+    inboxBtn.append(inboxDot, el('span', '', '待归类'), el('span', 'ph-proj-tab-count', String(inboxCount)));
+    inboxBtn.addEventListener('click', () => {
+      uiState.activeProjectId = '__inbox__';
+      uiState.inlineCaptureOpen = false;
+      uiState.selectedIds = [];
+      saveUiPrefs();
+      renderMain();
+    });
+    inner.append(inboxBtn);
+
+    wrap.append(inner);
+    return wrap;
+  }
+
+  function buildFocusRow(item, project, stateSnap) {
+    const isSj = Boolean(project && project.mode !== 'external');
+    const unmet = getUnmetDeps(item, stateSnap);
+    const isDecision = item.status === 'attention';
+    const isBlocked = item.status === 'blocked';
+    const isPaused = item.status === 'paused';
+
+    const row = el('div', `ph-focus-row${isDecision ? ' is-decision' : ''}`);
+    row.setAttribute('data-ph-item-id', item.id);
+    row.addEventListener('click', () => openDrawer(item.id));
+
+    const dotClass = (isDecision || isBlocked)
+      ? 'ph-dot-amber'
+      : isPaused
+        ? 'ph-dot-muted'
+        : (isSj ? 'ph-dot-blue' : 'ph-dot-green');
+    const dot = el('span', `ph-dot ${dotClass}`);
+    dot.setAttribute('aria-hidden', 'true');
+
+    const title = el('span', 'ph-focus-title', item.title);
+    const meta = el('div', 'ph-focus-meta');
+
+    if (Array.isArray(item.workRefs) && item.workRefs.length > 0) {
+      meta.append(el('span', 'ph-item-ticket', item.workRefs[0]));
+    }
+
+    let pillClass = isSj ? 'ph-pill-blue' : 'ph-pill-green';
+    let pillText = '进行中';
+    if (isDecision) {
+      pillClass = 'ph-pill-amber';
+      pillText = item.actionType === 'accept' ? '待验收' : (item.actionType === 'clarify' ? '待澄清' : '等你拍板');
+    } else if (isBlocked) {
+      pillClass = 'ph-pill-amber';
+      pillText = '审核卡点';
+    } else if (isPaused) {
+      pillClass = 'ph-pill-neutral';
+      pillText = '已搁置';
+    } else if (unmet.length > 0) {
+      pillClass = 'ph-pill-neutral';
+      pillText = '等待前置';
+    }
+    meta.append(el('span', `ph-pill ${pillClass}`, pillText));
+
+    if (isDecision) {
+      const btn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', item.actionType === 'accept' ? '验收 ›' : '拍板 ›');
+      btn.type = 'button';
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        openDrawer(item.id);
+      });
+      meta.append(btn);
+    } else if (isPaused) {
+      const btn = el('button', 'ph-btn ph-btn-xs ph-hover-act', '恢复推进');
+      btn.type = 'button';
+      btn.disabled = isBusy();
+      btn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        await runMutation('/api/projects-matters/matters', { action: 'resume', id: item.id }, '已恢复推进');
+      });
+      meta.append(btn, el('span', 'ph-chevron-hint', '›'));
+    } else {
+      const doneBtn = el('button', `ph-btn ph-btn-xs ph-btn-soft-green${isBlocked ? '' : ' ph-hover-act'}`, '完成 ✓');
+      doneBtn.type = 'button';
+      doneBtn.disabled = isBusy() || unmet.length > 0;
+      if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
+      doneBtn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+      });
+      meta.append(doneBtn, el('span', 'ph-chevron-hint', '›'));
+    }
+
+    row.append(dot, title, meta);
+    return row;
+  }
+
+  function buildPlanRow(item, project, stateSnap) {
+    const isSj = Boolean(project && project.mode !== 'external');
+    const isPlan = item.status === 'plan';
+    const isChecked = isSj && isPlan && uiState.selectedIds.includes(item.id);
+    const unmet = getUnmetDeps(item, stateSnap);
+
+    const row = el('div', `ph-plan-row${isChecked ? ' is-selected' : ''}`);
+    row.setAttribute('data-ph-item-id', item.id);
+    row.addEventListener('click', () => openDrawer(item.id));
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'ph-row-check';
+    cb.checked = isChecked;
+    if (isSj && isPlan) {
+      cb.setAttribute('aria-label', `选择 ${item.title}`);
+      cb.addEventListener('click', ev => ev.stopPropagation());
+      cb.addEventListener('change', () => {
+        if (cb.checked) {
+          if (uiState.selectedIds.length >= MAX_BATCH_DISPATCH && !uiState.selectedIds.includes(item.id)) {
+            cb.checked = false;
+            showToast(`单次最多同时勾选 ${MAX_BATCH_DISPATCH} 项下发`);
+            return;
+          }
+          if (!uiState.selectedIds.includes(item.id)) uiState.selectedIds.push(item.id);
+        } else {
+          uiState.selectedIds = uiState.selectedIds.filter(id => id !== item.id);
+        }
+        renderMain();
+      });
+    } else {
+      cb.title = unmet.length > 0 ? `需先完成前置「${unmet[0].title}」` : '勾选标记完成';
+      cb.setAttribute('aria-label', `完成 ${item.title}`);
+      cb.disabled = isBusy() || unmet.length > 0;
+      cb.addEventListener('click', ev => ev.stopPropagation());
+      cb.addEventListener('change', async () => {
+        cb.checked = false;
+        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+      });
+    }
+
+    const title = el('span', 'ph-plan-title', item.title);
+    row.append(cb, title);
+
+    if (item.note) {
+      const warnLike = /不删|确认|设计方案|阻塞|先出/.test(item.note);
+      row.append(el('span', `ph-row-note-quiet${warnLike ? ' is-warn' : ''}`, item.note));
+    } else if (unmet.length > 0) {
+      row.append(el('span', 'ph-row-note-quiet', `等待「${unmet[0].title}」`));
+    }
+
+    const acts = el('div', 'ph-plan-actions');
+    if (item.status === 'idea') {
+      if (isSj) {
+        const btn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-blue ph-hover-act', '下发');
+        btn.type = 'button';
+        btn.disabled = isBusy();
+        btn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          dispatchItemsToJarvis([item], project);
+        });
+        acts.append(btn);
+      } else {
+        const btn = el('button', 'ph-btn ph-btn-xs ph-hover-act', '转为计划');
+        btn.type = 'button';
+        btn.disabled = isBusy();
+        btn.addEventListener('click', async ev => {
+          ev.stopPropagation();
+          await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'plan' }, '已转为计划');
+        });
+        acts.append(btn);
+      }
+    } else if (isSj) {
+      const btn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-blue ph-hover-act', '下发');
+      btn.type = 'button';
+      btn.disabled = isBusy();
+      btn.addEventListener('click', ev => {
+        ev.stopPropagation();
+        dispatchItemsToJarvis([item], project);
+      });
+      acts.append(btn);
+    } else {
+      const btn = el('button', 'ph-btn ph-btn-xs ph-hover-act', '推进');
+      btn.type = 'button';
+      btn.disabled = isBusy();
+      btn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        const warnPrefix = unmet.length > 0 ? `前置「${unmet[0].title}」未完，已移入推进中：` : '已开始推进：';
+        await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'active' }, `${warnPrefix}${item.title}`);
+      });
+      acts.append(btn);
+    }
+    acts.append(el('span', 'ph-chevron-hint', '›'));
+    row.append(acts);
+    return row;
+  }
+
+  function buildWorkInnerTab(project, stats, stateSnap) {
+    const frag = document.createDocumentFragment();
+    const isSj = project.mode !== 'external';
+
+    if (stats.upstreamBlocked.length > 0) {
+      const strip = el('div', 'ph-upstream-strip');
+      strip.append(el('span', '', `受上游前置依赖影响：${stats.upstreamBlocked.map(d => d.title).join(' → ')}`));
+      const firstDep = stats.upstreamBlocked[0];
+      const goBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', '前往处理 →');
+      goBtn.type = 'button';
+      goBtn.addEventListener('click', () => {
+        uiState.activeProjectId = firstDep.projectId || '__inbox__';
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+        renderMain();
+        openDrawer(firstDep.id);
+      });
+      strip.append(goBtn);
+      frag.append(strip);
+    }
+
+    const focusItems = [...stats.decisions, ...stats.active, ...stats.blocked, ...stats.paused];
+    if (focusItems.length > 0) {
+      const secBar = el('div', 'ph-sheet-sec-bar');
+      secBar.append(el('span', 'ph-sheet-sec-label', `当前进行与卡点 · ${focusItems.length}`));
+      const groupWrap = el('div');
+      for (const it of focusItems) groupWrap.append(buildFocusRow(it, project, stateSnap));
+      frag.append(secBar, groupWrap);
+    }
+
+    const buckets = getPlanBuckets(project, stats);
+    const totalPlanCount = stats.plan.length + stats.idea.length;
+    const defaultExpandAll = totalPlanCount <= 3;
+
+    if (buckets.length > 0) {
+      const anyCollapsed = buckets.some(b => !isGroupExpanded(project, b.key, defaultExpandAll));
+      const secBar = el('div', `ph-sheet-sec-bar${focusItems.length > 0 ? ' ph-sheet-sec-divider' : ''}`);
+      secBar.append(el('span', 'ph-sheet-sec-label', `计划分类 · ${totalPlanCount} 项（点击模块展开清单，点事项看详情）`));
+      if (buckets.length > 1) {
+        const toggleAllBtn = el('button', 'ph-btn ph-btn-xs ph-btn-ghost', anyCollapsed ? '全部展开' : '全部收起');
+        toggleAllBtn.type = 'button';
+        toggleAllBtn.addEventListener('click', () => {
+          for (const b of buckets) uiState.expandedGroups[`${project.id}::${b.key}`] = anyCollapsed;
+          saveUiPrefs();
+          renderMain();
+        });
+        secBar.append(toggleAllBtn);
+      }
+      frag.append(secBar);
+
+      const listContainer = el('div');
+      for (const b of buckets) {
+        const expanded = isGroupExpanded(project, b.key, defaultExpandAll);
+        const previewText = b.items.map(x => x.title).join(' · ');
+
+        const block = el('div', 'ph-module-block');
+        const head = el('div', 'ph-module-head');
+        head.setAttribute('role', 'button');
+        head.tabIndex = 0;
+        head.setAttribute('aria-expanded', String(expanded));
+        head.setAttribute('data-ph-group-key', b.key);
+        head.addEventListener('click', () => {
+          setGroupExpanded(project.id, b.key, !expanded);
+          renderMain();
+        });
+        head.addEventListener('keydown', ev => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            head.click();
+          }
+        });
+
+        const left = el('div', 'ph-module-left');
+        left.append(
+          el('span', 'ph-module-caret', expanded ? '▾' : '▸'),
+          el('span', 'ph-module-name', b.name),
+          el('span', 'ph-module-count', `${b.items.length} 项`),
+        );
+        head.append(left);
+
+        if (!expanded) {
+          head.append(el('div', 'ph-module-preview', previewText));
+        } else {
+          const spacer = el('div');
+          spacer.style.flex = '1';
+          head.append(spacer);
+        }
+
+        const right = el('div', 'ph-module-right');
+        if (expanded && isSj && b.kind === 'plan') {
+          const batch = b.items.slice(0, MAX_BATCH_DISPATCH);
+          const dispLabel = b.items.length > MAX_BATCH_DISPATCH
+            ? `下发前 ${MAX_BATCH_DISPATCH} 条（共 ${b.items.length} 条）→`
+            : `整组下发 ${b.items.length} 条 →`;
+          const dispGroupBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-blue', dispLabel);
+          dispGroupBtn.type = 'button';
+          dispGroupBtn.disabled = isBusy();
+          dispGroupBtn.addEventListener('click', ev => {
+            ev.stopPropagation();
+            dispatchItemsToJarvis(batch, project);
+          });
+          right.append(dispGroupBtn);
+        }
+        head.append(right);
+        block.append(head);
+
+        if (expanded) {
+          const modList = el('div', 'ph-module-list');
+          for (const it of b.items) modList.append(buildPlanRow(it, project, stateSnap));
+          block.append(modList);
+        }
+        listContainer.append(block);
+      }
+      frag.append(listContainer);
+    }
+
+    if (focusItems.length === 0 && buckets.length === 0) {
+      frag.append(el('div', 'ph-empty-state', '当前项目暂无待办事项，点击右上角「+ 记一条」添加新计划。'));
+    }
+
+    return frag;
+  }
+
+  function buildLogsInnerTab(project) {
+    const frag = document.createDocumentFragment();
+    const form = el('form', 'ph-log-compose');
+    form.id = 'ph-proj-log-form';
+
+    const inp = document.createElement('input');
+    inp.className = 'ph-input';
+    inp.id = 'ph-proj-log-input';
+    inp.maxLength = 360;
+    inp.required = true;
+    inp.style.flex = '1';
+    inp.style.background = 'var(--panel)';
+    inp.placeholder = `+ 记一条「${project.name}」的最新进展、会议结论或外部反馈…`;
+    inp.value = uiState.projLogDraft;
+    inp.addEventListener('input', () => { uiState.projLogDraft = inp.value; });
+
+    const submitBtn = el('button', 'ph-btn ph-btn-sm', '记入进展');
+    submitBtn.type = 'submit';
+    submitBtn.disabled = isBusy();
+
+    form.append(inp, submitBtn);
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const logText = inp.value.trim();
+      if (!logText) return;
+      const res = await runMutation('/api/projects-matters/projects', { action: 'add_log', id: project.id, logText }, '已记录项目进展');
+      if (res.ok) {
+        uiState.projLogDraft = '';
+        renderMain();
+      }
+    });
+    frag.append(form);
+
+    const logs = Array.isArray(project.logs) ? project.logs : [];
+    const list = el('div');
+    if (logs.length === 0) {
+      list.append(el('div', 'ph-empty-state', '暂无项目进展记录。'));
+    } else {
+      for (const lg of logs) {
+        const row = el('div', 'ph-log-row');
+        row.append(el('span', 'ph-log-time', formatClock(lg.at)), el('span', 'ph-log-text', lg.text));
+        list.append(row);
+      }
+    }
+    frag.append(list);
+    return frag;
+  }
+
+  function buildAboutInnerTab(project, stateSnap) {
+    const grid = el('div', 'ph-about-grid');
+
+    const modeRow = el('div', 'ph-about-row');
+    modeRow.append(el('div', 'ph-about-key', '推进方式'));
+    const modeVal = el('div', 'ph-about-val');
+    if (project.mode !== 'external') {
+      const p = el('span', 'ph-pill ph-pill-blue', `⚡ 已接入 SuperJarvis · ${orgLabel(project.defaultOrgId, stateSnap)}`);
+      modeVal.append(p, document.createTextNode('（支持在「推进与计划」内直接单个/整组/批量下发）'));
+    } else {
+      const p = el('span', 'ph-pill ph-pill-neutral', '外部人工推进');
+      modeVal.append(p, document.createTextNode('（可在项目配置中随时切换为接入 SuperJarvis）'));
+    }
+    modeRow.append(modeVal);
+    grid.append(modeRow);
+
+    const goalRow = el('div', 'ph-about-row');
+    goalRow.append(el('div', 'ph-about-key', '项目目标'));
+    goalRow.append(el('div', 'ph-about-val', project.goal || '暂未填写'));
+    grid.append(goalRow);
+
+    const guardRow = el('div', 'ph-about-row');
+    guardRow.append(el('div', 'ph-about-key', '项目红线 / 护栏'));
+    const guardVal = el('div', 'ph-about-val');
+    if (project.guardrails) guardVal.append(el('div', 'ph-about-guardrail', project.guardrails));
+    else guardVal.append(el('span', 'ph-section-sub', '暂无特殊约束'));
+    guardRow.append(guardVal);
+    grid.append(guardRow);
+
+    const grpRow = el('div', 'ph-about-row');
+    grpRow.append(el('div', 'ph-about-key', '计划分类模块'));
+    const grpVal = el('div', 'ph-about-val');
+    const groups = Array.isArray(project.groups) ? project.groups : [];
+    if (groups.length > 0) {
+      for (const g of groups) {
+        const pill = el('span', 'ph-pill ph-pill-neutral', g);
+        pill.style.marginRight = '6px';
+        grpVal.append(pill);
+      }
+    } else {
+      grpVal.append(el('span', 'ph-section-sub', '未设置子分类'));
+    }
+    grpRow.append(grpVal);
+    grid.append(grpRow);
+
+    if (Array.isArray(project.upstreamDeps) && project.upstreamDeps.length > 0) {
+      const depRow = el('div', 'ph-about-row');
+      depRow.append(el('div', 'ph-about-key', '上游前置依赖'));
+      const depVal = el('div', 'ph-about-val');
+      for (const depId of project.upstreamDeps) {
+        const depItem = getMatter(depId, stateSnap);
+        if (!depItem) continue;
+        const btn = el('button', `ph-btn ph-btn-xs ${depItem.status === 'done' ? 'ph-btn-soft-green' : 'ph-btn-soft-amber'}`, `${depItem.title}${depItem.status === 'done' ? ' ✓' : ''}`);
+        btn.type = 'button';
+        btn.style.marginRight = '6px';
+        btn.addEventListener('click', () => {
+          uiState.activeProjectId = depItem.projectId || '__inbox__';
+          uiState.innerTab = 'work';
+          renderMain();
+          openDrawer(depItem.id);
+        });
+        depVal.append(btn);
+      }
+      depRow.append(depVal);
+      grid.append(depRow);
+    }
+
+    const editActs = el('div');
+    const editBtn = el('button', 'ph-btn ph-btn-sm', '编辑项目设置 / 接入部门');
+    editBtn.type = 'button';
+    editBtn.id = 'ph-edit-project-btn';
+    editBtn.addEventListener('click', () => openProjectModal(project.id));
+    editActs.append(editBtn);
+    grid.append(editActs);
+
+    return grid;
+  }
+
+  function buildDoneInnerTab(stats) {
+    if (stats.done.length === 0) {
+      return el('div', 'ph-empty-state', '本项目暂无已完成或已取消记录。');
+    }
+    const wrap = el('div');
+    for (const it of stats.done) {
+      const row = el('div', 'ph-done-row');
+      row.setAttribute('data-ph-item-id', it.id);
+      row.addEventListener('click', () => openDrawer(it.id));
+
+      const dot = el('span', `ph-dot ${it.status === 'cancelled' ? 'ph-dot-muted' : 'ph-dot-green'}`);
+      const title = el('span', 'ph-done-title', it.title);
+      const timeSpan = el('span', 'ph-section-sub', it.doneAt ? formatClock(it.doneAt) : formatClock(it.updatedAt));
+      const restoreBtn = el('button', 'ph-btn ph-btn-xs ph-hover-act', '恢复到计划');
+      restoreBtn.type = 'button';
+      restoreBtn.disabled = isBusy();
+      restoreBtn.addEventListener('click', async ev => {
+        ev.stopPropagation();
+        await runMutation('/api/projects-matters/matters', { action: 'restore_plan', id: it.id }, '已恢复到计划');
+      });
+      row.append(dot, title, timeSpan, restoreBtn, el('span', 'ph-chevron-hint', '›'));
+      wrap.append(row);
+    }
+    return wrap;
+  }
+
+  function buildInboxSheet(stateSnap) {
+    const inboxItems = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status));
+    const sheet = el('div', 'ph-project-sheet');
+
+    const head = el('div', 'ph-sheet-head');
+    head.style.paddingBottom = '14px';
+    const top = el('div', 'ph-sheet-head-top');
+    const titleWrap = el('div', 'ph-sheet-title-wrap');
+    titleWrap.append(
+      el('h2', 'ph-sheet-title', '待归类 / 随手记'),
+      el('span', 'ph-pill ph-pill-neutral', `${inboxItems.length} 条待整理`),
+    );
+    const toggleCap = el('button', `ph-btn ph-btn-sm ${uiState.inlineCaptureOpen ? '' : 'ph-btn-soft-blue'}`, uiState.inlineCaptureOpen ? '收起输入框' : '+ 记一条');
+    toggleCap.type = 'button';
+    toggleCap.addEventListener('click', () => {
+      uiState.inlineCaptureOpen = !uiState.inlineCaptureOpen;
+      renderMain();
+      if (uiState.inlineCaptureOpen) setTimeout(() => document.getElementById('ph-inbox-inline-title')?.focus(), 10);
+    });
+    top.append(titleWrap, toggleCap);
+    head.append(top);
+    sheet.append(head);
+
+    if (uiState.inlineCaptureOpen) {
+      const capWrap = el('div', 'ph-inline-capture-wrap');
+      const form = el('form', 'ph-inline-capture-row');
+      form.id = 'ph-inbox-inline-form';
+
+      const titleInp = document.createElement('input');
+      titleInp.className = 'ph-input ph-inline-capture-input';
+      titleInp.id = 'ph-inbox-inline-title';
+      titleInp.maxLength = 80;
+      titleInp.required = true;
+      titleInp.placeholder = '+ 随手记一句新需求或灵感，回车存入暂存池…';
+      titleInp.value = uiState.inboxDraft.title;
+      titleInp.addEventListener('input', () => { uiState.inboxDraft.title = titleInp.value; });
+
+      const nextInp = document.createElement('input');
+      nextInp.className = 'ph-input';
+      nextInp.id = 'ph-inbox-inline-next';
+      nextInp.maxLength = 1000;
+      nextInp.style.width = '220px';
+      nextInp.style.background = 'var(--panel)';
+      nextInp.placeholder = '可选：补充说明';
+      nextInp.value = uiState.inboxDraft.nextAction;
+      nextInp.addEventListener('input', () => { uiState.inboxDraft.nextAction = nextInp.value; });
+
+      const saveBtn = el('button', 'ph-btn ph-btn-primary ph-btn-sm', '保存');
+      saveBtn.type = 'submit';
+      saveBtn.disabled = isBusy();
+
+      form.append(titleInp, nextInp, saveBtn);
+      form.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const title = titleInp.value.trim();
+        if (!title) return;
+        const res = await runMutation('/api/projects-matters/matters', {
+          action: 'create',
+          projectId: null,
+          status: 'idea',
+          title,
+          nextAction: nextInp.value.trim(),
+          note: '随手记',
+        }, '已存入「待归类」');
+        if (res.ok) {
+          uiState.inboxDraft = { title: '', nextAction: '' };
+          uiState.inlineCaptureOpen = false;
+          renderMain();
+        }
+      });
+      capWrap.append(form);
+      sheet.append(capWrap);
+    }
+
+    const list = el('div');
+    if (inboxItems.length === 0) {
+      list.append(el('div', 'ph-empty-state', '待归类已清空，全部想法都分配好啦 ✓'));
+    } else {
+      for (const it of inboxItems) {
+        const row = el('div', 'ph-inbox-row');
+        row.setAttribute('data-ph-item-id', it.id);
+        const dot = el('span', 'ph-dot ph-dot-muted');
+        const main = el('div', 'ph-inbox-main');
+        main.append(el('div', 'ph-inbox-title', it.title));
+        main.addEventListener('click', () => openDrawer(it.id));
+
+        const acts = el('div', 'ph-inbox-actions');
+        if (stateSnap.projects.length > 0) {
+          const defaultTargetId = (uiState.inboxTargets[it.id] && getProject(uiState.inboxTargets[it.id], stateSnap))
+            ? uiState.inboxTargets[it.id]
+            : stateSnap.projects[0].id;
+          uiState.inboxTargets[it.id] = defaultTargetId;
+
+          const sel = document.createElement('select');
+          sel.className = 'ph-select';
+          sel.style.height = '28px';
+          sel.style.fontSize = '12px';
+          sel.setAttribute('aria-label', '选择目标项目');
+          for (const p of stateSnap.projects) {
+            const suffix = p.mode !== 'external' ? ` · ⚡ ${orgLabel(p.defaultOrgId, stateSnap)}` : ' · 外部';
+            sel.append(new Option(`${p.name}${suffix}`, p.id, false, p.id === defaultTargetId));
+          }
+          sel.value = defaultTargetId;
+          sel.addEventListener('change', () => {
+            uiState.inboxTargets[it.id] = sel.value;
+            renderMain();
+          });
+
+          const targetProj = getProject(defaultTargetId, stateSnap);
+          const isTargetSj = Boolean(targetProj && targetProj.mode !== 'external');
+
+          const assignBtn = el('button', 'ph-btn ph-btn-xs', '归入');
+          assignBtn.type = 'button';
+          assignBtn.disabled = isBusy();
+          assignBtn.addEventListener('click', async ev => {
+            ev.stopPropagation();
+            if (!targetProj) return;
+            const grp = Array.isArray(targetProj.groups) && targetProj.groups.length > 0 ? targetProj.groups[0] : '';
+            if (grp) setGroupExpanded(targetProj.id, grp, true);
+            await runMutation('/api/projects-matters/matters', {
+              action: 'assign',
+              id: it.id,
+              targetProjectId: targetProj.id,
+              targetGroup: grp,
+              targetStatus: it.status === 'idea' ? 'plan' : it.status,
+            }, `已归入「${targetProj.name}」`);
+          });
+
+          acts.append(sel, assignBtn);
+          if (isTargetSj) {
+            const dispBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-blue', '归入并下发');
+            dispBtn.type = 'button';
+            dispBtn.disabled = isBusy();
+            dispBtn.addEventListener('click', async ev => {
+              ev.stopPropagation();
+              const grp = Array.isArray(targetProj.groups) && targetProj.groups.length > 0 ? targetProj.groups[0] : '';
+              if (grp) setGroupExpanded(targetProj.id, grp, true);
+              const assignRes = await runMutation('/api/projects-matters/matters', {
+                action: 'assign',
+                id: it.id,
+                targetProjectId: targetProj.id,
+                targetGroup: grp,
+                targetStatus: 'plan',
+              });
+              if (!assignRes.ok) return;
+              const fresh = getMatter(it.id);
+              if (fresh) await dispatchItemsToJarvis([fresh], targetProj);
+            });
+            acts.append(dispBtn);
+          }
+        } else {
+          const hint = el('span', 'ph-section-sub', '先新建项目后即可归入');
+          acts.append(hint);
+        }
+
+        row.append(dot, main, acts);
+        list.append(row);
+      }
+    }
+    sheet.append(list);
+    return sheet;
+  }
+
+  function buildProjectBody(stateSnap) {
+    const body = el('div', 'ph-project-body');
+    body.id = 'ph-project-body';
+
+    if (stateSnap.loading && !stateSnap.loaded) {
+      body.append(el('div', 'ph-empty-card', '正在同步项目与事项数据…'));
+      return body;
+    }
+
+    ensureValidActiveProject(stateSnap);
+
+    if (uiState.activeProjectId === '__inbox__') {
+      body.append(buildInboxSheet(stateSnap));
+      return body;
+    }
+
+    const project = getProject(uiState.activeProjectId, stateSnap);
+    if (!project) {
+      const emptyCard = el('div', 'ph-empty-card');
+      emptyCard.append(
+        el('h2', 'ph-empty-card-title', '还没有建立项目'),
+        el('p', 'ph-empty-card-desc', '可以把你在 SuperJarvis 推进的产品和站外日常/人工事项都建在这里统一跟进；零碎想法可以先记进「待归类」。'),
+      );
+      const actRow = el('div');
+      actRow.style.display = 'flex';
+      actRow.style.gap = '8px';
+      const addProj = el('button', 'ph-btn ph-btn-primary ph-btn-sm', '+ 新建第一个项目');
+      addProj.type = 'button';
+      addProj.addEventListener('click', () => openProjectModal(null));
+      const capBtn = el('button', 'ph-btn ph-btn-sm', '+ 随手记一条');
+      capBtn.type = 'button';
+      capBtn.addEventListener('click', () => openCaptureModal());
+      actRow.append(addProj, capBtn);
+      emptyCard.append(actRow);
+      body.append(emptyCard);
+      return body;
+    }
+
+    const stats = getProjectStats(project, stateSnap);
+    const isSj = project.mode !== 'external';
+    const groups = Array.isArray(project.groups) ? project.groups : [];
+    const activeInner = uiState.innerTab || 'work';
+
+    const sheet = el('div', 'ph-project-sheet');
+    const head = el('div', 'ph-sheet-head');
+    const headTop = el('div', 'ph-sheet-head-top');
+    const titleWrap = el('div', 'ph-sheet-title-wrap');
+    titleWrap.append(el('h2', 'ph-sheet-title', project.name));
+    if (isSj) {
+      titleWrap.append(el('span', 'ph-pill ph-pill-blue', `⚡ ${orgLabel(project.defaultOrgId, stateSnap)}`));
+    } else {
+      titleWrap.append(el('span', 'ph-pill ph-pill-neutral', '外部推进'));
+    }
+
+    const toggleCapBtn = el('button', `ph-btn ph-btn-sm ${uiState.inlineCaptureOpen ? '' : 'ph-btn-soft-blue'}`, uiState.inlineCaptureOpen ? '收起' : '+ 记一条');
+    toggleCapBtn.type = 'button';
+    toggleCapBtn.id = 'ph-toggle-inline-capture';
+    toggleCapBtn.addEventListener('click', () => {
+      uiState.inlineCaptureOpen = !uiState.inlineCaptureOpen;
+      if (uiState.inlineCaptureOpen && !groups.includes(uiState.inlineDraft.group)) {
+        uiState.inlineDraft.group = groups[0] || '';
+      }
+      renderMain();
+      if (uiState.inlineCaptureOpen) setTimeout(() => document.getElementById('ph-inline-title')?.focus(), 10);
+    });
+    headTop.append(titleWrap, toggleCapBtn);
+    head.append(headTop);
+
+    const innerTabsEl = el('div', 'ph-inner-tabs');
+    innerTabsEl.setAttribute('role', 'tablist');
+    innerTabsEl.setAttribute('aria-label', '项目内容分类');
+    const tabDefs = [
+      { id: 'work', label: '推进与计划', count: stats.totalOpen },
+      { id: 'logs', label: '进展记录', count: (project.logs || []).length },
+      { id: 'about', label: '项目说明', count: null },
+      { id: 'done', label: '已完成', count: stats.done.length },
+    ];
+    for (const t of tabDefs) {
+      const btn = el('button', 'ph-inner-tab');
+      btn.type = 'button';
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('data-ph-inner-tab', t.id);
+      btn.setAttribute('aria-selected', String(activeInner === t.id));
+      btn.append(el('span', '', t.label));
+      if (t.count !== null) btn.append(el('span', 'ph-inner-tab-cnt', String(t.count)));
+      btn.addEventListener('click', () => {
+        uiState.innerTab = t.id;
+        uiState.selectedIds = [];
+        renderMain();
+      });
+      innerTabsEl.append(btn);
+    }
+    head.append(innerTabsEl);
+    sheet.append(head);
+
+    if (uiState.inlineCaptureOpen) {
+      const capWrap = el('div', 'ph-inline-capture-wrap');
+      const form = el('form', 'ph-inline-capture-row');
+      form.id = 'ph-inline-form';
+
+      const inp = document.createElement('input');
+      inp.className = 'ph-input ph-inline-capture-input';
+      inp.id = 'ph-inline-title';
+      inp.maxLength = 80;
+      inp.required = true;
+      inp.placeholder = `+ 给「${project.name}」记一条新计划或需求，回车保存…`;
+      inp.value = uiState.inlineDraft.title;
+      inp.addEventListener('input', () => { uiState.inlineDraft.title = inp.value; });
+
+      const statusSel = document.createElement('select');
+      statusSel.className = 'ph-select';
+      statusSel.id = 'ph-inline-status';
+      statusSel.setAttribute('aria-label', '分类');
+      for (const [val, label] of [['plan', '计划'], ['active', '推进中'], ['blocked', '卡点'], ['idea', '想法']]) {
+        statusSel.append(new Option(label, val));
+      }
+      statusSel.value = uiState.inlineDraft.status || 'plan';
+      statusSel.addEventListener('change', () => { uiState.inlineDraft.status = statusSel.value; });
+
+      const groupSel = document.createElement('select');
+      groupSel.className = 'ph-select';
+      groupSel.id = 'ph-inline-group';
+      groupSel.setAttribute('aria-label', '模块');
+      for (const g of groups) groupSel.append(new Option(g, g));
+      groupSel.append(new Option('不分组', ''));
+      const curGrp = groups.includes(uiState.inlineDraft.group) ? uiState.inlineDraft.group : (groups[0] || '');
+      groupSel.value = curGrp;
+      uiState.inlineDraft.group = curGrp;
+      groupSel.addEventListener('change', () => { uiState.inlineDraft.group = groupSel.value; });
+
+      const saveBtn = el('button', 'ph-btn ph-btn-sm', '保存');
+      saveBtn.type = 'submit';
+      saveBtn.disabled = isBusy();
+
+      form.append(inp, statusSel, groupSel, saveBtn);
+
+      const handleInlineCreate = async andDispatch => {
+        const title = inp.value.trim();
+        if (!title) { showToast('请先输入需求或计划内容'); inp.focus(); return; }
+        const stVal = andDispatch ? 'plan' : statusSel.value;
+        const grpVal = groupSel.value;
+        const newId = makeClientId('m');
+        if (stVal === 'plan') setGroupExpanded(project.id, grpVal || '常规计划', true);
+        else if (stVal === 'idea') setGroupExpanded(project.id, '__ideas__', true);
+
+        const res = await runMutation('/api/projects-matters/matters', {
+          action: 'create',
+          id: newId,
+          projectId: project.id,
+          status: stVal,
+          group: grpVal,
+          title,
+        }, andDispatch ? null : `已记入「${STATUS_LABELS[stVal] || stVal}」`);
+        if (!res.ok) return;
+
+        uiState.inlineDraft = { title: '', status: 'plan', group: grpVal };
+        uiState.inlineCaptureOpen = false;
+        uiState.innerTab = 'work';
+
+        if (andDispatch && isSj) {
+          const created = getMatter(newId);
+          if (created) await dispatchItemsToJarvis([created], project);
+        } else {
+          renderMain();
+        }
+      };
+
+      form.addEventListener('submit', ev => {
+        ev.preventDefault();
+        handleInlineCreate(false);
+      });
+
+      if (isSj) {
+        const dispBtn = el('button', 'ph-btn ph-btn-sm ph-btn-primary', '保存并下发');
+        dispBtn.type = 'button';
+        dispBtn.id = 'ph-inline-save-dispatch';
+        dispBtn.disabled = isBusy();
+        dispBtn.addEventListener('click', () => handleInlineCreate(true));
+        form.append(dispBtn);
+      }
+
+      capWrap.append(form);
+      sheet.append(capWrap);
+    }
+
+    const contentWrap = el('div');
+    if (activeInner === 'work') contentWrap.append(buildWorkInnerTab(project, stats, stateSnap));
+    else if (activeInner === 'logs') contentWrap.append(buildLogsInnerTab(project));
+    else if (activeInner === 'about') contentWrap.append(buildAboutInnerTab(project, stateSnap));
+    else if (activeInner === 'done') contentWrap.append(buildDoneInnerTab(stats));
+    sheet.append(contentWrap);
+
+    body.append(sheet);
+    return body;
+  }
+
+  /* ======================== RENDER SIMPLIFIED OVERVIEW VIEW ======================== */
+  function buildOverviewView(stateSnap) {
+    const body = el('div', 'ph-overview-body');
+    body.id = 'ph-overview-body';
+
+    const attentionRows = [];
+    for (const m of stateSnap.matters) {
+      if (m.status !== 'attention' && m.status !== 'blocked') continue;
+      const proj = getProject(m.projectId, stateSnap);
+      const row = el('div', 'ph-ov-list-row is-warn');
+      row.setAttribute('data-ph-ov-item', m.id);
+      row.addEventListener('click', () => {
+        uiState.activeSubTab = 'projects';
+        uiState.activeProjectId = m.projectId || '__inbox__';
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+        renderMain();
+        openDrawer(m.id);
+      });
+
+      const dot = el('span', 'ph-dot ph-dot-amber');
+      dot.setAttribute('aria-hidden', 'true');
+      const main = el('div', 'ph-ov-main');
+      const pCol = el('div', 'ph-ov-proj-col');
+      pCol.append(
+        el('span', 'ph-ov-proj-name', proj ? proj.name : '未归类'),
+        el('span', `ph-ov-type-tag ${m.status === 'attention' ? 'is-sj' : 'is-warn'}`, m.status === 'attention' ? '等你处理' : '阻塞卡点'),
+      );
+      const stCol = el('span', 'ph-ov-status-col is-strong', m.title);
+      main.append(pCol, stCol);
+      row.append(dot, main);
+
+      if (m.status === 'attention' && Array.isArray(m.options) && m.options.length > 0) {
+        const recIdx = Math.max(0, m.options.findIndex(o => o.recommended));
+        const opt = m.options[recIdx];
+        const actBtn = el('button', 'ph-btn ph-btn-xs ph-btn-primary', opt.title);
+        actBtn.type = 'button';
+        actBtn.disabled = isBusy();
+        actBtn.addEventListener('click', ev => {
+          ev.stopPropagation();
+          pmBridge()?.confirmOptionOnMatter?.(m, recIdx);
+        });
+        row.append(actBtn);
+      } else if (m.status === 'blocked') {
+        const unmet = getUnmetDeps(m, stateSnap);
+        const doneBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-green', '标为完成 ✓');
+        doneBtn.type = 'button';
+        doneBtn.disabled = isBusy() || unmet.length > 0;
+        if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
+        doneBtn.addEventListener('click', async ev => {
+          ev.stopPropagation();
+          await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: m.id }, `已完成：${m.title}`);
+        });
+        row.append(doneBtn);
+      }
+      row.append(el('span', 'ph-chevron-hint', '›'));
+      attentionRows.push(row);
+    }
+
+    for (const proj of stateSnap.projects) {
+      const stats = getProjectStats(proj, stateSnap);
+      if (stats.upstreamBlocked.length === 0) continue;
+      const row = el('div', 'ph-ov-list-row is-warn');
+      row.addEventListener('click', () => {
+        uiState.activeSubTab = 'projects';
+        uiState.activeProjectId = proj.id;
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+        renderMain();
+      });
+      const dot = el('span', 'ph-dot ph-dot-amber');
+      const main = el('div', 'ph-ov-main');
+      const pCol = el('div', 'ph-ov-proj-col');
+      pCol.append(el('span', 'ph-ov-proj-name', proj.name), el('span', 'ph-ov-type-tag is-warn', '待前置依赖'));
+      main.append(pCol, el('span', 'ph-ov-status-col is-strong', `需先完成：${stats.upstreamBlocked.map(d => d.title).join(' → ')}`));
+      row.append(dot, main, el('span', 'ph-chevron-hint', '›'));
+      attentionRows.push(row);
+    }
+
+    const attnCard = el('section', `ph-section-card${attentionRows.length > 0 ? ' section-amber' : ''}`);
+    const attnHead = el('div', 'ph-section-head');
+    const attnTitleWrap = el('div', 'ph-section-title-wrap');
+    attnTitleWrap.append(
+      el('span', `ph-dot ${attentionRows.length > 0 ? 'ph-dot-amber' : 'ph-dot-green'}`),
+      el('h2', 'ph-section-title', '当前需关注'),
+      el('span', 'ph-section-sub', `${attentionRows.length} 项`),
+    );
+    attnHead.append(attnTitleWrap);
+    attnCard.append(attnHead);
+    const attnList = el('div');
+    if (attentionRows.length === 0) {
+      const emp = el('div', 'ph-empty-state', '当前无全局阻塞或待拍板事项 ✓');
+      emp.style.padding = '20px';
+      attnList.append(emp);
+    } else {
+      for (const r of attentionRows) attnList.append(r);
+    }
+    attnCard.append(attnList);
+    body.append(attnCard);
+
+    const projCard = el('section', 'ph-section-card');
+    const projHead = el('div', 'ph-section-head');
+    const projTitleWrap = el('div', 'ph-section-title-wrap');
+    projTitleWrap.append(
+      el('span', 'ph-dot ph-dot-blue'),
+      el('h2', 'ph-section-title', '全部项目'),
+      el('span', 'ph-section-sub', `${stateSnap.projects.length} 个项目 · 点击进入项目视图`),
+    );
+    projHead.append(projTitleWrap);
+    projCard.append(projHead);
+
+    const projList = el('div');
+    for (const proj of stateSnap.projects) {
+      const stats = getProjectStats(proj, stateSnap);
+      const hasWarn = stats.decisions.length > 0 || stats.blocked.length > 0 || stats.upstreamBlocked.length > 0;
+      const dotClass = proj.mode !== 'external'
+        ? (stats.decisions.length > 0 ? 'ph-dot-amber' : 'ph-dot-blue')
+        : (hasWarn ? 'ph-dot-amber' : 'ph-dot-muted');
+
+      let summary = '暂无待办';
+      if (stats.decisions.length > 0) summary = `等你处理：${stats.decisions[0].title}`;
+      else if (stats.active.length > 0) summary = `推进中：${stats.active[0].title}`;
+      else if (stats.blocked.length > 0) summary = `卡点：${stats.blocked[0].title}`;
+      else if (stats.upstreamBlocked.length > 0) summary = `待前置：${stats.upstreamBlocked.map(d => d.title).join(' → ')}`;
+      else if (stats.plan.length > 0) summary = `计划：${stats.plan[0].title}${stats.plan.length > 1 ? ` 等 ${stats.plan.length} 项` : ''}`;
+
+      const row = el('div', 'ph-ov-list-row');
+      row.setAttribute('data-ph-ov-proj', proj.id);
+      row.addEventListener('click', () => {
+        uiState.activeSubTab = 'projects';
+        uiState.activeProjectId = proj.id;
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+        renderMain();
+      });
+      const main = el('div', 'ph-ov-main');
+      const pCol = el('div', 'ph-ov-proj-col');
+      pCol.append(
+        el('span', 'ph-ov-proj-name', proj.name),
+        el('span', `ph-ov-type-tag ${proj.mode !== 'external' ? 'is-sj' : ''}`, proj.mode !== 'external' ? 'SJ' : '外部'),
+      );
+      main.append(pCol, el('span', 'ph-ov-status-col', summary));
+      row.append(el('span', `ph-dot ${dotClass}`), main, el('span', 'ph-ov-count-col', `${stats.totalOpen} 项`), el('span', 'ph-chevron-hint', '›'));
+      projList.append(row);
+    }
+
+    const inboxCount = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+    const inboxRow = el('div', 'ph-ov-list-row ph-ov-foot-row');
+    inboxRow.setAttribute('data-ph-ov-proj', '__inbox__');
+    inboxRow.addEventListener('click', () => {
+      uiState.activeSubTab = 'projects';
+      uiState.activeProjectId = '__inbox__';
+      saveUiPrefs();
+      renderMain();
+    });
+    const iMain = el('div', 'ph-ov-main');
+    const iCol = el('div', 'ph-ov-proj-col');
+    iCol.append(el('span', 'ph-ov-proj-name', '待归类 / 随手记'));
+    iMain.append(iCol, el('span', 'ph-ov-status-col', '暂存未归属项目的灵感与待办'));
+    inboxRow.append(el('span', 'ph-dot ph-dot-muted'), iMain, el('span', 'ph-ov-count-col', `${inboxCount} 条`), el('span', 'ph-chevron-hint', '›'));
+    projList.append(inboxRow);
+
+    projCard.append(projList);
+    body.append(projCard);
+    return body;
+  }
+
+  function renderBatchBar(stateSnap) {
+    uiState.selectedIds = uiState.selectedIds.filter(id => {
+      const m = getMatter(id, stateSnap);
+      return m && m.projectId === uiState.activeProjectId && m.status === 'plan';
+    });
+
+    const count = uiState.selectedIds.length;
+    if (!uiState.active || uiState.activeSubTab !== 'projects' || uiState.innerTab !== 'work' || count === 0) {
+      batchBarEl.hidden = true;
+      batchBarEl.replaceChildren();
+      return;
+    }
+
+    const proj = getProject(uiState.activeProjectId, stateSnap);
+    if (!proj || proj.mode === 'external') {
+      batchBarEl.hidden = true;
+      batchBarEl.replaceChildren();
+      return;
+    }
+
+    batchBarEl.hidden = false;
+    const label = el('span', 'ph-batch-bar-label', `已选 ${count} 项`);
+    const dispBtn = el('button', 'ph-batch-btn-primary', `一键下发给 ${orgLabel(proj.defaultOrgId, stateSnap)}`);
+    dispBtn.type = 'button';
+    dispBtn.id = 'ph-batch-dispatch';
+    dispBtn.disabled = isBusy();
+    dispBtn.addEventListener('click', () => {
+      const list = uiState.selectedIds.map(id => getMatter(id)).filter(Boolean);
+      if (list.length) dispatchItemsToJarvis(list, proj);
+    });
+
+    const chatBtn = el('button', 'ph-batch-btn-light', '带到工作台讨论');
+    chatBtn.type = 'button';
+    chatBtn.id = 'ph-batch-chat';
+    chatBtn.addEventListener('click', () => {
+      const list = uiState.selectedIds.map(id => getMatter(id)).filter(Boolean);
+      if (!list.length) return;
+      uiState.selectedIds = [];
+      if (list.length === 1) {
+        location.hash = '';
+        pmBridge()?.openInMainChatWithTag?.(list[0]);
+      } else {
+        const text = `关于项目「${proj.name}」的以下 ${list.length} 项计划，帮我评估梳理：\n${list.map((x, i) => `${i + 1}. ${x.title}`).join('\n')}`;
+        client()?.contextTags?.setBatchMatterContext?.(list, proj);
+        location.hash = '';
+        const inp = document.getElementById('input');
+        if (inp) {
+          const prevVal = inp.value.trim();
+          inp.value = prevVal ? `${prevVal}\n\n${text}` : text;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+      }
+      setTimeout(() => document.getElementById('input')?.focus(), 0);
+    });
+
+    const clearBtn = el('button', 'ph-batch-btn-light', '取消选择');
+    clearBtn.type = 'button';
+    clearBtn.id = 'ph-batch-clear';
+    clearBtn.addEventListener('click', () => {
+      uiState.selectedIds = [];
+      renderMain();
+    });
+
+    batchBarEl.replaceChildren(label, dispBtn, chatBtn, clearBtn);
+  }
+
+  /* ======================== L3 RIGHT DETAIL DRAWER ======================== */
+  function openDrawer(itemId) {
+    uiState.drawerItemId = itemId;
+    uiState.drawerDraft = null;
+    renderDrawer();
+  }
+
+  function closeDrawer() {
+    uiState.drawerItemId = null;
+    uiState.drawerDraft = null;
+    drawerBackdropEl.hidden = true;
+    drawerBackdropEl.replaceChildren();
+  }
+
+  function renderDrawer() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active || !uiState.drawerItemId) {
+      drawerBackdropEl.hidden = true;
+      drawerBackdropEl.replaceChildren();
+      return;
+    }
+    const stateSnap = snapshot();
+    const item = getMatter(uiState.drawerItemId, stateSnap);
+    if (!item) {
+      closeDrawer();
+      return;
+    }
+
+    if (!uiState.drawerDraft || uiState.drawerDraft.itemId !== item.id) {
+      uiState.drawerDraft = {
+        itemId: item.id,
+        title: item.title || '',
+        projectId: item.projectId || '',
+        status: item.status || 'plan',
+        group: item.group || '',
+        nextAction: item.nextAction || '',
+        note: item.note || '',
+        depIds: Array.isArray(item.depIds) ? [...item.depIds] : [],
+        scope: item.scope || '',
+        acceptanceCriteria: item.acceptanceCriteria || '',
+        targetMilestone: item.targetMilestone || '方案设计',
+        involvement: item.involvement || 'deep',
+        logInput: '',
+      };
+    }
+    const draft = uiState.drawerDraft;
+    const proj = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
+    const groups = proj && Array.isArray(proj.groups) ? proj.groups : [];
+    const unmet = getUnmetDeps(item, stateSnap);
+
+    drawerBackdropEl.hidden = false;
+    const drawer = el('aside', 'ph-detail-drawer');
+    drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('aria-label', '事项详情');
+
+    const head = el('div', 'ph-drawer-head');
+    const headTitle = el('h2', 'ph-drawer-head-title', `${proj ? proj.name : '待归类'} · 事项详情`);
+    headTitle.id = 'ph-drawer-head-title';
+    const closeBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '关闭 Esc');
+    closeBtn.type = 'button';
+    closeBtn.id = 'ph-close-drawer';
+    closeBtn.addEventListener('click', closeDrawer);
+    head.append(headTitle, closeBtn);
+
+    const body = el('div', 'ph-drawer-body');
+    body.id = 'ph-drawer-body';
+
+    if (item.status === 'attention') {
+      const box = el('div', 'ph-decision-box');
+      if (item.actionType === 'accept') {
+        box.append(el('div', 'ph-decision-title', `已达「${item.targetMilestone || '当前阶段'}」· 待你验收`));
+        if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
+        const checks = Array.isArray(item.acceptanceChecks) && item.acceptanceChecks.length
+          ? item.acceptanceChecks
+          : ['阶段成果已整理，请核对是否满足验收标准'];
+        const ul = el('ul', 'ph-accept-checks');
+        for (const c of checks) ul.append(el('li', '', c));
+        box.append(ul);
+        const acts = el('div', 'ph-decision-actions');
+        const passBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-green', '验收通过 ✓');
+        passBtn.type = 'button';
+        passBtn.disabled = isBusy();
+        passBtn.addEventListener('click', async () => {
+          uiState.drawerDraft = null;
+          await pmBridge()?.acceptDoneOnMatter?.(item);
+        });
+        acts.append(passBtn);
+        const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
+        const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
+        if (nextMs) {
+          const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `推到「${nextMs}」`);
+          advBtn.type = 'button';
+          advBtn.disabled = isBusy();
+          advBtn.addEventListener('click', async () => {
+            uiState.drawerDraft = null;
+            await pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs);
+          });
+          acts.append(advBtn);
+        }
+        const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去工作台打回');
+        rejBtn.type = 'button';
+        rejBtn.addEventListener('click', () => {
+          closeDrawer();
+          location.hash = '';
+          pmBridge()?.openInMainChatWithTag?.(item, '打回修改：', { bindWork: Boolean(item.activeWorkRef) });
+          setTimeout(() => document.getElementById('input')?.focus(), 0);
+        });
+        acts.append(rejBtn);
+        box.append(acts);
+      } else {
+        box.append(el('div', 'ph-decision-title', item.actionType === 'clarify' ? '需要你澄清或回复' : '需要你拍板定夺'));
+        if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
+        const acts = el('div', 'ph-decision-actions');
+        const options = Array.isArray(item.options) ? item.options : [];
+        options.forEach((opt, idx) => {
+          const btn = el('button', `ph-btn ph-btn-sm ${opt.recommended ? 'ph-btn-primary' : 'ph-btn-soft-amber'}`, opt.title);
+          btn.type = 'button';
+          btn.disabled = isBusy();
+          btn.addEventListener('click', async () => {
+            uiState.drawerDraft = null;
+            await pmBridge()?.confirmOptionOnMatter?.(item, idx);
+          });
+          acts.append(btn);
+        });
+        const chatBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去工作台聊');
+        chatBtn.type = 'button';
+        chatBtn.addEventListener('click', () => {
+          closeDrawer();
+          location.hash = '';
+          pmBridge()?.openInMainChatWithTag?.(item, '', { bindWork: Boolean(item.activeWorkRef) });
+        });
+        acts.append(chatBtn);
+        box.append(acts);
+      }
+      body.append(box);
+    }
+
+    if (Array.isArray(item.workRefs) && item.workRefs.length > 0) {
+      const refRow = el('div');
+      refRow.style.display = 'flex';
+      refRow.style.alignItems = 'center';
+      refRow.style.gap = '6px';
+      refRow.style.flexWrap = 'wrap';
+      for (const ref of item.workRefs) refRow.append(el('span', 'ph-item-ticket', ref));
+      const openChatBtn = el('button', 'ph-btn ph-btn-xs ph-btn-ghost', '在工作台查看浮层 ↗');
+      openChatBtn.type = 'button';
+      openChatBtn.id = 'ph-dr-open-chat';
+      openChatBtn.addEventListener('click', () => {
+        closeDrawer();
+        pmBridge()?.openMatterAfterNav?.(item.id);
+        location.hash = '';
+      });
+      refRow.append(openChatBtn);
+      body.append(refRow);
+
+      const auditDet = el('details', 'ph-audit-details');
+      auditDet.id = 'ph-dr-audit-details';
+      const auditSum = el('summary', '', `底层工单与交付文件 · ${item.ticketCount ?? item.workRefs.length} 工单 · ${item.fileCount ?? 0} 文件`);
+      const auditBody = el('div', 'ph-audit-body');
+      const renderAuditContent = () => {
+        const cached = uiState.auditCache.get(item.id);
+        if (!cached || cached.loading) {
+          auditBody.replaceChildren(el('div', 'ph-section-sub', '正在读取工单快照与文件清单…'));
+        } else if (cached.error) {
+          auditBody.replaceChildren(el('div', 'ph-section-sub', cached.error));
+        } else {
+          const frag = document.createDocumentFragment();
+          for (const tk of (cached.data?.tickets || [])) {
+            const r = el('div', 'ph-audit-row');
+            r.append(el('span', 'ph-item-ticket', tk.workRef));
+            r.append(el('span', 'ph-section-sub', [tk.organizationName, tk.status].filter(Boolean).join(' · ')));
+            if (tk.traceId) {
+              const l = el('a', 'ph-btn ph-btn-xs ph-btn-ghost', '日志 →');
+              l.href = `#logs?trace=${encodeURIComponent(tk.traceId)}`;
+              l.addEventListener('click', () => closeDrawer());
+              r.append(l);
+            }
+            frag.append(r);
+          }
+          for (const f of (cached.data?.files || [])) {
+            if (!f?.url || !VALID_ARTIFACT_URL.test(f.url)) continue;
+            const r = el('div', 'ph-audit-row');
+            r.append(el('span', '', f.title || '交付文件'));
+            const acts = el('span');
+            acts.style.display = 'inline-flex';
+            acts.style.gap = '6px';
+            const openL = el('a', 'ph-btn ph-btn-xs ph-btn-ghost', '打开');
+            openL.href = f.url;
+            openL.target = '_blank';
+            openL.rel = 'noopener noreferrer';
+            const dlL = el('a', 'ph-btn ph-btn-xs ph-btn-ghost', '下载');
+            dlL.href = typeof f.downloadUrl === 'string' && f.downloadUrl === `${f.url}?download=1` ? f.downloadUrl : `${f.url}?download=1`;
+            dlL.target = '_blank';
+            dlL.rel = 'noopener noreferrer';
+            acts.append(openL, dlL);
+            r.append(acts);
+            frag.append(r);
+          }
+          if (!frag.childNodes.length) frag.append(el('div', 'ph-section-sub', '暂无工单与交付文件明细。'));
+          auditBody.replaceChildren(frag);
+        }
+      };
+      renderAuditContent();
+      auditDet.addEventListener('toggle', async () => {
+        if (!auditDet.open) return;
+        const c = uiState.auditCache.get(item.id);
+        if (c && (c.loading || c.data)) return;
+        uiState.auditCache.set(item.id, { loading: true, error: '', data: null });
+        renderAuditContent();
+        try {
+          const data = await client()?.api?.(`/api/projects-matters/matters/${encodeURIComponent(item.id)}/audit`);
+          uiState.auditCache.set(item.id, { loading: false, error: '', data });
+        } catch (err) {
+          uiState.auditCache.set(item.id, { loading: false, error: err?.message || '读取明细失败', data: null });
+        }
+        if (uiState.drawerItemId === item.id) renderAuditContent();
+      });
+      auditDet.append(auditSum, auditBody);
+      body.append(auditDet);
+    }
+
+    if (unmet.length > 0) {
+      const strip = el('div', 'ph-upstream-strip');
+      strip.style.borderRadius = '8px';
+      strip.style.border = '1px solid var(--ph-amber-line)';
+      strip.append(el('span', '', `前置依赖未完成：${unmet.map(d => `「${d.title}」`).join('、')}`));
+      body.append(strip);
+    }
+
+    // Fields
+    const mkField = (labelText, control) => {
+      const f = el('div', 'ph-field');
+      const lbl = el('label', 'ph-field-label', labelText);
+      if (control.id) lbl.setAttribute('for', control.id);
+      f.append(lbl, control);
+      return f;
+    };
+
+    const titleInp = document.createElement('input');
+    titleInp.className = 'ph-input';
+    titleInp.id = 'ph-dr-title';
+    titleInp.maxLength = 80;
+    titleInp.value = draft.title;
+    titleInp.addEventListener('input', () => { draft.title = titleInp.value; });
+    body.append(mkField('事项名称', titleInp));
+
+    const grid1 = el('div', 'ph-field-grid-2');
+    const projSel = document.createElement('select');
+    projSel.className = 'ph-select';
+    projSel.id = 'ph-dr-project';
+    projSel.append(new Option('待归类 / 随手记', ''));
+    for (const p of stateSnap.projects) projSel.append(new Option(p.name, p.id));
+    projSel.value = draft.projectId;
+    projSel.addEventListener('change', () => {
+      draft.projectId = projSel.value;
+      const nextP = getProject(draft.projectId, stateSnap);
+      if (!nextP || !(nextP.groups || []).includes(draft.group)) draft.group = '';
+      renderDrawer();
+    });
+
+    const statusSel = document.createElement('select');
+    statusSel.className = 'ph-select';
+    statusSel.id = 'ph-dr-status';
+    if (item.status === 'attention') statusSel.append(new Option('待我处理', 'attention'));
+    for (const [val, label] of [['active', '推进中'], ['blocked', '卡点与待定'], ['plan', '计划与需求'], ['idea', '备忘与想法'], ['paused', '已搁置'], ['done', '已完成'], ['cancelled', '已取消']]) {
+      statusSel.append(new Option(label, val));
+    }
+    statusSel.value = draft.status;
+    statusSel.addEventListener('change', () => {
+      draft.status = statusSel.value;
+      renderDrawer();
+    });
+
+    grid1.append(mkField('归属项目', projSel), mkField('状态分类', statusSel));
+    body.append(grid1);
+
+    const groupSel = document.createElement('select');
+    groupSel.className = 'ph-select';
+    groupSel.id = 'ph-dr-group';
+    groupSel.append(new Option('不分组', ''));
+    for (const g of groups) groupSel.append(new Option(g, g));
+    if (draft.group && !groups.includes(draft.group)) groupSel.append(new Option(draft.group, draft.group));
+    groupSel.value = draft.group;
+    groupSel.disabled = !draft.projectId;
+    groupSel.addEventListener('change', () => { draft.group = groupSel.value; });
+    body.append(mkField('项目内分类模块', groupSel));
+
+    if (!proj || proj.mode !== 'external') {
+      const grid2 = el('div', 'ph-field-grid-2');
+      const msSel = document.createElement('select');
+      msSel.className = 'ph-select';
+      msSel.id = 'ph-dr-milestone';
+      for (const ms of MILESTONES) msSel.append(new Option(ms, ms));
+      msSel.value = draft.targetMilestone || '方案设计';
+      msSel.addEventListener('change', () => { draft.targetMilestone = msSel.value; });
+
+      const invSel = document.createElement('select');
+      invSel.className = 'ph-select';
+      invSel.id = 'ph-dr-involvement';
+      invSel.append(new Option('重点参与', 'deep'), new Option('托管少打扰', 'auto'));
+      invSel.value = draft.involvement || 'deep';
+      invSel.addEventListener('change', () => { draft.involvement = invSel.value; });
+
+      grid2.append(mkField('目标阶段', msSel), mkField('介入程度', invSel));
+      body.append(grid2);
+    }
+
+    const nextInp = document.createElement('textarea');
+    nextInp.className = 'ph-textarea';
+    nextInp.id = 'ph-dr-next';
+    nextInp.maxLength = 1000;
+    nextInp.value = draft.nextAction;
+    nextInp.placeholder = '明确下一步动作、方案要求或执行上下文…';
+    nextInp.addEventListener('input', () => { draft.nextAction = nextInp.value; });
+    body.append(mkField('下一步动作 / 详细要求', nextInp));
+
+    const noteInp = document.createElement('input');
+    noteInp.className = 'ph-input';
+    noteInp.id = 'ph-dr-note';
+    noteInp.maxLength = 64;
+    noteInp.value = draft.note;
+    noteInp.placeholder = '例如：注意记录不删 / 确认而非修改';
+    noteInp.addEventListener('input', () => { draft.note = noteInp.value; });
+    body.append(mkField('简短重点标注（清单行展示用，可选）', noteInp));
+
+    const scopeInp = document.createElement('input');
+    scopeInp.className = 'ph-input';
+    scopeInp.id = 'ph-dr-scope';
+    scopeInp.maxLength = 1000;
+    scopeInp.value = draft.scope;
+    scopeInp.placeholder = '可选：验收边界或限制范围';
+    scopeInp.addEventListener('input', () => { draft.scope = scopeInp.value; });
+    body.append(mkField('目标与边界（可选）', scopeInp));
+
+    const criteriaInp = document.createElement('textarea');
+    criteriaInp.className = 'ph-textarea';
+    criteriaInp.id = 'ph-dr-criteria';
+    criteriaInp.maxLength = 500;
+    criteriaInp.value = draft.acceptanceCriteria;
+    criteriaInp.placeholder = '可选：完成验收须满足的具体标准';
+    criteriaInp.addEventListener('input', () => { draft.acceptanceCriteria = criteriaInp.value; });
+    body.append(mkField('验收标准（可选）', criteriaInp));
+
+    // Predecessor dependency selector
+    const otherMatters = stateSnap.matters.filter(m => m.id !== item.id && m.status !== 'cancelled');
+    if (otherMatters.length > 0) {
+      const depBox = el('div', 'ph-dep-list');
+      for (const om of otherMatters.slice(0, 40)) {
+        const lbl = el('label', 'ph-dep-opt');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = draft.depIds.includes(om.id);
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            if (!draft.depIds.includes(om.id)) draft.depIds.push(om.id);
+          } else {
+            draft.depIds = draft.depIds.filter(x => x !== om.id);
+          }
+        });
+        const omProj = getProject(om.projectId, stateSnap);
+        lbl.append(cb, el('span', '', om.title), el('span', 'ph-dep-opt-proj', omProj ? omProj.name : '未归类'));
+        depBox.append(lbl);
+      }
+      const depField = el('div', 'ph-field');
+      depField.append(el('span', 'ph-field-label', '前置依赖（须先完成以下事项）'), depBox);
+      body.append(depField);
+    }
+
+    // Timeline logs append & view
+    const logField = el('div', 'ph-field');
+    const logLabel = el('label', 'ph-field-label', '进展记录');
+    logLabel.setAttribute('for', 'ph-dr-log-input');
+    const logRow = el('div');
+    logRow.style.display = 'flex';
+    logRow.style.gap = '6px';
+    const logInp = document.createElement('input');
+    logInp.className = 'ph-input';
+    logInp.id = 'ph-dr-log-input';
+    logInp.maxLength = 360;
+    logInp.style.flex = '1';
+    logInp.placeholder = '追加一条本次进展或外部回复…';
+    logInp.value = draft.logInput;
+    logInp.addEventListener('input', () => { draft.logInput = logInp.value; });
+    const addLogBtn = el('button', 'ph-btn ph-btn-sm', '追加');
+    addLogBtn.type = 'button';
+    addLogBtn.id = 'ph-dr-add-log';
+    addLogBtn.disabled = isBusy();
+    addLogBtn.addEventListener('click', async () => {
+      const text = logInp.value.trim();
+      if (!text) return;
+      const res = await runMutation('/api/projects-matters/matters', { action: 'add_log', id: item.id, logText: text }, '已追加进展记录');
+      if (res.ok) {
+        draft.logInput = '';
+        renderDrawer();
+      }
+    });
+    logRow.append(logInp, addLogBtn);
+    logField.append(logLabel, logRow);
+
+    if (Array.isArray(item.timeline) && item.timeline.length > 0) {
+      const tlWrap = el('div');
+      tlWrap.style.marginTop = '6px';
+      tlWrap.style.border = '1px solid var(--ph-line-soft)';
+      tlWrap.style.borderRadius = '8px';
+      tlWrap.style.overflow = 'hidden';
+      for (const entry of item.timeline) {
+        const lRow = el('div', 'ph-log-row');
+        lRow.style.padding = '8px 10px';
+        lRow.style.fontSize = '12.5px';
+        lRow.append(el('span', 'ph-log-time', formatClock(entry.at)), el('span', 'ph-log-text', entry.text));
+        tlWrap.append(lRow);
+      }
+      logField.append(tlWrap);
+    }
+    body.append(logField);
+
+    const applySave = async andDispatch => {
+      const titleVal = draft.title.trim();
+      if (!titleVal) {
+        showToast('事项名称不能为空');
+        titleInp.focus();
+        return;
+      }
+      const targetProj = getProject(draft.projectId);
+      const res = await runMutation('/api/projects-matters/matters', {
+        action: 'update',
+        id: item.id,
+        title: titleVal,
+        projectId: draft.projectId || null,
+        status: draft.status,
+        group: draft.projectId ? draft.group : '',
+        nextAction: draft.nextAction.trim(),
+        note: draft.note.trim(),
+        depIds: draft.depIds,
+        scope: draft.scope.trim(),
+        acceptanceCriteria: draft.acceptanceCriteria.trim(),
+        targetMilestone: draft.targetMilestone,
+        involvement: draft.involvement,
+      }, andDispatch ? null : '已保存修改');
+      if (!res.ok) return;
+      uiState.drawerDraft = null;
+      if (andDispatch && targetProj && targetProj.mode !== 'external') {
+        const fresh = getMatter(item.id);
+        if (fresh) await dispatchItemsToJarvis([fresh], targetProj);
+      } else {
+        renderDrawer();
+      }
+    };
+
+    const foot = el('div', 'ph-drawer-foot');
+    foot.id = 'ph-drawer-foot';
+    const leftActs = el('div');
+    leftActs.style.display = 'flex';
+    leftActs.style.alignItems = 'center';
+    leftActs.style.gap = '6px';
+    leftActs.style.flexWrap = 'wrap';
+
+    const delBtn = el('button', 'ph-btn ph-btn-sm ph-btn-danger-ghost', '删除');
+    delBtn.type = 'button';
+    delBtn.id = 'ph-dr-delete';
+    delBtn.disabled = isBusy();
+    delBtn.addEventListener('click', async () => {
+      const res = await runMutation('/api/projects-matters/matters', { action: 'delete', id: item.id }, `已移入回收站：${item.title}（可在回收站随时还原）`);
+      if (res.ok) closeDrawer();
+    });
+
+    const chatBtn = el('button', 'ph-btn ph-btn-sm', '带到工作台');
+    chatBtn.type = 'button';
+    chatBtn.id = 'ph-dr-chat';
+    chatBtn.addEventListener('click', () => {
+      closeDrawer();
+      location.hash = '';
+      pmBridge()?.openInMainChatWithTag?.(item);
+      setTimeout(() => document.getElementById('input')?.focus(), 0);
+    });
+    leftActs.append(delBtn, chatBtn);
+
+    if (!['done', 'cancelled'].includes(item.status)) {
+      const doneBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-green', '标为完成 ✓');
+      doneBtn.type = 'button';
+      doneBtn.id = 'ph-dr-done';
+      doneBtn.disabled = isBusy() || unmet.length > 0;
+      if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
+      doneBtn.addEventListener('click', async () => {
+        uiState.drawerDraft = null;
+        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+      });
+      leftActs.append(doneBtn);
+    }
+
+    const rightActs = el('div');
+    rightActs.style.display = 'flex';
+    rightActs.style.alignItems = 'center';
+    rightActs.style.gap = '6px';
+    const canDispatch = Boolean(proj && proj.mode !== 'external' && !['done', 'cancelled', 'active', 'attention'].includes(draft.status));
+    if (canDispatch) {
+      const sdBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', '保存并下发');
+      sdBtn.type = 'button';
+      sdBtn.id = 'ph-dr-save-dispatch';
+      sdBtn.disabled = isBusy();
+      sdBtn.addEventListener('click', () => applySave(true));
+      rightActs.append(sdBtn);
+    }
+    const saveBtn = el('button', 'ph-btn ph-btn-sm ph-btn-primary', '保存修改');
+    saveBtn.type = 'button';
+    saveBtn.id = 'ph-dr-save';
+    saveBtn.disabled = isBusy();
+    saveBtn.addEventListener('click', () => applySave(false));
+    rightActs.append(saveBtn);
+
+    foot.append(leftActs, rightActs);
+    drawer.append(head, body, foot);
+    drawerBackdropEl.replaceChildren(drawer);
+  }
+
+  /* ======================== MODALS: CAPTURE & PROJECT ======================== */
+  function openCaptureModal() {
+    const stateSnap = snapshot();
+    const projId = (uiState.activeProjectId && uiState.activeProjectId !== '__inbox__' && getProject(uiState.activeProjectId, stateSnap))
+      ? uiState.activeProjectId
+      : '';
+    const proj = projId ? getProject(projId, stateSnap) : null;
+    const defaultGroup = proj && Array.isArray(proj.groups) && proj.groups.length ? proj.groups[0] : '';
+    uiState.captureModal = { title: '', nextAction: '', projectId: projId, status: 'plan', group: defaultGroup };
+    renderCaptureModal();
+    setTimeout(() => document.getElementById('ph-cap-title')?.focus(), 15);
+  }
+
+  function renderCaptureModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active || !uiState.captureModal) {
+      captureBackdropEl.hidden = true;
+      captureBackdropEl.replaceChildren();
+      return;
+    }
+    const stateSnap = snapshot();
+    const draft = uiState.captureModal;
+    captureBackdropEl.hidden = false;
+
+    const modal = el('div', 'ph-modal');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-label', '随手记一条');
+
+    const head = el('div', 'ph-modal-head');
+    head.append(el('h3', 'ph-modal-title', '+ 随手记一条需求 / 想法'));
+    const closeBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.id = 'ph-cap-close';
+    closeBtn.addEventListener('click', () => { uiState.captureModal = null; renderCaptureModal(); });
+    head.append(closeBtn);
+
+    const form = document.createElement('form');
+    form.id = 'ph-capture-form';
+    const body = el('div', 'ph-modal-body');
+
+    const mkField = (id, label, control) => {
+      const f = el('div', 'ph-field');
+      const l = el('label', 'ph-field-label', label);
+      l.setAttribute('for', id);
+      f.append(l, control);
+      return f;
+    };
+
+    const titleInp = document.createElement('input');
+    titleInp.className = 'ph-input';
+    titleInp.id = 'ph-cap-title';
+    titleInp.maxLength = 80;
+    titleInp.required = true;
+    titleInp.placeholder = '例如：孩子端加分完成后加个短音效和鼓励动效';
+    titleInp.value = draft.title;
+    titleInp.addEventListener('input', () => { draft.title = titleInp.value; });
+    body.append(mkField('ph-cap-title', '事项或想法内容 *', titleInp));
+
+    const nextInp = document.createElement('input');
+    nextInp.className = 'ph-input';
+    nextInp.id = 'ph-cap-next';
+    nextInp.maxLength = 1000;
+    nextInp.placeholder = '例如：确认只保留 0.5 秒轻提示音，别打扰家长端';
+    nextInp.value = draft.nextAction;
+    nextInp.addEventListener('input', () => { draft.nextAction = nextInp.value; });
+    body.append(mkField('ph-cap-next', '下一步动作 / 补充说明（可选）', nextInp));
+
+    const grid = el('div', 'ph-field-grid-2');
+    const projSel = document.createElement('select');
+    projSel.className = 'ph-select';
+    projSel.id = 'ph-cap-project';
+    projSel.append(new Option('待归类 / 随手记', ''));
+    for (const p of stateSnap.projects) {
+      const suffix = p.mode !== 'external' ? ` · ⚡ ${orgLabel(p.defaultOrgId, stateSnap)}` : ' · 外部';
+      projSel.append(new Option(`${p.name}${suffix}`, p.id));
+    }
+    projSel.value = draft.projectId;
+    projSel.addEventListener('change', () => {
+      draft.projectId = projSel.value;
+      const p = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
+      draft.group = p && Array.isArray(p.groups) && p.groups.length ? p.groups[0] : '';
+      renderCaptureModal();
+    });
+
+    const statusSel = document.createElement('select');
+    statusSel.className = 'ph-select';
+    statusSel.id = 'ph-cap-status';
+    for (const [val, label] of [['plan', '计划与需求'], ['active', '正在推进'], ['blocked', '卡点与待定'], ['idea', '备忘与想法']]) {
+      statusSel.append(new Option(label, val));
+    }
+    statusSel.value = draft.status;
+    statusSel.addEventListener('change', () => { draft.status = statusSel.value; });
+
+    grid.append(mkField('ph-cap-project', '归属项目', projSel), mkField('ph-cap-status', '分类栏', statusSel));
+    body.append(grid);
+
+    const selProj = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
+    const selGroups = selProj && Array.isArray(selProj.groups) ? selProj.groups : [];
+    if (selProj && selGroups.length > 0) {
+      const groupSel = document.createElement('select');
+      groupSel.className = 'ph-select';
+      groupSel.id = 'ph-cap-group';
+      for (const g of selGroups) groupSel.append(new Option(g, g));
+      groupSel.append(new Option('不分组', ''));
+      groupSel.value = selGroups.includes(draft.group) ? draft.group : '';
+      groupSel.addEventListener('change', () => { draft.group = groupSel.value; });
+      body.append(mkField('ph-cap-group', '项目内分类模块（可选）', groupSel));
+    }
+
+    const foot = el('div', 'ph-modal-foot');
+    if (draft.editingId) {
+      const existingProj = getProject(draft.editingId, stateSnap);
+      const delProjBtn = el('button', 'ph-btn ph-btn-danger-ghost', '删除项目');
+      delProjBtn.type = 'button';
+      delProjBtn.id = 'ph-pm-delete';
+      delProjBtn.style.marginRight = 'auto';
+      delProjBtn.disabled = isBusy();
+      delProjBtn.addEventListener('click', async () => {
+        const projName = existingProj?.name || draft.name || draft.editingId;
+        const res = await runMutation(
+          '/api/projects-matters/projects',
+          { action: 'delete', id: draft.editingId },
+          `已移入回收站：${projName}（可在回收站随时还原）`,
+        );
+        if (!res.ok) return;
+        if (uiState.activeProjectId === draft.editingId) {
+          const remaining = res.data?.projects || snapshot().projects;
+          uiState.activeProjectId = remaining[0]?.id || '__inbox__';
+          saveUiPrefs();
+        }
+        uiState.projectModal = null;
+        renderProjectModal();
+        renderMain();
+      });
+      foot.append(delProjBtn);
+    }
+    const cancelBtn = el('button', 'ph-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.id = 'ph-cap-cancel';
+    cancelBtn.addEventListener('click', () => { uiState.captureModal = null; renderCaptureModal(); });
+
+    const saveBtn = el('button', `ph-btn${selProj && selProj.mode !== 'external' ? '' : ' ph-btn-primary'}`, '保存');
+    saveBtn.type = 'submit';
+    saveBtn.id = 'ph-cap-save';
+    saveBtn.disabled = isBusy();
+
+    foot.append(cancelBtn, saveBtn);
+
+    const submitCap = async andDispatch => {
+      const title = titleInp.value.trim();
+      if (!title) { showToast('请填写事项内容'); titleInp.focus(); return; }
+      const projectId = draft.projectId || null;
+      const status = andDispatch ? 'plan' : draft.status;
+      const group = projectId ? (draft.group || '') : '';
+      const newId = makeClientId('m');
+      if (projectId && status === 'plan') setGroupExpanded(projectId, group || '常规计划', true);
+      else if (projectId && status === 'idea') setGroupExpanded(projectId, '__ideas__', true);
+
+      const res = await runMutation('/api/projects-matters/matters', {
+        action: 'create',
+        id: newId,
+        projectId,
+        status,
+        group,
+        title,
+        nextAction: nextInp.value.trim(),
+        ...(projectId ? {} : { note: '随手记' }),
+      }, andDispatch ? null : (projectId ? `已记入「${selProj?.name || ''}」` : '已记入「待归类」'));
+      if (!res.ok) return;
+
+      uiState.captureModal = null;
+      renderCaptureModal();
+      uiState.activeSubTab = 'projects';
+      uiState.activeProjectId = projectId || '__inbox__';
+      uiState.innerTab = 'work';
+      saveUiPrefs();
+      renderMain();
+
+      if (andDispatch && selProj && selProj.mode !== 'external') {
+        const created = getMatter(newId);
+        if (created) await dispatchItemsToJarvis([created], selProj);
+      }
+    };
+
+    if (selProj && selProj.mode !== 'external') {
+      const dispBtn = el('button', 'ph-btn ph-btn-primary', '保存并下发');
+      dispBtn.type = 'button';
+      dispBtn.id = 'ph-cap-save-dispatch';
+      dispBtn.disabled = isBusy();
+      dispBtn.addEventListener('click', () => submitCap(true));
+      foot.append(dispBtn);
+    }
+
+    form.append(body, foot);
+    form.addEventListener('submit', ev => {
+      ev.preventDefault();
+      submitCap(false);
+    });
+    modal.append(head, form);
+    captureBackdropEl.replaceChildren(modal);
+  }
+
+  function openProjectModal(projectId) {
+    const stateSnap = snapshot();
+    if (projectId) {
+      const proj = getProject(projectId, stateSnap);
+      if (!proj) return;
+      const init = {
+        name: proj.name || '',
+        mode: proj.mode === 'external' ? 'external' : 'sj',
+        defaultOrgId: proj.defaultOrgId || '',
+        goal: proj.goal || '',
+        groupsText: (proj.groups || []).join(', '),
+        guardrails: proj.guardrails || '',
+        upstreamDeps: Array.isArray(proj.upstreamDeps) ? [...proj.upstreamDeps] : [],
+      };
+      uiState.projectModal = { editingId: proj.id, ...init, upstreamDeps: [...init.upstreamDeps], _init: init };
+    } else {
+      const init = { name: '', mode: 'sj', defaultOrgId: '', goal: '', groupsText: '', guardrails: '', upstreamDeps: [] };
+      uiState.projectModal = { editingId: null, ...init, upstreamDeps: [], _init: init };
+    }
+    renderProjectModal();
+    setTimeout(() => document.getElementById('ph-pm-name')?.focus(), 15);
+  }
+
+  function renderProjectModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active || !uiState.projectModal) {
+      projectBackdropEl.hidden = true;
+      projectBackdropEl.replaceChildren();
+      return;
+    }
+    const stateSnap = snapshot();
+    const draft = uiState.projectModal;
+    projectBackdropEl.hidden = false;
+
+    const modal = el('div', 'ph-modal');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-label', '项目配置');
+
+    const head = el('div', 'ph-modal-head');
+    const titleEl = el('h3', 'ph-modal-title', draft.editingId ? `编辑项目 · ${draft.name}` : '新建项目');
+    titleEl.id = 'ph-proj-modal-title';
+    const closeBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.id = 'ph-pm-close';
+    closeBtn.addEventListener('click', () => { uiState.projectModal = null; renderProjectModal(); });
+    head.append(titleEl, closeBtn);
+
+    const form = document.createElement('form');
+    form.id = 'ph-project-form';
+    const body = el('div', 'ph-modal-body');
+
+    const mkField = (id, label, control) => {
+      const f = el('div', 'ph-field');
+      if (id) {
+        const l = el('label', 'ph-field-label', label);
+        l.setAttribute('for', id);
+        f.append(l, control);
+      } else {
+        f.append(el('span', 'ph-field-label', label), control);
+      }
+      return f;
+    };
+
+    const nameInp = document.createElement('input');
+    nameInp.className = 'ph-input';
+    nameInp.id = 'ph-pm-name';
+    nameInp.required = true;
+    nameInp.maxLength = 32;
+    nameInp.placeholder = '例如：天天积分 APP';
+    nameInp.value = draft.name;
+    nameInp.addEventListener('input', () => { draft.name = nameInp.value; });
+    body.append(mkField('ph-pm-name', '项目名称 *', nameInp));
+
+    const grid = el('div', 'ph-field-grid-2');
+    const modeSel = document.createElement('select');
+    modeSel.className = 'ph-select';
+    modeSel.id = 'ph-pm-mode';
+    modeSel.append(new Option('接入 SuperJarvis 自动执行', 'sj'), new Option('站外 / 人工推进', 'external'));
+    modeSel.value = draft.mode;
+    modeSel.addEventListener('change', () => {
+      draft.mode = modeSel.value;
+      if (draft.mode === 'external') draft.defaultOrgId = '';
+      renderProjectModal();
+    });
+
+    const orgSel = document.createElement('select');
+    orgSel.className = 'ph-select';
+    orgSel.id = 'ph-pm-org';
+    orgSel.append(new Option('不固定（由集团自动路由）', ''));
+    for (const org of stateSnap.organizations) orgSel.append(new Option(org.name, org.id));
+    if (draft.defaultOrgId && !stateSnap.organizations.some(o => o.id === draft.defaultOrgId)) {
+      orgSel.append(new Option(draft.defaultOrgId, draft.defaultOrgId));
+    }
+    orgSel.value = draft.defaultOrgId;
+    orgSel.addEventListener('change', () => { draft.defaultOrgId = orgSel.value; });
+
+    grid.append(mkField('ph-pm-mode', '推进方式', modeSel));
+    if (draft.mode === 'sj') grid.append(mkField('ph-pm-org', '关联 SuperJarvis 部门', orgSel));
+    body.append(grid);
+
+    const goalInp = document.createElement('input');
+    goalInp.className = 'ph-input';
+    goalInp.id = 'ph-pm-goal';
+    goalInp.maxLength = 500;
+    goalInp.placeholder = '例如：家长与孩子共同使用的积分习惯管理应用';
+    goalInp.value = draft.goal;
+    goalInp.addEventListener('input', () => { draft.goal = goalInp.value; });
+    body.append(mkField('ph-pm-goal', '项目一句话目标', goalInp));
+
+    const groupsInp = document.createElement('input');
+    groupsInp.className = 'ph-input';
+    groupsInp.id = 'ph-pm-groups';
+    groupsInp.placeholder = '例如：日历, 提醒, 加分, 报表';
+    groupsInp.value = draft.groupsText;
+    groupsInp.addEventListener('input', () => { draft.groupsText = groupsInp.value; });
+    body.append(mkField('ph-pm-groups', '项目内分类模块（逗号分隔，可选）', groupsInp));
+
+    const guardInp = document.createElement('input');
+    guardInp.className = 'ph-input';
+    guardInp.id = 'ph-pm-guardrail';
+    guardInp.maxLength = 1000;
+    guardInp.placeholder = '例如：提醒取消只改状态不删数据';
+    guardInp.value = draft.guardrails;
+    guardInp.addEventListener('input', () => { draft.guardrails = guardInp.value; });
+    body.append(mkField('ph-pm-guardrail', '项目红线 / 长期护栏（可选）', guardInp));
+
+    const otherMatters = stateSnap.matters.filter(m => m.projectId !== draft.editingId && m.status !== 'cancelled');
+    if (otherMatters.length > 0) {
+      const upBox = el('div', 'ph-dep-list');
+      for (const om of otherMatters.slice(0, 30)) {
+        const lbl = el('label', 'ph-dep-opt');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = draft.upstreamDeps.includes(om.id);
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            if (!draft.upstreamDeps.includes(om.id)) draft.upstreamDeps.push(om.id);
+          } else {
+            draft.upstreamDeps = draft.upstreamDeps.filter(x => x !== om.id);
+          }
+        });
+        const omProj = getProject(om.projectId, stateSnap);
+        lbl.append(cb, el('span', '', om.title), el('span', 'ph-dep-opt-proj', omProj ? omProj.name : '未归类'));
+        upBox.append(lbl);
+      }
+      body.append(mkField(null, '项目上游前置依赖（可选，须先完成的前置事项）', upBox));
+    }
+
+    const foot = el('div', 'ph-modal-foot');
+    if (draft.editingId) {
+      const existingProj = getProject(draft.editingId, stateSnap);
+      const delProjBtn = el('button', 'ph-btn ph-btn-danger-ghost', '删除项目');
+      delProjBtn.type = 'button';
+      delProjBtn.id = 'ph-pm-delete';
+      delProjBtn.style.marginRight = 'auto';
+      delProjBtn.disabled = isBusy();
+      delProjBtn.addEventListener('click', async () => {
+        const projName = existingProj?.name || draft.name || draft.editingId;
+        const res = await runMutation(
+          '/api/projects-matters/projects',
+          { action: 'delete', id: draft.editingId },
+          `已移入回收站：${projName}（可在回收站随时还原）`,
+        );
+        if (!res.ok) return;
+        if (uiState.activeProjectId === draft.editingId) {
+          const remaining = res.data?.projects || snapshot().projects;
+          uiState.activeProjectId = remaining[0]?.id || '__inbox__';
+          saveUiPrefs();
+        }
+        uiState.projectModal = null;
+        renderProjectModal();
+        renderMain();
+      });
+      foot.append(delProjBtn);
+    }
+    const cancelBtn = el('button', 'ph-btn', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.id = 'ph-pm-cancel';
+    cancelBtn.addEventListener('click', () => { uiState.projectModal = null; renderProjectModal(); });
+    const saveBtn = el('button', 'ph-btn ph-btn-primary', '保存项目');
+    saveBtn.type = 'submit';
+    saveBtn.id = 'ph-pm-save';
+    saveBtn.disabled = isBusy();
+    foot.append(cancelBtn, saveBtn);
+
+    form.append(body, foot);
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const name = nameInp.value.trim();
+      if (!name) { showToast('项目名称不能为空'); nameInp.focus(); return; }
+      const groups = draft.groupsText.split(/[,，]/).map(s => s.trim()).filter(Boolean);
+      const newId = draft.editingId ? draft.editingId : makeClientId('proj');
+      const payload = {
+        action: draft.editingId ? 'update' : 'create',
+        id: newId,
+        name,
+        mode: draft.mode,
+        defaultOrgId: draft.mode === 'sj' ? (draft.defaultOrgId || null) : null,
+        goal: draft.goal.trim(),
+        groups,
+        guardrails: draft.guardrails.trim(),
+        upstreamDeps: draft.upstreamDeps,
+      };
+      const res = await runMutation('/api/projects-matters/projects', payload, draft.editingId ? `已更新项目：${name}` : `已新建项目：${name}`);
+      if (!res.ok) return;
+      if (!draft.editingId) {
+        uiState.activeProjectId = newId;
+        uiState.activeSubTab = 'projects';
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+      }
+      uiState.projectModal = null;
+      renderProjectModal();
+      renderMain();
+    });
+
+    modal.append(head, form);
+    projectBackdropEl.replaceChildren(modal);
+  }
+
+  /* ======================== TOP-LEVEL RENDER & NAVIGATION ======================== */
+  function renderMain() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active) return;
+    const stateSnap = snapshot();
+    renderSubtabHeader(stateSnap);
+
+    if (uiState.activeSubTab === 'overview') {
+      mainBodyHost.replaceChildren(buildOverviewView(stateSnap));
+    } else {
+      const wrap = document.createDocumentFragment();
+      wrap.append(buildProjectTabsBar(stateSnap), buildProjectBody(stateSnap));
+      mainBodyHost.replaceChildren(wrap);
+    }
+    renderBatchBar(stateSnap);
+  }
+
+  function applyPendingItemRoute(stateSnap) {
+    if (!uiState.pendingRouteItemId) return;
+    const item = getMatter(uiState.pendingRouteItemId, stateSnap);
+    if (!item) {
+      if (stateSnap.loaded) uiState.pendingRouteItemId = null;
+      return;
+    }
+    uiState.pendingRouteItemId = null;
+    uiState.activeSubTab = 'projects';
+    uiState.activeProjectId = item.projectId || '__inbox__';
+    uiState.innerTab = (item.status === 'done' || item.status === 'cancelled') ? 'done' : 'work';
+    saveUiPrefs();
+    renderMain();
+    openDrawer(item.id);
+  }
+
+  function syncTopNavBadges() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    const stateSnap = snapshot();
+    const hubAttn = countGlobalAttention(stateSnap);
+    for (const badge of document.querySelectorAll('#nav-projects-badge, [data-projects-nav-badge]')) {
+      badge.hidden = hubAttn <= 0;
+      if (hubAttn > 0) badge.textContent = String(hubAttn);
+    }
+  }
+
+  function isHubInlineInputFocused() {
+    const activeEl = document.activeElement;
+    if (!activeEl || !mainBodyHost.contains(activeEl)) return false;
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+  }
+
+  pageEl.addEventListener('focusout', () => {
+    if (uiState.deferredRender) {
+      setTimeout(() => {
+        if (typeof document !== 'undefined' && document.defaultView && rootEl?.isConnected && uiState.deferredRender && uiState.active && !isHubInlineInputFocused()) {
+          uiState.deferredRender = false;
+          renderMain();
+        }
+      }, 80);
+    }
+  });
+
+  function isDirty() {
+    if (!uiState.active) return false;
+    if (uiState.captureModal && (uiState.captureModal.title.trim() || uiState.captureModal.nextAction.trim())) return true;
+    if (uiState.projectModal?._init) {
+      const pm = uiState.projectModal;
+      const i = pm._init;
+      if (pm.name !== i.name || pm.mode !== i.mode || pm.defaultOrgId !== i.defaultOrgId
+        || pm.goal !== i.goal || pm.groupsText !== i.groupsText || pm.guardrails !== i.guardrails
+        || JSON.stringify(pm.upstreamDeps) !== JSON.stringify(i.upstreamDeps)) {
+        return true;
+      }
+    }
+    if (uiState.drawerDraft && uiState.drawerItemId) {
+      const d = uiState.drawerDraft;
+      const it = getMatter(uiState.drawerItemId);
+      if (it && (
+        d.logInput.trim()
+        || d.title !== (it.title || '')
+        || d.projectId !== (it.projectId || '')
+        || d.status !== (it.status || 'plan')
+        || d.group !== (it.group || '')
+        || d.nextAction !== (it.nextAction || '')
+        || d.note !== (it.note || '')
+        || d.scope !== (it.scope || '')
+        || d.acceptanceCriteria !== (it.acceptanceCriteria || '')
+        || d.targetMilestone !== (it.targetMilestone || '方案设计')
+        || d.involvement !== (it.involvement || 'deep')
+        || JSON.stringify(d.depIds) !== JSON.stringify(it.depIds || [])
+      )) {
+        return true;
+      }
+    }
+    if (uiState.inlineCaptureOpen && (uiState.inlineDraft.title.trim() || uiState.inboxDraft.title.trim())) return true;
+    if (uiState.projLogDraft.trim()) return true;
+    return false;
+  }
+
+  function discard() {
+    uiState.captureModal = null;
+    uiState.projectModal = null;
+    uiState.unsavedModal = null;
+    uiState.inlineCaptureOpen = false;
+    uiState.inlineDraft = { title: '', status: 'plan', group: '' };
+    uiState.inboxDraft = { title: '', nextAction: '' };
+    uiState.projLogDraft = '';
+    uiState.deferredRender = false;
+    renderCaptureModal();
+    renderProjectModal();
+    renderUnsavedModal();
+    closeDrawer();
+  }
+
+  function renderUnsavedModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.active || !uiState.unsavedModal) {
+      unsavedBackdropEl.hidden = true;
+      unsavedBackdropEl.replaceChildren();
+      return;
+    }
+    const targetHash = uiState.unsavedModal.targetHash;
+    unsavedBackdropEl.hidden = false;
+    const modal = el('div', 'ph-modal');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-label', '未保存修改确认');
+    modal.style.width = '420px';
+
+    const head = el('div', 'ph-modal-head');
+    head.append(el('h3', 'ph-modal-title', '离开项目管理前确认'));
+    const body = el('div', 'ph-modal-body');
+    body.append(el('p', 'ph-section-sub', '当前弹窗、详情抽屉或输入框中还有未保存的内容，离开将会丢失这些草稿。'));
+    const foot = el('div', 'ph-modal-foot');
+    const stayBtn = el('button', 'ph-btn', '继续编辑');
+    stayBtn.type = 'button';
+    stayBtn.id = 'ph-unsaved-stay';
+    stayBtn.addEventListener('click', () => {
+      uiState.unsavedModal = null;
+      renderUnsavedModal();
+    });
+    const discardBtn = el('button', 'ph-btn ph-btn-primary', '放弃修改并离开');
+    discardBtn.type = 'button';
+    discardBtn.id = 'ph-unsaved-discard';
+    discardBtn.addEventListener('click', () => {
+      discard();
+      location.hash = targetHash || '';
+    });
+    foot.append(stayBtn, discardBtn);
+    modal.append(head, body, foot);
+    unsavedBackdropEl.replaceChildren(modal);
+    setTimeout(() => stayBtn.focus(), 10);
+  }
+
+  function renderTrashModal() {
+    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
+    if (!uiState.trashModalOpen) {
+      trashBackdropEl.hidden = true;
+      trashBackdropEl.replaceChildren();
+      return;
+    }
+    trashBackdropEl.hidden = false;
+    const stateSnap = snapshot();
+    const trash = Array.isArray(stateSnap.trash) ? stateSnap.trash : [];
+
+    const modal = el('div', 'ph-modal');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'ph-trash-title');
+
+    const head = el('div', 'ph-modal-head');
+    const title = el('h3', 'ph-modal-title', '回收站 · 可随时还原已删除项');
+    title.id = 'ph-trash-title';
+    const closeBtn = el('button', 'ph-btn ph-btn-sm', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.id = 'ph-trash-close';
+    closeBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    });
+    head.append(title, closeBtn);
+
+    const body = el('div', 'ph-modal-body');
+    if (!trash.length) {
+      const empty = el('div', 'ph-empty-state', '回收站为空。被删除的项目或事项会先暂存于此，需要时可一键还原。');
+      empty.id = 'ph-trash-empty-state';
+      body.append(empty);
+    } else {
+      const list = el('div', 'ph-trash-list');
+      list.id = 'ph-trash-list';
+      for (const entry of trash) {
+        const isProj = entry.kind === 'project';
+        const label = isProj ? entry.project?.name : entry.matter?.title;
+        const row = el('div', 'ph-trash-row');
+        row.setAttribute('data-ph-trash-id', entry.id);
+
+        const info = el('div', 'ph-trash-info');
+        const headRow = el('div', 'ph-trash-head');
+        const badge = el('span', `ph-pill ${isProj ? 'ph-pill-blue' : 'ph-pill-neutral'}`, isProj ? '项目' : '事项');
+        const nameEl = el('span', 'ph-trash-title', label || entry.id);
+        headRow.append(badge, nameEl);
+
+        const metaParts = [
+          formatClock(entry.deletedAt),
+          entry.deletedBy === 'jarvis' ? '由贾维斯删除' : '手动删除',
+        ].filter(Boolean);
+        if (isProj && entry.detachedMatters?.length) {
+          metaParts.push(`解绑 ${entry.detachedMatters.length} 项事项`);
+        }
+        if (entry.reason) metaParts.push(`原因：${entry.reason}`);
+        const metaEl = el('div', 'ph-trash-meta', metaParts.join(' · '));
+        info.append(headRow, metaEl);
+
+        const acts = el('div', 'ph-trash-acts');
+        const restoreBtn = el('button', 'ph-btn ph-btn-xs ph-btn-primary', '还原');
+        restoreBtn.type = 'button';
+        restoreBtn.setAttribute('data-ph-trash-restore', entry.id);
+        restoreBtn.disabled = isBusy();
+        restoreBtn.addEventListener('click', async () => {
+          const res = await runMutation('/api/projects-matters/trash', { action: 'restore', trashId: entry.id }, `已还原：${label || entry.id}`);
+          if (!res.ok) return;
+          renderTrashModal();
+          renderMain();
+        });
+
+        const purgeBtn = el('button', 'ph-btn ph-btn-xs ph-btn-danger-ghost', '彻底清除');
+        purgeBtn.type = 'button';
+        purgeBtn.setAttribute('data-ph-trash-purge', entry.id);
+        purgeBtn.disabled = isBusy();
+        purgeBtn.addEventListener('click', async () => {
+          const res = await runMutation('/api/projects-matters/trash', { action: 'purge', trashId: entry.id }, `已彻底清除：${label || entry.id}`);
+          if (!res.ok) return;
+          renderTrashModal();
+          renderMain();
+        });
+        acts.append(restoreBtn, purgeBtn);
+
+        row.append(info, acts);
+        list.append(row);
+      }
+      body.append(list);
+    }
+
+    const foot = el('div', 'ph-modal-foot');
+    if (trash.length) {
+      const emptyBtn = el('button', 'ph-btn ph-btn-danger-ghost', '清空回收站');
+      emptyBtn.type = 'button';
+      emptyBtn.id = 'ph-trash-empty';
+      emptyBtn.style.marginRight = 'auto';
+      emptyBtn.disabled = isBusy();
+      emptyBtn.addEventListener('click', async () => {
+        const res = await runMutation('/api/projects-matters/trash', { action: 'empty' }, '已清空回收站');
+        if (!res.ok) return;
+        renderTrashModal();
+        renderMain();
+      });
+      foot.append(emptyBtn);
+    }
+    const doneBtn = el('button', 'ph-btn', '关闭');
+    doneBtn.type = 'button';
+    doneBtn.id = 'ph-trash-done';
+    doneBtn.addEventListener('click', () => {
+      uiState.trashModalOpen = false;
+      renderTrashModal();
+    });
+    foot.append(doneBtn);
+
+    modal.append(head, body, foot);
+    trashBackdropEl.replaceChildren(modal);
+  }
+
+  document.addEventListener('jarvis:matters-updated', () => {
+    syncTopNavBadges();
+    uiState.auditCache.clear();
+    if (!uiState.active) return;
+    const stateSnap = snapshot();
+    if (uiState.pendingRouteItemId) applyPendingItemRoute(stateSnap);
+    else if (!uiState.submitting && isHubInlineInputFocused()) uiState.deferredRender = true;
+    else renderMain();
+
+    if (uiState.drawerItemId) {
+      const activeInDrawer = document.activeElement && drawerBackdropEl.contains(document.activeElement)
+        && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+      if (!activeInDrawer) renderDrawer();
+    }
+    if (uiState.trashModalOpen) renderTrashModal();
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (!uiState.active) return;
+    if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
+      if (!uiState.captureModal && !uiState.projectModal && !uiState.unsavedModal && !uiState.trashModalOpen) {
+        ev.preventDefault();
+        openCaptureModal();
+      }
+      return;
+    }
+    if (ev.key === 'Escape') {
+      if (uiState.unsavedModal) {
+        ev.preventDefault();
+        uiState.unsavedModal = null;
+        renderUnsavedModal();
+        return;
+      }
+      if (uiState.trashModalOpen) {
+        ev.preventDefault();
+        uiState.trashModalOpen = false;
+        renderTrashModal();
+        return;
+      }
+      if (uiState.captureModal) {
+        ev.preventDefault();
+        uiState.captureModal = null;
+        renderCaptureModal();
+        return;
+      }
+      if (uiState.projectModal) {
+        ev.preventDefault();
+        uiState.projectModal = null;
+        renderProjectModal();
+        return;
+      }
+      if (uiState.drawerItemId) {
+        ev.preventDefault();
+        closeDrawer();
+      }
+    }
+  });
+
+  window.projectHubUI = {
+    isRoute: hash => typeof hash === 'string' && (hash === '#projects' || hash.startsWith('#projects/')),
+    isActive: () => uiState.active,
+    isDirty,
+    discard,
+    promptUnsavedLeave: targetHash => {
+      uiState.unsavedModal = { targetHash: typeof targetHash === 'string' ? targetHash : '' };
+      renderUnsavedModal();
+    },
+    showToast,
+    enter(route, returnOrgRoute) {
+      uiState.active = true;
+      uiState.unsavedModal = null;
+      renderUnsavedModal();
+      const orgLink = document.getElementById('projects-organization');
+      if (orgLink && orgLink.getAttribute('href') !== '#settings') {
+        orgLink.href = typeof returnOrgRoute === 'string' && returnOrgRoute.startsWith('#settings') ? returnOrgRoute : '#settings/organization';
+      }
+      const r = typeof route === 'string' ? route : '#projects';
+      if (r === '#projects/overview') {
+        uiState.pendingRouteItemId = null;
+        if (uiState.drawerItemId) closeDrawer();
+        uiState.activeSubTab = 'overview';
+        saveUiPrefs();
+      } else if (r.startsWith('#projects/p/')) {
+        uiState.pendingRouteItemId = null;
+        if (uiState.drawerItemId) closeDrawer();
+        uiState.activeSubTab = 'projects';
+        uiState.activeProjectId = safeDecode(r.slice('#projects/p/'.length));
+        uiState.innerTab = 'work';
+        saveUiPrefs();
+      } else if (r.startsWith('#projects/item/')) {
+        const itemId = safeDecode(r.slice('#projects/item/'.length));
+        uiState.activeSubTab = 'projects';
+        const stateSnap = snapshot();
+        const found = getMatter(itemId, stateSnap);
+        if (found) {
+          uiState.pendingRouteItemId = null;
+          uiState.activeProjectId = found.projectId || '__inbox__';
+          uiState.innerTab = (found.status === 'done' || found.status === 'cancelled') ? 'done' : 'work';
+          saveUiPrefs();
+          openDrawer(found.id);
+        } else {
+          uiState.pendingRouteItemId = itemId;
+        }
+      } else {
+        uiState.pendingRouteItemId = null;
+        if (uiState.drawerItemId) closeDrawer();
+      }
+
+      const pm = pmBridge();
+      const snap = snapshot();
+      if (pm && !snap.loaded && !snap.loading) {
+        Promise.resolve(pm.refresh()).then(res => {
+          if (res && res.ok === false) uiState.pendingRouteItemId = null;
+        }).catch(() => { uiState.pendingRouteItemId = null; });
+      }
+      syncTopNavBadges();
+      renderMain();
+    },
+    leave() {
+      uiState.active = false;
+      uiState.captureModal = null;
+      uiState.projectModal = null;
+      uiState.unsavedModal = null;
+      uiState.trashModalOpen = false;
+      uiState.selectedIds = [];
+      uiState.pendingRouteItemId = null;
+      uiState.deferredRender = false;
+      uiState.inlineCaptureOpen = false;
+      uiState.inlineDraft = { title: '', status: 'plan', group: '' };
+      uiState.inboxDraft = { title: '', nextAction: '' };
+      uiState.projLogDraft = '';
+      renderCaptureModal();
+      renderProjectModal();
+      renderUnsavedModal();
+      renderTrashModal();
+      closeDrawer();
+      batchBarEl.hidden = true;
+      batchBarEl.replaceChildren();
+    },
+    openProject(projectId) {
+      location.hash = `#projects/p/${encodeURIComponent(projectId)}`;
+    },
+    openItem(itemId) {
+      location.hash = `#projects/item/${encodeURIComponent(itemId)}`;
+    },
+    openCapture() {
+      openCaptureModal();
+    },
+  };
+})();

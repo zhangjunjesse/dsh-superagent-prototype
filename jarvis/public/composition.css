@@ -417,7 +417,10 @@
 /* In the DSH product, every role is configured within its organization context. */
 #settings-page.organization-settings,
 #settings-page.organization-settings:has(#composition-page:not([hidden])) { display:flex; flex-direction:column; gap:0; background:var(--panel); }
-#settings-page.organization-settings .settings-topbar { display:flex; height:var(--topbar-height); padding:0 20px; border-bottom:1px solid var(--line); }
+#settings-page.organization-settings .settings-topbar { display:grid; grid-template-columns:minmax(0,1fr) auto minmax(0,1fr); align-items:center; gap:16px; height:var(--topbar-height); padding:0 20px; border-bottom:1px solid var(--line); }
+#settings-page.organization-settings .settings-topbar > :first-child { justify-self:start; min-width:0; }
+#settings-page.organization-settings .settings-topbar > .app-nav { justify-self:center; }
+#settings-page.organization-settings .settings-topbar > :last-child { justify-self:end; }
 #settings-page.organization-settings .settings-breadcrumb { margin:0; gap:10px; min-width:0; }
 #settings-page.organization-settings .settings-breadcrumb .brand-mark { width:28px; height:28px; flex-basis:28px; }
 #settings-page.organization-settings .settings-breadcrumb strong { font-size:15px; max-width:140px; }
@@ -449,6 +452,9 @@
 #settings-page.organization-settings .cap-heading { padding:0 0 12px; }
 #settings-page.organization-settings .cap-heading h1 { font-size:17px; }
 #settings-page.organization-settings .cap-eyebrow { display:none; }
+@media (max-width:900px) {
+  #settings-page.organization-settings .settings-topbar { display:flex; justify-content:space-between; }
+}
 @media (max-width:820px) {
   #settings-page.organization-settings .settings-topbar { height:var(--topbar-height); padding:0 14px; }
   #settings-page.organization-settings .settings-breadcrumb strong { max-width:90px; }

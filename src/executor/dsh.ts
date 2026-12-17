@@ -17,7 +17,8 @@ import type { HealthEntry } from '../infra/health.ts'
 import { until } from './background.ts'
 import { localExecutorNative } from './native.ts'
 import type { ExecutorNativePort, NativeSession } from '../app/runtime-ports.ts'
-import { delegationTaskCard } from '../sources/delegation-context.ts'
+import { delegationTaskCard, formatUserAuthorizationContext } from '../sources/delegation-context.ts'
+import { UserContextSchema } from '../jarvis-gateway/contracts.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -207,12 +208,41 @@ const capped = (text: string, limit: number, read: string) =>
   text.length <= limit ? { text } : { text: `${text.slice(0, limit)}…`, chars: text.length, read }
 /** Non-authoritative context label attached when a foreground Jarvis Gateway summary supplements a short user quote. */
 export const GATEWAY_SUMMARY_NOTE = 'Foreground Jarvis summary of conversation context; background context only and does not expand user authorization beyond text.'
+/** Authoritative label attached when explicit user-selected context tags or involvement policy accompany a real user turn. */
+export const USER_AUTHORIZATION_NOTE = 'Explicit user-selected context tags and involvement policy attached to this real user turn; carries direct user authority alongside text.'
 /** Extracts a bounded Jarvis Gateway summary when it differs from the trigger text, keeping non-Jarvis triggers untouched. */
 export function gatewaySummaryFields(trigger: Trigger): { gateway_summary: string; gateway_summary_note: string } | Record<string, never> {
   if (trigger.source !== 'jarvis' || typeof trigger.meta.summary !== 'string') return {}
   const summary = trigger.meta.summary.trim()
   if (!summary || summary === trigger.text.trim()) return {}
   return { gateway_summary: summary.slice(0, 500), gateway_summary_note: GATEWAY_SUMMARY_NOTE }
+}
+const USER_AUTH_CHARS = 4000
+/** Returns full formatted host-attested user context tags and involvement policy when attached to a Jarvis user turn. */
+export function userAuthorizationText(trigger: Trigger): string | undefined {
+  if (trigger.source !== 'jarvis' || trigger.meta.userContext === undefined) return undefined
+  const parsed = UserContextSchema.safeParse(trigger.meta.userContext)
+  if (!parsed.success) return undefined
+  const formatted = formatUserAuthorizationContext(parsed.data)
+  return formatted || undefined
+}
+/** Extracts host-attested user context tags and involvement policy when attached to a Jarvis user turn. */
+export function userAuthorizationFields(trigger: Trigger): {
+  user_authorization: string
+  user_authorization_note: string
+  user_authorization_chars?: number
+  user_authorization_read?: string
+} | Record<string, never> {
+  const formatted = userAuthorizationText(trigger)
+  if (!formatted) return {}
+  return formatted.length <= USER_AUTH_CHARS
+    ? { user_authorization: formatted, user_authorization_note: USER_AUTHORIZATION_NOTE }
+    : {
+        user_authorization: `${formatted.slice(0, USER_AUTH_CHARS)}…`,
+        user_authorization_note: USER_AUTHORIZATION_NOTE,
+        user_authorization_chars: formatted.length,
+        user_authorization_read: `trigger/${trigger.id}/authorization`,
+      }
 }
 /**
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
@@ -221,7 +251,7 @@ export function gatewaySummaryFields(trigger: Trigger): { gateway_summary: strin
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   const delegated = delegationTaskCard(trigger)
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
-    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...gatewaySummaryFields(trigger), ...link, ...(note ? { routing_note: note } : {}),
+    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...gatewaySummaryFields(trigger), ...userAuthorizationFields(trigger), ...link, ...(note ? { routing_note: note } : {}),
     ...(delegated ? { delegation: delegated } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }

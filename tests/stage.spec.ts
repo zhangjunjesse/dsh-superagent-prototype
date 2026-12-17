@@ -17,6 +17,7 @@ describe('ticketStage', () => {
     ['an undelivered Input', ticket({ delivery: { error: 'offline', at: '' } }), { stage: 'person', action: 'delivery' }],
     ['delivery before answer and review', ticket({ delivery: { error: 'offline', at: '' }, attention, assignments: [reported('ready')] }), { stage: 'person', action: 'delivery' }],
     ['an Attention', ticket({ attention }), { stage: 'person', action: 'answer' }],
+    ['an answered Attention whose worker is resuming', ticket({ attention: { ...attention, answeredBy: { commandId: 'c1', triggerId: 'e', at: 'later' } }, ...answered, assignments: [reportedAt('blocked')] }), { stage: 'working' }],
     ['answer before review', ticket({ attention, assignments: [reported('ready')] }), { stage: 'person', action: 'answer' }],
     ['answer before a failure', ticket({ attention, assignments: [reported('failed')] }), { stage: 'person', action: 'answer' }],
     ['a ready Report', ticket({ assignments: [reported('ready')] }), { stage: 'person', action: 'review' }],

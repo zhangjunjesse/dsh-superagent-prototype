@@ -8,6 +8,7 @@ import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
 import { DshExecutor, type ExecutorHost } from '../src/executor/dsh.ts'
 import { HealthBoard } from '../src/infra/health.ts'
+import { reportRelay } from '../src/app/notices.ts'
 import { controlledNative } from './fixtures/native-ports.ts'
 import { Engine, key, latestAssignment } from '../src/core/index.ts'
 import type { Policy, Ticket, Trigger } from '../src/core/index.ts'
@@ -512,5 +513,120 @@ describe('delegation completion fences', () => {
       expect(h.current().assignments).toHaveLength(1)
       expect(latestAssignment(h.current())!.resultReviews!.at(-1)!.decision).toBeUndefined()
     } finally { now.mockRestore() }
+  })
+
+  it('returns child snapshot to running once an answer is attached, without staging a premature result review on the pre-answer blocked report', async () => {
+    const childDir = mkdtempSync(join(tmpdir(), 'process-delegation-answer-race-')), childStore = new Store(join(childDir, 'core.sqlite'))
+    opened.push({ directory: childDir, store: childStore })
+    let childClock = 0, childIngress!: InboundDelegations
+    const childPolicy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000,
+      gate: trigger => {
+        const auth = childIngress.authorize(trigger)
+        return auth ? { admissible: true, strength: 'explicit', basis: { via: 'delegation', delegation: auth } } : { admissible: false, reason: 'unauthorized' }
+      },
+      revalidate: mandate => childIngress.revalidate(mandate), admitsInferred: () => false }
+    const childTriggers: string[] = []
+    const childEngine = new Engine({ repo: childStore, policy: () => childPolicy, scope: { scope: () => ({ listened: true, observed: false }) },
+      assessor: { request: candidate => { for (const t of candidate.triggers) childTriggers.push(t.id) }, release: vi.fn() },
+      outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined },
+      executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+      delegation: { authorize: trigger => childIngress.authorize(trigger), revalidate: mandate => childIngress.revalidate(mandate) },
+      prepareTicket: ticket => ({ ...ticket, execution: { name: 'child-work', directory: childDir, assignment: 'Fix mic icon' } }),
+      now: () => new Date(Date.UTC(2026, 11, 14, 15, 20, childClock++)).toISOString() })
+    childIngress = new InboundDelegations({ instanceId: 'child', allowedParents: ['parent'], workerTools: ['read'] }, childStore, childEngine, {
+      prepare: async (id, _text, inv) => { childIngress.prepare(id, 'Prepared child summary', inv); return { status: 'complete', text: 'Prepared' } },
+      cancel: async () => {},
+    })
+
+    try {
+      const parent = fixture(async request => childIngress.receive({ sourceInstanceId: 'parent', request }),
+        { text: 'ai助手的输入框录音图标位置跳动', scope: '修复录音图标位置跳动', assignment: '排查并修复' })
+      await parent.proxy.tick()
+      childIngress.tick()
+      await childIngress.idle(parent.proxy.list()[0]!.request.delegationId)
+      childEngine.evaluateDue()
+      expect(childTriggers.length).toBe(1)
+      const accepted = childEngine.decide(childTriggers[0]!, { kind: 'accept', title: 'Child task', scope: '修复录音图标位置跳动', reason: 'delegated' })
+      const childTicketId = accepted.ticketId!
+      childEngine.assignmentStarted(childTicketId, childStore.tickets.get(childTicketId)!.assignments[0]!.id)
+
+      // Child worker reports blocked with a human question
+      childEngine.report(childTicketId, { state: 'blocked', summary: 'v0.1 draft ready, awaiting side choice', question: '固定在右侧还是左侧？' })
+      await parent.proxy.tick()
+      expect(parent.current().attention?.question).toBe('固定在右侧还是左侧？')
+      expect(parent.reviews).toEqual([])
+
+      // Parent attaches user's answer and polls child while child Router has received it and attached it, before child Worker emits a new report
+      const answerTrigger: Trigger = {
+        id: 'user-answer-1', source: 'jarvis', threads: [{ source: 'jarvis', id: 'user-answer-1' }], actor: { source: 'jarvis', id: 'user' },
+        human: true, addressed: 'direct', at: '2026-12-14T15:33:05.000Z', text: '固定在右侧', meta: {},
+        dispatch: { commandId: 'cmd:user-answer-1', payloadHash: 'hash:ans1', operation: 'answer', expectedInitialRecipients: [],
+          targetTicketId: parent.current().id, controlPrecondition: { mandateDecisionId: parent.current().decisionId },
+          attentionId: parent.current().attention!.id },
+      }
+      parent.engine.receive(answerTrigger)
+      parent.engine.attach(parent.current().id, answerTrigger.id)
+      await parent.proxy.tick()
+      childEngine.evaluateDue()
+      expect(childTriggers.length).toBe(2)
+      childEngine.attach(childTicketId, childTriggers[1]!)
+
+      // Even after child worker marks input delivered (while still thinking before next report), child snapshot must be running with no stale blocked summary or premature review
+      const childTicket = childStore.tickets.get(childTicketId)!
+      childEngine.inputsDelivered(childTicketId, childTicket.assignments[0]!.id, [...childTicket.undelivered])
+      const midSnapshot = childIngress.list()[0]!
+      expect(midSnapshot.status).toBe('running')
+      expect(midSnapshot.question).toBeUndefined()
+      expect(midSnapshot.summary).toBeUndefined()
+
+      await parent.proxy.tick()
+      expect(parent.reviews).toEqual([])
+      expect(latestAssignment(parent.current())?.report?.state).toBe('waiting')
+      expect(parent.current().ended).toBeUndefined()
+    } finally {
+      await childIngress.close()
+    }
+  })
+
+  it('suppresses worker_attention and ended worker_report relays on channel-less delegated tickets while keeping relays on channel tickets', () => {
+    const delegatedTicket: Ticket = {
+      id: 't-del', title: 'Delegated analysis', decisionId: 'd-del',
+      mandate: { strength: 'explicit', policyVersion: 'v1', actor: { source: 'delegation', id: 'parent' }, scope: 'bounded',
+        basis: { via: 'delegation', delegation: { delegationId: 'del-1', parentInstanceId: 'parent', parentTicketId: 'pt-1',
+          parentAssignmentId: 'pa-1', parentDecisionId: 'pd-1', tools: ['read'] } } },
+      channels: [], attention: { id: 'att-1', question: 'Left or right?' },
+      assignments: [{ id: 'a-1', state: 'running', createdAt: '2026-12-14T15:23:00Z', report: { state: 'blocked', summary: 'draft', at: '2026-12-14T15:24:00Z' } }],
+      inputs: [], undelivered: [], createdAt: '2026-12-14T15:23:00Z', updatedAt: '2026-12-14T15:24:00Z',
+      origin: { triggerId: 'tr-1', triggerIds: ['tr-1'] },
+    }
+    expect(reportRelay(delegatedTicket, { state: 'blocked', summary: 'draft', question: 'Left or right?' })).toBeUndefined()
+    const endedDelegated: Ticket = { ...delegatedTicket, attention: undefined, ended: { at: '2026-12-14T15:25:00Z', by: 'executor', outcome: 'completed' } }
+    expect(reportRelay(endedDelegated, { state: 'ready', summary: 'done' })).toBeUndefined()
+
+    const channelTicket: Ticket = { ...delegatedTicket, mandate: { ...delegatedTicket.mandate, basis: { via: 'listed' } },
+      channels: [{ source: 'jarvis', thread: 'th-1', address: { workRef: 'JW-1' } }] }
+    expect(reportRelay(channelTicket, { state: 'blocked', summary: 'draft', question: 'Left or right?' })?.text).toContain('"kind":"worker_attention"')
+  })
+
+  it('continues syncing new child questions and blocked reports after an earlier control command is rejected by the child', async () => {
+    let phase: 'q1' | 'rejected-q2' = 'q1'
+    const receipts: DelegationSnapshot['receipts'] = {}
+    const h = fixture(async request => {
+      if (request.operation === 'append') {
+        receipts[request.commandId] = 'conflict'
+        phase = 'rejected-q2'
+      }
+      return phase === 'q1'
+        ? childSnapshot(request, { status: 'blocked', summary: 'Awaiting initial choice', question: { id: 'att-1', text: 'First question?' }, receipts: { ...receipts } })
+        : childSnapshot(request, { status: 'blocked', summary: 'Updated question after conflict', question: { id: 'att-2', text: 'Replacement question?' }, receipts: { ...receipts } })
+    })
+    await h.proxy.tick()
+    expect(h.current().attention?.question).toBe('First question?')
+
+    h.append('conflicting-append', 'Additional note while question changed')
+    await h.proxy.tick()
+    await h.proxy.tick()
+    expect(h.current().delivery?.error).toContain('Child rejected append: conflict')
+    expect(h.current().attention?.question).toBe('Replacement question?')
   })
 })

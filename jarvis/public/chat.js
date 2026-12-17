@@ -776,7 +776,7 @@
     svg.setAttribute('stroke-linecap', 'round'); svg.setAttribute('stroke-linejoin', 'round');
     svg.setAttribute('aria-hidden', 'true');
     const c = (tag, attrs) => { const n = document.createElementNS(MATTER_SVG_NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
-    if (status === 'attention') svg.append(c('circle', { cx: '12', cy: '12', r: '9' }), c('circle', { cx: '12', cy: '12', r: '3.5', fill: 'currentColor', stroke: 'none' }));
+    if (status === 'attention' || status === 'blocked') svg.append(c('circle', { cx: '12', cy: '12', r: '9' }), c('circle', { cx: '12', cy: '12', r: '3.5', fill: 'currentColor', stroke: 'none' }));
     else if (status === 'done') svg.append(c('circle', { cx: '12', cy: '12', r: '9' }), c('path', { d: 'M8.5 12.2l2.4 2.4 4.8-5' }));
     else if (status === 'paused') svg.append(c('circle', { cx: '12', cy: '12', r: '9' }), c('line', { x1: '10', y1: '9', x2: '10', y2: '15' }), c('line', { x1: '14', y1: '9', x2: '14', y2: '15' }));
     else if (status === 'cancelled') svg.append(c('circle', { cx: '12', cy: '12', r: '9' }), c('line', { x1: '9', y1: '9', x2: '15', y2: '15' }));
@@ -789,6 +789,7 @@
       if (matter.actionType === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
       return { text: '待你拍板', cta: '去拍板 →' };
     }
+    if (matter.status === 'blocked') return { text: '卡点', cta: '查看事项 →' };
     if (matter.status === 'paused') return { text: '已搁置', cta: '查看事项 →' };
     if (matter.status === 'done') return { text: '已完成', cta: '查看事项 →' };
     if (matter.status === 'cancelled') return { text: '已取消', cta: '查看事项 →' };
@@ -1358,6 +1359,7 @@
     const acceptTurn = turn => {
       if (!matchesSubmission(turn, entry, true)) throw new Error('消息回执不匹配，请核对当前对话');
       confirmSubmission(turn, true); stream.accepted = true;
+      stream.onAdmitted?.({ ok: true });
       activeId = turn.status === 'streaming' ? turn.id : null; replaceTurn(turn);
     };
     const reader = response.body.getReader();
@@ -1370,7 +1372,7 @@
         const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
         if (!line.trim()) continue;
         const event = JSON.parse(line);
-        if (activeStream !== stream || stream.revision !== viewRevision || stream.interrupted) { if (event.type === 'done') gotDone = true; continue; }
+        if (activeStream !== stream || stream.revision !== viewRevision || stream.interrupted) { if (event.type === 'done') { stream.finalTurn = stream.finalTurn || event.turn; gotDone = true; } continue; }
         if (event.type === 'start') {
           acceptTurn(event.turn); controls(); render();
         }
@@ -1387,6 +1389,7 @@
           if (bottom) thread.scrollTop = thread.scrollHeight;
         }
         if (event.type === 'done') {
+          stream.finalTurn = event.turn;
           acceptTurn(event.turn); gotDone = true;
           if (event.turn.status === 'complete' && byId('connection-status')) byId('connection-status').textContent = '已连接';
           document.dispatchEvent(new Event('jarvis:turn-completed'));
@@ -1396,21 +1399,49 @@
     }
     return gotDone;
   }
-  async function submit(inputPayload, { consumeDraft = false, contextTags = null } = {}) {
-    if (busy || !canChat()) return;
+  async function submit(inputPayload, { consumeDraft = false, contextTags = null, onAdmitted = null, onSettled = null } = {}) {
+    let settled = false;
+    const notifyAdmitted = res => {
+      if (!settled) {
+        settled = true;
+        onAdmitted?.(res);
+      }
+    };
+    let doneSettled = false;
+    const notifySettled = res => {
+      if (!doneSettled) {
+        doneSettled = true;
+        onSettled?.(res);
+      }
+    };
+    if (busy || !canChat()) {
+      const error = '工作台当前忙碌或尚未就绪';
+      notifyAdmitted({ ok: false, error });
+      notifySettled({ ok: false, status: 'failed', error, hasWork: false });
+      return;
+    }
     const previous = outbox.get(inputPayload.id);
-    if (previous && previous.scope !== sendScope()) return;
+    if (previous && previous.scope !== sendScope()) {
+      const error = '对话上下文已切换';
+      notifyAdmitted({ ok: false, error });
+      notifySettled({ ok: false, status: 'failed', error, hasWork: false });
+      return;
+    }
     const payload = previous?.payload || { ...inputPayload, submissionId: crypto.randomUUID(), ...(sendBinding() ? { binding: sendBinding() } : {}) };
     // A restored outbox entry can outlive the page that displayed the suggestion.
     if (payload.text.trim().startsWith('[RSI-RESEARCH/')) {
       if (payload.contextTagIds?.length) {
         feedback.textContent = '研发调查授权消息不能附带上下文标签，请清空标签后再发送。';
+        notifyAdmitted({ ok: false, error: feedback.textContent });
+        notifySettled({ ok: false, status: 'failed', error: feedback.textContent, hasWork: false });
         return;
       }
       const investigationAllowed = gatewayConnected !== false && taskBinding?.status === 'ready' && !selection &&
         (!automaticReplyContext || dismissedReplyContexts.has(automaticReplyContext.id));
       if (!investigationAllowed) {
         feedback.textContent = '请在任务交办可用时，退出任务回复后再发送调查请求。';
+        notifyAdmitted({ ok: false, error: feedback.textContent });
+        notifySettled({ ok: false, status: 'failed', error: feedback.textContent, hasWork: false });
         return;
       }
     }
@@ -1423,7 +1454,7 @@
     if (consumeDraft) { input.value = ''; clearSelection(); cancelReplyContext = false; restoredDraftId = null; jarvis.contextTags?.consumeAfterSubmit?.(); }
     const submittedDraftRevision = draftRevision, submittedSelectionRevision = selectionRevision;
     viewRevision++;
-    const stream = { revision: viewRevision, scope: entry.scope, payload, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false };
+    const stream = { revision: viewRevision, scope: entry.scope, payload, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
     activeStream = stream;
     busy = true; activeId = null; feedback.textContent = ''; controls(); render();
     scheduleStatePoll();
@@ -1433,9 +1464,21 @@
       if (!response.ok) { const error = await response.json(); throw Object.assign(new Error(error.error || '发送失败'), { status: response.status }); }
       gotDone = await readChatReply(response, stream, entry);
       if (!gotDone) throw new Error('回复连接中断');
+      if (stream.finalTurn) {
+        const hasWork = Boolean((stream.finalTurn.gatewayReceipts?.length) || (stream.finalTurn.workRefs?.length));
+        const ok = stream.finalTurn.status === 'complete' || stream.finalTurn.status === 'limited' || hasWork;
+        notifySettled({ ok, status: stream.finalTurn.status || 'complete', error: stream.finalTurn.error || '', hasWork });
+      }
     } catch (error) {
-      if (activeStream !== stream || stream.revision !== viewRevision || stream.scope !== sendScope() || stream.interrupted) return;
+      if (activeStream !== stream || stream.revision !== viewRevision || stream.scope !== sendScope() || stream.interrupted) {
+        const errText = '请求已被取消或切换';
+        notifyAdmitted({ ok: false, error: errText });
+        notifySettled({ ok: false, status: stream.cancelled ? 'stopped' : 'failed', error: errText, hasWork: false });
+        return;
+      }
       const failureText = stream.cancelled ? '已取消发送' : error.message || '回复失败，请重试';
+      notifyAdmitted({ ok: false, error: failureText });
+      notifySettled({ ok: false, status: stream.cancelled ? 'stopped' : 'failed', error: failureText, hasWork: false });
       stream.interrupted = true;
       try {
         synchronized = await refreshChatState({ fresh: true });
@@ -1458,6 +1501,8 @@
       if (stream.scope === sendScope()) feedback.textContent = outbox.get(payload.id) === entry ? failureText : '';
       controls(); render();
     } finally {
+      notifyAdmitted({ ok: Boolean(gotDone || stream.accepted) });
+      notifySettled({ ok: Boolean(gotDone), status: stream.finalTurn?.status || 'interrupted', error: stream.finalTurn?.error || '回复连接中断', hasWork: Boolean((stream.finalTurn?.gatewayReceipts?.length) || (stream.finalTurn?.workRefs?.length)) });
       if (outbox.get(payload.id) === entry && entry.phase === 'sending') { entry.phase = 'uncertain'; saveOutbox(); }
       if (activeStream === stream && stream.revision === viewRevision) {
         stream.interrupted = true;
@@ -1473,21 +1518,41 @@
       } else if (activeStream === stream) activeStream = null;
     }
   }
-  jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId } = {}) => {
-    if (busy || !canChat() || !jarvis.state?.model?.value?.endpoint) return { submitted: false };
+  jarvis.canSubmitFromMatter = () => !busy && canChat() && Boolean(jarvis.state?.model?.value?.endpoint);
+  jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId, contextTagIds } = {}) => {
+    if (!jarvis.canSubmitFromMatter()) {
+      const error = '工作台当前忙碌或尚未就绪';
+      return { submitted: false, admitted: Promise.resolve({ ok: false, error }), settled: Promise.resolve({ ok: false, status: 'failed', error, hasWork: false }) };
+    }
     const trimmed = typeof text === 'string' ? text.trim() : '';
-    if (!trimmed) return { submitted: false };
-    const tagId = matterId ? `matter:${matterId}` : null;
-    const contextTags = tagId ? jarvis.contextTags?.resolveSnapshotForIds?.([tagId]) : undefined;
+    if (!trimmed) {
+      const error = '下发内容不能为空';
+      return { submitted: false, admitted: Promise.resolve({ ok: false, error }), settled: Promise.resolve({ ok: false, status: 'failed', error, hasWork: false }) };
+    }
+    const mergedIds = [];
+    if (matterId) mergedIds.push(`matter:${matterId}`);
+    if (Array.isArray(contextTagIds)) {
+      for (const id of contextTagIds) {
+        if (typeof id === 'string' && id && !mergedIds.includes(id)) mergedIds.push(id);
+      }
+    }
+    const contextTags = mergedIds.length ? jarvis.contextTags?.resolveSnapshotForIds?.(mergedIds) : undefined;
+    let resolveAdmitted;
+    const admitted = new Promise(resolve => { resolveAdmitted = resolve; });
+    let resolveSettled;
+    const settled = new Promise(resolve => { resolveSettled = resolve; });
     const done = submit({
       id: crypto.randomUUID(),
       text: trimmed,
       ...(workRef ? { selectedWorkRef: workRef } : {}),
       ...(questionId ? { selectedQuestionId: questionId } : {}),
-      ...(tagId ? { contextTagIds: [tagId] } : {}),
-    }, { consumeDraft: false, ...(contextTags?.length ? { contextTags } : {}) });
-    done.catch(() => {});
-    return { submitted: true, done };
+      ...(mergedIds.length ? { contextTagIds: mergedIds } : {}),
+    }, { consumeDraft: false, onAdmitted: resolveAdmitted, onSettled: resolveSettled, ...(contextTags?.length ? { contextTags } : {}) });
+    done.catch(() => {
+      resolveAdmitted?.({ ok: false, error: '请求失败' });
+      resolveSettled?.({ ok: false, status: 'failed', error: '请求失败', hasWork: false });
+    });
+    return { submitted: true, admitted, settled, done };
   };
   byId('composer').addEventListener('submit', event => {
     event.preventDefault();

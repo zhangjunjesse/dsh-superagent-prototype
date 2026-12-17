@@ -461,7 +461,7 @@ test('without Gateway capability ordinary chat stays available and no task is cl
   await h.runtime.chat({ id: 'plain-user-1', text: '你好' }, () => {}, new AbortController().signal);
   assert.equal(h.runtime.store.turn('plain-user-1').assistant, '已收到');
   assert.equal((await h.runtime.state()).gateway, false);
-  assert.deepEqual([...h.registrations.get(h.runtime.agent.id).keys()], ['current_time', 'calculate']);
+  assert.deepEqual([...h.registrations.get(h.runtime.agent.id).keys()], ['current_time', 'calculate', 'jarvis_projects_read', 'jarvis_projects_write']);
 });
 
 test('legacy Session setting imports once without deleting existing chat, binding remains authoritative', t => {
@@ -547,15 +547,15 @@ test('native input producer and RPC identity both bind human authorization', () 
 test('Gateway late mount and unload refresh local tools; disabling them never restricts a global tool', async t => {
   const h = harness(t, { dynamic: true }); await h.runtime.ready();
   const tools = h.registrations.get(h.runtime.agent.id);
-  assert.deepEqual([...tools.keys()], ['current_time', 'calculate']);
+  assert.deepEqual([...tools.keys()], ['current_time', 'calculate', 'jarvis_projects_read', 'jarvis_projects_write']);
   h.ctx.tools.get = name => tools.get(name);
   h.runtime.agent.ctx.tools.restrict = filter => { assert.deepEqual(filter, { allow: [] }, 'own tools are never named in inherited restrictions'); return () => {}; };
   h.setService({ submit: () => ({ status: 'queued' }), query: () => ({}) });
-  assert.equal(tools.size, 4); assert.equal((await h.runtime.state()).gateway, true);
+  assert.equal(tools.size, 6); assert.equal((await h.runtime.state()).gateway, true);
   h.runtime.saveTool({ revision: h.runtime.policy.revision, name: 'jarvis_work_submit', allowed: false });
   assert.match(h.guards.at(-1)({ name: 'jarvis_work_submit' }), /关闭/);
   h.setService(undefined);
-  assert.deepEqual([...tools.keys()], ['current_time', 'calculate']); assert.equal((await h.runtime.state()).gateway, false);
+  assert.deepEqual([...tools.keys()], ['current_time', 'calculate', 'jarvis_projects_read', 'jarvis_projects_write']); assert.equal((await h.runtime.state()).gateway, false);
   await h.runtime.chat({ id: 'late-unmount-user', text: '继续聊天' }, () => {}, new AbortController().signal);
   assert.equal(h.runtime.store.turn('late-unmount-user').assistant, '已收到');
 });
@@ -757,7 +757,7 @@ test('unloading Gateway stops its proved native expression without writing the u
   const draining = h.runtime.gateway.kick(); await sent.promise;
   unloaded = true; h.setService(undefined); await draining;
   assert.equal(cancelled, true); assert.equal(agent.status, 'idle'); assert.equal(writesAfterUnload, 0);
-  assert.deepEqual([...h.registrations.get(agent.id).keys()], ['current_time', 'calculate']);
+  assert.deepEqual([...h.registrations.get(agent.id).keys()], ['current_time', 'calculate', 'jarvis_projects_read', 'jarvis_projects_write']);
   await h.runtime.chat({ id: 'after-live-gateway-unload', text: '继续对话' }, () => {}, new AbortController().signal);
   assert.equal(h.runtime.store.turn('after-live-gateway-unload').assistant, '已收到');
 });

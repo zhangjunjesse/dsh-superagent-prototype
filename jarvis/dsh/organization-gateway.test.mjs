@@ -453,6 +453,12 @@ test('multilevel tasks with more than 20 verified artifacts sync, query, and del
   assert.equal(projection.artifacts.length, 55);
   assert.equal(f.bridge.artifactsFor(first.workRef).length, 55);
 
+  const searchView = await f.bridge.query({ operation: 'search', query: '', cursor: 0, limit: 10 });
+  assert.equal(searchView.items.length, 1);
+  assert.equal(searchView.items[0].workRef, first.workRef);
+  assert.equal(searchView.items[0].artifacts, undefined, 'search projection strips bulky artifact lists while caching them for get/UI');
+  assert.equal(f.bridge.artifactsFor(first.workRef).length, 55);
+
   f.state.events.push({ cursor: 1, id: 'many-artifacts-q1', semanticKey: 'question:many', workRef: first.workRef,
     conversationId: origin().conversationId, kind: 'question', attentionId: 'question-1', text: '请选择后续方案', at: origin().at, actionable: true });
   await f.bridge.sync();

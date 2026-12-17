@@ -7,11 +7,11 @@ import { JarvisPrompts } from './prompts.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from '../projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
-const initiallyAllowed = new Set([...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit']);
+const initiallyAllowed = new Set([...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
 const activityHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fingerprint = work => activityHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 
@@ -71,7 +71,7 @@ function applyMatterToTurn(store, turn, { onlyIfUnlinked = false } = {}) {
 export class JarvisRuntime {
   constructor(ctx, config, { readOrganizationDirectory } = {}) {
     this.readOrganizationDirectory = readOrganizationDirectory;
-    this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = [];
+    this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = []; this.projectToolDisposers = [];
     this.lifecycleManaged = config.lifecycleManaged === true; this.nativeWork = new Map(); this.nativeTurns = new WeakMap(); this.sessionGuardAgents = new WeakSet(); this.retiredSessionIds = new Set(); this.capabilitySnapshots = new Map(); this.nativeSequence = 0;
     this.nativeServices = new Map(); this.nativeServiceHistory = new Map(); this.nativeServiceIds = new WeakMap(); this.nativeServiceSequence = 0;
     this.nativeSessionIds = new Set(); this.nativeSessionAgents = new Set(); this.nativeRoots = new Set(); this.nativeSessionRoots = new Map(); this.missingNativeServices = new Set();
@@ -511,12 +511,23 @@ export class JarvisRuntime {
         this.assertLease(lease); return result;
       },
     })));
+    const projectDefinitions = projectToolDefinitions.filter(tool => this.providesBrainTool(tool.name));
+    if (typeof agent.ctx.tools.register === 'function') this.projectToolDisposers.push(...projectDefinitions.map(definition => agent.ctx.tools.register({ ...definition,
+      output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => definition.name === projectReadToolName,
+      execute: async (args, execution) => {
+        execution?.signal?.throwIfAborted(); const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
+        this.assertLease(lease);
+        const result = await this.executeProjectToolForAgent(agent, definition.name, args, execution);
+        this.assertLease(lease); return result;
+      },
+    })));
     this.refreshGatewayTools();
     this.bindings.push(agent.ctx.tools.guard(call => {
       try { this.assertLease(this.nativeWork.get(call)?.lease ?? this.nativeLease(agent)); } catch (error) { return error.message; }
       return (this.active?.kind === 'background' || currentInputSource(agent).background) && call.name !== 'jarvis_work_query'
         ? '后台通知仅允许查询与表达，不能调用有副作用工具或产生用户授权。'
-        : this.allowed(call.name) ? undefined : isBrainDirectTool(call.name) || gatewayToolNames.has(call.name)
+        : this.allowed(call.name) ? undefined : isBrainDirectTool(call.name) || gatewayToolNames.has(call.name) || projectToolNames.has(call.name)
           ? `工具 ${call.name} 已被用户关闭` : `贾维斯仅可直接读取、查询和计算；${call.name} 应通过任务交办由 Worker 执行`;
     }));
     this.bindExecutionLifecycle(agent);
@@ -527,8 +538,8 @@ export class JarvisRuntime {
       const lease = context.signal ? this.nativeLease(agent) : undefined;
       const assembly = await next();
       if (context.signal) { this.assertLease(lease); context.signal.throwIfAborted(); }
-      const showDirectory = context.scope === agent && this.active?.kind !== 'background' && (!context.signal || this.active?.kind === 'user');
-      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && (tool.name !== organizationDirectoryName || showDirectory)) };
+      const showUserOnly = context.scope === agent && this.active?.kind !== 'background' && (!context.signal || this.active?.kind === 'user');
+      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && !projectToolNames.has(tool.name)) || showUserOnly)) };
     }, { prepend: true }));
     this.bindings.push(agent.ctx.systemPrompt.section({ name: 'jarvis-role', order: 9999, complete: true, interpolate: false,
       text: () => (this.active?.promptSnapshot ?? this.promptSettings.snapshot()).effectiveText }));
@@ -565,6 +576,7 @@ export class JarvisRuntime {
   detach() {
     if (this.lifecycleManaged && this.agent) this.guardSessionAgent(this.agent);
     this.gatewayToolDisposers.splice(0).reverse().forEach(dispose => dispose());
+    this.projectToolDisposers.splice(0).reverse().forEach(dispose => dispose());
     this.readToolDisposers.splice(0).reverse().forEach(dispose => dispose());
     this.liftRestriction?.(); this.liftRestriction = null;
     this.bindings.splice(0).reverse().forEach(dispose => dispose());
@@ -626,7 +638,29 @@ export class JarvisRuntime {
   }
   providesBrainTool(name) {
     if (name === organizationDirectoryName) return typeof this.readOrganizationDirectory === 'function';
-    return isBrainDirectTool(name) || gatewayToolNames.has(name);
+    return isBrainDirectTool(name) || gatewayToolNames.has(name) || projectToolNames.has(name);
+  }
+  async executeProjectToolForAgent(agent, name, args, execution) {
+    const turn = this.active;
+    const checkAccess = () => {
+      execution?.signal?.throwIfAborted();
+      if (execution?.agent !== agent || this.agent !== agent || this.active !== turn || !this.allowed(name) || !this.gateway.origin(agent)) {
+        throw new UserError('项目管理工具仅供当前集团贾维斯在用户对话中调用', 403);
+      }
+    };
+    checkAccess();
+    const result = await executeProjectTool(this.store, name, args, {
+      readOrganizationDirectory: this.readOrganizationDirectory,
+      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+      onInvolvementChange: async (updated, revision) => {
+        const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
+        for (const workRef of refs) {
+          try { await this.gateway.propagateMatterAutonomy?.(updated, workRef, revision); } catch {}
+        }
+      },
+    });
+    checkAccess();
+    return result;
   }
   async queryOrganizationDirectory(agent, execution) {
     const turn = this.active;
@@ -650,12 +684,13 @@ export class JarvisRuntime {
     this.liftRestriction = null;
     // An allow mask also excludes unknown inherited tools registered after discovery.
     // Our own capabilities are filtered at schema assembly and by the monotonic guard.
-    const owned = new Set([...gatewayToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
+    const owned = new Set([...gatewayToolNames, ...projectToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
     const inherited = (this.catalog || []).filter(tool => this.allowed(tool.name) && !owned.has(tool.name) && this.ctx.tools.get(tool.name, this.agent)).map(tool => tool.name);
     if (typeof this.agent.ctx.tools.restrict === 'function') this.liftRestriction = this.agent.ctx.tools.restrict({ allow: inherited });
   }
   tools() {
-    return { revision: this.policy.revision, tools: (this.catalog || []).map(tool => ({ ...tool, allowed: this.allowed(tool.name), kind: gatewayToolNames.has(tool.name) ? 'task_control' : 'direct_read' })) };
+    return { revision: this.policy.revision, tools: (this.catalog || []).map(tool => ({ ...tool, allowed: this.allowed(tool.name),
+      kind: gatewayToolNames.has(tool.name) ? 'task_control' : projectToolNames.has(tool.name) ? 'project_management' : 'direct_read' })) };
   }
   saveTool(input) {
     this.idle();
@@ -706,7 +741,27 @@ export class JarvisRuntime {
   }
   async saveMatter(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
-    return mutateMatter(this.store, input, {
+    const previousInvolvement = input?.action === 'update' && typeof input?.id === 'string'
+      ? this.store.setting('projects-matters')?.value?.matters?.find(item => item?.id === input.id)?.involvement
+      : undefined;
+    const view = await mutateMatter(this.store, input, {
+      readOrganizationDirectory: this.readOrganizationDirectory,
+      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+    });
+    if (input?.action === 'update' && input?.involvement === 'auto' && previousInvolvement !== 'auto') {
+      const updated = view?.matters?.find(item => item?.id === input.id);
+      if (updated && !['done', 'cancelled'].includes(updated.status)) {
+        const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
+        for (const workRef of refs) {
+          try { await this.gateway.propagateMatterAutonomy?.(updated, workRef, view.revision); } catch {}
+        }
+      }
+    }
+    return view;
+  }
+  async saveProjectsTrash(input) {
+    if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
+    return mutateTrash(this.store, input, {
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
     });
