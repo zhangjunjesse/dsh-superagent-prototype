@@ -11,6 +11,8 @@ import { defaultModel } from './config.mjs';
 import { resolveContextTagsSnapshotSync } from './context-tags.mjs';
 import {
   PROJECTS_MATTERS_SETTING_ID,
+  LIMITS,
+  matterRequirements,
   readProjectsMattersView,
   mutateProject,
   mutateMatter,
@@ -20,12 +22,875 @@ import {
   extractAndApplyMatterUpdate,
   findMatterByWorkRef,
   getMatterById,
+  recordWorkerDecisions,
   projectReadToolName,
   projectWriteToolName,
   projectToolNames,
   projectToolDefinitions,
   executeProjectTool,
 } from './projects-matters.mjs';
+
+function lifecycleFixture(t) {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+  const read = id => getMatterById(store, id)?.matter;
+  const mutate = (action, id, fields) => mutateMatter(store, { revision: setting().revision, action, id, ...fields });
+  const apply = ({ directive, selectedWorkRef, userText = '继续推进', ...input }) => extractAndApplyMatterUpdate(store, {
+    kind: 'user', conversationId: 'conv', userText,
+    turn: { selectedWorkRef, assistant: directive
+      ? ['```jarvis-matter', JSON.stringify({ op: 'upsert', ...directive }), '```'].join('\n') : '收到' },
+    ...input,
+  });
+  const dispatch = (workRef, input, predecessorWorkRef) => apply({
+    gatewayReceipts: [{ operation: 'new', status: 'queued', workRef, predecessorWorkRef }], ...input,
+  });
+  return { store, setting, read, mutate, apply, dispatch };
+}
+
+function assertActive(matter) {
+  assert.equal(matter.status, 'active');
+  assert.equal(matter.actionType, null);
+  assert.equal(matter.activeQuestionId, null);
+  assert.equal(matter.needAction, '');
+  assert.deepEqual(matter.options, []);
+  assert.deepEqual(matter.acceptanceChecks, []);
+}
+
+async function sharedBatch(t) {
+  const fixture = lifecycleFixture(t);
+  // The most recently created matter is deliberately first in storage.
+  for (const id of ['b', 'a']) await fixture.mutate('create', id, { title: id, status: 'plan' });
+  const tags = ['a', 'b'].map(matterId => ({ kind: 'matter', matterId }));
+  fixture.dispatch('JW-batch', { contextTags: tags });
+  assert.deepEqual(fixture.setting().value.matters.map(m => [m.id, m.activeWorkRef]), [['a', 'JW-batch'], ['b', 'JW-batch']]);
+  return { ...fixture, tags };
+}
+
+test('continuations resolve receipt, tag and directive hints among current batch owners', async t => {
+  for (const via of ['receipt', 'tag', 'directive', 'current', 'selected']) {
+    const { apply, dispatch, read, tags } = await sharedBatch(t);
+    if (via === 'current' || via === 'selected') dispatch('JW-a', { contextTags: [tags[0]] }, 'JW-batch');
+    const before = read('a');
+    const result = apply({
+      contextTags: via === 'receipt' ? [tags[0]] : via === 'tag' ? [tags[1]] : [],
+      directive: via === 'directive' ? { matterId: 'b' } : undefined,
+      selectedWorkRef: via === 'selected' ? 'JW-batch' : undefined,
+      gatewayReceipts: [{ operation: 'new', workRef: 'JW-b',
+        predecessorWorkRef: via === 'selected' ? undefined : 'JW-batch', matterId: via === 'receipt' ? 'b' : undefined }],
+    });
+    assert.equal(result.matterId, 'b', via);
+    assert.equal(read('b').activeWorkRef, 'JW-b');
+    assert.deepEqual(read('a'), before);
+  }
+});
+
+test('a current predecessor owner outranks every historical hint until only historical owners remain', async t => {
+  for (const via of ['receipt', 'tag', 'directive']) for (const selected of [false, true]) {
+    const { apply, dispatch, read, tags } = await sharedBatch(t);
+    dispatch('JW-a', { contextTags: [tags[0]] }, 'JW-batch');
+    const before = read('a');
+    const continueFor = (id, workRef) => apply({
+      selectedWorkRef: selected ? 'JW-batch' : undefined,
+      contextTags: via === 'tag' ? [{ kind: 'matter', matterId: id }] : [],
+      directive: via === 'directive' ? { matterId: id, status: 'active' } : undefined,
+      gatewayReceipts: [{ operation: 'new', workRef, matterId: via === 'receipt' ? id : undefined,
+        predecessorWorkRef: selected ? undefined : 'JW-batch' }],
+    });
+    assert.equal(continueFor('a', 'JW-b').matterId, 'b', via);
+    assert.equal(read('b').activeWorkRef, 'JW-b');
+    assert.deepEqual(read('a'), before);
+    assert.equal(continueFor('b', 'JW-b-next').matterId, 'b', via);
+    assert.equal(read('b').activeWorkRef, 'JW-b-next');
+    assert.deepEqual(read('a'), before);
+  }
+});
+
+test('batch continuation tags cannot take over a diverged peer without explicit receipt scopes', async t => {
+  for (const scope of ['tags', 'selected', 'explicit']) {
+    const { dispatch, apply, read, tags } = await sharedBatch(t);
+    dispatch('JW-diverged', { contextTags: [tags[0]] }, 'JW-batch');
+    apply({ kind: 'background', workRefs: [{ workRef: 'JW-diverged', questionId: 'q-diverged' }] });
+    const before = read('a');
+    const result = apply({ contextTags: tags, selectedWorkRef: scope === 'selected' ? 'JW-batch' : undefined,
+      gatewayReceipts: [{ operation: 'new', workRef: 'JW-next', predecessorWorkRef: scope === 'selected' ? undefined : 'JW-batch',
+        ...(scope === 'explicit' && { requirementScopes: tags.map(({ matterId }) => ({ matterId, requirementsRevision: 'a'.repeat(64) })) }) }] });
+    assert.equal(result.matterId, 'b');
+    assert.equal(read('b').activeWorkRef, 'JW-next');
+    if (scope === 'explicit') assert.equal(read('a').activeWorkRef, 'JW-next');
+    else assert.deepEqual(read('a'), before);
+  }
+});
+
+test('historical append and stop only log their own work and preserve the current wait and question', t => {
+  const { apply, dispatch, read } = lifecycleFixture(t);
+  for (const status of ['attention', 'blocked']) {
+    const old = 'JW-old-' + status, current = 'JW-current-' + status;
+    const { matterId } = dispatch(old);
+    dispatch(current, {}, old);
+    apply({ kind: 'background', workRefs: [{ workRef: current, questionId: 'q-current' }],
+      directive: { status, actionType: 'clarify', needAction: '需要确认', options: [{ title: '确认' }] } });
+    for (const operation of ['append', 'stop']) {
+      const { updatedAt, timeline, ...prior } = read(matterId);
+      assert.equal(prior.status, status);
+      assert.equal(prior.activeQuestionId, status === 'attention' ? 'q-current' : null);
+      apply({ gatewayReceipts: [{ operation, workRef: old }], directive: { matterId, status: 'active', title: '旧工单' } });
+      const { updatedAt: afterTime, timeline: afterTimeline, ...after } = read(matterId);
+      assert.deepEqual(after, prior);
+      assert.equal(afterTimeline.length, timeline.length + 1);
+      assert.equal(afterTimeline[0].workRef, old);
+      assert.match(afterTimeline[0].text, operation === 'append' ? /追加说明/ : /停止工单/);
+    }
+    apply({ gatewayReceipts: [{ operation: 'stop', workRef: old }, { operation: 'append', workRef: current }] });
+    assert.equal(read(matterId).activeWorkRef, current);
+    assertActive(read(matterId));
+  }
+});
+
+test('mixed background references with overlapping owners isolate the exclusive successor and deliver both questions', async t => {
+  for (const reverse of [false, true]) {
+    const { apply, dispatch, read, tags } = await sharedBatch(t);
+    dispatch('JW-next', { contextTags: [tags[0]] }, 'JW-batch');
+    const refs = [{ workRef: 'JW-next', questionId: 'q-next' }, { workRef: 'JW-batch', questionId: 'q-batch' }];
+    const result = apply({ kind: 'background', workRefs: reverse ? refs.reverse() : refs,
+      directive: { matterId: 'b', status: 'blocked', shortSub: '不应跨事项生效' } });
+    assert.equal(result.matterId, null);
+    assert.deepEqual(read('b').workRefs, ['JW-batch']);
+    for (const [id, ref, question] of [['a', 'JW-next', 'q-next'], ['b', 'JW-batch', 'q-batch']]) {
+      assert.equal(read(id).activeWorkRef, ref);
+      assert.equal(read(id).activeQuestionId, question);
+      assert.equal(read(id).status, 'attention');
+    }
+  }
+});
+
+test('historical pull results cannot submit current progress even when both references have identical owners', async t => {
+  for (const batch of [false, true]) for (const reverse of [false, true]) {
+    const { apply, dispatch, read, tags } = batch ? await sharedBatch(t) : lifecycleFixture(t);
+    const ids = batch ? ['a', 'b'] : [dispatch('JW-batch').matterId];
+    dispatch('JW-current', { contextTags: tags }, 'JW-batch');
+    const historical = { workRef: 'JW-batch', conversationId: 'conv', kind: 'result', materialMode: 'pull',
+      ...(batch ? { verifications: ids.map(matterId => ({ matterId })) } : { verification: { matterId: ids[0] } }) };
+    const current = { workRef: 'JW-current', conversationId: 'conv', kind: 'message',
+      businessProgress: ids.map(id => ({ ...matterRequirements(read(id)), outcome: 'passed' })) };
+    const events = reverse ? [current, historical] : [historical, current];
+    apply({ kind: 'background', workRefs: events.map(e => e.workRef), deliveryEvents: events });
+    for (const id of ids) {
+      assertActive(read(id));
+      assert.equal(read(id).activeWorkRef, 'JW-current');
+      assert.equal(read(id).shortSub, '本项实测已核实，等待整单复核');
+    }
+    // A stale event outside the declared work list cannot manufacture a submission either.
+    apply({ kind: 'background', workRefs: ['JW-current'], deliveryEvents: [historical, current] });
+    for (const id of ids) assertActive(read(id));
+  }
+});
+
+test('late autonomous successors persist trashed receipt, event and matter links without swallowing live or foreign work', async t => {
+  const { apply, dispatch, mutate, setting, read } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-old');
+  await mutate('delete', matterId);
+  const deleted = setting();
+  const receipt = { operation: 'new', workRef: 'JW-new' };
+  for (const input of [
+    { gatewayReceipts: [{ ...receipt, predecessorWorkRef: 'JW-old' }] },
+    { gatewayReceipts: [{ ...receipt, workRef: 'JW-id', matterId }] },
+    { workRefs: ['JW-event'], deliveryEvents: [{ workRef: 'JW-event', predecessorWorkRef: 'JW-new' }] },
+    { workRefs: ['JW-old'], gatewayReceipts: [{ ...receipt, workRef: 'JW-mixed', predecessorWorkRef: 'JW-old' }] },
+  ]) {
+    const ref = input.gatewayReceipts?.[0].workRef ?? input.workRefs[0];
+    const before = setting();
+    assert.deepEqual(apply({ kind: 'background', ...input }), { assistantText: '收到', matterId: null, matterSummary: null });
+    const saved = setting();
+    assert.equal(saved.revision, before.revision + 1);
+    assert.deepEqual(saved.value.trash[0].suppressedWorkRefs, [ref, ...(before.value.trash[0].suppressedWorkRefs ?? [])]);
+    assert.deepEqual(saved.value.trash[0].matter, deleted.value.trash[0].matter);
+    assert.equal(saved.value.matters.length, 0);
+    assert.equal(apply({ kind: 'background', workRefs: [{ workRef: ref, questionId: 'q-late' }] }).matterId, null);
+    assert.equal(apply({ kind: 'background', ...input }).matterId, null);
+    assert.deepEqual(setting(), saved);
+  }
+  const trash = setting().value.trash;
+  const { matterId: live } = dispatch('JW-live');
+  const late = { kind: 'background', gatewayReceipts: [{ ...receipt, workRef: 'JW-live', matterId, predecessorWorkRef: 'JW-old' }] };
+  assert.equal(apply(late).matterId, live);
+  const foreign = apply({ ...late, conversationId: 'foreign', gatewayReceipts: [{ ...late.gatewayReceipts[0], workRef: 'JW-foreign' }] });
+  assert.equal(read(foreign.matterId).conversationId, 'foreign');
+  assert.deepEqual(setting().value.trash, trash);
+});
+
+test('a trashed successor survives a CAS retry and full history without replacing the restored active work', async t => {
+  const { apply, dispatch, mutate, setting, store, read } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-original');
+  await mutate('delete', matterId);
+  const { revision, value } = setting();
+  const [entry] = value.trash;
+  entry.matter.workRefs = Array.from({ length: LIMITS.maxWorkRefsPerMatter - 1 }, (_, i) => 'JW-history-' + i).concat('JW-original');
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const save = store.save.bind(store);
+  let attempts = 0;
+  t.mock.method(store, 'save', (key, expected, state) => save(key, ++attempts === 1 ? expected - 1 : expected, state));
+  const predecessorWorkRef = entry.matter.workRefs.at(-2);
+  apply({ kind: 'background', gatewayReceipts: [{ operation: 'new', workRef: 'JW-successor', predecessorWorkRef }] });
+  assert.equal(attempts, 2);
+  const saved = setting();
+  assert.equal(saved.revision, revision + 2);
+  assert.deepEqual(saved.value.trash[0].matter.workRefs, entry.matter.workRefs);
+  assert.deepEqual(saved.value.trash[0].suppressedWorkRefs, ['JW-successor']);
+  assert.equal(apply({ kind: 'background', workRefs: ['JW-successor'] }).matterId, null);
+  assert.equal(apply({ kind: 'background', workRefs: [predecessorWorkRef] }).matterId, null);
+  assert.deepEqual(setting(), saved);
+  await mutateTrash(store, { action: 'restore', revision: saved.revision, trashId: entry.id });
+  const restored = read(matterId);
+  assert.equal(restored.activeWorkRef, 'JW-original');
+  assert.deepEqual(restored.workRefs, entry.matter.workRefs);
+  apply({ kind: 'background', workRefs: [{ workRef: 'JW-successor', questionId: 'q' }] });
+  assert.deepEqual(read(matterId), restored);
+  assert.equal(setting().value.matters.length, 1);
+});
+
+test('trash normalizes and bounds late references separately from original work history', async t => {
+  const { store, dispatch, mutate, setting, apply } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-original');
+  await mutate('delete', matterId);
+  const { revision, value } = setting();
+  const refs = Array.from({ length: 70 }, (_, i) => 'JW-late-' + i);
+  value.trash[0].suppressedWorkRefs = [null, 123, 'invalid', 'JW-bad/ref', refs[0], ...refs];
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const view = await readProjectsMattersView(store);
+  assert.deepEqual(view.trash[0].suppressedWorkRefs, refs.slice(0, 64));
+  apply({ kind: 'background', gatewayReceipts: [{ operation: 'new', workRef: 'JW-next', predecessorWorkRef: refs[0] }] });
+  const saved = setting().value.trash[0];
+  assert.deepEqual(saved.suppressedWorkRefs, ['JW-next', ...refs.slice(0, 63)]);
+  assert.deepEqual(saved.matter.workRefs, ['JW-original']);
+});
+
+test('recovered autonomous submissions persist their proof through gateway delivery even after deletion', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const { store, dispatch, mutate, setting } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-original');
+  await mutate('delete', matterId);
+  const deleted = setting();
+  let delivery = { batchId: 'batch', conversationId: 'conv', generation: 1, sessionId: 's', deliveryId: 'd',
+    events: [{ kind: 'message', workRef: 'JW-original' }] };
+  const ledger = { deliveries: () => [delivery], saveDelivery: value => { delivery = value; } };
+  const gateway = new JarvisGateway({ store, ctx: { get: () => ({ ledger }) } });
+  const origin = { conversationId: 'conv', userMessageId: 'auto', generation: 1, sessionId: 's', source: 'background',
+    autonomy: { matterId, batchId: 'batch', operation: 'new', workRef: 'JW-original' } };
+  store.db.prepare('INSERT INTO autonomy_pending VALUES (?,?,?)').run(matterId, origin.userMessageId, JSON.stringify({ origin }));
+  gateway.settleAutonomy({ origin, summary: '自动续办' }, { status: 'replayed', commandId: 'cmd', workRef: 'JW-successor' });
+  assert.equal(delivery.autonomyReceipts[0].predecessorWorkRef, 'JW-original');
+  assert.equal(delivery.autonomyReceipts[0].matterId, matterId);
+  const turn = gateway.project(delivery, '续办回执');
+  assert.equal(turn.gatewayReceipts[0].predecessorWorkRef, 'JW-original');
+  assert.equal(turn.matterId, undefined);
+  const saved = setting();
+  assert.equal(saved.revision, deleted.revision + 1);
+  assert.deepEqual(saved.value.trash[0].suppressedWorkRefs, ['JW-successor']);
+  assert.deepEqual(saved.value.trash[0].matter.workRefs, ['JW-original']);
+  const next = gateway.project({ ...delivery, batchId: 'next', deliveryId: 'd2', autonomyReceipts: [],
+    events: [{ kind: 'message', workRef: 'JW-successor' }] }, '迟到的进展');
+  assert.equal(next.matterId, undefined);
+  assert.deepEqual(setting(), saved);
+});
+
+test('trash reserves deleted and shared identities and remaps batch peers across legacy ID collisions', async t => {
+  const { store, mutate, setting, read } = await sharedBatch(t);
+  const a = (await mutate('delete', 'a')).trash[0];
+  const b = (await mutate('delete', 'b')).trash[0];
+  await assert.rejects(mutate('create', 'a', { title: '冒用旧标识' }), err => err.status === 409);
+  const { revision, value } = setting();
+  value.matters.push({ ...a.matter, title: '旧版本已复用标识', workRefs: ['JW-other'], activeWorkRef: 'JW-other' });
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const restore = entry => mutateTrash(store, { action: 'restore', revision: setting().revision, trashId: entry.id });
+  const restored = await restore(a);
+  const remapped = restored.matters.find(m => m.title === 'a');
+  assert.ok(remapped && !['a', 'b'].includes(remapped.id));
+  assert.deepEqual(setting().value.trash[0].sharedWorkMatterIds, [remapped.id]);
+  await restore(b);
+  assert.equal(read('a').activeWorkRef, 'JW-other');
+  assert.equal(read(remapped.id).activeWorkRef, 'JW-batch');
+  assert.equal(read('b').activeWorkRef, 'JW-batch');
+  const removed = (await mutate('delete', 'b')).trash[0];
+  await mutate('delete', remapped.id);
+  await mutateTrash(store, { action: 'purge', revision: setting().revision, trashId: removed.id });
+  await assert.rejects(mutate('create', 'b', { title: '冒用批次成员' }), err => err.status === 409);
+});
+
+test('a title can reuse unbound matters but cannot replace bound work, absorb a continuation or override explicit unassignment', async t => {
+  const { store, mutate, apply, dispatch, setting, read } = lifecycleFixture(t);
+  await mutateProject(store, { action: 'create', id: 'p', name: '项目', revision: setting().revision });
+  for (const status of ['active', 'attention', 'blocked']) {
+    const directive = { title: '标题 ' + status, projectId: 'p' };
+    const workRef = 'JW-' + status;
+    const { matterId } = dispatch(workRef, { directive });
+    if (status === 'attention') apply({ kind: 'background', workRefs: [{ workRef, questionId: 'q' }] });
+    if (status === 'blocked') await mutate('update', matterId, { status });
+    const before = read(matterId);
+    const result = dispatch('JW-other-' + status, { directive });
+    assert.ok(result.matterId && result.matterId !== matterId, status);
+    assert.equal(read(result.matterId).activeWorkRef, 'JW-other-' + status);
+    assert.deepEqual(read(matterId), before);
+  }
+  for (const status of ['plan', 'idea', 'blocked']) {
+    const title = '未下发 ' + status;
+    await mutate('create', status, { title, status, projectId: 'p' });
+    assert.equal(read(status).activeWorkRef, null);
+    const result = dispatch('JW-free-' + status, { directive: { title, projectId: 'p' } });
+    assert.equal(result.matterId, status);
+    assert.equal(read(status).activeWorkRef, 'JW-free-' + status);
+  }
+  for (const id of ['predecessor', 'selected', 'unassigned']) {
+    const title = '计划 ' + id;
+    await mutate('create', id, { title, projectId: 'p', status: 'plan' });
+    const before = read(id);
+    const result = dispatch('JW-' + id, { contextTags: [{ kind: 'project', projectId: 'p' }],
+      selectedWorkRef: id === 'selected' ? 'JW-absent' : undefined,
+      directive: { title, ...(id === 'unassigned' && { projectId: null }) } }, id === 'predecessor' ? 'JW-absent' : undefined);
+    assert.ok(result.matterId && result.matterId !== id);
+    assert.equal(read(result.matterId).projectId, id === 'unassigned' ? null : 'p');
+    assert.deepEqual(read(id), before);
+  }
+});
+
+test('close, cancel and delete inspect the full view only after the write, including unrelated live work', async t => {
+  for (const action of ['cancel', 'close_early', 'delete']) {
+    const { store, dispatch, setting } = lifecycleFixture(t);
+    const other = dispatch('JW-untouched');
+    const ref = 'JW-target-' + action.replace('_', '-');
+    const { matterId } = dispatch(ref);
+    const revision = setting().revision;
+    const calls = [];
+    const inspect = workRef => {
+      const saved = setting().revision;
+      calls.push([workRef, saved]);
+      return { workRef, canSubmit: workRef !== ref || saved === revision };
+    };
+    const options = action === 'cancel' ? { inspectWork: inspect }
+      : { inspectWorks: refs => new Map(refs.map(key => [key, inspect(key)])) };
+    const view = await mutateMatter(store, { action, id: matterId, revision }, options);
+    assert.deepEqual(calls.sort(), [[ref, revision + 1], ['JW-untouched', revision + 1]].sort());
+    const target = action === 'delete' ? view.trash[0].matter : view.matters.find(m => m.id === matterId);
+    assert.equal(target.activeWorkCanSubmit, false);
+    assert.equal(view.matters.find(m => m.id === other.matterId).activeWorkCanSubmit, true);
+  }
+  const { store, mutate, setting } = lifecycleFixture(t);
+  await mutate('create', 'unbound', { title: '无关联工单' });
+  let calls = 0;
+  await mutateMatter(store, { action: 'cancel', id: 'unbound', revision: setting().revision }, { inspectWorks: () => calls++ });
+  assert.equal(calls, 0);
+});
+
+test('matter dispatch binds a fresh work to the named matter and clears stale waiting state without renaming it', async t => {
+  const { mutate, apply, dispatch, read, setting } = lifecycleFixture(t);
+  for (const status of ['plan', 'idea', 'active', 'blocked', 'paused', 'attention']) {
+    const id = 'm-' + status, title = '修复语音按钮 ' + status, workRef = 'JW-' + status;
+    await mutate('create', id, { title, status: ['paused', 'attention'].includes(status) ? 'active' : status });
+    if (status === 'paused') await mutate('pause', id);
+    if (status === 'attention') apply({ directive: { matterId: id, status, actionType: 'accept',
+      needAction: '请验收旧版', options: [{ title: '通过' }], acceptanceChecks: ['旧版截图'] } });
+    assert.equal(read(id).status, status);
+    const before = setting().value.matters.length;
+    const confirmation = '确认继续工单 JW-previous';
+    const receipt = dispatch(workRef, { userText: confirmation, directive: { matterId: id, title: confirmation, status, shortSub: '旧摘要' } });
+    assert.equal(receipt.matterId, id, status);
+    assert.equal(setting().value.matters.length, before);
+    const matter = read(id);
+    assertActive(matter);
+    assert.equal(matter.title, title);
+    assert.equal(matter.conversationId, 'conv');
+    assert.deepEqual(matter.workRefs, [workRef]);
+    assert.equal(matter.activeWorkRef, workRef);
+    assert.ok(matter.shortSub.includes(workRef));
+    assert.ok(matter.timeline.some(row => row.workRef === workRef));
+  }
+});
+
+test('matter continuation follows the verified predecessor before tags and directives, including legacy selected work', async t => {
+  const { mutate, apply, dispatch, read, setting } = lifecycleFixture(t);
+  const title = '修复平板输入遮挡';
+  const { matterId } = dispatch('JW-old', { userText: title });
+  await mutate('create', 'other', { title: '无关计划', status: 'plan' });
+  const other = read('other');
+  apply({ kind: 'background', workRefs: [{ workRef: 'JW-old', questionId: 'q-old' }] });
+  assert.equal(read(matterId).activeQuestionId, 'q-old');
+  const followup = dispatch('JW-next', { userText: '确认继续工单 JW-old',
+    contextTags: [{ kind: 'matter', matterId: 'other' }], directive: { matterId: 'other', title: '确认继续工单 JW-old' } }, 'JW-old');
+  assert.equal(followup.matterId, matterId);
+  assertActive(read(matterId));
+  assert.equal(read(matterId).activeWorkRef, 'JW-next');
+  assert.deepEqual(read(other.id), other);
+  apply({ kind: 'background', workRefs: ['JW-old'], directive: { status: 'blocked' } });
+  assertActive(read(matterId));
+  await mutate('update', matterId, { status: 'blocked' });
+  const legacy = dispatch('JW-third', { selectedWorkRef: 'JW-next', directive: { title: '确认继续工单 JW-next' } });
+  assert.equal(legacy.matterId, matterId);
+  const current = read(matterId);
+  assertActive(current);
+  assert.equal(current.title, title);
+  assert.equal(current.activeWorkRef, 'JW-third');
+  assert.deepEqual(current.workRefs, ['JW-third', 'JW-next', 'JW-old']);
+  assert.match(current.shortSub, /JW-third/);
+  assert.equal(setting().value.matters.length, 2);
+  apply({ gatewayReceipts: [{ operation: 'new', status: 'replayed', workRef: 'JW-next', predecessorWorkRef: 'JW-old' }] });
+  assert.deepEqual(read(matterId), current);
+});
+
+test('matter work ownership wins over unrelated tags and directives for historical controls and scoped batch continuations', async t => {
+  const { mutate, apply, dispatch, read } = lifecycleFixture(t);
+  const tags = ['a', 'b'].map(matterId => ({ kind: 'matter', matterId }));
+  for (const { matterId } of tags) await mutate('create', matterId, { title: matterId, status: 'plan' });
+  dispatch('JW-batch', { contextTags: tags });
+  apply({ selectedWorkRef: 'JW-batch', gatewayReceipts: [{ operation: 'new', workRef: 'JW-next',
+    predecessorWorkRef: 'JW-batch', requirementScopes: tags.map(({ matterId }) => ({ matterId, requirementsRevision: 'a'.repeat(64) })) }] });
+  for (const { matterId } of tags) {
+    assertActive(read(matterId));
+    assert.equal(read(matterId).activeWorkRef, 'JW-next');
+    assert.deepEqual(read(matterId).workRefs, ['JW-next', 'JW-batch']);
+  }
+  const { matterId: unrelated } = dispatch('JW-unrelated');
+  const before = read(unrelated);
+  const stale = { contextTags: [{ kind: 'matter', matterId: unrelated }], directive: { matterId: unrelated, status: 'blocked' } };
+  for (const operation of ['stop', 'append', 'answer']) {
+    const result = apply({ ...stale, gatewayReceipts: [{ operation, workRef: 'JW-batch' }] });
+    assert.ok(['a', 'b'].includes(result.matterId));
+    assert.deepEqual(read(unrelated), before);
+  }
+  apply({ ...stale, gatewayReceipts: [{ operation: 'append', workRef: 'JW-next' }, { operation: 'stop', workRef: 'JW-unrelated' }] });
+  assert.deepEqual(read(unrelated), before);
+  for (const { matterId } of tags) assert.ok(!read(matterId).workRefs.includes('JW-unrelated'));
+});
+
+test('matter continuation cannot reopen a terminal, deleted or foreign owner or transfer its work', async t => {
+  const { mutate, dispatch, read, setting } = lifecycleFixture(t);
+  for (const action of ['mark_done', 'cancel', 'delete', 'foreign']) {
+    const oldRef = 'JW-old-' + action.replace('_', '-'), nextRef = 'JW-next-' + action.replace('_', '-');
+    const { matterId } = dispatch(oldRef, { userText: '原事项 ' + action });
+    if (action !== 'foreign') await mutate(action, matterId);
+    const prior = read(matterId), trash = setting().value.trash;
+    const successor = dispatch(nextRef, { conversationId: action === 'foreign' ? 'other' : 'conv',
+      selectedWorkRef: oldRef, directive: { matterId, status: 'active', title: '新任务' } }, oldRef);
+    assert.ok(successor.matterId && successor.matterId !== matterId, action);
+    assert.deepEqual(read(successor.matterId).workRefs, [nextRef]);
+    assert.deepEqual(read(matterId), prior);
+    assert.deepEqual(setting().value.trash, trash);
+  }
+});
+
+test('matter title reuse requires one exact normalized match in the same project and conversation', async t => {
+  const { store, setting, mutate, apply, dispatch, read } = lifecycleFixture(t);
+  for (const id of ['p', 'other']) await mutateProject(store, { revision: setting().revision, action: 'create', id, name: id });
+  const title = 'iPad 输入适配';
+  for (const id of ['match', 'other-project', 'done', 'cancelled']) {
+    await mutate('create', id, { projectId: id === 'other-project' ? 'other' : 'p', title, status: 'plan' });
+  }
+  await mutate('mark_done', 'done');
+  await mutate('cancel', 'cancelled');
+  const directive = { projectId: 'p', title: '  IPAD    输入适配  ' };
+  assert.equal(apply({ directive }).matterId, 'match');
+  const tag = { kind: 'project', projectId: 'p' };
+  assert.equal(dispatch('JW-title', { contextTags: [tag], userText: 'iPad   输入适配' }).matterId, 'match');
+  assert.equal(read('match').title, title);
+  assertActive(read('match'));
+  assert.equal(setting().value.matters.length, 4);
+  assert.notEqual(dispatch('JW-foreign', { directive, conversationId: 'other' }).matterId, 'match');
+  assert.notEqual(apply({ directive: { projectId: 'p', title: title + ' 2' } }).matterId, 'match');
+  const unassigned = () => apply({ directive: { title } }).matterId;
+  assert.notEqual(unassigned(), unassigned());
+  await mutate('create', 'ambiguous', { projectId: 'p', title, status: 'blocked' });
+  const separate = dispatch('JW-ambiguous', { directive });
+  assert.ok(separate.matterId && !['match', 'ambiguous'].includes(separate.matterId));
+  assert.deepEqual(read('match').workRefs, ['JW-title']);
+  assert.deepEqual(read('ambiguous').workRefs, []);
+});
+
+test('matter replies resume blocked and waiting work, keep owner priority and survive L1 decision ingestion', async t => {
+  const { store, apply, dispatch, read } = lifecycleFixture(t);
+  const { matterId: other } = dispatch('JW-other', { userText: '其他事项' });
+  const untouched = read(other);
+  for (const operation of ['answer', 'append']) for (const status of ['blocked', 'attention']) {
+    const workRef = 'JW-' + operation + '-' + status;
+    const { matterId } = dispatch(workRef, { userText: '授权' + operation });
+    apply({ kind: 'background', workRefs: [{ workRef, questionId: 'q' }], directive: {
+      status, actionType: 'accept', needAction: '原问题', options: [{ title: '确认' }], acceptanceChecks: ['旧结果'],
+    } });
+    assert.equal(read(matterId).status, status);
+    const result = apply({ userText: '同意，继续', directive: { matterId: other, status: 'blocked' },
+      contextTags: [{ kind: 'matter', matterId: other }],
+      gatewayReceipts: [{ operation, workRef, ...(operation === 'answer' && { questionId: 'q' }) }] });
+    assert.equal(result.matterId, matterId);
+    recordWorkerDecisions(store, workRef, 'conv', [{ id: 'dec-' + 'a'.repeat(32), at: new Date().toISOString(),
+      instanceId: 'qa', ticketId: 'ticket', assignmentId: 'assignment', title: '测试方法', chosen: '真机验证' }]);
+    const matter = read(matterId);
+    assertActive(matter);
+    const prefix = operation === 'answer' ? '已回复后台问题' : '已向后台工单追加说明';
+    assert.equal(matter.shortSub, prefix + '（' + workRef + '），团队继续推进');
+    assert.ok(matter.timeline[0].text.includes(operation === 'answer' ? '回复' : '追加说明'));
+    assert.ok(matter.decisions.some(entry => entry.tier === 'L1'));
+    assert.equal(matter.decisions.filter(entry => entry.tier === 'L3').length, Number(status === 'attention' && operation === 'answer'));
+    assert.deepEqual(read(other), untouched);
+  }
+});
+
+test('matter availability needs a matching live work and distinguishes resumable completions from terminal states', async t => {
+  const { store, mutate, dispatch } = lifecycleFixture(t);
+  await mutate('create', 'no-work', { title: '未下发', status: 'plan' });
+  const workRef = 'JW-availability';
+  const { matterId } = dispatch(workRef);
+  const available = async options => {
+    const { matters } = await readProjectsMattersView(store, options);
+    assert.equal(matters.find(m => m.id === 'no-work').activeWorkCanSubmit, false);
+    return matters.find(m => m.id === matterId).activeWorkCanSubmit;
+  };
+  for (const status of ['ended', 'stopped', 'failed', 'done', 'closed', 'cancelled', 'aborted', 'not_found', { stage: 'ended' }, { stage: 'aborted' }]) {
+    assert.equal(await available({ inspectWork: () => ({ status }) }), false, JSON.stringify(status));
+    assert.equal(await available({ inspectWorks: () => new Map([[workRef, { status, canSubmit: true }]]) }), false);
+  }
+  assert.equal(await available({ inspectWorks: () => new Map() }), false);
+  assert.equal(await available({ inspectWorks: async () => { throw new Error('offline'); } }), false);
+  assert.equal(await available({ inspectWork: () => { throw new Error('unavailable'); } }), false);
+  assert.equal(await available({ inspectWork: () => ({ workRef: 'JW-other', canSubmit: true }) }), false);
+  for (const status of ['completed', { stage: 'working' }, { stage: 'person', action: 'failed' }]) {
+    assert.equal(await available({ inspectWork: () => ({ workRef, status, canSubmit: true }) }), true);
+  }
+  const { revision, value } = store.setting(PROJECTS_MATTERS_SETTING_ID);
+  value.matters.find(m => m.id === matterId).activeWorkRef = null;
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  assert.equal(await available({ inspectWork: () => ({ canSubmit: true }) }), false);
+});
+
+test('trash availability follows the gateway on delete, read and restore without being persisted', async t => {
+  const { store, setting, mutate, dispatch } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-first');
+  dispatch('JW-current', {}, 'JW-first');
+  await mutate('create', 'no-work', { title: '未下发' });
+  await mutate('delete', 'no-work');
+  await mutateProject(store, { action: 'create', revision: setting().revision, id: 'p', name: '项目' });
+  await mutateProject(store, { action: 'delete', revision: setting().revision, id: 'p' });
+  const calls = [];
+  const options = { inspectWorks: async refs => {
+    calls.push(refs);
+    return new Map(refs.map(workRef => [workRef, { workRef, canSubmit: true, status: 'working' }]));
+  } };
+  const view = await mutateMatter(store, { action: 'delete', id: matterId, revision: setting().revision }, options);
+  assert.deepEqual(calls, [['JW-current']]);
+  const [deleted, project, unbound] = view.trash;
+  assert.equal(deleted.matter.activeWorkCanSubmit, true);
+  assert.equal(unbound.matter.activeWorkCanSubmit, false);
+  assert.equal(project.kind, 'project');
+  assert.ok(!('matter' in project));
+  const snapshot = setting();
+  for (const entry of snapshot.value.trash) if (entry.kind === 'matter') {
+    assert.ok(!Object.hasOwn(entry.matter, 'activeWorkCanSubmit'));
+  }
+  for (const info of [undefined, { canSubmit: false }, { status: 'aborted', canSubmit: true },
+    { workRef: 'JW-first', canSubmit: true }, { status: { stage: 'done' }, canSubmit: true }]) {
+    const refreshed = await readProjectsMattersView(store, { inspectWork: () => info });
+    assert.equal(refreshed.trash[0].matter.activeWorkCanSubmit, false);
+  }
+  assert.equal((await readProjectsMattersView(store, options)).trash[0].matter.activeWorkCanSubmit, true);
+  assert.deepEqual(setting(), snapshot);
+  const restored = await mutateTrash(store, { action: 'restore', trashId: deleted.id, revision: snapshot.revision }, options);
+  assert.equal(restored.matters[0].activeWorkCanSubmit, true);
+  assert.ok(!Object.hasOwn(setting().value.matters[0], 'activeWorkCanSubmit'));
+});
+
+test('a pending availability read sees a concurrent restore and inspects only newly added work', async t => {
+  const { store, dispatch, mutate, setting } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-restored');
+  const { revision, trash } = await mutate('delete', matterId);
+  const gate = Promise.withResolvers();
+  const calls = [];
+  const pending = readProjectsMattersView(store, { inspectWorks: async refs => {
+    calls.push(refs);
+    if (calls.length === 1) await gate.promise;
+    if (calls.length === 2) await mutate('update', matterId, { title: '恢复后更新' });
+    return new Map(refs.map(workRef => [workRef, { workRef, canSubmit: true }]));
+  } });
+  await mutateTrash(store, { action: 'restore', revision, trashId: trash[0].id });
+  const added = dispatch('JW-added');
+  gate.resolve();
+  const view = await pending;
+  assert.equal(view.revision, setting().revision);
+  assert.deepEqual(view.trash, []);
+  assert.equal(view.matters.find(m => m.id === matterId).title, '恢复后更新');
+  assert.deepEqual(view.matters.map(m => [m.id, m.activeWorkCanSubmit]), [[added.matterId, true], [matterId, true]]);
+  assert.deepEqual(calls, [['JW-restored'], ['JW-added']]);
+});
+
+test('availability reads stop after two delta batches and include the latest committed revision', async t => {
+  const { store, setting, dispatch } = lifecycleFixture(t);
+  dispatch('JW-start');
+  const calls = [];
+  const view = await readProjectsMattersView(store, { inspectWorks: async refs => {
+    calls.push(refs);
+    if (calls.length < 5) dispatch('JW-during-' + calls.length);
+    return new Map(refs.map(ref => [ref, { canSubmit: true }]));
+  } });
+  assert.deepEqual(calls, [['JW-start'], ['JW-during-1'], ['JW-during-2']]);
+  assert.equal(view.revision, setting().revision);
+  assert.equal(view.matters.length, 4);
+  assert.equal(view.matters.find(m => m.activeWorkRef === 'JW-during-3').activeWorkCanSubmit, false);
+  assert.equal(view.matters.find(m => m.activeWorkRef === 'JW-during-2').activeWorkCanSubmit, true);
+});
+
+test('project tool receipts retain committed fields while the summary includes concurrent edits and deletions', async t => {
+  for (const op of ['create_project', 'update_project', 'create_matter', 'update_matter', 'assign_matter', 'mark_done']) {
+    const { store, dispatch, mutate, setting } = lifecycleFixture(t);
+    dispatch('JW-pending');
+    const project = op.endsWith('_project');
+    const create = op.startsWith('create_');
+    const writeProject = (action, fields) => mutateProject(store, { revision: setting().revision, action, id: 'p', ...fields });
+    if (op !== 'create_project') await writeProject('create', { name: '原项目' });
+    if (!project && !create) await mutate('create', 'm', { title: '原事项', projectId: 'p' });
+    const args = project ? { op, id: 'p', name: '  保存项目  ', mode: 'external' }
+      : op === 'assign_matter' ? { op, id: 'm', targetProjectId: null, targetStatus: 'plan' }
+      : op === 'mark_done' ? { op, id: 'm' }
+      : { op, id: 'm', title: '  保存事项  ', projectId: 'p', status: 'blocked' };
+    const pending = executeProjectTool(store, projectWriteToolName, args, { inspectWorks: async () => {
+      if (project) await writeProject(create ? 'update' : 'delete', create ? { name: '后来修改', mode: 'sj' } : {});
+      else await mutate(create ? 'update' : 'delete', 'm', create ? { title: '后来修改', projectId: null, status: 'active' } : {});
+      return new Map();
+    } });
+    const result = await pending;
+    const expected = project ? { op, id: 'p', name: '保存项目', mode: 'external' }
+      : { op, id: 'm', projectId: op === 'assign_matter' ? null : 'p',
+        title: ['assign_matter', 'mark_done'].includes(op) ? '原事项' : '保存事项',
+        status: op === 'assign_matter' ? 'plan' : op === 'mark_done' ? 'done' : 'blocked' };
+    assert.deepEqual(result.results, [expected], op);
+    assert.equal(result.revision, setting().revision);
+    assert.deepEqual(result.summary, { projectsCount: project && !create ? 0 : 1,
+      mattersCount: !project && create ? 2 : 1, trashCount: create ? 0 : 1 }, op);
+  }
+});
+
+test('project tool delete and remapped restore receipts keep committed identities across concurrent view changes', async t => {
+  for (const kind of ['matter', 'project']) {
+    const { store, setting } = lifecycleFixture(t);
+    const write = kind === 'matter' ? mutateMatter : mutateProject;
+    const label = kind === 'matter' ? 'title' : 'name';
+    const change = (action, id) => write(store, { revision: setting().revision, action, id,
+      ...(action === 'create' && { [label]: id }) });
+    const tool = async (args, duringRead) => {
+      const result = await executeProjectTool(store, projectWriteToolName, args, { readOrganizationDirectory: duringRead });
+      return result.results[0];
+    };
+    await change('create', 'target');
+    await change('create', 'other');
+    const deleted = await tool({ op: 'delete_' + kind, id: 'target' }, () => change('delete', 'other'));
+    const entry = setting().value.trash.find(e => e[kind].id === 'target');
+    assert.equal(deleted.trashId, entry.id);
+    assert.equal(deleted[label], 'target');
+    // Simulate an ID reused by an older build. Restore must report the remapped identity.
+    const { revision, value } = setting();
+    value[kind + 's'].push({ ...entry[kind], [label]: 'collision' });
+    store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+    const restored = await tool({ op: 'restore_trash', trashId: entry.id }, () => change('create', 'concurrent'));
+    const actual = setting().value[kind + 's'].find(item => item[label] === 'target');
+    assert.notEqual(actual.id, 'target');
+    assert.equal(restored.id, actual.id);
+    assert.equal(restored[label], 'target');
+    assert.ok(setting().value[kind + 's'].some(item => item.id === 'concurrent'));
+  }
+});
+
+test('availability deduplicates live and trashed batch peers and respects the gateway limit of 200 references', async t => {
+  const { store, setting, mutate } = await sharedBatch(t);
+  await mutate('delete', 'b');
+  const { value, revision } = setting();
+  const peer = value.matters[0];
+  for (let i = 1; i < 200; i++) {
+    const ref = 'JW-live-' + i;
+    value.matters.push({ ...peer, id: 'live-' + i, workRefs: [ref], activeWorkRef: ref });
+  }
+  const extra = { ...peer, id: 'extra', workRefs: ['JW-extra'], activeWorkRef: 'JW-extra' };
+  value.trash.push({ ...value.trash[0], id: 'trash-extra', matter: extra, sharedWorkMatterIds: [] });
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const calls = [];
+  const view = await readProjectsMattersView(store, { inspectWorks: async refs => {
+    calls.push(refs);
+    if (refs.length > 200) throw new Error('gateway request too large');
+    return new Map(refs.map(ref => [ref, { canSubmit: true }]));
+  } });
+  assert.deepEqual(calls.map(refs => refs.length), [200, 1]);
+  assert.equal(new Set(calls.flat()).size, 201);
+  assert.equal(view.matters.length, 200);
+  assert.ok(view.matters.every(m => m.activeWorkCanSubmit));
+  assert.deepEqual(view.trash.map(entry => entry.matter.activeWorkCanSubmit), [true, true]);
+});
+
+test('trash blocks late background work, questions and receipts without writing or recreating the matter', async t => {
+  const { store, setting, read, mutate, dispatch, apply } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-first');
+  dispatch('JW-last', {}, 'JW-first');
+  await mutate('delete', matterId);
+  const deleted = setting();
+  const late = input => apply({ kind: 'background', directive: { matterId, title: '迟到的更新', status: 'blocked' }, ...input });
+  for (const input of [
+    { workRefs: ['JW-first'] },
+    { workRefs: [{ workRef: 'JW-last', questionId: 'q-late' }], conversationId: null },
+    { gatewayReceipts: [{ operation: 'append', workRef: 'JW-last', status: 'queued' }] },
+    { workRefs: ['JW-first', 'JW-last'] },
+  ]) {
+    assert.deepEqual(late(input), { assistantText: '', matterId: null, matterSummary: null });
+    assert.deepEqual(setting(), deleted);
+  }
+  const { matterId: live } = dispatch('JW-live');
+  late({ workRefs: ['JW-first', { workRef: 'JW-live', questionId: 'q-live' }] });
+  assert.equal(read(live).activeQuestionId, 'q-live');
+  assert.equal(setting().value.matters.length, 1);
+  assert.deepEqual(setting().value.trash, deleted.value.trash);
+  await mutateTrash(store, { revision: setting().revision, action: 'restore', trashId: deleted.value.trash[0].id });
+  assert.equal(late({ workRefs: ['JW-last'] }).matterId, matterId);
+  assert.equal(read(matterId).status, 'blocked');
+  assert.deepEqual(read(matterId).workRefs, ['JW-last', 'JW-first']);
+});
+
+test('trash suppression respects conversation scope and restore preserves genuine batch ownership', async t => {
+  const { store, setting, read, mutate, dispatch, apply } = lifecycleFixture(t);
+  const tags = ['a', 'b'].map(matterId => ({ kind: 'matter', matterId }));
+  for (const { matterId } of tags) await mutate('create', matterId, { title: matterId });
+  dispatch('JW-group', { contextTags: tags });
+  const { trash } = await mutate('delete', 'a');
+  const result = apply({ kind: 'background', workRefs: [{ workRef: 'JW-group', questionId: 'q' }] });
+  assert.equal(result.matterId, 'b');
+  assert.equal(read('b').activeQuestionId, 'q');
+  await mutateTrash(store, { action: 'restore', revision: setting().revision, trashId: trash[0].id });
+  for (const id of ['a', 'b']) assert.equal(read(id).activeWorkRef, 'JW-group');
+  assert.match(read('a').timeline[0].text, /共用/);
+  const firstDeleted = await mutate('delete', 'a');
+  const lastDeleted = await mutate('delete', 'b');
+  assert.equal(apply({ kind: 'background', workRefs: ['JW-group'] }).matterId, null);
+  for (const snapshot of [firstDeleted, lastDeleted]) {
+    await mutateTrash(store, { action: 'restore', revision: setting().revision, trashId: snapshot.trash[0].id });
+  }
+  for (const id of ['a', 'b']) assert.equal(read(id).activeWorkRef, 'JW-group');
+  const { matterId } = dispatch('JW-scope', { conversationId: 'first' });
+  await mutate('delete', matterId);
+  const foreign = apply({ kind: 'background', conversationId: 'second', workRefs: ['JW-scope'] });
+  assert.equal(read(foreign.matterId).conversationId, 'second');
+  assert.notEqual(foreign.matterId, matterId);
+  const unscoped = dispatch('JW-unscoped', { conversationId: null });
+  await mutate('delete', unscoped.matterId);
+  assert.equal(apply({ kind: 'background', workRefs: ['JW-unscoped'] }).matterId, null);
+});
+
+test('trash restore refuses an unexpected duplicate active binding without discarding either record', async t => {
+  const { store, setting, mutate, dispatch } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-conflict');
+  const { trash } = await mutate('delete', matterId);
+  dispatch('JW-conflict', { userText: '另一事项' });
+  const before = setting();
+  await assert.rejects(mutateTrash(store, { action: 'restore', revision: before.revision, trashId: trash[0].id }),
+    error => error.status === 409 && /工单/.test(error.message));
+  assert.deepEqual(setting(), before);
+});
+
+test('closing and cancelling use neutral summaries and timelines for missing, terminal or unavailable work', async t => {
+  const { store, setting, read, mutate, dispatch } = lifecycleFixture(t);
+  for (const action of ['close_early', 'cancel']) {
+    const options = [
+      {}, { inspectWork: async () => ({ status: 'completed', canSubmit: false }) },
+      { inspectWork: () => ({ status: 'stopped', canSubmit: true }) },
+      { inspectWorks: async () => new Map() }, { inspectWorks: async () => { throw new Error('offline'); } },
+      { canSubmitWork: () => false }, { hasLiveWork: false }, { canSubmitWork: async () => { throw new Error('offline'); } },
+    ];
+    for (const [index, option] of options.entries()) {
+      const { matterId } = dispatch('JW-' + action.replace('_', '-') + '-' + index);
+      const result = await mutateMatter(store, { action, id: matterId, revision: setting().revision }, option);
+      const matter = read(matterId);
+      assert.equal(matter.shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+      assert.equal(matter.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+      assert.equal(result.matters.find(item => item.id === matterId).shortSub, matter.shortSub);
+    }
+    await mutate('create', action, { title: '没有关联工单' });
+    await mutateMatter(store, { action, id: action, revision: setting().revision }, { hasLiveWork: true });
+    assert.equal(read(action).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+  }
+});
+
+test('closing and cancelling are neutral for live batch work and reject stale revisions before any lookup', async t => {
+  const { store, setting, mutate, dispatch, read } = lifecycleFixture(t);
+  for (const action of ['close_early', 'cancel']) {
+    const ref = 'JW-' + action.replace('_', '-');
+    const tags = ['first', 'second'].map(name => ({ kind: 'matter', matterId: name + action }));
+    for (const { matterId } of tags) await mutate('create', matterId, { title: matterId });
+    dispatch(ref, { contextTags: tags });
+    const close = (id, options) => mutateMatter(store, { action, revision: setting().revision, id }, options);
+    const [first, second] = tags.map(tag => tag.matterId);
+    await close(first, { hasLiveWork: true });
+    assert.equal(read(first).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+    let calls = 0;
+    await close(second, { inspectWorks: async refs => {
+      calls++;
+      return new Map(refs.map(workRef => [workRef, { canSubmit: workRef === ref }]));
+    } });
+    assert.equal(calls, 1);
+    assert.equal(read(second).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+    assert.equal(read(second).timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+    assert.equal(read(second).timeline[0].workRef, ref);
+  }
+  const { matterId } = dispatch('JW-cas');
+  const revision = setting().revision;
+  await mutate('update', matterId, { title: '并发修改' });
+  let lookups = 0;
+  await assert.rejects(mutateMatter(store, { action: 'close_early', revision, id: matterId }, {
+    inspectWorks: () => lookups++,
+  }), err => err.status === 409 && err.code === 'CAS_CONFLICT');
+  assert.equal(lookups, 0);
+  assert.equal(read(matterId).title, '并发修改');
+  assertActive(read(matterId));
+  await mutateMatter(store, { action: 'close_early', revision: setting().revision, id: matterId }, { canSubmitWork: async () => true });
+  assert.equal(read(matterId).shortSub, '已提前结项');
+});
+
+test('only an admitted stop receipt adds a stop note after close or cancel, without reopening or editing the matter', async t => {
+  const { store, setting, dispatch, apply, read } = lifecycleFixture(t);
+  for (const action of ['close_early', 'cancel']) {
+    const workRef = 'JW-live-' + action.replace('_', '-');
+    const { matterId } = dispatch(workRef);
+    const view = await mutateMatter(store, { action, id: matterId, revision: setting().revision },
+      { inspectWork: () => ({ workRef, status: 'working', canSubmit: true }) });
+    assert.equal(view.matters.find(m => m.id === matterId).activeWorkCanSubmit, true);
+    const before = read(matterId);
+    assert.equal(before.shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+    assert.equal(before.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+    const stop = (status, conversationId = 'conv') => apply({ conversationId,
+      gatewayReceipts: [{ operation: 'stop', workRef, status, commandId: 'stop-' + action }],
+      directive: { matterId, status: 'active', title: '不应覆盖', timelineNote: '后续执行终止' } });
+    stop('denied');
+    stop('queued', 'foreign');
+    assert.deepEqual(read(matterId), before);
+    stop('queued');
+    const after = read(matterId);
+    assert.equal(after.timeline[0].text, '已发起停止工单请求（' + workRef + '）');
+    assert.equal(after.timeline[0].workRef, workRef);
+    assert.deepEqual({ ...after, timeline: after.timeline.slice(1), updatedAt: before.updatedAt }, before);
+    const saved = setting();
+    stop('replayed');
+    assert.deepEqual(setting(), saved);
+  }
+});
+
+test('closing a shared work protects a peer that has advanced to a successor in another project', async t => {
+  const { store, setting, mutate, dispatch, read } = lifecycleFixture(t);
+  for (const id of ['one', 'two']) {
+    await mutateProject(store, { action: 'create', revision: setting().revision, id, name: id });
+    await mutate('create', id, { title: id, projectId: id });
+  }
+  dispatch('JW-batch', { contextTags: ['one', 'two'].map(matterId => ({ kind: 'matter', matterId })) });
+  dispatch('JW-next', { contextTags: [{ kind: 'matter', matterId: 'two' }] }, 'JW-batch');
+  assert.deepEqual(read('two').workRefs, ['JW-next', 'JW-batch']);
+  const inspectWork = workRef => ({ workRef, canSubmit: true, status: 'running' });
+  await mutateMatter(store, { action: 'close_early', id: 'one', revision: setting().revision }, { inspectWork });
+  assert.equal(read('one').shortSub, '已提前结项');
+  assert.equal(read('one').timeline[0].text, '用户确认提前结项');
+  assertActive(read('two'));
+  await mutateMatter(store, { action: 'cancel', id: 'two', revision: setting().revision }, { inspectWork });
+  assert.equal(read('two').shortSub, '已取消');
+  assert.equal(read('two').timeline[0].text, '用户取消该事项');
+  assert.equal(read('two').timeline[0].workRef, 'JW-next');
+});
 
 test('the initial turns and notification cursor cover the same history including gaps and the next delivery', t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-snapshot-'));

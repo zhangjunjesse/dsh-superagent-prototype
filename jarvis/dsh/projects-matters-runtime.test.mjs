@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
+import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
 import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { detectExplicitInvolvementIntent, mutateProject, getMatterById } from '../projects-matters.mjs';
@@ -124,6 +125,127 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
     },
   };
 }
+
+test('DSH matter dispatch, continuation replay and replies preserve one binding across both Gateway ledgers', async t => {
+  const f = dshPmFixture(t);
+  const { runtime } = f;
+  await runtime.ready();
+  const identity = { deploymentId: 'root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(runtime.config.workspace, 'root.sqlite'), identity);
+  t.after(() => ledger.close());
+  const tickets = new Map();
+  const service = new GatewayService(ledger, { available: () => true, ticket: id => tickets.get(id), related: () => [] }, identity);
+  const operations = [];
+  runtime.gateway.connectOrganization({
+    async gateway(owner, request) {
+      assert.equal(owner, 'root');
+      operations.push(request.operation);
+      if (request.operation === 'submit') return service.submit(request.input, request.origin);
+      if (request.operation === 'query') return service.query(request.input);
+      if (request.operation === 'workAvailability') return service.submissionHints(request.workRefs);
+      if (request.operation === 'events') return ledger.eventPage(request.conversationId, request.cursor, request.limit);
+      assert.fail(request.operation);
+    },
+  }, join(runtime.config.workspace, 'organization.sqlite'));
+  const id = 'planned', title = '修复录音按钮跳动';
+  await runtime.saveMatter({ revision: 0, action: 'create', id, title, status: 'plan' });
+  const view = async () => {
+    const { matters } = await runtime.projectsMatters();
+    assert.equal(matters.length, 1);
+    assert.equal(matters[0].id, id);
+    assert.equal(matters[0].title, title);
+    return matters[0];
+  };
+  const submit = async (turnId, text, operation, selectedWorkRef, questionId) => {
+    const results = [];
+    f.setResponder(async ({ tools, signal }) => {
+      const request = { operation, request: { quote: text, summary: text } };
+      if (operation !== 'new') {
+        const info = await tools.get('jarvis_work_query').execute({ operation: 'get', workRef: selectedWorkRef }, { signal });
+        request.targetToken = info.targetToken;
+        if (questionId) request.questionToken = questionId;
+      }
+      const tool = tools.get('jarvis_work_submit');
+      results.push(await tool.execute(request, { signal }));
+      if (operation === 'new' && selectedWorkRef) results.push(await tool.execute(request, { signal }));
+      return ['已提交', '```jarvis-matter', JSON.stringify({ op: 'update', matterId: id, title: text }), '```'].join('\n');
+    });
+    await runtime.chat({ id: turnId, text, selectedWorkRef, selectedQuestionId: questionId }, () => {}, new AbortController().signal);
+    const turn = runtime.store.turn(turnId);
+    assert.equal(turn.status, 'complete', turn.error);
+    assert.equal(turn.matterId, id);
+    assert.equal(turn.gatewayReceipts.length, 1);
+    const [receipt] = turn.gatewayReceipts;
+    const predecessor = operation === 'new' ? selectedWorkRef : undefined;
+    assert.deepEqual(results.map(r => r.status), predecessor ? ['queued', 'replayed'] : ['queued']);
+    for (const result of results) assert.equal(result.predecessorWorkRef, predecessor);
+    assert.equal(receipt.predecessorWorkRef, predecessor);
+    assert.equal(ledger.command(receipt.commandId).command.predecessorWorkRef, predecessor);
+    assert.equal(receipt.operation, operation);
+    assert.equal((await view()).status, 'active');
+    return receipt;
+  };
+  const accept = receipt => {
+    const { command } = ledger.command(receipt.commandId);
+    const ticket = { id: 'ticket-' + receipt.workRef, decisionId: 'decision', assignments: [], inputs: [], updatedAt: receipt.receivedAt };
+    tickets.set(ticket.id, ticket);
+    ledger.settle(command.id, { commandId: command.id, triggerId: command.triggerId, payloadHash: command.hash,
+      outcome: 'applied', outcomeRevision: 1, ticketId: ticket.id, at: receipt.receivedAt });
+    return ticket;
+  };
+  const block = async () => runtime.saveMatter({ revision: runtime.store.setting('projects-matters').revision,
+    action: 'update', id, status: 'blocked' });
+  assert.equal((await view()).activeWorkCanSubmit, false);
+  const first = await submit('dispatch-first', '请按原计划下发', 'new');
+  assert.equal((await view()).activeWorkCanSubmit, false);
+  const old = accept(first);
+  operations.length = 0;
+  assert.equal((await view()).activeWorkCanSubmit, true);
+  assert.deepEqual(operations, ['workAvailability']);
+  old.ended = { by: 'human', outcome: 'stopped', at: first.receivedAt };
+  assert.equal((await view()).activeWorkCanSubmit, false);
+  await block();
+  const next = await submit('dispatch-next', '确认继续工单 ' + first.workRef, 'new', first.workRef);
+  assert.deepEqual((await view()).workRefs, [next.workRef, first.workRef]);
+  assert.equal((await view()).activeWorkRef, next.workRef);
+  assert.equal(ledger.works().length, 2);
+  const current = accept(next);
+  await block();
+  await submit('dispatch-append', '补充平板场景', 'append', next.workRef);
+  assert.match((await view()).shortSub, /已向后台工单追加说明/);
+  current.attention = { id: 'question-1', question: '允许继续吗？' };
+  await block();
+  await submit('dispatch-answer', '同意，继续。', 'answer', next.workRef, current.attention.id);
+  assert.match((await view()).shortSub, /已回复后台问题/);
+  current.ended = { by: 'executor', outcome: 'completed', at: next.receivedAt };
+  assert.equal((await view()).activeWorkCanSubmit, false);
+});
+
+test('DSH matter receipts validate legacy predecessor hints and exclude denied submissions', async t => {
+  const f = dshPmFixture(t);
+  const { runtime } = f;
+  await runtime.ready();
+  runtime.gateway.service = () => ({
+    ledger: { deliveries: () => [], pendingCount: () => 0 },
+    query: () => ({ items: [] }),
+    submit: (_input, origin) => origin.userMessageId === 'legacy-denied'
+      ? { status: 'denied', reason: '未获授权' }
+      : { status: 'queued', commandId: origin.userMessageId, workRef: 'JW-' + origin.userMessageId, receivedAt: origin.at },
+  });
+  runtime.refreshGatewayTools();
+  f.setResponder(async ({ tools, signal }) => {
+    await tools.get('jarvis_work_submit').execute({ operation: 'new', request: { quote: '继续', summary: '继续' } }, { signal });
+    return '已核对';
+  });
+  for (const [id, selectedWorkRef] of [['legacy-valid', 'JW-old'], ['legacy-bad', 'JW-a/b'],
+    ['legacy-self', 'JW-legacy-self'], ['legacy-denied', 'JW-old']]) {
+    await runtime.chat({ id, text: '继续', selectedWorkRef }, () => {}, new AbortController().signal);
+    const turn = runtime.store.turn(id);
+    assert.equal(turn.status, 'complete');
+    if (id === 'legacy-denied') assert.equal(turn.gatewayReceipts, undefined);
+    else assert.equal(turn.gatewayReceipts[0].predecessorWorkRef, id === 'legacy-valid' ? 'JW-old' : undefined);
+  }
+});
 
 test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, background rules & safe lazy audit', async t => {
   const f = dshPmFixture(t, {

@@ -6,11 +6,17 @@ import { OrganizationGateway } from './organization-gateway.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
-import { hasAutonomyGrant, reworkRequest, matterRequirements, requirementReceiptFor, recordWorkerDecisions, detectExplicitInvolvementIntent, extractAndApplyMatterUpdate, LIMITS as MATTER_LIMITS, recordBackgroundAutonomyReceipt, stripMatterDirectiveBlock } from '../projects-matters.mjs';
+import { hasAutonomyGrant, isWorkRef, reworkRequest, matterRequirements, requirementReceiptFor, recordWorkerDecisions, detectExplicitInvolvementIntent, extractAndApplyMatterUpdate, LIMITS as MATTER_LIMITS, recordBackgroundAutonomyReceipt, stripMatterDirectiveBlock } from '../projects-matters.mjs';
 
-function requirementReceipt(origin) {
+function workReceipt(result, origin, operation) {
   const batch = origin.userContext?.requirementsBatch;
-  return batch ? { requirementScopes: batch.map(requirementReceiptFor) } : requirementReceiptFor(origin.userContext?.requirements);
+  const requirements = batch ? { requirementScopes: batch.map(requirementReceiptFor) } : requirementReceiptFor(origin.userContext?.requirements);
+  // Older owners acknowledge a selected new order only after verifying that selection as its predecessor.
+  const predecessor = result.predecessorWorkRef ?? origin.selectedWorkRef ?? origin.autonomy?.workRef;
+  return { status: result.status, commandId: result.commandId, workRef: result.workRef, receivedAt: result.receivedAt,
+    operation, ...requirements, ...(origin.autonomy?.matterId && { matterId: origin.autonomy.matterId }),
+    ...(operation === 'new' && isWorkRef(predecessor) && predecessor !== result.workRef
+      ? { predecessorWorkRef: predecessor } : {}) };
 }
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
@@ -864,8 +870,7 @@ export class JarvisGateway {
     store.atomic(() => {
       if (!store.db.prepare('DELETE FROM autonomy_pending WHERE message_id=?').run(origin.userMessageId).changes) return;
       if (!['queued', 'replayed'].includes(result.status)) return;
-      const receipt = { status: result.status, commandId: result.commandId, workRef: result.workRef,
-        receivedAt: result.receivedAt, ...requirementReceipt(origin), operation: proof.operation, questionId: origin.selectedQuestionId, summary };
+      const receipt = { ...workReceipt(result, origin, proof.operation), questionId: origin.selectedQuestionId, summary };
       // The Jarvis transaction is retried via resolveAutonomy if the gateway
       // manifest cannot yet be updated. Neither side needs a second submission.
       const ledger = this.service()?.ledger;
@@ -964,8 +969,8 @@ export class JarvisGateway {
       const matching = resumedResearch ? [] : bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
         && (context.kind === 'core' ? args.operation === 'answer' && context.questionId === args.questionToken : args.operation === 'append')).map(context => context.id);
       const replyContextId = matching.length === 1 ? matching[0] : undefined;
-      const receipt = { status: result.status, commandId: result.commandId, workRef: result.workRef, receivedAt: result.receivedAt,
-        ...requirementReceipt(origin), operation: args.operation, ...(typeof args.request?.summary === 'string' ? { summary: args.request.summary } : {}),
+      const receipt = { ...workReceipt(result, origin, args.operation),
+        ...(typeof args.request?.summary === 'string' ? { summary: args.request.summary } : {}),
         ...(args.operation === 'answer' && args.questionToken ? { questionId: args.questionToken } : {}),
         ...(replyContextId ? { replyContextId } : {}) };
       turn.gatewayReceipts = [...(turn.gatewayReceipts ?? []).filter(row => row.commandId !== result.commandId), receipt];

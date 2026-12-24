@@ -1,6 +1,8 @@
 (() => {
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const MILESTONES = ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产'];
+  const PAUSABLE_STATUSES = ['attention', 'active', 'blocked', 'plan'];
+  const ENDED_STATUSES = ['done', 'cancelled'];
   const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
 
   const byId = id => document.getElementById(id);
@@ -39,6 +41,8 @@
       svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('path', { d: 'M8.5 12.2l2.4 2.4 4.8-5' }));
     } else if (name === 'cancelled') {
       svg.append(svgEl('circle', { cx: 12, cy: 12, r: 9 }), svgEl('line', { x1: 9, y1: 9, x2: 15, y2: 15 }));
+    } else if (name === 'trash') {
+      svg.append(svgEl('path', { d: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7' }));
     } else if (name === 'pin') {
       svg.append(svgEl('path', { d: 'M12 17v5' }), svgEl('path', { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' }));
     } else if (name === 'chat') {
@@ -91,7 +95,7 @@
     activeMatterId: null,
     selectedOptionIdx: 0,
     stageEditing: false,
-    stageInlineMode: null, // 'pause' | 'cancel' | 'closeEarly' | 'assign' | null
+    stageInlineMode: null, // 'pause' | 'cancel' | 'closeEarly' | 'delete' | 'assign' | null
     pausedExpanded: false,
     endedExpanded: false,
     openMenuScope: null, // { zone: 'row' | 'stage', matterId } | null
@@ -138,16 +142,17 @@
     toggleBtn.append(toggleBadge);
   }
 
-  function showToast(message) {
+  function showToast(message, { warning = false } = {}) {
     if (!message) return;
     if (window.projectHubUI?.isActive?.() && window.projectHubUI.isRoute?.(location.hash) && window.projectHubUI.showToast) {
       window.projectHubUI.showToast(message);
       return;
     }
     toastNode.textContent = message;
+    toastNode.classList.toggle('warning', warning);
     toastNode.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { toastNode.hidden = true; }, 2600);
+    toastTimer = setTimeout(() => { toastNode.hidden = true; }, warning ? 4500 : 2600);
   }
 
   function getProject(projectId) {
@@ -196,8 +201,12 @@
     return globalList[0] || null;
   }
 
+  function isServerSnapshot(data) {
+    return Number.isSafeInteger(data?.revision) && Array.isArray(data.projects) && Array.isArray(data.matters);
+  }
+
   function applyServerSnapshot(data, order) {
-    if (!Number.isSafeInteger(data?.revision) || !Array.isArray(data.projects) || !Array.isArray(data.matters)) return false;
+    if (!isServerSnapshot(data)) return false;
     // Work projections can change independently of the document revision.
     if (data.revision < state.revision || (data.revision === state.revision && order < appliedOrder)) return false;
     appliedOrder = order;
@@ -306,12 +315,13 @@
     try {
       const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
       if (!applyServerSnapshot(next, order)) {
+        // A newer GET may already show this write. Keep ok=false for callers
+        // that must not chain a decision or dispatch from a superseded snapshot.
         showToast('事项已有更新，请核对最新状态后再继续');
-        return { ok: false, stale: true };
+        return { ok: false, committed: isServerSnapshot(next), stale: true, data: next };
       }
-      if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: true, data: next };
-      emitUpdated();
-      return { ok: true, data: next };
+      if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) emitUpdated();
+      return { ok: true, committed: true, data: next };
     } catch (error) {
       if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, error };
       const isCasConflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
@@ -360,7 +370,7 @@
     conversationEl.classList.remove('pm-in-matter');
     sheetOverlay.hidden = true;
     sheetOverlay.replaceChildren();
-    if (!silent) renderSidebar();
+    if (!silent) renderAll();
   }
 
   function openMatter(matterId, initialInlineMode = null) {
@@ -386,7 +396,7 @@
     renderAll();
     const activeEl = document.activeElement;
     if (!activeEl || !sheetOverlay.contains(activeEl)) {
-      byId('pm-sheet-back-btn')?.focus?.({ preventScroll: true });
+      (byId('pm-inline-close-btn') || byId('pm-sheet-back-btn'))?.focus({ preventScroll: true });
     }
   }
 
@@ -395,6 +405,21 @@
     if (!ref || matter?.activeWorkCanSubmit === false) return null;
     if (typeof jarvis.isWorkTerminal === 'function' && jarvis.isWorkTerminal(ref)) return null;
     return ref;
+  }
+
+  function sharesWorkOrder(ref, matterId, matters = state.matters) {
+    return Boolean(ref && matters.some(other =>
+      other.id !== matterId && !ENDED_STATUSES.includes(other.status) &&
+      (other.activeWorkRef === ref || other.workRefs?.includes(ref))));
+  }
+
+  function stopNoticeFor(m) {
+    const ref = liveWorkRef(m);
+    if (!ref) return { ref: null, hint: '不会向主对话发送消息。' };
+    if (sharesWorkOrder(ref, m.id)) {
+      return { ref: null, shared: true, hint: '其他未结束事项仍在使用这张共享工单，不会停止工单。' };
+    }
+    return { ref, hint: '将通知团队停止当前工单。' };
   }
 
   function openInMainChatWithTag(matter, prefillText = '', { bindWork = false } = {}) {
@@ -427,16 +452,27 @@
     state.openMenuScope = null;
     const proj = tabKey === 'all' || tabKey === 'unassigned' ? null : getProject(tabKey);
     jarvis.contextTags?.setProjectContext?.(proj);
-    renderSidebar();
+    renderAll();
   }
 
-  async function submitMatterChatNotice(payload, baseToast) {
-    const chatRes = await jarvis.submitFromMatter?.(payload)?.catch?.(() => ({ submitted: false }));
-    if (chatRes?.submitted === false) {
-      showToast(`${baseToast}（主对话当前忙碌或未就绪，请稍后在对话中确认通知团队）`);
-      return;
+  async function submitMatterChatNotice(payload, baseToast, { stopWork = false } = {}) {
+    // Chat resolves matterId as a context tag. After a successful move to trash
+    // that tag is invalid, but the original work order can still receive a stop request.
+    const notice = payload.workRef && !getMatter(payload.matterId)
+      ? { workRef: payload.workRef, text: payload.text }
+      : payload;
+    try {
+      const chatRes = await jarvis.submitFromMatter?.(notice);
+      const admitted = chatRes?.admitted == null || (await chatRes.admitted)?.ok === true;
+      if (!chatRes?.submitted) {
+        const request = stopWork ? '通知团队停止工单' : '通知团队';
+        return showToast(`主对话当前忙碌或未就绪，未自动${request}。${baseToast}`, { warning: true });
+      }
+      if (admitted) return showToast(baseToast);
+    } catch {
+      // Submission or admission can reject after the local change was saved.
     }
-    showToast(baseToast);
+    showToast(`${stopWork ? '停止工单的' : ''}通知未确认，请在主对话中核对。${baseToast}`, { warning: true });
   }
 
   async function confirmOptionOnMatter(m, idx) {
@@ -482,61 +518,152 @@
     return res;
   }
 
-  async function closeEarlyOnMatter(m) {
-    const refs = m.workRefs || [];
-    const res = await sendMutation('/api/projects-matters/matters', { action: 'close_early', id: m.id }, m);
-    if (!res.ok) return;
-    state.stageInlineMode = null;
-    if (refs.length) {
-      const activeRef = liveWorkRef(m);
-      await submitMatterChatNotice({
-        matterId: m.id,
-        text: `请停止事项「${m.title}」关联工单（${refs.join('、')}）的后续执行，我已提前结项。`,
-        ...(activeRef ? { workRef: activeRef } : {}),
-      }, '已提前结项并请求停止关联工单');
-    } else {
-      showToast('已提前结项');
-    }
+  function deletedWorkStillLive(id, ref, savedTrash, latestTrash) {
+    const matches = entry => entry.kind === 'matter' && entry.matter?.id === id;
+    const deleted = savedTrash?.find(matches);
+    const latest = latestTrash?.find(matches);
+    if (!latest || (deleted && deleted.id !== latest.id)) return false;
+    return latest.matter.activeWorkCanSubmit === true && liveWorkRef(latest.matter) === ref;
   }
 
-  async function cancelOnMatter(m) {
-    const refs = m.workRefs || [];
-    const res = await sendMutation('/api/projects-matters/matters', { action: 'cancel', id: m.id }, m);
-    if (!res.ok) return;
-    state.stageInlineMode = null;
-    if (refs.length) {
-      const activeRef = liveWorkRef(m);
-      await submitMatterChatNotice({
-        matterId: m.id,
-        text: `请取消并停止事项「${m.title}」关联工单（${refs.join('、')}）的后续执行。`,
-        ...(activeRef ? { workRef: activeRef } : {}),
-      }, '已取消该事项');
-    } else {
-      showToast('已取消该事项');
+  async function finishMatter(m, action, outcome, stopText) {
+    const sheetSeq = openMatterSeq;
+    const confirmedMode = state.stageInlineMode;
+    const { ref, shared } = stopNoticeFor(m);
+    const res = await sendMutation('/api/projects-matters/matters', { action, id: m.id }, m);
+    if (!res.committed) return;
+
+    // Recheck for restored peers and stopped work. Close/cancel PUTs can also
+    // omit work hints for other cards, even when this one needs no stop notice.
+    const refreshPeers = action !== 'delete' && state.matters.some(other => other.id !== m.id && other.activeWorkRef);
+    const check = ref || refreshPeers ? await refresh({ force: true }) : null;
+    const current = getMatter(m.id);
+    const expectedStatus = action === 'cancel' ? 'cancelled' : 'done';
+    const stillApplied = action === 'delete' ? !current : current?.status === expectedStatus;
+    if (!stillApplied) {
+      // A restore or reopen superseded this confirmation. Leave any newly opened sheet alone.
+      if (sheetSeq === openMatterSeq && state.stageInlineMode === confirmedMode) closeInlineAction();
+      return;
     }
+    if (action === 'delete' && state.activeMatterId === m.id) {
+      closeSheet({ silent: true });
+      renderSidebar();
+    }
+    if (ref && (!check?.ok || check.error)) {
+      const shortOutcome = action === 'delete' ? '已移入回收站' : outcome;
+      return showToast(`无法核实关联工单最新状态，未自动通知停止工单（${shortOutcome}），请按需在对话中确认`, { warning: true });
+    }
+    if (shared || sharesWorkOrder(ref, m.id)) return showToast(`${outcome}，未请求停止共享工单`);
+    if (!ref) return showToast(outcome);
+    const stillLive = action === 'delete'
+      ? deletedWorkStillLive(m.id, ref, res.data.trash, state.trash)
+      : liveWorkRef(current) === ref;
+    if (!stillLive) return showToast(outcome);
+    await submitMatterChatNotice({ matterId: m.id, workRef: ref, text: stopText(ref) }, outcome, { stopWork: true });
+  }
+
+  function closeEarlyOnMatter(m) {
+    return finishMatter(m, 'close_early', '已提前结项',
+      ref => `请停止事项「${m.title}」当前工单（${ref}）的后续执行，我已提前结项。`);
+  }
+
+  function cancelOnMatter(m) {
+    return finishMatter(m, 'cancel', '已取消该事项',
+      ref => `请取消并停止事项「${m.title}」当前工单（${ref}）的后续执行。`);
+  }
+
+  function deleteOnMatter(m) {
+    return finishMatter(m, 'delete', '已移入回收站（可在项目管理回收站还原）',
+      ref => `事项「${m.title}」已移入回收站，请停止当前工单（${ref}）的后续执行。`);
+  }
+
+  function showMatterAction(m, mode) {
+    if (state.activeMatterId !== m.id) return openMatter(m.id, mode);
+    state.openMenuScope = null;
+    state.stageInlineMode = mode;
+    renderAll();
+    byId('pm-inline-close-btn')?.focus({ preventScroll: true });
+  }
+
+  function closeInlineAction() {
+    state.stageInlineMode = null;
+    renderSheet();
+    byId('pm-sheet-more-btn')?.focus({ preventScroll: true });
+  }
+
+  function setMatterMenu(scope) {
+    state.openMenuScope = scope;
+    renderAll();
+  }
+
+  function dismissMatterMenu(scope) {
+    setMatterMenu(null);
+    if (scope.zone === 'stage') return byId('pm-sheet-more-btn')?.focus({ preventScroll: true });
+    const row = [...sidebar.querySelectorAll('.pm-matter-row')].find(item => item.dataset.matterId === scope.matterId);
+    // A changed status can move the trigger into a collapsed group.
+    const group = row?.closest('details:not([open])');
+    if (group) group.open = true;
+    row?.querySelector('.pm-row-more-btn')?.focus({ preventScroll: true });
+  }
+
+  document.addEventListener('click', event => {
+    if (state.openMenuScope && !event.target.closest?.('.pm-menu, .pm-row-more-btn, #pm-sheet-more-btn')) {
+      setMatterMenu(null);
+    }
+  });
+
+  function captureMenuFocus(container, zone) {
+    const scope = state.openMenuScope;
+    const item = document.activeElement;
+    if (scope?.zone !== zone || !container.contains(item) || !item?.matches('.pm-menu-item')) return;
+    const menu = item.closest('.pm-menu');
+    if (menu?.dataset.matterId !== scope.matterId) return;
+    const action = item.dataset.menuAction;
+    const scrollTop = menu.scrollTop;
+    return () => {
+      if (state.openMenuScope !== scope) return;
+      const replacement = container.querySelector('.pm-menu');
+      const target = replacement?.querySelector(`[data-menu-action="${action}"]`);
+      if (!target) return dismissMatterMenu(scope);
+      replacement.scrollTop = scrollTop;
+      target.focus({ preventScroll: true });
+    };
   }
 
   function buildMatterMenu(m, zone) {
     const menu = el('div', 'pm-menu');
+    menu.dataset.matterId = m.id;
     menu.setAttribute('role', 'menu');
     menu.addEventListener('click', ev => ev.stopPropagation());
+    menu.addEventListener('keydown', event => {
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const items = [...menu.querySelectorAll('.pm-menu-item:not(:disabled)')];
+      const index = items.indexOf(document.activeElement);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+        : (index + step + items.length) % items.length;
+      items[next]?.focus();
+    });
 
-    const addItem = (label, iconName, danger, onClick) => {
+    const addItem = (action, label, iconName, danger, onClick) => {
       const btn = el('button', `pm-menu-item${danger ? ' danger' : ''}`);
       btn.type = 'button';
+      btn.dataset.menuAction = action;
+      btn.setAttribute('role', 'menuitem');
       btn.append(svgIcon(iconName, 13), el('span', '', label));
       btn.addEventListener('click', () => {
-        state.openMenuScope = null;
+        setMatterMenu(null);
         onClick();
       });
       menu.append(btn);
     };
 
     if (zone === 'row') {
-      addItem('打开处理浮层', m.status === 'attention' ? 'attention' : 'active', false, () => openMatter(m.id));
-      addItem('在对话中聊', 'chat', false, () => openInMainChatWithTag(m));
+      addItem('open', '打开处理浮层', m.status === 'attention' ? 'attention' : 'active', false, () => openMatter(m.id));
+      addItem('chat', '在对话中聊', 'chat', false, () => openInMainChatWithTag(m));
     } else {
-      addItem('修改标题与标准', 'edit', false, () => {
+      addItem('edit', '修改标题与标准', 'edit', false, () => {
         state.stageEditing = true;
         state.editDraft = {
           original: m, matterId: m.id,
@@ -549,49 +676,38 @@
     }
 
     if (m.status === 'attention' || m.status === 'active') {
-      addItem(m.pinned ? '取消置顶' : '置顶优先', 'pin', false, async () => {
+      addItem('pin', m.pinned ? '取消置顶' : '置顶优先', 'pin', false, async () => {
         const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, pinned: !m.pinned }, m);
         if (res.ok) showToast(!m.pinned ? '已置顶' : '已取消置顶');
       });
-      addItem('上移优先级', 'arrowUp', false, async () => {
+      addItem('promote', '上移优先级', 'arrowUp', false, async () => {
         const res = await sendMutation('/api/projects-matters/matters', { action: 'promote', id: m.id }, m);
         if (res.ok) showToast('已上移优先级');
       });
     }
 
-    addItem(m.projectId ? '调整所属项目…' : '归入项目…', 'plus', false, () => {
-      if (state.activeMatterId === m.id) { state.stageInlineMode = 'assign'; renderSheet(); }
-      else openMatter(m.id, 'assign');
-    });
+    addItem('assign', m.projectId ? '调整所属项目…' : '归入项目…', 'plus', false, () => showMatterAction(m, 'assign'));
 
-    if (m.status === 'attention' || m.status === 'active') {
-      addItem('搁置…', 'paused', false, () => {
-        if (state.activeMatterId === m.id) { state.stageInlineMode = 'pause'; renderSheet(); }
-        else openMatter(m.id, 'pause');
-      });
+    if (PAUSABLE_STATUSES.includes(m.status)) {
+      addItem('pause', '搁置…', 'paused', false, () => showMatterAction(m, 'pause'));
     } else if (m.status === 'paused') {
-      addItem('恢复推进', 'active', false, async () => {
+      addItem('resume', '恢复推进', 'active', false, async () => {
         const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id }, m);
         if (res.ok) showToast('已恢复推进');
       });
     }
 
     menu.append(el('div', 'pm-menu-divider'));
-    if (m.status !== 'done' && m.status !== 'cancelled') {
-      addItem('提前结项…', 'done', false, () => {
-        if (state.activeMatterId === m.id) { state.stageInlineMode = 'closeEarly'; renderSheet(); }
-        else openMatter(m.id, 'closeEarly');
-      });
-      addItem('取消事项…', 'cancelled', true, () => {
-        if (state.activeMatterId === m.id) { state.stageInlineMode = 'cancel'; renderSheet(); }
-        else openMatter(m.id, 'cancel');
-      });
+    if (!ENDED_STATUSES.includes(m.status)) {
+      addItem('closeEarly', '提前结项…', 'done', false, () => showMatterAction(m, 'closeEarly'));
+      addItem('cancel', '取消事项…', 'cancelled', true, () => showMatterAction(m, 'cancel'));
     } else {
-      addItem('重新打开', 'active', false, async () => {
+      addItem('reopen', '重新打开', 'active', false, async () => {
         const res = await sendMutation('/api/projects-matters/matters', { action: 'reopen', id: m.id }, m);
         if (res.ok) showToast('已重新打开');
       });
     }
+    addItem('delete', '移入回收站…', 'trash', true, () => showMatterAction(m, 'delete'));
 
     return menu;
   }
@@ -691,6 +807,8 @@
       return;
     }
 
+    const restoreMenuFocus = captureMenuFocus(sheetOverlay, 'stage');
+    const refocusDismiss = document.activeElement?.id === 'pm-inline-close-btn';
     sheetOverlay.hidden = false;
     conversationEl.classList.add('pm-in-matter');
     sheetOverlay.replaceChildren();
@@ -704,12 +822,6 @@
     sheet.setAttribute('role', 'dialog');
     sheet.setAttribute('aria-modal', 'true');
     sheet.setAttribute('aria-label', m.title);
-    sheet.addEventListener('click', ev => {
-      if (state.openMenuScope && !ev.target.closest('.pm-menu') && !ev.target.closest('#pm-sheet-more-btn')) {
-        state.openMenuScope = null;
-        renderSheet();
-      }
-    });
 
     // Header
     const head = el('div', 'pm-sheet-head');
@@ -770,7 +882,7 @@
     });
     hRight.append(editBtn);
 
-    if (m.status === 'attention' || m.status === 'active') {
+    if (PAUSABLE_STATUSES.includes(m.status)) {
       const pauseBtn = el('button', 'pm-tool-btn', '搁置');
       pauseBtn.type = 'button';
       pauseBtn.id = 'pm-sheet-pause-btn';
@@ -789,7 +901,7 @@
         if (res.ok) showToast('已恢复推进');
       });
       hRight.append(resumeBtn);
-    } else {
+    } else if (ENDED_STATUSES.includes(m.status)) {
       const reopenBtn = el('button', 'pm-tool-btn', '重新打开');
       reopenBtn.type = 'button';
       reopenBtn.id = 'pm-sheet-reopen-btn';
@@ -805,11 +917,13 @@
     moreBtn.type = 'button';
     moreBtn.id = 'pm-sheet-more-btn';
     moreBtn.title = '更多操作';
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', String(isMenuOpen));
     moreBtn.append(svgIcon('more', 14));
     moreBtn.addEventListener('click', ev => {
       ev.stopPropagation();
-      state.openMenuScope = isMenuOpen ? null : { zone: 'stage', matterId: m.id };
-      renderSheet();
+      setMatterMenu(isMenuOpen ? null : { zone: 'stage', matterId: m.id });
+      if (!isMenuOpen) sheetOverlay.querySelector('.pm-menu-item')?.focus();
     });
     hRight.append(moreBtn);
 
@@ -893,8 +1007,13 @@
     }
 
     // Inline Confirm Strip
+    if ((state.stageInlineMode === 'pause' && !PAUSABLE_STATUSES.includes(m.status)) ||
+        (['closeEarly', 'cancel'].includes(state.stageInlineMode) && ENDED_STATUSES.includes(m.status))) {
+      state.stageInlineMode = null;
+    }
     if (state.stageInlineMode) {
-      const strip = el('div', `pm-inline-strip${state.stageInlineMode === 'cancel' ? ' danger' : ''}`);
+      const danger = ['cancel', 'delete'].includes(state.stageInlineMode);
+      const strip = el('div', `pm-inline-strip${danger ? ' danger' : ''}`);
       const inner = el('div', 'pm-inline-inner');
       const btns = el('div', 'pm-inline-btns');
 
@@ -932,36 +1051,40 @@
         okPause.disabled = state.saving;
         okPause.addEventListener('click', async () => {
           const res = await sendMutation('/api/projects-matters/matters', { action: 'pause', id: m.id }, m);
-          if (res.ok) {
-            state.stageInlineMode = null;
-            showToast('已搁置该事项');
-          }
+          if (res.ok) showToast('已搁置该事项');
         });
         btns.append(okPause);
       } else if (state.stageInlineMode === 'closeEarly') {
-        const ticketCount = m.ticketCount ?? (m.workRefs?.length || 0);
-        inner.append(el('span', 'pm-inline-label', ticketCount > 0
-          ? `当前仍有 ${ticketCount} 张关联工单推进中，提前结项将请求停止后续执行并保留已有成果，确定结项？`
-          : '确认该事项已自行办完并提前结项？'));
-        const okEarly = el('button', 'pm-btn-solid', ticketCount > 0 ? '停止工单并提前结项' : '确认结项');
+        const { ref, hint } = stopNoticeFor(m);
+        inner.append(el('span', 'pm-inline-label', `确认提前结项？已有成果将保留。${hint}`));
+        const okEarly = el('button', 'pm-btn-solid', ref ? '提前结项并请求停止工单' : '确认结项');
         okEarly.type = 'button';
         okEarly.id = 'pm-confirm-close-early-btn';
         okEarly.disabled = state.saving;
         okEarly.addEventListener('click', () => closeEarlyOnMatter(m));
         btns.append(okEarly);
       } else if (state.stageInlineMode === 'cancel') {
-        inner.append(el('span', 'pm-inline-label', '确定取消该事项吗？后续执行将停止并转入已结束。'));
+        inner.append(el('span', 'pm-inline-label', `确认取消该事项？事项将转入「已结束」。${stopNoticeFor(m).hint}`));
         const okCancel = el('button', 'pm-btn-solid danger', '确认取消');
         okCancel.type = 'button';
         okCancel.id = 'pm-confirm-cancel-btn';
         okCancel.disabled = state.saving;
         okCancel.addEventListener('click', () => cancelOnMatter(m));
         btns.append(okCancel);
+      } else if (state.stageInlineMode === 'delete') {
+        inner.append(el('span', 'pm-inline-label', `该事项将直接移入回收站。${stopNoticeFor(m).hint}可在「项目管理」的回收站还原。`));
+        const okDelete = el('button', 'pm-btn-solid danger', '移入回收站');
+        okDelete.type = 'button';
+        okDelete.id = 'pm-confirm-delete-btn';
+        okDelete.disabled = state.saving;
+        okDelete.addEventListener('click', () => deleteOnMatter(m));
+        btns.append(okDelete);
       }
 
       const closeStrip = el('button', 'pm-btn-ghost', '关闭');
       closeStrip.type = 'button';
-      closeStrip.addEventListener('click', () => { state.stageInlineMode = null; renderSheet(); });
+      closeStrip.id = 'pm-inline-close-btn';
+      closeStrip.addEventListener('click', closeInlineAction);
       btns.append(closeStrip);
       inner.append(btns);
       strip.append(inner);
@@ -1096,15 +1219,13 @@
       }
     } else {
       const hero = el('div', 'pm-status-hero');
-      const heroTitle = m.status === 'active'
-        ? '团队正在推进中，有关键进展或结论时会同步给你'
-        : m.status === 'blocked'
-          ? '该事项存在阻塞卡点，需先解除后推进'
-          : m.status === 'paused'
-            ? '该事项已暂搁置'
-            : m.status === 'done'
-              ? '该事项已完成并归档'
-              : '该事项已取消';
+      const heroTitle = {
+        active: '团队正在推进中，有关键进展或结论时会同步给你',
+        blocked: '该事项存在阻塞卡点，需先解除后推进',
+        paused: '该事项已暂搁置',
+        done: '该事项已完成并归档',
+        cancelled: '该事项已取消',
+      }[m.status] || statusLabels[m.status] || m.status;
       hero.append(el('div', 'pm-status-hero-title', heroTitle));
       if (m.shortSub) hero.append(el('p', 'pm-status-hero-sub', m.shortSub));
       const foot = el('div', 'pm-action-footer');
@@ -1113,6 +1234,23 @@
       discussBtn.id = 'pm-discuss-btn';
       discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
       foot.append(discussBtn);
+      const canCancelHere = m.status === 'blocked' || m.status === 'paused';
+      if (canCancelHere) {
+        const cancelBtn = el('button', 'pm-btn-ghost', '取消事项');
+        cancelBtn.type = 'button';
+        cancelBtn.id = 'pm-cancel-btn';
+        cancelBtn.disabled = state.saving;
+        cancelBtn.addEventListener('click', () => showMatterAction(m, 'cancel'));
+        foot.append(cancelBtn);
+      }
+      if (canCancelHere || ENDED_STATUSES.includes(m.status)) {
+        const deleteBtn = el('button', 'pm-btn-ghost danger', '移入回收站');
+        deleteBtn.type = 'button';
+        deleteBtn.id = 'pm-delete-btn';
+        deleteBtn.disabled = state.saving;
+        deleteBtn.addEventListener('click', () => showMatterAction(m, 'delete'));
+        foot.append(deleteBtn);
+      }
       hero.append(foot);
       actionCol.append(hero);
     }
@@ -1266,7 +1404,27 @@
     body.append(actionCol, metaCol);
     sheet.append(body);
     sheetOverlay.append(sheet);
+    if (refocusDismiss) byId('pm-inline-close-btn')?.focus({ preventScroll: true });
+    restoreMenuFocus?.();
   }
+
+  function positionRowMenu() {
+    if (state.openMenuScope?.zone !== 'row') return;
+    const menu = sidebar.querySelector('.pm-row-right .pm-menu');
+    if (!menu) return;
+    const bounds = menu.closest('.pm-side-scroll').getBoundingClientRect();
+    if (bounds.bottom <= bounds.top) return;
+    const anchor = menu.parentElement.getBoundingClientRect();
+    // Leave a gap at the trigger and the scroll edge. The menu itself scrolls
+    // when neither side can fit all of the actions.
+    const above = anchor.top - bounds.top - 8;
+    const below = bounds.bottom - anchor.bottom - 8;
+    const dropUp = below < menu.scrollHeight + 2 && above > below;
+    menu.classList.toggle('drop-up', dropUp);
+    menu.style.maxHeight = `${Math.max(0, Math.floor(dropUp ? above : below))}px`;
+  }
+
+  window.addEventListener('resize', positionRowMenu);
 
   function buildMatterRow(m, showProjTag) {
     const isSelected = state.activeMatterId === m.id;
@@ -1300,17 +1458,23 @@
 
     const moreBtn = el('button', 'pm-row-more-btn');
     moreBtn.type = 'button';
-    moreBtn.setAttribute('aria-label', '更多操作');
+    moreBtn.setAttribute('aria-label', `更多操作：${m.title}`);
+    moreBtn.setAttribute('aria-haspopup', 'menu');
+    moreBtn.setAttribute('aria-expanded', String(isMenuOpen));
     moreBtn.append(svgIcon('more', 13));
     moreBtn.addEventListener('click', ev => {
       ev.stopPropagation();
-      state.openMenuScope = isMenuOpen ? null : { zone: 'row', matterId: m.id };
-      renderSidebar();
+      setMatterMenu(isMenuOpen ? null : { zone: 'row', matterId: m.id });
+      if (!isMenuOpen) {
+        const menu = sidebar.querySelector('.pm-menu');
+        menu?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+        menu?.querySelector('.pm-menu-item')?.focus({ preventScroll: true });
+      }
     });
     right.append(moreBtn);
 
     row.append(iconWrap, main, right);
-    if (isMenuOpen) row.append(buildMatterMenu(m, 'row'));
+    if (isMenuOpen) right.append(buildMatterMenu(m, 'row'));
     return row;
   }
 
@@ -1341,13 +1505,8 @@
     renderTopbarBadge();
     if (!jarvis.state?.projectsMatters) return;
 
+    const restoreMenuFocus = captureMenuFocus(sidebar, 'row');
     const root = el('div', 'pm-sidebar-root');
-    root.addEventListener('click', ev => {
-      if (state.openMenuScope?.zone === 'row' && !ev.target.closest('.pm-menu') && !ev.target.closest('.pm-row-more-btn')) {
-        state.openMenuScope = null;
-        renderSidebar();
-      }
-    });
 
     // Layer 1 Bar
     const l1 = el('div', 'pm-layer1');
@@ -1358,8 +1517,7 @@
       btn.id = `pm-tab-${key}`;
       btn.addEventListener('click', () => {
         state.layer1 = key;
-        state.openMenuScope = null;
-        renderSidebar();
+        setMatterMenu(null);
       });
       l1Tabs.append(btn);
     }
@@ -1637,7 +1795,7 @@
     const attnMatters = filtered.filter(m => m.status === 'attention');
     const activeMatters = filtered.filter(m => m.status === 'active' || m.status === 'blocked');
     const pausedMatters = filtered.filter(m => m.status === 'paused');
-    const endedMatters = filtered.filter(m => m.status === 'done' || m.status === 'cancelled');
+    const endedMatters = filtered.filter(m => ENDED_STATUSES.includes(m.status));
     const showProjTag = state.activeProjectTab === 'all';
 
     if (!state.loaded && state.loading) {
@@ -1720,9 +1878,23 @@
       }
     }
 
+    // Replacing the list to open a menu must not send a scrolled card back off screen.
+    const sameList = sidebar.querySelector('.pm-proj-tab.active')?.dataset.projectTab === state.activeProjectTab
+      && sidebar.querySelector('.pm-only-attn-btn')?.classList.contains('active') === state.onlyAttention;
+    const scrollTop = sameList ? sidebar.querySelector('.pm-side-scroll')?.scrollTop : 0;
     root.append(scroller);
     sidebar.replaceChildren(root);
+    if (scrollTop) scroller.scrollTop = scrollTop;
+    if (state.openMenuScope?.zone === 'row') {
+      if (scroller.querySelector('.pm-menu')) {
+        positionRowMenu();
+        scroller.addEventListener('scroll', positionRowMenu, { passive: true });
+      } else {
+        return setMatterMenu(null);
+      }
+    }
     sidebar.setAttribute('aria-label', '项目与事项');
+    restoreMenuFocus?.();
   }
 
   function renderAll() {
@@ -1751,10 +1923,28 @@
     return null;
   }
 
+  // layout.js handles Escape on the document during bubbling. Dismiss just
+  // the topmost matter layer before that handler can close the whole sheet.
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || (!state.openMenuScope && !state.stageInlineMode)) return;
+    const tagModal = byId('context-tags-modal');
+    if ((tagModal && !tagModal.hidden) || window.projectHubUI?.isActive?.()) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const menu = state.openMenuScope;
+    if (!menu) return closeInlineAction();
+    dismissMatterMenu(menu);
+  }, { capture: true });
+
   // Keyboard 1/2/3 option choice & Cmd/Ctrl+Enter quick confirm inside open floating sheet
   document.addEventListener('keydown', event => {
     const tagModal = byId('context-tags-modal');
     if (tagModal && !tagModal.hidden) return;
+    if (state.openMenuScope || state.stageInlineMode || state.stageEditing ||
+        sheetOverlay.querySelector('.pm-menu') || sidebar.querySelector('.pm-menu')) {
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) event.preventDefault();
+      return;
+    }
     const m = renderedMatter;
     if (!m || m.status !== 'attention') return;
     const activeEl = document.activeElement;
