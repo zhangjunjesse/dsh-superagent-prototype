@@ -39,6 +39,7 @@ export const LIMITS = Object.freeze({
   maxAcceptanceChecks: 8,
   maxCheckItemChars: 240,
   maxWorkRefsPerMatter: 20,
+  maxSuppressedWorkRefs: 64,
   maxTimelineEntries: 50,
   maxTimelineTextChars: 360,
   maxDecisionsPerMatter: 50,
@@ -59,6 +60,7 @@ const TRASH_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ORG_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}$/;
 const TAG_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const WORK_REF_PATTERN = /^JW-[A-Za-z0-9-]{1,196}$/;
+export const isWorkRef = value => typeof value === 'string' && WORK_REF_PATTERN.test(value);
 const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
 const CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
 const SINGLE_LINE_CONTROL = /[\u0000-\u001f\u007f-\u009f]/;
@@ -141,6 +143,18 @@ function cleanMultiLine(value, maxChars, label, { required = false, truncate = f
 
 function makeId(prefix) {
   return `${prefix}-${randomBytes(6).toString('hex')}`;
+}
+
+function matterIdReserved(state, id) {
+  // Even after a peer is purged its ID can still authorize a shared-work restore.
+  return state.matters.some(m => m.id === id) || state.trash.some(entry => entry.kind === 'matter'
+    && (entry.matter.id === id || entry.sharedWorkMatterIds?.includes(id)));
+}
+
+function newMatterId(state) {
+  let id;
+  do { id = makeId('m'); } while (matterIdReserved(state, id));
+  return id;
 }
 
 function nowIso() {
@@ -706,15 +720,15 @@ function normalizeDepIdList(raw, maxCount) {
   return list;
 }
 
-function normalizeWorkRefs(raw) {
+function normalizeWorkRefs(raw, limit = LIMITS.maxWorkRefsPerMatter) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
   const list = [];
   for (const ref of raw) {
-    if (typeof ref === 'string' && WORK_REF_PATTERN.test(ref) && !seen.has(ref)) {
+    if (isWorkRef(ref) && !seen.has(ref)) {
       seen.add(ref);
       list.push(ref);
-      if (list.length >= LIMITS.maxWorkRefsPerMatter) break;
+      if (list.length >= limit) break;
     }
   }
   return list;
@@ -858,9 +872,9 @@ function normalizeStoredMatter(raw, validProjectIds) {
     : '';
   const depIds = normalizeDepIdList(raw.depIds, LIMITS.maxMatterDepIds).filter(id => id !== raw.id);
   const workRefs = normalizeWorkRefs(raw.workRefs);
-  const activeWorkRef = typeof raw.activeWorkRef === 'string' && workRefs.includes(raw.activeWorkRef)
-    ? raw.activeWorkRef
-    : (workRefs[0] ?? null);
+  const suppressedWorkRefs = normalizeWorkRefs(raw.suppressedWorkRefs, LIMITS.maxSuppressedWorkRefs);
+  // History alone does not identify a live target for an action.
+  const activeWorkRef = workRefs.includes(raw.activeWorkRef) ? raw.activeWorkRef : null;
   const stamp = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso();
   const doneAt = status === 'done' && typeof raw.doneAt === 'string' && raw.doneAt ? raw.doneAt : null;
   const verificationWorkRefs = normalizeWorkRefs(raw.verificationWorkRefs).filter(ref => workRefs.includes(ref));
@@ -904,6 +918,7 @@ function normalizeStoredMatter(raw, validProjectIds) {
     options: status === 'attention' ? (() => { try { return normalizeOptions(raw.options, { truncate: true }); } catch { return []; } })() : [],
     acceptanceChecks: status === 'attention' && actionType === 'accept' ? (() => { try { return normalizeChecks(raw.acceptanceChecks, { truncate: true }); } catch { return []; } })() : [],
     workRefs,
+    ...(suppressedWorkRefs.length && { suppressedWorkRefs }),
     activeWorkRef,
     activeQuestionId: status === 'attention' && typeof raw.activeQuestionId === 'string' && raw.activeQuestionId ? raw.activeQuestionId : null,
     conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
@@ -975,7 +990,11 @@ function normalizeStoredTrashEntry(raw) {
     const referencedByProjects = Array.isArray(raw.referencedByProjects)
       ? [...new Set(raw.referencedByProjects.filter(id => typeof id === 'string' && PROJECT_ID_PATTERN.test(id)))].slice(0, LIMITS.maxProjects)
       : [];
-    return { id: raw.id, kind: 'matter', deletedAt, deletedBy, reason, matter, referencedByMatters, referencedByProjects };
+    const sharedWorkMatterIds = normalizeDepIdList(raw.sharedWorkMatterIds, LIMITS.maxMatters).filter(id => id !== matter.id);
+    const suppressedWorkRefs = normalizeWorkRefs(raw.suppressedWorkRefs, LIMITS.maxSuppressedWorkRefs);
+    return { id: raw.id, kind: 'matter', deletedAt, deletedBy, reason, matter, referencedByMatters, referencedByProjects,
+      ...(suppressedWorkRefs.length && { suppressedWorkRefs }),
+      ...(sharedWorkMatterIds.length && { sharedWorkMatterIds }) };
   }
   const project = normalizeStoredProject(raw.project);
   if (!project) return null;
@@ -1089,10 +1108,24 @@ function countFilesByWorkRef(store, readTurnArtifacts) {
   return byWorkRef;
 }
 
+// The process runtime caps each workAvailability request at 200 references.
+// Live and trashed matters together can exceed that limit.
+const WORK_AVAILABILITY_BATCH_SIZE = 200;
+
 async function inspectMatterWorks(matters, inspectWorks, inspectWork) {
   const refs = [...new Set(matters.map(matter => matter.activeWorkRef).filter(Boolean))];
   if (!refs.length) return new Map();
-  if (inspectWorks) return inspectWorks(refs);
+  if (inspectWorks) {
+    const result = new Map();
+    for (let i = 0; i < refs.length; i += WORK_AVAILABILITY_BATCH_SIZE) {
+      const batch = refs.slice(i, i + WORK_AVAILABILITY_BATCH_SIZE);
+      try {
+        const hints = await inspectWorks(batch);
+        if (hints instanceof Map) for (const ref of batch) result.set(ref, hints.get(ref));
+      } catch { /* An unavailable batch cannot authorize work in this view. */ }
+    }
+    return result;
+  }
   if (!inspectWork) return new Map();
   return new Map(await Promise.all(refs.map(async ref => {
     try { return [ref, await inspectWork(ref)]; }
@@ -1100,13 +1133,37 @@ async function inspectMatterWorks(matters, inspectWorks, inspectWork) {
   })));
 }
 
+function canSubmitActiveWork(ref, info) {
+  // A completed ticket can be explicitly resumable. A failed assignment on a live ticket
+  // is reported as { stage: 'person', action: 'failed' }, distinct from terminal work.
+  const status = info?.status?.stage ?? info?.status;
+  return Boolean(ref) && info?.canSubmit === true && (info.workRef === undefined || info.workRef === ref)
+    && !['ended', 'stopped', 'failed', 'done', 'merged', 'closed', 'dropped', 'rejected', 'cancelled', 'cancelling', 'aborted', 'not_found', 'unavailable'].includes(status);
+}
+
 export async function readProjectsMattersView(store, { readOrganizationDirectory, readTurnArtifacts, inspectWork, inspectWorks } = {}) {
-  const { revision, state } = readNormalized(store);
+  const targets = state => [...state.matters, ...state.trash.filter(entry => entry.kind === 'matter').map(entry => entry.matter)];
+  const initial = readNormalized(store);
   const [{ organizations, organizationsAvailable }, workInfo] = await Promise.all([
     readOrganizationsSnapshot(readOrganizationDirectory),
-    inspectMatterWorks(state.matters, inspectWorks, inspectWork),
+    inspectMatterWorks(targets(initial.state), inspectWorks, inspectWork),
   ]);
+  // Always return the latest snapshot. Bound follow-ups under a continuous stream of writes.
+  let snapshot = readNormalized(store);
+  for (let pass = 0; pass < 2 && (inspectWorks || inspectWork) && snapshot.revision !== initial.revision; pass++) {
+    const missing = targets(snapshot.state).filter(m => m.activeWorkRef && !workInfo.get(m.activeWorkRef));
+    if (!missing.length) break;
+    const delta = await inspectMatterWorks(missing, inspectWorks, inspectWork);
+    // A failed follow-up stays unavailable for this read even if another edit commits.
+    for (const { activeWorkRef: ref } of missing) workInfo.set(ref, delta.get(ref) ?? { canSubmit: false });
+    snapshot = readNormalized(store);
+  }
+  const { revision, state } = snapshot;
   const filesByWorkRef = countFilesByWorkRef(store, readTurnArtifacts);
+  const canSubmit = matter => canSubmitActiveWork(matter.activeWorkRef, workInfo.get(matter.activeWorkRef));
+  const trash = state.trash.map(entry => entry.kind === 'matter'
+    ? { ...entry, matter: { ...entry.matter, activeWorkCanSubmit: canSubmit(entry.matter) } }
+    : entry);
 
   const matters = state.matters.map(matter => {
     const fileUrls = new Set();
@@ -1114,16 +1171,11 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
       const urls = filesByWorkRef.get(ref);
       if (urls) for (const url of urls) fileUrls.add(url);
     }
-    let activeWorkCanSubmit = Boolean(matter.activeWorkRef);
-    const info = workInfo.get(matter.activeWorkRef);
-    if (info && info.canSubmit !== true && (info.canSubmit === false || ['stopped', 'completed', 'merged', 'closed', 'dropped', 'rejected', 'cancelling'].includes(info.status))) {
-      activeWorkCanSubmit = false;
-    }
     const projectObj = matter.projectId ? state.projects.find(p => p.id === matter.projectId) || null : null;
     return {
       ...matter,
       autonomyGranted: hasAutonomyGrant(matter, projectObj),
-      activeWorkCanSubmit,
+      activeWorkCanSubmit: canSubmit(matter),
       ticketCount: matter.workRefs.length,
       fileCount: fileUrls.size,
       decisionCount: matter.decisions.length,
@@ -1134,7 +1186,7 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
     revision,
     projects: state.projects,
     matters,
-    trash: state.trash,
+    trash,
     organizations,
     organizationsAvailable,
     milestones: MILESTONES,
@@ -1142,7 +1194,7 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
   };
 }
 
-function saveWithCas(store, expectedRevision, mutator) {
+function saveWithCas(store, expectedRevision, mutator, capture) {
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     throw new UserError('项目与事项版本不正确', 400);
   }
@@ -1168,7 +1220,9 @@ function saveWithCas(store, expectedRevision, mutator) {
       }
       recheckSubmission(matter, nextState.projects);
     }
-    return store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
+    const saved = store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
+    capture?.(saved.value);
+    return saved;
   });
 }
 
@@ -1266,6 +1320,9 @@ const MATTER_STATUS_LABELS = Object.freeze({
   cancelled: '已取消',
 });
 
+// Keep each tool receipt tied to its transaction. The refreshed view can include later writes.
+const toolWriteResult = Symbol('toolWriteResult');
+
 export async function mutateProject(store, input, options = {}) {
   const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText', 'reason'];
   rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
@@ -1345,6 +1402,7 @@ export async function mutateProject(store, input, options = {}) {
         detachedMatters,
       };
       state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
+      if (options[toolWriteResult]) options[toolWriteResult].deleted = trashEntry;
       return state;
     }
 
@@ -1384,6 +1442,11 @@ export async function mutateProject(store, input, options = {}) {
     if (input.defaultTagIds !== undefined) project.defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
     project.updatedAt = timestamp;
     return state;
+  }, saved => {
+    const result = options[toolWriteResult];
+    if (result && (action === 'create' || action === 'update')) {
+      result.item = pickFields(saved.projects.find(p => p.id === input.id), ['id', 'name', 'mode']);
+    }
   });
 
   return readProjectsMattersView(store, options);
@@ -1433,9 +1496,9 @@ export async function mutateMatter(store, input, options = {}) {
   saveWithCas(store, revision, state => {
     const timestamp = nowIso();
     if (action === 'create') {
-      const id = input.id === undefined ? makeId('m') : input.id;
+      const id = input.id === undefined ? newMatterId(state) : input.id;
       if (typeof id !== 'string' || !MATTER_ID_PATTERN.test(id)) throw new UserError('事项标识格式不正确', 400);
-      if (state.matters.some(item => item.id === id)) throw new UserError('事项标识已存在', 409);
+      if (matterIdReserved(state, id)) throw new UserError('事项标识已存在', 409);
       const title = cleanSingleLine(input.title ?? '', LIMITS.maxMatterTitleChars, '事项标题');
       const projectId = validateProjectRef(state, input.projectId);
       const status = input.status === undefined ? 'active' : input.status;
@@ -1565,10 +1628,21 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'delete') {
       const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxDeleteReasonChars, '删除原因', { required: false });
-      const deletedMatter = structuredClone(matter);
+      const { suppressedWorkRefs, ...deletedMatter } = structuredClone(matter);
       const referencedByMatters = [];
       const referencedByProjects = [];
       state.matters.splice(index, 1);
+      // Keep the original batch membership even if its members are deleted and restored in different orders.
+      const sharedWorkMatterIds = [];
+      if (matter.activeWorkRef) {
+        for (const peer of state.matters) {
+          if (peer.activeWorkRef === matter.activeWorkRef && inConversation(peer, matter.conversationId)) sharedWorkMatterIds.push(peer.id);
+        }
+        for (const entry of state.trash) {
+          if (entry.kind === 'matter' && entry.matter.activeWorkRef === matter.activeWorkRef
+            && entry.sharedWorkMatterIds?.includes(matter.id)) sharedWorkMatterIds.push(entry.matter.id);
+        }
+      }
       for (const m of state.matters) {
         if (Array.isArray(m.depIds) && m.depIds.includes(input.id)) {
           referencedByMatters.push(m.id);
@@ -1590,10 +1664,13 @@ export async function mutateMatter(store, input, options = {}) {
         deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
         reason,
         matter: deletedMatter,
+        ...(suppressedWorkRefs && { suppressedWorkRefs }),
+        ...(sharedWorkMatterIds.length && { sharedWorkMatterIds }),
         referencedByMatters,
         referencedByProjects,
       };
       state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
+      if (options[toolWriteResult]) options[toolWriteResult].deleted = trashEntry;
       return state;
     }
 
@@ -1864,41 +1941,26 @@ export async function mutateMatter(store, input, options = {}) {
       return state;
     }
 
-    if (action === 'close_early') {
+    if (action === 'close_early' || action === 'cancel') {
       if (['done', 'cancelled'].includes(matter.status)) {
         throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
       }
-      matter.status = 'done';
-      matter.doneAt = timestamp;
+      const closing = action === 'close_early';
+      matter.status = closing ? 'done' : 'cancelled';
+      matter.doneAt = closing ? timestamp : null;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
       matter.options = [];
       matter.acceptanceChecks = [];
-      matter.shortSub = matter.workRefs.length ? '已提前结项并请求停止关联工单' : '用户确认提前结项';
-      pushTimeline(matter, matter.shortSub, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      // Chat submits a stop separately. Only a gateway receipt confirms that request.
+      matter.shortSub = closing ? '已提前结项' : '已取消';
+      pushTimeline(matter, closing ? '用户确认提前结项' : '用户取消该事项', { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
-      if (matter.projectId) {
+      if (closing && matter.projectId) {
         const proj = state.projects.find(p => p.id === matter.projectId);
         pushProjectLog(proj, `提前结项「${matter.title}」。`, { at: timestamp });
       }
-      return state;
-    }
-
-    if (action === 'cancel') {
-      if (['done', 'cancelled'].includes(matter.status)) {
-        throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
-      }
-      matter.status = 'cancelled';
-      matter.doneAt = null;
-      matter.actionType = null;
-      matter.activeQuestionId = null;
-      matter.needAction = '';
-      matter.options = [];
-      matter.acceptanceChecks = [];
-      matter.shortSub = '已取消，后续执行终止';
-      pushTimeline(matter, '用户取消该事项，终止后续排期', { at: timestamp, workRef: matter.activeWorkRef || undefined });
-      matter.updatedAt = timestamp;
       return state;
     }
 
@@ -1915,6 +1977,11 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     return state;
+  }, saved => {
+    const result = options[toolWriteResult];
+    if (result && !['delete', 'add_log', 'batch_dispatch'].includes(action)) {
+      result.item = pickFields(saved.matters.find(m => m.id === input.id), ['id', 'projectId', 'title', 'status']);
+    }
   });
 
   return readProjectsMattersView(store, options);
@@ -1954,20 +2021,37 @@ export async function mutateTrash(store, input, options = {}) {
       }
       const existingMatterIds = new Set(state.matters.map(m => m.id));
       const validProjectIds = new Set(state.projects.map(p => p.id));
-      const restoredId = existingMatterIds.has(entry.matter.id) ? makeId('m') : entry.matter.id;
+      const restoredId = existingMatterIds.has(entry.matter.id) ? newMatterId(state) : entry.matter.id;
       const restoredProjectId = entry.matter.projectId && validProjectIds.has(entry.matter.projectId) ? entry.matter.projectId : null;
       const restoredProject = restoredProjectId ? state.projects.find(p => p.id === restoredProjectId) : null;
       const restoredGroup = restoredProject && restoredProject.groups.includes(entry.matter.group) ? entry.matter.group : '';
       const restoredMatter = normalizeStoredMatter({
         ...entry.matter,
+        suppressedWorkRefs: entry.suppressedWorkRefs,
         id: restoredId,
         projectId: restoredProjectId,
         group: restoredGroup,
         depIds: (entry.matter.depIds || []).filter(id => id !== restoredId && existingMatterIds.has(id)),
         updatedAt: timestamp,
       }, validProjectIds);
-      pushTimeline(restoredMatter, '从回收站还原该事项', { at: timestamp, workRef: restoredMatter.activeWorkRef || undefined });
+      const owners = restoredMatter.activeWorkRef
+        ? state.matters.filter(peer => peer.activeWorkRef === restoredMatter.activeWorkRef)
+        : [];
+      if (owners.some(peer => !entry.sharedWorkMatterIds?.includes(peer.id) || !inConversation(peer, restoredMatter.conversationId)
+        || state.trash.some(other => other.kind === 'matter' && other.matter.id === peer.id))) {
+        throw new UserError('关联工单已被其他事项使用，请核对工单归属后再还原。原事项仍在回收站。', 409);
+      }
+      if (restoredId !== entry.matter.id) {
+        for (const other of state.trash) {
+          if (other.kind !== 'matter' || !other.sharedWorkMatterIds?.includes(entry.matter.id)
+            || other.matter.activeWorkRef !== restoredMatter.activeWorkRef || !inConversation(other.matter, restoredMatter.conversationId)) continue;
+          other.sharedWorkMatterIds = other.sharedWorkMatterIds.map(id => id === entry.matter.id ? restoredId : id);
+        }
+      }
+      const restoredText = owners.length ? '从回收站还原该事项，保留原批量下发时的共用工单' : '从回收站还原该事项';
+      pushTimeline(restoredMatter, restoredText, { at: timestamp, workRef: restoredMatter.activeWorkRef || undefined });
       state.matters.unshift(restoredMatter);
+      if (options[toolWriteResult]) options[toolWriteResult].restored = { kind: 'matter', id: restoredMatter.id, title: restoredMatter.title };
 
       for (const peerId of (entry.referencedByMatters || [])) {
         const peer = state.matters.find(m => m.id === peerId);
@@ -2022,6 +2106,7 @@ export async function mutateTrash(store, input, options = {}) {
     });
     pushProjectLog(restoredProject, '从回收站还原项目。', { at: timestamp });
     state.projects.push(restoredProject);
+    if (options[toolWriteResult]) options[toolWriteResult].restored = { kind: 'project', id: restoredProject.id, name: restoredProject.name };
 
     const detachByMatterId = new Map((entry.detachedMatters || []).map(d => [d.matterId, d]));
     for (const m of state.matters) {
@@ -2211,7 +2296,31 @@ function deriveTitleFromUser(userText) {
   return cleaned || '新交办事项';
 }
 
-function resolveTargetMatterIndex(matters, { kind, directive, contextMatterTag, selectedWorkRef, authenticRefs }) {
+function inConversation(matter, conversationId) {
+  return !conversationId || !matter.conversationId || matter.conversationId === conversationId;
+}
+
+function isOpenMatter(matter) {
+  return !['done', 'cancelled'].includes(matter.status);
+}
+
+function activateMatter(matter, shortSub) {
+  matter.status = 'active';
+  matter.doneAt = null;
+  matter.actionType = null;
+  matter.activeQuestionId = null;
+  matter.needAction = '';
+  matter.options = [];
+  matter.acceptanceChecks = [];
+  matter.shortSub = shortSub;
+}
+
+function logWorkControl(matter, receipt, at) {
+  const action = receipt.operation === 'append' ? '已向后台工单追加说明' : '已发起停止工单请求';
+  pushTimeline(matter, `${action}（${receipt.workRef}）`, { at, workRef: receipt.workRef });
+}
+
+function resolveTargetMatterIndex(matters, { kind, directive, contextMatterTag, selectedWorkRef, authenticRefs, newReceipt, conversationId, userText }) {
   const directiveId = typeof directive?.matterId === 'string' && MATTER_ID_PATTERN.test(directive.matterId)
     ? directive.matterId
     : null;
@@ -2226,28 +2335,35 @@ function resolveTargetMatterIndex(matters, { kind, directive, contextMatterTag, 
     }
     return -1;
   }
-  // A real answer belongs to the owner of the answered work, even if
-  // the generated directive or a stale context tag names another matter.
+  // Already bound work (including a replay or a historical reference) wins over all hints.
   for (const ref of authenticRefs) {
-    const tagged = contextMatterTag && matters.findIndex(m => m.id === contextMatterTag.matterId && m.activeWorkRef === ref);
-    if (typeof tagged === 'number' && tagged >= 0) return tagged;
-    const idx = matters.findIndex(m => m.activeWorkRef === ref);
+    const tagged = matters.findIndex(m => m.id === contextMatterTag?.matterId && m.activeWorkRef === ref && inConversation(m, conversationId));
+    if (tagged !== -1) return tagged;
+    const idx = matters.findIndex(m => m.activeWorkRef === ref && inConversation(m, conversationId));
     if (idx !== -1) return idx;
+    const owner = matters.findIndex(m => m.workRefs.includes(ref));
+    if (owner !== -1) return owner;
   }
-  if (directiveId && !contextMatterTag && !selectedWorkRef && !authenticRefs.length) {
-    return matters.findIndex(m => m.id === directiveId);
+  const eligible = m => isOpenMatter(m) && inConversation(m, conversationId);
+  const predecessor = isWorkRef(newReceipt?.predecessorWorkRef) ? newReceipt.predecessorWorkRef : selectedWorkRef;
+  if (predecessor) {
+    // A hint can disambiguate a shared order only within the best available owner set.
+    const owners = matters.filter(m => eligible(m) && m.workRefs.includes(predecessor));
+    const current = owners.filter(m => m.activeWorkRef === predecessor);
+    const candidates = current.length ? current : owners;
+    for (const id of [newReceipt?.matterId, contextMatterTag?.matterId, directiveId]) {
+      const named = candidates.find(m => m.id === id);
+      if (named) return matters.indexOf(named);
+    }
+    if (candidates.length) return matters.indexOf(candidates[0]);
   }
   if (contextMatterTag?.matterId) {
-    const idx = matters.findIndex(m => m.id === contextMatterTag.matterId);
+    const idx = matters.findIndex(m => m.id === contextMatterTag.matterId && inConversation(m, conversationId)
+      && (isOpenMatter(m) || reworkRequest(m, userText)));
     if (idx !== -1) return idx;
   }
-  if (selectedWorkRef) {
-    const idx = matters.findIndex(m => m.workRefs.includes(selectedWorkRef));
-    if (idx !== -1) return idx;
-  }
-  for (const ref of authenticRefs) {
-    const idx = matters.findIndex(m => m.workRefs.includes(ref));
-    if (idx !== -1) return idx;
+  if (directiveId && directive.op !== 'none' && !contextMatterTag && (newReceipt || (!selectedWorkRef && !authenticRefs.length))) {
+    return matters.findIndex(m => m.id === directiveId && eligible(m));
   }
   return -1;
 }
@@ -2280,7 +2396,8 @@ function projectMatterTurn(store, {
   workRefs = [],
   deliveryEvents = [],
   conversationId = null,
-}, memberId) {
+}, member) {
+  const memberId = member?.id;
   const rawAssistant = turn?.assistant ?? '';
   const { cleanedText, directive: suggested } = parseLastMatterDirective(rawAssistant);
   // A hidden assistant directive has no authority to finish a user's matter.
@@ -2289,12 +2406,12 @@ function projectMatterTurn(store, {
   let directive = requestedEnd ? null : suggested;
 
   const normalizedReceipts = Array.isArray(gatewayReceipts)
-    ? gatewayReceipts.filter(r => r && typeof r.workRef === 'string' && WORK_REF_PATTERN.test(r.workRef))
+    ? gatewayReceipts.filter(r => isWorkRef(r?.workRef) && (r.status === undefined || ['queued', 'replayed', 'resumed'].includes(r.status)))
     : [];
   const normalizedEventRefs = Array.isArray(workRefs)
     ? workRefs
       .map(r => (typeof r === 'string' ? { workRef: r } : r))
-      .filter(r => r && typeof r.workRef === 'string' && WORK_REF_PATTERN.test(r.workRef))
+      .filter(r => isWorkRef(r?.workRef))
     : [];
 
   const authenticRefs = [];
@@ -2305,28 +2422,26 @@ function projectMatterTurn(store, {
   ]) {
     if (!authenticSet.has(ref)) { authenticSet.add(ref); authenticRefs.push(ref); }
   }
-  if (kind === 'background' && authenticRefs.length > 1) {
-    const { state } = readNormalized(store);
-    const owners = new Set(authenticRefs.map(ref => state.matters.find(m => m.workRefs.includes(ref))?.id ?? ref));
-    if (owners.size > 1) {
-      // Never apply one model directive to different matters, even to an unbound work.
-      store.atomic(() => {
-        for (const ref of authenticRefs) {
-          const events = deliveryEvents.filter(ev => ev.workRef === ref);
-          extractAndApplyMatterUpdate(store, {
-            kind, conversationId, turn: { assistant: '' },
-            workRefs: normalizedEventRefs.filter(r => r.workRef === ref),
-            gatewayReceipts: normalizedReceipts.filter(r => r.workRef === ref), deliveryEvents: events,
-          });
-        }
-      });
-      return { assistantText: cleanedText, matterId: null, matterSummary: null };
-    }
+  if (kind === 'background' && !memberId && authenticRefs.length > 1) {
+    // Even identical owner sets can represent historical and current work. Never apply
+    // one mixed summary or an earlier order's verdict to the other order.
+    store.atomic(() => {
+      for (const ref of authenticRefs) {
+        extractAndApplyMatterUpdate(store, {
+          kind, conversationId, turn: { assistant: '' },
+          workRefs: normalizedEventRefs.filter(r => r.workRef === ref),
+          gatewayReceipts: normalizedReceipts.filter(r => r.workRef === ref),
+          deliveryEvents: deliveryEvents.filter(event => event?.workRef === ref),
+        });
+      }
+    });
+    return { assistantText: cleanedText, matterId: null, matterSummary: null };
   }
-  if (kind === 'background' && !memberId && authenticRefs.length === 1) {
+  if (kind === 'background' && !memberId && authenticRefs.length) {
     const { state } = readNormalized(store);
     const ref = authenticRefs[0];
-    const owners = state.matters.filter(m => m.workRefs.includes(ref) && (!conversationId || !m.conversationId || m.conversationId === conversationId));
+    deliveryEvents = deliveryEvents.filter(event => event?.workRef === ref);
+    const owners = state.matters.filter(m => m.workRefs.includes(ref) && inConversation(m, conversationId));
     if (owners.length > 1 || owners.length && deliveryEvents.some(event => Array.isArray(event.verifications))) {
       store.atomic(() => {
         for (const owner of owners) {
@@ -2334,7 +2449,7 @@ function projectMatterTurn(store, {
             kind, conversationId, turn, workRefs, gatewayReceipts: normalizedReceipts.filter(receipt =>
               !receipt.matterId || receipt.matterId === owner.id),
             deliveryEvents: deliveryEvents.map(event => memberEvent(event, owner.id)),
-          }, owner.id);
+          }, owner);
         }
       });
       return { assistantText: cleanedText, matterId: null, matterSummary: null };
@@ -2346,14 +2461,13 @@ function projectMatterTurn(store, {
   }
   if (memberId) {
     // Independently evaluate every submitted member even when the assistant only mentions one.
-    const submitted = deliveryEvents.some(event => event.kind === 'result' && event.materialMode === 'pull');
+    const submitted = deliveryEvents.some(event => event.workRef === member.activeWorkRef
+      && event.kind === 'result' && event.materialMode === 'pull');
     if (submitted) directive = { op: 'update', matterId: memberId,
       status: suggested?.status === 'cancelled' ? 'cancelled' : 'attention', actionType: 'accept' };
     else if (directive?.matterId !== memberId) directive = null;
   }
-  const hintWorkRef = typeof turn?.selectedWorkRef === 'string' && WORK_REF_PATTERN.test(turn.selectedWorkRef)
-    ? turn.selectedWorkRef
-    : null;
+  const hintWorkRef = isWorkRef(turn?.selectedWorkRef) ? turn.selectedWorkRef : null;
 
   const contextTagsArr = Array.isArray(contextTags) ? contextTags : [];
   const contextMatterTags = contextTagsArr.filter(t => t && t.kind === 'matter' && typeof t.matterId === 'string');
@@ -2364,7 +2478,8 @@ function projectMatterTurn(store, {
     contextTagIds: contextMatterTags.map(tag => 'matter:' + tag.matterId), selectedWorkRef: hintWorkRef,
     conversationId, user: userText,
   }, endTarget, suggested.status, true);
-  const hasNewReceipt = normalizedReceipts.some(r => r.operation === 'new');
+  const newReceipt = normalizedReceipts.find(r => r.operation === 'new');
+  const hasNewReceipt = Boolean(newReceipt);
   const hasDirectiveWork = Boolean(directive && directive.op !== 'none' && (directive.title || directive.matterId || directive.status || directive.timelineNote || directive.actionType || (Array.isArray(directive.decisions) && directive.decisions.length)));
 
   // Background notifications without verified gateway workRefs cannot create or mutate any matter.
@@ -2384,29 +2499,61 @@ function projectMatterTurn(store, {
           const { revision, state } = readNormalized(store);
           const projectIds = new Set(state.projects.map(p => p.id));
           const timestamp = nowIso();
-          let idx = memberId ? state.matters.findIndex(m => m.id === memberId) : resolveTargetMatterIndex(state.matters, {
+          const idx = memberId ? state.matters.findIndex(m => m.id === memberId) : resolveTargetMatterIndex(state.matters, {
             kind,
             directive: confirmedEnd ? { matterId: endTarget } : directive,
             contextMatterTag,
             selectedWorkRef: hintWorkRef,
             authenticRefs,
+            newReceipt,
+            conversationId,
+            userText,
           });
 
           let matter = idx !== -1 ? state.matters[idx] : null;
+          if (!matter && kind === 'background') {
+            // Each delivery is now scoped to one unowned ref. Persist its link once so
+            // later notifications need no predecessor metadata to stay in the trash.
+            const ref = authenticRefs[0];
+            const deleted = state.trash.filter(entry => entry.kind === 'matter' && inConversation(entry.matter, conversationId));
+            if (deleted.some(entry => entry.matter.workRefs.includes(ref) || entry.suppressedWorkRefs?.includes(ref))
+              || state.matters.some(m => inConversation(m, conversationId) && m.suppressedWorkRefs?.includes(ref))) return;
+            const predecessors = new Set([...normalizedReceipts, ...deliveryEvents].map(item => item.predecessorWorkRef).filter(isWorkRef));
+            const owner = deleted.find(entry => normalizedReceipts.some(r => r.matterId === entry.matter.id))
+              ?? deleted.find(entry => predecessors.has(entry.matter.activeWorkRef))
+              ?? deleted.find(entry => entry.matter.workRefs.some(previous => predecessors.has(previous))
+                || entry.suppressedWorkRefs?.some(previous => predecessors.has(previous)));
+            if (owner) {
+              // Late successors never displace actual work history or become live bindings.
+              owner.suppressedWorkRefs = normalizeWorkRefs([ref, ...(owner.suppressedWorkRefs ?? [])], LIMITS.maxSuppressedWorkRefs);
+              store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+              return;
+            }
+          }
           const canCreate = Boolean(
             (kind === 'user' && (hasNewReceipt || (directive && directive.op === 'upsert' && directive.title)))
             || (kind === 'background' && authenticRefs.length > 0),
           );
 
+          const requestedProjectId = directive?.projectId === undefined ? contextProjectTag?.projectId : directive.projectId;
+          const initialProjectId = kind === 'user' && projectIds.has(requestedProjectId) ? requestedProjectId : null;
+          const suppliedTitle = typeof directive?.title === 'string' && directive.title.trim() ? directive.title : '';
+          // Compare the complete title before truncating it for display. A shared prefix is not a match.
+          const rawTitle = suppliedTitle || userText;
+          if (!matter && canCreate && initialProjectId && rawTitle && !hintWorkRef && !isWorkRef(newReceipt?.predecessorWorkRef)) {
+            const title = cleanSingleLine(rawTitle, rawTitle.length, '事项标题', { required: false, truncate: true }).toLowerCase();
+            const matches = state.matters.filter(m => m.projectId === initialProjectId && isOpenMatter(m)
+              && inConversation(m, conversationId) && m.title.toLowerCase() === title);
+            if (matches.length === 1 && !matches[0].activeWorkRef) matter = matches[0];
+          }
+          const reuseDispatch = kind === 'user' && hasNewReceipt && Boolean(matter);
+          const matchedTitle = idx === -1 && Boolean(matter);
           if (!matter && canCreate && state.matters.length < LIMITS.maxMatters) {
-            const initialProjectId = kind === 'user' && typeof directive?.projectId === 'string' && projectIds.has(directive.projectId)
-              ? directive.projectId
-              : (kind === 'user' && contextProjectTag && projectIds.has(contextProjectTag.projectId) ? contextProjectTag.projectId : null);
-            const candidateTitle = kind === 'user' && typeof directive?.title === 'string' && directive.title.trim()
-              ? cleanSingleLine(directive.title, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true })
+            const candidateTitle = kind === 'user' && suppliedTitle
+              ? cleanSingleLine(suppliedTitle, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true })
               : (kind === 'background' ? `后台交办事项 ${authenticRefs[0] || ''}`.trim() : deriveTitleFromUser(userText));
             matter = normalizeStoredMatter({
-              id: makeId('m'),
+              id: newMatterId(state),
               projectId: initialProjectId,
               title: candidateTitle || '新事项',
               scope: kind === 'user' && typeof directive?.scope === 'string' ? directive.scope : '',
@@ -2439,7 +2586,6 @@ function projectMatterTurn(store, {
               grantAutonomy(matter, state, revision + 1);
             }
             state.matters.unshift(matter);
-            idx = 0;
           }
 
           if (!matter) {
@@ -2447,15 +2593,47 @@ function projectMatterTurn(store, {
             return;
           }
 
-          // Background deliveries must never reopen or mutate a terminal (done/cancelled) matter.
+          // A mixed collection of references must never transfer work from another owner.
+          if (authenticRefs.some(ref => !matter.workRefs.includes(ref)
+            && state.matters.some(other => other.id !== matter.id && other.workRefs.includes(ref)))) return;
           const prior = structuredClone(matter);
           const answer = normalizedReceipts.find(r => r.operation === 'answer');
-          if ((conversationId && prior.conversationId && conversationId !== prior.conversationId)
-            || (kind === 'background' && (['done', 'cancelled', 'paused'].includes(matter.status)
+          if (!inConversation(prior, conversationId)) return;
+          if (kind === 'user' && !isOpenMatter(prior) && !(contextMatterTag?.matterId === prior.id && reworkRequest(prior, userText))) {
+            // The stop arrives after the close or cancel transaction. Record only the
+            // acknowledged stop for an existing binding, leaving the terminal state intact.
+            const timeline = matter.timeline;
+            for (const receipt of normalizedReceipts) {
+              if (receipt.operation === 'stop' && prior.workRefs.includes(receipt.workRef)) logWorkControl(matter, receipt, timestamp);
+            }
+            if (matter.timeline !== timeline) {
+              matter.updatedAt = timestamp;
+              store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+            }
+            appliedMatter = matter;
+            return;
+          }
+          if ((kind === 'background' && (['done', 'cancelled', 'paused'].includes(matter.status)
               || prior.actionType === 'decide'
               || (prior.activeWorkRef && !authenticSet.has(prior.activeWorkRef))))
+            || (reuseDispatch && prior.workRefs.includes(newReceipt.workRef)
+              && (newReceipt.status === 'replayed' || newReceipt.workRef !== prior.activeWorkRef))
             || (kind === 'user' && answer && (answer.workRef !== prior.activeWorkRef
               || (prior.activeQuestionId && prior.activeQuestionId !== answer.questionId)))) {
+            appliedMatter = matter;
+            return;
+          }
+
+          // A control on a previous order is history only. In particular its directive
+          // must not resolve the successor's question, rename it or alter its evidence.
+          const historicalControls = kind === 'user' && prior.activeWorkRef
+            ? normalizedReceipts.filter(r => ['append', 'stop'].includes(r.operation) && r.workRef !== prior.activeWorkRef)
+            : [];
+          const currentReceipts = normalizedReceipts.filter(r => !historicalControls.includes(r));
+          for (const receipt of historicalControls) logWorkControl(matter, receipt, timestamp);
+          if (historicalControls.length && !currentReceipts.length) {
+            matter.updatedAt = timestamp;
+            store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
             appliedMatter = matter;
             return;
           }
@@ -2497,20 +2675,26 @@ function projectMatterTurn(store, {
           }
           // Union verified workRefs from this turn only (never accept unverified directive or forged selectedWorkRef).
           if (authenticRefs.length) {
-            const merged = normalizeWorkRefs([...authenticRefs, ...matter.workRefs]);
-            matter.workRefs = merged;
-            if (kind === 'user' || !matter.activeWorkRef) matter.activeWorkRef = authenticRefs[0];
+            const refs = historicalControls.length ? currentReceipts.map(r => r.workRef) : authenticRefs;
+            matter.workRefs = normalizeWorkRefs([...refs, ...matter.workRefs]);
+            if (kind === 'user' || !matter.activeWorkRef) matter.activeWorkRef = newReceipt?.workRef ?? refs[0];
           }
           if (conversationId && !matter.conversationId) matter.conversationId = conversationId;
 
-          trackVerification(matter, deliveryEvents, normalizedReceipts);
+          // Retire the old wait before considering a new question or blocker raised in this turn.
+          if (reuseDispatch) {
+            const summary = prior.workRefs.length ? `已续办后台工单（${newReceipt.workRef}），团队继续推进` : `已交办后台团队推进（${newReceipt.workRef}）`;
+            activateMatter(matter, summary);
+            pushTimeline(matter, summary, { at: timestamp, workRef: newReceipt.workRef });
+          }
+          trackVerification(matter, deliveryEvents, currentReceipts);
           const requireVerdict = matter.verificationWorkRefs?.includes(matter.activeWorkRef);
           let guardedSubmission = false;
           // Apply structured directive when present and within role guardrails.
           if (hasDirectiveWork && (!directive.matterId || directive.matterId === matter.id || kind === 'background'
             || (!authenticRefs.length && !contextMatterTag))) {
             if (kind === 'user' && !prior.autonomyGrant && !answer && !normalizedReceipts.some(r => r.requirementsRevision || r.requirementScopes)) {
-              if (typeof directive.title === 'string' && directive.title.trim()) {
+              if (!reuseDispatch && !matchedTitle && typeof directive.title === 'string' && directive.title.trim()) {
                 const t = cleanSingleLine(directive.title, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true });
                 if (t) matter.title = t;
               }
@@ -2528,12 +2712,18 @@ function projectMatterTurn(store, {
                 matter.targetMilestone = directive.targetMilestone;
               }
             }
-            if (typeof directive.shortSub === 'string' && directive.shortSub.trim()) {
+            if (!reuseDispatch && typeof directive.shortSub === 'string' && directive.shortSub.trim()) {
               matter.shortSub = cleanSingleLine(directive.shortSub, LIMITS.maxShortSubChars, '摘要', { required: false, truncate: true });
             }
 
             let nextStatus = MATTER_STATUSES.includes(directive.status) ? directive.status : matter.status;
             let nextAction = ACTION_TYPES.includes(directive.actionType) ? directive.actionType : null;
+            if (reuseDispatch) {
+              // A copied status alone cannot reinstate the preceding order's wait.
+              const newQuestion = nextStatus === 'attention' && typeof directive.needAction === 'string' && directive.needAction.trim();
+              const newBlocker = nextStatus === 'blocked' && typeof directive.timelineNote === 'string' && directive.timelineNote.trim();
+              if (!newQuestion && !newBlocker) nextStatus = 'active';
+            }
             if (kind === 'background') {
               if (['done', 'cancelled'].includes(nextStatus)) {
                 // A terminal status only requests evaluation. It never supplies a verdict.
@@ -2648,7 +2838,8 @@ function projectMatterTurn(store, {
               pushTimeline(matter, matter.shortSub, { at: timestamp, workRef: matter.activeWorkRef || undefined });
             }
             const trimmedUser = (userText || '').trim();
-            for (const receipt of normalizedReceipts) {
+            const resuming = ['attention', 'blocked'].includes(matter.status) || ['attention', 'blocked'].includes(prior.status);
+            for (const receipt of currentReceipts) {
               if (receipt.operation === 'answer') {
                 if (prior.status === 'attention' && trimmedUser && prior.activeQuestionId
                   && prior.activeQuestionId === receipt.questionId && prior.activeWorkRef === receipt.workRef) {
@@ -2664,25 +2855,15 @@ function projectMatterTurn(store, {
                   }, { at: timestamp, workRef: receipt.workRef });
                 }
                 matter.activeQuestionId = null;
-                if (matter.status === 'attention') {
-                  matter.status = 'active';
-                  matter.actionType = null;
-                  matter.needAction = '';
-                  matter.options = [];
-                }
                 matter.shortSub = `已回复后台问题（${receipt.workRef}），团队继续推进`;
+                if (resuming) activateMatter(matter, matter.shortSub);
                 pushTimeline(matter, `已在主对话回复并继续推进（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
-              } else if (receipt.operation === 'append') {
-                if (matter.status === 'attention') {
-                  matter.status = 'active';
-                  matter.actionType = null;
-                  matter.needAction = '';
-                  matter.options = [];
+              } else if (receipt.operation === 'append' || receipt.operation === 'stop') {
+                if (receipt.operation === 'append' && resuming && receipt.workRef === matter.activeWorkRef) {
+                  activateMatter(matter, `已向后台工单追加说明（${receipt.workRef}），团队继续推进`);
                 }
-                pushTimeline(matter, `已向后台工单追加说明（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
-              } else if (receipt.operation === 'stop') {
-                pushTimeline(matter, `已发起停止工单请求（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
-              } else if (receipt.operation === 'new' && !hasDirectiveWork) {
+                logWorkControl(matter, receipt, timestamp);
+              } else if (receipt.operation === 'new' && !reuseDispatch && !hasDirectiveWork) {
                 pushTimeline(matter, `已交办后台团队推进（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
               }
             }
@@ -2819,21 +3000,21 @@ function projectMatterTurn(store, {
           }
 
           matter.updatedAt = timestamp;
-          if (kind === 'user' && contextMatterTags.length > 1) {
-            for (const tag of contextMatterTags) {
+          const batch = newReceipt?.requirementScopes ?? contextMatterTags;
+          if (kind === 'user' && newReceipt && Array.isArray(batch) && batch.length > 1 && batch.some(t => t.matterId === matter.id)) {
+            const predecessor = isWorkRef(newReceipt.predecessorWorkRef) ? newReceipt.predecessorWorkRef : hintWorkRef;
+            for (const tag of batch) {
               if (tag.matterId === matter.id) continue;
               const peer = state.matters.find(m => m.id === tag.matterId);
-              if (!peer || (peer.conversationId && peer.conversationId !== conversationId)) continue;
-              if (authenticRefs.length) {
-                peer.workRefs = normalizeWorkRefs([...authenticRefs, ...peer.workRefs]);
-                peer.activeWorkRef = authenticRefs[0];
-              }
+              if (!peer || !isOpenMatter(peer) || (peer.conversationId && peer.conversationId !== conversationId)) continue;
+              if (batch === contextMatterTags && predecessor && peer.activeWorkRef && peer.activeWorkRef !== predecessor) continue;
+              peer.workRefs = normalizeWorkRefs([newReceipt.workRef, ...peer.workRefs]);
+              peer.activeWorkRef = newReceipt.workRef;
+              activateMatter(peer, `已随批量下发交办后台团队推进（${newReceipt.workRef}）`);
               if (conversationId && !peer.conversationId) peer.conversationId = conversationId;
               trackVerification(peer, [], normalizedReceipts);
               recheckSubmission(peer, state.projects);
-              if (normalizedReceipts.some(r => r.operation === 'new') && authenticRefs.length) {
-                pushTimeline(peer, `已随批量下发交办后台团队推进（${authenticRefs.join('、')}）`, { at: timestamp, workRef: authenticRefs[0] });
-              }
+              pushTimeline(peer, peer.shortSub, { at: timestamp, workRef: newReceipt.workRef });
               peer.updatedAt = timestamp;
             }
           }
@@ -3312,7 +3493,8 @@ async function runSingleProjectWriteOp(store, opObj, options) {
   if (typeof op !== 'string' || !WRITE_OP_SET.has(op)) throw new UserError('不支持的项目管理操作类型', 400);
 
   const revision = store.setting(PROJECTS_MATTERS_SETTING_ID).revision;
-  const toolOptions = { ...options, deletedBy: 'jarvis' };
+  const committed = {};
+  const toolOptions = { ...options, deletedBy: 'jarvis', [toolWriteResult]: committed };
   if (options.userTurn) {
     const target = op === 'assign_matter' ? (opObj.targetStatus ?? opObj.status) : opObj.status;
     const terminal = op === 'mark_done' || op === 'close_early' ? 'done' : op === 'cancel_matter' ? 'cancelled'
@@ -3331,8 +3513,7 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
     if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
     const view = await mutateProject(store, { revision, action: 'create', id, ...fields }, toolOptions);
-    const created = view.projects.find(p => p.id === id);
-    return { view, receipt: { op, id, name: created?.name, mode: created?.mode } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'update_project') {
@@ -3340,8 +3521,7 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
     if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
     const view = await mutateProject(store, { revision, action: 'update', id, ...fields }, toolOptions);
-    const updated = view.projects.find(p => p.id === id);
-    return { view, receipt: { op, id, name: updated?.name, mode: updated?.mode } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'add_project_log') {
@@ -3353,29 +3533,28 @@ async function runSingleProjectWriteOp(store, opObj, options) {
   if (op === 'delete_project') {
     const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
     const view = await mutateProject(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
-    const createdTrash = view.trash[0];
+    const createdTrash = committed.deleted;
     return {
       view,
       receipt: {
         op,
         kind: 'project',
         id,
-        name: createdTrash?.project?.name,
+        name: createdTrash.project.name,
         deleted: true,
-        trashId: createdTrash?.id,
-        restorable: true,
-        detachedMattersCount: createdTrash?.detachedMatters?.length ?? 0,
+        trashId: createdTrash.id,
+        restorable: view.trash.some(entry => entry.id === createdTrash.id),
+        detachedMattersCount: createdTrash.detachedMatters.length,
       },
     };
   }
 
   if (op === 'create_matter') {
-    const id = opObj.id !== undefined ? opObj.id : (opObj.matterId !== undefined ? opObj.matterId : makeId('m'));
+    const id = opObj.id !== undefined ? opObj.id : (opObj.matterId !== undefined ? opObj.matterId : newMatterId(readNormalized(store).state));
     const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
     if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
     const view = await mutateMatter(store, { revision, action: 'create', id, ...fields }, toolOptions);
-    const created = view.matters.find(m => m.id === id);
-    return { view, receipt: { op, id, projectId: created?.projectId ?? null, title: created?.title, status: created?.status } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'update_matter') {
@@ -3386,11 +3565,11 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
     if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
     const view = await mutateMatter(store, { revision, action: 'update', id, ...fields }, toolOptions);
-    const updated = view.matters.find(m => m.id === id);
-    if (fields.involvement === 'auto' && prevInvolvement !== 'auto' && updated && !['done', 'cancelled'].includes(updated.status)) {
-      await options.onInvolvementChange?.(updated, view.revision);
+    if (fields.involvement === 'auto' && prevInvolvement !== 'auto') {
+      const updated = view.matters.find(m => m.id === id);
+      if (updated && isOpenMatter(updated)) await options.onInvolvementChange?.(updated, view.revision);
     }
-    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, title: updated?.title, status: updated?.status } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'assign_matter') {
@@ -3403,8 +3582,7 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     if (opObj.targetStatus !== undefined) payload.targetStatus = opObj.targetStatus;
     else if (opObj.status !== undefined) payload.targetStatus = opObj.status;
     const view = await mutateMatter(store, payload, toolOptions);
-    const updated = view.matters.find(m => m.id === id);
-    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, status: updated?.status } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'add_matter_log') {
@@ -3419,50 +3597,31 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     const payload = { revision, action: mappedAction, id };
     if (mappedAction === 'pause' && opObj.reason !== undefined) payload.reason = opObj.reason;
     const view = await mutateMatter(store, payload, toolOptions);
-    const updated = view.matters.find(m => m.id === id);
-    return { view, receipt: { op, id, status: updated?.status } };
+    return { view, receipt: { op, ...committed.item } };
   }
 
   if (op === 'delete_matter') {
     const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
     const view = await mutateMatter(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
-    const createdTrash = view.trash[0];
+    const createdTrash = committed.deleted;
     return {
       view,
       receipt: {
         op,
         kind: 'matter',
         id,
-        title: createdTrash?.matter?.title,
+        title: createdTrash.matter.title,
         deleted: true,
-        trashId: createdTrash?.id,
-        restorable: true,
+        trashId: createdTrash.id,
+        restorable: view.trash.some(entry => entry.id === createdTrash.id),
       },
     };
   }
 
   if (op === 'restore_trash') {
     const trashId = opObj.trashId !== undefined ? opObj.trashId : opObj.id;
-    const preEntry = typeof trashId === 'string'
-      ? readNormalized(store).state.trash.find(e => e.id === trashId) || null
-      : null;
     const view = await mutateTrash(store, { revision, action: 'restore', trashId }, toolOptions);
-    const restoredItem = preEntry?.kind === 'project'
-      ? view.projects.at(-1)
-      : preEntry?.kind === 'matter'
-        ? view.matters[0]
-        : null;
-    return {
-      view,
-      receipt: {
-        op,
-        trashId,
-        restored: true,
-        kind: preEntry?.kind || null,
-        id: restoredItem?.id || null,
-        ...(preEntry?.kind === 'project' ? { name: restoredItem?.name } : { title: restoredItem?.title }),
-      },
-    };
+    return { view, receipt: { op, trashId, restored: true, ...committed.restored } };
   }
 
   // op === 'purge_trash'

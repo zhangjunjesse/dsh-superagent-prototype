@@ -155,7 +155,7 @@ export interface Delivery {
   failureAttempts?: number; nextAttemptAt?: number; lastFailure?: string
   attemptHistory?: { attempt: number; deliveryId: string; recoveryId?: string; recoveryAttempt?: number; state: 'retired'; at: string }[]
 }
-export type SubmitResult = { status: 'queued' | 'replayed'; commandId: string; workRef: string; receivedAt: string }
+export type SubmitResult = { status: 'queued' | 'replayed'; commandId: string; workRef: string; receivedAt: string; predecessorWorkRef?: string }
   | { status: 'needs_clarification' | 'conflict' | 'unavailable' | 'denied' | 'unsupported'; reason: string }
 export interface BackendReceipt { state: 'missing' | 'pending' | 'terminal'; consumption?: ConsumptionReceipt }
 /** Only the source adapter knows SourceContext; application services never open the core Store. */

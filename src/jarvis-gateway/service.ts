@@ -5,6 +5,11 @@ import { AutonomySchema, boundedText, repeatsFeedback, commandFingerprint, comma
 import type { GatewayLedger } from './ledger.ts'
 import { currentDraftGrant, draftInstruction, draftRequirement } from './draft-grant.ts'
 
+function submitReceipt(status: 'queued' | 'replayed', command: Command) {
+  const { id: commandId, workRef, receivedAt, predecessorWorkRef } = command
+  return { status, commandId, workRef, receivedAt, ...(predecessorWorkRef ? { predecessorWorkRef } : {}) }
+}
+
 /** Connects one trusted local principal to their Gateway work; model input never supplies identity. */
 export class GatewayService {
   constructor(readonly ledger: GatewayLedger, readonly backend: SuperagentBackend, readonly identity: Identity,
@@ -56,7 +61,7 @@ export class GatewayService {
     const saved = this.ledger.resolveAutonomy(commandId(this.identity, origin))
     if (!saved || saved.origin.conversationId !== origin.conversationId || saved.origin.autonomy?.grantId !== grant.grantId
       || saved.origin.autonomy.ordinal !== grant.ordinal) return { status: 'denied' }
-    return { status: 'replayed', commandId: saved.id, workRef: saved.workRef, receivedAt: saved.receivedAt }
+    return submitReceipt('replayed', saved)
   }
   /** Internal host entry, separate from the user-turn submission surface. */
   submitAutonomous(raw: unknown, origin: UserTurn): SubmitResult {
@@ -123,7 +128,7 @@ export class GatewayService {
       draftInstruction: origin.autonomy ? undefined : old ? old.command.draftInstruction : draftInstruction(origin, input.request.quote, target) }
     const hash = commandFingerprint(evidence)
     if (old) return old.command.hash === hash
-      ? { status: 'replayed', commandId: id, workRef: old.command.workRef, receivedAt: old.command.receivedAt }
+      ? submitReceipt('replayed', old.command)
       : { status: 'conflict', reason: '这条用户消息已登记另一项操作，不能在重试中改目标或操作。' }
     if (!this.backend.available()) return { status: 'unavailable', reason: '任务执行入口尚未就绪，未提交。' }
     if (target) {
@@ -144,7 +149,7 @@ export class GatewayService {
       origin: structuredClone(origin), summary: input.request.summary, receivedAt: new Date(this.clock()).toISOString() }
     const result = this.ledger.enqueue(command)
     return result === 'conflict' ? { status: 'conflict', reason: '任务关联在提交时已改变。' }
-      : { status: result, commandId: id, workRef, receivedAt: command.receivedAt }
+      : submitReceipt(result, command)
   }
   query(raw: unknown) {
     const input = QuerySchema.parse(raw)

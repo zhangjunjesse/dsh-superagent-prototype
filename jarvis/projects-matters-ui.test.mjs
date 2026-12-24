@@ -8,7 +8,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { createApp } from './server.mjs';
-import { mutateProject, mutateMatter } from './projects-matters.mjs';
+import { Store } from './store.mjs';
+import { mutateProject, mutateMatter, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
 
 const root = new URL('./public/', import.meta.url);
 
@@ -515,4 +516,607 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
   await until(() => !ui.d.querySelector('#thread .matter-anchor-bar[data-open-matter-id="m-beta-1"]'), 'ghost anchor removed');
   assert.deepEqual(ui.errors, []);
   assert.ok(m1);
+});
+
+async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = {}) {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const { revision } = store.save('projects-matters', 0, { projects: [], matters, trash: [] });
+  if (initiallyTrashed) await mutateMatter(store, { revision, action: 'delete', id: initiallyTrashed }, options);
+  const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
+    url: 'http://example.invalid/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => w.close());
+  const d = w.document;
+  const byId = id => d.getElementById(id);
+  const writes = [], notices = [];
+  w.jarvis = {
+    state: { projectsMatters: true },
+    api: async (path, method, body) => {
+      if (method === 'GET' && path === '/api/projects-matters') return readProjectsMattersView(store, options);
+      writes.push({ path, method, ...body });
+      return mutateMatter(store, structuredClone(body), options);
+    },
+    submitFromMatter: async payload => {
+      notices.push(payload);
+      return { submitted: true, admitted: Promise.resolve({ ok: true }) };
+    },
+  };
+  const css = d.createElement('style');
+  css.textContent = readFileSync(new URL('projects-matters.css', root), 'utf8');
+  d.head.append(css);
+  byId('context-sidebar').hidden = false;
+  w.eval(readFileSync(new URL('layout.js', root), 'utf8'));
+  w.eval(readFileSync(new URL('projects-matters.js', root), 'utf8'));
+  const pm = w.jarvisProjectsMatters;
+  await until(() => pm.getState().loaded, 'matter lifecycle page ready');
+  const row = id => d.querySelector(`.pm-matter-row[data-matter-id="${id}"]`);
+  const menuItem = label => [...d.querySelectorAll('.pm-menu-item')].find(btn => btn.textContent === label);
+  const footerButton = label => [...d.querySelectorAll('.pm-status-hero .pm-action-footer button')].find(btn => btn.textContent === label);
+  return { w, d, pm, store, byId, row, menuItem, footerButton, writes, notices };
+}
+
+test('Matter lifecycle: blocked, paused, planned and ended sheets only offer valid transitions', async t => {
+  const statuses = ['blocked', 'paused', 'attention', 'active', 'plan', 'idea', 'done', 'cancelled'];
+  const { d, pm, byId, row, menuItem, footerButton, writes } = await openLifecyclePage(t,
+    statuses.map(status => ({ id: status, title: status, status })));
+  for (const status of statuses) {
+    pm.openMatter(status);
+    const pausable = ['blocked', 'attention', 'active', 'plan'].includes(status);
+    const ended = ['done', 'cancelled'].includes(status);
+    assert.equal(byId('pm-sheet-pause-btn')?.textContent, pausable ? '搁置' : undefined, status);
+    assert.equal(byId('pm-sheet-resume-btn')?.textContent, status === 'paused' ? '恢复推进' : undefined, status);
+    assert.equal(byId('pm-sheet-reopen-btn')?.textContent, ended ? '重新打开' : undefined, status);
+    if (status === 'blocked' || status === 'paused' || ended) {
+      assert.ok(footerButton('在对话中聊'), status);
+      assert.equal(Boolean(footerButton('取消事项')), !ended, status);
+      if (!ended) {
+        footerButton('取消事项').click();
+        assert.ok(byId('pm-confirm-cancel-btn'));
+      }
+      footerButton('移入回收站').click();
+      assert.ok(byId('pm-confirm-delete-btn'));
+      d.querySelector('.pm-inline-btns .pm-btn-ghost').click();
+      assert.equal(d.querySelector('.pm-inline-strip'), null);
+    }
+    byId('pm-sheet-more-btn').click();
+    assert.equal(Boolean(menuItem('搁置…')), pausable, status);
+    assert.equal(Boolean(menuItem('提前结项…')), !ended, status);
+    assert.equal(Boolean(menuItem('取消事项…')), !ended, status);
+    assert.equal(Boolean(menuItem('重新打开')), ended, status);
+    assert.ok(menuItem('移入回收站…').classList.contains('danger'), status);
+    pm.closeSheet();
+  }
+  assert.deepEqual(writes, [], 'opening and dismissing confirmations must not save');
+  row('blocked').click();
+  byId('pm-sheet-pause-btn').click();
+  byId('pm-confirm-pause-btn').click();
+  await until(() => pm.getMatter('blocked').status === 'paused' && !pm.isSaving(), 'blocked matter paused');
+  assert.equal(byId('pm-confirm-pause-btn'), null);
+  byId('pm-sheet-resume-btn').click();
+  await until(() => pm.getMatter('blocked').status === 'active', 'paused matter resumed');
+  assert.deepEqual(writes.map(write => write.action), ['pause', 'resume']);
+});
+
+test('Matter lifecycle: sidebar trash requires confirmation, removes only that card and allows restoration', async t => {
+  const { w, d, pm, byId, row, menuItem, writes, notices, store } = await openLifecyclePage(t, [
+    { id: 'duplicate', title: '重复卡点', status: 'blocked' },
+    { id: 'keep', title: '继续推进', status: 'active' },
+  ]);
+  const more = row('duplicate').querySelector('.pm-row-more-btn');
+  assert.ok(Number(w.getComputedStyle(more).opacity) > 0, 'menu is discoverable before hover');
+  assert.equal(more.getAttribute('aria-label'), '更多操作：重复卡点');
+  assert.equal(w.getComputedStyle(more).width, '26px');
+  assert.equal(w.getComputedStyle(more).height, '26px');
+  d.querySelector('.pm-side-scroll').scrollTop = 240;
+  more.click();
+  assert.equal(d.querySelector('.pm-side-scroll').scrollTop, 240, 'opening the menu retains the list position');
+  assert.equal(d.activeElement, d.querySelector('.pm-menu-item'));
+  assert.ok(Number(w.getComputedStyle(row('duplicate')).zIndex) > 0, 'open row is above its siblings');
+  assert.ok(menuItem('搁置…'));
+  assert.ok(menuItem('提前结项…'));
+  assert.ok(menuItem('取消事项…'));
+  assert.ok(menuItem('移入回收站…').classList.contains('danger'));
+  menuItem('移入回收站…').click();
+  assert.ok(pm.isSheetOpen());
+  assert.equal(d.activeElement, d.querySelector('.pm-inline-btns .pm-btn-ghost'));
+  await pm.refresh({ force: true });
+  assert.equal(d.activeElement, byId('pm-inline-close-btn'), 'a refresh retains focus on the safe action');
+  assert.match(d.querySelector('.pm-inline-label').textContent, /项目管理.*回收站.*还原/);
+  assert.equal(byId('pm-confirm-delete-btn').textContent, '移入回收站');
+  assert.deepEqual(writes, []);
+  byId('pm-confirm-delete-btn').click();
+  await until(() => !pm.isSaving(), 'delete saved');
+  assert.deepEqual(writes, [{ path: '/api/projects-matters/matters', method: 'PUT', revision: 1, action: 'delete', id: 'duplicate' }]);
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(byId('pm-sheet-overlay').hidden, true);
+  assert.equal(d.querySelector('.pm-matter-sheet'), null);
+  assert.equal(row('duplicate'), null);
+  assert.ok(row('keep'));
+  assert.deepEqual(notices, []);
+  const { revision, trash } = pm.getState();
+  assert.equal(trash[0].matter.id, 'duplicate');
+  await mutateTrash(store, { revision, action: 'restore', trashId: trash[0].id });
+  await pm.refresh();
+  assert.ok(row('duplicate').classList.contains('status-blocked'));
+});
+
+const liveOrders = { inspectWork: workRef => ({ workRef, status: 'running', canSubmit: true }) };
+
+function workMatter(id, ref, status = 'blocked') {
+  return { id, title: `事项-${id}`, status, activeWorkRef: ref, workRefs: [ref] };
+}
+
+// Hold only the PUT reply. SQLite has already committed when the newer GET starts.
+function holdCommittedReply(w) {
+  const api = w.jarvis.api;
+  const committed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  w.jarvis.api = async (...args) => {
+    const snapshot = await api(...args);
+    if (args[1] !== 'PUT') return snapshot;
+    committed.resolve(snapshot);
+    await release.promise;
+    return snapshot;
+  };
+  return { committed: committed.promise, release: release.resolve };
+}
+
+for (const [label, action, confirmId, success] of [
+  ['提前结项…', 'close_early', 'pm-confirm-close-early-btn', '已提前结项'],
+  ['取消事项…', 'cancel', 'pm-confirm-cancel-btn', '已取消该事项'],
+  ['移入回收站…', 'delete', 'pm-confirm-delete-btn', '已移入回收站（可在项目管理回收站还原）'],
+]) {
+  test(`Matter lifecycle: ${action} only notifies the live, submittable work order`, async t => {
+    const ids = ['historical', 'terminal', 'live'];
+    const { w, d, pm, byId, row, menuItem, notices, writes } = await openLifecyclePage(t, ids.map(id => ({
+      id, title: `事项-${id}`, status: 'blocked', workRefs: [`JW-old-${id}`, `JW-${id}`], activeWorkRef: `JW-${id}`,
+    })), { inspectWork: ref => ({ canSubmit: ref !== 'JW-historical' }) });
+    w.jarvis.isWorkTerminal = ref => ref === 'JW-terminal';
+    for (const id of ids) {
+      const live = id === 'live';
+      assert.equal(pm.getMatter(id).activeWorkCanSubmit, id !== 'historical');
+      row(id).click();
+      byId('pm-sheet-more-btn').click();
+      menuItem(label).click();
+      const copy = d.querySelector('.pm-inline-label').textContent;
+      assert.doesNotMatch(copy, /2 张关联工单推进中/);
+      if (live) assert.match(copy, /通知团队.*停止.*工单/);
+      else assert.doesNotMatch(copy, /停止|通知团队|推进中/);
+      byId(confirmId).click();
+      await until(() => !pm.isSaving() && !pm.getState().loading && !byId(confirmId), `${action} saved for ${id}`);
+      assert.equal(writes.at(-1).action, action);
+      assert.equal(writes.at(-1).id, id);
+      if (action === 'delete') assert.equal(row(id), null);
+      else assert.equal(pm.getMatter(id).status, action === 'cancel' ? 'cancelled' : 'done');
+      if (!live) {
+        assert.equal(pm.getMatter('live').activeWorkCanSubmit, true, 'other live work remains submittable after a local-only action');
+        assert.deepEqual(notices, []);
+        assert.equal(byId('pm-toast').textContent, success);
+      }
+    }
+    assert.equal(notices.length, 1);
+    assert.equal(notices[0].workRef, 'JW-live');
+    assert.match(notices[0].text, /停止.*JW-live/);
+    assert.doesNotMatch(notices[0].text, /JW-old/);
+    assert.equal(notices[0].matterId, action === 'delete' ? undefined : 'live', 'a trashed matter no longer resolves as a chat tag');
+  });
+
+  test(`Matter lifecycle: ${action} protects shared orders across all projects, including historical links`, async t => {
+    const { d, row, byId, menuItem, pm, notices } = await openLifecyclePage(t, [
+      workMatter('first', 'JW-batch'), workMatter('second', 'JW-batch', 'paused'),
+      workMatter('third', 'JW-history'),
+      { ...workMatter('plan', 'JW-other', 'plan'), workRefs: ['JW-other', 'JW-history'] },
+      workMatter('last', 'JW-last'), workMatter('ended', 'JW-last', 'done'), workMatter('cancelled', 'JW-last', 'cancelled'),
+    ], liveOrders);
+    for (const id of ['first', 'third', 'last']) {
+      row(id).querySelector('.pm-row-more-btn').click();
+      menuItem(label).click();
+      const copy = d.querySelector('.pm-inline-label').textContent;
+      if (id === 'last') {
+        assert.match(copy, /通知团队.*停止.*工单/);
+      } else {
+        assert.match(copy, /其他.*事项.*共享工单.*不会停止/);
+        assert.doesNotMatch(byId(confirmId).textContent, /停止/);
+      }
+      byId(confirmId).click();
+      await until(() => !pm.isSaving() && !pm.getState().loading, `${action} for ${id}`);
+      if (id !== 'last') {
+        assert.equal(pm.getMatter('last').activeWorkCanSubmit, true, 'a shared order must not obscure another live order');
+        assert.deepEqual(notices, []);
+        assert.match(byId('pm-toast').textContent, /未.*停止.*共享工单/);
+      }
+    }
+    assert.deepEqual(notices.map(item => item.workRef), ['JW-last']);
+  });
+
+  test(`Matter lifecycle: a newer GET after committed ${action} preserves the stop request and the latest state`, async t => {
+    const { w, pm, byId, row, menuItem, store, notices, writes } = await openLifecyclePage(t, [
+      workMatter('target', 'JW-running'), workMatter('other', 'JW-unrelated'),
+    ], liveOrders);
+    const pending = holdCommittedReply(w);
+    row('target').querySelector('.pm-row-more-btn').click();
+    menuItem(label).click();
+    byId(confirmId).click();
+    const saved = await pending.committed;
+    await mutateMatter(store, { revision: saved.revision, action: 'update', id: 'other', title: '其他窗口已更新' });
+    await pm.refresh({ force: true });
+    assert.deepEqual(notices, [], 'the GET alone must never send a stop request');
+    pending.release();
+    await until(() => !pm.isSaving(), 'delayed PUT response handled');
+    assert.equal(pm.getState().revision, saved.revision + 1);
+    assert.equal(pm.getMatter('other').title, '其他窗口已更新');
+    assert.equal(writes.length, 1);
+    assert.deepEqual(notices.map(item => item.workRef), ['JW-running']);
+    assert.equal(byId(confirmId), null);
+    if (action === 'delete') {
+      assert.equal(pm.isSheetOpen(), false);
+      assert.equal(row('target'), null);
+    }
+  });
+
+  test(`Matter lifecycle: ${action} detects a batch peer restored while the PUT reply is in flight`, async t => {
+    const { w, pm, row, byId, menuItem, store, notices } = await openLifecyclePage(t, [
+      workMatter('target', 'JW-batch'), workMatter('peer', 'JW-batch', 'active'),
+    ], { ...liveOrders, initiallyTrashed: 'peer' });
+    const [peer] = pm.getState().trash;
+    assert.equal(peer.matter.id, 'peer');
+    const pending = holdCommittedReply(w);
+    row('target').click();
+    byId('pm-sheet-more-btn').click();
+    menuItem(label).click();
+    byId(confirmId).click();
+    const saved = await pending.committed;
+    const restored = await mutateTrash(store, { revision: saved.revision, action: 'restore', trashId: peer.id }, liveOrders);
+    assert.equal(pm.getMatter('peer'), null, 'the other window has not notified this page');
+    pending.release();
+    await until(() => !pm.isSaving() && !pm.getState().loading, 'post-commit check finished');
+    assert.equal(pm.getState().revision, restored.revision);
+    assert.ok(row('peer'));
+    assert.deepEqual(notices, []);
+    assert.match(byId('pm-toast').textContent, /未.*停止.*共享工单/);
+  });
+
+  test(`Matter lifecycle: ${action} rechecks the server projection when work stops after commit`, async t => {
+    let running = true;
+    const { w, pm, byId, row, menuItem, notices } = await openLifecyclePage(t, [workMatter('target', 'JW-stopped')], {
+      inspectWork: workRef => ({ workRef, status: running ? 'running' : 'stopped', canSubmit: running }),
+    });
+    assert.equal(pm.getMatter('target').activeWorkCanSubmit, true);
+    const pending = holdCommittedReply(w);
+    const target = snapshot => action === 'delete' ? snapshot.trash[0].matter : snapshot.matters[0];
+    row('target').click();
+    byId('pm-sheet-more-btn').click();
+    menuItem(label).click();
+    byId(confirmId).click();
+    const saved = await pending.committed;
+    running = false;
+    pending.release();
+    await until(() => !pm.isSaving() && !pm.getState().loading, 'liveness projection refreshed');
+    assert.equal(target(saved).activeWorkCanSubmit, true, 'the real PUT response still showed live work');
+    assert.equal(target(pm.getState()).activeWorkCanSubmit, false, 'the fresh GET must see stopped work');
+    assert.deepEqual(notices, []);
+    assert.equal(byId('pm-toast').textContent, success);
+  });
+
+  test(`Matter lifecycle: failed verification after ${action} keeps the change and warns without sending a stop`, async t => {
+    const { w, pm, row, byId, menuItem, writes, notices } = await openLifecyclePage(t, [
+      workMatter('target', 'JW-unverified'),
+    ], liveOrders);
+    const api = w.jarvis.api;
+    w.jarvis.api = async (...args) => {
+      if (args[1] === 'GET') throw new Error('verification unavailable');
+      return api(...args);
+    };
+    row('target').querySelector('.pm-row-more-btn').click();
+    menuItem(label).click();
+    byId(confirmId).click();
+    await until(() => !pm.isSaving() && !pm.getState().loading, 'verification failure handled');
+    assert.equal(pm.getState().error, 'verification unavailable');
+    if (action === 'delete') {
+      assert.equal(row('target'), null);
+      assert.equal(pm.isSheetOpen(), false);
+      assert.equal(pm.getState().trash[0].matter.id, 'target');
+    } else {
+      assert.equal(pm.getMatter('target').status, action === 'cancel' ? 'cancelled' : 'done');
+    }
+    assert.deepEqual(writes.map(item => item.action), [action]);
+    assert.deepEqual(notices, []);
+    const toast = byId('pm-toast');
+    assert.ok(toast.classList.contains('warning'));
+    assert.match(toast.textContent, /^无法核实.*工单.*未自动通知停止工单.*对话.*确认/);
+    assert.ok(toast.textContent.includes(success.split('（')[0]));
+  });
+}
+
+test('Matter lifecycle: purging the trash entry before verification prevents a stop request', async t => {
+  const { w, pm, row, byId, footerButton, store, notices } = await openLifecyclePage(t, [
+    workMatter('target', 'JW-purged'),
+  ], liveOrders);
+  const pending = holdCommittedReply(w);
+  row('target').click();
+  footerButton('移入回收站').click();
+  byId('pm-confirm-delete-btn').click();
+  const saved = await pending.committed;
+  await mutateTrash(store, { revision: saved.revision, action: 'purge', trashId: saved.trash[0].id }, liveOrders);
+  pending.release();
+  await until(() => !pm.isSaving() && !pm.getState().loading, 'fresh GET observed the purge');
+  assert.equal(pm.getState().revision, saved.revision + 1);
+  assert.equal(pm.getState().trash.length, 0);
+  assert.equal(pm.getMatter('target'), null);
+  assert.deepEqual(notices, []);
+});
+
+test('Matter lifecycle: failed delete keeps the card and sheet, with no stop request before a successful retry', async t => {
+  const { w, pm, byId, row, footerButton, store, notices } = await openLifecyclePage(t, [
+    { id: 'stuck', title: '卡点', status: 'paused', workRefs: ['JW-stuck'], activeWorkRef: 'JW-stuck' },
+  ], liveOrders);
+  w.jarvis.submitFromMatter = async payload => { notices.push(payload); return { submitted: false }; };
+  pm.openMatter('stuck');
+  footerButton('移入回收站').click();
+  await mutateMatter(store, { revision: 1, action: 'create', title: '其他窗口的事项' });
+  byId('pm-confirm-delete-btn').click();
+  await until(() => byId('pm-toast').textContent.includes('已同步最新版本'), 'conflict reported');
+  assert.ok(pm.isSheetOpen() && row('stuck'));
+  assert.deepEqual(notices, []);
+  byId('pm-confirm-delete-btn').click();
+  await until(() => byId('pm-toast').textContent.includes('主对话当前忙碌'), 'stop notification warning');
+  assert.match(byId('pm-toast').textContent, /^主对话当前忙碌.*未.*通知.*停止工单.*已移入回收站/);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].workRef, 'JW-stuck');
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(row('stuck'), null);
+});
+
+test('Matter lifecycle: a same-revision GET can revoke submission, and a restored matter stays open after a late delete reply', async t => {
+  let running = true;
+  const { w, pm, byId, row, footerButton, store, notices } = await openLifecyclePage(t, [
+    workMatter('cancel', 'JW-cancel'), workMatter('restore', 'JW-restore'),
+  ], { inspectWork: workRef => ({ workRef, canSubmit: workRef !== 'JW-cancel' || running }) });
+  const cancel = holdCommittedReply(w);
+  row('cancel').click();
+  footerButton('取消事项').click();
+  byId('pm-confirm-cancel-btn').click();
+  const saved = await cancel.committed;
+  running = false;
+  await pm.refresh({ force: true });
+  assert.equal(pm.getState().revision, saved.revision);
+  const api = w.jarvis.api;
+  w.jarvis.api = async (...args) => {
+    if (args[1] === 'GET') throw new Error('post-commit read failed');
+    return api(...args);
+  };
+  cancel.release();
+  await until(() => !pm.isSaving() && !pm.getState().loading, 'late cancellation received');
+  w.jarvis.api = api;
+  assert.equal(pm.getState().error, 'post-commit read failed');
+  assert.equal(pm.getMatter('cancel').activeWorkCanSubmit, false);
+  assert.deepEqual(notices, [], 'a failed read cannot override the newer same-revision work projection');
+
+  const deletion = holdCommittedReply(w);
+  row('restore').click();
+  footerButton('移入回收站').click();
+  byId('pm-confirm-delete-btn').click();
+  const deleted = await deletion.committed;
+  await mutateTrash(store, { revision: deleted.revision, action: 'restore', trashId: deleted.trash[0].id });
+  await pm.refresh({ force: true });
+  deletion.release();
+  await until(() => !pm.isSaving(), 'late deletion received');
+  assert.ok(row('restore') && pm.isSheetOpen());
+  assert.equal(byId('pm-confirm-delete-btn'), null, 'a restored card must not retain the obsolete confirmation');
+  assert.deepEqual(notices, []);
+});
+
+test('Matter lifecycle: deleting rechecks the chat terminal flag even when the server reports live work', async t => {
+  const { w, pm, byId, row, footerButton, notices } = await openLifecyclePage(t, [workMatter('target', 'JW-chat')], liveOrders);
+  const pending = holdCommittedReply(w);
+  row('target').click();
+  footerButton('移入回收站').click();
+  byId('pm-confirm-delete-btn').click();
+  await pending.committed;
+  w.jarvis.isWorkTerminal = ref => ref === 'JW-chat';
+  pending.release();
+  await until(() => !pm.isSaving(), 'terminal flag checked');
+  assert.deepEqual(notices, []);
+});
+
+test('Matter lifecycle: menu, edit and confirmation layers block quick decisions and Escape dismisses one layer at a time', async t => {
+  const { w, d, pm, byId, row, menuItem, writes, notices } = await openLifecyclePage(t, [
+    { id: 'accept', title: '验收事项', status: 'attention', actionType: 'accept' },
+    { id: 'decide', title: '拍板事项', status: 'attention', actionType: 'decide', options: [{ id: 'go', title: '选用' }] },
+  ]);
+  const press = (key, modifiers) => d.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', {
+    key, bubbles: true, cancelable: true, ...modifiers,
+  }));
+  const blocked = () => {
+    press('Enter', { ctrlKey: true });
+    press('Enter', { metaKey: true });
+    assert.deepEqual(writes, [], 'shortcut must not accept or decide underneath a layer');
+  };
+  for (const id of ['accept', 'decide']) {
+    row(id).click();
+    byId('pm-sheet-edit-btn').click();
+    blocked();
+    byId('pm-sheet-edit-btn').click();
+    for (const label of ['取消事项…', '提前结项…', '移入回收站…']) {
+      byId('pm-sheet-more-btn').click();
+      blocked();
+      menuItem(label).click();
+      assert.equal(d.activeElement, d.querySelector('.pm-inline-btns .pm-btn-ghost'));
+      blocked();
+      byId('pm-sheet-more-btn').click();
+      press('Escape');
+      assert.equal(d.querySelector('.pm-menu'), null);
+      assert.ok(d.querySelector('.pm-inline-strip'));
+      press('Escape');
+      assert.equal(d.querySelector('.pm-inline-strip'), null);
+      assert.ok(pm.isSheetOpen());
+    }
+    row(id).querySelector('.pm-row-more-btn').click();
+    blocked();
+    press('Escape');
+    assert.equal(d.querySelector('.pm-menu'), null);
+    assert.ok(pm.isSheetOpen());
+    press('Escape');
+    assert.equal(pm.isSheetOpen(), false);
+    assert.equal(byId('context-sidebar').hidden, false);
+  }
+  assert.deepEqual(notices, []);
+  row('decide').click();
+  press('Enter', { metaKey: true });
+  await until(() => !pm.isSaving(), 'shortcut after dismissing overlays');
+  assert.deepEqual(writes.map(write => write.action), ['record_decision']);
+});
+
+test('Matter lifecycle: row and sheet menus are mutually exclusive and block shortcuts while either is visible', async t => {
+  const { w, d, byId, row, writes } = await openLifecyclePage(t, [
+    { id: 'accept', title: '验收事项', status: 'attention', actionType: 'accept' },
+    workMatter('peer', 'JW-peer'),
+  ]);
+  const rowTrigger = () => row('peer').querySelector('.pm-row-more-btn');
+  const sheetTrigger = () => byId('pm-sheet-more-btn');
+  const checkMenu = container => {
+    assert.equal(d.querySelectorAll('.pm-menu').length, 1);
+    assert.ok(container.querySelector('.pm-menu'));
+    for (const modifier of ['ctrlKey', 'metaKey']) {
+      const event = new w.KeyboardEvent('keydown', { key: 'Enter', [modifier]: true, bubbles: true, cancelable: true });
+      d.activeElement.dispatchEvent(event);
+      assert.ok(event.defaultPrevented);
+      assert.deepEqual(writes, []);
+    }
+  };
+  row('accept').click();
+  const sheet = byId('pm-sheet-overlay'), sidebar = byId('context-sidebar');
+  sheetTrigger().click();
+  checkMenu(sheet);
+  rowTrigger().click();
+  checkMenu(sidebar);
+  assert.equal(sheetTrigger().getAttribute('aria-expanded'), 'false');
+  sheetTrigger().click();
+  checkMenu(sheet);
+  assert.equal(rowTrigger().getAttribute('aria-expanded'), 'false');
+  sidebar.querySelector('.pm-layer1').click();
+  assert.equal(d.querySelector('.pm-menu'), null);
+  rowTrigger().click();
+  const menu = sidebar.querySelector('.pm-menu');
+  sheet.querySelector('.pm-sheet-head').click();
+  assert.equal(d.querySelector('.pm-menu'), null);
+  // An attached menu must still block quick decisions even if its scope has been cleared.
+  for (const container of [sidebar, sheet]) {
+    container.append(menu);
+    checkMenu(container);
+    menu.remove();
+  }
+});
+
+test('Matter lifecycle: keyboard navigation wraps and refresh restores the focused item in either menu', async t => {
+  const { w, d, pm, byId, row } = await openLifecyclePage(t, [workMatter('target', 'JW-focus')]);
+  row('target').click();
+  for (const trigger of [() => row('target').querySelector('.pm-row-more-btn'), () => byId('pm-sheet-more-btn')]) {
+    trigger().click();
+    const items = () => [...d.querySelectorAll('.pm-menu-item')];
+    const press = key => d.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    assert.equal(d.activeElement, items()[0]);
+    for (const [key, index] of [['ArrowUp', -1], ['ArrowDown', 0], ['End', -1], ['Home', 0], ['ArrowDown', 1]]) {
+      assert.equal(press(key), false, key);
+      assert.equal(d.activeElement, items().at(index), key);
+    }
+    const before = d.activeElement;
+    await pm.refresh({ force: true });
+    assert.equal(before.isConnected, false);
+    assert.equal(d.activeElement, items()[1]);
+    press('Escape');
+    assert.equal(d.querySelector('.pm-menu'), null);
+    assert.equal(d.activeElement, trigger());
+  }
+});
+
+test('Matter lifecycle: refresh keeps the same action when earlier menu items disappear', async t => {
+  const { d, pm, byId, row, menuItem, store } = await openLifecyclePage(t, [
+    workMatter('target', 'JW-shift', 'active'),
+  ], liveOrders);
+  row('target').click();
+  byId('pm-sheet-more-btn').click();
+  const actions = () => [...d.querySelectorAll('.pm-menu-item')].map(item => item.dataset.menuAction);
+  assert.deepEqual(actions(), ['edit', 'pin', 'promote', 'assign', 'pause', 'closeEarly', 'cancel', 'delete']);
+  menuItem('取消事项…').focus();
+  await mutateMatter(store, { action: 'pause', id: 'target', revision: pm.getState().revision }, liveOrders);
+  await pm.refresh({ force: true });
+  assert.deepEqual(actions(), ['edit', 'assign', 'resume', 'closeEarly', 'cancel', 'delete']);
+  assert.equal(d.activeElement, menuItem('取消事项…'));
+});
+
+test('Matter lifecycle: a vanished pause action never transfers Enter or Space to resume or reopen', async t => {
+  const cases = [['row', 'pause', 'Enter'], ['row', 'cancel', ' '], ['stage', 'pause', ' '], ['stage', 'cancel', 'Enter']];
+  const { w, d, pm, byId, row, menuItem, store, writes } = await openLifecyclePage(t,
+    cases.map(([zone, action]) => workMatter(zone + action, 'JW-' + zone + action)), liveOrders);
+  for (const [zone, action, key] of cases) {
+    const id = zone + action;
+    pm.closeSheet();
+    if (zone === 'stage') row(id).click();
+    const trigger = () => zone === 'stage' ? byId('pm-sheet-more-btn') : row(id).querySelector('.pm-row-more-btn');
+    trigger().click();
+    menuItem('搁置…').focus();
+    await mutateMatter(store, { action, id, revision: pm.getState().revision }, liveOrders);
+    await pm.refresh({ force: true });
+    assert.equal(d.querySelector('.pm-menu'), null);
+    assert.equal(d.activeElement, trigger());
+    // JSDOM dispatches key events without the browser's native button activation.
+    const focused = d.activeElement;
+    const press = type => focused.dispatchEvent(new w.KeyboardEvent(type, { key, bubbles: true, cancelable: true }));
+    if (press('keydown') && press('keyup')) focused.click();
+    assert.deepEqual(writes, []);
+    assert.equal(pm.getMatter(id).status, action === 'pause' ? 'paused' : 'cancelled');
+    const replacement = menuItem(action === 'pause' ? '恢复推进' : '重新打开');
+    assert.equal(replacement.dataset.menuAction, action === 'pause' ? 'resume' : 'reopen');
+    assert.notEqual(d.activeElement, replacement);
+    trigger().click();
+  }
+});
+
+test('Matter lifecycle: bottom menus open upward, fit the scroll area and switch back when there is room', async t => {
+  const { w, d, row } = await openLifecyclePage(t, [workMatter('first', 'JW-first'), workMatter('last', 'JW-last')]);
+  // JSDOM does not lay out the list. Supply the visible bounds and natural menu height.
+  let top = 314;
+  const prototype = w.HTMLElement.prototype;
+  const measure = prototype.getBoundingClientRect;
+  prototype.getBoundingClientRect = function () {
+    if (this.matches('.pm-side-scroll')) return { top: 100, bottom: 360, height: 260 };
+    if (this.matches('.pm-row-right, .pm-row-more-btn')) return { top, bottom: top + 26, height: 26 };
+    return measure.call(this);
+  };
+  Object.defineProperty(prototype, 'scrollHeight', { configurable: true, get() { return this.matches('.pm-menu') ? 300 : 0; } });
+  row('last').querySelector('.pm-row-more-btn').click();
+  const menu = d.querySelector('.pm-menu');
+  assert.ok(menu.classList.contains('drop-up'));
+  assert.equal(w.getComputedStyle(menu).overflowY, 'auto');
+  assert.ok(parseFloat(menu.style.maxHeight) > 0 && parseFloat(menu.style.maxHeight) <= top - 100);
+  top = 106;
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(menu.classList.contains('drop-up'), false);
+  assert.ok(parseFloat(menu.style.maxHeight) > 0 && parseFloat(menu.style.maxHeight) <= 360 - top - 26);
+});
+
+test('Matter lifecycle: negative and rejected admissions warn first, wrap and remain visible longer', async t => {
+  const { w, pm, byId, row, footerButton } = await openLifecyclePage(t, [
+    workMatter('refused', 'JW-refused'), workMatter('rejected', 'JW-rejected'),
+  ], liveOrders);
+  const timer = t.mock.method(w, 'setTimeout');
+  const toast = byId('pm-toast');
+  assert.equal(w.getComputedStyle(toast).whiteSpace, 'normal');
+  for (const id of ['refused', 'rejected']) {
+    const admission = Promise.withResolvers();
+    w.jarvis.submitFromMatter = async () => ({ submitted: true, admitted: admission.promise });
+    row(id).click();
+    footerButton('取消事项').click();
+    byId('pm-confirm-cancel-btn').click();
+    await until(() => !pm.isSaving(), 'local update committed');
+    assert.notEqual(toast.textContent, '已取消该事项', 'do not announce success while admission is pending');
+    const prior = timer.mock.callCount();
+    if (id === 'rejected') admission.reject(new Error('connection lost'));
+    else admission.resolve({ ok: false, error: 'not admitted' });
+    await until(() => timer.mock.callCount() > prior, 'failed admission warning');
+    assert.match(toast.textContent, /^停止工单.*通知未确认.*主对话.*已取消该事项/);
+    assert.ok(timer.mock.calls.at(-1).arguments[1] >= 4500);
+  }
 });
