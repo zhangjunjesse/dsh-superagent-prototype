@@ -4,6 +4,8 @@
 
 ## Language
 
+**全局凭据**　在一个 SuperJarvis 工作区内由所有项目和组织共用的密码、令牌或密钥。模型只查询变量名和描述。受信任的程序按变量名在本次执行时获得值。详见[全局凭据决策](docs/adr/0005-global-credentials.md)。
+
 **直属下级**：从当前 SuperJarvis 往下一层的完整 SuperJarvis 实例，有自己的职责和 Worker。
 
 **Agent Worker**：当前组织中直接执行所分配任务的 Worker。

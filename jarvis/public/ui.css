@@ -381,6 +381,10 @@ svg { display:block; }
   .unsaved-bar { flex-wrap:wrap; padding:10px 14px; }
   .unsaved-bar span { flex-basis:100%; }
 }
+@media (max-width:540px) {
+  #conversation-page .topbar { height:auto; min-height:var(--topbar-height); padding-block:7px; flex-wrap:wrap; }
+  #conversation-page .topbar .app-nav { order:1; flex:1 0 100%; min-width:0; justify-content:safe center; overflow-x:auto; }
+}
 @media (prefers-reduced-motion:reduce) {
   *, *::before, *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important; }
 }

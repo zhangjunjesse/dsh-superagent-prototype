@@ -9,9 +9,28 @@ import { ProcessManager } from './manager.mjs';
 import { controlledNativeFactory, reviewDelegatedResult } from './controlled-native-fixture.mjs';
 import { handoffLifecycle, handoffStep } from './handoff-lifecycle-fixture.mjs';
 
-for (const stoppedProducer of [false, true]) test(stoppedProducer
+for (const batch of [false, true]) for (const stoppedProducer of [false, true]) test(batch
+  ? `negotiated artifact batch uses one ${stoppedProducer ? 'offline' : 'live'} producer generation through real IPC`
+  : stoppedProducer
   ? 'a running receiving Worker reads the same multi-block version through reopened stopped-producer owners'
-  : 'the receiving read-only Worker consumes the exact registered multi-file version through real host IPC', { timeout: 30000 }, async () => {
+  : 'the receiving read-only Worker consumes the exact registered multi-file version through real host IPC', { timeout: 30000 },
+  t => transferFixture(t, batch, stoppedProducer));
+
+// Synthetic files at the diagnostic manifest's two estimated scales. The
+// original byte distribution and model decisions are not present in the CSV.
+for (const [files, chunks] of [[35, 978], [39, 994]]) {
+  test(`one offline producer serves ${files} files in ${chunks} authenticated chunks`, { timeout: 660000 },
+    t => transferFixture(t, true, true, { files, chunks }));
+}
+
+// Match the stalled handoff's volume. File contents and distribution are synthetic.
+test('an offline producer hands off 125 files totalling 602658510 bytes within the original deadline', { timeout: 660000 },
+  t => transferFixture(t, true, true, { files: 125, chunks: 2407, totalBytes: 602658510 }));
+
+for (const stopped of [false, true]) test(`Worker pulls an immutable bundle after launch over authenticated IPC (producer stopped: ${stopped})`,
+  { timeout: 30000 }, t => transferFixture(t, true, stopped, undefined, true));
+
+async function transferFixture(t, batch, stoppedProducer, scale, pull = false) {
   const base = resolve('.artifacts/handoff/process'); mkdirSync(base, { recursive: true });
   const rootDir = mkdtempSync(join(base, 'run-')), seen = [], transfers = [];
   const instances = ['management', 'author', 'inspector'].map(instanceId => ({ instanceId, organizationName: instanceId,
@@ -21,6 +40,8 @@ for (const stoppedProducer of [false, true]) test(stoppedProducer
     ...(instanceId === 'management' ? { children: ['author', 'inspector'] } : { parents: ['management'] }) }));
   const bytes = Buffer.from(`<!doctype html><link rel="stylesheet" href="style.css"><p>registered</p><!--${'x'.repeat(300000)}-->`);
   const hash = createHash('sha256').update(bytes).digest('hex');
+  const manifest = new Map();
+  let started, finished;
   let originalFile, received, delivered = false, rejectedForeignTask = false;
   const native = controlledNativeFactory(async ({ config, text, policy, tool }) => {
     if (!text.startsWith('{')) return;
@@ -45,10 +66,53 @@ for (const stoppedProducer of [false, true]) test(stoppedProducer
     seen.push({ instanceId: config.instanceId, ticketId: card.ticket_id, card });
     if (config.instanceId === 'author') {
       assert.ok(policy.allowedTools.includes('write'));
-      originalFile = join(policy.cwd, 'index.html'); writeFileSync(originalFile, bytes); writeFileSync(join(policy.cwd, 'style.css'), 'p{color:green}');
-      await tool('orchestrator_report', { state: 'ready', summary: 'The registered HTML is produced; inspection remains.', artifacts: [{ path: 'index.html' }, { path: 'style.css' }] });
+      const stylesheet = 'p{color:green}';
+      originalFile = join(policy.cwd, 'index.html'); writeFileSync(originalFile, bytes); writeFileSync(join(policy.cwd, 'style.css'), stylesheet);
+      if (scale) {
+        const count = scale.files - 2, blocks = scale.chunks - 3;
+        const spare = scale.totalBytes ? blocks * 262144 + bytes.length + Buffer.byteLength(stylesheet) - scale.totalBytes : 0;
+        for (let i = 0; i < count; i++) {
+          const n = Math.floor(blocks / count) + Number(i < blocks % count);
+          const trim = scale.totalBytes ? Math.floor(spare / count) + Number(i < spare % count) : i;
+          const file = `evidence-${i}.bin`, content = Buffer.alloc(n * 262144 - trim, i + 1);
+          writeFileSync(join(policy.cwd, file), content);
+          manifest.set(file, createHash('sha256').update(content).digest('hex'));
+        }
+      }
+      await tool('orchestrator_report', { state: 'ready', summary: 'The registered HTML is produced; inspection remains.',
+        artifacts: ['index.html', 'style.css', ...manifest.keys()].map(path => ({ path })) });
     } else {
+      finished = performance.now();
+      if (scale) {
+        assert.equal(card.execution.handoff.length, scale.files);
+        if (scale.totalBytes) assert.equal(card.execution.handoff.reduce((sum, item) => sum + item.version.size, 0), scale.totalBytes);
+        for (const [path, digest] of manifest) {
+          const file = card.execution.handoff.find(item => item.version.path === path);
+          assert.equal(file.instanceId, 'author');
+          assert.equal(file.version.sha256, digest);
+          assert.equal(createHash('sha256').update(readFileSync(join(policy.cwd, file.path))).digest('hex'), digest);
+        }
+      }
       assert.equal(config.instanceId, 'inspector'); assert.equal(policy.allowedTools.includes('write'), false); assert.ok(policy.allowedTools.includes('grep'));
+      if (pull) {
+        assert.equal(card.execution.handoff?.length ?? 0, 0);
+        assert.equal(transfers.length, 0);
+        const catalog = await tool('orchestrator_read', { resource: 'ticket/' + card.ticket_id + '/materials' });
+        assert.equal(catalog.items.length, 2);
+        const response = await tool('orchestrator_fetch', { refs: catalog.items.map(row => row.ref), purpose: 'independent inspection' });
+        assert.equal(response.verified, true);
+        const html = response.files.find(row => row.version.path === 'index.html');
+        const css = response.files.find(row => row.version.path === 'style.css');
+        assert.equal(dirname(html.path), dirname(css.path));
+        assert.equal(html.version.sha256, hash);
+        received = readFileSync(html.path);
+        assert.equal(readFileSync(css.path, 'utf8'), 'p{color:green}');
+        assert.equal(readFileSync(originalFile, 'utf8'), 'unregistered later source mutation');
+        await assert.rejects(tool('orchestrator_fetch', { refs: ['0'.repeat(64)], purpose: 'denied' }), /not authorized/);
+        rejectedForeignTask = true;
+        await tool('orchestrator_report', { state: 'ready', summary: 'Inspection passed at ' + hash });
+        return;
+      }
       const html = card.execution.handoff.find(item => item.version.path === 'index.html'), css = card.execution.handoff.find(item => item.version.path === 'style.css');
       assert.equal(isAbsolute(html.path), false); assert.equal(dirname(html.path), dirname(css.path));
       assert.equal(html.instanceId, 'author'); assert.ok(html.ticketId); assert.ok(html.assignmentId);
@@ -66,11 +130,13 @@ for (const stoppedProducer of [false, true]) test(stoppedProducer
     run: async input => { await tool({ ...input, name: 'delegation_prepare', args: { summary: 'Perform only the original remaining work using the registered version.' } }); return { status: 'complete', text: 'Prepared.' }; },
     cancel: async () => {}, close: async () => {},
   }) });
+  // Existing cases explicitly replay the previous supervisor handshake and retain all legacy launch assertions.
+  if (!pull) manager.pullProtocol = undefined;
   const transfer = manager.readArtifact.bind(manager), open = manager.openManagement.bind(manager), producerOwners = [];
-  let producerStopped = false;
+  let producerStopped = false, cleanupOpens = 0;
   manager.openManagement = async item => { const owner = await open(item); if (item.config.instanceId === 'author') producerOwners.push(owner.child.pid); return owner; };
   manager.readArtifact = async (source, generation, input) => {
-    transfers.push({ source: source.config.instanceId, input });
+    transfers.push({ source: source.config.instanceId, input: input.transfer ?? input, batch: input.leaseId });
     if (stoppedProducer && !producerStopped) {
       producerStopped = true; await manager.stop('author');
       assert.equal(manager.instance('author').phase, 'stopped');
@@ -79,28 +145,65 @@ for (const stoppedProducer of [false, true]) test(stoppedProducer
     assert.deepEqual(Object.keys(chunk).sort(), ['data', 'nextOffset']);
     if (stoppedProducer) {
       assert.equal(manager.instance('author').phase, 'stopped');
-      assert.equal(manager.instance('author').management, undefined);
+      if (batch) assert.equal(manager.instance('author').management?.child.pid, producerOwners[cleanupOpens]);
+      else assert.equal(manager.instance('author').management, undefined);
     }
     return chunk;
   };
   try {
     for (const id of ['author', 'inspector', 'management']) await manager.start(id);
+    const handlers = manager.instance('inspector').peer.handlers;
+    // Replay the strict previous protocol as well as new peers. The legacy host cannot negotiate an open.
+    if (!batch) delete handlers['artifact.batch.open'];
+    else if (stoppedProducer) {
+      const openBatch = handlers['artifact.batch.open'];
+      handlers['artifact.batch.open'] = async raw => {
+        if (!producerStopped) {
+          producerStopped = true;
+          await manager.stop('author');
+          cleanupOpens = producerOwners.length; // Stopping may independently drain outstanding delegations.
+          assert.equal(manager.instance('author').phase, 'stopped');
+        }
+        started ??= performance.now();
+        return openBatch(raw);
+      };
+    }
     const text = 'Produce the HTML and stylesheet and inspect the exact delivered version.';
     await manager.gateway('management', { operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
       origin: { conversationId: 'handoff', userMessageId: 'original', text, at: new Date().toISOString(), source: 'user' } });
-    for (let i = 0; i < 400 && !delivered; i++) { assert.deepEqual(native.errors, []); await delay(25); }
+    for (let i = 0; i < (scale ? 25200 : 400) && !delivered; i++) {
+      assert.deepEqual(native.errors, []);
+      if (scale && i % 100 === 99) {
+        const state = await manager.state('inspector');
+        for (const ticket of state.tickets) assert.notEqual(ticket.assignments.at(-1)?.report?.state, 'failed', ticket.assignments.at(-1)?.report?.summary);
+      }
+      await delay(25);
+    }
     assert.equal(delivered, true); assert.deepEqual(native.errors, []); assert.deepEqual(received, bytes); assert.equal(rejectedForeignTask, true);
     assert.equal(seen.filter(item => item.instanceId === 'inspector').length, 1);
     assert.ok(transfers.length >= 3); assert.ok(transfers.every(item => item.source === 'inspector' && item.input.artifact.instanceId === 'author'));
     assert.ok(transfers.some(item => item.input.offset === 262144));
-    if (stoppedProducer) { assert.equal(producerStopped, true); assert.ok(producerOwners.length >= 3); }
+    if (batch) {
+      const batchReads = transfers.filter(event => event.input.artifact.ticketId !== 'another-task');
+      assert.ok(batchReads.length >= 3 && batchReads.every(event => event.batch && event.batch === batchReads[0].batch));
+      assert.equal(producerOwners.length - cleanupOpens, stoppedProducer ? 1 : 0);
+      if (scale) {
+        const proofs = batchReads.filter(({ input }) => input.offset === input.artifact.version.size && input.limit === 1);
+        assert.equal(proofs.length, scale.files);
+        assert.equal(batchReads.length - proofs.length, scale.chunks);
+        assert.ok(finished > started);
+        t.diagnostic(JSON.stringify({ ...scale, eofChecks: proofs.length, managementOpens: producerOwners.length - cleanupOpens,
+          batchOpenToWorkerMs: Math.round(finished - started), synthetic: true }));
+      }
+      if (stoppedProducer) assert.equal(producerStopped, true);
+    } else if (stoppedProducer) { assert.equal(producerStopped, true); assert.ok(producerOwners.length >= 3); }
     const requester = manager.instance('inspector'), original = transfers[0].input;
-    await assert.rejects(transfer(requester, requester.generation, { ...original, artifact: { ...original.artifact, ticketId: 'another-task' } }), /no authorized handoff/);
+    await assert.rejects(transfer(requester, requester.generation, { ...original, artifact: { ...original.artifact, ticketId: 'another-task' } }), pull ? /require the authenticated batch protocol/ : /no authorized handoff/);
     const state = await manager.state('management'); assert.equal(state.tickets[0].assignments.length, 2); assert.equal(state.tickets[0].ended.outcome, 'completed');
     assert.equal(state.delegations.outgoing.find(row => row.request.targetInstanceId === 'author').handoff.stopped.executionStopped, true);
     writeFileSync(join(rootDir, 'completion.json'), JSON.stringify({ complete: true, stoppedProducer, producerOwners, hash, state, seen, transfers }, null, 2));
   } finally { await manager.close(); }
-});
+}
 
 test('a waiting management task resumes once from the newer registered B and its inspector reads the exact bytes', async t => {
   const base = resolve('.artifacts/handoff/process'); mkdirSync(base, { recursive: true });
@@ -210,9 +313,10 @@ test('a waiting management task resumes once from the newer registered B and its
       return { status: 'complete', text: 'Prepared.' };
     }, cancel: async () => {}, close: async () => {},
   }) });
+  manager.pullProtocol = undefined; // Exercise retained legacy wait and recovery cards.
   const transfer = manager.readArtifact.bind(manager);
   manager.readArtifact = async (source, generation, input) => {
-    transfers.push({ source: source.config.instanceId, input }); return transfer(source, generation, input);
+    transfers.push({ source: source.config.instanceId, input: input.transfer ?? input }); return transfer(source, generation, input);
   };
   async function until(signal, readValue, predicate, label) {
     let value;

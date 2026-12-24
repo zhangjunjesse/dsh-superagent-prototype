@@ -161,6 +161,8 @@ test('instance namespaces, role catalogs, fixed callback identity and durable de
   const f = fixture(t), callbacks = [], a = f.bridge(f.config('a'), async input => { callbacks.push(input); return { queued: true }; }), b = f.bridge(f.config('b'));
   f.scripts.push(async ({ agent, call }) => {
     assert.deepEqual([...agent.ctx.definitions.keys()], ['jarvis_work_submit', 'jarvis_work_query']);
+    await assert.rejects(call('delegation_context_read', { section: 'source' }), /outside this Session role/);
+    await assert.rejects(call('delegation_prepare', { summary: 'unrelated task' }), /outside this Session role/);
     await call('jarvis_work_submit', { operation: 'new', request: { quote: 'authorized request', summary: 'task' } });
     await assert.rejects(call('orchestrator_decide', { decision: 'accept' }), /outside this Session role/);
     await assert.rejects(call('jarvis_work_submit', { operation: 'new', request: { quote: 'x', summary: 'x' }, instanceId: 'b' }), /Unexpected/);
@@ -527,4 +529,29 @@ test('persisted conversation snapshots survive settled and pending recovery with
   assert.deepEqual(await oldRow.run(input), expected); assert.equal(f.calls.length, 1); await oldRow.close();
   row.conversationModel.callConfig.apiKey = 'SECRET'; writeFileSync(file, JSON.stringify(saved));
   assert.throws(() => f.bridge(settings), error => /conversation model snapshot/i.test(error.message) && !error.message.includes('SECRET'));
+});
+
+test('bridge Shell recovery persists owner-bound calls before dispatch and blocks a repeated uncertain action across restart', async t => {
+  const f = fixture(t), config = f.config('shell', { workerTools: ['pwsh'] }), bridge = f.bridge(config);
+  const input = request({ role: 'worker', sessionKey: 'worker:shell', tools: ['pwsh'] });
+  const command = { command: 'hidden-command' }, audit = () => Object.values(JSON.parse(readFileSync(bridge.file, 'utf8')).shellExecutions);
+  f.scripts.push(async ({ call }) => {
+    await call('pwsh', command, { callId: 'first' });
+    assert.equal(audit()[0].outcome, 'unknown');
+    assert.equal(audit()[0].callId, 'first');
+    assert.ok(!JSON.stringify(audit()).includes(command.command));
+    return 'Verify the original effect';
+  });
+  assert.equal((await bridge.run(input)).status, 'complete');
+  await bridge.close();
+  const restarted = f.bridge(config);
+  f.scripts.push(async ({ call }) => {
+    await assert.rejects(call('pwsh', command, { callId: 'retry' }), /Shell 证据/);
+    await call('pwsh', { command: 'independent' }, { callId: 'independent' });
+    return 'Independent work';
+  });
+  assert.equal((await restarted.run({ ...input, requestId: 'second' })).status, 'complete');
+  assert.equal(f.nativeCalls.length, 2);
+  assert.match(f.calls.at(-1).prompt, /Shell 证据/);
+  assert.deepEqual(audit().map(row => row.callId), ['first', 'independent']);
 });

@@ -58,16 +58,22 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  thresholdRatio: 0.4
+                  thresholdRatio: 0.60
                   retainRatio: 0.1
                   headroomTokens: 16384
                   maxTokens: 8192
+                  modelPolicies:
+                    - { provider: magpie, model: agy-tui/gemini-4-neon, thresholdRatio: 0.60, retainTokens: 24576 }
+                    - { provider: magpie, model: agy-tui/gemini-4-carbon, thresholdRatio: 0.60, retainTokens: 24576 }
+                    - { provider: magpie, model: agy-tui/gemini-4-hydrogen, thresholdRatio: 0.60, retainTokens: 24576 }
+                    - { provider: magpie, model: codex/gpt-6.3-astra, thresholdRatio: 0.60, retainTokens: 24576 }
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
                 name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
                 config:
-                  thresholdChars: 8192
+                  # delegation_context_read returns JSON. Allow 6 chars per UTF-16 unit plus the source card.
+                  thresholdChars: 212992
                   headChars: 4096
                   tailChars: 1024
     - id: dsh-superagent
@@ -101,6 +107,7 @@
             name: '@deepseek-ai/dsh-agent-instructions'
             config:
               maxBytes: 65536
+              projectRootMarkers: [.git, .jarvis-workspace-root]
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           # A foreground command waits at most 5 s, then the shell tool moves it to a background job.
@@ -153,6 +160,15 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                # Keep the native Worker tail and summarization budgets explicit.
+                config:
+                  thresholdRatio: 0.60
+                  retainRatio: 0.16
+                  headroomTokens: 65536
+                  maxTokens: 65536
+                  # 500k window at 60% minus 188416 static and 30720 retained leaves 80864 for new work.
+                  modelPolicies:
+                    - { provider: magpie, model: codex/gpt-6.3-astra, thresholdRatio: 0.60, retainTokens: 30720 }
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -198,10 +214,7 @@
         description: dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。
         order: 91
         plugins:
-          - id: agent-instructions
-            name: '@deepseek-ai/dsh-agent-instructions'
-            config:
-              maxBytes: 65536
+          # Prompts owns the Router prompt. Its cwd is the state directory, not a project.
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
           - id: shell
@@ -252,10 +265,15 @@
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
                 config:
-                  thresholdRatio: 0.35
+                  thresholdRatio: 0.60
                   retainRatio: 0.06
                   headroomTokens: 16384
                   maxTokens: 8192
+                  modelPolicies:
+                    - { provider: magpie, model: agy-tui/gemini-4-neon, thresholdRatio: 0.60, retainTokens: 16384 }
+                    - { provider: magpie, model: agy-tui/gemini-4-carbon, thresholdRatio: 0.60, retainTokens: 16384 }
+                    - { provider: magpie, model: agy-tui/gemini-4-hydrogen, thresholdRatio: 0.60, retainTokens: 16384 }
+                    - { provider: magpie, model: codex/gpt-6.3-astra, thresholdRatio: 0.60, retainTokens: 16384 }
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner

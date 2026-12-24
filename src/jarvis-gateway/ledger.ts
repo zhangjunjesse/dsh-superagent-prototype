@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ConsumptionReceipt } from '../core/index.ts'
-import { fingerprint, type Command, type CommandRecord, type Delivery, type DraftHistoryView, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
+import { commandFingerprint, commandId, feedbackIdentity, fingerprint, repeatsFeedback, type Command, type CommandRecord, type Delivery, type DraftHistoryView, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
 import type { GithubDraftHistoryRegistration } from '../process-runtime/github-draft-contract.ts'
 
 export interface ScheduledDraftRead {
@@ -13,7 +13,8 @@ export interface ScheduledDraftRead {
 /** Owns only command transport, stable associations and recoverable notification delivery. */
 export class GatewayLedger {
   private readonly db: DatabaseSync
-  constructor(path: string, identity: Identity) {
+  private trackStops = false
+  constructor(path: string, private readonly identity: Identity) {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     this.db = new DatabaseSync(path)
     try {
@@ -26,16 +27,19 @@ export class GatewayLedger {
       if (version && version !== '1') throw new Error(`Unsupported Gateway schema ${String(version)}`)
       this.atomic(() => {
         this.db.exec(`
+          CREATE TABLE IF NOT EXISTS cancelled_autonomy (id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS commands (id TEXT PRIMARY KEY, trigger_id TEXT NOT NULL UNIQUE, value TEXT NOT NULL,
             transport TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0,
             error TEXT, consumption TEXT);
           CREATE INDEX IF NOT EXISTS commands_due ON commands(due, lease_until) WHERE consumption IS NULL;
           CREATE INDEX IF NOT EXISTS commands_work ON commands(json_extract(value,'$.workRef'));
+          CREATE TABLE IF NOT EXISTS worker_stop_intents (command_id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS work_links (work_ref TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, semantic_key TEXT NOT NULL UNIQUE, conversation_id TEXT NOT NULL,
             value TEXT NOT NULL, batch_id TEXT);
           CREATE INDEX IF NOT EXISTS events_pending ON events(conversation_id, batch_id);
+          CREATE INDEX IF NOT EXISTS events_work ON events(conversation_id, json_extract(value,'$.workRef'));
           CREATE TABLE IF NOT EXISTS source_messages (id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, event_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS deliveries (batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, state TEXT NOT NULL, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS github_draft_reads (operation_id TEXT PRIMARY KEY, registration TEXT NOT NULL,
@@ -85,15 +89,67 @@ export class GatewayLedger {
       due: Number(row.due), leaseUntil: Number(row.lease_until), ...(row.error ? { error: String(row.error) } : {}),
       ...(row.consumption ? { consumption: JSON.parse(String(row.consumption)) } : {}) } : undefined
   }
+  /** Include outstanding commands from before the host gained stop fencing, never historical outcomes. */
+  trackWorkerStops(): string[] {
+    this.db.exec(`INSERT OR IGNORE INTO worker_stop_intents(command_id)
+      SELECT id FROM commands WHERE consumption IS NULL AND transport!='rejected' AND json_extract(value,'$.operation')='stop'`)
+    this.trackStops = true
+    return this.outstandingWorkerStops()
+  }
+  outstandingWorkerStops(): string[] {
+    return this.db.prepare('SELECT command_id FROM worker_stop_intents ORDER BY rowid').all().map(row => String(row.command_id))
+  }
+  /** Trust only a committed user selection and its original immutable ticket binding, including after restart. */
+  workerStop(id: string) {
+    const record = this.command(id)
+    if (!record || record.command.operation !== 'stop') throw new Error('Unknown stop command')
+    const terminal = !!record.consumption || record.transport === 'rejected'
+    if (!this.db.prepare('SELECT 1 FROM worker_stop_intents WHERE command_id=?').get(id)) {
+      if (terminal || !this.trackStops) return
+      throw new Error('Missing pending stop intent')
+    }
+    const command = record.command, { origin, target, workRef } = command, work = this.work(workRef)
+    const proof = target && this.getTarget(target.token)
+    if (!target || !work || !proof || command.id !== id || commandId(this.identity, origin) !== id
+      || command.identity.deploymentId !== this.identity.deploymentId || command.identity.principalId !== this.identity.principalId
+      || commandFingerprint(command) !== command.hash || origin.source !== 'user' || origin.autonomy
+      || origin.userMessageId.startsWith('matter-autonomy:') || origin.selectedQuestionId || !origin.text.includes(command.quote)
+      || (origin.selectedWorkRef ? origin.selectedWorkRef !== workRef : !origin.text.includes(workRef))
+      || workRef !== target.workRef || workRef !== proof.workRef || work.ticketId !== target.ticketId || proof.ticketId !== target.ticketId
+      || proof.decisionId !== target.decisionId || proof.revision !== target.revision || work.revision !== target.revision)
+      throw new Error('Unverified worker stop target')
+    return { operationId: id, ticketId: target.ticketId, decisionId: target.decisionId, phase: terminal ? 'settled' as const : 'pending' as const }
+  }
+  acknowledgeWorkerStop(id: string): void {
+    this.db.prepare(`DELETE FROM worker_stop_intents WHERE command_id=? AND EXISTS
+      (SELECT 1 FROM commands WHERE id=command_id AND (consumption IS NOT NULL OR transport='rejected'))`).run(id)
+  }
   workCommands(originTriggerId: string): Command[] {
     return this.db.prepare("SELECT value FROM commands WHERE json_extract(value,'$.workRef')=" +
       "(SELECT json_extract(value,'$.workRef') FROM commands WHERE trigger_id=?) ORDER BY rowid")
       .all(originTriggerId).map(row => JSON.parse(String(row.value)))
   }
+  /** Resolve a lost acknowledgement without ever reissuing a background action. */
+  resolveAutonomy(id: string) {
+    return this.atomic(() => {
+      const saved = this.command(id)?.command
+      if (!saved) this.db.prepare('INSERT OR IGNORE INTO cancelled_autonomy VALUES (?)').run(id)
+      return saved
+    })
+  }
   enqueue(command: Command): 'queued' | 'replayed' | 'conflict' {
     return this.atomic(() => {
       const old = this.command(command.id)
       if (old) return old.command.hash === command.hash ? 'replayed' : 'conflict'
+      if (command.origin.autonomy) {
+        // Same-batch replay is handled above. No new successor can race an earlier queued one.
+        if (this.db.prepare('SELECT 1 FROM cancelled_autonomy WHERE id=?').get(command.id)) return 'conflict'
+        const grant = command.origin.autonomy
+        if (this.db.prepare("SELECT 1 FROM commands WHERE json_extract(value,'$.origin.autonomy.grantId')=? AND json_extract(value,'$.origin.autonomy.ordinal')=? LIMIT 1")
+          .get(grant.grantId, grant.ordinal)) return 'conflict'
+        if (command.predecessorWorkRef && this.db.prepare("SELECT 1 FROM commands WHERE json_extract(value,'$.predecessorWorkRef')=? LIMIT 1")
+          .get(command.predecessorWorkRef)) return 'conflict'
+      }
       if (command.operation === 'new' && this.work(command.workRef)) return 'conflict'
       if (command.target) {
         const current = this.work(command.workRef)
@@ -101,6 +157,7 @@ export class GatewayLedger {
       }
       this.db.prepare('INSERT INTO commands(id,trigger_id,value,transport,due) VALUES (?,?,?,?,?)')
         .run(command.id, command.triggerId, JSON.stringify(command), 'queued', Date.parse(command.receivedAt))
+      if (this.trackStops && command.operation === 'stop') this.db.prepare('INSERT INTO worker_stop_intents(command_id) VALUES (?)').run(command.id)
       if (command.operation === 'new') this.saveWork({ workRef: command.workRef, commandId: command.id,
         conversationId: command.origin.conversationId, title: command.summary, revision: 0 })
       return 'queued'
@@ -182,6 +239,9 @@ export class GatewayLedger {
         return
       }
       if (receipt.commandId !== id || receipt.payloadHash !== record.command.hash) throw new Error('Receipt does not identify the submitted command')
+      if (record.command.operation === 'stop' && (receipt.triggerId !== record.command.triggerId
+        || (receipt.outcome === 'applied' || receipt.ticketId !== undefined) && receipt.ticketId !== record.command.target?.ticketId))
+        throw new Error('Receipt does not identify the stop target')
       if (record.command.operation === 'new' && receipt.outcome === 'applied') {
         if (!receipt.ticketId) throw new Error('Applied new command has no ticket')
         const work = this.work(record.command.workRef)!
@@ -198,18 +258,54 @@ export class GatewayLedger {
       const hash = fingerprint(payload)
       const old = this.db.prepare('SELECT payload_hash FROM source_messages WHERE id=?').get(producerId)
       if (old) { if (old.payload_hash !== hash) throw new Error('Producer message changed its immutable payload'); return }
+      const existingSemantic = this.db.prepare('SELECT id FROM events WHERE semantic_key=?').get(event.semanticKey)
+      if (existingSemantic) {
+        this.db.prepare('INSERT INTO source_messages VALUES (?,?,?)').run(producerId, hash, String(existingSemantic.id))
+        return
+      }
+      if (event.actionable && (event.kind === 'failure' || event.kind === 'result')) {
+        const dup = this.db.prepare(`SELECT id,value,batch_id FROM events WHERE conversation_id=?
+          AND json_extract(value,'$.workRef')=? ORDER BY rowid DESC LIMIT 1`).get(event.conversationId, event.workRef)
+        const last = dup?.batch_id === null ? JSON.parse(String(dup.value)) as GatewayEvent : undefined
+        if (dup && last?.actionable && feedbackIdentity(last) === feedbackIdentity(event)) {
+          this.db.prepare('INSERT INTO source_messages VALUES (?,?,?)').run(producerId, hash, String(dup.id))
+          return
+        }
+      }
       this.db.prepare('INSERT OR IGNORE INTO events(id,semantic_key,conversation_id,value) VALUES (?,?,?,?)')
         .run(event.id, event.semanticKey, event.conversationId, JSON.stringify(event))
       const existing = this.db.prepare('SELECT id FROM events WHERE semantic_key=?').get(event.semanticKey)!
       this.db.prepare('INSERT INTO source_messages VALUES (?,?,?)').run(producerId, hash, String(existing.id))
     })
   }
+  hasProjectedEvent(conversationId: string, workRef: string, kind: GatewayEvent['kind'], text: string, event?: GatewayEvent): boolean {
+    const identity = feedbackIdentity(event ?? { kind, text })
+    const rows = this.db.prepare("SELECT value FROM deliveries WHERE conversation_id=? AND state='projected' ORDER BY rowid DESC LIMIT 50").all(conversationId)
+    for (const row of rows) {
+      const delivery = JSON.parse(String(row.value)) as Delivery
+      const latest = delivery.events.findLast(item => item.workRef === workRef)
+      if (latest) return feedbackIdentity(latest) === identity
+    }
+    return false
+  }
   reserve(conversationId: string, generation: number, sessionId: string): Delivery | undefined {
     return this.atomic(() => {
       const active = this.db.prepare("SELECT value FROM deliveries WHERE conversation_id=? AND state NOT IN ('projected','parked') ORDER BY rowid LIMIT 1").get(conversationId)
       if (active) return JSON.parse(String(active.value))
-      const events = this.db.prepare("SELECT value FROM events WHERE conversation_id=? AND batch_id IS NULL AND json_extract(value,'$.actionable')=1 ORDER BY rowid LIMIT 10")
+      const rawEvents = this.db.prepare("SELECT value FROM events WHERE conversation_id=? AND batch_id IS NULL AND json_extract(value,'$.actionable')=1 ORDER BY rowid LIMIT 25")
         .all(conversationId).map(row => JSON.parse(String(row.value)) as GatewayEvent).filter(event => event.actionable)
+      if (!rawEvents.length) return undefined
+      const previous = new Map<string, string>()
+      const events: GatewayEvent[] = []
+      for (const event of rawEvents) {
+        if (repeatsFeedback(previous, event)) {
+          this.db.prepare('UPDATE events SET value=? WHERE id=? AND batch_id IS NULL')
+            .run(JSON.stringify({ ...event, actionable: false }), event.id)
+          continue
+        }
+        events.push(event)
+        if (events.length >= 10) break
+      }
       if (!events.length) return undefined
       const payloadHash = fingerprint(events), batchId = `jb_${fingerprint([conversationId,generation,events.map(event => event.id)])}`
       const delivery: Delivery = { batchId, conversationId, generation, sessionId, events, payloadHash, attempt: 0,

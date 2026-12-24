@@ -3,11 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
 import { canRetry, Engine, latestAssignment, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
 import { HealthBoard } from '../src/infra/health.ts'
-import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
+import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import type { Capability, DelegationRequest, DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
 
 const opened: { directory: string; store: Store }[] = []
@@ -32,7 +33,7 @@ function owner(store: Store) {
     parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: 'child',
     ticketId: 'child-ticket', assignmentId: 'child-assignment', status: 'completed', summary: 'Repair revision abc, validation outstanding.', receipts: {},
     ...(request.operation === 'stop' ? { executionStopped: true } : {}) }))
-  proxy = new DelegationExecutor(config, store, engine, send, () => false, () => true)
+  proxy = delegationWithHostMaterials(config, store, engine, send, () => false, () => true)
   return { effects, engine, proxy, send, local }
 }
 

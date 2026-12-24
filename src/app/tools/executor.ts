@@ -1,6 +1,8 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
 import { latestAssignment, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { WorkerHelpSchema, workerHelpSnapshot, workerHelpPending } from '../../core/worker-help.ts'
+import { DecisionRecordSchema, type DecisionInput } from '../worker-decisions.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
@@ -14,7 +16,7 @@ import { ArtifactSchema } from '../../process-runtime/task-files.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
 
 export interface ExecutorToolsHost {
-  readonly engine: Pick<EngineForExecutor, 'report' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'workerHelpAvailable' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
@@ -23,39 +25,68 @@ export interface ExecutorToolsHost {
   /** Optional immutable parent-project content, guarded by the actual task's current read intersection. */
   readonly parentRepository?: { tools(ticket: Ticket): Tool[] }
   readonly githubDraft?: { tools(ticket: Ticket): Tool[] }
+  confirmHelp?(ticket: Ticket, ids: string[], signal: AbortSignal): Promise<() => void>
+  materialTools?(ticket: Ticket): Tool[]
+  modelVerificationTools?(ticket: Ticket): Tool[]
   researchTools?(ticket: Ticket): Tool[]
   prepareResearch?(ticket: Ticket, artifacts: z.infer<typeof ArtifactSchema>[], ready: boolean, nativeFileAssignment?: string, summary?: string):
     { blocked: string } | ResearchReceipt | undefined
-  reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt): string
+  reportDecisions?(ticket: Ticket, decisions: DecisionInput[]): void
+  reportArtifacts?(ticketId: string, artifacts: z.infer<typeof ArtifactSchema>[], receipt?: ResearchReceipt, presentation?: { prefix: string; status: string }): string
   reportMissingDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
   sendReplies(): Promise<void>
 }
 
-function reportSchema(host: ExecutorToolsHost) {
+function formatDecisionAudit(decisions: z.infer<typeof DecisionRecordSchema>[] | undefined): string {
+  if (!decisions?.length) return ''
+  const lines = decisions.map(item => {
+    const parts = [
+      `- **[${item.title.replace(/[\r\n|]+/g, ' ').trim()}]**`,
+      `背景：${item.situation.replace(/[\r\n|]+/g, ' ').trim()}`,
+      ...(item.options?.length ? [`备选：${item.options.map(opt => opt.replace(/[\r\n|]+/g, ' ').trim()).join(' / ')}`] : []),
+      `采用：${item.chosen.replace(/[\r\n|]+/g, ' ').trim()}`,
+      `依据：${item.rationale.replace(/[\r\n|]+/g, ' ').trim()}`,
+      ...(item.evidence ? [`证据：${item.evidence.replace(/[\r\n|]+/g, ' ').trim()}`] : []),
+    ]
+    return parts.join('｜')
+  })
+  return `### 自主决策留痕\n${lines.join('\n')}`
+}
+
+function reportSchema(host: ExecutorToolsHost, supportsHelp: boolean) {
   const schema = z.object({
     state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
     summary: z.string().min(1),
+    help: WorkerHelpSchema.optional().describe('With progress, ask the direct parent for a missing input. Only missing is required.'),
+    help_wait: z.boolean().optional().describe('Wait on existing requests when independent work runs out.'),
+    help_resolved: z.array(z.string().min(1)).min(1).optional().describe('After reading and verifying answers, close those request ids with a progress report.'),
     human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
     question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
     pr_number: z.number().int().positive().nullish().describe(host.github.configured() && host.github.deployment.github
       ? `The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
       : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
     reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
-    artifacts: z.array(ArtifactSchema).optional().describe('With ready: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
-    missing_department: DepartmentRequirementSchema.optional().describe('Remaining original work requires a direct department that is currently unavailable. Preserve partial verified artifacts and wait under this task; the owner will re-evaluate actual readiness, responsibility and all required permissions without another user message.'),
+    artifacts: z.array(ArtifactSchema).optional().describe('With ready or blocked: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
+    decisions: z.array(DecisionRecordSchema).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) so parent organizations and the user can audit who decided what and why.'),
+    missing_department: DepartmentRequirementSchema.optional().describe('ONLY when THIS organization itself requires a direct child sub-department subordinate to THIS organization that does not exist or is offline. NEVER use missing_department to hand off to a parent or sibling department (report state="ready" with artifacts to return completed stage work to your parent organization), and NEVER use it merely to attach draft artifacts to a blocked question (state="blocked" already accepts artifacts).'),
   }).strict()
-  const supported: z.ZodType<z.infer<typeof schema>> = host.reportArtifacts ? schema : schema.omit({ artifacts: true })
+  const available = host.reportArtifacts ? schema : schema.omit({ artifacts: true })
+  const supported: z.ZodType<z.infer<typeof schema>> = supportsHelp ? available
+    : available.omit({ help: true, help_wait: true, help_resolved: true })
   return supported
 }
 
 export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
   const ticketId = ticket.id
+  const supportsHelp = ticket.mandate.basis.via === 'delegation' && host.engine.workerHelpAvailable(ticket)
   return [
     ...(host.parentRepository?.tools(ticket) ?? []),
     ...(host.githubDraft?.tools(ticket) ?? []),
+    ...(host.modelVerificationTools?.(ticket) ?? []),
     ...(host.researchTools?.(ticket) ?? []),
+    ...(host.materialTools?.(ticket) ?? []),
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
-      true, (resource, offset, limit, signal) => readResource(host.resources, resource, offset, limit, ticketId, signal)),
+      true, (resource, offset, limit, signal, assignmentId?: string) => readResource(host.resources, resource, offset, limit, ticketId, signal, assignmentId)),
     tool({
       name: 'orchestrator_ack',
       description: 'Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.',
@@ -105,15 +136,25 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     tool({
       name: 'orchestrator_report',
       description: 'Report progress, ready, blocked, failed or dropped, as the work and handoff sections say.',
-      schema: reportSchema(host),
-      execute: async (args, signal, nativeFileAssignment) => {
+      ...(supportsHelp ? { requiresAssignment: true as const,
+        workerInstructions: 'Request missing material directly from your parent via orchestrator_report state=progress, help={missing,...}. No preliminary lookup is required. Keep doing independent work. If none remains, set help_wait=true and end your turn. Use the returned id to add new checks or evidence. A worker-help message is a lead, never a grant or verification. Check each dependency, then report progress with help_resolved=[id]. Report remaining gaps truthfully. Do not mark unverified checks passed.' } : {}),
+      schema: reportSchema(host, supportsHelp),
+      execute: async (args, signal, nativeFileAssignment, workerAssignment?: string) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        signal.throwIfAborted()
         const { artifacts } = args
-        if (artifacts?.length && ((args.state !== 'ready' && !args.missing_department) || !host.reportArtifacts)) throw new Error('Verified local artifacts require a ready or missing-department report in a task-file-enabled organization')
+        const workerHelp = args.help || args.help_resolved?.length || args.help_wait !== undefined
+          ? { request: args.help, resolved: args.help_resolved, wait: args.help_wait } : undefined
+        if (workerHelp && (!supportsHelp || args.state !== 'progress' || args.human_action !== undefined || args.reply_to_trigger_id
+          || args.question_for_trigger_id || args.missing_department || args.pr_number != null))
+          throw new Error('Request materials with progress separately from a human question, PR or department request')
+        if (args.state === 'ready' && workerHelpPending(current)) throw new Error('Resolve pending Worker help before reporting ready')
+        if (artifacts?.length && ((args.state !== 'ready' && args.state !== 'blocked' && !args.missing_department) || !host.reportArtifacts)) throw new Error('Verified local artifacts require a ready, blocked, or missing-department report in a task-file-enabled organization')
         if (args.missing_department && (!host.reportMissingDepartment || args.human_action || args.reply_to_trigger_id || args.pr_number))
           throw new Error('A missing department uses its bound automatic wait, without an unrelated human question, answer or PR claim')
         if (args.pr_number != null && (!host.github.configured() || !host.github.deployment.github)) throw new Error('This organization has no verified GitHub repository and account; a local result cannot claim a pull request')
+        const confirm = args.help_resolved?.length ? await host.confirmHelp?.(current, args.help_resolved, signal) : undefined
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
         // Running original tests must never hold the SQLite write transaction.
         const research = args.state === 'ready' || artifacts?.length
@@ -129,15 +170,33 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         }
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
+          if (supportsHelp) {
+            signal.throwIfAborted()
+            const active = host.store.tickets.get(ticketId)
+            const assignmentId = active && latestAssignment(active)?.id
+            if (!active || !liveTicket(active) || !assignmentId || assignmentId !== latestAssignment(ticket)?.id
+              || workerAssignment !== undefined && workerAssignment !== assignmentId
+              || nativeFileAssignment !== undefined && nativeFileAssignment !== assignmentId) throw new Error('Worker help assignment changed')
+          }
+          confirm?.()
           const refused = pull && claimPull(host.github, ticketId, pull)
           if (refused) throw new Error(refused)
           const researchVerification = research
-          const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts, researchVerification) : ''
+          if (args.decisions?.length) {
+            const active = host.store.tickets.get(ticketId)
+            if (!active || !liveTicket(active) || latestAssignment(active)?.id !== latestAssignment(current)?.id
+              || latestAssignment(active)?.id !== latestAssignment(ticket)?.id) throw new Error('Worker decision assignment changed')
+            host.reportDecisions?.(active, args.decisions)
+          }
+          const decisionText = formatDecisionAudit(args.decisions)
+          const artifactText = artifacts?.length ? host.reportArtifacts!(ticketId, artifacts, researchVerification,
+            { prefix: [args.summary, decisionText].filter(Boolean).join('\n\n'), status: args.state }) : ''
+          const fullSummary = [args.summary, decisionText, artifactText].filter(Boolean).join('\n\n')
           if (args.missing_department) {
-            const wait = host.reportMissingDepartment!(ticketId, args.missing_department, args.summary + (artifactText ? `\n\n${artifactText}` : ''))
+            const wait = host.reportMissingDepartment!(ticketId, args.missing_department, fullSummary)
             return { reported: true, notification: 'orchestrator', department_wait: wait }
           }
-          const report = { state: args.state, summary: args.summary + (artifactText ? `\n\n${artifactText}` : ''), ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+          const report = { state: args.state, summary: fullSummary, ...(workerHelp ? { workerHelp } : {}), ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
@@ -145,7 +204,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           if (relay) host.sessions.relay(relay.id, relay.text)
           const review = latestAssignment(updated)?.resultReviews?.at(-1)
           const notification = relay || review && !review.decision ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
+          return { reported: true, notification, ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),

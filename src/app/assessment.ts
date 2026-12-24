@@ -1,9 +1,9 @@
 /** Proactive candidate assessment for the main Session: relays candidate cards, serves bounded context reads, and records outcomes. */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type EngineForMainSession,
+import { reasonText, threadKey, type Assessor, type AssessmentOutcome, type Candidate, type Evaluation, type EngineForMainSession,
   type Trigger } from '../core/index.ts'
-import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, type Settings } from '../policy.ts'
+import { AdmissionDirectionSchema, RuleAssessmentSchema, assessmentOutcome, directionAllowed, type Assessment, type Settings } from '../policy.ts'
 import { checkedImText } from '../infra/text.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
@@ -14,9 +14,17 @@ import { relatedTickets } from './cards.ts'
 import { textPage } from './context.ts'
 import { AcknowledgementSchema } from './tools/tool.ts'
 import type { Effects } from './effects.ts'
+import type { TaskMaterialRequirement } from '../process-runtime/task-materials.ts'
 
-/** Schema for a short lowercase kebab-case English ticket worktree name (1–4 words, at most 32 characters). */
-export const WorktreeNameSchema = z.string().max(32).regex(/^[a-z]+(?:-[a-z0-9]+){0,3}$/, 'Use 1–4 short English words in lowercase kebab-case, at most 32 characters').describe('Meaningful short English ticket name, e.g. fix-plan-color. Translate Chinese titles into English; no Chinese, pinyin or generic ticket names. 1–4 lowercase words in kebab-case, at most 32 characters.')
+const nameLimit = 32
+const namePattern = /^[a-z]+(?:-[a-z0-9]+){0,3}$/
+const nameRules = `1–4 kebab-case words, max ${nameLimit} characters. The first word uses only lowercase ASCII letters. Later words can also use digits.`
+const nameError = `${nameRules} Match ${namePattern.source}.`
+/** Share the exact format between the executor, the tool schema and per-item validation errors. */
+export const WorktreeNameSchema = z.string().max(nameLimit, nameError).regex(namePattern, nameError)
+  .describe(`Translate to specific English like fix-plan-color. No Chinese, pinyin or generic names. ${nameRules}`)
+/** A malformed field has not reached the engine. It confers no authority to reroute a refused command. */
+export const worktreeNameCorrection = 'For a worktree_name format error before routing, if the item is still undecided, correct only worktree_name and resubmit just that item once with orchestrator_route in the same turn. Keep the same trigger_id, action and target. Do not replay the batch.'
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),
@@ -61,12 +69,14 @@ export interface AssessorHost {
   threadContext(trigger: Trigger): TriggerContext | undefined
   /** Delivers a candidate card to the main Session once per request ID, resolving after the Session receives it. */
   deliver(requestId: string, text: string): Promise<void>
+  interruptedTurn?(evalId: string): number | undefined
+  resumeAssessment?(triggerId: string, evalId: string, threadKey: string, turn: number): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
   /** Native attachment work stays with the real Agent in a shared DSH host. */
   image?(sessionId: string, trigger: Trigger, message: { id: string; text: string }, key: string, signal: AbortSignal): Promise<unknown>
   /** Observes host availability before an accepted candidate fixes its target. */
   prepareTarget?(triggerId: string, target?: string): Promise<void>
-  selectTarget?(triggerId: string, target: string | undefined, run: () => ReturnType<AssessorHost['engine']['decide']>): ReturnType<AssessorHost['engine']['decide']>
+  selectTarget?(triggerId: string, target: string | undefined, run: () => ReturnType<AssessorHost['engine']['decide']>, materialRequirements?: readonly TaskMaterialRequirement[]): ReturnType<AssessorHost['engine']['decide']>
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -99,15 +109,23 @@ export class MasterAssessor implements Assessor {
   /** Registers the handler that relays each Eval's candidate card, which a link lookup may delay for seconds. */
   constructor(private readonly host: AssessorHost) {
     // Start the evaluation deadline only after the main Session receives the candidate card, so a busy Session does not consume evaluation time.
-    host.effects.handle('assessment', async ({ triggerId }, evalId) => {
+    host.effects.handle('assessment', async ({ triggerId, interrupted }, evalId) => {
       const candidate = this.host.engine.candidate(triggerId)
       if (candidate?.evalId !== evalId) return
+      if (interrupted) return this.host.resumeAssessment?.(triggerId, evalId, interrupted.threadKey, interrupted.turn)
       await this.host.deliver(`candidate:${evalId}`, JSON.stringify({ kind: 'candidate', ...await this.host.candidateCard(candidate) }))
       this.host.engine.candidateDelivered(evalId)
     }, { limit: () => host.paused() ? 0 : 4 })
   }
   /** Enqueues an `assessment` effect to deliver `candidate`'s card to the main Session. */
   request(candidate: Candidate): void { this.host.effects.enqueue('assessment', candidate.evalId, { triggerId: candidate.triggers[0]!.id }) }
+  /** Reuse the original effect key, preserving the candidate's deadline and delivery receipt. */
+  resume(evaluation: Evaluation): void {
+    const turn = this.host.interruptedTurn?.(evaluation.id), triggerId = evaluation.triggerIds.at(-1)
+    if (turn !== undefined && triggerId) this.host.effects.enqueue('assessment', evaluation.id, {
+      triggerId, interrupted: { threadKey: evaluation.threadKey, turn },
+    })
+  }
   /** Whether `evalId` is still the active evaluation for `trigger`. */
   private live(evalId: string, trigger: Trigger): boolean { return this.host.engine.candidate(trigger.id)?.evalId === evalId }
   /** Drop an Eval's context and reads once it finishes; any running load for it discards its result. */
@@ -280,7 +298,7 @@ export class MasterAssessor implements Assessor {
   async decide(triggerId: string, result: z.infer<typeof AssessmentSchema>, signal?: AbortSignal): Promise<{ state: string; ticket_id?: string; reason: string }> {
     const { candidate } = this.evalFor(triggerId)
     signal?.throwIfAborted()
-    let outcome: AssessmentOutcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
+    let outcome: AssessmentOutcome = assessmentOutcome(result as Assessment, this.host.settings(), candidate.strength)
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
     if (result.target_instance_id && (outcome.kind !== 'accept' || !this.host.selectTarget)) throw new Error('An execution target is available only for an accepted candidate in an organization with direct children')
     if (outcome.kind === 'accept' && this.host.prepareTarget) await this.host.prepareTarget(triggerId, result.target_instance_id)

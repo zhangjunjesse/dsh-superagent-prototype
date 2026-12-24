@@ -40,6 +40,10 @@
 
 并行研发、交接、合并或发布前，先读 [版本协作与发布核对](docs/agents/version-workflow.md)。
 
+## HTML 查看偏好
+
+交付给用户查看的 HTML 文件生成或更新后，默认直接用用户的系统默认浏览器打开，并在回复中保留文件链接。用户当次另有要求时按当次要求执行。
+
 ## 唯一交互 Demo 维护约定（2026-12-17 起）
 
 本仓库统一且仅维护一套持续演进的整站交互原型：[docs/demo/index.html](docs/demo/index.html)。
@@ -47,6 +51,13 @@
 - 后续所有新功能原型、页面调整或交互对齐，均直接在 `docs/demo/index.html` 上增量维护，禁止另建新的临时 Demo 文件。
 - Demo 中未涉及改动的现有页面（如首页「对话」与右侧既有的「项目与事项」推进栏）必须保持与 `4318` 真实页面一致，不得擅自改写未要求变动的区域。
 - Demo 仅用于交互方案对齐，不替代真实代码实现与测试验收。
+
+## 多级组织自主执行闭环、分层托管决策与按需冷唤醒（2026-12-18，历史实单待用户验收，复审修复未部署）
+
+- **终态工单无缝续办与四层通知去重**：`selectedWorkRef` 已核实为同会话、不可再追加的终态时放行 `operation: "new"`，持久化 `predecessorWorkRef` 并自动继承同会话 `≤8` 跳已校验前序制品拷入子工单 `.handoff/`；`Assignments.report`、`DelegationExecutor`、`GatewayLedger` 与 `OrganizationGateway.hasProjectedEvent` 四层幂等去重消除重复失败通知风暴。
+- **停机无损挂起、按需冷唤醒与 15 分钟空闲休眠**：`macos-control.mjs` `30s` 停机宽限配合 `pauseForShutdown()` / `close({ suspendInFlight: true })` 挂起在途工单不断单；`SystemControl` 默认开启 `autoWakeChildren: true` 按需拉起 `stopped` 子部门并在空闲 15 分钟后自动休眠，手动停止持久化 `explicitlyStopped` 并离线排空。
+- **L1/L2/L3 分层托管与多部门并行委派**：`orchestrator_report` 支持结构化 `decisions[]`（L1）与 `state="blocked"` 草稿制品落盘；事项开启 `托管少打扰`（`involvement: "auto"`）时由 `matter.decisions[]` 持久化重大决策记录，L2 集团贾维斯后台续推须有明确授权、唯一事项和当前工单绑定，每轮授权限 4 次。旧记录无可核实授权时需重新确认；`orchestrator_continue` / `orchestrator_result_review` 支持 `target_instance_ids`（`2..8` 个直属子部门并行委派，如 `测试验收部 ∥ 质量审核部`），`delegation_context_read` 支持最大 `32000` 字分页读取。
+- **现场证据边界**　旧版 `JW-abc000000002` 有 8 份前序交接制品，发生过真实并行委派和 Router 重排。事项 `m-abc000000010` 仍为待验收，托管续推已登记 0 次。原发布报告、实单落库事实和复审后的能力等级分别见 [产品需求账本](docs/governance/product-requirements.md) 与 [能力矩阵](docs/governance/capability-matrix.md)。专项验证：`pnpm typecheck && pnpm build && pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/delegation-preparation.spec.ts tests/autonomous-execution-closure.spec.ts tests/model-surface.spec.ts tests/class-docs.spec.ts tests/docs.spec.ts` 及 `node --test jarvis/autonomous-delegation-closure.test.mjs jarvis/projects-matters.test.mjs jarvis/dsh/gateway.test.mjs jarvis/dsh/organization-gateway.test.mjs`。
 
 ## 已有组织更换直属上级（2026-11-23 开发分支，尚未部署）
 
@@ -80,80 +91,18 @@ Windows 日常 DSH 桌面的 `jarvis/dsh/desktop-entry/` 在点击时复用或�
 
 已确认的历史偏差及整改：原组织任务引擎五段提示词是新实现，原运行链仅复用了部分核心模块，不是完整嵌入。按用户“那你改”授权，2026-11-17 已将原完整 Settings/Prompts/Runtime 及原生会话适配发布至 4318，详见下方最新交付记录和 `docs/superjarvis-full-superagent-integration-progress.md`。五段旧内容保留迁移归档，不冒充原提示词；历史“已发布／测试通过”仍不代表当时已完成此次整改。
 
-### 当前交付状态（2026-11-18）
+### 2026 年 11 月交付归档与运行约束
 
-- 4318 的「经营概览」已接入集团与下级的真实工单。同一交办的父子执行合并计数，详情保留各自的执行记录和文件。人工待答、任务进展、异常和交付分别展示，已停止的工单可从历史记录查看。此次仅更新页面静态文件。验证记录保存在工作区上级 `.runtime/business-overview/`。
+[历史交付记录](docs/governance/historical-deliveries-2026-11.md)保留原“当前交付状态”、DSH 接入前后快照、专项复验及变更记录。旧版 PID、部署与测试结论仅对应当时的环境。以下摘录保留其中的运行约束。
 
-- 4318 已发布 Worker 设置等待与日常聊天的修复，版本 `jarvis-capability-hold-root-cause-2026-11-18T07-33-09-933Z`。等待期间允许日常聊天；仅等待人工回复的工单保留，不阻塞配置切换。运行实例在原进程更新 Worker 的工具、技能和跨组织权限上限，保留原来的工单与委派。已按用户授权结束旧版原有的一对关联工单并恢复原配置。已验证集团和文化创作运行、聊天可发送、文化创作的七项工具已生效。机制和验证范围见 [Worker 设置生效记录](docs/worker-capability-apply-progress.md)，部署证据在工作区上级 `.runtime/hold-root-cause/`。
-
-- 任务去向和进度已接入对话任务卡和组织图。对话卡分列原始交办目标、执行组织、Worker 及最近回报，组织节点提供“任务动态”，两处均可打开同一工单的运行日志。4318 本次在线替换静态资源，集团及直属下级继续运行。当前宿主使用已有运行日志，页面标注记录时间；下次正常启动后使用新增只读任务接口，通过 Gateway、Core 与父子委派记录核对派工。真实工单的集团委派、下级 Worker 回报及时间已通过 4318 已认证读取验证。交付证据在工作区上级 `.runtime/task-visibility/`。
-
-- 集团运行时可保存新的直属 SuperJarvis。保存保留现有对话、任务、进程和代次。新下级初始停止，启动且原任务引擎就绪后，Router 按当前能力目录分派新任务。已在 4318 发布 `jarvis-live-child-add-2026-11-18T03-50-57-301Z`。隔离真实子进程、受控模型联测覆盖进行中的回复与任务、下级停止及启动中拒收、就绪后委派完成。宿主原已离线，发布后恢复原集团。专项测试及冷备份、发布记录位于工作区上级 `.runtime/live-child-add/`，进程联测证据在仓库 `.artifacts/live-topology/`。接口规则见[运行管理记录](docs/superjarvis-system-management-progress.md)。
-
-- 已在本机 4318 发布实例统一启停。停止集团中枢会关闭日常对话、Router、Worker 和该实例已交出的委派任务，历史及设置仍可读。只有真实执行停止并完成持久化后才确认停止，无法确认的原生后台任务继续显示待清理。发布后保持 root 停止，通过认证实测发消息和重试均返回 503。7 条日常对话、5 项设置、14 个原生会话档案和 4 个历史任务的 348 个文件均与发布前一致。发布版本 `jarvis-instance-lifecycle-2026-11-18T01-56-48-368Z`，验收时宿主 PID 31696。专项、独立复核、旧 Bridge 的 3 项既有失败及恢复依据见 [实例启停修复记录](docs/instance-lifecycle-progress.md)。
-
-- 修复 Worker 设置等待导致启停受阻：接管前原 Core 注入的历史通知没有 native admission 回执，曾被误算为执行工作。现在仅认可已接管主会话、接管前最新插入、准确队列和完整消息相同的被动通知，保留原文；新输入、后来重插及未确认 admission 仍阻塞。52 项 NativeHost／设置应用回归通过，独立审查无阻断项。已单文件发布至 4318，用户待生效设置正常完成，实例停止并恢复运行；16:21 实查 host PID 28288、root PID 4244、组织 revision 9，无 capability hold，原通知逐字节哈希一致。浏览器权限拒绝，未执行按钮点击验收；未运行全仓检查或新模型任务。证据位于工作区 `.runtime/capability-notice-fix/` 和 `.runtime/capability-regression.log`。
-
-- 当前完整仓库及运行数据已迁入 `D:\Documents\ChatGPT\SuperJarvis\dsh-superagent-prototype`，任务目录迁入上级 `.jarvis-work`，旧位置保留兼容 junction。4318 已从新目录启动，2026-11-17 15:57 实查 host PID 25664、root PID 9344，页面 HTTP 200，4 条日常对话、4 个历史任务及原配置保留，Gateway 已连接、会话和日志可读。为兼容旧历史 cwd 与新目录，日志所有权读取增加物理目录等价核对；25 项日志专项通过、独立差异审查无阻断发现，未运行全仓检查或新模型任务。迁移、备份与单文件部署证据位于工作区上级 `.runtime/migration-20261117/`；后续不要将此处 PID 当作实时状态。
-
-- Worker 工具与技能保存体验已更新到 **4318**：`jarvis-capability-apply-2026-11-17T02-30-36-027Z`，host PID `61296`、恢复的 root PID `6340`。空闲时保存后自动安全应用；有工作时持久保存目标配置并暂停新准入，当前工作及其必要续接沿原机制完成后应用；支持取消、失败重试及核对准确工作后停止并立即应用，恢复原组织运行状态。继续使用完整原 Runtime/Core/Sessions 和权限机制，不另建任务生命周期。页面移除旧五段配置迁移归档说明，原提示词全部分段、完整预览、技能与历史保留。437/437 文件冷备份，原设置、提示词、4 条对话、4 个历史任务及348个任务文件保留。真实页面核对当前权限与提示词入口；类型、构建及相关专项检查通过，完整整链两次原超时失败与随后保持原断言/时限的诊断通过均保留，不能称全仓或外部模型验收通过。发布后完整状态和精确差异核对已完成，发布记录为 complete；实际机制、验证范围、超时、启动元数据与恢复边界见 `docs/worker-capability-apply-progress.md`。此条覆盖下方历史发布 PID 和 Worker 保存须手动停机的现状表述。
-
-- 完整 Superagent 接入整改已发布至 **4318**：`jarvis-full-superagent-2026-11-16T17-14-39-903Z`，host PID `14280`、原运行 root PID `15272`。组织任务引擎复用原 `SettingsPage`/`PromptsPage` 和真实 `Runtime`、`Settings`、`Prompts`、`Sessions`、`MasterAssessor`、`DshExecutor`，保留来源、评估、执行、部署、全部提示词分段/技能/完整预览/版本历史；独立原入口与组织入口使用同一 root Store。组织业务进程独立、共享 DSH 原生模型/工具/会话，原四个后端 owner 已停用，原客户端保留。424/424 冷备份后成对接管原 Core/Gateway，原源文件保留；4 条日常对话、4 个历史任务及348个任务文件、Settings 第1–6版、14个原生会话旧行均保留。原提示词没有已保存版本，仍为第0版完整默认；scope/delivery 含已授权的本地任务兼容修订，五段旧默认仅归档，没有覆盖原版提示词。停机时一项 GitHub 游标推进和恢复时原主会话两条元数据追加均逐项核实并绑定精确证据，不作通用忽略。真实生产页面、隔离 installed DSH 系统请求/保存/CAS/历史及相关类型、构建、专项回归通过，检查范围和既有 class-docs 失败如实保留；未声称全仓、外部模型质量、远程 GitHub/飞书流程或完整生产回退演练通过。发布清单 `deployment.json` 为 complete，完整记录及恢复边界见上述实施文档和 `.artifacts/full-superagent-integration/`。此条覆盖下方旧五段、旧独立执行链及旧发布 PID 的当前状态表述。
-
-- 按用户“前期只暴露 read 类型工具”及“需求边界没问题就实施”授权，当前日常贾维斯只读直接工具限制、真实 root 组织任务引擎接单、每组织执行提示词管理、任务目录与本地成果打开/下载已发布到 **4318**；新任务不要求 GitHub。用户明确“停止，立即更新”后，通过正式接口停止 HTML 小游戏任务，70/70 文件冷备份后发布 `jarvis-readonly-engine-2026-11-16T10-16-51-379Z`，host PID 32868、原 root PID 36428 恢复运行。4 条对话、全部设置及组织配置保持，14 个原生会话旧前缀完整，仅有独立核实的启动元数据追加。Node 24 类型/构建、84 项 UI 及专项权限/持久化/父子进程验证通过；并行旧例超时后按原断言顺序复验通过，不能称全仓通过或真实模型验收。页面验收另发现页签切换清空 Worker 工具/技能草稿，已补 3 项先红后绿回归、相关 76/76 通过，并仅静态更新 composition.js；同 PID、配置和对话保持，真实浏览器复验通过。主发布与后续单文件补丁证据分开保留。具体工具清单、已完成下级任务暂不支持原任务续改、Worker 原权限保留、检查与恢复依据见 `docs/superjarvis-read-only-engine-progress.md`。
-
-- 贾维斯工具设置中“关闭后消失”的缺陷已修复并发布至 4318，61 项相关验证通过：设置目录在自身权限过滤前采样，关闭项保留可重新开启，模型限制和执行 guard 继续生效，外部限制保持。按用户“停止该任务，立即更新”授权，通过正式接口停止“小太阳”任务后冷备份并仅更新 runtime.mjs；新服务 PID `11416`，原运行 root 已恢复。真实 API／页面确认 14 个已提供、11 个已允许，`write`／`edit`／`working_directory` 仍为关闭；原 4 条对话、全部设置及会话绑定保持，11 个原生会话旧事件前缀完整。独立审查无发现，未运行全仓检查；源码、验证、启动元数据核查及恢复依据见 `docs/jarvis-tool-catalog-fix.md`。
-
-- 当前日常贾维斯的角色提示词已改为持久可管理设置，发布到 4318：组织架构管理 → 集团中枢 → 贾维斯 → 提示词。支持编辑、保存、默认恢复为草稿、有效系统文本预览及版本冲突保护；用户／后台表达每轮固定快照，下一轮生效。替换旧固定身份与继承的编码角色，保留原生工具指引及独立工具授权。后端 51、UI 105、API 联合 16、独立服务 4、文档 6 项通过，独立审查及真实浏览器验收完成；未运行全仓检查或真实模型任务。已冷备份并部署 `jarvis-prompts-2026-11-16T06-35-57-235Z`，宿主 PID `49128`，原 root 恢复运行；当前两条对话、全部旧设置及会话绑定保持。范围不含 Router／Worker 和独立组织进程提示词，详细证据与启动元数据核对见 `docs/jarvis-prompts-progress.md`。
-
-- 按用户要求新增独立“运行日志”入口（`#logs`），已发布至 4318：按组织／角色／级别／关键词筛选、查看事件输入输出与错误、追踪关联任务、导出选中事件；持久收录已登记会话与只读业务记录，明确区分事件、状态快照和缺失来源。最终服务 PID `16332`，原运行 root 已恢复；验收时 981 条记录。原 22 条对话正文与配置保留，一条旧回复由既有恢复逻辑校正停止状态并经原生事件核实。后端 19 项、API／运行时 17 项、UI 87 项、独立服务 4 项通过，独立审查和真实页面验收完成；不是全仓检查通过。底层进程标准输出未纳入，历史未留存步骤不能补造。覆盖、限制、精确状态差异及发布／回退证据见 `docs/operation-logs-progress.md`。
-
-- 按用户要求，运行配置移除“承载环境／当前 DSH 宿主”，工作目录明确标为可选并说明任务文件用途与系统默认分配；已有目录、后端限制和运行状态入口保持。相关 UI 28 项、语法与差异检查通过，独立审查无发现，真实页面确认后仅发布 composition.js；PID `51372`、发布前 22 条对话和原配置保持。证据见 `.artifacts/runtime-settings-clarity/` 及 Worker 设置实施记录。
-
-- Worker 工具列表已按用户要求只展示当前可用的工具，未提供且未选的 Bash／网络工具及空分组不再出现；已保存但失效的工具保留可取消提示，避免静默删除原配置。读取失败不虚构默认可用工具，这一区域不再使用“宿主未提供”等内部文案。相关 UI 28 项及空目录补充复验通过，独立审查无剩余问题，真实浏览器验收并发布单个静态文件；PID `51372`、20 条对话和原配置保持。证据见 `.artifacts/available-worker-tools/` 及 Worker 设置实施记录。
-
-- 用户否定多余参数后，已从 4318 移除“允许交给下级实例”、旧委派层数及单选项上级选择框。直属组织关系直接派生 Router 候选；旧 `redelegate` 布尔字段只作兼容读取，不再影响路由或新保存结果。单跳、任务授权、工具交集及运行状态校验保持。DSH 组织服务首次失联只显示重试，不回退暴露旧版未接入参数；根身份／模型设置仍可用。后端 38 项、UI 61 项及后续相关 28 项（重叠批次）、文档 6 项通过，独立差异审查无发现，真实浏览器确认。已空闲备份并发布 `organization-routing-2026-11-16T02-55-10-263Z`，PID `51372`；20 条对话及配置原文件保持，未自动启动实例。详情与回退见 `docs/superjarvis-worker-settings-progress.md` 的移除委派参数记录。本条覆盖下方有关可配置委派开关与层数的历史描述。
-
-- 用户进一步纠正分散入口与职责混杂后，4318 已统一为“组织架构管理”：设置直接进入组织拓扑；每个实例按组织信息、贾维斯、任务路由、Worker、部署与运行分区。根贾维斯的真实身份／模型／工具／技能状态收进当前组织，撤下顶层重复入口；模型参数改成一张连续表单，旧链接兼容进入新位置。根助手名称只从实际基本设置读取，Router 与 Worker 继续独立。已验证保存归属、草稿保护、旧链接、完整 DSH 及宽窄屏；只发布六个静态资源，PID `52588` 未变，20 条对话及原配置保持。贾维斯技能配置尚未接入，页面明确提示；Worker 技能仍按已实现能力配置。具体范围、检查与回退见 `docs/superjarvis-worker-settings-progress.md` 的组织管理整合记录，覆盖下方独立模型页和四分区的历史状态。
-
-- 贾维斯、Router、Worker 模型已分别设置并发布到 4318，宿主 PID `52588`。移除共享默认／继承的模型选择界面，旧配置按原有效值保留各角色模型；根贾维斯入口链接实际日常模型设置。读取不改写实例配置，20 条对话、基本／模型设置和 profile 保持；未自动启动实例。后端 42 项通过，界面联合首验 59/60（新增测试定位错误），修正定位后相关 15 项全部通过；真实浏览器验证模型互不联动、离开保护及两种窗口尺寸。详情见 `docs/superjarvis-worker-settings-progress.md` 的 2026-11-16 记录，覆盖下方共享默认和 Router 高级设置的历史描述。
-
-- 用户以“那你先改一下”授权的 Worker 设置整理已发布到 4318（宿主 PID `36368`）：实例编辑分为组织与大脑、Worker 设置、下级委派、部署与运行；Worker 独立模型、真实工具目录及技能加载已接入，Router 模型在高级设置单独配置。当前宿主可用 read/glob/grep/read_image/write/edit/pwsh；原勾选不自动增加，技能不授予工具权限，父子工具交集及单跳约束继续生效。真实 DSH 模型已完成下级 Worker 按所选技能写文件、回读、回传闭环；类型/构建、专项回归及真实页面验收通过，不能称全量检查通过。发布保留 20 条旧对话、基本/模型设置、已有实例配置与 profile patch，未自动启动实例；原日常聊天入口保持，临时测试宿主已停止。行为、限制、检查和回退证据见 `docs/superjarvis-worker-settings-progress.md`，此记录覆盖下方历史的“只支持三个只读工具”与旧三分区状态。
-
-- 后续按用户“继续”推进日常聊天接入，已实现现有模型设置到独立 root 用户轮次的宿主适配：每轮固定完整模型参数/版本/超时/显示偏好，后续轮次才采用新设置；Router、Worker、下级及机器委派模型保持原配置。重复请求不重新采样，关闭流式显示仍持久保存部分文字；root 用户 IPC 预算覆盖原设置允许的最长超时。旧历史、任务 ledger、助手名称和原生工具尚未接管，当前唯一聊天入口未切换，4318 未部署本轮改动。边界、实际检查和证据统一见 `docs/superjarvis-conversation-progress.md` 后续实施记录。
-
-- 用户暂时无暇测试，授权自主推进后，已补齐独立根实例的会话传输基础：历史分页、流式可见文字、准确停止当前回复、后台反馈分页、崩溃后保留部分文字，以及 `runtimeId + generation` 运行绑定。身份在异步调用前后检查，拒绝旧宿主／旧进程请求；重复消息不重跑。真实模型出现的“推理结束但没有可见回复”已按用户表达失败处理，保留已提交任务和部分文字，不自动重放。此阶段不切换原日常聊天、不迁移旧记录、不改模型设置或任务归属；尚未发布到 4318。实际检查、真实联调证据及下一步接入门槛统一见 `docs/superjarvis-conversation-progress.md`。
-
-- 现有系统管理已接入真实本机进程服务：服务器持久配置与版本冲突检查、独立启停／重启、真实 PID／代次／任务计数及维护记录；DSH 登录、同源和 CSRF 校验保护管理接口，管理初始化失败不影响原聊天。范围仍是根实例与直属子级的一跳只读委派，普通 Worker 并发 1–16。旧标签页草稿保留、显式核对，保存不自动启动；原日常对话尚未切换到新根实例。新增管理后端 13 项、宿主回归 34 项、API 7 项、组合及共享界面 59 项通过；隔离安装 DSH + `deepseek-flash / max` 已完成真实父子只读委派、启停隔离、宿主重启持久化和实际登录校验。具体发布状态、其余检查／跳过及边界见 `docs/superjarvis-system-management-progress.md`，此记录覆盖下方历史“草稿未连接运行服务”的状态描述。
-- 上述管理功能已发布到现有 4318：先核实无活动任务后冷备份并重启专用宿主，PID `15628`；20 条旧对话投影、基本／模型设置、profile patch 均保持。浏览器实测新管理入口正常，没有自动迁移草稿或启动实例；旧代码快照及数据备份可回退。测试宿主已停止，当前代码未提交或推送。
-
-- 单跳 SuperJarvis 委派后端已实现：父级 Router 依据能力目录选子级，代理 Executor 持久绑定父子任务；子级独立任务上下文、机器准入及本地 Router 执行；追加、回答、停止及结果沿原绑定往返。宿主双向关系和工具交集生效，单跳限制阻断继续递归。595 项相关核心／运行时／宿主验证、Node 24 类型检查、构建及 6 项文档检查通过；广域回归仍有原版本可复现的失败，部分长批未完成，不能称完整检查通过。受控双业务进程链路通过，但本轮没有真实模型验收，尚未部署到用户 4318，系统管理草稿仍未连接运行服务。实现、配置与实际检查以 `docs/superjarvis-delegation.md`、`docs/superjarvis-delegation-progress.md` 为准，覆盖以下旧记录中的“未实现代理委派／任务续接”。
-
-- 最新 Worker 模型纠正：每实例一处普通 Worker 执行能力，实际 Worker 按任务自动分配，总并发统一在实例配置编辑。移除多组 Worker 的手动新增、命名及独立配置，保留下级 SuperJarvis 虚拟入口。旧组草稿仅兼容保留，不参与展示、实例计数或并发聚合；以下涉及多组 Worker 和添加入口的旧记录已被此次纠正取代。仍为配置草稿，未接运行服务。
-
-- Worker 添加入口已补齐：每实例“尚未配置 Worker”空态直接提供常显添加按钮，大脑旁既有添加／进入操作也常显；入口绑定所点击实例，复用原配置与未保存保护。42 项相关测试通过，真实浏览器验证空态添加的所属实例及取消返回；已仅更新 4318 静态资源，宿主 PID 未变，仍不连接真实运行服务。证据见 `jarvis/README.md` 的 Worker 入口记录。
-
-- 共享 DSH 的独立 SuperJarvis 业务进程第一阶段已实现：可选进程服务、私有 IPC、每实例 Core/Gateway 状态及宿主 DSH 会话桥接。Node 24 构建／类型检查通过，进程与桥接 21 项通过；受控模型下真实 DSH 六阶段验收通过，覆盖双实例只读任务链、权限隔离和 A 重启不影响正在执行的 B。测试进程已清理，用户 4318 宿主 PID／启动时间未变。系统管理页尚未连接运行服务，递归委派及完整任务生命周期未接入；未知会话隔离仍需后续恢复能力。详细范围、联合回归的一项既有失败和证据见 `docs/superjarvis-process-runtime-progress.md`。
-
-- 系统管理设置已按职责重新整理：实例三分区、Worker 组两分区，合并重复并发/目录输入，模型来源改只读信息，实例 ID 收入详情，运行维护操作独立。v1 草稿、名称及权限边界保持；保存区明确尚未应用到运行环境。组合/路由/设置 42 项及共享界面 3 项通过，布局收紧后受影响的 40 项复验通过；已验证 730×718 直接入口和 1280×720 DSH 嵌入布局，最终只发布四个静态资源，宿主 PID 未变。具体证据及真实运行管理未接入的限制见 `jarvis/README.md`。
-
-- 系统管理支持普通 Worker 执行组展开及组织／大脑独立命名。默认新组并发 3，运行数据未知时显示未同步；展开后按同层最大高度调整子组位置，保持实例边界。每实例组织名称继续用于分组／代理／层级，大脑名称独立保存为可选 `brainName`，旧 v1 草稿兼容；当前仍仅标签页配置设计，不改变真实助手基本设置。4318 已更新静态资源，宿主未重启；发布、浏览器和专项验证见 `jarvis/README.md`。
-
-- 系统管理概览已增加实例分组轮廓：一组只含本实例大脑和直属 Worker，虚拟入口属于父组，其目标大脑另成一组。分组名称、边界与连线随展开和缩放同步；不改变现有纵向布局、角色图标或画布面积。4318 已更新四个静态前端资源，宿主 PID 未变；真实浏览器分组归属与布局证据见 `jarvis/README.md` 的实例分组记录。
-
-- 最新系统管理概览已按用户网络树参考改为自上而下的紧凑节点拓扑；移除实例大卡片与重复标题，导航合为一栏、图例和缩放浮在边缘。完整 DSH 1920×919 下画布 1640×804、现有三层组合默认展开无滚动；1280×720 文档无整体溢出、画布内部滚动。28 项组合专项、3 项共享回归通过，浏览器已验证分支折叠、配置归属及缩放。已更新 4318 四个静态资源，宿主未重启；存储与后台边界不变。此次取代下述历史横向拓扑布局，具体证据见 `jarvis/README.md` 的纵向拓扑记录。
-- 后续角色视觉已按用户要求更新：脑形、机器人与入口箭头分别标识大脑、Agent、虚拟 SuperJarvis Worker；中性色实线实体节点与虚线胶囊代理入口配合，代理到下级大脑使用虚线连接。画布尺寸保持 1640×804，宽屏现有节点完整显示、元信息无截断；28 项组合和 3 项共享回归通过，已发布 4318 静态资源，宿主未重启。证据见 `jarvis/README.md` 的角色视觉记录。
-
-- 当前功能入口为独立 DSH Web profile 的 `http://127.0.0.1:4318/`，侧栏“贾维斯”承载对话和设置；该环境已部署完整 superagent、Gateway 和 Jarvis。仓库中的可选 Jarvis/Gateway 注册仍默认关闭，不代表安装包会自动启用接单。
-- Gateway 首期异步交办、只读查询、后台反馈及定向约束已实现。Windows 完整宿主的受控模型验收覆盖实际 Worker 工具产物、期间继续聊天、回答、停止、失败反馈与反馈恢复；具体保证边界见 [实施与联调](docs/jarvis-gateway-integration.md)。
-- 用户自行完成 GitHub 配置后，当前 4318 宿主未暂停且没有部署错误。2026-11-13 已有一个真实模型驱动的公开仓库只读任务完成，后台结果经 Gateway 返回；任务运行期间后续用户轮次也已完成。Worker 本次通过公开 REST 读取，不能据此宣称 Worker 私库凭据、推送或 Issue→PR 已验收。
-- 真实试用是一项有限证据，不等于所有模型质量、全部外部业务场景或生产部署通过。原 4317 服务及记录保留；日常桌面 DSH 未改。完整 `pnpm check` 仍未通过，已核实失败与实际专项结果分别见 [Gateway 实施记录](docs/jarvis-gateway-progress.md) 和 [GitHub 连接记录](docs/github-connection-progress.md)。
-- 本轮代码整理不自动重启用户服务。真实试用证据来自整理前的 4318 发布快照；整理阶段发现的重问修复以针对性测试验证，尚未部署到该运行进程。
-- 2026-11-14 组合管理已按用户纠正集成到现有贾维斯“设置 → 系统管理”，并改为以 SuperJarvis 实例为中心逐层进入，Worker 收在所属实例的本地执行。复用设置路由、导航和视觉变量，旧独立 HTML 仅兼容跳转。4318 已更新四个静态前端资源，宿主 PID 未变化；未修改后端或用户数据。组合部分仅保存标签页草稿，实例连接、递归委派和运行时管理尚未实现。22 项相关自动测试通过；本轮已在真实浏览器验证该管理页的进入/返回、配置归属与 Worker 分区，1280×720 默认概览完整展示、390×844 配置表单内滚动且保存区可见，两尺寸均无整页溢出。证据与范围见 `jarvis/README.md`。
-- 2026-11-14 后续按真实 DSH 嵌入布局优化系统管理空间：合并设置导航到顶部，编辑页使用全宽表单和横向分区。1920×919 下可用表单面积约为原来的两倍；1280×720 嵌入页面和 390×844 窄屏无整页溢出，保存区可见。最终 19 项组合专项、3 项共享界面回归通过，静态发布未重启宿主；当前发布和证据见 `jarvis/README.md` 的空间优化记录。
-- 本文件按日期保留设计、接入和验收阶段的历史快照；其中“当时未实现／未部署”不能覆盖本小节的当前事实。运行状态、账号凭据与用户对话不进入版本控制，恢复证据保存在忽略目录 `.artifacts/`。
-- 2026-11-14 后续将系统管理概览改为组合拓扑，直接显示实例内的 Worker、`Agent · DSH` 执行类型与实例间委派关系，支持展开/收起、缩放及所属实例内的配置操作。24 项组合专项和 3 项共享回归通过；真实 DSH 1920×919 页面中现有三层拓扑完整显示，1280×720 仅画布内部滚动。已更新 4318 静态资源、宿主未重启；当前仍是配置草稿，不代表真实运行拓扑。最终发布与证据见 `jarvis/README.md` 的拓扑记录。
-- 2026-11-14 用户纠正上述拓扑缺少大脑和虚拟 Worker 后，最新概览已改为每实例一个贾维斯大脑，统一下挂 Agent／SuperJarvis 两类 Worker；SuperJarvis 虚拟 Worker 连到下一级大脑，递归展示。代理节点从既有关系派生，v1 草稿及后端未改。27 项组合专项、3 项共享回归通过；完整 DSH 宽屏与 1280×720 画布验证通过，已仅更新 4318 静态资源、宿主未重启。该记录覆盖上一版的直接实例连线设计；真实代理执行仍未实现。
+- UI 与后端由 DSH Web 服务托管；Jarvis 使用独立 DSH 用户会话，复用会话控制器、模型适配器和工具执行循环。DSH 持久化完整会话，Jarvis 的 SQLite 保存设置和对话投影；未复制 superagent 的任务状态。组织任务引擎复用原 `SettingsPage`/`PromptsPage` 和真实 `Runtime`、`Settings`、`Prompts`、`Sessions`、`MasterAssessor`、`DshExecutor`，保留来源、评估、执行、部署、全部提示词分段/技能/完整预览/版本历史；独立原入口与组织入口使用同一 root Store。组织业务进程独立、共享 DSH 原生模型/工具/会话，原四个后端 owner 已停用，原客户端保留。
+- **Worker 工具与技能**　空闲时保存后自动安全应用；有工作时持久保存目标配置并暂停新准入，当前工作及其必要续接沿原机制完成后应用；支持取消、失败重试及核对准确工作后停止并立即应用，恢复原组织运行状态。继续使用完整原 Runtime/Core/Sessions 和权限机制，不另建任务生命周期。等待期间允许日常聊天；仅等待人工回复的工单保留，不阻塞配置切换。运行实例在原进程更新 Worker 的工具、技能和跨组织权限上限，保留原来的工单与委派。
+- 集团运行时可保存新的直属 SuperJarvis。保存保留现有对话、任务、进程和代次。新下级初始停止，启动且原任务引擎就绪后，Router 按当前能力目录分派新任务。停止集团中枢会关闭日常对话、Router、Worker 和该实例已交出的委派任务，历史及设置仍可读。只有真实执行停止并完成持久化后才确认停止，无法确认的原生后台任务继续显示待清理。
+- 直属组织关系直接派生 Router 候选；旧 `redelegate` 布尔字段只作兼容读取，不再影响路由或新保存结果。仓库中的可选 Jarvis/Gateway 注册仍默认关闭，不代表安装包会自动启用接单。
+- **日常聊天**　每轮固定完整模型参数/版本/超时/显示偏好，后续轮次才采用新设置；Router、Worker、下级及机器委派模型保持原配置。重复请求不重新采样，关闭流式显示仍持久保存部分文字；root 用户 IPC 预算覆盖原设置允许的最长超时。身份在异步调用前后检查，拒绝旧宿主／旧进程请求；重复消息不重跑。真实模型出现的“推理结束但没有可见回复”已按用户表达失败处理，保留已提交任务和部分文字，不自动重放。
+- 按用户要求，运行配置移除“承载环境／当前 DSH 宿主”，工作目录明确标为可选并说明任务文件用途与系统默认分配；已有目录、后端限制和运行状态入口保持。
+- **贾维斯工具**　按用户“前期只暴露 read 类型工具”及“需求边界没问题就实施”授权，当前日常贾维斯只读直接工具限制、真实 root 组织任务引擎接单、每组织执行提示词管理、任务目录与本地成果打开/下载已发布到 **4318**；新任务不要求 GitHub。设置目录在自身权限过滤前采样，关闭项保留可重新开启，模型限制和执行 guard 继续生效，外部限制保持。
+- DSH 登录、同源和 CSRF 校验保护管理接口，管理初始化失败不影响原聊天。运行状态、账号凭据与用户对话不进入版本控制，恢复证据保存在忽略目录 `.artifacts/`。访问令牌不写入项目文档或验证截图。
 
 ### GitHub 配置改造的当前依据（2026-11-13）
 
@@ -312,38 +261,11 @@ Windows 日常 DSH 桌面的 `jarvis/dsh/desktop-entry/` 在点击时复用或�
 
 修改时按上述现有职责寻找落点，先阅读调用方和相关测试；不根据目录名称臆造尚未核实的依赖禁令。新增边界要求须写明依据。
 
-### 2026-11-12 DSH 接入前状态（历史快照）
-
-- `src/index.ts` 注入 DSH 的会话、工具、技能、模型与 Web 服务；`cordis.patch.yml` 为主会话和执行会话加载不同的 DSH 工具插件。`src/app/sessions.ts` 再按角色限制工具，其中执行工具白名单为 20 个名称；白名单不等于全部已加载，例如执行预设关闭了 `web_fetch`，命令工具还受运行平台影响。
-- `jarvis/model.mjs` 当前直接请求 Chat Completions，只处理文字回复，不执行工具调用。现有 `jarvis/` 尚未接入 DSH Session，也未纳入 `package.json` 的插件入口、导出和发布文件清单；直接安装当前包不会自动得到 Jarvis 功能。
-- 本机全局安装包版本为 `@deepseek-ai/dsh 0.2.1-rc.5`；已存在 `C:\Users\Administrator\.dsh\profiles\superagent\cordis.patch.yml`。本次仅核查文件与版本，未确认该配置是否运行、已加载哪些插件或是否与当前代码兼容。
-- 本仓库根目录当时没有 `node_modules` 和 `lib/index.js`；尚未为 DSH 接入安装根依赖、构建或部署。已有 Jarvis 独立服务及其测试不等于 DSH 联调已完成。
-- 当前工具页仍是此前误解为服务连接器的设计，尚未按 Agent 工具含义修正；其地址、连接状态等通用字段不是已确认的工具管理规范。
-
 ### 已知限制与未核实项
 
-- 上一小节保留接入前快照；最新接入事实见下面“DSH 接入结果”，不能再用接入前状态判断当前功能。
-- 已通过 DSH 路由 `/jarvis/` 保留贾维斯界面，具体实现与验证见 `jarvis/DSH-INTEGRATION.md`。其他执行底座与多仓库能力未纳入本阶段。
 - 当前工作台是 Windows；服务脚本 `scripts/dsh-superagent` 使用 `tmux` 并导入 Unix 的 `fcntl`，不能直接按现有脚本在原生 Windows 启动。此限制仅属于该服务管理脚本，不能据此认定插件必须运行在 Linux；`src/index.ts` 直接挂载 Runtime，Windows 完整宿主的首期受控执行和一次真实只读试用已通过。具体兼容改动与保证范围见实施记录。
 - 工单目录和账号命令包装不是操作系统安全隔离。产品若涉及多人使用或更广权限，应依据实际场景明确运行隔离与账号边界。
 - 架构文档明确旧记录尚无清理机制；长期运行的数据保留策略待设计。
-- 2026-11-11 的了解工作仅为静态文档和选定代码、测试阅读；未安装依赖、未构建、未运行测试、未启动服务，未完成完整代码审计。
-
-### 2026-11-12 DSH 接入结果（当日范围）
-
-本小节保留 Jarvis 独立接入时的结果；当日未接入 superagent 的限制已由 2026-11-13 Gateway 实施和部署记录更新，不能用作当前完整 profile 的说明。
-
-- 用户“那你接着干”授权实施既定插件接入和独立联调。增加 `dsh-superagent/jarvis` 包导出、发布文件及默认关闭的 Jarvis 插件/预设注册；superagent 领域、Router、Worker、Source 和原有执行规则未改。
-- 已在本机 DSH `0.2.1-rc.5` 加载当前源码包的 Jarvis 模块。独立 DSH_HOME 为 `.artifacts/jarvis-dsh/home/`，profile 为 `jarvis`，入口 `http://127.0.0.1:4318/jarvis/`；通过 `jarvis/dsh/start.ps1` 启动独立隐藏进程，进程登记和日志保存在该 home 下。未覆盖用户日常 DSH profile。
-- UI 与后端由 DSH Web 服务托管；Jarvis 使用独立 DSH 用户会话，复用会话控制器、模型适配器和工具执行循环。DSH 持久化完整会话，Jarvis 的 SQLite 保存设置和对话投影；未复制 superagent 的任务状态。
-- 工具列表来自实际会话注册信息。本机预设提供 12 个工具；开关保存到后端并在调用入口生效，只限制当前 Jarvis Agent，不改变其他 Agent 的规则。实际文件读写及禁用工具的强制调用拒绝已验证；工具数量不是固定产品上限。
-- Jarvis 页面可选择已配置的 DSH 模型服务/模型及其推理强度，设置温度、输出上限、回复时限和流式显示；服务端点与凭据由 DSH 服务配置管理。DSH 不支持的会话参数明确拒绝；原 Top P 配置不自动迁移，自动重试次数映射到专用 provider。
-- 原 4317 服务、数据库、密钥和旧对话保留，新插件新建上下文。本机通过只读原配置和内存中的解密凭据接通专用 DSH provider，检查端点绑定；不把密钥写进 profile。该本机过渡方式不是已确认的通用历史/凭据迁移方案。
-- `deepseek-flash` 的 high 请求已真实调用 read 并取得正确文件内容；其他模型、参数级别与容量尚未逐项验证。技能管理、经营数据和 superagent 任务交办尚未接通。
-- 独立 profile 仅加载官方 base/web 与 Jarvis；未构建或启用整套 superagent 主插件，不能宣称完成整包联合验收。已验证 rc.5，不据此宣称根项目 alpha.2 接口兼容性通过。详细边界、可恢复运行位置与证据见 `jarvis/DSH-INTEGRATION.md`。
-- 后续入口补齐：独立 DSH Web 主界面已显示“贾维斯”侧栏项，在主工作区嵌入同源 `/jarvis/` 页面。使用 `main`、`sidebar.panellist`、`shell.overlay` 扩展槽，切换主面板时保留 iframe，避免中断回复或丢失草稿。实际验证聊天草稿、设置草稿、隐藏期间真实 read 回复、重启记录恢复，以及 1280×720 和收起侧栏后的 480×900 布局。仅验证 Web 宿主，未安装到日常桌面 DSH。
-- rc.5 客户端扫描器不识别包子路径的客户端声明；面板使用随主包发布的嵌套 manifest，以 profile 下的相对文件路径加载。主包提供默认关闭的 `dsh-superagent-jarvis-panel`，与 Jarvis 后端、预设一起启用；未改原 superagent 客户端入口。
-- 启动器现在输出 DSH 自带的认证启动地址，入口为宿主根页面；配置读取使用已安装 DSH 的 YAML 方言，兼容 DSH 保存后的 YAML 以及原 JSON。访问令牌不写入项目文档或验证截图。
 
 ## 5. 开发与验证约束
 
@@ -368,75 +290,42 @@ Windows 日常 DSH 桌面的 `jarvis/dsh/desktop-entry/` 在点击时复用或�
 | 完整检查 | `pnpm check`，依次执行类型检查、测试和构建 |
 
 - 相关测试选择依据：`vitest.config.ts` 匹配 `tests/**/*.spec.{ts,tsx}`，结合改动行为选择已有测试；不虚构项目检查命令。
-- 初次检查时失败基线未核实；2026-11-13 已核实的有限基线见第 7 节：原 HEAD 与当前版本均复现 Store Windows/POSIX mode 及一个飞书 consumer 用例失败。完整 `pnpm check` 尚未通过，不得报告全量通过。
 - 2026-11-15 独立进程专项命令为 `node --test jarvis/process-runtime/manager.test.mjs jarvis/process-runtime/transport.test.mjs jarvis/process-runtime/dsh-bridge.test.mjs`，以及 `pnpm exec vitest run tests/process-runtime-core.spec.ts`。Node 版本须满足包声明。真实 DSH fixture 必须显式指定独立目录并分阶段运行，不能指向用户 4318 profile；启动／清理与证据要求见进程实施记录。
 - 单跳委派增加 `pnpm exec vitest run tests/core-delegation.spec.ts tests/process-delegation.spec.ts tests/process-delegation-races.spec.ts`；宿主增加 `node --test jarvis/process-runtime/delegation-manager.test.mjs jarvis/process-runtime/delegation-bridge.test.mjs jarvis/process-runtime/delegation-process.test.mjs`。最后一项使用真实业务子进程与桥接、受控 DSH 模型／工具替身，不等同于真实模型联调。验证日志在 `.artifacts/delegation/`，实际结果统一记录在委派实施记录。
 - 独立会话增加 `pnpm exec vitest run tests/process-conversation.spec.ts`，宿主增加 `node --test jarvis/process-runtime/conversation-host.test.mjs jarvis/process-runtime/conversation-http.test.mjs jarvis/process-runtime/reply-progress.test.mjs`；认证回归为 `node --test jarvis/dsh/system-api.test.mjs`。先构建当前 `lib`，使用满足包声明的 Node 24；最终批次、初始失败与修复记录在 `.artifacts/root-chat/`，公开摘要在会话实施记录。
-- 本轮选定联合回归 77 通过、1 失败：`tests/class-docs.spec.ts` 检出既有 `src/app/github-connection.ts` 的 `ConnectionFailure` 缺 JSDoc，该文件与 HEAD 相同，失败未豁免。新增运行时与 Gateway 专项通过，不能据此声明完整检查通过。
-- 初次核查未发现仓库已跟踪的 `.github` 工作流；合并前 CI 要求与远端分支保护尚未核实。完整检查命令不能替代尚未知晓的远端门禁。
-- Jarvis 独立验证命令为 `node --test jarvis/server.test.mjs` 和 `node --test jarvis/ui.test.mjs`；UI 测试直接使用根项目已声明的 jsdom 29.1.1，正常安装锁定依赖后即可运行，不再依赖 `.artifacts/` 下的私装路径，详情见 `jarvis/README.md`。实际使用本机已验证的 Node 24.22.1；系统 PATH 中的 Node 22.17.0 低于项目声明版本。其结果不替代底座全量检查或真实模型服务验收。
+- 完整检查命令不能替代尚未知晓的远端门禁。
+- Jarvis 独立验证命令为 `node --test jarvis/server.test.mjs` 和 `node --test jarvis/ui.test.mjs`；UI 测试直接使用根项目已声明的 jsdom 29.1.1，正常安装锁定依赖后即可运行，不再依赖 `.artifacts/` 下的私装路径，详情见 `jarvis/README.md`。其结果不替代底座全量检查或真实模型服务验收。
 - 工具/技能交互设计的独立验证为 `node --test jarvis/capabilities.test.mjs`。页面位于 `jarvis/public/capabilities.*`，仅保存浏览器标签内的草稿，不调用工具或改变底座配置。该命令覆盖旧独立服务的设计草稿，不能证明真实连接、权限或技能挂载；插件的真实工具设置由 DSH 专项联调验证。
 - 组合管理设计验证为 `node --test --test-timeout=30000 jarvis/composition.test.mjs jarvis/composition-routing.test.mjs jarvis/composition-settings.test.mjs`，覆盖交互草稿、两种宿主静态路由及现有设置路由集成。共享界面回归为 `node --test --test-timeout=30000 jarvis/ui.test.mjs jarvis/capabilities.test.mjs jarvis/model-picker.test.mjs`。运行维护状态未连接时必须明确为未获取，不能用本地点击伪造实例启动、健康或维护成功；真实委派和运行时验收不属于该测试范围。
 - DSH 联调验收至少覆盖：插件实际加载和页面可达；基本设置、模型选择与支持的参数生效；多轮对话、流式回复及停止；重启后配置和对话恢复；受控测试目录内工具真实调用与禁用后的阻断。针对接入实现补充检查，不以 UI 草稿测试或白名单静态阅读代替运行验收；具体自动化命令在实现后据实记录。
-- DSH 接入回归命令：`node --test jarvis/dsh/runtime.test.mjs jarvis/server.test.mjs jarvis/ui.test.mjs jarvis/capabilities.test.mjs`，2026-11-12 本机 11 项通过。真实 DSH 受控模型联调命令为 `node --test jarvis/dsh/integration.test.mjs`，须先按 `jarvis/DSH-INTEGRATION.md` 配置专用测试 provider 和 `JARVIS_DSH_TEST_HOME`；6 项通过（含父测试）。未设置环境变量时该联调会跳过，不能将跳过报告为通过。
-- 2026-11-12 另验证真实模型 read、实际进程重启后的配置/对话/工具策略恢复、工具页宽窄屏无整页溢出及发布文件清单；证据在 `.artifacts/jarvis-validation/`。当时 Jarvis 检查范围内无已知失败；后续底座有限失败基线已核实，完整检查尚未通过，生产部署未验收。
-- 主界面接入后复跑上述 11 项回归通过；新增 `node --test jarvis/dsh/profile.test.mjs` 两项通过，验证 JSON/YAML/未执行的 `!!js` 表达式解析及损坏配置拒绝。需要本机联调 `launch.json` 或 `JARVIS_DSH_PACKAGE` 指向已安装 DSH，否则跳过；不得把跳过计为通过。入口交互与截图、重启状态、发布文件证据保存为 `.artifacts/jarvis-validation/navigation-*`。
-- 模型快捷切换新增验证：`node --test jarvis/dsh/runtime.test.mjs jarvis/dsh/model-discovery.test.mjs jarvis/dsh/model-wire.test.mjs jarvis/model-picker.test.mjs jarvis/ui.test.mjs jarvis/server.test.mjs jarvis/capabilities.test.mjs jarvis/dsh/profile.test.mjs`，2026-11-12 本机 18 项通过、无跳过。真实官方模型目录读取及当前 DSH 的 max/low/模型切换保存、拒绝未提供的 medium 已通过；恢复原 high 配置，8 条对话内容一致。DSH 协议适配器向本地受控服务实际发送 max 已验证，未声称真实模型 max 生成质量验收。浏览器自动化连接超时，本轮快捷面板宽窄屏视觉验收尚未完成；证据与限制在 `.artifacts/jarvis-model-picker/`。
+- DSH 接入回归命令：`node --test jarvis/dsh/runtime.test.mjs jarvis/server.test.mjs jarvis/ui.test.mjs jarvis/capabilities.test.mjs`。真实 DSH 受控模型联调命令为 `node --test jarvis/dsh/integration.test.mjs`，须先按 `jarvis/DSH-INTEGRATION.md` 配置专用测试 provider 和 `JARVIS_DSH_TEST_HOME`。未设置环境变量时该联调会跳过，不能将跳过报告为通过。
+- `node --test jarvis/dsh/profile.test.mjs`。需要本机联调 `launch.json` 或 `JARVIS_DSH_PACKAGE` 指向已安装 DSH，否则跳过；不得把跳过计为通过。
+- `node --test jarvis/ui.test.mjs jarvis/capabilities.test.mjs`。
+- 模型快捷切换新增验证：`node --test jarvis/dsh/runtime.test.mjs jarvis/dsh/model-discovery.test.mjs jarvis/dsh/model-wire.test.mjs jarvis/model-picker.test.mjs jarvis/ui.test.mjs jarvis/server.test.mjs jarvis/capabilities.test.mjs jarvis/dsh/profile.test.mjs`。
 
 ## 6. 尚待产品讨论的决策
 
-2026-11-12 界面重设计的当前实现：默认聚焦对话，经营概览按需展开；输入区显示已保存的模型和推理强度。回复支持基础 Markdown 安全排版与复制。上述布局为本轮交付供用户验收，不增加经营数据接入。`node --test jarvis/ui.test.mjs jarvis/capabilities.test.mjs` 两项通过，包含新增界面行为和输出安全断言；DSH 宽窄屏验证证据位于 `.artifacts/jarvis-redesign/`。
-
 - 后续产品验收与实际试用反馈如何收敛为下一项经用户确认的工作；不因一次任务完成自动扩大场景或权限。
-- 已补齐独立 DSH Web 主界面的贾维斯入口；日常桌面 DSH 的安装与其宿主能力兼容性尚未验证。
 - 用户主要通过界面、GitHub、飞书还是其组合发起和推进工作。
 - 首期范围、自动化程度、人工决定点、账号权限和部署环境。
 - 贾维斯是否以一个长期存在的主身份承接全部用户对话，还是按工作空间、项目或用户建立多个上下文；这些上下文如何隔离。
 - 用户可见的进展粒度、内部 Agent Team／Workflow 的可解释程度，以及何时允许用户查看底层执行细节。
 - Demo 已确认的首个场景是“用户把 GitHub Issue 交给 Jarvis，目标是完成修改并得到一个可审查的 PR”；消息状态模型、页面范围和验收示例仍待细化。
 - 当前插件已接入一个独立的 DSH 用户会话；旧服务记录保留，本机配置映射见接入记录。通用历史迁移、长期记忆与多上下文隔离仍待讨论；不复制底座任务状态或授权规则。
-- 本机已有模型的 high 配置与 read 调用已验证；其他模型和参数兼容性仍需逐项验证。独立服务采用 Chat Completions/SQLite/Windows DPAPI；DSH 插件的持久化和凭据边界见接入结果。长期记忆、提醒偏好仍不属于本阶段。
-- Gateway 首期已按 D2 实现，并在独立 4318 profile 启用，完成一次真实模型公开仓库只读试用；具体命令、稳定关联、可靠回执、重试去重和事件回传见 `docs/jarvis-gateway-integration.md`，运行证据见实施记录。不预设外部常驻服务；日常桌面环境及真实 GitHub 写入专项仍需分别验收。
+- 其他模型和参数兼容性仍需逐项验证。长期记忆、提醒偏好仍不属于本阶段。
+- 不预设外部常驻服务；日常桌面环境及真实 GitHub 写入专项仍需分别验收。
 - 目标核对的原缺口已有受限入口解决：`submitConstrained`／`commandReceipt` 与 `src/core/dispatch.ts` 在接收、路由、重评估及消费时核对持久约束；普通 `receive` 的既有行为保留。不得以 Router 自报目标正确替代这些校验，也不得外推为全部管理工具的内容隔离。
-- 前台短回合交办和后台反馈已实现。2026-11-13 Windows 独立完整宿主受控验证实际 Worker 保持运行时，前台交办轮次和下一轮聊天均完成；随后真实只读任务运行期间的后续用户轮次也已完成。这些有限样本不构成模型延迟或质量承诺。跨来源既有任务的自动接管仍不在首期范围内。
+- 跨来源既有任务的自动接管仍不在首期范围内。
 - 开发前方案明确的保证边界：持久定向约束只保证有 command／trigger 来源的协议副作用，不代表已隔离主 Session 全部无来源管理工具；首期反馈保证已提交的 Jarvis Outbox 消息与当前可行动状态，不承诺完整状态事件日志。该边界和首期不接管外部已建任务、清空上下文后的通知承接语义需随方案一并验收，不能在交付中省略限制。
 
 上述待定细节不作为已确认的实现范围；后续在已确定的插件与会话方向下逐项收敛，记录决定及依据。
 
 ## 7. 依据与变更记录
 
-- 2026-11-16：用户明确要求“禁止使用一切简化”，提升为覆盖设计、实现、集成、提示词、配置、运行、持久化、迁移、验证及交付的硬约束；同步在工作区入口提示读取。明确禁止以简化替代完整 Superagent 接入，记录当前五段提示词及新运行链的实际偏差。本次仅更新约束文件，不声称实现整改已完成。
+2026 年 11 月的完整变更记录与测试基线见[历史交付记录](docs/governance/historical-deliveries-2026-11.md)。
 
-- 2026-11-14：用户要求先设计可组合 SuperJarvis 的 Demo。首次另建系统管理壳被用户明确否定，后续改为现有 Jarvis 设置内组件并撤销新标签页入口；新增设计必须复用已有产品。前端静态资源已发布至 4318，未重启或修改 superagent 核心、Gateway 协议、运行配置与持久化格式。实例注册与设置仅为当前浏览器标签内的草稿。实现与验证边界见 `jarvis/README.md`。
-- 2026-11-14：用户指出 Worker/SuperJarvis 类型混排与管理逻辑不清。改为当前实例 → 直属下级 → 进入实例的层级管理；实例自身配置、本地执行和运行状态按实例隔离，面包屑跨层级导航也保护草稿。专项及共享回归共 22 项通过，并补充真实浏览器宽窄屏验证；仅更新既有 4318 静态前端，宿主未重启。
-
-- 2026-11-14：用户确认“那就 superjarvis，更新到约束”，将 Jarvis + Gateway + superagent 整体命名为 **SuperJarvis**；明确产品名、可修改的助手显示名称与内部模块名称的区别。本次仅更新项目约束，不涉及代码或运行配置改名。
-
-- 2026-11-13 整理阶段复核：独立审查复现“已回答后同文重问沿用旧问题身份”回归，已在核心 Report 转移中修复；显式重问产生新问题身份，未答同文仍去重、省略问题仍保留，旧回答不能用于新问题。先红后绿的定点验证及修复后 183 项核心/Gateway 回归通过，详见实施记录。文档索引补齐新增模块/测试，编号识别、Markdown 行尾及路径比较适配 Windows；`tests/docs.spec.ts` 6 项通过。4 个 UI 文件直接使用已声明 jsdom 后的 8 项检查通过，原环境夹具保留断言适配 Windows 后分组 13 项通过。最终根类型检查、构建均退出 0；完整 `pnpm check` 尚未通过，本轮未重启部署运行服务。
-
-- 2026-11-13：用户自行完成 GitHub 配置后表示“应该通了”，并要求整理代码、提交推送、更新约束。只读核实当前独立 4318 Runtime 无部署错误且未暂停，一个真实模型公开仓库只读任务 ended/completed、1 个 Assignment，Gateway 反馈 turn 已 complete，任务期间后续用户轮次也已 complete。Worker 使用公开 REST，未证明私库凭据或写入；本轮整理不新增产品需求，提交与远端同步以实际 Git 记录为准。
-
-- 2026-11-13：用户确认改善 GitHub 配置并要求“那你先改”，授权直接修改 superagent 来源配置界面与连接流程：支持仓库 URL、页面账号连接和 Token 输入、CLI 自动发现及高级兼容入口、明确连接状态；复用既有 Settings/Setup 检查，不更改任务授权、调度及 GitHub 部署前提。浏览器授权须先核实凭据隔离和真实可行性，不把不可用入口伪装成功。修改依据、分工和实际验证记录在 `docs/github-connection-progress.md`。
-
-- 2026-11-13：用户明确“开始开发吧；自己设置一个任务，持续推进”，授权按已评审的 D2 方案实施 Gateway。此前“本轮只设计”是历史阶段记录，不再限制当前实施。持续任务、阶段状态、分工与实际验证统一记录在 [Gateway 实施记录](docs/jarvis-gateway-progress.md)；保留原环境、元项目修改依据和首期保证边界。
-- 2026-11-13 首期受控验收状态（15:10）：新增 `src/jarvis-gateway/` 与 `dsh-superagent/jarvis-gateway` 默认关闭入口，`src/core/dispatch.ts` 实现受限命令/Thread/消费校验，Store 升至 schema 12；Jarvis 增加高层交办/查询及后台通知接入。Windows rc.5 独立完整 Runtime／Store／Router／Worker 已验证普通本地任务实际 PowerShell 执行和文件产物、后台执行期间继续聊天、问题回答、正确任务停止、失败反馈及宿主强停重启后的单次交付。该阶段模型与外部 GitHub CLI 为受控替身；后续部署和真实只读试用见本节最新记录，不覆盖专项的保证边界。部署说明见 [实施与联调](docs/jarvis-gateway-integration.md)。
-- 2026-11-13 持久性补证：真实 Core／Gateway SQLite、Engine、Effects 和 Outbox 的 7 项测试通过，覆盖 5 个子进程突然退出检查点及 new／answer 两种实际事务回滚；与完整宿主重启证据分别记录，不用 Memory Engine 冒充持久恢复。新增过程中没有发现需要再改生产代码的问题。
-- 2026-11-13 平台结论纠正：用户指出插件可以在 Windows 安装后，重新核查撤回“必须等待 Linux 环境”的推断。应先验证 Windows 原生 DSH 插件路径，只有实际复现的兼容问题才作为修复依据；插件加载成功不自动证明整个执行链通过，服务管理脚本不可用也不等于插件不可用。路径校验、CLI 查找、子进程和 Worker 包装命令按实际证据处理，不默认扩为全套移植。
-- 2026-11-13 验证基线更新：Node 24.22.1 下根类型检查、构建和已选定核心/存储/Gateway/Jarvis 专项通过，具体命令与计数以实施记录为准。原 HEAD 与当前版本都复现 Store 的 Windows/POSIX mode 断言失败，以及飞书 consumer 一个用例等待/清理失败；未删断言或加跳过。完整 `pnpm check` 尚未通过。第 5 节的“未核实”保留初次检查背景，不覆盖本条已核实的有限基线。
-
-- 目标与协作方式：用户在 2026-11-11 明确提出“带界面的产品，以本项目为底座”，要求共同思考界面结合方式、真实目的与最终产物，并授权把有价值内容更新为项目约束。
-- 产品愿景：用户在 2026-11-11 明确提出以贾维斯为目标体验，用户只与单一助手对话，底层允许存在复杂的 Agent Team 和 Workflow，但不直接暴露给用户。
-- 集成结论：用户接受“Jarvis 用户体验层 + Gateway 适配边界 + superagent 执行底座”的总体方案；第一阶段先做不接真实执行的 Jarvis 对话 Demo，首个 Issue 到可审查 PR 的场景已确认。2026-11-12 进一步确认 DSH 插件形态与独立 Jarvis 会话，具体接入接口仍需验证。
 - 产品和领域依据：`README.md`、`docs/000-philosophy.md` 至 `docs/005-panel.md`。
 - 部署、架构和扩展依据：`docs/006-deployment.md` 至 `docs/008-cookbook.md`；技术及验证命令以 `package.json`、配置和实际代码为准。
-- 2026-11-11：建立项目约束，记录首轮静态核查基线；尚未确定的产品方案保持待决策状态。
+- 浏览器授权须先核实凭据隔离和真实可行性，不把不可用入口伪装成功。
+- 2026-11-13 平台结论纠正：用户指出插件可以在 Windows 安装后，重新核查撤回“必须等待 Linux 环境”的推断。应先验证 Windows 原生 DSH 插件路径，只有实际复现的兼容问题才作为修复依据；插件加载成功不自动证明整个执行链通过，服务管理脚本不可用也不等于插件不可用。路径校验、CLI 查找、子进程和 Worker 包装命令按实际证据处理，不默认扩为全套移植。
 - 2026-11-11：用户补充范围与变更门禁：不得擅自扩展需求；没有证据、明确理由和针对性验证，不修改 superagent 元项目代码。贾维斯集成讨论在该门禁下进行。
-- 2026-11-12：用户认可将长期集团运营场景作为入口设计依据；默认入口升级为“董事长驾驶舱”，技术任务详情保留为下钻视图。
-- 2026-11-12：用户要求设置改为整页，仅保留更专业的 Jarvis 模型设置；所有页面采用最终上线的高保真设计，去掉 Demo 标注及设计解释。界面高保真不等于已接入真实服务。
-- 2026-11-12：按用户纠正，将“工具”明确为 `read/write` 等 Agent 工具，复用 DSH 的实际工具注册；此前服务连接器式界面需修正，不作为需求依据。
-- 2026-11-12：用户认可同一 DSH 插件包内保留独立 Jarvis 模块和会话，下一阶段先补齐插件接入，再在独立 profile 联调设置、对话与工具，随后推进 superagent 任务交办。本次更新约束与接入前事实，未执行插件安装、迁移或联调。
-- 2026-11-12：用户授权继续后，完成 Jarvis 插件模块、独立 profile 安装及设置/对话/工具联调，补充接入结果和实际验证命令。保留旧服务和日常 DSH 环境，经营概览及任务交办未扩展。
-- 2026-11-12：用户指出缺少 DSH 主界面入口并授权继续，补齐侧栏、主工作区和切换状态保留；更新默认启动地址及 YAML 配置读取，完成独立 Web profile 验证，未将 Web 验证扩大为桌面部署完成。
-- 2026-11-13：用户决定暂不增加 Jev 等前置意图识别模型，待实际效果明确后再评估；本次仅固化该决策，Gateway 和异步任务交办尚未实现。
-- 2026-11-13：用户要求按重新说明的当前方案继续，并将讨论更新到约束；固化“Jarvis 前台短回合、Gateway 可靠适配、superagent 后台异步执行”的职责，以及任务关联核对、按需摘要、反馈归并和暂不增设管理 Agent 的边界。同步区分已确认方向、待验证接口与现有运行状态；本次仅修改项目约束，未实现 Gateway 或修改底座代码。
-- 2026-11-13：按用户要求形成 Gateway 开发前设计，覆盖首期范围、模块和依赖、命令／Thread／Ticket 关联、最小底座扩展、持久交办与反馈、会话代际、验收矩阵及回退；成稿后进行独立评审并修订。设计及评审记录独立落盘，本轮没有业务代码改动或运行验收。

@@ -27,6 +27,21 @@ import {
   executeProjectTool,
 } from './projects-matters.mjs';
 
+test('the initial turns and notification cursor cover the same history including gaps and the next delivery', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-snapshot-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.deepEqual(store.turnSnapshot(), { turns: [], notificationCursor: 0 });
+  const notify = id => store.notification({ id, role: 'assistant', source: 'gateway' });
+  notify('first'); notify('first'); notify('second');
+  const snapshot = store.turnSnapshot();
+  assert.deepEqual(snapshot.turns, store.turns());
+  assert.equal(snapshot.notificationCursor, store.messagePage().nextCursor);
+  assert.ok(snapshot.notificationCursor > snapshot.turns.length);
+  notify('third');
+  assert.deepEqual(store.messagePage(snapshot.notificationCursor).items.map(r => r.turn.id), ['third']);
+});
+
 test('Store seeds projects-matters revision 0 and enforces project/matter CRUD, uniqueness & CAS 409', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-unit-'));
   const store = new Store(join(dir, 'state.sqlite'));
@@ -171,6 +186,19 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
   const created = findMatterByWorkRef(store, 'JW-111122223333');
   assert.equal(created.projectId, 'proj-ttjf');
   assert.equal(created.status, 'active');
+  const baseline = await readProjectsMattersView(store, { inspectWork: () => ({ status: 'completed', canSubmit: false }) });
+  const batched = await readProjectsMattersView(store, {
+    inspectWorks: refs => {
+      assert.deepEqual(refs, [created.activeWorkRef]);
+      return new Map([[created.activeWorkRef, { canSubmit: false }]]);
+    },
+    inspectWork: () => assert.fail('no detail read expected'),
+  });
+  assert.deepEqual(batched, baseline);
+  for (const [status, canSubmit] of [['completed', true], ['completed', false], ['merged', false], ['closed', false]]) {
+    const view = await readProjectsMattersView(store, { inspectWork: workRef => ({ workRef, status, canSubmit }) });
+    assert.equal(view.matters.find(matter => matter.id === created.id).activeWorkCanSubmit, canSubmit, status);
+  }
 
   // 3. Plain-Markdown background question without jarvis-matter block degrades cleanly to clarify + options: []
   const bgPlain = extractAndApplyMatterUpdate(store, {
@@ -901,4 +929,185 @@ test('Native project tools: jarvis_projects_read/write execute single & batch op
   assert.doesNotMatch(userPromptNoTools, /jarvis_projects_read|jarvis_projects_write/);
   const bgPrompt = formatProjectsMattersForPrompt(store, { kind: 'background', canReadProjects: true, canWriteProjects: true });
   assert.doesNotMatch(bgPrompt, /jarvis_projects_read|jarvis_projects_write/);
+  const bgAutoPrompt = formatProjectsMattersForPrompt(store, {
+    kind: 'background',
+    autoAutonomyMatter: { id: 'm-tool-next', targetMilestone: '更新生产', autoContinueCount: 0 },
+  });
+  assert.match(bgAutoPrompt, /canSubmit === true.*严禁调用 operation="new"/);
+  assert.match(bgAutoPrompt, /canSubmit === false.*operation="new"/);
+});
+
+test('background protocol selects only this delivery with full constraints even beyond the foreground list', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const guardrails = '限'.repeat(120) + '只允许设计';
+  await mutateProject(store, { revision: 0, action: 'create', id: 'p-review', name: '本项目', guardrails });
+  await mutateProject(store, { revision: 1, action: 'create', id: 'p-unrelated', name: '无关项目' });
+  for (let i = 0; i < 31; i++) await mutateMatter(store, { revision: 2+i, action: 'create', id: 'm-review-'+i,
+    title: '任务号'+i, projectId: 'p-review', scope: '完整边界'+i, acceptanceCriteria: '验收要求'+i, involvement: 'auto', targetMilestone: '方案设计' });
+  const current = store.setting(PROJECTS_MATTERS_SETTING_ID).value.matters[30];
+  const prompt = formatProjectsMattersForPrompt(store, { kind: 'background', autoAutonomyMatter: current });
+  for (const required of [current.title, current.scope, current.acceptanceCriteria, guardrails]) assert.ok(prompt.includes(required), required);
+  assert.doesNotMatch(prompt, /无关项目/);
+  assert.equal(prompt.match(/任务号\d+/g).length, 1);
+  extractAndApplyMatterUpdate(store, { turn: { assistant: '确认派单' }, kind: 'user', contextTags: [{ kind: 'matter', matterId: current.id }],
+    gatewayReceipts: [{ status: 'queued', operation: 'new', workRef: 'JW-batch', commandId: 'c-batch' }], conversationId: 'conv-batch' });
+  const pinned = getMatterById(store, current.id).matter;
+  const delivery = { conversationId: 'conv-batch', events: [{ workRef: 'JW-batch' }] };
+  let proof;
+  const actual = formatProjectsMattersForPrompt(store, { kind: 'background', autoAutonomyMatter: pinned, delivery, attest: value => { proof = value; } });
+  assert.equal(proof?.revision, store.setting(PROJECTS_MATTERS_SETTING_ID).revision);
+  assert.equal(proof?.matterId, current.id);
+  for (const required of [current.title, current.scope, current.acceptanceCriteria, guardrails]) assert.ok(actual.includes(required));
+  assert.doesNotMatch(actual, /无关项目/);
+  assert.equal(actual.match(/任务号\d+/g).length, 1);
+  const empty = formatProjectsMattersForPrompt(store, { kind: 'background' });
+  assert.doesNotMatch(empty, /任务号|无关项目|本项目/);
+});
+
+test('mixed notifications, stale questions and generated metadata cannot transfer a work, an allowance or a human decision', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'matter-proof-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+  const read = id => getMatterById(store, id).matter;
+  const apply = (data, directive) => extractAndApplyMatterUpdate(store, {
+    conversationId: 'conv', turn: { assistant: directive
+      ? ['```jarvis-matter', JSON.stringify({ op: 'update', ...directive }), '```'].join('\n') : '' }, ...data,
+  });
+  const tags = id => [{ kind: 'matter', matterId: id }];
+  for (const id of ['a', 'b']) {
+    await mutateMatter(store, { revision: setting().revision, action: 'create', id, title: id, status: 'active' });
+    apply({ kind: 'user', userText: '查进度', contextTags: tags(id),
+      gatewayReceipts: [{ operation: 'new', workRef: 'JW-' + id }] }, { matterId: id, involvement: 'auto' });
+    assert.equal(read(id).involvement, 'deep');
+    assert.equal(read(id).autonomyGrant, undefined);
+  }
+  const elevate = { op: 'update_matter', matterId: 'a', involvement: 'auto' };
+  for (const userTurn of [{ user: '查看进度', contextTagIds: ['matter:a'] }, { user: '你直接定', contextTagIds: ['matter:b'] }]) {
+    await assert.rejects(executeProjectTool(store, projectWriteToolName, elevate, { userTurn }), err => err.status === 403);
+  }
+  assert.equal(read('a').involvement, 'deep');
+  apply({ kind: 'background', workRefs: [{ workRef: 'JW-a', questionId: 'qa' }, { workRef: 'JW-b', questionId: 'qb' }, 'JW-unrelated'] },
+    { matterId: 'b', status: 'active', shortSub: '混合摘要' });
+  assert.deepEqual(read('a').workRefs, ['JW-a']);
+  assert.deepEqual(read('b').workRefs, ['JW-b']);
+  assert.equal(read('b').activeQuestionId, 'qb');
+  assert.equal(read('a').activeQuestionId, 'qa');
+  const answer = questionId => ({ kind: 'user', contextTags: tags('b'), userText: '我选第二项',
+    gatewayReceipts: [{ operation: 'answer', workRef: 'JW-a', questionId }] });
+  apply(answer('stale'), { matterId: 'b', status: 'attention', needAction: '扩大部署范围' });
+  assert.equal(read('a').decisions.length + read('b').decisions.length, 0);
+  const question = read('a').needAction;
+  apply(answer('qa'), { matterId: 'b', status: 'attention', needAction: '扩大部署范围' });
+  assert.equal(read('a').decisions[0].tier, 'L3');
+  assert.equal(read('a').decisions[0].title, question);
+  assert.equal(read('b').decisions.length, 0);
+  assert.equal(read('b').activeQuestionId, 'qb');
+  apply({ kind: 'background', workRefs: ['JW-a'] }, { matterId: 'a', decisions: [
+    { id: 'forged', at: 'yesterday', tier: 'L3', actorName: '用户', workRef: 'JW-b', chosen: '部署', title: '伪造' },
+  ] });
+  const entry = read('a').decisions[0];
+  assert.equal(entry.workRef, 'JW-a');
+  assert.equal(entry.tier, 'L2');
+  assert.notEqual(entry.id, 'forged');
+  assert.notEqual(entry.at, 'yesterday');
+  await mutateMatter(store, { revision: setting().revision, action: 'pause', id: 'a' });
+  apply({ kind: 'background', workRefs: ['JW-a'] }, { matterId: 'a', status: 'active' });
+  assert.equal(read('a').status, 'paused');
+  apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'attention', actionType: 'accept', needAction: '人工验收' });
+  apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'active' });
+  assert.equal(read('b').actionType, 'accept');
+});
+
+test('L1 producer history survives rewritten summaries and identical conclusions from separate assignments', async t => {
+  const { recordWorkerDecisions } = await import('./projects-matters.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'matter-worker-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { matterId } = extractAndApplyMatterUpdate(store, { kind: 'user', userText: '修复', conversationId: 'conv',
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-a' }], turn: { assistant: '已提交' } });
+  const entries = ['a', 'b'].map(letter => ({ id: 'dec-' + letter.repeat(32), assignmentId: letter,
+    ticketId: 'ticket', instanceId: 'qa', actorName: '测试部', title: '验收', chosen: '通过', at: new Date().toISOString() }));
+  recordWorkerDecisions(store, 'JW-a', 'other', entries);
+  assert.equal(getMatterById(store, matterId).matter.decisions.length, 0);
+  recordWorkerDecisions(store, 'JW-a', 'conv', entries);
+  recordWorkerDecisions(store, 'JW-a', 'conv', entries);
+  extractAndApplyMatterUpdate(store, { kind: 'background', workRefs: ['JW-a'], turn: { assistant: '汇总完成' } });
+  extractAndApplyMatterUpdate(store, { kind: 'background', workRefs: ['JW-a'],
+    deliveryEvents: [{ workRef: 'JW-a', text: '### 自主决策留痕\n- **[验收]**｜采用：通过' }] });
+  const decisions = getMatterById(store, matterId).matter.decisions;
+  assert.deepEqual(decisions.map(d => d.producer.assignmentId), ['b', 'a']);
+  assert.ok(decisions.every(d => d.tier === 'L1' && d.workRef === 'JW-a'));
+  const full = Array.from({ length: 51 }, (_, i) => ({ ...entries[0], id: 'dec-' + String(i).padStart(32, '0'),
+    at: new Date(Date.now() + i * 1000).toISOString(), assignmentId: String(i) }));
+  recordWorkerDecisions(store, 'JW-a', 'conv', full);
+  const saved = store.setting(PROJECTS_MATTERS_SETTING_ID);
+  recordWorkerDecisions(store, 'JW-a', 'conv', full);
+  assert.equal(store.setting(PROJECTS_MATTERS_SETTING_ID).revision, saved.revision);
+  assert.equal(getMatterById(store, matterId).matter.decisions.length, 50);
+});
+
+test('production reports need explicit checks and must not synthesize verified results for a visible feature', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'jarvis-production-report-'));
+  const store = new Store(join(dir, 'state.sqlite'));
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const id = 'future-reminder', workRef = 'JW-000000000049';
+  await mutateMatter(store, { revision: 0, action: 'create', id, title: '提醒可提前完成', status: 'active', targetMilestone: '更新生产' });
+  extractAndApplyMatterUpdate(store, { kind: 'user', turn: { assistant: '已交办' }, contextTags: [{ kind: 'matter', matterId: id }],
+    gatewayReceipts: [{ operation: 'new', workRef }] });
+  const report = (acceptanceChecks, productionCheck, deliveryEvents = [], extra = {}) => {
+    extractAndApplyMatterUpdate(store, { kind: 'background', workRefs: [workRef], deliveryEvents, ...extra,
+      turn: { assistant: ['```jarvis-matter', JSON.stringify({ op: 'update', matterId: id, status: 'done',
+        shortSub: '已完成', needAction: '已上线，请验收', acceptanceChecks, productionCheck }), '```'].join('\n') } });
+    return getMatterById(store, id).matter;
+  };
+  const incomplete = report([false, '   ']);
+  assert.equal(incomplete.actionType, 'clarify');
+  assert.match(incomplete.shortSub, /缺少生产实测记录/);
+  assert.deepEqual(incomplete.acceptanceChecks, []);
+  assert.doesNotMatch(incomplete.needAction, /已完成|已上线/);
+  const checks = ['测试用户从日历打开明天的提醒，点击提前完成，刷新后日历和积分流均有记录'];
+  const path = { version: '9dde2caa', role: '普通测试用户', entry: '日历打开明天的提醒', action: '点击提前完成',
+    observed: '刷新后日历和积分流均有记录', evidence: '记录 reminder-path.png' };
+  const receipt = { kind: 'result', workRef, reportRef: 'abcd'.repeat(8), text: '功能核对记录\n生产实测 ' + JSON.stringify(path) };
+  const health = { ...receipt, text: '9dde2caa 已部署，静态资源一致，公网健康检查通过' };
+  for (const delivery of [[health], [{ ...receipt, kind: 'failure' }], [{ ...receipt, workRef: 'JW-old' }],
+    [receipt, health], [{ ...receipt, text: receipt.text.replace(path.action, '') }, { ...receipt, text: path.action }]]) {
+    assert.equal(report(['同版测试通过', '已合并', '公网健康检查通过'], path, delivery).actionType, 'clarify');
+  }
+  assert.equal(report(checks, { version: '9dde2caa', role: '已部署', entry: '静态', action: '资源', observed: '一致', evidence: '公网' }, [health]).actionType, 'clarify');
+  const appended = report(checks, path, [receipt], { gatewayReceipts: [{ workRef, operation: 'append' }] });
+  assert.equal(appended.status, 'active');
+  assert.equal(appended.actionType, null);
+  const question = { kind: 'question', workRef, attentionId: 'ask', text: '是否允许用测试账号？' };
+  const asked = report(checks, path, [question, receipt], { workRefs: [{workRef, questionId: 'ask'}] });
+  assert.equal(asked.actionType, 'clarify');
+  assert.equal(asked.needAction, question.text);
+  assert.equal(report(checks, path, [receipt]).actionType, 'clarify');
+  assert.equal(report(checks, path, [receipt], { gatewayReceipts: [{workRef, operation: 'answer', questionId: 'ask'}] }).status, 'active');
+  const submitted = report(checks, undefined, [receipt]);
+  assert.deepEqual(submitted.productionCheck, { ...path, workRef, reportRef: receipt.reportRef });
+  assert.equal(submitted.status, 'attention');
+  assert.equal(submitted.actionType, 'accept');
+  assert.deepEqual(submitted.acceptanceChecks, checks);
+  const failure = { kind: 'failure', workRef, text: '日历入口复测失败' };
+  for (const ignored of [[receipt], [{ ...failure, workRef: 'JW-old' }], [{ kind: 'progress', workRef }]]) {
+    assert.deepEqual(report(checks, undefined, ignored), submitted);
+  }
+  for (const conflict of [failure, { ...receipt, reportRef: 'ba'.repeat(16) }, health]) {
+    const retired = report(checks, path, [conflict]);
+    assert.equal(retired.actionType, 'clarify');
+    assert.equal(retired.productionCheck, undefined);
+    assert.deepEqual(retired.acceptanceChecks, []);
+    assert.match(retired.shortSub, /不一致/);
+    assert.equal(report(checks, undefined, [receipt]).actionType, 'accept');
+  }
+  const followUp = report(checks, undefined, [question], { workRefs: [{ workRef, questionId: 'ask' }] });
+  assert.equal(followUp.actionType, 'clarify');
+  assert.equal(followUp.activeQuestionId, 'ask');
+  assert.equal(followUp.needAction, question.text);
+  assert.equal(followUp.productionCheck, undefined);
+  assert.match(formatProjectsMattersForPrompt(store, { kind: 'user' }), /真实用户路径/);
+  assert.match(formatProjectsMattersForPrompt(store, { kind: 'background' }), /可见入口.*刷新读回.*健康检查/);
 });

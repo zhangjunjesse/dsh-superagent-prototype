@@ -313,6 +313,39 @@ test('explicit related work references open separate task flows without joining 
   assert.equal(ui.id('logs-role').value, ''); assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).traceId, 'turn:session:1');
 });
 
+test('trace sidebar and header distinguish one matter, the completed original, its continuation and the owning Router failure', async t => {
+  const matter = { id: 'matter-1', title: '同一事项 <img src=x>' };
+  const original = { workRef: 'JW-first', traceId: 'work:root:JW-first', matter, title: '原工单',
+    status: 'done', statusLabel: '已完成', endedAt: '2026-12-18T13:12:00Z', latestAt: '2026-12-21T13:12:00Z',
+    successorWorkRefs: ['JW-next'], latestTitle: '目标工单已结束，已忽略请求', keyCount: 1, rawCount: 1 };
+  const next = { workRef: 'JW-next', traceId: 'work:root:JW-next', matter, title: '打回修复',
+    status: 'error', statusLabel: '模型请求失败 · 待复核', predecessorWorkRef: 'JW-first', errorCount: 1, keyCount: 1, rawCount: 1 };
+  const row = event(2,{traceId:'turn:session:6',organizationId:'manager',organizationName:'研发管理部',level:'error',
+    title:'模型配额已用尽',event:'assistant/attempt',relatedTraces:[next.traceId]});
+  const ui = await open(t,{rows:[row],hook:request=>{
+    if (request.path !== '/api/logs') return;
+    const items=request.query.get('trace')===original.traceId ? [] : [row];
+    return Response.json({traces:[next,original],mode:'key',supportsModes:true,total:items.length,items,nextCursor:null});
+  }});
+  const card = ref => ui.id('logs-trace-list').querySelector('[data-pick-trace="work:root:'+ref+'"]');
+  await until(() => card('JW-first'));
+  assert.match(card('JW-first').textContent,/已完成.*同一事项.*续办工单.*JW-next.*已忽略/);
+  assert.match(card('JW-next').textContent,/待复核.*同一事项.*前序工单.*JW-first/);
+  ui.d.querySelector('[data-trace-tab="running"]').click();
+  assert.equal(card('JW-first'),null);assert.equal(card('JW-next'),null);
+  ui.d.querySelector('[data-trace-tab="all"]').click();
+  card('JW-first').click();
+  await until(() => ui.d.querySelector('.logs-trace-link')?.textContent.includes('JW-next'));
+  ui.d.querySelector('.logs-trace-link').click();
+  await until(() => ui.listRequests().at(-1)?.query.get('trace')===next.traceId && ui.id('logs-list').textContent.includes('模型配额已用尽'));
+  assert.match(ui.d.querySelector('.logs-trace-context').textContent,/待复核.*同一事项.*前序工单.*JW-first/);
+  assert.equal(ui.id('operation-logs-page').querySelector('img'),null);
+  ui.id('logs-list').querySelector('[data-log-id="2"]').click();
+  await until(() => ui.id('logs-related-work').querySelector('button'));
+  ui.id('logs-related-work').querySelector('button').click();
+  assert.equal(ui.listRequests().at(-1).query.get('trace'),next.traceId);
+});
+
 test('narrow-screen selection brings readable details into view without opening raw JSON', async t => {
   const ui = await open(t); ui.w.matchMedia = query => ({ matches: query.includes('max-width') });
   await until(() => ui.id('logs-list').children.length === 2);
@@ -355,6 +388,36 @@ test('quick filter chips filter logs by level and role, support reset, and searc
   await until(() => ui.listRequests().length === beforeSearch + 1 && ui.listRequests().at(-1).query.get('q') === '思考');
   assert.equal(ui.id('logs-list').children.length, 1);
   assert.equal(ui.id('logs-list').children[0].querySelector('[data-log-id]').dataset.logId, '3');
+});
+
+test('handoff rail distinguishes failed admission from ended history and subsequent progress on refresh', async t => {
+  const traceId = 'work:root:JW-one';
+  const child = { id: 'child', name: '发布运维部', keyCount: 9, rawCount: 12, errorCount: 9, state: 'error', statusLabel: '未接单' };
+  const malicious = '<img src=x onerror=alert(1)>';
+  const ui = await open(t, { hash: '#logs?trace=' + encodeURIComponent(traceId), hook(request) {
+    if (request.path === '/api/logs') return Response.json({
+      items: [event(1)], total: 1, nextCursor: null, supportsModes: true, mode: 'key', coverage,
+      traces: [{ traceId, workRef: 'JW-one', status: 'running' }],
+      pipeline: [{ id: 'root', name: '集团', state: 'done', keyCount: 2 }, child],
+    });
+  } });
+  const pill = id => ui.id('logs-handoff-rail').querySelector('[data-pipeline-org="' + id + '"]');
+  await until(() => pill('child'));
+  assert.equal(pill('root').querySelector('.logs-dp-icon').textContent, '✓');
+  assert.doesNotMatch(pill('root').textContent, /报错/);
+  assert.match(pill('child').textContent, /✕.*未接单.*累计 9 条报错/);
+  Object.assign(child, { state: 'done', historical: true, statusLabel: '已结束' });
+  await ui.tick();
+  assert.match(pill('child').textContent, /已结束.*累计 9 条报错/);
+  assert.doesNotMatch(pill('child').textContent, /✓|✕|未接单/);
+  assert.equal(pill('child').querySelector('.done,.error'), null);
+  Object.assign(child, { state: 'running', historical: false, statusLabel: malicious });
+  await ui.tick();
+  assert.equal(pill('child').querySelector('.logs-dp-icon.running').textContent, '●');
+  assert.ok(pill('child').textContent.includes(malicious));
+  assert.equal(pill('child').querySelector('img'), null);
+  assert.match(pill('child').textContent, /累计 9 条报错/);
+  assert.doesNotMatch(pill('child').textContent, /已结束|未接单/);
 });
 
 test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail and keyboard controls', async t => {

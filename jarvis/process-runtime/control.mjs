@@ -1,14 +1,16 @@
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hasRecoverableWork } from './delegation-activity.mjs';
 import { isDeepStrictEqual, promisify } from 'node:util';
+import { WORKSPACE_MARKER, ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { ProcessManager } from './manager.mjs';
 import { CapabilityApplications } from './capability-applications.mjs';
 import { ParentRepositories, ParentRepositoryError, readParentRepository } from './parent-repository.mjs';
 import {
   COPY_SEED_FILE, COPY_SEED_FAILED_FILE, CopySeedSchema, Store, WORKER_TOOL_NAMES, WorkerSkillsSchema,
-  defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig,
+  defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig, readExecutionSummary,
 } from '../../lib/process-runtime.js';
 import { buildCopyPlan, collectSubtreeNodes, scanWorkspaceSkills } from './organization-copy.mjs';
 
@@ -169,6 +171,8 @@ function hasAncestorGit(directory) {
 }
 
 async function ensureWorkspaceProjectBoundary(workspaceDir) {
+  ensureWorkspaceBoundary(workspaceDir);
+  // The separate native skill provider still requires a Git project root.
   if (!hasAncestorGit(workspaceDir) || existsSync(join(workspaceDir, '.git'))) return;
   try {
     await execFileAsync('git', ['init', '--quiet', '--template=', workspaceDir], { env: cleanGitEnv(), windowsHide: true });
@@ -228,12 +232,13 @@ function lifecycle(file, instanceId) {
 
 /** Explicitly saved local organization configuration; this owns one manager for the lifetime of its host. */
 export class SystemControl {
-  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions } = {}) {
+  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions, autoWakeChildren } = {}) {
     if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) throw new SystemControlError(400, '运行服务的数据根目录必须是绝对路径');
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir); this.file = join(this.rootDir, 'system-config.json');
     this.rootIntentFile = join(this.rootDir, 'root-runtime-intent.json');
     this.defaultModel = defaultModel; this.validateModel = validateModel;
+    this.autoWakeChildren = Boolean(autoWakeChildren ?? managerOptions?.autoWakeChildren);
     this.capabilityCatalog = capabilityCatalog; this.catalogCache = new Map(); this.catalogRequests = new Map();
     this.executionViewRequests = new Map();
     this.revision = 0; this.nodes = null; this.identities = {}; this.retiredParents = {}; this.saving = false; this.actions = new Map(); this.closing = false;
@@ -261,7 +266,12 @@ export class SystemControl {
     try { this.capabilities = new CapabilityApplications(this, capabilityApplications); }
     catch (cause) { throw new SystemControlError(500, '已保存的 Worker 设置应用记录无效，原文件已保留，请检查服务日志', { cause }); }
     this.manager = new ProcessManager(ctx, { rootDir: this.rootDir, instances: this.nodes ? this.runtimeConfig(this.nodes) : [] },
-      { ...managerOptions, initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: id => this.canRecoverInstance(id),
+      { ...managerOptions, autoWakeChildren: this.autoWakeChildren,
+        canAutoWakeTarget: id => !this.closing && !this.saving && !this.actions.has(id)
+          && !this.capabilities.affected(id) && Boolean(this.nodes?.some(n => n.id === id))
+          && (typeof managerOptions?.canAutoWakeTarget === 'function' ? managerOptions.canAutoWakeTarget(id) !== false : true),
+        wakeTarget: (id, checkSource) => this.autoWakeInstance(id, checkSource),
+        initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: (id, options) => this.canRecoverInstance(id, options),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
     this.cleanupOrphanCopyArtifacts();
@@ -274,12 +284,12 @@ export class SystemControl {
       if (root) { root.error = `集团自动恢复失败：${error.message}`; this.manager.record(); }
     });
   }
-  canRecoverInstance(id) {
-    if (id !== 'root') return true;
+  canRecoverInstance(id, { manual = false } = {}) {
+    if (id !== 'root') return !this.manager.instances.get(id)?.explicitlyStopped;
     // Existing restart/Worker records are already validated recovery promises.
     // Profiles predating this file must retain those promises, never infer one from a PID snapshot.
     if (this.rootIntent === undefined) return true;
-    return this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true;
+    return this.rootIntent?.desiredRunning === true && (manual || this.rootIntent.confirmed === true);
   }
   saveRootIntent(desiredRunning, confirmed) {
     const intent = { version: 1, instanceId: 'root', desiredRunning, confirmed, at: new Date().toISOString() };
@@ -294,17 +304,108 @@ export class SystemControl {
     if (id === 'root' && this.rootIntent === undefined && !this.closing && !this.manager.closing
       && root?.phase === 'running' && !root.cleanupPending) this.saveRootIntent(true, true);
   }
+  hasInFlightWork(id) {
+    return hasRecoverableWork(this.stateDirectory(id));
+  }
   async restoreRuntime() {
     await this.capabilities.recover();
     const root = this.manager.instances.get('root');
     if (this.closing || this.manager.closing) return;
     const intent = this.rootIntent, node = this.nodes?.find(item => item.id === 'root');
     if (this.closing || !node || !intent?.desiredRunning || !intent.confirmed || this.capabilities.affected('root')) return;
+    if (this.autoWakeChildren && Array.isArray(this.nodes)) {
+      const byId = new Map(this.nodes.map(item => [item.id, item]));
+      const toRestore = new Set();
+      for (const candidate of this.nodes) {
+        if (candidate.id === 'root' || this.manager.instances.get(candidate.id)?.explicitlyStopped || !this.hasInFlightWork(candidate.id)) continue;
+        let current = candidate;
+        const seen = new Set();
+        const chain = [];
+        let blockedByExplicitStop = false;
+        while (current && current.id !== 'root' && !seen.has(current.id)) {
+          seen.add(current.id);
+          if (this.manager.instances.get(current.id)?.explicitlyStopped) {
+            blockedByExplicitStop = true;
+            break;
+          }
+          chain.push(current.id);
+          current = current.parent ? byId.get(current.parent) : null;
+        }
+        if (!blockedByExplicitStop) {
+          for (const id of chain) toRestore.add(id);
+        }
+      }
+      const depthOf = id => {
+        let depth = 0, current = byId.get(id);
+        const seen = new Set();
+        while (current?.parent && !seen.has(current.id)) {
+          seen.add(current.id);
+          depth++;
+          current = byId.get(current.parent);
+        }
+        return depth;
+      };
+      const orderedChildren = [...toRestore].sort((a, b) => depthOf(b) - depthOf(a) || a.localeCompare(b));
+      for (const childId of orderedChildren) {
+        if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
+        if (this.capabilities.affected(childId)) continue;
+        const childNode = byId.get(childId), childInst = this.manager.instances.get(childId);
+        if (!childNode || !childInst || (childInst.phase === 'running' && !childInst.cleanupPending)) continue;
+        if (existsSync(join(this.stateDirectory(childId), COPY_SEED_FAILED_FILE))) continue;
+        try {
+          await this.checkExecution(childNode);
+          if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
+          const guard = () => {
+            if (this.closing || this.rootIntent !== intent || this.manager.instances.get(childId) !== childInst ||
+              childInst.explicitlyStopped || this.capabilities.affected(childId)) throw new SystemControlError(409, '自动恢复已被配置或停止请求取代');
+          };
+          await this.manager.start(childId, { guard });
+        } catch (error) {
+          childInst.error = `实例自动恢复失败：${error.message}`;
+          this.manager.record();
+        }
+      }
+    }
     if (root.phase === 'running' && !root.cleanupPending) return;
     await this.checkExecution(node);
     // A stop accepted during model/catalog checks owns the newer durable intent.
     if (this.closing || this.manager.closing || this.rootIntent !== intent) return;
     await this.manager.start('root');
+  }
+  async autoWakeInstance(id, checkSource) {
+    const existing = this.actions.get(id);
+    if (existing?.autoWake && existing.promise) return existing.promise;
+    if (this.closing || this.saving || existing || this.capabilities.affected(id)) {
+      throw new SystemControlError(409, '目标组织正在变更或启停，暂不能自动唤醒');
+    }
+    const node = this.nodes?.find(item => item.id === id);
+    const inst = this.manager.instances.get(id);
+    if (!node || !inst || inst.explicitlyStopped) {
+      throw new SystemControlError(409, '目标组织不可自动唤醒');
+    }
+    if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
+      throw new SystemControlError(409, '复制配置未生效，暂不能自动唤醒');
+    }
+    const operation = { action: 'start', autoWake: true, promise: null };
+    this.actions.set(id, operation);
+    operation.promise = (async () => {
+      try {
+        await this.checkExecution(node);
+        const guard = () => {
+          checkSource?.();
+          if (this.closing || this.saving || this.actions.get(id) !== operation || this.manager.instances.get(id) !== inst
+            || this.capabilities.affected(id) || inst.explicitlyStopped || existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
+            throw new SystemControlError(409, '自动唤醒已被保存或停止请求取代');
+          }
+        };
+        guard();
+        await this.manager.start(id, { guard });
+      } finally {
+        this.invalidateExecutionView(id);
+        if (this.actions.get(id) === operation) this.actions.delete(id);
+      }
+    })();
+    return operation.promise;
   }
   commitConfiguration({ revision, nodes, identities, capabilityApplications = this.capabilities.records }) {
     const retiredParents = { ...this.retiredParents }, present = new Set(nodes.map(node => node.id));
@@ -440,14 +541,15 @@ export class SystemControl {
       const item = manager.instances.get(node.id), owner = owners.get(node.id), candidate = targets.has(node.id);
       // A peer may have confirmed early while another readiness call was still pending.
       const sameOwner = item && item === owner?.item && item.generation === owner.generation && item.peer === owner.peer;
-      const available = ready.has(node.id) && sameOwner && item.phase === 'running' && !item.cleanupPending && !manager.capabilityHolds.has(node.id);
+      const activatable = ready.has(node.id) && sameOwner && item.phase === 'stopped' && manager.isActivatableTarget(currentSource, item);
+      const available = ready.has(node.id) && sameOwner && ((item.phase === 'running' && !item.cleanupPending && !manager.capabilityHolds.has(node.id)) || activatable);
       let status;
       if (node.id === rootId) status = 'self';
       else if (!currentSource) status = 'unknown';
       else if (!candidate) status = 'not-target';
       else if (!sourceActive) status = 'source-unavailable';
       else if (!verified || !item) status = 'unknown';
-      else if (available) status = 'ready';
+      else if (available) status = activatable ? 'auto-wake' : 'ready';
       else if (item.phase === 'running' && !sameOwner) status = 'unknown';
       else status = 'unavailable';
       return { id: node.id, parentId: node.parent, name: node.name, brainName: node.brainName,
@@ -456,15 +558,66 @@ export class SystemControl {
         routing: { candidate, available: Boolean(available), status } };
     }) };
   }
-  async get({ view } = {}) {
+  // Only trust an initialized Store paired with this organization and its workspace.
+  // Any uncertainty is resolved by the original management owner, never by a seed.
+  savedExecution(node) {
+    const dir = this.stateDirectory(node.id);
+    try {
+      // Adopted stores require the owner's original Gateway and Session checks.
+      if (lstatSync(join(dir, 'original-adoption.json'), { throwIfNoEntry: false })) return;
+      const marker = join(dir, 'process-instance.json');
+      const before = lstatSync(marker, { bigint: true });
+      if (!before.isFile() || before.nlink !== 1n || before.size > 65536n) return;
+      const owner = JSON.parse(readFileSync(marker, 'utf8'));
+      if (owner.instanceId !== node.id || !isAbsolute(owner.workspace)
+          || !samePath(owner.workspace, realpathSync.native(node.workspace))) return;
+      const identity = { deploymentId: node.id, principalId: 'local-user' };
+      const execution = readExecutionSummary(dir, identity);
+      const after = lstatSync(marker, { bigint: true });
+      if (before.dev === after.dev && before.ino === after.ino && before.ctimeNs === after.ctimeNs) return execution;
+    } catch { return undefined; }
+  }
+  async get({ view, onExecution } = {}) {
     const nodes = this.nodes ?? this.initialNodes();
     const snapshot = { available: true, revision: this.revision, configured: this.nodes !== null, rootId: 'root',
       nodes: clone(nodes), defaults: { model: this.currentDefaultModel(), workerTools: [...tools], engine: defaultEngineConfig() },
       catalogs: {}, runtime: this.manager.status() };
     // The graph needs saved organization identities and live process state, not management-owner startup or skill discovery.
     if (view === 'topology') return { ...snapshot, view: 'topology' };
-    const projectNode = async node => {
+    // Publish confirmed settings independently of slow management owners and tool
+    // discovery. Keep the original management path for migrations and missing data.
+    const confirmed = new Map();
+    if (onExecution && snapshot.configured) {
+      for (const node of snapshot.nodes) {
+        const execution = this.savedExecution(node);
+        if (execution) {
+          confirmed.set(node.id, execution);
+          onExecution({ revision: snapshot.revision, instanceId: node.id, execution });
+        }
+      }
+    }
+    // Keep owner starts bounded, but let each free slot take the next organization.
+    // Catalog enumeration cannot delay a model, even on the legacy owner path.
+    const mapNodes = async project => {
+      const results = new Array(snapshot.nodes.length);
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(4, results.length) }, async () => {
+        while (next < results.length) {
+          const index = next++;
+          results[index] = await project(snapshot.nodes[index], index);
+        }
+      }));
+      return results;
+    };
+    const settings = await mapNodes(async node => {
+      const execution = confirmed.get(node.id);
+      if (execution) return { execution };
       const view = await this.executionView(node);
+      onExecution?.({ revision: snapshot.revision, instanceId: node.id, ...view });
+      return view;
+    });
+    const projected = await mapNodes(async (node, index) => {
+      const view = settings[index];
       let catalog;
       if (this.capabilityCatalog) {
         try {
@@ -473,12 +626,7 @@ export class SystemControl {
         } catch { catalog = { tools: [], skills: [], complete: false, error: '暂时无法读取当前执行目录的工具与技能，请重新连接后再试。' }; }
       }
       return { node: { ...node, ...view }, catalog };
-    };
-    const projected = [];
-    // A stopped organization may need a management process; do not start every owner at once for a large graph.
-    for (let offset = 0; offset < snapshot.nodes.length; offset += 4) {
-      projected.push(...await Promise.all(snapshot.nodes.slice(offset, offset + 4).map(projectNode)));
-    }
+    });
     return { ...snapshot, nodes: projected.map(item => item.node),
       catalogs: Object.fromEntries(projected.filter(item => item.catalog).map(item => [item.node.id, item.catalog])), runtime: this.manager.status() };
   }
@@ -705,7 +853,7 @@ export class SystemControl {
       if (!onlyCopySeed) continue;
       rmSync(instanceDir, { recursive: true, force: true });
       const workspaceDir = join(this.rootDir, 'workspaces', id);
-      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh' || name === '.git')) {
+      if (existsSync(workspaceDir) && readdirSync(workspaceDir).every(name => name === '.dsh' || name === '.git' || name === WORKSPACE_MARKER)) {
         rmSync(workspaceDir, { recursive: true, force: true });
       }
     }
@@ -1033,13 +1181,15 @@ export class SystemControl {
     if (inst?.config) inst.config.model = clone(nextModel);
     return { synced: true, changed: true, revision: this.revision };
   }
-  async action(id, action, revision, { view } = {}) {
+  async action(id, action, revision, { view, recoveryId } = {}) {
     const rootStop = id === 'root' && action === 'stop';
     if (!rootStop) await this.initialization;
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     this.assertRevision(revision);
     if (!this.nodes?.some(node => node.id === id)) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
     if (!['start', 'stop', 'restart'].includes(action)) throw new SystemControlError(400, '不支持此实例运行操作');
+    if (recoveryId !== undefined && (action !== 'start' || typeof recoveryId !== 'string' || !recoveryId || recoveryId.length > 128))
+      throw new SystemControlError(400, '实例恢复参数不正确');
     await this.capabilityOperation(() => this.capabilities.assertUnrelated([id]));
     this.assertRevision(revision);
     const previous = this.actions.get(id);
@@ -1054,11 +1204,24 @@ export class SystemControl {
         if (existsSync(join(this.stateDirectory(id), COPY_SEED_FAILED_FILE))) {
           throw new SystemControlError(409, '复制配置未生效，请在组织设置中重新应用或放弃复制配置后再启动');
         }
+        // Offline settings require all prior owners to have drained. Retrying
+        // their original cleanup must not convert a suspension into a user stop.
+        if (recoveryId !== undefined || this.manager.instance(id).cleanupPending) {
+          let recovered;
+          try { recovered = await this.manager.retryPendingCleanup(id, recoveryId); }
+          catch (cause) {
+            if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代', { cause });
+            throw new SystemControlError(503, '原实例清理尚未完成，请查看运行状态和会话清理结果', { cause });
+          }
+          if (!recovered) throw new SystemControlError(409, '实例恢复状态已变化，请刷新后重试');
+          this.invalidateExecutionView(id);
+          if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
+        }
         await this.checkExecution(this.nodes.find(node => node.id === id));
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);
       }
-      await this.manager[action](id);
+      await this.manager[action](id, action === 'stop' ? undefined : { manual: true });
       const runtime = this.manager.status().instances.find(instance => instance.instanceId === id);
       if (runtime.phase !== (action === 'stop' ? 'stopped' : 'running') || runtime.cleanupPending || action === 'stop' && runtime.pid !== null) {
         throw new SystemControlError(503, '实例运行操作尚未完成，请查看运行状态和会话清理结果');

@@ -56,7 +56,7 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
         const agent = agents.get(input.sessionId);
         const events = agent.session.snapshotEvents();
         const turn = events.filter(e => e.type === 'turn/start').length + 1;
-        events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
+        events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: input.requestId } } });
         const text = await responder({ agent, tools: agentTools.get(input.sessionId), signal, turn, input });
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
@@ -313,7 +313,7 @@ test('runtime & gateway resilience: malformed directives (B1) and reconcile cras
   f.runtime.store.addTurn(recTurn);
   events.push(
     { seq: nextSeq, type: 'turn/start', data: { turn: turnNum } },
-    { seq: nextSeq + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: 'rec-req-1' } } },
+    { seq: nextSeq + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: 'rec-req-1' } } },
     { seq: nextSeq + 2, type: 'assistant/message', data: { turn: turnNum, message: { content: [{ type: 'text', text: '崩溃恢复完成。\n```jarvis-matter\n{"op":"upsert","title":"崩溃恢复出的事项"}\n```' }] } } },
     { seq: nextSeq + 3, type: 'turn/end', data: { turn: turnNum, reason: { kind: 'completed' } } },
   );
@@ -329,6 +329,10 @@ test('runtime & gateway resilience: malformed directives (B1) and reconcile cras
   assert.equal(detectExplicitInvolvementIntent('不要你直接定，先问我'), 'deep');
   assert.equal(detectExplicitInvolvementIntent('别切托管，我要重点参与'), 'deep');
   assert.equal(detectExplicitInvolvementIntent('不能全权定夺'), undefined);
+  for (const text of ['请解释托管少打扰是什么意思？', '我不想切为托管', '他提到“你直接定”', '切为托管吗', '我不允许你直接定', '我不同意切为托管', '请修复托管少打扰按钮']) {
+    assert.notEqual(detectExplicitInvolvementIntent(text), 'auto');
+  }
+  assert.equal(detectExplicitInvolvementIntent('退出托管'), 'deep');
   assert.equal(detectExplicitInvolvementIntent('不要先问我，你直接定'), 'auto');
 
   const submittedCalls = [];

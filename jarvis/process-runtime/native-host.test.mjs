@@ -392,9 +392,37 @@ test('an acknowledged original injected notice remains durable idle context acro
   assert.equal(f.host.journal.deliveries(id).find(row => row.input.requestId === input.requestId).state, 'acknowledged');
   assert.equal((await f.host.capabilityActivity()).busy, false); assert.equal(f.modelCalls.length, 0);
   await f.restartNative(); await f.ensure();
+  assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === id).passiveReviewInbox, undefined, 'a Worker is not the Router');
   assert.deepEqual(f.ctx.agents.get(id).inbox.nextStep, before, 'organization reload keeps the original controller-owned inbox');
   assert.deepEqual((await persistedInbox(f, id))['next-step'], before, 'the complete notice remains pending in real JSONL persistence');
   assert.equal((await f.host.capabilityActivity()).busy, false); assert.equal(f.modelCalls.length, 0);
+});
+
+test('only acknowledged next-step context permits an idle Router review retry without consuming the notice', { skip: !available, timeout: 20000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', inherited: [], local: [], allowedTools: [] }); await f.ensure();
+  const id = f.policy().sessionId, input = { sessionId: id, requestId: 'notice:config:9', text: 'Exact notice', mode: { inject: 'Configuration change' } };
+  await f.transport.sessions.deliver(input);
+  const restart = async expected => {
+    const cursor = f.observed.length;
+    await f.restartNative(); await f.ensure();
+    const restored = f.observed.slice(cursor).findLast(event => event.kind === 'restored' && event.sessionId === id);
+    assert.equal(restored.inboxEmpty, false);
+    assert.equal(restored.passiveReviewInbox, expected);
+    assert.equal(f.modelCalls.length, 0);
+    return f.ctx.agents.get(id);
+  };
+  const agent = await restart(true), notice = agent.inbox.nextStep[0];
+  assert.deepEqual((await persistedInbox(f, id))['next-step'], [notice]);
+  const { freezeMessage } = await f.load('@deepseek-ai/dsh-llm');
+  agent.inbox.replace(notice.id, freezeMessage({ ...notice, content: [{ type: 'text', text: 'Changed' }] }));
+  await restart(undefined);
+  agent.inbox.remove(notice.id); agent.inbox.append('next-turn', notice);
+  await restart(undefined);
+  agent.inbox.remove(notice.id); agent.inbox.append('next-step', notice);
+  const extra = freezeMessage({ ...notice, id: f.coreModule.messageId('notice:unacknowledged') });
+  agent.inbox.append('next-step', extra);
+  await restart(undefined);
+  assert.deepEqual(agent.inbox.nextStep, [notice, extra]);
 });
 
 test('notice attribution alone never hides executable, modified or unacknowledged native inputs', { skip: !available, timeout: 12000 }, async t => {
@@ -477,6 +505,7 @@ test('native force stops only exact confirmed executable inbox messages and pres
   assert.equal(f.modelCalls.length, 0);
   f.host.setCapabilityHold(undefined); await f.restartNative(); await f.ensure();
   const restored = f.ctx.agents.get(agent.id);
+  assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === agent.id).inboxEmpty, false);
   assert.deepEqual(restored.inbox.nextTurn, []); assert.deepEqual(restored.inbox.nextStep, [notice], 'organization reload preserves the controller-owned passive context');
   const durable = await persistedInbox(f, agent.id);
   assert.deepEqual(durable['next-turn'], []); assert.deepEqual(durable['next-step'], [notice], 'real JSONL persistence records the exact cancellation and retains the untouched notice');
@@ -758,6 +787,7 @@ test('new native Sessions use the original controller and workspace account with
   assert.ok(workspace.sessionIds.includes(originalId));
   assert.equal(agent.id, originalId); assert.equal(agent.session.header.cwd, originalCwd);
   assert.ok(f.observed.some(event => event.kind === 'restored' && event.sessionId === originalId));
+  assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === originalId).inboxEmpty, true);
   assert.ok(f.store.get(f.transport.cursorKey) >= f.host.bindings.get(originalId).restoredSeq, 'ensure returns only after the actual owner acknowledged restoration');
   assert.deepEqual(f.controllerCalls.find(call => call.type === 'create'), { type: 'create', sessionId: originalId,
     workspaceId: workspace.id, agentPreset: 'dsh-superagent-worker' });
@@ -898,4 +928,39 @@ test('native transport revives serialized agent/error payloads into Error instan
   assert.equal(received.error.code, 'PI_AI_ERROR');
   assert.equal(received.error.status, 503);
   assert.equal(String(received.error), 'LlmError: Our servers are currently overloaded. Please try again later.');
+});
+
+test('an old Router inbox cannot reintroduce project instructions into the next native step', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', inherited: [], local: [], allowedTools: [] });
+  await f.ensure();
+  const { freezeMessage } = await f.load('@deepseek-ai/dsh-llm');
+  const agent = f.ctx.agents.get(f.policy().sessionId);
+  agent.inbox.append('next-step', freezeMessage({ id: 'stale-project', role: 'user',
+    content: [{ type: 'text', text: 'OUTER_HOST_UPDATE' }], source: { kind: 'agent-instructions', form: 'instructions', changes: [] } }));
+  await f.transport.sessions.deliver({ sessionId: agent.id, requestId: 'resume-router', text: 'ORIGINAL_CANDIDATE', mode: 'queue' });
+  await agent.whenIdle();
+  assert.equal(f.modelCalls.length, 1);
+  const messages = JSON.stringify(f.modelCalls[0].messages);
+  assert.match(messages, /ORIGINAL_CANDIDATE/);
+  assert.doesNotMatch(messages, /OUTER_HOST_UPDATE/);
+});
+
+test('a resumed Worker keeps the current instruction but drops stale updates even when the old filename still exists', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] });
+  await f.ensure();
+  const { freezeMessage } = await f.load('@deepseek-ai/dsh-llm');
+  const agent = f.ctx.agents.get(f.policy().sessionId);
+  writeFileSync(join(f.config.workspace, 'AGENTS.md'), 'CURRENT_BUSINESS_RULES');
+  for (const [path, text] of [['AGENTS.md', 'OLD_HOST_RULES'], ['CLAUDE.md', 'MISSING_HOST_FILE'], ['AGENTS.md', 'CURRENT_BUSINESS_RULES']]) {
+    const change = { action: 'replace', scope: '.\0' + path, path, digest: createHash('sha1').update(text).digest('hex') };
+    agent.inbox.append('next-step', freezeMessage({ id: text, role: 'user', content: [{ type: 'text', text }],
+      source: { kind: 'agent-instructions', form: 'instructions', changes: [change] } }));
+  }
+  await f.transport.sessions.deliver({ sessionId: agent.id, requestId: 'resume-worker', text: 'ORIGINAL_TASK', mode: 'queue' });
+  await agent.whenIdle();
+  assert.equal(f.modelCalls.length, 1);
+  const messages = JSON.stringify(f.modelCalls[0].messages);
+  assert.match(messages, /ORIGINAL_TASK/);
+  assert.match(messages, /CURRENT_BUSINESS_RULES/);
+  assert.doesNotMatch(messages, /OLD_HOST_RULES|MISSING_HOST_FILE/);
 });

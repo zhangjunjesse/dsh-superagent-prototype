@@ -67,10 +67,12 @@ export function ticketDetail(host: ViewHost, id: string) {
       preview: preview(trigger.text), thread: threadKey(trigger.threads[0]!),
       ...handback ? { handback: { reason: handback.reason, at: handback.at } } : {} }
     const text = (value.kind === 'text' || value.kind === 'note') && value.text ? { text: markdown(value.text) } : {}
+    if (value.kind === 'worker-help') return { ...value, answer: { id: value.answer.id, revision: value.answer.revision },
+      delivered: !ticket.undelivered.includes(value.id) }
     return { ...value, ...text, delivered: !ticket.undelivered.includes(value.id), ...shown ? { trigger: shown } : {} }
   }
   // Pass `human = false` for bot-originated mandates so the Source kind still labels the actor as a bot if removed from the policy list.
-  const human = ticket.mandate.basis.via !== 'bot'
+  const human = ticket.mandate.basis.via !== 'bot' && ticket.mandate.basis.via !== 'autonomy'
   return { ...ticketLine(view, ticket), mandate: { ...ticket.mandate, actor: view.actor(ticket.mandate.actor, human) },
     basis: basisFacts(ticket.mandate.basis, view.rule), paused: store.settings().paused,
     channels: ticket.channels.map(channel => channelLink(view, channel)),

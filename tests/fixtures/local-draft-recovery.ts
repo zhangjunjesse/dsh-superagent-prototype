@@ -66,6 +66,7 @@ const deliverLocalDraft: typeof original.deliverLocalDraft = (owner, ...args) =>
 // Only replace the HTTPS transport. Both public owner operations, all Git commands and the owner journal run normally.
 mock.module(ownerModule, { namedExports: { ...original, prepareDraftSeed, deliverLocalDraft } })
 const { createProcessRuntime } = await import('../../src/process-runtime/runtime.ts')
+const { declaredTaskMaterials } = await import('./authorized-materials.ts')
 const brokerModule = '../../jarvis/process-runtime/github-draft.mjs'
 const { DelegatedGithubDrafts } = await import(brokerModule)
 Commands.prototype.run = async function (program, args) {
@@ -119,6 +120,7 @@ function open(id: Id) {
     model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read', 'write'], maxWorkers: 1, allowedParents: parent ? [parent] : [],
     delegationTargets: child ? [{ instanceId: child, organizationName: child, description: 'Deliver the original order', tools: ['read', 'write'] }] : [] }
   const host: ProcessHost = {
+    taskMaterials: declaredTaskMaterials,
     async run(request) {
       const call = (name: string, args: unknown) => nodes.get(id)!.tool({ ...request, name, args })
       if (request.sessionKey.startsWith('delegation:')) await call('delegation_prepare', { summary: order })
@@ -214,7 +216,7 @@ async function run() {
     writeFileSync(pullsFile, '[]'); writeFileSync(writes, ''); writeFileSync(join(root, 'initial-pid'), String(process.pid))
     const management = open('management'); await management.ready; await management.close(); nodes.delete('management')
     const store = new Store(join(management.config.stateDir, 'orchestrator.sqlite'))
-    try { const settings = store.settings(); store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: false,
+    try { const settings = store.settings(); store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true,
       config: { repository: branches.repository, cli: process.execPath } } } }) } finally { store.close() }
   }
   for (const id of [...ids].reverse()) await open(id).ready
@@ -254,7 +256,7 @@ async function run() {
   if (scenario === 'retained' && retryError) throw new Error('Retained original assignment retry failed: ' + retryError)
   if (scenario === 'retained') await until(async () => (await events()).some(e => e.kind === 'result' && e.text.includes(repository.html_url + '/pull/31')), 'original verified group result')
   else await until(async () => (await detail()).githubDraftHistory?.[0]?.latest.state === 'pushed' &&
-    (await events()).some(e => e.id.startsWith('github-draft:') && e.text.includes(checkpoint.candidateSha) && e.text.includes('尚未发出创建草稿的请求')), 'verified partial result in the original conversation', 39000)
+    (await events()).some(e => e.id.startsWith('github-draft:') && e.text.includes('本次读回来源 ' + checkpoint.candidateSha) && e.text.includes('尚未发出创建草稿的请求')), 'verified partial result in the original conversation', 39000)
   const view = await detail()
   const result: RecoveryResult = { workRef: checkpoint.workRef, conversation: checkpoint.conversation, baseSha: checkpoint.baseSha,
     candidateSha: checkpoint.candidateSha, firstError: checkpoint.firstError, retryError, status: view.status, events: await events(), history: view.githubDraftHistory?.at(0),

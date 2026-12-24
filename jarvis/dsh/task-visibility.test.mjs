@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +21,8 @@ function fixture(t, ids = ['root', 'studio']) {
     ledgers[id] = new GatewayLedger(join(state, 'jarvis-gateway.sqlite'), { deploymentId: `test-${id}`, principalId: 'user' });
   }
   let binding = { conversationId: 'conversation-a', dshSessionId: 'daily-a', generation: 3, status: 'ready' };
-  const runtime = { store: { sessionBinding: () => binding }, state: async () => ({ binding, runtime: 'dsh', turns: [] }),
+  const settings = new Map();
+  const runtime = { store: { sessionBinding: () => binding, setting: name => settings.get(name) }, state: async () => ({ binding, runtime: 'dsh', turns: [] }),
     gateway: { service: () => undefined, legacyService: () => undefined } };
   const system = { rootDir, nodes, manager: { status: () => ({ instances: [...phases].map(([instanceId, phase]) => ({ instanceId, phase })) }),
     state: () => { throw new Error('Task reads must never invoke state/tick'); }, gateway: () => { throw new Error('Task reads must never invoke Gateway'); },
@@ -31,12 +33,12 @@ function fixture(t, ids = ['root', 'studio']) {
     assert.equal(dirname(resolve(directory)), resolve(tmpdir())); assert.ok(basename(directory).startsWith('jarvis-task-visibility-'));
     rmSync(directory, { recursive: true, force: true });
   });
-  return { directory, rootDir, stores, ledgers, runtime, system, phases, tasks, bind: value => { binding = value; } };
+  return { directory, rootDir, stores, ledgers, runtime, system, phases, tasks, settings, bind: value => { binding = value; } };
 }
-function work(f, n, { ticketId, summary = `原始任务${n}`, quote = `用户原始目标${n}`, conversationId = 'conversation-a' } = {}) {
+function work(f, n, { ticketId, summary = `原始任务${n}`, quote = `用户原始目标${n}`, conversationId = 'conversation-a', predecessorWorkRef } = {}) {
   const workRef = `JW-work-${n}`, command = { id: `command-${n}`, workRef, triggerId: `trigger-${n}`, threadId: `thread-${n}`, operation: 'new',
     hash: `hash-${n}`, identity: { deploymentId: 'test-root', principalId: 'user' }, receivedAt: at, summary, quote, references: [],
-    origin: { conversationId, userMessageId: `user-${n}`, text: quote, source: 'user', at } };
+    ...(predecessorWorkRef ? { predecessorWorkRef } : {}), origin: { conversationId, userMessageId: `user-${n}`, text: quote, source: 'user', at } };
   f.ledgers.root.enqueue(command);
   if (ticketId) f.ledgers.root.settle(command.id, { commandId: command.id, payloadHash: command.hash, triggerId: command.triggerId,
     outcome: 'applied', ticketId, at: later });
@@ -48,9 +50,9 @@ function ticket(id, extra = {}) {
     origin: { triggerId: `trigger-${id}`, triggerIds: [`trigger-${id}`] }, execution: { name: 'Worker', directory: 'C:\\isolated-task', assignment: '既有派工' },
     assignments: [{ id: `assignment-${id}`, state: 'running', createdAt: at, startedAt: at }], createdAt: at, updatedAt: later, ...extra };
 }
-function delegated(f, { snapshot = true, phase = 'routed', childReport = 'progress' } = {}) {
+function delegated(f, { snapshot = true, phase = 'routed', childReport = 'progress', predecessorWorkRef } = {}) {
   const parent = ticket('parent'), child = ticket('child');
-  const task = work(f, 'parent', { ticketId: parent.id });
+  const task = work(f, 'parent', { ticketId: parent.id, predecessorWorkRef });
   parent.origin = { triggerId: task.command.triggerId, triggerIds: [task.command.triggerId] };
   const request = { targetInstanceId: 'studio', delegationId: 'delegation-1', parentTicketId: parent.id, parentAssignmentId: parent.assignments[0].id,
     parentDecisionId: parent.decisionId, operation: 'submit', commandId: 'delegation-submit', path: ['root'], tools: ['read'], text: parent.title };
@@ -107,6 +109,17 @@ test('exact conversation references include old messages and reject another conv
   assert.throws(() => f.tasks.list(new URLSearchParams('conversationId=conversation-b')), error => error.status === 404);
   f.bind({ conversationId: 'conversation-new', generation: 4, dshSessionId: 'daily-new' });
   assert.throws(() => f.tasks.detail('JW-work-0', new URLSearchParams('conversationId=conversation-a')), error => error.status === 404);
+});
+
+test('task projections expose the owning matter when a work reference is linked', t => {
+  const f = fixture(t), { workRef } = work(f, 'matter', { ticketId: 'matter-ticket', summary: '关联事项任务' });
+  f.stores.root.tickets.save(ticket('matter-ticket'));
+  f.settings.set('projects-matters', { revision: 3, value: { matters: [{ id: 'm-linked', title: '未来提醒支持提前完成', status: 'active', workRefs: [workRef] }] } });
+  const item = f.tasks.detail(workRef, new URLSearchParams('conversationId=conversation-a')).item;
+  assert.deepEqual(item.matter, { id: 'm-linked', title: '未来提醒支持提前完成', status: 'active' });
+  const next = work(f, 'matter-next', { ticketId: 'matter-next-ticket', predecessorWorkRef: workRef });
+  f.stores.root.tickets.save(ticket('matter-next-ticket'));
+  assert.equal(f.tasks.detail(next.workRef, new URLSearchParams('conversationId=conversation-a')).item.predecessorWorkRef, workRef);
 });
 
 test('original task details retain their own GitHub readback with the owning organization stopped', t => {
@@ -189,10 +202,12 @@ test('group task follows historical assignment bindings to the actual leaf and i
 });
 
 test('preparing child work is visible without a fictitious Worker and does not duplicate a later Core ticket', t => {
-  const f = fixture(t), task = delegated(f, { snapshot: false, phase: 'preparing' });
+  const f = fixture(t), prior = work(f, 'prior');
+  const task = delegated(f, { snapshot: false, phase: 'preparing', predecessorWorkRef: prior.workRef });
   let child = f.tasks.list(new URLSearchParams('organizationId=studio')).items;
   assert.equal(child.length, 1); assert.equal(child[0].status, 'routing'); assert.equal(child[0].execution.workerId, null);
   assert.equal(child[0].workRef, task.workRef);
+  assert.equal(child[0].predecessorWorkRef, prior.workRef);
   f.stores.studio.tickets.save(task.child);
   child = f.tasks.list(new URLSearchParams('organizationId=studio')).items;
   assert.equal(child.length, 1); assert.equal(child[0].ticketId, 'child');
@@ -280,4 +295,306 @@ test('task HTTP routes require login and same-origin, reject mutations, advertis
   const unavailable = await api(t); assert.equal((await unavailable('/api/tasks?conversationId=conversation-a')).status, 503);
   const failure = await api(t, { list: () => { throw new Error('private-path-password'); } });
   assert.deepEqual((await failure('/api/tasks?conversationId=conversation-a')).value, { error: '服务暂时无法处理请求' });
+});
+
+function pending(f, phase = 'preparing') {
+  const task = delegated(f, { snapshot: false, phase });
+  const { request, parent, binding } = task;
+  const out = 'process-delegation:out:' + key(parent.id, request.parentAssignmentId);
+  const incoming = 'process-delegation:in:' + request.delegationId;
+  binding.snapshot = { delegationId: request.delegationId, parentTicketId: parent.id, parentAssignmentId: request.parentAssignmentId,
+    childInstanceId: 'studio', status: 'pending', receipts: { [request.commandId]: 'pending' } };
+  parent.assignments[0].report = { state: 'waiting', summary: 'Waiting for child admission.', at };
+  f.stores.root.tickets.save(parent);
+  f.stores.root.set(out, binding);
+  return { ...task, out, incoming, read: () => f.tasks.detail(task.workRef, { conversationId: 'conversation-a' }).item };
+}
+
+test('an active outgoing binding shows the real department during wake, preparation and admission without claiming a Worker', t => {
+  const f = fixture(t), task = pending(f);
+  f.system.nodes[1].name = '测试验收部';
+  f.system.autoWakeChildren = true;
+  f.stores.root.set(task.out, { request: task.request, submitAttempted: false });
+  f.stores.studio.delete(task.incoming);
+  f.phases.set('studio', 'stopped');
+  assert.match(task.read().statusLabel, /等待唤醒/);
+  const status = f.system.manager.status;
+  f.system.manager.status = () => ({ instances: status().instances.map(item =>
+    item.instanceId === 'studio' ? { ...item, explicitlyStopped: true } : item) });
+  assert.equal(task.read().status, 'unknown');
+  f.system.manager.status = status;
+  f.phases.set('studio', 'starting');
+  assert.match(task.read().statusLabel, /启动中/);
+  f.phases.set('studio', 'running');
+  assert.match(task.read().statusLabel, /等待接单/);
+  f.stores.root.set(task.out, task.binding);
+  for (const [phase, label] of [['queued', /排队/], ['preparing', /准备/], ['routed', /等待接单确认/]]) {
+    f.stores.studio.set(task.incoming, { source: 'root', request: task.request, phase, summary: 'private preparation contents' });
+    const detail = task.read();
+    for (const item of [detail, f.tasks.list({ conversationId: 'conversation-a' }).items[0], f.tasks.list({ organizationId: 'root' }).items[0]]) {
+      assert.equal(item.status, 'routing');
+      assert.equal(item.execution.name, '测试验收部');
+      assert.equal(item.execution.ticketId, null);
+      assert.equal(item.execution.workerId, null);
+      assert.match(item.statusLabel, label);
+      assert.match(item.progress.summary, /测试验收部/);
+      assert.doesNotMatch(JSON.stringify(item), /private preparation contents|Waiting for child admission/);
+    }
+    assert.equal(detail.delegations[0].statusLabel, detail.statusLabel);
+    assert.match(f.tasks.list({ organizationId: 'studio' }).items[0].statusLabel, label);
+  }
+  for (const [patch, label] of [[{ prepared: true }, /准备完成/], [{ preparation: { pausedAt: 1 } }, /挂起/],
+    [{ preparation: { retryAt: 1 } }, /重试/]]) {
+    f.stores.studio.set(task.incoming, { source: 'root', request: task.request, phase: 'preparing', ...patch });
+    assert.match(task.read().statusLabel, label);
+  }
+  f.stores.studio.tickets.save(task.child);
+  f.stores.root.set(task.out, { ...task.binding, snapshot: { ...task.binding.snapshot, ticketId: task.child.id, status: 'running' } });
+  assert.equal(task.read().execution.workerId, 'worker-child');
+  assert.equal(task.read().progress.summary, '下级真实进展');
+});
+
+test('a pending snapshot cannot override blocked, cancelled, terminal, stale or unverified state', t => {
+  const f = fixture(t), { read, binding, out, parent, incoming, request } = pending(f);
+  for (const patch of [{ stopped: true }, { finished: true }, { error: 'private IPC failure' }, { replacement: {} },
+    { request: { ...request, parentDecisionId: 'other' } }, { snapshot: { ...binding.snapshot, delegationId: 'other' } },
+    { snapshot: { ...binding.snapshot, receipts: { [request.commandId]: 'denied' } } }]) {
+    f.stores.root.set(out, { ...binding, ...patch });
+    assert.equal(read().status, 'unknown');
+    assert.doesNotMatch(JSON.stringify(read()), /private IPC failure/);
+  }
+  f.stores.root.set(out, binding);
+  for (const id of ['root', 'studio']) {
+    f.phases.set(id, 'failed');
+    assert.equal(read().status, 'unknown');
+    f.phases.set(id, 'running');
+  }
+  f.stores.studio.set(incoming, { source: 'other', request, phase: 'preparing' });
+  assert.equal(read().status, 'unknown');
+  f.stores.studio.set(incoming, { source: 'root', request, phase: 'failed', error: 'private IPC failure' });
+  assert.equal(read().status, 'failed');
+  f.stores.studio.set(incoming, { source: 'root', request, phase: 'preparing' });
+  for (const [patch, label] of [
+    [{ assignments: [{ ...parent.assignments[0], report: { state: 'blocked', summary: '执行受阻回报', at } }] }, '执行受阻'],
+    [{ attention: { id: 'q', question: '请确认' } }, '等待答复'],
+    [{ cancellation: { requestedAt: at } }, '正在取消，等待确认'],
+    [{ ended: { outcome: 'completed', at } }, '已完成'],
+  ]) {
+    f.stores.root.tickets.save({ ...parent, ...patch });
+    const item = read();
+    assert.equal(item.statusLabel, label);
+    assert.doesNotMatch(JSON.stringify(item), /正在准备|等待接单/);
+  }
+});
+
+test('the matter audit and task list include a pending parallel leaf without replacing a real Worker or borrowing old assignments', async t => {
+  const f = fixture(t, ['root', 'studio', 'qa', 'review']), task = delegated(f);
+  f.system.nodes[3].parent = 'qa';
+  const assignment = task.parent.assignments[0];
+  assignment.executionTargets = ['studio', 'qa'];
+  f.stores.root.tickets.save(task.parent);
+  f.stores.root.delete('process-delegation:out:' + key(task.parent.id, assignment.id));
+  for (const target of assignment.executionTargets) {
+    const request = { ...task.request, targetInstanceId: target, delegationId: target };
+    f.stores.root.set('process-delegation:out:' + key(task.parent.id, assignment.id, target), {
+      ...(target === 'studio' ? task.binding : { request, snapshot: { ...task.binding.snapshot, delegationId: target, childInstanceId: target, ticketId: 'qa-1' } }),
+      parallelTarget: target,
+    });
+    if (target !== 'qa') continue;
+    const qa = ticket('qa-1');
+    qa.mandate.basis = { via: 'delegation', delegation: { ...request, parentInstanceId: 'root' } };
+    f.stores.qa.tickets.save(qa);
+    const leaf = { ...request, targetInstanceId: 'review', delegationId: 'review', parentTicketId: qa.id, parentDecisionId: qa.decisionId,
+      parentAssignmentId: qa.assignments[0].id, path: ['root', 'qa'] };
+    f.stores.qa.set('process-delegation:out:' + key(qa.id, leaf.parentAssignmentId), { request: leaf });
+    f.stores.review.set('process-delegation:in:review', { source: 'qa', request: leaf, phase: 'preparing' });
+  }
+  const item = f.tasks.list({ conversationId: 'conversation-a' }).items[0];
+  assert.equal(item.execution.workerId, 'worker-child');
+  assert.equal(item.progress.summary, '下级真实进展');
+  assert.match(item.statusLabel, /组织review.*准备/);
+  assignment.executionTargets.reverse();
+  f.stores.root.tickets.save(task.parent);
+  const reversed = f.tasks.list({ conversationId: 'conversation-a' }).items[0];
+  assert.equal(reversed.execution.workerId, 'worker-child');
+  assert.equal(reversed.progress.summary, '下级真实进展');
+  const request = await api(t, f.tasks, f.runtime);
+  f.runtime.store.setting = () => ({ revision: 1, value: { projects: [], matters: [
+    { id: 'm-test', title: '待准备的任务', workRefs: [task.workRef], conversationId: 'conversation-a' },
+  ] } });
+  const audit = await request('/api/projects-matters/matters/m-test/audit');
+  assert.equal(audit.status, 200);
+  const row = audit.value.tickets[0];
+  assert.match(row.organizationName, /组织studio.*组织review/);
+  assert.match(row.status, /组织review.*准备/);
+  assert.equal(row.summary, '下级真实进展');
+  assignment.state = 'ended';
+  task.parent.assignments.push({ id: 'latest', executionTarget: 'local', state: 'pending', createdAt: later });
+  f.stores.root.tickets.save(task.parent);
+  const after = f.tasks.detail(task.workRef, { conversationId: 'conversation-a' }).item;
+  assert.equal(after.status, 'queued');
+  assert.doesNotMatch(after.statusLabel, /组织review/);
+});
+
+test('polling scans admitted identities once per query, preserving local, pending and failed rows through pagination', t => {
+  const f = fixture(t), { request } = delegated(f);
+  f.stores.studio.tickets.save(ticket('local'));
+  for (const phase of ['preparing', 'failed']) {
+    f.stores.studio.set('process-delegation:in:' + phase, {
+      source: 'root', phase, request: { ...request, delegationId: phase, parentTicketId: phase },
+    });
+  }
+  const prepare = DatabaseSync.prototype.prepare, plans = [];
+  t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.includes('process-delegation:in:%')) {
+      const query = prepare.call(this, 'EXPLAIN QUERY PLAN ' + sql);
+      plans.push(query.all(...(sql.includes('LIMIT') ? [2, 0] : [])).map(row => row.detail).join('\n'));
+    }
+    return prepare.call(this, sql);
+  });
+  const results = [];
+  let cursor = 0;
+  do {
+    const page = f.tasks.list({ organizationId: 'studio', cursor, limit: 1 });
+    assert.equal(page.available, true);
+    assert.equal(page.items.length, 1);
+    results.push(page.items[0].id);
+    cursor = page.nextCursor;
+  } while (cursor != null && results.length < 6);
+  assert.deepEqual(results, ['studio:delegation:preparing', 'studio:local', 'studio:child', 'studio:delegation:failed']);
+  assert.ok(plans.length);
+  for (const plan of plans) assert.doesNotMatch(plan, /CORRELATED/);
+});
+
+test('a live intermediate department can confirm leaf admission while its own parent is blocked', t => {
+  const f = fixture(t, ['root', 'studio', 'review']);
+  const { parent, child, workRef, request } = delegated(f);
+  f.system.nodes[2].parent = 'studio';
+  parent.assignments[0].report = { state: 'blocked', summary: '等待下级连接恢复', at };
+  child.assignments[0].report = { state: 'waiting', summary: 'Waiting for child admission.', at };
+  f.stores.root.tickets.save(parent);
+  f.stores.studio.tickets.save(child);
+  const leaf = { ...request, path: ['root', 'studio'], targetInstanceId: 'review', delegationId: 'review',
+    parentTicketId: child.id, parentDecisionId: child.decisionId, parentAssignmentId: child.assignments[0].id };
+  f.stores.studio.set('process-delegation:out:' + key(child.id, leaf.parentAssignmentId), { request: leaf });
+  f.stores.review.set('process-delegation:in:review', { source: 'studio', request: leaf, phase: 'routed' });
+  const read = () => f.tasks.detail(workRef, { conversationId: 'conversation-a' }).item;
+  const item = read();
+  assert.equal(item.status, 'blocked');
+  assert.match(item.statusLabel, /执行受阻.*组织review.*等待接单确认/);
+  assert.equal(item.progress.summary, '等待下级连接恢复');
+  assert.equal(item.delegations.at(-1).childTicketId, null);
+  assert.doesNotMatch(JSON.stringify(item), /Waiting for child admission/);
+  f.phases.set('studio', 'stopped');
+  assert.doesNotMatch(JSON.stringify(read()), /等待接单确认/);
+});
+
+test('a parent Router failure survives the completed child projection without claiming a running Worker', t => {
+  const f = fixture(t), { parent, child, workRef } = delegated(f);
+  child.ended = { outcome: 'completed', at: later };
+  f.stores.studio.tickets.save(child);
+  const a = parent.assignments[0];
+  a.report = { state: 'waiting', at, summary: 'review the exact evidence' };
+  a.resultReviews = [{ id: 'review', summary: a.report.summary, modelFailure: { code: 'QUOTA', model: 'fixture/expired', turn: 86, at: later,
+    reportRef: key('report', a.id, a.report.state, at, a.report.summary) } }];
+  f.stores.root.tickets.save(parent);
+  const read = () => f.tasks.detail(workRef, { conversationId: 'conversation-a' }).item;
+  const item = read();
+  assert.equal(item.status, 'blocked'); assert.match(item.statusLabel, /复核受阻.*配额/);
+  assert.equal(item.execution.workerId, null); assert.equal(item.progress.organizationId, 'root');
+  assert.match(item.progress.summary, /fixture\/expired/);
+  assert.equal(item.delegations[0].status, 'completed');
+  a.resultReviews[0].modelFailure.retrySentAt = later;
+  f.stores.root.tickets.save(parent);
+  assert.match(read().statusLabel, /已重投/);
+  a.report.at = later;
+  f.stores.root.tickets.save(parent);
+  assert.notEqual(read().progress.source, 'router');
+});
+
+test('a queued work shows only its own active Router evaluation, even before ticket creation', t => {
+  const f = fixture(t), { workRef, command } = work(f, 'route');
+  const ref = { source: 'jarvis', id: command.threadId }, thread = 'jarvis:' + ref.id;
+  const trigger = { id: command.triggerId, threads: [ref], actor: { id: 'user', source: 'jarvis' }, human: true, at };
+  f.stores.root.triggers.save(trigger);
+  f.stores.root.triggers.saveDisposition(trigger.id, { evalId: 'current' });
+  f.stores.root.threads.save({ key: thread, pending: [], evaluating: { id: 'current', triggerIds: [trigger.id],
+    modelFailure: { turn: 12, code: 'AUTH', at, model: 'example/unavailable' } } });
+  const read = () => f.tasks.detail(workRef, { conversationId: 'conversation-a' }).item;
+  assert.match(read().statusLabel, /派工受阻.*认证/); assert.equal(read().execution.workerId, null);
+  f.stores.root.triggers.saveDisposition(trigger.id, { evalId: 'other' });
+  assert.equal(read().status, 'queued');
+});
+
+test('matter and predecessor links fail closed for conflicting and cross-conversation records', t => {
+  const f = fixture(t), prior = work(f, 'prior', { conversationId: 'conversation-b' });
+  const { workRef } = work(f, 'next', { predecessorWorkRef: prior.workRef });
+  const read = () => f.tasks.detail(workRef, { conversationId: 'conversation-a' }).item;
+  const matter = { id: 'private', title: 'private', workRefs: [workRef], conversationId: 'conversation-b' };
+  f.settings.set('projects-matters', { value: { matters: [matter] } });
+  assert.equal(read().matter, undefined); assert.equal(read().predecessorWorkRef, undefined);
+  f.settings.set('projects-matters', { value: { matters: [{ ...matter, conversationId: 'conversation-a' }, matter] } });
+  assert.equal(read().matter, undefined);
+});
+
+test('a live help request is bound to its original department and revision without granting read or starting work', t => {
+  const f = fixture(t), { workRef, binding, parent, child, request } = delegated(f);
+  const help = { id: 'gap', revision: 1, assignmentId: child.assignments[0].id, status: 'open', missing: '缺基础版本',
+    continuing: '准备页面测试', checks: ['积分流水'] };
+  request.taskContext = { materialMode: 'pull' };
+  binding.snapshot.help = { sequence: 1, requests: [help] };
+  f.stores.root.set('process-delegation:out:' + key(parent.id, request.parentAssignmentId), binding);
+  const id = key('parent-help', request.delegationId, help.id, '1', help.assignmentId);
+  const row = { id, delegationId: request.delegationId, request: help, ticketId: parent.id, assignmentId: request.parentAssignmentId, receivedAt: at };
+  f.stores.root.set('process-delegation:help:' + id, row);
+  const read = () => f.tasks.detail(workRef, new URLSearchParams('conversationId=conversation-a')).item;
+  const before = f.stores.root.db.prepare('SELECT value FROM kv').all();
+  const gap = read().delegations[0].help[0];
+  assert.equal(gap.label, '上级已收到，待处理');
+  assert.equal(gap.missing, '缺基础版本');
+  assert.equal(gap.continuing, '准备页面测试');
+  assert.deepEqual(f.stores.root.db.prepare('SELECT value FROM kv').all(), before);
+  f.stores.root.set('process-delegation:help:' + id, { ...row, modelFailure: { code: 'AUTH', model: 'controlled', at } });
+  assert.match(read().delegations[0].help[0].error, /认证失败/);
+  f.stores.root.set('process-delegation:help:' + id, { ...row, assignmentId: 'other' });
+  assert.equal(read().delegations[0].help, undefined);
+  const receiver = 'replacement';
+  binding.snapshot.assignmentId = receiver;
+  binding.snapshot.help.requests = [{ ...help, status: 'answered', revision: 2, assignmentId: receiver }];
+  binding.snapshot.receipts = { response: 'applied' };
+  binding.snapshot.awaitingWorker = ['response'];
+  binding.commands = { response: { request: { ...request, commandId: 'response', help } } };
+  f.stores.root.set('process-delegation:help:' + id, { ...row, reply: 'response', receivingAssignmentId: receiver });
+  const refresh = () => {
+    f.stores.root.set('process-delegation:out:' + key(parent.id, request.parentAssignmentId), binding);
+    return read().delegations[0].help[0];
+  };
+  assert.equal(refresh().label, '答复已到部门，等待 Worker 读取');
+  binding.snapshot.awaitingWorker = [];
+  binding.commands.response.settled = true;
+  assert.equal(refresh().label, 'Worker 已读取答复，待核实补件');
+});
+
+test('the owner shows the current verification gap while completed children stay completed', t => {
+  const f = fixture(t), { parent, child, workRef } = delegated(f);
+  child.ended = { outcome: 'completed', at: later };
+  f.stores.studio.tickets.save(child);
+  const a = parent.assignments[0];
+  a.report = { state: 'waiting', at, summary: 'Review' };
+  a.resultReviews = [{ id: 'review', summary: a.report.summary }];
+  f.stores.root.tickets.save(parent);
+  const read = () => f.tasks.detail(workRef, { conversationId: 'conversation-a' }).item;
+  for (const outcome of ['failed', 'incomplete']) {
+    f.stores.root.set('process-delegation:business-results:review', { ticketId: parent.id, assignmentId: a.id, assessedAt: later,
+      assessment: { outcome }, observations: { raw: 'hidden-evidence' } });
+    const item = read();
+    assert.equal(item.status, 'blocked');
+    assert.match(item.statusLabel, outcome === 'failed' ? /未达到/ : /尚缺/);
+    assert.equal(item.delegations[0].status, 'completed');
+    assert.equal(item.execution.workerId, null);
+    assert.doesNotMatch(JSON.stringify(item), /hidden-evidence/);
+  }
+  a.resultReviews[0].id = 'replaced';
+  f.stores.root.tickets.save(parent);
+  assert.doesNotMatch(read().statusLabel, /尚缺/);
 });

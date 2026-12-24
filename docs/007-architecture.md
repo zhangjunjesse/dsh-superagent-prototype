@@ -300,6 +300,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/github-draft-refs.ts` | Validates repository and short branch names at the user-order and delivery boundaries |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
+| `src/core/worker-help.ts` | Tracks scoped requests, per-revision answers and durable wait and resume state in the original ticket |
 | `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
 | `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
@@ -310,6 +311,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/tickets.ts` | `Tickets`: the Ticket lifecycle, the Threads a Ticket follows, Subscriptions and Inputs |
 | `src/core/assignments.ts` | `Assignments`: the Executor's facts and its workers' Reports |
 | `src/core/result-reviews.ts` | `ResultReviews`: durable evidence, original-goal acceptance and remaining work under the same Mandate, with input/authority CAS and idempotent decisions |
+| `src/core/router-recovery.ts` | Matches failed Router requests to active evaluations or reviews and rechecks authority, evidence, deadlines and retry limits |
 | `src/core/replies.ts` | `Replies`: the Engine's Channel writes |
 | `src/core/stage.ts` | `ticketStage` and `canRetry`: the Ticket stages of [003 Execution](003-execution.md) |
 | `src/core/errors.ts` | `UserError` and `USER_ERRORS` |
@@ -336,9 +338,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
+| `src/app/help.ts` | Validates Router decisions for a direct Worker request |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
+| `src/app/router-turn.ts` | Tracks terminal master turns, consumed relay IDs and the actual and pending model selections |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
 | `src/app/execution-environment.ts` | The execution environment: its variables, a Ticket's values, the directory root and the lines of the prompt section, which `src/app/prompts.ts` fills into its template |
@@ -349,6 +353,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
+| `src/app/worker-decisions.ts` | Validates decision content and binds the producer, assignment and timestamp in the report transaction |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
@@ -374,6 +379,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/delegation-context.ts` | Typed complete parent task material, accepted mandate and source identities exposed through ownership-checked delegated resources |
+| `src/process-runtime/business-verification.ts` | Verify original business checks against authenticated job observations and bind both gateway deliveries to the reviewed report. |
+| `src/process-runtime/model-verification.ts` | Resolve the assigned browser check from the original plan and expose the scoped Worker verification operation. |
+| `src/process-runtime/material-checks.ts` | Recheck the original assignment, tool and required evidence at the point of use. |
+| `src/process-runtime/task-materials.ts` | Host-issued repository, CI, artifact and environment material contracts, target-bound facts, freshness checks and deterministic admission |
 | `src/sources/registry.ts` | `SourceRegistry` |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/poll.ts` | What GitHub and Feishu polling share: `POLL_HORIZON_MS`, `polled`, `cursorAt`, and `pollThreads`, which keeps a failure on its Thread as `pollError` |
@@ -391,10 +400,17 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/jarvis-gateway/index.ts` | Optional same-process Gateway plugin, configuration, Source registration, service exposure and bounded reconciliation lifecycle |
 | `src/process-runtime/runtime.ts` | Independent organization entry, durable user conversations, delegated results and scoped cancellation through each business owner |
+| `src/process-runtime/role-guidance.ts` | Shares fixed instructions between prompt assembly and credential detection, keeping dynamic text and custom prompts in scope |
+| `src/process-runtime/pull-policy.ts` | Pins the material protocol at ticket creation across restarts and upgrades |
+| `src/process-runtime/material-fetch.ts` | Checks current assignment and receiver permissions, activates each requested batch and serves verified copies |
+| `src/process-runtime/parent-help.ts` | Handles revisioned child requests and scoped supplemental delegations without replacing parallel work |
 | `src/process-runtime/original-runtime.ts` | Original Runtime composition, native-port adaptation, source registration, management lifecycle and verified root adoption |
 | `src/process-runtime/parent-repository.ts` | Binds the selected parent repository to a task and grants Worker access to its pinned files |
+| `src/process-runtime/execution-summary.ts` | Reads the current validated Router and Worker settings from one consistent Store snapshot without starting an organization. |
+| `src/process-runtime/github-source-inspection.ts` | Verifies same-revision GitHub Source configuration without opening a connection or releasing account details |
 | `src/process-runtime/parent-repository-objects.ts` | Reads verified Git objects and caches content-addressed file pages |
 | `src/process-runtime/original-config.ts` | Lossless legacy configuration archive and original Settings/Prompts initialization and migration through their real version mechanisms |
+| `src/process-runtime/copy-seed.ts` | Applies copied organization Settings, Prompts and machine limits atomically during instance initialization with durable applied/failed receipts |
 | `src/process-runtime/engine-config.ts` | Legacy five-section schema and defaults retained for validation and migration archives |
 | `src/process-runtime/task-files.ts` | Durable deliverables and file access bound to the original Core execution directory |
 | `src/process-runtime/worker-capabilities.ts` | Shared supported Worker tool and selected-skill configuration schemas |
@@ -406,6 +422,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/github-draft-contract.ts` | Identifies a delegated draft by its original order and branch pair, and validates requests, remote observations and receipts |
 | `src/process-runtime/github-draft-worker.ts` | Binds the development assignment to its candidate, requests delivery and records the verified receipt |
 | `src/process-runtime/github-draft-owner.ts` | Uses the connection owner's identity to verify refs, create or recover the authorized draft, and read back its versions |
+| `src/process-runtime/github-draft-attempt.ts` | Persists the draft write intent and fences unresolved remote effects before reuse |
+| `src/process-runtime/github-draft-prior.ts` | Rechecks the exact predecessor result through the original owner without issuing a write |
+| `src/process-runtime/handoff.ts` | Binds the transfer window and materialization to the current assignment and immutable manifest |
+| `jarvis/process-runtime/artifact-batch.mjs` | Leases authenticated producer generations for handoffs with independent authorization on each chunk |
 | `src/process-runtime/github-draft-local.ts` | Prepares a ticket's working checkout, records the commits its worker creates and exports the frozen candidate's objects |
 | `src/process-runtime/github-draft-push.ts` | Prepares the repository objects for development and verifies the received commit history and source branch before pushing through the management connection |
 | `src/process-runtime/github-draft-history.ts` | Records an in-flight delivery on the original group order and reconciles the management connection's observations with its conversation |
@@ -416,6 +436,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/process-runtime/delegation-ingress.ts` | Durable authenticated child ingress, isolated preparation, core admission and command receipts |
 | `src/process-runtime/delegation-preparation.ts` | Preparation request identities, deadline receipts, retry limits and original task material |
 | `src/process-runtime/delegation-executor.ts` | Fixed parent Assignment to child binding, proxy controls, result reconciliation and completion fences |
+| `src/process-runtime/delegation-history.ts` | Verifies scoped history references against the original immutable delegation and reconstructs the original text |
 | `src/process-runtime/explicit-retries.ts` | Persists the user's retry request until the original assignment confirms cleanup and Core can start its replacement |
 | `src/jarvis-gateway/contracts.ts` | Submit/query schemas, trusted user-turn identity, immutable commands and targets, feedback delivery contracts, reference matching and stable hashes |
 | `src/jarvis-gateway/draft-grant.ts`, `draft-order.ts` | Resolves the user's delivery instruction and ties it to the original admitted order and later decisions |
@@ -469,6 +490,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-capability-drain.spec.ts` | Original Runtime admission holds, durable queued inputs, continuation, exact stop scope, restart recovery and delegated stopping |
 | `tests/process-original-runtime.spec.ts` | Complete original Runtime through native ports, local work, original prompts and management, recovery and adopted historical identity |
 | `tests/process-original-config.spec.ts` | Exact legacy defaults/custom text, original versions, conflict archives, idempotence and transactional migration failure |
+| `tests/copy-seed.spec.ts` | Atomic organization copy seeding, prompt/settings validation, rollback and durable applied/failed seed receipts |
+| `tests/delegation-suspension.spec.ts` | Suspension, receipt recovery, cancellation identity and bounded preparation retries |
+| `tests/parallel-delegation-state.spec.ts` | Sibling questions, answer routing across restarts and refused child admissions |
+| `tests/parallel-lineage.spec.ts` | Current and historical authority paths for parallel branches |
+| `tests/worker-reports-transaction.spec.ts` | Atomic draft publication and committed Worker decisions across three owners |
+| `tests/autonomous-execution-closure.spec.ts` | Idempotent worker reports, unsettled vs rejected delegation handling, terminal selectedWorkRef continuation, feedback coalescing, blocked draft artifacts and parallel multi-department continuation |
 | `tests/process-engine-settings.spec.ts` | Original saved prompts in native role policies, legacy archives, task files and completed local work continuation after restart |
 | `tests/process-delegation-artifacts.spec.ts` | Fixed child provenance and verified local artifacts across the original parent/child execution chain |
 | `tests/research-source.spec.ts` | Checks authorized source delivery, interrupted preparation and publication of the exact candidate, including refusal of links and substituted files |
@@ -495,6 +522,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/process-conversation.spec.ts` | Bound user reply progress, precise cancellation, persisted partial recovery and paginated Gateway feedback without changing the existing chat binding |
 | `tests/core-delegation.spec.ts` | Verified machine admission, immutable parent authority, fixed targets, actionable inputs, question CAS, revocation and nonhuman stop |
 | `tests/process-delegation.spec.ts` | Parent and child runtime flow, isolated child brain, tool intersection, fixed bindings, followups, questions, stops, local capacity and restart without replay |
+| `tests/on-demand-operations.spec.ts` | First-turn admission and scoped authorization immediately before each operation. |
+| `tests/operation-scope.spec.ts` | Checks that a delegated Worker can reuse only the tool scope authorized by the original active assignment. |
+| `tests/model-verification.spec.ts` | Verify the Worker selection, original scope, capability limits and failure handling for project model tests. |
+| `tests/task-materials.spec.ts` | Exact material versions, attested facts, freshness, target isolation and duplicate contract rejection |
+| `tests/delegation-history.spec.ts` | Exercises exact reconstruction, paging, escaped text, mismatched or missing indexes and scope boundaries |
 | `tests/process-delegation-races.spec.ts` | Late input and rejected-control completion fences, stop during missing-query, transport failure visibility and recovery |
 | `tests/process-result-review.spec.ts` | Original native main Session judges a partial repair, continues local or child validation, checks the actual file revision, retains evidence and accepts before the original Channel receives a result |
 | `tests/process-multilevel-delegation.spec.ts` | Two-hop admission with ancestor authority, leaf execution, management review and restart without duplicate delivery |
@@ -507,7 +539,17 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/github-draft-file.spec.ts` | Reads changed files through the original draft connection, including text, binary objects, size bounds and connection identity |
 | `tests/process-local-draft-recovery.spec.ts` | Three-department recovery after a source branch is pushed and the draft has yet to be opened |
 | `tests/parent-repository-worker.spec.ts` | Selecting a fixed parent repository version in the panel and using it through the ticket's read tools |
+| `tests/execution-summary.spec.ts` | Checks committed settings, active and checkpointed Stores, ownership, and safe fallback when no reliable snapshot is available. |
+| `tests/department-notice-scan.spec.ts` | Indexed delegation lookup and notification scans across idle rounds, writes, rollback, restart, and delivery retries. |
 | `tests/process-department-waits.spec.ts` | Waiting before execution or after partial delivery, matching a newly ready direct department and resuming the same ticket |
+| `tests/matter-batch.spec.ts` | Independent review of 2–8 matters sharing one order, partial evidence, retries, restored state and rejected submissions |
+| `tests/business-verification.spec.ts` | Work-bound job records, failed checks and original gateway delivery. |
+| `tests/worker-business-review.spec.ts` | Verify the business producer, final cleanup and report identity after a three-level delegation restarts. |
+| `tests/worker-local-review.spec.ts` | Refuse stale proof on local failure, blockage and abandonment and allow a verified continuation. |
+| `tests/worker-first-flow.spec.ts` | Parallel Worker launch, selective fetch, directed help, receipt replay and original result review |
+| `tests/worker-help.spec.ts` | Incoming answer delivery, duplicate protection and recovery in original Worker sessions |
+| `tests/parent-help.spec.ts` | Router receipt tracking, parallel coordination and supplemental assignments |
+| `tests/on-demand-materials.spec.ts` | Version-bound isolated material transfers, restart and denial of revoked or corrupted content |
 | `tests/process-handoff.spec.ts` | Verified producer cleanup, retries and handoff of immutable files to a different authorized Worker |
 | `tests/process-topology.spec.ts` | Idle and busy organization moves, frozen admission and restart with the committed parent |
 | `tests/result-review-recovery.spec.ts` | Real SQLite/Effects resume one pending review and one immutable continuation; followed-thread close cannot bypass parent acceptance |
@@ -538,6 +580,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
+| `tests/router-turn.spec.ts` | Router error attribution, pending model switches, restoration and transaction replay |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |

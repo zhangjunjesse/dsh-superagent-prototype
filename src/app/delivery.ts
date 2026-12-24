@@ -12,6 +12,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 type Seen = { ids: Set<string>; loaded?: Promise<void> }
+// Native on Node 24+, absent from the ES2024 library and Node 22.
+declare const SuppressedError: (new (error: unknown, suppressed: unknown) => Error) | undefined
 /** The id of the message delivered under `requestId`, the same on every retry. */
 export const messageId = (requestId: string) => MessageId(`dsh-superagent:${requestId}`)
 /** Extracts the idempotency key from current or legacy plugin message sources. */
@@ -43,16 +45,30 @@ export class AgentDelivery {
     const state = seen
     state.loaded ??= (async () => {
       await this.ctx.sessionPersistence.flush()
-      await using handle = await this.ctx.sessionPersistence.open(agent.id, 'read')
-      for (let offset = 0; ; ) {
-        const { events } = await handle.read(offset, 512)
-        if (!events.length) break
-        for (const event of events) {
-          if (event.type !== 'user/message') continue
-          const id = deliveryId(event.data)
-          if (id) state.ids.add(id)
+      // Node 22 loads this source directly and cannot parse `await using`.
+      const handle = await this.ctx.sessionPersistence.open(agent.id, 'read')
+      const dispose = handle[Symbol.asyncDispose].bind(handle)
+      let failure: { error: unknown } | undefined
+      try {
+        for (let offset = 0; ; ) {
+          const { events } = await handle.read(offset, 512)
+          if (!events.length) break
+          for (const event of events) {
+            if (event.type !== 'user/message') continue
+            const id = deliveryId(event.data)
+            if (id) state.ids.add(id)
+          }
+          offset += events.length
         }
-        offset += events.length
+      } catch (error) {
+        failure = { error }
+        throw error
+      } finally {
+        try { await dispose() } catch (error) {
+          if (!failure) throw error
+          if (typeof SuppressedError === 'function') throw new SuppressedError(error, failure.error)
+          throw Object.assign(new Error(), { name: 'SuppressedError', error, suppressed: failure.error })
+        }
       }
     })().catch(error => { state.loaded = undefined; throw error })
     await state.loaded

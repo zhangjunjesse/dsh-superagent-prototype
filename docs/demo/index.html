@@ -1035,6 +1035,17 @@
     .pm-contract-value { font-size: 12.5px; line-height: 1.5; color: var(--text); white-space: pre-wrap; }
     .pm-scope-text { font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); white-space: pre-wrap; }
     .pm-timeline { display: flex; flex-direction: column; gap: 6px; }
+    .pm-decision-list { display: flex; flex-direction: column; gap: 7px; }
+    .pm-decision-item { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--surface); display: flex; flex-direction: column; gap: 3px; font-size: 12px; line-height: 1.45; }
+    .pm-dec-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .pm-dec-badge { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; flex-shrink: 0; }
+    .pm-dec-badge.tone-root { background: #eff6ff; color: #1d4ed8; }
+    .pm-dec-badge.tone-dept { background: #ecfdf5; color: #047857; }
+    .pm-dec-badge.tone-user { background: #fef3c7; color: #b45309; }
+    .pm-dec-title { font-weight: 600; color: var(--text); flex: 1; min-width: 100px; }
+    .pm-dec-time { font-size: 11px; color: var(--muted); flex-shrink: 0; }
+    .pm-dec-chosen { font-weight: 550; color: var(--text); }
+    .pm-dec-line { color: var(--muted); font-size: 11.5px; }
     .pm-tl-row { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
     .pm-tl-dot { width: 6px; height: 6px; margin-top: 5px; border-radius: 50%; background: var(--line-strong); flex-shrink: 0; }
     .pm-tl-dot.wait { background: var(--amber); }
@@ -1356,6 +1367,16 @@
     .drawer-foot { padding: 12px 18px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--bg); flex-wrap: wrap; }
 
     /* ======================== MODALS & TOAST ======================== */
+    #org-status { width: min(352px, 94vw); padding: 0; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow-md); }
+    #org-status::backdrop { background: rgba(15, 23, 42, .32); }
+    #org-status ul { padding: 8px 18px; margin: 0; list-style: none; }
+    #org-status li { display: grid; grid-template-columns: 12px 1fr; gap: 3px 7px; align-items: center; padding: 10px 0; font-size: 13px; font-weight: 550; }
+    #org-status li + li { border-top: 1px solid var(--line-soft); }
+    #org-status li::before { content: ""; justify-self: center; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
+    #org-status li.running::before { background: var(--green); }
+    #org-status li.sleeping::before { width: 12px; height: 12px; background: radial-gradient(circle 5.5px at 74% 26%, transparent 90%, #6246c0 106%); }
+    #org-status small { grid-column: 2; color: var(--muted); font-size: 12px; font-weight: 400; }
+    #org-status .sleeping small { color: #5942af; }
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -1537,6 +1558,18 @@
   </div>
 
   <!-- QUICK CAPTURE MODAL -->
+  <dialog id="org-status" aria-labelledby="org-status-title">
+    <div class="modal-head">
+      <h3 class="modal-title" id="org-status-title">组织目录 · 状态示例</h3>
+      <form method="dialog"><button type="submit" class="btn btn-sm btn-ghost">关闭</button></form>
+    </div>
+    <ul>
+      <li class="running">TTJF-研发部<small>运行中</small></li>
+      <li class="sleeping">TTJF-测试验收部<small>空闲休眠 · 可按需唤醒</small></li>
+      <li>TTJF-发布运维部<small>已手动停止</small></li>
+    </ul>
+  </dialog>
+
   <div class="modal-backdrop" id="capture-modal-backdrop" hidden>
     <div class="modal" role="dialog" aria-label="随手记一条">
       <div class="modal-head">
@@ -1764,7 +1797,7 @@
               projectId: 'ttjf',
               cat: 'active',
               group: '加分',
-              title: '修复 AI 助手输入框录音图标位置跳动 BUG',
+              title: '固定输入栏的语音按钮位置',
               shortSub: '等待拍板：固定在输入框右侧还是左侧',
               next: '空输入与输入文字状态下录音图标位置稳定一致，功能正常；PR 经测试质量审合合并至 main；生产环境完成更新与线上验证。',
               scope: '排查并修复 TTJF AI 助手输入框刚进入与输入文字时录音图标从左侧跳到右侧的 BUG，推进研发修复、独立测试、质量审核、PR 合并至 main 及生产环境更新验证。',
@@ -1772,7 +1805,7 @@
               involvement: 'managed',
               targetMilestone: '更新生产',
               passedMilestones: ['方案设计'],
-              sjTicket: 'JW-9841bb809fd5',
+              sjTicket: 'JW-abc000000007',
               sjStep: '方案设计（等拍板） → 修复自测 → 提交 PR → 更新生产',
               needsDecision: true,
               decisionPrompt: '请拍板录音图标应固定在输入框右侧还是左侧（交付终点默认维持合并 PR 并更新生产）。',
@@ -1782,18 +1815,40 @@
                 { id: 'right-draft', label: '固定在右侧，先提草稿 PR', desc: '录音图标固定在右侧，但本次先交付草稿 PR 供审阅，暂不合并及更新生产。', recommended: false }
               ],
               depIds: [],
+              decisions: [
+                {
+                  actorRole: 'department',
+                  actorName: 'TTJF-研发管理部',
+                  time: '10:26',
+                  title: '录音槽采用 48px 固定右列 Grid 布局',
+                  situation: '空输入与输入文字切换时 inline-flex 子项顺序重排导致录音按钮左右跳动 192px',
+                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位浮层'],
+                  chosen: '采用 3 列 Grid（minmax(0,1fr) auto 48px），录音槽始终锚定第 3 列',
+                  rationale: '零遮挡多行长文本，且在手机/iPad 5 种视口下 10 种状态实测偏移均为 0px'
+                },
+                {
+                  actorRole: 'root',
+                  actorName: '集团贾维斯',
+                  time: '10:23',
+                  title: '托管模式下锁定「固定右侧 + 直推更新生产」范围',
+                  situation: '部门询问录音按钮固定在右侧还是左侧，以及是否维持直推生产',
+                  options: ['固定在右侧并推进更新生产', '固定在左侧'],
+                  chosen: '按 IM 主流交互固定在输入框右侧动作区，维持「更新生产」授权终点继续推进',
+                  rationale: '用户已开启「托管少打扰」，且符合项目护栏与原立项验收标准'
+                }
+              ],
               logs: [
                 '10:25 需求分析初稿已完成，等待用户拍板录音图标固定位置（左/右）后进入代码定位与修复。',
                 '10:22 切换为「托管少打扰」',
-                '10:21 已由集团贾维斯立项并交办（JW-9841bb809fd5）'
+                '10:21 已由集团贾维斯立项并交办（JW-abc000000007）'
               ]
             },
             {
-              id: 'ttjf-cal-holiday',
+              id: 'example-calendar',
               projectId: 'ttjf',
               cat: 'plan',
               group: '日历',
-              title: '日历增加法定节假日与农历显示',
+              title: '日历显示节日和农历日期',
               shortSub: '待排定数据源与日历格子标记样式',
               next: '定法定节假日数据源与农历算法/库，出日历格子与假期标记样式。',
               scope: '',
@@ -1973,6 +2028,28 @@
               sjStep: '已入 4318 → 观测委派运行 → 待审 PR',
               needsDecision: false,
               depIds: [],
+              decisions: [
+                {
+                  actorRole: 'department',
+                  actorName: 'TTJF-研发管理部',
+                  time: '10:26',
+                  title: '录音槽采用 48px 固定右列 Grid 布局',
+                  situation: '空输入与输入文字切换时 inline-flex 子项顺序重排导致录音按钮左右跳动 192px',
+                  options: ['方案A：3列 Grid 固定 48px 右列（推荐）', '方案B：absolute 绝对定位浮层'],
+                  chosen: '采用 3 列 Grid（minmax(0,1fr) auto 48px），录音槽始终锚定第 3 列',
+                  rationale: '零遮挡多行长文本，且在手机/iPad 5 种视口下 10 种状态实测偏移均为 0px'
+                },
+                {
+                  actorRole: 'root',
+                  actorName: '集团贾维斯',
+                  time: '10:23',
+                  title: '托管模式下锁定「固定右侧 + 直推更新生产」范围',
+                  situation: '部门询问录音按钮固定在右侧还是左侧，以及是否维持直推生产',
+                  options: ['固定在右侧并推进更新生产', '固定在左侧'],
+                  chosen: '按 IM 主流交互固定在输入框右侧动作区，维持「更新生产」授权终点继续推进',
+                  rationale: '用户已开启「托管少打扰」，且符合项目护栏与原立项验收标准'
+                }
+              ],
               logs: ['今天 已将 P0-1/P0-2/P0-3 代码更新到 4318 运行实例。']
             },
             {
@@ -2205,7 +2282,7 @@
               id: 'm-2',
               role: 'assistant',
               time: '10:25',
-              text: 'TTJF-研发管理部 已完成「修复 AI 助手输入框录音图标位置跳动 BUG」的需求分析初稿。\n现在卡在一个交互位置确认：请拍板录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
+              text: 'TTJF-研发管理部 已完成「固定输入栏的语音按钮位置」的需求分析初稿。\n现在卡在一个交互位置确认：请拍板录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
               anchorItemId: 'ttjf-bug-mic'
             },
             {
@@ -2476,6 +2553,17 @@
         it.passedMilestones = ['方案设计', '交互 Demo'];
         it.logs = it.logs || [];
         it.logs.unshift(`${nowLabel()} 你已拍板选用「${opt.label}」，团队继续推进修复。`);
+        it.decisions = it.decisions || [];
+        it.decisions.unshift({
+          actorRole: 'user',
+          actorName: '用户',
+          time: nowLabel(),
+          title: it.decisionPrompt || `拍板「${it.title}」`,
+          situation: it.decisionPrompt || '待用户拍板事项',
+          options: (it.decisionOptions || []).map((o) => o.label),
+          chosen: opt.label,
+          rationale: opt.desc || '用户在事项卡片确认该方案'
+        });
         if (proj) {
           proj.logs.unshift({
             id: nextId('log'),
@@ -2772,6 +2860,30 @@
                     <div class="pm-meta-label">目标与边界</div>
                     ${m.scope ? `<div class="pm-scope-text">${esc(m.scope)}</div>` : ''}
                     ${proj && proj.guardrail ? `<div class="pm-scope-text" style="color:var(--muted);font-size:11.5px;">项目护栏：${esc(proj.guardrail)}</div>` : ''}
+                  </div>
+                ` : ''}
+
+                ${(Array.isArray(m.decisions) && m.decisions.length > 0) ? `
+                  <div class="pm-meta-block">
+                    <div class="pm-meta-label">重大决策记录 (${m.decisions.length})</div>
+                    <div class="pm-decision-list">
+                      ${m.decisions.slice(0, 6).map((dec) => {
+                        const tone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
+                        return `
+                          <div class="pm-decision-item">
+                            <div class="pm-dec-head">
+                              <span class="pm-dec-badge tone-${tone}">${esc(dec.actorName || '承办团队')}</span>
+                              <span class="pm-dec-title">${esc(dec.title || dec.chosen)}</span>
+                              <span class="pm-dec-time">${esc(dec.time || '')}</span>
+                            </div>
+                            ${dec.situation ? `<div class="pm-dec-line">情况：${esc(dec.situation)}</div>` : ''}
+                            ${(dec.options && dec.options.length) ? `<div class="pm-dec-line">备选：${esc(dec.options.join(' / '))}</div>` : ''}
+                            <div class="pm-dec-chosen">结论：${esc(dec.chosen || '')}</div>
+                            ${dec.rationale ? `<div class="pm-dec-line">依据：${esc(dec.rationale)}</div>` : ''}
+                          </div>
+                        `;
+                      }).join('')}
+                    </div>
                   </div>
                 ` : ''}
 
@@ -3745,6 +3857,30 @@
             <input class="input" id="dr-note" value="${esc(item.note || '')}" placeholder="例如：注意记录不删 / 确认而非修改">
           </div>
 
+          ${(Array.isArray(item.decisions) && item.decisions.length > 0) ? `
+            <div class="field">
+              <label class="field-label">重大决策记录（${item.decisions.length} 条，托管与拍板留痕）</label>
+              <div class="pm-decision-list">
+                ${item.decisions.map((dec) => {
+                  const tone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
+                  return `
+                    <div class="pm-decision-item">
+                      <div class="pm-dec-head">
+                        <span class="pm-dec-badge tone-${tone}">${esc(dec.actorName || '承办团队')}</span>
+                        <span class="pm-dec-title">${esc(dec.title || dec.chosen)}</span>
+                        <span class="pm-dec-time">${esc(dec.time || '')}</span>
+                      </div>
+                      ${dec.situation ? `<div class="pm-dec-line">背景：${esc(dec.situation)}</div>` : ''}
+                      ${(dec.options && dec.options.length) ? `<div class="pm-dec-line">备选：${esc(dec.options.join(' / '))}</div>` : ''}
+                      <div class="pm-dec-chosen">采用：${esc(dec.chosen || '')}</div>
+                      ${dec.rationale ? `<div class="pm-dec-line">依据：${esc(dec.rationale)}</div>` : ''}
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+          ` : ''}
+
           <div class="field">
             <label class="field-label" for="dr-log-input">进展记录</label>
             <div style="display:flex;gap:6px;">
@@ -4309,6 +4445,7 @@
       });
 
       document.addEventListener('keydown', (e) => {
+        if (document.getElementById('org-status').open) return;
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault();
           openCaptureModal();
@@ -4504,7 +4641,7 @@
       });
 
       document.getElementById('btn-nav-org').addEventListener('click', () => {
-        showToast('「组织架构」沿用现有 4318 组织与路由配置页');
+        document.getElementById('org-status').showModal();
       });
       document.getElementById('btn-nav-logs').addEventListener('click', () => {
         showToast('「运行日志」沿用现有 4318 真实执行审计流');
@@ -4650,6 +4787,7 @@
       });
 
       renderAll();
+      if (location.hash === '#org-status') document.getElementById('org-status').showModal();
     })();
   </script>
 </body>

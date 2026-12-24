@@ -1,14 +1,17 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
+import { WorkerDecisionSchema, type WorkerDecision } from '../app/worker-decisions.ts'
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema } from '../sources/delegation-context.ts'
 import type { ResearchReceipt } from './research-receipt.ts'
-import { ArtifactVersionSchema } from './artifact-contract.ts'
+import { WorkerHelpAnswerSchema, type WorkerHelpSnapshot } from '../core/worker-help.ts'
+import { ArtifactReferenceSchema, ArtifactVersionSchema } from './artifact-contract.ts'
 import { GithubDraftReceiptSchema } from './github-draft-contract.ts'
 export { DelegationTaskContextSchema, type DelegationTaskContext } from '../sources/delegation-context.ts'
 
-/** Maximum UTF-16 characters per authorized delegation-context read. */
+/** Default and maximum UTF-16 characters per authorized delegation-context read. */
 export const DELEGATION_CONTEXT_PAGE_CHARS = 8000
+export const DELEGATION_CONTEXT_MAX_PAGE_CHARS = 32000
 
 const id = z.string().min(1).max(200)
 export const CapabilitySchema = z.object({
@@ -69,7 +72,8 @@ export type ResearchSource = z.infer<typeof ResearchSourceSchema>
 /** The host binds sourceInstanceId; model tool arguments cannot set any identity or grant. */
 export const DelegationRequestSchema = z.object({
   targetInstanceId: id, delegationId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,
-  operation: z.enum(['submit', 'query', 'append', 'answer', 'stop']), commandId: id,
+  operation: z.enum(['submit', 'query', 'append', 'answer', 'stop', 'help']), commandId: id,
+  help: WorkerHelpAnswerSchema.extend({ assignmentId: id, artifacts: z.array(ArtifactReferenceSchema).optional() }).optional(),
   text: z.string().min(1).max(1_000_000).optional(), tools: z.array(WorkerToolSchema),
   questionId: id.optional(), path: z.array(id).min(1).max(60),
   /** Completed receiving bindings preceding this send; absent only for old single-hop records. */
@@ -79,6 +83,10 @@ export const DelegationRequestSchema = z.object({
   /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
   inputContext: DelegationSourceInputSchema.optional(),
 }).strict().superRefine((request, context) => {
+  if (request.operation === 'help' ? !request.help || request.taskContext?.materialMode !== 'pull'
+    || request.questionId !== undefined || request.inputContext !== undefined || request.text !== undefined && request.text !== request.help.text
+    : request.help !== undefined)
+    context.addIssue({ code: 'custom', message: 'A help reply requires its own immutable receiving assignment and verified parent context' })
   if (request.taskContext?.researchSource) {
     const { source, researchSource } = request.taskContext
     const markers = source.text.split(/\r?\n/).filter(line => line.startsWith('[RSI-SOURCE/'))
@@ -157,37 +165,89 @@ export interface DelegationSnapshot {
   receipts: Record<string, 'pending' | 'applied' | 'denied' | 'conflict' | 'unavailable' | 'ignored'>;
   /** Produced by the child's actual TaskFiles index, never inferred from a model summary. */
   artifacts?: VerifiedArtifact[];
+  /** Full, versioned state, independent of the last report and the human question slot. */
+  help?: WorkerHelpSnapshot;
   researchVerification?: ResearchReceipt;
   githubDraftReceipt?: DelegatedGithubDraftReceipt;
   githubDraftFileVerification?: GithubDraftFileVerification;
   /** Lifecycle controls acknowledge the bound native turn and background work have drained. */
   executionStopped?: boolean;
+  /** A stopped receiver fenced a missing binding before admission. Not a submit or stop receipt. */
+  admissionFence?: { revision: 1; submitId: string; requestHash: string };
+  launchFailure?: { inputIds: string[]; inputRevision: string; assignmentId: string };
+  /** The child Core accepted the commands but the receiving Worker still has no delivery. */
+  awaitingWorker?: string[];
   /** Current receiving binding followed by the verified downstream bindings, in execution order. */
   lineage?: DelegationLink[];
+  /** Additional live branches, parent before child. Shared prefixes and their assignment text travel only once. */
+  parallelLinks?: DelegationLink[];
   /** Prior result paths retained when a later assignment selects a different child or a local Worker. */
   artifactLineages?: DelegationLink[][];
   /** Current missing departments from actual owners on this immutable task path. */
   departmentWaits?: DepartmentWait[];
+  /** Structured L1 decisions include the original producer even across later handoffs. */
+  workerDecisions?: WorkerDecision[];
+  /** Historical decision provenance cannot authorize artifacts, live waits or PR operations. */
+  decisionLineages?: DelegationLink[][];
 }
-/** Only the last currently bound producer can supply a draft receipt for this task. */
+/** Current authority is a tree. Historical artifact paths cannot authorize a live wait or draft. */
+export function verifiedCurrentLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
+  const primary = verifiedDelegationLineage(snapshot)
+  const branches = z.array(DelegationLinkSchema).max(60).parse(snapshot.parallelLinks ?? [])
+  if (!branches.length) return primary.length ? [primary] : []
+  if (primary.length < 2 || primary.length + branches.length > 60) throw new Error('Invalid parallel delegation tree')
+  const paths = new Map(primary.map((link, index) => [link.childInstanceId, primary.slice(0, index + 1)]))
+  const parents = new Set(primary.map(link => link.parentInstanceId))
+  const ids = new Set(primary.map(link => link.delegationId))
+  for (const link of branches) {
+    const path = paths.get(link.parentInstanceId)
+    if (!path || link.parentInstanceId === primary.at(-1)!.childInstanceId || paths.has(link.childInstanceId) || ids.has(link.delegationId))
+      throw new Error('Parallel delegation requires a unique child under its current receiving assignment')
+    // Reuse the full single-hop rules for cycles, parent ticket/decision/assignment continuity and grant narrowing.
+    paths.set(link.childInstanceId, LineageSchema.parse([...path, link]))
+    parents.add(link.parentInstanceId)
+    ids.add(link.delegationId)
+  }
+  return [...paths].filter(([id]) => !parents.has(id)).map(([, path]) => path)
+}
+
+/** Compose authenticated current snapshots only. A sibling can supply evidence while another is still pending. */
+export function currentDelegationTree(snapshot: DelegationSnapshot, children: DelegationSnapshot[]): Pick<DelegationSnapshot, 'lineage' | 'parallelLinks'> {
+  if (!snapshot.lineage) return {}
+  const bound = children.filter(child => child.lineage?.length)
+  const primary = bound.find(child => child.status !== 'completed') ?? bound[0]
+  const lineage = [...snapshot.lineage, ...primary?.lineage ?? []]
+  const others = bound.filter(child => child !== primary).flatMap(child => [...child.lineage!, ...child.parallelLinks ?? []])
+  const parallelLinks = [...primary?.parallelLinks ?? [], ...others]
+  const tree = { lineage, ...(parallelLinks.length ? { parallelLinks } : {}) }
+  verifiedCurrentLineages({ ...snapshot, ...tree })
+  return tree
+}
+
+function currentProducer(snapshot: DelegationSnapshot, bound: { instanceId: string; ticketId: string; assignmentId: string }): boolean {
+  return verifiedCurrentLineages(snapshot).some(path => {
+    const producer = path.at(-1)!
+    return producer.childInstanceId === bound.instanceId && producer.childTicketId === bound.ticketId
+      && producer.childAssignmentId === bound.assignmentId
+  })
+}
+/** Only a currently bound leaf producer can supply a draft receipt for this task. */
 export function verifiedGithubDraftReceipt(snapshot: DelegationSnapshot): DelegatedGithubDraftReceipt | undefined {
   if (snapshot.githubDraftReceipt === undefined) return
-  const bound = DelegatedGithubDraftReceiptSchema.parse(snapshot.githubDraftReceipt), producer = verifiedDelegationLineage(snapshot).at(-1)
-  if (!producer || producer.childInstanceId !== bound.instanceId || producer.childTicketId !== bound.ticketId
-    || producer.childAssignmentId !== bound.assignmentId)
+  const bound = DelegatedGithubDraftReceiptSchema.parse(snapshot.githubDraftReceipt)
+  if (!currentProducer(snapshot, bound))
     throw new Error('Draft receipt does not belong to the current delegated producer')
   return bound
 }
 export function verifiedGithubDraftFileCheck(snapshot: DelegationSnapshot): GithubDraftFileVerification | undefined {
   if (!snapshot.githubDraftFileVerification) return
-  const check = GithubDraftFileVerificationSchema.parse(snapshot.githubDraftFileVerification), verifier = verifiedDelegationLineage(snapshot).at(-1)
-  if (!verifier || verifier.childInstanceId !== check.instanceId || verifier.childTicketId !== check.ticketId ||
-    verifier.childAssignmentId !== check.assignmentId) throw new Error('File verification does not belong to the current reviewing assignment')
+  const check = GithubDraftFileVerificationSchema.parse(snapshot.githubDraftFileVerification)
+  if (!currentProducer(snapshot, check)) throw new Error('File verification does not belong to the current reviewing assignment')
   return check
 }
 export function verifiedDepartmentWaits(snapshot: DelegationSnapshot): DepartmentWait[] {
   const waits = z.array(DepartmentWaitSchema).max(60).parse(snapshot.departmentWaits ?? [])
-  const lineage = verifiedDelegationLineage(snapshot)
+  const lineage = verifiedCurrentLineages(snapshot).flat()
   if (new Set(waits.map(wait => wait.id)).size !== waits.length || waits.some(wait => !lineage.some(link =>
     link.childInstanceId === wait.ownerInstanceId && link.childTicketId === wait.ticketId
       && link.childAssignmentId === wait.assignmentId && link.childDecisionId === wait.decisionId)))
@@ -202,6 +262,28 @@ export function verifiedDelegationLineage(snapshot: DelegationSnapshot): Delegat
     throw new Error('Delegation lineage does not match the fixed child task')
   return links
 }
+export function verifiedDecisionLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
+  const paths = z.array(LineageSchema).parse(snapshot.decisionLineages ?? [])
+  for (const path of paths) {
+    const first = path[0]
+    if (!first || first.delegationId !== snapshot.delegationId || first.parentTicketId !== snapshot.parentTicketId
+      || first.parentAssignmentId !== snapshot.parentAssignmentId || first.childInstanceId !== snapshot.childInstanceId
+      || first.childTicketId !== snapshot.ticketId) throw new Error('Worker decision path changed the fixed receiving task')
+  }
+  return paths
+}
+export function verifiedWorkerDecisions(snapshot: DelegationSnapshot): WorkerDecision[] {
+  const rows = z.array(WorkerDecisionSchema).parse(snapshot.workerDecisions ?? [])
+  if (!rows.length) return []
+  const paths = [...verifiedCurrentLineages(snapshot), ...verifiedDecisionLineages(snapshot)]
+  if (new Set(rows.map(row => row.id)).size !== rows.length || rows.some(row =>
+    !(row.instanceId === snapshot.childInstanceId && row.ticketId === snapshot.ticketId && row.assignmentId === snapshot.assignmentId)
+      && !paths.some(path => {
+        const leaf = path.at(-1)!
+        return leaf.childInstanceId === row.instanceId && leaf.childTicketId === row.ticketId && leaf.childAssignmentId === row.assignmentId
+      }))) throw new Error('Worker decision has no matching delegated producer')
+  return rows
+}
 export function verifiedArtifactLineages(snapshot: DelegationSnapshot): DelegationLink[][] {
   const paths = z.array(LineageSchema).parse(snapshot.artifactLineages ?? [])
   for (const links of paths) {
@@ -215,7 +297,7 @@ export function verifiedArtifactLineages(snapshot: DelegationSnapshot): Delegati
 export function verifiedDelegationArtifacts(snapshot: DelegationSnapshot): VerifiedArtifact[] {
   const items = z.array(VerifiedArtifactSchema).parse(snapshot.artifacts ?? [])
   const sources = [{ instance: snapshot.childInstanceId, ticket: snapshot.ticketId },
-    ...[verifiedDelegationLineage(snapshot), ...verifiedArtifactLineages(snapshot)].flatMap(path => {
+    ...[...verifiedCurrentLineages(snapshot), ...verifiedArtifactLineages(snapshot)].flatMap(path => {
       const leaf = path.at(-1); return leaf ? [{ instance: leaf.childInstanceId, ticket: leaf.childTicketId }] : []
     })]
   if (items.some(item => !sources.some(source => item.instanceId === source.instance && item.ticketId === source.ticket)))

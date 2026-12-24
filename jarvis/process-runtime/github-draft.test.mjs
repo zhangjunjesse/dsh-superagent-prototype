@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -175,4 +176,137 @@ test('the original order supplies the two departments with separate object packs
   await assert.rejects(broker.deliverLocal(dev,1,request),/remote commits only/);
   assert.equal(registrations,2);
   assert.equal(attempts,1);
+});
+
+test('V2 revokes a same-generation grant while a delayed registration is still pending and does not fall back on mixed versions', async t => {
+  for (const mode of ['revoked', 'old peer', 'sent']) await t.test(mode, async () => {
+    const instances = new Map(), writes = [], tombstones = new Set();
+    const broker = new DelegatedGithubDrafts(id => instances.get(id), () => false, { protocol: 2 });
+    const operationId = 'c'.repeat(64);
+    for (const [id, parent, child] of [['group', null, 'management'], ['management','group','dev'], ['dev','management',null]]) {
+      const item = { phase: 'running', generation: 1, config: { instanceId: id, allowedParents: parent ? [parent] : [],
+        delegationTargets: child ? [{ instanceId: child }] : [] } };
+      item.peer = { async call(method, input) {
+        if (method === 'githubDraft.binding') return parent ? { parent: link(parent,id) } : { operationId, allowPush: false };
+        if (method === 'githubDraft.remember') return { registered: true };
+        if (method === 'githubDraft.permitV2') {
+          if (id === 'group' && mode === 'old peer') throw new Error('Unsupported private method');
+          if (id === 'group' && mode === 'revoked') await broker.revoke(item, 'group-ticket');
+          return { protocol: 2, registered: true, operationId, instanceId: id, token: input.token, revision: 'd'.repeat(64) };
+        }
+        assert.equal(id, 'management');
+        if (method === 'githubDraft.revokeV2') {
+          tombstones.add(input.token);
+          return { revoked: true, ...input, issued: writes.length ? ['create'] : [] };
+        }
+        assert.equal(method, 'githubDraft.performV2');
+        await broker.authorize(item, 1, { token: input.token, phase: 'create' });
+        assert.equal(tombstones.has(input.token), false);
+        writes.push(input.token);
+      } };
+      instances.set(id, item);
+    }
+    const result = broker.deliver(instances.get('dev'), 1, request);
+    if (mode === 'sent') await result;
+    else await assert.rejects(result, /撤销|Unsupported/);
+    assert.equal(tombstones.size, 1);
+    assert.equal(writes.length, mode === 'sent' ? 1 : 0);
+  });
+});
+
+async function durableOrganizations(t) {
+  const rootDir = await mkdtemp(join(tmpdir(), 'sj-draft-journal-'));
+  t.after(() => rm(rootDir, { recursive: true, force: true }));
+  const instances = new Map(), calls = [], writes = [];
+  const open = () => new DelegatedGithubDrafts(id => instances.get(id), () => false, { protocol: 2, rootDir,
+    ownerDirectories: () => [...instances.values()].map(entry => entry.config.stateDir) });
+  let broker = open();
+  const config = { offline: false, pending: false, repositoryId: 73 };
+  function organization(id, parent, children) {
+    const item = { phase: 'running', generation: 1, config: { instanceId: id, stateDir: join(rootDir, id),
+      allowedParents: parent ? [parent] : [], delegationTargets: children.map(instanceId => ({ instanceId })) } };
+    item.peer = { async call(method, input) {
+      const operationId = (id === 'group' && input.child?.childInstanceId === 'second' ? 'a' : 'b').repeat(64);
+      if (method === 'githubDraft.binding') return parent ? { parent: link(parent, id) } : { operationId, allowPush: false };
+      if (method === 'githubDraft.remember') return { registered: true };
+      if (method === 'githubDraft.permitV2') return { protocol: 2, registered: true, operationId: input.operationId,
+        instanceId: id, token: input.token, revision: 'd'.repeat(64) };
+      if (method === 'githubDraft.revokeV2') {
+        calls.push([id, input.token]);
+        if (config.offline) throw new Error('owner disconnected');
+        if (config.nextGeneration) item.generation++;
+        return { revoked: true, ...input, issued: writes.includes(input.token) ? ['create'] : [], pending: config.pending };
+      }
+      assert.equal(method, 'githubDraft.performV2');
+      await broker.authorize(item, 1, { token: input.token, phase: 'create', repositoryId: config.repositoryId });
+      writes.push(input.token);
+    } };
+    instances.set(id, item);
+  }
+  organization('group', null, ['first', 'second']);
+  for (const name of ['first', 'second']) {
+    organization(name, 'group', [name + '-dev']);
+    organization(name + '-dev', name, []);
+  }
+  return { config, calls, writes, rootDir, restart() { broker = open(); },
+    revoke: () => broker.revoke(instances.get('group'), 'group-ticket'),
+    deliver: (name = 'first', changes = {}) => broker.deliver(instances.get(name + '-dev'), 1, { ...request, ...changes,
+      ticketId: name + '-dev-ticket', assignmentId: name + '-dev-assignment' }) };
+}
+
+test('a lost revocation remains discoverable after the delivery exits, repeated failures and broker restart', async t => {
+  const f = await durableOrganizations(t);
+  f.config.offline = true;
+  await assert.rejects(f.deliver(), /disconnected/);
+  await assert.rejects(f.revoke(), /disconnected/);
+  f.restart();
+  await assert.rejects(f.revoke(), /disconnected/);
+  f.config.offline = false;
+  await f.revoke(); f.restart(); await f.revoke();
+  assert.deepEqual(f.calls, Array.from({ length: 4 }, () => ['first', f.writes[0]]));
+});
+
+test('a late revocation acknowledgement from a replaced generation cannot clear the durable attempt', async t => {
+  const f = await durableOrganizations(t);
+  f.config.nextGeneration = true;
+  await assert.rejects(f.deliver(), /撤销回执/);
+  assert.equal(f.writes.length, 1);
+  f.restart();
+  f.config.nextGeneration = false;
+  await f.revoke();
+  await f.revoke();
+  assert.deepEqual(f.calls, [['first', f.writes[0]], ['first', f.writes[0]]]);
+});
+
+test('a second owner cannot send to an unresolved repository ID and source after broker restart, including repository rename', async t => {
+  const f = await durableOrganizations(t);
+  f.config.pending = true;
+  await f.deliver();
+  f.restart();
+  await assert.rejects(f.deliver('second', { repository: 'acme/renamed', candidateSha: 'd'.repeat(40) }), /待原连接核实/);
+  assert.equal(f.writes.length, 1);
+  f.config.offline = true;
+  await assert.rejects(f.deliver('second'), /disconnected/);
+  assert.equal(f.writes.length, 1);
+  f.config.offline = false;
+  await f.deliver('second', { head: 'separate' });
+  assert.equal(f.writes.length, 2);
+  f.config.pending = false;
+  await f.deliver('second');
+  assert.equal(f.writes.length, 3);
+});
+
+test('a pre-index pending write in a stopped owner store blocks the same repository and branch under another owner', async t => {
+  const f = await durableOrganizations(t), directory = join(f.rootDir, 'first');
+  await mkdir(directory);
+  const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'));
+  try {
+    db.exec('CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO kv VALUES (?,?)').run('process-runtime:github-draft-owner:old', JSON.stringify({
+      repositoryId: f.config.repositoryId, request: candidate, step: { kind: 'submitted' } }));
+  } finally { db.close(); }
+  await assert.rejects(f.deliver('second'), /待原连接核实/);
+  assert.equal(f.writes.length, 0);
+  await f.deliver('second', { head: 'unrelated' });
+  assert.equal(f.writes.length, 1);
 });

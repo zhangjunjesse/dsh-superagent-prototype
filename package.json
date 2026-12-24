@@ -35,6 +35,8 @@
     "jarvis/dsh",
     "!jarvis/dsh/**/*.test.mjs",
     "!jarvis/dsh/*fixture*.mjs",
+    "jarvis/model-test",
+    "!jarvis/model-test/*.test.mjs",
     "jarvis/process-runtime",
     "!jarvis/process-runtime/*.test.mjs",
     "!jarvis/process-runtime/*fixture*.mjs",
@@ -77,6 +79,11 @@
     "rsi:trial": "node scripts/rsi-trial.mjs",
     "rsi:release": "node scripts/rsi-release-work.mjs",
     "rsi:verify": "node scripts/rsi-verify.mjs",
+    "delegation:experiment": "node scripts/delegation-experiment.mjs",
+    "test:credentials": "node --input-type=module -e \"import {available} from './jarvis/process-runtime/native-host-fixture.mjs'; if (!available) throw Error('Installed DSH required')\" && node --test --test-concurrency=1 jarvis/dsh/credentials.test.mjs jarvis/process-runtime/credential-execution.test.mjs jarvis/process-runtime/credential-workflow.test.mjs && node --test --test-name-pattern=\"daily Jarvis can query shared names|daily Jarvis protects credential history\" jarvis/dsh/lifecycle-native.test.mjs",
+    "test:model-verification:native": "node --input-type=module -e \"import {available} from './jarvis/process-runtime/native-host-fixture.mjs'; if (!available) throw Error('Installed DSH required')\" && node --test jarvis/process-runtime/model-verification-process.test.mjs",
+    "test:model-verification": "node --test --test-concurrency=1 jarvis/model-test/runner.test.mjs jarvis/model-test/service.test.mjs jarvis/model-test/vault-client.test.mjs jarvis/model-test-ui.test.mjs jarvis/process-runtime/model-isolation.test.mjs jarvis/process-runtime/model-verification.test.mjs && vitest run --maxWorkers=1 tests/model-verification.spec.ts",
+    "test:operation-permits": "node scripts/check-operation-permits.mjs",
     "test:rsi": "node --test --test-concurrency=1 scripts/rsi-package.test.mjs scripts/rsi-worker.test.mjs scripts/rsi-package.e2e.mjs",
     "check:rsi": "npm run test:rsi:all",
     "test:rsi:all": "node scripts/rsi-gate.mjs",
@@ -84,7 +91,8 @@
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm check:rsi"
+    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm check:rsi",
+    "test:delegation-experiment": "node --test scripts/delegation-experiment.test.mjs"
   },
   "engines": {
     "node": "^22.19.0 || >=24.0.0",

@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection } from '@deepseek-ai/dsh-agent'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RoleModel } from '../policy.ts'
 
 type ControllerAgents = {
@@ -16,29 +17,33 @@ function sameSelection(left: ModelSelection, right: ModelSelection): boolean {
   return left.provider === right.provider && left.model === right.model && leftEffort === rightEffort
 }
 
-function effectiveSessionModel(session: Agent['session']): ModelSelection | undefined {
-  let lastUsed: ModelSelection | undefined
-  let pending: ModelSelection | undefined
-  for (const event of session.snapshotEvents()) {
+/** Track selections for the next request separately from headers of an already assembled request. */
+export class SessionModel {
+  private lastUsed?: ModelSelection
+  private pending?: ModelSelection
+  get effective() { return this.pending ?? this.lastUsed }
+
+  observe(event: SessionEvent) {
     if (event.type === 'model/selection') {
-      const data = event.data as ModelSelection
-      pending = {
-        provider: data.provider,
-        model: data.model,
-        ...(data.reasoningEffort === undefined ? {} : { reasoningEffort: data.reasoningEffort }),
-      }
+      const { provider, model, reasoningEffort } = event.data
+      this.pending = { provider, model, ...(reasoningEffort !== undefined && { reasoningEffort: ReasoningEffortId(reasoningEffort) }) }
     } else if (event.type === 'request/header') {
-      const config = (event.data as { header?: { config?: ModelSelection } }).header?.config
-      if (!config) continue
-      lastUsed = {
+      const config = event.data.header?.config
+      if (!config) return
+      this.lastUsed = {
         provider: config.provider,
         model: config.model,
         ...(config.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(String(config.reasoningEffort)) }),
       }
-      if (pending && sameSelection(pending, lastUsed)) pending = undefined
+      if (this.pending && sameSelection(this.pending, this.lastUsed)) this.pending = undefined
     }
   }
-  return pending ?? lastUsed
+}
+
+function effectiveSessionModel(session: Agent['session']): ModelSelection | undefined {
+  const model = new SessionModel()
+  for (const event of session.snapshotEvents()) model.observe(event)
+  return model.effective
 }
 
 /** Resolve a configured route through the live provider; catalog membership is not a restriction. */
@@ -88,7 +93,9 @@ export async function initializeRoleModel(
           return { ...rest, ...assembled }
         }, { prepend: true }),
         ctx.on('session/event', (session, event) => {
-          if (session === agent.session && (event.type === 'request/header' || event.type === 'model/selection')) initial = false
+          if (session !== agent.session) return
+          if (event.type === 'model/selection' || event.type === 'request/header' && sameSelection(event.data.header.config, selected))
+            initial = false
         }),
       ]
       return () => {

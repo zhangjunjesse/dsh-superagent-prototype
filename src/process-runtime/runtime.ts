@@ -1,4 +1,6 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
+import { roleGuidance } from './role-guidance.ts'
+export { fixedRoleInstructions } from './role-guidance.ts'
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
@@ -6,21 +8,25 @@ import type { Engine, Ticket } from '../core/index.ts'
 import { key, latestAssignment, liveTicket } from '../core/index.ts'
 import { Store } from '../app/store.ts'
 import { HealthBoard } from '../infra/health.ts'
-import { family } from '../kv.ts'
+import { family, KV } from '../kv.ts'
 import { RoleModelSchema } from '../policy.ts'
 import type { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
-import type { GatewayPump } from '../jarvis-gateway/pump.ts'
-import { QuerySchema, SubmitSchema, UserContextSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
-import { CapabilitySchema, DelegationRequestSchema, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
+import type { GatewayPump, WorkerStopNotice } from '../jarvis-gateway/pump.ts'
+import { AutonomySchema, QuerySchema, SubmitSchema, UserContextSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
+import { CapabilitySchema, currentDelegationTree, verifiedCurrentLineages, DelegationRequestSchema, DELEGATION_CONTEXT_MAX_PAGE_CHARS, DELEGATION_CONTEXT_PAGE_CHARS, type Capability, type DelegationCatalog, type DelegationRequest, type DelegationSnapshot, type DelegationEnvelope, type VerifiedArtifact } from './delegation-contract.ts'
+import { HistoryQuerySchema, type HistoryReader } from './delegation-history.ts'
+export { HistoryQuerySchema, HistoryPageSchema } from './delegation-history.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
-export { PROCESS_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS } from './delegation-preparation.ts'
+export { PROCESS_RUN_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS, MAX_PREPARATION_ATTEMPTS, preparationInvocation } from './delegation-preparation.ts'
 import type { DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
 import type { TaskFiles } from './task-files.ts'
 import { OriginalProcess, type ProcessRuntimeOptions } from './original-runtime.ts'
+import { inspectGithubSource } from './github-source-inspection.ts'
+export { inspectGithubSource, GithubSourceFact } from './github-source-inspection.ts'
 import type { ManagementRequest } from '../app/http.ts'
 import { originalConfigurationMigrations } from './original-config.ts'
 import { readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
@@ -28,21 +34,29 @@ import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText, delegationSourceText } from '../sources/delegation-context.ts'
 import { CapabilityHoldSchema, type CapabilityTask } from './capability-drain.ts'
-import { ArtifactHostReadSchema, ArtifactReadSchema, ArtifactTransferSchema, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk, type ArtifactRead } from './artifact-contract.ts'
+import { manifestDigest } from './handoff.ts'
+import { ArtifactBatchGrantSchema, type ArtifactBatchGrant, type ArtifactDeadline, type ArtifactLease, ArtifactProducerHostReadSchema, ArtifactProducerReadSchema, ArtifactWireTransferSchema, type ArtifactTransfer, type PullGrantRequest, artifactIdentity, type ArtifactChunk, type ArtifactHostChunk } from './artifact-contract.ts'
 import { githubDraftOperationId, GithubDraftBranchesSchema, GithubDraftCandidateSchema, GithubDraftHopSchema, GithubDraftLinkSchema, GithubDraftObservationSchema,
   GithubDraftReceiptSchema, GithubDraftRequestSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
   type GithubDraftSeed, type GithubDraftInspectionRequest, type GithubDraftObservation,
   type GithubDraftRequest, type GithubDraftReceipt } from './github-draft-contract.ts'
-import { deliverRemoteDraft, inspectDraftBranches, observeIssuedDraft } from './github-draft-owner.ts'
+import { PriorCheckRequest, type PriorCheck } from './github-draft-prior.ts'
+import { deliverRemoteDraft, inspectDraftBranches, draftWritePending, reconcileIssuedDraft, verifyPriorDraft } from './github-draft-owner.ts'
+import { consumeDraftPermit, registerDraftPermit, revokeDraftAttempt, type DraftPermit } from './github-draft-attempt.ts'
 import { GithubDraftHistoryTracker } from './github-draft-history.ts'
 import { DeliveredGithubFileOwnerRequestSchema, readDeliveredGithubFile, type DeliveredGithubFile, type DeliveredGithubFileRequest } from './github-draft-file.ts'
 import { GithubDraftHistoryRegistrationSchema, GithubDraftHistorySchema, type GithubDraftHistory } from './github-draft-contract.ts'
 import { deliverLocalDraft, prepareDraftSeed } from './github-draft-push.ts'
+export { evaluateTaskMaterialAdmission } from './task-materials.ts'
+import type { TaskMaterialProvider } from './task-materials.ts'
+import { OperationAuthoritySchema, OperationScopeSchema } from './material-checks.ts'
 export { GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema } from './github-draft-contract.ts'
 export { GithubDraftHistorySchema } from './github-draft-contract.ts'
 export { DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema } from './github-draft-file.ts'
-export { ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
+export { ArtifactWireTransferSchema, PullGrantRequestSchema, ArtifactHostChunkSchema, ArtifactReadSchema, ArtifactReferenceSchema, ArtifactTransferSchema } from './artifact-contract.ts'
 export { DelegationRequestSchema } from './delegation-contract.ts'
+export { inspectParentSelection } from './parent-repository.ts'
+export { sameDelegationParent } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
 export { EngineConfigSchema, normalizeEngineConfig, defaultEngineConfig } from './engine-config.ts'
@@ -59,6 +73,7 @@ export { feishuKind } from '../sources/feishu.ts'
 export { agentVariables, credentialHelper, runAsWorker, withoutDirectory, workerBin } from '../infra/environment.ts'
 export { executable } from '../deployment.ts'
 export { Store } from '../app/store.ts'
+export { readExecutionSummary } from './execution-summary.ts'
 export {
   COPY_SEED_FILE, COPY_SEED_APPLIED_FILE, COPY_SEED_FAILED_FILE, DEFAULT_PROMPT_MAX_CHARS,
   CopyOriginSchema, CopySeedOriginMetaSchema, CopySeedBodySchema, CopySeedSchema,
@@ -86,18 +101,42 @@ export interface ProcessHost {
   cancel(request: { sessionKey: string; requestId?: string }): Promise<unknown>
   /** Read the exact already-settled preparation from this owner's bridge journal, without starting a Session. */
   preparationReceipt?(input: PreparationInvocation & { requestHash: string }): Promise<PreparationDeadline | null>
+  historyIndex?: HistoryReader
   delegate?(request: DelegationRequest): Promise<DelegationSnapshot>
+  /**
+   * Host-owned material contract producer. It runs at the outbound admission
+   * boundary and is never exposed as a model tool. The provider must return
+   * facts for the exact requirements it issues. A task with no material
+   * prerequisite must return an explicit empty bundle. `undefined` means the
+   * adapter could not issue a current contract and blocks admission.
+   */
+  taskMaterials?: TaskMaterialProvider
+  /** The host authenticates the specific Worker invocation and rechecks its grant before each real send. */
+  modelVerification?: import('./model-verification.ts').VerifyModel
+  businessEvidence?: import('./business-verification.ts').BusinessObserver
   /** Authenticated host observation; model tools cannot supply a catalog or readiness. */
   delegationCatalog?(): Promise<DelegationCatalog>
+  inspectDelegation?(): Promise<unknown>
   /** Private host transfer. Source authorization and producer registration are checked by the actual business owners. */
-  readArtifact?(input: ArtifactRead & { ticketId: string; assignmentId: string }): Promise<ArtifactChunk>
+  beginArtifactBatch?(input: ArtifactBatchGrant, budget: ArtifactDeadline): Promise<ArtifactLease | undefined>
+  readArtifact?(input: ArtifactTransfer): Promise<ArtifactChunk>
+  authorizePull?(request: PullGrantRequest): Promise<{ authorized: true }>
   deliverGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
   prepareGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftSeed>
   deliverLocalGithubDraft?(input: GithubDraftRequest): Promise<GithubDraftReceipt>
   inspectGithubDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftObservation>
   readDeliveredGithubFile?(input: DeliveredGithubFileRequest): Promise<DeliveredGithubFile>
+  verifyPriorDraft?(input: GithubDraftInspectionRequest): Promise<GithubDraftReceipt>
+  refreshPriorDraft?(input: PriorCheck): Promise<GithubDraftReceipt>
   readGithubDraftHistory?(input: { operationId: string }): Promise<GithubDraftHistory>
-  authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push' }): Promise<{ authorized: true; allowPush: boolean }>
+  draftDeliveryProtocol?: 2
+  revokeGithubDrafts?(input: { ticketId: string }): Promise<void>
+  /** Revoke outstanding local launches before clearing the current Worker. */
+  withdrawWorker?(ticket: string, assignment: string): void
+  workerContract?(ticket: string, assignment: string, key: string): void
+  /** Resolve only after the host acknowledges this exact ticket, mandate, operation and phase. */
+  fenceWorkerStop?(input: WorkerStopNotice): Promise<void>
+  authorizeGithubDraft?(input: { token: string; phase: 'inspect' | 'create' | 'push'; repositoryId?: number; checkOnly?: boolean }): Promise<{ authorized: true; allowPush: boolean; repositoryId?: number }>
 }
 export interface ProcessToolCall {
   sessionKey: string; role: ProcessRole; requestId: string; name: string; args: unknown
@@ -126,9 +165,12 @@ const ConfigSchema = z.object({
   description: z.string().max(2000).optional(), allowedParents: z.array(z.string().min(1)).optional(), delegationTargets: z.array(CapabilitySchema).optional(),
 }).strict()
 const PrepareSchema = z.object({ summary: z.string().trim().min(1).max(2000) }).strict()
-const PreparationReadSchema = z.object({ section: z.enum(['source', 'assignment', 'ancestor_assignment', 'input']), ancestorIndex: z.number().int().min(0).max(59).optional(),
+const PreparationReadSchema = z.object({ section: z.enum(['card', 'source', 'assignment', 'ancestor_assignment', 'input', 'view', 'item']),
+  handle: z.string().regex(/^[vi]\.[0-9]+\.(?:[0-9]+\.)?[a-f0-9]{32}$/).max(80).optional(), ancestorIndex: z.number().int().min(0).max(59).optional(),
   inputIndex: z.number().int().nonnegative().optional(),
-  offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(DELEGATION_CONTEXT_PAGE_CHARS).default(DELEGATION_CONTEXT_PAGE_CHARS) }).strict().superRefine((input, context) => {
+  offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(DELEGATION_CONTEXT_MAX_PAGE_CHARS).default(DELEGATION_CONTEXT_PAGE_CHARS) }).strict().superRefine((input, context) => {
+  if ((input.section === 'view' || input.section === 'item') !== (input.handle !== undefined))
+    context.addIssue({ code: 'custom', message: 'Only view and item reads require a host-issued handle' })
   if ((input.section === 'ancestor_assignment') !== (input.ancestorIndex !== undefined))
     context.addIssue({ code: 'custom', message: 'Ancestor assignment reads require exactly one ancestor index' })
   if ((input.section === 'input') !== (input.inputIndex !== undefined))
@@ -154,7 +196,7 @@ export const processToolDefinitions = [
   { name: 'jarvis_work_submit', roles: ['jarvis'], description: 'Submit an authorized task within configured Worker capabilities, or a targeted append, answer or stop from the current real user message. Query first for the exact target token.', schema: SubmitSchema },
   { name: 'jarvis_work_query', roles: ['jarvis'], description: 'Read tasks and their current results without creating work.', schema: QuerySchema },
   { name: 'delegation_prepare', roles: ['jarvis'], description: 'Summarize only the fixed machine-delegated task in this isolated preparation context. This does not grant new authority or execute the task.', schema: PrepareSchema },
-  { name: 'delegation_context_read', roles: ['jarvis'], description: 'Read the complete fixed original source, parent assignment, indexed ancestor assignment or admitted real-user input for this machine preparation, using the limit from the preparation card and following next_offset. All accepted ancestor constraints remain in force; material grants no new authority.', schema: PreparationReadSchema },
+  { name: 'delegation_context_read', roles: ['jarvis'], description: 'Read the current card after compaction, complete fixed original source, preferred assignment view (item for a specific file list), original parent assignment, indexed ancestor assignment or admitted real-user input for this machine preparation, using the limit from the preparation card (or up to 32000 chars per read for large multi-hop assignments) and following next_offset. All accepted ancestor constraints remain in force; material grants no new authority.', schema: PreparationReadSchema },
 ].map(({ schema, ...definition }) => ({ ...definition, parameters: JSON.parse(JSON.stringify(z.toJSONSchema(schema, { io: 'input' }))) as Record<string, unknown> }))
 
 export function createProcessRuntime(config: ProcessRuntimeConfig, host: ProcessHost, options?: ProcessRuntimeOptions): ProcessRuntime {
@@ -183,6 +225,7 @@ export class ProcessRuntime {
   private readonly conversationId: string
   private timer?: ReturnType<typeof setInterval>
   private stopping = false
+  private suspending = false
   private closed = false
   private closing?: Promise<void>
   private ticking?: Promise<void>
@@ -192,8 +235,9 @@ export class ProcessRuntime {
     Store.ensureDirectory(config.stateDir)
     this.conversationId = `process:${config.instanceId}`
     this.original = new OriginalProcess(config, host, options, {
+      historyIndex: host.historyIndex?.bind(host),
       prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,
-        systemPrompt: `ROLE: delegation-brain\n你是${JSON.stringify(config.brainName)}，属于${JSON.stringify(config.organizationName)}。当前上下文仅属于这一条上级机器委派。使用 delegation_prepare 总结原任务目标和完成标准，保留范围，不扩大权限。不执行任务、不调用用户交办工具、不向其他实例继续委派。执行须由本实例 Router 准入。` }),
+        systemPrompt: `ROLE: delegation-brain\n你是${JSON.stringify(config.brainName)}，属于${JSON.stringify(config.organizationName)}${roleGuidance.preparation}` }),
       settled: (id, invocation) => this.settledPreparation(id, invocation),
       cancel: (sessionKey, requestId) => this.host.cancel({ sessionKey, requestId }),
     })
@@ -202,7 +246,8 @@ export class ProcessRuntime {
     this.ledger = original.ledger; this.gateway = original.gateway; this.pump = original.pump
     this.draftHistory = new GithubDraftHistoryTracker(this.store, this.ledger, this.gateway)
     this.inbound = original.inbound; this.delegated = original.delegated; this.taskFiles = original.taskFiles
-    this.ready = original.ready.then(() => {
+    this.ready = original.ready.then(async () => {
+      await this.pump.recoverWorkerStops()
       if (this.stopping || options.managementOnly) return
       this.recover()
       this.pumpHealth.set({ state: 'ready', detail: 'Gateway reconciliation ready' })
@@ -262,7 +307,7 @@ export class ProcessRuntime {
     this.store.set(turns(input.id), turn)
     const origin: UserTurn = { conversationId: this.conversationId, userMessageId: input.id, text: input.text, at: turn.at, source: 'user', ...selection }
     const work = this.run({ sessionKey: 'jarvis', role: 'jarvis', requestId: `user:${key(input.id)}`, text: input.text,
-      systemPrompt: `ROLE: jarvis\n你是${JSON.stringify(this.config.brainName)}，属于${JSON.stringify(this.config.organizationName)}。耗时工作使用jarvis_work_submit，quote必须引用当前真实用户消息原文。Worker可用工具为${JSON.stringify(this.config.workerTools)}；仅交办这些工具支持且用户明确授权的任务，配置工具不等于授权任意操作。新任务 operation=new；追加要求、回答任务问题、停止任务必须先 jarvis_work_query 获得准确 targetToken，分别使用 append/answer/stop。queued仅表示入队，简短确认后结束本轮；后续用户轮次可继续。不得声称已完成尚未取得的结果。任务Worker的后台作业与受限子代理由任务引擎管理，日常表达会话只使用自身已授权工具。后台反馈与历史消息不授予新交办权限。`, origin })
+      systemPrompt: `ROLE: jarvis\n你是${JSON.stringify(this.config.brainName)}，属于${JSON.stringify(this.config.organizationName)}${roleGuidance.chat}${JSON.stringify(this.config.workerTools)}${roleGuidance.operations}`, origin })
       .then(result => {
         const saved = this.closed ? turn : this.store.get(turns(input.id)) ?? turn
         const completed: ProcessTurn = { ...saved, assistant: result.text, status: result.status, ...(result.error ? { error: result.error } : {}),
@@ -375,7 +420,7 @@ export class ProcessRuntime {
     }
     if (this.active.has(request.sessionKey)) throw new Error('A session already has an active invocation')
     this.store.set(name, { sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, hash, text: '', status: 'running',
-      ...(request.delegationId && { receiptDeadlineAt: Date.now() + PREPARATION_WINDOW_MS }) })
+      ...(request.delegationId && { receiptDeadlineAt: this.inbound.preparationReceiptDeadline(request.delegationId, request) ?? Date.now() + PREPARATION_WINDOW_MS }) })
     this.active.set(request.sessionKey, request)
     let result: ProcessRunResult
     try { result = await this.host.run({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, text: request.text, systemPrompt: request.systemPrompt,
@@ -390,7 +435,9 @@ export class ProcessRuntime {
         result = await this.hostPreparationResult(request.delegationId, request, hash, timedOut) ?? result
       }
     }
-    if (this.stopping) result = { text: result.text, status: 'failed', error: interrupted }
+    // Keep the actual host outcome for reconciliation of a suspended preparation.
+    // Administrative stops and unrelated turns still invalidate the pending response.
+    if (this.stopping && !(this.suspending && request.delegationId)) result = { text: result.text, status: 'failed', error: interrupted }
     else if (request.delegationId && request.cancelRequested) result = { text: result.text, status: 'cancelled' }
     if (request.sessionKey === 'jarvis' && request.role === 'jarvis' && request.origin?.source === 'user' &&
       result.status === 'complete' && !result.text.trim()) result = { ...result, status: 'failed', text: '', error: noVisibleReply }
@@ -407,7 +454,7 @@ export class ProcessRuntime {
       if (this.stopping || this.closed || this.active.get(sessionKey)?.cancelRequested) return
       const attemptDeadline = this.inbound.preparationReceiptDeadline(id, invocation), row = this.store.get(name)
       if (attemptDeadline !== undefined && row?.status === 'running' && row.role === 'jarvis' && sameInvocation(row, invocation) && row.hash === requestHash)
-        return row.receiptDeadlineAt ?? attemptDeadline
+        return Math.min(row.receiptDeadlineAt ?? attemptDeadline, attemptDeadline)
     }
     if (!this.host.preparationReceipt) return
     const localLimit = performance.now() + PREPARATION_WINDOW_MS
@@ -458,7 +505,16 @@ export class ProcessRuntime {
       return { prepared: true }
     }
     if (request.delegationId && call.role === 'jarvis' && call.name === 'delegation_context_read') {
-      const input = PreparationReadSchema.parse(call.args), context = this.inbound.preparationContext(request.delegationId, request)
+      const input = PreparationReadSchema.parse(call.args)
+      if (input.section === 'card')
+        return textPage('delegation:' + request.delegationId + ':card', this.inbound.preparationCard(request.delegationId, request), input.offset, input.limit)
+      if (input.section === 'view' || input.section === 'item') {
+        const handle = input.handle!, position = Number(handle.split('.')[1])
+        const view = this.inbound.preparationView(request.delegationId, request, position, input.limit)
+        if (!view) throw new Error('No verified delegation view. Read the complete original resource')
+        return view.read({ ...input, handle, section: input.section })
+      }
+      const context = this.inbound.preparationContext(request.delegationId, request)
       const ancestor = input.ancestorIndex === undefined ? undefined : context.ancestors[input.ancestorIndex]
       if (input.section === 'ancestor_assignment' && !ancestor) throw new Error('Unknown delegation ancestor constraint')
       if (input.section === 'input') {
@@ -477,6 +533,7 @@ export class ProcessRuntime {
         const input = SubmitSchema.parse(call.args)
         if (request.origin?.source !== 'user') throw new Error('Background expression cannot grant user authorization')
         const result = this.gateway.submit(input, request.origin)
+        await this.fenceChangedWork(result)
         void this.tick().catch(() => {})
         return result
       }
@@ -500,19 +557,28 @@ export class ProcessRuntime {
     await this.ready
     this.available()
     const origin = z.object({ conversationId: z.string().min(1).max(200), userMessageId: z.string().min(1).max(200),
-      text: z.string().min(1).max(32000), at: z.string().min(1).max(100), source: z.literal('user'),
+      text: z.string().min(1).max(32000), at: z.string().min(1).max(100), source: z.enum(['user', 'background']), autonomy: AutonomySchema.optional(),
       generation: z.number().int().nonnegative().optional(), sessionId: z.string().min(1).max(200).optional(),
       selectedWorkRef: z.string().min(1).max(200).optional(), selectedQuestionId: z.string().min(1).max(200).optional(),
       userContext: UserContextSchema.optional() }).strict()
     const request = z.discriminatedUnion('operation', [
       z.object({ operation: z.literal('submit'), input: SubmitSchema, origin }).strict(),
+      z.object({ operation: z.literal('resolveAutonomy'), origin }).strict(),
       z.object({ operation: z.literal('query'), input: QuerySchema }).strict(),
+      z.object({ operation: z.literal('workAvailability'), workRefs: z.array(z.string().min(1).max(200)).min(1).max(200) }).strict(),
       z.object({ operation: z.literal('events'), conversationId: z.string().min(1).max(200),
         cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0), limit: z.number().int().min(1).max(50).default(20) }).strict(),
     ]).parse(raw)
+    if (request.operation === 'resolveAutonomy') return this.gateway.resolveAutonomy(request.origin)
+    // This private list read observes committed state. It must not wake a
+    // scheduler, wait behind an outstanding tick or deliver pending work.
+    if (request.operation === 'workAvailability') return this.gateway.submissionHints(request.workRefs)
     if (request.operation === 'submit') {
       if (this.original.capabilityDrain.frozen) throw new Error('Task submission is frozen while organization configuration changes')
-      const result = this.gateway.submit(request.input, request.origin)
+      const result = request.origin.source === 'background'
+        ? this.gateway.submitAutonomous(request.input, request.origin)
+        : this.gateway.submit(request.input, request.origin)
+      await this.fenceChangedWork(result)
       return result
     }
     await this.tick()
@@ -520,7 +586,8 @@ export class ProcessRuntime {
       const projection = this.gateway.query(request.input)
       if (request.input.operation !== 'get') return projection
       const ticketId = this.ledger.work(request.input.workRef)?.ticketId
-      return { ...projection, artifacts: this.artifactsForTicket(ticketId),
+      return { ...projection, ...this.artifactProjection(ticketId, request.input.workRef),
+        workerDecisions: this.original.workerDecisionsForTicket(ticketId),
         departmentWaits: ticketId ? this.original.departmentWaitsForTicket(ticketId) : [] }
     }
     const page = this.ledger.eventPage(request.conversationId, request.cursor, request.limit)
@@ -529,7 +596,8 @@ export class ProcessRuntime {
       const work = this.ledger.work(workRef)
       if (!work || work.conversationId !== request.conversationId) return []
       return [{ ...work, receivedAt: this.ledger.command(work.commandId)?.command.receivedAt ?? '',
-        artifacts: this.artifactsForTicket(work.ticketId) }]
+        workerDecisions: this.original.workerDecisionsForTicket(work.ticketId),
+        ...this.artifactProjection(work.ticketId, work.workRef) }]
     })
     const questionStates = works.map(work => ({ workRef: work.workRef,
       questionId: (this.gateway.query({ operation: 'get', workRef: work.workRef }) as { question?: { id: string } }).question?.id ?? null }))
@@ -539,6 +607,9 @@ export class ProcessRuntime {
     await this.ready
     this.available(); await this.pump.tick()
     const settings = this.store.settings()
+    const health = { ...this.original.runtime.health, ...this.board.all }
+    const delayed = this.pump.delayedStopCount
+    if (delayed) health['worker-stop'] = { state: 'error', detail: `${delayed} 条撤单回执待核实，已暂停相关工单的新命令，正在重试。` }
     return { instanceId: this.config.instanceId, organizationName: this.config.organizationName, brainName: this.config.brainName, pid: process.pid,
       turns: this.store.keys(turns).map(name => this.store.get(name)!).sort((a, b) => a.at.localeCompare(b.at)), tickets: this.store.tickets.list(),
       works: this.gateway.query({ operation: 'search', query: '', cursor: 0, limit: 20 }), events: this.ledger.eventPage(this.conversationId, 0, 50),
@@ -546,15 +617,45 @@ export class ProcessRuntime {
       departmentWaits: this.store.tickets.open().flatMap(ticket => this.original.departmentWaitsForTicket(ticket.id)),
       execution: { evalModel: settings.eval.model, workerModel: settings.executor.model, maxWorkers: settings.executor.maxWorkers,
         directory: executionRoot(settings, this.original.runtime.machine.stateDir) },
-      health: { ...this.original.runtime.health, ...this.board.all }, active: [...this.active.values()].map(({ sessionKey, role, requestId }) => ({ sessionKey, role, requestId })) }
+      health, active: [...this.active.values()].map(({ sessionKey, role, requestId }) => ({ sessionKey, role, requestId })) }
   }
-  private artifactsForTicket(ticketId?: string): VerifiedArtifact[] {
-    if (!ticketId) return []
-    const ticket = this.store.tickets.get(ticketId)
-    if (!ticket) return []
-    const artifacts = [...this.taskFiles.links(this.config.instanceId, ticketId).map(item => ({ ...item, instanceId: this.config.instanceId, ticketId })),
-      ...this.delegated.artifacts(ticketId)]
-    return [...new Map(artifacts.map(item => [item.url, item])).values()]
+  private artifactProjection(ticketId?: string, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
+    const ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
+    const inherited = workRef ? this.original.predecessorArtifactsForWork(workRef)
+      : ticket ? this.original.predecessorArtifacts(ticket) : []
+    const own = ticket ? [
+      ...this.taskFiles.links(this.config.instanceId, ticket.id).map(item => ({ ...item, instanceId: this.config.instanceId, ticketId: ticket.id })),
+      ...this.delegated.artifacts(ticket.id),
+    ] : []
+    // The organization cache may show all artifacts but must never re-export
+    // inherited ones as this ticket's own contribution to the next eight hops.
+    const artifacts = [...new Map([...inherited, ...own].map(item => [item.url, item])).values()]
+    return { artifacts, inheritedArtifactCount: inherited.length }
+  }
+  private async fenceChangedWork(result: ReturnType<GatewayService['submit']>) {
+    if (!('commandId' in result) || !this.host.fenceWorkerStop && !this.host.revokeGithubDrafts) return
+    const command = this.ledger.command(result.commandId)?.command
+    if (!command?.target) return
+    await Promise.all([
+      command.operation === 'stop' ? this.pump.fenceStop(result.commandId) : undefined,
+      this.host.revokeGithubDrafts?.({ ticketId: command.target.ticketId }),
+    ])
+  }
+  private draftPermitRevision(permit: DraftPermit) {
+    if (this.host.draftDeliveryProtocol !== 2 || this.lostHost) throw new Error('当前宿主未启用受管草稿发送。')
+    const { hop, phase, operationId } = permit, binding = this.githubDraftBinding(hop)
+    const ticket = this.store.tickets.get(hop.ticketId)!
+    if (!binding.parent && (binding.operationId !== operationId || phase === 'push' && !binding.allowPush))
+      throw new Error('当前集团授权不允许本次草稿操作。')
+    const grant = !binding.parent ? this.gateway.draftGrant(hop.ticketId) : undefined
+    return fingerprint([binding, grant, ticket.decisionId, ticket.inputs, this.store.get(KV.settings.revision)])
+  }
+  registerGithubDraftPermit(raw: unknown) {
+    return registerDraftPermit(this.store, this.config.instanceId, raw, permit => this.draftPermitRevision(permit))
+  }
+  revokeGithubDraftPermit(raw: unknown) {
+    const ack = revokeDraftAttempt(this.store, raw)
+    return { ...ack, pending: draftWritePending(this.store, ack.operationId, ack.token) }
   }
   /** Each running owner attests its own incoming and outgoing assignments from the current Core records. */
   githubDraftBinding(raw: unknown) {
@@ -563,7 +664,24 @@ export class ProcessRuntime {
   githubDraftFileBinding(raw: unknown) {
     return this.boundGithubDraft(raw, true)
   }
-  private boundGithubDraft(raw: unknown, fileRead: boolean) {
+  githubPriorBinding(raw: unknown) { return this.boundGithubDraft(raw, 'prior') }
+  recordPriorDraft(raw: unknown) { return this.original.priorDrafts.record(raw, hop => this.githubPriorBinding(hop)) }
+  priorReviewBinding(raw: unknown) {
+    this.available()
+    const proof = this.original.priorDrafts.check(PriorCheckRequest.parse(raw))
+    if (!proof || this.original.capabilityDrain.frozen) throw new Error('本轮前序核验未获授权。')
+    return { registration: proof.link.registration, revision: proof.link.revision, path: proof.verification.path }
+  }
+  async verifyPriorDraft(raw: unknown) {
+    this.available()
+    const { groupInstanceId, record } = z.object({ groupInstanceId: z.string().min(1).max(200),
+      record: GithubDraftHistoryRegistrationSchema }).strict().parse(raw)
+    if (record.ownerInstanceId !== this.config.instanceId || this.original.capabilityDrain.frozen ||
+        githubDraftOperationId(groupInstanceId, record.workRef, record.repository, record.head, record.base) !== record.operationId)
+      throw new Error('前序工单连接已改变。')
+    return verifyPriorDraft({ store: this.store, commands: this.original.runtime.commands }, record)
+  }
+  private boundGithubDraft(raw: unknown, fileRead: boolean | 'prior') {
     this.available()
     const { request, ticketId, assignmentId, child } = GithubDraftHopSchema.parse(raw)
     const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
@@ -594,6 +712,12 @@ export class ProcessRuntime {
         childInstanceId, childTicketId, childAssignmentId, childDecisionId }) }
     }
     if (!child) throw new Error('A parent connection requires an admitted delegated ticket')
+    if (fileRead === 'prior') {
+      const link = this.original.priorDrafts.link(ticket)
+      if (!link || link.current.repository.toLowerCase() !== request.repository.toLowerCase() ||
+          link.current.head !== request.head || link.current.base !== request.base) throw new Error('本单没有对应前序核验授权。')
+      return { operationId: link.registration.operationId, registration: link.registration, revision: link.revision }
+    }
     if (fileRead) {
       const requirement = this.gateway.draftRequirement(ticketId)
       if (!requirement || requirement.ticketId !== ticketId || requirement.decisionId !== ticket.decisionId ||
@@ -635,7 +759,7 @@ export class ProcessRuntime {
     if (record.ownerInstanceId !== this.config.instanceId ||
       githubDraftOperationId(groupInstanceId, record.workRef, record.repository, record.head, record.base) !== record.operationId)
       throw new Error('The recorded observation belongs to another original order or connection owner')
-    return GithubDraftHistorySchema.parse(await observeIssuedDraft({ store: this.store, commands: this.original.runtime.commands }, record.operationId))
+    return GithubDraftHistorySchema.parse(await reconcileIssuedDraft({ store: this.store, commands: this.original.runtime.commands }, record))
   }
   async readDeliveredGithubFile(raw: unknown) {
     this.available()
@@ -652,14 +776,20 @@ export class ProcessRuntime {
     return GithubDraftObservationSchema.parse(await inspectDraftBranches(this.original.runtime.commands, branches,
       { store: this.store, operationId, authorize: () => this.authorizeDraftPhase(token, 'inspect') }))
   }
-  private async authorizeDraftPhase(token: string, phase: 'inspect' | 'create' | 'push'): Promise<void> {
+  private async authorizeDraftPhase(token: string, phase: 'inspect' | 'create' | 'push', repositoryId?: number): Promise<void> {
     this.available()
-    const admitted = await this.host.authorizeGithubDraft?.({ token, phase })
-    if (!admitted?.authorized || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
+    const managed = this.host.draftDeliveryProtocol === 2
+    const admitted = await this.host.authorizeGithubDraft?.({ token, phase,
+      ...(managed && phase === 'push' && !repositoryId && { checkOnly: true }), ...(managed && repositoryId && { repositoryId }) })
+    if (!admitted?.authorized || managed && repositoryId && admitted.repositoryId !== repositoryId || this.original.capabilityDrain.frozen) throw new Error('The draft no longer has its original task authorization')
   }
-  private draftOwner(token: string) {
-    return { store: this.store, commands: this.original.runtime.commands,
-      authorize: (_: unknown, phase: 'inspect' | 'create' | 'push') => this.authorizeDraftPhase(token, phase) }
+  private draftOwner(token: string, protocol?: 1 | 2) {
+    if (protocol && (this.host.draftDeliveryProtocol ?? 1) !== protocol) throw new Error('草稿发送协议不一致，已暂停写入。')
+    const delivery = protocol === 2 ? { token, ownerInstanceId: this.config.instanceId,
+      check: (request: import('./github-draft-owner.ts').RemoteDraftRequest, phase: DraftPermit['phase'], repositoryId: number) =>
+        consumeDraftPermit(this.store, this.config.instanceId, token, request, phase, permit => this.draftPermitRevision(permit), repositoryId) } : undefined
+    return { store: this.store, commands: this.original.runtime.commands, delivery,
+      authorize: (_: unknown, phase: 'inspect' | 'create' | 'push', repositoryId?: number) => this.authorizeDraftPhase(token, phase, repositoryId) }
   }
   async prepareGithubDraftSeed(raw: unknown) {
     this.available()
@@ -679,40 +809,84 @@ export class ProcessRuntime {
     if (proof.operationId !== operationId) throw new Error('The committed objects belong to a different original order')
     return proof
   }
-  async performLocalGithubDraft(raw: unknown) {
+  async performLocalGithubDraft(raw: unknown, protocol: 1 | 2 = 1) {
     this.available()
     const { request, proof, operationId, token } = z.object({ request: GithubDraftRequestSchema, proof: GithubDraftLocalProofSchema,
       operationId: z.string().regex(/^[a-f0-9]{64}$/), token: z.string().uuid() }).strict().parse(raw)
     if (proof.operationId !== operationId) throw new Error('The verified local candidate belongs to a different original order')
     const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
-    return GithubDraftReceiptSchema.parse(await deliverLocalDraft(this.draftOwner(token), { ...candidate, operationId }, proof))
+    return GithubDraftReceiptSchema.parse(await deliverLocalDraft(this.draftOwner(token, protocol), { ...candidate, operationId }, proof))
   }
   /** Only called by the authenticated supervisor in the connection owner's process. */
-  async performGithubDraft(raw: unknown) {
+  async performGithubDraft(raw: unknown, protocol: 1 | 2 = 1) {
     this.available()
     const { request, operationId, token } = z.object({ request: GithubDraftRequestSchema, operationId: z.string().regex(/^[a-f0-9]{64}$/),
       token: z.string().uuid() }).strict().parse(raw)
     const { ticketId: _ticketId, assignmentId: _assignmentId, ...candidate } = request
-    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft(this.draftOwner(token),
+    return GithubDraftReceiptSchema.parse(await deliverRemoteDraft(this.draftOwner(token, protocol),
       { ...GithubDraftCandidateSchema.parse(candidate), operationId }))
+  }
+  /** Read-only proof of an active original delegation for the next dependent operation. */
+  authorizeWorkerOperation(raw: unknown, observe?: (needed: () => boolean) => void) {
+    this.available()
+    const input = OperationAuthoritySchema.parse(raw)
+    if (this.pump.workerStopPending(input.parent.ticketId, input.parent.decisionId)) throw new Error('Worker stop pending')
+    return this.delegated.authorizeOperation(input, observe)
+  }
+  /** This proof comes from the original group ticket, never a delegated summary. */
+  modelVerificationScope(raw: unknown) {
+    this.available()
+    return this.original.modelVerificationScope(raw)
+  }
+  /** Only the authenticated supervisor may query the full operation set for a bound edge. */
+  authorizeWorkerScope(raw: unknown) {
+    this.available()
+    const input = OperationScopeSchema.parse(raw)
+    if (this.pump.workerStopPending(input.parent.ticketId, input.parent.decisionId)) throw new Error('Worker stop pending')
+    return this.delegated.authorizeScope(input)
+  }
+  /** Only the authenticated direct child can request a grant. Never an instruction from a model. */
+  authorizePull(raw: unknown): Promise<{ authorized: true }> {
+    this.available()
+    return this.original.materialFetch.authorizePull(raw)
+  }
+  /** A bounded digest binds the whole producer group. No manifest is transported as an IPC payload. */
+  authorizeArtifactBatch(raw: unknown): { authorized: true } {
+    const { first, manifest } = ArtifactBatchGrantSchema.parse(raw)
+    const group = this.artifactGrants(first).filter(item => item.instanceId === first.artifact.instanceId)
+    if (manifestDigest(group) !== manifest) throw new Error('The authorized artifact batch changed')
+    return { authorized: true }
   }
   /** The host checks this again for every transfer chunk; a model cannot supply an additional handoff grant. */
   authorizeArtifact(raw: unknown): { authorized: true } {
-    const input = ArtifactTransferSchema.parse(raw)
-    const ticket = this.store.tickets.get(input.ticketId), assignment = ticket && latestAssignment(ticket)
-    if (!ticket || !liveTicket(ticket) || assignment?.id !== input.assignmentId || assignment.state === 'ended'
-      || !this.original.handoffArtifacts(ticket).some(item => artifactIdentity(item) === artifactIdentity(input.artifact))) throw new Error('Artifact has no authorized handoff in the current task assignment')
+    this.artifactGrants(ArtifactWireTransferSchema.parse(raw))
     return { authorized: true }
+  }
+  private artifactGrants(input: ArtifactBatchGrant['first']) {
+    const ticket = this.store.tickets.get(input.ticketId), assignment = ticket && latestAssignment(ticket)
+    const authorized = !this.closed && !this.stopping && ticket && liveTicket(ticket) && assignment?.id === input.assignmentId
+      && assignment.state !== 'ended' && this.original.capabilityDrain.resume(ticket)
+    if (input.pull || (ticket && this.original.materialFetch.isPull(ticket))) {
+      if (!authorized || !input.pull) throw new Error('A pull transfer requires an active material grant')
+      return this.original.materialFetch.grants(input)
+    }
+    const grants = authorized ? this.original.handoffArtifacts(ticket, assignment) : []
+    if (authorized && input.artifact.instanceId === this.config.instanceId && input.artifact.ticketId === ticket.id
+      && this.taskFiles.isLegacyArtifact(ticket.id, input.artifact.version.path))
+      throw new Error('Historical result has no verified version for handoff')
+    if (!grants.some(item => artifactIdentity(item) === artifactIdentity(input.artifact)))
+      throw new Error('Artifact has no authorized handoff in the current task assignment')
+    return grants
   }
   /** Only fixed registered producer/task/assignment/version references are served; paths are derived under the producer root. */
   readArtifact(raw: unknown): ArtifactChunk {
-    const input = ArtifactReadSchema.parse(raw)
+    const input = ArtifactProducerReadSchema.parse(raw)
     if (input.artifact.instanceId !== this.config.instanceId) throw new Error('Artifact producer identity does not match this owner')
     return this.taskFiles.read(input)
   }
   /** Private host IPC carries only verification that this producer previously issued to that host. */
   readArtifactForHost(raw: unknown): ArtifactHostChunk {
-    const { verification, ...input } = ArtifactHostReadSchema.parse(raw)
+    const { verification, ...input } = ArtifactProducerHostReadSchema.parse(raw)
     if (input.artifact.instanceId !== this.config.instanceId) throw new Error('Artifact producer identity does not match this owner')
     return this.taskFiles.readForHost(input, verification)
   }
@@ -734,6 +908,15 @@ export class ProcessRuntime {
     const trigger = this.store.triggers.get(ticket.origin.triggerId)
     return !!trigger && fingerprint(delegationSourceOf(trigger)) === fingerprint(source)
   }
+  inspectGithubSource(raw: unknown) {
+    if (this.closed || this.stopping || this.original.capabilityDrain.frozen) return { state: 'unknown' }
+    return inspectGithubSource(this.config, raw, this.store.db)
+  }
+  delegationHistoryIndex(raw: unknown) {
+    this.available()
+    const { target, query } = z.strictObject({ target: z.string().min(1).max(200), query: HistoryQuerySchema }).parse(raw)
+    return this.delegated.historyIndex(target, query)
+  }
   async delegation(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
     await this.ready
     this.available()
@@ -748,16 +931,37 @@ export class ProcessRuntime {
     return { ready: !this.stopping && !this.closed && this.original.delegationReady() }
   }
   private delegationResult(snapshot: DelegationSnapshot): DelegationSnapshot {
-    const downstream = snapshot.ticketId && this.delegated.result(snapshot.ticketId)
+    const downstream = snapshot.ticketId ? this.delegated.results(snapshot.ticketId) : []
+    const tree = currentDelegationTree(snapshot, downstream)
+    const workerDecisions = this.original.workerDecisionsForTicket(snapshot.ticketId)
+    const decisionLineages = []
+    if (snapshot.ticketId && workerDecisions.length) {
+      const leaves = verifiedCurrentLineages({ ...snapshot, ...tree }).map(path => path.at(-1)!)
+      const history = this.delegated.decisionLineages(snapshot.ticketId)
+      const priorLocal = new Set(workerDecisions.filter(row => row.instanceId === this.config.instanceId
+        && row.assignmentId !== snapshot.assignmentId).map(row => row.assignmentId))
+      for (const id of priorLocal) decisionLineages.push([this.inbound.resultLink(snapshot.delegationId, id)])
+      for (const path of history) {
+        const leaf = path.at(-1)!
+        if (!leaves.some(item => item.childInstanceId === leaf.childInstanceId && item.childTicketId === leaf.childTicketId
+          && item.childAssignmentId === leaf.childAssignmentId))
+          decisionLineages.push([this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path])
+      }
+    }
     const paths = snapshot.ticketId ? this.delegated.artifactLineages(snapshot.ticketId).map(path =>
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
     const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
     const file = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftFileVerification(snapshot.ticketId, snapshot.assignmentId)
-    return { ...snapshot, artifacts: this.artifactsForTicket(snapshot.ticketId), ...(receipt && { githubDraftReceipt: receipt }),
+    return { ...snapshot, artifacts: this.artifactProjection(snapshot.ticketId).artifacts, ...(receipt && { githubDraftReceipt: receipt }),
       ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
-      ...(snapshot.lineage ? { lineage: [...snapshot.lineage, ...(downstream && downstream.lineage || [])] } : {}),
+      ...tree, ...(workerDecisions.length ? { workerDecisions } : {}), ...(decisionLineages.length ? { decisionLineages } : {}),
       ...(paths.length ? { artifactLineages: paths } : {}) }
+  }
+  async fenceMissingDelegation(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
+    await this.ready
+    if (!this.options.managementOnly || this.closed || this.stopping) throw new Error('Missing offline admission owner')
+    return this.inbound.fenceMissing(envelope)
   }
   /** Private lifecycle-only control; it cannot submit, append, answer or resume work. */
   async lifecycleDelegation(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
@@ -800,7 +1004,10 @@ export class ProcessRuntime {
   private async drainDelegationsInternal(preserveDepartmentWaits = false): Promise<void> {
     await this.original.beginShutdown()
     if (!preserveDepartmentWaits) for (const ticket of this.store.tickets.open()) {
-      if (this.original.retries.pending(ticket)) this.engine.stopTicket(ticket.id, 'Owning organization runtime stopped.')
+      const assignment = latestAssignment(ticket)
+      // A manual stop also owns a pending admission without an outbound row yet.
+      if (this.original.retries.pending(ticket) || assignment && this.original.runtime.effects.pending('delegationAdmission', assignment.id))
+        this.engine.stopTicket(ticket.id, 'Owning organization runtime stopped.')
     }
     await this.delegated.shutdown(undefined, preserveDepartmentWaits
       ? ticket => this.original.retries.pending(ticket) || this.original.departmentWaitsForTicket(ticket.id).length > 0 : undefined)
@@ -811,8 +1018,12 @@ export class ProcessRuntime {
   }
   /** A stopped management owner can finish persisted controls without starting Sources, Router or Workers. */
   async drainDelegations(raw: unknown = {}): Promise<void> {
-    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
+    const { preserveDepartmentWaits, suspendInFlight } = z.object({
+      preserveDepartmentWaits: z.boolean().optional(),
+      suspendInFlight: z.boolean().optional(),
+    }).strict().parse(raw)
     await this.ready
+    if (suspendInFlight) return
     await this.drainDelegationsInternal(preserveDepartmentWaits)
   }
   /** Installs or releases the durable owner admission fence before reporting activity. */
@@ -844,6 +1055,26 @@ export class ProcessRuntime {
         assignmentId: row.request.parentAssignmentId, status: 'stopping', reasons: ['delegation_stop_pending'] })
     }
     return this.original.capabilityDrain.snapshot(this.config.instanceId, extra)
+  }
+  /** Hold admission across the final owner-side idle check. No history crosses IPC. */
+  async prepareIdle(raw: unknown) {
+    await this.ready
+    this.available()
+    const { operationId } = z.object({ operationId: z.string().min(1).max(200) }).strict().parse(raw)
+    const busy = () => this.capabilitySnapshot().busy || this.store.tickets.open().length > 0
+      || this.store.tickets.cancelling().length > 0 || this.store.threads.active().length > 0
+      || this.delegated.list().some(row => !row.finished)
+      || this.inbound.activity().some(row => !['completed', 'stopped', 'failed'].includes(row.status))
+    if (busy()) return { prepared: false }
+    try {
+      await this.original.freezeTopology(operationId)
+      if (!busy()) return { prepared: true }
+      this.original.capabilityDrain.releaseTopology(operationId)
+      return { prepared: false }
+    } catch (error) {
+      try { this.original.capabilityDrain.releaseTopology(operationId) } catch { /* Another operation owns the fence. */ }
+      throw error
+    }
   }
   /** Unlike Worker maintenance, a graph move must also wait for parked business tickets. */
   private topologySnapshot() {
@@ -972,31 +1203,38 @@ export class ProcessRuntime {
     return this.capabilitySnapshot()
   }
   close(raw: unknown = {}): Promise<void> {
-    const { preserveDepartmentWaits } = z.object({ preserveDepartmentWaits: z.boolean().optional() }).strict().parse(raw)
-    return this.closing ??= this.shutdown(preserveDepartmentWaits).catch(error => { this.closing = undefined; throw error })
+    const { preserveDepartmentWaits, suspendInFlight } = z.object({
+      preserveDepartmentWaits: z.boolean().optional(),
+      suspendInFlight: z.boolean().optional(),
+    }).strict().parse(raw)
+    return this.closing ??= this.shutdown(preserveDepartmentWaits, suspendInFlight).catch(error => { this.closing = undefined; throw error })
   }
-  /** The authenticated IPC owner vanished. Keep only its exact pending preparations available for read-only reconciliation. */
+  /** The authenticated IPC owner vanished. Keep pending preparations and in-flight tickets intact for recovery. */
   hostDisconnected(): Promise<void> {
     if (this.closing) return this.closing
     this.lostHost = !this.stopping && !this.original.shuttingDown
-    return this.close({ preserveDepartmentWaits: true })
+    return this.close({ preserveDepartmentWaits: true, suspendInFlight: this.lostHost })
   }
-  private async shutdown(preserveDepartmentWaits = false): Promise<void> {
+  private async shutdown(preserveDepartmentWaits = false, suspendInFlight = false): Promise<void> {
+    this.suspending = suspendInFlight
     this.stopping = true; clearInterval(this.timer)
     const preparations = this.inbound.close(invocation => {
-      if (!this.lostHost || this.active.get(invocation.sessionKey)?.cancelRequested) return false
+      const active = this.active.get(invocation.sessionKey)
+      // A receipt lookup has no fresh model turn to suspend. Reopening must
+      // continue reconciling its old invocation without renewing its deadline.
+      if (active?.cancelRequested || !this.lostHost && !(suspendInFlight && (!active || active.checkingReceipt))) return false
       const name = requests(key(invocation.sessionKey, invocation.requestId)), saved = this.store.get(name)
       if (saved?.role !== 'jarvis' || !sameInvocation(saved, invocation)) return false
       if (saved.status === 'running') this.disconnectedPreparations.add(name)
       return true
-    })
+    }, suspendInFlight)
     this.draftHistory.close()
     await Promise.all([this.original.beginShutdown(),
       Promise.allSettled([...this.active.values()].map(request => this.host.cancel({ sessionKey: request.sessionKey })))])
     await preparations
     await this.ticking
     await this.ready.catch(() => {})
-    if (!this.options.managementOnly) await this.drainDelegationsInternal(preserveDepartmentWaits)
+    if (!this.options.managementOnly && !suspendInFlight) await this.drainDelegationsInternal(preserveDepartmentWaits)
     await this.original.close(); this.closed = true
   }
 

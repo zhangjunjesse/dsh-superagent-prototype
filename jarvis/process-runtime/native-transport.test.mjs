@@ -122,3 +122,154 @@ test('native journal preserves immutable delivery admissions, Session ownership 
   const readonly = new NativeJournal(file, identity, { readOnly: true });
   assert.equal(readonly.session('worker-one').cwd, 'fixed-cwd'); readonly.close();
 });
+
+test('delegation and offline query/stop carry a full eight-department continuation within the original IPC deadline', async t => {
+  const [parent, child] = peers(t);
+  const history = Array.from({ length: 8 }, (_, i) => ({ id: i, summary: '验'.repeat(45000) }));
+  const assignment = JSON.stringify({ previous_results: history, previous_executions: history });
+  assert.ok(assignment.length < 1000000 && Buffer.byteLength(assignment) > 2 * 1024 * 1024);
+  const received = [];
+  for (const method of ['delegation.send', 'lifecycle.delegation', 'delegation']) {
+    child.handlers[method] = ({ request }) => {
+      assert.equal(request.taskContext.assignment, assignment);
+      received.push(request.operation);
+      return { executionStopped: request.operation === 'stop', assignment };
+    };
+    for (const operation of ['query', 'stop']) {
+      const response = await parent.call(method, { request: { operation, taskContext: { assignment } } }, 30000);
+      assert.equal(response.executionStopped, operation === 'stop');
+      assert.equal(response.assignment, assignment);
+    }
+  }
+  assert.deepEqual(received, ['query', 'stop', 'query', 'stop', 'query', 'stop']);
+  child.handlers['lifecycle.fenceMissing'] = ({ request }) => {
+    assert.equal(request.taskContext.assignment, assignment);
+    return { fenced: request.commandId };
+  };
+  assert.deepEqual(await parent.call('lifecycle.fenceMissing', { request: {
+    operation: 'submit', commandId: 'original', taskContext: { assignment } } }, 30000), { fenced: 'original' });
+  await assert.rejects(parent.call('unrelated', { assignment }), /exceeds limit/);
+});
+
+test('a report artifact deadline bounds the complete framed call and cancels the original operation', async t => {
+  const [a, b] = peers(t);
+  let cancelled = false;
+  const owner = new NativeWire(b, 'owner', 'host', async (_method, _value, signal) => {
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    cancelled = true;
+  });
+  const host = new NativeWire(a, 'host', 'owner', async () => null);
+  t.after(() => { host.close(); owner.close(); });
+  await assert.rejects(host.call('tool', { name: 'orchestrator_report', args: { artifacts: ['a'] } }, undefined, 100), /timed out/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelled, true);
+});
+
+test('only orchestrator_report registering artifacts gets the artifact deadline on the actual owner RPC', async () => {
+  const { NativeHost } = await import('./native-host.mjs');
+  const host = { active() {}, wire: { call: (...args) => args[3] } };
+  const call = (name, args) => NativeHost.prototype.owner.call(host, 'tool', { name, args });
+  assert.equal(await call('orchestrator_report', { state: 'blocked', artifacts: ['draft.md'] }), 180000);
+  assert.equal(await call('orchestrator_report', { artifacts: [] }), undefined);
+  assert.equal(await call('read', { artifacts: ['draft.md'] }), undefined);
+});
+
+test('late replies release every frame even when the handler finishes after its deadline', async t => {
+  const [a, b] = peers(t);
+  const finish = Promise.withResolvers();
+  b.handlers['lifecycle.delegation'] = async () => { await finish.promise; return '大'.repeat(80000); };
+  await assert.rejects(a.call('lifecycle.delegation', {}, 50), /timed out/);
+  finish.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(b.delegations.transfers.size, 0);
+  const cleanup = Promise.withResolvers(), release = b.handlers['delegation.frames.release'];
+  b.handlers['delegation.frames.release'] = async input => { await cleanup.promise; return release(input); };
+  const page = Array.from({ length: 8 }, () => ({ summary: '文'.repeat(90000) }));
+  b.handlers.gateway = () => page;
+  const timer = setTimeout(() => cleanup.resolve(), 3000);
+  try {
+    assert.deepEqual(await a.call('gateway', { operation: 'events' }, 2000), page);
+    assert.equal(b.delegations.transfers.size, 1);
+  } finally {
+    clearTimeout(timer);
+    cleanup.resolve();
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(b.delegations.transfers.size, 0);
+});
+
+test('native per-step checks isolate sessions, preserve order and index pre-existing delivery manifests', t => {
+  const file = join(temporary(t), 'legacy.sqlite'), identity = { instanceId: 'root', stateDir: 'fixed-state', workspace: 'fixed-work' };
+  let journal = new NativeJournal(file, identity);
+  journal.db.exec('DROP INDEX deliveries_session_state');
+  for (const [requestId, sessionId, state] of [['one', 'a', 'revoked'], ['two', 'b', 'revoked'], ['three', 'a', 'acknowledged'], ['four', 'b', 'awaiting-owner']]) {
+    const row = journal.stage(requestId, { sessionId, requestId, text: 'long'.repeat(8000) });
+    journal.saveDelivery({ ...row, state });
+  }
+  const before = journal.deliveries();
+  journal.close();
+  journal = new NativeJournal(file, identity);
+  t.after(() => journal.close());
+  assert.deepEqual(journal.deliveries(), before);
+  assert.deepEqual(journal.deliveries('a').map(row => row.id), ['one', 'three']);
+  assert.deepEqual(journal.revokedRequests('a'), ['one']);
+  assert.equal(journal.hasPending('a'), false);
+  assert.equal(journal.hasPending('b'), true);
+  journal.saveDelivery({ ...journal.delivery('four'), state: 'revoked' });
+  assert.equal(journal.hasPending('b'), false);
+  assert.deepEqual(journal.revokedRequests('b'), ['two', 'four']);
+  const plan = journal.db.prepare(`EXPLAIN QUERY PLAN SELECT value FROM deliveries WHERE
+    json_extract(value, '$.input.sessionId')=? AND json_extract(value, '$.state')='revoked'`).all('b');
+  assert.match(plan[0].detail, /SEARCH .*deliveries_session_state/);
+});
+
+test('Router recovery verifies native acceptance, lost acknowledgements, revocation and capability cancellation', async t => {
+  const { NativeTransport } = await import('./native-transport.mjs');
+  const [a, b] = peers(t), owner = new NativeTransport(a, { instanceId: 'management' });
+  const journal = new NativeJournal(join(temporary(t), 'router.sqlite'), { instanceId: 'management' });
+  const store = Object.assign(new Map(), { atomic: run => run() });
+  owner.bindStore(store);
+  owner.sessions.install({ policy: sessionId => ({ sessionId, role: 'orchestrator' }), capabilityFrozen: () => false,
+    authorizeCapabilityStop: id => assert.equal(id, 'stop') });
+  let stages = 0, commits = 0;
+  const host = new NativeWire(b, 'native.host', 'native.owner', async (method, value) => {
+    if (method === 'attach') return { sessions: [] };
+    if (method === 'deliver') {
+      stages++;
+      const row = journal.stage(value.id, value.input);
+      if (value.input.requestId === 'cancel') await host.call('stopDelivery', { id: row.id, hash: row.hash, operationId: 'stop' });
+      return row;
+    }
+    const row = journal.delivery(value.id);
+    if (!row) return { revoked: false };
+    assert.equal(row.hash, value.hash);
+    if (method === 'commitDelivery') {
+      const receipt = await host.call('receipt', { id: row.id });
+      assert.equal(receipt.state, 'accepted');
+      journal.saveDelivery({ ...row, state: 'acknowledged' });
+      if (++commits === 1) throw new Error('lost acknowledgement');
+      return { accepted: true };
+    }
+    assert.equal(method, 'revokeDelivery');
+    const result = await host.call('revokeDelivery', { id: row.id, hash: row.hash, sessionId: row.input.sessionId });
+    if (result.revoked) journal.saveDelivery({ ...row, state: 'revoked' });
+    return result;
+  });
+  t.after(() => { host.close(); owner.close(); journal.close(); });
+  const recover = owner.sessions.recoverRouterDelivery;
+  const input = { sessionId: 'master', requestId: 'ready', text: 'original ready offer', mode: 'steer' };
+  const denied = () => assert.fail('previously admitted or withdrawn delivery must not be staged again');
+  assert.equal(await recover(input, true, denied), 'absent');
+  await assert.rejects(recover(input, false, () => {}), /lost acknowledgement/);
+  await assert.rejects(recover({ ...input, text: 'different' }, false, denied), /identity conflict/);
+  assert.equal(await recover(input, true, denied), 'accepted');
+  assert.equal(stages, 1); assert.equal(commits, 2);
+  let checks = 0;
+  const revoke = { ...input, requestId: 'revoke' };
+  await assert.rejects(recover(revoke, false, () => { if (++checks === 2) throw new Error('authority changed'); }), /authority changed/);
+  assert.equal(await recover(revoke, false, denied), 'revoked');
+  const cancel = { ...input, requestId: 'cancel' };
+  assert.equal(await recover(cancel, false, () => {}), 'cancelled');
+  assert.equal(await recover(cancel, false, denied), 'cancelled');
+  assert.equal(stages, 3); assert.equal(commits, 2);
+});

@@ -106,6 +106,21 @@ it('retries history failures and reads past the first page', async () => {
   expect(f.close).toHaveBeenCalledTimes(2)
 })
 
+it.each([false, true])('preserves history disposal errors and retries before delivery (read also failed: %s)', async readFailed => {
+  const f = fixture()
+  const read = new Error('history unavailable'), close = new Error('close failed')
+  if (readFailed) f.read.mockRejectedValueOnce(read)
+  f.close.mockRejectedValueOnce(close)
+  if (readFailed) await expect(f.send()).rejects.toMatchObject({ name: 'SuppressedError', error: close, suppressed: read })
+  else await expect(f.send()).rejects.toBe(close)
+  expect(f.steer).not.toHaveBeenCalled()
+  expect(f.close).toHaveBeenCalledOnce()
+  await f.send()
+  expect(f.open).toHaveBeenCalledTimes(2)
+  expect(f.close).toHaveBeenCalledTimes(2)
+  expect(f.steer).toHaveBeenCalledOnce()
+})
+
 it('keeps consumption that happens during the initial history read', async () => {
   const f = fixture()
   const old = createUserMessage({ content: [], source: { kind: 'user', rpcId: 'request' } })

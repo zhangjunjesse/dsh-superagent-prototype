@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { parseProfilePatch, standardWorkspacePatch } from './profile.mjs';
+import { ensureWorkspaceBoundary, WORKSPACE_MARKER } from '../process-runtime/workspace-boundary.mjs';
 
 // Creates a separate local DSH profile; never replaces an existing profile or copies credentials.
 const [homeArg, dshPackageArg] = process.argv.slice(2);
@@ -13,8 +15,17 @@ if (!existsSync(join(dshPackage, 'lib/bin.js')) || !existsSync(join(dshPackage, 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const profile = join(home, 'profiles/jarvis');
 if (existsSync(join(profile, 'cordis.patch.yml'))) throw new Error('Profile exists; refusing to replace it');
+// Use the shipped preset rows verbatim, including policy overrides and isolated pruners.
+const bundle = await parseProfilePatch(readFileSync(join(repo, 'cordis.patch.yml'), 'utf8'), dshPackage);
+function presetPlugin(preset, id) {
+  const entry = bundle.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === preset);
+  const plugin = entry?.config.plugins.find(row => row.id === id);
+  if (!plugin) throw new Error(`Missing bundled plugin ${preset}/${id}`);
+  return plugin;
+}
 mkdirSync(profile, { recursive: true });
 mkdirSync(join(home, 'workspace'), { recursive: true });
+ensureWorkspaceBoundary(join(home, 'workspace'));
 const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
 if (!existsSync(join(home, 'profiles/node_modules'))) symlinkSync(join(dshPackage, 'node_modules'), join(home, 'profiles/node_modules'), dirLinkType);
 mkdirSync(join(profile, 'node_modules'), { recursive: true });
@@ -34,21 +45,10 @@ const shellGroup = () => ({
     { id: windows ? 'tool-pwsh' : 'tool-bash', name: windows ? '@deepseek-ai/dsh-tool-pwsh' : '@deepseek-ai/dsh-tool-bash' },
   ],
 });
-const compactionGroup = (basicConfig, prunerConfig = { thresholdChars: 8192, headChars: 4096, tailChars: 1024 }) => ({
-  id: 'compaction',
-  name: 'cordis:group',
-  group: true,
-  isolate: { compaction: true, toolResultPruner: true },
-  config: [
-    { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', ...(basicConfig ? { config: basicConfig } : {}) },
-    { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
-    { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: prunerConfig },
-  ],
-});
 const plugins = [
   ...['time-context', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'skill-filesystem', 'tool-skill', process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash']
     .map(id => ({ id, name: '@deepseek-ai/dsh-' + id, ...(id === 'tool-fs-search' ? { config: { sampleOverCapGlobResults: false } } : {}) })),
-  compactionGroup({ thresholdRatio: 0.4, retainRatio: 0.1, headroomTokens: 16384, maxTokens: 8192 }),
+  presetPlugin('jarvis', 'compaction'),
 ];
 const superagentPresets = () => [
   {
@@ -61,7 +61,7 @@ const superagentPresets = () => [
       order: 90,
       plugins: [
         { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a coding agent powered by the {{model}} model.' } },
-        { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
+        presetPlugin('dsh-superagent-worker', 'agent-instructions'),
         { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
         shellGroup(),
         { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
@@ -69,7 +69,7 @@ const superagentPresets = () => [
         { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs', config: { waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 } },
         { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
         { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        compactionGroup(),
+        presetPlugin('dsh-superagent-worker', 'compaction'),
         {
           id: 'delegation',
           name: 'cordis:group',
@@ -94,17 +94,13 @@ const superagentPresets = () => [
       description: 'dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。',
       order: 91,
       plugins: [
-        { id: 'agent-instructions', name: '@deepseek-ai/dsh-agent-instructions', config: { maxBytes: 65536 } },
         { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
         shellGroup(),
         { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { write: false, edit: false } },
         { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs', config: { waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 } },
         { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
         { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        compactionGroup(
-          { thresholdRatio: 0.35, retainRatio: 0.06, headroomTokens: 16384, maxTokens: 8192 },
-          { thresholdChars: 4096, headChars: 2048, tailChars: 512 },
-        ),
+        presetPlugin('dsh-superagent-router', 'compaction'),
       ],
     },
   },
@@ -114,7 +110,7 @@ const patch = [ { insert: [
   { id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: join(home, 'jarvis-state'), workspace: join(home, 'workspace'), preset: 'jarvis' } },
   { id: 'jarvis-panel', name: './node_modules/dsh-superagent/jarvis/dsh/panel/index.mjs' },
   ...superagentPresets(),
-] } ];
+] }, await standardWorkspacePatch(dshPackage, WORKSPACE_MARKER) ];
 // Optional non-secret route from the existing local app. Its key is decrypted only in the launcher process.
 const source = process.platform === 'win32' && process.env.LOCALAPPDATA
   ? join(process.env.LOCALAPPDATA, 'Jarvis-superagent/jarvis.sqlite')

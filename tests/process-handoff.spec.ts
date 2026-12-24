@@ -1,9 +1,10 @@
 /** Actual original Sessions transfer verified work to a different direct department without overlapping execution. */
 import { createHash } from 'node:crypto'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal } from './fixtures/native-ports.ts'
 
@@ -14,9 +15,10 @@ afterEach(async () => {
   roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true }))
 })
 
-it.each(['partial', 'unmodified', 'disconnect', 'cleanup-failure', 'lost-stop-ack'] as const)('hands off %s work on the same verified version under the original grant', async mode => {
+it.each(['partial', 'unmodified', 'disconnect', 'cleanup-failure', 'lost-stop-ack', 'mutated-before-native-admission'] as const)('hands off %s work on the same verified version under the original grant', async mode => {
   type Id = 'management' | 'author' | 'inspector'
   const nodes = {} as Record<Id, ProcessRuntime>, natives = {} as Record<Id, ReturnType<typeof controlledNative>>
+  const refused = Promise.withResolvers<unknown>()
   const gate = Promise.withResolvers<void>(); release.push(() => gate.resolve())
   const configs = {} as Record<Id, ProcessRuntimeConfig>
   for (const id of ['management', 'author', 'inspector'] as const) {
@@ -31,6 +33,7 @@ it.each(['partial', 'unmodified', 'disconnect', 'cleanup-failure', 'lost-stop-ac
   const commands: { target: string; operation: string; tools: string[] }[] = []
   function open(id: Id) {
     const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
       run: async request => {
         const tool = (name: string, args: unknown) => nodes[id].tool({ sessionKey: request.sessionKey, requestId: request.requestId, role: request.role, name, args })
         if (request.sessionKey.startsWith('delegation:')) await tool('delegation_prepare', { summary: 'Continue the assigned scope from verified prior work.' })
@@ -103,13 +106,33 @@ it.each(['partial', 'unmodified', 'disconnect', 'cleanup-failure', 'lost-stop-ac
         }
         await turn.tool('orchestrator_report', { state: 'ready', summary: `Inspected the original result, SHA-256 ${expected}; the original remaining condition passed.` })
       }
-    }, { cancel: () => { if (id === 'author') gate.resolve() } })
+    }, { cancel: () => { if (id === 'author') gate.resolve() },
+      beforeDelivery: async (input, policy) => {
+        if (mode !== 'mutated-before-native-admission' || id !== 'inspector' || policy.role !== 'worker') return
+        const file = join(policy.cwd, JSON.parse(input.text).execution.handoff[0].path)
+        chmodSync(file, 0o600)
+        writeFileSync(file, 'replacement between card composition and native receipt')
+      },
+    })
+    if (mode === 'mutated-before-native-admission' && id === 'inspector') {
+      const deliver = native.native.sessions.deliver.bind(native.native.sessions)
+      native.native.sessions.deliver = async (...args) => {
+        try { return await deliver(...args) }
+        catch (error) { refused.resolve(error); throw error }
+      }
+    }
     const stop = native.native.executor.stopBackground.bind(native.native.executor)
     native.native.executor.stopBackground = async (...args) => { if (id === 'author' && stopRequested && cleanupFailure) throw new Error('cleanup fixture rejected'); await stop(...args) }
     natives[id] = native; nodes[id] = createProcessRuntime(configs[id], host, { native: native.native }); owners.push(nodes[id])
   }
   open('author'); open('inspector'); open('management')
   await nodes.management.chat({ id: 'original-work', text: 'Produce the result and inspect that exact version under the existing task authority.' })
+  if (mode === 'mutated-before-native-admission') {
+    expect(String(await refused.promise)).toContain('Materialized handoff version changed')
+    expect(natives.inspector.deliveries.filter(turn => turn.policy.role === 'worker')).toEqual([])
+    expect(inspectorStarted).toBe(0)
+    return
+  }
   await vi.waitFor(() => { for (const id of ['management', 'author', 'inspector'] as const) expect(natives[id].errors).toEqual([]); expect(done).toBe(true) }, { timeout: 12000 })
   const ticket = (await nodes.management.state()).tickets[0]!
   expect(ticket.assignments).toHaveLength(2); expect(ticket.ended?.outcome).toBe('completed')

@@ -142,7 +142,8 @@ async function trialComparison(content: string, suite: ResearchSource['files'][1
     let inventory: ReturnType<typeof suiteInventory>
     await new Promise<void>(resolve => {
       // Run this single suite in the process owned by the cancellation signal.
-      const child = execFile(process.execPath, ['--test-isolation=none', ...args], { ...options, signal }, (error, stdout) => {
+      const isolation = process.versions.node.startsWith('22.') ? '--experimental-test-isolation=none' : '--test-isolation=none'
+      const child = execFile(process.execPath, [isolation, ...args], { ...options, signal }, (error, stdout) => {
         if (!error || (!error.killed && !error.signal && error.code === 1))
           inventory = suiteInventory(suite.content, stdout, error ? 1 : 0)
       })

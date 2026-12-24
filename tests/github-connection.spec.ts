@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
@@ -342,6 +342,11 @@ it('discovers a real executable outside worker shims and never substitutes anoth
   expect(await discoverGithubCli(f.stateDir, actual)).toBe(actual)
   expect(await discoverGithubCli(f.stateDir, join(f.stateDir, 'missing account.exe'))).toBeUndefined()
   expect(await discoverGithubCli(f.stateDir, join(shims, name))).toBeUndefined()
+  if (process.platform !== 'win32') {
+    const alias = join(bin, 'gh-alias')
+    symlinkSync(join(shims, name), alias)
+    expect(await discoverGithubCli(f.stateDir, alias)).toBeUndefined()
+  }
 })
 
 it.skipIf(process.platform !== 'win32')('finds a signed CLI in the desktop registry for both connection methods when the service registry is empty', async () => {

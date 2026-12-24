@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { deliverRemoteDraft, inspectDraftBranches } from '../src/process-runtime/github-draft-owner.ts'
+import { deliverRemoteDraft, draftWritePending, inspectDraftBranches } from '../src/process-runtime/github-draft-owner.ts'
 import { deliverLocalDraft, prepareDraftSeed, type LocalDraftOwner } from '../src/process-runtime/github-draft-push.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
@@ -346,3 +346,43 @@ it.each(['unchanged diff', 'partly integrated', 'changed preimage', 'rewritten']
   }
   expect(f.branch(scope.base)).toBe(advanced)
 }, 30000)
+
+it.each(['deleted', 'rewritten'])('V2 keeps a lost push fenced if the selected target was %s', async change => {
+  const f = fixture(), proof = f.proof()
+  const owner = () => ({ ...f.host(), delivery: {
+    token: '2a28bbce-f464-4982-a9ce-abb70b4b89d1', ownerInstanceId: 'management', check() {},
+  } })
+  await prepareDraftSeed(owner(), scope, operationId)
+  f.network.afterPush = () => { f.network.offline = true; throw new Error('lost response') }
+  await expect(deliverLocalDraft(owner(), f.request, proof)).rejects.toThrow(/推送请求已登记/)
+  const target = 'refs/heads/' + scope.base
+  git(f.remote, change === 'deleted' ? ['update-ref', '-d', target] : ['update-ref', target, f.request.candidateSha])
+  f.restart()
+  f.network.offline = false
+  await expect(deliverLocalDraft(owner(), f.request, proof)).rejects.toThrow()
+  expect(draftWritePending(owner().store, operationId)).toBe(true)
+  expect(f.pulls).toHaveLength(0)
+  git(f.remote, ['update-ref', target, f.request.baseSha])
+  await expect(deliverLocalDraft(owner(), f.request, proof)).resolves.toMatchObject({ number: 17 })
+  expect(draftWritePending(owner().store, operationId)).toBe(false)
+  expect(f.gitTransport.mock.calls.filter(([t]) => t.args[0] === 'push')).toHaveLength(1)
+  expect(f.pulls).toHaveLength(1)
+}, 30000)
+
+it('V2 never issues another push when the original transport failed and the source is still missing', async () => {
+  const f = fixture()
+  const managed = () => ({ ...f.host(), delivery: {
+    token: '2a28bbce-f464-4982-a9ce-abb70b4b89d1', ownerInstanceId: 'management', check() {},
+  } })
+  await prepareDraftSeed(managed(), scope, operationId)
+  const proof = f.proof()
+  f.network.beforePush = () => { throw new Error('Transport interrupted') }
+  await expect(deliverLocalDraft(managed(), f.request, proof)).rejects.toThrow(/待核实/)
+  f.restart()
+  f.network.beforePush = () => {}
+  await expect(deliverLocalDraft(managed(), f.request, proof)).rejects.toThrow(/待核实/)
+  await expect(deliverLocalDraft(f.host(), f.request, proof)).rejects.toThrow(/待核实/)
+  expect(f.gitTransport.mock.calls.filter(([t]) => t.args[0] === 'push')).toHaveLength(1)
+  expect(f.branch(scope.head)).toBeNull()
+  expect(f.pulls).toHaveLength(0)
+})

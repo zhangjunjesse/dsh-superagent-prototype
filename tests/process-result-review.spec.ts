@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { latestAssignment } from '../src/core/index.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
@@ -27,7 +28,10 @@ function configuration(id: 'parent' | 'child'): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 
-it.each(['local', 'child'] as const)('reviews a repair, continues %s validation, checks its version and only then delivers completion', async target => {
+it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continues %s validation, checks its version and only then delivers completion', async scenario => {
+  const indexed = scenario === 'indexed child', target = indexed ? 'child' : scenario
+  const repeated = indexed ? 'review-sample'.repeat(90) : ''
+  const reads: string[] = []
   const configs = { parent: configuration('parent'), child: configuration('child') }
   const nodes = {} as Record<'parent' | 'child', ProcessRuntime>, natives = {} as Record<'parent' | 'child', ReturnType<typeof controlledNative>>
   const firstGate = Promise.withResolvers<void>(), finalGate = Promise.withResolvers<void>()
@@ -38,8 +42,22 @@ it.each(['local', 'child'] as const)('reviews a repair, continues %s validation,
   const source = 'Repair the marker and validate the delivered version. Both repair and validation evidence are required.'
   function open(id: 'parent' | 'child') {
     const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
+      historyIndex: indexed ? async query => nodes.parent.delegationHistoryIndex({ target: id, query }) : undefined,
       run: async request => {
         const call = (name: string, args: unknown) => nodes[id].tool({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, name, args })
+        if (indexed && request.sessionKey.startsWith('delegation:') && repairedFile) {
+          const { assignment } = JSON.parse(request.text)
+          const { tool, chars, ...args } = assignment.preferred
+          const projected = await call(tool, args) as { text: string; next_offset: number | null }
+          expect(projected.next_offset).toBeNull()
+          expect(await call(tool, args)).toEqual(projected)
+          expect(projected.text.split(repeated)).toHaveLength(2)
+          expect(projected.text).toContain('previous_results[0].summary')
+          const raw = await call(tool, { section: 'assignment', limit: 32000 }) as { text: string }
+          expect(raw.text.split(repeated)).toHaveLength(3)
+          reads.push('preparation')
+        }
         if (request.sessionKey.startsWith('delegation:')) await call('delegation_prepare', { summary: 'Execute the exact remaining scope and return versioned evidence.' })
         else if (request.role === 'jarvis') await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
         else throw new Error('All task work must pass through the original native Runtime')
@@ -62,6 +80,13 @@ it.each(['local', 'child'] as const)('reviews a repair, continues %s validation,
       if (!turn.text.startsWith('{')) return
       const card = JSON.parse(turn.text)
       if (turn.policy.role === 'orchestrator') {
+        if (indexed && id === 'child' && card.kind === 'candidate' && repairedFile) {
+          const source = await turn.tool('orchestrator_read', { resource: 'trigger/' + card.trigger_id }) as any
+          const preferred = source.delegation.assignment.preferred
+          expect(preferred).toBeUndefined()
+          expect((await originalText(turn, source.delegation.assignment.read)).split(repeated)).toHaveLength(3)
+          reads.push('router-full')
+        }
         if (card.kind === 'candidate') { await routeOriginal(turn, 'Repair and validate marker', id === 'parent' ? 'child' : undefined); return }
         if (card.kind !== 'result_review' || id !== 'parent') return
         const saved = JSON.parse(await originalText(turn, card.read))
@@ -99,13 +124,21 @@ it.each(['local', 'child'] as const)('reviews a repair, continues %s validation,
       if (!repairedFile) {
         repairedFile = join(turn.policy.cwd, 'repair.txt'); writeFileSync(repairedFile, 'repaired-marker-v1\n')
         revision = digest(repairedFile)
-        await turn.tool('orchestrator_report', { state: 'ready', summary: `Repair is present at sha256 ${revision}. Validation is not yet performed.`,
+        await turn.tool('orchestrator_report', { state: 'ready', summary: `Repair is present at sha256 ${revision}. Validation is not yet performed.${repeated}`,
           artifacts: [{ path: 'repair.txt', title: 'Repaired version' }] })
       } else {
         if (id === 'parent') expect(JSON.stringify(card.remaining_work)).toContain(revision)
         else {
           const ticket = await turn.tool('orchestrator_read', { resource: `ticket/${card.ticket_id}` }) as { trigger_id: string }
           expect(await originalText(turn, `delegation/${ticket.trigger_id}/assignment`)).toContain(revision)
+          if (indexed) {
+            const source = await turn.tool('orchestrator_read', { resource: 'trigger/' + ticket.trigger_id }) as any
+            const preferred = source.delegation.assignment.preferred
+            const view = await turn.tool('orchestrator_read', { resource: preferred.read, limit: preferred.limit }) as any
+            expect(view.text.split(repeated)).toHaveLength(2)
+            expect(JSON.stringify(view).length).toBeLessThan(8192)
+            reads.push('worker')
+          }
         }
         const handoff = card.execution.handoff as { path: string; version: { sha256: string } }[]
         expect(handoff).toHaveLength(1)
@@ -161,6 +194,7 @@ it.each(['local', 'child'] as const)('reviews a repair, continues %s validation,
   const submitted = transports.filter(item => item.operation === 'submit')
   expect(submitted).toHaveLength(target === 'local' ? 1 : 2)
   expect(new Set(submitted.map(item => item.delegationId)).size).toBe(submitted.length)
+  if (indexed) expect(reads).toEqual(expect.arrayContaining(['preparation', 'router-full', 'worker']))
   expect(workers).toHaveLength(2)
   expect((await nodes.parent.conversation()).turns).toHaveLength(1)
 }, 15000)

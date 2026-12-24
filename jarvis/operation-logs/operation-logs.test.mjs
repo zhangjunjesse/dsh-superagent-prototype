@@ -7,8 +7,10 @@ import { join,resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { OperationLogs } from './index.mjs';
 import { redact,redactText } from './redact.mjs';
-import { LogStore,parseQuery } from './store.mjs';
+import { LogStore,parseQuery,readModelUsage } from './store.mjs';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
+import { available, nativeFixture } from '../process-runtime/native-host-fixture.mjs';
+import { reviewAdmission } from './correlation.mjs';
 
 const event=(seq,type,data={})=>({seq,time:1700000000000+seq,type,data});
 const hash=value=>createHash('sha256').update(value).digest('hex');
@@ -25,11 +27,27 @@ test('out-of-order confirmed delegation edges relink the leaf execution to the o
   }
   edge('manager','research','middle','leaf','second');
   edge('root','manager','top','middle','first');
+  const worker={...ui.logs.sessions.get('known-session'),...org('research'),role:'worker',historyId:hash('leaf'),refs:{ticketId:'leaf'}};
+  const report=seq=>ui.logs.sessionEvent(worker,event(seq,'assistant/message',{turn:1,step:seq+1,
+    message:{source:{kind:'model',provider:'deepseek',model:'chat'}},usage:{inputTokens:6,outputTokens:2,totalTokens:8}}),false);
+  report(0);
+  assert.deepEqual(readModelUsage(ui.logs.dataFile).items[0].workRefs,[]);
+  assert.equal(readModelUsage(ui.logs.dataFile).items[0].countableForWork,false);
   sources.coreRow('ticket',{id:'unrelated',value:JSON.stringify({id:'unrelated'})},org('research'),'core:research');
   ui.logs.links.command('root',{id:'cmd',workRef:'JW-chain',origin:{}},{ticketId:'top'});
   const linked=await ui.list({trace:'work:root:JW-chain'});
   assert.ok(linked.some(row=>row.organizationId==='research'&&row.refs.ticketId==='leaf'&&row.event==='core/ticket/snapshot'));
   assert.ok(!linked.some(row=>row.refs.ticketId==='unrelated'));
+  report(1);
+  const usage=readModelUsage(ui.logs.dataFile).items.filter(row=>row.historyId===hash('leaf'));
+  assert.equal(usage.length,2);
+  for(const row of usage){
+    assert.deepEqual(row.workRefs,['JW-chain']);
+    assert.equal(row.workOrganizationId,'root');
+    assert.equal(row.organizationId,'research');
+    assert.ok(row.countable);
+    assert.equal(row.countableForWork,true);
+  }
 });
 function syntheticStore(file) {
   const db=new DatabaseSync(file);db.exec(`CREATE TABLE turns(id TEXT,value TEXT);CREATE TABLE session_switches(id TEXT,value TEXT);
@@ -247,6 +265,23 @@ test('managed lifecycle logs are read without accepting a corrupted bridge Sessi
   assert.match((await ui.logs.list(new URLSearchParams())).coverage.sources.find(item=>item.id==='instances').detail,/identity/);
 });
 
+test('credential history replacement neither replays an input in the logs nor copies its text or joins the last turn',async t=>{
+  const ui=await fixture(t),binding={organizationId:'child',organizationName:'Child',role:'jarvis',sessionId:'history-mask',refs:{}};
+  ui.logs.sessionEvent(binding,event(0,'turn/start',{turn:1}),false);
+  ui.logs.sessionEvent(binding,event(1,'user/message',{source:{kind:'user',rpcId:'request-1'},content:[{type:'text',text:'original'}]}),false);
+  const replacement={...event(2,'user/message',{source:{kind:'jarvis-credential-history'},content:[{type:'text',text:'never-index-this'}]}),
+    surfaceOp:{op:'replace',startSeq:1,endSeq:1},sourceEventSeqs:[1]};
+  ui.logs.sessionEvent(binding,replacement,false);
+  ui.logs.sessionEvent(binding,replacement,true);
+  const items=await ui.list({organization:'child'});
+  assert.equal(items.filter(x=>x.event==='user/message').length,1);
+  const masks=items.filter(x=>x.event==='credential/history-mask');
+  assert.equal(masks.length,1);
+  assert.equal(masks[0].refs.nativeTurn,undefined);
+  assert.equal(masks[0].refs.requestId,undefined);
+  assert.equal(JSON.stringify(items).includes('never-index-this'),false);
+});
+
 test('process user request IDs link native inputs and late task links without treating a Session as one task',async t=>{
   const ui=await fixture(t),org={organizationId:'child',organizationName:'Child'},binding={...org,role:'jarvis',sessionId:'process-session',refs:{sessionKey:'jarvis'}};
   const requestId='user:'+identity('user-a').slice(0,32);ui.logs.sources.bind(binding.sessionId,org,binding.role,binding.refs);
@@ -333,6 +368,452 @@ test('snapshot indexing failures retain source pages and source gap coverage sur
   ui.logs.store.gap('synthetic-gap',{reason:'Synthetic retained gap'});const file=join(ui.directory,'logs.sqlite');await ui.logs.close();
   const reopened=new OperationLogs(ui.ctx,{dataFile:file,runtime:ui.runtime});await reopened.start();ui.cleanup.push(()=>reopened.close());
   assert.match(reopened.coverage().sources.find(item=>item.id==='source-gaps').detail,/Synthetic retained gap/);
+});
+
+test('a single matter spans a completed work and a distinct continuation, never a re-execution from a late cleanup', async t => {
+  const ui = await fixture(t), org = { organizationId: 'root', organizationName: '集团中枢' };
+  const start = (workRef, predecessorWorkRef, conversationId = 'c') => {
+    const id = 'command-'+workRef, ticketId = 'ticket-'+workRef;
+    ui.db.prepare('INSERT INTO commands VALUES (?,?,?,?,?,?)').run(id,
+      JSON.stringify({ id, operation: 'new', workRef, predecessorWorkRef, origin: { conversationId } }),
+      'recorded', 1, null, JSON.stringify({ outcome: 'applied', ticketId }));
+    return ticketId;
+  };
+  const first = start('JW-first'), second = start('JW-second','JW-first');
+  start('JW-other','JW-first','other');
+  ui.logs.sources.gateway(ui.db,org,'gateway:root');
+  const core = (table, record) => ui.logs.sources.coreRow(table,{id:record.id,value:JSON.stringify(record)},org,'core:root');
+  core('ticket',{id:first,title:'初次开发',ended:{outcome:'completed',at:'2026-12-18T10:02:08.024Z'}});
+  core('ticket',{id:second,title:'打回修改',assignments:[{id:'a',state:'running'}]});
+  core('disposition',{id:'stop',consumption:{outcome:'ignored',reason:'targetEnded',ticketId:first}});
+  const matter = {id:'m-1',title:'同一事项',conversationId:'c',workRefs:['JW-first','JW-second','JW-other'],activeWorkRef:'JW-second',status:'active'};
+  const matters = [matter];
+  ui.runtime.store.setting = setting => setting === 'projects-matters' ? {value:{matters}} : undefined;
+  const before = ui.db.prepare('SELECT total_changes() AS n').get().n;
+  const view = await ui.logs.list({trace:'work:root:JW-first'});
+  const old = view.traces.find(t=>t.workRef==='JW-first');
+  const next = view.traces.find(t=>t.workRef==='JW-second');
+  const foreign = view.traces.find(t=>t.workRef==='JW-other');
+  assert.equal(old.title,'初次开发');assert.equal(next.title,'打回修改');
+  assert.equal(old.status,'done');assert.equal(old.statusLabel,'已完成');assert.equal(old.endedAt,'2026-12-18T10:02:08.024Z');
+  assert.equal(view.pipeline[0].state,'done');assert.match(old.latestTitle,/已忽略/);
+  assert.equal(view.items[0].title,old.latestTitle);assert.equal((await ui.logs.detail(view.items[0].id)).title,old.latestTitle);
+  assert.equal(next.status,'running');assert.deepEqual(old.successorWorkRefs,['JW-second']);
+  assert.equal(next.predecessorWorkRef,'JW-first');assert.equal(foreign.predecessorWorkRef,undefined);
+  assert.equal(old.matter.id,next.matter.id);assert.equal(old.matter.active,false);assert.equal(next.matter.active,true);
+  assert.equal(foreign.matter,undefined);
+  matter.title='新标题 api_key=never-expose';matter.status='done';
+  const changed = (await ui.logs.list({})).traces.find(t=>t.workRef==='JW-second');
+  assert.equal(changed.status,'running');assert.match(changed.matter.title,/新标题/);assert.doesNotMatch(changed.matter.title,/never-expose/);
+  matters.push({...matter,id:'m-2'});
+  assert.equal((await ui.logs.list({})).traces.find(t=>t.workRef==='JW-second').matter,undefined);
+  assert.equal(ui.db.prepare('SELECT total_changes() AS n').get().n,before);
+});
+
+test('model error summaries use credential and status codes before quota, never provider prose', async t => {
+  const ui=await fixture(t);
+  const cases=[
+    [{code:'INVALID_CREDENTIAL'},'AUTH'],[{code:'MISSING_CREDENTIAL'},'AUTH'],[{code:'QUOTA',status:401},'AUTH'],
+    [{code:'QUOTA',status:'403'},'AUTH'],[{code:'QUOTA'},'QUOTA'],[{status:429},'RATE_LIMIT'],[{code:'UNKNOWN'},'PROVIDER'],
+  ];
+  for (const [seq,[input]] of cases.entries()) {
+    const failure={ ...input, message:'quota reached, private diagnostic api_key=never-expose' };
+    ui.emit('known-session',event(seq,'assistant/attempt',{turn:seq,step:1,
+      stream:[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure}}}]}));
+  }
+  const verify=async()=>{
+    const entries=(await ui.list({mode:'key',level:'error'})).reverse();
+    assert.deepEqual(entries.map(entry=>entry.summary),cases.map(([,code])=>code));
+    assert.ok(entries.slice(0,4).every(entry=>entry.title==='模型认证或权限异常'));
+    assert.doesNotMatch(JSON.stringify(entries),/never-expose|private diagnostic/);
+  };
+  await verify();
+  const db=ui.logs.store.db;
+  db.exec("UPDATE entries SET summary='QUOTA',title='模型配额已用尽'; DELETE FROM metadata WHERE key='attempt-errors-v2'; INSERT INTO metadata VALUES ('attempt-errors-v1','1')");
+  db.close();ui.logs.store=ui.logs.links.store=ui.logs.sources.store=new LogStore(ui.logs.dataFile);
+  await verify();
+});
+
+test('candidate failures before admission stay visible in the owning work, department and matter without claiming a Core ticket',async t=>{
+  const ui=await fixture(t),workRef='JW-pending',trace='work:root:'+workRef;
+  const command={id:'c',operation:'new',workRef,triggerId:'t',origin:{conversationId:'x'},transport:'recorded'};
+  const org={organizationId:'root',organizationName:'集团中枢'};
+  const publish=()=>ui.logs.sources.snapshot('gateway','command','c',command,org,'gateway',{workRef,triggerId:'t'},null,trace);
+  const binding={...org,sessionId:'router',historyId:hash('candidate-history'),role:'router',refs:{}};
+  const emit=(seq,type,data)=>ui.logs.sessionEvent(binding,event(seq,type,data),false);
+  const failure={code:'QUOTA'},stream=[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure}}}];
+  ui.runtime.store.setting=()=>({value:{matters:[{id:'m',title:'事项',workRefs:[workRef],conversationId:'x'}]}});
+  const view=()=>ui.logs.list({trace,mode:'key'});
+  publish();emit(0,'turn/start',{turn:1});
+  emit(1,'user/message',{turn:1,id:'dsh-superagent:'+identity('candidate:a').slice(0,32),role:'user',
+    source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:JSON.stringify({kind:'candidate',trigger_id:'t'})}]});
+  emit(2,'assistant/attempt',{turn:1,step:1,stream});
+  assert.equal((await view()).traces[0].errorCount,0);
+  // Late command correlation updates refs on existing entries, without a new row id.
+  ui.logs.links.command('root',command);
+  const pending=await view();
+  assert.equal(pending.items[0].title,'模型配额已用尽');
+  assert.equal(pending.traces[0].matter.id,'m');assert.equal(pending.traces[0].status,'error');
+  assert.match(pending.traces[0].statusLabel,/待确认/);
+  assert.equal(pending.traces[0].errorCount,1);assert.equal(pending.pipeline[0].errorCount,1);
+  assert.equal(pending.pipeline[0].state,'error');assert.equal(pending.pipeline[0].lastTitle,'模型配额已用尽');
+  assert.equal((await ui.logs.list({trace,level:'error'})).total,1);
+  emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
+  assert.match((await view()).traces[0].statusLabel,/路由模型异常/);
+  assert.equal((await ui.logs.list({trace,level:'error'})).total,2,'the attempt and turn summary both remain visible');
+  emit(4,'turn/start',{turn:2});
+  emit(5,'user/message',{turn:2,id:'dsh-superagent:'+identity('router-retry:a:1').slice(0,32),role:'user',
+    source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:JSON.stringify({kind:'resume_candidate',eval_id:'a',trigger_id:'t',retry_of_turn:1})}]});
+  emit(6,'assistant/attempt',{turn:2,step:1,stream});
+  emit(7,'assistant/message',{turn:2,step:1,message:{content:[]}});
+  assert.equal((await view()).traces[0].status,'waiting');
+  assert.equal((await view()).traces[0].errorCount,3);
+  assert.equal((await ui.logs.list({trace:'work:child:'+workRef,level:'error'})).total,0);
+  command.consumption={commandId:'c',triggerId:'t',outcome:'applied',ticketId:'owner'};publish();
+  ui.logs.links.command('root',command,{ticketId:'owner'});
+  ui.logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',ended:{outcome:'completed'}})},org,'core:root');
+  const done=await view();
+  assert.equal(done.traces[0].statusLabel,'已完成');assert.equal(done.pipeline[0].state,'done');
+  assert.equal(done.traces[0].errorCount,3);
+});
+
+test('a later candidate cannot claim an earlier failure in the same turn, including across a batch',async t=>{
+  const ui=await fixture(t),org={organizationId:'root',organizationName:'Root'};
+  const binding={...org,sessionId:'router',historyId:hash('shared-candidates'),role:'router',refs:{}};
+  const emit=(seq,type,data)=>ui.logs.sessionEvent(binding,event(seq,type,data),false);
+  for (const id of ['a','b','c']) {
+    const command={id,operation:'new',workRef:'JW-'+id,triggerId:id,origin:{conversationId:'session-'+id}};
+    const link=ui.logs.links.command('root',command);
+    ui.logs.sources.snapshot('gateway','command',id,command,org,'gateway',link.refs,null,link.traceId);
+  }
+  const card=(seq,id,batch=[])=>emit(seq,'user/message',{turn:1,id:'dsh-superagent:'+identity('candidate:'+id).slice(0,32),
+    source:{kind:'dsh-superagent',form:'relay'},role:'user',
+    content:[{type:'text',text:JSON.stringify({kind:'candidate',trigger_id:id,batch:batch.map(trigger_id=>({trigger_id}))})}]});
+  emit(0,'turn/start',{turn:1});card(1,'a',['b']);
+  emit(2,'assistant/attempt',{turn:1,step:1,stream:[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure:{code:'QUOTA'}}}}]});
+  card(3,'c');emit(4,'turn/end',{turn:1,reason:{kind:'error'}});
+  for (const [id,count] of [['a',2],['b',2],['c',0]]) {
+    const trace='work:root:JW-'+id, view=await ui.logs.list({trace,level:'error'});
+    assert.equal(view.total,count);
+    assert.equal(view.traces.find(row=>row.traceId===trace).errorCount,count);
+    assert.equal(view.pipeline[0].errorCount,count);
+  }
+});
+
+test('pending child admission failures require the child trigger and both sides of the parent delegation',async t=>{
+  const ui=await fixture(t),sources=ui.logs.sources,trace='work:root:JW-parent';
+  const root={organizationId:'root',organizationName:'集团'},child={organizationId:'child',organizationName:'管理部'};
+  const binding={...child,sessionId:'router',historyId:hash('child-candidate-history'),role:'router',refs:{}};
+  const emit=(seq,type,data)=>ui.logs.sessionEvent(binding,event(seq,type,data),false);
+  const parent={id:'p',decisionId:'d',assignments:[{id:'a',state:'running',report:{state:'waiting'}}]};
+  const saveParent=()=>sources.coreRow('ticket',{id:'p',value:JSON.stringify(parent)},root,'core:root');
+  ui.logs.links.command('root',{id:'c',workRef:'JW-parent',origin:{}},{ticketId:'p'});saveParent();
+  const key=(...parts)=>identity(...parts).slice(0,32),delegationId=key('delegation','root','p','a'),commandId=key(delegationId,'submit');
+  const request={operation:'submit',targetInstanceId:'child',parentTicketId:'p',parentDecisionId:'d',parentAssignmentId:'a',
+    path:['root'],delegationId,commandId};
+  const id=key('delegation','root',delegationId,commandId),payloadHash=hash(JSON.stringify(request));
+  const trigger={id,source:'delegation',actor:{source:'delegation',id:'root'},human:false,meta:{delegationId},
+    dispatch:{operation:'new',commandId,payloadHash}};
+  const incoming={source:'root',request,phase:'routed',commands:{[commandId]:{request,trigger,hash:payloadHash}}};
+  const snapshot={delegationId,parentTicketId:'p',parentAssignmentId:'a',childInstanceId:'child',status:'pending',receipts:{[commandId]:'pending'}};
+  const saveIn=record=>sources.processRow({key:'process-delegation:in:'+delegationId,value:JSON.stringify(record)},child);
+  const saveOut=record=>sources.processRow({key:'process-delegation:out:'+key('p','a'),value:JSON.stringify(record)},root);
+  const view=()=>ui.logs.list({trace,level:'error'});
+  emit(0,'turn/start',{turn:1});
+  emit(1,'user/message',{turn:1,id:'dsh-superagent:'+key('candidate:child'),source:{kind:'dsh-superagent',form:'relay'},
+    role:'user',content:[{type:'text',text:JSON.stringify({kind:'candidate',trigger_id:id})}]});
+  emit(2,'assistant/attempt',{turn:1,step:1,stream:[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure:{code:'INVALID_CREDENTIAL'}}}}]});
+  emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
+  saveIn(incoming);saveOut({request,snapshot});
+  assert.equal((await view()).total,0,'no Core trigger');
+  sources.coreRow('trigger',{id,value:JSON.stringify(trigger)},child,'core:child');
+  saveIn({...incoming,source:'other'});assert.equal((await view()).total,0);
+  saveIn({...incoming,request:{...request,path:['child','root']}});assert.equal((await view()).total,0);
+  saveIn(incoming);saveOut({request:{...request,parentDecisionId:'other'},snapshot});assert.equal((await view()).total,0);
+  saveOut({request,snapshot});const pending=await view();
+  assert.equal(pending.total,1);assert.equal(pending.items[0].title,'模型认证或权限异常');
+  assert.equal(pending.traces[0].status,'error');assert.equal(pending.traces[0].errorCount,1);
+  assert.equal(pending.pipeline.find(row=>row.id==='child').state,'error');
+  assert.equal((await ui.logs.detail(pending.items[0].id)).traceId,'turn:'+binding.historyId+':1');
+  const department=async()=> (await view()).pipeline.find(row=>row.id==='child');
+  const rejected={...snapshot,status:'failed',receipts:{[commandId]:'unavailable'}};
+  saveOut({request,snapshot:rejected});
+  assert.equal((await department()).state,'error');
+  assert.equal((await department()).statusLabel,'未接单');
+  assert.equal((await view()).traces[0].status,'waiting','only the parent controls the work outcome');
+  for(const changed of [{receipts:{}},{receipts:{other:'unavailable'}},{ticketId:'accepted'},{assignmentId:'active'}]){
+    saveOut({request,snapshot:{...rejected,...changed}});
+    assert.equal((await department()).statusLabel,'等待同步');
+  }
+  saveOut({request,error:{code:'transport'}});
+  assert.equal((await department()).state,'waiting');
+  saveOut({request,snapshot:rejected,accepted:true});
+  assert.notEqual((await department()).statusLabel,'未接单');
+  saveOut({request,snapshot:rejected});
+  parent.assignments[0].report.state='failed';saveParent();
+  assert.equal((await department()).statusLabel,'未接单');
+  assert.equal((await view()).traces[0].statusLabel,'执行失败');
+  parent.assignments[0].report.state='waiting';saveParent();
+  saveOut({request,snapshot});
+  parent.attention={question:'approve?'};saveParent();
+  assert.equal((await view()).traces[0].statusLabel,'等待答复');
+  delete parent.attention;parent.assignments.push({id:'other',state:'running'});saveParent();
+  assert.equal((await view()).traces[0].status,'running');
+  assert.equal((await view()).pipeline.find(row=>row.id==='child').state,'done');
+  saveOut({request,snapshot:rejected});
+  assert.equal((await department()).historical,true);
+  assert.equal((await department()).statusLabel,'已结束');
+  assert.equal((await view()).traces[0].status,'running');
+  saveOut({request,snapshot:{...rejected,status:'stopped'},stopped:true,finished:true});
+  assert.equal((await department()).historical,true);
+  assert.equal((await department()).errorCount,1);
+  assert.equal((await view()).total,1,'historical attribution survives a replacement');
+  parent.assignments.pop();saveParent();saveOut({request,snapshot:{...snapshot,status:'running',ticketId:'accepted'},accepted:true});
+  assert.equal((await view()).traces[0].status,'waiting');
+  assert.equal((await department()).state,'waiting');
+  assert.equal((await department()).statusLabel,'等待同步');
+  assert.equal((await department()).historical,undefined);
+  assert.equal((await view()).total,1,'historical attribution survives admission');
+
+  // A new submit to the same department need not have any model failures.
+  // Its verified pending admission takes precedence over the old attempt.
+  parent.assignments.push({id:'next',state:'running',report:{state:'waiting'}});saveParent();
+  const nextDelegation=key('delegation','root','p','next'),nextCommand=key(nextDelegation,'submit');
+  const nextId=key('delegation','root',nextDelegation,nextCommand);
+  const nextRequest={...request,parentAssignmentId:'next',delegationId:nextDelegation,commandId:nextCommand};
+  const nextHash=hash(JSON.stringify(nextRequest));
+  const nextTrigger={...trigger,id:nextId,meta:{delegationId:nextDelegation},
+    dispatch:{operation:'new',commandId:nextCommand,payloadHash:nextHash}};
+  sources.coreRow('trigger',{id:nextId,value:JSON.stringify(nextTrigger)},child,'core:child');
+  sources.processRow({key:'process-delegation:out:'+key('p','next'),value:JSON.stringify({request:nextRequest,
+    snapshot:{...snapshot,delegationId:nextDelegation,parentAssignmentId:'next',receipts:{[nextCommand]:'pending'}}})},root);
+  assert.equal((await department()).historical,true,'outbound alone is not admission evidence');
+  sources.processRow({key:'process-delegation:in:'+nextDelegation,value:JSON.stringify({...incoming,request:nextRequest,
+    commands:{[nextCommand]:{request:nextRequest,trigger:nextTrigger,hash:nextHash}}})},child);
+  assert.equal((await department()).statusLabel,'等待派工');
+  emit(4,'turn/start',{turn:2});
+  emit(5,'user/message',{turn:2,id:'dsh-superagent:'+key('candidate:next'),source:{kind:'dsh-superagent',form:'relay'},
+    role:'user',content:[{type:'text',text:JSON.stringify({kind:'candidate',trigger_id:nextId})}]});
+  const refuse=(seq,trigger_id,refused)=>{
+    const callId='route-'+seq,decision={kind:'accept',trigger_id};
+    emit(seq,'tool/call',{turn:2,step:seq,callId,name:'orchestrator_route',arguments:JSON.stringify({decisions:[decision]})});
+    emit(seq+1,'tool/result',{turn:2,step:seq,message:{callId,role:'tool',
+      content:[{type:'text',text:JSON.stringify({results:[{...decision,refused}]})}]}});
+  };
+  refuse(6,id,'worktree_name: previous candidate');
+  assert.equal((await department()).statusLabel,'等待派工');
+  refuse(8,nextId,'worktree_name: sensitive detail');
+  assert.equal((await department()).statusLabel,'工作目录名不合规，等待派工');
+  assert.equal((await department()).state,'waiting');
+  assert.equal((await department()).errorCount,1,'a format refusal is not another provider error');
+  assert.equal((await view()).traces[0].status,'waiting');
+});
+
+test('a verified Router failure follows its original review and retry only, preserving historical raw events and human blockers',async t=>{
+  const ui=await fixture(t),org={organizationId:'child',organizationName:'管理部'},sessionId='router-a';
+  const binding={...org,sessionId,historyId:hash('history'),role:'router',refs:{}};
+  const summary='review pending',evidenceRef='evidence',contextRef='context',at='2026-12-21T02:07:13Z';
+  const review={id:identity('result-review','child-id','a',evidenceRef,contextRef).slice(0,32),evidenceRef,contextRef,summary,at};
+  const report={state:'waiting',summary,at};
+  const ticket={id:'child-id',assignments:[{id:'a',state:'running',report,resultReviews:[review]}]};
+  const register=()=>ui.logs.sources.coreRow('ticket',{id:ticket.id,value:JSON.stringify(ticket)},org,'core:child');
+  const emit=(seq,type,data)=>ui.logs.sessionEvent(binding,event(seq,type,data),false);
+  const failure={code:'QUOTA',message:'provider-private api_key=never-expose'};
+  const stream=[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure}}}];
+  const attempt=(seq,turn)=>emit(seq,'assistant/attempt',{turn,step:1,stream});
+  const send=(seq,turn,retry)=>{
+    const requestId=identity(retry===undefined?review.id:'router-retry:'+review.id+':'+retry).slice(0,32);
+    const text=JSON.stringify({kind:'result_review',review_id:review.id,ticket_id:ticket.id,assignment_id:'a',
+      evidence_ref:evidenceRef,summary,chars:summary.length,retry_of_turn:retry});
+    const input={sessionId,requestId,text,mode:'steer'},id=identity(sessionId,requestId);
+    const record={id,input,hash:hash(JSON.stringify(input)),state:'acknowledged',authority:{role:'orchestrator'}};
+    emit(seq,'turn/start',{turn});
+    emit(seq+1,'user/message',{id:'dsh-superagent:'+requestId,role:'user',source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text}]});
+    attempt(seq+2,turn);
+    return ()=>ui.logs.sources.snapshot('instance','native-delivery',id,record,org,'router',reviewAdmission(record,record));
+  };
+  const trace='work:root:JW-owner',view=()=>ui.logs.list({trace,mode:'key'}),card=async()=>(await view()).traces.find(t=>t.traceId===trace);
+  const parent={id:'parent',decisionId:'d',assignments:[{id:'p',state:'running',report:{state:'waiting'}}]};
+  const saveParent=()=>ui.logs.sources.coreRow('ticket',{id:'parent',value:JSON.stringify(parent)},{organizationId:'root',organizationName:'中枢'},'core:root');
+  ui.logs.links.command('root',{id:'cmd',workRef:'JW-owner',origin:{}},{ticketId:parent.id});saveParent();
+  const request={targetInstanceId:'child',parentTicketId:'parent',parentAssignmentId:'p',parentDecisionId:'d',delegationId:'child-delegation'};
+  ticket.mandate={basis:{via:'delegation',delegation:{...request,parentInstanceId:'root'}}};
+  register();ui.logs.links.delegationOut('root',request,{...request,childInstanceId:'child',ticketId:ticket.id});
+  const acknowledge=send(0,1);
+  assert.equal((await card()).errorCount,0);
+  acknowledge();
+  assert.equal((await card()).errorCount,1);
+  assert.equal((await card()).status,'waiting','retryable attempt alone cannot establish a terminal failure');
+  emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
+  const failed=await view(),entry=failed.items[0];
+  assert.equal(entry.event,'assistant/attempt');assert.equal(entry.level,'error');assert.match(entry.title,/配额/);
+  assert.equal((await card()).status,'error');assert.match((await card()).statusLabel,/待复核/);
+  assert.doesNotMatch(entry.summary,/provider-private|never-expose/);
+  assert.equal(failed.pipeline.find(p=>p.id==='child').state,'error');
+  assert.deepEqual((await ui.logs.detail(entry.id)).relatedTraces,[trace]);
+  assert.equal((await ui.logs.list({trace,mode:'milestones',level:'error'})).total,1);
+  const db=ui.logs.store.db,raw=db.prepare('SELECT detail FROM entries WHERE id=?').get(entry.id).detail;
+  assert.doesNotMatch(raw,/never-expose/);
+  db.prepare("UPDATE entries SET level='info',title='模型请求尝试',summary='assistant/attempt' WHERE id=?").run(entry.id);
+  db.prepare("DELETE FROM metadata WHERE key='attempt-errors-v2'").run();
+  db.close();ui.logs.store=ui.logs.links.store=ui.logs.sources.store=new LogStore(ui.logs.dataFile);
+  assert.equal((await view()).items[0].level,'error');
+  assert.equal(ui.logs.store.db.prepare('SELECT detail FROM entries WHERE id=?').get(entry.id).detail,raw);
+  review.modelFailure={turn:1,code:'QUOTA',retryAt:at,reportRef:identity('report','a',report.state,report.at,report.summary).slice(0,32)};
+  register();assert.match((await card()).statusLabel,/等待重试/);
+  const waiting = review.modelFailure;
+  report.state='failed';register();
+  assert.equal((await card()).status,'waiting','the old waiting report cannot claim a newer failed report');
+  review.modelFailure={turn:1,code:'QUOTA',reportRef:identity('report','a',report.state,report.at,report.summary).slice(0,32)};
+  register();assert.equal((await card()).statusLabel,'执行失败 · 复核模型异常，需处理');
+  report.state='waiting';review.modelFailure=waiting;register();
+  send(4,2,1)();emit(7,'turn/end',{turn:2,reason:{kind:'error'}});
+  assert.equal((await card()).errorCount,2);
+  parent.attention={id:'q',question:'approval?'};saveParent();assert.equal((await card()).statusLabel,'等待答复');
+  delete parent.attention;saveParent();
+  parent.assignments.push({id:'p2',state:'running'});saveParent();
+  assert.equal((await card()).status,'running','a superseded department never blocks the replacement assignment');
+  parent.assignments.pop();saveParent();
+  report.at='2026-12-21T02:08:00Z';register();
+  assert.equal((await card()).status,'waiting','a later same-text report does not inherit a stale model error');
+  review.decision={kind:'accept'};register();
+  assert.equal((await card()).status,'waiting');
+  parent.ended={outcome:'completed',at};saveParent();assert.equal((await card()).status,'done');
+  assert.equal((await card()).errorCount,2,'historical errors remain inspectable');
+});
+
+test('real DSH steer matches a Router review admission by message ID and exact body', {skip:!available},async t=>{
+  const ui=await fixture(t),f=await nativeFixture(t,{role:'orchestrator',inherited:[],local:[],allowedTools:[]});
+  await f.ensure();
+  const sessionId=f.policy().sessionId,agent=f.ctx.agents.get(sessionId),review_id=identity('review').slice(0,32);
+  const requestId=identity(review_id).slice(0,32);
+  const text=JSON.stringify({kind:'result_review',ticket_id:'bound-ticket',assignment_id:'bound-assignment',
+    review_id,evidence_ref:'evidence',summary:'real relay',chars:10});
+  await f.transport.sessions.deliver({sessionId,requestId,text,mode:'steer'});
+  await agent.whenIdle();
+  const delivery=f.host.journal.db.prepare('SELECT * FROM deliveries WHERE id=?').get(identity(sessionId,requestId));
+  const {reviewAdmission:expected}=reviewAdmission(delivery,JSON.parse(delivery.value));
+  assert.ok(expected);
+  const row=agent.session.snapshotEvents().find(item=>item.type==='user/message'&&item.data.id===f.coreModule.messageId(requestId));
+  assert.ok(row);
+  const {refs}=ui.logs.links.event({role:'router',organizationId:f.config.instanceId,sessionId,historyId:hash('native')},row);
+  assert.equal(refs.reviewRelay,expected);
+  const retryId=identity('router-retry:'+review_id+':7').slice(0,32);
+  const retryText=JSON.stringify({...JSON.parse(text),retry_of_turn:7});
+  await f.transport.sessions.deliver({sessionId,requestId:retryId,text:retryText,mode:'steer'});
+  await agent.whenIdle();
+  const acknowledgment=f.host.journal.db.prepare('SELECT * FROM deliveries WHERE id=?').get(identity(sessionId,retryId));
+  const retry=reviewAdmission(acknowledgment,JSON.parse(acknowledgment.value));
+  const message=agent.session.snapshotEvents().find(item=>item.type==='user/message'&&item.data.id===f.coreModule.messageId(retryId));
+  const relay=event=>ui.logs.links.event({role:'router',organizationId:f.config.instanceId,sessionId,historyId:hash('native')},event).refs.reviewRelay;
+  assert.ok(retry.reviewAdmission);assert.notEqual(retry.reviewAdmission,expected);
+  assert.equal(relay(message),retry.reviewAdmission);
+  assert.equal(relay({...message,data:{...message.data,id:row.data.id}}),'unverified');
+  const tampered=JSON.stringify({...JSON.parse(retryText),retry_of_turn:8});
+  assert.equal(relay({...message,data:{...message.data,content:[{type:'text',text:tampered}]}}),'unverified');
+});
+
+test('Router review usage needs an exact consumed relay, acknowledged host journal and the matching Core decision chain',async t=>{
+  const ui=await fixture(t),root=join(ui.directory,'managed'),stateDir=join(root,'instances','child','state');
+  mkdirSync(stateDir,{recursive:true});
+  const sessionId='router-a',org={organizationId:'child',organizationName:'child'},config={workspace:root};
+  const journal=new NativeJournal(join(stateDir,'native-host.sqlite'),{instanceId:'child',stateDir:realpathSync.native(stateDir),workspace:realpathSync.native(root)});
+  ui.cleanup.push(()=>journal.close());
+  journal.bind({id:sessionId,role:'orchestrator',cwd:root});
+  const scan=()=>ui.logs.sources.nativeSessions(root,'child',{config},org);
+  scan();
+  const binding={...ui.logs.sessions.get(sessionId),historyId:hash('review-history')};
+  const emit=(seq,type,data)=>ui.logs.sessionEvent(binding,event(seq,type,data),false);
+  const model=(seq,turn)=>emit(seq,'assistant/message',{turn,step:seq,message:{source:{kind:'model',model:'chat',provider:'deepseek'}},
+    usage:{inputTokens:9,outputTokens:2,totalTokens:11}});
+  const task=name=>{
+    const id='ticket-'+name,assignment='assignment-'+name,contextRef='context-'+name,evidenceRef='evidence-'+name;
+    const review={id:identity('result-review',id,assignment,evidenceRef,contextRef).slice(0,32),
+      summary:'private-summary-'+name,contextRef,evidenceRef};
+    const ticket={id,assignments:[{id:assignment,resultReviews:[review]}]};
+    const card={kind:'result_review',review_id:review.id,ticket_id:id,assignment_id:assignment,evidence_ref:evidenceRef,
+      summary:review.summary,chars:review.summary.length};
+    const requestId=identity(review.id).slice(0,32),input={sessionId,requestId,text:JSON.stringify(card),mode:'steer'};
+    const data={id:'dsh-superagent:'+requestId,role:'user',source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:input.text}]};
+    const stage=()=>journal.stage(identity(sessionId,requestId),input,{role:'orchestrator'});
+    const acknowledge=()=>journal.saveDelivery({...stage(),state:'acknowledged'});
+    const register=()=>ui.logs.sources.coreRow('ticket',{id,value:JSON.stringify(ticket)},org,'core:child');
+    const link=()=>{
+      const request={targetInstanceId:'child',parentTicketId:'parent-'+name,parentAssignmentId:'from-'+name,parentDecisionId:'d-'+name,delegationId:'delegation-'+name};
+      ticket.mandate={basis:{via:'delegation',delegation:{...request,parentInstanceId:'root'}}};
+      ui.logs.links.delegationIn('child',ticket);
+      ui.logs.links.delegationOut('root',request,{...request,childInstanceId:'child',ticketId:id});
+      ui.logs.links.command('root',{id:'cmd-'+name,workRef:'JW-'+name,origin:{}},{ticketId:request.parentTicketId});
+    };
+    return {id,card,data,stage,acknowledge,register,link,ticket,review};
+  };
+  const a=task('A'),b=task('B'),c=task('C');
+  const usage=()=>readModelUsage(ui.logs.dataFile).items;
+  a.link();a.register();a.stage();scan();
+  emit(0,'turn/start',{turn:1});emit(1,'user/message',a.data);model(2,1);
+  assert.deepEqual(usage()[0].workRefs,[]);
+  assert.deepEqual(usage()[0].attributionGaps,['unverified-review']);
+  assert.equal(usage()[0].countableForWork,false);
+  a.acknowledge();scan();
+  assert.deepEqual(usage()[0].workRefs,['JW-A']);
+  assert.equal(usage()[0].countableForWork,true);
+  // A later review in this turn must never claim the earlier model step.
+  model(4,1);emit(3,'user/message',b.data);
+  b.acknowledge();scan();b.register();
+  assert.deepEqual(usage()[1].attributionGaps,['unverified-review']);
+  assert.equal(usage()[1].countableForWork,false);
+  b.link();
+  assert.deepEqual(usage().map(row=>row.workRefs),[['JW-A'],['JW-A','JW-B']]);
+  assert.equal(usage()[1].shared,true);
+  assert.equal(usage()[1].workOrganizationId,'root');
+  assert.equal(usage()[1].workAttribution,'shared');
+  assert.equal(usage()[1].countable,true);
+  assert.equal(usage()[1].countableForWork,false);
+  assert.equal(usage().filter(row=>row.countableForWork).length,1);
+  // The message alone cannot certify an altered decision or a forged user/model relay.
+  c.acknowledge();scan();c.link();c.review.contextRef='tampered';c.register();
+  for(const [i,data] of [c.data,{...a.data,source:{kind:'user'}},
+    {...a.data,content:[{type:'text',text:a.data.content[0].text+' '}]},{...b.data,id:a.data.id},
+    {...b.data,source:{kind:'dsh-superagent',form:'notice'}}].entries()){
+    const turn=2+i,seq=5+3*i;
+    emit(seq,'turn/start',{turn});emit(seq+1,'user/message',data);model(seq+2,turn);
+    const row=usage().at(-1);
+    assert.deepEqual(row.workRefs,[]);
+    assert.deepEqual(row.attributionGaps,['unverified-review']);
+  }
+  assert.doesNotMatch(JSON.stringify(usage()),/private-summary/);
+  assert.equal(usage().length,7);
+  // The same admission in a different history cannot authenticate two executions.
+  const replacement={...binding,historyId:hash('replacement')};
+  ui.logs.sessionEvent(replacement,event(0,'turn/start',{turn:1}),false);
+  ui.logs.sessionEvent(replacement,event(1,'user/message',a.data),false);
+  assert.deepEqual(usage()[0].workRefs,[]);
+  assert.deepEqual(usage()[0].attributionGaps,['unverified-review']);
+  assert.deepEqual(usage()[1].workRefs,['JW-B']);
+  assert.equal(usage()[1].workAttribution,'incomplete');
+});
+
+test('a rebuilt session reusing its ID and seq starts a separate history without inheriting calls or charging forked prefixes',async t=>{
+  const ui=await fixture(t),id='known-session',open=ui.ctx.sessionPersistence.open;
+  let createdAt=1,inheritedEventCount=0;
+  ui.ctx.sessionPersistence.open=async (...args)=>({...await open(...args),header:{id,createdAt,isSeeded:inheritedEventCount>0},inheritedEventCount});
+  ui.history.set(id,[event(0,'turn/start',{turn:7}),event(1,'tool/call',{turn:7,callId:'same',name:'read'})]);
+  await ui.logs.refresh();
+  createdAt=2;
+  ui.history.set(id,[event(0,'tool/result',{callId:'same'})]);
+  await ui.logs.refresh();await ui.logs.refresh();
+  createdAt=3;inheritedEventCount=1;
+  ui.history.set(id,[event(0,'tool/result',{callId:'same'}),event(1,'assistant/message',{usage:{outputTokens:2}})]);
+  await ui.logs.refresh();
+  const rows=(await ui.list({})).filter(row=>row.refs.historyId);
+  assert.equal(rows.length,4);
+  assert.equal(new Set(rows.map(row=>row.refs.historyId)).size,3);
+  const result=rows.find(row=>row.event==='tool/result');
+  assert.equal(result.refs.toolName,null);
+  assert.equal(result.refs.nativeTurn,undefined);
+  ui.history.get(id).pop();
+  await ui.logs.refresh();
+  assert.match(ui.logs.coverage().sources.find(item=>item.id==='source-gaps').detail,/历史倒退/);
 });
 
 test('restart resumes history after the persisted cursor and restores earlier turn, user context and tool names read-only',async t=>{
@@ -626,4 +1107,319 @@ test('LogStore modes, toolCallPreview masking, pairedCall hydration, recentTrace
   // EXPLAIN QUERY PLAN verifies partial index entries_work_summary is used
   const plan = store.db.prepare("EXPLAIN QUERY PLAN SELECT trace_id, COUNT(*) FROM entries WHERE trace_id LIKE 'work:%' GROUP BY trace_id ORDER BY MAX(id) DESC LIMIT 25").all();
   assert.ok(plan.some(step => /entries_work_summary/.test(step.detail)), 'work trace query uses entries_work_summary partial index');
+});
+
+test('native source links survive reused call IDs and complete fingerprints detect envelope edits',async t=>{
+  const ui=await fixture(t),id='known-session',open=ui.ctx.sessionPersistence.open;
+  ui.ctx.sessionPersistence.open=async (...args)=>({...await open(...args),header:{id,createdAt:123}});
+  const call=(seq,name,step=1)=>event(seq,'tool/call',{turn:1,step,callId:'same',name});
+  const result=(seq,sources,turn=1,step=1)=>({...event(seq,'tool/result',{turn,step,message:{
+    role:'tool',source:{kind:'tool',callId:'same'},toolCallId:'same',content:[]}}),
+    surfaceOp:'append',...(sources?{sourceEventSeqs:sources}:{})});
+  const original=result(2,[1]);
+  const forged=result(10,[1]);forged.data.message.source.callId='other';
+  ui.history.set(id,[event(0,'turn/start',{turn:1}),call(1,'read'),original,call(3,'write'),result(4,[3]),
+    result(5,[1,3]),result(6),result(7,[1],2),result(8,[1],1,2),result(9,[11]),forged,call(11,'bash',2),result(12,undefined,1,2)]);
+  await ui.logs.refresh();await ui.logs.refresh();
+  const all=await ui.list({}),bySeq=seq=>all.find(row=>row.refs.sessionSeq===seq);
+  for(const [seq,source,name] of [[2,1,'read'],[4,3,'write'],[12,11,'bash']]){
+    assert.equal(bySeq(seq).pairedCall.id,bySeq(source).id);
+    assert.equal(bySeq(seq).pairedCall.toolName,name);
+    assert.equal((await ui.logs.detail(bySeq(seq).id)).refs.toolName,name);
+  }
+  for(const seq of [5,6,7,8,9,10]){
+    assert.equal(bySeq(seq).pairedCall,undefined);
+    assert.equal(bySeq(seq).refs.toolName,null);
+  }
+  const history=bySeq(2).refs.historyId;
+  assert.ok(ui.logs.store.eventMatches(history,{...original,data:{message:original.data.message,step:1,turn:1}}));
+  for(const edit of [{sourceEventSeqs:[3]},{surfaceOp:'replace'},{ignorable:true}])
+    assert.equal(ui.logs.store.eventMatches(history,{...original,...edit}),false);
+});
+
+test('headerless same-ID replacement cannot pass its old cursor and missing receipts expose a gap',async t=>{
+  const id='known-session',first=event(0,'turn/start',{turn:1}),ui=await fixture(t,{events:[first]});
+  ui.history.set(id,[event(0,'turn/start',{turn:2})]);
+  await ui.logs.refresh();
+  const status=()=>ui.logs.coverage().sources.find(source=>source.id==='sessions').status;
+  assert.equal(status(),'partial');assert.equal(ui.logs.store.gaps().count,1);
+  ui.history.set(id,[first]);ui.logs.store.db.exec('DELETE FROM session_receipts');
+  await ui.logs.refresh();assert.equal(status(),'partial');
+  const open=ui.ctx.sessionPersistence.open;
+  ui.ctx.sessionPersistence.open=async (...args)=>({...await open(...args),header:{id,createdAt:123}});
+  ui.history.set(id,[first,event(1,'assistant/message',{usage:{outputTokens:23}})]);
+  await ui.logs.refresh();await ui.logs.refresh();
+  assert.equal(status(),'partial');assert.equal((await ui.list({})).length,2);
+  assert.ok(ui.logs.store.gaps().recent.some(gap=>gap.reason.includes('旧日志')));
+});
+
+test('a seeded empty prefix indexes new events once and remains distinct from an unseeded history',async t=>{
+  const ui=await fixture(t),id='known-session',open=ui.ctx.sessionPersistence.open;
+  let isSeeded=true;
+  ui.ctx.sessionPersistence.open=async (...args)=>({...await open(...args),header:{id,createdAt:1,isSeeded},inheritedEventCount:0});
+  ui.history.set(id,[event(0,'assistant/message',{usage:{outputTokens:5}})]);
+  await ui.logs.refresh();await ui.logs.refresh();
+  assert.equal(ui.logs.coverage().sources.find(source=>source.id==='sessions').status,'ready');
+  assert.equal((await ui.list({})).length,1);
+  isSeeded=false;await ui.logs.refresh();
+  assert.equal(new Set((await ui.list({})).map(entry=>entry.refs.historyId)).size,2);
+  assert.equal(ui.logs.store.gaps().count,0);
+});
+
+test('read-only accounting counts each native retry settlement and summary once, without private stream content',async t=>{
+  const ui=await fixture(t),id='known-session',open=ui.ctx.sessionPersistence.open;
+  ui.ctx.sessionPersistence.open=async (...args)=>({...await open(...args),header:{id,createdAt:100}});
+  const provider='desktop:pi-ai',model='model-2',pos={turn:1,step:1},route={provider,model};
+  const usage={inputTokens:7,outputTokens:11,cacheReadTokens:100,cacheWriteTokens:3,totalTokens:121,reasoningTokens:5};
+  const failed={inputTokens:2,outputTokens:0,totalTokens:2};
+  const record=(time,chunk)=>({type:'chunk',time:1700000000000+time,chunk});
+  const response={kind:'pi-ai',version:2,responseId:'private-response-id',responseModel:'model-rev2'};
+  const source={kind:'model',...route,replayState:{response,blocks:[{signature:'private-signature'}]}};
+  const result=event(6,'assistant/message',{...pos,message:{source,content:[{type:'text',text:'private-output'}]},
+    usage,stream:[record(4,{type:'usage',usage:{inputTokens:4,outputTokens:5}}),record(5,{type:'usage',usage}),
+      record(6,{type:'finish',reason:{kind:'stop'}})]});
+  ui.history.set(id,[event(0,'turn/start',{turn:1}),event(1,'request/header',{header:{config:route},reason:'initial'}),
+    event(2,'assistant/attempt',{...pos,stream:[record(1,{type:'usage',usage:failed}),
+      record(2,{type:'finish',reason:{kind:'error',failure:{message:'private-failure'}}})]}),
+    event(3,'llm/retry',{...pos,provider,retryId:'private-retry-id',retry:1}),
+    event(4,'llm/retry-started',{...pos,retryId:'private-retry-id',retry:1}),
+    event(5,'request/context',route),result,
+    event(7,'compaction/start',{turn:1,compactionId:'private-compaction-id'}),
+    event(8,'compaction/summary',{compactionId:'private-compaction-id',summary:[{text:'private-summary'}],llmStreamCall:true,
+      rawOutput:[{text:'private-raw'}],provider:'deepseek',model:'chat',usage:{inputTokens:9,outputTokens:4,totalTokens:13}}),
+    event(9,'user/message',{source:{kind:'compaction'},content:[{type:'text',text:'private-summary'}]}),
+    event(10,'compaction/end',{turn:1,compactionId:'private-compaction-id'}),
+    {...result,seq:11}]);
+  await ui.logs.refresh();await ui.logs.refresh();
+  const file=ui.logs.dataFile,before=ui.logs.store.db.prepare('SELECT total_changes() AS n').get().n;
+  const first=readModelUsage(file,{limit:3}),next=readModelUsage(file,{after:first.nextAfter});
+  const receipts=[...first.items,...next.items],counted=receipts.filter(item=>item.countable);
+  assert.equal(first.items.length,3);assert.equal(next.nextAfter,null);assert.equal(next.sourceGaps,0);
+  assert.equal(ui.logs.store.db.prepare('SELECT total_changes() AS n').get().n,before);
+  assert.deepEqual(counted.map(item=>item.sessionSeq),[2,6,8]);
+  assert.deepEqual(counted.map(item=>item.provider),[provider,provider,'deepseek']);
+  assert.deepEqual(counted.map(item=>item.model),[model,model,'chat']);
+  assert.equal(counted[0].usage.cacheReadTokens,null);
+  assert.equal(counted[0].outcome,'error');assert.equal(counted[2].turn,1);
+  assert.deepEqual(counted[1].usage,usage);
+  assert.equal(counted[1].responseModel,'model-rev2');assert.equal(counted[1].responseIdHash,hash('private-response-id'));
+  assert.equal(counted[1].firstChunkTime,1700000000004);assert.equal(counted[1].finishTime,1700000000006);
+  assert.equal(counted.reduce((total,row)=>total+row.usage.totalTokens,0),136);
+  assert.equal(receipts.at(-1).duplicateOf,counted[1].id);
+  assert.equal(receipts.at(-1).countableForWork,false);
+  assert.equal(receipts.filter(row=>row.kind==='retry-marker').length,2);
+  assert.doesNotMatch(JSON.stringify(receipts),/private-/);
+  assert.throws(()=>readModelUsage(file,{limit:0}),/分页/);
+  assert.throws(()=>readModelUsage(join(ui.directory,'missing.sqlite')));
+});
+
+test('measurement gaps distinguish absent receipts, unfinished streams, failed compaction, single tokens and measured zero',async t=>{
+  const ui=await fixture(t),binding={...ui.logs.sessions.get('known-session'),historyId:hash('sample')};
+  const source={kind:'model',model:'chat',provider:'deepseek'};
+  const message=(seq,usage)=>event(seq,'assistant/message',{turn:1,step:seq,message:{source},usage});
+  const zero={inputTokens:0,outputTokens:0,totalTokens:0};
+  const rows=[message(0,undefined),message(1,zero),message(2,{...zero,inputTokens:1,totalTokens:1}),
+    message(3,{inputTokens:20,outputTokens:3}),message(4,{...zero,cacheReadTokens:3}),
+    event(5,'assistant/attempt',{turn:1,step:5,stream:[{type:'chunk',time:12,chunk:{type:'usage',usage:zero}}]}),
+    event(6,'compaction/end',{turn:null,compactionId:'err',error:[{message:'private-compaction-failure'}]}),
+    event(7,'compaction/summary',{...source,usage:zero}),
+    message(8,{inputTokens:-1,outputTokens:2,totalTokens:1})];
+  for(const row of rows)ui.logs.sessionEvent(binding,row,false);
+  const {items}=readModelUsage(ui.logs.dataFile);
+  assert.equal(items.length,9);assert.equal(items[0].usage,null);assert.ok(items[0].gaps.includes('usage-missing'));
+  assert.deepEqual(items.filter(item=>item.countable).map(item=>item.sessionSeq),[1]);
+  assert.equal(items[1].usage.totalTokens,0);
+  for(const [seq,gap] of [[2,'single-token'],[3,'cache-unreported'],[4,'inconsistent-total'],[5,'unsettled-stream'],
+    [6,'compaction-failed'],[7,'unverified-compaction-call'],[8,'invalid-counter']])assert.ok(items[seq].gaps.includes(gap));
+  assert.equal(items[6].usage,undefined);assert.doesNotMatch(JSON.stringify(items),/private-/);
+});
+
+test('shared work attributed after settlement stays one receipt and legacy history remains non-additive',async t=>{
+  const ui=await fixture(t),binding=ui.logs.sessions.get('known-session');
+  const row=event(0,'assistant/message',{turn:1,step:1,message:{source:{kind:'model',provider:'deepseek',model:'chat'}},
+    usage:{inputTokens:9,outputTokens:2,totalTokens:11}});
+  for(const historyId of [undefined,hash('session')]){
+    const owner={...binding,historyId};
+    ui.logs.sessionEvent(owner,{...row,seq:historyId?1:0},false);
+    ui.logs.store.relateTurn(binding.sessionId,1,{relatedWorkRefs:['JW-A','JW-B'],relatedTriggerIds:['a','b']},historyId);
+  }
+  const {items}=readModelUsage(ui.logs.dataFile);
+  assert.equal(items.length,2);assert.ok(items[0].gaps.includes('unverified-history'));
+  assert.equal(items.filter(item=>item.countable).length,1);
+  assert.equal(items[1].shared,true);assert.deepEqual(items[1].workRefs,['JW-A','JW-B']);
+  assert.deepEqual(items[1].triggerIds,['a','b']);
+});
+
+test('manual compaction never borrows the previous work and missing settlement stays measurable as a gap',async t=>{
+  const ui=await fixture(t),binding={...ui.logs.sessions.get('known-session'),historyId:hash('manual')};
+  const manual={turn:null,compactionId:'manual'},usage={inputTokens:12,outputTokens:4,totalTokens:16};
+  for(const row of [event(0,'turn/start',{turn:1}),event(1,'compaction/start',manual),
+    event(2,'compaction/summary',{compactionId:'manual',llmStreamCall:true,provider:'deepseek',model:'chat',usage}),
+    event(3,'compaction/end',manual),event(4,'compaction/start',{turn:1,compactionId:'failed'}),
+    event(5,'compaction/end',{turn:1,compactionId:'failed',error:[{message:'failure'}]}),
+    event(6,'compaction/start',{turn:1,compactionId:'open'})])ui.logs.sessionEvent(binding,row,false);
+  ui.logs.store.relateTurn(binding.sessionId,1,{relatedWorkRefs:['JW-PRIOR']},binding.historyId);
+  const {items}=readModelUsage(ui.logs.dataFile);
+  assert.equal(items[1].turn,null);assert.deepEqual(items[1].workRefs,[]);
+  assert.equal(items[1].countable,true);
+  assert.ok(items[4].gaps.includes('compaction-unmeasured'));
+  assert.ok(items[5].gaps.includes('compaction-incomplete'));
+});
+
+test('null inbound history keeps the surrounding delegation snapshots, advances paging and stays idempotent', async t => {
+  const { db, logs } = await fixture(t);
+  const org = { organizationId: 'ops', organizationName: '发布运维部' };
+  const insert = db.prepare('INSERT INTO kv VALUES (?,?)');
+  const edge = id => insert.run('process-delegation:in:' + id, JSON.stringify({ source: 'parent', request: { delegationId: id }, phase: 'routed' }));
+  edge('first');
+  insert.run('process-delegation:history-in-v2:first', 'null');
+  for (let i = 0; i < 198; ++i) insert.run('process-delegation:trigger:' + i, JSON.stringify('trigger-' + i));
+  insert.run('process-delegation:history-in-v2:last', 'null');
+  edge('last');
+  const page = () => logs.sources.coreDatabase(db, org, 'core:ops');
+  const entries = logs.store.db.prepare("SELECT event,refs,detail FROM entries WHERE organization_id='ops' ORDER BY id");
+  page();
+  assert.equal(logs.store.cursor('core:ops:kv'), 200);
+  page();
+  assert.equal(logs.store.cursor('core:ops:kv'), 0);
+  const rows = entries.all();
+  assert.equal(rows.length, 202);
+  assert.deepEqual(rows.filter(r => r.event === 'instance/process-delegation/in/snapshot').map(r => JSON.parse(r.refs).delegationId), ['first', 'last']);
+  for (const row of [rows[1], rows[200]]) {
+    assert.equal(JSON.parse(row.detail).record, null);
+    assert.equal(JSON.parse(row.refs).delegationId, undefined);
+  }
+  page(); page();
+  assert.equal(entries.all().length, 202);
+  db.prepare('UPDATE kv SET value=? WHERE key=?').run('{"version":2,"entries":[]}', 'process-delegation:history-in-v2:first');
+  page();
+  assert.equal(entries.all().length, 203);
+  assert.equal(logs.storageFailure, '');
+});
+
+test('serial preparation logs follow each request, including through a checkpoint on a reused native Session', async t => {
+  const ui = await fixture(t), org = { organizationId: 'child', organizationName: 'Child' };
+  const sessionKey = 'delegation:first', binding = { ...org, role: 'jarvis', sessionId: 'shared-prepare', refs: { sessionKey } };
+  ui.logs.sources.bind(binding.sessionId, org, binding.role, binding.refs);
+  const second = 'prepare-next:' + hash(JSON.stringify(sessionKey)) + ':second';
+  let seq = 0;
+  for (const [turn, requestId] of [[1, 'prepare:first'], [2, second], [3, 'prepare-next:' + '0'.repeat(64) + ':foreign']]) {
+    ui.logs.sources.processRow({ key: 'process-runtime:request:' + turn, value: JSON.stringify({ role: 'jarvis', sessionKey, requestId }) }, org);
+    const source = { kind: 'superjarvis-process', instanceId: 'child', sessionKey, requestId };
+    const emit = (type, data) => ui.logs.sessionEvent(binding, event(seq++, type, { turn, ...data }), false);
+    emit('turn/start', {});
+    emit('user/message', { id: 'sjp:' + turn, source, content: [{ type: 'text', text: 'Prepare' }] });
+    for (const kind of ['compact-checkpoint', 'runtime-context', 'time-context'])
+      emit('user/message', { id: kind + turn, source: { kind }, content: [{ type: 'text', text: 'Summary' }] });
+    emit('assistant/message', { message: { content: [{ type: 'text', text: 'Done' }] } });
+  }
+  const items = await ui.list({ organization: 'child' });
+  for (const [turn, expected] of [[1, 'first'], [2, 'second'], [3, undefined]]) {
+    const output = items.find(item => item.event === 'assistant/message' && item.refs.nativeTurn === turn);
+    assert.equal(output.refs.delegationId, expected);
+    const request = items.find(item => item.event === 'instance/process-runtime/request/snapshot' && item.refs.requestId === output.refs.requestId);
+    assert.equal(request.refs.delegationId, expected);
+  }
+});
+
+test('a failed preparation without a child ticket links only through both authentic submit records and the parent assignment', async t => {
+  const ui = await fixture(t), { sources, links } = ui.logs;
+  const root = { organizationId: 'root', organizationName: 'Root' }, child = { organizationId: 'child', organizationName: 'Child' };
+  const trace = 'work:root:JW-prepare', parent = { id: 'ticket', decisionId: 'decision', assignments: [{ id: 'assignment' }] };
+  const key = (...parts) => identity(...parts).slice(0, 32);
+  const delegationId = key('delegation', 'root', parent.id, 'assignment'), commandId = key(delegationId, 'submit');
+  const request = { operation: 'submit', commandId, delegationId, targetInstanceId: 'child', parentTicketId: parent.id,
+    parentAssignmentId: 'assignment', parentDecisionId: 'decision', path: ['root'], tools: ['read'] };
+  const sessionKey = 'delegation:prior', requestId = 'prepare-next:' + hash(JSON.stringify(sessionKey)) + ':' + delegationId;
+  const binding = { ...child, role: 'jarvis', sessionId: 'prepare', refs: { sessionKey } };
+  const emit = (seq, type, data) => ui.logs.sessionEvent(binding, event(seq, type, { turn: 2, ...data }), false);
+  emit(0, 'turn/start', {});
+  emit(1, 'user/message', { id: 'sjp:test', role: 'user', source: { kind: 'superjarvis-process', instanceId: 'child', sessionKey, requestId },
+    content: [{ type: 'text', text: JSON.stringify({ ticketId: 'untrusted', assignmentId: 'untrusted' }) }] });
+  emit(2, 'user/message', { id: 'time', role: 'user', source: { kind: 'time-context' }, content: [] });
+  emit(3, 'assistant/attempt', { step: 1, stream: [{ type: 'chunk', chunk: { type: 'finish', reason: {
+    kind: 'error', failure: { code: 'INVALID_CREDENTIAL' } } } }] });
+  emit(4, 'turn/end', { reason: { kind: 'error' } });
+  const errors = async () => (await ui.logs.list({ trace, level: 'error' })).items.filter(item => item.event === 'assistant/attempt');
+  const incoming = (r, source = 'root', digest = hash(JSON.stringify(r))) => sources.processRow({ key: 'process-delegation:in:' + delegationId,
+    value: JSON.stringify({ phase: 'failed', source, request: r, commands: { [commandId]: { request: r, hash: digest } } }) }, child);
+  const saveParent = value => sources.coreRow('ticket', { id: parent.id, value: JSON.stringify(value) }, root, 'core:root');
+  const snapshot = { delegationId, parentTicketId: parent.id, parentAssignmentId: 'assignment', childInstanceId: 'child', status: 'failed',
+    receipts: { [commandId]: 'unavailable' } };
+  sources.processRow({ key: 'process-delegation:out:' + key(parent.id, 'assignment'),
+    value: JSON.stringify({ submitAttempted: true, request, snapshot }) }, root);
+  links.command('root', { id: 'root-command', workRef: 'JW-prepare', origin: {} }, { ticketId: parent.id });
+  saveParent({ ...parent, assignments: [{ id: 'different' }] });
+  incoming(request);
+  assert.deepEqual(await errors(), []);
+  incoming({ ...request, tools: ['write'] });
+  saveParent(parent);
+  assert.deepEqual(await errors(), []);
+  incoming(request, 'foreign');
+  assert.deepEqual(await errors(), []);
+  incoming(request, 'root', 'mismatch');
+  assert.deepEqual(await errors(), []);
+  incoming(request);
+  const linked = await errors();
+  assert.equal(linked.length, 1);
+  assert.equal(linked[0].refs.delegationId, delegationId);
+  assert.equal(linked[0].refs.ticketId, undefined);
+  assert.equal(linked[0].traceId, trace);
+});
+
+test('isolated preparation retries follow their original task even when the native error predates journal discovery', async t => {
+  const ui = await fixture(t), { sources, links } = ui.logs;
+  const root = { organizationId: 'root', organizationName: 'Root' }, child = { organizationId: 'child', organizationName: 'Child' };
+  const key = (...parts) => identity(...parts).slice(0, 32);
+  const delegationId = key('delegation', 'root', 'parent', 'a', 'child'), commandId = key(delegationId, 'submit');
+  const request = { operation: 'submit', commandId, delegationId, targetInstanceId: 'child', parentTicketId: 'parent',
+    parentAssignmentId: 'a', parentDecisionId: 'd', path: ['root'], tools: ['read'] };
+  const submit = { request, hash: hash(JSON.stringify(request)) };
+  const incoming = bindingHash => sources.processRow({ key: 'process-delegation:in:' + delegationId, value: JSON.stringify({
+    request, phase: 'failed', source: 'root', commands: { [commandId]: submit }, preparation: { number: 3, bindingHash, suspendedNonce: 1 },
+  }) }, child);
+  const emit = (id, digest, sessionKey = 'delegation-retry:' + digest) => {
+    const requestId = 'prepare-retry:' + digest;
+    const binding = { ...child, sessionId: id, role: 'jarvis', refs: { sessionKey } };
+    sources.processRow({ key: 'process-runtime:request:' + id, value: JSON.stringify({ sessionKey, requestId, role: 'jarvis' }) }, child);
+    const source = { kind: 'superjarvis-process', instanceId: 'child', sessionKey, requestId };
+    ui.logs.sessionEvent(binding, event(0, 'user/message', { source, turn: 1, id: 'sjp:test-' + id, content: [] }), false);
+    ui.logs.sessionEvent(binding, event(1, 'assistant/attempt', { turn: 1, step: 1, stream: [
+      { type: 'chunk', chunk: { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_CREDENTIAL' } } } },
+    ] }), false);
+  };
+  const trace = 'work:root:JW-retry';
+  const attempts = async () => (await ui.logs.list({ trace })).items.filter(item => item.event === 'assistant/attempt');
+  emit('earlier', identity(delegationId, 2));
+  emit('wrong-session', identity(delegationId, 2), 'delegation-retry:' + '0'.repeat(64));
+  emit('wrong-retry', identity(delegationId, 4));
+  links.command('root', { id: 'parent-command', workRef: 'JW-retry', origin: {} }, { ticketId: 'parent' });
+  sources.coreRow('ticket', { id: 'parent', value: JSON.stringify({ id: 'parent', decisionId: 'd', assignments: [{ id: 'a' }] }) }, root, 'core:root');
+  sources.processRow({ key: 'process-delegation:out:' + key('parent', 'a', 'child'), value: JSON.stringify({ request, submitAttempted: true }) }, root);
+  incoming('unverified');
+  assert.deepEqual(await attempts(), []);
+  incoming(identity('root', submit.hash));
+  emit('resumed', identity(delegationId, 3, 1));
+  assert.deepEqual((await attempts()).map(item => item.refs.sessionId).sort(), ['earlier', 'resumed']);
+  const snapshots = (await ui.logs.list({ trace })).items.filter(item => item.event === 'instance/process-runtime/request/snapshot');
+  assert.equal(snapshots.length, 2);
+  assert.ok(snapshots.every(item => item.refs.delegationId === delegationId && item.refs.sessionKey === '[REDACTED]'));
+});
+
+test('material and help snapshots expose the real assignment, progress and safe diagnosis without granting the file', async t => {
+  const ui = await fixture(t), org = { organizationId: 'root', organizationName: 'Group' };
+  const base = { ticketId: 'test-ticket', assignmentId: 'test-assignment' };
+  ui.logs.sources.processRow({ key: 'process-delegation:help:fixture', value: { ...base, id: 'fixture',
+    receivedAt: '2026-01-01T00:00:00Z', request: { missing: '基础版本' }, modelFailure: { code: 'AUTH' } } }, org);
+  ui.logs.sources.processRow({ key: 'process-runtime:material-pull:fixture', value: { ...base, status: 'ready',
+    stamp: { id: 'fetch-1' }, transferred: 17, files: [{ path: '/private/content' }], verified: 1700000000000 } }, org);
+  const rows = await ui.list({ organization: 'root' });
+  const help = rows.find(row => row.title === '部门求助状态快照');
+  assert.equal(help.refs.ticketId, base.ticketId);
+  assert.equal(help.level, 'warn');
+  assert.match(help.summary, /基础版本.*协调受阻.*AUTH/);
+  const receipt = rows.find(row => row.title === '领取资料状态快照');
+  assert.equal(receipt.refs.assignmentId, base.assignmentId);
+  assert.match(receipt.summary, /已校验/);
+  assert.doesNotMatch(JSON.stringify(receipt), /private\/content/);
 });

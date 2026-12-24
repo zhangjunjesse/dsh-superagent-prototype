@@ -9,7 +9,7 @@ async function fixture(t, { realCapabilities = false, legacy = false, isolatedJo
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities, inherited: realCapabilities ? [] : ['read', 'write'], local: [] });
   const daily = join(f.modules, 'jarvis/dsh'); mkdirSync(daily, { recursive: true });
   mkdirSync(join(daily, 'desktop-entry'), { recursive: true });
-  for (const name of ['runtime.mjs', 'gateway.mjs', 'gateway-delivery.mjs', 'organization-gateway.mjs', 'model-discovery.mjs', 'desktop-model-client.mjs',
+  for (const name of ['runtime.mjs', 'credentials.mjs', 'credential-guard.mjs', 'gateway.mjs', 'gateway-delivery.mjs', 'organization-gateway.mjs', 'model-discovery.mjs', 'desktop-model-client.mjs',
     'desktop-entry/model-protocol.mjs', 'prompts.mjs', 'read-capabilities.mjs', 'reply-context.mjs', 'rsi-intake.mjs', 'rsi-evidence.mjs']) copyFileSync(new URL(name, import.meta.url), join(daily, name));
   cpSync(new URL('prompts/', import.meta.url), join(daily, 'prompts'), { recursive: true });
   for (const name of ['context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) copyFileSync(new URL('../' + name, import.meta.url), join(f.modules, 'jarvis', name));
@@ -450,4 +450,124 @@ test('installed real legacy jobs and subagents are visible and are stopped throu
   assert.equal(f.ctx.jobs.list(parent.id).filter(item => ['running', 'stopping'].includes(item.status)).length, 0);
   assert.equal((await f.runtime.capabilityActivity()).busy, false);
   assert.equal(f.runtime.agent, parent); assert.equal((await f.execute('pwsh', { description: 'Forbidden new shell', command: "'must not run'" })).isError, true);
+});
+
+async function credentialFixture(t) {
+  const f = await fixture(t,{legacy:true});
+  const { GlobalCredentials } = await import(pathToFileURL(join(f.modules,'jarvis/dsh/credentials.mjs')));
+  let record;
+  const provider = { readRecord:async () => record, modifyRecord:async (_,change) => record = await change(record) ?? record };
+  const credentials = f.runtime.credentials = new GlobalCredentials(f.runtime.store, () => provider);
+  const { fixedRoleInstructions } = await import(pathToFileURL(join(f.modules,'lib/process-runtime.js')));
+  const { fixedDailyInstructions } = await import(pathToFileURL(join(f.modules,'jarvis/dsh/prompts.mjs')));
+  credentials.install(f.ctx, fixedRoleInstructions(), fixedDailyInstructions());
+  return { f, credentials };
+}
+
+test('daily Jarvis protects credential history without resubmitting old input or unblocking a new secret', {skip: !available}, async t => {
+  const { f, credentials } = await credentialFixture(t);
+  await f.runtime.ready();
+  f.start();
+  const { session } = f.runtime.agent;
+  const chat = async (id, text, retry = false) => {
+    await f.runtime.chat({ id, text, retry }, () => {}, new AbortController().signal);
+    return f.runtime.store.turn(id);
+  };
+  const a = crypto.randomUUID(), b = crypto.randomUUID();
+  const prior = '之前 ' + a + ' 和 ' + b + ' 之后';
+  assert.equal((await chat('prior-text', prior)).status, 'complete');
+  const original = session.snapshotEvents().find(e => e.data?.source?.rpcId === 'prior-text-1' && e.type === 'user/message');
+  assert.ok(original);
+  assert.equal(f.modelCalls.length, 1);
+  const masks = () => session.snapshotEvents().filter(e => e.data?.source?.kind === 'jarvis-credential-history');
+  await credentials.save({revision:0, action:'create', name:'EXAMPLE_KEY', description:'测试', value:a});
+  assert.equal((await chat('next-turn', '使用 EXAMPLE_KEY 继续验证')).status, 'complete');
+  assert.equal(f.modelCalls.length, 2);
+  assert.equal(JSON.stringify(f.modelCalls[1]).includes(a), false);
+  assert.ok(JSON.stringify(f.modelCalls[1]).includes('之前 [凭据已隐藏] 和 ' + b + ' 之后'));
+  assert.equal(masks().length, 1);
+  assert.equal(masks()[0].surfaceOp.startSeq, original.seq);
+  assert.deepEqual(masks()[0].sourceEventSeqs, [original.seq]);
+  assert.equal(masks()[0].data.source.rpcId, undefined);
+  await credentials.save({revision:1, action:'update', previousName:'EXAMPLE_KEY', name:'EXAMPLE_KEY', description:'测试', value:b});
+  await credentials.save({revision:2, action:'remove', name:'EXAMPLE_KEY'});
+  assert.equal((await chat('last-turn', '继续验证')).status, 'complete');
+  assert.equal(masks().length, 2);
+  assert.equal(masks()[1].surfaceOp.startSeq, masks()[0].seq);
+  assert.ok(JSON.stringify(f.modelCalls[2]).includes('之前 [凭据已隐藏] 和 [凭据已隐藏] 之后'));
+  assert.equal(f.runtime.store.turn('prior-text').user, prior);
+  assert.equal(session.eventAt(original.seq).data.content[0].text, prior);
+  const blocked = await chat('new-secret', '新消息 ' + b);
+  assert.equal(blocked.status, 'failed');
+  assert.match(blocked.error, /凭据/);
+  assert.equal((await chat('new-secret', undefined, true)).status, 'failed');
+  assert.equal(f.modelCalls.length, 3);
+  assert.equal((await chat('good-turn', '只用变量名')).status, 'complete');
+  assert.equal(masks().length, 4);
+  assert.equal(f.modelCalls.length, 4);
+  assert.equal(await credentials.includesSecret(f.modelCalls.slice(2)), false);
+  const { Session } = await f.load('@deepseek-ai/dsh-session');
+  const restored = Session.create(session.id, session.snapshotEvents());
+  assert.equal(await credentials.protectHistory(restored, () => {}), 0);
+  assert.equal(await credentials.includesSecret(restored.deriveMessages()), false);
+});
+
+test('daily Jarvis protects credential history on retry after two previously blocked clean submissions', {skip: !available}, async t => {
+  const { f, credentials } = await credentialFixture(t);
+  await f.runtime.ready();
+  f.start();
+  const value = crypto.randomUUID();
+  const send = async input => {
+    await f.runtime.chat(input, () => {}, new AbortController().signal);
+    return f.runtime.store.turn(input.id);
+  };
+  assert.equal((await send({ id:'history-old',text:'旧记录 ' + value })).status, 'complete');
+  await credentials.save({ revision:0,action:'create', name:'APP_API_KEY',description:'测试',value });
+  const clean = {id:'history-clean', text:'请用 APP_API_KEY 继续验证'};
+  // Reproduce pre-fix history with the actual stream guard and provider.
+  // Disable only the new replay preparation while recording the two failures.
+  credentials.protectHistory = async () => 0;
+  try {
+    assert.equal((await send(clean)).status, 'failed');
+    assert.equal((await send({ id:clean.id, retry:true })).status, 'failed');
+    assert.equal(f.modelCalls.length, 1);
+  } finally { delete credentials.protectHistory; }
+  const binding = f.runtime.store.sessionBinding();
+  const retried = await send({ id:clean.id, retry:true });
+  assert.equal(retried.status, 'complete');
+  assert.equal(retried.attempt, 3);
+  assert.equal(retried.user, clean.text);
+  assert.equal(f.runtime.store.turns().length, 2);
+  assert.deepEqual(f.runtime.store.sessionBinding(), binding);
+  assert.equal(f.modelCalls.length, 2);
+  assert.equal(JSON.stringify(f.modelCalls.at(-1)).includes(value), false);
+  const events = f.runtime.agent.session.snapshotEvents();
+  const repairs = events.filter(e => e.data?.source?.kind === 'jarvis-credential-history');
+  assert.equal(repairs.length, 1);
+  assert.ok(repairs[0].seq < retried.dshStartSeq);
+  assert.equal(events.filter(e => e.type === 'user/message' && e.data.source?.rpcId === retried.requestId).length, 1);
+});
+
+test('the daily Jarvis can query shared names without receiving values, gaining a shell or bypassing stop', {skip: !available}, async t => {
+  const { f, credentials } = await credentialFixture(t);
+  const value = crypto.randomUUID();
+  await credentials.save({revision:0,action:'create',name:'CHECK_ALIAS',description:'应用测试',value});
+  for (const [i, word] of ['text','jarvis_work_query','。'].entries())
+    await credentials.save({revision:i+1, action:'create', name:'PROTOCOL_'+i,description:'普通词项',value:word});
+  await f.runtime.ready();
+  const tool = credentials.tool.name;
+  assert.equal((await f.execute(tool,{})).isError,true);
+  f.start();
+  assert.ok(f.runtime.tools().tools.some(item => item.name === tool && item.allowed));
+  const list = await f.execute(tool,{query:'测试'});
+  assert.equal(list.isError,false);
+  assert.deepEqual(list.value,{entries:[{name:'CHECK_ALIAS',description:'应用测试'}]});
+  assert.equal(JSON.stringify(list).includes(value),false);
+  assert.equal((await f.execute('bash',{command:'true'})).isError,true);
+  await f.runtime.chat({id:'credential-turn',text:'核对可用的测试凭据'},() => {},new AbortController().signal);
+  assert.equal(f.runtime.store.turn('credential-turn').status,'complete');
+  assert.equal(f.modelCalls.length,1);
+  assert.equal(JSON.stringify(f.modelCalls).includes(value),false);
+  await f.runtime.suspendInstance();
+  assert.equal((await f.execute(tool,{})).isError,true);
 });

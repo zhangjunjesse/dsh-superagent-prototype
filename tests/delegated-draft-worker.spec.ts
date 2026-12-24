@@ -10,6 +10,7 @@ import type { GithubDraftSeed } from '../src/process-runtime/github-draft-contra
 import { DelegatedGithubDraftReceiptSchema, type Capability } from '../src/process-runtime/delegation-contract.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 import { deferred } from './fixtures/async.ts'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const candidate = {
@@ -42,6 +43,7 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
     mkdirSync(workspace, { recursive: true })
     const targets: Capability[] = child && (id !== 'group' || hasManagement) ? [{ instanceId: child, organizationName: child, description: 'Carry out the original task', tools: ['read', 'write'] }] : []
     const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
       async run(request) {
         if (request.sessionKey.startsWith('delegation:')) await nodes[id].tool({ ...request,
           name: 'delegation_prepare', args: { summary: 'Deliver the authorized candidate as a draft.' } })

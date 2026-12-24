@@ -102,7 +102,7 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 
 ## 2026-12-14 跨层委派拍板快照竞态、托管授权断层与 Router 会话膨胀防线
 
-- **委派 `answer`/`append` 后的陈旧 `blocked`/`failed` 快照竞态（P0-1）**：在实单 `JW-9841bb809fd5` 中，用户回复委派待答问题后 `ticket.attention.answeredBy` 已置位，但子指派在子 Worker 产出下一份报告前仍保留答复前的 `report.state: 'blocked'`。原 `ticketStage()` 未检查 `!ticket.attention.answeredBy`，且 `InboundDelegations.snapshot()` 未结合 `waitsForPerson(ticket)` 与未投递控制输入过滤陈旧报告，导致向外暴露无 `question` 的 `status: 'blocked'`，触发假 `failure` 通知、父级 `result_review` 风暴及 `confirmStopped()` 误停活跃子 Worker。现由 [stage.ts](../../src/core/stage.ts)、[delegation-ingress.ts](../../src/process-runtime/delegation-ingress.ts) 与 [delegation-executor.ts](../../src/process-runtime/delegation-executor.ts) 协同修复；经独立评审反例验证，`DelegationExecutor.apply()` 仅在子端已建单（`!!snapshot.ticketId`）且存在未结算控制命令（`!command.settled`）时跳过陈旧非终态快照，保留准入前拒单与命令冲突（`conflict`/`denied`）后的阻塞同步。回归由 [stage.spec.ts](../../tests/stage.spec.ts)、[process-delegation-races.spec.ts](../../tests/process-delegation-races.spec.ts) 与 [followup-after-admission.spec.ts](../../tests/followup-after-admission.spec.ts) 守卫。
+- **委派 `answer`/`append` 后的陈旧 `blocked`/`failed` 快照竞态（P0-1）**：在实单 `JW-abc000000007` 中，用户回复委派待答问题后 `ticket.attention.answeredBy` 已置位，但子指派在子 Worker 产出下一份报告前仍保留答复前的 `report.state: 'blocked'`。原 `ticketStage()` 未检查 `!ticket.attention.answeredBy`，且 `InboundDelegations.snapshot()` 未结合 `waitsForPerson(ticket)` 与未投递控制输入过滤陈旧报告，导致向外暴露无 `question` 的 `status: 'blocked'`，触发假 `failure` 通知、父级 `result_review` 风暴及 `confirmStopped()` 误停活跃子 Worker。现由 [stage.ts](../../src/core/stage.ts)、[delegation-ingress.ts](../../src/process-runtime/delegation-ingress.ts) 与 [delegation-executor.ts](../../src/process-runtime/delegation-executor.ts) 协同修复；经独立评审反例验证，`DelegationExecutor.apply()` 仅在子端已建单（`!!snapshot.ticketId`）且存在未结算控制命令（`!command.settled`）时跳过陈旧非终态快照，保留准入前拒单与命令冲突（`conflict`/`denied`）后的阻塞同步。回归由 [stage.spec.ts](../../tests/stage.spec.ts)、[process-delegation-races.spec.ts](../../tests/process-delegation-races.spec.ts) 与 [followup-after-admission.spec.ts](../../tests/followup-after-admission.spec.ts) 守卫。
 - **上下文标签授权与「托管少打扰」跨层丢失及防伪造/防误唤醒（P0-2）**：原上下文标签仅注入前台 `promptContent`，`matter.involvement = 'auto'` 仅存于前台 SQLite，未透传至后台 `Gateway -> Trigger -> Router -> Delegation -> 子部门 Worker`，导致托管模式下子部门仍就常规可查证细节发起 `human_action`；且 `OrganizationGateway.query({ operation: 'search' })` 返回全量制品与历史造成前台上下文膨胀。现通过宿主认证的 `origin.userContext`（严禁模型参数注入、跳过全部 `[RSI-` 轮次、保持 `source.text === source.origin.originalMessage` 原字节不变、否定句防误授 `auto`、`saveMatter` 仅向活跃未完结 `workRefs` 同步追加托管策略、超 4000 字 `user_authorization` 置顶关键策略并暴露 `trigger/<id>/authorization` 分页读取）打通全链路，并压缩 `search` 摘要投影。回归由 [delegation-user-input.spec.ts](../../tests/delegation-user-input.spec.ts)、[projects-matters-runtime.test.mjs](../../jarvis/dsh/projects-matters-runtime.test.mjs) 与 [organization-gateway.test.mjs](../../jarvis/dsh/organization-gateway.test.mjs) 守卫。
 - **无外部通道委派单无效唤醒与 Router/Jarvis 压缩阈值缺失（P0-3）**：无外部 `channels` 的 `via === 'delegation'` 子工单在提问或结单时唤醒本层 Router 只会触发 `No reply channel` 异常；且 `dsh-superagent-router-preset` 在 1M 窗口模型上沿用 0.8 默认压缩比导致单次路由膨胀至 41 万 token。现于 [notices.ts](../../src/app/notices.ts) 抑制无通道委派单的 `asked`/`ended` 冗余 `reportRelay`，并在 [cordis.patch.yml](../../cordis.patch.yml) 与 [setup-local.mjs](../../jarvis/dsh/setup-local.mjs) 为 Router/Jarvis 预设接入官方 `@deepseek-ai/dsh-compaction-basic` 与 `@deepseek-ai/dsh-compaction-tool-result-pruner` 阈值策略，由 [bundle-patch.spec.ts](../../tests/bundle-patch.spec.ts) 与 [profile.test.mjs](../../jarvis/dsh/profile.test.mjs) 守卫。
 
@@ -113,3 +113,454 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 - **多条 Toast 堆叠遮挡与 `.shell` 横向裁剪顶栏**：`project-hub.js` 原 `showToast` 持续追加节点在右下角堆叠遮盖 L3 抽屉与顶栏；且 `.shell` / `.workspace` 仅设 `overflow: hidden` 时，右侧「项目与事项」侧栏 `slide-in` 动画会推动 `.shell.scrollLeft` 偏移裁剪顶栏左侧品牌区。现已将 `project-hub` Toast 改为顶栏下方居中单条替换式，并在 [ui.css](../../jarvis/public/ui.css) 为 `.shell` / `.workspace` 增加 `overflow: clip`。由无头 Chrome CDP 脚本 `verify.mjs`（`shellScrollLeft === 0`、`toastCount <= 1`、`1440×900` & `1024×768` 截图目视检查）守卫。
 - **跨 4 页顶部导航跳动与字重增宽偏移**：原 [index.html](../../jarvis/public/index.html) 中 `工作台`/`组织架构` 将 `<nav class="app-nav">` 包在 `.workspace-page-actions` 中而 `项目管理`/`运行日志` 置于 `justify-content: space-between` 中间槽，叠加 `.app-nav-item[aria-current="page"]` 从 `font-weight: 500` 变为 `600` 拉宽激活页签，导致跨 4 页切换时导航位置与宽度连续跳动。现统一 DOM 为顶栏居中直属子元素，并将 [ui.css](../../jarvis/public/ui.css)、[project-hub.css](../../jarvis/public/project-hub.css)、[composition.css](../../jarvis/public/composition.css)、[operation-logs.css](../../jarvis/public/operation-logs.css) 桌面端统一为三列对称 Grid（`minmax(0, 1fr) auto minmax(0, 1fr)`），选中态维持 `font-weight: 500` 并以 `text-shadow: 0 0 0.01px currentColor` 保持视觉粗细不变。由隔离与活体 `4318` 无头 Chrome CDP（跨 `#`/`#projects`/`#settings/organization`/`#logs` 四页 `.app-nav` 矩形增量全 `0`）守卫。
 - **项目/事项误删不可逆与集团贾维斯后台轮次误用/缺工具防线**：原 `delete_project` / `delete_matter` 为硬删除；且若通过 Prompt 间接写项目或向 `background` 轮次开放 `jarvis_projects_write` 易在后台调度误改台账。现由 [projects-matters.mjs](../../jarvis/projects-matters.mjs) 维护可还原 `state.trash`（还原冲突自动重命名、不窃取已改派事项）并定义仅对当前 `root` 前台 `user` 轮可见且受 [runtime.mjs](../../jarvis/dsh/runtime.mjs) `gateway.origin(agent)` / `tools.guard` / 开关门禁保护的 `jarvis_projects_read` & `jarvis_projects_write`；由 [projects-matters.test.mjs](../../jarvis/projects-matters.test.mjs)、[projects-matters-runtime.test.mjs](../../jarvis/dsh/projects-matters-runtime.test.mjs)、[tool-catalog.test.mjs](../../jarvis/dsh/tool-catalog.test.mjs)、[gateway.test.mjs](../../jarvis/dsh/gateway.test.mjs) 与 [project-hub-ui.test.mjs](../../jarvis/project-hub-ui.test.mjs) 守卫。
+
+## 2026-12-18 终态工单续办死锁、重复失败风暴、停机断单、并行部分失败风暴与深层分页超时防线
+
+- **已终止 `selectedWorkRef` 阻断重新交办与前序成果断链**：原 `Service.submit` 在消息携带已终止 `selectedWorkRef`（如 `JW-abc000000009`）时一律拒绝 `operation: "new"` 报错「当前消息已关联一个任务；如要新建任务，请先取消任务关联」，且重开新单会丢失旧单已归集的核验制品。现由 [service.ts](../../src/jarvis-gateway/service.ts)、[organization-gateway.mjs](../../jarvis/dsh/organization-gateway.mjs)（`predecessors` 表 + `inheritedArtifactsFor`）、[original-runtime.ts](../../src/process-runtime/original-runtime.ts) 与 [runtime.ts（process-runtime）](../../src/process-runtime/runtime.ts) 在旧单终态时放行 `operation: "new"`，自动建立同会话 `≤8` 跳已校验 `predecessorWorkRef` 制品继承链并拷入子工单 `.handoff/`；前端 [chat.js](../../jarvis/public/chat.js) 与 [projects-matters.js](../../jarvis/public/projects-matters.js) 同步基于 `isWorkTerminal` / `liveWorkRef` 自动解绑终态引用。由 [autonomous-execution-closure.spec.ts](../../tests/autonomous-execution-closure.spec.ts)、[autonomous-delegation-closure.test.mjs](../../jarvis/autonomous-delegation-closure.test.mjs) 与活体实单 `JW-abc000000002`（直接复用 `selectedWorkRef: "JW-abc000000009"` 继承 `8` 份制品）守卫。
+- **单次委派阻塞/停止触发多轮重复失败通知风暴**：原 `Assignments.report` 重复落地相同报告、`DelegationExecutor` 每拍对 `!command.settled` 与 `command.rejected` 重复调用 `Assignments.fail` 触发 `ResultReview`、且 `GatewayLedger` 未过滤同 `workRef` 连续一致的非终态 `failure`/`progress` 反馈，导致 `JW-abc000000009` 连续刷出 8+ 条重复失败通知。现由 [assignments.ts](../../src/core/assignments.ts)、[delegation-executor.ts](../../src/process-runtime/delegation-executor.ts)、[ledger.ts](../../src/jarvis-gateway/ledger.ts) 与 [organization-gateway.mjs](../../jarvis/dsh/organization-gateway.mjs)（`hasProjectedEvent`）建立四层幂等去重防线；历史 `JW-abc000000002` 对话仅见两条网关轮次，不能据此证明所有重试反馈均可达。
+- **宿主重启与子部门未启动导致在途委派被杀或拒单**：原 `macos-control.mjs` 仅给 `5s` 停机宽限、`DshExecutor` 启动恢复将 `resumed` 置 `false` 终止旧指派、`DelegationPreparation`/`InboundDelegations` 在 `close()` 时直接将准备中和执行中工单写成 `failed`/`stopped`，且子部门默认 `stopped` 需人工逐个点启动。现将停机宽限扩至 `30s`，接入 `pauseForShutdown()` 与 `close({ suspendInFlight: true })`（`suspendedNonce` 防 `requests` 主键冲突，同时保留运行期 `90s`/`5m` 超时保护），在 [control.mjs](../../jarvis/process-runtime/control.mjs) 开启 `autoWakeChildren: true` 按需冷唤醒 + 15 分钟空闲自动休眠 + 自底向上 `restoreRuntime()` + 手动停止 `explicitlyStopped` 离线 SQLite 排空。由 [autonomous-execution-closure.spec.ts](../../tests/autonomous-execution-closure.spec.ts) 与 [autonomous-delegation-closure.test.mjs](../../jarvis/autonomous-delegation-closure.test.mjs) 守卫。
+- **并行多部门委派部分失败 `ResultReview` 重排风暴与长上下文 `90s` 分页超时**：独立审查检出并行兄弟委派（`target_instance_ids`）在 1 成 1 败且全部 settled 时，若每拍无幂等守卫重调 `stageResultReview` 会引发 Router 评审风暴；已在 [engine.ts](../../src/core/engine.ts) 增加基于 `reviewKey`（排序后 `assignmentIds + outcome + summary`）的 O(1) 幂等守卫并由 `10.5s` 多拍回归验证。另管理部第 5 次执行含 76,789 字符上下文，曾发生准备超时，未独立证明分页为唯一根因，已在 [delegation-contract.ts](../../src/process-runtime/delegation-contract.ts) / [runtime.ts（process-runtime）](../../src/process-runtime/runtime.ts) 增加 `DELEGATION_CONTEXT_MAX_PAGE_CHARS = 32000`（默认仍为 `8000`），并在 [projects-matters.mjs](../../jarvis/projects-matters.mjs) 明确 L2 后台先查 `canSubmit` 以免在活跃工单自愈期间误调 `operation: "new"`；回归由 [process-delegation.spec.ts](../../tests/process-delegation.spec.ts) 与 [projects-matters.test.mjs](../../jarvis/projects-matters.test.mjs) 守卫。
+
+## 2026-12-18 独立复审后的增量修复（基线 deba74b）
+
+本轮按用户要求，逐项修复已复现的 B01–B11、I01–I15，并核实实单证据。验收要求为原有类型、构建、指定 Vitest 和 Node 套件、包健康检查与新增反例全部通过。保留原有历史、权限、超时、制品版本、委派、通知、台账和恢复能力。受控时钟、受控原生会话和故障注入只作测试，不能替代生产验收。交付终点为当前分支单次本地提交，不部署、不推送。未验证生产生效及完整回退。
+
+影响分析：历史命令通过 Gateway Source 转为 Core Trigger，人工标记决定机器授权与回答门禁。只改提示词或界面无法阻止错用权限，因此在 Source 与 Core 校验已持久化的托管命令，保留普通用户及部门授权路径。原报告只保存摘要，摘要改写会丢失部门决定，需从报告提交事务保留结构化证据并经真实委派绑定上报。制品可见性必须关联已提交的报告。其他修复限于原进程管理、委派、网关与事项交互路径。旧配置及绑定继续可读。独立工作树以同一基线按模块修改，主工作树整合并复核。
+
+| 复现条件与根因 | 修复后的约束 | 回归入口 |
+|---|---|---|
+| 生成的事项指令或错误标签改变了托管授权，后台命令沿用人类身份 | 在真实用户操作中绑定事项、范围、里程碑与项目护栏。机器命令按登记内容、身份、原单和当前策略复核，不能产生 GitHub 草稿授权。已完成本地单仅允许经核实的追加恢复 | `tests/gateway.spec.ts`、`tests/policy.spec.ts`、`tests/autonomous-execution-closure.spec.ts`、`jarvis/dsh/projects-matters-runtime.test.mjs` |
+| 旧失败通知、混合批次、暂停或手动终止后的通知触发续单 | 核实唯一事项、当前工单、当前问题和全部关联单状态。验收、决策、暂停和人工停止保持有效。请求原文与摘要均排除 RSI 标记 | `jarvis/autonomous-delegation-closure.test.mjs`、`jarvis/projects-matters.test.mjs` |
+| 普通聊天清零额度，预占和回执落库之间可能并发或中断 | 每事项只允许一条待确认请求，每授权序号最多登记一次。第 5 次拒绝。回执不确定时按原命令确认，缺失时原子拒收迟到提交。抢占后仍记原事项和已用次数 | `tests/gateway.spec.ts`、`jarvis/autonomous-delegation-closure.test.mjs` |
+| 累计缓存再被当成直接制品，跨过第九代 | 保存快照中继承项的边界，逐层取直接制品，验证所有者和会话。兼容旧缓存、重开及环路 | `jarvis/dsh/organization-gateway.test.mjs` |
+| 同文重试被吞，已投影旧回报压住新失败，追加回执从 pending 转 applied 后复审失效 | 以回报与回执身份区分轮次，复审核对当前交付上下文，保留旧格式相邻去重。已合并或关闭与可追加的完成单分别判断 | `tests/process-delegation-races.spec.ts`、`jarvis/dsh/organization-gateway.test.mjs` |
+| 终态打回仍带其他任务或旧问题，乱序 GET、PUT 造成版本倒退 | 更换目标时同时清理显式及隐式回复上下文。按版本和请求顺序接纳投影，保留 CAS 冲突处理 | `jarvis/gateway-ui.test.mjs`、`jarvis/projects-matters.test.mjs` |
+| 保存摘要即误当成功、停机导致重试预算重置、恢复后取消找错请求 | 按原会话、请求、轮次、工具调用及宿主结论对账。挂起仅扣除有依据的停机时长。未知回执不重放，沿用原准备总截止、90 秒单次和尝试数上限，取消包含恢复序号 | `tests/delegation-suspension.spec.ts`、`tests/delegation-preparation.spec.ts` |
+| 已路由未建单被遗漏，中间进程崩溃后的查询误排空孙任务 | 从原始提交与消费回执判断待恢复工作。父查询只能唤醒本绑定，恢复顺序和清理意图区分挂起与主动排空 | `jarvis/process-runtime/delegation-recovery.test.mjs` |
+| 等待模型校验期间上级停止、重启与手动停止竞争、状态快照损坏 | 等待后核对进程代次、停止序号、权限和组织变更状态。单独落盘停止意图，旧清理不得确认新请求。无接单的离线停止保留拒绝再次准入的记录 | 同上及 `jarvis/process-runtime/manager-delegation-lifecycle.test.mjs` |
+| 空闲检查遇维护、新输入或超大历史会误停或不眠 | 在业务进程内检查活动和冻结准入，重新核对计时器、维护和进程身份，失败释放冻结。15 分钟阈值不变 | `jarvis/process-runtime/delegation-recovery.test.mjs` |
+| 用户答复被写到其他事项，生成内容覆盖决策元数据，部门报告被摘要改写或重复入账 | L3 对应答复前的真实提问或用户面板操作。L1 在报告事务内保存来源和内容，跨级核实当前及历史归属，按稳定 ID 合并，截取 50 条后重读不增版本 | `jarvis/projects-matters.test.mjs`、`tests/worker-reports-transaction.spec.ts` |
+| 多个提问争用同一槽位，掉线或进程替换后答复找不到子问题 | 固定已展示的父子问题映射，逐一处理兄弟问题，回写当前被轮询的持久行。并行任务视图保留待人状态 | `tests/parallel-delegation-state.spec.ts`、`jarvis/dsh/parallel-task-visibility.test.mjs` |
+| 子任务准入失败无工单，或分支只保留首条授权链 | 区分确定拒绝与缺失证据，按实际回执收尾，保留未投递输入。逐分支验证委派树，历史制品或决策路径不能授权当前等待、草稿或检查 | `tests/parallel-delegation-state.spec.ts`、`tests/parallel-lineage.spec.ts` |
+| 多部门大上下文使下线查询、停止和反馈页越过 2 MiB，制品时限误加到命令工具 | 仅指定私有方法分片并核验摘要，上传、执行、下载共享原截止。超时清理迟到结果。含制品的报告调用执行 180 秒上限，前台命令恢复原 30 秒上限 | `jarvis/process-runtime/native-transport.test.mjs`、`jarvis/process-runtime/worker-execution.test.mjs` |
+| 拒收的报告仍发布草稿，同名文件可遮盖登记版本 | SQLite 报告事务内写发布意图，提交后生成索引，中断时恢复。无版本链接按已提交制品包解析并核验不可变字节 | `tests/worker-reports-transaction.spec.ts`、`jarvis/process-runtime/draft-publication.test.mjs` |
+
+独立复核追加了重启被停止抢占、回执对账时二次停机、同文阻塞的新一轮复审、超时迟到分片、跨事项标签误传授权、验收门禁被投影覆盖及 L1 满额重读等反例。已纳入上述测试。授权、效果与实单证据边界见[需求账本](product-requirements.md)、[能力矩阵](capability-matrix.md)及[已知限制](known-limitations.md)。
+
+**复验记录**　2026-12-18，macOS、Node v22.23.5、pnpm 11.7.0，工作树基线 `deba74b`。仅在本机隔离实例和临时库中验证。沿用上轮只读核查结论，本轮未操作在线服务、日常库或远端。证据目录为本机 `.artifacts/review-closure/`，按执行批次保存输出及退出状态。
+
+- 用户指定命令按原并发和断言执行。批次 `g2` 的 `pnpm typecheck`、`pnpm build`、6 组 Vitest（84/84）、8 组 Node（100/100）及 `node scripts/rsi-package-health.mjs "$(pwd)"` 均退出 0。包检查覆盖 25 个资源，摘要 `58b726046fb3d16a756dd95e2de06be01a3432f1baed9abfdf1d6613f3b95b27`。Node 使用 `TMPDIR=/private/tmp` 及工作树内用户指定的已安装 DSH 包。
+- 最后补充网关单测后再次执行类型检查通过。补充的 7 组 Vitest（`parallel-delegation-state`、`parallel-lineage`、`worker-reports-transaction`、`process-delegation-races`、`delegation-suspension`、`gateway`、`policy`）416/416 通过。25 个变更的 JS/MJS 文件逐一通过 `node --check`。
+- 保留中间失败。原代码的大帧反例报 `IPC message exceeds limit`。开发中遇到原生依赖加载阻塞、构建尚未产出或导出未同步时启动测试失败，以及高负载下冷唤醒和生命周期用例超时。新增测试初版的模拟回执、路由调用与时钟来源有误，改用正确的停止回执、真实 attach 入口和同一时钟后复跑。首次整合 `g1` 中架构文档漏列 1 个模块与 4 个测试，补入 [007](../007-architecture.md) 后复跑。均保留原超时和断言。未运行完整 `pnpm check`、外部模型、生产发布或回退演练。
+- 补充 Node 套件 `parallel-task-visibility`、`native-transport`、`draft-publication`、`delegation-recovery`、`manager-delegation-lifecycle`、`worker-execution` 使用 `--test-concurrency=2`，27/27 通过，未跳过。最终补测日志前缀为 `final-`。
+- **主会话交叉复核与 4318 空闲重启上线（基线 `44bfb6f`）**：逐行交叉审查 `44bfb6f` 并独立复跑 13 组 Vitest（`500/500`）与 13 组 Node 多进程/原生宿主/UI 套件，检出并闭环 3 项增量遗漏：（1）独立端 [server.mjs](../../jarvis/server.mjs) `prepareTurn` 补齐 `selectedWorkRef`/`selectedQuestionId`/`cancelReplyContext` 持久化，修复 `chat.js` `matchesSubmission` 流回执比对失败引发的 [project-hub-ui.test.mjs](../../jarvis/project-hub-ui.test.mjs) 批量下发回滚；（2）隔离夹具 [native-host-fixture.mjs](../../jarvis/process-runtime/native-host-fixture.mjs) 补入新模块 `delegation-activity.mjs`（`multilevel-native.test.mjs` 通过）；（3）[projects-matters.mjs](../../jarvis/projects-matters.mjs) 视图暴露 `autonomyGranted` 且 [projects-matters.js](../../jarvis/public/projects-matters.js) 为无核实授权的存量/护栏变更事项提供「确认托管」一键激活并在已授权事项修改阶段/范围时保持授权续签。修复后 13 组 Node 套件 `122/122` 全过、`rsi-package-health.mjs`（25 资源，摘要 `7a9f229a...`）通过；确认 `127.0.0.1:4318` 空闲后重启生效（宿主 `pid: 94270`、`root` `pid: 94632` `ready`），无头 Chrome CDP 只读巡检 `0` 控制台/异常/CSP 错误，事项 `m-abc000000010`（`64` 文件、`待验收`）保持完好。
+
+## 2026-12-18　DSH 工作区隔离、压缩水位与跨层委派准入（基线 `94cfc48`）
+
+用户要求保留完整 Prompts、业务仓指令、技能、上下文分页、工作历史、授权与挂起恢复，消除误载、连续压缩和冷启动显示盲区。现场事项 `example-calendar`、工单 `JW-abc000000008`。目标及本机记录位于 `.artifacts/context-1218/`。生产库只通过文件快照读取。接手时控制器已报 stopped，最后一笔日志 ID 为 23786。不得将后续启动视作本次完整停机演练。
+
+### 触发条件与长期防线
+
+- Router 使用状态目录，默认向上查找 `.git` 会读到宿主。现场历史 22 次 Router 指令事件均含宿主特征，最长 65,536 字节。9 次 Worker 指令事件未检出该特征，无仓目录的逃逸通过真实 DSH 隔离复现。Router 预设移除指令插件。Jarvis 和组织工作区创建、重配及 Worker 步前维护 `.jarvis-workspace-root`，最近的业务仓仍优先。独立任务目录在自身封顶。拒绝标记链接，排除越界指令、失配的旧基线及旧收件箱动态更新，同时保留有效消息和撤销校验。生成本地 profile 时沿用所装 DSH 的 standard 子 Agent 完整配置，增加同一边界。仅使用裸 bundle 的独立安装需同步 standard，升级宿主后需重新核对该预设。见 `jarvis/dsh/profile.test.mjs`、`jarvis/process-runtime/native-host.test.mjs`。
+- UTC 14:40 至停机前，Router 29 步、28 次开始压缩、27 次结束，其中 16 次生成摘要，11 次未缩小，1 次开始后未见结束。TTJF-研发部 e313a 首步前连续两轮耗时 42.567 与 36.651 秒，首步距轮次开始 79.511 秒。旧 1M Router 门槛 62,914，500K 的模型覆盖项指向旧名。三角色共用 bundle 的压缩与裁剪参数，现场 profile 逐角色核对，保留自动压缩、摘要和尾部保留机制。见下表及 `tests/bundle-patch.spec.ts`。
+- DSH 前台本轮系统提示和持久用户输入重复拼入标签正文。保留系统侧冻结全文、持久快照和用户侧索引，独立端仍携带正文。12,000 字样本的用户侧附加块从 12,056 降到 78 字。项目与活跃事项已有数量限制，通知有批数和单条长度限制。技能目录历史更新 14 次，未证实每步重发，保留其按需更新。Jarvis 压力裁剪阈值覆盖 32,000 字分页的六倍 JSON 转义及来源元数据，保持授权、版本摘要、读取上限及超限裁剪。见 `jarvis/dsh/context-tags-runtime.test.mjs` 和现场 DSH 插件测试。
+- 有效出站绑定尚无 childTicketId 时，按双方身份、当前指派、生命周期和收件状态投影目标部门与等待唤醒、准备、重试、挂起、待确认等阶段。保留真实人工阻塞和并行分支。事项审计读取同一投影，父时间戳未变时前端也能刷新。见 `jarvis/dsh/task-visibility.test.mjs`、`parallel-task-visibility.test.mjs` 和新增 `jarvis/task-visibility.test.mjs`。旧基线没有最后这个用户指定的测试路径。
+- 活跃委派和重试仍逐次检查，空闲且同连接与其他连接都无写入时跳过历史反序列化，事务内禁用跳过。原生投递按会话和状态索引，准入计数用排除 NULL 的一次集合查询。受控 400 条历史数据的 12 次空闲扫描从 4,800 次读取降为 0，平均每次 42.02 → 0.046 ms。200 条入站与 200 张工单的查询中位数 146.53 → 3.40 ms。见 `tests/process-delegation-races.spec.ts`、`native-transport.test.mjs`、`global-review/delegation-tick-*.log`、`visibility-poll.log`。这些是隔离测量，不能外推现场总耗时。
+- 准备期维持 90 秒调用、10 秒排空和 5 分钟总窗。三次满额含退避共 303 秒，现有 retryFits 拒绝超窗。后续评估使用独立的 eval.timeoutSeconds。60 秒部门等待决策、180 秒带制品回报与默认 300 秒 session.run 分属不同操作，前台根对话单独使用 3,630 秒预算。原执行器的 10 分钟工作区准备和 delegation_prepare 分属不同流程。此前 restart 等待 30 秒后可能强杀，现到期拒绝重启并保留 owner，监听先关闭时启动入口也复查进程。显式停止仍需校验身份。见 `jarvis/dsh/macos-control.test.mjs`、`tests/delegation-preparation.spec.ts` 和挂起专项。
+- 全文核对 tests 及 scripts 的依赖后，11 月历史发布原文迁至 [归档](historical-deliveries-2026-11.md)，根指令 104,869 → 63,978 字节。按原位置拼回的 449 行 SHA-256 为 `2523979c245a2034e8f04f72b1bea8f6266322274bbd681ba9352d4a6a9c7028`。归档内 8 处旧相对链接保留原文，档首提供从新目录可用的入口。
+
+### 压缩预算
+
+取所见系统提示、工具 Schema、技能目录的分项最大值。按 DSH 估算口径相加分别为 5,005、18,724、22,185 Token。再用 UTF-8 字节峰值之和向上留量作为测试预算，Worker 另计 65,536 字节指令。预算用于保守验算，实际分词随模型而变。窗口 W 分别为 1,048,576 与 500,000，现场请求输出上限 65,536。按 resolveCompactSpec 取 floor(min(W × ratio, W − 输出上限 − headroom))，减去显式保留量或 floor((W − 输出上限) × retainRatio)，再减静态预算。每条配置至少留 80,000 Token。
+
+| 角色 | 静态预算 | Gemini 4 neon / carbon / hydrogen 水位与净余量 | GPT 6.3 Astra 水位与净余量 |
+| --- | ---: | ---: | ---: |
+| Jarvis | 32,768 | 209,715 / 152,371 | 150,000 / 92,656 |
+| Router | 81,920 | 209,715 / 111,411 | 190,000 / 91,696 |
+| Worker | 188,416 | 838,860 / 493,158 | 368,928 / 110,998 |
+
+模型、请求上限、提示或目录规模改变时需重采样。历史会话不做删改。正常累积至阈值仍会压缩。此处不承诺任意超长配置、超大单步或外部模型延迟下永不压缩。
+
+### 验证与边界
+
+- macOS、Node 22.23.5、pnpm 11.7.0，隔离检出使用本机已安装的 DSH，`TMPDIR=/private/tmp`。用户指定 `pnpm typecheck`、`pnpm build`、Vitest 12 组（`--maxWorkers=2`，461/461）、Node 9 组（`--test-concurrency=2`，95/95）和 `node scripts/rsi-package-health.mjs "$(pwd)"`（25 项）通过，日志前缀 `final-`。提交前在修正缺失工作区的失败状态后复验同一组命令，5 个退出码均为 0，461/461 与 95/95，包摘要 `57ab991594debb21773c2da8a45a984e241c31f1978e15185c88dc0803eef038`。详见 `release-` 日志和退出码。隔离 profile 用现场 DSH 的 `--dump-config` 核实 standard 和 Worker 均加载双标记，Router 不含指令插件。配置同步前后逐项比较，保留模型凭据、连接、工具和权限。
+- 保留中间失败。新增测试的类型错误、销毁顺序、旧动态指令和 standard 边界反例已修正复验。原启动失败用例用 rmdir 模拟空目录消失，新增标记导致 ENOTEMPTY。改用不存在的可执行文件触发真实 spawn ENOENT，原失败断言保留，另测删除标记及目录后不重建且状态 failed。补测与构建重叠曾发生 10 个找不到 lib 的失败，构建后按原并发重跑。
+- 补充 `process-delegation-races` 和 `model-surface` 44/44。以下失败均在未改动的 94cfc48 复现，保留测试与原断言。9 组 Node 扩展 175/176，`manager.test.mjs` 的能力影响用例要求从未启动的子级首次共享工具变化同时计入父级，当前初始目录例外只计入子级。另一次 Vitest 142/143，`delegation-stop-fence.spec.ts:105` 的准入前停止期望一次 cancel，实得零次。另测 `instance-lifecycle-api.test.mjs` 5/10，5 项 RSI 取证夹具得到 inconclusive。详见 `supplemental.log`、`base-manager.log`、`global-review/{final-vitest,stop-fence-baseline2}.log` 和 `visibility-baseline.log`。
+- 未执行全仓 pnpm check 或生产回退演练。原版本、profile、构建产物及状态快照在本机 `.artifacts/backups/context-94cfc48-20261218/`。上线仅通过 macOS 控制器，提交后根据新增 operation-logs、原工单及父子绑定单独核验。观察记录由 `observe-interval.txt`、`events*.txt`、`post*.txt` 保存。没有新步骤时不得认定提速，短时观察不能代替工单交付、跨代提升或长期稳定性验收。
+
+### 2026-12-18　现场观察追加的已读评估恢复（基线 `779a0d0`）
+
+- 首次经控制器启动 4318 后，13 个有效组织及 home 工作区均有正常边界文件。TTJF-研发部、研发管理部、集团中枢按深度依次就绪，原父单恢复等待，需求分析部原成果仍为完成。自 UTC 15:35:52 观察 78 秒，没有新增 Router 步骤，不能从零次压缩得出提速结论。隔离与现场构建仅 `organization.js` 的 9 行依赖路径注释不同，现场包检查通过。
+- 原生会话第 28 轮的 seq 1001 确认消费了该评估的候选，调用读取工具后在压缩中断开，持久化的 turn/end 原因为 interrupted。旧逻辑保留了 delivered 和停机时剩余预算，已确认的原投递不能重发，收件箱又没有新任务。恢复后截止时刻平移至 UTC 15:44:08.214，从部门 ready 计算还需等待约 490 秒才能触发超时处理。证据见 `interrupted.txt`、`events78.txt`、`post78.txt` 与 `post300.txt`。
+- 原生宿主在有序恢复事件中同时证明收件箱是否为空。仅原 Router 空闲、最后中断轮确实消费同一候选或其上一次续办提示时，Core 在恢复预算的事务中排入原 assessment 队列。按原评估、会话和中断轮次发送一次短提示，交回既有 Router 决策。执行前核对当前线程、投递、处置、时限和门禁，原生接纳时再核对。保留原工单、授权、原卡、剩余时间、超时重试次数和已完成的决策，不替模型作答。缺失证据或收件箱已有工作时维持原恢复与超时处理。
+- `tests/process-delegation.spec.ts` 在真实 Core、SQLite、受控原生会话和模拟时钟下验证中断前已消耗 15 秒、停机 1 小时、重复恢复事件及三个调度周期，空收件箱仅一次续办，非空零次，预算与评估身份不变。`jarvis/process-runtime/native-host.test.mjs` 验证真实宿主上空与非空收件箱。初版在调度器恢复时钟前安排效果，假时钟下重试没有执行，改为随恢复事务排队。隔离验证日志见 `.artifacts/context-1218/wake-*` 和 `resume/`，部署成效按提交后的新日志单独判定。
+- 独立复核补充一条反例。策略变更重评会保留先前 unavailable 的 decisionId。恢复要求同线程、同 Trigger、仍由新评估持有、没有最终消费回执。仅当旧决策确系另一轮对该触发的 unavailable 时容许该历史记录。经真实设置接口改变策略、原库重载的第 3 个受控用例已覆盖。另在隔离的编译副本导出原 Sessions，读取现场会话的副本，分别代入空或非空收件箱、忙碌、已有更新轮次和缺少原消息，5 项判断通过。Node 22 直接加载含 await using 的 TypeScript 失败，验证使用相同源码的构建输出。
+- 现场在首版运行期间按原超时规则重试一次。原委派保持不变，原会话 28 → 29 轮，UTC 15:44:10.330 开始，首步 0.129 秒，首次 orchestrator_read 1.345 秒（先前 95.128 秒），15:44:26.210 创建唯一子单，Worker 于 15:44:32.886 启动。29 轮总计 5 步、25.998 秒，无新增宿主指令或压缩。最后两步记录 89,155、90,543 输入 Token，高于旧水位。前三步命中缓存，首次读取不能作为纯模型推理提速。此进展来自首版实际超时重试，未将恢复等待计入首步指标，也不能归因于随后修补的即时续办。见 `events130.txt` 与 `post130.txt`。
+- 最终 `resume-final-` 同一组门禁全部退出 0。类型、构建、12 组 Vitest 464/464、9 组 Node 95/95、包检查 25 项通过。追加 `wake-native` 64/64。上轮发现的基线已知失败仍保留，不将专项通过外推为全仓通过。未人为中断第二张真实评估来制造验收样本。
+
+## 2026-12-19 委派效率与 Token 治理（修订稿 2.0，待复审）
+
+日历任务出现 28 次读图失败、9 次委派中重复序列化评审及重读、独测缺件、模型异常后重复补证、交接逐块开关管理进程。拟用[故障矩阵 T01–T18](../delegation-efficiency/verification.md)验证原文可还原、按执行者预检、真实文件工具、阶段证据、授权与重放边界。当前均为待实现的检查设计，未接入自动门禁，问题保持开放。已有工作区、压缩预算和中断评估门禁继续有效。
+
+[第 2 版验收矩阵](../delegation-efficiency/verification.md)保留 T01–T18 原条件并增加预留与激活先后、冷开与整批预算、撤权与外部发送、后台护栏、过早待验收、会话重建等反例。原审函数复现与设计复核不代表候选通过。下步在隔离实现上逐项先红后绿。
+
+## 2026-12-19　多级委派候选的防复发记录
+
+- 读图声明层级和实例绑定错误使合法请求连续失败。`worker-execution.test.mjs` 回放两种参数层级，校验实际图片、路径歧义和权限变更。`handoff-process.test.mjs` 的两组冷交接按数据块与每件末尾校验分别断言，保留旧协议、哈希和越权反例。
+- `task-files-recovery.spec.ts` 增加第二生产方撤权、第二链接失败、保留原文件、最后链接撤权和全组成功。修前能看到部分正式路径。`3995a93` 将提交点放在所有租约确认与最后一次同步核权之后，出现进程内异常时按文件身份撤销新链接。崩溃中间态和私有阶段件仍开放。
+- `parallel-delegation-state.spec.ts` 等保留未投递输入、并行清理、退避和重试反例。`gateway.test.mjs` 覆盖同轮新投递与原授权快照。结构化历史须重建原文，同页已有内容才可引用。`operation-logs.test.mjs` 区分全局请求和单工单独占用量。
+- `delegation-recovery.test.mjs` 曾在队列短时为空时关闭测试宿主，父单复审与停机冻结相撞。`6a64a61` 增加对应父工单的复审到达断言，保留错误检查及 45 秒限时。此项不证明复审途中真实停机可以恢复。
+- 推送结果不明时只查来源分支会提前解锁。`github-draft-owner.spec.ts` 及历史测试核原作者、标记和发送前确认的目标版本，涵盖目标删除、变化与快进。原生隔离夹具补齐交接依赖，Unix 宿主使用受控系统路径，原断言保持。
+
+[证据与仍开放项](../delegation-efficiency/verification-results.md)含基线复现、操作范围和失败复验。全量检查未绿。专项 Node 命令还需单独运行，未声称持续集成覆盖全部矩阵。
+
+## 2026-12-19　独立验证材料缺失导致盲派与效率证据越界
+
+**根因**　委派路由曾把组织配置、工具交集或父仓绑定当成子部门已经拥有指定源码和 CI 记录。冷部门、共享镜像和远程连接状态之间没有一份绑定目标、版本、观察时间和认证主体的材料契约。效率设计也缺少把离线组件测量与真实端到端收益分开的硬门禁。
+
+**永久防线**
+
+- `src/process-runtime/task-materials.ts` 定义严格的结构化要求、事实和确定性准入。仓库要求精确 `headSha`，CI 要求仓库、head、run 和 attempt。事实必须与目标实例、来源、principal、观察时间和可选摘要绑定。
+- `src/process-runtime/delegation-executor.ts` 在出站根准入和重试时重新取得宿主事实。适配器缺失、返回空值、结构非法或抛错均持久阻塞父单。旧 bundle 只用于不变要求的指纹校验，不能授权旧事实。并行目标和入站都重新核对目标边界。
+- `src/process-runtime/original-runtime.ts` 的本地回退只消费受管 readiness 观察。没有远程 GitHub 或 CI 适配器时不会伪造证明。`src/app/tools/main.ts`、`src/app/assessment.ts` 和运行时路由不接受模型提供的材料事实，出站边界统一调用宿主适配器签发契约。
+- 子进程通过受代次校验的 `taskMaterials` IPC 请求宿主适配器，支持异步 GitHub、CI 或制品查询。适配器未返回、超时或抛错均按安全摘要持久阻塞，不能因为 IPC 结果尚未到达而误建子工单。
+- `scripts/delegation-experiment.mjs` 将离线回放固定为组件级结果，并拒绝在缺少外部证据、成本、失败、缓存分层或完整 12 次校准前形成性能结论。
+
+**回归证据**　`tests/task-materials.spec.ts`、`tests/process-delegation.spec.ts`、`scripts/delegation-experiment.test.mjs`。本轮只在隔离分支验证，未重启 4318，未改运行态数据库。
+
+**剩余风险**　正式 GitHub、CI、制品和发布受管适配器仍需单独接入和独立授权。当前代码能可靠阻塞没有可信材料的派工，不能声称在没有这些适配器时自动取得远程源码或 CI 记录。
+
+## 2026-12-20 GitHub 已配置但无材料前置的委派误阻塞
+
+**根因**　实例子进程始终通过 `taskMaterials` IPC 请求宿主。宿主未配置外部 GitHub/CI 材料适配器时，IPC 返回 `undefined`，出站准入把它当成适配器故障，即使本次任务没有声明任何源码、CI 或制品前置条件，也将父单持久阻塞。部门已有 GitHub 连接不应被误报为未配置。
+
+**永久防线**　`jarvis/process-runtime/manager.mjs` 在没有外部适配器且没有声明材料前置时签发结构化空合同。只要任务声明了材料要求，仍返回无事实合同并由下游严格阻塞，不能用空合同伪造源码或 CI 证明。`manager.test.mjs` 覆盖空前置放行与已声明前置 fail-closed 两条路径。
+
+**边界**　这项修复只消除无材料任务的误阻塞。它没有把部门 GitHub 连接冒充为固定提交或 CI 记录。正式 GitHub/CI 材料适配器仍需独立接入，来源、版本、观察时间和认证主体必须在合同中核实。
+
+## 2026-12-20 子部门 GitHub CLI 凭据定位失败
+
+**根因**　业务实例由 `ProcessManager` fork 时只继承了运行时路径和临时目录，遗漏了 `HOME`。macOS/Linux 的已配置 `gh` CLI 通过 `HOME/.config/gh` 与系统钥匙串定位登录账号。子部门因此在配置页面显示 GitHub 已开启，实际执行 `gh auth status`、PR/CI 查询却返回 `gh auth login`，质量审核和发布运维同时失去读取能力。反例是 `env -i PATH=... gh auth status` 返回未登录，补入原用户主目录后，同一命令确认已登录。
+
+**永久防线**　`jarvis/process-runtime/manager.mjs` 的业务子进程白名单继承 `HOME`，仍拒绝 `GH_TOKEN`、`GITHUB_TOKEN` 及其他凭据变量。`manager.test.mjs` 与隔离子进程夹具同时断言 `HOME` 传递、测试密钥不传递，防止以恢复 CLI 认证为由放开凭据继承。
+
+**现场影响与复验**　修复前工单 `JW-abc000000001` 的质量审核部和发布运维部均记录 `gh auth login`。修复后需通过官方平滑重启使新业务进程加载白名单，并逐部门核对 `gh auth status`、PR/CI 读取回执。该修复恢复 CLI 认证定位，不替代固定版本 GitHub/CI 材料契约，也不代表远程 CI 失败可自动归因或放行。
+
+## 2026-12-20 委派准备阶段耗尽普通执行预算
+
+**根因**　工单 `JW-abc000000001` 的测试部门准备脑在读取认证分页上下文时产生约 58,421 个未缓存输入 Token，单轮 LLM 与工具耗时接近 90 秒。准备阶段复试沿用普通执行的 90 秒 DSH 门禁，三次均在保存准备摘要前超时，最终没有建立子工单。
+
+**永久防线**　准备阶段使用独立的 `PREPARATION_RUN_TIMEOUT_MS = 120_000`，普通会话仍保持 `PROCESS_RUN_TIMEOUT_MS = 90_000`。重试可用性计算、历史接收截止时间和 DSH bridge 超时均使用同一准备预算，仍受现有 5 分钟 `PREPARATION_WINDOW_MS`、3 次 `MAX_PREPARATION_ATTEMPTS` 和 10 秒排空门禁约束，不扩大普通执行权限或总窗口。
+
+**回归证据**　`jarvis/process-runtime/preparation-deadline.test.mjs` 覆盖准备与普通执行使用不同计时器，并保留超时、取消、排空、子进程重启和迟到回执反例。`jarvis/process-runtime/delegation-recovery.test.mjs` 验证现有 routed 恢复路径不受影响。隔离构建、类型检查和两组 Node 回归均通过。
+
+**边界**　此修复只解决准备脑在已授权上下文读取阶段的预算误用。它不伪造 GitHub/CI 材料，也不把失败的旧入站记录直接改写为成功。在线工单需经官方平滑重启后重新走正常重派，必须以新的准备回执和子工单落库为交付证据。
+
+## 2026-12-20 模型配额异常导致管理部交接中断（开放）
+
+- **现象**：研发部 Worker 已提交 `ready`，管理部收到 `result_review` 后没有继续派发独立测试、质量审核、合并和生产验证，任务停在交接处。
+- **根因**：管理部模型 `agy-tui/gemini-4-neon` 在收到复核消息后返回 `Antigravity quota reached`。本次记录中 `operation-logs.sqlite` 的 `93966` 是复核消息，`93969` 为模型请求失败，`93971` 记录了本轮结束。没有生成 `orchestrator_result_review` 决策。
+- **系统缺口**：模型配额、限流或认证异常没有被提升为任务级阻塞状态，也没有足够的前台错误说明、自动切换到已配置模型、受控重试、负责人告警和恢复后续办机制。当前只结束模型轮次，保留了未决交接。
+- **影响**：Worker 看起来像正常结束，主任务实际未完成且没有明确告诉用户卡在哪里，无法满足稳定、持续推进的要求。
+- **修复进度（2026-12-20）**：当前工作区已补齐 `assistant/attempt` 失败解析、Router 健康错误、未决复核的阻塞与恢复续办、自动休眠原因展示，以及组织页 Router 模型外置入口。`tests/core-engine.spec.ts`、`jarvis/process-runtime/delegation-recovery.test.mjs` 和组织工作台回归已通过。仍需在 4318 隔离实例完成真实 QUOTA 回放、平滑发布和生产验收后关闭，当前不能把工作区补丁当成已部署。
+
+### 2026-12-21 隔离修复与复审（现场仍开放）
+
+本轮工作树以 `40ef445` 为基线。TTJF-研发管理部第 86 轮消费复核后以 `QUOTA` 结束。初始化配置不能代表当下使用的模型。原始设置历史第 9 版和会话事件 5218 表明后来已选 GPT，单纯切换模型没有重新交付未决复核。未更改 4318、部门配置或线上工单。
+
+- `RouterTurn` 区分实际请求、下一次选择、同轮重试和最终失败。原评估或复核保存错误码与重试凭据，保留开发报告。默认同一模型同一请求最多两次自动重试，间隔下限分别为 30 秒和 120 秒。服从提供方更长的等待时间和原截止时间。认证错误等待换模。空闲且仍获授权才能送达，使用新的消息编号，原复核和工单不变。原有评估到期处理独立保留。
+- 独立复审发现旧请求晚到会覆盖新模型、旧消息去重会吞掉重试、普通中断后再失败会漏报、重试与人工处理会相互抢占。已用同轮重复、撤权、取消、原生忙碌、暂停重启、旧收件箱、上轮编号错误和同一报告再次恢复复验。隔离副本回放只有一份符合重投条件，未选择真实模型执行。受控端到端场景只生成一单，分别由生产方和独立验证方各执行一次。
+- 运行日志按实际关联展示同一事项的原单和打回续办。清理请求保留原时间及历史错误。关联不足保留原事件。浏览器用只读归档副本 92,634 条复验，原单与录音、日历两单显示完成，续办首错定位到管理部。54 组父子委派快照配合受控故障均正确归属。损坏关联、迟到候选、不同会话未误绑。聊天卡片区分 Router 与 Worker。空闲休眠、手停和重启恢复分开验证。
+- 组织清单提供 Router 配置入口，组织信息复用原评估设置。评估页只跳转，独立设置仍可编辑。隔离 Chrome 真实保存后重启回读。并发改名时原版会采用新修订号覆盖别人提交的组织名称。复审修复后 Router 保存返回 200，过期组织表单返回 409，保留本页草稿和对方改名。
+- 生产送验曾把合并、上线和静态检查当作可交付。当前团队结果摘要须单独写一行 `生产实测 ` 后接 JSON，六项分别为 `version`、`role`、`entry`、`action`、`observed`、`evidence`。后台从同一会话、当前工单、本批唯一结果读取。空记录、伪造的集团指令、其他工单、纯探活、混用两份结果、未答问题或同批续办均无法据此送验。原始验收权不变。只能证明回执包含团队报告，无法独立证明页面操作，也没有追认历史事项。
+
+**本机复验记录**　macOS，Node 22.23.5，基线为 `git archive 40ef445` 隔离检出并以相同依赖构建。命令与证据目录为 `.artifacts/router-recovery/`，专项有交叉，不合并计数。
+
+| 检查 | 结果及本机证据 |
+|---|---|
+| `pnpm check`，Vitest 两个并发，执行期间有源码更新 | 2029 通过、175 失败、79 跳过，后续 RSI 门禁未运行。见 `check.log`、`check.exit`。基线逐项复跑同名案例，169 项失败信息和位置相同，1 项同一断言但动态回执不同，2 项交接恢复旧用例失败原因变化，3 项为新增。见 `baseline-summary.json`。未获得全仓通过结果。 |
+| 重新执行 `pnpm typecheck`、`pnpm build` 与 `pnpm exec vitest run --maxWorkers=2 tests/{handoff-session-recovery,router-turn,docs,role-models,core-engine,retry-health,class-docs,process-delegation,panel-organization}.spec.*` | 类型和构建通过，同版 9 文件 238 项通过，含上行 5 个需复验的案例。见 `final-types.log`、`rebuild.log`、`final-candidate.log`、`final-candidate.exit`。先前缺少模块索引的文档测试两项已补齐再测。 |
+| Node 专项，使用本地 DSH 包，隔离 SQLite 和受控模型 | 聊天、任务、休眠与事项 79/79，见 `foreground-final.log`。补强送验来源后重跑事项、Gateway、两入口及委派 70/70，见 `final-production.log`。日志三组 69/69，见 `../router-review-logs/test-auth.log`。早期在清理构建产物时启动的 Node 测试失败，完整构建后重跑。 |
+| 组织页与独立复审 | 并发冲突相关 8/8，扩展组 135/136。独立管理页旧用例期望隐藏直属上级选择框，原分支同样失败，未变更移动机制或断言。见 `router-cas.log`、`router-cas-suite.log` 与 `base-router-extra.log`。受控浏览器首测有入口时序及环境问题，修复后复验见 `browser-cas-final.log` 和 `../router-review-logs/browser-final.json`。独立复审另用 17 组正反例检验送验来源，未进行真实生产操作。 |
+
+该项继续保持开放。需要在已授权的隔离安装上用真实模型走完管理部复核、独测、质审和用户入口，核实回退，解决全检遗留问题后再考虑发布。当前工作树无部署或自动重放旧工单的记录。
+
+### 2026-12-21 原单恢复与全检接续
+
+沿用前述业务要求，交付负责人为当前主会话。开发目录与本机 4318 旧目录不同。开发分支基于 `40ef445`，本地 `origin/main` 为 `bff3d94`（12 月 14 日，未向远端核验），左右各有 0 和 73 个独有提交。旧安装为 `.artifacts/eff-goal/solution` 的 `960b337` 加三份 manager 文件，已逐一与 `7dc9552` 比对一致。新候选在独立工作树 `.artifacts/finish-repair/release` 的 `verify/router-repair-20261221` 分支，基于同一 `40ef445`，按 `pnpm-lock.yaml` 离线安装。备案目录为 `.artifacts/finish-repair/`。不修改部门固定仓库版本。
+
+| 复现和整改 | 防复发与证据 |
+|---|---|
+| 管理部第 86 轮收到唯一未决复核后触发 QUOTA，模型随后改为 GPT。旧收件箱中有一条已确认注入的被动通知，无法自行唤醒 | `restore-preflight.md` 和 `restore-replay.log` 以原生历史、绑定、权限及当前设置做只读回放。只允许主会话已确认、同一内容且无在途输入的被动通知伴随复核重试。普通候选、待轮次、疑似通知或未知来源仍受原限制。新增原生宿主、恢复重放正反例 |
+| 在线新增部门后执行器仍读旧权限目录。同步换派错误变成异步拒绝。等待材料时重启丢单、取消后仍绑定 | 读取实时目录，在原事务检查替换，原 Effects 队列恢复未完成准入，落库前重验工单、指派与授权。手停保持停止、挂起恢复原单且只派一次、取消不交办。原失败见 `contracts-material-repro.log`，复测 `contracts-final.log` 17 组 246 项通过 |
+| 投递有效生产实测后同单另报失败，旧验收卡仍可用。自定义材料适配器遗漏声明时反复等待 | 初审见 `independent-review.md`。同单冲突或未答问题暂停待验收，保留历史，防止误改已决、异会话或前序工单。声明缺失或同 ID 实质变更明确阻塞。分别见 `conflicts-1.log` 12 项和 `missing-materials.log` 22 项通过。报告内容仍须独立核实 |
+| 完整检查中旧测试宿主缺少真实材料协议，Node 22 直读源码不支持原语法，macOS 临时路径别名导致来源校验拒绝，前序提交 c3315fd 有未实现的按授权范围查原单测试 | 夹具保留全部声明且 facts 为空，无宿主和无事实拒绝仍保留。保留双异常语义、字节精确校验、原超时及原安全检查。只在测试新建目录时规范化路径。研发建议按四种授权及当前会话查回执，重验权限和工单再开详情。见 `draft-runs.json`、`research-goal.txt`、`research-final.log`、`research-native.log` |
+| 首轮隔离候选 `f88b01f0` 的完整检查和专项 | `check-1.log` 两项失败，2,217 通过，79 跳过。多层委派超时，gh 包装器调用失败。`jarvis-1.log` 504 通过，5 失败，28 跳过。4 项原单查回未实现，另 1 项混淆未启动与运行过的部门。补测两种生命周期。`isolated-1.log` 两次独立 DSH 启动与登录读取成功 |
+| 主工作树首次独立 RSI 检查 | `rsi-first.log` 40 项失败，包括临时工程漏文件、临时目录别名、并发超时及源码变动使归档摘要不符。观测结论不确定。最初 `gate-1`、`gate-2` 复现测试名称及路径问题，`gate-3` 通过。类型检查中途发现的工作队列本地化与参数未对齐已经修正。未改门禁本体或阈值，后续在固定目录重新执行 |
+| 天天积分 #49 与返修候选 | 线上匿名读取的 app.js 与 #49 一致。列表勾选可提前完成，编辑弹窗没有入口。候选 b1879ee 新增入口后暴露改期草稿和取消误删。隔离候选 0c6a268 经真实本地 SaaS、独立 SQLite、合成账号及受控时钟的 Chrome 11+3 项与扩展回归 789 项。见 `ttjf/report.md`、`ttjf/receipt.json` 和两份可逆补丁。未替代管理部签字或发布，未写线上数据 |
+
+### 2026-12-21 原单实测补充
+
+以下日志均在本机忽略目录 `.artifacts/finish-repair/`。具体工单标识和回执留在本机，未纳入凭据和用户对话。
+
+| 复现 | 验证 |
+|---|---|
+| 第二次全检 2,224 通过、79 跳过、1 失败，短临时目录令长路径断言不成立 | 沿用原断言，使用系统临时目录真实路径。候选清单 `01ff0d6b` 的 `check-3.log` 记录完整检查通过，Vitest 2,225 通过、79 跳过，RSI 266 通过。独立 `jarvis-2.log` 564 通过、28 跳过。`isolated-2.log` 两次隔离启动 |
+| 日常 4318 首次安装 | `plan-1797854787773.json`、`backup-1797854787773.json`、`installed-1797854787773.json`。旧实例优雅退出，备份比对 22 份关键文件和 18 库，切换加载目录。工作台与日志经 Chrome 读回见 `browser-live3.log`。首次启动时中枢单独恢复失败，宿主可达不能代替实例就绪 |
+| 原工单恢复与后续受阻 | `initial-active.json`、`active-2.json`、`recovered-progress.json`。原评审随管理部已保存的 GPT 设置于 12:07:19 UTC 发送重试，决策为继续。原票第一次研发交接保留，第二次派给发布运维部读取 PR #50 的版本和验证材料。后者 Router 配额不足，初次加两次重试均 QUOTA。Core 在十分钟评估过期后沿原触发重新排队，每次新评估独立计算重试。不能把三次当作整单调用上限 |
+| 启动修复的首次部署基线 | `start-root.log` 复现清理超时后启动返回 503。未触发手动停止，原安装优雅重启并有第二次备份，`restart.log`、`restarted-health.json`、`restarted.json` 核实中枢和两部门就绪，保留原票与派工。该次恢复依赖宿主重启 |
+| 超时操作晚到、旧页面恢复覆盖新停止 | `cleanup-red.log`、`cleanup-stale-full.log` 先失败再通过，九组 130 项。跟踪实际清理的完成与阶段，按失败轮次绑定恢复请求，继续复核原策略与模型。`recovery-review.md` 记录 Chrome 和 HTTP 独审，旧请求从错误的 200 转为 409，新请求可恢复。纯 UI 夹具首次错误选择了没有组织侧栏的页面，拆至真实组织页对应测试后 `recovery-ui-3.log` 共 55 项通过 |
+| 原生日常后台任务测试未找到 PowerShell，Node 22 接口取证不确定 | 仅测试进程设置 Node 24、DSH、隔离目录及核验过的 PowerShell 7.4.20。见 `powershell/verified-origin.json`、`powershell/sources.sha256` 及 `combined.log`，三组 27 项通过，未改日常 PATH |
+| 委派日志跨页丢失 | `browser-ops.log` 现场仅显示等待。`replaylogs-before.log` 记录 history-in-v2 的合法空值使整页失败。归档空值且不赋予委派关联，摘要只取稳定内容。用备份日志副本和恢复后的只读业务记录回放，`replaylogs-recovered.log` 中同单可见三个路由失败、运维部及待派工原因，循环读取未重复计数。`logs-null.log` 共 49 项通过，包括 202 条跨页与值更新。对任意存储异常的自动重试仍未核实 |
+| 追加修复重新冻结 | `check-4.exit` 为 143，因发现新的现场日志问题和独审竞态，在 Vitest 阶段主动终止旧候选。新的独立检出 `verify/recovery-log-20261221` 自 40ef445 按锁文件离线安装，`candidate3-receipt.txt` 包含 101 份变更清单摘要 74275dd6、候选树 4a60174f、构建摘要及双向核对的补丁。它们不表示已推送或发布 |
+| 天天积分编辑与历史 | 详见 `ttjf/report.md`。对照 #49、#50 及旧页面，独立本地候选 88eb922 增加编辑保护、取消历史与旧页同步处理。真实 Chrome 19 项通过，扩展 846 项通过、缺私有游戏资源跳过 1 项，双向补丁和数据库往返另验。未对真实账户或生产执行变更 |
+
+#### 生产方结果与复核请求分别失败
+
+原派工未获发布运维部接纳，三次评估各三次请求均为 QUOTA。管理部的第二个派工报告失败。集团第 100 轮收到该结果的复核请求，也因 Gemini QUOTA 结束。旧实现只为 waiting 报告保存模型失败，导致复核本身无法重新送达。详见 `exhaustion.json` 和 `failed-review-replay.log`。此次复核的生产方是研发管理部，其提交早已接纳。不能把管理部向发布运维部发出的未接纳请求当成这份凭据。
+
+- `failed-review-red.log` 和 `failed-review-green.log` 通过真实父子运行时、SQLite 和受控模型复现。原受理与失败证据逐项核对，仍以既有暂停、审批、任务归属和决策规则控制重送。报告不变，无重复派工。定向检查见 `failed-review-specific.log`。
+- 独立预检对真实主会话确认唯一派工和复核、模型实际消费消息、上下文、权限与收件箱状态，内存模拟可恢复一项。未写入现场，不能推断模型服务可用。
+
+#### 天天积分独立补审与最终本地版本
+
+- 88eb922 在旧服务复用已取消提醒 ID 时可能导致整户读取冲突。历史时间或备注缺失时，另一页新增字段曾被原表单覆盖。ecd8db9 增加身份保护后，旧导入器仍会把新版单家庭归档中的已取消项列入推送。新增 SQLite 写保护也使原整库工具十项检查失败。未将这些中间版本交付给用户验收。
+- 本地候选 acd42cc 保存冲突双方供家长核实，选择版本不代替启用或撤销删除。新旧表单双向检查变更，归档区分取消历史和活动记录。新版及兼容工具只接纳经逐项核对的固定保护对象，拒绝错误组合。Chrome 24 项与扩展回归 858 项通过，缺私有游戏资源跳过 1 项。来源见 `ttjf/report.md` 和独立的 `ttjf/review-final.md`，主会话重复校验 `ttjf/sha256.txt` 的 364 条摘要。
+- 原版 #49 无法为升级后的库完成自动日备。独立兼容回退包 17bec40 的自动日备、重启、整库恢复、再升级与 72 项专项通过。保留旧 UI 和取消语义，不能将原版直接回退为该版。八份补丁按各自基线双向验证，正式验收前仍需接入原单、确认目标文件摘要、实际环境备份与恢复条件。
+
+### 2026-12-21 中枢复核、原派工与部门栏复验
+
+以下时间为 UTC。现场及独立工作树的证据在忽略目录 `.artifacts/finish-repair/`。没有用本机登录数据回填测试结论。
+
+| 现场问题 | 复核证据和整改 |
+|---|---|
+| 第 100 轮复核被模型额度拒绝 | 第五次全检通过但未部署。按原派工生产方失败的条件重新冻结 249b0f70。`check-6.log` 2,227 通过、79 跳过，RSI 267 通过。`jarvis-4.log` 662 通过、28 跳过。`isolated-4.log` 两次冷启动通过。用户自行切换模型后 `gpt-predeploy.log` 核对两库零写入，原请求可续。 |
+| 4318 中间版本 249b0f70 | 对应 `plan-1797858986528.json`、`backup-1797858986528.json`、`installed-1797858986528.json`。比对 22 份关键文件及 18 库。13:17:31 读回 13 个组织、版本 148 和 8 份静态资源。主进程 67113。中枢和管理部均就绪，7 个 Router、Worker 与用户保存的选择一致。Chrome 见 `confirm-after.log`。 |
+| 仅重送原复核 | `rollout4-tickets.json`、`audit-continued4.json`、`observed-ops4.json`。13:17:34 原工单 569a43eb、派工 7c60b54c、复核 54dd3a56 仅收到一次第 100 轮的重投，GPT 第 101 轮于 13:18:27 给出继续决定并成功结束。新一轮内部派工 dee3f0c7 仍在原票下。管理部第 88 轮沿该决定接单，随后发布运维部由空闲休眠自动唤醒。 |
+| 运维部未接单却显示成功 | 原 UI 对终态委派和已换派历史均给绿勾，当前委派又只能从历史模型失败推断。首个红测 `rail-red.log`，新委派红测 `rail-next-red.log`。沿真实触发、双端提交、父级决定、派工、接收回执和工具返回核实状态，列表与所选工单独立缓存。原记录 120000、120103、120399 三次投影分别显示未接单、已结束、工作目录名不合规等待派工。各保留累计 9 条报错，总状态不变。回放及 67 项回归见 `rail-final.log`。 |
+| 运维部 GPT 第 20 轮提交的目录名称首段带数字 | 22 个字符、3 段，长度合规，首段违反原规则。13:20:30 工具拒绝命名，原请求 301812f5 自动在 13:30:13 到期重评，13:30:21 获接纳，13:31:18 运维 Worker 实际运行。见 `ops-refused.log`、`ops-expired.log`、`ops-accepted.log`、`active-running4.json`。这是原有超时机制。补充同轮纠正指示后，原校验和授权保持。三项红测及四组 99 项回归见 `route-name-*.log`。 |
+| 列表读取回退与字符预算 | 第七次全检在检查性能问题时中止。独审比对同一只读事务内 97,183 条归档和 32 个工单，改为按需查询的两版结果无差异。25 项列表加所选链路从 1,049/661 ms 降到 327/308 ms。详见 `rail-final-review.md`。第八次发现工具和提示合计 59,159 字符，超出原 59,000 上限，复现于 `rail-budget-red.log` 后停止旧候选。压缩新增说明，保留首段及后续数字、长度与格式、英文含义、示例和同轮纠正。新候选 `rail-budget3.log` 36 项通过。未调整预算、拒绝正则、人工批准、超时和重试次数。 |
+
+#### 运维核对和两部门的独立验收
+
+- 用户已切换模型。原子工单 6d78a90b 于 13:38:42 UTC 交回只读运维材料，确认当时生产是 #49，#50 未合并。两版各五次工作流均失败，原日历套件在进入业务场景前发生 400。原自动检查和本地浏览器检查的覆盖差异见 `ops-receipt.json`、`ttjf-ci-evidence.md`。这些结论只对应本次采集的版本。
+- 管理部在同一张票 adc71ae9 中以 c6b9ba23 并行指派，测试验收部和质量审核部均接单并实际运行。两者分别于 14:01:02、13:58:09 交回结果，均拒绝 #50 的 b1879ee1，复现两个方向的未保存改期、按钮和实际状态冲突。管理部 14:02 再次决定继续，以 5aa04b94 交研发部。实际研发票 77a1944f 于 14:06:43 开始执行。见 `parallel-workers4.json`、`review-both4.json`、`review-next4.json`、`working-development4.json` 和 `dev-progress.json`。内部子票和派工有变化，集团原票未换。此处的两个“验收不通过”是业务结论，不能当成流程异常。
+- 本地 acd42cc 的回归通过没有执行 CI 原日历脚本，因而不能反证上述 400。隔离续补 8366059 更新停用的家长 PIN 设置测试，保留身份、拒绝、并发、无写入、持久记录和完整原业务断言。CI 加入独立的提前完成检查。提交后两条原命令各 9 项、新增独立命令 6 项通过，原日历和角色兼容检查另计。校验 `ttjf-ci-repair/delivery.sha256` 及独审 `ttjf-ci-repair/review.md`。未验证远端 Windows、助手分类矩阵和外部生产环境。
+
+#### 现场负载与恢复检查
+
+- 候选 dae71ffb 通过 2,229 项 Vitest、跳过 79 项，隔离实例两次启动成功。第九轮全检与 39 组附加检查部分重合，同时现场在跑两组业务验收。两项恢复测试到达原 45 秒限制后中止该轮。独立专项 662 通过、28 跳过，1 项父子回执测试达到 20 秒上限后取消，未计为通过。随后采用串行复验。
+- 第十轮 `check-10.log` 的上述两项分别耗时 22.4、18.1 秒通过。Vitest 2,229 通过、79 跳过，RSI 265 通过、2 失败。返修授权已得到新票和原票恢复凭据，15 秒等待结束时仍为 waiting-for-work，未达到 applied。另一次 JSDOM 重新打开聊天在建议先返回时立即查下载链接，尚未渲染即读 getAttribute 失败。原脚本仅等建议按钮。独审确认下载入口按聊天历史中的成果渲染，原生完成与历史可见是两个事件。重开前在同一页面预算内从原状态接口确认持久化的原用户请求、同一回执与成果，渲染后同时要求建议按钮和真实下载入口，再逐一核实地址、内容、摘要及后续授权。没有改变业务、放宽超时或删减原始断言。第九轮与第十轮不作最终放行依据。
+
+#### 2026-12-21 原单第二次复验、构建清单和交付文件
+
+本节时间使用 UTC。证据保存在本机忽略目录 `.artifacts/finish-repair/`，未上传会话或运行库。
+
+- 14:33:24 研发部提交 #50 的 31eda8eb 供复验。原 CI 中日历编辑、提醒及 SaaS 成功，13 项共 2 成功、4 失败、7 取消。14:35:56 与 14:36:04 测试和质审分别接单，交接中分别观察到 489,412,604 和 485,218,300 字节的暂存偏移总和，14:40:06、14:40:16 起实际运行。此前列表中的等待不能当成正在跑测试。见 `dev-delivery.json`、`second-accepted.json`、`transfers.log`、`second-running.json`。
+- 14:51:54、14:54:26 两份复核独立报告均不放行。双向改期、改名和撤销保护已通过。上海 23:58 打开次日提醒，过零点后仍显示明天和提前完成，点击刷新为普通完成。测试还指出取消和删除未独立。管理部 14:55:46 沿原票继续，14:58:17 研发部新派工 3cec74e7 接单。见 `second-received.json`、`third-dev-pending.json`。不能把某个部门的 ready 当作业务验收通过。
+- 第十一轮 f3c90341 的 Vitest 2,229 通过、79 跳过。RSI 共 267，260 通过、7 失败。故障包括隔离 DSH 健康检查中断、3 次启动 ETIMEDOUT、启动阶段失败和两次已完成的研发成果在会话原轮不可见。同期机器一分钟负载曾达 147.91，两个业务部门并行测试，未证明负载是全部原因。第十轮失败的返修授权、草稿下载均在此轮通过。随后同版隔离双启动通过，39 组专项 663 通过、28 跳过。保留 `check-11.log`、`isolated-8.log`、`jarvis-8.log` 和各退出码。此版未切换 4318。
+- 独审发现先于完整构建取证的清单只有 2 项。旧清单和回执保存为 `partial-lib-8.sha256` 与 `candidate8-early-receipt.txt`。复核 4、7、8 三版均有 27 项。第 7 与 8 版 JS 一致，声明文件有三处差异。切换脚本同时核实新旧版本清单、目录全集、真实 PID、组织数、配置修订号、集团进程就绪。备份另覆盖原生会话库与 WAL。原始启动意图、未确认退出、待处理动作、运行中的派工、排队、当前对话与活动会话须先检查。上述检查不构成业务发布或数据恢复实测。
+- 研发成果丢失的复现实验在真实隔离服务延后重开聊天。授权轮与通知轮的成果数从 [1] 变成 [0,1]，通知自动关联事项，原界面仅剩事项入口，四个建议按钮、零个文件抽屉。仅改为等后一个回合仍无链接。见 `probe-diagnostic.log`、`probe-confirm.log`、`probe-dom.log`。第十一轮未保存当时完整页面，不能追认全部当时失败都属于同一原因。
+- 修复从持久研发申请、原会话、代次、所属组织、工单和已接纳回执确认研发交付。事项内普通文件的展示保持原规则。要求原话、唯一原回执、原请求标识和同单最后引用的唯一成果一致，展开真实文件抽屉，校验对应消息、完整制品、地址、大小和内容摘要。保留页面 10 秒预算及所有授权、阶段包和回退验证。实测通知到达与原轮仍在两种情况，Chrome 150 在延后重开时点击实际下载成功。见 `probe-fixed.log`、`mixed.log` 和 `chrome-rsi9.log`。延时探针只作诊断，正式全检仍运行仓库原入口。
+
+#### 2026-12-21 同版复测和跨日反例
+
+- 组合提交 3f6e227 的上海跨日复验以家庭时间为准。7073801 停留在编辑页，过零点后仍显示次日与提前完成。926be80 的初修经独审后加测，长按鼠标、空格键松开和请求送达跨日仍各误写。最终版新页面携带预期状态，服务端在写入前校验，过期返回 409，已提交请求重放先查原回执。新旧页面兼容不等于旧客户端拥有此保护。17 项 Chrome、10 项接口和 13 项模型验证通过，21 张截图。扩展集同版串行再测 859 通过，缺私有游戏资源跳过 1 项。参考 `ttjf-midnight/{report.md,review.md,sha256.txt}`、`ttjf-midnight/artifacts/complete-3f6e227/test.log`。从 9dde2caa 和 b1879ee1 的完整补丁均核对至树 62cc9ec7，反向与逐段还原见 `ttjf-midnight-bundles.log`。该交付没有进入真实部门工作区。
+- 真实 PR 由研发部沿原授权推进。15:03:09 研发部 148cf5a8 开始，15:29:11 报告分支已更新到 7fe8d2b6，15:33:33 交回材料。手动取消与显式软删除分开。助手的取消草稿、旧数据迁移及旧版回退风险另列。应用和 SaaS 两项成功，4 项失败，7 项取消。首次照片上传 EPIPE、编辑测试首跑未自然收尾，部门自述重测通过。15:36:19 管理部 6b4f434a 决定并行复验，两个部门 15:38:25 和 15:38:34 接单，15:44:36 和 15:44:42 实际开工。见 `third-dev-running.json`、`third-current.json`、`third-changed.json`、`pr-latest.json`、`third-closed.json`、`third-accepted.json`、`third-running.json`。
+- 3fd459e2（基线 40ef445，树 a855e60e）离线安装后第十二轮运行原 `pnpm check`。常规 2,229 通过，79 跳过。RSI 266 通过，1 失败，验证、修复与草稿三项交付均通过。15:21 左右单项回退实验启动候选进程 ETIMEDOUT，独立目录 rsi-instance-lFDMSD 的 update.json 为 recovery-required，不能宣称该次回退成功。此目录与 4318 无关，未复用其安装。独立双启动成功，40 组专项 675 通过、28 跳过，源文件 109 项、构建产物 27 项摘要核实。补查失败用例时直接调用 node 因缺少 npm_execpath 被打包门禁拒绝，随后通过 npm exec --offline 在全新实验目录 rsi-instance-nzqlqs 单项通过。保留 `check-12.log`、`isolated-9.log`、`jarvis-9.log`、`only-recovery9.log`、`only-recovery9-npm.log`。专项及单项不替代整次通过。
+
+#### 2026-12-21 原单复验与隔离启动复查（UTC）
+
+- 封存清单 3fd459e2 在第十三轮 16:00:04 至 16:26:26 执行同一 `pnpm check`，Vitest 2,229 通过、79 跳过，RSI 266 通过、1 失败。上次失败的恢复项通过。本轮四轮会话回退的隔离候选启动超时，返回 recovery-required，尚未到达主动回退步骤。保留 rsi-instance-5oGLEw，不用它继续升级或认定已回退。原预算、同版、全新 rsi-instance-ztU9GR 单项通过，见 `check-13.log` 和 `verify-four-turn-rollback.log`。交叠运行的浏览器作业是环境干扰因素，无法据此排除所有启动问题。
+- #50 的 7fe8d2b6 于 15:59 未通过独测及质审。助手取消丢失已读状态，旧版回退后重复提醒。研发部 16:34:09 报告 c42dc906，树 90134185。两个部门 16:37 分别接单，16:46:49 及 16:47:27 执行。17:03:59、17:04:28 回报，家长入口、刷新、重登、家庭跨日、日历、积分、取消与显式删除分离、指定兼容树回退均有隔离证据。助手与语音采用受控响应。真实助手、远端作业失败或取消仍阻断整体验收。见 `third-pair-closed.json`、`fourth-ref.json`、`fourth-pair-running.json`、`fourth-both.json`。独立候选 3f6e227 另测 859 通过、1 项缺私有资源跳过，见 `ttjf-midnight/artifacts/complete-3f6e227/test.log`，与部门 PR 分开计。
+- 原工单 569a43eb 16:52:29.124 出现管理部状态查询异常，16:52:52.800 恢复为原派工等待。现场未重复交办。同期本机负载高，第十四轮全检尚未启动。见 `parent-observe.json`、`parent-recovered.json`、`parent-resumed.json` 和 `field-quiet-check.log`。17:06 管理部派工 937014da 同时交研发与运维。研发接单 ff719ccd，运维 48c75c56 在准备阶段超时，DSH 关闭工具并隔离该会话，管理部收到了失败状态。保留 `fifth-operations.json`，未解封会话或重放。
+
+#### 原单大文件交接与授权热路径复审（UTC）
+
+- 17:17:15 研发 ff719ccd 完成交接后启动，17:35:17 回报。原版与 #50 在助手兑换确认有相同失败。管理部 17:37 续派，运维 b2b1c5c4 已接单，17:48:59 报错 IPC artifact.authorize timed out。文件共 125 件、602,658,510 字节、2,407 个数据块。窗口 elapsed 590054 ms，总预算 600000 ms，清理预留 10000 ms，Worker 未启动。测试部同期是准备会话超时。两次均发生在第十四轮全检启动之前。证据在 `.artifacts/finish-repair/` 中的 `fifth-closed.json`、`sixth-status.json`、`transfer-evidence/volumes-first.json`。管理部后续在原单自动复核，未人为解封、删件或重派。
+- 反例来自真实 SQLite、合成记录及可控回执。首次实现正常读取下降，无关外部提交却造成误拒。第二版一次重读期间又提交撤权，仍返回旧数据。最终实现对两轮均做前后版本核对，持续变化即拒绝，事务内不缓存。追加同一及不同连接、回滚、外部删除、父级、回执和引用变更等 6 项回归。测试源码 423b5357、实现 725b1116、独审及基准在 `transfer-evidence/independent.md`、`verified-9.json`、`verified-10.json`。16 次连续调用重复读取次数从 32 降至 1，实际票据、命令、触发与回执各查 16 次。中位数 81.99 至 16.10 ms，负载不同，单函数数据不能外推为整批。
+- 第十四轮启动前的排队器曾等待所有业务工单关闭。在业务 Worker 均已停止、只余模型复核与历史状态时，结束自设排队器，保留其退出 143、排队记录、开工快照、原检查与所有时限。未中断业务服务。等待关停与切换仍使用独立的空闲核对。保留 `field-quiet-check.log`、`test14-before.json`、`check-14-nonexecuting.sh`、`check-repeat14.log`。本轮采用用户已切换的模型。
+
+#### 2026-12-21 两次完整复验与已重建产物（UTC）
+
+- 旧安装 249b0f70 下管理部自动再派，测试和运维在 18:02 各自到达 590048 和 590082 毫秒，未启动 Worker。两次与同机全检交叠。原集团工单第 3 笔派工 614d3397 后续交接，运维 02387c94 同样在 590109 毫秒失败，报错为 artifact.transfer。旧业务回执没有被覆盖。原事项目标与集团工单不变，部门内部重新接单有新票。见 `transfer-evidence/volumes-next.json`、`transfer-evidence/volumes-end15.json`、`eighth-outcome.json`。原单不是以下合成交接成功样本。
+- 第十四轮 3fd459e2 于 17:49:36 至 18:14:52 执行 `pnpm check`，Vitest 2,229 通过、79 跳过，RSI 全 267 通过。退出 0。第十五轮 f13390c5 于 18:14:55 至 18:38:48 执行同一命令，Vitest 2,235 通过、79 跳过，RSI 全 267 通过。退出 0。两个外层脚本在原预构建清单复核环节均退出 1，未使用预构建清单证明通过。两轮各有三个声明文件不再匹配，完整记录见 `check-14.log`、`after-check-14.log`、`check-15.log`、`lib-rebuild10.log`。
+- 第十五轮实际生成的运行脚本 15 件与预构建完全一致。12 份类型声明中 9 份相同，3 份涉及两对枚举属性排序、文件名与两处导入引用。对比原字节、已知两组历史声明与映射后的完整字节后重新封存实际产物，清单 b8afa9df，未替换产物。原始代码 111 项、构建目录 27 项、同树 a576a8aa 双向补丁与门禁均单独核验。见 `transfer-evidence/rebuild.json`、`transfer-evidence/independent.md`、`post-build10.sha256`、`candidate10-receipt.txt`。本机换链、拒绝错误版本及回退故障另做 15 组内存控制流模拟，不能计作真实服务回退。
+- 上述实际构建在 Node 22 真实本机 DSH 隔离目录两次启动成功。Node 24 顺序执行原专项并追加制品 HTTP、校验、生命周期和交接进程，712 通过、28 跳过、0 失败。总时限仍为 600 秒、含 10 秒清理。实际子进程与 IPC、受控模型和合成文件，单一离线生产者，125 文件共 602,658,510 字节、2,407 数据块和 125 个 EOF 核验，一次管理进程，开批至 Worker 182526 毫秒。旧 35 件与 39 件各通过。文件数量、字节数及分块数与现场一致，文件分布、生产者数量和整条历史不同，没有由此推算实单提速比例。运行记录见 `qualification10.log`、`isolated-10.log`、`jarvis-10.log`。
+
+#### 4318 更新前最后核实，2026-12-21 19:35 UTC
+
+实际服务仍为 249b0f70、PID 67113、13 个组织、修订 148。集团与六部门 Router 均为用户选择的 codex/gpt-6.3-astra，Worker 和设置修订号同切换后最初快照一致。重试计数只指原 QUOTA 对应复核的已投递重试，仍为 1。集团工单 569a43eb 已累计 8 笔派工，后续失败均有新的复核与续派，不能用单次模型故障恢复推断没有反复派工。第四笔派工的管理部路由备注超过 30 词，18:55:19 后重新接单。后续两笔子委派在准备超时后复核。第七笔派工的管理部工单 ec5c93a1 交接 125 项时超时，实耗 594078 毫秒，19:32:38 内部工单终止。第八笔派工 3e28d7c6 在 19:34:26 等待子部门。集团任务仍开放。详见 `audit-8.json`、`summary-8.json`、`transfer-evidence/last.json`。
+
+一次宿主探测返回 conflict。复查端口归属和进程仍为原服务，后续完整检查返回 running。只读切换预检在上面这笔未结束工作处停止，未调用停机或修改链接。见 `rollout10-source.json`、`rollout10-tickets.json`、`rollout10-preflight.log`。最新 f13390c5 未在 4318 生效，未手动中断任何工单。下一步须在原派工及其在途执行实际结束后重新采集现场快照，通过原门禁后再检查备份、切换、Chrome、工单和模型。原单重排可能持续，不能承诺自动切换。天天积分 #50 未获得实际发布或用户验收证明。
+
+## 2026-12-21　返工任务停在部门接单
+
+基线为 `40ef445` 加当前协作区既有修改。隔离工作树按基线树 `5993c9d` 比较，补丁只包含本次改动。团队分工为接单上下文、原生身份、失败恢复、会话与日志各自验证，另由独立评审核查反例。[设计和只读回放](../delegation-efficiency/context.md)说明了事故路径与证据边界。
+
+- 来源缺失和重复清单由 `delegation-user-input`、`delegation-history`、`process-result-review` 覆盖。补充多级追加时的祖先正文复用、超长首卡、失效句柄与目录不匹配回退。首测发现短清单会抢占原同页正文引用，已恢复短派工原策略。真实记录重建前后逐项比较通过。
+- 会话交叉和压缩误拒由 `delegation-preparation`、`process-delegation`、`preparation-deadline.test.mjs` 覆盖。本机 DSH 与受控模型验证压缩、伪造摘要拒绝、终态回执和重启。预设首测发现 GPT Worker 压缩后新增预算仅 42,070，调整该路线尾部预算后恢复到 80,864，保留原最低 80,000 检查。macOS 临时目录经过符号链接会被工作区边界拒绝，改用真实路径 `TMPDIR=/private/tmp` 后实装预设与接单共 37 项通过。
+- 失败不复核由 `followup-after-admission`、`process-delegation-races` 覆盖。独立复核发现拒收后再经中间状态退回丢失会触发重投，修复前六种顺序均复现，修复后通过。新旧显式重试命令在回执丢失后重建执行者，停止命令内容与编号均相同。两例单独通过。
+- 接单未建子票时，日志需同时核对出站、入站、父工单和派工。先收到错误时会话键已脱敏，新增组合摘要后能在接单证据到达时正确关联。运行日志测试 52 项通过。复审的不同到达顺序均保留来源。
+
+本机证据位于忽略目录 `.artifacts/context-repair/`，包括 `metrics.json`、`replay.log`、`native-final.log`、`reuse-operations-final.log`、`verify.log`、`serial-retest.log`、`retry-legacy.log`、`typecheck-verified.log`、`final-build.log` 与 `work/.artifacts/checkpoint/identity-replay.json`。初始并发专项 245 项里 244 项通过，双层用户选择转交超出原 10 秒时限，保留首次失败记录及原时限。串行复测四个文件 68 项全过，包含原超时项及后来加入的两项停止命令兼容测试。原生旧桥 `dsh-bridge.test.mjs` 基线失败 3 项，修复日常会话工具后仍有两项要求旧桥提供已迁移的 Router 决策和 Worker 报告回调。未恢复旧授权、删除断言或视为通过。未执行全仓 `pnpm check`，未上线。
+
+工作区同步后，逐文件比对通过。主目录重新构建的 `lib/process-runtime.js` 与隔离构建字节一致。最终在主目录按原时限串行执行 16 个测试文件，245 项全部通过，见 `main-build.log` 和 `main-focused.log`。桥接旧测试另行复跑仍有两项失败，见 `bridge-recheck.log`。
+
+### 4318 部门接单修复换版预检（2026-12-22 UTC）
+
+本轮用户要求更新本机 4318 后验证。目标是保留原工单、历史与授权，按原回执恢复失败复核，并让三类会话使用已验证的压缩预设。现场证据均位于忽略目录 `.artifacts/context-repair/publish/`。本轮未授权另行发布天天积分应用。
+
+- 02:44:43 的只读预检命中一笔在途工单。实装 249b0f70、PID 67113、集团就绪、13 个组织、修订 148。集团及天天积分六部门的实际 Router 和 Worker 均为用户选择的 GPT。原配额故障的重试投递数仍为 1。一次探测报 conflict，实际监听者未变，复探通过。见 `preflight.err`、`preflight2.log`、`preflight2.err`、`evidence-start.json`。
+- 集团原单第九次派工收到拒收，子级没有建立工单。集团仍标为运行中，未复核。独立核查确认现装代码只能重复查询。另三笔历史 Shell 操作没有活动进程、可执行队列或待完成的远程写入证据，保留原有不确定记录。见 `ticket-review.md` 和 `shell-audit.md`。未清理记录或重投。
+- 基线 40ef445 和当前协作区变更合成候选树 ba97ec6e，124 项源文件清单 88f90530。补丁重放、旧版和新版文件比对及运行脚本逐字节核实见 `roundtrip.log`、`build-evidence.json`。预构建与重建的三份类型声明仅存在成对枚举字段排序、文件名及其引用差异。两项旧桥接测试在已安装版和候选均失败，实装 DSH 三项独立复验通过，见 `bridge-old.log`、`bridge-candidate.log` 和 `native-independent.log`。
+- `preset.json` 核对宿主三类压缩配置的预期变更。独立空目录中的版本及配置切换、错误来源拒绝和原字节恢复见 `rehearse.log`。隔离副本比对 6 个文件和 4 个 SQLite 库，见 `backup-drill.json`。这些操作没有切换 4318，也不构成现场离线备份。
+
+#### 单票停止与退出验证（2026-12-22 UTC）
+
+- 用户允许卡死的旧单直接停止，后续由用户重派。只调用一次集团原管理接口的单工单停止操作。02:52:07 收到响应，02:52:33.721 工单才写入 `ended.by=human` 和 `ended.outcome=stopped`。原委派对应一条 applied 停止回执，执行已确认停止。保留 9 次派工，前序还是已完成。详情管理查询两次超时，实际工作台任务接口确认返工单已取消、原事项仍保留两张单。见 `single-stop-receipt.json`、`stopped.json`、`confirmed.err`、`confirmed-2.err`、`ui-before.log`。
+- 02:55:19 停止通知已确认。第一次空闲验证脚本未将前序单可选空字段序列化，修正脚本后，02:58:46 两次采样通过。03:16:39 再查，集团 30 张票都已结束，58 笔委派均已结束，日常会话可用，没有在途工作。3 笔已结束的历史委派缺少新格式的执行停止凭据。停止整个集团会额外处理这些绑定，禁止以这个操作代替停宿主。见 `idle.err`、`idle-2.log`、`field.json`。
+- 两次隔离关机都出现日常会话停止未确认。第二次在**隔离实例**先停止空闲集团仍复现。对照探针捕捉到后台服务已卸载，后续检查无法获取作业、子会话等信息。保留失败和退出记录。对照探针只收集异常，不用于真实实例。详见 `drill-1.log`、`drill-2.log`、`cause.log`。
+- 真实 DSH 空白隔离实例 58401 以旧版启动集团，验证插件、日常会话、退出进程、备份和启动复核。故意在候选启动后让后验失败。回切原版后插件、配置、同一会话、集团就绪和聊天准入均已验证，保留备份后新增的标记。3 次原生事件序号为 9、11、13。该实验对已退出且仅剩该日常关机错误的隔离实例允许启动时再核实。不能由此推断现场旧会话已安全停止或允许在现场跳过检查。见 `drill.log` 和 `release-review.md`。
+
+#### 交办原文与测试复核（2026-12-22 UTC）
+
+- 树 ba97ec6e 第一次全检在临时路径长度等检查报错后终止，退出码 130。改用系统真实临时目录，以 Node 24.24.0 串行重跑，类型检查和构建通过，Vitest 2,264 通过、79 跳过、7 项超时，退出码 1，未进 RSI。隔离双启动通过。45 个 Jarvis 文件 659 通过、83 跳过、1 失败，未指定实装 DSH 路径。125 个文件共 602,658,510 字节交接在原时限内通过。见 `check.log`、`full.log`、`isolated.log` 和 `jarvis.log`。
+- 全检失败的四个文件分别在 release10 参照版和新候选独立串行重跑。参照版 75 通过，路由和对话 3 项超时。新候选 78 通过。没有延长时限。该对照证明参照版也会超时，不能定位每一次超时的原因。见 `cases.txt`、`reference.log` 和 `candidate.log`。
+- 旧版组织网关用例对照 24 通过，新候选 23 通过、1 失败。原断言只有用户原话，未覆盖与原话不同的交办说明。按原需求逐字验证接单、Router、Worker 收到的材料和授权边界，复核依旧仅以用户原话为据。增加相同说明去重场景，保留制品核实、重启和执行次数等断言，两例都通过。见 `reference-jarvis.log`、`candidate-jarvis.log`、`contract-case.diff`、`gateway-after.log` 及独立复核 `contract-review.md`。
+- 仅同步该测试后，124 项源文件清单为 79857248，合成树 6da500db，补丁重放一致，重建前 27 项产物仍为 4d8a62a2。前一轮清单单独归档在 `evidence2/`。03:29 UTC 重新核实停止回执、模型、配置修订、重试次数和在途工单，见 `stop-recheck.json`。
+
+- 03:32 UTC 在原版 4318 登录真实浏览器，仅允许同源 GET 和 HEAD。初次在项目列表完整载入前查找项目，断言未找到。改为等目标项目标签出现后，从项目管理进入天天积分 APP 的原事项，实查显示「审核卡点」，详情底部「保存并下发」可见且可用。未点击下发。再通过已登录接口核对原事项和两张工单仍相关联。见 `redispatch-first.err`、`redispatch-readonly.log`、`redispatch-available.png` 和 `project-access.log`。该证据只验证旧版入口。
+
+#### 本地停机依赖的卸载顺序（2026-12-22 UTC）
+
+旧版首次终止信号交给 DSH 后，宿主直接并发卸载服务，日常会话在读 jobs 和 subagents 时已经失去它们。用户明确此次开发环境不要自动回退，要求修复关机。保留原运行配置、离线备份、完整检查、独立复核及失败时停止发布的保护。只对已经核准的那个返工单执行过取消。
+
+- 树 6da500db 第三轮全检常规部分 2,271 通过，79 跳过。RSI 246 通过，20 失败，4 跳过。缺少测试进程的 JARVIS_DSH_PACKAGE，原生用例找不到 DSH 包，隔离宿主在读取安装位置时失败，操作日志观测不完整。两个隔离启动通过。这轮重新构建的 27 项产物与首次独立构建逐字节相同，清单 9eeaa437。见 `.artifacts/context-repair/publish/qualified/`。
+- 改动前对本地实际 DSH 注册行为的观测发现每个信号有两个处理器，只有 profile-boot 中的对应处理器归宿主。首次空白探针在完成采样后错误地假定必有集团记录，读取阶段失败；改用观测原始注册位置重试。见 `publish/signal-count.err`、`publish/signal-origin.log`。没有替换 DSH 安装包或调用外部模型。
+- 初版顺序修复后在隔离实例两次启动集团、保留会话并正常退出，见 `publish/clean-cycle.log`。独立复核发现退出失败会误报端口冲突、超时可能被强杀、慢请求跨越停机以及关闭部分成功时重试重复关库的风险。新增代次校验、禁止新协议强杀、入场后读完请求体重新核实、按步骤关闭和同代重试。随后通过隔离测试启动器只向空白实例注入首次 JarvisRuntime.close 失败，确认报告 failed 且保留进程。相同启动代次重试退出，第二次启动恢复同一会话，正常退出。见 `publish/retry-cycle.log`、`publish/shutdown-review.md`。故障注入只用来验证重试。
+- 新检出 `.artifacts/context-repair/work2` 从同一 HEAD 开始，离线锁文件安装，合成树 007e8e4c 在类型检查期间为修正启动中不同信号的先后次序主动终止，退出码 143。补充反例后信号测试 12 项全部通过。合成树 7d55a422，132 个变更文件清单 d03551d5，包含相对 6da500db 的 12 个退出相关文件，补丁重放一致。03:49:19 UTC 从类型检查重新执行完整检查，本次从一开始即指定实装 DSH 0.2.1-rc.5。见 `.artifacts/context-repair/publish2/` 中的 `prior/`、`signal-final.log`、`roundtrip.log`、`build-evidence.json` 和 `qualified/`。
+
+#### 旧版切换演练和研究原文的兼容性（2026-12-22 UTC）
+
+- 上轮 `publish/qualified` 的 Jarvis 专项另有 716 通过、28 跳过，未替代同轮失败的完整检查。以下证据均位于忽略目录 `.artifacts/context-repair/`。
+- 旧版与 7d55a422 在独立的一个组织中向前切换。旧版宿主退出后，集团进程退出码为 0，但日常会话尚未确认安全停止。按实验条件完成离线备份后启动候选，核对同一会话、历史归档前缀、恢复后的聊天状态及原生事件序号 9 至 11。新宿主正常退出。另测两次正常启停、一次注入关闭失败后同代重试、27 项原生生命周期测试均通过。证据见 `publish2/forward-cycle.log`、`forward-review.md`、`clean-cycle.log`、`retry-cycle.log`、`native27.log`。该实验专门复现旧版错误，无法证明旧代内存中的工作已清空。没有把延后核实用于真实 4318。
+- 树 7d55a422 的完整检查于 03:49:19 至 04:13:13 UTC 执行，退出 1。Vitest 2,271 通过、79 跳过。RSI 267 通过、3 失败、0 跳过。旧版打包观测的初次验收、越界拒绝、重新授权修订均因委派原文追加交办说明而无法读取末行数据。两次排查中首次缺少 npm_execpath，第二次保留了末行被覆盖的证据。见 `publish2/qualified/full.log`、`rsi-control.log`、`rsi-control2.log`。另做的两次隔离启动通过。
+- 新检出 `work3` 从同一基线离线安装并复演补丁，合成树 6f3d5e9c，132 项清单 5e6122c1。与 7d55a422 相比仅修改原文格式处理及其测试。保留现有原文、说明、权限、独立验证器和脚本。10 项交办输入测试和失败的 3 项研究测试分别通过。见 `publish3/target.log`、`research.log`、`observation-review.md`。外形相同的普通消息也可能改变说明位置，详见[原文协议](../delegation-efficiency/context.md)。
+- 04:11:41 UTC 启动 `work3` 的完整检查。主工作区和首次独立构建均为 27 个文件，清单 d43081bb。完整检查重新构建的清单为 49677864。15 个运行 JS 逐字节相同，仅飞书声明枚举的顺序、对应声明文件名和两处导入引用不同。见 `publish3/seal.py`、`build-evidence.json`、`qualified/intermediate.sha256`，本次以完整检查重建的全部文件为准。
+- 上轮 `publish2/qualified/jarvis.log` 专项 753 通过、28 跳过，无失败。该轮完整检查仍以退出 1 记录。新树 `publish3/qualified/full.log` 中 Vitest 2,272 通过、79 跳过。此前失败的三项观测研究在这一轮的完整运行中均已通过。
+- 在 6f3d5e9c 上再次使用本机安装的 DSH 0.2.1-rc.5 启动独立实例。两次正常退出、首次注入失败后保留同代重试、配置演练和 27 项原生测试均通过。单组织旧版到候选的实验再次复现旧版未确认停止，核实备份后重新载入同一会话，事件序号 9 至 11。候选正常退出。独立复核核对了 722 个文件、两份索引、产物、生命周期记录及隔离副本。见 `publish3/forward-review.md`、`extra.log`、`forward-cycle.log`、`native27.log`。
+- 新树再次单独执行旧入口 `jarvis/process-runtime/dsh-bridge.test.mjs`，23 通过、2 失败，退出 1。与旧版一致，仍要求在旧桥提供已迁移的回调。按原时限另跑 `multilevel-native.test.mjs` 和 `native-host.test.mjs` 中的实装 DSH 双次跨组织委派、旧身份撤权和两种角色工具组装，3 通过、0 跳过。见 `publish3/bridge-separate.log`、`native3.log`。保留两处原失败和原权限边界。
+
+#### 2026-12-22 UTC　本机 4318 更新与核实
+
+本轮证据均在忽略目录 `.artifacts/context-repair/publish3/`。用户同意重启，明确开发环境不回退。保留一次旧宿主日常清理异常并在启动后再次核实，未接受其他停机异常。只处理原卡住的返工单，未代用户下发、修改模型、验收或发布天天积分。
+
+1. 04:11:41 至 04:35:45，树 6f3d5e9c 在 Node 24.24.0、DSH 0.2.1-rc.5 下执行 `pnpm check` 退出 0。Vitest 2,272 通过、79 跳过，RSI 270 通过、0 跳过，后续三类检查完成。两次隔离启动退出 0。Jarvis 专项至 04:46:01，753 通过、28 跳过、无失败，含原期限内完成 125 个文件交接的受控样例。132 项源码和 27 项构建产物复核相符。单独跑的两项旧桥测试失败仍保留。见 `qualified/`、`qualified-suite.log`、`forward-review.md`。
+2. 04:46:24 只读预检通过。04:47:08 再次确认空闲，旧宿主退出后集团子进程退出码为 0，但只出现预期的旧版日常会话待清理标记。历史记录与关机前一致。离线备份逐个核对 53 个文件和 49 个数据库，04:48:05 完成。保留离线副本和旧版本，不自动回切。见 `real-dry.log`、`plan-1797914812855.json`、`daily-recheck-1797914812855.json` 和对应的备份回执。
+3. 04:49:13 首次启动核实失败，集团在停止原生后台任务和子会话阶段超过日常清理的 15 秒总时限。新版宿主保留，未误报就绪，也未强杀。核对同一宿主、原运行意图、无新任务、原会话和工单后，04:50:14 使用官方启动接口附本次 recoveryId 重试一次。04:50:42 返回 200，集团就绪。未修改超时、未清库。见 `apply.exit`、`failure-1797914812855.json`、`operator-check-1797914812855.json`、`recover-1.log`。
+4. 04:51:32 和 04:54:05 在实际实例复核。原生事件序号 4901 至 4903，原有 76 条聊天投影及 1,170 条原生归档记录前缀保持。集团可聊，13 个组织、修订 148，设置与备份一致，无待清理项。集团及天天积分 6 个部门的 Router 和 Worker 共 14 项均为使用者选择的 GPT-6.3-Astra High。原有 30 张集团工单、58 条委派记录未变，前序完成、返工单停止、停止回执一次、原重试投递一次。运行插件为 `work3`，8 个实际 HTTP 资源与候选一致。见 `recovered-check.log`、`daily-rechecked-1797914812855.json`、`released-1797914812855.json`、`after-check-live.log`。以上为重试后实测，不覆盖首次失败。
+5. Chrome 只读访问。两张工单同一事项，分别显示前序与续办。第一轮只取前 50 条历史错误，没有读到配额问题。第二轮加载至 91 条后查到 11 条，但截图选择首条记录时超时。第三轮按部门定位，核对并截图集团、发布运维部和研发管理部的历史配额错误，发布运维部显示累计 26 条错误。接着切到组织列表超时。另开浏览器从日志重进组织架构，列表显示全部 13 个组织的 Router 入口。进入发布运维部的编辑器，显示 GPT-6.3-Astra High，页面无脚本报错。项目管理中的原事项为「审核卡点」，「保存并下发」可见且可用，未点击。见 `browser-live.log`、`browser-paginated.log`、`browser-all-pages.log`、`router-visible.log`、`redispatch-readonly-live.log` 及对应的退出码和截图。
+6. 04:53:01 起原工单详情返回，随后项目读取超过 60 秒。04:56:52 至 04:57:22 保留原请求及原超时串行复验，两次查询合计约 30 秒，关联事项、原工单及返工单均相符。见 `project-access-live.err`、`project-recheck.log`。首次启动超时和页面延迟须继续排查，不能将这次成功推断为稳定性达标。
+
+#### 项目管理首屏一直显示同步（2026-12-22 05:01–05:03 UTC）
+
+- 用户在 4318 打开项目管理，首屏只见「正在同步项目与事项数据」。沿用实装 6f3d5e9c，单独只读请求组织拓扑 16 毫秒，项目与事项 17,685 毫秒（收到响应头 17,681 毫秒），同一返工单详情 615 毫秒。实际响应为 HTTP 200，6 个项目、30 个事项、4 个不同的 activeWorkRef。组织拓扑对照请求独立于项目接口的内部组织目录读取。
+- Chrome 新页面只点击一次项目管理，点击后约 13.9 秒显示项目。先发 1 次列表请求，首个响应返回前又发 6 次，每次均紧随 turn-completed 事件。同步历史消息与会话状态都会触发这个事件，项目监听器使用强制刷新绕过在途请求合并。页面展示并不等待这 7 个请求全部结束。
+- 项目读取会并行获取 4 个关联工单的详情，等最慢一项完成。集团查询在返回前还须等待与后台共享的调度轮次。用关机备份的独立副本执行实装源码的 reconcileDepartmentNotices，连续三次用时 1,736、1,742、1,690 毫秒。每轮检查 30 张工单，有 5 次单派工键未命中后遍历全部 58 条委派，累计读取委派 JSON 315 次、233,691,487 字节，含重复。此计数是解码前的记录大小，不是网络流量或独占磁盘读取量，不能直接用单轮耗时乘以浏览器请求数。
+- 本次仅诊断，无派单、业务变更或换版。回归需同时核实历史消息回放期间的请求次数、查询与调度等待、无关委派扫描量、正确的权限和状态、失败提示及用户实际看到首屏的时间。脱敏证据在 `.artifacts/context-repair/project-timing/` 的 `measure.log`、`first.log`、`sweep.log`。
+
+#### 2026-12-22 UTC　项目管理打开慢
+
+用户在 4318 点击项目管理后长时间停留在同步提示。主会话负责，基于本地 40ef4455 和此前已装树 6f3d5e9c，在隔离工作树 `.artifacts/context-repair/work4` 维护本轮 21 项差异，交付目标为本机开发实例。本地 origin/main 仍取 bff3d94，未联网复核、提交、推送或合入。证据根目录为 `.artifacts/context-repair/publish4/`，包含候选树、补丁回放、摘要和原始日志。开发者工具与受控测试均由本次 Codex 会话执行，不计作 SuperJarvis 自我修改。
+
+- 旧版在 Chrome 的 首屏从点击前到天天积分标签显示为 13,891 ms，静态历史导致首个列表未返回时又请求 6 次。单次列表分别为 17,685、19,970、15,065 ms。最后一次在大文件测试结束 24 分钟后，通过同一服务的健康、组织、日常状态分别为 11、11、52 ms，无在途任务，集团进程多次接近单个 CPU 核心的使用上限。源日志见相邻 `project-timing/` 和本轮 `before-view.log`、`latency-live.log`。
+- 页面把完整聊天快照与同一条 SQLite 查询的序号一起使用，避免历史分页误报。刷新合并，保留变更后的最后一次补读和显式刷新，隐藏页恢复补读，初次失败提供重试。复审发现旧草稿、里程碑等控件会误用已更新的版本号，现以原对象校验，阻断失效操作，保留编辑内容。回归包括撤销托管后触发旧操作、批量下发及写入返回先后。前端 6 组 124 项通过，见工作树 `.artifacts/project-ui-review/`。
+- 列表按持久归属批查真实工单，不等调度、签发回复令牌或查询历史提问。保留原授权机制和详情接口。现行 Gateway 支持只读判定，只有旧查询接口的历史外接服务仍需兼容读取。通知检查用已有父工单索引。只在 SQLite 已提交版本和工单匹配时复用无等待结论，仍读取网关关联，待投递项不缓存。旧键、同连接和外部写入、回滚、重启、失败重试见 `tests/department-notice-scan.spec.ts`。旧 30 单 58 条委派备份的三轮扫描 1,736 / 1,742 / 1,690 ms 降为 145 / 1 / 0 ms，解码委派记录由每轮 315 次降为 25 / 0 / 0。相同备份的受控列表重放只读 SQLite，以进程内函数替代 IPC 传输，假定组织就绪，不读组织目录。耗时 92.8 / 25.9 / 20.8 ms，每轮 1 批 4 单、0 调度，项目、事项、附件计数和可追加性与实机摘要相符。见 `sweep.log`、`compare-snapshot.mjs` 和 `compare-snapshot.log`。
+- 最初专项发现模拟时间未推进及新测试漏登架构目录，修正测试时钟和文档后复测。独立复核发现历史问答旁路、旧卡片撤销托管后重新授权风险，修正并复核。首轮全检 `qualified/full.log` 常规通过 2,276、跳过 79，RSI 通过 266、失败 4，涉及隔离宿主启动两次、关闭一次和快照未完成。与文件交接等专项并行，时间重合不足以证明因果。文件交接为程序生成的 125 个测试文件、602,658,510 字节，使用隔离本机进程，301.2 秒通过。Jarvis 专项 771 通过、28 跳过，原生专项 27 通过。第二轮 `serial/full.log` 常规 2,275 通过、79 跳过，wrongRepair 超过 10 秒限制，RSI 未启动。各轮保留同一门槛。
+- 初次只读探测误把运行中预写的崩溃恢复意图当成必须清零的标记。改为核实运行期同代意图和已就绪的进程，停止后才验证清理完成。同步核验历史后健康请求曾出现 ECONNRESET。探测进程改用新 HTTP 连接，原 1.5 秒时限保持。真实双采样、独立实例双启动、正常退出、注入关闭失败后的同代重试、隔离换版及复查见 `probe3.log`、`isolated.log`、`clean-cycle.log`、`retry-cycle.log`、`rehearsal-final.log`。
+
+- 第三轮在同一候选树 `8c3271c0a22d075d250974c78544621c900d2554` 用相同 Node 24.24.0、DSH、原套件和时限，Vitest 限单进程并发，独立执行 `pnpm check`，07:06:55 UTC 退出 0。常规 2,276 通过、79 跳过，RSI 270 通过、0 跳过，三个开发目录检查通过。27 个产物与专项使用的构建相同。原 2 个桥接断言不在本轮专项内，未宣称修复。见 `solo/full.log`、`serial-evidence.json`、`source-review.md` 和 `release-review.md`。
+- 两次正式预检一致，旧宿主 26571 和集团 28093 正常停止，无强杀。按计划 72ab3370 校验离线副本 53 个关键文件、49 个 SQLite 库。切换后新宿主 23747 首次健康探测超时，实际集团第 0 代恢复时清理原生后台任务及子会话超时，未启动业务。控制器包裹了错误前缀，磁盘中是上代 1 已停妥的原始标记。独立复查后由 `recover-start.mjs` 核对完整单一错误、旧代标记与备份一致、新宿主无新增集团业务、会话与设置、原启动意图、无在途工作和正式恢复标识，调用原生启动接口一次。07:13:43 UTC 双采样核实新集团 25406 就绪，无待清理。未自动回退或重派工单。首轮探测、重试与复核分别见 `apply.err`、`after1.err`、`inspect-retry.log`、`recovered.log`、`roll/released-72ab*.json`。
+- 本机 Chrome 用同一点击前标记到天天积分标签显示计时，三次 1,731 / 1,677 / 2,903 ms，中位数 1,731 ms。每次 1 个成功列表请求，显示后再等 11 秒无重复、无页面错误。请求可能在点击前即从侧栏发起，计时与单个请求耗时不同。相同列表直接请求 19,970 → 1,239 ms，后续另测 766 ms。项目、事项、组织目录、附件计数及可追加状态的摘要相同；9 项静态资源、13 组织和修订 148、30 张工单、58 条委派、76 条对话、1,171 条会话记录、模型及两张工单的原有状态保持。实看前序和续办、历史报错来源、Router 编辑器 GPT 选择和保存并下发入口，未提交新业务。见 `post-1797923611/` 八项通过、`first-2.log`、`first-3.log`、`latency-after.log` 和 `post-review.md`。
+- 仍有限制。无在途工单时，复测后连续 12 秒集团 CPU 时间增加约 11 秒，宿主也有较高占用。第三轮 Chrome 的单个列表请求仍耗时 4.212 秒。组织设置读取仍可能较慢，首轮启动未自动恢复。下一轮独立采样进程热点、组织详情读取与原生会话清理各段耗时，保留原授权、原时限和停机保护。一次换版不证明长期稳定性。
+
+#### 组织列表在执行设置返回前显示旧 Worker 模型（2026-12-22 07:38 UTC，已复现，未修复）
+
+- 本机 4318 实装树 `8c3271c0`，Chrome 从工作台打开组织架构，选择列表视图。点击后 633 ms 出现 13 行，集团中枢与 TTJF 六个部门显示 DeepSeek-V4.1-Flash。到 30,876 ms 七行改为 GPT-6.3-Astra，错误显示持续 30,243 ms。所有大脑名称对应的模型保持不变，13 个 Router 从未同步更新为配置值。
+- 前后只读比对组织修订 148、各引擎设置版本和模型标识一致。集团设置版本 18，Worker 与 Router 均已配 GPT。新 Worker 按 `src/app/sessions.ts` 的 executor.model 初始化。本轮没有发起推理或派单，不能据此推断既有会话用哪个模型。
+- `jarvis/public/composition.js` 的 refreshService 先渲染拓扑，effectiveWorkerModel 在缺执行值时取初始化值或大脑模型。拓扑请求 20 ms，完整设置请求 30,552 ms。`jarvis/process-runtime/control.mjs` 的 get 分四批读取各组织执行设置和能力目录，统一返回。未测量每个子步骤的耗时。
+- 验收应覆盖列表、拓扑和配置摘要初次打开、刷新、读取失败及空模型。执行值未确认时明确显示读取中或未同步，保留真实未配置状态。当前组织的模型应能独立显示，验证其余组织读取不阻塞、无额外业务启动和设置写回。仍需修复和实测。检查脚本、前后截图及采样见本机 `.artifacts/context-repair/model-inspect/`。
+
+#### 2026-12-22 UTC　组织页初始值误显
+
+实装 8c3271c0 的组织列表先展示初始化 Worker，30,243 ms 后集团和 TTJF 六行才纠正。核对全程显示、完整设置与权限、独立更新和错误处理。原始对照在本机 .artifacts/context-repair/model-inspect。
+
+**2026-12-22 UTC 本机换版复验**　原配置用于初始化，前端读取执行设置前将其当成当前 Worker 展示，纠正又受全部组织和目录加载影响。树 `290bf9186b0af629583c0f540be75a2066859230` 逐组织校验原设置、先发送已确认的模型与并发。未读取时显示「读取中…」，读取失败显示「未同步」，空值和未初始化分别标识。保留旧 JSON、原管理读取和完整配置到达前的编辑保护。代码及测试由开发助手实施，独立源码与放行复审见本机 `.artifacts/context-repair/publish5/{source-review,release-review}.md`。下列证据均在该 publish5 目录，个人数据不入库。
+
+- 同版 Node 24.24.0 的 `pnpm check` 退出 0，常规 2279 项通过、79 跳过，RSI 270 通过。组织加载等专项 77、原生专项 27、换版安全测试 5 均通过，各组有重叠。Jarvis 806 项首轮 777 通过、28 跳过、交接超时 1，单项重试仍失败。原版对照、候选单跑及完整重跑中交接均通过，完整重跑 778 通过、28 跳过，保留原时限，波动根因未确定。首次隔离 Chrome 未捕获中间状态，退出时进程未停妥，后续确认停妥。第二个隔离实例受控延迟，验证 13 行初始占位、最终模型和并发及正常退出。两次隔离换版、正常和注入关闭失败后重试的演练均通过。
+- 操作者以 Node 22.23.5 执行 `roll/roll.mjs`，计划 `1a897e91…`。双预检空闲，旧版正常排空，离线备份核对 56 个文件、49 个 SQLite 库。首次 apply 在换链启动后健康探测 1613 ms 超时，首次 after 确认集团第 0 代旧会话清理超时，均退出 1。经 inspect-retry 核对同代、备份和无在途工作，显式调用一次 retry-root，10:41:32 UTC 成功，after-recovery 于 10:41:58 独立复验成功。26 个资源仅 composition.js 与 identity.js 变化。76 轮对话、1171 条记录、30 张工单、58 条委派及 12 个下级原运行意图一致。未回退、未重派。
+- 4318 原始 Chrome 对照在 `../model-inspect/run1.log`，点击至显示正确 30,876 ms，633 ms 首帧起七行曾误显。换版后 live1 未捕获网络完成事件，live2 记录 ERR_ABORTED，均观察到正确显示且未误显，保留失败，不计入完整验收。live3 验证脚本漏载期望值，未计入。修正脚本后使用 Chrome 直接请求，限制同源只读并保留网络完成、完整设置、配置按钮、每次 DOM 变更和页面错误断言。live4–6 均退出 0，各一次完整请求，浏览器报告各收齐 93,763 字节正文。原对照启用了请求拦截，新三轮未启用，两者均从工作台点击进入组织列表计时。结果仅代表本机采样，拦截期间的中止原因未证实。
+
+| Chrome 轮次 | 首帧 ms | TTJF 研发管理部确认 ms | 全部 13 行确认 ms | 完整响应结束 ms | 已核实配置按钮可用 ms | 误显与页面报错 |
+|---|---:|---:|---:|---:|---:|---|
+| live4 | 398 | 4285 | 4945 | 4981 | 5231 | 0 |
+| live5 | 405 | 4301 | 4873 | 4884 | 5212 | 0 |
+| live6 | 482 | 4609 | 4947 | 4956 | 5245 | 0 |
+
+由 `verify-ui-direct.mjs` 采样，截图保留集团初始、最终及 TTJF 研发管理部最终卡片。post-ui 复核原设置和版本前后逐字节一致，集团 ready，12 个下级停止。未写入模型、未发起推理、未验收天天积分业务功能。外部脚本用于观察及授权换版，不随产品执行，不计作自主改进。旧版和已核备份保留，未做整库还原及逐附件核验。
+
+#### #31　原单取件与验收，2026-12-23 UTC
+
+- Worker 换代后旧投递已被原生宿主确认，新接手者实际没读。按当前指派派生原生投递标识，保留原求助号，待启动状态不消耗上级答复。回归见 `worker-help-native-binding.test.mjs`、`worker-help.spec.ts`。
+- 无实物即可确认补件的问题由接收方取件回执、实际来源和本地文件共同核实。复验见 `worker-first-flow.spec.ts`。新答复到达部门与 Worker 实读分别记录。
+- 独立复核重现纯管理节点冒充执行者、作业尚未退出就接受、重启后证明消失，回归见 `worker-business-review.spec.ts`。同一句摘要分别交回失败、阻塞和放弃时，修复前 3 例误放行，修复后拒绝，见 `worker-local-review.spec.ts`。核查当前与历史报告的原始提交状态，不能借用失败指派。普通正文引用 RSI 日志不改变派工路径。
+- 计量反例含缺账、重试、提前计时和错作业。详见[验证记录](../delegation-efficiency/verification-results.md#worker-first-31)。本地测试不关闭线上问题。
+
+#### #31 实现独立复审，2026-12-23 UTC，开放
+
+以 `40ef4455c53b` 加本地开发改动为基线。[九项复现、源码与关闭条件](../delegation-efficiency/worker-first-implementation-review.md)分别涉及错误路径送验、对话误关单、旧报告复活、批量下发丢标准、未读即停止、更新线索误停、重复补件、补件目录及实验条件。主审与独立评审已复核，修复负责人和复验版本待定。现有通过用例不关闭以上问题。
+
+#### #31 九项修复的本地复验，2026-12-23 UTC
+
+本轮主会话负责整合，三组子任务分别修复作业核验、补件、实验计量。另由三组未参与对应实现的子 Agent 复核。首次发现及修复中的追加反例均保留，见[实现复审](../delegation-efficiency/worker-first-implementation-review.md)与[复验记录](../delegation-efficiency/verification-results.md#review-fixes-31)。新增长期回归覆盖错环境、旧证据、非目标计划、部分成功与乱序、生产条件不同、修订期间保留、答复未读、真实取回增量及版本化计量。实单、部署与计费效果仍开放。
+
+**#31 4318 发布复核，2026-12-23 UTC。** 保留原生取件校验和邻件拒读检查。额外宿主专项在规范目录下 52 项通过。现场对照启停意图、软链、历史摘要和浏览器显示，原生夹具的 macOS 路径别名仍待修复。见[发布记录](../delegation-efficiency/verification-results.md#release-4318-31)。
+
+**4318 消息回执与重复询问，2026-12-23 UTC。** 旧版重试漏带取消标记，流事件冲突可能掩盖真实错误，部门就绪消息遗漏模型失败登记。前端、真实适配器、Router、SQLite 恢复及原生传输均有回归检查。保留丢失确认、撤销、提交编号不符和末轮中止的反例。宿主适配器专项需要指定受影响的 DSH 安装包，未在远程 CI 验证。见[排查与复验](../delegation-efficiency/verification-results.md#stream-4318)。
+
+**组织休眠图标，2026-12-23 UTC。** 休眠原先与停止共用灰点，轮询写入整段文字还会删除图标。改用独立显示状态，单独更新文字。新增 jarvis/org-workbench.test.mjs 回归，覆盖休眠、启动、运行、手停、清理失败和普通停止。隔离树缺少已构建的网关导致首次路由测试无法加载，pnpm build 后重跑 node --test --test-concurrency=2 jarvis/org-workbench.test.mjs jarvis/composition{,-routing,-settings,-runtime}.test.mjs jarvis/organization-loading.test.mjs，144 项通过。Chrome 首次测试对带片段的本地拦截地址匹配失败，修正测试拦截后复验正常。证据见 .artifacts/org-sleep-icon/ 下的 node2.log、visual2.log、rail.png、badge.png 和 demo.png。
+
+## 2026-12-23 · 授权过期与撤单回执
+
+- [变更监听与启动保护](../adr/0003-worker-operation-permits.md)覆盖撤权发生在资料检查后、进程创建前的竞态。保留逐次路径的原始断言。新增四个 Node 测试套件并接入 scripts/rsi-gate.mjs，覆盖授权、变更、撤单和强退。运行 pnpm test:operation-permits 单独核对本机 DSH 的独立进程、真实命令输出和启动延迟，历史性能失败同样保留在[验证记录](../delegation-efficiency/operation-permits.md)。
+- 回执持续失败时，重试与原网关领取可能在同一轮重复发送撤单。tests/gateway.spec.ts 先复现首次期望 1 次、实际 2 次，随后让同一轮的领取复用重试状态，检查每轮调用次数、工单拦截和恢复后只提交一次。
+- [应用凭据](../delegation-efficiency/application-model-credentials.md)目前只有设计准入条件，未建立自动检查，不得将模拟结果写为真实模型通过。
+
+**2026-12-23 [项目测试密钥](../delegation-efficiency/project-model-test-results.md)，发布前记录。** 冻结付费核验项，拒绝普通浏览器证据替代。覆盖关闭、过期、费用恢复、撤销、项目回收和重启续办。自动化入口 pnpm test:model-verification 和 pnpm test:model-verification:native，固定 Node 专项纳入 RSI 门禁。
+
+**2026-12-24 UTC，[4318 本机更新](../delegation-efficiency/project-model-test-results.md#local-4318)。** 本次首轮网页已就绪但集团对话不可用。复核须覆盖集团 `canChat`、各组织进程及启动意图、首次健康检查耗时、未回报指派的自动恢复和历史命令不重放。隔离实测 18 秒清理及失败保留进程，通过官方重试恢复。记录了自动续办的命令与父子绑定。此次发布脚本仅为本机证据，慢清理及部门先于集团恢复的场景仍需正式回归。
+
+## 2026-12-24 UTC · 全局凭据的错误归属和回显
+
+- 首次试验中隔离的命令提供方与外层不同。按真实作用域绑定执行器，只在最终进程创建处提供命名环境变量，普通命令、探测、并发、停止和重新准入保留原检查。
+- 复审发现 JSON 数字和字段名、多行和跨页报告有漏检，固定提示、原生读取包装和阻止反馈会误拦。对原始聊天保留全文，仅在检查副本识别固定结构。文件读取按路径、行号重组，保留单页并去除重叠的相同行。轮换和删除后继续核对。独立复审已复核原反例。
+- 运行 `pnpm build` 后执行 `pnpm test:credentials`。`scripts/rsi-gate.mjs` 固定纳入目录、API、页面和内容检测测试。实际 DSH、原生工具和进程联动另有专项。旧桥的两项失败在改动前已独立复现，原断言保留。详见[环境、回执及仍有限制](../delegation-efficiency/global-credentials-results.md)。
+
+**2026-12-24 UTC · 本机全局凭据更新**
+
+[本机切换](../delegation-efficiency/global-credentials-4318.md)第一次在停机后检测到在途派工变化，阻止切换。修正发布检查，包含页面外的原生会话、输入、交接和引擎操作。实测变化和 13 种在途情形均被拒绝。启动器内置检查仍待接入，不能据此关闭通用重启问题。
+
+**2026-12-24 UTC · 凭据误拦原对话**
+
+[工作台凭据历史修复](../delegation-efficiency/credential-history-replay.md)处理登记历史中出现过的凭据后，同一对话的干净重试也遭阻止的问题。`pnpm test:credentials` 覆盖活动及已退役值、重叠命中、重复投影、原生重载、两次失败后的原轮次重试和本轮敏感输入。另用 `gateway.test.mjs` 与 `operation-logs.test.mjs` 检查历史替换不能充当真人提交、掩盖后台来源、重复归档或触发工单。
+
+## 2026-12-24 UTC · 4318 已安装版本与主线整合
+
+用户授权将 SuperJarvis 的全部现有改动提交 PR 并合入主线。基线为 `bff3d94`，整合分支保留 PR #29 的 `999287a` 和 `f3ed989`。目标包括工作台、项目与事项、多级委派、按需领取资料、派工权限复用、全局凭据及历史对话恢复。本次操作限于 SuperJarvis 仓库，不改变在办任务和运行实例。
+
+- 在独立工作树按锁文件离线安装。对照已安装源树 `7ece7aac`，执行代码、配置、构建脚本和依赖相同。公开版本更新了文档、脱敏示例、末尾空行与本机状态忽略项。独立复审核对版本关系和公开范围。原始记录保留在本机忽略目录，登录状态、凭据和值班日志均不随提交分发。
+- 以 Node 24.24.0、pnpm 11.7.0 和 DSH 0.2.1-rc.5 构建并用 `npm pack --ignore-scripts` 打包。两个包各 185 个文件，执行文件逐字节相同。声明文件的字面量成员顺序、由此产生的文件名与引用有差异。安装包 SHA-256 为 `f798a17859282e4faec5d9ffb8dfdd671d7c03f3b29c96af1193f14553c496d4`，本次独立构建为 `fd7d187e13215a2851ad35f9156052dfca666b5810e5ff50d1ae9f1fa7c597a7`。
+- [安装前完整检查及回放证据](../delegation-efficiency/credential-history-replay.md)记录同版执行代码的全检。公开工作树另跑文档、类文档及模型验证 11 项，工单界面 31 项，`pnpm test:credentials` 19 + 3 项，原生 DSH 委派、会话角色、撤销和重试 6 项，均通过。隔离测试未使用用户凭据发起外部模型请求。
+- 单独执行 `node --test --test-concurrency=1 jarvis/process-runtime/dsh-bridge.test.mjs`，主线 21/24、候选 23/25，均退出 1。两者共同失败的是旧桥中 Router 和 Worker 回调、完成回执后撤权两项。主线另有一项实例命名空间失败。原断言和检查命令均保留。现行原生路径专项的通过不能消除旧桥失败。
+- 本机 `.artifacts/credential-merge-20261224/` 下保留基线与候选日志、文件比对和完整检查记录。合入时再核对远端主线可达性与目录树。用户原会话的后续实际验收仍需单独确认，仓库操作不代替验收。

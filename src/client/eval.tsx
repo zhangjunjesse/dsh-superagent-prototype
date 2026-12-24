@@ -189,11 +189,13 @@ function PolicyBlock() {
   </form>
 }
 
-function EvalBlock() {
+function EvalBlock({ routerModelHref }: { routerModelHref?: string }) {
   const { t } = usePanel()
   const block = useSettings().settings.blocks.eval
   const saved = { ...block.value, timeoutSeconds: String(block.value.timeoutSeconds) }
-  const draft = useBlockDraft('eval', saved, block.revision, value => ({ ...value, timeoutSeconds: numberOf(value.timeoutSeconds) }))
+  const draft = useBlockDraft('eval', saved, block.revision, value => ({
+    ...value, timeoutSeconds: numberOf(value.timeoutSeconds), model: routerModelHref ? block.value.model : value.model,
+  }))
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   return <form className="dt-form dt-block" onSubmit={event => { void draft.submit(event) }}>
@@ -208,18 +210,48 @@ function EvalBlock() {
         <Input type="number" min={LIMITS.evalTimeoutSeconds.min} max={LIMITS.evalTimeoutSeconds.max} required value={value.timeoutSeconds}
           onChange={event => edit({ timeoutSeconds: event.target.value })} />
       </Field>
-      <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
+      {routerModelHref ? <Section title={t('routerModel')} hint={t('assessorModelHint')}>
+        <p className="dt-flow"><span>{block.value.model
+          ? [block.value.model.provider, block.value.model.model, block.value.model.reasoningEffort].filter(Boolean).join(' · ')
+          : t('routerModelUnset')}</span>
+          <a className="dt-textlink" href={routerModelHref}>{t('routerModelEdit')}</a></p>
+        {JSON.stringify(value.model) !== JSON.stringify(block.value.model) &&
+          <p role="alert" className="dt-hint">{t('routerLegacyDraft', { model: JSON.stringify(value.model) })}</p>}
+      </Section> : <Section title={t('assessorModel')} hint={t('assessorModelHint')}>
         <ModelField id="dt-eval-model" value={value.model} onChange={model => edit({ model })} />
-      </Section>
+      </Section>}
     </Fields>
     <SaveBar {...draft} onDiscard={draft.discard} />
   </form>
 }
 
-export function EvalSettings({ version }: { version?: string | undefined }) {
+/**
+ * Keep only the model in this draft. The complete eval block and its corresponding revision
+ * come from one server snapshot, so a concurrent timeout change must pass the normal rebase.
+ */
+export function RouterModelSettings({ instanceId }: { instanceId: string }) {
+  const { t } = usePanel()
+  const block = useSettings().settings.blocks.eval
+  const draft = useBlockDraft('eval', { model: block.value.model }, block.revision, ({ model }) => ({ ...block.value, model }),
+    `eval/router/${instanceId}`)
+  const { model } = draft.value
+  const valid = !!model?.provider.trim() && !!model.model.trim()
+  return <div className="dt-form dt-router-model-settings" onKeyDown={event => {
+    // This view is embedded in the organization metadata form. Enter must never submit that form.
+    if (event.key === 'Enter' && event.target instanceof HTMLInputElement) event.preventDefault()
+  }}>
+    <Fields disabled={draft.busy}>
+      <ModelField explicit id="dt-router-model" value={model} onChange={model => draft.edit({ model })} />
+      {!valid && <Hint>{t('routerModelUnset')}</Hint>}
+    </Fields>
+    <SaveBar {...draft} saveDisabled={!valid} onDiscard={draft.discard} onSave={() => { void draft.submit() }} />
+  </div>
+}
+
+export function EvalSettings({ version, routerModelHref }: { version?: string | undefined; routerModelHref?: string }) {
   return <div className="dt-form">
     <PolicyBlock />
-    <EvalBlock />
+    <EvalBlock routerModelHref={routerModelHref} />
     <ConfigHistory blocks={['policy', 'eval']} versions {...version ? { focus: version } : {}} />
   </div>
 }

@@ -1,7 +1,12 @@
+import { OperationPermits } from './operation-permits.mjs';
+import { LaunchLock, StopFences } from './operation-changes.mjs';
+import { ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { hasRecoverableWork } from './delegation-activity.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { DelegatedGithubDrafts } from './github-draft.mjs';
@@ -10,8 +15,10 @@ import { NativeHost, installNativeLifecycleGuard } from './native-host.mjs';
 import { nativeHash } from './native-journal.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
+import { inspectParentSelection, inspectGithubSource, GithubSourceFact } from '../../lib/process-runtime.js';
 import { lockSync } from 'proper-lockfile';
-import { ArtifactHostChunkSchema, ArtifactTransferSchema, COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
+import { ArtifactBatches } from './artifact-batch.mjs';
+import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, HistoryQuerySchema, HistoryPageSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
   GithubDraftHistorySchema, DeliveredGithubFileRequestSchema, DeliveredGithubFileSchema, WORKER_TOOL_NAMES, WorkerSkillsSchema, normalizeEngineConfig, Store } from '../../lib/process-runtime.js';
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
@@ -38,10 +45,22 @@ function directory(path) {
   mkdirSync(path, { recursive: true });
   return realpathSync(path);
 }
+function canonicalTarget(path) {
+  const absolute = resolve(path);
+  const missing = [];
+  let ancestor = absolute;
+  while (!existsSync(ancestor)) {
+    const parent = dirname(ancestor);
+    if (parent === ancestor) break;
+    missing.unshift(basename(ancestor));
+    ancestor = parent;
+  }
+  return existsSync(ancestor) ? resolve(realpathSync(ancestor), ...missing) : absolute;
+}
 function normalized(config, rootDir) {
   if (!config || !/^[a-z][a-z0-9-]{0,47}$/.test(config.instanceId || '')) throw new Error('Invalid instance ID');
   for (const path of [config.stateDir, config.workspace]) {
-    if (typeof path !== 'string' || !isAbsolute(path) || !within(rootDir, resolve(path))) throw new Error('Instance directories must stay within runtime root');
+    if (typeof path !== 'string' || !isAbsolute(path) || !within(rootDir, canonicalTarget(path))) throw new Error('Instance directories must stay within runtime root');
   }
   Store.ensureDirectory(config.stateDir);
   const stateDir = realpathSync(config.stateDir), workspace = directory(config.workspace);
@@ -95,6 +114,48 @@ function delegationGraph(instances, rawInstances) {
   }
 }
 
+// Check without starting a department. A slow adapter cannot outlive its original parent chain.
+export async function verifyOperationParents(manager, source, { tool, parent }, operationId) {
+  const owners = new Map();
+  const verify = async () => {
+    const seen = new Set(), check = item => {
+      const id = item.config.instanceId, bound = owners.get(id);
+      if (manager.closing || manager.reconfiguring || manager.instances.get(id) !== item ||
+          manager.topologyTransitions.has(id) || manager.capabilityTransitions.has(id) || manager.capabilityHolds.get(id)?.frozen ||
+          !item.peer || item.pullProtocol !== 1 || !['running', 'starting'].includes(item.phase) ||
+          bound && (bound.generation !== item.generation || bound.peer !== item.peer || bound.stopEpoch !== item.stopEpoch))
+        throw new Error('The original material authorization owner changed');
+      if (!bound) owners.set(id, { generation: item.generation, peer: item.peer, stopEpoch: item.stopEpoch, item });
+    };
+    let receiver = source, edge = parent;
+    while (edge) {
+      check(receiver);
+      const target = manager.instances.get(edge.instanceId), id = receiver.config.instanceId;
+      if (!target || seen.has(id) || !receiver.config.allowedParents.includes(edge.instanceId))
+        throw new Error('Invalid material operation authority');
+      check(target);
+      seen.add(id);
+      manager.operationStops?.check(edge.instanceId, edge.ticketId);
+      const request = { receiver: id, tool, parent: edge };
+      const prior = owners.get(id);
+      if (prior.grant && nativeHash(request) !== prior.grant) throw new Error('The original material grant changed');
+      prior.grant = nativeHash(request);
+      if (operationId && target.operationProtocol === 2) request.watchLaunch = true;
+      const binding = operationId && manager.operationPermits.bindParent(operationId, target, edge.ticketId, edge);
+      const answer = await target.peer.call('taskMaterials.permit', request, 5000);
+      binding?.(answer?.epoch);
+      if (answer?.authorized !== true) throw new Error('The operation was not authorized');
+      receiver = target;
+      edge = answer.parent;
+    }
+    if (parent && (seen.size + 1 !== owners.size || owners.get(receiver.config.instanceId)?.grant))
+      throw new Error('The original material authority chain changed');
+    for (const owner of owners.values()) check(owner.item);
+  };
+  await verify();
+  return verify;
+}
+
 function configuration(rawInstances, rootDir) {
   if (!Array.isArray(rawInstances)) throw new Error('Instance configuration must be an array');
   const instances = new Map();
@@ -106,9 +167,10 @@ function configuration(rawInstances, rootDir) {
         if (within(first, second) || within(second, first)) throw new Error('Instances cannot share or nest state/workspace directories');
       }
     }
-    instances.set(instance.instanceId, { config: instance, phase: 'stopped', generation: 0, stopEpoch: 0, child: null, peer: null, bridge: null, native: null, operation: null });
+    instances.set(instance.instanceId, { config: instance, phase: 'stopped', generation: 0, stopEpoch: 0, child: null, peer: null, bridge: null, native: null, operation: null, sleepReason: undefined, sleepAt: undefined });
   }
   delegationGraph(instances, rawInstances);
+  for (const { config } of instances.values()) ensureWorkspaceBoundary(config.workspace);
   return instances;
 }
 
@@ -194,15 +256,25 @@ function topologyBlocked(tasks, instances) {
 
 /** DSH owns this manager; each configured business runtime has its own OS process and durable state. */
 export class ProcessManager {
-  // Only producer replies on our own private peer can populate this cache. Never return it to a receiver.
-  #artifactVerifications = new Map();
+  #artifacts = new ArtifactBatches(this);
+  operationPermits = new OperationPermits(this);
+  #draftDrains = new Map();
   #processObservers = new Set();
-  constructor(ctx, config, { conversationModel, modelCatalog, preset,
+  constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
-      { preset, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
-    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog }), entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000 } = {}) {
+      { preset, credentials, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
+    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog, credentials }), taskMaterials, businessEvidence, modelVerification,
+    entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000, autoWakeChildren = false, canAutoWakeTarget = () => true, wakeTarget = null, businessIdleMs = 15 * 60000 } = {}) {
     this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
+    this.pullProtocol = 1; // Negotiated on each new owner, never inferred for restored tasks.
+    this.modelVerification = typeof modelVerification === 'function' ? modelVerification : undefined;
+    this.businessEvidence = typeof businessEvidence === 'function' ? businessEvidence : undefined;
+    this.taskMaterials = typeof taskMaterials === 'function' ? taskMaterials : undefined;
     this.managementIdleMs = Number.isInteger(managementIdleMs) && managementIdleMs > 0 ? managementIdleMs : 15000;
+    this.autoWakeChildren = autoWakeChildren === true;
+    this.canAutoWakeTarget = typeof canAutoWakeTarget === 'function' ? canAutoWakeTarget : () => true;
+    this.wakeTarget = typeof wakeTarget === 'function' ? wakeTarget : null;
+    this.businessIdleMs = Number.isInteger(businessIdleMs) && businessIdleMs > 0 ? businessIdleMs : 15 * 60000;
     this.instances = configuration(config.instances ?? [], this.rootDir); this.closing = false; this.reconfiguring = false;
     this.stoppedSettingsCache = new Map();
     this.canRecoverInstance = canRecoverInstance;
@@ -211,7 +283,8 @@ export class ProcessManager {
     this.capabilityTransitions = new Set();
     this.topologyTransitions = new Set();
     this.githubDrafts = new DelegatedGithubDrafts(id => this.instances.get(id), id => this.closing ||
-      this.topologyTransitions.has(id) || this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen);
+      this.topologyTransitions.has(id) || this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen, { protocol: 2, rootDir: this.rootDir,
+        ownerDirectories: () => [...this.instances.values()].map(entry => entry.config.stateDir) });
     this.lifecycleParticipants = new Map(Object.entries(lifecycleParticipants)); this.lifecycleOwnerId = randomUUID();
     const holds = Array.isArray(initialCapabilityHolds) ? initialCapabilityHolds : Object.entries(initialCapabilityHolds).map(([instanceId, operationId]) => ({ instanceId, operationId }));
     for (const hold of holds) {
@@ -220,6 +293,8 @@ export class ProcessManager {
     }
     this.releaseLock = lockSync(this.rootDir, { stale: 30000, onCompromised: () => { void this.close(); } });
     try {
+      this.operationStops = new StopFences(this.rootDir);
+      this.launchLock = new LaunchLock(this.rootDir);
       installNativeLifecycleGuard(ctx, [...this.instances.values()].map(item => item.config));
       installBridgeLifecycleGuard(ctx, [...this.instances.values()].map(item => item.config));
       for (const [id, participant] of this.lifecycleParticipants) {
@@ -227,10 +302,16 @@ export class ProcessManager {
         participant.bindLifecycle({ runtimeId: this.lifecycleOwnerId, state: () => this.lifecycleState(id) });
         participant.setCapabilityHold?.(this.capabilityHolds.get(id));
       }
-      for (const item of this.instances.values()) if (this.cleanupIntent(item)?.pending) { item.cleanupPending = true; item.phase = 'failed'; }
+      for (const item of this.instances.values()) {
+        const intent = this.cleanupIntent(item);
+        if (intent?.pending) {
+          if (intent.suspendInFlight === true) this.saveCleanupIntent(item, false);
+          else { item.cleanupPending = true; item.phase = 'failed'; }
+        }
+      }
       this.restoreStartups();
       this.record();
-    } catch (error) { this.releaseLock(); throw error; }
+    } catch (error) { this.launchLock?.close(); this.releaseLock(); throw error; }
     this.initialization = Promise.resolve().then(async () => { await this.recoverCleanup(); await this.recoverRestarts(); });
   }
   /** Observe native child creation before initialization can discard an owner handle. */
@@ -246,10 +327,25 @@ export class ProcessManager {
     }
     if (failures.length) throw failures[0];
   }
+  #canRetryRecovery(item) {
+    if (!item?.cleanupPending || !item.recoveryId || item.phase !== 'failed' ||
+        (item.explicitlyStopped && item.manualStartEpoch !== item.stopEpoch) || item.child || item.management ||
+        this.closing || this.reconfiguring) return false;
+    const id = item.config.instanceId;
+    if (this.capabilityHolds.has(id) || this.capabilityTransitions.has(id) || this.topologyTransitions.has(id)) return false;
+    try {
+      // A failed manual stop still owes its original cancellation. Only the
+      // stop action may retry it. Unreadable intent never grants recovery.
+      if (id === 'root' && !this.canRecoverInstance(id, { manual: true })) return false;
+      const intent = this.cleanupIntent(item);
+      return !intent?.pending || intent.suspendInFlight === true;
+    } catch { return false; }
+  }
   lifecycleState(id) {
     const item = this.instances.get(id);
     return { instanceId: id, configured: Boolean(item), phase: item?.phase ?? 'stopped', generation: item?.generation ?? 0,
-      cleanupPending: item?.cleanupPending === true, capabilityHold: this.capabilityHolds.get(id),
+      cleanupPending: item?.cleanupPending === true, ...(this.#canRetryRecovery(item) ? { canRetryRecovery: true, recoveryId: item.recoveryId } : {}),
+      capabilityHold: this.capabilityHolds.get(id),
       capabilityTransitioning: this.capabilityTransitions.has(id), closing: this.closing };
   }
   suspendParticipant(item, reason) {
@@ -268,6 +364,9 @@ export class ProcessManager {
     return suspension.promise;
   }
   beginStop(item, reason) {
+    this.operationPermits.revoke(item);
+    this.#artifacts.revokeOwner(item);
+    item.recoveryId = undefined;
     item.phase = 'stopping'; item.cleanupPending = true;
     if (cancelStartup(item.startup)) this.event(item, 'startup-cancelling', { attemptId: item.startup.id, stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
     this.suspendParticipant(item, reason);
@@ -280,9 +379,12 @@ export class ProcessManager {
     if (!instance) throw new Error('Unknown SuperJarvis instance');
     return instance;
   }
-  status() {
+  status({ persistent = false } = {}) {
     return { hostPid: process.pid, instances: [...this.instances.values()].map(item => ({ instanceId: item.config.instanceId,
       pid: item.child?.pid ?? null, phase: item.phase, generation: item.generation,
+      ...(!persistent && this.#canRetryRecovery(item) ? { canRetryRecovery: true, recoveryId: item.recoveryId }
+        : item.explicitlyStopped ? { explicitlyStopped: true } : {}),
+      ...(item.phase === 'stopped' && !item.explicitlyStopped && item.sleepReason === 'idle' ? { sleepReason: item.sleepReason, sleepAt: item.sleepAt } : {}),
       ...(item.startup ? { startup: startupSnapshot(item.startup) } : {}),
       ...(item.management ? { managementPid: item.management.ended ? null : item.management.child.pid, managementPhase: item.management.phase } : {}),
       ...(metadataPending(item) ? { metadataPending: true } : {}),
@@ -290,6 +392,7 @@ export class ProcessManager {
       ...(item.cleanupPending ? { cleanupPending: true } : {}), ...(item.error ? { error: item.error } : {}) })) };
   }
   reconfigure(rawInstances, { persist = () => {} } = {}) {
+    if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     return this.applyConfiguration(configuration(rawInstances, this.rootDir), persist);
   }
   /** Save identity labels and independently selected models without replacing any live or management owner. */
@@ -326,7 +429,7 @@ export class ProcessManager {
   applyConfiguration(next, persist) {
     if (this.closing) throw new Error('Runtime manager is closing');
     const previous = this.instances, addition = onlyAddsChildren(previous, next);
-    if (!addition && [...previous.values()].some(item => item.management)) throw new Error('Management owners must be closed before saving configuration');
+    if (!addition && [...previous.values()].some(item => item.management || this.#artifacts.busy(item))) throw new Error('Management owners must be closed before saving configuration');
     const catalogUpdates = [];
     for (const [id, item] of previous) {
       const replacement = next.get(id);
@@ -354,6 +457,7 @@ export class ProcessManager {
         throw new Error('Cannot reassign persistent state to another instance');
       }
     }
+    for (const [id, item] of next) if (!previous.has(id)) this.restoreChildIntent(item);
     this.instances = next;
     try {
       // Preparing guards can fail before either durable configuration commit.
@@ -378,9 +482,23 @@ export class ProcessManager {
     const next = configuration(rawInstances, this.rootDir);
     if (onlyAddsChildren(this.instances, next)) return this.applyConfiguration(next, persist);
     this.reconfiguring = true;
+    for (const current of this.instances.values()) this.operationPermits.revoke(current);
     const operation = (async () => {
-      for (const item of this.instances.values()) if (item.operation) await item.operation.catch(() => {});
-      for (const item of this.instances.values()) await this.closeManagement(item);
+      // No exclusive lock is held while an authorized holder drains. Historical controls can still finish.
+      const previous = this.instances, configs = new Map([...previous].map(([id, item]) => [id, item.config]));
+      await this.#artifacts.drain();
+      for (const item of previous.values()) {
+        await this.exclusive(item, async () => {
+          const owner = item.management;
+          if (!owner) return;
+          await this.requireConnectionIdle(item, owner);
+          try { await this.closeManagement(item); }
+          catch (error) { throw capabilityConflict('管理进程清理未确认，请稍后重试：' + error.message); }
+        }, { kind: 'management', queue: true });
+      }
+      if (this.instances !== previous || [...previous].some(([id, item]) =>
+        item.config !== configs.get(id) || item.operation || item.management || this.#artifacts.busy(item)))
+        throw capabilityConflict('管理进程或配置已变化，请重新保存');
       return this.applyConfiguration(next, persist);
     })();
     this.reconfiguration = operation;
@@ -403,11 +521,12 @@ export class ProcessManager {
     const items = [...new Set([...changed, ...inspectIds])].map(id => this.instance(id));
     for (const item of items) {
       this.capabilityLifecycle(item);
-      if (item.operation || item.cleanupPending || !['running', 'stopped'].includes(item.phase)
+      if (item.operation || this.#artifacts.busy(item) || item.cleanupPending || !['running', 'stopped'].includes(item.phase)
         || ['requested', 'restarting'].includes(this.restartIntent(item)?.phase)) throw capabilityConflict('相关组织正在启停、重启或清理，请完成后再移动');
     }
     const operationId = `topology:${randomUUID()}`, owners = [], applied = [], originals = new Map(items.map(item => [item, item.config]));
     this.reconfiguring = true;
+    for (const current of this.instances.values()) this.operationPermits.revoke(current);
     for (const item of items) {
       const id = item.config.instanceId;
       this.capabilityTransitions.add(id);
@@ -426,6 +545,7 @@ export class ProcessManager {
         let peer = item.peer, metadata = item.runtimeMetadata, native = item.native;
         if (item.phase === 'stopped' && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
           const management = item.management ?? await this.openManagement(item);
+          await this.requireConnectionIdle(item, management);
           clearTimeout(management.idleTimer); peer = management.peer; metadata = management.metadata; native = management.native;
         }
         if (peer) {
@@ -460,6 +580,7 @@ export class ProcessManager {
         this.topologyTransitions.add(id);
         item.bridge?.setCapabilityHold?.(hold); item.native?.setCapabilityHold?.(hold); this.lifecycleParticipants.get(id)?.setCapabilityHold?.(hold);
       }
+      await Promise.all(items.map(item => this.githubDrafts.revoke(item)));
       for (const owner of owners) { applied.push(owner); await configure(owner, next); }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
       for (const item of items) item.config = next.get(item.config.instanceId).config;
@@ -503,7 +624,7 @@ export class ProcessManager {
   async freezeIdleCapabilities(ids, operationId) {
     this.capabilityOwner(ids, operationId);
     // Seal only new foreground turns during the last check. Admitted turns keep their leases.
-    for (const id of ids) this.capabilityTransitions.add(id);
+    for (const id of ids) { this.operationPermits.revoke(this.instance(id)); this.capabilityTransitions.add(id); }
     try {
       if ((await this.capabilityActivity(ids)).busy) return false;
       let keepFrozen = false;
@@ -553,7 +674,7 @@ export class ProcessManager {
           try {
             await owner.peer.call('capabilities.hold', { operationId, held: true, frozen: true });
             await configure(owner.peer, owner.metadata);
-          } finally { await this.closeManagement(item); }
+          } finally { await this.releaseReader(item, owner); }
         }
       }, { kind: 'management', queue: true });
     }
@@ -602,10 +723,11 @@ export class ProcessManager {
   async freezeCapabilityWork(ids, operationId) {
     const items = this.capabilityOwner(ids, operationId);
     for (const item of items) {
-      const hold = this.capabilityHolds.get(item.config.instanceId); hold.frozen = true;
+      const hold = this.capabilityHolds.get(item.config.instanceId); this.operationPermits.revoke(item); hold.frozen = true;
       item.bridge?.setCapabilityHold?.(hold); item.native?.setCapabilityHold?.(hold); this.lifecycleParticipants.get(item.config.instanceId)?.setCapabilityHold?.(hold);
     }
     this.record();
+    await Promise.all(items.map(item => this.githubDrafts.revoke(item)));
     for (const item of items) await this.sendCapabilityHold(item);
     return this.capabilityActivity(ids);
   }
@@ -640,6 +762,7 @@ export class ProcessManager {
     if (item.operation || ['starting', 'stopping'].includes(item.phase) || item.cleanupPending || item.phase === 'failed') {
       row.work.push({ id: `lifecycle:${generation}`, title: item.error ?? '实例生命周期或会话清理尚未完成', kind: 'lifecycle', status: item.phase });
     }
+    if (this.#artifacts.busy(item)) row.work.push({ id: `handoff:${generation}`, title: '正在交接已登记制品', kind: 'lifecycle', status: 'transferring' });
     for (const active of this.foregroundRequests.values()) if (active.instanceId === id) row.work.push({ ...active });
     try {
       if (item.bridge) { row.bridge = await item.bridge.capabilityActivity(); row.work.push(...row.bridge.work); }
@@ -720,21 +843,71 @@ export class ProcessManager {
       if (!owner) owner = await this.openManagement(item);
       clearTimeout(owner.idleTimer);
       try { await owner.peer.call('capabilities.hold', { operationId, held: false }); }
-      finally { await this.closeManagement(item); }
+      finally { await this.releaseReader(item, owner); }
     }, { kind: 'management', queue: true });
   }
   record() {
     const file = join(this.rootDir, 'processes.json'), temporary = `${file}.${randomUUID()}.tmp`;
-    writeFileSync(temporary, JSON.stringify({ at: new Date().toISOString(), ...this.status() }, null, 2));
+    // Recovery IDs belong to the current owner only. Persist the original
+    // explicit stop fence until a later start finishes its preflight.
+    writeFileSync(temporary, JSON.stringify({ at: new Date().toISOString(), ...this.status({ persistent: true }) }, null, 2));
     replaceAtomic(temporary, file);
   }
+  saveChildIntent(item, explicitlyStopped) {
+    const instanceId = item.config.instanceId;
+    if (instanceId !== 'root') {
+      const file = join(item.config.stateDir, 'child-runtime-intent.json'), temporary = `${file}.${randomUUID()}.tmp`;
+      const fd = openSync(temporary, 'wx', 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ version: 1, instanceId, explicitlyStopped, at: new Date().toISOString() }));
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+      replaceAtomic(temporary, file);
+    }
+    item.explicitlyStopped = explicitlyStopped;
+  }
+  restoreChildIntent(item, previous, damagedSnapshot = false) {
+    const instanceId = item.config.instanceId;
+    if (instanceId === 'root') { item.explicitlyStopped = previous?.explicitlyStopped === true; return; }
+    const file = join(item.config.stateDir, 'child-runtime-intent.json');
+    if (!existsSync(file)) {
+      // Migrate the legacy stop bit once. An unreadable legacy snapshot cannot establish consent.
+      if (previous?.explicitlyStopped === true || damagedSnapshot) this.saveChildIntent(item, true);
+      return;
+    }
+    try {
+      const record = JSON.parse(readFileSync(file, 'utf8'));
+      if (record?.version !== 1 || record.instanceId !== instanceId || typeof record.explicitlyStopped !== 'boolean')
+        throw new Error('Invalid child runtime intent');
+      item.explicitlyStopped = record.explicitlyStopped;
+    } catch {
+      item.explicitlyStopped = true;
+      item.error = 'Child runtime intent unreadable; explicit start required';
+    }
+  }
   restoreStartups() {
-    let previous;
-    try { previous = JSON.parse(readFileSync(join(this.rootDir, 'processes.json'), 'utf8')); } catch { return; }
-    if (!Array.isArray(previous?.instances)) return;
+    const file = join(this.rootDir, 'processes.json');
+    let rows = [], damaged = false;
+    if (existsSync(file)) {
+      try {
+        const previous = JSON.parse(readFileSync(file, 'utf8'));
+        if (!Array.isArray(previous?.instances) || previous.instances.some(row => typeof row?.instanceId !== 'string'))
+          throw new Error('Invalid process status snapshot');
+        rows = previous.instances;
+      } catch {
+        damaged = true;
+        copyFileSync(file, `${file}.${randomUUID()}.invalid`);
+      }
+    }
     for (const item of this.instances.values()) {
-      const saved = previous.instances.find(row => row.instanceId === item.config.instanceId)?.startup;
+      const prevRow = rows.find(row => row.instanceId === item.config.instanceId);
+      this.restoreChildIntent(item, prevRow, damaged);
+      const saved = prevRow?.startup;
       item.startup = restoreStartup(saved);
+      if (this.autoWakeChildren && !item.explicitlyStopped && prevRow?.phase === 'stopped' &&
+          prevRow.sleepReason === 'idle' && typeof prevRow.sleepAt === 'string' && Number.isFinite(Date.parse(prevRow.sleepAt))) {
+        item.sleepReason = 'idle'; item.sleepAt = prevRow.sleepAt;
+      }
       if (['starting','cancelling'].includes(saved?.state) && item.startup) this.event(item, 'startup-interrupted', { generation: item.startup.generation,
         attemptId: item.startup.id, stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
     }
@@ -755,28 +928,49 @@ export class ProcessManager {
     item.operation = operation; item.operationKind = kind;
     try { return await operation; } finally { if (item.operation === operation) item.operation = null; }
   }
-  start(id, { capabilityOperationId } = {}) {
+  start(id, { capabilityOperationId, guard, manual = false } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;
-    return this.exclusive(item, () => this.startInstance(item, stopEpoch));
+    if (item.phase !== 'running') this.#artifacts.revokeOwner(item);
+    return this.exclusive(item, () => {
+      // Keep the durable stop fence until preflight succeeds. A newer user
+      // start only permits another manual retry of that failed preflight.
+      if (manual && item.explicitlyStopped && item.stopEpoch === stopEpoch) item.manualStartEpoch = stopEpoch;
+      return this.startInstance(item, stopEpoch, guard);
+    });
   }
-  async startInstance(item, stopEpoch = item.stopEpoch) {
+  async startInstance(item, stopEpoch = item.stopEpoch, guard) {
+    guard?.();
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
     if (item.child && item.phase === 'running' && !item.cleanupPending) return this.status();
     // A timed-out participant, native drain or bound child stop retains ownership.
     // Retry every old owner before creating another business generation.
-    await this.stopInstance(item, { preserveDepartmentWaits: this.cleanupIntent(item)?.preserveDepartmentWaits === true });
+    await this.#finishPriorCleanup(item);
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
+    guard?.();
+    if (guard) this.capabilityLifecycle(item);
+    if (guard && item.explicitlyStopped) throw new Error('Automatic start cannot supersede an explicit stop');
+    try {
+      if (relative(item.config.workspace, realpathSync(item.config.workspace))) throw new Error('Instance workspace changed');
+      ensureWorkspaceBoundary(item.config.workspace);
+    } catch (error) {
+      item.phase = 'failed'; item.error = error.message;
+      throw error;
+    }
+    if (item.explicitlyStopped || item.config.instanceId !== 'root' && !existsSync(join(item.config.stateDir, 'child-runtime-intent.json')))
+      this.saveChildIntent(item, false);
+    item.sleepReason = undefined; item.sleepAt = undefined;
     item.phase = 'starting'; item.error = undefined; item.generation++;
     item.runtimeMetadata = metadata(item.config);
     item.startup = beginStartup(item.generation);
     const generation = item.generation;
-    this.saveCleanupIntent(item, true);
+    item.operationProtocol = undefined;
+    this.saveCleanupIntent(item, true, { preserveDepartmentWaits: true, suspendInFlight: true });
     let child, stdout, stderr;
     try {
       stdout = openSync(join(item.config.stateDir, 'stdout.log'), 'a'); stderr = openSync(join(item.config.stateDir, 'stderr.log'), 'a');
@@ -814,14 +1008,79 @@ export class ProcessManager {
         return bridge.preparationReceipt?.(input) ?? null;
       },
       'delegation.catalog': () => this.delegationCatalog(item, generation),
+      'delegation.inspect': input => this.inspectDelegation(item, generation, input?.githubSourceVersion === 1),
+      'taskMaterials.stop': input => {
+        if (item.generation !== generation || item.child !== child) throw new Error('Obsolete stop owner');
+        return this.operationStops.change(item.config.instanceId, input, ticket => this.operationPermits.revoke(item, ticket));
+      },
+      'taskMaterials.revoke': input => {
+        if (item.generation !== generation || item.child !== child) throw new Error('Obsolete permission owner');
+        this.operationPermits.revokeEpoch(item, input.epoch);
+      },
+      'taskMaterials.check': async ({ operationId, epoch, ...input }) => {
+        // The adapter only sees the executing department and its actual action. It cannot grant a tool.
+        const assertCurrent = () => {
+          const { invocation, targetInstanceIds, assignment } = input ?? {};
+          const source = item.config.instanceId, tool = invocation?.tool, parent = invocation?.parent;
+          if (this.closing || item.generation !== generation || item.child !== child || !['starting', 'running'].includes(item.phase) ||
+              this.capabilityHolds.get(source)?.frozen || !Array.isArray(targetInstanceIds) || targetInstanceIds.length !== 1 ||
+              targetInstanceIds[0] !== source || !tool || !input.ticket?.id || assignment?.state !== 'running' || !assignment.id ||
+              !Array.isArray(input.declaredRequirements) || input.declaredRequirements.some(row => row.targetInstanceId && row.targetInstanceId !== source) ||
+              WORKER_TOOL_NAMES.includes(tool) && !item.config.workerTools.includes(tool))
+            throw new Error('The executing Worker is no longer authorized');
+          if (parent) {
+            const edge = this.instances.get(parent.instanceId)?.config.delegationTargets.find(target => target.instanceId === source);
+            if (!edge || !item.config.allowedParents.includes(parent.instanceId) || !edge.tools.length ||
+                WORKER_TOOL_NAMES.includes(tool) && !edge.tools.includes(tool)) throw new Error('The original parent permission changed');
+          }
+        };
+        assertCurrent();
+        const cached = await this.operationPermits.check(item, input, operationId, epoch);
+        const verify = cached ?? await verifyOperationParents(this, item, input.invocation, operationId);
+        assertCurrent();
+        const result = this.taskMaterials ? await this.taskMaterials(structuredClone(input)) : { requirements: input.declaredRequirements, facts: [] };
+        await verify();
+        assertCurrent();
+        this.operationPermits.complete(operationId, result, input);
+        return result;
+      },
+      'taskMaterials': async input => {
+        if (item.generation !== generation || item.child !== child || !['starting', 'running'].includes(item.phase))
+          throw new Error('Instance generation is no longer active');
+        if (this.taskMaterials) return this.taskMaterials(input);
+        // A host without an external material adapter must still distinguish
+        // an explicit no-prerequisite contract from an unavailable adapter.
+        // Declared prerequisites remain fail-closed because no local fact can
+        // attest them here.
+        const requirements = Array.isArray(input?.declaredRequirements) ? input.declaredRequirements : [];
+        if (!requirements.length) return { requirements: [], facts: [] };
+        return { requirements, facts: [] };
+      },
+      'businessEvidence': async input => {
+        const current = () => item.generation === generation && item.child === child && item.config.instanceId === 'root'
+          && ['starting', 'running'].includes(item.phase);
+        if (!current()) throw new Error('Business evidence requires the current root owner');
+        const value = await this.businessEvidence?.(input);
+        if (!current()) throw new Error('Business evidence owner changed');
+        return value ?? null;
+      },
+      'delegation.historyIndex': input => this.delegationHistoryIndex(item, generation, input),
       'delegation.send': input => this.delegate(item, generation, input),
       'githubDraft.deliver': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliver(item, generation, GithubDraftRequestSchema.parse(input))),
       'githubDraft.prepare': async input => GithubDraftSeedSchema.parse(await this.githubDrafts.prepare(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
       'githubDraft.deliverLocal': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.deliverLocal(item, generation, GithubDraftRequestSchema.parse(input))),
       'githubDraft.inspectRequest': async input => GithubDraftObservationSchema.parse(await this.githubDrafts.inspect(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
       'githubDraft.readDeliveredFile': async input => DeliveredGithubFileSchema.parse(await this.githubDrafts.readDeliveredFile(item, generation, DeliveredGithubFileRequestSchema.parse(input))),
+      'githubDraft.priorV2': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.prior(item, generation, GithubDraftInspectionRequestSchema.parse(input))),
+      'githubDraft.refreshV2': async input => GithubDraftReceiptSchema.parse(await this.githubDrafts.refresh(item, generation, input)),
+      'githubDraft.revokeV2': input => {
+        if (item.generation !== generation || item.child !== child || !input || typeof input.ticketId !== 'string' || !input.ticketId ||
+            Object.keys(input).length !== 1) throw new Error('Invalid draft revocation scope');
+        return this.githubDrafts.revoke(item, input.ticketId);
+      },
       'githubDraft.authorize': input => this.githubDrafts.authorize(item, generation, input),
       'githubDraft.history': async input => GithubDraftHistorySchema.parse(await this.githubDrafts.history(item, generation, input)),
+      ...this.#artifacts.handlers(item, generation),
       'artifact.transfer': input => this.readArtifact(item, generation, input),
       'runtime.restart': () => this.requestRestart(item, generation),
       'runtime.startup': update => {
@@ -832,7 +1091,7 @@ export class ProcessManager {
     });
     try {
       const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
-      item.native = this.nativeFactory(item.config, item.peer, { adoption,
+      item.native = this.nativeFactory(item.config, item.peer, { adoption, operationGate: this.operationPermits.gate(item, generation),
         capabilityHold: this.capabilityHolds.get(item.config.instanceId),
         isCurrent: () => item.generation === generation && item.child === child && ['starting', 'running', 'stopping'].includes(item.phase) });
     } catch (error) {
@@ -840,18 +1099,20 @@ export class ProcessManager {
       item.error = error.message; this.finishStartup(item, 'failed');
       await Promise.resolve(bridge.close()).catch(() => {}); item.bridge = null; throw error;
     }
+    child.once('disconnect', () => { if (item.child === child) { this.operationPermits.revoke(item); this.#artifacts.revokeOwner(item); } });
     child.once('error', error => { item.error = error.message; });
     item.exited = new Promise(resolveExit => {
       let ended = false;
       const finish = (code, signal) => {
         if (ended) return;
         ended = true;
-        if (item.child === child) item.peer?.close('Instance process exited');
+        if (item.child === child) { this.#artifacts.revokeOwner(item); item.peer?.close('Instance process exited'); }
         // Invalidate all model/tool callbacks before allowing another generation to start.
         if (item.child === child) {
           if (item.phase !== 'stopping') { item.phase = 'failed'; item.error = `Instance exited (${code ?? signal ?? 'unknown'})`; }
           if (item.phase !== 'stopping') this.finishStartup(item, 'failed');
           item.cleanupPending = true;
+          if (item.phase !== 'stopping') item.recoveryId = randomUUID();
         }
         const native = item.native;
         const suspension = this.suspendParticipant(item, 'Instance process exited');
@@ -877,8 +1138,12 @@ export class ProcessManager {
     this.event(item, 'start');
     try {
       const hold = this.capabilityHolds.get(item.config.instanceId);
-      const result = await item.peer.call('initialize', { ...item.config, delegationLimits: delegationLimits(this.instances, item.config), ...(hold ? { capabilityHold: { ...hold } } : {}) }, 240000);
+      const result = await item.peer.call('initialize', { ...item.config, pullProtocol: this.pullProtocol, operationProtocol: 2, modelVerification: !!this.modelVerification, lockRoot: this.rootDir, delegationLimits: delegationLimits(this.instances, item.config), ...(hold ? { capabilityHold: { ...hold } } : {}) }, 240000);
       if (this.closing || item.child !== child || item.generation !== generation || item.phase !== 'starting' || result?.pid !== child.pid || result?.instanceId !== item.config.instanceId || child.exitCode !== null) throw new Error('Instance initialization identity mismatch');
+      item.artifactBatch = result.artifactBatch;
+      item.pullProtocol = result.pullProtocol;
+      item.operationProtocol = result.operationProtocol;
+      item.peer.historyIndexVersion = result.historyIndexVersion;
       item.phase = 'running'; this.record();
       const participant = this.lifecycleParticipants.get(item.config.instanceId);
       if (participant) {
@@ -892,29 +1157,191 @@ export class ProcessManager {
       // recovery promise can be consumed, including retries after initialization.
       this.onInstanceStarted(item.config.instanceId);
       this.completeRestart(item);
+      this.scheduleBusinessIdle(item);
       return this.status();
     } catch (error) {
       item.error = error.message;
       if (item.startup?.state !== 'cancelling') this.finishStartup(item, 'failed');
-      try { await this.stopInstance(item); } catch (cleanup) { error.message += `; Cleanup pending: ${cleanup.message}`; }
+      try { await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true }); } catch (cleanup) { error.message += `; Cleanup pending: ${cleanup.message}`; }
       item.phase = 'failed'; this.record(); throw error;
     }
   }
+  scheduleBusinessIdle(item) {
+    clearTimeout(item.businessIdleTimer);
+    item.businessIdleTimer = undefined;
+    if (!this.autoWakeChildren || item.config.instanceId === 'root' || this.closing || item.phase !== 'running') return;
+    const generation = item.generation, peer = item.peer, id = item.config.instanceId;
+    const current = () => item.businessIdleTimer === timer && this.instances.get(id) === item && item.generation === generation
+      && item.phase === 'running' && peer && item.peer === peer && !this.closing;
+    const idleAllowed = () => current() && !this.#artifacts.busy(item) && !this.reconfiguring && !item.cleanupPending && !item.explicitlyStopped
+      && !this.capabilityHolds.has(id) && !this.capabilityTransitions.has(id) && !this.topologyTransitions.has(id);
+    const timer = item.businessIdleTimer = setTimeout(async () => {
+      try {
+        if (!idleAllowed() || item.operation) return;
+        const activity = await this.instanceCapabilityActivity(item);
+        if (activity.busy || !idleAllowed() || item.operation) return;
+        await this.exclusive(item, async () => {
+          if (!idleAllowed()) return;
+          const operationId = randomUUID();
+          let closing = false;
+          try {
+            // The child fences admission and rechecks live work locally. A fresh
+            // timer, topology change or hold invalidates the earlier observation.
+            this.operationPermits.revoke(item);
+            const result = await peer.call('idle.prepare', { operationId }, 5000);
+            if (result?.prepared !== true || !idleAllowed()) return;
+            this.saveCleanupIntent(item, true, { preserveDepartmentWaits: true, suspendInFlight: true });
+            closing = true;
+            await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true });
+            if (item.phase === 'stopped' && !item.explicitlyStopped && !item.cleanupPending) {
+              item.sleepReason = 'idle'; item.sleepAt = new Date().toISOString();
+              this.event(item, 'idle-sleep', { reason: 'idle', idleMs: this.businessIdleMs });
+            }
+          } finally {
+            if (!closing && item.peer === peer && item.phase === 'running') await peer.call('topology.release', { operationId });
+          }
+        }, { kind: 'idle' });
+      } catch (error) {
+        if (current()) this.event(item, 'idle-check-failed', { error: error.message });
+      } finally {
+        if (current()) this.scheduleBusinessIdle(item);
+      }
+    }, this.businessIdleMs);
+    timer.unref?.();
+  }
+  isActivatableTarget(source, target) {
+    if (!this.autoWakeChildren || this.closing || this.reconfiguring || !target) return false;
+    const id = target.config.instanceId;
+    if (target.phase !== 'stopped' || target.cleanupPending || target.explicitlyStopped) return false;
+    if (this.capabilityHolds.has(id) || this.capabilityTransitions.has(id) || this.topologyTransitions.has(id) || this.topologyTransitions.has(source.config.instanceId)) return false;
+    if (!target.config.allowedParents.includes(source.config.instanceId)) return false;
+    if (existsSync(join(target.config.stateDir, COPY_SEED_FAILED_FILE))) return false;
+    return this.canAutoWakeTarget(id) !== false;
+  }
+  hasPendingIncomingDelegation(target, request) {
+    return hasRecoverableWork(target.config.stateDir, request);
+  }
+  async ensureRunningForDelegation(source, target, guard) {
+    const id = target.config.instanceId;
+    if (target.operation) await target.operation.catch(() => {});
+    guard();
+    if (target.phase === 'failed' && !target.child && this.cleanupIntent(target)?.suspendInFlight === true) {
+      // Reap a crashed generation without materializing a management owner first.
+      await this.exclusive(target, async () => {
+        guard();
+        await this.stopInstance(target, { preserveDepartmentWaits: true, suspendInFlight: true });
+      });
+      guard();
+    }
+    if (target.phase === 'stopped' && this.isActivatableTarget(source, target)) {
+      if (this.wakeTarget) await this.wakeTarget(id, guard);
+      else await this.start(id, { guard });
+    }
+    const deadline = Date.now() + 30000;
+    while (!this.closing && Date.now() < deadline) {
+      if (target.operation && target.phase === 'starting') await target.operation.catch(() => {});
+      guard();
+      if (target.phase !== 'running' || !target.peer || target.cleanupPending) break;
+      try {
+        const value = await target.peer.call('delegation.readiness', {}, 3000);
+        if (value?.ready === true) {
+          this.scheduleBusinessIdle(target);
+          return;
+        }
+      } catch {}
+      await delay(100);
+    }
+  }
   ready(id) { const item = this.instance(id); if (item.phase !== 'running' || !item.peer) throw new Error('SuperJarvis instance is not running'); return item; }
+  // A selected repository is already scoped to this parent. Never disclose a child's unrelated repository.
+  async inspectDelegation(source, generation, includeGithub = false) {
+    const parent = source.config.instanceId;
+    if (this.closing || this.instances.get(parent) !== source || source.generation !== generation || !['starting', 'running'].includes(source.phase))
+      throw new Error('Delegation source generation is no longer active');
+    const original = source.config, sourcePeer = source.peer, epoch = source.stopEpoch, guards = new Map();
+    const facts = await Promise.all(source.config.delegationTargets.map(async ({ instanceId, tools }) => {
+      const target = this.instances.get(instanceId);
+      const allowed = target?.config.allowedParents.includes(parent) && !this.reconfiguring
+        && !this.topologyTransitions.has(parent) && !this.topologyTransitions.has(instanceId)
+        && !this.capabilityHolds.has(instanceId) && !this.capabilityTransitions.has(instanceId)
+        && !target.cleanupPending && !target.explicitlyStopped;
+      const usable = allowed && (target.phase === 'running' && target.peer || this.isActivatableTarget(source, target));
+      const mutual = usable ? tools.filter(tool => source.config.workerTools.includes(tool) && target.config.workerTools.includes(tool)) : [];
+      const fact = { instanceId, lifecycle: !allowed ? 'forbidden' : !usable ? 'unknown' : target.phase === 'running' ? 'running' : 'cold',
+        tools: mutual, parent_repository: mutual.includes('read') ? inspectParentSelection(target.config.stateDir, parent) : { state: usable || !allowed ? 'forbidden' : 'unknown' },
+        dual_checkout: 'unverified', ci_logs: 'unverified' };
+      if (!includeGithub) return fact;
+      if (!mutual.includes('read')) return { ...fact, github_source: { state: usable || !allowed ? 'forbidden' : 'unknown' } };
+      const query = { parent, repository: fact.parent_repository.state === 'single_commit' ? fact.parent_repository.repository : null };
+      const config = target.config, peer = target.peer ?? target.management?.peer, targetEpoch = target.stopEpoch;
+      const { phase, generation: ownerGeneration } = target;
+      guards.set(instanceId, () => this.instances.get(instanceId) === target && target.config === config &&
+        target.generation === ownerGeneration && target.phase === phase && peer === (target.peer ?? target.management?.peer)
+        && !peer?.closed && target.stopEpoch === targetEpoch && !target.cleanupPending && !target.explicitlyStopped &&
+        !this.capabilityHolds.has(instanceId) && !this.capabilityTransitions.has(instanceId) && !this.topologyTransitions.has(instanceId));
+      let github_source = { state: 'unknown' };
+      if (peer) {
+        try { github_source = GithubSourceFact.parse(await peer.call('delegation.githubSource', query, 1000)); }
+        catch { /* Old or busy owners cannot confirm a current local Source. */ }
+      } else if (fact.lifecycle === 'cold' && !target.operation) github_source = inspectGithubSource(config, query);
+      return { ...fact, github_source };
+    }));
+    if (this.closing || this.reconfiguring || this.instances.get(parent) !== source || source.config !== original
+      || source.peer !== sourcePeer || source.stopEpoch !== epoch || source.generation !== generation || !['starting', 'running'].includes(source.phase))
+      throw new Error('Delegation source generation changed during inspection');
+    // A second target may have delayed the response after the first one released its grant.
+    return facts.map(fact => guards.get(fact.instanceId)?.() === false ? { instanceId: fact.instanceId, tools: [],
+      lifecycle: 'unknown', parent_repository: { state: 'unknown' }, github_source: { state: 'unknown' },
+      dual_checkout: 'unverified', ci_logs: 'unverified' } : fact);
+  }
+  async delegationHistoryIndex(recipient, generation, input) {
+    const query = HistoryQuerySchema.parse(input), parent = this.instances.get(query.parent), target = recipient.config.instanceId;
+    const peer = parent?.peer, parentGeneration = parent?.generation, recipientPeer = recipient.peer;
+    const allowed = () => !this.closing && !this.reconfiguring && parent && this.instances.get(query.parent) === parent &&
+      this.instances.get(target) === recipient && parent.peer === peer && recipientPeer && recipient.peer === recipientPeer &&
+      recipient.phase === 'running' &&
+      parent.generation === parentGeneration && recipient.generation === generation && recipient.config.allowedParents.includes(query.parent) &&
+      parent.config.delegationTargets.some(child => child.instanceId === target && child.tools.length) &&
+      [parent, recipient].every(item => !item.cleanupPending && !item.explicitlyStopped &&
+        !this.capabilityTransitions.has(item.config.instanceId) && !this.capabilityHolds.get(item.config.instanceId)?.frozen &&
+        !this.topologyTransitions.has(item.config.instanceId));
+    // Bottom-up restore may reach a durable submit before its parent has started.
+    // No history crosses this boundary. The recipient revalidates its original
+    // command and uses the complete assignment it already holds.
+    const cold = parent?.phase === 'stopped' || parent?.phase === 'starting';
+    if (!allowed() || !cold && (parent.phase !== 'running' || !peer))
+      throw new Error('Delegation history requires a current authorized parent and recipient');
+    if (cold) return null;
+    if (peer.historyIndexVersion !== 2 || recipientPeer.historyIndexVersion !== 2) return null;
+    const result = await peer.call('delegation.historyIndex', { target, query }, 3000);
+    if (!allowed() || parent.phase !== 'running') throw new Error('Delegation history authority changed during read');
+    return result == null ? null : HistoryPageSchema.parse(result);
+  }
   async delegationCatalog(source, generation, { recordMetadata = true } = {}) {
     const ownsSource = () => !this.closing && this.instances.get(source.config.instanceId) === source
       && source.generation === generation && ['starting', 'running'].includes(source.phase);
     if (!ownsSource()) throw new Error('Delegation source generation is no longer active');
     const ready = await Promise.all(source.config.delegationTargets.map(async capability => {
-      const id = capability.instanceId, target = this.instances.get(id), peer = target?.peer;
+      const id = capability.instanceId, target = this.instances.get(id);
+      if (!capability.tools.length || !target) return;
+      if (this.autoWakeChildren && target.phase === 'starting' && target.operation && !target.explicitlyStopped) {
+        // A concurrent cold start cannot consume the catalog RPC's entire 15s window.
+        const controller = new AbortController();
+        try { await Promise.race([target.operation.catch(() => {}), delay(3000, undefined, { signal: controller.signal })]); }
+        finally { controller.abort(); }
+      }
+      const peer = target.peer;
       const available = () => peer && this.instances.get(id) === target && target.peer === peer && target.phase === 'running'
         && !target.cleanupPending && !this.capabilityHolds.has(id) && !this.topologyTransitions.has(id)
         && !this.topologyTransitions.has(source.config.instanceId) && target.config.allowedParents.includes(source.config.instanceId);
-      if (!capability.tools.length || !available()) return;
-      try {
-        const value = await peer.call('delegation.readiness', {}, 3000);
-        if (value?.ready === true && available()) return id;
-      } catch { /* A target that cannot confirm admission is omitted from this selection. */ }
+      if (available()) {
+        try {
+          const value = await peer.call('delegation.readiness', {}, 3000);
+          if (value?.ready === true && available()) return id;
+        } catch { /* A target that cannot confirm admission is omitted from this selection. */ }
+        return;
+      }
+      if (this.isActivatableTarget(source, target)) return id;
     }));
     if (!ownsSource()) throw new Error('Delegation source generation is no longer active');
     const targets = ownerTargets(source.config, source.runtimeMetadata);
@@ -940,19 +1367,63 @@ export class ProcessManager {
     const target = this.instances.get(request.targetInstanceId);
     // A historical query or stop is checked against the receiving ticket's immutable parent binding.
     if (!target || !control && (!capability || !target.config.allowedParents.includes(sourceId))) throw new Error('Delegation relationship is not mutually allowed');
-    if (!control) {
+    const sourceOwner = source.peer, sourceEpoch = source.stopEpoch, targetEpoch = target.stopEpoch;
+    const guard = (fencing = false) => {
+      // Model/config validation, resolving an existing operation, and readiness
+      // are all asynchronous. Recheck authority before the fork and the send.
+      if (this.closing || this.reconfiguring || this.instances.get(sourceId) !== source || source.phase !== 'running'
+        || source.peer !== sourceOwner || source.generation !== sourceGeneration || source.stopEpoch !== sourceEpoch
+        || this.instances.get(request.targetInstanceId) !== target || target.stopEpoch !== targetEpoch
+        || (fencing ? !target.explicitlyStopped || target.phase !== 'stopped' || target.cleanupPending : target.explicitlyStopped))
+        throw new Error('Delegation instance generation is no longer active');
+      if ([sourceId, request.targetInstanceId].some(id => this.capabilityTransitions.has(id) || this.capabilityHolds.get(id)?.frozen)
+        || request.operation === 'submit' && this.capabilityHolds.has(request.targetInstanceId))
+        throw capabilityConflict('Worker 配置正在切换，请稍后再派工');
       for (const [index, id] of request.path.entries()) {
         const childId = request.path[index + 1] ?? request.targetInstanceId, parent = this.instances.get(id), child = this.instances.get(childId);
         if (this.topologyTransitions.has(id) || this.topologyTransitions.has(childId)) throw capabilityConflict('组织关系正在移动，请稍后再派工');
         if (!parent?.config.delegationTargets.some(target => target.instanceId === childId) || !child?.config.allowedParents.includes(id))
           throw new Error('Delegation lineage no longer matches the current direct organization relationships');
       }
+      const grant = source.config.delegationTargets.find(child => child.instanceId === request.targetInstanceId);
+      if (request.operation === 'submit' && !request.tools.every(tool => grant?.tools.includes(tool)))
+        throw new Error('Delegation tools exceed the parent and child intersection');
+    };
+    // Only a real submit can ask for a negative admission. Queries never mutate
+    // missing bindings. The receiving owner checks absence and fences atomically.
+    if (request.operation === 'submit' && this.autoWakeChildren && target.explicitlyStopped && target.phase === 'stopped'
+        && request.tools.length && !request.taskContext?.researchSource && !request.taskContext?.source.text.startsWith('[RSI-')) {
+      guard(true);
+      return this.exclusive(target, async () => {
+        guard(true);
+        const owner = target.management ?? await this.openManagement(target);
+        try {
+          guard(true);
+          if (request.taskContext?.materialMode === 'pull' && owner.pullProtocol !== 1)
+            throw new Error('The stopped recipient does not support on-demand material requests');
+          const result = await owner.peer.call('lifecycle.fenceMissing', { sourceInstanceId: sourceId, request }, 30000);
+          guard(true);
+          return result;
+        } finally { await this.releaseReader(target, owner); }
+      }, { kind: 'management', queue: true });
     }
+    if (!control) guard();
     // The child verifies the immutable identity and grant of each follow-up. Its execution policy intersects that grant with current permissions.
-    if (request.operation === 'submit' && request.tools.some(tool => !capability.tools.includes(tool))) throw new Error('Delegation tools exceed the parent and child intersection');
     if (request.operation === 'submit' && (!capability.tools.length || !request.tools.length)) throw new Error('Delegation submission requires shared read-only tools');
     const context = request.taskContext;
     if (context?.researchSource) throw new Error('Only the host may supply a research snapshot');
+    if (!managementOwner && this.autoWakeChildren && target.phase !== 'running'
+      && (!control || (request.operation === 'query' && source.phase === 'running' && !this.closing && !target.explicitlyStopped
+        && target.config.allowedParents.includes(sourceId) && this.hasPendingIncomingDelegation(target, request)))) {
+      await this.ensureRunningForDelegation(source, target, guard);
+    } else if (target.phase === 'running') {
+      // Periodic receipt polling alone is not new demand for a finished owner.
+      if (request.operation !== 'query') this.scheduleBusinessIdle(target);
+      if (target.operationKind === 'idle' && target.operation) await target.operation;
+    }
+    // Cold wake may have replaced an earlier recipient. Use the protocol negotiated with this actual owner.
+    if (!control && context?.materialMode === 'pull' && target.pullProtocol !== 1)
+      throw new Error('The receiving department does not support on-demand material requests');
     if (request.operation === 'submit' && context?.source.text.startsWith('[RSI-RESEARCH/') &&
         context.source.text.includes('[RSI-SOURCE/')) {
       if (sourceId !== 'root' || request.path.length !== 1 || request.targetInstanceId !== 'development' ||
@@ -971,6 +1442,7 @@ export class ProcessManager {
       // Check the stored bytes against the approved digest before they cross the process boundary.
       DelegationRequestSchema.parse(request);
     }
+    if (!control) guard();
     const targetGeneration = target.generation, targetPeer = target.peer, sourcePeer = source.peer;
     let result;
     if (control && target.phase !== 'running') {
@@ -978,10 +1450,18 @@ export class ProcessManager {
         // A query queued behind a restart must use the replacement live owner, not stop that newly ready generation.
         if (target.phase === 'running' && target.peer && !target.cleanupPending)
           return target.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000);
-        if (target.phase !== 'stopped' || target.child || target.bridge || target.native || target.cleanupPending) await this.stopInstance(target);
+        if (target.phase !== 'stopped' || target.child || target.bridge || target.native || target.cleanupPending) {
+          // A passive read after a crash must preserve the dead owner's children.
+          // Only a previously recorded destructive cleanup may drain those bindings.
+          const intent = this.cleanupIntent(target);
+          await this.stopInstance(target, {
+            preserveDepartmentWaits: intent?.preserveDepartmentWaits === true,
+            suspendInFlight: !intent?.pending || intent.suspendInFlight === true,
+          });
+        }
         const owner = target.management ?? await this.openManagement(target);
         try { return await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000); }
-        finally { await this.closeManagement(target); }
+        finally { await this.releaseReader(target, owner); }
       }, { kind: 'management', queue: true });
     } else {
       current(target, targetGeneration);
@@ -996,46 +1476,23 @@ export class ProcessManager {
   }
   /** An authenticated receiver must prove a current task grant; the producer resolves only its own registered version. */
   async readArtifact(source, generation, raw) {
-    const input = ArtifactTransferSchema.parse(raw), sourcePeer = source.peer;
-    const current = () => {
-      if (source.generation !== generation || source.peer !== sourcePeer || source.phase !== 'running' || this.closing) throw new Error('Artifact receiver generation is no longer active');
-    };
-    current();
-    if ((await sourcePeer.call('artifact.authorize', input, 15000))?.authorized !== true) throw new Error('Artifact has no current task grant');
-    current();
-    const target = this.instance(input.artifact.instanceId), request = { artifact: input.artifact, offset: input.offset, limit: input.limit };
-    const readLive = async () => {
-      const peer = target.peer, producerGeneration = target.generation;
-      const chunk = await peer.call('artifact.read', request, 30000);
-      if (target.phase !== 'running' || target.peer !== peer || target.generation !== producerGeneration) throw new Error('Artifact producer generation changed during the read');
-      return chunk;
-    };
-    const result = target.phase === 'running' && target.peer ? await readLive() : await this.exclusive(target, async () => {
-      current();
-      if (target.phase === 'running' && target.peer) return readLive();
-      if (target.child || target.bridge || target.native || target.cleanupPending || !['stopped', 'failed'].includes(target.phase))
-        throw new Error('Artifact producer lifecycle has not settled');
-      const owner = target.management ?? await this.openManagement(target);
-      const key = JSON.stringify([target.config.stateDir, input.artifact]);
-      try {
-        const result = ArtifactHostChunkSchema.parse(await owner.peer.call('artifact.readForHost',
-          { ...request, verification: this.#artifactVerifications.get(key) }, 30000));
-        if (JSON.stringify(result.verification.artifact) !== JSON.stringify(input.artifact)) throw new Error('Artifact producer verification has a different fixed version');
-        this.#artifactVerifications.delete(key); this.#artifactVerifications.set(key, result.verification);
-        if (this.#artifactVerifications.size > 128) this.#artifactVerifications.delete(this.#artifactVerifications.keys().next().value);
-        return result.chunk;
-      } catch (error) { this.#artifactVerifications.delete(key); throw error; }
-      finally { await this.closeManagement(target); }
-    }, { kind: 'management', queue: true });
-    current();
-    if ((await sourcePeer.call('artifact.authorize', input, 15000))?.authorized !== true) throw new Error('Artifact has no current task grant');
-    current();
-    return result;
+    return this.#artifacts.read(source, generation, raw);
+  }
+  /** A one-shot caller only closes its own generation when no batch still has it borrowed. */
+  async releaseReader(item, owner) {
+    if (item.management !== owner || owner.readers?.size) return;
+    if (owner.connectionPending) this.idleManagement(item, owner);
+    else await this.closeManagement(item);
   }
   async conversationCall(id, method, input, { generation } = {}) {
     const item = this.ready(id), peer = item.peer, expected = item.generation;
     if (method === 'chat' && (this.capabilityHolds.get(id)?.frozen || this.capabilityTransitions.has(id))) throw capabilityConflict('Worker 配置正在切换，请稍后发送');
     if (generation !== undefined && generation !== expected) throw new Error('Instance generation changed');
+    if (method === 'chat' || method === 'gateway' && input?.operation === 'submit') {
+      this.scheduleBusinessIdle(item);
+      if (item.operationKind === 'idle' && item.operation) await item.operation;
+      if (item.generation !== expected || item.peer !== peer || item.phase !== 'running') throw new Error('Instance generation changed');
+    }
     const key = `${id}:${randomUUID()}`;
     if (method === 'chat') this.foregroundRequests.set(key, { instanceId: id, id: `conversation:${input?.id ?? key}`, title: String(input?.text ?? '日常对话').slice(0, 200), kind: 'conversation', status: 'running' });
     try {
@@ -1100,8 +1557,11 @@ export class ProcessManager {
     if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
     if (!owner) owner = await this.openManagement(item);
     clearTimeout(owner.idleTimer);
+    const connection = ['github/connection', 'github/connection/cancel'].includes(request?.path);
+    if (connection && isMutating) owner.connectionPending = true;
     try {
       const result = await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000));
+      if (connection && result?.status === 200) owner.connectionPending = ['checking', 'saving'].includes(result.body?.job?.status);
       if (isSettingsRead && result?.status === 200) {
         const afterSig = this.stoppedSettingsSignature(item);
         if (afterSig) this.stoppedSettingsCache.set(id, { sig: afterSig, response: structuredClone(result) });
@@ -1115,7 +1575,8 @@ export class ProcessManager {
       this.idleManagement(item, owner);
     }
   }
-  async openManagement(item) {
+  async openManagement(item, signal) {
+    signal?.throwIfAborted();
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
     const stdout = openSync(join(item.config.stateDir, 'management-stdout.log'), 'a'), stderr = openSync(join(item.config.stateDir, 'management-stderr.log'), 'a');
     let child;
@@ -1126,39 +1587,61 @@ export class ProcessManager {
     item.management = owner;
     owner.exited = new Promise(resolveExit => {
       const end = () => { if (!owner.ended) { owner.ended = true; if (owner.phase !== 'closing') owner.phase = 'failed'; owner.peer?.close('Management owner exited'); this.record(); resolveExit(); } };
+      child.once('disconnect', () => this.#artifacts.revokeManagement(owner));
       child.once('exit', end); child.once('close', end); child.once('error', end);
     });
     const denied = () => { throw new Error('Management-only instance cannot execute Sessions or delegation'); };
     const peer = owner.peer = new ProcessPeer(child, { 'session.run': denied, 'session.cancel': denied,
+      'taskMaterials.stop': input => {
+        if (item.management !== owner || !owner.active || owner.ended) throw new Error('Obsolete management stop owner');
+        return this.operationStops.change(item.config.instanceId, input, ticket => this.operationPermits.revoke(item, ticket));
+      },
       'delegation.send': input => this.delegate(item, item.generation, input, { managementOwner: owner }),
       'runtime.restart': () => ({ running: false, effect: 'next-start' }) });
     try {
       this.#notifyProcessObservers(item, child, 'management');
       owner.native = this.nativeFactory(item.config, peer, { adoption, managementOnly: true, isCurrent: () => owner.active && !owner.ended });
       this.event(item, 'management-open', { managementPid: child.pid });
-      const initialized = await peer.call('initializeManagement', { ...item.config, delegationLimits: delegationLimits(this.instances, item.config) }, 240000);
+      let abort;
+      const initialized = await new Promise((resolve, reject) => {
+        abort = () => reject(new Error('Artifact management opening cancelled'));
+        signal?.addEventListener('abort', abort, { once: true });
+        peer.call('initializeManagement', { ...item.config, pullProtocol: this.pullProtocol, operationProtocol: 2, delegationLimits: delegationLimits(this.instances, item.config) }, 240000).then(resolve, reject);
+      }).finally(() => signal?.removeEventListener('abort', abort));
+      signal?.throwIfAborted();
       if (initialized?.pid !== child.pid || initialized?.instanceId !== item.config.instanceId) throw new Error('Management instance identity mismatch');
+      owner.artifactBatch = initialized.artifactBatch;
+      owner.pullProtocol = initialized.pullProtocol;
       owner.phase = 'ready'; this.record(); return owner;
     } catch (error) { await this.closeManagement(item); throw error; }
   }
+  async requireConnectionIdle(item, owner) {
+    if (owner.connectionPending && !owner.ended && !await this.managementIdle(item, owner)) {
+      this.idleManagement(item, owner);
+      throw capabilityConflict('管理进程的连接检查、保存或清理尚未完成，请稍后重试');
+    }
+  }
+  async managementIdle(item, owner) {
+    try {
+      const check = await (owner.native
+        ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' })
+        : owner.peer.call('management', { method: 'GET', path: 'github/connection' }, 5000));
+      if (item.management !== owner || owner.ended || owner.readers?.size || !check
+        || check.status !== undefined && check.status !== 200) return false;
+      owner.connectionPending = ['checking', 'saving'].includes(check.body?.job?.status);
+      return !owner.connectionPending;
+    } catch { return false; }
+  }
   idleManagement(item, owner) {
-    if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
+    if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready' || owner.readers?.size) return;
     clearTimeout(owner.idleTimer);
     owner.idleTimer = setTimeout(() => {
       if (this.closing || item.management !== owner) return;
-      if (item.operation) { this.idleManagement(item, owner); return; }
+      if (item.operation || this.reconfiguring) { this.idleManagement(item, owner); return; }
       void this.exclusive(item, async () => {
-        if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready') return;
-        try {
-          const check = await (owner.native
-            ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' })
-            : owner.peer.call('management', { method: 'GET', path: 'github/connection' }, 5000));
-          const status = check?.body?.job?.status;
-          if (status === 'checking' || status === 'saving') {
-            this.idleManagement(item, owner);
-            return;
-          }
-        } catch {}
+        if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready' || owner.readers?.size) return;
+        if (!await this.managementIdle(item, owner)) { this.idleManagement(item, owner); return; }
+        if (item.management !== owner || owner.readers?.size || this.reconfiguring) { this.idleManagement(item, owner); return; }
         await this.closeManagement(item);
       }, { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
     }, this.managementIdleMs);
@@ -1167,6 +1650,7 @@ export class ProcessManager {
   async closeManagement(item) {
     const owner = item.management;
     if (!owner) return;
+    if (owner.readers?.size) throw capabilityConflict('制品交接尚未排空，请稍后重试');
     if (owner.closing) return owner.closing;
     owner.closing = (async () => {
       clearTimeout(owner.idleTimer); owner.phase = 'closing'; this.record();
@@ -1206,30 +1690,67 @@ export class ProcessManager {
     if (!existsSync(file)) return undefined;
     const value = JSON.parse(readFileSync(file, 'utf8'));
     if (value.version !== 1 || value.instanceId !== item.config.instanceId || typeof value.pending !== 'boolean'
-      || value.preserveDepartmentWaits !== undefined && typeof value.preserveDepartmentWaits !== 'boolean') throw new Error('Invalid organization cleanup intent');
+      || value.preserveDepartmentWaits !== undefined && typeof value.preserveDepartmentWaits !== 'boolean'
+      || value.suspendInFlight !== undefined && typeof value.suspendInFlight !== 'boolean') throw new Error('Invalid organization cleanup intent');
     return value;
   }
-  saveCleanupIntent(item, pending, { preserveDepartmentWaits = false } = {}) {
+  saveCleanupIntent(item, pending, { preserveDepartmentWaits = false, suspendInFlight = false } = {}) {
     const file = join(item.config.stateDir, 'lifecycle-cleanup.json'), temporary = `${file}.${randomUUID()}.tmp`, fd = openSync(temporary, 'wx', 0o600);
-    try { writeFileSync(fd, JSON.stringify({ version: 1, instanceId: item.config.instanceId, generation: item.generation, pending,
-      ...(preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}), at: new Date().toISOString() })); fsyncSync(fd); }
+    try { writeFileSync(fd, JSON.stringify({ version: 1, instanceId: item.config.instanceId, generation: item.generation, pending, operationId: randomUUID(),
+      ...(preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}),
+      ...(suspendInFlight ? { suspendInFlight: true } : {}), at: new Date().toISOString() })); fsyncSync(fd); }
     finally { closeSync(fd); }
     replaceAtomic(temporary, file);
   }
-  async drainStoredDelegations(item, { preserveDepartmentWaits = false } = {}) {
-    if (!this.cleanupIntent(item)?.pending) return;
-    if (existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
+  async drainStoredDelegations(item, { preserveDepartmentWaits = false, suspendInFlight = false } = {}) {
+    const intent = this.cleanupIntent(item);
+    if (!intent?.pending) return;
+    // An explicit stop can supersede a restart while its business peer is
+    // closing. Honor the newer drain obligation, including after a host crash.
+    if (intent.suspendInFlight !== true) {
+      suspendInFlight = false;
+      preserveDepartmentWaits = intent.preserveDepartmentWaits === true;
+    }
+    if (!suspendInFlight && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
       const owner = item.management ?? await this.openManagement(item);
       try { await owner.peer.call('lifecycle.drain', preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}, 30000); }
       finally { await this.closeManagement(item); }
     }
-    this.saveCleanupIntent(item, false);
+    if (this.cleanupIntent(item)?.operationId === intent.operationId) this.saveCleanupIntent(item, false);
+  }
+  #finishPriorCleanup(item) {
+    const intent = this.cleanupIntent(item);
+    return this.stopInstance(item, {
+      preserveDepartmentWaits: intent?.preserveDepartmentWaits === true,
+      suspendInFlight: intent?.suspendInFlight === true,
+    });
+  }
+  retryPendingCleanup(id, recoveryId) {
+    const item = this.instance(id), stopEpoch = item.stopEpoch;
+    const stale = () => recoveryId !== undefined && (item.recoveryId !== recoveryId || !this.#canRetryRecovery(item));
+    if (stale()) return false;
+    if (!item.cleanupPending) return true;
+    if (this.closing || this.reconfiguring) throw new Error('Runtime configuration is changing or closing');
+    this.capabilityLifecycle(item);
+    this.stoppedSettingsCache.delete(id);
+    return this.exclusive(item, async () => {
+      // Management calls may have preceded this operation. Consume the exact
+      // failure under the lifecycle lock before any owner is asked to drain.
+      if (stale()) return false;
+      if (this.closing || item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by a stop');
+      if (!item.cleanupPending) return true;
+      if (!this.#canRetryRecovery(item)) throw new Error('Pending cleanup cannot be retried by starting this instance');
+      item.recoveryId = undefined;
+      await this.#finishPriorCleanup(item);
+      if (item.cleanupPending || this.closing || item.stopEpoch !== stopEpoch) throw new Error('Instance cleanup still pending or superseded');
+      return true;
+    });
   }
   async recoverCleanup() {
     for (const item of this.stopOrder()) {
       if (this.closing) return;
       if (!item.cleanupPending) continue;
-      try { await this.exclusive(item, () => this.stopInstance(item, { preserveDepartmentWaits: this.cleanupIntent(item)?.preserveDepartmentWaits === true })); }
+      try { await this.exclusive(item, () => this.#finishPriorCleanup(item)); }
       catch (error) { item.error = `Pending cleanup could not recover: ${error.message}`; this.record(); }
     }
   }
@@ -1295,7 +1816,7 @@ export class ProcessManager {
       try {
         const intent = this.restartIntent(item);
         if (!intent || !['requested', 'restarting'].includes(intent.phase)) continue;
-        if (!this.canRecoverInstance(item.config.instanceId)) continue;
+        if (item.explicitlyStopped || !this.canRecoverInstance(item.config.instanceId)) continue;
         this.saveRestart(item, { ...intent, phase: 'restarting' });
         await this.restart(item.config.instanceId, { capabilityOperationId: this.capabilityHolds.get(item.config.instanceId)?.operationId });
       } catch (error) { item.error = `Pending restart could not recover: ${error.message}`; this.record(); }
@@ -1305,25 +1826,84 @@ export class ProcessManager {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id); this.capabilityLifecycle(item, capabilityOperationId);
+    this.saveChildIntent(item, true);
+    item.sleepReason = undefined; item.sleepAt = undefined;
+    clearTimeout(item.businessIdleTimer); item.businessIdleTimer = undefined;
     this.cancelRestart(item); item.stopEpoch++;
+    if (item.child || item.phase === 'running' || item.phase === 'starting' || item.cleanupPending || existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
+      this.saveCleanupIntent(item, true, { preserveDepartmentWaits: false, suspendInFlight: false });
+    }
     this.beginStop(item, 'Organization runtime stopped');
-    return this.exclusive(item, () => this.stopInstance(item), { queue: true });
+    return this.exclusive(item, () => this.stopInstance(item, { preserveDepartmentWaits: false, suspendInFlight: false }), { queue: true });
   }
-  async stopInstance(item, { preserveDepartmentWaits = false } = {}) {
+  // Startup itself must revoke old permits before it may create the business peer.
+  // Gather simultaneous hops by original owner and use only its existing private revocation RPC.
+  async #revokeOfflineDraft(item, request, stopping) {
+    const { instanceId, stateDir } = item.config, generation = item.generation;
+    let drain = this.#draftDrains.get(item);
+    if (!drain) {
+      drain = { requests: new Map(), locked: false };
+      this.#draftDrains.set(item, drain);
+      const run = async () => {
+        const check = owner => {
+          if (this.instances.get(instanceId) !== item || item.generation !== generation || item.config.stateDir !== stateDir ||
+              item.peer || item.child || item.bridge || item.native || item.management !== owner ||
+              owner && (owner.phase !== 'ready' || owner.ended || owner.closing || !owner.active))
+            throw new Error('草稿撤销期间原连接所属部门已变化。');
+        };
+        const existing = item.management, file = join(stateDir, 'orchestrator.sqlite');
+        check(existing);
+        if (!statSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file)
+          throw new Error('无法核实原草稿连接所属部门的数据。');
+        const owner = existing ?? await this.openManagement(item);
+        try {
+          const results = new Map();
+          for (const [token, input] of drain.requests) {
+            check(owner);
+            results.set(token, await owner.peer.call('githubDraft.revokeV2', input, 15000));
+            check(owner);
+          }
+          return results;
+        } finally {
+          if (!existing && item.management === owner) await this.closeManagement(item);
+        }
+      };
+      drain.work = Promise.resolve().then(() => {
+        // A stop/start already owns its own lifecycle slot. Waiting behind that slot would deadlock.
+        if (drain.locked) return run();
+        if (item.operation || this.reconfiguring) throw capabilityConflict('原草稿连接正在变更，撤销待重试。');
+        return this.exclusive(item, run, { kind: 'management' });
+      }).finally(() => this.#draftDrains.delete(item));
+    }
+    drain.locked ||= stopping === item;
+    drain.requests.set(request.token, request);
+    return (await drain.work).get(request.token);
+  }
+  async stopInstance(item, { preserveDepartmentWaits = false, suspendInFlight = false } = {}) {
+    clearTimeout(item.businessIdleTimer); item.businessIdleTimer = undefined;
     if (item.phase !== 'stopping') this.beginStop(item, 'Organization runtime stopped');
     const failures = [];
     const attempt = async operation => { try { await operation(); return true; } catch (error) { failures.push(error); return false; } };
     const child = item.child;
     const bridge = item.bridge;
+    await attempt(() => this.githubDrafts.revoke(item, undefined,
+      (owner, request) => this.#revokeOfflineDraft(owner, request, item)));
     // Start every owner's cancellation before awaiting any individual drain.
     const suspension = attempt(() => item.participantSuspension?.promise);
-    const management = attempt(() => this.closeManagement(item));
+    const management = attempt(async () => {
+      await this.#artifacts.drainOwner(item);
+      await this.closeManagement(item);
+    });
     const bridgeClosed = attempt(() => bridge?.close()).then(closed => { if (closed && item.bridge === bridge) item.bridge = null; });
     if (child) {
       this.event(item, 'stop');
-      // The business owner first stops its exact durable child bindings while
+      // The business owner first stops or suspends its exact durable child bindings while
       // its native ports and IPC still exist. A failed acknowledgement is retryable.
-      const closing = attempt(() => item.peer.call('close', preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}, 30000));
+      const closeArgs = {
+        ...(preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}),
+        ...(suspendInFlight ? { suspendInFlight: true } : {}),
+      };
+      const closing = attempt(() => item.peer.call('close', closeArgs, 30000));
       const [closed] = await Promise.all([closing, suspension, management, bridgeClosed]);
       if (closed) {
         const native = item.native;
@@ -1337,43 +1917,59 @@ export class ProcessManager {
     if (!item.child) {
       if (item.bridge && await attempt(() => item.bridge.close())) item.bridge = null;
       if (item.native && await attempt(() => item.native.close())) item.native = null;
-      await attempt(() => this.drainStoredDelegations(item, { preserveDepartmentWaits }));
+      await attempt(() => this.drainStoredDelegations(item, { preserveDepartmentWaits, suspendInFlight }));
     }
     if (failures.length || item.child || item.bridge || item.native || item.management) {
       item.phase = 'failed'; item.cleanupPending = true;
+      item.recoveryId = randomUUID();
       item.error = `Instance cleanup pending: ${failures.map(error => error.message).join('; ') || 'An owner remains active'}`;
       this.finishStartup(item, 'failed');
       this.record(); throw new Error(item.error);
     }
-    item.phase = 'stopped'; item.cleanupPending = false; item.error = undefined;
+    item.cleanupPending = this.cleanupIntent(item)?.pending === true;
+    item.phase = item.cleanupPending ? 'stopping' : 'stopped'; item.error = undefined;
     this.finishStartup(item, 'cancelled');
-    if (this.cleanupIntent(item)?.pending) this.saveCleanupIntent(item, false);
     this.record();
   }
-  restart(id, { capabilityOperationId } = {}) {
+  restart(id, { capabilityOperationId, manual = false } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
     const stopEpoch = item.stopEpoch;
-    this.saveCleanupIntent(item, true, { preserveDepartmentWaits: true });
+    this.saveCleanupIntent(item, true, { preserveDepartmentWaits: true, suspendInFlight: true });
     if (!item.operation || item.operationKind === 'management') this.beginStop(item, 'Organization runtime restarting');
-    return this.exclusive(item, async () => { await this.stopInstance(item, { preserveDepartmentWaits: true }); return this.startInstance(item, stopEpoch); });
+    return this.exclusive(item, async () => {
+      if (manual && item.explicitlyStopped && item.stopEpoch === stopEpoch) item.manualStartEpoch = stopEpoch;
+      await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true });
+      return this.startInstance(item, stopEpoch);
+    });
   }
   async close() {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
-    for (const item of this.instances.values()) this.beginStop(item, 'Runtime manager closing');
+    for (const item of this.instances.values()) {
+      clearTimeout(item.businessIdleTimer); item.businessIdleTimer = undefined;
+      this.beginStop(item, 'Runtime manager closing');
+    }
     this.closePromise = (async () => {
       await Promise.resolve(this.reconfiguration).catch(() => {});
       const errors = [];
-      // Parents must receive the bound child stop acknowledgement before the
-      // target process is closed. Every participant was already revoked above.
+      // Host shutdown suspends running instances non-destructively unless an explicit
+      // manual stop was already pending durable drain acknowledgement.
       for (const item of this.stopOrder()) {
         if (item.operation) await item.operation.catch(() => {});
-        try { await this.stopInstance(item); } catch (error) { errors.push(error); }
+        const intent = this.cleanupIntent(item);
+        const explicitCancel = intent?.pending === true && intent?.suspendInFlight !== true;
+        try {
+          await this.stopInstance(item, {
+            preserveDepartmentWaits: !explicitCancel,
+            suspendInFlight: !explicitCancel,
+          });
+        } catch (error) { errors.push(error); }
       }
       if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join('; '));
+      this.launchLock?.close(); this.launchLock = undefined;
       this.releaseLock?.(); this.releaseLock = null;
     })().catch(error => { this.closePromise = undefined; throw error; });
     return this.closePromise;
@@ -1382,6 +1978,10 @@ export class ProcessManager {
 
 function childEnvironment() {
   // Provider keys and host auth tokens are not inherited by business processes.
-  const allowed = ['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL', 'TZ'];
+  // HOME is required for configured CLI accounts on macOS/Linux. Without it,
+  // `gh` cannot locate the operator's authenticated hosts.yml/keyring and every
+  // child department reports `gh auth login` despite having GitHub enabled.
+  const allowed = ['SystemRoot', 'WINDIR', 'PATH', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA',
+    'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'LANG', 'LC_ALL', 'TZ'];
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => allowed.some(name => name.toLowerCase() === key.toLowerCase())));
 }

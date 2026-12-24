@@ -50,7 +50,7 @@ export async function deliver(t, { root, request, propose, worker, resume = fals
   f.beforeClose(async () => { await gateway.close(); store.close() })
   if (worker) f.beforeClose(worker.close)
   const agent = { id: dshSessionId, session: { snapshotEvents: () => [
-    { type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
+    { type: 'turn/start' }, { type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
   ] } }
   function startTurn(id, text = request.text) {
     const turn = { id, source: 'user', requestId: id, createdAt: new Date().toISOString(),

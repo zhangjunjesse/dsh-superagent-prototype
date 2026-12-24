@@ -8,7 +8,7 @@ test('catalog inspects the execution preset and scoped skills without publishing
     agentPresets: { defaultId: 'default', async mount(_scope, preset) { mounted = preset; } },
     agents: { async create(options) {
       assert.equal(options.meta.cwd, '/existing-host-workspace');
-      const scope = { tools: { get: name => ['read', 'write'].includes(name) ? {} : undefined },
+      const scope = { tools: { get: name => ['read', 'write', 'run_model_verification'].includes(name) ? {} : undefined },
         skills: { async snapshot(input) { requested = input; return { complete: true, skills: [
           { name:'visible', description:'usable', source:'local', invocation:{modelInvocable:true}, content:'never expose body in catalog' },
           { name:'manual', description:'manual only', source:'local', invocation:{modelInvocable:false} },
@@ -22,6 +22,8 @@ test('catalog inspects the execution preset and scoped skills without publishing
   assert.deepEqual(result.tools.filter(tool => tool.available).map(tool => tool.name), ['read', 'write']);
   assert.deepEqual(result.skills, [{name:'visible',description:'usable',source:'local'}]);
   assert.equal(result.complete, true);
+  const enabled = await workerCatalog(ctx, '/worker-workspace', '/existing-host-workspace', 'jarvis', true);
+  assert.deepEqual(enabled.tools.filter(tool => tool.available).map(tool => tool.name), ['read', 'write', 'run_model_verification']);
 });
 
 test('catalog preserves discovery failures instead of reporting an empty successful catalog', async () => {

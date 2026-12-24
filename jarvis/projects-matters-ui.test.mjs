@@ -229,6 +229,17 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   ui.d.querySelector('[data-matter-id="m-accept"]').click();
   await until(() => ui.byId('pm-reject-btn'), 'accept hero shown');
 
+  assert.match(ui.d.querySelector('.pm-accept-label').textContent, /团队报告「交互 Demo」.*待你验收/);
+  assert.doesNotMatch(ui.d.querySelector('.pm-accept-checks').textContent, /✓/);
+
+  const production = { targetMilestone: '更新生产', activeWorkRef: 'JW-release', acceptanceChecks: ['版本已部署'] };
+  const report = ui.w.jarvisProjectsMatters.acceptanceReport;
+  assert.match(report(production)[0], /未附可追溯/);
+  const quoted = { workRef: 'JW-release', version: 'abcd1234', role: '普通用户', entry: '提醒详情', action: '点击提前完成',
+    observed: '刷新后显示提前完成', evidence: '操作录像' };
+  assert.match(report({ ...production, productionCheck: quoted }).join(' '), /JW-release.*abcd1234.*普通用户.*提醒详情.*点击提前完成.*刷新后.*操作录像/);
+  assert.match(report({ ...production, productionCheck: { ...quoted, workRef: 'JW-old' } })[0], /未附可追溯/);
+
   // 打回修改 prefill
   ui.byId('pm-reject-btn').click();
   assert.equal(ui.byId('pm-sheet-overlay').hidden, true);

@@ -249,3 +249,152 @@ it('reports the created PR and both target versions if a target rewrite during c
   expect(error).toContain('https://github.com/acme/widgets/pull/17')
   expect(f.pulls).toHaveLength(1)
 })
+
+const v2 = (f: ReturnType<typeof fixture>) => ({ ...f.host, delivery: {
+  token: '2a28bbce-f464-4982-a9ce-abb70b4b89d1',
+  ownerInstanceId: 'management',
+  check() {},
+} })
+
+it('V2 does not repeat a possible POST on an empty search, a mixed-version retry, or a replacement candidate', async () => {
+  const f = fixture()
+  f.network.failBeforePosting = true
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/已发出/)
+  f.restart()
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/待核实/)
+  await expect(deliverRemoteDraft(f.host, candidate)).rejects.toThrow(/待核实/)
+  const other = { ...candidate, candidateSha: 'c'.repeat(40), operationId: 'another-order' }
+  f.branches.set(other.head, other.candidateSha)
+  await expect(deliverRemoteDraft(f.host, other)).rejects.toThrow(/待核实/)
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+  expect(f.pulls).toHaveLength(0)
+})
+
+it('V2 recovers one delayed POST by original marker and current identity after restart', async () => {
+  const f = fixture()
+  f.network.loseNextCreation = true
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/已发出/)
+  const submitted = f.pulls.pop()!
+  f.restart()
+  f.network.offline = false
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/待核实/)
+  f.pulls.push(submitted)
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/原作者身份/)
+  submitted.user = { ...f.identity }
+  await expect(deliverRemoteDraft(v2(f), candidate)).resolves.toMatchObject({ number: 17 })
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+})
+
+it('V2 can recover against the exact advanced target already verified before POST', async () => {
+  const f = fixture(), advanced = 'c'.repeat(40)
+  f.branches.set(candidate.base, advanced)
+  f.comparisons.set(candidate.baseSha + '...' + advanced, comparison(candidate.baseSha, candidate.baseSha, 1, 0))
+  f.comparisons.set(candidate.baseSha + '...' + candidate.candidateSha, comparison(candidate.baseSha, candidate.baseSha, 2, 0))
+  f.comparisons.set(advanced + '...' + candidate.candidateSha, comparison(advanced, candidate.baseSha, 2, 1))
+  f.network.loseNextCreation = true
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/已发出/)
+  f.restart()
+  f.network.offline = false
+  f.pulls[0]!.user = { ...f.identity }
+  await expect(deliverRemoteDraft(v2(f), candidate)).resolves.toMatchObject({ number: 17, observedBaseSha: advanced })
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+})
+
+it('V2 cannot settle a lost creation against a different target even when the new base is a valid advance', async () => {
+  const f = fixture(), advanced = 'c'.repeat(40)
+  f.network.loseNextCreation = true
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/已发出/)
+  f.restart()
+  f.network.offline = false
+  const pr = f.pulls[0]!
+  pr.user = { ...f.identity }
+  pr.base.sha = advanced
+  f.branches.set(candidate.base, advanced)
+  f.comparisons.set(candidate.baseSha + '...' + advanced, comparison(candidate.baseSha, candidate.baseSha, 1, 0))
+  f.comparisons.set(candidate.baseSha + '...' + candidate.candidateSha, comparison(candidate.baseSha, candidate.baseSha, 2, 0))
+  f.comparisons.set(advanced + '...' + candidate.candidateSha, comparison(advanced, candidate.baseSha, 2, 1))
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/待核实/)
+  pr.base.sha = candidate.baseSha
+  f.branches.set(candidate.base, candidate.baseSha)
+  await expect(deliverRemoteDraft(v2(f), candidate)).resolves.toMatchObject({ number: 17 })
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+})
+
+it('V2 requires the original marker even after a readback if no receipt was committed', async () => {
+  const f = fixture()
+  f.network.afterPost = pr => {
+    pr.user = { ...f.identity }
+    f.authorize.mockRejectedValue(new Error('revoked'))
+  }
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow()
+  f.restart()
+  f.authorize.mockResolvedValue(undefined)
+  const pr = f.pulls[0]!, original = pr.body
+  pr.body = 'edited'
+  await expect(deliverRemoteDraft(v2(f), candidate)).rejects.toThrow(/原操作标记/)
+  pr.body = original
+  await expect(deliverRemoteDraft(v2(f), candidate)).resolves.toMatchObject({ number: 17 })
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+})
+
+it.each(['before registration', 'after registration', 'send already claimed', 'changed revision'] as const)(
+  'orders revocation and a single V2 send attempt in the same owner transaction (%s)', async timing => {
+    const { registerDraftPermit, consumeDraftPermit, revokeDraftAttempt } = await import('../src/process-runtime/github-draft-attempt.ts')
+    const f = fixture(), { operationId: _old, ...scope } = candidate
+    const operationId = 'f'.repeat(64), token = v2(f).delivery.token, ownerInstanceId = 'management'
+    const hop = { request: { ...scope, ticketId: 'development', assignmentId: 'a' }, ticketId: 'owner', assignmentId: 'b' }
+    const input = { token, operationId, phase: 'create', ownerInstanceId, generation: 1, hop }
+    const revoke = () => revokeDraftAttempt(f.host.store, { token, operationId })
+    let revision = 'd'.repeat(64)
+    const register = () => registerDraftPermit(f.host.store, ownerInstanceId, input, () => revision)
+    const consume = () => consumeDraftPermit(f.host.store, ownerInstanceId, token, { ...scope, operationId }, 'create', () => revision)
+    if (timing === 'before registration') {
+      expect(revoke().issued).toEqual([])
+      f.restart()
+      expect(register).toThrow(/撤销/)
+    } else register()
+    if (timing === 'after registration') expect(revoke().issued).toEqual([])
+    if (timing === 'changed revision') revision = 'e'.repeat(64)
+    if (timing === 'send already claimed') {
+      f.network.afterPost = pr => { pr.user = { ...f.identity }; expect(revoke().issued).toEqual(['create']) }
+      await expect(deliverRemoteDraft({ ...f.host, delivery: { token, ownerInstanceId, check: consume } }, { ...scope, operationId }))
+        .resolves.toMatchObject({ number: 17 })
+    } else {
+      await expect(deliverRemoteDraft({ ...f.host, delivery: { token, ownerInstanceId, check: consume } }, { ...scope, operationId }))
+        .rejects.toThrow(/发送资格/)
+    }
+    f.restart()
+    expect(consume).toThrow()
+    expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(timing === 'send already claimed' ? 1 : 0)
+  })
+
+it('a cancelled V2 write can settle through the original owner history after a delayed list, without a write or new assignment', async () => {
+  const { reconcileIssuedDraft, beginDraftWrite } = await import('../src/process-runtime/github-draft-owner.ts')
+  const f = fixture(), request = { ...candidate, operationId: '7'.repeat(64) }
+  const record = { ...request, ownerInstanceId: 'management', ticketId: 'ticket-1', workRef: 'JW-1' }
+  f.network.loseNextCreation = true
+  await expect(deliverRemoteDraft(v2(f), request)).rejects.toThrow(/已发出/)
+  const submitted = f.pulls.pop()!
+  f.restart()
+  f.network.offline = false
+  f.authorize.mockRejectedValue(new Error('cancelled'))
+  const read = () => reconcileIssuedDraft(f.host, record)
+  const conflicting = () => beginDraftWrite(f.host, { ...request, candidateSha: 'e'.repeat(40), operationId: 'a'.repeat(64) }, repository.id, 'create')
+  await expect(read()).resolves.toMatchObject({ state: 'pending' })
+  expect(conflicting).toThrow(/待核实/)
+  f.pulls.push(submitted)
+  await expect(read()).resolves.toMatchObject({ state: 'conflict' }) // numeric author missing
+  expect(conflicting).toThrow(/待核实/)
+  submitted.user = { ...f.identity }
+  f.pulls.push({ ...submitted, number: 19, html_url: 'https://github.com/acme/widgets/pull/19' })
+  await expect(read()).resolves.toMatchObject({ state: 'conflict' })
+  expect(conflicting).toThrow(/待核实/)
+  f.pulls.pop()
+  await expect(reconcileIssuedDraft(f.host, { ...record, candidateSha: 'e'.repeat(40) })).rejects.toThrow(/不一致/)
+  expect(conflicting).toThrow(/待核实/)
+  await expect(read()).resolves.toMatchObject({ state: 'pull', pullRead: 'current', pull: { number: 17 } })
+  f.restart()
+  expect(conflicting).not.toThrow()
+  await expect(read()).resolves.toMatchObject({ state: 'pull', pull: { number: 17 } })
+  expect(f.run.mock.calls.filter(([, args]) => args.includes('POST'))).toHaveLength(1)
+})

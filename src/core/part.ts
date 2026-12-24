@@ -15,6 +15,8 @@ export interface EngineOptions {
   outbox: Outbox
   /** Authenticated machine delegation only; ordinary Sources and human admission retain the configured Policy. */
   delegation?: DelegationAdmission
+  /** Exact command checked by its registered source against the host's durable authorization. */
+  managedCommand?: (trigger: Trigger) => string | undefined
   /** Local artifact workflows may accept a new human append to a completed, still-authorized task. */
   resumeCompletedCommands?: boolean
   /** Maintenance admission keeps queued source inputs durable while already admitted work drains. */
@@ -24,7 +26,11 @@ export interface EngineOptions {
   retry?: { request(ticket: Ticket, assignment: Assignment, eligible: boolean): 'pending' | 'ready' }
   /** The original main Session judges evidence; the runtime supplies only authenticated bindings and authority. */
   resultReview?: {
-    request(ticket: Ticket, assignment: Assignment, review: ResultReview): void
+    request(ticket: Ticket, assignment: Assignment, review: ResultReview, retry?: import('./router-recovery.ts').RouterRetry): void
+    reviewLocal?(ticket: Ticket): boolean
+    canRetry?(ticket: Ticket): boolean
+    /** Authenticate a failed producer result independently of the failed Router turn. */
+    ownsFailedReview?(ticket: Ticket, assignment: Assignment, review: ResultReview): boolean
     context?(ticket: Ticket, assignment: Assignment): unknown
     authorize?(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void
     /** Attach current producer evidence to the ready report while retaining the reviewer's exact decision for replay. */

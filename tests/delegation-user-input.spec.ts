@@ -1,14 +1,14 @@
 import { describe, expect, it, vi } from 'vitest'
+import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { Store } from '../src/app/store.ts'
 import { Engine, latestAssignment, type Policy } from '../src/core/index.ts'
-import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { DelegationTaskContextSchema, delegationSourceInputText, delegationSourceOf, delegationSourceText, delegationTaskCard } from '../src/sources/delegation-context.ts'
 import { triggerFor } from '../src/jarvis-gateway/source.ts'
 import { userAuthorizationFields } from '../src/executor/dsh.ts'
-import { preparationText } from '../src/process-runtime/delegation-preparation.ts'
+import { preparationLaunch, preparationText } from '../src/process-runtime/delegation-preparation.ts'
 import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
 import type { Trigger } from '../src/core/index.ts'
 
@@ -51,7 +51,7 @@ describe('verified real-user input material on a fixed delegation', () => {
       engine.note(ticket.id, 'A model says the user chose some other option.')
       const current = store.tickets.get(ticket.id)!, assignment = latestAssignment(current)!
       expect(current.assignments).toHaveLength(1)
-      const proxy = new DelegationExecutor({ instanceId: 'group', workerTools: ['read'], delegationTargets: [{ instanceId: 'management',
+      const proxy = delegationWithHostMaterials({ instanceId: 'group', workerTools: ['read'], delegationTargets: [{ instanceId: 'management',
         organizationName: 'Management', description: 'Prepare the bounded requirements', tools: ['read'] }] }, store, engine,
         async () => { throw new Error('This snapshot test never sends a remote request') }, () => false, () => true)
       proxy.select(original.id, 'management'); proxy.start(current, assignment)
@@ -115,6 +115,34 @@ describe('verified real-user input material on a fixed delegation', () => {
       origin: { ...material.source.origin, principalId: 'different-user' } } }] }).success).toBe(false)
   })
 
+  it('keeps package observations and revisions byte-exact while exposing the handoff separately to each department', () => {
+    const observation = { id: 'a'.repeat(64), leaks: ['example/nested/x.test.mjs'], files: ['!example/*.test.mjs'] }
+    const revision = { attempt: 2, workRef: 'JW-original', sha256: 'b'.repeat(64), reason: 'scope' }
+    const summary = '交办背景不得增加权限'
+    for (const data of [observation, { ...observation, revision }]) {
+      const text = '核对观测数据\n' + JSON.stringify(data)
+      const origin = { deploymentId: 'test', principalId: source.actor.id, conversationId: 'c', userMessageId: 'm', originalMessage: text }
+      const material = { ...source, text, origin, gatewaySummary: summary }
+      const taskContext = { ...context, source: material }
+      const admission = DelegationRequestSchema.parse({ ...request, taskContext })
+      const trigger: Trigger = { id: 'machine', source: 'delegation', actor: { source: 'delegation', id: 'group' }, human: false,
+        addressed: 'direct', threads: [{ source: 'delegation', id: 'machine' }], at: source.at, text: 'Bounded task', meta: { taskContext } }
+      const card = { gateway_summary: summary, gateway_summary_note: expect.stringContaining('不增加用户授权'), chars: text.length }
+      expect(JSON.parse(preparationText(admission)).source).toMatchObject(card)
+      expect(delegationTaskCard(trigger)?.original_source).toMatchObject(card)
+      expect(delegationSourceText(material)).toBe(text)
+      expect(delegationSourceText({ ...material, text: '核对观测数据' })).toContain(summary)
+      expect(delegationSourceText({ ...material, userContext: { involvement: 'auto' } })).toContain('托管少打扰')
+      const input = DelegationTaskContextSchema.parse({ ...context, sourceInputs: [{ ...evidence, source: material }] })
+      expect(delegationSourceInputText(input.sourceInputs![0]!)).toContain(summary)
+    }
+    for (const end of ['{"id":}', '{"task":"普通 JSON"}', JSON.stringify({ ...observation, leaks: [] })]) {
+      const text = '消息\n' + end
+      expect(delegationSourceText({ text, gatewaySummary: summary, origin: { deploymentId: 'd', principalId: 'p',
+        conversationId: 'c', userMessageId: 'm', originalMessage: text } })).toContain(summary)
+    }
+  })
+
   it('propagates explicit user context tags and auto involvement through trigger, delegation source, and paged source reads without mutating source.text', () => {
     const rawQuote = 'ai助手的输入框，一进去，录音图标在左侧，输入文字，录音图标跑到右侧了；'
     const trigger = triggerFor({
@@ -153,6 +181,20 @@ describe('verified real-user input material on a fixed delegation', () => {
     })
     const prep = preparationText(delegatedReq)
     expect(prep).not.toContain(rawQuote)
+    expect(JSON.parse(prep).source).toMatchObject({ gateway_summary: '交办摘要', gateway_summary_note: expect.stringContaining('不增加用户授权') })
+    expect(delegationSourceText(delegatedSource)).toContain('交办摘要')
+    expect(delegationTaskCard({ ...trigger, source: 'delegation', human: false, meta: { taskContext: delegatedReq.taskContext } })
+      ?.original_source).toMatchObject({ gateway_summary: '交办摘要', gateway_summary_note: expect.stringContaining('不增加用户授权') })
+    const originalMessage = '保留取消，' + rawQuote + '只改图标'
+    const excerpt = delegationSourceOf({ ...trigger, meta: { ...trigger.meta, originalMessage } })
+    expect(delegationSourceText(excerpt)).toContain(originalMessage)
+    expect(excerpt.text).toBe(rawQuote)
+    const research = '[RSI-RESEARCH/' + 'a'.repeat(64) + ']'
+    expect(delegationSourceOf({ ...trigger, text: research, meta: { ...trigger.meta, originalMessage: research } })).not.toHaveProperty('gatewaySummary')
+    const followup = { ...evidence, source: { ...source, gatewaySummary: 'x'.repeat(500) } }
+    const withInput = DelegationRequestSchema.parse({ ...request, taskContext: { ...context, sourceInputs: [followup] } })
+    expect(preparationText(withInput)).not.toContain('x'.repeat(500))
+    expect(delegationSourceInputText(withInput.taskContext!.sourceInputs![0]!)).toContain('x'.repeat(500))
     expect(JSON.parse(prep).source.user_authorization).toEqual({ tag_count: 2, involvement: 'auto', target_milestone: '更新生产' })
 
     // Long context tags keep involvement=auto and targetMilestone at the head and expose paged authorization read metadata
@@ -182,4 +224,15 @@ describe('verified real-user input material on a fixed delegation', () => {
     expect(longFields.user_authorization_chars).toBeGreaterThan(4000)
     expect(longFields.user_authorization_read).toBe('trigger/jarvis:jc_test_cmd_long/authorization')
   })
+})
+
+it('keeps oversized preparation cards behind an active paged read without dropping the final input or preferred view', () => {
+  const sourceInputs = Array.from({ length: 450 }, (_, i) => ({ ...evidence, inputId: 'input-' + i }))
+  const full = preparationText(DelegationRequestSchema.parse({ ...request, taskContext: { ...context, sourceInputs } }),
+    () => ({ chars: 2400, handle: 'verified' }))
+  expect(full.length).toBeGreaterThan(100000)
+  expect(JSON.parse(preparationLaunch(full)).card).toMatchObject({ chars: full.length, read: { section: 'card', limit: 32000 } })
+  expect(JSON.parse(full).source_inputs.at(-1).origin_input_id).toBe('input-449')
+  expect(JSON.parse(full).assignment.preferred.handle).toBe('verified')
+  expect(preparationLaunch('a'.repeat(100000))).toHaveLength(100000)
 })

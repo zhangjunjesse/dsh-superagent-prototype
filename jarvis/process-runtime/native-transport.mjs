@@ -1,4 +1,5 @@
 /** Child-side implementation of the original application's native ports. Business rules stay in that application. */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { NativeWire } from './native-wire.mjs';
 import { encodeEnvironment } from './native-environment.mjs';
@@ -17,6 +18,7 @@ function reviveError(value) {
 }
 export class NativeTransport {
   constructor(peer, config, { managementOnly = false } = {}) {
+    this.operation = new AsyncLocalStorage();
     this.config = config; this.managementOnly = managementOnly; this.views = new Map(); this.listeners = new Set();
     this.callbacks = undefined; this.store = undefined; this.attaching = undefined; this.closed = false;
     this.cursorKey = `native-transport:events:${config.instanceId}`;
@@ -33,6 +35,7 @@ export class NativeTransport {
       current: id => this.views.get(id),
       holds: async (sessionId, requestId) => { await this.attached(); return call('holds', { sessionId, requestId }); },
       deliver: (input, callbacks) => this.deliver(input, callbacks),
+      recoverRouterDelivery: (input, withdraw, authorize) => this.recoverRouterDelivery(input, withdraw, authorize),
       inspect: sessionId => call('inspect', { sessionId }),
       readSourceImage: (sessionId, input, signal) => call('readSourceImage', { sessionId, input }, signal),
       flush: () => call('flush'),
@@ -71,6 +74,38 @@ export class NativeTransport {
       for (const view of value.sessions) this.views.set(view.id, view);
     }).catch(error => { this.attaching = undefined; throw error; });
     return this.attaching;
+  }
+  /** A missing acknowledgement cannot authorize a second department relay. Reconcile the exact original bytes first. */
+  async recoverRouterDelivery(input, withdraw, authorize) {
+    await this.attached();
+    const id = hash([input.sessionId, input.requestId]), checksum = hash(input), key = `native-transport:delivery:${id}`;
+    const receipt = () => {
+      const saved = this.store.get(key);
+      if (saved && (saved.id !== id || saved.hash !== checksum || !['accepted', 'cancelled', 'revoked'].includes(saved.state)))
+        throw new Error('Native Router delivery recovery identity conflict');
+      return saved?.state;
+    };
+    const state = receipt();
+    if (state === 'cancelled') return state;
+    if (state === 'accepted') {
+      const result = await this.wire.call('commitDelivery', { id, hash: checksum });
+      if (!result?.accepted) throw new Error('Native Router delivery is awaiting acknowledgement');
+      const current = receipt();
+      if (current === 'accepted' || current === 'cancelled') return current;
+      throw new Error('Native Router delivery lost its accepted receipt');
+    }
+    if (!withdraw && !state) {
+      if (typeof authorize !== 'function') throw new Error('Native Router recovery requires authorization');
+      await this.deliver(input, { authorize });
+      const current = receipt();
+      if (current === 'accepted' || current === 'cancelled') return current;
+      throw new Error('Native Router delivery acceptance is unconfirmed');
+    }
+    const result = await this.wire.call('revokeDelivery', { id, hash: checksum });
+    const current = receipt();
+    if (result?.revoked === false && !current) return 'absent';
+    if (result?.revoked && (current === 'revoked' || current === 'cancelled')) return current;
+    throw new Error('Native Router delivery revocation is unconfirmed');
   }
   async deliver(input, callbacks = {}) {
     await this.attached();
@@ -168,9 +203,28 @@ export class NativeTransport {
       });
     }
     if (method === 'revokeDelivery') return this.revokeDelivery(input);
+    if (method === 'policy' && input.operationId !== undefined) {
+      if (input.bind !== false || typeof input.operationId !== 'string' || !input.operationId ||
+          !['bash', 'pwsh'].includes(input.toolName) || !this.callbacks.operationPolicy)
+        throw new Error('Invalid Worker shell policy request');
+      const { sessionId, role, ticketId, assignmentId, allowedTools } = this.callbacks.operationPolicy(input.sessionId);
+      if (role !== 'worker' || sessionId !== input.sessionId || !ticketId || !assignmentId || !Array.isArray(allowedTools))
+        throw new Error('Invalid Worker shell policy owner');
+      return { operationId: input.operationId, sessionId, role, ticketId, assignmentId, allowedTools };
+    }
     if (method === 'policy') return Promise.resolve(this.callbacks.policy(input.sessionId, input.bind)).then(policy => ({ ...policy, environment: encodeEnvironment(policy.environment) }));
-    if (method === 'authorize') return this.callbacks.authorize(input.sessionId, input.operation, input.toolName, input.fileInvocation);
-    if (method === 'tool') return this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId, input.nativeFileAccess === true);
+    if (method === 'authorize') {
+      const operation = input.operationId ? { id: input.operationId } : undefined;
+      const result = this.operation.run(operation,
+        () => this.callbacks.authorize(input.sessionId, input.operation, input.toolName, input.fileInvocation, input.invocationAssignment));
+      return operation ? Promise.resolve(result).then(() => operation) : result;
+    }
+    if (method === 'tool') {
+      const invoke = () => this.callbacks.tool(input.sessionId, input.name, input.args, signal, input.assignmentId, input.nativeFileAccess === true);
+      if (input.name !== 'run_model_verification') return invoke();
+      if (!input.operationId || !input.assignmentId) throw new Error('Missing model verification invocation');
+      return this.operation.run({ id: input.operationId, sessionId: input.sessionId }, invoke);
+    }
     if (method === 'sourceContext') {
       if (!this.callbacks.sourceContext) throw new Error('Source image context is unavailable');
       const context = this.callbacks.sourceContext(input.sessionId, input.triggerId);

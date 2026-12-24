@@ -2,13 +2,95 @@ import { LogStore, parseQuery, toolCallPreview } from './store.mjs';
 import { Correlations } from './correlation.mjs';
 import { Sources } from './sources.mjs';
 import { redactText } from './redact.mjs';
+import { workMatterLookup } from '../projects-matters.mjs';
+import { createHash } from 'node:crypto';
 
+// A profile owns one log store. Forked logs include a copied prefix that never executed here.
+function historyBinding(binding,session) {
+  const header=session.header;
+  if(!header)return binding;
+  if(header.id!==binding.sessionId||!Number.isSafeInteger(header.createdAt)||header.createdAt<0)
+    throw new Error('Session header does not match the bound history');
+  const inherited=session.inheritedEventCount??0;
+  if(!Number.isSafeInteger(inherited)||inherited<0||(!header.isSeeded&&inherited>0)||
+      (header.isSeeded&&session.inheritedEventCount==null))
+    throw new Error('Unknown inherited prefix in Session history');
+  const identity=[header.id,header.createdAt,header.parentSession??null,inherited];
+  if(header.isSeeded&&inherited===0)identity.push('empty-fork');
+  const historyId=createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+  return {...binding,historyId,inherited};
+}
+
+const legacyReason='旧日志没有持久历史身份，禁止把两代统计直接相加。';
+const receiptOwner=binding=>binding.historyId??'legacy:'+binding.sessionId;
 const validTime=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?new Date(value).toISOString():null;
 const statusRank={ready:0,partial:1,unavailable:2};
 const textOf=value=>Array.isArray(value)?value.filter(block=>block?.type==='text').map(block=>block.text).join('\n'):'';
 const titles={'turn/start':'开始处理','turn/end':'处理结束','user/message':'收到输入','assistant/message':'模型回复','assistant/attempt':'模型请求尝试',
   'tool/call':'调用工具','tool/result':'工具返回','request/header':'模型与工具配置','system/message':'本轮指令','developer/message':'执行约束',
   'step/start':'执行步骤开始','step/end':'执行步骤结束','request/context':'模型请求信息','job/registered':'登记后台执行','job/settled':'后台执行结束'};
+
+const tokenFields=['inputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','totalTokens','reasoningTokens'];
+const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+const identifierHash=value=>typeof value==='string'&&value.length?createHash('sha256').update(value).digest('hex'):null;
+const routeName=value=>typeof value==='string'&&/^[a-z0-9][a-z0-9._:+-]*(?:\/[a-z0-9][a-z0-9._:+-]*)?$/i.test(value)&&
+  value.length<=160&&redactText(value)===value?value:null;
+
+// DSH TokenUsage is already disjoint: input excludes cache reads and writes. Reasoning
+// is diagnostic and is never added a second time to the model's output.
+function usageCounters(usage,gaps) {
+  if(usage===undefined){gaps.push('usage-missing');return null;}
+  const fields=Object.fromEntries(tokenFields.map(key=>[key,count(usage?.[key])]));
+  if(tokenFields.some(key=>usage?.[key]!==undefined&&fields[key]===null))gaps.push('invalid-counter');
+  const {inputTokens:input,outputTokens:output,cacheReadTokens:read,cacheWriteTokens:write,totalTokens:total}=fields;
+  if(input===null||output===null)gaps.push('incomplete-usage');
+  else {
+    const known=input+output+(read??0)+(write??0);
+    if(!Number.isSafeInteger(known)||total!==null&&(known>total||read!==null&&write!==null&&known!==total))
+      gaps.push('inconsistent-total');
+    if((read===null||write===null)&&total!==known)gaps.push('cache-unreported');
+    if((total??known)===1)gaps.push('single-token');
+  }
+  return fields;
+}
+
+// Project just the final native accounting record. The stream is never copied to refs.
+function modelUsage(store,binding,event) {
+  const {type}=event,data=event.data??{};
+  const base={version:1,turn:count(data.turn),step:count(data.step)};
+  if(type==='llm/retry'||type==='llm/retry-started')return {...base,kind:'retry-marker',
+    retry:count(data.retry),retryIdHash:identifierHash(data.retryId),provider:routeName(data.provider)};
+  const summary=type==='compaction/summary';
+  if(type==='compaction/start'||type==='compaction/end')return {...base,kind:'compaction-marker',
+    compactionIdHash:identifierHash(data.compactionId),gaps:data.error===undefined?[]:['compaction-failed']};
+  if(!summary&&type!=='assistant/message'&&type!=='assistant/attempt')return;
+  const gaps=[];
+  const stream=!summary&&Array.isArray(data.stream)?data.stream:[];
+  const terminal=stream.at(-1);
+  const finish=terminal?.type==='chunk'&&terminal.chunk?.type==='finish'?terminal.chunk:undefined;
+  const finalChunk=stream.findLast(record=>record?.type==='chunk'&&record.chunk?.type==='usage')?.chunk.usage;
+  const source=type==='assistant/message'?data.message?.source:undefined;
+  const route=summary?data:source?.kind==='model'?source:store.requestRoute(binding,event.seq);
+  const provider=routeName(route?.provider),model=routeName(route?.model);
+  if(!provider||!model)gaps.push('route-unreported');
+  if(summary&&data.llmStreamCall!==true)gaps.push('unverified-compaction-call');
+  if(data.interrupted===true||!summary&&!finish&&(type==='assistant/attempt'||data.usage===undefined&&finalChunk!==undefined))
+    gaps.push('unsettled-stream');
+  if(!summary&&data.usage!==undefined&&finalChunk!==undefined&&
+     tokenFields.some(key=>data.usage?.[key]!==finalChunk?.[key]))gaps.push('conflicting-usage');
+  const usage=usageCounters(type==='assistant/attempt'||data.usage===undefined?finalChunk:data.usage,gaps);
+  const first=stream[0],firstChunkTime=count(first?.type==='chunk'?first.time:first?.time0);
+  const finishTime=finish?count(terminal.time):null;
+  if(firstChunkTime!==null&&firstChunkTime>(finishTime??event.time)||finishTime!==null&&finishTime>event.time)
+    gaps.push('clock-inconsistent');
+  const response=source?.replayState?.response??finish?.replayState?.response;
+  const reason=finish?.reason?.kind;
+  const outcome=data.interrupted===true?'interrupted':
+    ['stop','max-tokens','tool-calls','error','aborted'].includes(reason)?reason:null;
+  return {...base,kind:'request',provider,model,usage,gaps,firstChunkTime,finishTime,outcome,
+    ...(summary?{compactionIdHash:identifierHash(data.compactionId)}:{}),
+    responseIdHash:identifierHash(response?.responseId),responseModel:routeName(response?.responseModel)};
+}
 
 /** Independent, sanitized evidence index. No operation on this service drives business work. */
 export class OperationLogs {
@@ -17,13 +99,14 @@ export class OperationLogs {
     this.sessions=new Map();this.statuses=new Map();this.completed=new Set();this.sessionIndex=0;this.closed=false;this.storageFailure='';
   }
   async start() {
-    if(this.store)return;
+    if(this.store||this.closing)return;
     this.store=new LogStore(this.dataFile);this.links=new Correlations(this.store);this.sources=new Sources(this);
     try {
       this.unsubscribe=this.ctx.on?.('session/event',(session,event)=>{
         // Unknown Sessions are neither inspected nor buffered. Later trusted discovery backfills them.
-        const binding=this.sessions.get(session?.id);if(!binding||this.closed)return;
-        this.sessionEvent(binding,event,false);
+        const binding=this.sessions.get(session?.id);if(!binding||this.closing||this.closed)return;
+        try { this.sessionEvent(historyBinding(binding,session),event,false); }
+        catch(error){this.storageFailure=redactText(error.message);}
       });
       await this.refresh();this.schedule();
     }catch(error){this.unsubscribe?.();this.store.close();this.store=null;throw error;}
@@ -44,26 +127,46 @@ export class OperationLogs {
   sessionEvent(binding,event,historical) {
     try {
       if(!Number.isSafeInteger(event?.seq)||event.seq<0||typeof event.type!=='string')return;
+      if(event.seq<(binding.inherited??0))return;
+      const owner=receiptOwner(binding);
+      if(!this.store.eventMatches(owner,event,true)){
+        this.store.gap('collision:'+owner+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'});
+        return {failed:true};
+      }
+      const legacy=binding.historyId&&this.store.legacyEvent(binding.sessionId,event);
+      if(legacy){
+        this.store.gap('history:'+binding.sessionId,{reason:legacyReason});
+        if(legacy!=='different')return {inserted:false};
+      }
       const observedAt=new Date().toISOString(),at=validTime(event.time),data=event.data??{};
+      if(event.type==='user/message'&&event.surfaceOp?.op==='replace'&&data.source?.kind==='jarvis-credential-history'){
+        // A historical projection is neither a new user request nor a child of the most recent turn.
+        return this.capture({at:at??observedAt,organizationId:binding.organizationId,organizationName:binding.organizationName,role:binding.role,
+          level:'info',event:'credential/history-mask',title:'历史消息凭据已隐藏',summary:'仅更新模型可见的历史内容，原始消息保留。',
+          traceId:`turn:${owner}:event-${event.seq}`,refs:{sessionId:binding.sessionId,...(binding.historyId?{historyId:binding.historyId}:{}),sessionSeq:event.seq,observedAt,timeBasis:at?'source':'observed-fallback'},historical,
+          detail:{provenance:'event',observedAt,sourceEventSeqs:event.sourceEventSeqs}},`dsh:${binding.historyId?'history:'+binding.historyId:binding.sessionId}:${event.seq}`);
+      }
       const link=this.links.event(binding,event),reason=data.reason?.kind;
+      const usage=modelUsage(this.store,binding,event);
+      if(usage)link.refs.modelUsage=usage;
       const failed=reason==='error'||data.isError||data.result?.isError||data.message?.isError;
       const level=failed?'error':['aborted','blocked','interrupted','max-tokens'].includes(reason)?'warn':event.type==='request/header'||event.type==='system/message'?'debug':'info';
-      const name=data.name??data.call?.name??data.toolCall?.name??link.refs.toolName;
+      const name=event.type==='tool/result'?link.refs.toolName:data.name??data.call?.name??data.toolCall?.name??link.refs.toolName;
       const callPreview=event.type==='tool/call'?toolCallPreview(name,data.arguments):'';
       const summary=callPreview||textOf(data.content??data.message?.content)||data.error?.message||data.error?.reason||data.reason?.error?.message||reason||name||event.type;
       return this.capture({at:at??observedAt,organizationId:binding.organizationId,organizationName:binding.organizationName,role:binding.role,
         level,event:event.type,title:(titles[event.type]??event.type)+(name?' · '+name:''),summary,
-        traceId:link.traceId,refs:{...link.refs,sessionSeq:event.seq,observedAt,timeBasis:at?'source':'observed-fallback'},historical,
-        detail:{provenance:'event',observedAt,timeBasis:at?'source':'observed-fallback',sessionEvent:event}},`dsh:${binding.sessionId}:${event.seq}`);
+        traceId:link.traceId,refs:{...link.refs,...(binding.historyId?{historyId:binding.historyId}:{}),sessionSeq:event.seq,observedAt,timeBasis:at?'source':'observed-fallback'},historical,
+        detail:{provenance:'event',observedAt,timeBasis:at?'source':'observed-fallback',sessionEvent:event}},`dsh:${binding.historyId?'history:'+binding.historyId:binding.sessionId}:${event.seq}`);
     }catch(error){this.storageFailure=redactText(error.message);return {failed:true};}
   }
   schedule() {
-    clearTimeout(this.timer);if(this.closed)return;
+    clearTimeout(this.timer);if(this.closing||this.closed)return;
     this.timer=setTimeout(()=>{this.refresh().catch(error=>{this.storageFailure=redactText(error.message);}).finally(()=>this.schedule());},2000);
     this.timer.unref?.();
   }
   async refresh() {
-    if(this.closed)return;if(this.refreshing)return this.refreshing;
+    if(this.closing||this.closed)return;if(this.refreshing)return this.refreshing;
     this.refreshing=this.collect().finally(()=>{this.refreshing=null;});return this.refreshing;
   }
   async collect() {
@@ -84,20 +187,32 @@ export class OperationLogs {
     const known=[...this.sessions.values()],persistence=this.ctx.sessionPersistence;
     if(!persistence?.open){this.mark('sessions','模型与工具会话','unavailable','会话持久记录读取接口不可用；仅能接收已知会话的新事件。');return;}
     for(let count=0;count<Math.min(known.length,4);count++) {
-      const binding=known[this.sessionIndex++%known.length],key='history:'+binding.sessionId;let handle;
+      const binding=known[this.sessionIndex++%known.length],legacy='history:'+binding.sessionId;let handle;
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);timer.unref?.();
       try {
         handle=await persistence.open(binding.sessionId,'read',{signal:controller.signal});
-        const offset=this.store.cursor(key),page=await handle.read(offset,200,{signal:controller.signal});
+        const owner=historyBinding(binding,handle),key=owner.historyId?'history-v2:'+owner.historyId:legacy;
+        const offset=Math.max(owner.inherited??0,this.store.cursor(key));
+        if(owner.historyId&&this.store.cursor(legacy)>0){
+          this.store.gap(legacy,{reason:legacyReason});
+          this.mark('sessions','模型与工具会话','partial',legacyReason);
+        }
+        // Recheck one boundary event in the same read. A truncated log must not look caught up.
+        const overlap=offset>(owner.inherited??0)?1:0;
+        const page=await handle.read(offset-overlap,200+overlap,{signal:controller.signal});
+        if(overlap&&(page.events[0]?.seq!==offset-1||!this.store.eventMatches(receiptOwner(owner),page.events[0]))) {
+          this.store.gap('rewind:'+key,{reason:'会话历史倒退或游标内容变化，计量不完整。'});
+          throw new Error('Session history cursor changed');
+        }
         let next=offset;this.store.db.exec('SAVEPOINT log_history');
-        try{for(const event of page.events) {
+        try{for(const event of page.events.slice(overlap)) {
           if(this.closed)break;
           if(event.seq!==next)throw new Error('Session history sequence is not contiguous');
-          if(this.sessionEvent(binding,event,true)?.failed)throw new Error('Session event could not be indexed');
+          if(this.sessionEvent(owner,event,true)?.failed)throw new Error('Session event could not be indexed');
           next++;
         }this.store.setCursor(key,next);this.store.db.exec('RELEASE log_history');}
         catch(error){this.store.db.exec('ROLLBACK TO log_history; RELEASE log_history');throw error;}
-        if(page.events.length<200)this.completed.add(binding.sessionId);else this.completed.delete(binding.sessionId);
+        if(page.events.length<200+overlap)this.completed.add(binding.sessionId);else this.completed.delete(binding.sessionId);
       }catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','部分已知会话历史暂不可读，将继续回补：'+redactText(error.message));}
       finally{clearTimeout(timer);try{if(handle?.close)await handle.close();else await handle?.[Symbol.asyncDispose]?.();}catch(error){this.mark('sessions','模型与工具会话','partial','会话读取句柄未正常关闭：'+redactText(error.message));}}
     }
@@ -111,26 +226,37 @@ export class OperationLogs {
     if(this.detailLimited)sources.push({id:'detail-limit',label:'超大明细',status:'partial',detail:'有单条明细超过 4 MiB；对应记录明确注明未保存正文。'});
     return {since:this.store.since,sources};
   }
-  resolveTraceInfo(workRef) {
-    if (!workRef) return null;
-    try {
-      const matters = this.runtime?.store?.setting?.('projects-matters')?.value?.matters;
-      if (!Array.isArray(matters)) return null;
-      const matter = matters.find(m => Array.isArray(m.workRefs) && m.workRefs.includes(workRef));
-      if (!matter) return null;
-      return {
-        title: matter.title,
-        status: ['active', 'attention'].includes(matter.status) ? 'running' : 'done',
-      };
-    } catch { return null; }
+  matterLookup() {
+    // One settings read per page. Only root Gateway work in the same
+    // conversation may claim a matter. Ambiguous bindings stay unassigned.
+    const lookup = workMatterLookup(this.runtime?.store);
+    return (workRef, traceId, conversationId) => {
+      const matter = lookup(workRef, conversationId);
+      if (!matter || traceId !== 'work:root:' + workRef) return null;
+      return { matter: { id: redactText(matter.id), title: redactText(matter.title).slice(0, 500),
+        active: matter.activeWorkRef === workRef } };
+    };
   }
-  async list(parameters) { const result=this.store.list(parseQuery(parameters), { resolveTraceInfo: workRef => this.resolveTraceInfo(workRef) });return {...result,coverage:this.coverage()}; }
+  async list(parameters) {
+    const query = parseQuery(parameters);
+    const result = this.store.list(query, { resolveTraceInfo: query.before === null ? this.matterLookup() : undefined });
+    return { ...result, coverage: this.coverage() };
+  }
   async detail(id) { return this.store.detail(id); }
-  async close() {
-    if(this.closed)return;
+  close() {
+    this.closing=true;
     clearTimeout(this.timer);
-    // Business shutdown happens first; never reopen business stores or trigger a final business-state read here.
-    try{await this.refreshing;}catch{/* Coverage already records collection failures. */}
-    this.closed=true;clearTimeout(this.timer);try{this.unsubscribe?.();}finally{this.store?.close();}
+    this.closePromise??=Promise.resolve().then(async()=>{
+      // Business shutdown happens first; never reopen business stores or trigger a final business-state read here.
+      try{await this.refreshing;}catch{/* Coverage already records collection failures. */}
+      const failures=[];
+      try{await this.unsubscribe?.();this.unsubscribe=undefined;}catch(error){failures.push(error);}
+      // Always attempt store cleanup even if unsubscription failed. Retry only unconfirmed resources.
+      if(!this.storeClosed)try{await this.store?.close();this.storeClosed=true;}catch(error){failures.push(error);}
+      if(failures.length===1)throw failures[0];
+      if(failures.length)throw new AggregateError(failures,'Operation log cleanup failed');
+      this.closed=true;
+    }).catch(error=>{this.closePromise=undefined;throw error;});
+    return this.closePromise;
   }
 }

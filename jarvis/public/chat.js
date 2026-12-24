@@ -71,14 +71,25 @@
       }
     } catch { /* A damaged local draft cannot authorize a server operation. */ }
   }
+  const replyFields = ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'];
   function matchesSubmission(turn, entry, fromStream = false) {
     const payload = entry.payload;
-    const sameTags = JSON.stringify(turn?.contextTagIds || []) === JSON.stringify(payload.contextTagIds || []);
-    return turn?.id === payload.id && turn.user === payload.text && sameTags &&
-      ['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].every(key => turn[key] === payload[key]) &&
-      (!payload.binding || (turn.conversationId === undefined || turn.conversationId === payload.binding.conversationId) &&
-        (turn.generation === undefined || turn.generation === payload.binding.generation)) &&
-      (!payload.retry || turn.submissionId === payload.submissionId || turn.submissionIds?.includes(payload.submissionId) || fromStream && turn.submissionId === undefined);
+    if (turn?.id !== payload.id || turn.user !== payload.text ||
+      JSON.stringify(turn.contextTagIds || []) !== JSON.stringify(payload.contextTagIds || [])) return false;
+    const binding = payload.binding;
+    if (binding && (turn.conversationId !== undefined && turn.conversationId !== binding.conversationId ||
+      turn.generation !== undefined && turn.generation !== binding.generation)) return false;
+    const sameAttempt = turn.submissionId === payload.submissionId ||
+      Array.isArray(turn.submissionIds) && turn.submissionIds.includes(payload.submissionId);
+    if (payload.retry && !sameAttempt && !(fromStream && turn.submissionId === undefined)) return false;
+    // Older regeneration buttons omitted the cancellation flag. Only the original
+    // conversation's recorded attempt can prove what the server inherited.
+    const legacyRetry = payload.retry === true && entry.replyContextCaptured === undefined &&
+      payload.cancelReplyContext === undefined && typeof turn.cancelReplyContext === 'boolean' &&
+      sameAttempt && binding && taskBinding && entry.scope === sendScope() &&
+      binding.conversationId === taskBinding.conversationId && binding.generation === taskBinding.generation &&
+      turn.conversationId === binding.conversationId && turn.generation === binding.generation;
+    return replyFields.every(key => turn[key] === payload[key] || key === 'cancelReplyContext' && legacyRetry);
   }
   function confirmSubmission(turn, fromStream = false) {
     const entry = outbox.get(turn?.id);
@@ -138,13 +149,18 @@
   function taskExecution(item, ref) {
     if (!item) return ref.status === 'queued' || ref.status === 'replayed' ? '等待确认接单与分派' : '执行方尚未同步';
     const execution = item.execution;
+    if (item.progress?.source === 'router') {
+      const id = item.progress.organizationId;
+      const org = [execution, item.organization, item.owner].find(value => id && value?.instanceId === id);
+      return [org?.name || id, 'Router'].filter(Boolean).join(' · ');
+    }
     if (execution?.kind === 'unassigned') return '尚未分派';
     if (!execution || execution.kind === 'unknown') return '执行方未获取';
     const organization = execution.name || execution.instanceId || '组织名称未提供';
     return execution.kind === 'delegated' ? `已委派给 ${organization}` : `${organization} · 本地执行`;
   }
   function taskProgressSource(source) {
-    return ({ 'worker-report': '执行方最新回报', 'delegation-snapshot': '下级任务状态', question: '待回答问题', command: '交办回执' })[source] || '最近进展';
+    return ({ router: 'Router 模型状态', 'worker-report': '执行方最新回报', 'delegation-snapshot': '下级任务状态', question: '待回答问题', command: '交办回执' })[source] || '最近进展';
   }
   function taskReceiptTrace(ref) {
     // These identifiers come from persisted message receipts, never assistant prose.
@@ -296,15 +312,21 @@
     } else {
       const execution = item?.execution;
       const actualAssignment = execution?.assignment || (execution?.kind === 'local' || item?.assignment?.id === execution?.assignmentId ? item?.assignment : null);
+      const router = item?.progress?.source === 'router';
       const state = value => ({ pending: '等待执行', running: '执行中', ended: '已结束' })[value] || value || '尚未获取';
       fields.append(...taskFields([
-        ['任务编号', ref.workRef], ['任务归属', item?.owner?.name || item?.owner?.instanceId || '未获取归属组织'], ['执行组织', taskExecution(item, ref)],
-        ['Worker', execution?.workerId || (execution?.kind === 'unassigned' ? '尚未分配' : '未获取 Worker 标识')],
-        ['分派状态', state(actualAssignment?.state)], ['分派编号', execution?.assignmentId || actualAssignment?.id || '未提供'],
+        ['任务编号', ref.workRef], ['任务归属', item?.owner?.name || item?.owner?.instanceId || '未获取归属组织'], [router ? '当前环节' : '执行组织', taskExecution(item, ref)],
+        ...(item?.matter?.title ? [['关联事项', item.matter.title]] : []),
+        ...(item?.predecessorWorkRef ? [['前序工单', item.predecessorWorkRef]] : []),
+        ...(router ? [['处理状态', item.statusLabel]] : [
+          ['Worker', execution?.workerId || (execution?.kind === 'unassigned' ? '尚未分配' : '未获取 Worker 标识')],
+          ['分派状态', state(actualAssignment?.state)],
+        ]),
+        ['分派编号', execution?.assignmentId || actualAssignment?.id || '未提供'],
         ['开始时间', taskDate(actualAssignment?.startedAt)], ['结束时间', taskDate(actualAssignment?.endedAt)], ['提交时间', taskDate(item?.receivedAt || ref.receivedAt)],
       ]));
       if (item?.assignment && item.assignment.id !== (execution?.assignmentId || actualAssignment?.id)) fields.append(...taskFields([
-        ['归属组织派工', item.assignment.id], ['归属派工状态', state(item.assignment.state)],
+        ['归属组织派工', item.assignment.id], ...(!router ? [['归属派工状态', state(item.assignment.state)]] : []),
       ]));
       if (item?.recordedStatus && item.recordedStatus !== item.status) fields.append(...taskFields([['最近留存状态', item.recordedStatus]]));
     }
@@ -319,6 +341,14 @@
       fields.append(...taskFields([['发起工单', hop.ticketId], ['派工编号', hop.assignmentId], ['委派编号', hop.delegationId],
         ['接收工单', hop.childTicketId], ['接收方派工', hop.childAssignmentId], ['状态', hop.statusLabel]].filter(([, value]) => value)));
       step.append(fields);
+      for (const gap of hop.help ?? []) {
+        const details = taskNode('dl', 'chat-task-detail-meta');
+        details.append(...taskFields([['所缺资料', gap.missing], ['协调进度', gap.label], ['协调部门', gap.owner],
+          ['影响检查', gap.checks?.join('、')], ['同时进行', gap.continuing], ['收到时间', gap.receivedAt && taskDate(gap.receivedAt)],
+          ['处理时间', gap.decidedAt && taskDate(gap.decidedAt)], ['异常', gap.error], ['重试时间', gap.retryAt && taskDate(gap.retryAt)]]
+          .filter(([, value]) => value)));
+        step.append(details);
+      }
       if (hop.report?.summary) step.append(taskNode('p', '', hop.report.summary));
       const context = { instanceId: hop.to.instanceId, ticketId: hop.childTicketId };
       const files = (hop.artifacts ?? []).map(file => registeredTaskFile(file, context)).filter(Boolean);
@@ -491,7 +521,9 @@
       const old = taskItems.get(item.workRef);
       if (!old || !old.observedAt || !observedAt || new Date(observedAt).getTime() >= new Date(old.observedAt).getTime()) {
         const saved = { ...item, originalRequest: item.originalRequest ?? old?.item.originalRequest ?? null };
-        if (!item.delegations && old?.item.delegations && old.item.updatedAt === item.updatedAt) saved.delegations = old.item.delegations;
+        // Admission changes in the child ledger do not advance the parent's ticket timestamp.
+        if (!item.delegations && old?.item.delegations && old.item.updatedAt === item.updatedAt
+          && JSON.stringify(old.item.admissions) === JSON.stringify(item.admissions)) saved.delegations = old.item.delegations;
         taskItems.set(item.workRef, { item: saved, observedAt });
         if (!saved.delegations && old?.item.delegations && [...taskCards.get(item.workRef) ?? []].some(card => card.element.querySelector('details')?.open)) refreshTask(item.workRef);
       }
@@ -953,6 +985,12 @@
         const linkedMatter = pm?.findMatterForTurn?.(turn) || (!pmLoaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
         if (linkedMatter) {
           node.body.append(createMatterAnchorBar(linkedMatter));
+          // A delivery may combine ordinary matter updates and research.
+          // Keep only independently registered research downloads in chat.
+          if (Array.isArray(turn.researchArtifactUrls)) {
+            const research = new Set(turn.researchArtifactUrls);
+            appendArtifactsDrawer(turn, turnArtifacts.filter(item => research.has(item.url)), node.body, drawerFocus);
+          }
         } else {
           for (const ref of taskReferences(turn)) {
             const row = document.createElement('div'); row.className = 'pm-legacy-ref-row';
@@ -983,7 +1021,7 @@
         const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'action secondary'; retry.textContent = '重新生成';
         retry.addEventListener('click', () => submit({ id: turn.id, text: turn.user, retry: true,
           ...(turn.contextTagIds?.length ? { contextTagIds: turn.contextTagIds } : {}),
-          ...(turn.selectedWorkRef ? { selectedWorkRef: turn.selectedWorkRef } : {}), ...(turn.selectedQuestionId ? { selectedQuestionId: turn.selectedQuestionId } : {}) }, { contextTags: turn.contextTags })); node.body.append(retry);
+          ...Object.fromEntries(replyFields.filter(key => turn[key] !== undefined).map(key => [key, turn[key]])) }, { contextTags: turn.contextTags })); node.body.append(retry);
       }
       nodes.set(turn.id, node);
     }
@@ -996,9 +1034,12 @@
   function renderInstanceStatus() {
     instanceStatus.hidden = !instance || (canChat() && !startError);
     if (!instance) return;
+    const retry = instance.phase === 'failed' && instance.cleanupPending && instance.canRetryRecovery === true && typeof instance.recoveryId === 'string' && !!instance.recoveryId &&
+      !instance.capabilityHold && !instance.capabilityTransitioning;
     let label;
     if (stateSyncError) label = '无法同步实例状态，暂时不能发送消息，请稍后重试。';
     else if (startingInstance || instance.phase === 'starting') label = '实例正在启动，暂时不能对话。';
+    else if (retry) label = '集团恢复未完成，暂时不能对话。';
     else if (instance.cleanupPending) label = '实例的会话清理未完成，暂时不能对话，请在运行状态中重试停止实例。';
     else if (instance.phase === 'running' && (instance.capabilityHold?.frozen || instance.capabilityTransitioning)) label = 'Worker 设置正在切换，暂时不能发送新消息。';
     else label = ({
@@ -1009,8 +1050,8 @@
     const reason = !stateSyncError && typeof instance.reason === 'string' ? instance.reason.trim() : '';
     byId('instance-status-label').textContent = label + (reason ? ' ' + reason : '');
     instanceStart.hidden = !['stopped', 'failed'].includes(instance.phase) && !startingInstance;
-    instanceStart.disabled = startingInstance || stateSyncError || !!instance.cleanupPending || !!instance.capabilityHold;
-    instanceStart.textContent = startingInstance ? '正在启动…' : '启动集团';
+    instanceStart.disabled = startingInstance || stateSyncError || (!!instance.cleanupPending && !retry) || !!instance.capabilityHold;
+    instanceStart.textContent = startingInstance ? '正在启动…' : retry ? '重试恢复' : '启动集团';
     instanceStartError.textContent = startError;
     instanceStartError.hidden = !startError;
   }
@@ -1111,6 +1152,51 @@
     });
     return button;
   }
+  function readableResearch(page, item, mode) {
+    if (page?.binding?.status !== 'ready' || taskBindingKey(page.binding) !== taskBindingKey(taskBinding) ||
+      !Array.isArray(page.suggestions)) return;
+    const matches = page.suggestions.filter(row => row?.id === item.id && row.text === item.text);
+    if (matches.length !== 1 || mode !== 'investigate' && matches[0].sourceAvailable !== true) return;
+    const ref = matches[0].works?.[mode];
+    if (typeof ref === 'string' && /^JW-[A-Za-z0-9-]{1,196}$/.test(ref)) return ref;
+  }
+  function researchWorkButton(item, target, mode, label, workRef) {
+    const button = taskNode('button', '', label + ' · 查看工单 ' + workRef);
+    button.type = 'button';
+    button.dataset.rsiWork = mode;
+    button.addEventListener('click', async () => {
+      if (!requests.contains(button) || suggestions.hidden || !tasksAvailable || !canRequestInvestigation()) return;
+      requests.querySelector('.rsi-preview')?.remove();
+      const result = taskNode('div', 'rsi-preview', '正在核对工单…');
+      target.replaceChildren(result);
+      const binding = taskBinding, epoch = taskEpoch, revision = draftRevision;
+      const current = () => requests.contains(result) && !suggestions.hidden && epoch === taskEpoch &&
+        revision === draftRevision && !input.value && tasksAvailable && canRequestInvestigation();
+      // Task details do not confer permission to associate a work with an
+      // investigation. Revalidate that association on both sides of the read.
+      const authorized = async () => {
+        const page = await jarvis.api('/api/rsi/suggestions').catch(() => null);
+        if (!current()) return false;
+        if (readableResearch(page, item, mode) === workRef) return true;
+        requests.replaceChildren();
+        syncSuggestions();
+        return false;
+      };
+      if (!await authorized()) return;
+      try {
+        const value = await jarvis.api('/api/tasks/' + encodeURIComponent(workRef) + '?' +
+          new URLSearchParams({ conversationId: binding.conversationId }));
+        if (!current() || !await authorized()) return;
+        const [work] = validTaskResponse(value, binding, [workRef], true);
+        if (value.binding.status !== 'ready') throw new Error();
+        result.replaceChildren(taskNode('strong', '', label + ' · ' + work.statusLabel), taskDetailContent(work, { workRef }));
+        result.dataset.rsiWorkDetail = workRef;
+      } catch {
+        if (current()) result.textContent = '暂时无法核对工单详情，请刷新后重试。';
+      }
+    });
+    return button;
+  }
   async function readSuggestions() {
     if (jarvis.state.runtime !== 'dsh' || !instance || !taskBinding) return;
     const epoch = taskEpoch, read = ++suggestionRead;
@@ -1124,19 +1210,27 @@
     for (const item of page.suggestions) {
       if (typeof item?.id !== 'string' || !/^[a-f0-9]{64}$/.test(item.id) || typeof item.text !== 'string' ||
         !item.text.startsWith(`[RSI-RESEARCH/${item.id}]\n`) || item.text.slice(1).includes('[RSI-')) continue;
-      if (suggestedDraft?.investigation === item.text &&
-        (suggestedDraft.mode === 'investigate' || item.sourceAvailable === true)) retainDraft = true;
       const actions = taskNode('div', 'rsi-actions');
-      actions.append(fillSuggestion(item, 'investigate', '填入草稿 · 仅调查'));
-      requests.append(taskNode('p', '', item.text), actions);
-      if (item.sourceAvailable === true) {
-        const target = taskNode('div', '');
-        target.setAttribute('role', 'status');
-        actions.append(previewButton(item, target, 'verify', '附两份源码并用原测试复验'),
-          previewButton(item, target, 'draft', '附两份源码、生成初稿并复验'),
-          previewButton(item, target, 'repair', '附两份源码、复验并允许一次自动返修'));
-        requests.append(target);
+      const target = taskNode('div', '');
+      target.setAttribute('role', 'status');
+      function addScope(mode, label) {
+        const workRef = readableResearch(page, item, mode);
+        if (workRef) {
+          actions.append(tasksAvailable ? researchWorkButton(item, target, mode, label, workRef)
+            : taskNode('span', '', label + ' · 已交办，暂时无法读取详情'));
+          return;
+        }
+        if (suggestedDraft?.investigation === item.text && suggestedDraft.mode === mode) retainDraft = true;
+        actions.append(mode === 'investigate' ? fillSuggestion(item, mode, '填入草稿 · ' + label)
+          : previewButton(item, target, mode, label));
       }
+      addScope('investigate', '仅调查');
+      if (item.sourceAvailable === true) {
+        addScope('verify', '附两份源码并用原测试复验');
+        addScope('draft', '附两份源码、生成初稿并复验');
+        addScope('repair', '附两份源码、复验并允许一次自动返修');
+      }
+      requests.append(taskNode('p', '', item.text), actions, target);
     }
     if (!retainDraft) discardSuggestion();
     syncSuggestions();
@@ -1158,9 +1252,16 @@
     notificationStatus.hidden = !state.notificationRetryable;
     if (state.notificationRetryable) notificationLabel.textContent = '有后台消息暂未送达。';
   }
+  function isWorkTerminal(workRef) {
+    if (!workRef) return false;
+    const item = taskItems.get(workRef)?.item;
+    return Boolean(item && item.canSubmit !== true && ['completed', 'stopped', 'rejected', 'merged', 'closed', 'dropped'].includes(item.status));
+  }
+  jarvis.isWorkTerminal = isWorkTerminal;
   function selectWork(ref) {
-    selectionRevision++; restoredDraftId = null;
-    selection = { selectedWorkRef: ref.workRef, ...(ref.questionId ? { selectedQuestionId: ref.questionId } : {}) };
+    if (!ref?.workRef) { clearSelection({ dismiss: true }); return; }
+    selectionRevision++; restoredDraftId = null; cancelReplyContext = false;
+    selection = { selectedWorkRef: ref.workRef, ...(ref.questionId && !isWorkTerminal(ref.workRef) ? { selectedQuestionId: ref.questionId } : {}) };
     syncSuggestions();
     const label = document.createElement('span'); label.textContent = `关于 ${ref.workRef}`;
     const clear = document.createElement('button'); clear.type = 'button'; clear.textContent = '×'; clear.setAttribute('aria-label','取消任务关联');
@@ -1246,6 +1347,10 @@
     }
     return changed;
   }
+  // A cursor only covers the complete turn snapshot it was issued with.
+  function advanceNotifications(cursor) {
+    if (Number.isSafeInteger(cursor) && cursor > notificationCursor) notificationCursor = cursor;
+  }
   async function syncNotifications() {
     clearTimeout(notificationTimer);
     notificationTimer = null;
@@ -1253,19 +1358,27 @@
     if (jarvis.state.runtime !== 'dsh' || typeof jarvis.state.gateway !== 'boolean') return;
     try {
       if (!busy && document.visibilityState !== 'hidden') {
-        const revision = viewRevision;
-        const page = await jarvis.api(`/api/notifications?cursor=${notificationCursor}&limit=20`);
-        // A response requested before a send or clear must not restore stale chat projection.
-        if (busy || revision !== viewRevision) return;
+        const revision = viewRevision, cursor = notificationCursor, before = chatRevision;
+        const page = await jarvis.api(`/api/notifications?cursor=${cursor}&limit=20`);
+        // A newer snapshot, another poll, a send or a clear can supersede this page.
+        if (busy || revision !== viewRevision || cursor !== notificationCursor || before !== chatRevision) return;
         syncNotificationStatus(page);
         if (Array.isArray(page.items)) {
-          for (const item of page.items) replaceTurn(item.turn);
-          notificationCursor = page.nextCursor ?? notificationCursor;
+          // Older hosts may replay turns already loaded by /state. Keep advancing
+          // the cursor but only announce new or changed turns to project observers.
+          let turnsChanged = false;
+          for (const { turn } of page.items) {
+            const existing = turns.find(item => item.id === turn.id);
+            if (existing && JSON.stringify(existing) === JSON.stringify(turn)) continue;
+            replaceTurn(turn);
+            turnsChanged = true;
+          }
+          advanceNotifications(page.nextCursor);
           const questionsChanged = syncQuestions(page.questionStates);
           syncReplyContext(page.replyContext);
-          if (page.items.length || questionsChanged) {
+          if (turnsChanged || questionsChanged) {
             render();
-            if (page.items.length) document.dispatchEvent(new Event('jarvis:turn-completed'));
+            if (turnsChanged) document.dispatchEvent(new Event('jarvis:turn-completed'));
           }
         }
       }
@@ -1294,7 +1407,13 @@
   function syncState(state) {
     chatRevision++;
     const availableBefore = canChat(), busyBefore = busy;
+    const wasReadable = tasksAvailable && taskBinding?.status === 'ready';
     const taskContextChanged = syncTaskContext(state);
+    if (!taskContextChanged && state.binding) taskBinding = state.binding;
+    if (wasReadable && (!tasksAvailable || taskBinding?.status !== 'ready') && requests.querySelector('[data-rsi-work]')) {
+      requests.replaceChildren();
+      suggestionRead++;
+    }
     if (typeof state.gateway === 'boolean') gatewayConnected = state.gateway;
     instance = state.instance || null;
     jarvis.state.instance = instance;
@@ -1304,20 +1423,23 @@
     if (activeStream && (activeStream.scope !== sendScope() || taskContextChanged || instance && (instance.phase !== 'running' ||
       instance.generation !== activeStream.generation || instance.runtimeId !== activeStream.runtimeId))) activeStream.interrupted = true;
     // A lost final frame must not leave an already completed reply busy forever.
-    const final = activeStream?.accepted && state.active !== activeStream.payload.id && state.turns?.find(turn =>
-      turn.status !== 'streaming' && matchesSubmission(turn, { payload: activeStream.payload }));
+    const final = activeStream?.accepted && state.active !== activeStream.entry.payload.id && state.turns?.find(turn =>
+      turn.status !== 'streaming' && matchesSubmission(turn, activeStream.entry));
     if (final) { activeStream.interrupted = true; activeStream.controller.abort(); }
     let changed = taskContextChanged;
     for (const turn of state.turns || []) {
       if (!confirmSubmission(turn)) continue;
       changed = true;
-      if (activeStream?.payload.id === turn.id && !activeStream.interrupted) {
+      if (activeStream?.entry.payload.id === turn.id && !activeStream.interrupted) {
         if (!activeStream.accepted) replaceTurn(turn);
         activeStream.accepted = true; activeId = state.activeSource === 'background' ? null : state.active;
       }
     }
     if (!activeStream || activeStream.interrupted) {
-      if (Array.isArray(state.turns) && JSON.stringify(turns) !== JSON.stringify(state.turns)) { turns = state.turns; changed = true; }
+      if (Array.isArray(state.turns)) {
+        if (JSON.stringify(turns) !== JSON.stringify(state.turns)) { turns = state.turns; changed = true; }
+        advanceNotifications(state.notificationCursor);
+      }
       activeId = state.activeSource === 'background' ? null : state.active;
       busy = Boolean(activeId);
     }
@@ -1449,12 +1571,13 @@
     const originalTagIds = consumeDraft ? (jarvis.contextTags?.getSelectedIds?.() || []) : [];
     const tagSnapshot = contextTags || (consumeDraft ? jarvis.contextTags?.getSelectedSnapshot?.() : undefined) || previous?.contextTags;
     const entry = { payload, ...(tagSnapshot?.length ? { contextTags: tagSnapshot } : {}), scope: sendScope(), phase: 'sending' };
+    if (payload.retry) entry.replyContextCaptured = previous ? previous.replyContextCaptured : true;
     outbox.set(payload.id, entry); saveOutbox();
     // Consume only this submission. A later receipt never clears a newer draft or task selection.
     if (consumeDraft) { input.value = ''; clearSelection(); cancelReplyContext = false; restoredDraftId = null; jarvis.contextTags?.consumeAfterSubmit?.(); }
     const submittedDraftRevision = draftRevision, submittedSelectionRevision = selectionRevision;
     viewRevision++;
-    const stream = { revision: viewRevision, scope: entry.scope, payload, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
+    const stream = { revision: viewRevision, scope: entry.scope, entry, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
     activeStream = stream;
     busy = true; activeId = null; feedback.textContent = ''; controls(); render();
     scheduleStatePoll();
@@ -1512,6 +1635,8 @@
         if (activeStream === stream && stream.revision === viewRevision) {
           activeStream = null;
           busy = Boolean(activeId); controls(); render();
+          if (payload.text.startsWith('[RSI-RESEARCH/') && stream.finalTurn?.gatewayReceipts?.some(row =>
+            row.operation === 'new' && ['queued', 'replayed', 'resumed'].includes(row.status))) readSuggestions();
           scheduleStatePoll();
           if (!busy && !byId('conversation-page').hidden) input.focus();
         }
@@ -1541,11 +1666,12 @@
     const admitted = new Promise(resolve => { resolveAdmitted = resolve; });
     let resolveSettled;
     const settled = new Promise(resolve => { resolveSettled = resolve; });
+    const liveQuestionId = workRef && !isWorkTerminal(workRef) ? questionId : undefined;
     const done = submit({
       id: crypto.randomUUID(),
       text: trimmed,
-      ...(workRef ? { selectedWorkRef: workRef } : {}),
-      ...(questionId ? { selectedQuestionId: questionId } : {}),
+      ...(workRef ? { selectedWorkRef: workRef } : { cancelReplyContext: true }),
+      ...(liveQuestionId ? { selectedQuestionId: liveQuestionId } : {}),
       ...(mergedIds.length ? { contextTagIds: mergedIds } : {}),
     }, { consumeDraft: false, onAdmitted: resolveAdmitted, onSettled: resolveSettled, ...(contextTags?.length ? { contextTags } : {}) });
     done.catch(() => {
@@ -1596,11 +1722,14 @@
   });
   instanceStart.addEventListener('click', async () => {
     if (!instance || startingInstance || instanceStart.disabled || !['stopped', 'failed'].includes(instance.phase)) return;
+    // Capture the failed attempt before the topology request or a status poll
+    // can replace it. A stale retry must never turn into an ordinary start.
+    const recovery = instance.cleanupPending ? { recoveryId: instance.recoveryId } : {};
     startingInstance = true; startError = ''; viewRevision++; controls(); render();
     try {
       const system = await jarvis.api('/api/system?view=topology');
       if (!Number.isInteger(system.revision)) throw new Error('无法读取实例配置版本，请重试。');
-      await jarvis.api('/api/system/root/start', 'POST', { revision: system.revision, view: 'topology' });
+      await jarvis.api('/api/system/root/start', 'POST', { revision: system.revision, view: 'topology', ...recovery });
       await refreshChatState();
     } catch (error) {
       startError = error.message || '实例启动失败，请重试。';
@@ -1613,7 +1742,7 @@
     try {
       await jarvis.api('/api/conversation', 'DELETE'); viewRevision++;
       for (const entry of visiblePending()) outbox.delete(entry.payload.id);
-      saveOutbox(); restoredDraftId = null; turns = []; clearSelection(); jarvis.contextTags?.clearSelection?.(); resetTaskContext();
+      saveOutbox(); restoredDraftId = null; turns = []; notificationCursor = 0; clearSelection(); jarvis.contextTags?.clearSelection?.(); resetTaskContext();
       feedback.textContent = ''; byId('chat-confirm').hidden = true; render();
       if (jarvis.state.binding || tasksAvailable) await refreshChatState();
     }
@@ -1621,6 +1750,7 @@
   });
   instance = jarvis.state.instance || null;
   turns = jarvis.state.turns; activeId = jarvis.state.activeSource === 'background' ? null : jarvis.state.active; busy = Boolean(activeId);
+  if (Array.isArray(turns)) advanceNotifications(jarvis.state.notificationCursor);
   syncTaskContext(jarvis.state);
   restoreOutbox();
   for (const turn of turns) confirmSubmission(turn);

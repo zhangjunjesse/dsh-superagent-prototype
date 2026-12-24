@@ -5,7 +5,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { createServer } from 'node:http'
 import { registerHooks } from 'node:module'
 import { Socket } from 'node:net'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { metricsProbeRequest } from './rsi-instance.mjs'
@@ -129,10 +129,13 @@ for (const key of ['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TM
   directory(path)
   process.env[key] = path
 }
+// Only the selected Node distribution and system executables can participate in the isolated trial.
+const systemBins = process.platform === 'win32'
+  ? [join(process.env.SystemRoot, 'System32'), join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0')]
+  : ['/usr/bin', '/bin']
 Object.assign(process.env, {
   DSH_HOME: home, DSH_TELEMETRY_DISABLED: '1', RSI_KEY: 'controlled-local',
-  PATH: [dirname(process.execPath), join(process.env.SystemRoot, 'System32'),
-    join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0')].join(';'),
+  PATH: [dirname(process.execPath), ...systemBins].join(delimiter),
 })
 process.chdir(root)
 

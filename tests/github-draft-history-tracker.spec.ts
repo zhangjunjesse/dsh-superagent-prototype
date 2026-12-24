@@ -178,3 +178,19 @@ it('keeps the normal completion notice when the original group has already deliv
   expect(h.detail()).toMatchObject({ status: 'completed', githubDraftHistory: [{ checkedAt: checked, latest: { pull: { url } } }] })
   expect(read).toHaveBeenCalledTimes(1); expect(h.events()).toEqual([])
 })
+
+it('keeps polling an observed PR until its owner confirms reconciliation across a restart', async () => {
+  const h = await fixture(), r = h.registration
+  h.tracker.remember(r); h.gateway.engine.stopTicket(r.ticketId)
+  const observed: GithubDraftHistory = { ...h.pushed, state: 'pull', reconciliation: 'pending',
+    pull: { number: 19, url: 'https://github.com/acme/widget/pull/19', draft: true, state: 'open', headSha: r.candidateSha, baseSha: 'f'.repeat(40) } }
+  const read = vi.fn(async () => observed)
+  await h.tracker.poll(read)
+  await h.restart(); h.advance(); await h.tracker.poll(read)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(h.events()).toHaveLength(1)
+  expect(h.events()[0]?.text).toContain('待原连接核销')
+  h.advance(); await h.tracker.poll(async () => ({ ...observed, reconciliation: 'settled' }))
+  await h.restart(); h.advance(); await h.tracker.poll(read)
+  expect(read).toHaveBeenCalledTimes(2)
+})

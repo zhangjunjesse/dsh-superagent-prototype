@@ -361,6 +361,10 @@ describe('policy effects', () => {
     // Another sender on the list, as a member sync adds, bears on no ticket; taking the requester off it does.
     const allowed = (list: { id: string }[]) => ({ ...base, policy: { ...base.policy, sources: { ...base.policy.sources, feishu: { ...base.policy.sources.feishu!, allowed: list } } } })
     expect(policyEffects([inferred, explicit], base, allowed([{ id: 'ou_alice' }, { id: 'ou_bob' }]), scope).size).toBe(0)
+    const managed = ticket('managed', { strength: 'explicit', actor: { source: 'feishu', id: 'matter-autonomy' },
+      basis: { via: 'autonomy', source: 'feishu', principalId: 'ou_alice', commandId: 'command', addressed: 'direct' } })
+    expect(policyEffects([managed], base, allowed([]), scope).get('managed'))
+      .toEqual({ requesterAllowed: false, requester: { source: 'feishu', id: 'ou_alice' } })
     expect(policyEffects([explicit], base, allowed([]), scope).get('t2')).toEqual({ requesterAllowed: false, requester: { source: 'feishu', id: 'ou_alice' } })
   })
   it('tells an inferred ticket that inferred work is no longer accepted when the accept mode leaves auto, and names a bot it is for', () => {

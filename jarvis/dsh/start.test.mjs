@@ -207,7 +207,7 @@ function noToken(result) {
 async function copyLauncher(packageRoot) {
   const installed = join(packageRoot, 'jarvis', 'dsh');
   await mkdir(installed, { recursive: true });
-  for (const name of ['start.ps1', 'launch-local.mjs', 'listener-identity.ps1', 'profile.mjs']) await copyFile(new URL('./' + name, import.meta.url), join(installed, name));
+  for (const name of ['start.ps1', 'launch-local.mjs', 'local-shutdown.mjs', 'listener-identity.ps1', 'profile.mjs']) await copyFile(new URL('./' + name, import.meta.url), join(installed, name));
   await copyFile(new URL('../vault.mjs', import.meta.url), join(installed, '..', 'vault.mjs'));
   return join(installed, 'start.ps1');
 }

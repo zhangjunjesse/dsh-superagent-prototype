@@ -13,10 +13,13 @@ import {
   ControlError,
   inspectState,
   latestLaunchUrl,
+  LAUNCH_LOCAL,
   openService,
   redactTokens,
   startService,
   stopService,
+  restartService,
+  runCli,
   validLaunchUrl,
 } from './macos-control.mjs';
 
@@ -190,6 +193,207 @@ test('stopService is idempotent and never kills an unverified external process',
   } finally {
     await new Promise(resolve => jarvisServer.close(resolve));
     rmSync(runHome, { recursive: true, force: true });
+  }
+});
+
+function shutdownFixture(t) {
+  const home = makeHome(48615);
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = join(home, 'runtime.json');
+  const owner = { pid: 51515, startedAt: '2026-12-18T00:00:00.000Z' };
+  writeFileSync(file, JSON.stringify(owner));
+  const signals = [];
+  let alive = true;
+  const deps = {
+    graceMs: 0,
+    isPidAlive: pid => pid === owner.pid && alive,
+    fetchImpl: async () => Response.json({ ready: true, app: 'jarvis', runtime: 'dsh', pid: owner.pid }),
+    readPsCommand: () => `${process.execPath} ${LAUNCH_LOCAL} ${home}`,
+    killPid: (pid, signal) => {
+      assert.equal(pid, owner.pid);
+      signals.push(signal);
+    },
+    spawnImpl: () => assert.fail('Must not start a replacement before exit'),
+  };
+  return { home, file, owner, signals, deps, exit: () => { alive = false; } };
+}
+
+function localShutdownFixture(t) {
+  const fixture = shutdownFixture(t);
+  const { file, owner, deps } = fixture;
+  owner.localShutdown = 1;
+  writeFileSync(file, JSON.stringify(owner));
+  const health = { app: 'jarvis', runtime: 'dsh', pid: owner.pid, startedAt: owner.startedAt, ready: true };
+  deps.fetchImpl = async () => Response.json(health, { status: health.ready ? 200 : 503 });
+  deps.probePort = async () => true;
+  return { ...fixture, health };
+}
+
+test('a local profile reports draining or failed shutdown and refuses startup, browser open and foreground run', async t => {
+  const health = { ready: false, app: 'jarvis', runtime: 'dsh', pid: process.pid, startedAt: new Date().toISOString() };
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/jarvis/api/health');
+    res.writeHead(503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(health));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const home = makeHome(server.address().port);
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = join(home, 'runtime.json');
+  const owner = { pid: process.pid, startedAt: health.startedAt, localShutdown: 1 };
+  writeFileSync(file, JSON.stringify(owner));
+  for (const shutdown of ['draining', 'failed']) {
+    health.shutdown = shutdown;
+    const state = await inspectState(home);
+    assert.equal(state.status, 'stopping');
+    assert.equal(state.shutdown, shutdown);
+    assert.equal(state.pid, owner.pid);
+    assert.equal(state.startedAt, owner.startedAt);
+    assert.match(state.detail, shutdown === 'failed' ? /清理失败/ : /正在保存/);
+    const refused = error => error instanceof ControlError && error.exitCode === 3 && error.code === 'stopping' && error.message === state.detail;
+    await assert.rejects(startService(home), refused);
+    await assert.rejects(openService(home, { noBrowser: false }, { openBrowser: () => assert.fail('cannot open during shutdown') }), refused);
+    await assert.rejects(runCli(['run', '--home', home]), refused);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+    assert.equal(existsSync(join(home, 'launcher.lock')), false);
+  }
+});
+
+test('local stop and restart preserve the owner on timeout, wait through a drain and retry only on a confirmed failure', async t => {
+  for (const operation of [stopService, restartService]) {
+    const { home, file, owner, signals, deps, health } = localShutdownFixture(t);
+    const timeout = error => error instanceof ControlError && error.code === 'stop-timeout';
+    assert.equal((await inspectState(home, deps)).status, 'running');
+    await assert.rejects(operation(home, deps), timeout);
+    assert.deepEqual(signals, ['SIGTERM']);
+    Object.assign(health, { ready: false, shutdown: 'draining' });
+    await assert.rejects(operation(home, deps), timeout);
+    assert.deepEqual(signals, ['SIGTERM']);
+    health.shutdown = 'failed';
+    await assert.rejects(operation(home, deps), timeout);
+    assert.deepEqual(signals, ['SIGTERM', 'SIGTERM']);
+    deps.fetchImpl = async () => { throw new Error('listener closed'); };
+    deps.probePort = async () => false;
+    await assert.rejects(operation(home, deps), timeout);
+    assert.deepEqual(signals, ['SIGTERM', 'SIGTERM']);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+  }
+});
+
+test('local stop only clears runtime after observing process exit', async t => {
+  for (const shutdown of ['draining', 'failed']) {
+    const { home, file, exit, owner, signals, deps, health } = localShutdownFixture(t);
+    Object.assign(health, { ready: false, shutdown });
+    const kill = deps.killPid;
+    deps.killPid = (pid, signal) => { kill(pid, signal); exit(); };
+    if (shutdown === 'draining') {
+      deps.graceMs = 2000;
+      setImmediate(exit);
+    }
+    const result = await stopService(home, deps);
+    assert.equal(result.status, 'stopped');
+    assert.equal(result.pid, owner.pid);
+    assert.deepEqual(signals, shutdown === 'draining' ? [] : ['SIGTERM']);
+    assert.equal(existsSync(file), false);
+  }
+});
+
+test('neither a stale health reply nor an unknown shutdown state can authorize a signal using the old command line fallback', async t => {
+  const { home, file, owner, signals, deps, health } = localShutdownFixture(t);
+  const original = { ...health };
+  for (const fields of [
+    { ready: true, startedAt: 'a prior generation' }, { ready: true, startedAt: undefined },
+    { shutdown: 'failed', startedAt: 'a prior generation' }, { shutdown: 'failed', startedAt: undefined },
+    { shutdown: 'failed', app: 'other' }, { shutdown: 'failed', runtime: 'other' },
+    { shutdown: 'failed', pid: owner.pid + 1 }, { shutdown: 'unrecognized' },
+  ]) {
+    Object.assign(health, original, { ready: false, shutdown: undefined }, fields);
+    assert.equal((await inspectState(home, deps)).status, 'conflict');
+    await assert.rejects(stopService(home, deps), error => error instanceof ControlError && error.exitCode === 2);
+    assert.deepEqual(signals, []);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+  }
+});
+
+test('a replaced local owner invalidates an in-flight cleanup probe even when its PID is reused', async t => {
+  const { home, file, owner, signals, deps, health } = localShutdownFixture(t);
+  const next = { ...owner, startedAt: '2026-12-19T00:00:00.000Z' };
+  Object.assign(health, { ready: false, shutdown: 'failed' });
+  const readHealth = deps.fetchImpl;
+  deps.fetchImpl = async () => {
+    writeFileSync(file, JSON.stringify(next));
+    return readHealth();
+  };
+  await assert.rejects(stopService(home, deps), error => error instanceof ControlError && error.code === 'owner-changed');
+  assert.deepEqual(signals, []);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), next);
+});
+
+test('restart stops at the grace deadline without escalating or losing the draining owner', async t => {
+  const { home, file, owner, signals, deps } = shutdownFixture(t);
+  await assert.rejects(restartService(home, deps), error => error instanceof ControlError && error.code === 'stop-timeout');
+  assert.deepEqual(signals, ['SIGTERM']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+
+  // Losing the HTTP listener during shutdown does not prove process exit on the next attempt.
+  deps.fetchImpl = async () => { throw new Error('listener closed'); };
+  deps.probePort = async () => false;
+  await assert.rejects(restartService(home, deps), error => error instanceof ControlError && error.code === 'stop-timeout');
+  assert.deepEqual(signals, ['SIGTERM']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+});
+
+test('start and open recheck the recorded owner while holding the launcher lock', async t => {
+  for (const start of [startService, (home, deps) => openService(home, { noBrowser: true }, deps)]) {
+    const { home, file, owner, deps } = shutdownFixture(t);
+    deps.fetchImpl = async () => { throw new Error('listener closed'); };
+    deps.probePort = async () => false;
+    await assert.rejects(start(home, deps), error => error instanceof ControlError && error.code === 'owner-active');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+    assert.equal(existsSync(join(home, 'launcher.lock')), false);
+  }
+});
+
+test('foreground run refuses a live owner after its listener closes', async t => {
+  const home = makeHome(await freePort());
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const owner = { pid: process.pid, startedAt: new Date().toISOString() };
+  writeFileSync(join(home, 'runtime.json'), JSON.stringify(owner));
+  await assert.rejects(runCli(['run', '--home', home]), error => error instanceof ControlError && error.code === 'owner-active');
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'runtime.json'), 'utf8')), owner);
+});
+
+test('explicit stop may escalate but only clears the runtime after observed exit', async t => {
+  const { home, file, owner, signals, deps, exit } = shutdownFixture(t);
+  await assert.rejects(stopService(home, deps), error => error instanceof ControlError && error.code === 'stop-timeout');
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
+  const record = deps.killPid;
+  deps.killPid = (pid, signal) => { record(pid, signal); if (signal === 'SIGKILL') exit(); };
+  assert.equal((await stopService(home, deps)).status, 'stopped');
+  assert.deepEqual(signals, ['SIGTERM', 'SIGKILL', 'SIGTERM', 'SIGKILL']);
+  assert.equal(existsSync(file), false);
+});
+
+test('explicit stop refuses escalation when the recorded owner or process identity changed', async t => {
+  for (const changed of ['runtime', 'home', 'script', 'executable']) {
+    const { home, file, owner, signals, deps } = shutdownFixture(t);
+    const replacement = { ...owner, startedAt: '2026-12-18T00:00:30.000Z' };
+    const record = deps.killPid, originalCommand = deps.readPsCommand;
+    deps.readPsCommand = () => {
+      if (!signals.length || changed === 'runtime') return originalCommand();
+      if (changed === 'script') return `node /other/launch-local.mjs ${home}`;
+      if (changed === 'executable') return `python3 ${LAUNCH_LOCAL} ${home}`;
+      return `node ${LAUNCH_LOCAL} /another/home`;
+    };
+    deps.killPid = (pid, signal) => {
+      record(pid, signal);
+      if (changed === 'runtime') writeFileSync(file, JSON.stringify(replacement));
+    };
+    await assert.rejects(stopService(home, deps), error => error instanceof ControlError && error.code === 'owner-changed');
+    assert.deepEqual(signals, ['SIGTERM']);
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), changed === 'runtime' ? replacement : owner);
   }
 });
 

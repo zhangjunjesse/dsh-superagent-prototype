@@ -4,11 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFile
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ProcessManager } from './manager.mjs';
+import { SystemControl } from './control.mjs';
+import { JarvisRuntime } from '../dsh/runtime.mjs';
 import { controlledNativeFactory } from './controlled-native-fixture.mjs';
 
 const artifacts = resolve('.artifacts/process-runtime/delegation-lifecycle');
 mkdirSync(artifacts, { recursive: true });
-function fixture({ nested = false } = {}) {
+function fixture({ nested = false, waiting = false } = {}) {
   const rootDir = mkdtempSync(join(artifacts, 'run-')), turns = [];
   const instances = ['alpha', 'beta', 'gamma'].map(instanceId => ({ instanceId, organizationName: instanceId,
     stateDir: join(rootDir, instanceId, 'state'), workspace: join(rootDir, instanceId, 'work'),
@@ -25,11 +27,12 @@ function fixture({ nested = false } = {}) {
         return;
       }
       await tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: input.trigger_id, title: `Task at ${config.instanceId}`,
-        worktree_name: `task-${turns.length}`, acknowledgement: 'Accepted bounded task.', ...(config.instanceId === 'alpha' ? { target_instance_id: 'beta' }
+        worktree_name: `task-${turns.length}`, acknowledgement: 'Accepted bounded task.', ...(['alpha', 'root'].includes(config.instanceId) ? { target_instance_id: 'beta' }
           : nested && config.instanceId === 'beta' ? { target_instance_id: 'gamma' } : {}) }] });
     } else if (policy.role === 'worker' && input.ticket_id) {
       turns.push({ instanceId: config.instanceId, role: 'worker', sessionId });
-      await tool('orchestrator_report', { state: 'blocked', summary: 'Task remains open awaiting an authorized follow-up.' });
+      await tool('orchestrator_report', { state: 'blocked', summary: 'Task remains open awaiting an authorized follow-up.',
+        ...(waiting ? { human_action: 'Which authorized file should be read?' } : {}) });
     }
   });
   const options = { nativeFactory: native.factory, bridgeFactory: (_config, tool) => ({
@@ -50,6 +53,82 @@ async function submit(manager, id, message) {
   return manager.gateway(id, { operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
     origin: { conversationId: `controlled:${id}`, userMessageId: message, text, at: new Date().toISOString(), source: 'user' } });
 }
+
+test('root start retries a timed-out daily cleanup before checking settings without draining or replaying the existing delegation', { timeout: 30000 }, async t => {
+  const h = fixture({ waiting: true }), model = h.instances[0].model, release = Promise.withResolvers();
+  let flush = async () => {}, modelAvailable = true;
+  const on = () => () => {};
+  const ctx = { on, tools: { get: () => undefined }, sessionPersistence: { flush: () => flush() },
+    sessionController: { modelCatalog: async () => ({ groups: [], default: model }),
+      resolveAgent: async id => ({ agent: { id, status: 'idle', session: { header: {}, snapshotEvents: () => [] },
+        cancel() {}, whenIdle: async () => {}, ctx: { on, systemPrompt: { section: on }, tools: { guard: on, schemas: () => [], register: on } } } }) } };
+  const daily = new JarvisRuntime(ctx, { lifecycleManaged: true, lifecycleDrainTimeoutMs: 100,
+    dataFile: join(h.rootDir, 'daily.sqlite'), workspace: h.rootDir });
+  const options = { rootDir: h.rootDir, defaultModel: model, validateModel: async () => modelAvailable,
+    managerOptions: { ...h.options, lifecycleParticipants: { root: daily } } };
+  let control;
+  t.after(async () => { flush = async () => {}; release.resolve(); await control?.close(); await daily.close(); });
+  await daily.ready();
+  control = new SystemControl(ctx, options);
+  const initial = await control.get({ view: 'topology' });
+  const { revision } = await control.save({ revision: initial.revision, nodes: [...initial.nodes,
+    { id: 'beta', parent: 'root', kind: 'instance', name: 'beta', model }] });
+  const start = (id, recoveryId) => control.action(id, 'start', revision, { view: 'topology', recoveryId });
+  await start('beta'); await start('root');
+  await submit(control.manager, 'root', 'preserve-on-recovery');
+  const parent = await until(() => control.manager.state('root'), state => state.delegations.outgoing[0]?.question);
+  const binding = parent.delegations.outgoing[0], turns = h.turns.length;
+  await control.close();
+  const intent = readFileSync(control.rootIntentFile, 'utf8');
+  flush = () => release.promise;
+  control = new SystemControl(ctx, options);
+  await control.initialization;
+  const status = () => control.manager.status().instances.find(item => item.instanceId === 'root');
+  const cleanup = () => JSON.parse(readFileSync(join(control.stateDirectory('root'), 'lifecycle-cleanup.json'), 'utf8'));
+  assert.match(status().error, /日常会话停止等待超时/);
+  assert.equal(status().cleanupPending, true);
+  assert.equal(status().canRetryRecovery, true);
+  assert.equal(control.manager.lifecycleState('root').canRetryRecovery, true);
+  assert.equal(cleanup().pending, false, 'Only the in-memory daily participant still requires cleanup');
+  release.resolve();
+  flush = async () => { throw new Error('Daily persistence still unavailable'); };
+  const timedOut = status().recoveryId;
+  assert.ok(timedOut);
+  await assert.rejects(start('root', timedOut), error => error.status === 503 && /日常会话尚未安全停止/.test(error.cause?.message));
+  assert.equal(status().cleanupPending, true);
+  assert.notEqual(status().recoveryId, timedOut);
+  await assert.rejects(start('root', timedOut), error => error.status === 409);
+  assert.equal(status().pid, null);
+  assert.equal(daily.instanceState().canChat, false);
+  assert.equal(readFileSync(control.rootIntentFile, 'utf8'), intent);
+  flush = async () => {};
+  await start('beta');
+  await start('root', status().recoveryId);
+  assert.equal(status().generation, 1);
+  assert.equal(status().canRetryRecovery, undefined);
+  assert.equal(control.manager.lifecycleState('root').canRetryRecovery, undefined);
+  assert.equal(daily.instanceState().canChat, true);
+  flush = async () => { throw new Error('Daily persistence unavailable during restart'); };
+  const restart = () => control.action('root', 'restart', revision, { view: 'topology' });
+  await assert.rejects(restart(), error => error.status === 503);
+  assert.equal(status().cleanupPending, true);
+  flush = async () => {};
+  modelAvailable = false;
+  await assert.rejects(restart(), error => error.status === 400 && /模型/.test(error.message));
+  assert.equal(status().cleanupPending, undefined);
+  assert.equal(status().pid, null);
+  assert.equal(status().generation, 1);
+  modelAvailable = true;
+  await restart();
+  assert.equal(status().generation, 2);
+  const restored = await control.manager.state('root'), child = await control.manager.state('beta');
+  assert.deepEqual(restored.delegations.outgoing.map(row => row.request), [binding.request]);
+  assert.deepEqual(restored.delegations.outgoing[0].question, binding.question);
+  assert.equal(restored.delegations.outgoing[0].snapshot.ticketId, binding.snapshot.ticketId);
+  assert.deepEqual(child.tickets.filter(row => !row.ended).map(row => row.id), [binding.snapshot.ticketId]);
+  assert.equal(h.turns.length, turns);
+  assert.deepEqual(h.native.errors, []);
+});
 
 test('a group cancellation survives a lost leaf acknowledgement and leaves unrelated leaf work running', { timeout: 60000 }, async () => {
   const h = fixture({ nested: true }), manager = h.create(), original = manager.delegate.bind(manager);

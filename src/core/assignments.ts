@@ -1,4 +1,6 @@
 /** What the Executor and its workers report about the Assignments that run tickets. */
+import { answerWorkerHelp, recordHelpDisposition, recordWorkerHelp, workerHelpEnabled, workerHelpPending, workerHelpWaiting, WorkerHelpRequestSchema,
+  type WorkerHelpRequest, type WorkerHelpReport, type WorkerHelpAnswer, type WorkerHelpState } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
@@ -9,10 +11,13 @@ import { automatic, type Tickets } from './tickets.ts'
 
 /** What an Assignment reports: a worker's report, or the Executor's own (`waiting` after an idle turn, `failed` after an error). */
 export interface WorkerReport {
+  workerHelp?: WorkerHelpReport
   state: ReportState
   summary: string
   /** Open question for a person: a string asks it, `null` clears an open one, and `undefined` keeps the current one. */
   question?: string | null
+  /** Trusted proxy identity when moving the parent attention slot to a distinct child question. */
+  questionBinding?: string
   /** The person's message whose request raised the question; routes the question to the channel where it was written. */
   askedBy?: string
   /** The person's question this report answers, which the worker thereby takes up; authorizes the main Session to send an answer reply. */
@@ -51,7 +56,7 @@ export class Assignments extends EnginePart {
     ticket.undelivered = ticket.undelivered.filter(id => !inputIds.includes(id)); ticket.updatedAt = this.now()
     runningAssignment(ticket)!.deliveredAt = ticket.updatedAt
     for (const input of ticket.inputs) {
-      if (input.kind === 'trigger' && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
+      if ((input.kind === 'trigger' || input.kind === 'worker-help') && inputIds.includes(input.id)) { input.readAt ??= null; input.deliveredTo = assignmentId }
     }
     delete ticket.delivery
     this.repo.tickets.save(ticket)
@@ -60,7 +65,14 @@ export class Assignments extends EnginePart {
   read(ticketId: string, inputIds: string[]): void {
     const ticket = this.require(ticketId)
     if (!liveTicket(ticket)) return
-    for (const input of ticket.inputs) if (input.kind === 'trigger' && inputIds.includes(input.id)) input.readAt ||= this.now()
+    for (const input of ticket.inputs) if ((input.kind === 'trigger' || input.kind === 'worker-help') && inputIds.includes(input.id)) {
+      input.readAt ||= this.now()
+      // A native history event may commit before the prompt acknowledgement, even across a process restart.
+      if (input.kind === 'worker-help') {
+        ticket.undelivered = ticket.undelivered.filter(id => id !== input.id)
+        if (ticket.workerHelp) delete ticket.workerHelp.waking
+      }
+    }
     this.repo.tickets.save(ticket)
   }
   turnEnded(ticketId: string, assignmentId: string): void {
@@ -85,8 +97,22 @@ export class Assignments extends EnginePart {
     const running = ticket && runningAssignment(ticket)
     if (!ticket || !running) return
     const report = running.report
+    if (ticket.workerHelp?.waking === assignmentId && ticket.undelivered.length) {
+      this.options.executor.deliver(ticket, running)
+      return
+    }
+    if (workerHelpWaiting(ticket)) {
+      running.report = { state: 'waiting', summary: report?.summary ?? '', at: this.now() }
+      this.repo.tickets.save(ticket)
+      return
+    }
     const busy = !!running.deliveredAt && !!report && running.deliveredAt >= report.at
-    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy
+    const unread = ticket.inputs.some(item => item.kind === 'worker-help' && item.deliveredTo === assignmentId && !item.readAt)
+    // A current answer can have reached history without its delivery acknowledgement. A prior
+    // blocked report cannot retire this work even if the delivery clock predates that report.
+    const verifying = ticket.workerHelp?.requests.some(item => item.status === 'answered')
+      && ticket.workerHelp.failureAfterRead !== ticket.workerHelp.sequence
+    const settled = !!report && ['waiting', 'ready', 'blocked', 'failed'].includes(report.state) && !busy && !unread && !verifying
     if (!settled) this.tickets.restart(ticket, running, 'hostRestarted', RECOVERY_NOTE)
     else if (ticket.undelivered.length) this.options.executor.deliver(ticket, running)
   }
@@ -111,18 +137,31 @@ export class Assignments extends EnginePart {
     if (!assignment) throw new UserError('unknownAssignment')
     if (assignment.state === 'ended') throw new UserError('assignmentEnded')
     const at = this.now()
+    if (workerHelpPending(ticket) && report.state === 'ready') throw new Error('Resolve pending Worker help before reporting ready')
+    if (report.workerHelp) {
+      if (report.state !== 'progress' || report.question !== undefined || report.askedBy || report.answers || report.questionBinding)
+        throw new Error('Worker help is a progress update, independent of human questions')
+      this.verifyHelp(ticket, assignment.id)
+      recordWorkerHelp(ticket, report.workerHelp)
+      ticket.updatedAt = at
+    }
     const previous = ticket.attention
     // An explicitly repeated answered question is a new request, even within the same clock tick.
-    const ask = (question: string) => ({ id: key('attention', ticketId, question, at,
+    const ask = (question: string) => ({ id: key('attention', ticketId, question, at, ...report.questionBinding ? [report.questionBinding] : [],
       ...previous?.answeredBy ? [previous.id, previous.answeredBy.commandId] : []), question, ...(report.askedBy ? { triggerId: report.askedBy } : {}) })
-    const asked = report.question && (report.question !== previous?.question || previous?.answeredBy) ? ask(report.question) : previous
+    const asked = report.question && (report.questionBinding || report.question !== previous?.question || previous?.answeredBy) ? ask(report.question) : previous
     const attention = report.question === null || report.state === 'ready' ? undefined : asked
     if (attention) ticket.attention = attention
     else delete ticket.attention
     // A replaced or cleared attention question withdraws any pending unsent reply for the previous question from the outbox.
     if (previous && previous.id !== attention?.id) this.replies.withdrawAttention(previous.id)
-    assignment.report = { state: report.state, summary: report.summary, at }
-    ticket.updatedAt = at
+    const prevReport = assignment.report
+    const hasNewDelivery = !!assignment.deliveredAt && !!prevReport && assignment.deliveredAt >= prevReport.at
+    const unchangedReport = !!prevReport && prevReport.state === report.state && prevReport.summary === report.summary
+      && attention?.id === previous?.id && !report.answers && !hasNewDelivery
+    assignment.report = unchangedReport ? prevReport : { state: report.state, summary: report.summary, at }
+    recordHelpDisposition(ticket, report.state === 'blocked' || report.state === 'failed')
+    if (!unchangedReport) ticket.updatedAt = at
     if (report.answers && !ticket.answers?.includes(report.answers)) ticket.answers = [...ticket.answers ?? [], report.answers]
     if (report.answers) this.takeUp(ticketId, report.answers)
     if (report.state === 'blocked' || report.state === 'failed') ticket.undelivered = ticket.undelivered.filter(id => !automatic(ticket.inputs.find(input => input.id === id)))
@@ -133,6 +172,68 @@ export class Assignments extends EnginePart {
     const outcome = report.state === 'dropped' ? this.tickets.followsDone(ticket)?.outcome ?? 'dropped' : report.state === 'ready' ? ready : undefined
     if (outcome) this.tickets.end(ticketId, 'executor', outcome, at)
     return this.require(ticketId)
+  }
+  /** Capability can be previewed during launch, before the running receipt. Reporting requires the live assignment. */
+  workerHelpAvailable(ticket: Ticket): boolean {
+    return liveTicket(ticket) && latestAssignment(ticket)?.state !== 'ended'
+      && workerHelpEnabled(ticket, this.repo.triggers.get(ticket.origin.triggerId)) && this.dispatch.revalidate(ticket.mandate)
+      && !this.policy().paused && !this.options.admission?.frozen?.() && this.options.admission?.resume(ticket) !== false
+  }
+  private verifyHelp(ticket: Ticket, assignmentId: string): void {
+    if (runningAssignment(ticket)?.id !== assignmentId || !this.workerHelpAvailable(ticket))
+      throw new Error('Worker help requires an active, authorized material delegation')
+  }
+  /** Recheck live authority immediately before a native prompt, including retries. */
+  mayDeliverHelp(ticketId: string, assignmentId: string): void { this.verifyHelp(this.require(ticketId), assignmentId) }
+  /** Only the requesting branch can receive its answer. The coordinator reads forwarded replies without a Worker wake. */
+  answerWorkerHelp(ticketId: string, assignmentId: string, answer: WorkerHelpAnswer, delegationId: string): Ticket {
+    const ticket = this.require(ticketId)
+    this.verifyHelp(ticket, assignmentId)
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'delegation' || basis.delegation.delegationId !== delegationId) throw new Error('Wrong parent delegation')
+    const input = answerWorkerHelp(ticket, assignmentId, answer, this.now())
+    if (input && ticket.workerHelp?.forwarded?.includes(answer.id)) {
+      ticket.inputs.push(input)
+      ticket.updatedAt = input.at
+      this.repo.tickets.save(ticket)
+    } else if (input) this.tickets.addInput(ticket, input)
+    return ticket
+  }
+  /** Keep forwarded child identities private. Only the new parent-bound request leaves this organization. */
+  forwardWorkerHelp(ticketId: string, assignmentId: string, raw: WorkerHelpRequest, branchId: string): WorkerHelpRequest {
+    const ticket = this.require(ticketId)
+    this.verifyHelp(ticket, assignmentId)
+    const request = WorkerHelpRequestSchema.parse(raw)
+    if (!branchId || request.status !== 'open') throw new Error('Expected an active branch request')
+    const state = ticket.workerHelp ??= { sequence: 0, requests: [] } as WorkerHelpState
+    const id = key('forwarded-help', ticketId, branchId, request.id, String(request.revision))
+    const existing = state.requests.find(item => item.id === id)
+    if (existing) return existing
+    const forwarded = { ...request, id, assignmentId, forwarded: true as const, revision: 1, sequence: ++state.sequence }
+    state.requests.push(forwarded)
+    state.forwarded ??= []
+    state.forwarded.push(id)
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+    return forwarded
+  }
+  /** Called in the coordinator transaction that commits the original recipient's reply. */
+  finishForwardedHelp(ticketId: string, assignmentId: string, id: string, superseded = false): void {
+    const ticket = this.require(ticketId)
+    if (superseded && (!liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId)) return
+    this.verifyHelp(ticket, assignmentId)
+    const state = ticket.workerHelp
+    const item = state?.requests.find(request => request.id === id && request.assignmentId === assignmentId)
+    const input = ticket.inputs.find(input => input.kind === 'worker-help' && input.answer.id === id)
+    if (!item || !state?.forwarded?.includes(id) || (!superseded && input?.kind !== 'worker-help')) throw new Error('Unknown forwarded help reply')
+    if (item.status === 'resolved') return
+    ticket.updatedAt = this.now()
+    if (input?.kind === 'worker-help') input.readAt = ticket.updatedAt
+    item.status = 'resolved'
+    if (superseded) { item.forwarded = true; item.superseded = true }
+    item.revision++
+    item.sequence = ++state.sequence
+    this.repo.tickets.save(ticket)
   }
   /** The ticket, while it is open and `assignmentId` runs it. */
   private running(ticketId: string, assignmentId: string): Ticket | undefined {

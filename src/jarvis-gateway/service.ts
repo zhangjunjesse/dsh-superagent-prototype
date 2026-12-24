@@ -1,6 +1,6 @@
 /** Submission validation and bounded projections, with explicit dependencies and no execution loop. */
 import { latestAssignment, ticketStage, type Ticket } from '../core/index.ts'
-import { boundedText, commandFingerprint, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
+import { AutonomySchema, boundedText, repeatsFeedback, commandFingerprint, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
   type SuperagentBackend, type Target, type UserTurn, type WorkLink } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
 import { currentDraftGrant, draftInstruction, draftRequirement } from './draft-grant.ts'
@@ -14,23 +14,85 @@ export class GatewayService {
     return this.options.resumeCompletedCommands === true && ticket.ended?.outcome === 'completed' && ticket.ended.by !== 'human'
       && (this.options.canResumeCompleted?.(ticket) ?? true)
   }
+  private canSubmit(ticket: Ticket): boolean {
+    return (!ticket.ended && !ticket.cancellation) || this.canResume(ticket)
+  }
+  /** Display hint only. Read through the original ledger and ticket authority
+   * without minting a target token or resolving files, decisions or questions. */
+  submissionHints(workRefs: readonly string[]) {
+    return workRefs.map(workRef => {
+      const work = this.ledger.work(workRef)
+      const ticket = work?.ticketId && this.backend.available() ? this.backend.ticket(work.ticketId) : undefined
+      return { workRef, canSubmit: !!ticket && this.canSubmit(ticket) }
+    })
+  }
+  /** In-process equivalent of the organization gateway's per-owner batch. */
+  workAvailability(workRefs: readonly string[]) {
+    return new Map(this.submissionHints(workRefs).map(({ workRef, canSubmit }) => [workRef, { canSubmit }]))
+  }
+  private isTerminalSelection(workRef: string, conversationId: string): boolean {
+    const work = this.ledger.work(workRef)
+    if (!work || work.conversationId !== conversationId) return false
+    if (work.ticketId) {
+      if (!this.backend.available()) return false
+      const ticket = this.backend.ticket(work.ticketId)
+      return !!ticket && !!ticket.ended && !this.canResume(ticket)
+    }
+    const record = this.ledger.command(work.commandId)
+    return !!record && (record.transport === 'rejected' || (!!record.consumption && record.consumption.outcome !== 'applied'))
+  }
   /** Called by the host against the original group ticket immediately before each write. */
   draftGrant(ticketId: string) { return currentDraftGrant(this.ledger, this.backend, ticketId) }
   /** Only the original result reviewer consumes this historical scope; it conveys no permission to write. */
   draftRequirement(ticketId: string) { return draftRequirement(this.ledger, this.backend, ticketId) }
   submit(raw: unknown, origin: UserTurn): SubmitResult {
-    if (origin.source !== 'user') return { status: 'denied', reason: '后台反馈没有用户交办权限。' }
+    if (origin.source !== 'user' || origin.autonomy || origin.userMessageId?.startsWith('matter-autonomy:'))
+      return { status: 'denied', reason: '后台反馈没有用户交办权限。' }
+    return this.enqueue(raw, origin)
+  }
+  resolveAutonomy(origin: UserTurn) {
+    const grant = origin.autonomy
+    if (!grant || origin.source !== 'background' || origin.userMessageId !== `matter-autonomy:${grant.matterId}:${grant.batchId}`) return
+    const saved = this.ledger.resolveAutonomy(commandId(this.identity, origin))
+    if (!saved || saved.origin.conversationId !== origin.conversationId || saved.origin.autonomy?.grantId !== grant.grantId
+      || saved.origin.autonomy.ordinal !== grant.ordinal) return { status: 'denied' }
+    return { status: 'replayed', commandId: saved.id, workRef: saved.workRef, receivedAt: saved.receivedAt }
+  }
+  /** Internal host entry, separate from the user-turn submission surface. */
+  submitAutonomous(raw: unknown, origin: UserTurn): SubmitResult {
+    const proof = AutonomySchema.safeParse(origin.autonomy), input = SubmitSchema.safeParse(raw)
+    const denied = { status: 'denied' as const, reason: '托管命令与已核实授权不一致。' }
+    if (!proof.success || !input.success || origin.source !== 'background' || origin.userContext?.involvement !== 'auto'
+      || !origin.sessionId || !Number.isSafeInteger(origin.generation) || origin.selectedWorkRef !== proof.data.workRef
+      || origin.userMessageId !== `matter-autonomy:${proof.data.matterId}:${proof.data.batchId}`
+      || input.data.operation !== proof.data.operation || (input.data.operation === 'new' && input.data.references.length)
+      || (input.data.operation === 'answer' && origin.selectedQuestionId !== input.data.questionToken)
+      || [origin.text, input.data.request.summary].some(text => text.includes('[RSI-'))) return denied
+    const work = this.ledger.work(proof.data.workRef), order = work && this.ledger.command(work.commandId)?.command
+    if (!order || !work || work.conversationId !== origin.conversationId || order.origin.text.includes('[RSI-')
+      || order.origin.autonomy && order.origin.autonomy.matterId !== proof.data.matterId) return denied
+    const ticket = work.ticketId ? this.backend.ticket(work.ticketId) : undefined
+    if (ticket?.ended?.by === 'human' || ticket?.cancellation || ticket?.attention && !ticket.attention.answeredBy && input.data.operation !== 'answer') return denied
+    return this.enqueue(input.data, origin)
+  }
+  private enqueue(raw: unknown, origin: UserTurn): SubmitResult {
     const parsed = SubmitSchema.safeParse(raw)
     if (!parsed.success) return { status: 'needs_clarification', reason: '交办参数不完整或超出支持范围。' }
     const input = parsed.data
     if (origin.selectedQuestionId && input.operation !== 'answer') {
       return { status: 'needs_clarification', reason: '当前消息正在回答一个具体问题；如要另行交办或停止任务，请先取消问题关联并明确说明。' }
     }
-    if (origin.selectedWorkRef && input.operation === 'new') {
-      return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' }
-    }
     if (!origin.userMessageId || !origin.conversationId || !origin.text.includes(input.request.quote)) {
       return { status: 'denied', reason: '要求必须引用当前真实用户消息中的原文。' }
+    }
+    let predecessorWorkRef: string | undefined
+    if (origin.selectedWorkRef && input.operation === 'new') {
+      const id = commandId(this.identity, origin), existing = this.ledger.command(id)
+      if (existing?.command.predecessorWorkRef === origin.selectedWorkRef || this.isTerminalSelection(origin.selectedWorkRef, origin.conversationId)) {
+        predecessorWorkRef = origin.selectedWorkRef
+      } else {
+        return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' }
+      }
     }
     const id = commandId(this.identity, origin)
     const target = 'targetToken' in input ? this.ledger.getTarget(input.targetToken) : undefined
@@ -57,7 +119,8 @@ export class GatewayService {
     const old = this.ledger.command(id)
     const evidence = { identity: this.identity, origin, operation: input.operation, quote: input.request.quote, references,
       ...(target ? { target } : {}), ...(questionId ? { questionId } : {}),
-      draftInstruction: old ? old.command.draftInstruction : draftInstruction(origin, input.request.quote, target) }
+      ...(predecessorWorkRef ? { predecessorWorkRef } : {}),
+      draftInstruction: origin.autonomy ? undefined : old ? old.command.draftInstruction : draftInstruction(origin, input.request.quote, target) }
     const hash = commandFingerprint(evidence)
     if (old) return old.command.hash === hash
       ? { status: 'replayed', commandId: id, workRef: old.command.workRef, receivedAt: old.command.receivedAt }
@@ -98,7 +161,17 @@ export class GatewayService {
     if (!this.backend.available()) return false
     // Missing authority is not evidence that a question is current; retain the batch for recovery.
     if (delivery.events.some(event => event.kind === 'question' && !this.backend.ticket(this.ledger.work(event.workRef)?.ticketId ?? ''))) return false
+    const previous = new Map<string, string>()
     const obsolete = delivery.events.filter(event => {
+      if (repeatsFeedback(previous, event)) return true
+      if (event.kind === 'failure' || event.kind === 'result') {
+        if (event.kind === 'failure') {
+          const work = this.ledger.work(event.workRef)
+          const ticket = work?.ticketId ? this.backend.ticket(work.ticketId) : undefined
+          if (ticket?.ended && this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) return true
+        }
+        return false
+      }
       if (event.kind !== 'question') return false
       const work = this.ledger.work(event.workRef)
       const ticket = work?.ticketId ? this.backend.ticket(work.ticketId) : undefined
@@ -123,8 +196,8 @@ export class GatewayService {
     this.ledger.target(target)
     const assignment = latestAssignment(ticket)
     // DSH validates the returned value before JSON rendering; absent fields must not contain undefined.
-    return { ...head, status: ticket.ended?.outcome ?? (ticket.cancellation ? 'cancelling' : ticketStage(ticket)), updatedAt: ticket.updatedAt, canSubmit: !ticket.ended && !ticket.cancellation,
-      ...(this.canResume(ticket) ? { canSubmit:true } : {}),
+    return { ...head, status: ticket.ended?.outcome ?? (ticket.cancellation ? 'cancelling' : ticketStage(ticket)), updatedAt: ticket.updatedAt, canSubmit: this.canSubmit(ticket),
+      ...(ticket.ended?.by === 'human' ? { stoppedByUser: true } : {}),
       targetToken: target.token, ...(!ticket.ended && ticket.attention && !ticket.attention.answeredBy
         ? { question: { id: ticket.attention.id, text: boundedText(ticket.attention.question) } } : {}),
       ...(assignment?.report ? { result: { state: assignment.report.state, summary: boundedText(assignment.report.summary, detail ? 4000 : 240),

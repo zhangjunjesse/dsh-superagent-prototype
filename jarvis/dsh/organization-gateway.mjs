@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { commandId, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
+import { commandId, isTerminalWork, repeatsFeedback, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
 import { UserError } from '../config.mjs';
 
 const unavailable = () => ({ status: 'unavailable', reason: '当前组织的任务引擎未运行，请先在组织架构管理中配置并启动。' });
@@ -43,12 +43,14 @@ class DeliveryLedgers {
   }
   saveDelivery(delivery) { this.deliveries(delivery.conversationId); this.owner(delivery.batchId).saveDelivery(delivery); }
   supersede(batchId, ids) { this.owner(batchId).supersede(batchId, ids); }
+  hasProjectedEvent(...args) { return this.sources().some(ledger => ledger.hasProjectedEvent?.(...args)); }
   transfer(...args) { this.assertComplete(); for (const ledger of this.sources()) ledger.transfer(...args); }
 }
 
 /** Preserves native daily history/delivery while new task authority stays inside its owning process. */
 export class OrganizationGateway {
-  constructor({ dataFile, manager, legacy, binding, adoptedRoot }) {
+  constructor({ dataFile, manager, legacy, binding, adoptedRoot, onWorkerDecisions }) {
+    this.onWorkerDecisions = onWorkerDecisions;
     mkdirSync(dirname(dataFile), { recursive: true });
     this.manager = manager; this.legacy = adoptedRoot ? () => undefined : legacy; this.binding = binding;
     this.rootIdentity = adoptedRoot?.identity ?? { deploymentId: 'root', principalId: 'local-user' };
@@ -66,6 +68,8 @@ export class OrganizationGateway {
       CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0);
       CREATE TABLE IF NOT EXISTS questions (work_ref TEXT PRIMARY KEY, question_id TEXT);
       CREATE TABLE IF NOT EXISTS artifacts (work_ref TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS artifact_snapshots (work_ref TEXT PRIMARY KEY, value TEXT NOT NULL, inherited_count INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS predecessors (work_ref TEXT PRIMARY KEY, predecessor_work_ref TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS bridge_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
       this.legacySeen = this.db.prepare("SELECT value FROM bridge_state WHERE key='legacy_seen'").get()?.value === '1';
       if (!this.db.prepare("SELECT value FROM bridge_state WHERE key='initialized'").get()) {
@@ -97,7 +101,7 @@ export class OrganizationGateway {
     });
   }
   matchesResearchWork(issue, workRef, origin, authorization, releaseSnapshot) {
-    if (this.closed) return false;
+    if (this.closing || this.closed) return false;
     // Historical queries may originate in a later turn. Release evidence must identify the original grant and all its source bytes.
     const row = this.db.prepare(`SELECT r.message_id, s.snapshot FROM research_requests r
       JOIN research_sources s ON s.issue=r.issue
@@ -109,6 +113,32 @@ export class OrganizationGateway {
     return !!row && (releaseSnapshot === undefined ||
       row.message_id === origin.userMessageId && row.snapshot === JSON.stringify(releaseSnapshot));
   }
+  // A reservation without a durable receipt is not a work link. Historical
+  // investigations have no source row, unlike the three source-bearing scopes.
+  acceptedResearch(issue, binding, snapshot) {
+    if (this.closing || this.closed || binding?.status !== 'ready') return;
+    const row = this.db.prepare(`SELECT r.message_id, r.work_ref, r.command_id, r.received_at, s.authorization, s.snapshot
+      FROM research_requests r
+      JOIN operations o ON o.message_id=r.message_id AND o.owner='root'
+      JOIN works w ON w.work_ref=r.work_ref AND w.owner='root' AND w.conversation_id=r.conversation_id
+      LEFT JOIN research_sources s ON s.issue=r.issue
+      WHERE r.issue=? AND r.conversation_id=? AND r.session_id=? AND r.generation=?`)
+      .get(issue, binding.conversationId, binding.dshSessionId, binding.generation);
+    if (!row?.command_id || !row.received_at || row.snapshot !== (snapshot ? JSON.stringify(snapshot) : null)) return;
+    return { userMessageId: row.message_id, workRef: row.work_ref, commandId: row.command_id,
+      receivedAt: row.received_at, authorization: row.authorization };
+  }
+  // A notification can include several works. Keep the research download
+  // surface only for registered work in the originating conversation.
+  isResearchWork(workRef, turn) {
+    if (this.closing || this.closed || !workRef || !turn?.conversationId || !turn.dshSessionId || !Number.isSafeInteger(turn.generation)) return false;
+    const row = this.db.prepare(`SELECT r.command_id, r.received_at FROM research_requests r
+      JOIN operations o ON o.message_id=r.message_id AND o.owner='root'
+      JOIN works w ON w.work_ref=r.work_ref AND w.owner='root' AND w.conversation_id=r.conversation_id
+      WHERE r.work_ref=? AND r.conversation_id=? AND r.session_id=? AND r.generation=?`)
+      .get(workRef, turn.conversationId, turn.dshSessionId, turn.generation);
+    return Boolean(row?.command_id && row.received_at);
+  }
   pendingResearchDispatch(issue, origin) {
     const row = this.db.prepare('SELECT * FROM research_requests WHERE issue=?').get(issue);
     return !!row && !row.work_ref && row.message_id === origin.userMessageId &&
@@ -117,7 +147,7 @@ export class OrganizationGateway {
   }
   researchSource(source) {
     const origin = source?.origin;
-    const row = !this.closed && origin && this.db.prepare(`SELECT r.*, s.authorization, s.snapshot FROM research_requests r
+    const row = !this.closing && !this.closed && origin && this.db.prepare(`SELECT r.*, s.authorization, s.snapshot FROM research_requests r
       JOIN research_sources s ON s.issue=r.issue WHERE r.message_id=?`).get(origin.userMessageId);
     if (!row || source.kind !== 'jarvis' || source.human !== true || row.authorization !== source.text ||
       origin.originalMessage !== source.text || row.conversation_id !== origin.conversationId ||
@@ -152,16 +182,16 @@ export class OrganizationGateway {
   }
   rememberConversation(id) { this.db.prepare('INSERT OR IGNORE INTO conversations(id) VALUES (?)').run(id); }
   work(workRef) { return this.db.prepare('SELECT * FROM works WHERE work_ref=?').get(workRef); }
-  rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts) {
+  rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts, inheritedArtifactCount) {
     const old = this.work(workRef);
     if (old && (old.owner !== owner || old.conversation_id !== conversationId)) throw new Error('Task ownership cannot change');
     this.db.prepare(`INSERT INTO works VALUES (?,?,?,?,?) ON CONFLICT(work_ref) DO UPDATE SET
       title=CASE WHEN excluded.title='' THEN works.title ELSE excluded.title END,
       received_at=CASE WHEN excluded.received_at='' THEN works.received_at ELSE excluded.received_at END`)
       .run(workRef, owner, conversationId, title, receivedAt);
-    if (artifacts !== undefined) this.rememberArtifacts(workRef, owner, artifacts);
+    if (artifacts !== undefined) this.rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount);
   }
-  rememberArtifacts(workRef, owner, artifacts) {
+  rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount) {
     if (!Array.isArray(artifacts) || artifacts.some(item => {
       if (!item || typeof item.title !== 'string' || typeof item.url !== 'string' || item.downloadUrl !== `${item.url}?download=1` || /[?#]/.test(item.url)) return true;
       const instanceId = item.instanceId ?? owner;
@@ -173,44 +203,120 @@ export class OrganizationGateway {
     })) {
       throw new Error('Invalid verified organization artifacts');
     }
-    this.db.prepare('INSERT INTO artifacts VALUES (?,?) ON CONFLICT(work_ref) DO UPDATE SET value=excluded.value').run(workRef, JSON.stringify(artifacts));
+    if (inheritedArtifactCount === undefined) {
+      // Older owners may return just the current ticket or a bounded mixed list.
+      const inherited = this.inheritedArtifactsFor(workRef);
+      inheritedArtifactCount = inherited.length;
+      artifacts = [...new Map([...inherited, ...artifacts].map(item => [item.url, item])).values()];
+    }
+    if (!Number.isSafeInteger(inheritedArtifactCount) || inheritedArtifactCount < 0 || inheritedArtifactCount > artifacts.length) {
+      throw new Error('Invalid inherited artifact boundary');
+    }
+    this.db.prepare('INSERT OR REPLACE INTO artifact_snapshots VALUES (?,?,?)')
+      .run(workRef, JSON.stringify(artifacts), inheritedArtifactCount);
+  }
+  ownArtifactsFor(workRef) {
+    const snapshot = this.db.prepare('SELECT * FROM artifact_snapshots WHERE work_ref=?').get(workRef);
+    if (snapshot) return JSON.parse(snapshot.value).slice(snapshot.inherited_count);
+    // The previous cache merged all ancestors. Keep those rows intact so
+    // refreshing a parent cannot change how its older children are decoded.
+    const legacy = ref => this.db.prepare('SELECT value FROM artifacts WHERE work_ref=?').get(ref)?.value;
+    const stored = legacy(workRef);
+    if (!stored) return [];
+    const previous = this.db.prepare('SELECT predecessor_work_ref FROM predecessors WHERE work_ref=?').get(workRef);
+    if (!previous) return JSON.parse(stored);
+    const parent = legacy(previous.predecessor_work_ref);
+    if (!parent) return [];
+    const inherited = new Set(JSON.parse(parent).map(item => item.url));
+    return JSON.parse(stored).filter(item => !inherited.has(item.url));
+  }
+  inheritedArtifactsFor(workRef) {
+    const start = this.work(workRef);
+    const collected = [];
+    const visited = new Set([workRef]);
+    let currentRef = this.db.prepare('SELECT predecessor_work_ref FROM predecessors WHERE work_ref=?').get(workRef)?.predecessor_work_ref;
+    for (let depth = 0; currentRef && depth < 8 && !visited.has(currentRef); depth++) {
+      visited.add(currentRef);
+      const predWork = this.work(currentRef);
+      if (!start || !predWork || predWork.owner !== start.owner || predWork.conversation_id !== start.conversation_id) break;
+      collected.unshift(...this.ownArtifactsFor(currentRef));
+      currentRef = this.db.prepare('SELECT predecessor_work_ref FROM predecessors WHERE work_ref=?').get(currentRef)?.predecessor_work_ref;
+    }
+    return [...new Map(collected.map(item => [item.url, item])).values()];
   }
   artifactsFor(workRef) {
-    const value = this.db.prepare('SELECT value FROM artifacts WHERE work_ref=?').get(workRef)?.value;
-    return value ? JSON.parse(value) : [];
+    const snapshot = this.db.prepare('SELECT value FROM artifact_snapshots WHERE work_ref=?').get(workRef);
+    if (snapshot) return JSON.parse(snapshot.value);
+    return [...this.inheritedArtifactsFor(workRef), ...this.ownArtifactsFor(workRef)];
   }
   rememberProjection(owner, projection) {
     if (!projection?.workRef) return projection;
     const old = this.work(projection.workRef);
     if (!old || old.owner !== owner) throw new Error('Task projection has no durable owner');
     this.rememberWork(projection.workRef, owner, old.conversation_id, projection.title ?? '', projection.receivedAt ?? '');
-    if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts);
+    const { inheritedArtifactCount, ...visible } = projection;
+    if (projection.workerDecisions?.length) this.onWorkerDecisions?.(projection.workRef, old.conversation_id, projection.workerDecisions);
+    if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts, inheritedArtifactCount);
+    const effectiveArtifacts = this.artifactsFor(projection.workRef);
     if (projection.targetToken) this.db.prepare('INSERT OR IGNORE INTO targets VALUES (?,?)').run(projection.targetToken, projection.workRef);
     this.db.prepare('INSERT INTO questions VALUES (?,?) ON CONFLICT(work_ref) DO UPDATE SET question_id=excluded.question_id')
       .run(projection.workRef, projection.question?.id ?? null);
-    return projection;
+    return projection.artifacts !== undefined ? { ...visible, artifacts: effectiveArtifacts } : visible;
   }
   call(owner, input) {
-    if (this.closed || !this.manager?.gateway) return Promise.reject(new Error('Organization task engine is unavailable'));
+    if (this.closing || this.closed || !this.manager?.gateway) return Promise.reject(new Error('Organization task engine is unavailable'));
     return this.manager.gateway(owner, input);
   }
   operationOwner(messageId) {
     return this.db.prepare('SELECT owner FROM operations WHERE message_id=?').get(messageId)?.owner;
   }
-  async submit(raw, origin, issue, snapshot) {
+  async resolveAutonomy(origin) {
+    const result = await this.call('root', { operation: 'resolveAutonomy', origin });
+    if (result?.status === 'replayed') {
+      this.rememberWork(result.workRef, 'root', origin.conversationId, '', result.receivedAt);
+      if (origin.autonomy.operation === 'new') {
+        this.db.prepare('INSERT OR IGNORE INTO predecessors VALUES (?,?)').run(result.workRef, origin.selectedWorkRef);
+      }
+    }
+    return result;
+  }
+  submitAutonomous(raw, origin, verify) {
+    return this.submit(raw, origin, undefined, undefined, verify);
+  }
+  async submit(raw, origin, issue, snapshot, verify) {
     const id = origin?.userMessageId;
     if (this.submitting.has(id)) return { status: 'conflict', reason: '当前消息的交办尚在确认，请先等待本次回执。' };
     this.submitting.add(id);
-    try { return await this.submitOnce(raw, origin, issue, snapshot); }
+    try { return await this.submitOnce(raw, origin, issue, snapshot, verify); }
     finally { this.submitting.delete(id); }
   }
-  async submitOnce(raw, origin, issue, snapshot) {
+  async submitOnce(raw, origin, issue, snapshot, verify) {
     const parsed = SubmitSchema.safeParse(raw);
     if (!parsed.success) return { status: 'needs_clarification', reason: '交办参数不完整或超出支持范围。' };
     const input = parsed.data, legacy = this.legacy();
-    if (!origin || origin.source !== 'user' || !origin.userMessageId) return { status: 'denied', reason: '后台反馈没有用户交办权限。' };
+    const managed = origin?.source === 'background' && origin.autonomy && verify?.() === true;
+    if (managed) {
+      const work = this.work(origin.selectedWorkRef);
+      if (issue || snapshot || work?.owner !== 'root' || work.conversation_id !== origin.conversationId
+        || this.db.prepare('SELECT 1 FROM research_requests WHERE work_ref=?').get(origin.selectedWorkRef)) {
+        return { status: 'denied', reason: '此任务不在托管范围。' };
+      }
+    }
+    if (!origin || (!managed && (origin.source !== 'user' || origin.autonomy)) || !origin.userMessageId) return { status: 'denied', reason: '后台反馈没有用户交办权限。' };
     if (origin.selectedQuestionId && input.operation !== 'answer') return { status: 'needs_clarification', reason: '当前消息正在回答一个具体问题；请使用该问题的准确关联。' };
-    if (origin.selectedWorkRef && input.operation === 'new') return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
+    let predecessorWorkRef;
+    if (origin.selectedWorkRef && input.operation === 'new') {
+      const known = this.work(origin.selectedWorkRef);
+      if (known && known.conversation_id !== origin.conversationId) {
+        return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
+      }
+      const proj = known ? await this.get(origin.selectedWorkRef) : await this.legacy()?.query?.({ operation: 'get', workRef: origin.selectedWorkRef });
+      if (!known && proj?.conversationId && proj.conversationId !== origin.conversationId) {
+        return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
+      }
+      if (!isTerminalWork(proj)) return { status: 'needs_clarification', reason: '当前消息已关联一个任务；如要新建任务，请先取消任务关联。' };
+      predecessorWorkRef = origin.selectedWorkRef;
+    }
     if (!origin.conversationId || typeof origin.text !== 'string' || !origin.text.includes(input.request.quote)) return { status: 'denied', reason: '要求必须引用当前真实用户消息中的原文。' };
     const prior = this.operationOwner(origin.userMessageId);
     const previousLegacy = legacy?.identity && legacy.ledger?.command(commandId(legacy.identity, origin));
@@ -225,6 +331,7 @@ export class OrganizationGateway {
         : legacy?.ledger?.getTarget(input.targetToken) ? 'legacy' : undefined;
       if (!owner) return conflict();
     }
+    if (managed && (owner !== 'root' || !verify())) return { status: 'denied', reason: '托管授权已变化。' };
     if (prior && prior !== owner) return { status: 'conflict', reason: '这条用户消息已登记另一项操作，不能在重试中改任务归属。' };
     if (owner !== 'legacy' && input.operation === 'new' && input.references.length && legacy?.backend?.available()) {
       try {
@@ -269,6 +376,9 @@ export class OrganizationGateway {
     try { result = owner === 'legacy' ? await legacy.submit(input, origin) : await this.call(owner, { operation: 'submit', input, origin }); }
     catch { return uncertain(); }
     if (owner !== 'legacy' && ['queued', 'replayed'].includes(result?.status)) {
+      if (predecessorWorkRef && predecessorWorkRef !== result.workRef) {
+        this.db.prepare('INSERT OR IGNORE INTO predecessors VALUES (?,?)').run(result.workRef, predecessorWorkRef);
+      }
       this.rememberWork(result.workRef, owner, origin.conversationId, this.work(result.workRef) ? '' : input.request.summary, result.receivedAt);
       if (issue) this.db.prepare('UPDATE research_requests SET command_id=?,work_ref=?,received_at=? WHERE issue=? AND message_id=?')
         .run(result.commandId, result.workRef, result.receivedAt, issue, origin.userMessageId);
@@ -289,6 +399,43 @@ export class OrganizationGateway {
     } catch {
       return { workRef, title: work.title, receivedAt: work.received_at, ...invalidProjection(), canSubmit: false };
     }
+  }
+  // Private projection for the matter list. Only the durable owner may answer
+  // and the reply carries no token, artifact or permission to submit work.
+  async workAvailability(workRefs) {
+    const groups = new Map(), result = new Map(), legacyRefs = [];
+    for (const ref of new Set(workRefs)) {
+      const work = this.work(ref);
+      if (!work) { legacyRefs.push(ref); continue; }
+      if (!groups.has(work.owner)) groups.set(work.owner, []);
+      groups.get(work.owner).push(ref);
+    }
+    await Promise.all([...groups].map(async ([owner, refs]) => {
+      let rows;
+      try { rows = await this.call(owner, { operation: 'workAvailability', workRefs: refs }); }
+      catch { /* Stopped or replaced owner. Never route these references to the legacy gateway. */ }
+      const valid = Array.isArray(rows) && rows.length === refs.length
+        && refs.every((ref, i) => rows[i]?.workRef === ref && typeof rows[i].canSubmit === 'boolean');
+      refs.forEach((ref, i) => result.set(ref, { canSubmit: valid && rows[i].canSubmit }));
+    }));
+    if (!legacyRefs.length) return result;
+    const legacy = this.legacy();
+    if (legacy?.workAvailability) {
+      let hints;
+      try { hints = await legacy.workAvailability(legacyRefs); }
+      catch { /* An unavailable legacy service cannot authorize resuming a ticket. */ }
+      for (const ref of legacyRefs) result.set(ref, { canSubmit: hints instanceof Map && hints.get(ref)?.canSubmit === true });
+      return result;
+    }
+    // Compatibility for earlier hosts that expose only the original query interface.
+    await Promise.all(legacyRefs.map(async ref => {
+      try {
+        const info = await legacy?.query?.({ operation: 'get', workRef: ref });
+        if (!info) return result.set(ref, { canSubmit: false });
+        result.set(ref, { status: info?.status, canSubmit: info?.canSubmit });
+      } catch { result.set(ref, { canSubmit: false }); }
+    }));
+    return result;
   }
   async query(raw) {
     const input = QuerySchema.parse(raw);
@@ -323,7 +470,7 @@ export class OrganizationGateway {
     return this.legacy()?.query?.({ operation: 'get', workRef })?.question?.id;
   }
   async sync() {
-    if (this.closed || !this.ledger) return;
+    if (this.closing || this.closed || !this.ledger) return;
     if (this.syncing) return this.syncing;
     this.syncing = this.importEvents().finally(() => { this.syncing = undefined; });
     return this.syncing;
@@ -332,7 +479,11 @@ export class OrganizationGateway {
     for (const conversation of this.db.prepare('SELECT * FROM conversations').all()) {
       const page = await this.call('root', { operation: 'events', conversationId: conversation.id, cursor: Number(conversation.cursor), limit: 50 });
       if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.nextCursor) || page.nextCursor < Number(conversation.cursor)) throw new Error('Invalid organization feedback page');
-      for (const work of page.works ?? []) this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt, work.artifacts);
+      for (const work of page.works ?? []) {
+        if (work.conversationId !== conversation.id) throw new Error('Organization feedback conversation mismatch');
+        this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt, work.artifacts, work.inheritedArtifactCount);
+        if (work.workerDecisions?.length) this.onWorkerDecisions?.(work.workRef, work.conversationId, work.workerDecisions);
+      }
       for (const item of page.items) {
         const { cursor, ...event } = item;
         if (event.conversationId !== conversation.id || !event.id || !event.semanticKey || !this.work(event.workRef)) throw new Error('Organization feedback has no verified task binding');
@@ -356,8 +507,21 @@ export class OrganizationGateway {
     if (original.length && !old) return false;
     if (original.length && old?.reviewDelivery && !await old.reviewDelivery({ ...delivery, events: original })) return false;
     const obsolete = [];
+    const previous = new Map();
     for (const event of delivery.events) {
-      if (event.kind !== 'question' || !this.work(event.workRef)) continue;
+      if (!this.work(event.workRef)) continue;
+      if (repeatsFeedback(previous, event)) { obsolete.push(event.id); continue; }
+      if (event.kind === 'failure' || event.kind === 'result') {
+        if (event.kind === 'failure' && typeof this.ledger?.hasProjectedEvent === 'function') {
+          const projection = await this.get(event.workRef);
+          if (isTerminalWork(projection)
+            && this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) {
+            obsolete.push(event.id);
+          }
+        }
+        continue;
+      }
+      if (event.kind !== 'question') continue;
       const projection = await this.get(event.workRef);
       if (projection.status === 'unavailable' || projection.status === 'not_found') return false;
       if (projection.question?.id !== event.attentionId) obsolete.push(event.id);
@@ -365,12 +529,23 @@ export class OrganizationGateway {
     if (obsolete.length) { this.ledger.supersede(delivery.batchId, obsolete); return false; }
     return true;
   }
-  async close() {
-    this.closed = true;
-    this.removeResearchReader?.();
-    await this.syncing?.catch(() => {});
-    this.directLedger?.close();
-    this.feedbackLedger.close();
-    this.db.close();
+  close() {
+    this.closing = true;
+    this.closeSteps ??= [
+      () => this.removeResearchReader?.(),
+      // A failed poll leaves its durable cursor for the next launch.
+      () => this.syncing?.catch(() => {}),
+      () => this.directLedger?.close(),
+      () => this.feedbackLedger.close(),
+      () => this.db.close(),
+    ];
+    this.closePromise ??= Promise.resolve().then(async () => {
+      while (this.closeSteps.length) {
+        await this.closeSteps[0]();
+        this.closeSteps.shift();
+      }
+      this.closed = true;
+    }).catch(error => { this.closePromise = undefined; throw error; });
+    return this.closePromise;
   }
 }

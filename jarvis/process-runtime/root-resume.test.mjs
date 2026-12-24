@@ -229,6 +229,36 @@ test('legacy restart completion keeps its recovery promise if durable root confi
   assert.equal(JSON.parse(readFileSync(restartFile, 'utf8')).phase, 'complete');
 });
 
+test('a manual stop supersedes retrying a failed initial cleanup and keeps the unconfirmed root stopped', { timeout: 10000 }, async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let failed = true, resumes = 0;
+  const config = options();
+  config.managerOptions.lifecycleParticipants = { root: { bindLifecycle() {}, async resumeInstance() { resumes++; },
+    async suspendInstance() {
+      if (failed) throw new Error('Owner still draining');
+      entered.resolve(); await release.promise;
+    } } };
+  const control = new SystemControl({}, config);
+  t.after(async () => { failed = false; release.resolve(); await control.close(); });
+  const { revision } = await configure(control);
+  const action = name => control.action('root', name, revision, { view: 'topology' });
+  await assert.rejects(action('start'), error => error.status === 503);
+  assert.equal(readIntent(config).confirmed, false);
+  assert.equal(control.canRecoverInstance('root'), false, 'An unconfirmed run does not grant automatic startup');
+  assert.equal(control.manager.lifecycleState('root').canRetryRecovery, true);
+  failed = false;
+  const retry = assert.rejects(action('start'), error => error.status === 409);
+  await entered.promise;
+  const stop = action('stop');
+  await until(() => readIntent(config).desiredRunning === false);
+  assert.equal(control.manager.lifecycleState('root').canRetryRecovery, undefined);
+  release.resolve();
+  await retry;
+  assert.equal(runtime(await stop).phase, 'stopped');
+  assert.equal(readIntent(config).desiredRunning, false);
+  assert.equal(resumes, 0);
+});
+
 test('a stop during process recovery cannot be overwritten by a late lifecycle resume', { timeout: 10000 }, async t => {
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   let block = false;

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../store.mjs';
+import { extractAndApplyMatterUpdate, getMatterById, mutateMatter } from '../projects-matters.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
@@ -37,7 +38,7 @@ function harness(t, options = {}) {
         const agent = agents.get(input.sessionId), events = agent.session.snapshotEvents();
         const turn = events.filter(event => event.type === 'turn/start').length + 1;
         events.push({ seq: events.length, type: 'turn/start', data: { turn } },
-          { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
+          { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: input.requestId } } });
         const reply = responder ? await responder({ agent, tools: registrations.get(agent.id), signal, input }) : '已收到';
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text: reply }] } } },
           { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
@@ -536,12 +537,29 @@ test('notification projection has stable assistant identity and monotonic replay
 
 test('native input producer and RPC identity both bind human authorization', () => {
   let source = { kind: 'jarvis-gateway', rpcId: 'current-rpc' };
-  const agent = { session: { snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }, { type: 'user/message', data: { source } }] } };
+  const agent = { session: { snapshotEvents: () => [{ type: 'turn/start', data: { turn: 1 } }, { type: 'user/message', surfaceOp:'append', data: { source } }] } };
   assert.deepEqual(currentInputSource(agent, 'current-rpc'), { background: true, user: false });
   source = { kind: 'unknown-producer', rpcId: 'current-rpc' };
   assert.deepEqual(currentInputSource(agent, 'current-rpc'), { background: false, user: false });
   source = { kind: 'user', rpcId: 'current-rpc' };
   assert.deepEqual(currentInputSource(agent, 'current-rpc'), { background: false, user: true });
+});
+
+test('history replacement cannot establish human authority or hide a second producer in either direction', async t => {
+  const h = await notificationHarness(t);
+  const surfaceOp = { op:'replace',startSeq:1,endSeq:1 };
+  const replace = source => ({ type:'user/message', data:{source}, surfaceOp, sourceEventSeqs:[1] });
+  const user = { kind:'user',rpcId:'current-rpc' };
+  const start = { type:'turn/start',data:{turn:3} };
+  const inputs = (...events) => currentInputSource({session:{snapshotEvents:()=>[start,...events]}}, user.rpcId);
+  assert.deepEqual(inputs(replace(user)), { background:false,user:false });
+  assert.deepEqual(inputs({type:'user/message',data:{source:user}}), { background:false,user:false });
+  const original = { type:'user/message',surfaceOp:'append',data:{source:user} };
+  assert.deepEqual(inputs(original,replace({kind:'jarvis-gateway'})), { background:true,user:false });
+  const item = {deliveryId:'notification',events:[]};
+  const relay = { type:'user/message',surfaceOp:'append',data:queuedMessage(item) };
+  assert.equal(h.runtime.gateway.matchesDelivery([relay],item,true),true);
+  assert.equal(h.runtime.gateway.matchesDelivery([relay,replace({kind:'jarvis-credential-history'})],item,true),false);
 });
 
 test('Gateway late mount and unload refresh local tools; disabling them never restricts a global tool', async t => {
@@ -764,6 +782,11 @@ test('unloading Gateway stops its proved native expression without writing the u
 
 test('double-restart recovery retires only fully proved original and registered control inputs', async t => {
   const h = await notificationHarness(t); h.add();
+  const prepared = [], prompts = h.runtime.promptSettings, prepare = prompts.prepare.bind(prompts);
+  prompts.prepare = async (base, agent, options) => {
+    prepared.push({ base, deliveryId: options.delivery.deliveryId });
+    return prepare(base, agent, options);
+  };
   const binding = h.runtime.store.sessionBinding();
   let item = h.ledger.reserve(binding.conversationId, binding.generation, binding.dshSessionId);
   item = { ...item, state: 'admitted', recoveryId: item.deliveryId + ':resume:1', recoveryAttempt: 1 }; h.ledger.saveDelivery(item);
@@ -781,7 +804,43 @@ test('double-restart recovery retires only fully proved original and registered 
   await h.runtime.gateway.kick();
   assert.equal(cancelled, true); assert.equal(sends, 1); assert.equal(h.delivery().attempt, 1);
   assert.equal(h.delivery().state, 'projected'); assert.equal(h.delivery().attemptHistory[0].recoveryId, item.recoveryId);
+  assert.deepEqual(prepared.map(entry => entry.deliveryId), [item.deliveryId, h.delivery().deliveryId]);
+  assert.equal(prepared[0].base, prepared[1].base);
   assert.equal(h.runtime.store.turns().length, 1);
+});
+
+test('history protection precedes a fresh notification and an owned resume, deferring if the verified queue changes', async t => {
+  for (const mode of ['fresh', 'pending', 'race']) {
+    const h = await notificationHarness(t); h.add();
+    const binding = h.runtime.store.sessionBinding(), item = h.ledger.reserve(binding.conversationId, binding.generation, binding.dshSessionId);
+    const agent = h.runtime.agent, original = queuedMessage(item), sequence = [];
+    if (mode !== 'fresh') agent.inbox.nextTurn = [original];
+    h.runtime.credentials = { async protectHistory(session, authorize) {
+      assert.equal(session, agent.session);
+      sequence.push('protect'); authorize();
+      if (mode === 'race') agent.inbox.nextStep.push({id:'extra',source:{kind:'user',rpcId:'other'}});
+      authorize();
+      return 1;
+    } };
+    h.ctx.sessionPersistence.flush = async () => { sequence.push('flush'); };
+    let done = false;
+    h.runtime.gateway.delivery = {
+      inspect: async () => done ? completed('已通知') : mode === 'fresh' ? missing()
+        : { ...missing(), state: 'pending', pending: true, admitted: true, payloadHash: hash(notificationText(item)) },
+      resume: async (_agent, _value, options) => { options.authorize(); sequence.push('resume'); done = true; agent.inbox.nextTurn = []; },
+      send: async (_agent, _value, options) => { options.authorize(); sequence.push('send'); return completed('已通知'); },
+    };
+    await h.runtime.gateway.kick();
+    if (mode === 'race') {
+      assert.deepEqual(sequence, ['protect']);
+      assert.equal(h.delivery().recoveryId, undefined);
+      assert.equal(agent.inbox.nextStep[0].id, 'extra');
+      assert.equal(h.delivery().failureAttempts || 0, 0);
+    } else {
+      assert.deepEqual(sequence.slice(0,3), ['protect','flush',mode === 'fresh' ? 'send' : 'resume']);
+      assert.equal(h.delivery().state, 'projected');
+    }
+  }
 });
 
 test('resume rechecks its owned queue after the helper persistence await and defers foreign input', async t => {
@@ -842,6 +901,23 @@ test('feedback text is deterministic and bounded without truncating the durable 
   assert.throws(() => notificationText({ events: [...events, events[0]] }), /batch size/);
 });
 
+test('a project list with historical questions reads files without resolving legacy reply targets', async t => {
+  const h = await notificationHarness(t);
+  const turn = { id: 'prior-question', workRefs: [{ workRef: 'JW-legacy', questionId: 'q-old' }] };
+  h.runtime.store.addTurn(turn);
+  const queries = [];
+  const url = '/jarvis/api/system/unit-dev/artifacts/ticket-1/file.md';
+  h.runtime.gateway.service = () => ({
+    query: input => { queries.push(input); return { targetToken: 'unexpected' }; },
+    artifactsFor: ref => ref === 'JW-legacy' ? [{ url }] : [],
+  });
+  await h.runtime.projectsMatters();
+  const files = h.runtime.projectViewOptions().readTurnArtifacts().find(t => t.id === turn.id).artifacts;
+  assert.deepEqual(files, [{ url }]);
+  assert.deepEqual(queries, []);
+  assert.deepEqual(h.runtime.store.turn(turn.id), turn);
+});
+
 test('viewTurns attaches more than 20 verified artifacts only to the latest turn referencing that work', async t => {
   const h = await notificationHarness(t);
   const org = 'unit-dev', ticketId = 'ticket-1';
@@ -873,4 +949,28 @@ test('viewTurns attaches more than 20 verified artifacts only to the latest turn
   assert.equal(viewed[0].artifacts, undefined);
   assert.equal(viewed[1].artifacts, undefined);
   assert.equal(viewed[2].artifacts.length, 25);
+});
+
+test('a production acceptance quotes only the original Gateway result, even when the group invents a different record', async t => {
+  const h = await notificationHarness(t);
+  const store = h.runtime.store, binding = store.sessionBinding(), workRef = 'JW-fixture', id = 'release';
+  await mutateMatter(store, { revision: 0, action: 'create', id, title: '提前完成提醒', status: 'active', targetMilestone: '更新生产' });
+  extractAndApplyMatterUpdate(store, { kind: 'user', turn: { assistant: '已交办' }, conversationId: binding.conversationId,
+    contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts: [{ operation: 'new', workRef }] });
+  const path = { version: 'v2.03', role: '普通测试用户', entry: '日历明日提醒', action: '点击提前完成',
+    observed: '刷新后日历和积分流显示提前完成', evidence: 'test/trace.zip' };
+  const project = (text, reportRef) => {
+    h.add({ workRef, reportRef, text });
+    const delivery = h.ledger.reserve(binding.conversationId, binding.generation, binding.dshSessionId);
+    assert.equal(delivery.events[0].reportRef, reportRef);
+    const directive = { op: 'update', matterId: id, status: 'attention', actionType: 'accept',
+      acceptanceChecks: ['已部署并完成健康检查'], productionCheck: { ...path, evidence: 'fabricated.txt' } };
+    h.runtime.gateway.project(delivery, ['提交验收', '```jarvis-matter', JSON.stringify(directive), '```'].join('\n'));
+    return getMatterById(store, id).matter;
+  };
+  assert.equal(project('已合并，公网健康检查通过，静态资源一致', 'a'.repeat(32)).actionType, 'clarify');
+  const result = project('已发布\n生产实测 ' + JSON.stringify(path), 'b'.repeat(32));
+  assert.equal(result.actionType, 'accept');
+  assert.equal(result.status, 'attention');
+  assert.deepEqual(result.productionCheck, { ...path, workRef, reportRef: 'b'.repeat(32) });
 });

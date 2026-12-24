@@ -54,7 +54,7 @@ function dshFixture(t, { directoryData, workspace } = {}) {
         const agent = agents.get(input.sessionId);
         const events = agent.session.snapshotEvents();
         const turn = events.filter(e => e.type === 'turn/start').length + 1;
-        events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
+        events.push({ seq: events.length, type: 'turn/start', data: { turn } }, { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: input.requestId } } });
         const text = await responder({ agent, signal, turn, input });
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
@@ -187,6 +187,10 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
   assert.match(observed[0].promptText, /TTJF-研发管理部/);
   assert.match(observed[0].promptText, /初始孩子端背景描述/);
 
+  const originalTags = f.runtime.store.turn('dsh-ct-001').contextTags;
+  assert.equal(originalTags.length, 2);
+  assert.equal(originalTags[1].contextText, '初始孩子端背景描述');
+
   // Edit the custom tag BEFORE retrying the interrupted turn — retry MUST use the frozen snapshot!
   const beforeEdit = await f.runtime.contextTags();
   await f.runtime.saveContextTags({
@@ -201,6 +205,20 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
   await f.runtime.chat({ id: 'dsh-ct-001', retry: true }, () => {}, new AbortController().signal);
   assert.match(observed[1].promptText, /初始孩子端背景描述/);
   assert.doesNotMatch(observed[1].promptText, /修改后的正文/);
+
+  assert.deepEqual(f.runtime.store.turn('dsh-ct-001').contextTags, originalTags);
+  for (const { inputContent, promptText } of observed) {
+    assert.equal(inputContent[0].text, '孩子端打字问题怎么办');
+    for (const tag of originalTags) {
+      assert.ok(inputContent[1].text.includes(`[${tag.categoryName} · ${tag.name}]`));
+      assert.equal(promptText.split(tag.contextText).length - 1, 1);
+      assert.ok(!inputContent[1].text.includes(tag.contextText), 'Keep tag bodies out of persistent DSH messages');
+    }
+  }
+
+  await f.runtime.chat({ id: 'dsh-ct-002', text: '新话题' }, () => {}, new AbortController().signal);
+  assert.doesNotMatch(observed[2].promptText, /初始孩子端背景描述|修改后的正文/);
+  assert.deepEqual(f.runtime.store.turn('dsh-ct-001').contextTags, originalTags);
 
   // Reject RSI research authorization messages carrying contextTagIds
   const obsId = createHash('sha256').update('sample').digest('hex');

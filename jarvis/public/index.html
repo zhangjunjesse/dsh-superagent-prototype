@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>贾维斯</title>
   <link rel="stylesheet" href="/ui.css">
+  <link rel="stylesheet" href="/credentials.css">
   <link rel="stylesheet" href="/capabilities.css">
   <link rel="stylesheet" href="/composition.css">
   <link rel="stylesheet" href="/operation-logs.css">
@@ -27,7 +28,7 @@
         <button class="overview-trigger" id="context-toggle" type="button" aria-label="项目与事项" aria-expanded="false" aria-controls="context-sidebar"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="6" height="7" rx="2"/><rect x="4" y="14" width="7" height="6" rx="2"/><rect x="14" y="14" width="6" height="6" rx="2"/></svg><span>项目与事项</span></button>
         <a class="host-workspace-link" data-dsh-host-link hidden title="打开 DSH 原生工作区">DSH 宿主</a>
         <span class="toolbar-divider" aria-hidden="true"></span>
-        <details class="chat-menu" id="conversation-menu"><summary class="icon-button" aria-label="更多选项" title="更多选项"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div class="menu-surface"><button id="reset" type="button">清空对话</button></div></details>
+        <details class="chat-menu" id="conversation-menu"><summary class="icon-button" aria-label="更多选项" title="更多选项"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></summary><div class="menu-surface"><button id="credentials-open" type="button" aria-haspopup="dialog" hidden>凭据管理</button><button id="reset" type="button">清空对话</button></div></details>
       </div>
     </header>
     <main class="workspace">
@@ -228,6 +229,7 @@
 
 <script src="/identity.js"></script>
 <script src="/layout.js"></script>
+<script src="/credentials.js"></script>
 <script src="/projects-matters.js"></script>
 <script src="/model-catalog.js"></script>
 <script src="/model-picker.js"></script>

@@ -1,6 +1,7 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
-import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
+import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type ResultReview, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { safeEnd } from '../sources/delegation-context.ts'
 import { pullOf } from '../sources/github-pull.ts'
 import { batchLine, inputResource } from '../executor/dsh.ts'
 
@@ -48,12 +49,13 @@ export function inputLine(ticket: Ticket, input: TicketInput, worker = false) {
     : { preview: preview(input.text).slice(0, INPUT_TEXT), chars: input.text.length, ...read }
   return { kind: input.kind, at: input.at, ...names, ...ticket.undelivered.includes(input.id) ? { undelivered: true } : {} }
 }
-export function assignmentLine(ticket: Ticket, item: Ticket['assignments'][number]) {
+type ReviewView = (assignment: string, review: ResultReview) => { preferred: { read: string; chars: number; limit: number } } | undefined
+export function assignmentLine(ticket: Ticket, item: Ticket['assignments'][number], view?: ReviewView) {
   return { id: item.id, state: item.state, at: item.createdAt, ...(item.endedReason ? { ended_reason: reasonText({ code: item.endedReason }) } : {}),
-    ...(item.executionTarget ? { execution_target: item.executionTarget } : {}),
+    ...(item.executionTargets?.length ? { execution_targets: item.executionTargets } : item.executionTarget ? { execution_target: item.executionTarget } : {}),
     ...(item.continuation ? { continuation: { review_id: item.continuation.reviewId, read: `ticket/${ticket.id}/continuation/${item.id}` } } : {}),
     ...(item.resultReviews?.length ? { result_reviews: item.resultReviews.map(review => ({ id: review.id, at: review.at,
-      evidence_ref: review.evidenceRef, ...(review.decision ? { decision: review.decision.kind } : {}), read: `ticket/${ticket.id}/review/${review.id}` })) } : {}),
+      ...view?.(item.id, review), evidence_ref: review.evidenceRef, ...(review.decision ? { decision: review.decision.kind } : {}), read: `ticket/${ticket.id}/review/${review.id}` })) } : {}),
     ...(item.report ? { report: { state: item.report.state, at: item.report.at, preview: preview(item.report.summary).slice(0, 100),
       chars: item.report.summary.length, read: `ticket/${ticket.id}/report/${item.id}` } } : {}) }
 }
@@ -64,13 +66,13 @@ export function newestPage<T, L>(items: readonly T[], offset: number, size: numb
 }
 export interface TicketThread { thread: string; context?: true; bound?: true }
 /** Projects a ticket with its linked triggers, threads, and first pages of assignments and inputs, omitting decision IDs for workers. */
-export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false) {
+export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false, view?: ReviewView) {
   // Drop card preview because the latest report's preview is already shown on the first assignment entry.
   const { preview: _preview, ...card } = ticketCard(ticket)
   return { ...card, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
     ...worker ? {} : { decision_id: ticket.decisionId }, threads, directory: ticket.execution?.directory,
     scope: ticket.mandate.scope, requested_by: ticket.mandate.actor.id,
-    assignments: newestPage(ticket.assignments, 0, ASSIGNMENTS, item => assignmentLine(ticket, item), `ticket/${ticket.id}/assignments`),
+    assignments: newestPage(ticket.assignments, 0, ASSIGNMENTS, item => assignmentLine(ticket, item, view), `ticket/${ticket.id}/assignments`),
     inputs: newestPage(ticket.inputs, 0, INPUTS, input => inputLine(ticket, input, worker), `ticket/${ticket.id}/inputs`),
     assignment: `ticket/${ticket.id}/assignment`, result: `ticket/${ticket.id}/result`, transcript: `ticket/${ticket.id}/transcript` }
 }
@@ -94,7 +96,7 @@ export function decisionDetails(decision: Decision) {
 }
 /** Slices text by UTF-16 code units so concatenated pages reconstruct the exact string. */
 export function textPage(resource: string, text: string, offset: number, limit: number) {
-  const end = Math.min(text.length, offset + limit)
+  const end = resource.startsWith('delegation/') || resource.startsWith('delegation:') || /^ticket\/[^/]+\/review\//.test(resource) ? safeEnd(text, offset, limit) : Math.min(text.length, offset + limit)
   return { resource, offset, total_chars: text.length, next_offset: end < text.length ? end : null, text: text.slice(offset, end) }
 }
 export function relatedTickets(tickets: readonly Ticket[]) {

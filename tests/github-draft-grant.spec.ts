@@ -308,3 +308,15 @@ it('requires a matching original receipt for a draft, including after withdrawal
   await h.restart()
   expect(h.gateway.service.draftRequirement(work.ticketId)).toEqual(requirement)
 })
+
+it('requires an explicit whole-message reuse order and never treats a fresh creation request as reuse', async () => {
+  const { draftInstruction } = await import('../src/jarvis-gateway/draft-grant.ts')
+  const h = fixture(), selectedWorkRef = 'JW-0123456789ab'
+  const text = '请在 acme/widget 从 feature/login 到 main 核实并复用前序工单的草稿 PR。'
+  const parse = (message: string) => draftInstruction({ ...h.gateway.origin('check', message), selectedWorkRef }, message)
+  expect(parse(text)).toEqual({ kind: 'prior-draft', scope: { repository: 'acme/widget', head: 'feature/login', base: 'main' } })
+  expect(parse(exampleDraft).kind).toBe('grant')
+  for (const message of ['示例：' + text, text + '请另外开一张。', text + '不要沿用。', '“' + text + '”'])
+    expect(parse(message).kind).not.toBe('prior-draft')
+  expect(draftInstruction(h.gateway.origin('check', text), text).kind).not.toBe('prior-draft')
+})

@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { DELEGATION_TOOLS } from '../core/model.ts'
 
-/** Native tools with adapters in the shared DSH bridge. New tools are never enabled by default. */
+/** Native and owner-managed operations share the same delegation ceiling. New tools are off by default. */
 export const WORKER_TOOL_NAMES = DELEGATION_TOOLS
 export const WorkerToolSchema = z.enum(WORKER_TOOL_NAMES)
 export const WorkerSkillsSchema = z.array(z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(200)).max(40)
@@ -23,6 +23,7 @@ export function effectiveWorkerTools(configured: readonly string[]): { names: st
   if (shells.length) automatic(['job_output', 'job_list', 'job_kill'], shells, 'same-session-jobs')
   automatic(['skill'], [], 'load-without-authority')
   automatic(['todo_write'], [], 'internal-state')
-  if (selected.length) automatic(['subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent'], selected, 'same-ticket-intersection')
+  const inheritable = selected.filter(name => name !== 'run_model_verification')
+  if (inheritable.length) automatic(['subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent'], inheritable, 'same-ticket-intersection')
   return { names: tools.map(tool => tool.name), tools }
 }

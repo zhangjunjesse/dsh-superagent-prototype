@@ -5,9 +5,10 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSy
 import { isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
-import { GatewayLedger, commandId } from '../../lib/jarvis-gateway.js';
+import { GatewayLedger, GatewayPump, GatewayService, commandId } from '../../lib/jarvis-gateway.js';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { OrganizationGateway } from './organization-gateway.mjs';
+import { JarvisGateway } from './gateway.mjs';
 import { controlledNativeFactory, reviewDelegatedResult } from '../process-runtime/controlled-native-fixture.mjs';
 
 const origin = (id = 'daily-user-1', text = 'Read marker.txt only.', selection = {}) => ({ conversationId: 'daily-conversation',
@@ -52,6 +53,43 @@ function fixture(t) {
   return { bridge: create(), create, directory, ledger, legacy, manager, state, calls, legacyCalls, beforeCleanup };
 }
 
+test('matter badges query each durable owner once, validate the batch and never create targets or change the owner', async t => {
+  const f = fixture(t);
+  for (const [ref, owner] of [['JW-a', 'root'], ['JW-b', 'root'], ['JW-c', 'child']]) {
+    f.bridge.rememberWork(ref, owner, 'daily-conversation');
+  }
+  const calls = [];
+  f.manager.gateway = async (owner, input) => {
+    calls.push({ owner, ...input });
+    if (owner === 'child') throw new Error('unavailable');
+    return input.workRefs.map(workRef => ({ workRef, canSubmit: workRef === 'JW-a' }));
+  };
+  const read = () => f.bridge.workAvailability(['JW-a', 'JW-b', 'JW-c', 'JW-a', 'JW-legacy']);
+  const rows = await read();
+  assert.deepEqual(calls, [
+    { owner: 'root', operation: 'workAvailability', workRefs: ['JW-a', 'JW-b'] },
+    { owner: 'child', operation: 'workAvailability', workRefs: ['JW-c'] },
+  ]);
+  assert.equal(rows.size, 4);
+  assert.deepEqual(rows.get('JW-a'), { canSubmit: true });
+  assert.equal(rows.get('JW-b').canSubmit, false);
+  assert.equal(rows.get('JW-c').canSubmit, false);
+  assert.equal(rows.get('JW-legacy').status, 'completed');
+  let details = 0;
+  f.legacy.query = () => { details++; throw new Error('must not request a target'); };
+  f.legacy.workAvailability = refs => new Map(refs.map(ref => [ref, { canSubmit: true }]));
+  assert.deepEqual((await read()).get('JW-legacy'), { canSubmit: true });
+  f.legacy.workAvailability = () => { throw new Error('legacy unavailable'); };
+  assert.deepEqual((await read()).get('JW-legacy'), { canSubmit: false });
+  assert.equal(details, 0);
+  f.manager.gateway = async () => [{ workRef: 'JW-b', canSubmit: true }, { workRef: 'JW-a', canSubmit: true }];
+  assert.equal((await read()).get('JW-a').canSubmit, false);
+  f.manager.gateway = async () => [{ workRef: 'JW-a', canSubmit: 'yes' }, { workRef: 'JW-b', canSubmit: true }];
+  assert.equal((await read()).get('JW-b').canSubmit, false);
+  assert.equal(f.bridge.work('JW-c').owner, 'child');
+  assert.equal(f.bridge.db.prepare('SELECT count(*) n FROM targets').get().n, 0);
+});
+
 test('new tasks use the real organization destination and durable routing survives adapter restart', async t => {
   const f = fixture(t), turn = origin();
   const first = await f.bridge.submit(request(turn), turn);
@@ -65,6 +103,39 @@ test('new tasks use the real organization destination and durable routing surviv
   assert.equal((await reopened.submit({ operation: 'append', targetToken: projection.targetToken,
     request: { quote: followup.text, summary: 'More detail' } }, followup)).status, 'queued');
   assert.equal(f.calls.at(-1).owner, 'root'); assert.equal(f.legacyCalls.length, 0);
+});
+
+test('research files follow the last reference without exposing other matter files in mixed notifications', async t => {
+  const f = fixture(t);
+  const source = origin('research-1', 'Read marker.txt only.', { sessionId: 'daily', generation: 0 });
+  const first = await f.bridge.submit(request(source), source, 'review-item');
+  const other = origin('regular-1');
+  const second = await f.bridge.submit(request(other), other);
+  assert.equal(first.status, 'queued');
+  assert.equal(second.status, 'queued');
+  assert.notEqual(first.workRef, second.workRef);
+  const urls = ['/jarvis/api/system/root/artifacts/a/r.md', '/jarvis/api/system/root/artifacts/b/m.md'];
+  for (const [i, row] of [first, second].entries()) {
+    f.state.artifacts = [{ title: 'same', url: urls[i], downloadUrl: urls[i] + '?download=1' }];
+    await f.bridge.query({ operation: 'get', workRef: row.workRef });
+  }
+  await f.bridge.close();
+  const bridge = f.create();
+  const identity = { conversationId: source.conversationId, dshSessionId: source.sessionId, generation: 0 };
+  const user = { ...identity, id: source.userMessageId, gatewayReceipts: [first] };
+  const notice = { ...identity, id: 'notification:mixed', source: 'gateway', workRefs: [first, second], researchArtifactUrls: [urls[1]] };
+  const view = turns => JarvisGateway.prototype.viewTurns.call({ service: () => bridge }, turns, new Map());
+  assert.deepEqual(view([user])[0].researchArtifactUrls, [urls[0]]);
+  const [original, result] = view([user, notice]);
+  assert.equal(original.artifacts, undefined);
+  assert.equal(original.researchArtifactUrls, undefined);
+  assert.deepEqual(result.artifacts.map(file => file.url), urls);
+  assert.deepEqual(result.researchArtifactUrls, [urls[0]]);
+  for (const mismatch of [{ conversationId: 'foreign' }, { dshSessionId: 'other' }, { generation: 1 }, { workRefs: [second] }]) {
+    assert.equal(view([{ ...notice, ...mismatch }])[0].researchArtifactUrls, undefined);
+  }
+  bridge.db.prepare('UPDATE research_requests SET received_at=NULL WHERE work_ref=?').run(first.workRef);
+  assert.equal(view([notice])[0].researchArtifactUrls, undefined);
 });
 
 test('stopped or uncertain organization submission never falls back to the old GitHub task engine', async t => {
@@ -279,6 +350,7 @@ test('real child Gateway executes in the configured root engine and imports its 
   const manager = new ProcessManager({}, { rootDir: runtimeRoot, instances: [{ instanceId: 'root', organizationName: 'Configured organization', brainName: 'Daily brain',
     stateDir: join(runtimeRoot, 'root', 'state'), workspace, model: { provider: 'controlled', model: 'controlled' }, workerTools: ['read', 'write'], maxWorkers: 1 }] }, {
     nativeFactory: controlled.factory,
+    taskMaterials: () => ({ requirements: [], facts: [] }),
     bridgeFactory: () => ({
       async run() { assert.fail('Native daily chat must not be replaced by a second process conversation'); },
       cancel: async () => {}, close: async () => {},
@@ -325,7 +397,24 @@ test('real child Gateway executes in the configured root engine and imports its 
   assert.deepEqual(controlled.errors, []);
 });
 
-test('real parent and child processes return verified child deliverables without relying on a model link', { timeout: 20000 }, async t => {
+for (const distinctSummary of [true, false]) {
+  const name = distinctSummary
+    ? 'real parent and child processes return verified child deliverables without relying on a model link'
+    : 'a summary identical to the user request is not repeated in child handoff or review';
+  test(name, { timeout: 20000 }, async t => verifyChildDelivery(t, distinctSummary));
+}
+
+async function verifyChildDelivery(t, distinctSummary) {
+  const userText = 'Create the requested HTML page in the configured child organization.';
+  const note = '集团贾维斯交办说明，保留原目标及验收要求。仅为背景，不增加用户授权。';
+  const expectedSource = distinctSummary ? userText + '\n\n[' + note + ']\nRead marker' : userText;
+  const verifySource = source => {
+    assert.equal(source.origin.userMessageId, 'child-page-request');
+    assert.equal(source.gateway_summary, distinctSummary ? 'Read marker' : undefined);
+    assert.equal(source.gateway_summary_note, distinctSummary ? note : undefined);
+    assert.equal(source.user_authorization, undefined);
+    assert.equal(source.chars, expectedSource.length);
+  };
   const f = fixture(t), rootDir = join(f.directory, 'delegated-runtime'); mkdirSync(rootDir);
   const executions = [], paths = new Map();
   const controlled = controlledNativeFactory(async ({ config, policy, text, tool }) => {
@@ -344,6 +433,7 @@ test('real parent and child processes return verified child deliverables without
         return;
       }
       if (input.kind !== 'candidate') return;
+      if (config.instanceId === 'studio') verifySource(input.delegation.original_source);
       executions.push({ instanceId: config.instanceId, role: 'router', text });
       const result = await tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: input.trigger_id, title: 'Delegated page',
         worktree_name: 'delegated-page', acknowledgement: '收到，制作授权的本地页面。', ...(config.instanceId === 'root' ? { target_instance_id: 'studio' } : {}) }] });
@@ -354,7 +444,8 @@ test('real parent and child processes return verified child deliverables without
     executions.push({ instanceId: config.instanceId, role: 'worker', text, workspace: policy.cwd });
     assert.equal(config.instanceId, 'studio');
     const source = await tool('orchestrator_read', { resource: input.trigger.delegation.original_source.read, offset: 0 });
-    assert.equal(source.text, 'Create the requested HTML page in the configured child organization.');
+    verifySource(input.trigger.delegation.original_source);
+    assert.equal(source.text, expectedSource);
     assert.equal(input.trigger.delegation.parent_scope, 'Delegated page');
     paths.set(config.instanceId, policy.cwd);
     await assert.rejects(tool('orchestrator_report', { state: 'ready', summary: 'Forged output', artifacts: [
@@ -367,13 +458,15 @@ test('real parent and child processes return verified child deliverables without
     stateDir: join(rootDir, instanceId, 'state'), workspace: join(rootDir, instanceId, 'work'), model: { provider: 'controlled', model: 'controlled' },
     maxWorkers: 1, workerTools: ['read', 'write'], ...(instanceId === 'root' ? { children: ['studio'] } : { parents: ['root'] }) })) }, {
     nativeFactory: controlled.factory,
+    taskMaterials: () => ({ requirements: [], facts: [] }),
     bridgeFactory: (config, tool) => ({
       async run(input) {
         executions.push({ instanceId: config.instanceId, ...input });
         const call = (name, args) => tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId, name, args });
         assert.equal(input.sessionKey.startsWith('delegation:'), true);
         const material = await call('delegation_context_read', { section: 'source', offset: 0 });
-        assert.equal(material.text, 'Create the requested HTML page in the configured child organization.');
+        verifySource(JSON.parse(input.text).source);
+        assert.equal(material.text, expectedSource);
         await call('delegation_prepare', { summary: 'Create the authorized child page.' });
         return { status: 'complete', text: 'Handled' };
       }, cancel: async () => {}, close: async () => {},
@@ -384,8 +477,10 @@ test('real parent and child processes return verified child deliverables without
   let gateway = new OrganizationGateway({ dataFile, manager, legacy: () => undefined, binding: () => origin() });
   f.beforeCleanup.push(() => { if (!gateway.closed) return gateway.close(); });
   await manager.start('root'); await manager.start('studio');
-  const turn = origin('child-page-request', 'Create the requested HTML page in the configured child organization.');
-  const submission = await gateway.submit(request(turn), turn);
+  const turn = origin('child-page-request', userText);
+  const command = request(turn);
+  if (!distinctSummary) command.request.summary = userText;
+  const submission = await gateway.submit(command, turn);
   assert.equal(submission.status, 'queued');
   const deadline = Date.now() + 8000; let projection;
   do {
@@ -397,6 +492,12 @@ test('real parent and child processes return verified child deliverables without
   assert.equal(projection.status, 'completed', JSON.stringify(projection));
   const child = await manager.state('studio'), parent = await manager.state('root');
   assert.equal(parent.tickets.length, 1); assert.equal(child.tickets.length, 1);
+  assert.equal(projection.originalRequest, userText);
+  const source = parent.delegations.outgoing[0].request.taskContext.source;
+  assert.equal(source.text, userText);
+  assert.equal(source.origin.originalMessage, userText);
+  assert.equal(source.gatewaySummary, distinctSummary ? 'Read marker' : undefined);
+  assert.equal(source.userContext, undefined);
   assert.equal(executions.some(input => input.instanceId === 'root' && input.role === 'worker'), false);
   const artifact = projection.artifacts[0];
   assert.equal(artifact.instanceId, 'studio'); assert.equal(artifact.ticketId, child.tickets[0].id);
@@ -420,7 +521,7 @@ test('real parent and child processes return verified child deliverables without
   assert.equal((await manager.state('studio')).tickets.length, 1);
   assert.equal(executions.filter(input => input.instanceId === 'studio' && input.role === 'worker').length, 1);
   assert.deepEqual(controlled.errors, []);
-});
+}
 
 test('native messages over 20k retain their full trusted origin while submitting a bounded quote', { timeout: 10000 }, async t => {
   const f = fixture(t), rootDir = join(f.directory, 'long-origin'); mkdirSync(rootDir);
@@ -432,6 +533,7 @@ test('native messages over 20k retain their full trusted origin while submitting
   const manager = new ProcessManager({}, { rootDir, instances: [{ instanceId: 'root', organizationName: 'Long input', brainName: 'Brain',
     stateDir: join(rootDir, 'state'), workspace: join(rootDir, 'work'), model: { provider: 'controlled', model: 'controlled' }, workerTools: ['read'] }] }, {
     nativeFactory: controlled.factory,
+    taskMaterials: () => ({ requirements: [], facts: [] }),
     bridgeFactory: () => ({ async run() { assert.fail('Task routing must use the original native Session'); }, cancel: async () => {}, close: async () => {} }),
   });
   f.beforeCleanup.push(() => manager.close()); await manager.start('root');
@@ -466,4 +568,138 @@ test('multilevel tasks with more than 20 verified artifacts sync, query, and del
   const delivery = f.bridge.ledger.reserve(origin().conversationId, 1, 'native-session');
   assert.ok(delivery);
   assert.equal(await f.bridge.reviewDelivery(delivery), true);
+});
+
+function withTicketGateway(t) {
+  const f = fixture(t);
+  const identity = { deploymentId: 'root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(f.directory, 'root.sqlite'), identity);
+  f.beforeCleanup.push(() => ledger.close());
+  const tickets = new Map();
+  const backend = { available: () => true, ticket: id => tickets.get(id), related: () => [],
+    submit: async () => {}, receipt: () => ({ state: 'pending' }) };
+  const service = new GatewayService(ledger, backend, identity, Date.now, { resumeCompletedCommands: true });
+  const pump = new GatewayPump(ledger, backend);
+  f.manager.gateway = async (owner, op) => {
+    assert.equal(owner, 'root');
+    if (op.operation === 'query') return { ...service.query(op.input), artifacts: [] };
+    if (op.operation === 'events') return ledger.eventPage(op.conversationId, op.cursor, op.limit);
+    return service.submit(op.input, op.origin);
+  };
+  const start = async id => {
+    const result = await f.bridge.submit(request(), origin(id));
+    assert.equal(result.status, 'queued');
+    const command = ledger.command(result.commandId).command;
+    const ticket = { id: 't-' + id, decisionId: 'd-' + id, assignments: [], inputs: [], updatedAt: origin().at };
+    tickets.set(ticket.id, ticket);
+    ledger.settle(command.id, { commandId: command.id, triggerId: command.triggerId, payloadHash: command.hash,
+      outcome: 'applied', outcomeRevision: 1, ticketId: ticket.id, at: origin().at });
+    return { workRef: result.workRef, ticket };
+  };
+  return { ...f, ledger, pump, service, start };
+}
+
+test('merged and closed predecessors allow new work, but resumable completions and failed attempts remain addressable', async t => {
+  const { start, bridge, ledger } = withTicketGateway(t);
+  for (const status of ['merged', 'closed', 'stopped', 'completed', 'failed']) {
+    const { workRef, ticket } = await start(status);
+    if (status === 'failed') {
+      ticket.assignments.push({ id: 'failed-attempt', state: 'running', report: { state: status, summary: '构建失败', at: origin().at } });
+    } else {
+      ticket.ended = { by: status === 'stopped' ? 'human' : 'executor', outcome: status, at: origin().at };
+    }
+    const info = await bridge.get(workRef), resumable = ['completed', 'failed'].includes(status);
+    assert.equal(info.canSubmit, resumable, status);
+    assert.equal(Boolean(info.stoppedByUser), status === 'stopped', status);
+    const followup = await bridge.submit(request(), origin('continue-' + status, undefined, { selectedWorkRef: workRef }));
+    assert.equal(followup.status, resumable ? 'needs_clarification' : 'queued', status);
+    if (!resumable) assert.equal(ledger.command(followup.commandId).command.predecessorWorkRef, workRef);
+  }
+});
+
+test('distinct failed retries survive identical text in pending, reserved and projected feedback on both ledgers', async t => {
+  const { start, bridge, ledger, service, pump } = withTicketGateway(t);
+  const { ticket } = await start('retries');
+  const report = async (id, state) => {
+    ticket.updatedAt = '2026-11-16T10:0' + id + ':00.000Z';
+    ticket.assignments.push({ id: 'try-' + id, state: 'running',
+      report: { state, summary: state === 'failed' ? '构建失败' : '需要确认', at: ticket.updatedAt } });
+    await pump.tick();
+    await pump.tick();
+    await bridge.sync();
+  };
+  await report(1, 'failed');
+  await report(2, 'blocked');
+  await report(3, 'failed');
+  const conversation = origin().conversationId;
+  const sources = [service, bridge];
+  for (const source of sources) {
+    const batch = source.ledger.reserve(conversation, 1, 'session');
+    assert.deepEqual(batch.events.map(event => event.text), ['构建失败', '需要确认', '构建失败']);
+    assert.equal(new Set(batch.events.map(event => event.reportRef)).size, 3);
+    assert.equal(await source.reviewDelivery(batch), true);
+    source.ledger.saveDelivery({ ...batch, state: 'projected' });
+  }
+  await report(4, 'failed');
+  ticket.ended = { by: 'human', outcome: 'stopped', at: ticket.updatedAt };
+  for (const source of sources) {
+    const next = source.ledger.reserve(conversation, 1, 'session');
+    assert.equal(next.events.length, 1);
+    assert.equal(await source.reviewDelivery(next), true, 'an independent retry was never projected');
+  }
+  assert.equal(ledger.eventPage(conversation).items.length, 4);
+});
+
+test('cached predecessor links stop at eight hops across mixed owner snapshots, sync and restart', async t => {
+  const f = fixture(t);
+  const get = f.manager.gateway, snapshots = new Map();
+  f.manager.gateway = async (owner, op) => {
+    if (op.operation === 'query') return { ...snapshots.get(op.input.workRef), status: 'stopped', canSubmit: false };
+    if (op.operation === 'events') {
+      const page = await get(owner, op);
+      return { ...page, works: page.works.map(work => ({ ...work, ...snapshots.get(work.workRef) })) };
+    }
+    return get(owner, op);
+  };
+  const links = [];
+  let previous;
+  for (let i = 1; i <= 11; i++) {
+    const result = await f.bridge.submit(request(), origin('hop-' + i, undefined, { selectedWorkRef: previous }));
+    assert.equal(result.status, 'queued');
+    const { workRef } = result;
+    const ticketId = 't-' + i, url = '/jarvis/api/system/root/artifacts/' + ticketId + '/@version/a-' + i + '/' + 'b'.repeat(64) + '/file';
+    links.push({ title: ticketId, instanceId: 'root', ticketId, assignmentId: 'a-' + i,
+      version: { path: 'file', size: 1, sha256: 'b'.repeat(64) }, url, downloadUrl: url + '?download=1' });
+    const expected = links.slice(-9);
+    snapshots.set(workRef, { workRef, ...(i % 2 ? { artifacts: expected, inheritedArtifactCount: expected.length - 1 } : { artifacts: [links.at(-1)] }) });
+    const projection = await f.bridge.get(workRef);
+    assert.deepEqual(projection.artifacts.map(a => a.ticketId), expected.map(a => a.ticketId), 'hop ' + i);
+    f.state.events.push({ cursor: i, id: 'e-' + i, semanticKey: 'event-' + i, conversationId: origin().conversationId,
+      workRef, kind: 'result', text: 'result', at: origin().at, actionable: true });
+    previous = workRef;
+  }
+  await f.bridge.sync();
+  await f.bridge.close();
+  const reopened = f.create();
+  assert.deepEqual(reopened.artifactsFor(previous), links.slice(-9));
+});
+
+test('pre-upgrade cumulative artifact rows retain direct files without re-exporting the ninth ancestor', async t => {
+  const { bridge, create } = fixture(t);
+  const legacy = [], ref = i => 'JW-legacy-' + i;
+  for (let i = 1; i <= 11; i++) {
+    bridge.rememberWork(ref(i), 'root', origin().conversationId);
+    if (i > 1) bridge.db.prepare('INSERT INTO predecessors VALUES (?,?)').run(ref(i), ref(i - 1));
+    const url = '/jarvis/api/system/root/artifacts/t-' + i + '/file';
+    legacy.push({ title: 't-' + i, url, downloadUrl: url + '?download=1' });
+    bridge.db.prepare('INSERT INTO artifacts VALUES (?,?)').run(ref(i), JSON.stringify(legacy));
+  }
+  await bridge.close();
+  const reopened = create();
+  assert.deepEqual(reopened.artifactsFor(ref(11)), legacy.slice(-9));
+  reopened.rememberArtifacts(ref(10), 'root', legacy.slice(1, 10), 8);
+  assert.deepEqual(reopened.artifactsFor(ref(11)), legacy.slice(-9));
+  reopened.rememberWork('JW-foreign', 'root', 'other-conversation');
+  reopened.db.prepare('INSERT INTO predecessors VALUES (?,?)').run('JW-foreign', ref(10));
+  assert.deepEqual(reopened.artifactsFor('JW-foreign'), []);
 });

@@ -452,3 +452,102 @@ it.each(['prepared', 'empty', 'parent stopped', 'host disconnected', 'expired ac
     expect(new Set(h.requests.map(r => r.requestId)).size).toBe(calls)
     if (mode === 'mismatched receipt' || mode === 'parent stopped' || mode === 'parent removed') expect(reads).toBe(1)
   })
+
+function handoff(id: string): DelegationEnvelope {
+  const suffix = fingerprint(id).slice(0, 16)
+  return { ...envelope, request: { ...envelope.request, delegationId: id, commandId: 'submit-' + suffix,
+    parentAssignmentId: 'assignment-' + suffix, text: 'Prepare the next step ' + suffix,
+    taskContext: { scope: 'Inspect the bounded file.', strength: 'explicit', assignment: 'Instruction for ' + suffix,
+      source: { triggerId: 'request-a', kind: 'jarvis', actor: { source: 'jarvis', id: 'owner' }, human: true,
+        at: new Date(0).toISOString(), text: 'Read the heading of the selected file.' } } } }
+}
+async function stopAfterAdmission(owner: ProcessRuntime, task: DelegationEnvelope, retry = false) {
+  await owner.delegation(task)
+  await wait(async () => expect((await owner.delegation(task)).ticketId).toBeTruthy())
+  const result = await owner.lifecycleDelegation({ ...task, request: { ...task.request, commandId: 'stop-' + task.request.commandId,
+    operation: 'stop', text: retry ? 'Stop this producer for an explicit retry.' : 'The parent confirmed this result and will start the next step.' } })
+  expect(result).toMatchObject({ status: 'stopped' })
+  return result.ticketId
+}
+async function saveNormally(request: ProcessRun, owner: ProcessRuntime): Promise<ProcessRunResult> {
+  await save(owner, request)
+  return { status: 'complete', text: 'Prepared.' }
+}
+
+it('keeps one authorized preparation Session across serial handoffs and restart, with separate commands, reads, requests and child tickets', async () => {
+  const tasks = ['first', 'second', 'third'].map(handoff), reads: string[] = []
+  const h = fixture(async (request, owner) => {
+    const page = await owner.tool({ ...request, name: 'delegation_context_read', args: { section: 'assignment' } })
+    reads.push(JSON.stringify(page))
+    if (request.requestId.startsWith('prepare-next:')) await expect(save(owner, h.requests[0]!)).rejects.toThrow()
+    return saveNormally(request, owner)
+  })
+  const firstId = await stopAfterAdmission(h.owner, tasks[0]!)
+  await h.owner.close()
+  const restored = h.open()
+  const secondId = await stopAfterAdmission(restored, tasks[1]!)
+  expect((await restored.delegation(tasks[1]!)).ticketId).toBe(secondId)
+  const thirdId = await stopAfterAdmission(restored, tasks[2]!)
+  expect(new Set([firstId, secondId, thirdId]).size).toBe(3)
+  expect(h.requests.map(r => r.sessionKey)).toEqual(Array(3).fill('delegation:first'))
+  expect(h.requests.map(r => r.requestId)).toEqual(['prepare:first', ...['second', 'third'].map(id =>
+    'prepare-next:' + fingerprint('delegation:first') + ':' + id)])
+  for (const [i, task] of tasks.entries()) expect(reads[i]).toContain(task.request.taskContext!.assignment)
+}, 30_000)
+
+it.each(['ticket', 'parent', 'decision', 'scope', 'strength', 'same assignment', 'source', 'tools', 'input', 'ancestor', 'long id', 'changed binding', 'partial grant', 'explicit retry', 'deadline'] as const)(
+  'isolates preparation when continuity cannot be proven (%s)', async change => {
+    const before = handoff('before'), after = handoff(change === 'long id' ? 'x'.repeat(160) : 'after')
+    const request = after.request, context = request.taskContext!
+    if (change === 'ticket') request.parentTicketId = 'unrelated-ticket'
+    if (change === 'parent') { after.sourceInstanceId = 'other'; request.path = ['other'] }
+    if (change === 'decision') request.parentDecisionId = 'changed-decision'
+    if (change === 'scope') context.scope = 'New scope'
+    if (change === 'strength') context.strength = 'inferred'
+    if (change === 'same assignment') request.parentAssignmentId = before.request.parentAssignmentId
+    if (change === 'source') context.source.actor.id = 'different-owner'
+    if (change === 'tools') request.tools = ['read']
+    if (change === 'input') context.sourceInputs = [{ instanceId: 'parent', ticketId: request.parentTicketId,
+      decisionId: request.parentDecisionId, inputId: 'added', commandId: 'append', operation: 'append',
+      source: { ...context.source, triggerId: 'new-trigger', text: 'New instructions', human: true } }]
+    if (change === 'ancestor') for (const { request: r } of [before, after]) {
+      r.path = ['root', 'parent']
+      r.lineage = [{ delegationId: 'ancestor', parentInstanceId: 'root', parentTicketId: 'root-ticket', parentAssignmentId: 'root-assignment',
+        parentDecisionId: 'root-decision', childInstanceId: 'parent', childTicketId: r.parentTicketId, childAssignmentId: r.parentAssignmentId,
+        childDecisionId: r.parentDecisionId, tools: r.tools, strength: 'explicit', scope: 'Read one file', assignment: 'Required by ' + r.delegationId }]
+    }
+    const h = fixture(async (input, owner) => {
+      if (change === 'deadline' && input.requestId === 'prepare:before') { await save(owner, input); return deadline(input, 'prepared') }
+      return saveNormally(input, owner)
+    })
+    await stopAfterAdmission(h.owner, before, change === 'explicit retry')
+    if (change === 'changed binding' || change === 'partial grant') database(h.directory, db => {
+      if (change === 'changed binding') db.prepare("UPDATE kv SET value=json_set(value,'$.preparation.bindingHash','bad') WHERE key='process-delegation:in:before'").run()
+      else db.prepare("INSERT OR REPLACE INTO kv(key,value) VALUES('process-delegation:granted-tools:before',?)").run(JSON.stringify(['read']))
+    }, false)
+    let owner = h.owner
+    if (change === 'parent') { await owner.close(); owner = h.open({}, ['parent', 'other']) }
+    await stopAfterAdmission(owner, after)
+    expect(h.requests.map(r => r.sessionKey)).toEqual(['delegation:before', 'delegation:' + request.delegationId])
+    expect(h.requests[1]!.requestId.length).toBeLessThanOrEqual(200)
+  }, 20_000)
+
+it('never joins a busy Session or the failed preparation with the next handoff', async () => {
+  const release = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>()
+  const h = fixture(async (request, owner) => {
+    if (request.requestId.endsWith(':busy')) { entered.resolve(); await release.promise }
+    if (request.requestId.endsWith(':failed')) return { status: 'failed', text: '', error: 'Unknown native result' }
+    return saveNormally(request, owner)
+  })
+  await stopAfterAdmission(h.owner, handoff('one'))
+  await h.owner.delegation(handoff('busy'))
+  try {
+    await entered.promise
+    await stopAfterAdmission(h.owner, handoff('parallel'))
+  } finally { release.resolve() }
+  await stopAfterAdmission(h.owner, handoff('busy'))
+  await h.owner.delegation(handoff('failed'))
+  await wait(async () => expect((await h.owner.delegation(handoff('failed'))).status).toBe('failed'))
+  await stopAfterAdmission(h.owner, handoff('last'))
+  expect(h.requests.map(r => r.sessionKey)).toEqual(['delegation:one', 'delegation:one', 'delegation:parallel', 'delegation:parallel', 'delegation:last'])
+}, 40_000)

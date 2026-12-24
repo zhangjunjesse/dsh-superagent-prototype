@@ -1,14 +1,27 @@
+import { createHash } from 'node:crypto';
+
 const originalPrefix = 'delegation:';
 const retryPrefix = 'delegation-retry:';
 
 export const preparationSession = key => key.startsWith(originalPrefix) || key.startsWith(retryPrefix);
 export const confirmsPreparation = value => value?.prepared === true && Object.keys(value).length === 1;
 
+// The original key identifies the Session only. Every subsequent preparation
+// names its own delegation and must match the digest of this exact Session.
+export function continuedDelegationId(sessionKey, requestId) {
+  if (typeof sessionKey !== 'string' || !sessionKey.startsWith(originalPrefix) || sessionKey.length === originalPrefix.length ||
+      sessionKey.length > 200 || sessionKey.includes('\0') || typeof requestId !== 'string' || !requestId.startsWith('prepare-next:') ||
+      requestId.length > 200 || requestId.includes('\0')) return;
+  const prefix = 'prepare-next:' + createHash('sha256').update(JSON.stringify(sessionKey)).digest('hex') + ':';
+  const id = requestId.startsWith(prefix) && requestId.slice(prefix.length);
+  if (id && id !== sessionKey.slice(originalPrefix.length)) return id;
+}
+
 export function preparationRequest({ role, sessionKey, requestId }) {
   if (role !== 'jarvis') return false;
   if (sessionKey.startsWith(originalPrefix)) {
     const id = sessionKey.slice(originalPrefix.length);
-    return id.length > 0 && requestId === 'prepare:' + id;
+    return id.length > 0 && (requestId === 'prepare:' + id || !!continuedDelegationId(sessionKey, requestId));
   }
   const attempt = sessionKey.slice(retryPrefix.length);
   return sessionKey.startsWith(retryPrefix) && /^[a-f0-9]{64}$/.test(attempt) && requestId === 'prepare-retry:' + attempt;
@@ -24,15 +37,14 @@ export function validSavedDeadline(receipt, row, binding) {
 }
 
 function ownedTurn(bridge, active) {
-  const { agent, binding, row } = active;
+  const { agent, binding } = active;
   if (agent.id !== binding.sessionId || agent.session.id !== binding.sessionId) return;
   const events = agent.session.snapshotEvents();
   const start = events.findLastIndex(event => event.type === 'turn/start');
   const turn = events[start]?.data.turn;
   if (!Number.isSafeInteger(turn) || turn < 0 || turn !== active.admittedTurn) return;
-  const body = events.slice(start + 1), inputs = body.filter(event => event.type === 'user/message');
-  if (inputs.filter(event => event.data.id === row.messageId).length !== 1 || !bridge.ownedInputs(active, inputs)) return;
-  return { turn, body };
+  if (!bridge.ownedTurnInputs(active, events, start)) return;
+  return { turn, body: events.slice(start + 1) };
 }
 
 function argumentSummary(call) {
@@ -100,4 +112,59 @@ export function preparationDeadline(bridge, active) {
       message.content.length !== 1 || message.content[0].type !== 'text') return;
   try { if (!confirmsPreparation(JSON.parse(message.content[0].text))) return; } catch { return; }
   return { kind: 'prepared', ...identity, callId: saved.callId, summary: saved.summary };
+}
+
+function idleExcept(bridge, active, execution) {
+  const { agent, binding } = active;
+  if (active.externalStop || active.expired || active.cancelled || active.controller.signal.aborted ||
+      bridge.closed || bridge.capabilityHold?.frozen || agent.inbox.nextTurn.length || agent.inbox.nextStep.length ||
+      [...bridge.invocations].some(([other, item]) => other !== execution && item.active.binding.sessionId === binding.sessionId)) return false;
+  bridge.rememberJobs(bridge.ctx);
+  for (const jobs of bridge.jobRegistries) {
+    if (jobs.list(binding.sessionId).some(job => job.owner === binding.sessionId && ['running', 'stopping'].includes(job.status))) return false;
+  }
+  return true;
+}
+
+/** Tool dispatch events alone omit later calls in the same step. Inspect the complete committed assistant message. */
+export function concludePreparation(bridge, active, execution) {
+  const { preparation, agent } = active;
+  if (typeof execution.concludeTurn !== 'function' || execution.signal.aborted || agent.status !== 'running' ||
+      preparation.attempts !== 1 || preparation.successes !== 1 || !idleExcept(bridge, active, execution)) return;
+  const own = ownedTurn(bridge, active);
+  if (!own || own.body.some(event => event.type === 'turn/end')) return;
+  const calls = own.body.filter(event => event.type === 'tool/call');
+  const call = calls.at(-1), message = own.body.findLast(event => event.type === 'assistant/message');
+  if (!message || message.data.interrupted || !call || message.seq >= call.seq || call.data.callId !== execution.callId ||
+      message.data.turn !== own.turn || message.data.step !== call.data.step || call.data.turn !== own.turn) return;
+  const batch = message.data.message.content.filter(block => block.type === 'tool-call');
+  if (batch.length !== 1 || batch[0].name !== 'delegation_prepare' || batch[0].id !== call.data.callId ||
+      batch[0].arguments !== call.data.arguments || preparation.lastSaved.callId !== call.data.callId) return;
+  // Legacy preparations with no material read keep their ordinary final step. This is a scheduling
+  // optimization only. Reading a page is never accepted as proof of complete model request coverage.
+  if (calls.length < 2 || !calls.slice(0, -1).every(read => {
+    const result = linkedResult(own.body, read);
+    return read.data.name === 'delegation_context_read' && result && result.seq < message.seq &&
+      result.data.message.isError === false && !result.data.error;
+  })) return;
+  execution.concludeTurn();
+  preparation.concluded = true;
+}
+
+/** A normal return after requesting conclusion must still contain the acknowledged, durable tool result. */
+export function concludedPreparationValid(bridge, active) {
+  const { agent, preparation } = active;
+  if (agent.status !== 'idle' || !idleExcept(bridge, active)) return false;
+  const own = ownedTurn(bridge, active);
+  if (!own) return false;
+  const end = own.body.filter(event => event.type === 'turn/end');
+  const calls = own.body.filter(event => event.type === 'tool/call' && event.data.name === 'delegation_prepare');
+  if (end.length !== 1 || end[0].data.turn !== own.turn || end[0].data.reason?.kind !== 'completed' ||
+      calls.length !== 1 || calls[0].data.callId !== preparation.lastSaved.callId ||
+      argumentSummary(calls[0])?.trim() !== preparation.lastSaved.summary) return false;
+  const result = linkedResult(own.body, calls[0]), message = result?.data.message;
+  if (!result || result.seq >= end[0].seq || own.body.some(event => event.seq > calls[0].seq &&
+      ['user/message', 'assistant/message', 'tool/call'].includes(event.type)) || message.isError !== false || result.data.error ||
+      message.content.length !== 1 || message.content[0].type !== 'text') return false;
+  try { return confirmsPreparation(JSON.parse(message.content[0].text)); } catch { return false; }
 }

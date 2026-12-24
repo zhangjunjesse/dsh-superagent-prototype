@@ -339,13 +339,13 @@
     return found ? found.name : orgId;
   }
 
-  async function runMutation(endpoint, payload, successToast) {
+  async function runMutation(endpoint, payload, successToast, original) {
     const pm = pmBridge();
     if (!pm?.sendMutation || isBusy()) return { ok: false };
     uiState.submitting = true;
     renderMain();
     try {
-      const res = await pm.sendMutation(endpoint, payload);
+      const res = await pm.sendMutation(endpoint, payload, original);
       if (res.ok && successToast) showToast(successToast);
       return res;
     } finally {
@@ -363,6 +363,7 @@
       showToast('请先归入支持 SuperJarvis 执行的项目后再下发');
       return;
     }
+    if (!pm.checkCurrentCard(project, true) || !items.every(item => pm.checkCurrentCard(item))) return;
     if (list.length > MAX_BATCH_DISPATCH) {
       showToast(`单次下发上限为 ${MAX_BATCH_DISPATCH} 项，本次仅下发前 ${MAX_BATCH_DISPATCH} 项`);
     }
@@ -444,7 +445,7 @@
           action: 'update',
           id: prev.id,
           status: prev.status,
-        });
+        }, current);
         if (!r?.ok && r?.conflict) {
           const refreshed = getMatter(prev.id);
           const refreshedCount = Array.isArray(refreshed?.workRefs) ? refreshed.workRefs.length : 0;
@@ -453,7 +454,7 @@
               action: 'update',
               id: prev.id,
               status: prev.status,
-            });
+            }, refreshed);
           }
         }
         if (r?.ok) restoredAny = true;
@@ -675,7 +676,7 @@
       btn.disabled = isBusy();
       btn.addEventListener('click', async ev => {
         ev.stopPropagation();
-        await runMutation('/api/projects-matters/matters', { action: 'resume', id: item.id }, '已恢复推进');
+        await runMutation('/api/projects-matters/matters', { action: 'resume', id: item.id }, '已恢复推进', item);
       });
       meta.append(btn, el('span', 'ph-chevron-hint', '›'));
     } else {
@@ -685,7 +686,7 @@
       if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
       doneBtn.addEventListener('click', async ev => {
         ev.stopPropagation();
-        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`, item);
       });
       meta.append(doneBtn, el('span', 'ph-chevron-hint', '›'));
     }
@@ -731,7 +732,7 @@
       cb.addEventListener('click', ev => ev.stopPropagation());
       cb.addEventListener('change', async () => {
         cb.checked = false;
-        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`, item);
       });
     }
 
@@ -762,7 +763,7 @@
         btn.disabled = isBusy();
         btn.addEventListener('click', async ev => {
           ev.stopPropagation();
-          await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'plan' }, '已转为计划');
+          await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'plan' }, '已转为计划', item);
         });
         acts.append(btn);
       }
@@ -782,7 +783,7 @@
       btn.addEventListener('click', async ev => {
         ev.stopPropagation();
         const warnPrefix = unmet.length > 0 ? `前置「${unmet[0].title}」未完，已移入推进中：` : '已开始推进：';
-        await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'active' }, `${warnPrefix}${item.title}`);
+        await runMutation('/api/projects-matters/matters', { action: 'update', id: item.id, status: 'active' }, `${warnPrefix}${item.title}`, item);
       });
       acts.append(btn);
     }
@@ -939,7 +940,7 @@
       ev.preventDefault();
       const logText = inp.value.trim();
       if (!logText) return;
-      const res = await runMutation('/api/projects-matters/projects', { action: 'add_log', id: project.id, logText }, '已记录项目进展');
+      const res = await runMutation('/api/projects-matters/projects', { action: 'add_log', id: project.id, logText }, '已记录项目进展', project);
       if (res.ok) {
         uiState.projLogDraft = '';
         renderMain();
@@ -960,6 +961,319 @@
     }
     frag.append(list);
     return frag;
+  }
+
+  // Only the original dedicated verification system has project-level grants.
+  const hasProjectVerification = projectId => {
+    const state = client()?.state;
+    return state?.globalCredentials !== true || state.verificationProjects?.includes(projectId) === true;
+  };
+  function modelTestButton(projectId, label = '测试环境') {
+    const button = el('button', 'ph-btn ph-btn-sm', label);
+    button.type = 'button';
+    button.setAttribute('data-model-test', projectId);
+    button.addEventListener('click', () => openModelTest(projectId));
+    return button;
+  }
+
+  // Only project-scoped references and limits belong to this editor. Credentials
+  // are entered in the native window, never in project drafts or web requests.
+  function openModelTest(projectId) {
+    const project = getProject(projectId);
+    if (!hasProjectVerification(projectId) || !project || project.mode === 'external' || document.getElementById('ph-model-test')) return;
+    const path = '/api/projects-matters/projects/' + encodeURIComponent(projectId) + '/model-test';
+    const safe = text => typeof text === 'string' && text.trim() && text.length <= 240
+      && !/[\u0000-\u001f<>]|(?:^|[^a-z0-9])sk-|bearer\s|api[_-]?key\s*[:=]|gh[pousr]_|github_pat_/i.test(text);
+    const validId = id => safe(id) && /^[a-z0-9_:.+-]+$/i.test(id);
+    const amount = n => Number.isFinite(n) && n >= 0;
+    const money = n => n > 0 && n < 1 ? '不足 ¥0.01' : '¥' + (n / 100).toFixed(2);
+    const dialog = el('dialog', 'ph-modal ph-model-test');
+    dialog.id = 'ph-model-test';
+    dialog.setAttribute('aria-labelledby', 'ph-model-title');
+    const header = el('div', 'ph-modal-head');
+    const heading = el('div');
+    const title = el('h3', 'ph-modal-title', '真实模型验证');
+    title.id = 'ph-model-title';
+    heading.append(title, el('div', 'ph-section-sub', (safe(project.name) ? project.name : '当前项目') + ' · 测试环境'));
+    const body = el('div', 'ph-modal-body');
+    const notice = el('div', 'ph-model-notice');
+    notice.setAttribute('role', 'status');
+    const footer = el('div', 'ph-modal-foot');
+    const form = el('form', 'ph-model-form');
+    form.autocomplete = 'off';
+    form.append(body, notice, footer);
+    let busy = false, dirty = false, blocked = false, request, view, readBinding;
+    function button(label, action, style = '', click) {
+      const btn = el('button', 'ph-btn ' + style, label);
+      btn.type = 'button';
+      btn.dataset.modelAction = action;
+      btn.addEventListener('click', click);
+      return btn;
+    }
+    function close(force = false) {
+      if (!force && busy && view) {
+        if (!window.confirm('操作正在进行。关闭窗口无法撤回请求，请稍后刷新核对。确定关闭？')) return;
+      } else if (!force && dirty && !window.confirm('放弃尚未保存的测试环境设置？')) return;
+      request?.abort();
+      window.removeEventListener('hashchange', leave);
+      dialog.close?.();
+      dialog.remove();
+    }
+    const leave = () => close(true);
+    const closeButton = button('关闭', 'close', 'ph-btn-sm ph-btn-ghost', () => close());
+    const reload = button('刷新', 'reload', 'ph-btn-sm', () => {
+      if (!dirty || window.confirm('刷新会丢弃尚未保存的测试环境设置，继续吗？')) load();
+    });
+    // Revocation stays reachable while the credential window or a save owns the form.
+    const disable = button('停用', 'disable', 'ph-btn-sm ph-btn-danger-ghost', () => {
+      if (window.confirm('停用后将阻止新的真实请求，已发出的费用仍需结算。确定停用？')) load({ action: 'disable' });
+    });
+    header.append(heading, reload, closeButton);
+    dialog.append(header, form);
+    dialog.addEventListener('cancel', event => { event.preventDefault(); close(); });
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+    window.addEventListener('hashchange', leave);
+    document.body.append(dialog);
+    if (dialog.showModal) dialog.showModal();
+    else dialog.setAttribute('open', '');
+    form.addEventListener('input', () => { dirty = true; });
+    form.addEventListener('change', () => { dirty = true; });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (busy || blocked || !view?.available || !readBinding) return;
+      const binding = readBinding();
+      if (binding) load({ action: 'bind', binding });
+    });
+    function feedback(text, error = false) {
+      notice.textContent = text;
+      notice.classList.toggle('is-error', error);
+      notice.hidden = !text;
+    }
+    function validView(data) {
+      if (Array.isArray(data?.departments)) {
+        data.departments = data.departments.map(item => validId(item?.id) && !safe(item.name)
+          ? { id: item.id, name: '部门 ' + item.id } : item);
+      }
+      const list = items => Array.isArray(items) && items.every(item => validId(item?.id) && safe(item.name))
+        && new Set(items.map(item => item.id)).size === items.length;
+      const b = data?.binding;
+      return data?.projectId === projectId && Number.isSafeInteger(data.revision) && data.revision >= 0
+        && typeof data.available === 'boolean' && list(data.departments) && list(data.connections)
+        && Array.isArray(data.models) && data.models.every(validId) && new Set(data.models).size === data.models.length
+        && (b === null || b && validId(b.connectionId) && typeof b.enabled === 'boolean' && validId(b.model)
+          && Number.isSafeInteger(b.budgetFen) && Number.isSafeInteger(b.maxRequests) && Array.isArray(b.grants)
+          && b.grants.every(g => validId(g.instanceId) && ['acceptance', 'development'].includes(g.purpose))
+          && new Set(b.grants.map(g => g.instanceId)).size === b.grants.length)
+        && amount(data.usage?.spentFen) && amount(data.usage.heldFen) && amount(data.usage.requests)
+        && Number.isSafeInteger(data.pending) && data.pending >= 0 && Array.isArray(data.history);
+    }
+    async function load(change) {
+      const stopping = change?.action === 'disable';
+      if (!dialog.isConnected || (stopping ? !view?.binding?.enabled || disable.disabled : busy || (change && (blocked || !view)))) return;
+      const current = getProject(projectId);
+      if (!current || current.mode === 'external' || current.name !== project.name) {
+        feedback('项目已变更，请关闭并重新打开测试环境。', true);
+        return;
+      }
+      const native = ['create', 'rotate'].includes(change?.action);
+      // A cancelled transport can still finish on the server. Only the latest
+      // request may update the editor, including its error and busy state.
+      const pending = new AbortController();
+      const previous = request;
+      request = pending;
+      previous?.abort();
+      const timeout = setTimeout(() => pending.abort(), native ? 180000 : 30000);
+      busy = true;
+      disable.disabled = stopping;
+      reload.disabled = true;
+      form.inert = true;
+      form.setAttribute('aria-busy', 'true');
+      feedback(stopping ? '正在停用真实模型验证…' : native ? '请切换到凭据服务账户，在本机凭据窗口中完成操作。' : change ? '正在保存…' : '正在读取测试环境…');
+      try {
+        const result = await client().api(path, change ? 'PUT' : 'GET', change && { revision: view.revision, ...change }, pending.signal);
+        if (!dialog.isConnected || pending !== request) return;
+        pending.signal.throwIfAborted();
+        if (!validView(result) || stopping && (result.binding?.enabled !== false || result.revision <= view.revision)) throw new Error();
+        view = result;
+        blocked = false;
+        dirty = false;
+        render();
+        const messages = {
+          create: '连接已添加。请选择可使用的部门并设置额度。',
+          rotate: '已更换密钥。', remove: result.available ? '已移除连接。' : '已解除连接，凭据服务恢复后清理密钥。', disable: '已停用真实模型验证。',
+          bind: '已保存测试授权。实际调用和业务验证结果请查看原事项。',
+        };
+        feedback(messages[change?.action] || '');
+        if (change) void pmBridge()?.refresh?.({ force: true });
+      } catch (error) {
+        if (!dialog.isConnected || pending !== request) return;
+        // Unknown outcomes, stale versions and access failures never get replayed automatically.
+        blocked = true;
+        for (const control of form.querySelectorAll('button,input,select')) control.disabled = true;
+        const text = error.status === 409 ? '设置已在别处更新，请刷新后核对。'
+          : [401, 403].includes(error.status) ? '没有管理此项目测试环境的权限。'
+          : error.status === 400 ? '设置未被接受，请刷新后核对连接、部门和额度。'
+          : change ? '操作结果未确认，请刷新核对后再继续。' : '无法读取测试环境，请刷新重试。';
+        feedback(stopping ? '尚未确认停用。' + text : text, true);
+      } finally {
+        clearTimeout(timeout);
+        if (pending === request) {
+          request = undefined;
+          busy = false;
+          form.inert = false;
+          form.setAttribute('aria-busy', 'false');
+          reload.disabled = false;
+          disable.disabled = false;
+        }
+      }
+    }
+    function render() {
+      const { binding, available, usage, pending, connections, departments, models } = view;
+      body.replaceChildren();
+      footer.replaceChildren();
+      readBinding = null;
+      const running = binding?.enabled;
+      const strip = el('div', 'ph-model-strip');
+      const summary = el('div', 'ph-model-row');
+      const state = !available ? '服务不可用' : !binding ? '未绑定' : running ? view.ready === false ? '已授权，环境未就绪' : '已启用' : '已停用';
+      summary.append(el('strong', '', binding ? 'DeepSeek · ' + binding.model : 'DeepSeek'),
+        el('span', 'ph-pill ' + (available && running && view.ready !== false ? 'ph-pill-green' : 'ph-pill-amber'), state));
+      strip.append(summary);
+      if (safe(view.reason)) strip.append(el('div', 'ph-model-warning', view.reason));
+      else if (!available) strip.append(el('div', 'ph-model-warning', '请先检查本机凭据服务和测试环境，再刷新。'));
+      if (pending) strip.append(el('div', 'ph-model-warning', '有 ' + pending + ' 项验证等待处理。'));
+      if (binding || usage.requests) {
+        const stats = el('div', 'ph-model-stats');
+        const remaining = binding ? Math.max(0, binding.budgetFen - usage.spentFen - usage.heldFen) : null;
+        for (const [label, value] of [
+          ['剩余额度', remaining === null ? '—' : money(remaining)], ['已用额度', money(usage.spentFen)],
+          ['待结算', money(usage.heldFen)], ['请求次数', usage.requests + (binding ? ' / ' + binding.maxRequests : '')],
+        ]) {
+          const item = el('div');
+          item.append(el('div', 'ph-field-label', label), el('strong', '', value));
+          stats.append(item);
+        }
+        strip.append(stats);
+        if (running && (!remaining || usage.requests >= binding.maxRequests)) {
+          strip.append(el('div', 'ph-model-warning', '额度已用完，新的付费请求已暂停。'));
+        }
+      }
+      body.append(strip);
+      const field = (label, control) => {
+        const wrap = el('label', 'ph-field');
+        wrap.append(el('span', 'ph-field-label', label), control);
+        return wrap;
+      };
+      const connection = el('select', 'ph-select');
+      connection.id = 'ph-model-connection';
+      connection.required = true;
+      connection.append(new Option(connections.length ? '选择测试连接' : '尚无测试连接', ''));
+      for (const entry of connections) connection.append(new Option(entry.name, entry.id));
+      const bound = connections.find(row => row.id === binding?.connectionId);
+      if (bound) connection.value = bound.id;
+      else if (binding) body.append(el('div', 'ph-model-warning', '原连接不可用，请重新选择。'));
+      connection.disabled = !connections.length;
+      const model = el('select', 'ph-select');
+      model.id = 'ph-model-choice';
+      model.required = true;
+      model.append(new Option(models.length ? '选择模型' : '暂无可用模型', ''));
+      for (const name of models) model.append(new Option(name, name));
+      if (binding && models.includes(binding.model)) model.value = binding.model;
+      else if (binding) body.append(el('div', 'ph-model-warning', '原模型不可用，请重新选择。'));
+      else if (models.length === 1) model.value = models[0];
+      model.disabled = !available || !models.length;
+      const controls = el('div', 'ph-model-row ph-model-selects');
+      controls.append(field('测试连接', connection), field('调用模型', model));
+      const create = button('添加连接', 'create', 'ph-btn-sm', () => {
+        if (!dirty || window.confirm('添加连接后需重新填写未保存的设置，继续吗？')) load({ action: 'create' });
+      });
+      create.disabled = !available;
+      controls.append(create);
+      body.append(controls);
+      const actions = el('div', 'ph-model-row');
+      actions.append(el('span', 'ph-section-sub', '请切换到本机独立服务账户，在凭据窗口填写密钥。'));
+      for (const [key, label] of [['rotate', '更换密钥'], ['remove', '移除连接']]) {
+        const btn = button(label, key, 'ph-btn-xs ' + (key === 'remove' ? 'ph-btn-danger-ghost' : 'ph-btn-ghost'), () => {
+          const selected = connections.find(row => row.id === connection.value);
+          if (selected && window.confirm('确认对「' + selected.name + '」执行“' + label + '”？原授权可能中断，未保存的修改会被丢弃。')) {
+            load({ action: key, connectionId: selected.id });
+          }
+        });
+        const update = () => { btn.hidden = !connection.value; btn.disabled = key !== 'remove' && !available; };
+        connection.addEventListener('change', update);
+        update();
+        actions.append(btn);
+      }
+      body.append(actions);
+      if (connections.length || binding) {
+        const grants = el('fieldset', 'ph-model-grants');
+        grants.append(el('legend', 'ph-field-label', '部门与用途'));
+        const rows = [...departments];
+        for (const saved of binding?.grants || []) {
+          if (!rows.some(entry => entry.id === saved.instanceId)) rows.push({ id: saved.instanceId, name: '原部门不可用', missing: true });
+        }
+        if (!rows.length) grants.append(el('div', 'ph-model-warning', '暂无可授权的部门。'));
+        const purposes = rows.map(row => {
+          const select = el('select', 'ph-select');
+          select.disabled = !available;
+          select.append(new Option('不授权', ''), new Option('独立验收', 'acceptance'), new Option('研发自测', 'development'));
+          select.value = binding?.grants.find(grant => grant.instanceId === row.id)?.purpose || '';
+          grants.append(field(row.name, select));
+          return select;
+        });
+        body.append(grants);
+        const caps = el('div', 'ph-field-grid-2');
+        const cap = (id, label, step, max, value) => {
+          const input = el('input', 'ph-input');
+          input.type = 'number';
+          input.step = step;
+          input.min = step;
+          input.max = max;
+          input.required = true;
+          input.id = 'ph-model-' + id;
+          input.value = value;
+          input.disabled = !available;
+          caps.append(field(label, input));
+          return input;
+        };
+        const budget = cap('budget', '费用上限（元）', '0.01', '10000', binding ? (binding.budgetFen / 100).toFixed(2) : '');
+        const requests = cap('requests', '请求次数上限', '1', '100000', binding?.maxRequests ?? '');
+        body.append(caps, el('div', 'ph-section-sub', '本项目的获准部门共用额度。保存后，后续工单可发起付费请求。发送前按模型最大上下文和此次输出上限预扣，余额不足时停止发送。页面金额为本地估算，实际费用以服务商账单为准。'));
+        readBinding = () => {
+          const selected = rows.flatMap((row, i) => purposes[i].value ? [{ instanceId: row.id, purpose: purposes[i].value }] : []);
+          if (!connections.some(row => row.id === connection.value)) return feedback('请先选择测试连接。', true);
+          if (!models.includes(model.value)) return feedback('请先选择调用模型。', true);
+          if (!selected.length) return feedback('请至少选择一个部门，并指定使用用途。', true);
+          if (selected.some(g => !departments.some(row => row.id === g.instanceId))) return feedback('请先取消对已失效部门的授权。', true);
+          const budgetFen = Math.round(budget.valueAsNumber * 100);
+          const maxRequests = requests.valueAsNumber;
+          if (!Number.isSafeInteger(budgetFen) || budgetFen < 1 || budgetFen > 1000000 || !Number.isSafeInteger(maxRequests)
+            || maxRequests < 1 || maxRequests > 100000) return feedback('请填写有效的费用和请求次数上限。', true);
+          return { enabled: true, model: model.value, connectionId: connection.value, grants: selected, budgetFen, maxRequests };
+        };
+      }
+      if (view.history.length) {
+        const log = el('details', 'ph-model-history');
+        log.append(el('summary', '', '最近使用记录'));
+        for (const row of view.history) {
+          const date = new Date(row?.time);
+          if (!Number.isFinite(date.getTime()) || !safe(row.department) || !safe(row.status) || !amount(row.costFen) || !amount(row.requests)) continue;
+          const item = el('div', 'ph-model-row');
+          item.append(el('time', '', formatClock(date)), el('span', '', row.department), el('span', '', row.status),
+            el('span', '', row.requests + ' 次 · ' + money(row.costFen)));
+          log.append(item);
+        }
+        body.append(log);
+      }
+      if (running) header.insertBefore(disable, reload);
+      else disable.remove();
+      const save = el('button', 'ph-btn ph-btn-primary', running ? '保存授权' : '保存并启用');
+      save.dataset.modelAction = 'bind';
+      save.type = 'submit';
+      save.disabled = !available || !models.length || !connections.length || !departments.length;
+      footer.append(save);
+    }
+    load();
   }
 
   function buildAboutInnerTab(project, stateSnap) {
@@ -1058,7 +1372,7 @@
       restoreBtn.disabled = isBusy();
       restoreBtn.addEventListener('click', async ev => {
         ev.stopPropagation();
-        await runMutation('/api/projects-matters/matters', { action: 'restore_plan', id: it.id }, '已恢复到计划');
+        await runMutation('/api/projects-matters/matters', { action: 'restore_plan', id: it.id }, '已恢复到计划', it);
       });
       row.append(dot, title, timeSpan, restoreBtn, el('span', 'ph-chevron-hint', '›'));
       wrap.append(row);
@@ -1182,7 +1496,7 @@
           assignBtn.disabled = isBusy();
           assignBtn.addEventListener('click', async ev => {
             ev.stopPropagation();
-            if (!targetProj) return;
+            if (!targetProj || !pmBridge().checkCurrentCard(targetProj, true)) return;
             const grp = Array.isArray(targetProj.groups) && targetProj.groups.length > 0 ? targetProj.groups[0] : '';
             if (grp) setGroupExpanded(targetProj.id, grp, true);
             await runMutation('/api/projects-matters/matters', {
@@ -1191,7 +1505,7 @@
               targetProjectId: targetProj.id,
               targetGroup: grp,
               targetStatus: it.status === 'idea' ? 'plan' : it.status,
-            }, `已归入「${targetProj.name}」`);
+            }, `已归入「${targetProj.name}」`, it);
           });
 
           acts.append(sel, assignBtn);
@@ -1201,6 +1515,7 @@
             dispBtn.disabled = isBusy();
             dispBtn.addEventListener('click', async ev => {
               ev.stopPropagation();
+              if (!pmBridge().checkCurrentCard(targetProj, true)) return;
               const grp = Array.isArray(targetProj.groups) && targetProj.groups.length > 0 ? targetProj.groups[0] : '';
               if (grp) setGroupExpanded(targetProj.id, grp, true);
               const assignRes = await runMutation('/api/projects-matters/matters', {
@@ -1209,7 +1524,7 @@
                 targetProjectId: targetProj.id,
                 targetGroup: grp,
                 targetStatus: 'plan',
-              });
+              }, null, it);
               if (!assignRes.ok) return;
               const fresh = getMatter(it.id);
               if (fresh) await dispatchItemsToJarvis([fresh], targetProj);
@@ -1232,11 +1547,6 @@
   function buildProjectBody(stateSnap) {
     const body = el('div', 'ph-project-body');
     body.id = 'ph-project-body';
-
-    if (stateSnap.loading && !stateSnap.loaded) {
-      body.append(el('div', 'ph-empty-card', '正在同步项目与事项数据…'));
-      return body;
-    }
 
     ensureValidActiveProject(stateSnap);
 
@@ -1294,7 +1604,10 @@
       renderMain();
       if (uiState.inlineCaptureOpen) setTimeout(() => document.getElementById('ph-inline-title')?.focus(), 10);
     });
-    headTop.append(titleWrap, toggleCapBtn);
+    const actions = el('div', 'ph-model-row');
+    if (isSj && hasProjectVerification(project.id)) actions.append(modelTestButton(project.id));
+    actions.append(toggleCapBtn);
+    headTop.append(titleWrap, actions);
     head.append(headTop);
 
     const innerTabsEl = el('div', 'ph-inner-tabs');
@@ -1476,7 +1789,7 @@
         if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
         doneBtn.addEventListener('click', async ev => {
           ev.stopPropagation();
-          await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: m.id }, `已完成：${m.title}`);
+          await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: m.id }, `已完成：${m.title}`, m);
         });
         row.append(doneBtn);
       }
@@ -1619,7 +1932,7 @@
     dispBtn.id = 'ph-batch-dispatch';
     dispBtn.disabled = isBusy();
     dispBtn.addEventListener('click', () => {
-      const list = uiState.selectedIds.map(id => getMatter(id)).filter(Boolean);
+      const list = uiState.selectedIds.map(id => getMatter(id, stateSnap)).filter(Boolean);
       if (list.length) dispatchItemsToJarvis(list, proj);
     });
 
@@ -1627,7 +1940,7 @@
     chatBtn.type = 'button';
     chatBtn.id = 'ph-batch-chat';
     chatBtn.addEventListener('click', () => {
-      const list = uiState.selectedIds.map(id => getMatter(id)).filter(Boolean);
+      const list = uiState.selectedIds.map(id => getMatter(id, stateSnap)).filter(Boolean);
       if (!list.length) return;
       uiState.selectedIds = [];
       if (list.length === 1) {
@@ -1688,7 +2001,7 @@
 
     if (!uiState.drawerDraft || uiState.drawerDraft.itemId !== item.id) {
       uiState.drawerDraft = {
-        itemId: item.id,
+        original: item, itemId: item.id,
         title: item.title || '',
         projectId: item.projectId || '',
         status: item.status || 'plan',
@@ -1704,6 +2017,14 @@
       };
     }
     const draft = uiState.drawerDraft;
+    async function commitDrawerAction(action) {
+      if (!pmBridge().checkCurrentCard(draft.original)) return;
+      const result = await action();
+      if (result?.ok && uiState.drawerDraft === draft) {
+        uiState.drawerDraft = null;
+        renderDrawer();
+      }
+    }
     const proj = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
     const groups = proj && Array.isArray(proj.groups) ? proj.groups : [];
     const unmet = getUnmetDeps(item, stateSnap);
@@ -1724,15 +2045,18 @@
 
     const body = el('div', 'ph-drawer-body');
     body.id = 'ph-drawer-body';
+    if (hasProjectVerification(proj?.id) && proj && proj.mode !== 'external' && item.modelTestRequired === true) {
+      const callout = el('div', 'ph-model-row ph-model-warning');
+      callout.append(el('span', '', '真实模型验证需要配置测试环境。'), modelTestButton(proj.id, '去配置'));
+      body.append(callout);
+    }
 
     if (item.status === 'attention') {
       const box = el('div', 'ph-decision-box');
       if (item.actionType === 'accept') {
-        box.append(el('div', 'ph-decision-title', `已达「${item.targetMilestone || '当前阶段'}」· 待你验收`));
+        box.append(el('div', 'ph-decision-title', `团队报告「${item.targetMilestone || '当前阶段'}」· 待你验收`));
         if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
-        const checks = Array.isArray(item.acceptanceChecks) && item.acceptanceChecks.length
-          ? item.acceptanceChecks
-          : ['阶段成果已整理，请核对是否满足验收标准'];
+        const checks = pmBridge().acceptanceReport(item);
         const ul = el('ul', 'ph-accept-checks');
         for (const c of checks) ul.append(el('li', '', c));
         box.append(ul);
@@ -1741,8 +2065,7 @@
         passBtn.type = 'button';
         passBtn.disabled = isBusy();
         passBtn.addEventListener('click', async () => {
-          uiState.drawerDraft = null;
-          await pmBridge()?.acceptDoneOnMatter?.(item);
+          await commitDrawerAction(() => pmBridge()?.acceptDoneOnMatter?.(item));
         });
         acts.append(passBtn);
         const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
@@ -1752,8 +2075,7 @@
           advBtn.type = 'button';
           advBtn.disabled = isBusy();
           advBtn.addEventListener('click', async () => {
-            uiState.drawerDraft = null;
-            await pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs);
+            await commitDrawerAction(() => pmBridge()?.acceptAdvanceOnMatter?.(item, nextMs));
           });
           acts.append(advBtn);
         }
@@ -1777,8 +2099,7 @@
           btn.type = 'button';
           btn.disabled = isBusy();
           btn.addEventListener('click', async () => {
-            uiState.drawerDraft = null;
-            await pmBridge()?.confirmOptionOnMatter?.(item, idx);
+            await commitDrawerAction(() => pmBridge()?.confirmOptionOnMatter?.(item, idx));
           });
           acts.append(btn);
         });
@@ -2048,8 +2369,9 @@
     addLogBtn.addEventListener('click', async () => {
       const text = logInp.value.trim();
       if (!text) return;
-      const res = await runMutation('/api/projects-matters/matters', { action: 'add_log', id: item.id, logText: text }, '已追加进展记录');
+      const res = await runMutation('/api/projects-matters/matters', { action: 'add_log', id: item.id, logText: text }, '已追加进展记录', draft.original);
       if (res.ok) {
+        draft.original = res.data.matters.find(m => m.id === item.id) ?? draft.original;
         draft.logInput = '';
         renderDrawer();
       }
@@ -2072,6 +2394,33 @@
       }
       logField.append(tlWrap);
     }
+    if (Array.isArray(item.decisions) && item.decisions.length > 0) {
+      const decField = el('div', 'ph-field');
+      const decLabel = el('label', 'ph-field-label', `重大决策记录（${item.decisions.length} 条，托管与拍板留痕）`);
+      const decWrap = el('div', 'ph-decision-list');
+      for (const dec of item.decisions) {
+        const card = el('div', 'ph-decision-card');
+        const head = el('div', 'ph-dec-head');
+        const roleTone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
+        head.append(
+          el('span', `ph-dec-badge tone-${roleTone}`, dec.actorName || (dec.actorRole === 'root' ? '集团贾维斯' : dec.actorRole === 'user' ? '用户' : '承办部门')),
+          el('span', 'ph-dec-title', dec.title || dec.chosen || '决策记录'),
+          el('span', 'ph-dec-time', formatClock(dec.at)),
+        );
+        card.append(head);
+        if (dec.situation) card.append(el('div', 'ph-dec-row', `背景：${dec.situation}`));
+        if (Array.isArray(dec.options) && dec.options.length) {
+          card.append(el('div', 'ph-dec-row muted', `备选：${dec.options.join(' / ')}`));
+        }
+        if (dec.chosen) card.append(el('div', 'ph-dec-chosen', `采用：${dec.chosen}`));
+        if (dec.rationale) card.append(el('div', 'ph-dec-row muted', `依据：${dec.rationale}`));
+        if (dec.evidence) card.append(el('div', 'ph-dec-row muted', `证据：${dec.evidence}`));
+        decWrap.append(card);
+      }
+      decField.append(decLabel, decWrap);
+      body.append(decField);
+    }
+
     body.append(logField);
 
     const applySave = async andDispatch => {
@@ -2096,7 +2445,7 @@
         acceptanceCriteria: draft.acceptanceCriteria.trim(),
         targetMilestone: draft.targetMilestone,
         involvement: draft.involvement,
-      }, andDispatch ? null : '已保存修改');
+      }, andDispatch ? null : '已保存修改', draft.original);
       if (!res.ok) return;
       uiState.drawerDraft = null;
       if (andDispatch && targetProj && targetProj.mode !== 'external') {
@@ -2120,7 +2469,7 @@
     delBtn.id = 'ph-dr-delete';
     delBtn.disabled = isBusy();
     delBtn.addEventListener('click', async () => {
-      const res = await runMutation('/api/projects-matters/matters', { action: 'delete', id: item.id }, `已移入回收站：${item.title}（可在回收站随时还原）`);
+      const res = await runMutation('/api/projects-matters/matters', { action: 'delete', id: item.id }, `已移入回收站：${item.title}（可在回收站随时还原）`, draft.original);
       if (res.ok) closeDrawer();
     });
 
@@ -2142,8 +2491,7 @@
       doneBtn.disabled = isBusy() || unmet.length > 0;
       if (unmet.length > 0) doneBtn.title = `需先完成前置「${unmet[0].title}」`;
       doneBtn.addEventListener('click', async () => {
-        uiState.drawerDraft = null;
-        await runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`);
+        await commitDrawerAction(() => runMutation('/api/projects-matters/matters', { action: 'mark_done', id: item.id }, `已完成：${item.title}`, item));
       });
       leftActs.append(doneBtn);
     }
@@ -2389,7 +2737,7 @@
         guardrails: proj.guardrails || '',
         upstreamDeps: Array.isArray(proj.upstreamDeps) ? [...proj.upstreamDeps] : [],
       };
-      uiState.projectModal = { editingId: proj.id, ...init, upstreamDeps: [...init.upstreamDeps], _init: init };
+      uiState.projectModal = { original: proj, editingId: proj.id, ...init, upstreamDeps: [...init.upstreamDeps], _init: init };
     } else {
       const init = { name: '', mode: 'sj', defaultOrgId: '', goal: '', groupsText: '', guardrails: '', upstreamDeps: [] };
       uiState.projectModal = { editingId: null, ...init, upstreamDeps: [], _init: init };
@@ -2474,6 +2822,9 @@
     grid.append(mkField('ph-pm-mode', '推进方式', modeSel));
     if (draft.mode === 'sj') grid.append(mkField('ph-pm-org', '关联 SuperJarvis 部门', orgSel));
     body.append(grid);
+    if (hasProjectVerification(draft.editingId) && draft.editingId && draft.mode === 'sj' && draft.original?.mode !== 'external') {
+      body.append(mkField('', '测试环境', modelTestButton(draft.editingId, '配置真实模型验证')));
+    }
 
     const goalInp = document.createElement('input');
     goalInp.className = 'ph-input';
@@ -2536,7 +2887,7 @@
         const res = await runMutation(
           '/api/projects-matters/projects',
           { action: 'delete', id: draft.editingId },
-          `已移入回收站：${projName}（可在回收站随时还原）`,
+          `已移入回收站：${projName}（可在回收站随时还原）`, draft.original,
         );
         if (!res.ok) return;
         if (uiState.activeProjectId === draft.editingId) {
@@ -2578,7 +2929,7 @@
         guardrails: draft.guardrails.trim(),
         upstreamDeps: draft.upstreamDeps,
       };
-      const res = await runMutation('/api/projects-matters/projects', payload, draft.editingId ? `已更新项目：${name}` : `已新建项目：${name}`);
+      const res = await runMutation('/api/projects-matters/projects', payload, draft.editingId ? `已更新项目：${name}` : `已新建项目：${name}`, draft.original);
       if (!res.ok) return;
       if (!draft.editingId) {
         uiState.activeProjectId = newId;
@@ -2596,11 +2947,34 @@
   }
 
   /* ======================== TOP-LEVEL RENDER & NAVIGATION ======================== */
+  // Keep sync feedback separate from editable panels. A failed background
+  // refresh must leave the last usable list and any focused fields intact.
+  function renderSyncStatus(stateSnap) {
+    rootEl.querySelector('#ph-sync-status')?.remove();
+    if (!stateSnap.error && (stateSnap.loaded || !stateSnap.loading)) return;
+    const status = el('div', 'ph-empty-card');
+    status.id = 'ph-sync-status';
+    status.setAttribute('role', stateSnap.error ? 'alert' : 'status');
+    if (stateSnap.error) {
+      const retry = el('button', 'ph-btn ph-btn-primary', '重新加载');
+      retry.type = 'button';
+      retry.addEventListener('click', () => pmBridge()?.refresh());
+      status.append(el('p', 'ph-empty-card-title', stateSnap.loaded ? '更新失败，仍显示上次的数据' : '项目与事项加载失败'),
+        el('p', 'ph-empty-card-desc', stateSnap.error), retry);
+    } else status.textContent = '正在同步项目与事项数据…';
+    mainBodyHost.before(status);
+  }
+
   function renderMain() {
     if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
     if (!uiState.active) return;
     const stateSnap = snapshot();
     renderSubtabHeader(stateSnap);
+    renderSyncStatus(stateSnap);
+    if (!stateSnap.loaded && (stateSnap.loading || stateSnap.error)) {
+      mainBodyHost.replaceChildren();
+      return;
+    }
 
     if (uiState.activeSubTab === 'overview') {
       mainBodyHost.replaceChildren(buildOverviewView(stateSnap));
@@ -2616,7 +2990,10 @@
     if (!uiState.pendingRouteItemId) return;
     const item = getMatter(uiState.pendingRouteItemId, stateSnap);
     if (!item) {
-      if (stateSnap.loaded) uiState.pendingRouteItemId = null;
+      if (stateSnap.loaded) {
+        uiState.pendingRouteItemId = null;
+        renderMain();
+      }
       return;
     }
     uiState.pendingRouteItemId = null;
@@ -2863,6 +3240,9 @@
     trashBackdropEl.replaceChildren(modal);
   }
 
+  document.addEventListener('jarvis:matters-sync', () => {
+    if (uiState.active) renderSyncStatus(snapshot());
+  });
   document.addEventListener('jarvis:matters-updated', () => {
     syncTopNavBadges();
     uiState.auditCache.clear();
@@ -2922,6 +3302,7 @@
   });
 
   window.projectHubUI = {
+    hasProjectVerification, openModelTest,
     isRoute: hash => typeof hash === 'string' && (hash === '#projects' || hash.startsWith('#projects/')),
     isActive: () => uiState.active,
     isDirty,
@@ -2974,9 +3355,7 @@
       const pm = pmBridge();
       const snap = snapshot();
       if (pm && !snap.loaded && !snap.loading) {
-        Promise.resolve(pm.refresh()).then(res => {
-          if (res && res.ok === false) uiState.pendingRouteItemId = null;
-        }).catch(() => { uiState.pendingRouteItemId = null; });
+        pm.refresh();
       }
       syncTopNavBadges();
       renderMain();

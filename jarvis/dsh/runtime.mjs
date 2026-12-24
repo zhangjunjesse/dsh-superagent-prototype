@@ -5,13 +5,14 @@ import { DesktopModels } from './desktop-model-client.mjs';
 import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.mjs';
 import { JarvisPrompts } from './prompts.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
+import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
-const initiallyAllowed = new Set([...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
+const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
 const activityHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fingerprint = work => activityHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 
@@ -138,14 +139,16 @@ export class JarvisRuntime {
     // Waiting Worker settings fence task dispatch; only their switching window closes daily input.
     const canChat = !this.closing && !this.changing && !this.preempting && !this.suspending && !this.suspendFailed && !this.nativeUnknownJobs.size && state?.configured !== false && state?.phase === 'running' && !state.cleanupPending &&
       lease?.runtimeId === this.lifecycle?.runtimeId && state.generation === lease?.generation && current && !hold?.frozen && state.capabilityTransitioning !== true;
+    const canRetryRecovery = state?.canRetryRecovery === true && typeof state.recoveryId === 'string' && !!state.recoveryId;
     const reason = canChat ? undefined : this.closing ? '服务正在关闭' :
-      this.nativeUnknownJobs.size ? '原生后台任务缺少真实结束确认，实例清理尚未完成' : state?.cleanupPending || this.suspendFailed ? '实例停止尚未完成，请重试停止' : state?.phase === 'starting' ? '实例正在启动' :
+      this.nativeUnknownJobs.size ? '原生后台任务缺少真实结束确认，实例清理尚未完成' : canRetryRecovery ? '旧会话清理未完成，请重试恢复' :
+      state?.cleanupPending || this.suspendFailed ? '实例停止尚未完成，请重试停止' : state?.phase === 'starting' ? '实例正在启动' :
       state?.phase === 'stopping' || this.suspending ? '实例正在停止' : this.changing || this.preempting ? '日常会话正在切换，请稍后重试' :
       state?.phase === 'failed' ? '实例运行失败，请先恢复运行' : state?.phase === 'running' && (hold?.frozen || state.capabilityTransitioning === true)
         ? 'Worker 设置正在切换，暂不接收新消息' : '实例已停止，请先启动实例';
     return { instanceId: state?.instanceId, phase: state?.phase ?? 'stopped', generation: state?.generation ?? 0,
       runtimeId: this.lifecycle?.runtimeId, cleanupPending: Boolean(state?.cleanupPending || this.suspendFailed || this.nativeUnknownJobs.size),
-      ...(hold ? { capabilityHold: hold } : {}), ...(state?.capabilityTransitioning === true ? { capabilityTransitioning: true } : {}), canChat, reason };
+      ...(canRetryRecovery ? { canRetryRecovery, recoveryId: state.recoveryId } : {}), ...(hold ? { capabilityHold: hold } : {}), ...(state?.capabilityTransitioning === true ? { capabilityTransitioning: true } : {}), canChat, reason };
   }
   captureLease() {
     if (!this.lifecycleManaged) { if (this.closing) throw new UserError('服务正在关闭', 409); return undefined; }
@@ -272,7 +275,19 @@ export class JarvisRuntime {
     try { this.agent?.cancel({ kind: 'user' }); } catch (error) { failures.push(error); }
     if (this.suspending) return this.suspending;
     const active = this.active;
-    const operation = this.boundedDrain(this.finishSuspension(active, failures, reason)).then(result => {
+    // The deadline releases the caller, but the underlying drain can still cancel
+    // agents. Join it before rechecking, and never queue work for an expired retry.
+    const finish = async () => {
+      if (this.suspensionDrain) {
+        await this.suspensionDrain.promise.catch(() => {});
+        if (this.suspending !== operation) return;
+      }
+      const drain = this.suspensionDrain = {};
+      drain.promise = this.finishSuspension(active, failures, reason, drain);
+      try { await drain.promise; }
+      finally { this.suspensionDrain = undefined; }
+    };
+    const operation = this.boundedDrain(Promise.resolve().then(finish), () => this.suspensionDrain?.stage).then(result => {
       this.suspendFailed = false; if (this.suspending === operation) this.suspending = undefined; return result;
     }, error => {
       this.suspendFailed = true; if (this.suspending === operation) this.suspending = undefined; throw error;
@@ -280,9 +295,14 @@ export class JarvisRuntime {
     this.suspending = operation;
     return operation;
   }
-  boundedDrain(operation) {
+  boundedDrain(operation, currentStage) {
     let timer;
-    const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('日常会话停止等待超时，仍需重试确认清理完成')), this.config.lifecycleDrainTimeoutMs ?? 15000); });
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const stage = currentStage?.();
+        reject(new Error('日常会话停止等待超时' + (stage ? '（' + stage + '）' : '') + '，仍需重试确认清理完成'));
+      }, this.config.lifecycleDrainTimeoutMs ?? 15000);
+    });
     return Promise.race([operation, timeout]).finally(() => clearTimeout(timer));
   }
   async stopNativeBackground(agent, reason, keepInbox, inventory) {
@@ -345,24 +365,31 @@ export class JarvisRuntime {
       this.nativeUnknownJobs.set(key, { id: key, kind: 'job', sessionId: id, jobId, title: label || '等待真实结束确认的原生后台任务', status: 'unknown', uncertain: true });
     }
   }
-  async finishSuspension(active, failures, reason) {
+  async finishSuspension(active, failures, reason, drain) {
+    drain.stage = '等待会话切换';
     for (const operation of [this.clearing, this.switching].filter(Boolean)) await operation.catch(error => failures.push(error));
+    drain.stage = '等待会话建立';
     if (this.ensuring) await this.ensuring.catch(error => failures.push(error));
     const agent = this.agent;
     let inventory = { ids: [...this.nativeSessionIds], agents: agent ? [agent] : [] };
+    drain.stage = '核对子会话目录';
     try { inventory = await this.captureNativeSessions(); } catch (error) { failures.push(error); }
     for (const original of inventory.agents) if (this.nativeRoots.has(original.id)) try { original.cancel({ kind: 'user' }); } catch (error) { failures.push(error); }
     let nativeStopped = true;
     if (agent && typeof this.ctx.get === 'function' && this.ctx.agents) {
+      drain.stage = '停止原生后台任务和子会话';
       try { await this.stopNativeBackground(agent, reason, false, inventory); } catch (error) { failures.push(error); nativeStopped = false; }
     }
     // Failed job cancellation deliberately leaves children running. Waiting for
     // their idle here would hide that actionable failure behind the drain limit.
     const joinedAgents = inventory.agents.filter(original => nativeStopped || this.nativeRoots.has(original.id));
     const joinedWork = [...this.nativeWork.values()].filter(work => nativeStopped || this.nativeRoots.has(work.sessionId));
+    drain.stage = '等待对话、通知和工具结束';
     const waits = [active?.done, this.gateway.draining, ...joinedAgents.map(original => original.whenIdle()), ...joinedWork.map(work => work.done)].filter(Boolean);
     for (const result of await Promise.allSettled(waits)) if (result.status === 'rejected') failures.push(result.reason);
+    drain.stage = '写入会话记录';
     try { await this.ctx.sessionPersistence.flush(); } catch (error) { failures.push(error); }
+    drain.stage = '复核剩余任务和待处理输入';
     try { if ((await this.capabilityActivity()).busy) failures.push(new Error('日常会话仍有未停止的执行工作或待处理输入')); } catch (error) { failures.push(error); }
     if (failures.length) throw new AggregateError(failures, '日常会话尚未安全停止');
   }
@@ -499,14 +526,14 @@ export class JarvisRuntime {
     this.detach();
     this.agent = agent;
     this.rememberNativeAgent(agent, true);
-    const definitions = readCapabilityDefinitions.filter(tool => this.providesBrainTool(tool.name));
+    const definitions = [...readCapabilityDefinitions, credentialTool].filter(tool => this.providesBrainTool(tool.name));
     if (typeof agent.ctx.tools.register === 'function') this.readToolDisposers.push(...definitions.map(definition => agent.ctx.tools.register({ ...definition,
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       isConcurrencySafe: () => true,
       execute: async (args, execution) => {
         execution?.signal?.throwIfAborted(); const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
         this.assertLease(lease);
-        const result = await executeReadCapability(definition.name, args, { timeZone: this.config.timeZone,
+        const result = definition.name === credentialTool.name ? this.credentials.lookup(args) : await executeReadCapability(definition.name, args, { timeZone: this.config.timeZone,
           readOrganizationDirectory: () => this.queryOrganizationDirectory(agent, execution) });
         this.assertLease(lease); return result;
       },
@@ -525,9 +552,11 @@ export class JarvisRuntime {
     this.refreshGatewayTools();
     this.bindings.push(agent.ctx.tools.guard(call => {
       try { this.assertLease(this.nativeWork.get(call)?.lease ?? this.nativeLease(agent)); } catch (error) { return error.message; }
-      return (this.active?.kind === 'background' || currentInputSource(agent).background) && call.name !== 'jarvis_work_query'
+      const isBg = this.active?.kind === 'background' || currentInputSource(agent).background;
+      const allowBgSubmit = isBg && call.name === 'jarvis_work_submit' && Boolean(this.gateway.canBackgroundAutonomy?.());
+      return isBg && call.name !== 'jarvis_work_query' && !allowBgSubmit
         ? '后台通知仅允许查询与表达，不能调用有副作用工具或产生用户授权。'
-        : this.allowed(call.name) ? undefined : isBrainDirectTool(call.name) || gatewayToolNames.has(call.name) || projectToolNames.has(call.name)
+        : this.allowed(call.name) ? undefined : call.name === credentialTool.name || isBrainDirectTool(call.name) || gatewayToolNames.has(call.name) || projectToolNames.has(call.name)
           ? `工具 ${call.name} 已被用户关闭` : `贾维斯仅可直接读取、查询和计算；${call.name} 应通过任务交办由 Worker 执行`;
     }));
     this.bindExecutionLifecycle(agent);
@@ -539,7 +568,7 @@ export class JarvisRuntime {
       const assembly = await next();
       if (context.signal) { this.assertLease(lease); context.signal.throwIfAborted(); }
       const showUserOnly = context.scope === agent && this.active?.kind !== 'background' && (!context.signal || this.active?.kind === 'user');
-      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && !projectToolNames.has(tool.name)) || showUserOnly)) };
+      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && tool.name !== credentialTool.name && !projectToolNames.has(tool.name)) || showUserOnly)) };
     }, { prepend: true }));
     this.bindings.push(agent.ctx.systemPrompt.section({ name: 'jarvis-role', order: 9999, complete: true, interpolate: false,
       text: () => (this.active?.promptSnapshot ?? this.promptSettings.snapshot()).effectiveText }));
@@ -574,12 +603,17 @@ export class JarvisRuntime {
     }, { prepend: true }));
   }
   detach() {
+    for (const dispose of this.detachSteps()) dispose();
+  }
+  *detachSteps() {
     if (this.lifecycleManaged && this.agent) this.guardSessionAgent(this.agent);
-    this.gatewayToolDisposers.splice(0).reverse().forEach(dispose => dispose());
-    this.projectToolDisposers.splice(0).reverse().forEach(dispose => dispose());
-    this.readToolDisposers.splice(0).reverse().forEach(dispose => dispose());
-    this.liftRestriction?.(); this.liftRestriction = null;
-    this.bindings.splice(0).reverse().forEach(dispose => dispose());
+    yield* this.gatewayToolDisposers.splice(0).reverse();
+    yield* this.projectToolDisposers.splice(0).reverse();
+    yield* this.readToolDisposers.splice(0).reverse();
+    const lift = this.liftRestriction;
+    yield () => lift?.call(this);
+    this.liftRestriction = null;
+    yield* this.bindings.splice(0).reverse();
   }
   refreshRetiredSessions() {
     if (!this.lifecycleManaged) return;
@@ -637,6 +671,7 @@ export class JarvisRuntime {
     if (!allowSwitch && this.store.sessionBinding().status !== 'ready') throw new UserError('会话正在恢复切换，请重试清空或重新连接', 409);
   }
   providesBrainTool(name) {
+    if (name === credentialTool.name) return !!this.credentials;
     if (name === organizationDirectoryName) return typeof this.readOrganizationDirectory === 'function';
     return isBrainDirectTool(name) || gatewayToolNames.has(name) || projectToolNames.has(name);
   }
@@ -650,8 +685,9 @@ export class JarvisRuntime {
     };
     checkAccess();
     const result = await executeProjectTool(this.store, name, args, {
+      userTurn: this.store.turn(this.gateway.origin(agent).userMessageId),
       readOrganizationDirectory: this.readOrganizationDirectory,
-      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
+      readTurnArtifacts: () => this.projectTurnArtifacts(),
       onInvolvementChange: async (updated, revision) => {
         const refs = [...new Set([updated.activeWorkRef, ...(Array.isArray(updated.workRefs) ? updated.workRefs : [])].filter(Boolean))];
         for (const workRef of refs) {
@@ -684,7 +720,7 @@ export class JarvisRuntime {
     this.liftRestriction = null;
     // An allow mask also excludes unknown inherited tools registered after discovery.
     // Our own capabilities are filtered at schema assembly and by the monotonic guard.
-    const owned = new Set([...gatewayToolNames, ...projectToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
+    const owned = new Set([credentialTool.name, ...gatewayToolNames, ...projectToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
     const inherited = (this.catalog || []).filter(tool => this.allowed(tool.name) && !owned.has(tool.name) && this.ctx.tools.get(tool.name, this.agent)).map(tool => tool.name);
     if (typeof this.agent.ctx.tools.restrict === 'function') this.liftRestriction = this.agent.ctx.tools.restrict({ allow: inherited });
   }
@@ -726,28 +762,33 @@ export class JarvisRuntime {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     return persistContextTags(this.store, input, { readOrganizationDirectory: this.readOrganizationDirectory });
   }
-  async projectsMatters() {
-    return readProjectsMattersView(this.store, {
+  projectTurnArtifacts() {
+    // Counts use verified files only. Resolving chat question state here can
+    // trigger legacy task queries and mint reply tokens for a read-only list.
+    return this.gateway.viewTurns(this.store.turns(), new Map());
+  }
+  projectViewOptions() {
+    const service = this.gateway.service();
+    return {
       readOrganizationDirectory: this.readOrganizationDirectory,
-      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
-    });
+      readTurnArtifacts: () => this.projectTurnArtifacts(),
+      inspectWorks: service?.workAvailability && (refs => service.workAvailability(refs)),
+      inspectWork: workRef => service?.query?.({ operation: 'get', workRef }),
+    };
+  }
+  async projectsMatters() {
+    return readProjectsMattersView(this.store, this.projectViewOptions());
   }
   async saveProject(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
-    return mutateProject(this.store, input, {
-      readOrganizationDirectory: this.readOrganizationDirectory,
-      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
-    });
+    return mutateProject(this.store, input, this.projectViewOptions());
   }
   async saveMatter(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     const previousInvolvement = input?.action === 'update' && typeof input?.id === 'string'
       ? this.store.setting('projects-matters')?.value?.matters?.find(item => item?.id === input.id)?.involvement
       : undefined;
-    const view = await mutateMatter(this.store, input, {
-      readOrganizationDirectory: this.readOrganizationDirectory,
-      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
-    });
+    const view = await mutateMatter(this.store, input, this.projectViewOptions());
     if (input?.action === 'update' && input?.involvement === 'auto' && previousInvolvement !== 'auto') {
       const updated = view?.matters?.find(item => item?.id === input.id);
       if (updated && !['done', 'cancelled'].includes(updated.status)) {
@@ -761,14 +802,13 @@ export class JarvisRuntime {
   }
   async saveProjectsTrash(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
-    return mutateTrash(this.store, input, {
-      readOrganizationDirectory: this.readOrganizationDirectory,
-      readTurnArtifacts: () => this.gateway.viewTurns(this.store.turns()),
-    });
+    return mutateTrash(this.store, input, this.projectViewOptions());
   }
   async state() {
+    const models = await this.modelDiscovery.catalog();
+    const { turns, notificationCursor } = this.store.turnSnapshot();
     return { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
-      models: await this.modelDiscovery.catalog(), turns: this.gateway.viewTurns(this.store.turns()), active: this.active?.turn?.id || null,
+      models, turns: this.gateway.viewTurns(turns), notificationCursor, active: this.active?.turn?.id || null,
       activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(),
       instance: this.instanceState(),
       binding: this.store.sessionBinding(), gateway: this.gateway.connected(), pendingNotifications: this.gateway.pending(), ...this.gateway.notificationStatus() };
@@ -792,6 +832,27 @@ export class JarvisRuntime {
       applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
       this.store.updateTurn(turn);
     }
+  }
+  async protectCredentialHistory(agent, active, binding, signal, verifyGatewayQueue) {
+    if (!this.credentials) return;
+    const session = agent.session;
+    const authorize = () => {
+      this.assertLease(active.lease);
+      signal.throwIfAborted();
+      // Only the gateway can prove ownership of a non-empty recovery queue.
+      if (active.kind === 'background') verifyGatewayQueue();
+      const current = this.store.sessionBinding();
+      if (this.active !== active || this.agent !== agent || agent.session !== session || agent.status !== 'idle' ||
+          (active.kind !== 'background' && (agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length)) ||
+          current.status !== 'ready' ||
+          current.generation !== binding.generation || current.conversationId !== binding.conversationId ||
+          current.dshSessionId !== binding.dshSessionId || current.dshSessionId !== agent.id) {
+        throw new UserError('会话已切换或正在处理其他输入，请确认当前对话后再试。', 409);
+      }
+    };
+    authorize();
+    if (await this.credentials.protectHistory(session, authorize)) await this.ctx.sessionPersistence.flush();
+    authorize();
   }
   async chat(input, emit, signal) {
     const lease = this.captureLease();
@@ -840,6 +901,7 @@ export class JarvisRuntime {
     try {
       const agent = agentForTurn = await this.ensureAgent(); this.assertLease(lease); operationSignal.throwIfAborted();
       await this.gateway.prepareUser(agent, lease); this.assertLease(lease); operationSignal.throwIfAborted();
+      await this.protectCredentialHistory(agent, active, binding, operationSignal);
       if (!old && !turn.selectedWorkRef) {
         const context = await this.gateway.captureReplyContext(turn.cancelReplyContext, lease);
         if (context) turn.replyContext = context;
@@ -886,7 +948,7 @@ export class JarvisRuntime {
       this.assertLease(lease);
       timer = setTimeout(() => { timedOut = true; cancel(); }, Number(config.timeout) * 1000);
       const promptContent = turn.contextTags?.length
-        ? [{ type: 'text', text }, { type: 'text', text: formatContextTagsForTurnContent(turn.contextTags) }]
+        ? [{ type: 'text', text }, { type: 'text', text: formatContextTagsForTurnContent(turn.contextTags, { inSystemPrompt: true }) }]
         : [{ type: 'text', text }];
       await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: promptContent, mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
       accepted = true;
@@ -967,22 +1029,44 @@ export class JarvisRuntime {
     this.detach(); this.agent = null;
     await this.ensureAgent();
   }
-  async close() {
+  close() {
+    if (this.closePromise) return this.closePromise;
     this.closing = true;
-    if (this.lifecycleManaged) await this.suspendInstance('shutdown');
-    await this.gateway.close();
-    const active = this.active; active?.cancel();
-    await active?.done;
-    if (this.agent) await this.agent.whenIdle();
-    await this.ctx.sessionPersistence.flush();
-    this.desktopModels?.close();
-    this.detach(); this.disposers.reverse().forEach(dispose => dispose()); this.store.close(); this.closed = true;
+    // Install the shared promise before suspension synchronously revokes leases.
+    // An acknowledged step, especially a closed SQLite ledger, must not run again.
+    const { promise, resolve, reject } = Promise.withResolvers();
+    this.closePromise = promise;
+    if (!this.closeSteps) {
+      let active;
+      this.closeSteps = [
+        ...this.lifecycleManaged ? [() => this.suspendInstance('shutdown')] : [],
+        () => this.gateway.close(),
+        () => { active = this.active; return active?.cancel(); },
+        () => active?.done,
+        () => this.agent?.whenIdle(),
+        () => this.ctx.sessionPersistence.flush(),
+        () => this.desktopModels?.close(),
+        () => {
+          this.closeSteps.push(...this.detachSteps(), ...this.disposers.splice(0).reverse(), () => this.store.close());
+        },
+      ];
+    }
+    const drain = async () => {
+      while (this.closeSteps.length) {
+        const step = this.closeSteps[0];
+        await step();
+        this.closeSteps.shift();
+      }
+      this.closed = true;
+    };
+    void drain().then(resolve, error => { this.closePromise = undefined; reject(error); });
+    return promise;
   }
 }
 
 function project(turn, events) {
   const matching = events.filter(event => event.seq >= turn.dshStartSeq);
-  const accepted = matching.find(event => event.type === 'user/message' && event.data.source?.rpcId === turn.requestId);
+  const accepted = matching.find(event => event.type === 'user/message' && event.surfaceOp?.op !== 'replace' && event.data.source?.rpcId === turn.requestId);
   if (!accepted) return null;
   const start = [...matching].reverse().find(event => event.type === 'turn/start' && event.seq < accepted.seq);
   if (!start) return null;
@@ -995,5 +1079,17 @@ function resultOf(reason) {
   if (reason?.kind === 'completed') return { status: 'complete', error: '' };
   if (reason?.kind === 'max-tokens') return { status: 'limited', error: '回复达到模型输出上限' };
   if (reason?.kind === 'aborted') return { status: 'stopped', error: '已停止生成' };
+  if (reason?.kind === 'error') {
+    // Never forward arbitrary provider bodies or request data to the conversation.
+    const error = reason.error;
+    if (error?.code === 'JARVIS_CREDENTIAL_PROTECTED') return { status: 'failed', error: '凭据保护已阻止发送。请只写变量名，勿粘贴密钥或密码，并检查本机凭据是否可用。' };
+    if (error?.code === 'MALFORMED_RESPONSE') return { status: 'failed', error:
+      error.message === 'DeepSeek Messages SSE event type mismatch'
+        ? 'DeepSeek 返回的流式消息类型不匹配，无法读取回复。请检查模型接口或切换模型后重试。'
+        : '模型返回的数据格式异常，无法读取回复。请检查模型接口或切换模型后重试。' };
+    if (error?.code === 'QUOTA') return { status: 'failed', error: '模型服务额度不足，请核对额度或切换模型。' };
+    if (error?.code === 'AUTH') return { status: 'failed', error: '模型服务未通过身份验证，请检查当前模型的账号设置。' };
+    if (error?.code === 'RATE_LIMIT') return { status: 'failed', error: '模型服务已限流，请稍后重试。' };
+  }
   return { status: reason?.kind === 'error' ? 'failed' : 'interrupted', error: reason?.kind === 'error' ? '模型或工具执行失败，请检查设置后重试' : '回复未完成，可继续对话' };
 }

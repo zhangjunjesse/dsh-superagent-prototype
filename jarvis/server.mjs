@@ -67,6 +67,9 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     if (requestedTagIds?.length && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(user.trim())) {
       throw new UserError('研发调查授权消息不能附带上下文标签，请清空标签后再发送', 400);
     }
+    for (const field of ['selectedWorkRef', 'selectedQuestionId']) if (!existing && input[field] !== undefined &&
+      (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 200)) throw new UserError('任务回复关联不正确');
+    if (!existing && input.cancelReplyContext !== undefined && typeof input.cancelReplyContext !== 'boolean') throw new UserError('问题回复取消标记不正确');
     const resolvedTags = existing
       ? { contextTagIds: existing.contextTagIds, contextTags: existing.contextTags }
       : resolveContextTagsSnapshotSync(store, requestedTagIds);
@@ -75,6 +78,10 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
       conversationId: binding.conversationId, generation: binding.generation, ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || existing?.submissionId || existing?.submissionIds?.length ? {
         submissionIds: [...new Set([...(existing?.submissionIds || []), ...(existing?.submissionId ? [existing.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}),
+      ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].flatMap(field => {
+        const value = existing ? existing[field] : input[field];
+        return value === undefined ? [] : [[field, value]];
+      })),
       ...(resolvedTags.contextTagIds?.length ? { contextTagIds: resolvedTags.contextTagIds, contextTags: resolvedTags.contextTags } : {}) };
     const context = [...store.turns().filter(row => row.id !== turn.id), turn];
     const body = makeRequest(config, store.setting('basic').value.assistantName, context);

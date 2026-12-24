@@ -1,12 +1,14 @@
 /** GitHub write authority originates in a complete affirmative user instruction. */
 import { liveTicket, type Ticket } from '../core/index.ts'
 import { GithubDraftBranchSchema, GithubDraftRepositorySchema } from '../github-draft-refs.ts'
-import { commandFingerprint, commandId, type Command, type SuperagentBackend, type Target, type UserTurn } from './contracts.ts'
+import { githubDraftOperationId, GithubDraftHistoryRegistrationSchema } from '../process-runtime/github-draft-contract.ts'
+import { commandFingerprint, commandId, fingerprint, type Command, type SuperagentBackend, type Target, type UserTurn } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
 import { asksForDraft, deliveryInstruction, quotesActualOrder } from './draft-order.ts'
 
 export interface DraftScope { repository: string; head: string; base: string; draft: true; allowPush: boolean }
-export type DraftInstruction = { kind: 'grant'; scope: DraftScope } | { kind: 'remote-only' } | { kind: 'read-only' }
+export type DraftInstruction = { kind: 'prior-draft'; scope: Pick<DraftScope, 'repository' | 'head' | 'base'> }
+  | { kind: 'grant'; scope: DraftScope } | { kind: 'remote-only' } | { kind: 'read-only' }
   | { kind: 'unverified'; reason: string; requested?: true }
 export interface DraftGrant extends DraftScope { ticketId: string; decisionId: string; workRef: string; commandId: string; userMessageId: string }
 export type DraftRequirement = Pick<DraftGrant, 'ticketId' | 'decisionId' | 'workRef' | 'repository' | 'head' | 'base'>
@@ -53,7 +55,22 @@ function repositoryName(value: string): string | undefined {
   return pair && name ? GithubDraftRepositorySchema.safeParse(pair[1] + '/' + name).data : undefined
 }
 
+/** A read-only order must say that the existing result is the requested outcome. No creation verb is accepted. */
+function priorOrder(origin: UserTurn, quote: string): DraftInstruction | undefined {
+  if (!origin.selectedWorkRef || origin.source !== 'user' || origin.autonomy || !quotesActualOrder(origin.text, quote)) return
+  const text = origin.text.trim().replace(/[。.!！]$/u, '')
+  const match = /^(?:请)?在\s*(\S+)\s+从\s*(\S+)\s+到\s*(\S+)\s*核实并复用前序工单的草稿\s*PR$/iu.exec(text)
+    ?? /^(?:请)?核实并复用前序工单在\s*(\S+)\s+从\s*(\S+)\s+到\s*(\S+)\s*的草稿\s*PR$/iu.exec(text)
+    ?? /^(?:please\s+)?verify and reuse the previous (?:order|ticket)'s draft PR in (\S+) from (\S+) (?:to|into) (\S+)$/iu.exec(text)
+  if (!match) return
+  const repository = repositoryName(unquote(match[1]!)), head = branchName(unquote(match[2]!)), base = branchName(unquote(match[3]!))
+  if (!repository || !head || !base || head === base) return
+  return { kind: 'prior-draft', scope: { repository, head, base } }
+}
+
 export function draftInstruction(origin: UserTurn, quote: string, target?: Target): DraftInstruction {
+  const prior = !target && priorOrder(origin, quote)
+  if (prior) return prior
   let rest = origin.text.trim().replace(/[。.!！]$/u, '')
   if (target) {
     const address = /^(?:(?:工单|任务|ticket|work item)\s*[:：#]?\s*)?(JW-[a-f0-9]{12})(?:\s*[:：,，;；。]\s*|\s+)/iu.exec(rest)
@@ -121,12 +138,17 @@ function effectiveOrder(command: Command): DraftInstruction | undefined {
   const recorded = command.draftInstruction
   if (!recorded || recorded.kind === 'unverified') {
     const checked = draftInstruction(command.origin, command.quote, command.target)
-    if (checked.kind === 'grant' || checked.kind === 'unverified' && checked.requested)
+    if (checked.kind === 'prior-draft' || checked.kind === 'grant' || checked.kind === 'unverified' && checked.requested)
       return { kind: 'unverified', requested: true, reason: recorded?.reason ?? '历史草稿交办尚无可核实的授权。' }
     if (recorded) return { kind: 'unverified', reason: recorded.reason }
     return
   }
-  if (recorded?.kind !== 'grant') return recorded
+  if (recorded.kind === 'prior-draft') {
+    if (fingerprint(priorOrder(command.origin, command.quote) ?? null) !== fingerprint(recorded))
+      throw new Error('原始用户消息未授权复用前序草稿。')
+    return recorded
+  }
+  if (recorded.kind !== 'grant') return recorded
   const checked = draftInstruction(command.origin, command.quote, command.target)
   if (checked.kind === 'grant' && checked.scope.repository.toLowerCase() === recorded.scope.repository.toLowerCase() &&
     checked.scope.head === recorded.scope.head && checked.scope.base === recorded.scope.base)
@@ -137,7 +159,7 @@ function effectiveOrder(command: Command): DraftInstruction | undefined {
 function draftHistory(commands: Command[], backend: SuperagentBackend, ticket: Ticket): DraftHistory {
   const original = commands[0]
   const history: DraftHistory = { reason: clarification }
-  if (original?.operation !== 'new' || original.triggerId !== ticket.origin.triggerId) return history
+  if (original?.origin.source !== 'user' || original.operation !== 'new' || original.triggerId !== ticket.origin.triggerId) return history
   if (ticket.mandate.strength !== 'explicit' || ticket.mandate.actor.source !== 'jarvis' || ticket.mandate.actor.id !== original.identity.principalId)
     throw new Error('未核实集团原工单的实际用户身份和明确授权。')
   let allowPush = true
@@ -153,6 +175,11 @@ function draftHistory(commands: Command[], backend: SuperagentBackend, ticket: T
       break
     }
     const evidence = { commandId: command.id, userMessageId: command.origin.userMessageId }
+    if (order?.kind === 'prior-draft') {
+      history.requirement = { ticketId: ticket.id, decisionId: ticket.decisionId, workRef: original.workRef, ...order.scope }
+      history.reason = '本单只允许核验前序工单已存在的草稿，不可发起写入。'
+      break
+    }
     if (order?.kind === 'grant') {
       const { repository, head, base } = order.scope
       allowPush &&= order.scope.allowPush
@@ -186,9 +213,55 @@ export function draftRequirement(ledger: GatewayLedger, backend: SuperagentBacke
   const commands = ledger.workCommands(ticket.origin.triggerId)
   if (!commands.some(command => {
     const order = effectiveOrder(command)
-    return order?.kind === 'grant' || order?.kind === 'unverified' && order.requested
+    return order?.kind === 'prior-draft' || order?.kind === 'grant' || order?.kind === 'unverified' && order.requested
   })) return
   const history = draftHistory(commands, backend, ticket)
   if (!history.requirement) throw new Error(history.reason)
   return history.requirement
+}
+
+/** Rebuild the link from both applied commands and their immutable predecessors. The current order can never inherit write authority. */
+export function priorIntentLink(ledger: GatewayLedger, backend: SuperagentBackend, instanceId: string, ticket: Ticket) {
+  const commands = ledger.workCommands(ticket.origin.triggerId), current = commands[0]
+  if (current?.draftInstruction?.kind !== 'prior-draft') return
+  const fail = () => new Error('无法核实同一会话、前序草稿原授权、当前核验范围或固定版本。')
+  if (!backend.available() || !liveTicket(ticket) || commands.length !== 1 || current.origin.autonomy || current.references.length ||
+      current.origin.source !== 'user' || current.origin.text.includes('[RSI-') || current.operation !== 'new' || !current.predecessorWorkRef ||
+      current.predecessorWorkRef !== current.origin.selectedWorkRef) throw fail()
+  const requirement = draftHistory(commands, backend, ticket).requirement
+  const owner = ledger.work(current.workRef)
+  if (!requirement || owner?.ticketId !== ticket.id || owner.commandId !== current.id ||
+      owner.conversationId !== current.origin.conversationId) throw fail()
+  const visited = new Set([current.workRef]), chain: string[] = []
+  let ref: string | undefined = current.predecessorWorkRef
+  for (let i = 0; ref && i < 8; i++) {
+    const work = ledger.work(ref), original = work && ledger.command(work.commandId)?.command
+    if (visited.has(ref) || !work || work.workRef !== ref || work.conversationId !== owner.conversationId ||
+        !original || original.workRef !== ref || original.operation !== 'new' || original.origin.source !== 'user' ||
+        original.origin.conversationId !== owner.conversationId || original.origin.autonomy || original.origin.text.includes('[RSI-') ||
+        original.identity.principalId !== current.identity.principalId || original.identity.deploymentId !== current.identity.deploymentId ||
+        original.predecessorWorkRef !== original.origin.selectedWorkRef || !work.ticketId) throw fail()
+    visited.add(ref)
+    const previous = backend.ticket(work.ticketId)
+    if (!previous?.ended || previous.cancellation || previous.origin.triggerId !== original.triggerId ||
+        !appliedToTicket(previous, original, original, backend)) throw fail()
+    const past = ledger.workCommands(previous.origin.triggerId)
+    if (past.some(command => command.origin.text.includes('[RSI-') || command.origin.autonomy ||
+        command.origin.conversationId !== owner.conversationId)) throw fail()
+    chain.push(fingerprint([original.id, work.ticketId, previous.decisionId, past.map(item => item.hash)]))
+    const operationId = githubDraftOperationId(instanceId, ref, requirement.repository, requirement.head, requirement.base)
+    const record = ledger.draftRegistration(operationId)
+    if (record) {
+      const registration = GithubDraftHistoryRegistrationSchema.parse(record), grant = draftHistory(past, backend, previous).requirement
+      if (!past.some(item => effectiveOrder(item)?.kind === 'grant') || !grant || grant.workRef !== ref || grant.ticketId !== previous.id || grant.decisionId !== previous.decisionId ||
+          grant.repository.toLowerCase() !== requirement.repository.toLowerCase() || grant.head !== requirement.head ||
+          grant.base !== requirement.base || registration.ticketId !== work.ticketId || registration.workRef !== ref ||
+          registration.operationId !== operationId || registration.repository.toLowerCase() !== requirement.repository.toLowerCase() ||
+          registration.head !== requirement.head || registration.base !== requirement.base) throw fail()
+      return { schemaVersion: 1 as const, registration, current: requirement, commandId: current.id, commandHash: current.hash,
+        conversationId: owner.conversationId, chain, revision: fingerprint([current.hash, chain, requirement, registration]) }
+    }
+    ref = original.predecessorWorkRef
+  }
+  throw fail()
 }

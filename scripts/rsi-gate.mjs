@@ -20,7 +20,13 @@ for (const name of readdirSync('scripts').sort()) {
 }
 const paths = Array.from(files, name => 'scripts/' + name)
 paths.push('jarvis/operation-logs/operation-logs.test.mjs', 'jarvis/chat-send-ui.test.mjs',
-  'jarvis/dsh/instance-lifecycle-api.test.mjs', 'jarvis/process-runtime/research-draft-native-binding.test.mjs')
+  'jarvis/dsh/instance-lifecycle-api.test.mjs', 'jarvis/process-runtime/research-draft-native-binding.test.mjs',
+  'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
+  'jarvis/model-test/runner.test.mjs', 'jarvis/model-test/vault-client.test.mjs',
+  'jarvis/process-runtime/model-verification.test.mjs', 'jarvis/process-runtime/model-isolation.test.mjs',
+  'jarvis/process-runtime/operation-stops.test.mjs', 'jarvis/process-runtime/operation-changes.test.mjs',
+  'jarvis/process-runtime/operation-recovery.test.mjs', 'jarvis/process-runtime/operation-permits.test.mjs',
+  'scripts/delegation-experiment.test.mjs')
 const results = run({ files: paths, concurrency: 1 })
 const finish = watchDevelopment(results, paths)
 const missing = new Set(paths.map(file => resolve(file)))

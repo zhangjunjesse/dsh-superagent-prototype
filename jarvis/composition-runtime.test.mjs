@@ -107,13 +107,14 @@ test('brain and ordinary Worker settings persist only the selected instance with
   const modelField=ui.field('workerModelId');modelField.dispatchEvent(new ui.w.Event('change',{bubbles:true}));assert.equal(ui.field('workerModelId'),modelField,'model choices update without replacing editor fields');
   ui.input('concurrency','5');ui.query('[name="workerTool"][value="grep"]').click();
   ui.tab('basic');ui.input('name','新组织名称');ui.input('brainName','分析大脑');
-  assert.equal(ui.page.querySelector('[name="parent"]'),null,'a fixed root parent is not an editable choice');
+  assert.deepEqual([...ui.field('parent').options].map(item=>item.value),['root','sibling']);
+  assert.equal(ui.field('parent').value,'root');
   ui.tab('runtime');assert.equal(ui.page.querySelector('[name="autostart"], [name="recovery"], [data-action="mode"], [name="endpoint"]'),null);
   assert.doesNotMatch(ui.query('#unit-form').textContent,/承载环境|当前 DSH 宿主/);
   assert.equal(ui.field('workspace').required,false);assert.equal(ui.field('workspace').value,'D:/fixture/child');
   assert.match(ui.field('workspace').closest('.field').textContent,/工作目录（可选）.*无需手动设置/s);
   ui.save();await until(()=>!ui.page.querySelector('#unit-form'),'selected instance saved');
-  const child=ui.backend.snapshot.nodes.find(n=>n.id==='child');assert.equal(child.name,'新组织名称');assert.equal(child.brainName,'分析大脑');assert.equal(child.concurrency,5);
+  const child=ui.backend.snapshot.nodes.find(n=>n.id==='child');assert.equal(child.name,'新组织名称');assert.equal(child.brainName,'分析大脑');assert.equal(child.concurrency,5);assert.equal(child.parent,'root');
   assert.equal(child.workspace,'D:/fixture/child','the clarified optional field preserves the saved workspace');
   assert.deepEqual(child.workerTools,['read','glob']);assert.deepEqual(child.model,model);assert.deepEqual(child.roleModels.worker,{...model,reasoningEffort:'low'});
   assert.deepEqual(ui.backend.snapshot.nodes.filter(n=>n.id!=='child'),unchanged);
@@ -154,6 +155,25 @@ test('Worker capabilities use real catalogs, preserve role models across tabs an
   const root=ui.backend.snapshot.nodes[0];assert.ok(root.workerTools.includes('write'));assert.deepEqual(root.workerSkills,['review-code']);
   assert.equal(root.roleModels.worker.model,'worker-specific');assert.equal(root.roleModels.router.model,'router-specific');assert.equal(root.model.model,model.model);
   assert.equal(Object.hasOwn(root,'redelegate'),false);
+});
+
+test('real model verification is opt-in, saved for the selected Worker and accepted in a reviewed window draft',async t=>{
+  const initial=snapshot(), name='run_model_verification';
+  initial.catalogs={root:{complete:true,skills:[],tools:[{name,label:'真实模型验证（使用项目测试额度）',group:'项目验证',available:true}]}};
+  const ui=await open(t,{initial});
+  ui.action('topology-worker-config','root').click();
+  const option=ui.query('[name="workerTool"][value="run_model_verification"]');
+  assert.equal(option.checked,false);
+  option.click();ui.save();
+  await until(()=>!ui.page.querySelector('#unit-form'),'model verification grant saved');
+  assert.deepEqual(ui.backend.snapshot.nodes[0].workerTools,[name,...initial.nodes[0].workerTools]);
+  const draft={version:1,nodes:[{...instance(),workerTools:['read',name]}]};
+  const imported=await open(t,{draft});
+  imported.action('draft-review').click();
+  assert.equal(imported.action('draft-save').disabled,false);
+  imported.action('draft-save').click();
+  await until(()=>imported.backend.snapshot.nodes[0].workerTools.includes(name),'approved draft was applied');
+  assert.deepEqual(imported.backend.snapshot.nodes[0].workerTools,['read',name]);
 });
 
 test('available commands remain selectable while saved missing tools remain removable without silent configuration loss',async t=>{
@@ -410,4 +430,27 @@ test('runtime describes the whole instance and never announces stop completion w
   assert.equal(ui.query('[data-runtime-phase]').textContent,'停止未完成');
   assert.equal(ui.action('runtime-start','root').disabled,true);
   assert.equal(ui.action('runtime-stop','root').disabled,false);
+});
+
+test('failed recovery exposes safe start in details, separate from stopping delegations', async t => {
+  const initial = snapshot();
+  initial.runtime.instances.push({ instanceId: 'root', pid: null, phase: 'failed', generation: 2, cleanupPending: true, canRetryRecovery: true, recoveryId: 'failed-attempt' });
+  const ui = await open(t, { initial });
+  ui.nav('runtime');
+  assert.equal(ui.query('[data-runtime-phase]').textContent, '恢复未完成');
+  assert.match(ui.query('[data-runtime-action-note]').textContent, /停止实例会终止在途委派/);
+  const start = ui.action('runtime-start', 'root');
+  assert.equal(start.textContent, '重试恢复');
+  assert.equal(start.disabled, false);
+  assert.equal(ui.action('runtime-stop', 'root').disabled, false);
+  ui.backend.hook = request => {
+    if (request.path === '/api/system/root/start') {
+      Object.assign(ui.backend.snapshot.runtime.instances[0], { cleanupPending: false, canRetryRecovery: false, pid: 77, phase: 'running' });
+      return ui.backend.snapshot;
+    }
+  };
+  start.click();
+  await until(() => ui.query('[data-runtime-phase]').textContent === '运行中', 'recovery via start');
+  assert.equal(ui.action('runtime-start', 'root').textContent, '启动实例');
+  assert.deepEqual(ui.requests.filter(r => r.method === 'POST').map(r => [r.path, r.body.recoveryId]), [['/api/system/root/start', 'failed-attempt']]);
 });

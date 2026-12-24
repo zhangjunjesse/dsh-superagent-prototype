@@ -31,6 +31,7 @@ export function directionAllowed(value: unknown): value is AdmissionDirection {
 export interface Assessment {
   decision: 'accept' | 'ignore' | 'unavailable'; rule_assessments: RuleAssessment[]; direction: unknown
   title: string; scope: string; reason: string; intent_evidence?: string | null; acknowledgement?: string | null; worktree_name?: string
+  material_requirements?: import('./process-runtime/task-materials.ts').TaskMaterialRequirement[]
 }
 /**
  * Validate an assessment against enabled rules and convert it into an engine `AssessmentOutcome`.
@@ -58,7 +59,8 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
     return { kind: 'ignore', audit: { ...audit, would_accept: true, proposal }, reason: { code: 'observed', values: { text: assessment.reason } } }
   }
   return { kind: 'accept', title, scope, reason: assessment.reason, ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
-    rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}) }
+    rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}),
+    ...(assessment.material_requirements ? { materialRequirements: assessment.material_requirements } : {}) }
 }
 const DEFAULT_RULES = [
   { id: 'copy', name: 'Copy fixes', enabled: true, instruction: 'Explicit requests to correct a typo, wording, punctuation or existing translation. Preserve product promises and business meaning.' },
@@ -153,11 +155,13 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
       return JSON.stringify(was) === JSON.stringify(is) ? [] : [{ id, name: is.name, change: 'changed', instruction: is.instruction }]
     })
     const effect: PolicyEffect = rules.length ? { rules } : {}
-    if (before.revalidate(ticket.mandate) && !after.revalidate(ticket.mandate)) {
+    const mandate = ticket.mandate.basis.via === 'autonomy'
+      ? { ...ticket.mandate, actor: { ...ticket.mandate.actor, id: ticket.mandate.basis.principalId } } : ticket.mandate
+    if (before.revalidate(mandate) && !after.revalidate(mandate)) {
       // With the previous accept mode and rules, the Mandate holds unless the sender or receiving scope lost authorization.
       const asBefore = { ...now, eval: old.eval, policy: { ...now.policy, rules: old.policy.rules } }
-      if (!settingsPolicy(asBefore, scope(now)).revalidate(ticket.mandate)) {
-        Object.assign(effect, { requesterAllowed: false, requester: ticket.mandate.actor })
+      if (!settingsPolicy(asBefore, scope(now)).revalidate(mandate)) {
+        Object.assign(effect, { requesterAllowed: false, requester: mandate.actor })
       } else if (ticket.mandate.strength === 'inferred' && old.eval.mode === 'auto' && now.eval.mode !== 'auto') effect.proactive = false
     }
     if (Object.keys(effect).length) effects.set(ticket.id, effect)

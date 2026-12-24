@@ -188,6 +188,29 @@ it('refuses alone an item that lacks a field its kind needs or breaks a field\'s
   expect(h.runtime.store.tickets.list()).toEqual([])
 })
 
+it('reports the exact name constraint before routing and accepts only one corrected ticket', async () => {
+  const trigger = feishu('12', '@bot 核验版本')
+  h.runtime.receive(trigger); await h.runtime.idle()
+  const route = async (worktree_name: string) => {
+    const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+      { kind: 'accept', trigger_id: trigger.id, title: 'Verify build', acknowledgement: '收到，核验版本。', worktree_name },
+    ] }) as { results: { refused?: string; ticket?: { ticket_id: string } }[] }
+    return results[0]!
+  }
+  for (const name of ['pr42-verify-build', '2-build', 'check-Build', 'check--build', 'check-a-b-c-d', 'a'.repeat(33)]) {
+    const result = await route(name)
+    expect(result.refused).toMatch(/^worktree_name: .*first word.*lowercase ASCII letters/)
+    expect(result.refused).toContain('same turn')
+    expect(result.refused).toContain('only worktree_name')
+    expect(h.runtime.store.triggers.disposition(trigger.id)?.decisionId).toBeUndefined()
+    expect(h.runtime.store.tickets.list()).toEqual([])
+  }
+  const accepted = await route('verify-pr42-build')
+  expect(accepted.ticket?.ticket_id).toBeTruthy()
+  expect((await route('verify-pr42-build')).ticket?.ticket_id).toBe(accepted.ticket!.ticket_id)
+  expect(h.runtime.store.tickets.list()).toHaveLength(1)
+})
+
 it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps the first, and no other decision contradicts it', async () => {
   await h.runtime.settings.pause(true, 'panel')
   const first = feishu('1', '@bot 首页的标题'), second = feishu('2', '@bot 改成“浏览网页”', { root_id: 'om_1' })
@@ -212,7 +235,7 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
 it('states each routing field\'s limit in its description, which the schema leaves to the item\'s check', () => {
   type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
   const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
-  const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters'],
+  const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters', 'first word', 'lowercase ASCII letters'],
     acknowledgement: [`${IM_WORDS} words`], note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
   for (const [field, phrases] of Object.entries(limits)) for (const phrase of phrases) expect(fields[field]!.description, field).toContain(phrase)
 })

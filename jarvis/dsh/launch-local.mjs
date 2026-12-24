@@ -6,8 +6,10 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import { installDeepSeekStream } from './deepseek-sse.mjs';
 import { vault } from '../vault.mjs';
 import { parseProfilePatch } from './profile.mjs';
+import { localShutdownState, runLocalProfile } from './local-shutdown.mjs';
 
 const home = resolve(process.argv[2]);
 const config = JSON.parse(readFileSync(join(home, 'launch.json'), 'utf8'));
@@ -73,6 +75,11 @@ async function publishRuntime() {
     if (response.status !== 200) return;
     const health = await response.json();
     if (health.ready !== true || health.app !== 'jarvis' || health.runtime !== 'dsh' || health.pid !== process.pid || !await ownsListener()) return;
+    const local = localShutdownState();
+    if (local) {
+      if (local.shutdown || health.startedAt !== registration.startedAt) return;
+      registration.localShutdown = 1;
+    }
   } finally { await response.body?.cancel().catch(() => {}); }
   const file = join(home, 'runtime.json'), temporary = file + '.' + randomUUID() + '.tmp';
   try {
@@ -99,5 +106,6 @@ const registrationTimer = setInterval(() => {
 }, 200);
 registrationTimer.unref();
 process.argv = [process.execPath, join(config.dshPackage, 'lib/bin.js'), '--profile', config.profile, '--host', '127.0.0.1', '--port', String(config.port), '--no-open'];
+installDeepSeekStream(config.dshPackage);
 const { runCli } = await import(pathToFileURL(join(config.dshPackage, 'lib/bin.js')));
-await runCli();
+await runLocalProfile(runCli, config.dshPackage, process, registration.startedAt);

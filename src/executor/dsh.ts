@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { workerHelpNativeRequestId, workerHelpWaiting, type WorkerHelpState } from '../core/worker-help.ts'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
@@ -17,7 +18,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import { until } from './background.ts'
 import { localExecutorNative } from './native.ts'
 import type { ExecutorNativePort, NativeSession } from '../app/runtime-ports.ts'
-import { delegationTaskCard, formatUserAuthorizationContext } from '../sources/delegation-context.ts'
+import { type DelegationViewProvider, delegationTaskCard, formatUserAuthorizationContext } from '../sources/delegation-context.ts'
 import { UserContextSchema } from '../jarvis-gateway/contracts.ts'
 
 const now = (): string => new Date().toISOString()
@@ -142,15 +143,16 @@ export function transientRetryDelayMs(error: unknown, tries: number, nowMs = Dat
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
 /** Host dependencies used by `DshExecutor`. */
 export interface ExecutorHost {
+  delegationView?: DelegationViewProvider
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
   readonly native?: ExecutorNativePort
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
-    | 'assignmentInterrupted'>
+    | 'assignmentInterrupted' | 'mayDeliverHelp'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
-  readonly effects: Pick<Effects, 'enqueue' | 'handle'>
+  readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'cancel'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
@@ -167,7 +169,7 @@ export interface ExecutorHost {
   workspaceContext?(ticket: Ticket): { kind: 'local' | 'github'; directory: string; repository?: string }
   /** False for an assignment owned by a configured child Executor, including during recovery. */
   localTicket?(ticket: Ticket): boolean
-  prepareHandoff?(ticket: Ticket, assignment: Assignment): Promise<unknown[]>
+  prepareHandoff?(ticket: Ticket, assignment: Assignment, register: (verify: () => void) => void): Promise<unknown[]>
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** Stored Trigger of the message `trigger` replies to, when it replies to one. */
   repliedTo(trigger: Trigger): Trigger | undefined
@@ -248,8 +250,9 @@ export function userAuthorizationFields(trigger: Trigger): {
  * Formats a Trigger for worker delivery: author, thread, timestamp, text up to `TRIGGER_CHARS`, source message link,
  * optional routing note, and a preview of the replied-to message when the worker has not yet seen it.
  */
-export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
-  const delegated = delegationTaskCard(trigger)
+export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger,
+  view?: Parameters<typeof delegationTaskCard>[1]) {
+  const delegated = delegationTaskCard(trigger, view, 8000)
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
     ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...gatewaySummaryFields(trigger), ...userAuthorizationFields(trigger), ...link, ...(note ? { routing_note: note } : {}),
     ...(delegated ? { delegation: delegated } : {}),
@@ -289,6 +292,8 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
   // Mark triggers arriving on context-only subscriptions so the worker knows they are not addressed to the ticket.
   if (input.kind === 'trigger') return JSON.stringify({ ...trigger ?? { trigger_id: input.triggerId, read: `trigger/${input.triggerId}` },
     ...input.context ? { context: true } : {} })
+  if (input.kind === 'worker-help') return JSON.stringify({ kind: 'worker-help', ...input.answer,
+    instructions: 'Parent response. Verify the dependency before use. Report progress with help_resolved=[id] after checking it.' })
   if (input.kind === 'policy-changed') return policyMessage(input.effect)
   if (input.kind === 'resumed') return RESUMED
   if (input.kind === 'note') return `Note from the orchestrator, for context only: ${input.text}`
@@ -348,6 +353,8 @@ export class DshExecutor implements Executor {
   private readonly retryCount = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
+  /** Never deliver into an interrupted Worker until the old native turn and inbox have been reconciled. */
+  private readonly reconciling = new Set<string>()
   /**
    * The looks at background work of workers that went idle, by ticket, which hold their slots; a look ends when its worker
    * runs again or its Assignment ends.
@@ -361,6 +368,8 @@ export class DshExecutor implements Executor {
   private readonly personal = new Map<string, string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
   private readonly timers = new Set<ReturnType<typeof setTimeout>>()
+  /** Whether startup `resume()` has reconciled pre-restart running assignments so replayed pre-resume `idle` events cannot prematurely settle interrupted turns. */
+  private resumed = false
   /** Registers the `launch` and `delivery` effect handlers; both are held (concurrency limit 0) while processing is paused. */
   constructor(private readonly host: ExecutorHost) {
     this.native = host.native ?? localExecutorNative(host.context)
@@ -411,7 +420,8 @@ export class DshExecutor implements Executor {
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || this.host.localTicket?.(ticket) === false || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
     this.slots.reserve(ticketId, 'launch')
-    try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`) }
+    let beforeDelivery = false
+    try { await this.launch(ticket, assignment, () => { beforeDelivery = true }); this.transient.delete(`launch:${assignmentId}`) }
     catch (error) {
       // Shutdown or pause re-queues the launch for resume, and transient network/provider errors retry with backoff.
       // A failed prepare command is not retried automatically because an existing directory counts as prepared, so retrying
@@ -419,7 +429,7 @@ export class DshExecutor implements Executor {
       // ticket is marked failed and waits until new human input or an explicit retry arrives.
       if (this.host.closing() || error instanceof Later) throw error
       if (!(error instanceof PrepareFailed) && this.retries(`launch:${assignmentId}`, error) !== undefined) throw error
-      this.launchFailed(ticketId, assignmentId, error)
+      this.launchFailed(ticketId, assignmentId, error, beforeDelivery)
     } finally { this.slots.free(ticketId) }
   }
   /**
@@ -432,29 +442,43 @@ export class DshExecutor implements Executor {
     const first = this.host.store.tickets.get(ticketId)
     if (first && this.host.localTicket?.(first) === false) return
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
-    if (!first || !target || !first.undelivered.length) return
+    if (!first || !target) return
+    if (this.reconciling.has(target.id)) throw new Later('Checking the original Worker inbox')
+    const retry = first.workerHelp?.retry
+    if (retry) {
+      if (retry.assignmentId !== target.id) throw new Error('Worker retry is bound to a stale assignment')
+      if (Date.now() < retry.due) throw new Later('Waiting for the original provider cooldown')
+      if (!first.undelivered.length) return this.retryWorkerHelp(first, target, retry)
+    }
+    if (!first.undelivered.length) return
     let woken = false
     try {
       for (;;) {
         const ticket = this.host.store.tickets.get(ticketId)
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
         const inputId = ticket?.undelivered[0]
-        if (!ticket || !assignment || inputId === undefined) return
+        if (!ticket || !assignment || assignment.id !== target.id || inputId === undefined) return
+        if (ticket.workerHelp?.retry && ticket.workerHelp.retry.due > Date.now()) throw new Later('Provider cooldown')
+        const input = ticket.inputs.find(item => item.id === inputId)
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
         const sessionId = workerSessionId(ticketId)
         if (!woken && !this.running(ticket)) {
           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
-          const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
+          const person = input?.kind !== 'worker-help' && ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
           this.slots.reserve(ticketId, person ? 'person' : 'wake')
           woken = true
         }
-        const input = ticket.inputs.find(item => item.id === inputId)
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.native.current(sessionId)) {
             await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
           }
+          if (input?.kind === 'worker-help') {
+            await this.deliverHelp(ticket, assignment, input)
+            continue
+          }
           if (input) await this.deliverInput(ticket, assignment, input)
+          if (retry) this.clearRetry(ticketId, retry.id)
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
           const current = this.host.store.tickets.get(ticketId)
@@ -465,6 +489,59 @@ export class DshExecutor implements Executor {
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
       }
     } finally { if (woken) this.slots.free(ticketId) }
+  }
+  /** A contiguous group of answers wakes once. Persist the exact native identity before attempting the prompt. */
+  private async deliverHelp(ticket: Ticket, assignment: Assignment, first: Extract<TicketInput, { kind: 'worker-help' }>): Promise<void> {
+    const { engine, store, sessions } = this.host
+    const session = workerSessionId(ticket.id)
+    const batch = store.atomic(() => {
+      engine.mayDeliverHelp(ticket.id, assignment.id)
+      const active = store.tickets.get(ticket.id)!
+      const rows: typeof first[] = []
+      for (const id of active.undelivered) {
+        const input = active.inputs.find(item => item.id === id)
+        if (input?.kind !== 'worker-help' || input.nativeRequestId !== first.nativeRequestId) break
+        if (!active.workerHelp?.requests.some(item => item.assignmentId === assignment.id && item.id === input.answer.id
+          && item.status === 'answered' && item.revision === input.answer.revision + 1) || active.workerHelp.forwarded?.includes(input.answer.id))
+          throw new Error('Worker help recipient changed')
+        rows.push(input)
+      }
+      if (rows[0]?.id !== first.id) throw new Later('Worker inbox changed')
+      const ids = rows.map(row => row.id)
+      const request = workerHelpNativeRequestId(assignment.id, ids)
+      for (const row of rows) row.nativeRequestId = request
+      store.tickets.save(active)
+      return { request, ids, rows }
+    })
+    const authorize = () => {
+      engine.mayDeliverHelp(ticket.id, assignment.id)
+      const current = store.tickets.get(ticket.id)!
+      if (this.host.closing() || this.stopping.has(ticket.id) || this.reconciling.has(assignment.id)
+        || current.workerHelp?.retry && current.workerHelp.retry.due > Date.now()
+        || batch.ids.some((id, i) => current.undelivered[i] !== id)) throw new Later('Worker delivery changed')
+    }
+    const accepted = () => store.atomic(() => {
+      engine.inputsDelivered(ticket.id, assignment.id, batch.ids)
+      if (ticket.workerHelp?.retry) this.clearRetry(ticket.id, ticket.workerHelp.retry.id)
+    })
+    const text = batch.rows.length === 1 ? inputMessage(first)! : JSON.stringify({ kind: 'worker-help',
+      answers: batch.rows.map(row => ({ id: row.answer.id, revision: row.answer.revision,
+        ...capped(inputMessage(row)!, ASSIGNMENT_CHARS, inputResource(ticket.id, row.id)) })) })
+    if (await sessions.holds(session, batch.request)) {
+      const events = await this.native.events(session)
+      if (events.some(event => event.type === 'user/message' && event.data.source.kind === 'dsh-superagent'
+        && event.data.id === sessions.promptedId(batch.request))) {
+        store.atomic(() => { accepted(); engine.inputsRead(ticket.id, batch.ids) })
+        return
+      }
+      // A staged inbox entry still needs its owner's receipt. Reconcile it with the same immutable native identity.
+    }
+    await sessions.prompt(session, batch.request, text, 'steer', authorize, accepted)
+    if (store.tickets.get(ticket.id)?.undelivered.includes(first.id)) {
+      if (!await sessions.holds(session, batch.request)) throw new Error('Worker answer missing from native inbox and history')
+      authorize()
+      accepted()
+    }
   }
   private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<void> {
     // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.
@@ -487,7 +564,8 @@ export class DshExecutor implements Executor {
     if (!trigger) return undefined
     const parent = this.host.repliedTo(trigger)
     const seen = parent && (parent.id === ticket.origin.triggerId || ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === parent.id))
-    return triggerMessage(trigger, await this.host.sourceLink(trigger), note, seen ? undefined : parent)
+    return triggerMessage(trigger, await this.host.sourceLink(trigger), note, seen ? undefined : parent,
+      position => this.host.delegationView?.(trigger, workerSessionId(ticket.id), true, position, 8000))
   }
   /**
    * After the ending transaction commits (so a rollback leaves the worker working, and a launch the same transaction queued
@@ -565,10 +643,22 @@ export class DshExecutor implements Executor {
     return this.native.current(workerSessionId(ticket.id))?.status === 'running' || this.settling.has(ticket.id)
   }
   /** Marks a ticket failed after its launch fails; the ticket waits until new human input or an explicit retry arrives. */
-  private launchFailed(ticketId: string, assignmentId: string, error: unknown): void {
+  private launchFailed(ticketId: string, assignmentId: string, error: unknown, beforeDelivery: boolean): void {
     const ticket = this.host.store.tickets.get(ticketId)
     if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== assignmentId) return
-    this.failed(ticketId, formatError(error))
+    if (!beforeDelivery) return this.failed(ticketId, formatError(error))
+    this.host.store.atomic(() => {
+      const latest = latestAssignment(this.host.store.tickets.get(ticketId)!)
+      if (latest?.id !== assignmentId || latest.state !== 'pending' || latest.startedAt || latest.deliveredAt) return
+      // A control may have re-enqueued this very launch while the handoff was
+      // pending. Fence that effect in the same transaction as the failure.
+      this.host.effects.cancel('launch', assignmentId)
+      const summary = formatError(error)
+      const updated = this.host.engine.report(ticketId, { state: 'failed', summary })
+      latestAssignment(updated)!.report!.undeliveredAtFailure = [...updated.undelivered]
+      this.host.store.tickets.save(updated)
+      this.relay(resultRelay(updated, 'failed', summary))
+    })
   }
   /** Records a `failed` report on the ticket and relays the failure to the main Session in one transaction. */
   private failed(ticketId: string, summary: string): void {
@@ -578,7 +668,7 @@ export class DshExecutor implements Executor {
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
-  private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
+  private async launch(ticket: Ticket, assignment: Assignment, markUndelivered: () => void): Promise<void> {
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
       if (this.host.paused()) throw new Later('Processing is paused')
@@ -600,12 +690,37 @@ export class DshExecutor implements Executor {
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return
-    const handoff = await this.host.prepareHandoff?.(ticket, assignment)
+    let verifyHandoff: (() => void) | undefined
+    let handoff: unknown[] | undefined = undefined
+    const deliveryFailure = async () => {
+      // A recovered pending assignment may already have reached the native
+      // inbox. An unavailable receipt is never proof of absence.
+      const first = `assignment:${ticket.id}`
+      const request = ticket.assignments.length > 1 ? `${first}:${assignment.id}` : first
+      if (current() && await this.host.sessions.holds(sessionId, request).catch(() => undefined) === false) markUndelivered()
+    }
+    try { handoff = await this.host.prepareHandoff?.(ticket, assignment, verify => { verifyHandoff = verify }) }
+    catch (error) { await deliveryFailure(); throw error }
     if (!current()) return
     // A message put back for this Assignment may still wait in the Session, kept by a restart's cancel or persisted across a
     // crash, where this launch's message would take it into a step beside the copy delivered next: that copy is the only one.
-    await this.native.removePending(agent.id, (this.host.store.tickets.get(ticket.id)?.undelivered ?? []).map(id => this.host.sessions.promptedId(id)))
+    const pending = this.host.store.tickets.get(ticket.id)
+    await this.native.removePending(agent.id, (pending?.undelivered ?? []).map(id => {
+      const item = pending?.inputs.find(input => input.id === id)
+      return this.host.sessions.promptedId(item?.kind === 'worker-help' ? item.nativeRequestId ?? id : id)
+    }))
     if (!current()) return
+    // A late event may have reached native history just before pending removal. Reconcile it before resealing
+    // an unread offer for this assignment. The original assignment's acknowledgement cannot consume a new one.
+    const oldAnswers = pending?.inputs.filter((item): item is Extract<TicketInput, { kind: 'worker-help' }> =>
+      item.kind === 'worker-help' && !item.readAt && !!item.nativeRequestId && pending.undelivered.includes(item.id)) ?? []
+    if (oldAnswers.length) {
+      const events = await this.native.events(agent.id)
+      if (!current()) return
+      const history = new Set(events.flatMap(e => e.type === 'user/message' && e.data.source.kind === 'dsh-superagent' ? [e.data.id] : []))
+      const read = oldAnswers.filter(item => history.has(this.host.sessions.promptedId(item.nativeRequestId!)))
+      if (read.length) this.host.engine.inputsRead(ticket.id, read.map(item => item.id))
+    }
     // The first message holds the assignment and the source Trigger; a later Assignment's says only what is new, unless the
     // Session lost the first, such as when someone deleted it.
     const first = `assignment:${ticket.id}`
@@ -628,9 +743,18 @@ export class DshExecutor implements Executor {
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
         ...(batch.length ? { batch } : {}), ...context, ...retried, ...continuation })
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
-    await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
-      () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+    let rejected = false
+    try {
+      await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
+        () => {
+          if (!current()) throw new Error('Launch authorization changed before worker delivery')
+          try { verifyHandoff?.() } catch (error) { rejected = true; throw error }
+        },
+        () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+    } catch (error) {
+      if (rejected) await deliveryFailure()
+      throw error
+    }
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
@@ -646,8 +770,8 @@ export class DshExecutor implements Executor {
         const status = event.status
         // A turn that starts ends the look at its worker's background work; the turn's own idle looks afresh.
         if (status === 'running') { this.settling.get(ticketOfSession(event.sessionId) ?? '')?.abort(); return }
-        // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's.
-        if (status !== 'idle' || event.cancelled || this.host.closing() || !agent) return
+        // The turn a stop of the worker's subagents woke and cancelled is no turn of the worker's, nor is a pre-restart idle replayed before resume().
+        if (status !== 'idle' || event.cancelled || !this.resumed || this.host.closing() || !agent) return
         const ticket = this.ticketOf(agent)
         const assignment = ticket && runningAssignment(ticket)
         if (ticket && assignment && liveTicket(ticket)) void this.background(this.workerIdle(ticket, assignment, agent))
@@ -664,13 +788,13 @@ export class DshExecutor implements Executor {
         if (entry.type === 'assistant/message' && ticketId !== undefined && !this.host.closing()) {
           const ticket = this.host.store.tickets.get(ticketId)
           const assignment = ticket && runningAssignment(ticket)
-          if (assignment) this.transient.delete(assignment.id)
+          if (assignment && !ticket?.workerHelp?.retry) this.transient.delete(assignment.id)
         }
         if (entry.type !== 'user/message' || ticketId === undefined || entry.data.source.kind !== 'dsh-superagent' || this.host.closing()) return
         const message = entry.data
         const consumed = () => {
-          const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => input.kind === 'trigger' && !input.readAt
-            && this.host.sessions.promptedId(input.id) === message.id).map(input => input.id) ?? []
+          const read = this.host.store.tickets.get(ticketId)?.inputs.filter(input => (input.kind === 'trigger' || input.kind === 'worker-help') && !input.readAt
+            && this.host.sessions.promptedId(input.kind === 'worker-help' ? input.nativeRequestId ?? input.id : input.id) === message.id).map(input => input.id) ?? []
           if (read.length) this.host.engine.inputsRead(ticketId, read)
         }
         if (this.host.native) consumed()
@@ -709,6 +833,11 @@ export class DshExecutor implements Executor {
       if (this.host.localTicket?.(ticket) === false) continue
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running) {
+        if (ticket.workerHelp) {
+          this.reconciling.add(running.id)
+          this.track(ticket.id, this.recoverHelp(ticket, running))
+          continue
+        }
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
         // Input that was handed over but not yet taken.
         void this.background(this.native.cancel(workerSessionId(ticket.id), true))
@@ -716,6 +845,39 @@ export class DshExecutor implements Executor {
         this.host.engine.assignmentInterrupted(ticket.id, running.id)
       }
       else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
+    }
+    this.resumed = true
+  }
+  /** Freeze the old turn, then reconcile native history before restarting an unfinished assignment. */
+  private async recoverHelp(ticket: Ticket, assignment: Assignment): Promise<void> {
+    const session = workerSessionId(ticket.id)
+    const { store, engine, sessions } = this.host
+    try {
+      if (!this.native.current(session)) await sessions.ensure(session, ticket.execution?.directory ?? '', ticket.title, 'worker')
+      await this.native.cancel(session, true)
+      await this.native.stopBackground(session, 'dsh-superagent restarted', true)
+      await this.native.whenIdle(session)
+      const events = await this.native.events(session)
+      const read = new Set(events.flatMap(event => event.type === 'user/message' && event.data.source.kind === 'dsh-superagent' ? [event.data.id] : []))
+      if (this.host.closing()) return
+      if (this.native.current(session)?.status !== 'idle') throw new Error('The previous Worker has not stopped')
+      store.atomic(() => {
+        const active = store.tickets.get(ticket.id)
+        if (!active || !liveTicket(active) || runningAssignment(active)?.id !== assignment.id) return
+        const seen = active.inputs.filter(row => row.kind === 'worker-help' && !row.readAt && !active.workerHelp?.forwarded?.includes(row.answer.id)
+          && read.has(sessions.promptedId(row.nativeRequestId ?? row.id)))
+        if (seen.length) engine.inputsRead(ticket.id, seen.map(row => row.id))
+        const retry = active.workerHelp?.retry
+        if (retry) {
+          this.transient.set(assignment.id, { attempts: retry.attempts, cooldowns: retry.cooldowns })
+          if (!read.has(sessions.promptedId(retry.id))) this.deliver(active, assignment)
+          else { this.clearRetry(ticket.id, retry.id); engine.assignmentInterrupted(ticket.id, assignment.id) }
+        } else engine.assignmentInterrupted(ticket.id, assignment.id)
+      })
+      this.reconciling.delete(assignment.id)
+    } catch (error) {
+      if (!this.host.closing()) engine.deliveryFailed(ticket.id, assignment.id, 'Worker recovery needs confirmation: ' + formatError(error))
+      throw error
     }
   }
   /** Runs background worker event handling and updates the `worker` health entry on failure or recovery. */
@@ -743,8 +905,55 @@ export class DshExecutor implements Executor {
     this.transient.set(key, { attempts, cooldowns: state.cooldowns })
     return attempts
   }
+  private clearRetry(ticketId: string, id: string): void {
+    this.host.store.atomic(() => {
+      const current = this.host.store.tickets.get(ticketId)
+      if (current?.workerHelp?.retry?.id !== id) return
+      delete current.workerHelp.retry
+      this.host.store.tickets.save(current)
+    })
+  }
+  private async retryWorkerHelp(ticket: Ticket, assignment: Assignment, retry: NonNullable<WorkerHelpState['retry']>): Promise<void> {
+    const { store, engine, sessions } = this.host
+    const session = workerSessionId(ticket.id)
+    const live = () => {
+      const active = store.tickets.get(ticket.id)
+      return !!active && liveTicket(active) && active.workerHelp?.retry?.id === retry.id && runningAssignment(active)?.id === assignment.id
+        && active.inputs.length === retry.inputs && active.workerHelp.sequence === retry.sequence && !active.undelivered.length
+        && !workerHelpWaiting(active)
+    }
+    if (!live()) { this.clearRetry(ticket.id, retry.id); return }
+    const authorize = () => {
+      if (!live() || this.host.closing() || this.stopping.has(ticket.id)) throw new Later('Worker retry superseded')
+      engine.mayDeliverHelp(ticket.id, assignment.id)
+    }
+    if (this.running(ticket)) throw new Later('Waiting for an idle Worker')
+    this.slots.reserve(ticket.id, 'wake')
+    try {
+      if (!await sessions.holds(session, retry.id)) await sessions.prompt(session, retry.id,
+        'The last turn had a transient failure. Check the current assignment and resume only unfinished work.', 'queue', authorize,
+        () => this.clearRetry(ticket.id, retry.id))
+      this.clearRetry(ticket.id, retry.id)
+    } finally { this.slots.free(ticket.id) }
+  }
   /** Schedules a worker turn retry with exponential backoff or server-guided cooldown wait after a transient provider or network error. */
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown, tries: number, nowMs = Date.now()): void {
+    const current = this.host.store.tickets.get(ticketId)
+    if (current?.workerHelp) {
+      // Use the existing single-flight delivery effect, coalescing new answers with an outstanding retry even after a crash.
+      this.host.store.atomic(() => {
+        const active = this.host.store.tickets.get(ticketId)
+        const assignment = active && runningAssignment(active)
+        if (!active?.workerHelp || !liveTicket(active) || !assignment || assignment.id !== assignmentId || active.workerHelp.retry) return
+        const state = active.workerHelp
+        const count = state.retryCount = (state.retryCount ?? 0) + 1
+        state.retry = { assignmentId, id: `retry:${assignmentId}:${count}`, inputs: active.inputs.length, sequence: state.sequence,
+          due: nowMs + transientRetryDelayMs(error, tries, nowMs), ...this.transient.get(assignmentId)! }
+        this.host.store.tickets.save(active)
+        this.deliver(active, assignment)
+      })
+      return
+    }
     const retrySeq = (this.retryCount.get(assignmentId) ?? 0) + 1
     this.retryCount.set(assignmentId, retrySeq)
     const text = `Your last turn failed for a passing reason (${formatError(error).slice(0, 200)}). Continue the assignment where it stopped.`
@@ -798,8 +1007,6 @@ export class DshExecutor implements Executor {
     await this.native.whenIdle(agent.id)
     // A turn that failed for a passing reason goes on after its backoff, which is no end of the turn.
     if (this.resuming.has(idle.id) || this.native.current(agent.id)?.status !== 'idle') return
-    // A turn that ended as turns do starts the count of passing failures again.
-    this.transient.delete(idle.id)
     // The ticket while the Assignment that went idle runs it.
     const live = () => {
       const stored = this.host.store.tickets.get(ticket.id)
@@ -813,7 +1020,9 @@ export class DshExecutor implements Executor {
       return ((report?.state === 'ready' || !!stored.attention) && !since) || waitsForPerson(stored)
     }
     const before = live()
-    if (!before || this.host.closing()) return
+    if (!before || this.host.closing() || this.reconciling.has(idle.id) || before.workerHelp?.retry) return
+    // A retrying turn also emits idle. Retain its failure count until an actual turn succeeds or ends normally.
+    this.transient.delete(idle.id)
     // A turn a person started in the Session is the person's work, which goes on in the background as any turn's does.
     const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
@@ -835,6 +1044,23 @@ export class DshExecutor implements Executor {
     finally { clearTimeout(timer); if (this.settling.get(ticket.id) === look) this.settling.delete(ticket.id) }
     const current = live()
     if (this.host.closing() || look.signal.aborted || (!quiet && !limit.signal.aborted) || !current || this.resuming.has(idle.id)) return
+    const fresh = () => {
+      const active = live()
+      return !!active && !this.reconciling.has(idle.id) && !active.workerHelp?.retry
+        && ticket.workerHelp?.sequence === active.workerHelp?.sequence && ticket.inputs.length === active.inputs.length
+        && !active.undelivered.length && this.native.current(agent.id)?.status === 'idle'
+        && !active.inputs.some(input => (input.kind === 'worker-help' || input.kind === 'trigger') && input.readAt === null)
+    }
+    if (current.workerHelp && !fresh()) return
+    if (quiet && workerHelpWaiting(current)) {
+      this.host.store.atomic(() => {
+        const active = live()
+        if (!active || !fresh() || !workerHelpWaiting(active)) return
+        this.host.engine.turnEnded(ticket.id, idle.id)
+        this.host.engine.report(ticket.id, { state: 'waiting', summary: latestReport(active)?.summary ?? '' })
+      })
+      return
+    }
     if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
@@ -856,7 +1082,7 @@ export class DshExecutor implements Executor {
     const text = last?.type === 'assistant/message'
       ? last.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim() : ''
     const said = [text, stopped].filter(Boolean).join('\n\n')
-    if (!live() || this.host.closing() || this.resuming.has(idle.id)) return
+    if (!live() || this.host.closing() || this.resuming.has(idle.id) || current.workerHelp && !fresh()) return
     this.host.store.atomic(() => {
       const before = latestReport(current)?.summary ?? ''
       const updated = this.host.engine.report(ticket.id, { state: 'waiting', summary: said || before })

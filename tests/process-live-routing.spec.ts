@@ -2,6 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, Store, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { Capability, DelegationCatalog, DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
 import { controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
@@ -31,11 +32,11 @@ function harness() {
   const cards: { instanceId: Id; card: Card }[] = [], sent: DelegationRequest[] = []
   const catalog: { targets: Capability[]; override?: DelegationCatalog; reads: number } = { targets: [], reads: 0 }
   const hooks: { route?(turn: NativeTurn, card: Card): Promise<void>; worker?(id: Id, turn: NativeTurn): Promise<void>;
-    beforeSubmit?(request: DelegationRequest): Promise<void>; catalog?(): Promise<DelegationCatalog> } = {}
-  const open = (id: Id, options: { managementOnly?: boolean } = {}) => {
-    const config = configuration(id)
+    beforeSubmit?(request: DelegationRequest): Promise<void>; catalog?(): Promise<DelegationCatalog>; taskMaterials?: ProcessHost['taskMaterials'] } = {}
+  const open = (id: Id, options: { managementOnly?: boolean } = {}, config = configuration(id)) => {
     if (id === 'parent') config.delegationTargets = structuredClone(catalog.targets)
     const host: ProcessHost = {
+      taskMaterials: hooks.taskMaterials ?? declaredTaskMaterials,
       async run(request) {
         if (!request.sessionKey.startsWith('delegation:')) return { status: 'complete', text: 'Conversation' }
         await nodes[id].tool({ ...request, name: 'delegation_prepare', args: { summary: 'Read the exact source within the accepted parent scope.' } })
@@ -102,6 +103,85 @@ const pause = async (runtime: ProcessRuntime, value: boolean) => {
 }
 
 describe('live child catalogs on the original Router path', () => {
+  it('corrects only the name in one turn with the original target and current admission checks', async () => {
+    const h = harness()
+    h.catalog.targets.push(capability('first'))
+    const child = h.open('first'); await child.ready
+    h.hooks.route = async (turn, card) => {
+      const decision = { kind: 'accept', trigger_id: card.trigger_id, target_instance_id: 'first',
+        title: 'Read bounded source', acknowledgement: 'Accepted bounded request.' }
+      const route = async (worktree_name: string) => {
+        const result = await turn.tool('orchestrator_route', { decisions: [{ ...decision, worktree_name }] }) as { results: { refused?: string }[] }
+        return result.results[0]!
+      }
+      const reads = h.catalog.reads
+      expect((await route('pr42-check-build')).refused).toContain('same turn')
+      expect(h.catalog.reads).toBe(reads)
+      expect((await h.nodes.parent.state()).tickets).toEqual([])
+      expect(h.sent).toEqual([])
+      expect((await route('check-pr42-build')).refused).toBeUndefined()
+      expect(h.catalog.reads).toBeGreaterThan(reads)
+    }
+    const parent = h.open('parent')
+    await submit(parent, 'correct-name', 'Check the requested source')
+    await wait(async () => {
+      expect(h.native.parent.errors).toEqual([])
+      expect((await parent.state()).tickets[0]?.ended?.outcome).toBe('completed')
+    })
+    expect(h.cards.map(c => c.instanceId)).toEqual(['parent', 'first'])
+    for (const { card } of h.cards) {
+      expect(card).toMatchObject({ next_action: expect.stringContaining('only worktree_name') })
+      expect(card).toMatchObject({ next_action: expect.stringContaining('The original command and target cannot be changed') })
+    }
+    expect(h.sent.filter(r => r.operation === 'submit')).toMatchObject([{ targetInstanceId: 'first' }])
+    expect((await child.state()).tickets).toHaveLength(1)
+    expect(h.native.first.errors).toEqual([])
+  })
+
+  it.each(['cancel', 'suspend', 'stop'] as const)('fences late material evidence across %s during host admission', async mode => {
+    const h = harness(), pending = Promise.withResolvers<void>()
+    releases.push(pending.resolve)
+    h.catalog.targets.push(capability('first'))
+    await h.open('first').ready
+    const provider = vi.fn(declaredTaskMaterials).mockImplementationOnce(async input => {
+      await pending.promise
+      return declaredTaskMaterials(input)
+    })
+    h.hooks.taskMaterials = provider
+    const parent = h.open('parent')
+    await submit(parent, 'material-wait', 'Read the selected source after checking materials')
+    await wait(() => expect(provider).toHaveBeenCalledTimes(1))
+    const ticket = (await parent.state()).tickets[0]!
+    expect(h.sent).toEqual([])
+    if (mode === 'cancel') {
+      expect(await parent.management({ method: 'POST', path: `tickets/${ticket.id}/stop`, body: {} })).toMatchObject({ status: 200 })
+      await wait(async () => expect((await parent.state()).tickets[0]?.ended?.outcome).toBe('stopped'))
+      pending.resolve()
+      await provider.mock.results[0]!.value
+      expect((await parent.state()).delegations.outgoing).toEqual([])
+      expect(h.sent).toEqual([])
+      return
+    }
+    await parent.close({ suspendInFlight: mode === 'suspend' })
+    const reopened = h.open('parent', {}, parent.config)
+    await reopened.ready
+    pending.resolve()
+    if (mode === 'stop') {
+      expect((await reopened.state()).tickets[0]?.ended?.outcome).toBe('stopped')
+      expect(provider).toHaveBeenCalledTimes(1)
+      expect((await reopened.state()).delegations.outgoing).toEqual([])
+      expect(h.sent).toEqual([])
+      return
+    }
+    await wait(() => expect(provider).toHaveBeenCalledTimes(2))
+    expect(provider.mock.calls[1]![0]).toEqual(provider.mock.calls[0]![0])
+    await wait(async () => expect((await reopened.state()).tickets[0]?.ended?.outcome).toBe('completed'))
+    expect(h.sent.filter(item => item.operation === 'submit')).toMatchObject([{
+      parentTicketId: ticket.id, parentAssignmentId: ticket.assignments[0]!.id, targetInstanceId: 'first',
+    }])
+    expect(h.native.parent.errors).toEqual([])
+  }, 15000)
+
   it('keeps an existing local Worker and its capacity while an added child becomes ready for later work', async () => {
     const h = harness(), started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(); releases.push(release.resolve)
     let localTurns = 0

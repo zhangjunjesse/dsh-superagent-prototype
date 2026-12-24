@@ -1,4 +1,5 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
+import { workerHelpPending, type WorkerHelpRequest, type WorkerHelpAnswer } from './worker-help.ts'
 import { UserError } from './errors.ts'
 import { Dispatches } from './dispatch.ts'
 import { isoTime, latestAssignment, liveTicket } from './model.ts'
@@ -11,6 +12,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import { RouterRecovery } from './router-recovery.ts'
 import { ResultReviews, type DepartmentMatchOrder, type ResultReportRecovery } from './result-reviews.ts'
 
 export type { EngineOptions } from './part.ts'
@@ -32,6 +34,7 @@ export class Engine {
   private readonly evals: Evals
   private readonly intake: Intake
   private readonly dispatch: Dispatches
+  readonly router: RouterRecovery
   private readonly reviews: ResultReviews
   constructor(private readonly options: EngineOptions) {
     this.repo = options.repo
@@ -40,6 +43,7 @@ export class Engine {
     this.tickets = new Tickets(options, this.replies)
     this.assignments = new Assignments(options, this.tickets, this.replies)
     this.reviews = new ResultReviews(options, this.tickets, this.assignments)
+    this.router = new RouterRecovery(options, this.reviews)
     this.evals = new Evals(options, this.tickets)
     this.intake = new Intake(options, this.tickets)
   }
@@ -184,6 +188,8 @@ export class Engine {
 
   /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
   candidateDelivered(evalId: string): void { this.repo.atomic(() => { this.evals.delivered(evalId, this.options.policy()) }) }
+  /** Pauses active Eval deadlines across a clean host shutdown so restart downtime does not expire in-flight assessments. */
+  pauseEvalsForShutdown(): void { this.repo.atomic(() => { this.evals.pauseForShutdown() }) }
   /**
    * Queue a stored Trigger for a fresh Eval, such as a person's replay; returns false while an Eval holds it.
    * @throws UserError when the trigger is unknown.
@@ -293,8 +299,13 @@ export class Engine {
   report(ticketId: string, report: WorkerReport): Ticket {
     return this.repo.atomic(() => {
       const ticket = this.repo.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+      if (ticket && workerHelpPending(ticket) && report.state === 'ready') throw new Error('Resolve pending Worker help before reporting ready')
+      if (report.workerHelp && report.state !== 'progress') throw new Error('Worker help requires a progress report')
       // Ordinary local ready reports retain their original semantics. A reviewed task's local continuation returns to its owner.
-      if (this.options.resultReview && assignment?.continuation && ['ready', 'dropped', 'blocked', 'failed'].includes(report.state)) {
+      const localContinuation = !!assignment && (!!assignment.continuation || !!ticket && report.state === 'ready' && this.options.resultReview?.reviewLocal?.(ticket))
+        && (!assignment.executionTarget || assignment.executionTarget === 'local')
+        && !assignment.executionTargets?.length
+      if (this.options.resultReview && localContinuation && ['ready', 'dropped', 'blocked', 'failed'].includes(report.state)) {
         if (report.state === 'ready' && report.question) throw new UserError('questionWithResult')
         this.reviews.stage(ticketId, assignment.id, key('local-result', assignment.id, report.state, report.summary, report.question ?? ''), report.summary, report)
         return this.repo.tickets.get(ticketId)!
@@ -302,9 +313,21 @@ export class Engine {
       return this.assignments.report(ticketId, report)
     })
   }
+  /** The parent transport supplies the authenticated original delegation, never a model-supplied identity. */
+  answerWorkerHelp(ticketId: string, assignmentId: string, answer: WorkerHelpAnswer, delegationId: string): Ticket {
+    return this.repo.atomic(() => this.assignments.answerWorkerHelp(ticketId, assignmentId, answer, delegationId))
+  }
+  forwardWorkerHelp(ticketId: string, assignmentId: string, request: WorkerHelpRequest, branchId: string): WorkerHelpRequest {
+    return this.repo.atomic(() => this.assignments.forwardWorkerHelp(ticketId, assignmentId, request, branchId))
+  }
+  finishForwardedHelp(ticketId: string, assignmentId: string, id: string, superseded = false): void {
+    this.repo.atomic(() => { this.assignments.finishForwardedHelp(ticketId, assignmentId, id, superseded) })
+  }
+  workerHelpAvailable(ticket: Ticket): boolean { return this.assignments.workerHelpAvailable(ticket) }
+  mayDeliverHelp(ticketId: string, assignmentId: string): void { this.assignments.mayDeliverHelp(ticketId, assignmentId) }
   /** A verified executor result waits for the owner; recovery can replace only the named stale transport report. */
-  stageResultReview(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, recovery?: ResultReportRecovery): ResultReview {
-    return this.repo.atomic(() => this.reviews.stage(ticketId, assignmentId, evidenceRef, summary, undefined, recovery))
+  stageResultReview(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, recovery?: ResultReportRecovery, report?: WorkerReport): ResultReview {
+    return this.repo.atomic(() => this.reviews.stage(ticketId, assignmentId, evidenceRef, summary, report, recovery))
   }
   /** Only for remembering a negative match. Acceptance and continuation use the full execution context. */
   departmentMatchContext(ticket: Ticket, assignment: Assignment, order: DepartmentMatchOrder = 'matching'): string {
@@ -344,4 +367,4 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'mayDeliverHelp' | 'workerHelpAvailable' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

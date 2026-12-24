@@ -32,7 +32,8 @@ const peer = new ProcessPeer(process, {
   state() {
     const file = join(config.stateDir, 'fixture-state.json');
     return { pid: process.pid, instanceId: config.instanceId, value: existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null,
-      secretInherited: Boolean(process.env.SUPERJARVIS_TEST_SECRET), capabilityHold };
+      secretInherited: Boolean(process.env.SUPERJARVIS_TEST_SECRET), home: Object.fromEntries(['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']
+        .map(name => [name, process.env[name]])), capabilityHold };
   },
   'capabilities.hold'(input) {
     if (capabilityHold && capabilityHold.operationId !== input.operationId) throw new Error('Capability hold owner differs');
@@ -48,6 +49,7 @@ const peer = new ProcessPeer(process, {
     capabilityTasks = stopBlocked ? capabilityTasks.map(task => ({ ...task, status: 'stopping', reasons: ['delegation_stop_pending'] })) : [];
     return capabilityActivity();
   },
+  taskMaterials(input) { return peer.call('taskMaterials', input); },
   'test.capabilityTask'(task) { capabilityTasks.push(task); return capabilityActivity(); },
   'test.stopBlocked'(input) { stopBlocked = input.blocked; return { stopCalls, stopBlocked }; },
   'lifecycle.drain'() { return { stopped: true }; },

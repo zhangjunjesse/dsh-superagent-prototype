@@ -1,4 +1,5 @@
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
+import type { WorkerHelpAnswer, WorkerHelpState } from './worker-help.ts'
 import type { Reason } from './reasons.ts'
 import { key } from './ids.ts'
 
@@ -152,7 +153,7 @@ export type AdmissionCell = 'listedUnaddressed' | 'unlistedAddressed' | 'unliste
  */
 export type AcceptMode = 'off' | 'observe' | 'auto'
 /** Native execution capabilities supported by the host's delegation adapter. Selection does not grant task authority. */
-export const DELEGATION_TOOLS = ['read', 'glob', 'grep', 'read_image', 'write', 'edit', 'bash', 'pwsh', 'web_search', 'web_fetch'] as const
+export const DELEGATION_TOOLS = ['read', 'glob', 'grep', 'read_image', 'write', 'edit', 'bash', 'pwsh', 'web_search', 'web_fetch', 'run_model_verification'] as const
 /** Host-verified authority inherited from one accepted direct parent's task; never supplied by a model. */
 export interface DelegationAuthority {
   delegationId: string
@@ -181,6 +182,8 @@ export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
   | { via: 'listed'; addressed?: 'mention' | 'direct'; observation?: { mode?: AcceptMode }; authority?: string }
   /** A message of a bot on its Source's bot list: an inferred candidate at most, never an explicit request or a stop. */
   | { via: 'bot'; addressed?: 'mention' | 'direct'; observation: { mode: AcceptMode } }
+  /** Host-reserved background action with a ledger-backed principal and scope. */
+  | { via: 'autonomy'; addressed: 'direct'; commandId: string; principalId: string }
   /** A trusted runtime verified the accepted parent mandate and this immutable machine command. */
   | { via: 'delegation'; addressed?: 'direct'; delegation: DelegationAuthority }
 )
@@ -195,8 +198,25 @@ export interface Mandate {
   scope: string
 }
 
+/** Durable model incident on an exact Router request. Raw provider messages may contain credentials. */
+export interface RouterFailure {
+  turn: number
+  at: string
+  code: 'QUOTA' | 'AUTH' | 'RATE_LIMIT' | 'PROVIDER' | 'INTERRUPTED' | 'MALFORMED_RESPONSE'
+  model: string
+  /** Selected route when the effective alias and actual request header differ. */
+  selectedModel?: string
+  /** Verified preceding readiness relay when shutdown aborted its identical successor. */
+  previousRelay?: string
+  attempt: number
+  reportRef?: string
+  retryAt?: string
+  retrySentAt?: string
+}
+
 /** Active trigger evaluation on a thread; at most one exists per thread. */
 export interface Evaluation {
+  modelFailure?: RouterFailure
   id: string
   threadKey: string
   triggerIds: string[]
@@ -286,7 +306,9 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string
+    /** Only the launcher can attest that handoff ended before the first native delivery. */
+    undeliveredAtFailure?: string[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -296,6 +318,8 @@ export interface Assignment {
   idleAt?: string
   /** A continuation chooses its own executor; absent only for the original trigger-bound route. */
   executionTarget?: string
+  /** Parallel child execution targets when a continuation fans out concurrently across 2+ distinct child departments. */
+  executionTargets?: string[]
   /** Remaining work under the original mandate, without replacing the original executor instructions. */
   continuation?: { reviewId: string; instructions: string }
   /** Evidence and main-Session judgements remain attached to the assignment that produced them. */
@@ -303,6 +327,7 @@ export interface Assignment {
 }
 /** A result held for the owning main Session, bound to immutable evidence and the complete current task context. */
 export interface ResultReview {
+  modelFailure?: RouterFailure
   id: string
   evidenceRef: string
   contextRef: string
@@ -312,7 +337,7 @@ export interface ResultReview {
 }
 export type ResultReviewDecision =
   | { kind: 'accept'; summary: string }
-  | { kind: 'continue'; summary: string; instructions: string; targetInstanceId?: string }
+  | { kind: 'continue'; summary: string; instructions: string; targetInstanceId?: string; targetInstanceIds?: string[] }
 /** Stable identity derived from the actual saved report, shared by snapshots and Outbox context. */
 export function reportReference(assignment: Pick<Assignment, 'id' | 'report'>): string | undefined {
   const report = assignment.report
@@ -320,6 +345,8 @@ export function reportReference(assignment: Pick<Assignment, 'id' | 'report'>): 
 }
 
 export type TicketInput =
+  /** A parent response to the named request on the original assignment. It is neither authority nor a human message. */
+  | { id: string; kind: 'worker-help'; at: string; answer: WorkerHelpAnswer; nativeRequestId?: string; readAt?: string | null; deliveredTo?: string }
   /** A Trigger on one of its Threads, or attached to it; `human` when a person wrote it. */
   | { id: string; kind: 'trigger'; triggerId: string; at: string; note?: string; human?: true
     /** Core-verified parent control, actionable without pretending that a person wrote it. */
@@ -384,6 +411,7 @@ export interface Ticket {
   attention?: Attention
   assignments: Assignment[]
   inputs: TicketInput[]
+  workerHelp?: WorkerHelpState
   /** Inputs not yet handed to a running assignment. */
   undelivered: string[]
   /**

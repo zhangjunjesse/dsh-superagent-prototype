@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import { afterEach, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { Capability } from '../src/process-runtime/delegation-contract.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
@@ -31,7 +32,7 @@ it('holds the original newly accepted task once without launching a local Worker
     if (card.kind === 'candidate') route = await turn.tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: card.trigger_id,
       title: 'Repair and independently certify marker', worktree_name: 'marker', acknowledgement: 'Accepted repair and certification.', missing_department: requirement }] })
   })
-  const host: ProcessHost = { run: async request => {
+  const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
     if (request.text !== 'Hello while waiting') await node.tool({ ...request, name: 'jarvis_work_submit', args: {
       operation: 'new', request: { quote: request.text, summary: request.text } } })
     return { status: 'complete', text: 'Understood.' }
@@ -79,6 +80,7 @@ it('retains a department refusal when the owner reorders its grants, and recheck
       }
     })
     owner = createProcessRuntime({ ...config, workerTools, workerSkills, delegationTargets: [candidate] }, {
+      taskMaterials: declaredTaskMaterials,
       run: async request => {
         await owner.tool({ ...request, name: 'jarvis_work_submit', args: { operation: 'new', request: { quote: request.text, summary: request.text } } })
         return { status: 'complete', text: 'Accepted.' }
@@ -126,7 +128,7 @@ async function recoverDepartment(mode: 'cleanup-failure' | 'offline' | 'interrup
   let deferredAttempt = ''
   let root: ProcessRuntime
   function open(input: ProcessRuntimeConfig) {
-    const host: ProcessHost = { run: async request => {
+    const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
       const owner = nodes.get(input.instanceId)!
       if (request.sessionKey.startsWith('delegation:')) await owner.tool({ ...request, name: 'delegation_prepare', args: { summary: 'Validate the exact original version only.' } })
       else await owner.tool({ ...request, name: 'jarvis_work_submit', args: { operation: 'new', request: { quote: request.text, summary: request.text } } })
@@ -268,7 +270,7 @@ it('forwards a partial-result department wait up the immutable delegation path a
   const labCapability = { instanceId: 'lab', organizationName: 'Testing', description: requirement.responsibility, tools: ['read', 'write'] as ('read' | 'write')[] }
   const divisionCatalog: typeof labCapability[] = []
   function open(id: keyof typeof configs) {
-    const host: ProcessHost = { run: async request => {
+    const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
       await nodes[id].tool({ ...request, name: request.sessionKey.startsWith('delegation:') ? 'delegation_prepare' : 'jarvis_work_submit', args:
         request.sessionKey.startsWith('delegation:') ? { summary: 'Repair and independently certify the fixed version.' }
           : { operation: 'new', request: { quote: request.text, summary: request.text } } })

@@ -103,7 +103,7 @@ export class ResultReviews extends EnginePart {
     if (prior?.decision) {
       const { at: _at, assignmentId: _next, ...committed } = prior.decision
       const identity = (value: ResultReviewDecision) => key(value.kind, value.summary,
-        ...value.kind === 'continue' ? [value.instructions, value.targetInstanceId ?? 'local'] : [])
+        ...value.kind === 'continue' ? [value.instructions, ...(value.targetInstanceIds?.length ? value.targetInstanceIds : [value.targetInstanceId ?? 'local'])] : [])
       if (identity(committed) !== identity(decision)) throw new Error('Result review already has a different decision')
       return saved
     }
@@ -119,7 +119,7 @@ export class ResultReviews extends EnginePart {
     review.decision = { ...decision, at: this.now() }
     this.repo.tickets.save(ticket)
     if (decision.kind === 'accept') return this.reportAcceptance(ticket, assignment, decision.summary)
-    const next = this.tickets.continueReviewed(ticket, assignment, review.id, decision.instructions, decision.targetInstanceId)
+    const next = this.tickets.continueReviewed(ticket, assignment, review.id, decision.instructions, decision.targetInstanceId, decision.targetInstanceIds)
     review.decision.assignmentId = next.id
     this.repo.tickets.save(ticket)
     return this.require(ticketId)

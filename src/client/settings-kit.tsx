@@ -79,11 +79,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     </ModelCatalogContext.Provider>
   </SettingsContext.Provider>
 }
-export function useBlockDraft<V>(block: string, saved: V, revision: number, toValue: (draft: V) => unknown = draft => draft) {
+export function useBlockDraft<V>(block: string, saved: V, revision: number, toValue: (draft: V) => unknown = draft => draft, draftKey = block) {
   const { t, call, notify, notifySettingsChanged } = usePanel()
   const { state } = usePanelData()
   const { reload } = useSettings()
-  return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
+  return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${draftKey}`, saved, revision, reload, save: async (value, from) => {
     const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from } })
     notify(t(result.restarting ? 'savedRestarting' : 'saved'))
     notifySettingsChanged({ kind: 'block', block })
@@ -132,13 +132,13 @@ export type MountModelPicker = (host: HTMLElement, options: {
 }) => ModelPicker
 export const ModelPickerContext = createContext<MountModelPicker | undefined>(undefined)
 
-function CatalogModelField({ id, mount, value, catalog, onChange, refresh }: {
-  id: string; mount: MountModelPicker; value: RoleModel; catalog?: Catalog
+function CatalogModelField({ id, mount, value, catalog, onChange, refresh, explicit }: {
+  id: string; mount: MountModelPicker; value: RoleModel; catalog?: Catalog; explicit: boolean
   onChange: (value: RoleModel) => void; refresh: () => Promise<void>
 }) {
   const { t } = usePanel()
   const label = t('modelName'), host = useRef<HTMLDivElement>(null), picker = useRef<ModelPicker>()
-  const selected = value ?? catalog?.default ?? null
+  const selected = explicit ? value : value ?? catalog?.default ?? null
   const callbacks = useRef({ selected, onChange, refresh })
   useLayoutEffect(() => { callbacks.current = { selected, onChange, refresh } }, [selected, onChange, refresh])
   useLayoutEffect(() => {
@@ -161,9 +161,9 @@ function CatalogModelField({ id, mount, value, catalog, onChange, refresh }: {
     return () => { picker.current?.destroy(); picker.current = undefined }
   }, [id, mount, label])
   useLayoutEffect(() => { picker.current?.update(catalog, selected) }, [id, mount, label, catalog, selected])
-  return <><div ref={host} />{value && <Button size="sm" onClick={() => onChange(null)}>{t('modelInherit')}</Button>}</>
+  return <><div ref={host} />{!explicit && value && <Button size="sm" onClick={() => onChange(null)}>{t('modelInherit')}</Button>}</>
 }
-export function ModelField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
+export function ModelField({ id, value, onChange, explicit = false }: { id: string; value: RoleModel; explicit?: boolean; onChange: (next: RoleModel) => void }) {
   const { t, call } = usePanel()
   const mount = useContext(ModelPickerContext)
   const sharedCatalog = useContext(ModelCatalogContext)
@@ -191,7 +191,7 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
   </Field>
   const manual = <>
     <div className="dt-grid3">
-      {input('provider', t('modelProvider'), t('modelInherit'))}{input('model', t('modelName'), t('modelInherit'))}{input('effort',
+      {input('provider', t('modelProvider'), explicit ? '' : t('modelInherit'))}{input('model', t('modelName'), explicit ? '' : t('modelInherit'))}{input('effort',
         t('modelEffort'), t('modelEffortDefault'))}
     </div>
     <datalist id={`${listPrefix}-providers`}>{catalog?.groups.map(group => <option key={group.id}
@@ -203,10 +203,10 @@ export function ModelField({ id, value, onChange }: { id: string; value: RoleMod
     </datalist>
   </>
   return <div className="dt-model">
-    <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
-      ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>
+    {!explicit && <Hint>{fallback ? t('defaultModel', { model: `${fallback.provider} / ${fallback.model}${fallback.reasoningEffort
+      ? ` · ${fallback.reasoningEffort}` : ''}` }) : t('defaultModelUnavailable')}</Hint>}
     {error && <p className="dt-error">{t('modelCatalogError', { error })}</p>}
-    {mount ? <><CatalogModelField id={id} mount={mount} catalog={catalog} value={value} onChange={onChange}
+    {mount ? <><CatalogModelField explicit={explicit} id={id} mount={mount} catalog={catalog} value={value} onChange={onChange}
       refresh={sharedCatalog ? sharedCatalog.refresh : async () => { setLocalCatalog(await call('GET models')); setLocalError(undefined) }} />
       <details><summary>{t('modelManualEntry')}</summary>{manual}</details></> : manual}
   </div>

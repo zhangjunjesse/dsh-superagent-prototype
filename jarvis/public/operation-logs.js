@@ -45,6 +45,37 @@
     return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
   };
   const historyLabel = item => item.detail?.provenance === 'snapshot' || /snapshot/i.test(item.event) ? '状态快照' : item.historical ? '历史记录' : '';
+  const matterLabel = trace => trace.matter ? '事项 · ' + trace.matter.title : '暂无关联事项';
+  const workState = trace => [trace.statusLabel, trace.endedAt && shortClock(trace.endedAt)].filter(Boolean).join(' · ');
+  const workLinks = trace => [
+    ...(trace.predecessorWorkRef ? [['前序工单', trace.predecessorWorkRef]] : []),
+    ...(trace.successorWorkRefs || []).map(ref => ['续办工单', ref]),
+  ];
+  const context = node('div', 'logs-trace-context');
+  byId('logs-list-heading-title')?.parentElement?.after(context);
+  let lastContext;
+  function renderTraceContext(trace) {
+    const signature = trace && JSON.stringify([trace.traceId, trace.matter, workState(trace), workLinks(trace)]);
+    context.hidden = !trace;
+    if (lastContext === signature) return;
+    lastContext = signature;
+    context.replaceChildren();
+    if (!trace) return;
+    context.append(node('span', 'logs-work-state ' + trace.status, workState(trace)));
+    const matter = node('span', '', matterLabel(trace));
+    if (trace.matter?.id) matter.title = trace.matter.id;
+    context.append(matter);
+    for (const [label, ref] of workLinks(trace)) {
+      const button = node('button', 'logs-trace-link', label + ' · ' + ref);
+      button.type = 'button';
+      button.addEventListener('click', () => {
+        if (selectedId !== null) closeDetailDrawer();
+        traceFilterTab = 'all';
+        showTrace(trace.traceId.slice(0, trace.traceId.lastIndexOf(':') + 1) + ref);
+      });
+      context.append(button);
+    }
+  }
 
   function computeVisibleItems() {
     if (!supportsModes || filters.mode !== 'key' || filters.q) return items;
@@ -155,6 +186,7 @@
     const headingSub = byId('logs-list-heading-sub');
     if (headingTitle && headingSub) {
       const activeTrace = traces.find(t => t.traceId === filters.trace);
+      renderTraceContext(activeTrace);
       headingTitle.textContent = activeTrace ? `${activeTrace.title} (${activeTrace.workRef})` : (filters.trace || '最新收录');
       const modeNames = { key: '关键动作 · 已合并配对工具调用', milestones: '交接与交付里程碑', all: '完整原始事件流' };
       headingSub.textContent = supportsModes ? (modeNames[filters.mode] || '按收录顺序') : '按收录顺序';
@@ -180,7 +212,8 @@
       return true;
     });
     byId('logs-trace-total').textContent = `${matching.length} 条`;
-    const surface = JSON.stringify([filters.trace, traceFilterTab, matching.map(t => [t.traceId, t.title, t.status, t.rawCount, t.keyCount, t.errorCount, t.latestAt, t.latestOrgName, t.latestTitle])]);
+    const surface = JSON.stringify([filters.trace, traceFilterTab, matching.map(t => [t.traceId, t.title, t.matter,
+      t.status, workState(t), workLinks(t), t.rawCount, t.keyCount, t.errorCount, t.latestAt, t.latestOrgName, t.latestTitle])]);
     if (surface === renderedTraces) return;
     renderedTraces = surface;
 
@@ -200,12 +233,24 @@
       btn.dataset.pickTrace = tr.traceId;
       if (tr.traceId === filters.trace) btn.setAttribute('aria-current', 'true');
       const top = node('div', 'logs-tc-top');
-      top.append(node('span', `logs-tc-dot ${tr.status || 'done'}`), node('span', 'logs-tc-title', tr.title || tr.workRef), node('span', 'logs-tc-time', shortClock(tr.latestAt)));
+      const clock = node('span', 'logs-tc-time', shortClock(tr.latestAt));
+      clock.title = '最近日志 · ' + dateText(tr.latestAt);
+      const title = node('span', 'logs-tc-title', tr.title || tr.workRef);
+      title.title = title.textContent;
+      top.append(node('span', `logs-tc-dot ${tr.status || 'done'}`), title, clock);
       const meta = node('div', 'logs-tc-meta');
       meta.append(node('span', 'logs-tc-ref', tr.workRef), node('span', '', `${tr.rawCount} → ${tr.keyCount} 关键`));
       if (tr.errorCount > 0) meta.append(node('span', 'logs-tc-err', `${tr.errorCount} 报错`));
       const subText = [tr.latestOrgName, tr.latestTitle].filter(Boolean).join(' · ') || `${tr.orgCount || 1} 部门参与`;
-      btn.append(top, meta, node('div', 'logs-tc-sub', subText));
+      const matter = node('div', 'logs-tc-sub', matterLabel(tr));
+      matter.title = [tr.matter?.title, tr.matter?.id].filter(Boolean).join(' · ');
+      btn.append(top, meta);
+      if (tr.statusLabel) btn.append(node('div', 'logs-work-state ' + tr.status, workState(tr)));
+      btn.append(matter);
+      for (const [label, ref] of workLinks(tr)) btn.append(node('div', 'logs-tc-sub', label + ' · ' + ref));
+      const sub = node('div', 'logs-tc-sub', subText);
+      sub.title = subText;
+      btn.append(sub);
       nodes.push(btn);
     }
     list.replaceChildren(...nodes);
@@ -232,19 +277,23 @@
     allPill.append(node('span', '', '全部部门'), node('span', 'logs-dp-sub', `${pipeline.length} 环节`));
     children.push(allPill);
 
-    const icons = { done: '✓', running: '●', error: '✕' };
+    const icons = { done: '✓', running: '●', waiting: '◷', error: '✕', historical: '○' };
     pipeline.forEach(step => {
       children.push(node('span', 'logs-rail-arrow', '→'));
       const pill = node('button', 'logs-dept-pill');
       pill.type = 'button';
       pill.dataset.pipelineOrg = step.id;
       pill.setAttribute('aria-pressed', String(filters.organization === step.id));
-      if (step.lastTitle) pill.title = `${step.name}：${step.lastTitle}`;
+      const state = step.historical === true ? 'historical' : step.state;
+      const label = step.statusLabel || (step.historical === true ? '已结束' : '');
+      if (step.lastTitle) pill.title = [step.name, label, step.lastTitle].filter(Boolean).join(' · ');
       pill.append(
-        node('span', `logs-dp-icon ${step.state || 'done'}`, icons[step.state] || '✓'),
+        node('span', `logs-dp-icon ${state || ''}`, icons[state] || '○'),
         node('span', '', step.name),
         node('span', 'logs-dp-sub', `${step.keyCount || step.rawCount}`),
       );
+      if (label) pill.append(node('span', '', label));
+      if (step.errorCount > 0) pill.append(node('span', 'logs-dp-sub', `累计 ${step.errorCount} 条报错`));
       children.push(pill);
     });
     rail.replaceChildren(...children);
@@ -404,9 +453,12 @@
     byId('logs-readable').replaceChildren(...sections);
     const works = typeof selectedDetail?.organizationId === 'string' && Array.isArray(selectedDetail?.refs?.relatedWorkRefs)
       ? [...new Set(selectedDetail.refs.relatedWorkRefs.filter(work => typeof work === 'string' && work))] : [];
-    byId('logs-related-work').hidden = !works.length;
-    byId('logs-related-work').replaceChildren(...(works.length ? [node('h3', '', '关联任务'), ...works.map(work => {
-      const button = node('button', 'action secondary', `查看任务流程 · ${work}`); button.type = 'button'; button.dataset.workRef = work; return button;
+    const related = [...new Set([...works.map(work => `work:${selectedDetail.organizationId}:${work}`), ...(selectedDetail?.relatedTraces || [])])];
+    byId('logs-related-work').hidden = !related.length;
+    byId('logs-related-work').replaceChildren(...(related.length ? [node('h3', '', '关联任务'), ...related.map(trace => {
+      const work = trace.split(':').at(-1);
+      const button = node('button', 'action secondary', `查看任务流程 · ${work}`); button.type = 'button';
+      button.dataset.workRef = work; button.dataset.workTrace = trace; return button;
     })] : []));
   }
   function renderDetail() {
@@ -607,8 +659,8 @@
     showTrace(selectedDetail.traceId);
   });
   byId('logs-related-work').addEventListener('click', event => {
-    const work = event.target.closest('[data-work-ref]')?.dataset.workRef;
-    if (work && selectedDetail?.organizationId) showTrace(`work:${selectedDetail.organizationId}:${work}`);
+    const trace = event.target.closest('[data-work-ref]')?.dataset.workTrace;
+    if (trace) showTrace(trace);
   });
   byId('logs-clear-trace').addEventListener('click', () => {
     if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');

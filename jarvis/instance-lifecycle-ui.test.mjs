@@ -311,3 +311,16 @@ test('standalone and older undeclared runtimes preserve chat and do not start li
   assert.equal(ui.backend.chats, 1);
   assert.equal(ui.requests.length, 0, 'normal standalone completion needs no system management endpoint');
 });
+
+test('an explicitly recoverable failure keeps chat blocked until the original root is ready', async t => {
+  const ui = await open(t, { lifecycle: instance('failed', { cleanupPending: true, canRetryRecovery: true, recoveryId: 'failed-attempt', reason: '旧会话清理未完成，请重试恢复' }) });
+  ui.input('保留这份草稿');
+  assert.equal(ui.byId('instance-start').textContent, '重试恢复');
+  assert.equal(ui.byId('instance-start').disabled, false);
+  assert.doesNotMatch(ui.byId('instance-status').textContent, /重试停止/);
+  assert.equal(ui.byId('send-message').disabled, true);
+  ui.byId('instance-start').click();
+  await until(() => ui.backend.starts === 1 && ui.byId('instance-status').textContent.includes('正在启动'), 'recovery accepted');
+  assert.equal(ui.byId('send-message').disabled, true);
+  assert.deepEqual(ui.requests.filter(r => r.method === 'POST').map(r => [r.path, r.body.recoveryId]), [['/api/system/root/start', 'failed-attempt']]);
+});

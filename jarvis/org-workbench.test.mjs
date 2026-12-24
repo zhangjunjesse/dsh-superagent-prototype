@@ -24,7 +24,7 @@ function makeNode(id, parent = null, overrides = {}) {
     workerTools: ['read', 'grep'],
     model: { ...validModel },
     roleModels: { router: { ...validModel }, worker: { ...workerModel } },
-    execution: { maxWorkers: 4 },
+    execution: { maxWorkers: 4, evalModel: { ...validModel }, workerModel: { ...workerModel } },
     ...overrides,
   };
 }
@@ -479,11 +479,12 @@ test('topology, list view, readiness check, and editor shortcuts prefer effectiv
   ui.action('overview-mode', 'list').click();
   const devCard = ui.query('[data-list-org="dev"]');
   assert.match(devCard.textContent, /DeepSeek Flash/);
+  assert.match(devCard.querySelector('[data-org-eval-model="dev"]').textContent, /Gemini 4 Neon.*high/);
   assert.doesNotMatch(devCard.textContent, /codex/);
   const devEditLinks = [...devCard.querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
-  assert.deepEqual(devEditLinks, ['#settings/organization/dev/jarvis', '#settings/organization/dev/engine/execution']);
+  assert.deepEqual(devEditLinks, ['#settings/organization/dev/jarvis', '#settings/organization/dev/organization?focus=router', '#settings/organization/dev/engine/execution']);
   const rootEditLinks = [...ui.query('[data-list-org="root"]').querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
-  assert.deepEqual(rootEditLinks, ['#settings/model', '#settings/organization/root/engine/execution']);
+  assert.deepEqual(rootEditLinks, ['#settings/model', '#settings/organization/root/organization?focus=router', '#settings/organization/root/engine/execution']);
 
   ui.query('[data-view="runtime"][data-instance-id="dev"]').click();
   await until(() => ui.query('[data-runtime-instance="dev"]'), 'dev runtime view');
@@ -493,10 +494,11 @@ test('topology, list view, readiness check, and editor shortcuts prefer effectiv
   await until(() => ui.query('#unit-form'), 'open dev editor');
   const shortcuts = ui.query('[data-org-model-shortcuts]');
   assert.ok(shortcuts, 'basic tab renders model shortcuts');
+  assert.ok(ui.query('[data-router-model-host]'), 'basic tab exposes the Router model editor outside task-engine tabs');
   const shortcutLinks = [...shortcuts.querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
   assert.deepEqual(shortcutLinks, [
     '#settings/organization/dev/jarvis',
-    '#settings/organization/dev/engine/eval',
+    '#settings/organization/dev/organization?focus=router',
     '#settings/organization/dev/engine/execution',
   ]);
   assert.match(shortcuts.textContent, /DeepSeek Flash/);
@@ -763,3 +765,88 @@ test('onSettingsChanged, refreshDetail, and model/catalog events immediately ref
   await until(() => ui.query('[data-list-org="root"] [data-brain-model="root"]')?.textContent.includes('GPT-6.2 Astra'), 'root brain model repainted');
 });
 
+
+test('explicitly unset and unavailable Router settings never display the initial configuration as active', async t => {
+  const fixture = makeFixture();
+  fixture.snapshot.nodes[1].execution.evalModel = null;
+  fixture.snapshot.nodes[2].execution = null;
+  fixture.snapshot.nodes[2].executionError = '服务不可用';
+  const ui = await openWorkbench(t, { fixture });
+  ui.action('overview-mode', 'list').click();
+  assert.equal(ui.query('[data-org-eval-model="dev"]').textContent, '未配置');
+  assert.equal(ui.query('[data-org-eval-model="qa"]').textContent, '未同步');
+  assert.equal(ui.query('[data-worker-model="qa"]').textContent, '未同步');
+});
+
+test('failed automatic recovery is retried from the list and directory without stopping delegated work', async t => {
+  const fixture = makeFixture();
+  const instance = fixture.snapshot.runtime.instances.find(rt => rt.instanceId === 'root');
+  Object.assign(instance, { phase: 'failed', pid: null, startup: undefined, cleanupPending: true, canRetryRecovery: true, recoveryId: 'failed-attempt' });
+  const posted = [];
+  const ui = await openWorkbench(t, {
+    fixture,
+    async handleApi(path, method, body) {
+      if (method !== 'POST') return;
+      posted.push([path, body.recoveryId]);
+      if (path !== '/api/system/root/start') throw new Error('unexpected action');
+      Object.assign(instance, { phase: 'running', pid: 777, cleanupPending: false, canRetryRecovery: false });
+      return { ...structuredClone(fixture.snapshot), view: 'topology' };
+    },
+  });
+  ui.action('overview-mode', 'list').click();
+  for (const mode of ['list', 'rail']) {
+    const ctrl = ui.query(`[data-${mode}-org="root"] [data-action="rail-start"]`);
+    assert.equal(ctrl.title, '重试恢复');
+    assert.equal(ctrl.disabled, false);
+  }
+  ui.query('[data-rail-org="root"] [data-action="rail-start"]').click();
+  await until(() => ui.query('[data-rail-status="root"]')?.textContent === '运行中', 'recovered');
+  assert.equal(ui.query('[data-list-org="root"] [data-action="rail-stop"]').title, '停止');
+  assert.deepEqual(posted, [['/api/system/root/start', 'failed-attempt']]);
+});
+
+test('idle sleep has its own marker, keeps stopped controls and follows runtime changes without losing the indicator', async t => {
+  const fixture = makeFixture();
+  const [, dev, qa] = fixture.snapshot.runtime.instances;
+  dev.sleepReason = 'idle';
+  Object.assign(qa, { explicitlyStopped: true, sleepReason: 'idle' });
+  const ui = await openWorkbench(t, { fixture });
+  const rail = id => ui.query(`[data-rail-org="${id}"]`);
+  assert.equal(ui.query('[data-brain-id="dev"]').dataset.runtimeState, 'sleeping');
+  assert.match(ui.query('[data-rail-summary]').textContent, /2 停止/);
+  ui.action('rail-filter', 'stopped').click();
+  assert.deepEqual(ui.queryAll('[data-rail-org]').map(el => el.dataset.railOrg), ['dev', 'qa']);
+  assert.equal(rail('dev').querySelector('.org-dot').getAttribute('aria-hidden'), 'true');
+  assert.equal(rail('dev').querySelector('.org-rail-state').firstChild.textContent, '空闲休眠');
+  assert.match(ui.action('rail-select', 'dev').title, /空闲休眠 · 可按需唤醒/);
+  assert.ok(ui.action('rail-start', 'dev'));
+  assert.equal(rail('qa').dataset.runtimeState, 'stopped');
+  assert.equal(ui.query('[data-rail-status="qa"]').textContent, '已手动停止');
+  ui.action('rail-filter', 'all').click();
+  ui.action('overview-mode', 'list').click();
+  const pill = ui.query('[data-runtime-label="dev"]');
+  const marker = pill.querySelector('i');
+  assert.ok(marker);
+  const check = (state, text) => {
+    assert.equal(rail('dev').dataset.runtimeState, state);
+    assert.equal(ui.query('[data-list-org="dev"]').dataset.runtimeState, state);
+    assert.equal(pill.dataset.runtimeState, state);
+    assert.equal(pill.textContent, text);
+    assert.equal(ui.query('[data-rail-status="dev"]').textContent, text);
+    assert.equal(pill.querySelector('i'), marker);
+  };
+  check('sleeping', '空闲休眠 · 可按需唤醒');
+  for (const [change, state, label] of [
+    [{ phase: 'starting' }, 'starting', '启动中'],
+    [{ phase: 'running', pid: 203 }, 'running', '运行中'],
+    [{ phase: 'stopped', pid: null, explicitlyStopped: true }, 'stopped', '已手动停止'],
+    [{ explicitlyStopped: false, cleanupPending: true }, 'failed', '停止未完成'],
+    [{ cleanupPending: false }, 'sleeping', '空闲休眠 · 可按需唤醒'],
+    [{ sleepReason: undefined }, 'stopped', '已停止'],
+  ]) {
+    Object.assign(dev, change);
+    await ui.pollCallbacks.at(-1)();
+    check(state, label);
+  }
+  assert.ok(ui.requests.every(r => r.method === 'GET'));
+});

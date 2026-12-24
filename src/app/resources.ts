@@ -1,6 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, latestReport, reached, runningAssignment, threadKey, type ResultReview, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, gatewaySummaryFields, inputMessage, triggerMessage, USER_AUTHORIZATION_NOTE, userAuthorizationFields, userAuthorizationText, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -20,7 +20,8 @@ import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { SessionNativePort } from './runtime-ports.ts'
 import type { TextCache } from './cache.ts'
-import { delegationSourceInputCard, delegationSourceInputText, delegationSourceText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
+import { reviewView } from '../process-runtime/delegation-history.ts'
+import { type DelegationViewProvider, delegationSourceInputCard, delegationSourceInputText, delegationSourceText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -59,12 +60,15 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'delegation/<trigger-id>/source', holds: 'the fixed parent task\'s complete original source text; material does not expand the parent accepted scope', executor: true },
   { name: 'delegation/<trigger-id>/input/<index>', holds: 'a real user input already admitted to the fixed originating task, with its preserved source identity; evidence does not expand authority', executor: true },
   { name: 'delegation/<trigger-id>/assignment', holds: 'the fixed parent task\'s original execution assignment and its authorization constraints', executor: true },
+  { name: 'delegation/<id>/history/<key>', holds: 'view', executor: true },
   { name: 'delegation/<trigger-id>/ancestor/<index>', holds: 'one verified ancestor assignment; its accepted scope continues to constrain every later delegation', executor: true },
 ]
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
 
 export interface ResourceHost {
+  materialFetch?: Pick<import('../process-runtime/material-fetch.ts').MaterialFetch, 'read'>
+  readonly delegationView?: DelegationViewProvider
   readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus'>
   readonly pages: TextCache
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
@@ -84,7 +88,7 @@ export interface MainResourceHost extends ResourceHost {
 }
 interface Read {
   host: ResourceHost; resource: string; rest: string; offset: number; limit?: number
-  sessionId: string; ticketId?: string; signal?: AbortSignal
+  sessionId: string; ticketId?: string; signal?: AbortSignal; workerAssignment?: string
 }
 type Route = readonly [name: string, read: (read: Read) => unknown]
 
@@ -220,6 +224,12 @@ const ROUTES: readonly Route[] = [
   ['github/', read => sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))],
   ['delegation/', read => {
     const [id, section, index, ...more] = read.rest.split('/')
+    if (id && !more.length && section === 'history' && index && /^[vi]\.\d+\.(?:\d+\.)?[a-f0-9]{32}$/.test(index)) {
+      const source = trigger(read.host, id, read.ticketId), limit = read.limit ?? 4000
+      const view = read.host.delegationView?.(source, read.sessionId, !!read.ticketId, Number(index.split('.')[1]), limit)
+      if (!view) throw new Error('No verified assignment view. Read the original delegation resource')
+      return view.read({ handle: index, section: index.startsWith('v.') ? 'view' : 'item', offset: read.offset, limit })
+    }
     if (!id || more.length || !['source', 'assignment', 'ancestor', 'input'].includes(section ?? '')
       || (['ancestor', 'input'].includes(section ?? '') ? !/^(0|[1-9]\d*)$/.test(index ?? '') : index !== undefined)) throw new Error('Unknown delegation context resource')
     const source = trigger(read.host, id, read.ticketId), context = delegationTaskContext(source)
@@ -260,8 +270,10 @@ const ROUTES: readonly Route[] = [
     const repliedTo = shown(parent ? host.store.triggers.get(feishuTriggerId(parent)) : undefined)
     const neighbours = host.store.read.neighbours(threadKey(found.threads[0]!), found.at, found.id)
     const around = { before: shown(neighbours.before), after: shown(neighbours.after) }
+    const viewLimit = ticketId ? 8000 : 4000
+    const delegation = delegationTaskCard(found, position => host.delegationView?.(found, read.sessionId, !!ticketId, position, viewLimit), viewLimit)
     return { ...card, ...await host.sourceLink(found, signal), acknowledgement: host.store.replyStatus(key('ack', found.id)) ?? 'not_requested',
-      ...(delegationTaskCard(found) ? { delegation: delegationTaskCard(found) } : {}),
+      ...(delegation ? { delegation } : {}),
       ...(ref ? { context: feishuReferences(ref) } : {}),
       ...(offset === 0 ? {
         ...gatewaySummaryFields(found),
@@ -276,8 +288,24 @@ const ROUTES: readonly Route[] = [
     const [id, section, part, ...more] = rest.split('/')
     if (!id || more.length) throw new Error('Unknown context resource')
     if (ticketId && ticketId !== id) throw new Error('Ticket does not belong to this worker')
-    const ticket = host.store.tickets.get(id)
-    if (!ticket) throw new UserError('unknownTicket')
+    const original = host.store.tickets.get(id)
+    if (!original) throw new UserError('unknownTicket')
+    // A machine answer belongs to the Worker that asked. Do not re-export it through cards, paging, or a reused Session.
+    const inputs = original.inputs?.filter(item => item.kind !== 'worker-help' || (!!ticketId && !!read.workerAssignment
+      && runningAssignment(original)?.id === read.workerAssignment && !original.workerHelp?.forwarded?.includes(item.answer.id)
+      && original.workerHelp?.requests.some(request => request.id === item.answer.id && request.assignmentId === read.workerAssignment)))
+    const hidden = inputs?.length !== original.inputs?.length
+    if (hidden && (section === 'message' || section === 'transcript')) throw new Error('Private Worker answers are not available in this Session')
+    const ticket = hidden ? { ...original, inputs } : original
+    if (section === 'materials' || section === 'material' || section === 'fetch') {
+      if (!ticketId || !read.workerAssignment || !host.materialFetch || (section === 'materials' ? part !== undefined : !part))
+        throw new Error('Material resources require a current Worker and its ticket')
+      return host.materialFetch.read(ticket, read.workerAssignment, section, part, read.offset, read.limit, signal)
+    }
+    const reviewCard = (assignment: string, review: ResultReview) => {
+      const view = reviewView(host.store, ticket.id, assignment, review, read.sessionId, !!ticketId)
+      return view && { preferred: view.preferred }
+    }
     if (section === undefined) {
       const running = runningAssignment(ticket) && workerSessionId(ticket.id)
       const retry = 'sessions' in host ? (host as MainResourceHost).sessions.modelRetry(running) : {}
@@ -288,13 +316,13 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId, reviewCard), ...retry }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
       const size = Math.min(read.limit ?? (section === 'assignments' ? ASSIGNMENTS : INPUTS), 50)
       const { items, next_offset } = section === 'assignments'
-        ? newestPage(ticket.assignments, read.offset, size, item => assignmentLine(ticket, item), resource)
+        ? newestPage(ticket.assignments, read.offset, size, item => assignmentLine(ticket, item, reviewCard), resource)
         : newestPage(ticket.inputs, read.offset, size, input => inputLine(ticket, input, !!ticketId), resource)
       return { items, next_offset: next_offset ?? null }
     }
@@ -313,9 +341,17 @@ const ROUTES: readonly Route[] = [
       if (!entry) throw new Error('Unknown transcript entry')
       body = JSON.stringify(entry)
     } else if (section === 'review' && part) {
-      const assignment = ticket.assignments.find(item => item.resultReviews?.some(review => review.id === part))
-      const review = assignment?.resultReviews?.find(item => item.id === part)
+      const exact = ticket.assignments.some(item => item.resultReviews?.some(review => review.id === part))
+      const reviewId = exact ? part : part.replace(/\.[a-f0-9]{32}$/, '')
+      const assignment = ticket.assignments.find(item => item.resultReviews?.some(review => review.id === reviewId))
+      const review = assignment?.resultReviews?.find(item => item.id === reviewId)
       if (!review) throw new Error('Unknown result review')
+      if (part !== reviewId) {
+        const view = reviewView(host.store, ticket.id, assignment!.id, review, read.sessionId, !!ticketId)
+        if (view?.preferred.read !== resource || read.offset !== 0 || (read.limit ?? 4000) < view.preferred.chars)
+          throw new Error('Incomplete or expired review view. Read the original review from offset 0')
+        return view.page
+      }
       body = JSON.stringify({ ticket_id: ticket.id, assignment_id: assignment!.id, ...review })
     } else if (section === 'continuation' && part) {
       const continuation = ticket.assignments.find(item => item.id === part)?.continuation
@@ -345,12 +381,12 @@ const ROUTES: readonly Route[] = [
  * Legacy prefixes (`event/`, `task/`, `observation/`) remain accepted so references in older Session history stay readable.
  */
 export async function readResource(host: ResourceHost, resource: string, offset: number, limit: number | undefined, ticketId?: string,
-  signal?: AbortSignal) {
+  signal?: AbortSignal, workerAssignment?: string) {
   const name = resource.replace(/^event\//, 'trigger/').replace(/^task\//, 'ticket/').replace(/^observation\//, 'decision/')
   const route = ROUTES.find(([route]) => route.endsWith('/') ? name.startsWith(route) : name === route)
   if (!route) throw new Error('Unknown context resource')
   const sessionId = ticketId ? workerSessionId(ticketId) : host.masterId
   const rest = route[0].endsWith('/') ? name.slice(route[0].length) : ''
-  return route[1]({ host, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
+  return route[1]({ host, workerAssignment, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
     ...signal ? { signal } : {} })
 }

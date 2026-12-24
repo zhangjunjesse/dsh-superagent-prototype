@@ -802,3 +802,17 @@ test('inner task disclosures and file keyboard focus survive polling and notific
   assert.equal(w.document.activeElement, current[1].querySelector('.chat-task-file-download'), 'notification redraws keep the action in its original message');
   assert.equal(w.document.activeElement.getAttribute('href'), url + '?download=1');
 });
+
+test('Router failure in a delegated department stays distinct from an active Worker and preserves work lineage', async t => {
+  const item = task({ status: 'blocked', statusLabel: '复核受阻 · Router 配额不足', matter: { title: '提前完成提醒' },
+    predecessorWorkRef: 'JW-abc000000001',
+    execution: { kind: 'delegated', instanceId: 'manager', name: '研发管理部', workerId: null, assignmentId: 'management-assignment' },
+    progress: { source: 'router', organizationId: 'manager', summary: '研发管理部 · Router · 配额不足', state: 'blocked' } });
+  const { w } = await openPage(t, { state: visibleState,
+    api: async path => path.startsWith('/api/tasks/') ? taskDetail(item) : taskPage([item]) });
+  const card = w.document.querySelector('.chat-task-card');
+  await until(() => card.textContent.includes('复核受阻'), 'management review');
+  assert.match(card.querySelector('summary').textContent, /研发管理部 · Router/);
+  assert.match(taskPart(card, 'execution').textContent, /关联事项提前完成提醒.*前序工单JW-abc000000001.*处理状态复核受阻/s);
+  assert.doesNotMatch(card.textContent, /未获取 Worker|本地执行|已委派给|派工状态执行中|分派状态执行中/);
+});
