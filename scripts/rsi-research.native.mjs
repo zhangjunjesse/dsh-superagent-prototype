@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { copyFileSync, cpSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { available } from '../jarvis/process-runtime/native-host-fixture.mjs'
 import { deliver } from './rsi-organization.fixture.mjs'
 import { researchPackage } from './rsi-research.mjs'
@@ -52,9 +53,29 @@ for (const mode of ['accept', 'reject', 'revise']) {
         const queued = await researchPackage(options)
         assert.equal(queued.research.receipt.status, 'queued', queued.error)
         assert.notEqual(queued.research.receipt.workRef, next.revision.workRef)
+        // As for the original submission, do not block the host's admission
+        // RPC with a synchronous repack. Charge admission to the same 15 s.
+        const started = Date.now()
+        const trigger = 'jarvis:' + queued.research.receipt.commandId
+        let revision
+        for (;;) {
+          const parent = (await manager.state('root')).tickets.find(ticket => ticket.origin.triggerId === trigger)
+          if (parent) {
+            revision = (await manager.state('development')).tickets.find(ticket => {
+              const binding = ticket.mandate?.basis?.delegation
+              return binding?.parentInstanceId === 'root' && binding.parentTicketId === parent.id &&
+                binding.parentDecisionId === parent.decisionId && binding.parentAssignmentId === parent.assignments.at(-1)?.id
+            })
+          }
+          assert.ok(Date.now() - started < 10000, 'Development did not receive the authorized revision')
+          if (revision) break
+          await delay(150)
+        }
+        assert.notEqual(revision.id, result.research.artifact.ticketId)
         startTurn('resume-revision', next.text)
-        const fixed = await researchPackage({ ...options, apply: true, waitMs: 15000 })
+        const fixed = await researchPackage({ ...options, apply: true, waitMs: 15000 - (Date.now() - started) })
         assert.equal(fixed.status, 'applied', fixed.error)
+        assert.equal(fixed.research.artifact.ticketId, revision.id)
         assert.equal(fixed.research.receipt.workRef, queued.research.receipt.workRef)
         assert.notEqual(fixed.research.artifact.version.sha256, next.revision.sha256)
         assert.equal(readFileSync(manifest, 'utf8'), good)

@@ -11,6 +11,8 @@
   const compositionUI = window.compositionUI;
   const logsPage = byId('operation-logs-page');
   const logsUI = window.operationLogsUI;
+  const projectsPage = byId('projects-page');
+  const projectHubUI = window.projectHubUI;
   const promptsPage = byId('prompts-page');
   const promptsUI = window.jarvisPromptsUI;
   form.inert = true; basicForm.inert = true;
@@ -33,6 +35,7 @@
     basicForm.hidden=true; form.hidden=true; capabilitiesPage.hidden=true;
     compositionPage.hidden=!open;
     if (logsPage) logsPage.hidden=true;
+    if (projectsPage) projectsPage.hidden=true;
     if (promptsPage) promptsPage.hidden=true;
     if (open) {
       page.classList.add('organization-settings'); page.querySelector('.settings-rail').hidden=true;
@@ -82,6 +85,11 @@
     if (orgPill) {
       orgPill.href = '#settings';
       orgPill.textContent = '设置';
+    }
+    const projOrgLink = byId('projects-organization');
+    if (projOrgLink) {
+      projOrgLink.href = '#settings';
+      projOrgLink.textContent = '设置';
     }
   }
   const organizationBase = '#settings/organization';
@@ -206,12 +214,20 @@
     if (requested!==location.hash) history.replaceState(null,'',requested);
     const role=rootRole(requested), open=isSettingsRoute(requested);
     const logsOpen=!!logsUI?.isRoute(requested);
+    const projectsOpen=!!projectHubUI?.isRoute(requested);
     const modelPage=role==='model'||requested==='#settings/model';
     const capabilityPage=['tools','skills'].includes(role)||capabilitiesUI.isRoute(requested);
     const promptPage=!!promptsUI?.isRoute(requested);
     const systemPage=compositionUI?.isRoute(requested)&&!role&&!promptPage;
     if (wasOpen && requested!==currentRoute && (saving || compositionUI?.isBusy() || capabilitiesUI.isBusy?.() || promptsUI?.isBusy())) {
       history.replaceState(null,'',currentRoute); return;
+    }
+    const leavingProjects = !!projectsPage && !projectsPage.hidden && !projectsOpen && !!projectHubUI?.isDirty?.();
+    if (leavingProjects) {
+      pendingRoute = requested;
+      history.replaceState(null, '', currentRoute);
+      projectHubUI.promptUnsavedLeave(requested);
+      return;
     }
     const leavingRootRole=organization&&rootRole(currentRoute)&&requested!==currentRoute&&(isModelDirty()||isNameDirty());
     const leavingInstance=wasCompositionOpen&&compositionUI?.isDirty()&&(!systemPage||(organization&&!compositionUI.canNavigate(requested)));
@@ -227,25 +243,27 @@
     if (!modelPage && catalogPicker?.isOpen) catalogPicker.close(false);
     if (open && organization) organizationReturnRoute=requested;
     currentRoute=requested; byId('settings-unsaved').hidden=true;
-    page.hidden=!open; conversation.hidden=open||logsOpen;
+    page.hidden=!open; conversation.hidden=open||logsOpen||projectsOpen;
     if(logsPage)logsPage.hidden=!logsOpen;
+    if(projectsPage)projectsPage.hidden=!projectsOpen;
     basicForm.hidden=organization ? role!=='basic' : modelPage||capabilityPage||systemPage||promptPage;
     form.hidden=!modelPage; capabilitiesPage.hidden=!capabilityPage;
     if(compositionPage)compositionPage.hidden=!systemPage;
     if(promptsPage)promptsPage.hidden=!promptPage;
     roleHeader.hidden=!role;
     if(role){renderRoleHeader();compositionUI.loadContext().then(renderRoleHeader).catch(()=>{});}
-    if(capabilityPage)capabilitiesUI.render(requested);else if(!logsOpen)capabilitiesUI.discard();
-    if(systemPage)compositionUI.render(requested);else if(wasCompositionOpen&&!logsOpen)compositionUI?.discard();
+    if(capabilityPage)capabilitiesUI.render(requested);else if(!logsOpen&&!projectsOpen)capabilitiesUI.discard();
+    if(systemPage)compositionUI.render(requested);else if(wasCompositionOpen&&!logsOpen&&!projectsOpen)compositionUI?.discard();
     if(logsOpen)logsUI.enter(organizationReturnRoute);else logsUI?.leave();
+    if(projectsOpen)projectHubUI.enter(requested,organizationReturnRoute);else projectHubUI?.leave();
     if(promptPage)promptsUI.render();else promptsUI?.leave();
     const group=capabilityPage?requested.split('/')[1]:systemPage?'system':modelPage?'model':'basic';
     for(const section of ['basic','model','tools','skills','system'])byId('settings-nav-'+section)?.removeAttribute('aria-current');
     byId('settings-nav-'+group)?.setAttribute('aria-current','page');
     const titleId=promptPage?'prompts-title':capabilityPage?'capabilities-title':systemPage?'composition-title':modelPage?'settings-title':'basic-title';
     page.setAttribute('aria-labelledby',titleId);
-    document.title=(logsOpen?'运行日志 · ':open?(organization?'组织架构管理':systemPage?'系统管理':byId(titleId).textContent)+' · ':'')+assistantIdentity.name;
-    if(open)byId(titleId)?.focus();else {key.value='';hideKey();if(logsOpen)byId('operation-logs-title')?.focus();else if(wasOpen)byId('settings-open').focus();}
+    document.title=(projectsOpen?'项目管理 · ':logsOpen?'运行日志 · ':open?(organization?'组织架构管理':systemPage?'系统管理':byId(titleId).textContent)+' · ':'')+assistantIdentity.name;
+    if(open)byId(titleId)?.focus();else {key.value='';hideKey();if(logsOpen)byId('operation-logs-title')?.focus();else if(projectsOpen)byId('projects-page-title')?.focus();else if(wasOpen)byId('settings-open').focus();}
   }
   function validate(draft) {
     if (!draft.endpoint) return ['endpoint', dsh ? '请选择模型来源和模型' : '请输入服务地址', 0];

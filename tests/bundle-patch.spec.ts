@@ -70,12 +70,57 @@ it('defines the router preset the main Session runs under: the worker\'s 5-secon
   }
   // The tools its allow list keeps: skill, bash, read, read_image and the job tools; the file tools only read.
   for (const name of ['@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-skill-filesystem', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-jobs',
-    '@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic',
+    '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic',
     '@deepseek-ai/dsh-compaction-tool-result-pruner']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
+  expect(named(plugins, '@deepseek-ai/dsh-agent-instructions')).toEqual([])
+  expect(named(flat(worker.plugins), '@deepseek-ai/dsh-agent-instructions')).toEqual([
+    { maxBytes: 65536, projectRootMarkers: ['.git', '.jarvis-workspace-root'] },
+  ])
   expect(named(plugins, '@deepseek-ai/dsh-tool-fs')).toEqual([{ write: false, edit: false }])
   const names = plugins.map(row => row.name)
   for (const name of ['@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-web', '@deepseek-ai/dsh-tool-fs-search',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
+})
+
+interface Budget {
+  provider?: string; model?: string; thresholdRatio: number; retainRatio: number
+  retainTokens?: number; headroomTokens: number; maxTokens: number; modelPolicies?: Partial<Budget>[]
+}
+
+it('leaves room for the measured static context, retained tail and at least 80k fresh tokens on every route', async () => {
+  const rows = await patched()
+  const windows = new Map([
+    ['agy-tui/gemini-4-neon', 1048576], ['agy-tui/gemini-4-carbon', 1048576],
+    ['agy-tui/gemini-4-hydrogen', 1048576], ['codex/gpt-6.3-astra', 500000],
+  ])
+  // 2026-12-18 operation logs. Use summed UTF-8 byte maxima as a conservative allowance,
+  // including a full 64 KiB Worker instructions frame. See the regression register.
+  for (const [id, fixed] of [['jarvis', 32768], [ROUTER_PRESET, 81920], [WORKER_PRESET, 188416]] as const) {
+    const plugins = flat(presetOf(rows, id).plugins)
+    const config = plugins.find(row => row.id === 'compaction-basic')!.config as unknown as Budget
+    const pruner = plugins.find(row => row.id === 'tool-result-pruner')!.config as { headChars: number; tailChars: number; thresholdChars: number }
+    expect(pruner.headChars + pruner.tailChars + '\n\n[... tool result middle pruned ...]\n\n'.length).toBeLessThanOrEqual(pruner.thresholdChars)
+    const policies = config.modelPolicies ?? []
+    const routes = policies.map(p => p.provider + '/' + p.model)
+    expect(new Set(routes).size).toBe(routes.length)
+    for (const policy of policies) {
+      expect(policy.provider).toBe('magpie')
+      expect(windows.has(policy.model!)).toBe(true)
+    }
+    for (const [model, window] of windows) {
+      const override = policies.find(p => p.provider === 'magpie' && p.model === model)
+      if (id !== WORKER_PRESET) expect(override, id + '/' + model).toBeDefined()
+      const policy = { ...config, ...override }
+      expect(config.thresholdRatio).toBe(0.6)
+      expect(policy.thresholdRatio).toBe(0.6)
+      // resolveCompactSpec reserves the completion cap of the actual request, not the summary cap.
+      const messageBudget = window - 65536
+      const threshold = Math.floor(Math.min(window * policy.thresholdRatio, messageBudget - policy.headroomTokens))
+      const retained = policy.retainTokens ?? Math.floor(messageBudget * policy.retainRatio)
+      expect(threshold - retained - fixed, id + '/' + model).toBeGreaterThanOrEqual(80000)
+      expect(policy.maxTokens).toBeLessThanOrEqual(policy.headroomTokens)
+    }
+  }
 })

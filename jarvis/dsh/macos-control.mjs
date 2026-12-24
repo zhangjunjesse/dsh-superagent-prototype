@@ -146,7 +146,7 @@ function defaultReadConflictDetail(port) {
 
 function defaultReadPsCommand(pid) {
   try {
-    return execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+    return execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -168,6 +168,10 @@ function readRuntimeRecord(homePath) {
   }
 }
 
+function sameRuntimeOwner(a, b) {
+  return a?.pid === b?.pid && a?.startedAt === b?.startedAt && (a?.localShutdown === 1) === (b?.localShutdown === 1);
+}
+
 export async function inspectState(homePath, deps = {}) {
   const config = readLaunchConfig(homePath);
   const {
@@ -186,19 +190,29 @@ export async function inspectState(homePath, deps = {}) {
         redirect: 'error',
         signal: AbortSignal.timeout(1500),
       });
-      if (response.status === 200) {
+      const local = runtime.localShutdown === 1;
+      if (response.status === 200 || (local && response.status === 503)) {
         const health = await response.json();
-        if (health?.ready === true && health.app === 'jarvis' && health.runtime === 'dsh' && health.pid === runtime.pid) {
-          return {
-            status: 'running',
+        const matches = !local || (typeof runtime.startedAt === 'string' && runtime.startedAt.length > 0 &&
+          health?.startedAt === runtime.startedAt && sameRuntimeOwner(runtime, readRuntimeRecord(config.homePath)));
+        if (matches && health?.app === 'jarvis' && health.runtime === 'dsh' && health.pid === runtime.pid) {
+          const owner = {
             pid: runtime.pid,
             startedAt: runtime.startedAt,
+            ...(local ? { localShutdown: 1 } : {}),
             port: config.port,
             profile: config.profile,
             homePath: config.homePath,
             url: origin,
             jarvisUrl,
           };
+          if (response.status === 200 && health.ready === true) return { status: 'running', ...owner };
+          if (response.status === 503 && health.ready === false && ['draining', 'failed'].includes(health.shutdown)) {
+            const detail = health.shutdown === 'failed'
+              ? '任务和会话清理失败，原服务仍在。请检查运行日志后重试停止。'
+              : '正在保存会话并等待后台任务安全停止，请稍后重试。';
+            return { status: 'stopping', ...owner, shutdown: health.shutdown, detail };
+          }
         }
       }
     } catch {
@@ -229,6 +243,12 @@ export async function inspectState(homePath, deps = {}) {
     jarvisUrl,
     stalePid: runtime?.pid,
   };
+}
+
+async function inspectForStart(homePath, deps) {
+  const state = await inspectState(homePath, deps);
+  if (state.status === 'stopping') throw new ControlError(3, 'stopping', state.detail);
+  return state;
 }
 
 export async function verifyLaunchUrl(url, fetchImpl = globalThis.fetch) {
@@ -320,6 +340,14 @@ function isLockHeld(homePath, { isPidAlive = defaultIsPidAlive, now = Date.now, 
   }
 }
 
+// A closed listener can precede the owner's final database writes during shutdown.
+function assertOwnerExited(homePath, isPidAlive = defaultIsPidAlive) {
+  const current = readRuntimeRecord(homePath);
+  if (current && isPidAlive(current.pid)) {
+    throw new ControlError(3, 'owner-active', `原服务进程（PID ${current.pid}）尚未退出，已取消重复启动，请稍后重试。`);
+  }
+}
+
 export async function startService(homePath, deps = {}) {
   assertNodeVersion();
   const resolvedHome = readLaunchConfig(homePath).homePath;
@@ -331,7 +359,8 @@ export async function startService(homePath, deps = {}) {
     timeoutMs = START_TIMEOUT_MS,
   } = deps;
 
-  const initial = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+  const inspect = () => inspectForStart(resolvedHome, { fetchImpl, isPidAlive, probePort });
+  const initial = await inspect();
   if (initial.status === 'running') {
     const loginUrl = await latestLaunchUrl(resolvedHome, initial.port);
     if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
@@ -355,7 +384,7 @@ export async function startService(homePath, deps = {}) {
   while (!releaseLock) {
     releaseLock = acquireLock(resolvedHome, { isPidAlive });
     if (releaseLock) break;
-    const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+    const state = await inspect();
     if (state.status === 'running') {
       const loginUrl = await latestLaunchUrl(resolvedHome, state.port);
       if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
@@ -379,7 +408,7 @@ export async function startService(homePath, deps = {}) {
   }
 
   try {
-    const again = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+    const again = await inspect();
     if (again.status === 'running') {
       const loginUrl = await latestLaunchUrl(resolvedHome, again.port);
       if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
@@ -396,6 +425,8 @@ export async function startService(homePath, deps = {}) {
     if (again.status === 'conflict') {
       throw new ControlError(2, 'port-conflict', `${again.port} 端口已被其他程序占用。${again.detail ? `\n${again.detail}` : ''}`);
     }
+
+    assertOwnerExited(resolvedHome, isPidAlive);
 
     const logFd = openSync(join(resolvedHome, 'server.log'), 'a');
     const errFd = openSync(join(resolvedHome, 'server.err.log'), 'a');
@@ -421,13 +452,13 @@ export async function startService(homePath, deps = {}) {
 
     while (Date.now() < deadline) {
       if (exited) {
-        const postExit = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+        const postExit = await inspect();
         if (postExit.status === 'conflict') {
           throw new ControlError(2, 'port-conflict', `${postExit.port} 端口已被其他程序占用。${postExit.detail ? `\n${postExit.detail}` : ''}`);
         }
         throw new ControlError(1, 'start-failed', `SuperJarvis 启动后意外退出（退出码 ${exitCode}），请查看 ${join(resolvedHome, 'server.err.log')}。`);
       }
-      const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
+      const state = await inspect();
       if (state.status === 'running' && state.pid === child.pid) {
         const loginUrl = await latestLaunchUrl(resolvedHome, state.port);
         if (loginUrl && await verifyLaunchUrl(loginUrl, fetchImpl)) {
@@ -450,12 +481,20 @@ export async function startService(homePath, deps = {}) {
 }
 
 function isVerifiedJarvisProcess(state, runtime, readPsCommand) {
-  if (state.status === 'running') return state.pid;
+  if (state.status === 'running' || state.status === 'stopping') return state.pid;
+  // A command line cannot establish which generation supplied the health reply.
+  if (runtime?.localShutdown === 1) return undefined;
   if (!runtime || !Number.isInteger(runtime.pid)) return undefined;
   const cmd = readPsCommand(runtime.pid);
-  if (cmd.includes('launch-local.mjs') && cmd.includes(state.homePath)) return runtime.pid;
-  if (cmd.includes('launch-local.mjs') && cmd.includes('@deepseek-ai/dsh')) return runtime.pid;
-  return undefined;
+  const args = ` ${LAUNCH_LOCAL} ${state.homePath}`;
+  if (!cmd.endsWith(args)) return undefined;
+  const executable = cmd.slice(0, -args.length);
+  return executable === process.execPath || /^(?:\/\S*\/)?node(?:js)?$/.test(executable) ? runtime.pid : undefined;
+}
+
+export async function restartService(homePath, deps = {}) {
+  await stopService(homePath, { ...deps, restarting: true });
+  return startService(homePath, deps);
 }
 
 export async function stopService(homePath, deps = {}) {
@@ -466,27 +505,38 @@ export async function stopService(homePath, deps = {}) {
     probePort = defaultProbePort,
     readPsCommand = defaultReadPsCommand,
     killPid = (pid, signal) => process.kill(pid, signal),
-    graceMs = 5000,
+    graceMs = 30000,
+    restarting = false,
   } = deps;
 
-  const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
   const runtime = readRuntimeRecord(resolvedHome);
+  const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
   const runtimeFile = join(resolvedHome, 'runtime.json');
+  const sameOwner = record => sameRuntimeOwner(record, runtime);
+  const ownerChanged = () => new ControlError(2, 'owner-changed', '无法确认原服务进程身份，操作已中止。');
+  if (!sameOwner(readRuntimeRecord(resolvedHome))) throw ownerChanged();
+  if ((state.status === 'running' || state.status === 'stopping') && !sameOwner(state)) throw ownerChanged();
 
-  if (state.status === 'stopped') {
-    if (runtime && !isPidAlive(runtime.pid)) {
+  if (state.status === 'stopped' && (!runtime || !isPidAlive(runtime.pid))) {
+    if (runtime) {
       try { unlinkSync(runtimeFile); } catch {}
     }
     return { status: 'already-stopped', port: state.port, homePath: resolvedHome };
   }
 
-  const targetPid = isVerifiedJarvisProcess(state, runtime, readPsCommand);
+  // During drain the listener may already be closed. A repeated restart waits
+  // for the recorded process without sending another termination signal.
+  const draining = (state.status === 'stopping' && state.shutdown === 'draining') ||
+    ((restarting || runtime?.localShutdown === 1) && state.status === 'stopped');
+  const targetPid = draining ? runtime.pid : isVerifiedJarvisProcess(state, runtime, readPsCommand);
   if (!targetPid) {
+    if (state.status === 'stopped') throw ownerChanged();
     throw new ControlError(2, 'port-conflict', `${state.port} 端口被非 SuperJarvis 进程占用，已拒绝停止外部进程。${state.detail ? `\n${state.detail}` : ''}`);
   }
 
+  if (targetPid !== runtime?.pid) throw ownerChanged();
   try {
-    killPid(targetPid, 'SIGTERM');
+    if (!draining) killPid(targetPid, 'SIGTERM');
   } catch (error) {
     if (error?.code !== 'ESRCH') throw error;
   }
@@ -496,6 +546,13 @@ export async function stopService(homePath, deps = {}) {
     await delay(100);
   }
   if (isPidAlive(targetPid)) {
+    if (runtime.localShutdown === 1) {
+      if (!sameOwner(readRuntimeRecord(resolvedHome))) throw ownerChanged();
+      throw new ControlError(3, 'stop-timeout', `原服务（PID ${targetPid}）尚未确认安全停止，已保留进程及运行记录，请查看状态后重试。`);
+    }
+    if (restarting) throw new ControlError(3, 'stop-timeout', `原服务（PID ${targetPid}）尚未退出，已中止重启，请稍后重试。`);
+    // Health sampled before SIGTERM cannot establish ownership after the grace period.
+    if (!sameOwner(readRuntimeRecord(resolvedHome)) || !isVerifiedJarvisProcess({ homePath: resolvedHome }, runtime, readPsCommand)) throw ownerChanged();
     try {
       killPid(targetPid, 'SIGKILL');
     } catch (error) {
@@ -507,8 +564,10 @@ export async function stopService(homePath, deps = {}) {
     }
   }
 
+  if (isPidAlive(targetPid)) throw new ControlError(3, 'stop-timeout', `服务（PID ${targetPid}）尚未确认退出，请核查运行状态。`);
   const latestRuntime = readRuntimeRecord(resolvedHome);
-  if (latestRuntime?.pid === targetPid) {
+  if (latestRuntime && !sameOwner(latestRuntime)) throw ownerChanged();
+  if (latestRuntime) {
     try { unlinkSync(runtimeFile); } catch {}
   }
 
@@ -570,7 +629,7 @@ export async function openService(homePath, options = {}, deps = {}) {
   const { openBrowser = openBrowserUrl, ...serviceDeps } = deps;
   const resolvedHome = readLaunchConfig(homePath).homePath;
   try {
-    const preState = await inspectState(resolvedHome, serviceDeps);
+    const preState = await inspectForStart(resolvedHome, serviceDeps);
     if (preState.status === 'stopped' && gui && !noBrowser) {
       notifyMac('SuperJarvis', '正在启动后台服务，就绪后自动打开…');
     }
@@ -695,10 +754,10 @@ async function runMenu(homePath) {
   const state = await inspectState(homePath);
   const auto = autostartStatus();
   const toggleAuto = auto.enabled ? '关闭登录自启' : '开启登录自启';
-  const toggleRun = state.status === 'running' ? '停止服务' : '启动服务';
+  const toggleRun = state.status === 'running' || state.status === 'stopping' ? '停止服务' : '启动服务';
   const items = ['打开 SuperJarvis', '重启服务', toggleRun, '查看状态', '打开日志目录', toggleAuto];
   const listLiteral = items.map(item => `"${escapeAppleScriptString(item)}"`).join(', ');
-  const summary = state.status === 'running'
+  const summary = state.status === 'stopping' ? state.detail : state.status === 'running'
     ? `运行中（PID ${state.pid}，端口 ${state.port}）`
     : state.status === 'conflict'
       ? `端口 ${state.port} 冲突`
@@ -723,9 +782,13 @@ async function runMenu(homePath) {
   }
   if (chosen === '重启服务') {
     notifyMac('SuperJarvis', '正在重启后台服务…');
-    await stopService(homePath);
-    const started = await startService(homePath);
-    await openBrowserUrl(buildOpenTargetUrl(started.loginUrl));
+    try {
+      const started = await restartService(homePath);
+      await openBrowserUrl(buildOpenTargetUrl(started.loginUrl));
+    } catch (error) {
+      alertMacWithLogOption('SuperJarvis 重启失败', error.message, homePath);
+      throw error;
+    }
     return 0;
   }
   if (chosen === '查看状态') {
@@ -859,8 +922,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (command === 'restart') {
-    await stopService(flags.home);
-    const result = await startService(flags.home);
+    const result = await restartService(flags.home);
     if (flags.json) console.log(JSON.stringify(sanitizePublicResult(result), null, 2));
     else console.log(`SuperJarvis 已重启（PID ${result.pid}），端口 ${result.port}`);
     return 0;
@@ -872,14 +934,15 @@ export async function runCli(argv = process.argv.slice(2)) {
     const payload = { ...state, autostart: auto };
     if (flags.json) console.log(JSON.stringify(payload, null, 2));
     else {
-      const label = state.status === 'running' ? `运行中（PID ${state.pid}）` : state.status === 'conflict' ? '端口冲突' : '已停止';
+      const label = state.status === 'stopping' ? `停止中（PID ${state.pid}）` :
+        state.status === 'running' ? `运行中（PID ${state.pid}）` : state.status === 'conflict' ? '端口冲突' : '已停止';
       console.log(`状态：${label}`);
       console.log(`端口：${state.port}（${state.url}）`);
       console.log(`配置：${state.homePath}`);
       console.log(`登录自启：${auto.enabled ? '已开启' : '未开启'}${auto.loaded ? '（已加载）' : ''}`);
-      if (state.detail) console.log(`占用详情：\n${state.detail}`);
+      if (state.detail) console.log(state.status === 'stopping' ? state.detail : `占用详情：\n${state.detail}`);
     }
-    return state.status === 'conflict' ? 2 : 0;
+    return state.status === 'conflict' ? 2 : state.status === 'stopping' ? 3 : 0;
   }
 
   if (command === 'logs') {
@@ -919,7 +982,7 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   if (command === 'run') {
     assertNodeVersion();
-    const state = await inspectState(flags.home);
+    const state = await inspectForStart(flags.home);
     if (state.status === 'running') {
       console.log(`SuperJarvis 已在运行（PID ${state.pid}），端口 ${state.port}`);
       return 0;
@@ -927,6 +990,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (state.status === 'conflict') {
       throw new ControlError(2, 'port-conflict', `${state.port} 端口已被其他程序占用。`);
     }
+    assertOwnerExited(state.homePath);
     const child = spawnSync(process.execPath, [LAUNCH_LOCAL, state.homePath], {
       cwd: REPO_ROOT,
       env: buildEnv(),

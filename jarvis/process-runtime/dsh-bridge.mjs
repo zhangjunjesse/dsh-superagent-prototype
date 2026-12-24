@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative, Store,
-  PROCESS_RUN_TIMEOUT_MS as RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS as CLOSE_TIMEOUT_MS } from '../../lib/process-runtime.js';
-import { confirmsPreparation, preparationCall, preparationDeadline, preparationRequest, preparationSession, validSavedDeadline } from './preparation-deadline.mjs';
+  PROCESS_RUN_TIMEOUT_MS as RUN_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS as CLOSE_TIMEOUT_MS } from '../../lib/process-runtime.js';
+import { concludePreparation, concludedPreparationValid, confirmsPreparation, preparationCall, preparationDeadline, preparationRequest, preparationSession, validSavedDeadline } from './preparation-deadline.mjs';
 import { observeReply } from './reply-progress.mjs';
+import { shellRecovery, bridgeShellJournal } from './shell-recovery.mjs';
+import { executeWithCredentials } from './credential-execution.mjs';
 import { loadWorkerSkills, executeWorkerTool } from './worker-execution.mjs';
 
 const roles = new Set(['jarvis', 'router', 'worker']);
@@ -25,8 +28,67 @@ const sessionId = (namespace, sessionKey) => `sjp-${namespace.slice(0, 24)}-${ha
 const messageId = (namespace, sessionKey, requestId) => `sjp:${identity(namespace, sessionKey, requestId)}`;
 const failed = error => ({ text: '', status: 'failed', error });
 const tools = Object.fromEntries(processToolDefinitions.map(({ name, description, parameters }) => [name, { description, parameters }]));
-const roleTools = Object.fromEntries([...roles].map(role => [role, processToolDefinitions.filter(tool => tool.roles.includes(role) && tool.name !== 'delegation_prepare').map(tool => tool.name)]));
-const businessTools = binding => binding.role === 'jarvis' && preparationSession(binding.sessionKey) ? ['delegation_prepare', 'delegation_context_read'] : roleTools[binding.role];
+const preparationTools = ['delegation_prepare', 'delegation_context_read'];
+const roleTools = Object.fromEntries([...roles].map(role => [role, processToolDefinitions.filter(tool => tool.roles.includes(role) && !preparationTools.includes(tool.name)).map(tool => tool.name)]));
+const businessTools = binding => binding.role === 'jarvis' && preparationSession(binding.sessionKey) ? preparationTools : roleTools[binding.role];
+
+// DSH's basic compactor writes a replacement to the immutable session log, never to the inbox.
+// Pin its framing so that a copied summary cannot smuggle new instructions into the user message.
+const checkpointOpening = 'This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. ' +
+  'Treat the captured context as established background and build on it without restating it. ' +
+  'Continue the task directly from the messages that follow, without acknowledging this checkpoint.\n\n<compacted-summary>';
+const checkpoint = event => event.type === 'user/message' && event.data.source?.kind === 'compact-checkpoint';
+
+function matchesSummary(message, { summary, rawOutput, llmStreamCall }) {
+  if (!Array.isArray(summary) || !summary.every(block => block?.type === 'text' && typeof block.text === 'string') ||
+      !summary.some(block => block.text.trim())) return false;
+  // The native streaming summarizer only retains text blocks, even when the provider emits tool calls.
+  if (llmStreamCall && (!Array.isArray(rawOutput) || !isDeepStrictEqual(rawOutput.filter(block => block?.type === 'text'), summary))) return false;
+  return isDeepStrictEqual(message.content, [
+    { type: 'text', text: checkpointOpening }, ...summary, { type: 'text', text: '</compacted-summary>' }
+  ]);
+}
+
+function verifiedCheckpoints(events, start, turn) {
+  // A later checkpoint may replace an earlier one. Reconstruct the visible sequence, whose
+  // order can differ from event order, including any retained history from previous turns.
+  const surface = [], compactions = new Set(), messages = new Set();
+  let opening, ended = false;
+  for (const [seq, event] of events.entries()) {
+    if (seq !== event.seq) return false;
+    const { type, data, surfaceOp } = event;
+    if (type === 'compaction/start') {
+      if (compactions.has(data.compactionId)) return false;
+      compactions.add(data.compactionId);
+      if (seq > start) opening = event;
+    }
+    if (type === 'compaction/end') opening = undefined;
+    if (type === 'turn/end' && seq > start) ended = true;
+    if (type === 'user/message') {
+      if (seq > start && messages.has(data.id) && (checkpoint(event) || data.source?.kind === 'superjarvis-process')) return false;
+      messages.add(data.id);
+    }
+    const current = seq > start && checkpoint(event);
+    if (current && surfaceOp?.op !== 'replace') return false;
+    if (surfaceOp === 'append') surface.push(seq);
+    if (surfaceOp?.op !== 'replace') continue;
+    const from = surface.indexOf(surfaceOp.startSeq), to = surface.indexOf(surfaceOp.endSeq);
+    if (from < 0 || to < from) return false;
+    const shadowed = surface.splice(from, to - from + 1, seq);
+    if (!current) continue;
+    const summary = events[seq - 1], end = events[seq + 1], { compactionId } = data.source;
+    if (ended || !opening || typeof compactionId !== 'string' || !compactionId ||
+        !isDeepStrictEqual(opening.data, { compactionId, turn }) || end?.type !== 'compaction/end' ||
+        !isDeepStrictEqual(end.data, opening.data) || summary.type !== 'compaction/summary' ||
+        summary.data.compactionId !== compactionId || summary.data.sourceCommandId !== undefined ||
+        !isDeepStrictEqual(summary.data.shadowedRange, { start: surfaceOp.startSeq, end: surfaceOp.endSeq }) ||
+        !isDeepStrictEqual(summary.data.shadowedSeqs, shadowed) ||
+        !isDeepStrictEqual(event.sourceEventSeqs, [opening.seq, summary.seq, ...shadowed])) return false;
+    if (data.role !== 'user' || !data.id || !isDeepStrictEqual(data.source, { kind: 'compact-checkpoint', compactionId }) ||
+        !matchesSummary(data, summary.data)) return false;
+  }
+  return true;
+}
 
 function bridgeIdentity(config) {
   string(config?.instanceId, 'instanceId');
@@ -203,7 +265,7 @@ function result(events, id, expectedTools) {
 
 /** Host-owned DSH capabilities for exactly one business process. No Cordis objects cross IPC. */
 export class DshBridge {
-  constructor(ctx, config, onTool, { conversationModel, preset } = {}) {
+  constructor(ctx, config, onTool, { conversationModel, preset, credentials } = {}) {
     string(config?.instanceId, 'instanceId');
     if (typeof onTool !== 'function') throw new Error('A bound business tool callback is required');
     if (conversationModel !== undefined && typeof conversationModel !== 'function') throw new Error('A synchronous conversation model provider is required');
@@ -229,6 +291,7 @@ export class DshBridge {
     if (!Number.isInteger(maxWorkers) || maxWorkers < 1 || maxWorkers > 16) throw new Error('maxWorkers must be 1–16');
     this.ctx = ctx; this.config = { ...config, stateDir, workspace, model: { ...config.model }, roleModels: structuredClone(roleModels), workerSkills: [...new Set(workerSkills)], workerTools: [...new Set(workerTools)], maxWorkers };
     const owner = bridgeIdentity(this.config); this.namespace = owner.namespace;
+    this.credentials = credentials;
     this.onTool = onTool; this.conversationModel = conversationModel; this.preset = preset; this.sessions = new Map(); this.active = new Map(); this.closed = false;
     this.invocations = new Map(); this.executionTasks = new Set(); this.invocationSequence = 0;
     this.jobRegistries = new Set(); this.rememberJobs(ctx);
@@ -238,6 +301,7 @@ export class DshBridge {
     try { this.state = JSON.parse(readFileSync(this.file, 'utf8')); }
     catch (error) { if (error.code !== 'ENOENT') throw error; this.state = { version: 1, instanceId: config.instanceId, namespace: this.namespace, workspace, sessions: {}, requests: {} }; }
     validateBridgeState(this.state, owner);
+    this.shell = shellRecovery(bridgeShellJournal(this.state, () => this.save()), () => this.jobRegistries);
     this.save(); installBridgeLifecycleGuard(ctx, [this.config]); claims.add(this.claim);
   }
 
@@ -319,6 +383,8 @@ export class DshBridge {
     string(input?.text, 'text', 100000); string(input?.systemPrompt, 'systemPrompt', 200000);
     if (!roles.has(input.role)) throw new Error('Invalid Session role');
     if (input.sessionKey.startsWith('delegation-retry:') && !preparationRequest(input)) throw new Error('Invalid delegation preparation retry binding');
+    const continuation = input.requestId.startsWith('prepare-next:');
+    if (continuation && !preparationRequest(input)) throw new Error('Invalid delegation preparation continuation binding');
     if (input.tools !== undefined && (input.role !== 'worker' || !Array.isArray(input.tools) || input.tools.some(name => !nativeNames.has(name) || !this.config.workerTools.includes(name)))) throw new Error('Request tools must be a subset of this instance Worker capabilities');
     if (input.workspace !== undefined) {
       if (input.role !== 'worker' || !isAbsolute(input.workspace)) throw new Error('Only Worker requests may select a managed task directory');
@@ -337,6 +403,12 @@ export class DshBridge {
     if (this.active.has(sessionKey)) throw new Error('Session already has an active request');
     const recorded = this.state.sessions[hash(sessionKey)];
     if (recorded && recorded.role !== role) throw new Error('Session role is immutable');
+    if (continuation) {
+      const original = this.state.requests[identity(sessionKey, 'prepare:' + sessionKey.slice('delegation:'.length))];
+      if (!recorded || recorded.blocked || !original || Object.values(this.state.requests).some(row => row.sessionKey === sessionKey &&
+          (row.state !== 'settled' || row.result?.status !== 'complete' || !preparationRequest(row))))
+        throw new Error('Delegation preparation Session has no clean, completed predecessor');
+    }
     if (role === 'worker' && [...this.active.values()].filter(item => item.input.role === 'worker').length >= this.config.maxWorkers) throw new Error('Instance Worker capacity reached');
     // Capture only a new real root user request, before the first asynchronous boundary.
     const conversationModel = previous ? previous.conversationModel : this.config.instanceId === 'root' && role === 'jarvis' && sessionKey === 'jarvis' && this.conversationModel
@@ -353,6 +425,10 @@ export class DshBridge {
         outcome = failed(deadlineError);
         // A failed evidence read can never authorize a retry or a Router candidate.
         try { const receipt = preparationDeadline(this, active); if (receipt) outcome.preparationDeadline = receipt; } catch {}
+      }
+      if (active.preparation.concluded && outcome.status === 'complete' && !concludedPreparationValid(this, active)) {
+        active.binding.blocked = true;
+        outcome = failed('The native preparation conclusion could not be verified; it will not replay');
       }
       const settled = this.settle(active.row, outcome);
       if (settled.preparationDeadline) active.deadlineResult = settled;
@@ -384,7 +460,7 @@ export class DshBridge {
         try { this.save(); } catch { /* In-memory gates stay closed even if persistence is unavailable. */ }
         try { active.agent?.cancel(cause); } catch { /* The immutable tool gate is already closed. */ }
         resolveDeadline(expired);
-      }, active.conversationModel?.timeoutMs ?? RUN_TIMEOUT_MS);
+      }, active.preparation ? PREPARATION_RUN_TIMEOUT_MS : active.conversationModel?.timeoutMs ?? RUN_TIMEOUT_MS);
     });
     try {
       const value = await Promise.race([work, deadline]);
@@ -416,6 +492,7 @@ export class DshBridge {
       }
       if (this.closed || active.cancelled) return finishTurn(active.expired ? failed(deadlineError) : { text: '', status: 'cancelled' });
       if (role === 'worker') {
+        this.shell.observe(binding.sessionId, agent.session.snapshotEvents());
         active.skills = await loadWorkerSkills(agent.ctx, this.config.workspace, this.config.workerSkills);
         row.skills = active.skills; row.model = this.modelFor(role); this.save();
       }
@@ -431,6 +508,7 @@ export class DshBridge {
       await agent.whenIdle(); await this.ctx.sessionPersistence.flush();
       if (active.expired) { active.drainedTurn = true; return finishTurn(failed(deadlineError)); }
       const events = agent.session.snapshotEvents(), outcome = result(events, row.messageId, row.tools);
+      if (role === 'worker') this.shell.observe(binding.sessionId, events);
       if (!outcome) {
         // DSH can be cancelled in model middleware before committing the user
         // message. No bridge tool can execute before that exact turn input is
@@ -472,6 +550,8 @@ export class DshBridge {
     if (existing) return existing.agent;
     if (this.ctx.agents.get(binding.sessionId)) throw new Error('DSH Session is already owned by another runtime');
     const persisted = await this.ctx.sessionPersistence.stat(binding.sessionId);
+    if (!persisted && this.active.get(binding.sessionKey)?.input.requestId.startsWith('prepare-next:'))
+      throw new Error('The original delegation preparation Session is missing');
     const preset = this.preset ?? binding.preset ?? this.ctx.agentPresets?.defaultId;
     const options = { agentOptions: this.modelFor(binding.role), setup: async (scope, agent) => {
       if (this.ctx.agentPresets) { await this.ctx.agentPresets.mount(scope, preset); binding.preset = preset; }
@@ -504,10 +584,21 @@ export class DshBridge {
     });
   }
 
+  ownedTurnInputs(active, events, start) {
+    if (start < 0) return false;
+    const inputs = events.slice(start + 1).filter(event => event.type === 'user/message');
+    const ordinary = inputs.filter(event => !checkpoint(event));
+    if (inputs.filter(event => event.data.id === active.row.messageId).length !== 1 ||
+        !ordinary.some(event => event.data.source?.kind === 'superjarvis-process') || !this.ownedInputs(active, ordinary)) return false;
+    if (ordinary.length === inputs.length) return true;
+    const { agent, binding } = active, turn = events[start].data.turn;
+    return agent.id === binding.sessionId && agent.session.id === binding.sessionId &&
+      Number.isSafeInteger(turn) && turn >= 0 && turn === active.admittedTurn && verifiedCheckpoints(events, start, turn);
+  }
+
   turnMatches(active, agent) {
-    const events = agent.session.snapshotEvents(), start = events.findLastIndex(event => event.type === 'turn/start');
-    const inputs = events.slice(start + 1).filter(event => event.type === 'user/message' && !['runtime-context', 'time-context'].includes(event.data.source?.kind));
-    return start >= 0 && inputs.length > 0 && this.ownedInputs(active, inputs);
+    const events = agent.session.snapshotEvents();
+    return this.ownedTurnInputs(active, events, events.findLastIndex(event => event.type === 'turn/start'));
   }
 
   beginInvocation(execution, active) {
@@ -545,14 +636,16 @@ export class DshBridge {
     if (execution.agent !== agent) return 'Instance request is not active';
     if (active.terminal) return 'Worker assignment is already completed';
     const allowed = [...businessTools(binding), ...(binding.role === 'worker' ? active.input.tools ?? this.config.workerTools : [])];
-    if (!allowed.includes(execution.name)) return 'Tool is outside this Session role';
+    if (this.credentials) allowed.push(this.credentials.tool.name);
+    if (!allowed.includes(execution.name) || execution.name === 'run_model_verification') return 'Tool is outside this Session role';
     if (!this.turnMatches(active, agent)) return 'Tool request identity does not match the active turn';
   }
 
   decorate(scope, agent, binding) {
     agentOwners.set(agent, { bridge: this, binding });
     this.rememberJobs(scope);
-    const native = binding.role === 'worker' ? this.config.workerTools.map(name => {
+    // This operation is registered by the original business owner only, never by a same-named preset tool.
+    const native = binding.role === 'worker' ? this.config.workerTools.filter(name => name !== 'run_model_verification').map(name => {
       const definition = scope.tools.get(name, agent);
       if (!definition) throw new Error(`DSH native tool ${name} is unavailable`);
       return [name, definition];
@@ -571,7 +664,10 @@ export class DshBridge {
       const invocation = this.invocations.get(execution);
       if (!invocation) throw new Error('Bridge tool has no admitted invocation');
       this.currentRequest(binding, agent, invocation.active); execution.signal.throwIfAborted();
-      return next();
+      return executeWithCredentials(scope, this.credentials, execution, next, () => {
+        this.currentRequest(binding, agent, invocation.active); execution.signal.throwIfAborted();
+        if (this.denial(binding, agent, execution)) throw new Error('Instance request is no longer active');
+      });
     }, { prepend: true });
     scope.on('tools/result', execution => this.invocations.get(execution)?.finish());
     scope.on('agent/request', async (payload, next) => {
@@ -597,8 +693,11 @@ export class DshBridge {
       text: () => {
         const active = this.active.get(binding.sessionKey);
         if (!active) return 'This business runtime is inactive. Do not perform actions.';
-        return active.input.systemPrompt + (active.skills?.length ? '\nSelected Worker skills (instructions only; no extra tools or authority):\n' + JSON.stringify(active.skills) : '');
+        return active.input.systemPrompt + (binding.role === 'worker' ? this.shell.notice(binding.sessionId) : '') + (active.skills?.length ? '\nSelected Worker skills (instructions only; no extra tools or authority):\n' + JSON.stringify(active.skills) : '');
       } });
+    if (this.credentials) scope.tools.register({ ...this.credentials.tool, isConcurrencySafe: () => true,
+      output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      execute: (args, execution) => this.executeInvocation(binding, agent, execution, () => this.credentials.lookup(args)) });
     for (const name of businessTools(binding)) scope.tools.register({ name, ...tools[name],
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: async (args, execution) => {
@@ -616,6 +715,7 @@ export class DshBridge {
           if (call && confirmsPreparation(value)) {
             preparation.successes++;
             preparation.lastSaved = { ...call, summary: args.summary.trim() };
+            try { concludePreparation(this, active, execution); } catch { /* Keep DSH's normal final step if unsupported. */ }
           }
           if (name === 'orchestrator_report' && value?.reported === true && value.outcome === 'completed') active.terminal = true;
           return object(value) ? value : { value };
@@ -624,6 +724,12 @@ export class DshBridge {
     for (const [name, definition] of native) scope.tools.register({ ...definition, name,
       execute: async (args, execution) => {
         return this.executeInvocation(binding, agent, execution, active => executeWorkerTool({ scope, definition, name, args, execution,
+          startShell: checked => {
+            this.shell.observe(binding.sessionId, agent.session.snapshotEvents());
+            return this.shell.start({ sessionId: binding.sessionId, requestId: active.input.requestId,
+              taskWorkspace: active.input.workspace && active.input.workspace !== this.config.workspace ? active.input.workspace : undefined,
+              authority: [active.input.tools ?? this.config.workerTools, binding.sessionKey], cwd: checked.workdir, execution, name, args: checked });
+          },
           workspace: active.input.workspace ?? this.config.workspace, readRoots: [this.config.workspace], skills: active.skills ?? [], check: () => {
             execution.signal.throwIfAborted(); this.currentRequest(binding, agent, active);
             if (this.denial(binding, agent, execution)) throw new Error('Instance request is no longer active');

@@ -73,8 +73,9 @@ export function executable(name: string, path: string, exclude?: string): string
     .filter(dir => absolute.test(dir) && !(exclude && sameDirectory(dir, exclude))).flatMap(dir => names.map(name => join(dir, name)))
   for (const candidate of candidates) {
     try {
-      const file = windows ? realpathSync(candidate) : candidate
-      if (windows && exclude && sameDirectory(dirname(file), exclude)) continue
+      const physical = realpathSync(candidate)
+      if (exclude && (sameDirectory(dirname(physical), exclude) || sameDirectory(dirname(candidate), exclude))) continue
+      const file = windows ? physical : candidate
       if (statSync(file).isFile()) { accessSync(file, constants.X_OK); return file }
     }
     catch { /* Not an executable file here; try the next PATH directory. */ }

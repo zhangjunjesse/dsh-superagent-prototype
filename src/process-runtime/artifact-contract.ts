@@ -25,4 +25,39 @@ export const ArtifactHostChunkSchema = z.object({ chunk: z.object({ data: z.stri
 export type ArtifactHostChunk = z.infer<typeof ArtifactHostChunkSchema>
 export interface HandoffFile extends ArtifactReference { path: string }
 /** A version identity includes its original producer and assignment, not a mutable filename alone. */
-export const artifactIdentity = (item: ArtifactReference) => JSON.stringify([item.instanceId, item.ticketId, item.assignmentId, item.version])
+export function artifactIdentity(item: ArtifactReference) {
+  // Match the historical schema order across persisted JSON and normalized transport records.
+  const { path, sha256, size, bundle } = item.version
+  return JSON.stringify([item.instanceId, item.ticketId, item.assignmentId, { path, sha256, size, bundle }])
+}
+
+/** Batch control messages stay small. The ordinary read and transfer schemas above remain strict. */
+// The legacy schemas remain strict. Pull stamps are accepted only on the separate authenticated wire variants.
+const digest = z.string().regex(/^[a-f0-9]{64}$/)
+export const PullStampSchema = z.object({ id: digest, revision: digest, scope: digest }).strict()
+export type PullStamp = z.infer<typeof PullStampSchema>
+export const ArtifactWireTransferSchema = ArtifactTransferSchema.extend({ pull: PullStampSchema.optional() }).strict()
+export const ArtifactProducerReadSchema = ArtifactReadSchema.extend({ pull: PullStampSchema.optional() }).strict()
+export type ArtifactProducerRead = z.infer<typeof ArtifactProducerReadSchema>
+export const ArtifactProducerHostReadSchema = ArtifactHostReadSchema.extend({ pull: PullStampSchema.optional() }).strict()
+export type ArtifactTransfer = z.infer<typeof ArtifactWireTransferSchema>
+const participant = z.string().min(1).max(200)
+export const PullGrantRequestSchema = z.object({
+  parent: z.object({ instanceId: participant, delegationId: participant }).strict(),
+  ticketId: participant, assignmentId: participant, artifacts: z.array(ArtifactReferenceSchema),
+  operation: z.enum(['catalog', 'activate', 'confirm']), pull: PullStampSchema.optional(),
+}).strict()
+export type PullGrantRequest = z.infer<typeof PullGrantRequestSchema>
+export const PullGrantEnvelopeSchema = z.object({ receiver: participant, request: PullGrantRequestSchema }).strict()
+export const ArtifactBatchGrantSchema = z.object({
+  first: ArtifactWireTransferSchema, manifest: z.string().regex(/^[a-f0-9]{64}$/),
+}).strict()
+export type ArtifactBatchGrant = z.infer<typeof ArtifactBatchGrantSchema>
+export interface ArtifactDeadline {
+  readonly signal: AbortSignal
+  remaining(cleanup?: boolean): number
+}
+export interface ArtifactLease {
+  read(transfer: ArtifactTransfer): Promise<ArtifactChunk>
+  close(success: boolean): Promise<void>
+}

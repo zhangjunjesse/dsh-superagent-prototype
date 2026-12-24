@@ -42,6 +42,17 @@ function readSelection(stateDir: string): z.infer<typeof SelectionSchema> {
   } finally { if (descriptor !== undefined) closeSync(descriptor) }
 }
 
+/** Metadata only. A configured object is neither a checkout nor proof of CI access. */
+export function inspectParentSelection(stateDir: string, parent: string) {
+  try {
+    if (relative(stateDir, realpathSync.native(stateDir))) return { state: 'unknown' }
+    const { revision, selected } = readSelection(stateDir)
+    if (!selected) return { state: 'missing', revision }
+    if (selected.parentId !== parent) return { state: 'forbidden' }
+    return { state: 'single_commit', revision, repository: selected.repository, commit: selected.commit }
+  } catch { return { state: 'unknown' } }
+}
+
 function pathParts(path: string): string[] {
   if (path === '.') return []
   const parts = path.split('/')
@@ -71,10 +82,16 @@ export class ParentRepository {
   constructor(private readonly host: RepositoryHost) { this.objects = new ParentRepositoryObjects(host.stateDir) }
 
   /** Called only by prepareTicket; absence is persisted, so later selection cannot grant an existing ticket a repository. */
-  bind(ticket: Ticket): void {
+  bind(ticket: Ticket, allowUnavailable = false): void {
     const store = this.host.store()
     if (store.get(bindings(ticket.id)) !== undefined) return
-    const selection = readSelection(this.host.stateDir)
+    let selection
+    try { selection = readSelection(this.host.stateDir) }
+    catch (error) {
+      if (!allowUnavailable) throw error
+      // Unknown is permanently unbound. A repaired setting cannot grant this ticket access.
+      selection = { revision: 0, selected: null }
+    }
     // Moving an organization invalidates the old selection for new work, without blocking unrelated local business.
     const selected = selection.selected && this.host.parents().includes(selection.selected.parentId) ? selection.selected : null
     store.set(bindings(ticket.id), { version: 1, revision: selection.revision, selected })

@@ -1,14 +1,18 @@
+import { deepStrictEqual } from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, statSync } from 'node:fs'
+import { readdirSync, linkSync, chmodSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
+import { Store } from '../src/app/store.ts'
+import { handoffWindow, receiveHandoff } from '../src/process-runtime/handoff.ts'
 import { TaskFiles } from '../src/process-runtime/task-files.ts'
 import type { ArtifactReference, ArtifactVerification } from '../src/process-runtime/artifact-contract.ts'
 
 const io = vi.hoisted(() => ({
+  beforeLink: undefined as undefined | ((target: string) => void),
   beforeWrite: undefined as undefined | ((args: Parameters<typeof writeFileSync>, write: typeof writeFileSync) => void),
   afterRead: undefined as undefined | (() => void),
   beforeRename: undefined as undefined | (() => void),
@@ -20,6 +24,7 @@ vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
   const snapshot = (path: unknown) => String(path).includes('task-artifact-versions')
   return { ...fs,
+    linkSync: (...args: Parameters<typeof fs.linkSync>) => { io.beforeLink?.(String(args[1])); fs.linkSync(...args) },
     writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => { io.beforeWrite?.(args, fs.writeFileSync); return fs.writeFileSync(...args) },
     renameSync: (...args: Parameters<typeof fs.renameSync>) => { io.beforeRename?.(); fs.renameSync(...args); io.afterRename?.() },
     readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
@@ -43,6 +48,7 @@ vi.mock('node:fs', async importOriginal => {
 
 const roots: string[] = []
 afterEach(() => {
+  io.beforeLink = undefined
   io.beforeWrite = undefined; io.afterRead = undefined; io.beforeRename = undefined; io.afterRename = undefined
   io.bytesRead = 0; io.snapshotHandles.clear()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
@@ -166,7 +172,7 @@ it('bounds source disk reads while transferring sixteen chunks with full version
   const [handoff] = await receiver.materialize('receiving', [artifact], async input => { chunks++; return reopened.read(input) })
   const sourceBytesRead = io.bytesRead
   console.info(JSON.stringify({ artifactBytes: f.bytes.length, chunks, sourceBytesRead }))
-  expect(readFileSync(join(receiver.directory('receiving'), handoff!.path))).toEqual(f.bytes)
+  deepStrictEqual(readFileSync(join(receiver.directory('receiving'), handoff!.path)), f.bytes)
   expect(chunks).toBe(16)
   expect(sourceBytesRead, JSON.stringify({ artifactBytes: f.bytes.length, chunks, sourceBytesRead })).toBeLessThanOrEqual(f.bytes.length * 2)
 }, 30000)
@@ -185,7 +191,7 @@ it('bounds the whole transfer when every chunk reopens the stopped producer and 
     return result.chunk
   })
   const sourceBytesRead = io.bytesRead
-  expect(readFileSync(join(receiver.directory('receiving'), handoff!.path))).toEqual(f.bytes)
+  deepStrictEqual(readFileSync(join(receiver.directory('receiving'), handoff!.path)), f.bytes)
   expect(chunks).toBe(16)
   expect(sourceBytesRead, JSON.stringify({ artifactBytes: f.bytes.length, chunks, sourceBytesRead })).toBe(f.bytes.length * 2)
 }, 30000)
@@ -296,4 +302,191 @@ it('rechecks the exact path and assignment authority for every range after verif
   const directory = join(f.snapshot, '..'), moved = `${directory}-moved`
   renameSync(directory, moved); symlinkSync(moved, directory, process.platform === 'win32' ? 'junction' : 'dir')
   expect(() => files.read({ artifact, offset: 0, limit: 1 })).toThrow('replaced or linked')
+})
+
+it.each(['offset', 'digest', 'cancel', 'revoke', 'link'] as const)('refuses a partial handoff after %s and leaves no published file', async failure => {
+  const f = producer(Buffer.alloc(262145, 0x63)); f.register()
+  const [state, workspace] = ['consumer-state', 'consumer'].map(name => join(f.root, name)) as [string, string]
+  mkdirSync(state); mkdirSync(workspace)
+  const receiver = new TaskFiles(state, workspace), destination = join(receiver.directory('receiver'), '.handoff')
+  let cancelled = false, chunks = 0
+  const attempt = receiver.materialize('receiver', [f.reference()], async request => {
+    chunks++
+    const chunk = f.files.read(request)
+    if (failure === 'offset') chunk.nextOffset = 2
+    if (failure === 'digest' && request.offset > 0) chunk.data = 'YQ=='
+    if (failure === 'cancel' && request.offset > 0) cancelled = true
+    return chunk
+  }, {
+    check() { if (cancelled) throw new Error('cancelled') },
+    async verify() {
+      if (failure === 'revoke') throw new Error('revoked before publication')
+      if (failure === 'link') {
+        const staged = readdirSync(destination, { recursive: true, encoding: 'utf8' }).find(name => name.endsWith('.tmp'))!
+        linkSync(join(destination, staged), join(workspace, 'foreign'))
+      }
+    },
+  })
+  await expect(attempt).rejects.toThrow(/chunk|authorized version|cancelled|revoked|linked/)
+  expect(chunks).toBe(failure === 'offset' ? 1 : 2)
+  expect(readdirSync(destination, { recursive: true, encoding: 'utf8' }).filter(path => path.endsWith('.tmp') || path.endsWith('.bin'))).toEqual([])
+})
+
+it('revalidates a recovered file, refusing a current grant or identity mismatch even when its digest still matches', async () => {
+  const f = producer(); f.register()
+  const receiver = new TaskFiles(f.state, f.workspace), artifact = f.reference()
+  const [delivered] = await receiver.materialize('receiving', [artifact], async request => f.files.read(request))
+  const reuse = () => receiver.materialize('receiving', [artifact], async () => { throw new Error('Unexpected new transfer') },
+    { check() {}, async verify() { throw new Error('Grant changed since original delivery') } })
+  await expect(reuse()).rejects.toThrow('Grant changed')
+  linkSync(join(receiver.directory('receiving'), delivered!.path), join(f.workspace, 'alias'))
+  await expect(reuse()).rejects.toThrow('replaced or linked')
+})
+
+it('one persistent handoff budget covers repeated 29-second blocks, cleanup, retries and restarts', () => {
+  const f = producer(), db = join(f.state, 'budget.sqlite')
+  let store = new Store(db)
+  const hash = 'f'.repeat(64)
+  vi.useFakeTimers({ toFake: ['Date', 'performance'] })
+  try {
+    const first = handoffWindow(store, 'ticket', 'original', hash, () => {})
+    for (let block = 1; block <= 15; block++) {
+      vi.advanceTimersByTime(29000)
+      expect(first.budget.remaining()).toBe(590000 - block * 29000)
+    }
+    first.finish()
+    store.close()
+    vi.advanceTimersByTime(10000)
+    store = new Store(db)
+    expect(() => handoffWindow(store, 'ticket', 'original', '0'.repeat(64), () => {})).toThrow('manifest changed')
+    const retry = handoffWindow(store, 'ticket', 'original', hash, () => {})
+    expect(retry.budget.remaining()).toBe(145000)
+    vi.advanceTimersByTime(145000)
+    expect(() => retry.budget.remaining()).toThrow('deadline')
+    expect(retry.budget.remaining(true)).toBe(10000)
+    vi.advanceTimersByTime(10000)
+    expect(() => retry.budget.remaining(true)).toThrow('deadline')
+    retry.finish()
+  } finally { vi.useRealTimers(); store.close() }
+})
+
+it.each(['prefix', 'publication', 'tampered', 'reassigned', 'revoked'] as const)('recovers a real interrupted Worker handoff at %s only from an authorized prefix', async mode => {
+  const f = producer(Buffer.alloc(4194305, 0x73)); f.register()
+  const artifact = f.reference(), state = join(f.root, 'receiver-state'), workspace = join(f.root, 'receiver')
+  mkdirSync(state); mkdirSync(workspace)
+  const child = spawnSync(process.execPath, ['--experimental-transform-types',
+    fileURLToPath(new URL('./fixtures/handoff-crash.mjs', import.meta.url)), f.state, f.workspace, state, workspace,
+    JSON.stringify(artifact), mode === 'prefix' || mode === 'tampered' ? 'prefix' : 'publication'], { timeout: 15000, encoding: 'utf8' })
+  expect(child.status, child.stderr).toBe(74)
+  const store = new Store(join(state, 'worker.sqlite'))
+  try {
+    const receiver = new TaskFiles(state, workspace, { store }), offsets: number[] = []
+    const staging = readdirSync(workspace, { recursive: true, encoding: 'utf8' }).filter(name => name.endsWith('.tmp'))
+    expect(staging).toHaveLength(1)
+    if (mode === 'tampered') writeFileSync(join(workspace, staging[0]!), Buffer.alloc(4194304, 0x00))
+    const attempt = receiver.materialize('receiver', [artifact], async request => {
+      offsets.push(request.offset)
+      return f.files.read(request)
+    }, {
+      assignmentId: mode === 'reassigned' || mode === 'revoked' ? 'next-assignment' : 'receiving-assignment', check() {},
+      async verify() {
+        if (mode === 'revoked') throw new Error('Grant revoked after reassignment')
+        expect(f.files.read({ artifact, offset: artifact.version.size, limit: 1 })).toEqual({ nextOffset: null, data: '' })
+      },
+    })
+    if (mode === 'revoked') {
+      await expect(attempt).rejects.toThrow('Grant revoked after reassignment')
+      expect(offsets).toEqual([])
+      expect(readdirSync(workspace, { recursive: true, encoding: 'utf8' }).filter(name => /[.](tmp|bin)$/.test(name))).toEqual([])
+    } else if (mode === 'tampered') {
+      await expect(attempt).rejects.toThrow('checkpoint digest changed')
+      expect(offsets).toEqual([])
+    } else {
+      const result = await attempt
+      expect(offsets).toEqual(mode === 'prefix' ? [4194304] : [])
+      const file = join(receiver.directory('receiver'), result[0]!.path)
+      expect(readFileSync(file).equals(f.bytes)).toBe(true)
+      expect(statSync(file).nlink).toBe(1)
+      receiver.assertMaterialized('receiver', result, () => {})
+      chmodSync(file, 0o600); writeFileSync(file, 'tampered before native delivery')
+      expect(() => receiver.assertMaterialized('receiver', result, () => {})).toThrow('version changed')
+    }
+    expect(store.keys('process-task-files:handoff:')).toEqual([])
+  } finally { store.close() }
+}, 30000)
+
+
+it('withholds publication and Worker admission if final authorization fails after a valid EOF', async () => {
+  const f = producer(); f.register()
+  const store = new Store(join(f.state, 'receiver.sqlite'))
+  const files = new TaskFiles(f.state, f.workspace, { store }), artifact = f.reference(), register = vi.fn()
+  const list = () => readdirSync(files.directory('receiving'), { recursive: true, encoding: 'utf8' })
+  const offsets: number[] = []
+  try {
+    await expect(receiveHandoff(store, files, {
+      async run() { throw new Error('Unexpected run') }, async cancel() {},
+      async beginArtifactBatch() {
+        return {
+          async read(request) { offsets.push(request.offset); return f.files.read(request) },
+          async close(success) {
+            expect(success).toBe(true)
+            expect(list().filter(name => name.endsWith('.bin'))).toEqual([])
+            throw new Error('Lease revoked before receipt')
+          },
+        }
+      },
+    }, 'receiver', 'receiving', 'next-assignment', [artifact], () => {}, () => [artifact], register)).rejects.toThrow('Lease revoked')
+    expect(offsets).toEqual([0, artifact.version.size])
+    expect(register).not.toHaveBeenCalled()
+    expect(list().filter(name => /[.](tmp|bin)$/.test(name))).toEqual([])
+    expect(store.keys('process-task-files:handoff:')).toEqual([])
+  } finally { store.close() }
+})
+
+it.each(['lease', 'link', 'prior', 'revoked', 'success'])('publishes a multi-producer manifest only after all producers confirm (%s)', async mode => {
+  const f = producer(); f.register()
+  const store = new Store(join(f.state, 'receiver.sqlite'))
+  const files = new TaskFiles(f.state, f.workspace, { store }), register = vi.fn()
+  const first = f.reference(), second = { ...first, instanceId: 'other' }, manifest = [first, second, first]
+  const workspace = files.directory('receiving')
+  const list = () => readdirSync(workspace, { recursive: true, encoding: 'utf8' }).filter(name => /[.](tmp|bin)$/.test(name))
+  try {
+    if (mode === 'prior') await files.materialize('receiving', [first], async input => f.files.read(input))
+    const prior = list(), seen: string[][] = []
+    let links = 0, revoked = false
+    io.beforeLink = () => {
+      if (++links !== 2) return
+      if (mode === 'link') throw new Error('publication failed')
+      if (mode === 'revoked') revoked = true
+    }
+    const transfer = receiveHandoff(store, files, {
+      async run() { throw new Error('Unexpected run') }, async cancel() {},
+      async beginArtifactBatch({ first: request }) {
+        return {
+          async read(input) { return f.files.read(input) },
+          async close(success) {
+            expect(success).toBe(true)
+            seen.push(list().filter(path => path.endsWith('.bin')))
+            if (request.artifact === second && (mode === 'lease' || mode === 'prior')) throw new Error('second producer revoked')
+          },
+        }
+      },
+    }, 'receiver', 'receiving', 'next-assignment', manifest, () => {}, () => revoked ? [] : manifest, register)
+    if (mode === 'success') {
+      const delivered = await transfer
+      expect(delivered.map(item => item.instanceId)).toEqual(['producer', 'other', 'producer'])
+      expect(delivered[0]).toBe(delivered[2])
+      expect(register).toHaveBeenCalledOnce()
+      register.mock.calls[0]![0]()
+      expect(list().sort()).toEqual([...new Set(delivered.map(item => item.path))].sort())
+    } else {
+      await expect(transfer).rejects.toThrow(mode === 'link' ? 'publication failed' :
+        mode === 'revoked' ? 'handoff grant changed' : 'second producer revoked')
+      expect(register).not.toHaveBeenCalled()
+      expect(list()).toEqual(prior)
+      for (const path of prior) expect(readFileSync(join(workspace, path))).toEqual(f.bytes)
+    }
+    expect(seen).toEqual([prior, prior])
+    expect(store.keys('process-task-files:handoff:')).toEqual([])
+  } finally { store.close() }
 })

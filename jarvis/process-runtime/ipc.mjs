@@ -1,5 +1,10 @@
 import { randomUUID } from 'node:crypto';
 
+import { NativeWire } from './native-wire.mjs';
+
+// The same lifecycle transport is used by live, closing, and management-only owners.
+// Never route a framed call to an arbitrary peer method.
+const framedMethods = new Set(['gateway', 'lifecycle.delegation', 'lifecycle.fenceMissing', 'delegation.send', 'delegation']);
 const LIMIT = 2 * 1024 * 1024;
 // The host enforces the saved 1–3600s reply deadline. Transport must leave time for cancellation and persistence.
 export const CONVERSATION_RPC_TIMEOUT_MS = 3600000 + 30000;
@@ -8,8 +13,12 @@ const errorOf = message => Object.assign(new Error(message), { code: 'PROCESS_RP
 
 /** One private, inherited IPC channel. Instance identity comes from its owner, never a message field. */
 export class ProcessPeer {
-  constructor(channel, handlers = {}, { timeoutMs = 120000 } = {}) {
+  constructor(channel, handlers = {}, { timeoutMs = 300000 } = {}) {
     this.channel = channel; this.handlers = handlers; this.timeoutMs = timeoutMs;
+    this.delegations = new NativeWire(this, 'delegation.frames', 'delegation.frames', (method, input) => {
+      if (!framedMethods.has(method) || !Object.hasOwn(this.handlers, method)) throw errorOf('Unsupported IPC operation');
+      return this.handlers[method](input);
+    });
     this.pending = new Map(); this.incoming = new Set(); this.closed = false;
     this.onMessage = message => { void this.receive(message); };
     this.onDisconnect = () => this.close('Instance process disconnected');
@@ -25,6 +34,7 @@ export class ProcessPeer {
   call(method, value = {}, timeoutMs = this.timeoutMs) {
     if (this.closed) return Promise.reject(errorOf('Instance process is not connected'));
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1) return Promise.reject(errorOf('Invalid RPC timeout'));
+    if (framedMethods.has(method)) return this.delegations.call(method, value, undefined, timeoutMs);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -64,6 +74,7 @@ export class ProcessPeer {
   close(reason = 'IPC closed') {
     if (this.closed) return;
     this.closed = true;
+    this.delegations.close();
     this.channel.off('message', this.onMessage);
     this.channel.off('disconnect', this.onDisconnect);
     this.channel.off('error', this.onDisconnect);

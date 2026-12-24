@@ -1,9 +1,88 @@
+import { MAX_PREPARATION_ATTEMPTS, preparationInvocation } from '../../lib/process-runtime.js';
+import { nativeHash } from '../process-runtime/native-journal.mjs';
+import { continuedDelegationId, preparationRequest, preparationSession } from '../process-runtime/preparation-deadline.mjs';
+
+// A preparation Session can span several delegations. Attribute a specific
+// request using only its verified host source, never the model's message body.
+function sessionRefs(key, requestId) {
+  if (typeof key !== 'string') return {};
+  if (key.startsWith('worker:')) return { ticketId: key.slice(7) };
+  if (!key.startsWith('delegation:')) return {};
+  const origin = key.slice('delegation:'.length);
+  const id = requestId === 'prepare:' + origin ? origin : continuedDelegationId(key, requestId);
+  return id ? { delegationId: id } : {};
+}
+
 const stableRefs=refs=>Object.fromEntries(Object.entries(refs).filter(([key])=>!['assignmentId','evalId','decisionId','callId','toolName'].includes(key)));
 const payloadOf=data=>{try{return JSON.parse((data.content??[]).filter(block=>block.type==='text').map(block=>block.text).join('\n'));}catch{return null;}};
+const key=(...values)=>nativeHash(values).slice(0,32);
+const reviewKey=(ticket,assignment,review,evidence,summary,chars)=>nativeHash([ticket,assignment,review,evidence,summary,chars]);
+
+export function reviewFailure(assignment) {
+  const report = assignment?.report, review = assignment?.resultReviews?.at(-1);
+  if (assignment?.state !== 'running' || !['waiting', 'failed'].includes(report?.state) ||
+      !review || review.decision || report.summary !== review.summary) return;
+  if (report.state === 'failed' && !(report.at <= review.at)) return;
+  const failure = review.modelFailure;
+  if (failure?.reportRef === key('report', assignment.id, report.state, report.at, report.summary)) return failure;
+}
+
+function reviewRequest(card) {
+  if(typeof card?.review_id!=='string')return;
+  if(card.retry_of_turn===undefined)return key(card.review_id);
+  if(Number.isSafeInteger(card.retry_of_turn)&&card.retry_of_turn>=0)
+    return key('router-retry:'+card.review_id+':'+card.retry_of_turn);
+}
+
+// Match Core's original CAS chain, including superseded reviews. Never infer a
+// review from the latest assignment, a summary, or the Router's tool arguments.
+export function reviewKeys(ticket) {
+  if(typeof ticket.id!=='string'||!Array.isArray(ticket.assignments))return {};
+  const keys=[];
+  for(const assignment of ticket.assignments){
+    if(typeof assignment?.id!=='string'||!Array.isArray(assignment.resultReviews))continue;
+    let previous;
+    for(const review of assignment.resultReviews){
+      const {id,evidenceRef,contextRef,summary}=review??{};
+      if(typeof summary!=='string'||typeof evidenceRef!=='string'||typeof contextRef!=='string'||
+         id!==key('result-review',ticket.id,assignment.id,evidenceRef,contextRef,...(previous?[previous]:[])))break;
+      keys.push(reviewKey(ticket.id,assignment.id,id,evidenceRef,summary.slice(0,600),summary.length));
+      previous=id;
+    }
+  }
+  return keys.length?{reviewKeys:keys}:{};
+}
+
+// Only the actual acknowledged native steer can authenticate the card bytes.
+export function reviewAdmission(row,record) {
+  const {id,input,hash,state,authority}=record;
+  if(state!=='acknowledged'||row.state!==state||authority?.role!=='orchestrator'||input?.mode!=='steer'||
+     typeof input.text!=='string'||!input.text.startsWith('{')||
+     row.id!==id||id!==nativeHash([input.sessionId,input.requestId])||row.hash!==hash||hash!==nativeHash(input))return {};
+  let card;
+  try{card=JSON.parse(input.text);}catch{return {};}
+  if(card?.kind!=='result_review'||!input.requestId||reviewRequest(card)!==input.requestId||
+     typeof card.ticket_id!=='string'||typeof card.assignment_id!=='string')return {};
+  return {reviewAdmission:nativeHash([input.sessionId,input.requestId,input.text]),reviewTicket:card.ticket_id,
+    reviewKey:reviewKey(card.ticket_id,card.assignment_id,card.review_id,card.evidence_ref,card.summary,card.chars)};
+}
+
+function reviewRelay(binding,data,payload) {
+  const requestId=reviewRequest(payload),block=data.content?.[0];
+  if(!requestId||!binding.historyId||data.source?.kind!=='dsh-superagent'||data.source.form!=='relay'||Object.keys(data.source).length!==2||
+      data.role!=='user'||
+      data.id!=='dsh-superagent:'+requestId||!Array.isArray(data.content)||data.content.length!==1||
+      block?.type!=='text'||typeof block.text!=='string')return 'unverified';
+  return nativeHash([binding.sessionId,requestId,block.text]);
+}
+
 /** Correlation is based on persisted task identities; a Session is never one task trace. */
 export class Correlations {
   incoming = new Map();
   outgoing = new Map();
+  parentAssignments = new Map();
+  receivedSubmits = new Map();
+  retryRequests = new Map();
   constructor(store) { this.store=store; this.links=new Map(); this.turns=new Map(); this.requests=new Map();this.turnStarts=new Map();this.worksByMessage=new Map();this.routerTurns=new Map(); }
   key(org,kind,id) { return `${org}\0${kind}\0${id}`; }
   find(org,refs={}) {
@@ -36,23 +115,92 @@ export class Correlations {
   }
   linkDelegation(edge,traceId,visited) {
     const {parent,request,snapshot}=edge;
-    const child=this.incoming.get(this.key(request.targetInstanceId,'delegationId',request.delegationId));
+    const childKey = this.key(request.targetInstanceId, 'delegationId', request.delegationId);
+    const child = this.incoming.get(childKey);
+    if (!snapshot?.ticketId) {
+      // No child Ticket exists during preparation. Require the actual parent
+      // assignment and both sides of the same immutable submit before linking
+      // only preparation events. Never invent a child ticket or admission.
+      const ticket = this.parentAssignments.get(this.key(parent, 'ticketId', request.parentTicketId));
+      const received = this.receivedSubmits.get(childKey);
+      if (child || ticket?.decision !== request.parentDecisionId || !ticket?.assignments.has(request.parentAssignmentId) ||
+          received?.source !== parent || received.hash !== edge.submitHash) return;
+      this.remember(request.targetInstanceId, { delegationId: request.delegationId }, traceId, visited);
+      return;
+    }
     if(!child || child.id!==snapshot.ticketId || child.authority.parentInstanceId!==parent
       || child.authority.parentTicketId!==request.parentTicketId || child.authority.parentAssignmentId!==request.parentAssignmentId
       || child.authority.parentDecisionId!==request.parentDecisionId)return;
     this.remember(request.targetInstanceId,{ticketId:child.id,delegationId:request.delegationId},traceId,visited);
   }
-  delegationOut(parent,request,snapshot) {
-    if(!request?.targetInstanceId || !snapshot?.ticketId || snapshot.childInstanceId!==request.targetInstanceId
-      || snapshot.delegationId!==request.delegationId || snapshot.parentTicketId!==request.parentTicketId
-      || snapshot.parentAssignmentId!==request.parentAssignmentId)return;
-    const key=this.key(parent,'ticketId',request.parentTicketId);
-    if(!this.outgoing.has(key))this.outgoing.set(key,new Map());
-    this.outgoing.get(key).set(request.delegationId,{parent,request,snapshot});
-    const trace=this.find(parent,{ticketId:request.parentTicketId}).traceId;
-    if(trace?.startsWith('work:'))this.linkDelegation({parent,request,snapshot},trace,new Set([key]));
+  delegationOut(parent, request, snapshot, attempted) {
+    if (!request?.targetInstanceId || snapshot && (snapshot.childInstanceId !== request.targetInstanceId ||
+        snapshot.delegationId !== request.delegationId || snapshot.parentTicketId !== request.parentTicketId ||
+        snapshot.parentAssignmentId !== request.parentAssignmentId)) return;
+    const { targetInstanceId: target, parentTicketId: ticket, parentAssignmentId: assignment, delegationId: id } = request;
+    if (!snapshot?.ticketId && (attempted !== true || request.operation !== 'submit' || snapshot?.assignmentId ||
+        ![target, ticket, assignment, request.parentDecisionId, id].every(value => typeof value === 'string' && value) ||
+        request.commandId !== key(id, 'submit') || !Array.isArray(request.path) || request.path.at(-1) !== parent ||
+        request.path.includes(target) || new Set(request.path).size !== request.path.length ||
+        ![key('delegation', parent, ticket, assignment), key('delegation', parent, ticket, assignment, target)].includes(id))) return;
+    const parentKey = this.key(parent, 'ticketId', ticket);
+    if (!this.outgoing.has(parentKey)) this.outgoing.set(parentKey, new Map());
+    // Keep immutable identifiers and the digest, not potentially large task materials.
+    const edge = { parent, request: { targetInstanceId: target, delegationId: id, parentTicketId: ticket,
+      parentAssignmentId: assignment, parentDecisionId: request.parentDecisionId },
+      ...(snapshot?.ticketId ? { snapshot: { ticketId: snapshot.ticketId } } : { submitHash: nativeHash(request) }) };
+    this.outgoing.get(parentKey).set(id, edge);
+    const trace = this.find(parent, { ticketId: ticket }).traceId;
+    if (trace?.startsWith('work:')) this.linkDelegation(edge, trace, new Set([parentKey]));
+  }
+  sessionRefs(org, sessionKey, requestId) {
+    if (typeof sessionKey === 'string' && sessionKey.startsWith('delegation-retry:')) {
+      if (!preparationRequest({ role: 'jarvis', sessionKey, requestId })) return {};
+      // sessionKey is always redacted at rest. Preserve a non-reversible pair
+      // digest to join native events that arrived before their ingress record.
+      const preparationBinding = nativeHash([sessionKey, requestId]);
+      const bound = this.retryRequests.get(this.key(org, 'retry', requestId));
+      return bound?.preparationBinding === preparationBinding ? bound : { preparationBinding };
+    }
+    return sessionRefs(sessionKey, requestId);
+  }
+  retryBindings(org, { source, request, preparation }, submitHash) {
+    if (!preparation || preparation.continuation || preparation.bindingHash !== nativeHash([source, submitHash])) return;
+    const { number, suspendedNonce = 0 } = preparation, { delegationId } = request;
+    if (!Number.isSafeInteger(number) || number < 1 || number > MAX_PREPARATION_ATTEMPTS ||
+        !Number.isSafeInteger(suspendedNonce) || suspendedNonce < 0 || suspendedNonce > MAX_PREPARATION_ATTEMPTS) return;
+    // A later checkpoint replaces the prior attempt number. Reconstruct bounded
+    // candidate pairs. A request or native event must match *both* stored IDs.
+    for (let count = 1; count <= number; count++) for (let nonce = 0; nonce <= Math.min(count - 1, suspendedNonce); nonce++) {
+      const { sessionKey, requestId } = preparationInvocation(delegationId, count, nonce);
+      if (!sessionKey.startsWith('delegation-retry:')) continue;
+      const index = this.key(org, 'retry', requestId);
+      if (this.retryRequests.has(index)) continue;
+      const refs = { preparationBinding: nativeHash([sessionKey, requestId]), delegationId };
+      this.retryRequests.set(index, refs);
+      this.store.attachRequest(org, requestId, refs);
+      const traceId = this.find(org, refs).traceId;
+      if (traceId) this.store.relink('delegationId', delegationId, traceId, org);
+    }
+  }
+  receivedSubmit(org, record) {
+    const { request, source } = record;
+    const submit = record.commands?.[request?.commandId];
+    if (!source || request?.targetInstanceId !== org || typeof request.delegationId !== 'string' ||
+        request.operation !== 'submit' || !submit?.hash ||
+        submit.hash !== nativeHash(request) || submit.hash !== nativeHash(submit.request)) return;
+    this.receivedSubmits.set(this.key(org, 'delegationId', request.delegationId), { source, hash: submit.hash });
+    this.retryBindings(org, record, submit.hash);
+    const parentKey = this.key(source, 'ticketId', request.parentTicketId);
+    const edge = this.outgoing.get(parentKey)?.get(request.delegationId);
+    const trace = this.find(source, { ticketId: request.parentTicketId }).traceId;
+    if (edge && trace?.startsWith('work:')) this.linkDelegation(edge, trace, new Set([parentKey]));
   }
   delegationIn(org,ticket) {
+    if (ticket.id && ticket.decisionId && Array.isArray(ticket.assignments))
+      this.parentAssignments.set(this.key(org, 'ticketId', ticket.id), {
+        decision: ticket.decisionId, assignments: new Set(ticket.assignments.map(assignment => assignment.id)),
+      });
     const authority=ticket.mandate?.basis?.via==='delegation' && ticket.mandate.basis.delegation;
     if(!authority?.delegationId)return;
     this.incoming.set(this.key(org,'delegationId',authority.delegationId),{id:ticket.id,authority});
@@ -69,7 +217,7 @@ export class Correlations {
         const triggerList=[...turn.triggerIds],workList=[...turn.workRefs];
         const sig=JSON.stringify([[...triggerList].sort(),[...workList].sort()]);
         if(turn.lastPersisted!==sig){
-          this.store.relateTurn(turn.sessionId,turn.nativeTurn,{relatedTriggerIds:triggerList,relatedWorkRefs:workList});
+          this.store.relateTurn(turn.sessionId,turn.nativeTurn,{relatedTriggerIds:triggerList,relatedWorkRefs:workList},turn.historyId);
           turn.lastPersisted=sig;
         }
       }
@@ -96,25 +244,34 @@ export class Correlations {
     this.remember(org,refs,traceId); return {traceId,refs};
   }
   event(binding,event) {
-    const data=event.data??{},starts=this.turnStarts.get(binding.sessionId)??new Map();
-    if(event.type==='turn/start'&&data.turn!==undefined){starts.set(event.seq,data.turn);this.turnStarts.set(binding.sessionId,starts);}
+    const owner=binding.historyId??binding.sessionId;
+    const data=event.data??{},starts=this.turnStarts.get(owner)??new Map();
+    if(event.type==='turn/start'&&data.turn!==undefined){starts.set(event.seq,data.turn);this.turnStarts.set(owner,starts);}
     let prior=-1,previousTurn;for(const [seq,turn] of starts)if(seq<=event.seq&&seq>prior){prior=seq;previousTurn=turn;}
-    if(data.turn===undefined){const persisted=this.store.turnStart(binding.sessionId,event.seq);if(persisted&&persisted.seq>prior)previousTurn=persisted.turn;}
-    const nativeTurn=data.turn??previousTurn,turnKey=`${binding.sessionId}\0${nativeTurn}`;
+    if(data.turn===undefined){const persisted=this.store.turnStart(binding.sessionId,event.seq,binding.historyId);if(persisted&&persisted.seq>prior)previousTurn=persisted.turn;}
+    const nativeTurn=data.turn??previousTurn,turnKey=`${owner}\0${nativeTurn}`;
     let refs={...binding.refs,sessionId:binding.sessionId,...(nativeTurn!==undefined?{nativeTurn}:{})};
-    if(event.type==='user/message') {
+    if(event.type==='user/message' && !['compact-checkpoint','runtime-context','time-context'].includes(data.source?.kind)) {
       const source=data.source??{},requestId=source.rpcId??source.requestId;
-      if(requestId)refs={...refs,requestId,...this.requests.get(this.key(binding.organizationId,'request',requestId))};
       const payload=payloadOf(data),internal=source.kind==='superjarvis-process'&&source.instanceId===binding.organizationId;
-      if(internal) {
+      const preparation=binding.role==='jarvis'&&typeof binding.refs?.sessionKey==='string'&&preparationSession(binding.refs.sessionKey);
+      const trusted=!preparation||internal&&source.sessionKey===binding.refs.sessionKey&&(!source.role||source.role===binding.role);
+      const review=binding.role==='router'&&payload?.kind==='result_review';
+      if(review)refs.reviewRelay=reviewRelay(binding,data,payload);
+      if(!review&&trusted&&requestId)refs={...refs,requestId,...this.requests.get(this.key(binding.organizationId,'request',requestId))};
+      if(!review&&trusted&&internal) {
+        if(source.sessionKey===binding.refs?.sessionKey)Object.assign(refs,this.sessionRefs(binding.organizationId,source.sessionKey,source.requestId));
         for(const key of ['sessionKey','requestId'])if(source[key])refs[key]=source[key];
-        for(const key of ['ticketId','assignmentId','triggerId'])if(typeof payload?.[key]==='string')refs[key]=payload[key];
+        if(!preparation)for(const key of ['ticketId','assignmentId','triggerId'])if(typeof payload?.[key]==='string')refs[key]=payload[key];
       }
       const legacy=(source.kind==='dsh-superagent'||source.kind==='plugin'&&source.plugin==='dsh-superagent')&&/^dsh-superagent:[a-f0-9]{32}$/.test(data.id??'');
-      if(binding.role==='router'&&(internal||legacy)&&payload?.kind==='candidate'){
+      const retry=payload?.kind==='resume_candidate'&&legacy&&source.form==='relay'&&data.role==='user'
+        &&typeof payload.eval_id==='string'&&Number.isSafeInteger(payload.retry_of_turn)&&payload.retry_of_turn>=0
+        &&data.id==='dsh-superagent:'+key('router-retry:'+payload.eval_id+':'+payload.retry_of_turn);
+      if(binding.role==='router'&&((internal||legacy)&&payload?.kind==='candidate'||retry)){
         if(legacy&&typeof payload.trigger_id==='string')refs.triggerId=payload.trigger_id;
         if(legacy&&typeof payload.dispatch?.command_id==='string')refs.commandId=payload.dispatch.command_id;
-        const turn=this.routerTurns.get(turnKey)??{organizationId:binding.organizationId,sessionId:binding.sessionId,nativeTurn,triggerIds:new Set(),commandIds:new Set(),workRefs:new Set()};
+        const turn=this.routerTurns.get(turnKey)??{organizationId:binding.organizationId,sessionId:binding.sessionId,historyId:binding.historyId,nativeTurn,triggerIds:new Set(),commandIds:new Set(),workRefs:new Set()};
         if(refs.triggerId)turn.triggerIds.add(refs.triggerId);if(refs.commandId)turn.commandIds.add(refs.commandId);
         if(legacy)for(const peer of payload.batch??[])if(typeof peer?.trigger_id==='string')turn.triggerIds.add(peer.trigger_id);
         this.routerTurns.set(turnKey,turn);this.relateRouter(binding.organizationId);
@@ -122,21 +279,28 @@ export class Correlations {
       // Router may receive several candidates in one model turn. Shared model/tool events retain all explicit related tasks.
       this.turns.set(turnKey,binding.role==='router'?{...binding.refs,sessionId:binding.sessionId,nativeTurn}:refs);
     }else if(nativeTurn!==undefined){
-      const persisted=this.turns.get(turnKey)??this.store.turnContext(binding.sessionId,nativeTurn,event.seq);
+      const persisted=this.turns.get(turnKey)??this.store.turnContext(binding.sessionId,nativeTurn,event.seq,binding.historyId);
       if(persisted){
         const context=binding.role==='router'?{relatedWorkRefs:persisted.relatedWorkRefs,relatedTriggerIds:persisted.relatedTriggerIds}:persisted;
         const {callId,toolName,observedAt,timeBasis,sessionSeq,...turnRefs}=context;refs={...refs,...turnRefs};
       }
     }
     if(refs.requestId)refs={...refs,...this.requests.get(this.key(binding.organizationId,'request',refs.requestId))};
+    if(binding.role==='jarvis'&&refs.sessionKey===binding.refs?.sessionKey&&refs.sessionKey?.startsWith('delegation-retry:'))
+      Object.assign(refs,this.sessionRefs(binding.organizationId,refs.sessionKey,refs.requestId));
     if(refs.userMessageId){const works=this.worksByMessage.get(this.key(binding.organizationId,'message',refs.userMessageId));if(works)refs.relatedWorkRefs=[...works];}
     const callId=data.callId??data.message?.callId??data.message?.toolCallId;
-    if(callId){refs.callId=callId;refs.toolName=data.name??this.store.toolName(binding.sessionId,callId);}
+    if(callId){
+      refs.callId=callId;
+      refs.toolName=event.type==='tool/result'
+        ?this.store.pairedCall({...refs,historyId:binding.historyId},event)?.toolName
+        :data.name;
+    }
     const router=this.routerTurns.get(turnKey);if(router){refs.relatedTriggerIds=[...router.triggerIds];refs.relatedWorkRefs=[...new Set([...(refs.relatedWorkRefs??[]),...router.workRefs])];}
     const link=this.find(binding.organizationId,refs);
     refs={...stableRefs(link.refs),...refs};
-    const traceId=(binding.role==='router'?null:link.traceId)??`turn:${binding.sessionId}:${nativeTurn??'event-'+event.seq}`;
-    if(event.type==='user/message'&&nativeTurn!==undefined&&binding.role!=='router')this.store.linkTurn(binding.sessionId,nativeTurn,refs,traceId);
+    const traceId=(binding.role==='router'?null:link.traceId)??`turn:${owner}:${nativeTurn??'event-'+event.seq}`;
+    if(event.type==='user/message'&&nativeTurn!==undefined&&binding.role!=='router')this.store.linkTurn(binding.sessionId,nativeTurn,refs,traceId,binding.historyId);
     return {refs,traceId};
   }
 }

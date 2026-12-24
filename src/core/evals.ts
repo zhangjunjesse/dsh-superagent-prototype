@@ -47,6 +47,17 @@ export class Evals extends EnginePart {
     } else if (evaluation.delivered && evaluation.deadline <= now) { this.expire(thread); return }
     else return
     this.repo.threads.save(thread)
+    if (!policy.paused && evaluation.delivered && evaluation.deadline > now) this.options.assessor.resume?.(evaluation)
+  }
+  /** Stamp active Evaluations as paused on host shutdown so downtime does not consume their assessment window. */
+  pauseForShutdown(): void {
+    const now = this.now()
+    for (const thread of this.repo.threads.active()) {
+      if (thread.evaluating && !thread.evaluating.pausedAt) {
+        thread.evaluating.pausedAt = now
+        this.repo.threads.save(thread)
+      }
+    }
   }
   /** An Eval's candidate reached the assessor's Session: its deadline counts from now. */
   delivered(evalId: string, policy: Policy): void {

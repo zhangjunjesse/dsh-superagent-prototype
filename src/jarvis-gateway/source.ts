@@ -1,31 +1,44 @@
 /** Jarvis Source/Channel uses only the declared source host boundary. */
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { UserError, type OutboundMessage, type Trigger } from '../core/index.ts'
 import type { SourceContext } from '../sources/host.ts'
 import type { SourceKind } from '../sources/kind.ts'
-import { GatewayFault, referenceUrls, referenceIdentity, type Command, type GatewayEvent, type Identity, type SuperagentBackend } from './contracts.ts'
+import { AutonomySchema, commandFingerprint, GatewayFault, referenceUrls, referenceIdentity, type Command, type GatewayEvent, type Identity, type SuperagentBackend } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
-import { semanticKey } from './pump.ts'
+import { semanticKey, type VerificationProjection } from './pump.ts'
 
 export const SOURCE = 'jarvis'
 const ConfigSchema = z.object({ deploymentId: z.string().min(1), principalId: z.string().min(1) }).strict()
 export function triggerFor(command: Command): Trigger {
+  const managed = command.origin.source === 'background'
   const address = { workRef: command.workRef, conversationId: command.origin.conversationId,
     deploymentId: command.identity.deploymentId, principalId: command.identity.principalId }
   return { id: command.triggerId, source: SOURCE, threads: [{ source: SOURCE, id: command.threadId }],
-    actor: { source: SOURCE, id: command.identity.principalId }, human: true, addressed: 'direct', at: command.origin.at,
-    text: command.quote, channel: { source: SOURCE, thread: command.threadId, address },
-    meta: { ...address, userMessageId: command.origin.userMessageId, references: command.references, summary: command.summary,
+    actor: { source: SOURCE, id: managed ? 'matter-autonomy' : command.identity.principalId }, human: !managed, addressed: 'direct', at: command.origin.at,
+    text: managed ? command.origin.text : command.quote, channel: { source: SOURCE, thread: command.threadId, address },
+    meta: { ...address, ...(managed ? { autonomy: command.origin.autonomy } : {}), userMessageId: command.origin.userMessageId, references: command.references, summary: command.summary,
+      ...(command.predecessorWorkRef ? { predecessorWorkRef: command.predecessorWorkRef } : {}),
       ...(command.origin.generation !== undefined || command.origin.sessionId ? { originalMessage: command.origin.text } : {}),
       ...(command.origin.generation !== undefined ? { turnGeneration: command.origin.generation } : {}),
-      ...(command.origin.sessionId ? { nativeSessionId: command.origin.sessionId } : {}) },
+      ...(command.origin.sessionId ? { nativeSessionId: command.origin.sessionId } : {}),
+      ...(command.origin.userContext ? { userContext: command.origin.userContext } : {}) },
     dispatch: { commandId: command.id, payloadHash: command.hash, operation: command.operation, expectedInitialRecipients: [],
       ...(command.target ? { targetTicketId: command.target.ticketId, bindingRevision: command.target.revision,
         controlPrecondition: { mandateDecisionId: command.target.decisionId } } : {}),
       ...(command.questionId ? { attentionId: command.questionId } : {}) } }
 }
-export function jarvisKind(ledger: GatewayLedger, identity: Identity): SourceKind<Identity & Record<string, unknown>> {
+export function jarvisKind(ledger: GatewayLedger, identity: Identity, project?: VerificationProjection): SourceKind<Identity & Record<string, unknown>> {
   return {
+    managedCommand(trigger) {
+      if (trigger.human || !trigger.dispatch || trigger.source !== SOURCE || trigger.dispatch.operation === 'stop') return
+      const record = ledger.command(trigger.dispatch.commandId), command = record?.command
+      if (!command || record?.transport === 'rejected' || command.origin.source !== 'background'
+        || !AutonomySchema.safeParse(command.origin.autonomy).success || command.operation !== command.origin.autonomy?.operation
+        || command.hash !== commandFingerprint(command) || !isDeepStrictEqual(triggerFor(command), trigger)
+        || command.identity.deploymentId !== identity.deploymentId || command.identity.principalId !== identity.principalId) return
+      return identity.principalId
+    },
     kind: SOURCE, title: { zh: '贾维斯', en: 'Jarvis' }, description: { zh: '接收贾维斯用户交办并回传结果。', en: 'User commands and results for Jarvis.' },
     schema: ConfigSchema.extend({ deploymentId: z.string().default(identity.deploymentId), principalId: z.string().default(identity.principalId) }),
     fields: [], health: ['jarvis-gateway'],
@@ -39,7 +52,7 @@ export function jarvisKind(ledger: GatewayLedger, identity: Identity): SourceKin
     channel: {
       allowed: address => address.deploymentId === identity.deploymentId && address.principalId === identity.principalId,
       link: () => ({ url: '/jarvis/', label: { zh: '贾维斯', en: 'Jarvis' } }),
-      send: async (_host, message) => { ingest(ledger,identity,message); return 'sent' },
+      send: async (_host, message) => { ingest(ledger,identity,message,project); return 'sent' },
     },
     threadContext: {
       messageId: trigger => trigger.id,
@@ -47,15 +60,16 @@ export function jarvisKind(ledger: GatewayLedger, identity: Identity): SourceKin
         const record = trigger.dispatch && ledger.command(trigger.dispatch.commandId)
         if (!record || cursor || part === 'parent') return { messages: [], body: {} }
         const summary = record.command.summary.trim()
-        return { messages: [{ id: trigger.id, from: record.command.identity.principalId, at: record.command.origin.at, text: record.command.origin.text }],
+        return { messages: [{ id: trigger.id, from: trigger.actor.id, at: record.command.origin.at, text: record.command.origin.text }],
           body: { request: record.command.quote, originalMessage: record.command.origin.text,
             ...(summary && summary !== record.command.quote.trim() ? { summary } : {}),
+            ...(record.command.origin.userContext ? { userContext: record.command.origin.userContext } : {}),
             references: record.command.references, allowedOperation: record.command.operation } }
       },
     },
   }
 }
-function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMessage): void {
+function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMessage, project?: VerificationProjection): void {
   const address = message.channel.address
   if (message.channel.source !== SOURCE || address.deploymentId !== identity.deploymentId || address.principalId !== identity.principalId) {
     throw new Error('Jarvis feedback address belongs to another principal or deployment')
@@ -73,6 +87,7 @@ function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMess
   const key = semanticKey(work.workRef,kind, context?.attentionId ?? context?.reportRef ?? message.id)
   ledger.receiveEvent(`outbox:${message.id}`,message,{ id: key, semanticKey: key, workRef: work.workRef,
     conversationId: work.conversationId, kind, text: message.text, at: new Date().toISOString(), actionable: kind !== 'receipt',
+    ...work.ticketId && project?.(work.ticketId, work.workRef, context?.reportRef),
     ...(context?.attentionId ? { attentionId: context.attentionId } : {}), ...(context?.reportRef ? { reportRef: context.reportRef } : {}) })
 }
 /** Public SourceContext adapter; absent capabilities fail closed instead of reaching private Runtime fields. */

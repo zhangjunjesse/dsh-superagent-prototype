@@ -39,11 +39,10 @@ Verify an existing PR's author, head branch and remote before updating it or ope
 Do not delete ticket directories or rewrite unrelated branches.
 Review changes and run relevant checks.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
-Use orchestrator_report progress for internal updates while the assignment continues; it does not pause work or notify the orchestrator.
+Use orchestrator_report progress internally. Its optional help field asks your parent for missing inputs while independent checks continue.
 To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.
-Report blocked when no further authorized work on this assignment can proceed until someone supplies a prerequisite.
-On a delegated ticket, if another department can supply the prerequisite under the existing mandate, report blocked. Put the specific question, the applicable revision or input, and the evidence needed to resume in summary so the parent can assign the work.
+When no authorized work remains possible and help is unavailable or exhausted, report blocked. For delegated prerequisites, give the precise question, revision or input and evidence needed to resume in summary so the parent can assign it.
 If that handoff makes a pending human question obsolete, explicitly send human_action: null in the blocked report. Omitting human_action preserves the pending question. Omit it when there is no question or a separate decision still requires the owner.
 When only the ticket owner can supply a decision, permission or resource, put that request in human_action. An unfinished PR alone is not a reason to ask the owner to act.
 When the work ends with nothing for a human to do (not reproduced, not a defect, a decision already tracked elsewhere, no request), report dropped: it closes the ticket without a message, and a person's later message on its threads resumes it.
@@ -53,5 +52,5 @@ A new PR must belong to this ticket branch and the deployment's GitHub account; 
 For implementation work, ready requires a reviewed implementation with the relevant checks passed.
 For an independent test report, run the required checks on the specified revision, verify the report and report ready even when the candidate fails. State the candidate revision, verdict, failed checks and evidence in summary.
 If orchestrator_report lists artifacts, use that field to register the report and evidence. Otherwise omit artifacts and include the verified local report path in summary. If the requested delivery requires access you cannot provide, report blocked and explain the gap.
-If prerequisites prevent the required testing, report blocked with the missing prerequisites. If execution itself fails and you cannot deliver the report, use failed without artifacts.
+If prerequisites prevent the required testing and internal help is unavailable or exhausted, report blocked with the missing prerequisites. If execution itself fails and you cannot deliver the report, use failed without artifacts.
 If a necessary direct department is unavailable and the installed report tool supports missing_department, report that responsibility, all required tools and remaining work on this task. Register existing partial files as artifacts so their evidence and versions remain available. Do not label the original goal completed or ask the user to repeat it when a qualified department becomes ready; the original owner will re-evaluate readiness, responsibility and task permissions automatically.

@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -44,7 +44,7 @@ test('repair recovery reopens only the original Worker and attests to both live 
   })
 
 function observationWorkspace(t, regression) {
-  const root = mkdtempSync(join(tmpdir(), 'rsi-native-intake-'))
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'rsi-native-intake-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'scripts'))
   mkdirSync(join(root, 'jarvis/dsh'), { recursive: true })
@@ -136,7 +136,7 @@ async function organization(t, root, request, interrupt = false) {
   gateway.connectOrganization(manager, join(f.directory, 'organization.sqlite'))
   f.beforeClose(async () => { await gateway.close(); store.close() })
   const agent = { id: dshSessionId, session: { snapshotEvents: () => [
-    { type: 'turn/start' }, { type: 'user/message', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
+    { type: 'turn/start' }, { type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: runtime.active.turn.requestId } } },
   ] } }
   function turn(id, user, enabled = true) {
     const turn = { id, source: 'user', requestId: id, createdAt: new Date().toISOString(), user, conversationId, generation, dshSessionId }
@@ -318,8 +318,47 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
     const html = await (await local('/jarvis/')).text()
     const script = await (await local('/jarvis/chat.js')).text()
     const byUser = turns => turns.filter(turn => turn.user?.startsWith('[RSI-RESEARCH/'))
-    async function page() {
-      const state = await api('/api/state')
+    // The user owns the authorization. viewTurns displays its files only on
+    // the last reference, which can become a notification between two reads.
+    function deliveryTurn(state, submitted, receipt) {
+      const users = byUser(state.turns)
+      assert.equal(users.length, 1)
+      const [saved] = users
+      assert.ok(submitted.id && state.binding.conversationId)
+      assert.equal(saved.id, submitted.id)
+      assert.equal(saved.user, request.text)
+      assert.equal(saved.status, 'complete')
+      assert.equal(saved.conversationId, state.binding.conversationId)
+      assert.deepEqual(saved.gatewayReceipts, [receipt])
+      const references = state.turns.filter(turn => [...(turn.workRefs ?? []), ...(turn.gatewayReceipts ?? [])]
+        .some(ref => (typeof ref === 'string' ? ref : ref.workRef) === receipt.workRef))
+      assert.equal(references[0], saved)
+      const last = references.at(-1)
+      if (last !== saved) {
+        assert.equal(last.source, 'gateway')
+        assert.equal(last.role, 'assistant')
+        assert.equal(last.status, 'complete')
+        assert.equal(last.conversationId, saved.conversationId)
+        assert.equal(last.dshSessionId, saved.dshSessionId)
+        assert.equal(last.generation, saved.generation)
+        assert.ok(last.batchId && last.id === 'notification:' + last.batchId)
+        assert.ok(last.workRefs.some(ref => ref.workRef === receipt.workRef))
+      }
+      for (const prior of references.slice(0, -1)) assert.equal(prior.artifacts, undefined)
+      return last
+    }
+    async function page({ deliveryReceipt, submitted } = {}) {
+      let state = await api('/api/state')
+      const deadline = Date.now() + 10000
+      // Native ticket completion can precede the durable chat projection.
+      // Reopen the actual persisted turn. Never substitute the worker result.
+      if (deliveryReceipt) {
+        await until(async () => {
+          if (deliveryTurn(state, submitted, deliveryReceipt).artifacts?.length) return true
+          state = await api('/api/state')
+          return false
+        }, 'Accepted chat turn has no delivered artifact', deadline - Date.now())
+      }
       if (browser) {
         const tab = await browser.newPage({ serviceWorkers: 'block' })
         tab.setDefaultTimeout(7000)
@@ -355,7 +394,13 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
           },
           notices: () => tab.locator('#thread .research-dispatch').allTextContents(),
           async download(path) {
-            const link = tab.locator('#thread .task-artifact a').filter({ hasText: '下载' }).first()
+            const drawer = tab.locator('#thread .task-artifacts-drawer')
+            await drawer.locator('summary').click()
+            assert.equal(await drawer.count(), 1)
+            const shown = deliveryTurn(await tab.evaluate(() => ({ binding: jarvis.state.binding, turns: jarvis.state.turns })), submitted, deliveryReceipt)
+            assert.equal(await drawer.getAttribute('data-turn-id'), shown.id)
+            const link = drawer.locator('.task-artifact a').filter({ hasText: '下载' })
+            assert.equal(await link.count(), 1)
             assert.equal(await link.getAttribute('href'), path)
             const [download] = await Promise.all([tab.waitForEvent('download'), link.click()])
             assert.equal(await download.failure(), null)
@@ -376,7 +421,12 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
       }
       w.eval(script)
       const find = selector => w.document.querySelector(selector)
-      await until(() => find('#rsi-suggestions button'), 'No development suggestion in chat')
+      // The saved artifact and suggestions must both render within the
+      // original page deadline. Check the first link, including its address.
+      const downloadLink = () => find('#thread .task-artifact a[href$="?download=1"]')
+      await until(() => find('#rsi-suggestions button') && (!deliveryReceipt || downloadLink()),
+        deliveryReceipt ? 'Missing suggestion or delivered artifact in reopened chat' : 'No development suggestion in chat',
+        deadline - Date.now())
       return {
         state, close: () => w.close(),
         async fill() {
@@ -407,7 +457,15 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
         },
         notices: () => [...find('#thread').querySelectorAll('.research-dispatch')].map(node => node.textContent),
         async download(path) {
-          const link = find('#thread .task-artifact a[href$="?download=1"]')
+          const drawers = w.document.querySelectorAll('#thread .task-artifacts-drawer')
+          assert.equal(drawers.length, 1)
+          const [drawer] = drawers
+          assert.equal(drawer.dataset.turnId, deliveryTurn(state, submitted, deliveryReceipt).id)
+          drawer.querySelector('summary').click()
+          assert.ok(drawer.open)
+          assert.equal(drawer.querySelectorAll('.task-artifact a[href$="?download=1"]').length, 1)
+          const link = downloadLink()
+          assert.ok(link, 'Missing delivered artifact in reopened chat')
           assert.equal(link.getAttribute('href'), path)
           return Buffer.from(await (await local(link.href)).arrayBuffer())
         },
@@ -449,7 +507,10 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
         root, id: record.id, trusted, regression, originalTests, autoRepair,
         async download(artifact) {
           const { instanceId, ticketId, assignmentId, version, downloadUrl } = artifact
-          reopened = await page()
+          reopened = await page({ deliveryReceipt: receipt, submitted: turn })
+          const owner = deliveryTurn(reopened.state, turn, receipt)
+          assert.equal(owner.artifacts.length, 1)
+          assert.deepEqual(owner.artifacts[0], artifact)
           const bytes = await reopened.download(downloadUrl)
           assert.equal(bytes.length, version.size)
           assert.equal(sha(bytes), version.sha256)
@@ -460,12 +521,13 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
       const [saved] = byUser(reopened.state.turns)
       assert.equal(saved.user, request.text)
       assert.deepEqual(saved.gatewayReceipts, [receipt])
-      assert.equal(saved.artifacts.length, 1)
-      assert.equal(saved.artifacts[0].version.sha256, delivery.reviewVerification.candidateDigest)
+      const owner = deliveryTurn(reopened.state, turn, receipt)
+      assert.equal(owner.artifacts.length, 1)
+      assert.equal(owner.artifacts[0].version.sha256, delivery.reviewVerification.candidateDigest)
       if (mode === 'draft') {
         const { readReleaseWork } = await import('./rsi-release-work.mjs')
         const selection = { origin, cookie: 'session=local', root, conversationId: reopened.state.binding.conversationId, workRef: receipt.workRef,
-          id: record.id, candidateDigest: saved.artifacts[0].version.sha256 }
+          id: record.id, candidateDigest: owner.artifacts[0].version.sha256 }
         await assert.rejects(readReleaseWork({ ...selection, candidateDigest: 'a'.repeat(64) }))
         const input = await readReleaseWork(selection)
         assert.deepEqual(input.snapshot, snapshot)
@@ -512,7 +574,7 @@ for (const mode of ['investigate', 'verify', 'repair', 'draft']) test(mode === '
       }
       assert.deepEqual(browserErrors, [])
       t.diagnostic(JSON.stringify({ controlled: true, browser: browser?.version() ?? 'JSDOM', mode,
-        observation: record.id, user: saved.id, workRef: receipt.workRef, candidate: saved.artifacts[0].version.sha256 }))
+        observation: record.id, user: saved.id, displayedOn: owner.id, workRef: receipt.workRef, candidate: owner.artifacts[0].version.sha256 }))
       return
     }
     const claim = await send(1)

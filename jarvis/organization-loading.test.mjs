@@ -46,10 +46,10 @@ async function open(t, { read, route = '#settings/organization', draft, captureP
     else originalClearTimeout(handle);
   };
   w.jarvis = { ready: Promise.resolve(), state: { runtime: 'dsh', tasksAvailable: true, basic: { value: { assistantName: '贾维斯' } }, models: { groups: [] } },
-    async api(path, method = 'GET', body) {
+    async api(path, method = 'GET', body, signal, onProgress) {
       requests.push({ path, method, body });
       if (path.startsWith('/api/tasks?')) return { organizations: ['root', 'child'].map(instanceId => ({ instanceId, items: [] })) };
-      return structuredClone(await read(path, method, body));
+      return structuredClone(await read(path, method, body, signal, onProgress));
     } };
   w.addEventListener('error', event => { errors.push(String(event.error || event.message)); event.preventDefault(); });
   t.after(() => { w.close(); assert.deepEqual(errors, []); });
@@ -166,7 +166,10 @@ async function openNormalPage(t, { route = '#settings/organization', legacy = fa
     let body, status = 200;
     if (path === '/api/state') { const result = await state.promise; status = result.status; body = result.body; }
     else if (path === '/api/system?view=topology') body = legacy ? snapshot : topology(snapshot);
-    else if (path === '/api/system') body = await full.promise;
+    else if (path === '/api/system') {
+      body = await full.promise;
+      if (body instanceof Response) return body;
+    }
     else if (path.startsWith('/api/tasks?')) body = { organizations: [] };
     else if (path.startsWith('/api/logs?')) body = { entries: [] };
     else throw new Error('Unexpected startup request: ' + path);
@@ -187,7 +190,7 @@ async function openNormalPage(t, { route = '#settings/organization', legacy = fa
     models: { groups: [{ id: 'controlled', name: '测试服务', models: [{ id: 'model-a', name: '测试模型' }] }] }, turns: [], active: null, tasksAvailable: true };
   return { w, d, requests, snapshot, page: d.getElementById('composition-page'),
     ready: () => state.resolve({ status: 200, body: stateValue }), fail: () => state.resolve({ status: 503, body: { error: 'state unavailable' } }),
-    hydrate: () => full.resolve(snapshot), action: (name, id) => d.querySelector(`#composition-page [data-action="${name}"]${id ? `[data-id="${id}"]` : ''}`) };
+    hydrate: (response = snapshot) => full.resolve(response), action: (name, id) => d.querySelector(`#composition-page [data-action="${name}"]${id ? `[data-id="${id}"]` : ''}`) };
 }
 
 test('normal index scripts render the initial organization before workspace state and keep writes closed through full hydration', async t => {
@@ -299,4 +302,153 @@ test('organization polling pauses when document visibilityState becomes hidden',
   visibility = 'visible';
   ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
   await until(() => ui.pollTimers.size === 1, 'resumes poll when visible again');
+});
+
+const roleText = (ui, id, role) => ui.page.querySelector(`[data-${role}-model="${id}"]`)?.textContent;
+const rolePair = (ui, id) => [roleText(ui, id, 'worker'), roleText(ui, id, 'org-eval')];
+const modelsFor = name => ({ maxWorkers: 6, workerModel: { ...model, model: name + '-worker' },
+  evalModel: { ...model, model: name + '-router' } });
+const executionRow = (snapshot, instanceId, execution, extra = {}) => ({ revision: snapshot.revision, instanceId, execution, ...extra });
+
+test('each department shows its own persisted models immediately, without seeding pending roles or allowing partial settings writes', async t => {
+  const snapshot = complete(), held = deferred();
+  for (const item of snapshot.nodes) {
+    item.model = { ...model, model: item.id + '-brain' };
+    item.roleModels = { worker: { ...model, model: item.id + '-worker-seed' }, router: { ...model, model: item.id + '-router-seed' } };
+    item.execution = modelsFor(item.id);
+  }
+  let report;
+  const ui = await open(t, { read(path, method, body, signal, progress) {
+    if (path === '/api/system?view=topology') return topology(snapshot);
+    report = progress;
+    return held.promise;
+  } });
+  await until(() => ui.requests.some(r => r.path === '/api/system'), 'full settings read');
+  assert.equal(roleText(ui, 'child', 'worker'), '读取中…');
+  assert.equal(typeof report, 'function');
+  ui.action('overview-mode', 'list').click();
+  for (const item of snapshot.nodes) {
+    assert.deepEqual(rolePair(ui, item.id), ['读取中…', '读取中…']);
+    assert.match(roleText(ui, item.id, 'brain'), new RegExp(item.id + '-brain'));
+  }
+  report(executionRow(snapshot, 'child', modelsFor('wrong'), { revision: 6 }));
+  report(executionRow(snapshot, 'unknown', modelsFor('wrong')));
+  assert.deepEqual(rolePair(ui, 'child'), ['读取中…', '读取中…']);
+  report(executionRow(snapshot, 'child', snapshot.nodes[1].execution));
+  assert.deepEqual(rolePair(ui, 'child'), ['controlled · child-worker', 'controlled · child-router']);
+  assert.deepEqual(rolePair(ui, 'root'), ['读取中…', '读取中…']);
+  ui.action('overview-mode', 'topology').click();
+  assert.equal(roleText(ui, 'child', 'worker'), 'controlled · child-worker');
+  assert.equal(roleText(ui, 'root', 'worker'), '读取中…');
+  report(executionRow(snapshot, 'root', snapshot.nodes[0].execution));
+  assert.equal(roleText(ui, 'root', 'worker'), 'controlled · root-worker');
+  assert.equal(ui.action('topology-worker-config', 'root').disabled, true);
+  assert.equal(ui.action('add-instance').disabled, true);
+  ui.action('overview-mode', 'list').click();
+  assert.deepEqual(rolePair(ui, 'root'), ['controlled · root-worker', 'controlled · root-router']);
+  held.resolve(snapshot);
+  await until(() => !ui.action('add-instance').disabled, 'complete settings unlock writes');
+  report(executionRow(snapshot, 'child', modelsFor('late')));
+  assert.deepEqual(rolePair(ui, 'child'), ['controlled · child-worker', 'controlled · child-router']);
+  assert.equal(ui.requests.filter(req => req.path === '/api/system').length, 1);
+  assert.ok(ui.requests.every(req => req.method === 'GET'));
+});
+
+test('explicit empty models, unavailable execution settings and initial configuration remain distinct across views', async t => {
+  const snapshot = complete(), held = deferred();
+  let report;
+  const ui = await open(t, { read(path, method, body, signal, progress) {
+    if (path === '/api/system?view=topology') return topology(snapshot);
+    report = progress;
+    return held.promise;
+  } });
+  await until(() => typeof report === 'function', 'per-organization callback');
+  ui.action('overview-mode', 'list').click();
+  snapshot.nodes[0].execution = { workerModel: null, evalModel: null, maxWorkers: 2 };
+  report(executionRow(snapshot, 'root', snapshot.nodes[0].execution));
+  assert.deepEqual(rolePair(ui, 'root'), ['未配置', '未配置']);
+  snapshot.nodes[1].execution = null;
+  report(executionRow(snapshot, 'child', null));
+  assert.deepEqual(rolePair(ui, 'child'), ['初始配置 · controlled · model-a', '初始配置 · controlled · model-a']);
+  held.resolve(snapshot);
+  await until(() => !ui.action('add-instance').disabled, 'initial configuration snapshot');
+  ui.action('overview-mode', 'topology').click();
+  assert.equal(roleText(ui, 'root', 'worker'), '未配置');
+  assert.equal(roleText(ui, 'child', 'worker'), '初始配置 · controlled · model-a');
+});
+
+test('failed full settings and obsolete callbacks cannot replace retry progress at the same revision', async t => {
+  const snapshot = complete(), first = deferred(), second = deferred(), callbacks = [];
+  const ui = await open(t, { read(path, method, body, signal, progress) {
+    if (path === '/api/system?view=topology') return topology(snapshot);
+    callbacks.push(progress);
+    return callbacks.length === 1 ? first.promise : second.promise;
+  } });
+  await until(() => callbacks.length === 1, 'first read');
+  callbacks[0](executionRow(snapshot, 'root', modelsFor('first')));
+  first.reject(new Error('断开'));
+  await until(() => ui.action('system-retry'), 'retry available');
+  assert.equal(roleText(ui, 'root', 'worker'), '未同步');
+  ui.action('system-retry').click();
+  await until(() => callbacks.length === 2, 'second read');
+  snapshot.nodes[0].execution = modelsFor('retry');
+  callbacks[1](executionRow(snapshot, 'root', snapshot.nodes[0].execution));
+  callbacks[0](executionRow(snapshot, 'root', { ...modelsFor('obsolete'), maxWorkers: 99 }));
+  assert.equal(roleText(ui, 'root', 'worker'), 'controlled · retry-worker');
+  snapshot.nodes[1].execution = null;
+  snapshot.nodes[1].executionError = '设置读取失败';
+  callbacks[1](executionRow(snapshot, 'child', null, { executionError: snapshot.nodes[1].executionError }));
+  ui.action('overview-mode', 'list').click();
+  assert.deepEqual(rolePair(ui, 'child'), ['未同步', '未同步']);
+  assert.equal(ui.action('add-instance').disabled, true);
+  second.resolve(snapshot);
+  await until(() => !ui.action('add-instance').disabled, 'retry snapshot applied');
+  assert.deepEqual(rolePair(ui, 'root'), ['controlled · retry-worker', 'controlled · retry-router']);
+  assert.deepEqual(rolePair(ui, 'child'), ['未同步', '未同步']);
+});
+
+for (const interrupted of [false, true]) test('normal organization page reads split UTF-8 progress frames and ' +
+  (interrupted ? 'keeps writes closed when the final snapshot is missing' : 'unlocks only after the complete stream'), async t => {
+  const ui = await openNormalPage(t);
+  await until(() => roleText(ui, 'root', 'worker') === '读取中…', 'topology before workspace');
+  ui.ready();
+  await until(() => ui.requests.some(request => request.path === '/api/system'), 'streaming settings request');
+  const request = ui.requests.find(r => r.path === '/api/system');
+  assert.equal(new Headers(request.headers).get('accept'), 'application/x-ndjson');
+  assert.notEqual(new Headers(ui.requests.find(r => r.path === '/api/system?view=topology').headers).get('accept'), 'application/x-ndjson');
+  let stream;
+  ui.hydrate(new Response(new ReadableStream({ start(controller) { stream = controller; } }),
+    { headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' } }));
+  const frame = (type, value) => Buffer.from(JSON.stringify({ type, value }) + '\n');
+  const child = modelsFor('研发');
+  ui.snapshot.nodes[1].execution = child;
+  const progress = frame('execution', executionRow(ui.snapshot, 'child', child));
+  const mid = progress.indexOf('研发') + 1;
+  stream.enqueue(progress.subarray(0, mid));
+  stream.enqueue(progress.subarray(mid));
+  await until(() => roleText(ui, 'child', 'worker')?.includes('研发-worker'), 'department visible without root');
+  assert.equal(roleText(ui, 'root', 'worker'), '读取中…');
+  assert.equal(ui.action('add-instance').disabled, true);
+  ui.action('overview-mode', 'list').click();
+  assert.match(roleText(ui, 'child', 'org-eval'), /研发-router/);
+  assert.equal(roleText(ui, 'root', 'org-eval'), '读取中…');
+  if (!interrupted) {
+    ui.snapshot.nodes[0].execution = modelsFor('group');
+    stream.enqueue(Buffer.concat([frame('execution', executionRow(ui.snapshot, 'root', ui.snapshot.nodes[0].execution)),
+      frame('snapshot', ui.snapshot)]));
+    await until(() => roleText(ui, 'root', 'worker')?.includes('group-worker'), 'progress before EOF');
+    assert.equal(ui.action('add-instance').disabled, true);
+  }
+  stream.close();
+  if (interrupted) {
+    await until(() => ui.action('system-retry'), 'interrupted stream retry');
+    assert.equal(ui.action('add-instance').disabled, true);
+    assert.deepEqual(rolePair(ui, 'child'), ['未同步', '未同步']);
+  } else {
+    await until(() => !ui.action('add-instance').disabled, 'complete stream finalization');
+    assert.match(roleText(ui, 'root', 'org-eval'), /group-router/);
+    assert.match(roleText(ui, 'child', 'worker'), /研发-worker/);
+  }
+  assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 1);
+  assert.ok(ui.requests.every(r => r.method === 'GET'));
 });

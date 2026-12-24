@@ -1,20 +1,34 @@
-import { randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { createHash, randomBytes } from 'node:crypto';
 import { UserError } from './config.mjs';
 
 export const PROJECTS_MATTERS_SETTING_ID = 'projects-matters';
+export const PROJECT_MODES = Object.freeze(['sj', 'external']);
 export const MILESTONES = Object.freeze(['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
-export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'paused', 'done', 'cancelled']);
+export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'blocked', 'plan', 'idea', 'paused', 'done', 'cancelled']);
 export const ACTION_TYPES = Object.freeze(['decide', 'clarify', 'accept']);
 export const INVOLVEMENT_MODES = Object.freeze(['deep', 'auto']);
+export const DECISION_TIERS = Object.freeze(['L1', 'L2', 'L3']);
+export const DECISION_ACTORS = Object.freeze(['department', 'management', 'root', 'user']);
 
 export const LIMITS = Object.freeze({
   maxProjects: 30,
   maxMatters: 200,
   maxProjectNameChars: 32,
+  maxProjectGoalChars: 500,
   maxProjectGuardrailsChars: 1000,
   maxProjectDefaultTags: 5,
+  maxProjectGroups: 20,
+  maxGroupNameChars: 32,
+  maxProjectLogs: 50,
+  maxProjectLogChars: 360,
+  maxUpstreamDeps: 10,
   maxMatterTitleChars: 80,
   maxMatterScopeChars: 1000,
+  maxMatterNextActionChars: 1000,
+  maxMatterNoteChars: 64,
+  maxMatterDepIds: 10,
+  maxBatchIds: 8,
   maxCriteriaChars: 500,
   maxNeedActionChars: 500,
   maxShortSubChars: 240,
@@ -27,10 +41,21 @@ export const LIMITS = Object.freeze({
   maxWorkRefsPerMatter: 20,
   maxTimelineEntries: 50,
   maxTimelineTextChars: 360,
+  maxDecisionsPerMatter: 50,
+  maxDecisionTitleChars: 120,
+  maxDecisionSituationChars: 400,
+  maxDecisionOptionChars: 160,
+  maxDecisionChosenChars: 240,
+  maxDecisionRationaleChars: 400,
+  maxDecisionEvidenceChars: 200,
+  maxAutoContinuePerMatter: 4,
+  maxTrashEntries: 50,
+  maxDeleteReasonChars: 240,
 });
 
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MATTER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const TRASH_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const ORG_ID_PATTERN = /^[a-z][a-z0-9-]{0,47}$/;
 const TAG_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const WORK_REF_PATTERN = /^JW-[A-Za-z0-9-]{1,196}$/;
@@ -41,8 +66,37 @@ const RESERVED_PROJECT_IDS = new Set(['all', 'unassigned', 'root']);
 const MATTER_FENCE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*(?:\r?\n([\s\S]*?))?(?:\r?\n?```[ \t]*(?=\r?\n|$)|$)/gi;
 const MATTER_FENCE_COMPLETE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*\r?\n([\s\S]*?)\r?\n?```[ \t]*(?=\r?\n|$)/gi;
 
+export function detectExplicitInvolvementIntent(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
+  const clauses = rawText.replace(/[“「『‘"'`][^”」』’"'`]*[”」』’"'`]/g, '')
+    .replace(/[^，。；！？,.;!?\n]*[?？]/g, '').split(/[\r\n，。；！？,.;!?]+/).map(c => c.trim()).filter(Boolean);
+  let intent;
+  for (const clause of clauses) {
+    if (/(?:请问|如何|怎么|能否|是不是|是否|解释|意思|假如|假设|如果|比如|例如|什么|吗$|呢$)/.test(clause)) continue;
+    const negatedAuto = /(?:不要|不想|不应|不打算|别|勿|不能|不可|取消|关闭|退出|禁止).{0,6}(?:你直接定|直接定|切(?:为|成|到)?托管|托管(?:模式|少打扰)?|少打扰|全权定)/.test(clause);
+    const positiveDeep = !/(?:不要|别|不用|无需|不必).{0,6}(?:先问我|找我确认|让我拍板|由我拍板|重点参与)/.test(clause)
+      && /(?:切回重点|改回重点|重点参与|重要细节问我|先问我|找我确认|让我拍板|由我拍板)/.test(clause);
+    if (positiveDeep) {
+      intent = 'deep';
+      continue;
+    }
+    if (/(?:取消|关闭|退出)(?:该事项的?)?托管/.test(clause)) {
+      intent = 'deep';
+      continue;
+    }
+    if (negatedAuto) {
+      if (intent === 'auto') intent = undefined;
+      continue;
+    }
+    // Mentioning a mode in a help request or quoting an example is not consent.
+    const positiveAuto = /^(?:请|麻烦)?(?:把|将)?(?:这个事项|该事项|这件事|这次|接下来|以后)?(?:请|由|让)?(?:你直接定|你?全权定(?:夺)?|(?:切换?|改|设|设置)(?:为|成|到)?托管(?:模式|少打扰)?|(?:开启|启用)?托管少打扰|(?:别|不要|不用|无需)(?:老|事事|总是|每次都?)问我|少打扰)(?:吧|即可|就好)?$/.test(clause);
+    if (positiveAuto) intent = 'auto';
+  }
+  return intent;
+}
+
 export function defaultProjectsMattersValue() {
-  return { projects: [], matters: [] };
+  return { projects: [], matters: [], trash: [] };
 }
 
 function isPlainObject(value) {
@@ -161,6 +215,253 @@ function normalizeOptions(raw, { truncate = false } = {}) {
   return options;
 }
 
+// A background summary can quote a result. It cannot create evidence for that result.
+// These fields are reported observations, never a host attestation that the feature works.
+const productionFields = ['version', 'role', 'entry', 'action', 'observed', 'evidence'];
+// Old reports have no typed business verdict. Explicit adverse observations can veto
+// submission, but text alone must never establish a positive verdict on a pull ticket.
+function adverseObservation(text) {
+  return typeof text === 'string' && /未(?:实测|测|验证|执行|覆盖|通过)|尚未(?:测试|核验)|(?:实测|测试|复测|验证|操作|验收|检查|加载|提交|请求)失败|不能验收|(?:找不到|未找到|无法找到|没有|未发现|缺少|缺失|看不到)[^。\n]{0,16}(?:入口|按钮)|(?:入口|按钮)(?:缺失|不存在|不可见|不可用)|(?:版本|证据|结果)(?:冲突|不符|不一致)|(?:^|[，。；：\s])失败(?:$|[，。；\s])|\b(?:untested|unverified|failed|not tested|not verified)\b/iu.test(text);
+}
+
+function adverseReport(event) {
+  if (event.kind === 'failure') return true;
+  if (event.kind === 'receipt') return ['cancelled', 'cancelling'].some(state =>
+    event.semanticKey?.endsWith(event.workRef + ':receipt:' + state));
+  if (event.kind !== 'result') return false;
+  return adverseObservation(event.text) || event.passed === false ||
+    ['failed', 'untested', 'incomplete', 'cancelled'].includes(event.outcome);
+}
+
+function productionQuotes(value) {
+  if (!isPlainObject(value) || value.passed === false || value.tested === false ||
+      value.expected !== undefined && value.expected !== value.observed ||
+      ['outcome', 'status'].some(key => value[key] !== undefined && value[key] !== 'passed') ||
+      ['uncovered', 'failures', 'conflicts'].some(key => value[key]?.length) ||
+      adverseObservation(value.observed)) return;
+  const fields = {};
+  for (const key of productionFields) {
+    if (typeof value[key] !== 'string') return;
+    const quote = value[key].trim();
+    if (!quote || quote.length > LIMITS.maxCheckItemChars || /[\u0000-\u001f\u007f]/u.test(quote)) return;
+    fields[key] = quote;
+  }
+  if (new Set(Object.values(fields)).size !== productionFields.length) return;
+  return fields;
+}
+function productionRecord(matter, events) {
+  if (!matter.activeWorkRef || !Array.isArray(events)) return;
+  const results = events.filter(item => item?.workRef === matter.activeWorkRef &&
+    ['result', 'failure', 'question'].includes(item.kind));
+  if (results.length !== 1) return;
+  const event = results[0];
+  if (event.kind !== 'result' || adverseReport(event) || typeof event.reportRef !== 'string' || !event.reportRef.trim()
+    || typeof event.text !== 'string' || matter.conversationId && event.conversationId !== matter.conversationId) return;
+  // Parse one named record from the actual result, never arbitrary substrings picked by the group model.
+  const records = event.text.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('生产实测 '));
+  if (records.length !== 1) return;
+  try {
+    const quotes = productionQuotes(JSON.parse(records[0].slice('生产实测 '.length)));
+    if (quotes) return { workRef: matter.activeWorkRef, reportRef: event.reportRef, ...quotes };
+  } catch { return; }
+}
+
+function scopedReports(matter, events) {
+  return Array.isArray(events) ? events.filter(e => e?.workRef === matter.activeWorkRef &&
+    (!matter.conversationId || e.conversationId === matter.conversationId)) : [];
+}
+
+// Only a dispatch receipt can pin a plan. Keep the first binding even if a
+// later response or a changed SOP offers different terms for that revision.
+const digestPattern = /^[a-f0-9]{64}$/u;
+export function requirementReceiptFor(requirements) {
+  if (!requirements?.requirementsRevision) return {};
+  const { matterId, requirementsRevision, plan } = requirements;
+  return { matterId, requirementsRevision, ...(plan && {
+    planDigest: createHash('sha256').update(JSON.stringify(plan)).digest('hex'),
+  }) };
+}
+
+function trackVerification(matter, events, receipts) {
+  receipts = receipts.flatMap(receipt => {
+    if (!Array.isArray(receipt.requirementScopes)) return [receipt];
+    const scoped = receipt.requirementScopes.filter(row => row?.matterId === matter.id);
+    return scoped.length === 1 ? [{ ...receipt, ...scoped[0] }] : [];
+  });
+  for (const receipt of receipts) {
+    if (receipt.workRef !== matter.activeWorkRef || receipt.matterId !== matter.id ||
+        !['new', 'append', 'answer'].includes(receipt.operation) || !digestPattern.test(receipt.requirementsRevision)) continue;
+    const { workRef, requirementsRevision, planDigest } = receipt;
+    if (!matter.verificationScopes?.some(row => row.workRef === workRef && row.requirementsRevision === requirementsRevision)) {
+      (matter.verificationScopes ??= []).push({ workRef, requirementsRevision,
+        ...(digestPattern.test(planDigest) && { planDigest }) });
+    }
+  }
+  const refs = normalizeWorkRefs([...(Array.isArray(events) ? events : []), ...receipts]
+    .filter(event => event?.workRef === matter.activeWorkRef)
+    .filter(event => event.materialMode === 'pull' || event.verification !== undefined ||
+      event.operation === 'new' && event.requirementsRevision)
+    .map(event => event.workRef).concat(matter.verificationWorkRefs || []));
+  if (refs.length) matter.verificationWorkRefs = refs.filter(ref => matter.workRefs.includes(ref));
+}
+
+// Only the host projects this verdict. The original requirements, not a list in
+// a model response, decide which checks must be present. SOP checks can add to it.
+function verifiedChecks(matter, project, verdict, record) {
+  const original = matterRequirements(matter, project);
+  if (!original?.requiredChecks.length || !isPlainObject(verdict) || verdict.matterId !== matter.id ||
+      matter.retiredChecks?.some(check => check.workRef === verdict.workRef && check.reportRef === verdict.reportRef) ||
+      verdict.workRef !== matter.activeWorkRef || !proofText(verdict.reportRef) ||
+      verdict.targetMilestone !== original.targetMilestone || verdict.requirementsRevision !== original.requirementsRevision ||
+      verdict.outcome !== 'passed' || !Array.isArray(verdict.requiredChecks) || !Array.isArray(verdict.checks)) return;
+  if (matter.rework?.excluded?.length) {
+    const previous = new Set(matter.rework.excluded);
+    if (verdict.checks.some(check => !check || previous.has(sourceHash('job', [check.producer, check.jobId])) ||
+        previous.has(sourceHash('evidence', check.evidence)))) return;
+  }
+  const dispatch = matter.verificationScopes?.find(row => row.workRef === verdict.workRef &&
+    row.requirementsRevision === original.requirementsRevision);
+  const plan = originalPlan(original, verdict.plan);
+  if (!plan || !dispatch?.planDigest || requirementReceiptFor({ ...original, plan }).planDigest !== dispatch.planDigest ||
+      verdict.checks.length !== plan.checks.length || verdict.requiredChecks.length !== plan.checks.length) return;
+  const version = verdict.checks[0]?.version;
+  if (plan.version && plan.version !== version) return;
+  const checks = [], jobs = new Map(), sources = new Set(), traces = new Map();
+  for (const [index, step] of plan.checks.entries()) {
+    const check = verdict.checks[index];
+    if (!isPlainObject(check) || check.outcome !== 'passed' || check.version !== version || verdict.requiredChecks[index] !== step.id ||
+        check.producer !== step.instanceId || stepFields.some(key => check[key] !== step[key]) ||
+        ![check.ticketId, check.assignmentId, check.jobId, check.environment, check.version, check.observed, check.evidence].every(proofText) ||
+        sources.has(check.evidence) || check.expected !== check.observed || adverseObservation(check.observed)) return;
+    if (step.channel === 'browser' && (check.frontendVersion !== version || check.backendVersion !== version ||
+        !proofText(check.requestRef) || !proofText(check.responseRef))) return;
+    for (const ref of [check.requestRef, check.responseRef]) {
+      if (ref === undefined) continue;
+      if (!proofText(ref) || traces.has(ref) && traces.get(ref) !== check.jobId) return;
+      traces.set(ref, check.jobId);
+    }
+    const target = plan.productionTarget;
+    if (check.production !== undefined && typeof check.production !== 'boolean') return;
+    if (target && (step.id === plan.productionCheckId || check.production || check.environment === target.environment) &&
+        (check.production !== true || check.environment !== target.environment)) return;
+    const owner = [check.producer, check.ticketId, check.assignmentId, check.environment, check.production];
+    if (jobs.has(check.jobId) && !isDeepStrictEqual(jobs.get(check.jobId), owner)) return;
+    jobs.set(check.jobId, owner);
+    sources.add(check.evidence);
+    checks.push(check.id + ' · ' + check.observed);
+  }
+  if (matter.targetMilestone === '更新生产') {
+    const operation = verdict.checks.find(check => check.id === plan.productionCheckId);
+    if (!operation || !record || record.reportRef !== verdict.reportRef || record.workRef !== verdict.workRef ||
+        productionFields.some(key => record[key] !== operation[key])) return;
+  }
+  return normalizeChecks(checks, { truncate: true });
+}
+
+function submissionVerdict(matter, events) {
+  const results = events.filter(e => ['result', 'failure', 'question'].includes(e.kind));
+  const result = results[0];
+  if (results.length !== 1 || result.kind !== 'result' || result.materialMode !== 'pull' ||
+      result.workRef !== matter.activeWorkRef || result.reportRef !== result.verification?.reportRef ||
+      typeof result.text !== 'string' || !result.text.trim() || events.some(adverseReport)) return;
+  return result.verification;
+}
+
+const sourceHash = (kind, value) => createHash('sha256').update(JSON.stringify([kind, value])).digest('hex');
+function submissionStamp(verification, productionCheck) {
+  const ref = verification ?? productionCheck;
+  if (!ref?.workRef || !ref.reportRef) return;
+  const sources = new Set();
+  for (const item of verification?.checks ?? []) {
+    sources.add(sourceHash('job', [item.producer, item.jobId]));
+    sources.add(sourceHash('evidence', item.evidence));
+  }
+  if (productionCheck) sources.add(sourceHash('evidence', productionCheck.evidence));
+  return { workRef: ref.workRef, reportRef: ref.reportRef, sources: [...sources] };
+}
+
+// Resolve the same revision before the submit RPC and when committing the user's turn.
+// A new report number alone cannot turn prior observations into a fresh retest.
+export function reworkRequest(matter, text) {
+  if (!matter || !['attention', 'done'].includes(matter.status) || !/^打回/u.test(text.trim())) return;
+  const reason = text.trim().replace(/^打回(?:修改)?[:：]?\s*/u, '') || text.trim();
+  const previous = submissionStamp(matter.verification, matter.productionCheck) ?? matter.lastSubmission;
+  const excluded = [...new Set([...(matter.rework?.excluded ?? []), ...(previous?.sources ?? [])])];
+  return { reason, excluded, revision: (matter.requirementsEpoch ?? 0) + 1 };
+}
+
+function retireReport(matter, prior) {
+  const submission = prior.verification ?? prior.productionCheck ?? prior.lastSubmission;
+  if (submission?.workRef && submission.workRef === prior.activeWorkRef && typeof submission.reportRef === 'string') {
+    const { workRef, reportRef } = submission;
+    if (!matter.retiredChecks?.some(item => item.workRef === workRef && item.reportRef === reportRef)) {
+      (matter.retiredChecks ??= []).push({ workRef, reportRef });
+    }
+  }
+}
+
+function requireVerification(matter, reason) {
+  if (matter.verification) retireReport(matter, matter);
+  delete matter.productionCheck;
+  delete matter.verification;
+  matter.options = [];
+  matter.acceptanceChecks = [];
+  matter.actionType = 'clarify';
+  matter.shortSub = reason;
+  matter.needAction = '请核对当前工单的原验收标准、实测版本和未完成项，由团队补齐证据后重新送验。';
+}
+
+// Recheck restored state and edits to either the matter or its project guardrails.
+function recheckSubmission(matter, projects) {
+  if (matter.status !== 'attention' || matter.actionType !== 'accept') {
+    delete matter.verification;
+    delete matter.productionCheck;
+    return;
+  }
+  if (!matter.verification && !matter.verificationWorkRefs?.includes(matter.activeWorkRef)) return;
+  const project = projects.find(item => item.id === matter.projectId);
+  const checks = verifiedChecks(matter, project, matter.verification, matter.productionCheck);
+  if (!checks || matter.activeQuestionId) requireVerification(matter, '当前验收记录缺失或已失效');
+  else matter.acceptanceChecks = checks;
+}
+
+// A later delivery cannot silently approve a new build using an earlier result.
+// Only a host-projected conflict on this exact pending submission can retire it.
+function retireConflictingSubmission(matter, events, refs, at) {
+  const prior = matter.productionCheck;
+  if (matter.status !== 'attention' || matter.actionType !== 'accept' || !matter.activeWorkRef) return false;
+  const current = scopedReports(matter, events);
+  const question = current.find(e => e.kind === 'question' && e.attentionId &&
+    refs.some(r => !r.inactive && r.workRef === e.workRef && r.questionId === e.attentionId));
+  const conflict = current.some(e => {
+    if (e.materialMode === 'pull' && !matter.verification) return true;
+    if (adverseReport(e)) return true;
+    if (e.kind !== 'result') return false;
+    if (e.batchMember && e.verification && matter.verification &&
+        e.reportRef === e.verification.reportRef && e.workRef === e.verification.workRef &&
+        isDeepStrictEqual({ ...e.verification, reportRef: matter.verification.reportRef }, matter.verification)) {
+      if (!prior) return false;
+      const record = productionRecord(matter, [e]);
+      return !record || productionFields.some(key => record[key] !== prior[key]);
+    }
+    if (matter.verification || e.materialMode === 'pull' || e.verification !== undefined) {
+      const received = submissionVerdict(matter, [e]);
+      if (!received || !isDeepStrictEqual(received, matter.verification)) return true;
+    }
+    if (!prior) return false;
+    const record = productionRecord(matter, [e]);
+    return !record || record.reportRef !== prior.reportRef || productionFields.some(key => record[key] !== prior[key]);
+  });
+  if (!question && !conflict) return false;
+  trackVerification(matter, events, []);
+  requireVerification(matter, question ? '验收前有待答问题' : '后续回报与送验记录不一致');
+  matter.activeQuestionId = question?.attentionId || null;
+  matter.needAction = question && firstMeaningfulLine(question.text || '') ||
+    '该工单收到新的问题或结果，原实测记录已暂停用于验收。请核对最新回报。';
+  pushTimeline(matter, matter.shortSub + '，暂停原验收', { at, wait: true, workRef: matter.activeWorkRef });
+  return true;
+}
+
 function normalizeChecks(raw, { truncate = false } = {}) {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
@@ -206,6 +507,205 @@ function pushTimeline(matter, text, { wait = false, workRef = undefined, at = no
   matter.timeline = [entry, ...matter.timeline].slice(0, LIMITS.maxTimelineEntries);
 }
 
+const DEFAULT_ACTOR_NAMES = Object.freeze({
+  department: '专业部门',
+  management: '研发管理部',
+  root: '集团贾维斯',
+  user: '用户',
+});
+
+function normalizeDecisionEntry(item, { fallbackAt = nowIso(), fallbackWorkRef = undefined } = {}) {
+  if (!isPlainObject(item)) return null;
+  const title = cleanSingleLine(typeof item.title === 'string' ? item.title : '', LIMITS.maxDecisionTitleChars, '决策标题', { required: false, truncate: true });
+  const chosen = cleanSingleLine(typeof item.chosen === 'string' ? item.chosen : '', LIMITS.maxDecisionChosenChars, '决策结论', { required: false, truncate: true });
+  if (!title && !chosen) return null;
+  const actorRole = DECISION_ACTORS.includes(item.actorRole)
+    ? item.actorRole
+    : (item.tier === 'L3' ? 'user' : item.tier === 'L2' ? 'root' : 'department');
+  const tier = DECISION_TIERS.includes(item.tier)
+    ? item.tier
+    : (actorRole === 'user' ? 'L3' : actorRole === 'root' ? 'L2' : 'L1');
+  const actorName = cleanSingleLine(
+    typeof item.actorName === 'string' && item.actorName.trim() ? item.actorName : DEFAULT_ACTOR_NAMES[actorRole],
+    48,
+    '决策主体',
+    { required: false, truncate: true },
+  ) || DEFAULT_ACTOR_NAMES[actorRole];
+  const situation = typeof item.situation === 'string'
+    ? cleanSingleLine(item.situation, LIMITS.maxDecisionSituationChars, '决策背景', { required: false, truncate: true })
+    : '';
+  const rationale = typeof item.rationale === 'string'
+    ? cleanSingleLine(item.rationale, LIMITS.maxDecisionRationaleChars, '决策依据', { required: false, truncate: true })
+    : '';
+  const evidence = typeof item.evidence === 'string' && item.evidence.trim()
+    ? cleanSingleLine(item.evidence, LIMITS.maxDecisionEvidenceChars, '决策证据', { required: false, truncate: true })
+    : '';
+  const options = Array.isArray(item.options)
+    ? item.options
+      .filter(opt => typeof opt === 'string' && opt.trim())
+      .slice(0, LIMITS.maxOptions)
+      .map(opt => cleanSingleLine(opt, LIMITS.maxDecisionOptionChars, '备选方案', { required: false, truncate: true }))
+      .filter(Boolean)
+    : [];
+  const rawWorkRef = typeof item.workRef === 'string' && WORK_REF_PATTERN.test(item.workRef)
+    ? item.workRef
+    : (typeof fallbackWorkRef === 'string' && WORK_REF_PATTERN.test(fallbackWorkRef) ? fallbackWorkRef : undefined);
+  return {
+    id: typeof item.id === 'string' && MATTER_ID_PATTERN.test(item.id) ? item.id : makeId('dec'),
+    at: typeof item.at === 'string' && item.at ? item.at : fallbackAt,
+    ...(tier === 'L1' && item.producer ? { producer: item.producer } : {}),
+    tier,
+    actorRole,
+    actorName,
+    title: title || chosen.slice(0, LIMITS.maxDecisionTitleChars),
+    ...(situation ? { situation } : {}),
+    ...(options.length ? { options } : {}),
+    chosen: chosen || title,
+    ...(rationale ? { rationale } : {}),
+    ...(evidence ? { evidence } : {}),
+    ...(rawWorkRef ? { workRef: rawWorkRef } : {}),
+  };
+}
+
+function normalizeDecisions(raw) {
+  if (!Array.isArray(raw)) return [];
+  const list = [];
+  const seen = new Set();
+  for (const item of raw.slice(0, LIMITS.maxDecisionsPerMatter)) {
+    const clean = normalizeDecisionEntry(item);
+    if (!clean) continue;
+    const dedupeKey = clean.producer ? clean.id
+      : JSON.stringify([clean.workRef, clean.tier, clean.actorName, clean.title, clean.chosen, clean.evidence]);
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    list.push(clean);
+  }
+  return list;
+}
+
+function pushDecision(matter, rawEntry, { at = nowIso(), workRef = undefined } = {}) {
+  const clean = normalizeDecisionEntry(rawEntry, { fallbackAt: at, fallbackWorkRef: workRef });
+  if (!clean) return false;
+  if (!Array.isArray(matter.decisions)) matter.decisions = [];
+  const dup = matter.decisions.some(existing => clean.producer
+    ? existing.id === clean.id
+    : existing.workRef === clean.workRef && existing.tier === clean.tier
+    && (existing.producer || existing.actorName === clean.actorName)
+    && existing.title === clean.title
+    && existing.chosen === clean.chosen
+    && (!existing.evidence || !clean.evidence || existing.evidence === clean.evidence));
+  if (dup) return false;
+  matter.decisions = [clean, ...matter.decisions].slice(0, LIMITS.maxDecisionsPerMatter);
+  return true;
+}
+
+/** Deterministically parse structured `### 自主决策留痕` blocks emitted by child Workers/Departments. */
+export function parseWorkerDecisionBlocks(text, { actorName = '承办研发团队', actorRole = 'department', workRef = undefined } = {}) {
+  if (typeof text !== 'string' || !text.includes('自主决策留痕')) return [];
+  const out = [];
+  for (const section of text.split(/###\s*自主决策留痕/)) {
+    if (!section.trim()) continue;
+    for (const rawLine of section.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line.startsWith('-')) continue;
+      if (line.startsWith('#') || (out.length > 0 && !line.includes('采用：'))) break;
+      const titleMatch = /^-\s*\*\*\[([^\]]+)\]\*\*/.exec(line);
+      if (!titleMatch) continue;
+      const title = titleMatch[1].trim();
+      const segments = line.slice(titleMatch[0].length).split('｜').map(s => s.trim()).filter(Boolean);
+      let situation = '', chosen = '', rationale = '', evidence = '', parsedActor = actorName;
+      let options = [];
+      for (const seg of segments) {
+        if (seg.startsWith('主体：')) parsedActor = seg.slice(3).trim() || parsedActor;
+        else if (seg.startsWith('背景：')) situation = seg.slice(3).trim();
+        else if (seg.startsWith('备选：')) options = seg.slice(3).split(/\s*\/\s*/).map(s => s.trim()).filter(Boolean);
+        else if (seg.startsWith('采用：')) chosen = seg.slice(3).trim();
+        else if (seg.startsWith('依据：')) rationale = seg.slice(3).trim();
+        else if (seg.startsWith('证据：')) evidence = seg.slice(3).trim();
+      }
+      if (!chosen) continue;
+      const clean = normalizeDecisionEntry({
+        tier: 'L1',
+        actorRole: /管理/.test(parsedActor) ? 'management' : actorRole,
+        actorName: parsedActor,
+        title,
+        situation,
+        options,
+        chosen,
+        rationale,
+        evidence,
+        workRef,
+      });
+      if (clean) out.push(clean);
+    }
+  }
+  return out;
+}
+
+function normalizeProjectGroups(raw, { truncate = false } = {}) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    if (truncate) return [];
+    throw new UserError('分类模块格式不正确', 400);
+  }
+  const slice = truncate ? raw.slice(0, LIMITS.maxProjectGroups) : raw;
+  if (slice.length > LIMITS.maxProjectGroups) {
+    throw new UserError(`分类模块最多设置 ${LIMITS.maxProjectGroups} 个`, 400);
+  }
+  const seen = new Set();
+  const list = [];
+  for (const item of slice) {
+    if (truncate && typeof item !== 'string') continue;
+    const name = cleanSingleLine(item ?? '', LIMITS.maxGroupNameChars, '分类模块名称', { required: !truncate, truncate });
+    if (!name) continue;
+    if (!seen.has(name)) {
+      seen.add(name);
+      list.push(name);
+    }
+  }
+  return list;
+}
+
+function normalizeProjectLogs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const entries = [];
+  for (const item of raw.slice(0, LIMITS.maxProjectLogs)) {
+    if (!isPlainObject(item) || typeof item.text !== 'string') continue;
+    const text = cleanSingleLine(item.text, LIMITS.maxProjectLogChars, '项目进展', { required: false, truncate: true });
+    if (!text) continue;
+    entries.push({
+      id: typeof item.id === 'string' && item.id ? item.id : makeId('plog'),
+      at: typeof item.at === 'string' && item.at ? item.at : nowIso(),
+      text,
+    });
+  }
+  return entries;
+}
+
+function pushProjectLog(project, text, { at = nowIso() } = {}) {
+  if (!project) return;
+  const cleaned = cleanSingleLine(text, LIMITS.maxProjectLogChars, '项目进展', { required: false, truncate: true });
+  if (!cleaned) return;
+  if (!Array.isArray(project.logs)) project.logs = [];
+  const head = project.logs[0];
+  if (head && head.text === cleaned && head.at === at) return;
+  project.logs = [{ id: makeId('plog'), at, text: cleaned }, ...project.logs].slice(0, LIMITS.maxProjectLogs);
+}
+
+function normalizeDepIdList(raw, maxCount) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const list = [];
+  for (const ref of raw) {
+    if (typeof ref === 'string' && MATTER_ID_PATTERN.test(ref) && !seen.has(ref)) {
+      seen.add(ref);
+      list.push(ref);
+      if (list.length >= maxCount) break;
+    }
+  }
+  return list;
+}
+
 function normalizeWorkRefs(raw) {
   if (!Array.isArray(raw)) return [];
   const seen = new Set();
@@ -226,8 +726,15 @@ function normalizeStoredProject(raw) {
   }
   const name = typeof raw.name === 'string' ? raw.name.replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxProjectNameChars) : '';
   if (!name) return null;
-  const defaultOrgId = typeof raw.defaultOrgId === 'string' && ORG_ID_PATTERN.test(raw.defaultOrgId) ? raw.defaultOrgId : null;
+  const mode = PROJECT_MODES.includes(raw.mode) ? raw.mode : 'sj';
+  const defaultOrgId = mode === 'external'
+    ? null
+    : (typeof raw.defaultOrgId === 'string' && ORG_ID_PATTERN.test(raw.defaultOrgId) ? raw.defaultOrgId : null);
+  const goal = typeof raw.goal === 'string' ? raw.goal.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxProjectGoalChars) : '';
   const guardrails = typeof raw.guardrails === 'string' ? raw.guardrails.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxProjectGuardrailsChars) : '';
+  const groups = normalizeProjectGroups(raw.groups, { truncate: true });
+  const logs = normalizeProjectLogs(raw.logs);
+  const upstreamDeps = normalizeDepIdList(raw.upstreamDeps, LIMITS.maxUpstreamDeps);
   const defaultTagIds = Array.isArray(raw.defaultTagIds)
     ? [...new Set(raw.defaultTagIds.filter(id => typeof id === 'string' && TAG_ID_PATTERN.test(id) && !id.startsWith('org:') && !id.startsWith('proj:') && !id.startsWith('matter:')))].slice(0, LIMITS.maxProjectDefaultTags)
     : [];
@@ -235,12 +742,100 @@ function normalizeStoredProject(raw) {
   return {
     id: raw.id,
     name,
+    mode,
     defaultOrgId,
+    goal,
     guardrails,
+    groups,
+    upstreamDeps,
+    logs,
     defaultTagIds,
     createdAt: stamp,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
   };
+}
+
+function scopeHash(matter, project) {
+  return createHash('sha256').update(JSON.stringify([matter.id, matter.projectId, matter.title, matter.scope,
+    matter.targetMilestone, matter.acceptanceCriteria, project?.goal, project?.guardrails])).digest('hex');
+}
+
+// The standalone Jarvis store must be able to recheck a saved submission
+// without loading a running business host. Keep the same canonical field
+// order as BusinessPlanSchema so receipts survive serialization and restart.
+const stepFields = ['id', 'sopRevision', 'channel', 'role', 'entry', 'action', 'expected'];
+const proofText = value => typeof value === 'string' && value.length > 0 && value.length <= 500 &&
+  value.trim() === value && !SINGLE_LINE_CONTROL.test(value);
+
+function originalPlan(original, source) {
+  if (!isPlainObject(source) || source.requirementsRevision !== original.requirementsRevision ||
+      Object.keys(source).some(key => !['requirementsRevision', 'version', 'productionCheckId', 'productionTarget', 'checks', 'modelChecks'].includes(key)) ||
+      !Array.isArray(source.checks) || !source.checks.length || source.checks.length > 500 || !original.requiredChecks.length ||
+      source.version !== undefined && !proofText(source.version)) return;
+  const ids = new Set(), checks = [];
+  for (const step of source.checks) {
+    if (!isPlainObject(step) || !proofText(step.instanceId) || !stepFields.every(key => proofText(step[key])) ||
+        Object.keys(step).some(key => key !== 'instanceId' && !stepFields.includes(key)) ||
+        !['browser', 'service', 'artifact', 'native'].includes(step.channel) || ids.has(step.id)) return;
+    ids.add(step.id);
+    checks.push({ ...Object.fromEntries(stepFields.map(key => [key, step[key]])), instanceId: step.instanceId });
+  }
+  const { requirementsRevision, version, productionCheckId, productionTarget, modelChecks } = source;
+  if (modelChecks !== undefined && (!Array.isArray(modelChecks) || !modelChecks.length || !version ||
+      new Set(modelChecks).size !== modelChecks.length || !modelChecks.every(id =>
+        id !== productionCheckId && checks.some(step => step.id === id && step.channel === 'browser')))) return;
+  if (!original.requiredChecks.every(id => ids.has(id)) ||
+      (productionTarget !== undefined || productionCheckId !== undefined) && !ids.has(productionCheckId)) return;
+  if (original.targetMilestone === '更新生产' || productionTarget !== undefined) {
+    if (!isPlainObject(productionTarget) || productionTarget.production !== true || !proofText(productionTarget.environment) ||
+        Object.keys(productionTarget).some(key => !['environment', 'production'].includes(key))) return;
+  }
+  return { requirementsRevision, ...(version && { version }), ...(productionCheckId && { productionCheckId }),
+    ...(productionTarget && { productionTarget: { environment: productionTarget.environment, production: true } }), checks, ...(modelChecks && { modelChecks: [...modelChecks] }) };
+}
+
+// The optional function belongs to the trusted host, never to a model or
+// browser setting. Losing its SOP snapshot must not prevent a Worker starting.
+export function matterRequirements(matter, project, businessPlan) {
+  if (!matter?.targetMilestone) return;
+  const acceptanceCriteria = matter.acceptanceCriteria ?? '';
+  const original = {
+    matterId: matter.id,
+    requirementsRevision: matter.requirementsEpoch
+      ? createHash('sha256').update(JSON.stringify([scopeHash(matter, project), matter.requirementsEpoch])).digest('hex')
+      : scopeHash(matter, project),
+    targetMilestone: matter.targetMilestone,
+    scope: matter.scope ?? '',
+    acceptanceCriteria,
+    requiredChecks: [...new Set(acceptanceCriteria.split(/[\r\n;；]+/u).map(line => line.trim()).filter(Boolean))],
+  };
+  if (matter.rework) {
+    original.rework = { reason: matter.rework.reason, excluded: matter.rework.excluded };
+    original.requirementsRevision = sourceHash('rework', [original.requirementsRevision, original.rework]);
+  }
+  if (typeof businessPlan === 'function' && original.requiredChecks.length) {
+    try {
+      const source = businessPlan(structuredClone(original));
+      if (source instanceof Promise) source.catch(() => {});
+      const plan = originalPlan(original, source);
+      if (plan) original.plan = plan;
+    } catch { /* Missing or invalid plans remain ineligible for automatic acceptance. */ }
+  }
+  return original;
+}
+
+export function hasAutonomyGrant(matter, project) {
+  return matter?.involvement === 'auto' && /^grant-[a-f0-9]+$/.test(matter.autonomyGrant?.id)
+    && matter.autonomyGrant.scopeHash === scopeHash(matter, project);
+}
+
+// Only explicit user actions start an allowance. Preserve command IDs across rounds
+// so that a late delivery cannot be charged to the next grant.
+function grantAutonomy(matter, state, revision) {
+  if (matter.involvement !== 'auto') { delete matter.autonomyGrant; return; }
+  const project = state.projects.find(item => item.id === matter.projectId);
+  matter.autonomyGrant = { id: makeId('grant'), at: nowIso(), revision, scopeHash: scopeHash(matter, project) };
+  matter.autoContinueCount = 0;
 }
 
 function normalizeStoredMatter(raw, validProjectIds) {
@@ -252,16 +847,51 @@ function normalizeStoredMatter(raw, validProjectIds) {
   const actionType = status === 'attention' && ACTION_TYPES.includes(raw.actionType) ? raw.actionType : null;
   const involvement = INVOLVEMENT_MODES.includes(raw.involvement) ? raw.involvement : 'deep';
   const targetMilestone = typeof raw.targetMilestone === 'string' && MILESTONES.includes(raw.targetMilestone) ? raw.targetMilestone : '';
+  const group = projectId && typeof raw.group === 'string'
+    ? raw.group.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxGroupNameChars)
+    : '';
+  const nextAction = typeof raw.nextAction === 'string'
+    ? raw.nextAction.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxMatterNextActionChars)
+    : '';
+  const note = typeof raw.note === 'string'
+    ? raw.note.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxMatterNoteChars)
+    : '';
+  const depIds = normalizeDepIdList(raw.depIds, LIMITS.maxMatterDepIds).filter(id => id !== raw.id);
   const workRefs = normalizeWorkRefs(raw.workRefs);
   const activeWorkRef = typeof raw.activeWorkRef === 'string' && workRefs.includes(raw.activeWorkRef)
     ? raw.activeWorkRef
     : (workRefs[0] ?? null);
   const stamp = typeof raw.createdAt === 'string' && raw.createdAt ? raw.createdAt : nowIso();
+  const doneAt = status === 'done' && typeof raw.doneAt === 'string' && raw.doneAt ? raw.doneAt : null;
+  const verificationWorkRefs = normalizeWorkRefs(raw.verificationWorkRefs).filter(ref => workRefs.includes(ref));
+  const quotes = targetMilestone === '更新生产' && actionType === 'accept' && activeWorkRef
+    && raw.productionCheck?.workRef === activeWorkRef && typeof raw.productionCheck.reportRef === 'string'
+    && raw.productionCheck.reportRef && productionQuotes(raw.productionCheck);
   return {
+    ...(verificationWorkRefs.length && { verificationWorkRefs }),
+    ...(raw.lastSubmission && workRefs.includes(raw.lastSubmission.workRef) &&
+      typeof raw.lastSubmission.reportRef === 'string' && Array.isArray(raw.lastSubmission.sources) &&
+      { lastSubmission: structuredClone(raw.lastSubmission) }),
+    ...(raw.rework && typeof raw.rework.reason === 'string' && Array.isArray(raw.rework.excluded) &&
+      { rework: { reason: raw.rework.reason, excluded: raw.rework.excluded.filter(hash => digestPattern.test(hash)) } }),
+    ...(Array.isArray(raw.verificationScopes) && { verificationScopes: raw.verificationScopes
+      .filter(row => row && workRefs.includes(row.workRef) && digestPattern.test(row.requirementsRevision))
+      .map(({ workRef, requirementsRevision, planDigest }) => ({ workRef, requirementsRevision,
+        ...(digestPattern.test(planDigest) && { planDigest }) })) }),
+    ...(Array.isArray(raw.retiredChecks) && { retiredChecks: raw.retiredChecks
+      .filter(check => check && workRefs.includes(check.workRef) && typeof check.reportRef === 'string')
+      .map(({ workRef, reportRef }) => ({ workRef, reportRef })) }),
+    ...(Number.isSafeInteger(raw.requirementsEpoch) && raw.requirementsEpoch > 0 && { requirementsEpoch: raw.requirementsEpoch }),
+    ...(actionType === 'accept' && isPlainObject(raw.verification) && { verification: structuredClone(raw.verification) }),
+    ...(quotes && { productionCheck: { ...quotes, workRef: activeWorkRef, reportRef: raw.productionCheck.reportRef } }),
     id: raw.id,
     projectId,
     title,
+    group,
     scope: typeof raw.scope === 'string' ? raw.scope.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxMatterScopeChars) : '',
+    nextAction,
+    note,
+    depIds,
     involvement,
     targetMilestone,
     acceptanceCriteria: typeof raw.acceptanceCriteria === 'string' ? raw.acceptanceCriteria.replace(CONTROL_CHARS, '').trim().slice(0, LIMITS.maxCriteriaChars) : '',
@@ -278,6 +908,13 @@ function normalizeStoredMatter(raw, validProjectIds) {
     activeQuestionId: status === 'attention' && typeof raw.activeQuestionId === 'string' && raw.activeQuestionId ? raw.activeQuestionId : null,
     conversationId: typeof raw.conversationId === 'string' && raw.conversationId ? raw.conversationId : null,
     timeline: normalizeTimeline(raw.timeline),
+    decisions: normalizeDecisions(raw.decisions),
+    ...(isPlainObject(raw.autonomyGrant) ? { autonomyGrant: structuredClone(raw.autonomyGrant) } : {}),
+    autoContinueCount: Number.isSafeInteger(raw.autoContinueCount) && raw.autoContinueCount >= 0 ? raw.autoContinueCount : 0,
+    ...(Array.isArray(raw.countedAutonomyIds) && raw.countedAutonomyIds.length
+      ? { countedAutonomyIds: raw.countedAutonomyIds.filter(id => typeof id === 'string' && id.length > 0 && id.length <= 200).slice(-16) }
+      : {}),
+    doneAt,
     createdAt: stamp,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
   };
@@ -302,7 +939,61 @@ function normalizeState(raw) {
       matters.push(clean);
     }
   }
-  return { projects, matters };
+  for (const proj of projects) {
+    proj.upstreamDeps = proj.upstreamDeps.filter(id => matterIds.has(id));
+  }
+  for (const matter of matters) {
+    matter.depIds = matter.depIds.filter(id => id !== matter.id && matterIds.has(id));
+    // Read-only restoration checks the stored receipt before exposing a pending submission.
+    recheckSubmission(matter, projects);
+  }
+  const trash = [];
+  const trashIds = new Set();
+  for (const entry of (Array.isArray(raw?.trash) ? raw.trash : [])) {
+    const clean = normalizeStoredTrashEntry(entry);
+    if (clean && !trashIds.has(clean.id)) {
+      trashIds.add(clean.id);
+      trash.push(clean);
+      if (trash.length >= LIMITS.maxTrashEntries) break;
+    }
+  }
+  return { projects, matters, trash };
+}
+
+function normalizeStoredTrashEntry(raw) {
+  if (!isPlainObject(raw) || typeof raw.id !== 'string' || !TRASH_ID_PATTERN.test(raw.id)) return null;
+  if (raw.kind !== 'project' && raw.kind !== 'matter') return null;
+  const deletedAt = typeof raw.deletedAt === 'string' && raw.deletedAt ? raw.deletedAt : nowIso();
+  const deletedBy = raw.deletedBy === 'jarvis' ? 'jarvis' : 'user';
+  const reason = typeof raw.reason === 'string'
+    ? raw.reason.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxDeleteReasonChars)
+    : '';
+  if (raw.kind === 'matter') {
+    const matter = normalizeStoredMatter(raw.matter, null);
+    if (!matter) return null;
+    const referencedByMatters = normalizeDepIdList(raw.referencedByMatters, LIMITS.maxMatters).filter(id => id !== matter.id);
+    const referencedByProjects = Array.isArray(raw.referencedByProjects)
+      ? [...new Set(raw.referencedByProjects.filter(id => typeof id === 'string' && PROJECT_ID_PATTERN.test(id)))].slice(0, LIMITS.maxProjects)
+      : [];
+    return { id: raw.id, kind: 'matter', deletedAt, deletedBy, reason, matter, referencedByMatters, referencedByProjects };
+  }
+  const project = normalizeStoredProject(raw.project);
+  if (!project) return null;
+  const detachedMatters = [];
+  const seenDetached = new Set();
+  for (const item of (Array.isArray(raw.detachedMatters) ? raw.detachedMatters : [])) {
+    if (!isPlainObject(item) || typeof item.matterId !== 'string' || !MATTER_ID_PATTERN.test(item.matterId) || seenDetached.has(item.matterId)) continue;
+    seenDetached.add(item.matterId);
+    detachedMatters.push({
+      matterId: item.matterId,
+      group: typeof item.group === 'string'
+        ? item.group.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxGroupNameChars)
+        : '',
+      prevStatus: MATTER_STATUSES.includes(item.prevStatus) ? item.prevStatus : 'plan',
+      downgradedToPlan: Boolean(item.downgradedToPlan),
+    });
+  }
+  return { id: raw.id, kind: 'project', deletedAt, deletedBy, reason, project, detachedMatters };
 }
 
 /** Seed the root-only projects-matters setting row in Store without overwriting existing user state. */
@@ -325,6 +1016,22 @@ export function getMatterById(store, matterId) {
   if (!matter) return null;
   const project = matter.projectId ? state.projects.find(item => item.id === matter.projectId) || null : null;
   return { matter, project };
+}
+
+/** Request-local, read-only lookup for task and log lists. Never infer a link from a title or an ambiguous reference. */
+export function workMatterLookup(store) {
+  const index = new Map();
+  try {
+    const matters = store?.setting?.(PROJECTS_MATTERS_SETTING_ID)?.value?.matters;
+    if (Array.isArray(matters)) for (const matter of matters) {
+      if (!Array.isArray(matter?.workRefs) || typeof matter.id !== 'string' || typeof matter.title !== 'string') continue;
+      for (const ref of new Set(matter.workRefs)) index.set(ref, index.has(ref) ? null : matter);
+    }
+  } catch { return () => null; }
+  return (workRef, conversationId) => {
+    const matter = index.get(workRef);
+    return matter && (!matter.conversationId || matter.conversationId === conversationId) ? matter : null;
+  };
 }
 
 export function findMatterByWorkRef(store, workRef) {
@@ -382,9 +1089,23 @@ function countFilesByWorkRef(store, readTurnArtifacts) {
   return byWorkRef;
 }
 
-export async function readProjectsMattersView(store, { readOrganizationDirectory, readTurnArtifacts } = {}) {
+async function inspectMatterWorks(matters, inspectWorks, inspectWork) {
+  const refs = [...new Set(matters.map(matter => matter.activeWorkRef).filter(Boolean))];
+  if (!refs.length) return new Map();
+  if (inspectWorks) return inspectWorks(refs);
+  if (!inspectWork) return new Map();
+  return new Map(await Promise.all(refs.map(async ref => {
+    try { return [ref, await inspectWork(ref)]; }
+    catch { return [ref, undefined]; }
+  })));
+}
+
+export async function readProjectsMattersView(store, { readOrganizationDirectory, readTurnArtifacts, inspectWork, inspectWorks } = {}) {
   const { revision, state } = readNormalized(store);
-  const { organizations, organizationsAvailable } = await readOrganizationsSnapshot(readOrganizationDirectory);
+  const [{ organizations, organizationsAvailable }, workInfo] = await Promise.all([
+    readOrganizationsSnapshot(readOrganizationDirectory),
+    inspectMatterWorks(state.matters, inspectWorks, inspectWork),
+  ]);
   const filesByWorkRef = countFilesByWorkRef(store, readTurnArtifacts);
 
   const matters = state.matters.map(matter => {
@@ -393,10 +1114,19 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
       const urls = filesByWorkRef.get(ref);
       if (urls) for (const url of urls) fileUrls.add(url);
     }
+    let activeWorkCanSubmit = Boolean(matter.activeWorkRef);
+    const info = workInfo.get(matter.activeWorkRef);
+    if (info && info.canSubmit !== true && (info.canSubmit === false || ['stopped', 'completed', 'merged', 'closed', 'dropped', 'rejected', 'cancelling'].includes(info.status))) {
+      activeWorkCanSubmit = false;
+    }
+    const projectObj = matter.projectId ? state.projects.find(p => p.id === matter.projectId) || null : null;
     return {
       ...matter,
+      autonomyGranted: hasAutonomyGrant(matter, projectObj),
+      activeWorkCanSubmit,
       ticketCount: matter.workRefs.length,
       fileCount: fileUrls.size,
+      decisionCount: matter.decisions.length,
     };
   });
 
@@ -404,6 +1134,7 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
     revision,
     projects: state.projects,
     matters,
+    trash: state.trash,
     organizations,
     organizationsAvailable,
     milestones: MILESTONES,
@@ -427,6 +1158,16 @@ function saveWithCas(store, expectedRevision, mutator) {
     if (nextState.matters.length > LIMITS.maxMatters) {
       throw new UserError(`事项数量已达上限 (${LIMITS.maxMatters})`, 400);
     }
+    for (const matter of nextState.matters) {
+      const prior = state.matters.find(item => item.id === matter.id);
+      // An edit followed by a revert is a new revision, even if the text matches.
+      if (prior?.verificationWorkRefs?.length && (scopeHash(prior, state.projects.find(p => p.id === prior.projectId)) !==
+          scopeHash(matter, nextState.projects.find(p => p.id === matter.projectId)) ||
+          ['done', 'cancelled'].includes(prior.status) && prior.status !== matter.status)) {
+        matter.requirementsEpoch = (prior.requirementsEpoch ?? 0) + 1;
+      }
+      recheckSubmission(matter, nextState.projects);
+    }
     return store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
   });
 }
@@ -446,10 +1187,90 @@ function validateOptionalOrgId(orgId) {
   return orgId;
 }
 
+function validateUpstreamDeps(state, rawDeps) {
+  if (rawDeps === undefined || rawDeps === null) return [];
+  if (!Array.isArray(rawDeps)) throw new UserError('项目前置依赖格式不正确', 400);
+  if (rawDeps.length > LIMITS.maxUpstreamDeps) {
+    throw new UserError(`项目前置依赖最多设置 ${LIMITS.maxUpstreamDeps} 项`, 400);
+  }
+  const validIds = new Set(state.matters.map(m => m.id));
+  const seen = new Set();
+  const list = [];
+  for (const id of rawDeps) {
+    if (typeof id !== 'string' || !MATTER_ID_PATTERN.test(id) || !validIds.has(id)) {
+      throw new UserError('前置依赖指向的事项不存在，请刷新后重试', 400);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      list.push(id);
+    }
+  }
+  return list;
+}
+
+function validateDepIds(state, selfId, rawDeps) {
+  if (rawDeps === undefined || rawDeps === null) return [];
+  if (!Array.isArray(rawDeps)) throw new UserError('事项前置依赖格式不正确', 400);
+  if (rawDeps.length > LIMITS.maxMatterDepIds) {
+    throw new UserError(`事项前置依赖最多设置 ${LIMITS.maxMatterDepIds} 项`, 400);
+  }
+  const byId = new Map(state.matters.map(m => [m.id, m]));
+  const seen = new Set();
+  const list = [];
+  for (const id of rawDeps) {
+    if (typeof id !== 'string' || !MATTER_ID_PATTERN.test(id)) {
+      throw new UserError('前置依赖事项标识格式不正确', 400);
+    }
+    if (selfId && id === selfId) {
+      throw new UserError('前置依赖不能指向事项自身', 400);
+    }
+    if (!byId.has(id)) {
+      throw new UserError('前置依赖指向的事项不存在，请刷新后重试', 400);
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      list.push(id);
+    }
+  }
+  if (selfId && byId.has(selfId) && list.length) {
+    const queue = [...list];
+    const visited = new Set(list);
+    while (queue.length) {
+      const curId = queue.shift();
+      if (curId === selfId) {
+        throw new UserError('前置依赖不能形成循环依赖', 400);
+      }
+      const cur = byId.get(curId);
+      for (const upstream of (cur?.depIds || [])) {
+        if (upstream === selfId) {
+          throw new UserError('前置依赖不能形成循环依赖', 400);
+        }
+        if (!visited.has(upstream)) {
+          visited.add(upstream);
+          queue.push(upstream);
+        }
+      }
+    }
+  }
+  return list;
+}
+
+const MATTER_STATUS_LABELS = Object.freeze({
+  attention: '待我处理',
+  active: '正在推进',
+  blocked: '卡点与待定',
+  plan: '计划与需求',
+  idea: '备忘与想法',
+  paused: '已搁置',
+  done: '已完成',
+  cancelled: '已取消',
+});
+
 export async function mutateProject(store, input, options = {}) {
-  rejectUnknownKeys(input, ['revision', 'action', 'id', 'name', 'defaultOrgId', 'guardrails', 'defaultTagIds'], '项目请求格式不正确');
+  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText', 'reason'];
+  rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
   const { revision, action } = input;
-  if (!['create', 'update', 'delete'].includes(action)) throw new UserError('不支持的项目操作', 400);
+  if (!['create', 'update', 'delete', 'add_log'].includes(action)) throw new UserError('不支持的项目操作', 400);
 
   saveWithCas(store, revision, state => {
     const timestamp = nowIso();
@@ -461,10 +1282,28 @@ export async function mutateProject(store, input, options = {}) {
       if (state.projects.some(item => item.id === id)) throw new UserError('项目标识已存在', 409);
       const name = cleanSingleLine(input.name ?? '', LIMITS.maxProjectNameChars, '项目名称');
       assertUniqueProjectName(state.projects, name);
-      const defaultOrgId = validateOptionalOrgId(input.defaultOrgId);
+      const mode = input.mode === undefined ? 'sj' : input.mode;
+      if (!PROJECT_MODES.includes(mode)) throw new UserError('项目推进方式不正确', 400);
+      const defaultOrgId = mode === 'external' ? null : validateOptionalOrgId(input.defaultOrgId);
+      const goal = input.goal === undefined ? '' : cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
       const guardrails = input.guardrails === undefined ? '' : cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+      const groups = normalizeProjectGroups(input.groups);
+      const upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
       const defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
-      state.projects.push({ id, name, defaultOrgId, guardrails, defaultTagIds, createdAt: timestamp, updatedAt: timestamp });
+      state.projects.push({
+        id,
+        name,
+        mode,
+        defaultOrgId,
+        goal,
+        guardrails,
+        groups,
+        upstreamDeps,
+        logs: [{ id: makeId('plog'), at: timestamp, text: '创建项目。' }],
+        defaultTagIds,
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      });
       return state;
     }
 
@@ -475,25 +1314,72 @@ export async function mutateProject(store, input, options = {}) {
     if (index === -1) throw new UserError('未找到目标项目，请刷新后重试', 404);
 
     if (action === 'delete') {
+      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxDeleteReasonChars, '删除原因', { required: false });
+      const deletedProject = structuredClone(state.projects[index]);
+      const detachedMatters = [];
       state.projects.splice(index, 1);
       for (const matter of state.matters) {
         if (matter.projectId === input.id) {
+          const downgradedToPlan = Boolean(deletedProject?.mode === 'external' && !matter.workRefs.length && ['attention', 'active', 'blocked', 'paused'].includes(matter.status));
+          detachedMatters.push({
+            matterId: matter.id,
+            group: matter.group || '',
+            prevStatus: matter.status,
+            downgradedToPlan,
+          });
           matter.projectId = null;
+          matter.group = '';
+          if (downgradedToPlan) {
+            matter.status = 'plan';
+          }
           matter.updatedAt = timestamp;
         }
       }
+      const trashEntry = {
+        id: makeId('trash'),
+        kind: 'project',
+        deletedAt: timestamp,
+        deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
+        reason,
+        project: deletedProject,
+        detachedMatters,
+      };
+      state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
       return state;
     }
 
     const project = state.projects[index];
+    if (action === 'add_log') {
+      const logText = cleanSingleLine(input.logText ?? '', LIMITS.maxProjectLogChars, '项目进展记录');
+      pushProjectLog(project, logText, { at: timestamp });
+      project.updatedAt = timestamp;
+      return state;
+    }
+
     if (input.name !== undefined) {
       const name = cleanSingleLine(input.name, LIMITS.maxProjectNameChars, '项目名称');
       assertUniqueProjectName(state.projects, name, project.id);
       project.name = name;
     }
-    if (input.defaultOrgId !== undefined) project.defaultOrgId = validateOptionalOrgId(input.defaultOrgId);
+    if (input.mode !== undefined) {
+      if (!PROJECT_MODES.includes(input.mode)) throw new UserError('项目推进方式不正确', 400);
+      project.mode = input.mode;
+      if (project.mode === 'external') project.defaultOrgId = null;
+    }
+    if (input.defaultOrgId !== undefined) {
+      project.defaultOrgId = project.mode === 'external' ? null : validateOptionalOrgId(input.defaultOrgId);
+    }
+    if (input.goal !== undefined) {
+      project.goal = cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
+    }
     if (input.guardrails !== undefined) {
       project.guardrails = cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+    }
+    if (input.groups !== undefined) {
+      project.groups = normalizeProjectGroups(input.groups);
+    }
+    if (input.upstreamDeps !== undefined) {
+      project.upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
     }
     if (input.defaultTagIds !== undefined) project.defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
     project.updatedAt = timestamp;
@@ -501,6 +1387,15 @@ export async function mutateProject(store, input, options = {}) {
   });
 
   return readProjectsMattersView(store, options);
+}
+
+function assertDepsSatisfied(state, matter) {
+  const unmet = (matter.depIds || [])
+    .map(depId => state.matters.find(item => item.id === depId))
+    .filter(dep => dep && dep.status !== 'done');
+  if (unmet.length) {
+    throw new UserError(`需先完成前置「${unmet[0].title}」后才能标记完成`, 409);
+  }
 }
 
 function validateProjectRef(state, projectId) {
@@ -520,11 +1415,19 @@ function validateMilestone(value) {
 }
 
 export async function mutateMatter(store, input, options = {}) {
-  const allowedKeys = ['revision', 'action', 'id', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
-    'acceptanceCriteria', 'pinned', 'optionId', 'optionIndex', 'nextMilestone', 'reason'];
+  const allowedKeys = [
+    'revision', 'action', 'id', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
+    'acceptanceCriteria', 'pinned', 'status', 'group', 'nextAction', 'note', 'depIds',
+    'logText', 'ids', 'targetProjectId', 'targetGroup', 'targetStatus',
+    'optionId', 'optionIndex', 'nextMilestone', 'reason',
+  ];
   rejectUnknownKeys(input, allowedKeys, '事项请求格式不正确');
   const { revision, action } = input;
-  const actions = ['create', 'update', 'promote', 'pause', 'resume', 'record_decision', 'accept_done', 'accept_advance', 'close_early', 'cancel', 'reopen', 'delete'];
+  const actions = [
+    'create', 'update', 'promote', 'pause', 'resume', 'record_decision',
+    'accept_done', 'accept_advance', 'close_early', 'cancel', 'reopen', 'delete',
+    'add_log', 'mark_done', 'restore_plan', 'batch_dispatch', 'assign',
+  ];
   if (!actions.includes(action)) throw new UserError('不支持的事项操作', 400);
 
   saveWithCas(store, revision, state => {
@@ -535,36 +1438,123 @@ export async function mutateMatter(store, input, options = {}) {
       if (state.matters.some(item => item.id === id)) throw new UserError('事项标识已存在', 409);
       const title = cleanSingleLine(input.title ?? '', LIMITS.maxMatterTitleChars, '事项标题');
       const projectId = validateProjectRef(state, input.projectId);
+      const status = input.status === undefined ? 'active' : input.status;
+      if (!['active', 'blocked', 'plan', 'idea'].includes(status)) {
+        throw new UserError('新建事项状态不在可选范围内', 400);
+      }
+      const group = projectId && input.group !== undefined
+        ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        : '';
       const scope = input.scope === undefined ? '' : cleanMultiLine(input.scope, LIMITS.maxMatterScopeChars, '目标与边界');
+      const nextAction = input.nextAction === undefined ? '' : cleanMultiLine(input.nextAction, LIMITS.maxMatterNextActionChars, '下一步动作');
+      const note = input.note === undefined ? '' : cleanSingleLine(input.note, LIMITS.maxMatterNoteChars, '重点标注', { required: false });
+      const depIds = validateDepIds(state, id, input.depIds);
       const involvement = input.involvement === undefined ? 'deep' : input.involvement;
       if (!INVOLVEMENT_MODES.includes(involvement)) throw new UserError('介入程度设置不正确', 400);
       const targetMilestone = validateMilestone(input.targetMilestone) || '方案设计';
       const acceptanceCriteria = input.acceptanceCriteria === undefined ? '' : cleanMultiLine(input.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准');
+      const defaultShortSub = status === 'plan'
+        ? '待下发或推进的计划'
+        : status === 'blocked'
+          ? '存在阻塞卡点，待处理'
+          : status === 'idea'
+            ? '备忘与想法暂存'
+            : '已立项，等待下一步安排';
+      const shortSub = status !== 'active' && nextAction
+        ? nextAction.split(/\r?\n/)[0].slice(0, LIMITS.maxShortSubChars)
+        : defaultShortSub;
+      const createLogText = status === 'idea'
+        ? '速记入暂存或备忘'
+        : status === 'plan'
+          ? '记入计划清单'
+          : status === 'blocked'
+            ? '记为卡点与待定事项'
+            : '创建事项并纳入项目跟进';
       const matter = normalizeStoredMatter({
         id,
         projectId,
         title,
+        group,
         scope,
+        nextAction,
+        note,
+        depIds,
         involvement,
         targetMilestone,
         acceptanceCriteria,
-        status: 'active',
+        status,
         actionType: null,
         pinned: Boolean(input.pinned),
         priority: 0,
         needAction: '',
-        shortSub: '已立项，等待下一步安排',
+        shortSub,
         options: [],
         acceptanceChecks: [],
         workRefs: [],
         activeWorkRef: null,
         activeQuestionId: null,
         conversationId: null,
-        timeline: [{ at: timestamp, text: '创建事项并纳入项目跟进', wait: false }],
+        timeline: [{ at: timestamp, text: createLogText, wait: status === 'blocked' }],
+        doneAt: null,
         createdAt: timestamp,
         updatedAt: timestamp,
       });
+      if (involvement === 'auto') grantAutonomy(matter, state, revision + 1);
       state.matters.unshift(matter);
+      return state;
+    }
+
+    if (action === 'batch_dispatch') {
+      if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > LIMITS.maxBatchIds) {
+        throw new UserError(`批量下发需选择 1–${LIMITS.maxBatchIds} 项事项`, 400);
+      }
+      const uniqueIds = [];
+      const seen = new Set();
+      for (const rawId of input.ids) {
+        if (typeof rawId !== 'string' || !MATTER_ID_PATTERN.test(rawId)) {
+          throw new UserError('事项标识格式不正确', 400);
+        }
+        if (!seen.has(rawId)) {
+          seen.add(rawId);
+          uniqueIds.push(rawId);
+        }
+      }
+      const targets = [];
+      for (const mid of uniqueIds) {
+        const m = state.matters.find(item => item.id === mid);
+        if (!m) throw new UserError('包含不存在的事项，请刷新后重试', 404);
+        const proj = m.projectId ? state.projects.find(p => p.id === m.projectId) : null;
+        if (!proj || proj.mode === 'external') {
+          throw new UserError('只有接入 SuperJarvis 的项目事项才支持下发，请先归入对应项目', 400);
+        }
+        if (m.status === 'attention') {
+          throw new UserError('待你拍板或验收的事项请先处理后再下发', 409);
+        }
+        if (['done', 'cancelled'].includes(m.status)) {
+          throw new UserError('已结束或已取消的事项不能下发', 409);
+        }
+        targets.push({ matter: m, proj });
+      }
+      const groupedTitles = new Map();
+      for (const { matter, proj } of targets) {
+        matter.status = 'active';
+        matter.actionType = null;
+        matter.activeQuestionId = null;
+        matter.needAction = '';
+        matter.options = [];
+        matter.acceptanceChecks = [];
+        grantAutonomy(matter, state, revision + 1);
+        matter.doneAt = null;
+        matter.shortSub = '已下发至集团贾维斯承接推进';
+        pushTimeline(matter, '在项目管理中一键下发至集团贾维斯', { at: timestamp });
+        matter.updatedAt = timestamp;
+        if (!groupedTitles.has(proj.id)) groupedTitles.set(proj.id, { proj, titles: [] });
+        groupedTitles.get(proj.id).titles.push(matter.title);
+      }
+      for (const { proj, titles } of groupedTitles.values()) {
+        pushProjectLog(proj, `已下发 ${titles.length} 项需求：${titles.join('、')}`, { at: timestamp });
+        proj.updatedAt = timestamp;
+      }
       return state;
     }
 
@@ -574,7 +1564,36 @@ export async function mutateMatter(store, input, options = {}) {
     const matter = state.matters[index];
 
     if (action === 'delete') {
+      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxDeleteReasonChars, '删除原因', { required: false });
+      const deletedMatter = structuredClone(matter);
+      const referencedByMatters = [];
+      const referencedByProjects = [];
       state.matters.splice(index, 1);
+      for (const m of state.matters) {
+        if (Array.isArray(m.depIds) && m.depIds.includes(input.id)) {
+          referencedByMatters.push(m.id);
+          m.depIds = m.depIds.filter(d => d !== input.id);
+          m.updatedAt = timestamp;
+        }
+      }
+      for (const p of state.projects) {
+        if (Array.isArray(p.upstreamDeps) && p.upstreamDeps.includes(input.id)) {
+          referencedByProjects.push(p.id);
+          p.upstreamDeps = p.upstreamDeps.filter(d => d !== input.id);
+          p.updatedAt = timestamp;
+        }
+      }
+      const trashEntry = {
+        id: makeId('trash'),
+        kind: 'matter',
+        deletedAt: timestamp,
+        deletedBy: options.deletedBy === 'jarvis' ? 'jarvis' : 'user',
+        reason,
+        matter: deletedMatter,
+        referencedByMatters,
+        referencedByProjects,
+      };
+      state.trash = [trashEntry, ...(state.trash || [])].slice(0, LIMITS.maxTrashEntries);
       return state;
     }
 
@@ -587,6 +1606,15 @@ export async function mutateMatter(store, input, options = {}) {
       if (input.scope !== undefined) {
         matter.scope = cleanMultiLine(input.scope, LIMITS.maxMatterScopeChars, '目标与边界');
       }
+      if (input.nextAction !== undefined) {
+        matter.nextAction = cleanMultiLine(input.nextAction, LIMITS.maxMatterNextActionChars, '下一步动作');
+      }
+      if (input.note !== undefined) {
+        matter.note = cleanSingleLine(input.note, LIMITS.maxMatterNoteChars, '重点标注', { required: false });
+      }
+      if (input.depIds !== undefined) {
+        matter.depIds = validateDepIds(state, matter.id, input.depIds);
+      }
       if (input.acceptanceCriteria !== undefined) {
         matter.acceptanceCriteria = cleanMultiLine(input.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准');
       }
@@ -597,26 +1625,131 @@ export async function mutateMatter(store, input, options = {}) {
           if (ms) notes.push(`目标完成阶段调整为「${ms}」`);
         }
       }
-      if (input.involvement !== undefined) {
-        if (!INVOLVEMENT_MODES.includes(input.involvement)) throw new UserError('介入程度设置不正确', 400);
-        if (input.involvement !== matter.involvement) {
-          matter.involvement = input.involvement;
-          notes.push(input.involvement === 'auto' ? '切换为「托管少打扰」' : '切换回「重点参与」');
-        }
-      }
       if (input.pinned !== undefined) {
         if (typeof input.pinned !== 'boolean') throw new UserError('置顶标记须为布尔值', 400);
         matter.pinned = input.pinned;
       }
       if (input.projectId !== undefined) {
-        const nextProj = validateProjectRef(state, input.projectId);
-        if (nextProj !== matter.projectId) {
-          const projName = nextProj ? state.projects.find(p => p.id === nextProj)?.name : '未归类';
-          matter.projectId = nextProj;
-          notes.push(`归入「${projName || '未归类'}」`);
+        const nextProjId = validateProjectRef(state, input.projectId);
+        if (nextProjId !== matter.projectId) {
+          const nextProjObj = nextProjId ? state.projects.find(p => p.id === nextProjId) : null;
+          matter.projectId = nextProjId;
+          if (input.group === undefined) {
+            if (!nextProjObj || !nextProjObj.groups?.includes(matter.group)) matter.group = '';
+          }
+          notes.push(`归入「${nextProjObj?.name || '未归类'}」`);
+        }
+      }
+      if (input.group !== undefined) {
+        matter.group = matter.projectId
+          ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+          : '';
+      }
+      if (input.status !== undefined) {
+        if (!MATTER_STATUSES.includes(input.status)) throw new UserError('事项状态不在可选范围内', 400);
+        if (input.status !== matter.status) {
+          const prevStatus = matter.status;
+          if (input.status === 'done') assertDepsSatisfied(state, matter);
+          matter.status = input.status;
+          if (input.status === 'done') {
+            matter.doneAt = matter.doneAt || timestamp;
+          } else if (prevStatus === 'done') {
+            matter.doneAt = null;
+          }
+          if (input.status !== 'attention') {
+            matter.actionType = null;
+            matter.activeQuestionId = null;
+            matter.needAction = '';
+            matter.options = [];
+            matter.acceptanceChecks = [];
+          }
+          notes.push(`状态调整为「${MATTER_STATUS_LABELS[input.status] || input.status}」`);
+        }
+      }
+      if (input.involvement !== undefined) {
+        if (!INVOLVEMENT_MODES.includes(input.involvement)) throw new UserError('介入程度设置不正确', 400);
+        if (input.involvement !== matter.involvement || (input.involvement === 'auto'
+          && !hasAutonomyGrant(matter, state.projects.find(item => item.id === matter.projectId)))) {
+          matter.involvement = input.involvement;
+          grantAutonomy(matter, state, revision + 1);
+          notes.push(input.involvement === 'auto' ? '切换为「托管少打扰」' : '切换回「重点参与」');
         }
       }
       if (notes.length) pushTimeline(matter, notes.join('；'), { at: timestamp });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'assign') {
+      const nextProjId = validateProjectRef(state, input.targetProjectId);
+      const nextProjObj = nextProjId ? state.projects.find(p => p.id === nextProjId) : null;
+      const nextGroup = nextProjId && input.targetGroup !== undefined
+        ? cleanSingleLine(input.targetGroup, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        : '';
+      matter.projectId = nextProjId;
+      matter.group = nextGroup;
+      if (input.targetStatus !== undefined) {
+        if (!['plan', 'active', 'idea', 'blocked'].includes(input.targetStatus)) {
+          throw new UserError('目标状态不在可选范围内', 400);
+        }
+        matter.status = input.targetStatus;
+        matter.doneAt = null;
+        if (matter.status !== 'attention') {
+          matter.actionType = null;
+          matter.activeQuestionId = null;
+          matter.needAction = '';
+          matter.options = [];
+          matter.acceptanceChecks = [];
+        }
+      }
+      pushTimeline(matter, `归入「${nextProjObj?.name || '未归类'}」`, { at: timestamp });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'add_log') {
+      const logText = cleanSingleLine(input.logText ?? '', LIMITS.maxTimelineTextChars, '进展记录');
+      pushTimeline(matter, logText, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      matter.updatedAt = timestamp;
+      return state;
+    }
+
+    if (action === 'mark_done') {
+      if (['done', 'cancelled'].includes(matter.status)) {
+        throw new UserError('已结束或已取消的事项不能重复完成', 409);
+      }
+      assertDepsSatisfied(state, matter);
+      const prevStatus = matter.status;
+      matter.status = 'done';
+      matter.doneAt = timestamp;
+      matter.actionType = null;
+      matter.activeQuestionId = null;
+      matter.needAction = '';
+      matter.options = [];
+      matter.acceptanceChecks = [];
+      matter.shortSub = '已完成';
+      pushTimeline(matter, `标记为已完成（原处于「${MATTER_STATUS_LABELS[prevStatus] || prevStatus}」）`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `完成「${matter.title}」。`, { at: timestamp });
+      }
+      return state;
+    }
+
+    if (action === 'restore_plan') {
+      if (!['done', 'cancelled', 'paused'].includes(matter.status)) {
+        throw new UserError('只有已完成、已取消或已搁置的事项才能恢复到计划', 409);
+      }
+      matter.status = 'plan';
+      matter.doneAt = null;
+      matter.actionType = null;
+      matter.activeQuestionId = null;
+      matter.needAction = '';
+      matter.options = [];
+      matter.acceptanceChecks = [];
+      matter.shortSub = matter.nextAction ? matter.nextAction.split(/\r?\n/)[0].slice(0, LIMITS.maxShortSubChars) : '已恢复到计划与需求';
+      pushTimeline(matter, '恢复到「计划与需求」', { at: timestamp });
       matter.updatedAt = timestamp;
       return state;
     }
@@ -631,7 +1764,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'pause') {
-      if (!['attention', 'active'].includes(matter.status)) throw new UserError('只有进行中或待处理的事项才能搁置', 409);
+      if (!['attention', 'active', 'blocked', 'plan'].includes(matter.status)) throw new UserError('只有进行中、计划中或待处理的事项才能搁置', 409);
       const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxShortSubChars, '搁置说明', { required: false });
       matter.status = 'paused';
       matter.actionType = null;
@@ -646,6 +1779,7 @@ export async function mutateMatter(store, input, options = {}) {
       if (matter.status !== 'paused') throw new UserError('只有已搁置的事项才能恢复推进', 409);
       matter.status = 'active';
       matter.actionType = null;
+      if (options.deletedBy !== 'jarvis') grantAutonomy(matter, state, revision + 1);
       matter.shortSub = '已恢复推进，等待团队接续';
       pushTimeline(matter, '用户恢复推进该事项', { at: timestamp });
       matter.updatedAt = timestamp;
@@ -659,14 +1793,29 @@ export async function mutateMatter(store, input, options = {}) {
       else if (Number.isSafeInteger(input.optionIndex)) chosen = matter.options[input.optionIndex] || null;
       if (matter.options.length && !chosen) throw new UserError('未找到所选方案，请刷新后重试', 400);
       const label = chosen?.title || (input.reason ? cleanSingleLine(input.reason, LIMITS.maxOptionTitleChars, '确认决定') : '用户确认推进');
+      pushDecision(matter, {
+        tier: 'L3',
+        actorRole: 'user',
+        actorName: '用户',
+        title: matter.needAction || `确认「${matter.title}」推进方案`,
+        situation: matter.needAction || '事项处于待用户拍板节点',
+        options: (matter.options || []).map(opt => opt.title).filter(Boolean),
+        chosen: label,
+        rationale: chosen?.desc || (typeof input.reason === 'string' ? input.reason : '用户在事项面板确认采用该方案'),
+      }, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.status = 'active';
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
       matter.options = [];
+      grantAutonomy(matter, state, revision + 1);
       matter.shortSub = `已确认方案：${label}`.slice(0, LIMITS.maxShortSubChars);
       pushTimeline(matter, `用户拍板：${label}`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `已拍板「${matter.title}」→ ${label}`, { at: timestamp });
+      }
       return state;
     }
 
@@ -676,6 +1825,7 @@ export async function mutateMatter(store, input, options = {}) {
       }
       const doneMilestone = matter.targetMilestone || '当前阶段';
       matter.status = 'done';
+      matter.doneAt = timestamp;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -684,6 +1834,10 @@ export async function mutateMatter(store, input, options = {}) {
       matter.shortSub = `已验收通过「${doneMilestone}」，事项完成`;
       pushTimeline(matter, `验收通过「${doneMilestone}」，事项完成`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `验收完成「${matter.title}」（${doneMilestone}）。`, { at: timestamp });
+      }
       return state;
     }
 
@@ -697,6 +1851,7 @@ export async function mutateMatter(store, input, options = {}) {
       const next = input.nextMilestone !== undefined ? validateMilestone(input.nextMilestone) : defaultNext;
       if (!next) throw new UserError('下一目标阶段不能为空', 400);
       matter.targetMilestone = next;
+      grantAutonomy(matter, state, revision + 1);
       matter.status = 'active';
       matter.actionType = null;
       matter.activeQuestionId = null;
@@ -714,6 +1869,7 @@ export async function mutateMatter(store, input, options = {}) {
         throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
       }
       matter.status = 'done';
+      matter.doneAt = timestamp;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -722,6 +1878,10 @@ export async function mutateMatter(store, input, options = {}) {
       matter.shortSub = matter.workRefs.length ? '已提前结项并请求停止关联工单' : '用户确认提前结项';
       pushTimeline(matter, matter.shortSub, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
+      if (matter.projectId) {
+        const proj = state.projects.find(p => p.id === matter.projectId);
+        pushProjectLog(proj, `提前结项「${matter.title}」。`, { at: timestamp });
+      }
       return state;
     }
 
@@ -730,6 +1890,7 @@ export async function mutateMatter(store, input, options = {}) {
         throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
       }
       matter.status = 'cancelled';
+      matter.doneAt = null;
       matter.actionType = null;
       matter.activeQuestionId = null;
       matter.needAction = '';
@@ -744,7 +1905,9 @@ export async function mutateMatter(store, input, options = {}) {
     if (action === 'reopen') {
       if (!['done', 'cancelled'].includes(matter.status)) throw new UserError('只有已结束或已取消的事项才能重新打开', 409);
       matter.status = 'active';
+      matter.doneAt = null;
       matter.actionType = null;
+      if (options.deletedBy !== 'jarvis') grantAutonomy(matter, state, revision + 1);
       matter.shortSub = '已重新打开，等待下一步安排';
       pushTimeline(matter, '用户重新打开该事项', { at: timestamp });
       matter.updatedAt = timestamp;
@@ -757,50 +1920,245 @@ export async function mutateMatter(store, input, options = {}) {
   return readProjectsMattersView(store, options);
 }
 
-/** Format compact project & matter digest plus structured `jarvis-matter` output protocol for root Jarvis turns only. */
-export function formatProjectsMattersForPrompt(store, { kind = 'user' } = {}) {
-  const { state } = readNormalized(store);
-  const projectMap = new Map(state.projects.map(p => [p.id, p]));
-  const openMatters = state.matters.filter(m => !['done', 'cancelled'].includes(m.status)).slice(0, 30);
+/** Restore, purge, or empty soft-deleted projects and matters from the persistent trash bin. */
+export async function mutateTrash(store, input, options = {}) {
+  const allowedKeys = ['revision', 'action', 'trashId'];
+  rejectUnknownKeys(input, allowedKeys, '回收站请求格式不正确');
+  const { revision, action } = input;
+  if (!['restore', 'purge', 'empty'].includes(action)) throw new UserError('不支持的回收站操作', 400);
 
-  const projectLines = state.projects.length
-    ? state.projects.map(p => `- [${p.id}] ${p.name}${p.defaultOrgId ? `（默认部门: ${p.defaultOrgId}）` : ''}${p.guardrails ? `｜护栏: ${p.guardrails.slice(0, 120)}` : ''}`).join('\n')
+  saveWithCas(store, revision, state => {
+    const timestamp = nowIso();
+    if (!Array.isArray(state.trash)) state.trash = [];
+
+    if (action === 'empty') {
+      state.trash = [];
+      return state;
+    }
+
+    if (typeof input.trashId !== 'string' || !TRASH_ID_PATTERN.test(input.trashId)) {
+      throw new UserError('回收站条目标识不正确', 400);
+    }
+    const trashIdx = state.trash.findIndex(item => item.id === input.trashId);
+    if (trashIdx === -1) throw new UserError('未找到可还原的回收站记录，请刷新后重试', 404);
+
+    if (action === 'purge') {
+      state.trash.splice(trashIdx, 1);
+      return state;
+    }
+
+    const entry = state.trash[trashIdx];
+    if (entry.kind === 'matter') {
+      if (state.matters.length >= LIMITS.maxMatters) {
+        throw new UserError(`事项数量已达上限 (${LIMITS.maxMatters})，请先清理后再还原`, 400);
+      }
+      const existingMatterIds = new Set(state.matters.map(m => m.id));
+      const validProjectIds = new Set(state.projects.map(p => p.id));
+      const restoredId = existingMatterIds.has(entry.matter.id) ? makeId('m') : entry.matter.id;
+      const restoredProjectId = entry.matter.projectId && validProjectIds.has(entry.matter.projectId) ? entry.matter.projectId : null;
+      const restoredProject = restoredProjectId ? state.projects.find(p => p.id === restoredProjectId) : null;
+      const restoredGroup = restoredProject && restoredProject.groups.includes(entry.matter.group) ? entry.matter.group : '';
+      const restoredMatter = normalizeStoredMatter({
+        ...entry.matter,
+        id: restoredId,
+        projectId: restoredProjectId,
+        group: restoredGroup,
+        depIds: (entry.matter.depIds || []).filter(id => id !== restoredId && existingMatterIds.has(id)),
+        updatedAt: timestamp,
+      }, validProjectIds);
+      pushTimeline(restoredMatter, '从回收站还原该事项', { at: timestamp, workRef: restoredMatter.activeWorkRef || undefined });
+      state.matters.unshift(restoredMatter);
+
+      for (const peerId of (entry.referencedByMatters || [])) {
+        const peer = state.matters.find(m => m.id === peerId);
+        if (!peer || peer.id === restoredMatter.id || peer.depIds.includes(restoredMatter.id)) continue;
+        if (peer.depIds.length >= LIMITS.maxMatterDepIds) continue;
+        try {
+          peer.depIds = validateDepIds(state, peer.id, [...peer.depIds, restoredMatter.id]);
+          peer.updatedAt = timestamp;
+        } catch { /* Ignore cycle/invalid re-link */ }
+      }
+      for (const projId of (entry.referencedByProjects || [])) {
+        const proj = state.projects.find(p => p.id === projId);
+        if (!proj || proj.upstreamDeps.includes(restoredMatter.id)) continue;
+        if (proj.upstreamDeps.length >= LIMITS.maxUpstreamDeps) continue;
+        proj.upstreamDeps = [...proj.upstreamDeps, restoredMatter.id];
+        proj.updatedAt = timestamp;
+      }
+
+      state.trash.splice(trashIdx, 1);
+      return state;
+    }
+
+    // entry.kind === 'project'
+    if (state.projects.length >= LIMITS.maxProjects) {
+      throw new UserError(`项目数量已达上限 (${LIMITS.maxProjects})，请先清理后再还原`, 400);
+    }
+    const existingIds = new Set(state.projects.map(p => p.id));
+    const restoredId = existingIds.has(entry.project.id) ? makeId('proj') : entry.project.id;
+    let restoredName = entry.project.name;
+    const lowerNames = new Set(state.projects.map(p => p.name.toLowerCase()));
+    if (lowerNames.has(restoredName.toLowerCase())) {
+      let resolved = null;
+      for (let n = 1; n <= 99; n++) {
+        const suffix = n === 1 ? '（已还原）' : `（已还原 ${n}）`;
+        const base = restoredName.slice(0, Math.max(1, LIMITS.maxProjectNameChars - suffix.length)).trimEnd();
+        const candidate = `${base}${suffix}`;
+        if (!lowerNames.has(candidate.toLowerCase())) {
+          resolved = candidate;
+          break;
+        }
+      }
+      if (!resolved) throw new UserError('已存在同名项目且无法自动重命名，请先重命名后再还原', 409);
+      restoredName = resolved;
+    }
+    const validMatterIds = new Set(state.matters.map(m => m.id));
+    const restoredProject = normalizeStoredProject({
+      ...entry.project,
+      id: restoredId,
+      name: restoredName,
+      upstreamDeps: (entry.project.upstreamDeps || []).filter(id => validMatterIds.has(id)),
+      updatedAt: timestamp,
+    });
+    pushProjectLog(restoredProject, '从回收站还原项目。', { at: timestamp });
+    state.projects.push(restoredProject);
+
+    const detachByMatterId = new Map((entry.detachedMatters || []).map(d => [d.matterId, d]));
+    for (const m of state.matters) {
+      const det = detachByMatterId.get(m.id);
+      if (!det || m.projectId !== null) continue;
+      m.projectId = restoredProject.id;
+      m.group = restoredProject.groups.includes(det.group) ? det.group : '';
+      if (det.downgradedToPlan && m.status === 'plan') {
+        if (['active', 'blocked', 'paused'].includes(det.prevStatus)) {
+          m.status = det.prevStatus;
+        } else if (det.prevStatus === 'attention') {
+          m.status = (m.needAction || m.options?.length) ? 'attention' : 'active';
+        }
+      }
+      pushTimeline(m, `随项目「${restoredProject.name}」从回收站还原归属`, { at: timestamp });
+      m.updatedAt = timestamp;
+    }
+
+    state.trash.splice(trashIdx, 1);
+    return state;
+  });
+
+  return readProjectsMattersView(store, options);
+}
+
+/** Format compact project & matter digest plus structured `jarvis-matter` output protocol for root Jarvis turns only. */
+export function formatProjectsMattersForPrompt(store, { kind = 'user', canReadProjects = false, canWriteProjects = false, autoAutonomyMatter = null, delivery, attest } = {}) {
+  const { state, revision } = readNormalized(store);
+  const background = kind === 'background';
+  const batchRefs = new Set(delivery?.events?.map(event => event?.workRef).filter(Boolean));
+  const relevant = background ? state.matters.filter(m => delivery
+    ? m.conversationId === delivery.conversationId && m.workRefs.some(ref => batchRefs.has(ref))
+    : m.id === autoAutonomyMatter?.id) : [];
+  const projectIds = new Set(relevant.map(m => m.projectId));
+  const projects = background ? state.projects.filter(p => projectIds.has(p.id)) : state.projects;
+  const projectMap = new Map(state.projects.map(p => [p.id, p]));
+  const openMatters = background ? relevant : state.matters.filter(m => ['attention', 'active', 'blocked', 'paused'].includes(m.status)).slice(0, 30);
+  if (background && delivery && autoAutonomyMatter) {
+    const only = relevant.length === 1 && relevant[0];
+    const project = only && projectMap.get(only.projectId);
+    if (only && only.id === autoAutonomyMatter.id && (!only.projectId || project) && hasAutonomyGrant(only, project)
+        && only.autonomyGrant.scopeHash === autoAutonomyMatter.autonomyGrant?.scopeHash
+        && [only.scope, only.targetMilestone, only.acceptanceCriteria].every(value => value?.trim())) {
+      attest?.({ matterId: only.id, revision, grantId: only.autonomyGrant.id, scopeHash: only.autonomyGrant.scopeHash });
+    } else autoAutonomyMatter = null;
+  }
+  const planCount = state.matters.filter(m => m.status === 'plan').length;
+  const ideaCount = state.matters.filter(m => m.status === 'idea').length;
+  const unassignedCount = state.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+  const trashCount = state.trash.length;
+
+  const projectLines = projects.length
+    ? projects.map(p => {
+      if (background) return JSON.stringify({ id: p.id, name: p.name, mode: p.mode, defaultOrgId: p.defaultOrgId,
+        goal: p.goal, guardrails: p.guardrails });
+      const modeTag = p.mode === 'external' ? '外部人工推进' : (p.defaultOrgId ? `默认部门: ${p.defaultOrgId}` : 'SuperJarvis');
+      const goalPart = p.goal ? `｜目标: ${p.goal.slice(0, 100)}` : '';
+      const guardPart = p.guardrails ? `｜护栏: ${p.guardrails.slice(0, 120)}` : '';
+      return `- [${p.id}] ${p.name}（${modeTag}）${goalPart}${guardPart}`;
+    }).join('\n')
     : '（暂无已建项目，需要时可归为未归类 null）';
 
   const matterLines = openMatters.length
     ? openMatters.map(m => {
+      if (background) return JSON.stringify({ id: m.id, title: m.title, projectId: m.projectId, revision,
+        status: m.status, actionType: m.actionType, involvement: m.involvement, scope: m.scope,
+        targetMilestone: m.targetMilestone, acceptanceCriteria: m.acceptanceCriteria,
+        workRefs: m.workRefs.filter(ref => batchRefs.has(ref)) });
       const pName = m.projectId ? (projectMap.get(m.projectId)?.name || m.projectId) : '未归类';
       const refs = m.workRefs.length ? `｜工单: ${m.workRefs.join(',')}` : '';
       return `- [${m.id}] (${pName}) ${m.title}｜状态: ${m.status}${m.actionType ? '/' + m.actionType : ''}｜介入: ${m.involvement}｜阶段: ${m.targetMilestone || '未设定'}${refs}`;
     }).join('\n')
     : '（当前无进行中或待处理事项）';
 
-  const backgroundRules = kind === 'background'
+  const extraDigest = kind !== 'background' && (planCount || ideaCount || unassignedCount || trashCount)
+    ? `补充概览：另有待推进计划 ${planCount} 项、备忘与想法 ${ideaCount} 项、未归类开放事项 ${unassignedCount} 项、回收站可还原 ${trashCount} 项。`
+    : '';
+
+  const autonomyHeader = background && autoAutonomyMatter
+    ? `- 【托管少打扰（L2 集团贾维斯自主代决与续推）已激活｜事项 ${autoAutonomyMatter.id}｜授权终点：${autoAutonomyMatter.targetMilestone || '当前阶段'}｜剩余自动续推额度：${Math.max(0, LIMITS.maxAutoContinuePerMatter - (autoAutonomyMatter.autoContinueCount || 0))} 次】：`
+    : undefined;
+  return projectInstructions({ background, projectLines, matterLines, extraDigest, autonomyHeader, canReadProjects, canWriteProjects });
+}
+
+// The filter only recognizes shipped instructions. Project data, replies,
+// authorization, budgets and user text must never become trusted wording.
+export function fixedProjectInstructions() {
+  return [
+    projectInstructions({ background:false, canReadProjects:true, canWriteProjects:true }),
+    projectInstructions({ background:true, autonomyHeader:'' }),
+  ].join('\n');
+}
+
+function projectInstructions({ background, projectLines, matterLines, extraDigest, autonomyHeader, canReadProjects, canWriteProjects }) {
+  const backgroundRules = background
     ? [
       '当前为后台反馈轮次约束：',
-      '- 绝不可将 status 设为 done 或 cancelled；若团队已交付目标阶段，请将 status 设为 "attention"、actionType 设为 "accept"，并在 acceptanceChecks 列出 1–5 条实测交付要点供用户验收。',
-      '- 绝不可修改 matter.involvement 或项目配置；只能引用本次后台反馈中真实存在的 workRef。',
+      '- 绝不可将 status 设为 done 或 cancelled；若团队已真正完成并验证了该事项设定的 targetMilestone（「更新生产」须分开记录已部署的版本、服务检查与功能实测），请将 status 设为 "attention"、actionType 设为 "accept"，并在 acceptanceChecks 列出 1–5 条实测交付要点供用户验收。',
+      '- 界面功能需按真实用户路径核对。注明目标版本和环境、普通用户角色与数据前提，从正常起点找到可见入口，实际操作、刷新读回并检查下游展示，附可复核的截图或测试记录。接口调用、直接改状态、静态资源一致和健康检查均不能证明入口可用。缺证据时在授权范围内继续核验或明确报告阻塞，不得宣称全流程通过。禁止为验证擅自写入生产数据。',
+      '- 仅当本批当前工单的最终结果有独立的「生产实测 」单行 JSON 记录，包含 version、role、entry、action、observed、evidence，且没有未答问题、失败或继续交办时，才可提交「更新生产」验收。只引用本单记录，缺失时先要求负责部门补测。',
+      '- 批量事项分别按原要求和实测结论核对。每条生产实测记录需同时给出对应的 matterId，某一条达标不能代表整批达标。',
+      '- 新工单只能依据执行引擎对当前验收标准和实际作业的核验结果送验。生产记录的版本、观测和证据位置必须能与同一实测项对应。没有实测结论、未测、失败和冲突都要如实报告，不能用自填检查表申请验收。',
+      '- 绝不可修改 matter.involvement 或项目配置；只能操作本次后台反馈关联的事项与真实 workRef。',
+      ...(autonomyHeader !== undefined ? [
+        autonomyHeader,
+        '  1) 若当前尚未达成 targetMilestone，且后台部门抛出了问题（question）：先调用 jarvis_work_query(get) 查清问题与项目护栏/事项边界；凡属授权范围内、不突破安全护栏、无不可逆破坏风险的跨模块/范围/方案确认，直接由你（集团贾维斯）调用 jarvis_work_submit(operation="answer") 代用户明确拍板回复，保持 status="active"，并在 jarvis-matter 的 decisions 数组中记录本次 L2 决策（actorRole="root", actorName="集团贾维斯", title, situation, options, chosen, rationale）。',
+        '  2) 若当前尚未达成 targetMilestone，且收到阻塞/超时/中断/阶段完结反馈：先调用 jarvis_work_query(get) 核对 canSubmit 与已有成果：若 canSubmit === true（原工单仍存活且集团 Router 仍在自动复核/可接收指令），严禁调用 operation="new"，也不要让用户手动回复重发——若需补充恢复或衔接指令，直接调用 jarvis_work_submit(operation="append", targetToken=...) 追加说明并保持 status="active"；仅当 canSubmit === false（原工单已终态结束为 stopped/rejected/dropped/completed 且未达 targetMilestone）时，才调用 jarvis_work_submit(operation="new") 发起续接新单继承已核验成果，保持 status="active"，并在 decisions 中记录本次 L2 决策。',
+        '  3) 若后台报告中含有子部门/研发管理部的自主决策，一并整理进 decisions（tier="L1", actorRole="department"|"management", actorName 填实际部门名）供用户事后回看。',
+        '  4) 仅当触碰项目安全护栏、超出 targetMilestone 授权范围、存在高风险破坏性变更，或 targetMilestone 已全部达成待用户最终验收时，才将 status 设为 "attention" 请求用户介入。',
+      ] : []),
     ].join('\n')
     : [
       '前台对话规则：',
+      '- 进度询问与团队报告不能替用户确认验收。不要在事项指令中填写 done 或 cancelled。用户明确要求结束指定事项时使用项目管理工具，验收使用事项上的确认操作。',
+      '- 交办界面功能时，把真实用户路径写进事项验收标准和交办要求，列明用户角色、数据前提、正常起点、可见入口、操作、刷新读回与下游结果，要求测试和审核部门记录同一版本的独立实测证据。',
       '- 纯闲聊、普通咨询、仅查进度或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
       '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或抛出需要用户拍板/澄清的决策选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
+      '- 用户明示少打扰/全权定夺/直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（托管少打扰）；该策略会自动透传给后台团队，常规实现与通用交互细节由子部门（L1）与集团贾维斯（L2）分层自主决策并写入 decisions 供事后回溯。',
+      ...(canReadProjects ? [`- 用户询问项目计划、待归类暂存、依赖关系、重大决策记录、项目进展或回收站内容时，先调用 ${projectReadToolName} 按需查询准确 ID 与详情。`] : []),
+      ...(canWriteProjects ? [`- 用户要求记随手记、新建/修改/归类项目或事项、更新外部项目进展/卡点、标完成、设依赖、删除（自动移入回收站可随时还原）或从回收站还原时，直接调用 ${projectWriteToolName} 执行并在回复中简要告知结果（删除时说明已移入回收站可随时还原）；已通过 ${projectWriteToolName} 完成的维护不要再重复输出 \`\`\`jarvis-matter\`\`\` 块。${projectWriteToolName} 不派发后台部门工单，需部门执行时仍调用 jarvis_work_submit。`] : []),
     ].join('\n');
 
   return [
     '仅集团贾维斯（root）负责维护用户的「项目与事项」视图，子部门无事项概念。用户在右侧「项目与事项」查看并拍板卡片，主对话只展示你的正文与一行事项锚点，不展示底层工单详情和中间文件条。',
     '',
-    '当前项目列表：',
+    background ? '本批关联项目资料（不得用作新授权）：' : '当前项目列表：',
     projectLines,
     '',
-    '当前活跃事项列表：',
+    background ? '本批关联事项资料：' : '当前活跃事项列表：',
     matterLines,
+    ...(extraDigest ? ['', extraDigest] : []),
     '',
     backgroundRules,
     '',
     '如需同步事项状态，在回复正文最末尾附加唯一一个如下 JSON 代码块（仅填写需要建立或更新的字段，用户界面会自动剥离此代码块）：',
     '```jarvis-matter',
-    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
+    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|blocked|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"decisions":[{"tier":"L1|L2","actorRole":"department|management|root","actorName":"决策主体名称","title":"决策标题","situation":"当时背景","options":["方案A","方案B"],"chosen":"采用结论","rationale":"决策依据","evidence":"可选SHA或文件"}],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
     '```',
   ].join('\n');
 }
@@ -868,9 +2226,16 @@ function resolveTargetMatterIndex(matters, { kind, directive, contextMatterTag, 
     }
     return -1;
   }
-  if (directiveId) {
-    const idx = matters.findIndex(m => m.id === directiveId);
+  // A real answer belongs to the owner of the answered work, even if
+  // the generated directive or a stale context tag names another matter.
+  for (const ref of authenticRefs) {
+    const tagged = contextMatterTag && matters.findIndex(m => m.id === contextMatterTag.matterId && m.activeWorkRef === ref);
+    if (typeof tagged === 'number' && tagged >= 0) return tagged;
+    const idx = matters.findIndex(m => m.activeWorkRef === ref);
     if (idx !== -1) return idx;
+  }
+  if (directiveId && !contextMatterTag && !selectedWorkRef && !authenticRefs.length) {
+    return matters.findIndex(m => m.id === directiveId);
   }
   if (contextMatterTag?.matterId) {
     const idx = matters.findIndex(m => m.id === contextMatterTag.matterId);
@@ -888,17 +2253,40 @@ function resolveTargetMatterIndex(matters, { kind, directive, contextMatterTag, 
 }
 
 /** Parse directive + reconcile real gateway receipts/questions/tags cleanly on completed root turns. */
-export function extractAndApplyMatterUpdate(store, {
+export function extractAndApplyMatterUpdate(store, input = {}) {
+  return projectMatterTurn(store, input);
+}
+
+// A work order can include several matters. Select only the host verdict and labelled production
+// line for the current member. Never copy a sibling's evidence or the assistant's checklist.
+function memberEvent(event, matterId) {
+  if (event?.kind !== 'result') return event;
+  const verdicts = Array.isArray(event.verifications) ? event.verifications.filter(v => v?.matterId === matterId) : [];
+  const verification = !event.verification && verdicts.length === 1 ? verdicts[0] : undefined;
+  const text = typeof event.text === 'string' ? event.text.split(/\r?\n/u).filter(line => {
+    if (!line.trim().startsWith('生产实测 ')) return true;
+    try { return JSON.parse(line.trim().slice('生产实测 '.length))?.matterId === matterId; }
+    catch { return true; } // Malformed records must still fail closed.
+  }).join('\n') : event.text;
+  return { ...event, batchMember: true, verification, verifications: undefined, text };
+}
+
+function projectMatterTurn(store, {
   turn,
   kind = 'user',
   userText = '',
   contextTags = [],
   gatewayReceipts = [],
   workRefs = [],
+  deliveryEvents = [],
   conversationId = null,
-} = {}) {
+}, memberId) {
   const rawAssistant = turn?.assistant ?? '';
-  const { cleanedText, directive } = parseLastMatterDirective(rawAssistant);
+  const { cleanedText, directive: suggested } = parseLastMatterDirective(rawAssistant);
+  // A hidden assistant directive has no authority to finish a user's matter.
+  // Explicit UI mutations and user-confirmed project tool actions own terminal transitions.
+  const requestedEnd = kind === 'user' && ['done', 'cancelled'].includes(suggested?.status);
+  let directive = requestedEnd ? null : suggested;
 
   const normalizedReceipts = Array.isArray(gatewayReceipts)
     ? gatewayReceipts.filter(r => r && typeof r.workRef === 'string' && WORK_REF_PATTERN.test(r.workRef))
@@ -917,22 +2305,74 @@ export function extractAndApplyMatterUpdate(store, {
   ]) {
     if (!authenticSet.has(ref)) { authenticSet.add(ref); authenticRefs.push(ref); }
   }
+  if (kind === 'background' && authenticRefs.length > 1) {
+    const { state } = readNormalized(store);
+    const owners = new Set(authenticRefs.map(ref => state.matters.find(m => m.workRefs.includes(ref))?.id ?? ref));
+    if (owners.size > 1) {
+      // Never apply one model directive to different matters, even to an unbound work.
+      store.atomic(() => {
+        for (const ref of authenticRefs) {
+          const events = deliveryEvents.filter(ev => ev.workRef === ref);
+          extractAndApplyMatterUpdate(store, {
+            kind, conversationId, turn: { assistant: '' },
+            workRefs: normalizedEventRefs.filter(r => r.workRef === ref),
+            gatewayReceipts: normalizedReceipts.filter(r => r.workRef === ref), deliveryEvents: events,
+          });
+        }
+      });
+      return { assistantText: cleanedText, matterId: null, matterSummary: null };
+    }
+  }
+  if (kind === 'background' && !memberId && authenticRefs.length === 1) {
+    const { state } = readNormalized(store);
+    const ref = authenticRefs[0];
+    const owners = state.matters.filter(m => m.workRefs.includes(ref) && (!conversationId || !m.conversationId || m.conversationId === conversationId));
+    if (owners.length > 1 || owners.length && deliveryEvents.some(event => Array.isArray(event.verifications))) {
+      store.atomic(() => {
+        for (const owner of owners) {
+          projectMatterTurn(store, {
+            kind, conversationId, turn, workRefs, gatewayReceipts: normalizedReceipts.filter(receipt =>
+              !receipt.matterId || receipt.matterId === owner.id),
+            deliveryEvents: deliveryEvents.map(event => memberEvent(event, owner.id)),
+          }, owner.id);
+        }
+      });
+      return { assistantText: cleanedText, matterId: null, matterSummary: null };
+    }
+  }
+  if (!memberId && kind === 'background' && !directive && deliveryEvents.some(e =>
+      e?.kind === 'result' && e.materialMode === 'pull' && e.verification?.matterId)) {
+    directive = { op: 'update', status: 'attention', actionType: 'accept' };
+  }
+  if (memberId) {
+    // Independently evaluate every submitted member even when the assistant only mentions one.
+    const submitted = deliveryEvents.some(event => event.kind === 'result' && event.materialMode === 'pull');
+    if (submitted) directive = { op: 'update', matterId: memberId,
+      status: suggested?.status === 'cancelled' ? 'cancelled' : 'attention', actionType: 'accept' };
+    else if (directive?.matterId !== memberId) directive = null;
+  }
   const hintWorkRef = typeof turn?.selectedWorkRef === 'string' && WORK_REF_PATTERN.test(turn.selectedWorkRef)
     ? turn.selectedWorkRef
     : null;
 
   const contextTagsArr = Array.isArray(contextTags) ? contextTags : [];
-  const contextMatterTag = contextTagsArr.find(t => t && t.kind === 'matter' && typeof t.matterId === 'string') || null;
+  const contextMatterTags = contextTagsArr.filter(t => t && t.kind === 'matter' && typeof t.matterId === 'string');
+  const contextMatterTag = contextMatterTags[0] || null;
   const contextProjectTag = contextTagsArr.find(t => t && t.kind === 'project' && typeof t.projectId === 'string') || null;
+  const endTarget = requestedEnd && !authenticRefs.length && (contextMatterTag?.matterId ?? suggested.matterId);
+  const confirmedEnd = endTarget && userConfirmedEnd(store, {
+    contextTagIds: contextMatterTags.map(tag => 'matter:' + tag.matterId), selectedWorkRef: hintWorkRef,
+    conversationId, user: userText,
+  }, endTarget, suggested.status, true);
   const hasNewReceipt = normalizedReceipts.some(r => r.operation === 'new');
-  const hasDirectiveWork = Boolean(directive && directive.op !== 'none' && (directive.title || directive.matterId || directive.status || directive.timelineNote || directive.actionType));
+  const hasDirectiveWork = Boolean(directive && directive.op !== 'none' && (directive.title || directive.matterId || directive.status || directive.timelineNote || directive.actionType || (Array.isArray(directive.decisions) && directive.decisions.length)));
 
   // Background notifications without verified gateway workRefs cannot create or mutate any matter.
   if (kind === 'background' && !authenticRefs.length) {
     return { assistantText: cleanedText, matterId: null, matterSummary: null };
   }
   // Fast exit for pure chitchat turns with no directive, no receipts, no workRefs, and no anchored matter tag.
-  if (!hasDirectiveWork && !normalizedReceipts.length && !normalizedEventRefs.length && !contextMatterTag) {
+  if (!confirmedEnd && !hasDirectiveWork && !normalizedReceipts.length && !normalizedEventRefs.length && !contextMatterTag) {
     return { assistantText: cleanedText, matterId: null, matterSummary: null };
   }
 
@@ -944,9 +2384,9 @@ export function extractAndApplyMatterUpdate(store, {
           const { revision, state } = readNormalized(store);
           const projectIds = new Set(state.projects.map(p => p.id));
           const timestamp = nowIso();
-          let idx = resolveTargetMatterIndex(state.matters, {
+          let idx = memberId ? state.matters.findIndex(m => m.id === memberId) : resolveTargetMatterIndex(state.matters, {
             kind,
-            directive,
+            directive: confirmedEnd ? { matterId: endTarget } : directive,
             contextMatterTag,
             selectedWorkRef: hintWorkRef,
             authenticRefs,
@@ -970,7 +2410,7 @@ export function extractAndApplyMatterUpdate(store, {
               projectId: initialProjectId,
               title: candidateTitle || '新事项',
               scope: kind === 'user' && typeof directive?.scope === 'string' ? directive.scope : '',
-              involvement: kind === 'user' && INVOLVEMENT_MODES.includes(directive?.involvement) ? directive.involvement : 'deep',
+              involvement: 'deep',
               targetMilestone: kind === 'user' && typeof directive?.targetMilestone === 'string' && MILESTONES.includes(directive.targetMilestone) ? directive.targetMilestone : '方案设计',
               acceptanceCriteria: kind === 'user' && typeof directive?.acceptanceCriteria === 'string' ? directive.acceptanceCriteria : '',
               status: 'active',
@@ -994,6 +2434,10 @@ export function extractAndApplyMatterUpdate(store, {
               createdAt: timestamp,
               updatedAt: timestamp,
             }, projectIds);
+            if (kind === 'user' && hasNewReceipt && detectExplicitInvolvementIntent(userText) === 'auto') {
+              matter.involvement = 'auto';
+              grantAutonomy(matter, state, revision + 1);
+            }
             state.matters.unshift(matter);
             idx = 0;
           }
@@ -1004,22 +2448,68 @@ export function extractAndApplyMatterUpdate(store, {
           }
 
           // Background deliveries must never reopen or mutate a terminal (done/cancelled) matter.
-          if (kind === 'background' && ['done', 'cancelled'].includes(matter.status)) {
+          const prior = structuredClone(matter);
+          const answer = normalizedReceipts.find(r => r.operation === 'answer');
+          if ((conversationId && prior.conversationId && conversationId !== prior.conversationId)
+            || (kind === 'background' && (['done', 'cancelled', 'paused'].includes(matter.status)
+              || prior.actionType === 'decide'
+              || (prior.activeWorkRef && !authenticSet.has(prior.activeWorkRef))))
+            || (kind === 'user' && answer && (answer.workRef !== prior.activeWorkRef
+              || (prior.activeQuestionId && prior.activeQuestionId !== answer.questionId)))) {
             appliedMatter = matter;
             return;
           }
 
+          if (kind === 'background' && !normalizedReceipts.length && deliveryEvents.length &&
+              deliveryEvents.every(event => event.kind === 'message' && Array.isArray(event.businessProgress))) {
+            const project = state.projects.find(item => item.id === matter.projectId);
+            const scope = matterRequirements(matter, project);
+            const latest = scopedReports(matter, deliveryEvents).flatMap(event => event.businessProgress).findLast(item =>
+              item.matterId === matter.id && item.requirementsRevision === scope?.requirementsRevision);
+            const text = latest && { passed: '本项实测已核实，等待整单复核', failed: '本项实测失败，等待修复',
+              incomplete: '本项缺少实测证据，等待补测' }[latest.outcome];
+            if (text && matter.status === 'active' && matter.shortSub !== text) {
+              matter.shortSub = text;
+              pushTimeline(matter, text, { at: timestamp, workRef: matter.activeWorkRef });
+              matter.updatedAt = timestamp;
+              store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+            }
+            appliedMatter = matter;
+            return;
+          }
+          if (kind === 'background' && prior.retiredChecks?.length) {
+            const fresh = deliveryEvents.filter(e => e?.kind !== 'result' || !prior.retiredChecks.some(
+              old => old.workRef === e.workRef && old.reportRef === e.reportRef));
+            if (fresh.length < deliveryEvents.length && !normalizedReceipts.length &&
+                !fresh.some(e => e.workRef === prior.activeWorkRef)) {
+              appliedMatter = matter;
+              return;
+            }
+            deliveryEvents = fresh;
+          }
+          if (kind === 'background' && prior.actionType === 'accept') {
+            if (retireConflictingSubmission(matter, deliveryEvents, normalizedEventRefs, timestamp)) {
+              matter.updatedAt = timestamp;
+              store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+            }
+            appliedMatter = matter;
+            return;
+          }
           // Union verified workRefs from this turn only (never accept unverified directive or forged selectedWorkRef).
           if (authenticRefs.length) {
             const merged = normalizeWorkRefs([...authenticRefs, ...matter.workRefs]);
             matter.workRefs = merged;
-            matter.activeWorkRef = authenticRefs[0];
+            if (kind === 'user' || !matter.activeWorkRef) matter.activeWorkRef = authenticRefs[0];
           }
           if (conversationId && !matter.conversationId) matter.conversationId = conversationId;
 
+          trackVerification(matter, deliveryEvents, normalizedReceipts);
+          const requireVerdict = matter.verificationWorkRefs?.includes(matter.activeWorkRef);
+          let guardedSubmission = false;
           // Apply structured directive when present and within role guardrails.
-          if (hasDirectiveWork) {
-            if (kind === 'user') {
+          if (hasDirectiveWork && (!directive.matterId || directive.matterId === matter.id || kind === 'background'
+            || (!authenticRefs.length && !contextMatterTag))) {
+            if (kind === 'user' && !prior.autonomyGrant && !answer && !normalizedReceipts.some(r => r.requirementsRevision || r.requirementScopes)) {
               if (typeof directive.title === 'string' && directive.title.trim()) {
                 const t = cleanSingleLine(directive.title, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true });
                 if (t) matter.title = t;
@@ -1037,9 +2527,6 @@ export function extractAndApplyMatterUpdate(store, {
               if (typeof directive.targetMilestone === 'string' && MILESTONES.includes(directive.targetMilestone)) {
                 matter.targetMilestone = directive.targetMilestone;
               }
-              if (INVOLVEMENT_MODES.includes(directive.involvement)) {
-                matter.involvement = directive.involvement;
-              }
             }
             if (typeof directive.shortSub === 'string' && directive.shortSub.trim()) {
               matter.shortSub = cleanSingleLine(directive.shortSub, LIMITS.maxShortSubChars, '摘要', { required: false, truncate: true });
@@ -1049,7 +2536,7 @@ export function extractAndApplyMatterUpdate(store, {
             let nextAction = ACTION_TYPES.includes(directive.actionType) ? directive.actionType : null;
             if (kind === 'background') {
               if (['done', 'cancelled'].includes(nextStatus)) {
-                // Background reports must NEVER close a matter autonomously; downgrade to user acceptance checkpoint.
+                // A terminal status only requests evaluation. It never supplies a verdict.
                 nextStatus = 'attention';
                 nextAction = 'accept';
               } else if (nextStatus === 'paused') {
@@ -1074,12 +2561,40 @@ export function extractAndApplyMatterUpdate(store, {
                 const parsedChecks = Array.isArray(directive.acceptanceChecks) && directive.acceptanceChecks.length
                   ? normalizeChecks(directive.acceptanceChecks, { truncate: true })
                   : [];
-                matter.acceptanceChecks = parsedChecks.length
-                  ? parsedChecks
-                  : [matter.targetMilestone ? `已完成「${matter.targetMilestone}」阶段交付，待你验收` : '已完成阶段交付，待你验收'];
+                const production = matter.targetMilestone === '更新生产';
+                guardedSubmission = kind === 'background' && (production || requireVerdict);
+                const events = scopedReports(matter, deliveryEvents);
+                const record = production && kind === 'background' && productionRecord(matter, events);
+                const verdict = requireVerdict && kind === 'background' && submissionVerdict(matter, events);
+                const project = state.projects.find(item => item.id === matter.projectId);
+                const checks = verdict && verifiedChecks(matter, project, verdict, record);
+                delete matter.productionCheck;
+                delete matter.verification;
+                if (kind === 'background' && (directive.status === 'cancelled' || events.some(adverseReport) ||
+                    parsedChecks.some(adverseObservation) || adverseObservation(cleanedText))) {
+                  requireVerification(matter, '当前工单有取消、失败或未测记录');
+                } else if (production && ((!requireVerdict && !parsedChecks.length) || kind === 'background' && !record)) {
+                  requireVerification(matter, '缺少生产实测记录');
+                  matter.needAction = '当前工单缺少可核对的生产实测记录。请团队补齐部署版本、角色、入口、操作、结果与证据位置。';
+                } else if (requireVerdict && !checks) {
+                  requireVerification(matter, '缺少与当前验收标准一致的实测结论');
+                } else {
+                  if (record) matter.productionCheck = record;
+                  if (checks || record) matter.lastSubmission = submissionStamp(checks ? verdict : undefined, record);
+                  if (checks) {
+                    matter.verification = structuredClone(verdict);
+                    matter.acceptanceChecks = checks;
+                    matter.options = [];
+                    matter.shortSub = '实测结论已核对，待你验收';
+                    matter.needAction = '请核对本次交付与实测记录，确认是否符合原验收标准。';
+                  } else {
+                    matter.acceptanceChecks = parsedChecks.length ? parsedChecks : ['未提供实测要点。请核对阶段交付，待你验收'];
+                  }
+                }
               }
-            } else if (nextStatus === 'active' || (kind === 'user' && ['paused', 'done', 'cancelled'].includes(nextStatus))) {
+            } else if (nextStatus === 'active' || nextStatus === 'blocked' || (kind === 'user' && nextStatus === 'paused')) {
               matter.status = nextStatus;
+              matter.doneAt = null;
               matter.actionType = null;
               if (nextStatus !== 'paused') matter.activeQuestionId = null;
               matter.options = [];
@@ -1094,13 +2609,60 @@ export function extractAndApplyMatterUpdate(store, {
                 workRef: authenticRefs[0],
               });
             }
+            if (Array.isArray(directive.decisions)) {
+              for (const dec of directive.decisions) {
+                if (!isPlainObject(dec)) continue;
+                const safeActorRole = ['department', 'management'].includes(dec.actorRole) ? dec.actorRole : 'root';
+                const safeTier = dec.tier === 'L1' && safeActorRole !== 'root' ? 'L1' : 'L2';
+                const safeActorName = typeof dec.actorName === 'string' && dec.actorName.trim() && dec.actorName.trim() !== '用户'
+                  ? dec.actorName
+                  : DEFAULT_ACTOR_NAMES[safeActorRole];
+                pushDecision(matter, { ...dec, producer: undefined, id: makeId('dec'), at: timestamp, workRef: authenticRefs[0], tier: safeTier, actorRole: safeActorRole, actorName: safeActorName }, { at: timestamp, workRef: authenticRefs[0] });
+              }
+            }
+          }
+
+          // Deterministically extract any `### 自主决策留痕` reported by child departments on background deliveries.
+          if (Array.isArray(deliveryEvents) && deliveryEvents.length) {
+            for (const ev of deliveryEvents) {
+              if (!ev || typeof ev.text !== 'string') continue;
+              const parsedWorkerDecs = parseWorkerDecisionBlocks(ev.text, { workRef: ev.workRef });
+              for (const dec of parsedWorkerDecs) {
+                pushDecision(matter, dec, { at: timestamp, workRef: ev.workRef || authenticRefs[0] });
+              }
+            }
           }
 
           // Deterministic reconciliation for user receipts & tagged chat messages.
           if (kind === 'user') {
+            if (confirmedEnd && matter.id === endTarget && !['done','cancelled'].includes(matter.status)) {
+              if (suggested.status === 'done') assertDepsSatisfied(state, matter);
+              matter.status = suggested.status;
+              matter.doneAt = matter.status === 'done' ? timestamp : null;
+              matter.actionType = null;
+              matter.activeQuestionId = null;
+              matter.needAction = '';
+              matter.options = [];
+              matter.acceptanceChecks = [];
+              matter.shortSub = matter.doneAt ? '用户明确标记完成' : '用户明确取消';
+              pushTimeline(matter, matter.shortSub, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+            }
             const trimmedUser = (userText || '').trim();
             for (const receipt of normalizedReceipts) {
               if (receipt.operation === 'answer') {
+                if (prior.status === 'attention' && trimmedUser && prior.activeQuestionId
+                  && prior.activeQuestionId === receipt.questionId && prior.activeWorkRef === receipt.workRef) {
+                  pushDecision(matter, {
+                    tier: 'L3',
+                    actorRole: 'user',
+                    actorName: '用户',
+                    title: prior.needAction || `主对话回复确认（${receipt.workRef}）`,
+                    situation: prior.needAction || '后台工单等待用户澄清或拍板',
+                    options: (prior.options || []).map(opt => opt.title).filter(Boolean),
+                    chosen: trimmedUser.slice(0, LIMITS.maxDecisionChosenChars),
+                    rationale: '用户在主对话直接答复并推进',
+                  }, { at: timestamp, workRef: receipt.workRef });
+                }
                 matter.activeQuestionId = null;
                 if (matter.status === 'attention') {
                   matter.status = 'active';
@@ -1125,10 +2687,15 @@ export function extractAndApplyMatterUpdate(store, {
               }
             }
 
-            if (contextMatterTag && trimmedUser) {
-              if (/^打回/.test(trimmedUser) && (matter.status === 'attention' || matter.status === 'done')) {
-                const reason = trimmedUser.replace(/^打回(?:修改)?[:：]?\s*/, '') || trimmedUser;
+            if (contextMatterTag?.matterId === matter.id && trimmedUser) {
+              if (/^打回/.test(trimmedUser) && (prior.status === 'attention' || prior.status === 'done')) {
+                // Capture the pre-turn record even if an append or replacement order changed the binding above.
+                retireReport(matter, prior);
+                const { reason, revision, excluded } = reworkRequest(prior, trimmedUser);
+                matter.rework = { reason, excluded };
+                matter.requirementsEpoch = revision;
                 matter.status = 'active';
+                matter.doneAt = null;
                 matter.actionType = null;
                 matter.activeQuestionId = null;
                 matter.needAction = '';
@@ -1136,11 +2703,13 @@ export function extractAndApplyMatterUpdate(store, {
                 matter.acceptanceChecks = [];
                 matter.shortSub = `已打回修改：${reason}`.slice(0, LIMITS.maxShortSubChars);
                 pushTimeline(matter, `验收未通过，打回修改：「${reason.slice(0, 120)}」`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
-              } else if (/(你直接定|切托管|少打扰|别老问我|全权定)/.test(trimmedUser)) {
+              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'auto') {
                 matter.involvement = 'auto';
+                grantAutonomy(matter, state, revision + 1);
                 pushTimeline(matter, '在主对话切换为「托管少打扰」（安全护栏保持锁定）', { at: timestamp });
-              } else if (/(切回重点|重点参与|重要细节问我)/.test(trimmedUser)) {
+              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'deep') {
                 matter.involvement = 'deep';
+                delete matter.autonomyGrant;
                 pushTimeline(matter, '在主对话切换回「重点参与」', { at: timestamp });
               } else if (!normalizedReceipts.length && !hasDirectiveWork && matter.status === 'active') {
                 pushTimeline(matter, `主对话补充：「${trimmedUser.slice(0, 120)}」`, { at: timestamp });
@@ -1148,9 +2717,88 @@ export function extractAndApplyMatterUpdate(store, {
             }
           }
 
-          // Deterministic fallback for background gateway notifications (handles unstructured plain Markdown gracefully).
+          // Deterministic fallback for background gateway notifications (handles unstructured plain Markdown & L2 autonomous receipts).
           if (kind === 'background') {
-            const activeQRef = normalizedEventRefs.find(r => r.questionId && !r.inactive);
+            if (normalizedReceipts.length > 0) {
+              const counted = Array.isArray(matter.countedAutonomyIds) ? [...matter.countedAutonomyIds] : [];
+              const uncounted = normalizedReceipts.filter(r => !r.commandId || !counted.includes(r.commandId));
+              if (uncounted.length > 0) {
+                matter.autoContinueCount = (matter.autoContinueCount || 0) + uncounted.length;
+                for (const r of uncounted) {
+                  if (r.commandId && !counted.includes(r.commandId)) counted.push(r.commandId);
+                }
+                if (counted.length) matter.countedAutonomyIds = counted.slice(-16);
+              }
+              for (const receipt of normalizedReceipts) {
+                if (receipt.operation === 'answer' || receipt.operation === 'append') {
+                  matter.activeQuestionId = null;
+                  if (directive?.status !== 'attention') {
+                    matter.status = 'active';
+                    matter.actionType = null;
+                    matter.needAction = '';
+                    matter.options = [];
+                  }
+                  const hasL2Dec = Array.isArray(directive?.decisions) && directive.decisions.some(d => d?.actorRole === 'root' || d?.tier === 'L2');
+                  if (!hasL2Dec) {
+                    const qEvent = Array.isArray(deliveryEvents) ? deliveryEvents.find(e => e?.kind === 'question' && e?.workRef === receipt.workRef) : null;
+                    pushDecision(matter, {
+                      tier: 'L2',
+                      actorRole: 'root',
+                      actorName: '集团贾维斯',
+                      title: receipt.operation === 'answer' ? `托管代答后台待决问题（${receipt.workRef}）` : `托管补充后台推进要求（${receipt.workRef}）`,
+                      situation: qEvent?.text ? firstMeaningfulLine(qEvent.text, 240) : '后台部门请求范围或方案确认',
+                      chosen: receipt.summary || firstMeaningfulLine(cleanedText, 200) || '按事项范围与项目护栏自主代答继续推进',
+                      rationale: `事项处于「托管少打扰」模式，在授权阶段「${matter.targetMilestone || '当前阶段'}」与安全护栏内由集团贾维斯直接决策`,
+                    }, { at: timestamp, workRef: receipt.workRef });
+                  }
+                  pushTimeline(matter, `集团贾维斯托管代决并回复推进（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
+                } else if (receipt.operation === 'new') {
+                  matter.activeQuestionId = null;
+                  if (directive?.status !== 'attention') {
+                    matter.status = 'active';
+                    matter.actionType = null;
+                    matter.needAction = '';
+                    matter.options = [];
+                  }
+                  const hasL2Dec = Array.isArray(directive?.decisions) && directive.decisions.some(d => d?.actorRole === 'root' || d?.tier === 'L2');
+                  if (!hasL2Dec) {
+                    pushDecision(matter, {
+                      tier: 'L2',
+                      actorRole: 'root',
+                      actorName: '集团贾维斯',
+                      title: `托管自动续推工单（${receipt.workRef}）`,
+                      situation: `前序工单尚未达成目标阶段「${matter.targetMilestone || '当前阶段'}」即停止或中断`,
+                      chosen: receipt.summary || `创建续接工单 ${receipt.workRef} 继承已有成果继续推进`,
+                      rationale: `事项处于「托管少打扰」模式，自动续推次数 ${matter.autoContinueCount}/${LIMITS.maxAutoContinuePerMatter}`,
+                    }, { at: timestamp, workRef: receipt.workRef });
+                  }
+                  matter.shortSub = `集团贾维斯已自动续推（${receipt.workRef}）`.slice(0, LIMITS.maxShortSubChars);
+                  pushTimeline(matter, `集团贾维斯托管自动续推新工单（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
+                }
+              }
+            }
+            const answeredQuestionIds = new Set(normalizedReceipts.filter(r => r.operation === 'answer' && r.questionId).map(r => r.questionId));
+            const activeQRef = normalizedEventRefs.find(r => r.workRef === matter.activeWorkRef && r.questionId && !r.inactive && !answeredQuestionIds.has(r.questionId));
+            // A result cannot consume a human question or the continuation just sent for this work.
+            if (guardedSubmission && (activeQRef || matter.activeQuestionId || normalizedReceipts.length)) {
+              delete matter.productionCheck;
+              matter.acceptanceChecks = [];
+              matter.options = [];
+              const pendingQuestion = activeQRef?.questionId || matter.activeQuestionId;
+              if (pendingQuestion) {
+                const question = deliveryEvents.find(event => event?.kind === 'question' &&
+                  event.workRef === matter.activeWorkRef && event.attentionId === pendingQuestion);
+                matter.status = 'attention';
+                matter.actionType = 'clarify';
+                matter.needAction = firstMeaningfulLine(question?.text || prior.needAction || '') || '当前工单仍有问题待答复。';
+                matter.shortSub = '待答复后继续';
+              } else {
+                matter.status = 'active';
+                matter.actionType = null;
+                matter.needAction = '';
+                matter.shortSub = '已续办，等待最新结果';
+              }
+            }
             if (activeQRef) {
               matter.activeQuestionId = activeQRef.questionId;
               if (!hasDirectiveWork) {
@@ -1161,7 +2809,7 @@ export function extractAndApplyMatterUpdate(store, {
                 matter.shortSub = `待你确认：${matter.needAction}`.slice(0, LIMITS.maxShortSubChars);
                 pushTimeline(matter, `收到待答问题（${activeQRef.workRef}）：${matter.needAction}`, { at: timestamp, wait: true, workRef: activeQRef.workRef });
               }
-            } else if (!hasDirectiveWork && cleanedText) {
+            } else if (!hasDirectiveWork && !normalizedReceipts.length && cleanedText) {
               const line = firstMeaningfulLine(cleanedText, 160);
               if (line) {
                 if (matter.status === 'active') matter.shortSub = line.slice(0, LIMITS.maxShortSubChars);
@@ -1171,6 +2819,29 @@ export function extractAndApplyMatterUpdate(store, {
           }
 
           matter.updatedAt = timestamp;
+          if (kind === 'user' && contextMatterTags.length > 1) {
+            for (const tag of contextMatterTags) {
+              if (tag.matterId === matter.id) continue;
+              const peer = state.matters.find(m => m.id === tag.matterId);
+              if (!peer || (peer.conversationId && peer.conversationId !== conversationId)) continue;
+              if (authenticRefs.length) {
+                peer.workRefs = normalizeWorkRefs([...authenticRefs, ...peer.workRefs]);
+                peer.activeWorkRef = authenticRefs[0];
+              }
+              if (conversationId && !peer.conversationId) peer.conversationId = conversationId;
+              trackVerification(peer, [], normalizedReceipts);
+              recheckSubmission(peer, state.projects);
+              if (normalizedReceipts.some(r => r.operation === 'new') && authenticRefs.length) {
+                pushTimeline(peer, `已随批量下发交办后台团队推进（${authenticRefs.join('、')}）`, { at: timestamp, workRef: authenticRefs[0] });
+              }
+              peer.updatedAt = timestamp;
+            }
+          }
+          if (prior.verificationWorkRefs?.length && scopeHash(prior, state.projects.find(p => p.id === prior.projectId)) !==
+              scopeHash(matter, state.projects.find(p => p.id === matter.projectId))) {
+            matter.requirementsEpoch = (prior.requirementsEpoch ?? 0) + 1;
+          }
+          recheckSubmission(matter, state.projects);
           store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
           appliedMatter = matter;
         });
@@ -1180,7 +2851,8 @@ export function extractAndApplyMatterUpdate(store, {
         throw error;
       }
     }
-  } catch {
+  } catch (error) {
+    console.error('[projects-matters] extractAndApplyMatterUpdate failed:', error?.message || error);
     return {
       assistantText: cleanedText || stripMatterDirectiveBlock(rawAssistant, { streaming: false }),
       matterId: null,
@@ -1205,5 +2877,648 @@ export function extractAndApplyMatterUpdate(store, {
         actionType: appliedMatter.actionType,
       }
       : null,
+  };
+}
+
+/**
+ * Immediately binds a committed background L2 autonomous receipt to its owning matter and increments
+ * `autoContinueCount` idempotently by `commandId` (closing the crash/preempt window between `submit` and `project`).
+ */
+export function recordBackgroundAutonomyReceipt(store, { matterId, batchId, receipt, proof } = {}) {
+  if (!store || typeof matterId !== 'string' || !receipt || typeof receipt.workRef !== 'string' || !WORK_REF_PATTERN.test(receipt.workRef)) {
+    return null;
+  }
+  const countKey = typeof receipt.commandId === 'string' && receipt.commandId
+    ? receipt.commandId
+    : (typeof batchId === 'string' && batchId ? `batch:${batchId}` : '');
+  let updated = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      store.atomic(() => {
+        const { revision, state } = readNormalized(store);
+        const matter = state.matters.find(item => item.id === matterId);
+        if (!matter) return;
+        const counted = Array.isArray(matter.countedAutonomyIds) ? [...matter.countedAutonomyIds] : [];
+        if (countKey && counted.includes(countKey)) return;
+        const sameGrant = !proof || proof.grantId === matter.autonomyGrant?.id;
+        matter.workRefs = normalizeWorkRefs([receipt.workRef, ...matter.workRefs]);
+        if (sameGrant && !['done', 'cancelled', 'paused'].includes(matter.status)
+          && !['accept', 'decide'].includes(matter.actionType)
+          && (!proof || proof.workRef === matter.activeWorkRef)) {
+          matter.activeWorkRef = receipt.workRef;
+          if (!matter.activeQuestionId || matter.activeQuestionId === receipt.questionId) matter.activeQuestionId = null;
+        }
+        trackVerification(matter, [], [receipt]);
+        if (countKey) {
+          if (sameGrant) matter.autoContinueCount = (matter.autoContinueCount || 0) + 1;
+          if (proof && receipt.commandId) {
+            pushDecision(matter, {
+              tier: 'L2', actorRole: 'root', actorName: '集团贾维斯',
+              title: receipt.operation === 'new' ? `托管自动续推工单（${receipt.workRef}）`
+                : receipt.operation === 'answer' ? `托管代答后台待决问题（${receipt.workRef}）` : `托管补充后台推进要求（${receipt.workRef}）`,
+              chosen: receipt.summary, evidence: receipt.commandId,
+              rationale: `已按本轮托管授权登记第 ${proof.ordinal} 次操作，执行结果以工单回报为准`,
+            }, { at: receipt.receivedAt, workRef: receipt.workRef });
+          }
+          counted.push(countKey);
+          matter.countedAutonomyIds = counted.slice(-16);
+        }
+        matter.updatedAt = nowIso();
+        store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+        updated = matter;
+      });
+      return updated;
+    } catch (error) {
+      if (error instanceof UserError && error.status === 409 && attempt < 2) continue;
+      throw error;
+    }
+  }
+  return updated;
+}
+
+// The producer and decision id come from the committed report, independent of
+// how the parent subsequently rewrites or truncates the visible summary.
+export function recordWorkerDecisions(store, workRef, conversationId, entries) {
+  store.atomic(() => {
+    const { revision, state } = readNormalized(store);
+    let changed = false;
+    for (const matter of state.matters) {
+      if (!matter.workRefs.includes(workRef) || matter.conversationId !== conversationId) continue;
+      const history = new Map(matter.decisions.map(row => [row.id, row]));
+      for (const entry of [...entries].reverse()) {
+        if (!/^dec-[a-f0-9]{32}$/.test(entry?.id) || !entry.instanceId || !entry.ticketId || !entry.assignmentId
+          || history.has(entry.id) || !Number.isFinite(Date.parse(entry.at))) continue;
+        const producer = { instanceId: entry.instanceId, ticketId: entry.ticketId, assignmentId: entry.assignmentId };
+        const row = normalizeDecisionEntry({ ...entry, workRef, producer, tier: 'L1', actorRole: 'department' });
+        if (!row) continue;
+        for (const prev of history.values()) {
+          if (!prev.producer && prev.tier === 'L1' && prev.workRef === workRef
+            && prev.title === row.title && prev.chosen === row.chosen) history.delete(prev.id);
+        }
+        history.set(row.id, row);
+      }
+      const latest = [...history.values()].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).slice(0, LIMITS.maxDecisionsPerMatter);
+      if (latest.length !== matter.decisions.length || latest.some((row, i) => row.id !== matter.decisions[i]?.id)) {
+        matter.decisions = latest;
+        changed = true;
+      }
+    }
+    if (changed) store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+  });
+}
+
+export const projectReadToolName = 'jarvis_projects_read';
+export const projectWriteToolName = 'jarvis_projects_write';
+export const projectToolNames = new Set([projectReadToolName, projectWriteToolName]);
+
+const READ_VIEWS = ['summary', 'projects', 'matters', 'project_detail', 'matter_detail', 'trash'];
+const READ_ALLOWED_KEYS = ['view', 'projectId', 'matterId', 'statuses', 'query', 'includeDone', 'limit'];
+
+const PROJECT_WRITE_OPS = [
+  'create_project', 'update_project', 'add_project_log', 'delete_project',
+  'create_matter', 'update_matter', 'assign_matter', 'add_matter_log',
+  'mark_done', 'restore_plan', 'pause_matter', 'resume_matter',
+  'close_early', 'cancel_matter', 'reopen_matter', 'delete_matter',
+  'restore_trash', 'purge_trash',
+];
+const WRITE_OP_SET = new Set(PROJECT_WRITE_OPS);
+const WRITE_OP_ALLOWED_KEYS = [
+  'op', 'id', 'projectId', 'matterId', 'trashId', 'targetProjectId',
+  'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds',
+  'title', 'status', 'group', 'targetGroup', 'targetStatus', 'scope', 'nextAction', 'note',
+  'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned', 'logText', 'reason',
+];
+
+const writeOpSchemaProperties = {
+  op: { type: 'string', enum: PROJECT_WRITE_OPS, description: '要执行的项目管理写操作。' },
+  id: { type: 'string', description: '可选目标或自定义 ID（项目或事项 ID）。' },
+  projectId: { type: 'string', description: '项目操作时表示目标项目 ID；事项 create/update/assign 时表示所属项目 ID（传空字符串 "" 或 "__unassigned__" 表示未归类）。' },
+  matterId: { type: 'string', description: '事项操作时指定目标事项 ID。' },
+  trashId: { type: 'string', description: 'restore_trash / purge_trash 必填，回收站条目 ID。' },
+  targetProjectId: { type: 'string', description: 'assign_matter 目标项目 ID（传空字符串 "" 或 "__unassigned__" 表示移入待归类）。' },
+  name: { type: 'string', description: '项目名称（最多 32 字）。' },
+  mode: { type: 'string', enum: [...PROJECT_MODES], description: '项目推进方式：sj（SuperJarvis 组织）或 external（外部人工推进）。' },
+  defaultOrgId: { type: 'string', description: 'sj 项目默认归口部门 ID（仅直属组织；传空字符串 "" 清除；external 自动清空）。' },
+  goal: { type: 'string', description: '项目一句话目标（最多 500 字）。' },
+  guardrails: { type: 'string', description: '项目默认约束与护栏（最多 1000 字）。' },
+  groups: { type: 'array', items: { type: 'string' }, description: '项目内分类模块名称列表。' },
+  upstreamDeps: { type: 'array', items: { type: 'string' }, description: '项目前置依赖事项 ID 列表。' },
+  defaultTagIds: { type: 'array', items: { type: 'string' }, description: '项目默认附带上下文标签 ID 列表。' },
+  title: { type: 'string', description: '事项标题（最多 80 字）。' },
+  status: { type: 'string', enum: [...MATTER_STATUSES], description: '事项状态（新建仅支持 active/blocked/plan/idea）。' },
+  group: { type: 'string', description: '所属项目内分类模块名。' },
+  targetGroup: { type: 'string', description: 'assign_matter 目标分类模块名。' },
+  targetStatus: { type: 'string', enum: ['plan', 'active', 'idea', 'blocked'], description: 'assign_matter 可选目标状态。' },
+  scope: { type: 'string', description: '事项目标与边界说明。' },
+  nextAction: { type: 'string', description: '事项下一步要求/动作（最多 1000 字）。' },
+  note: { type: 'string', description: '事项重点标注（最多 64 字）。' },
+  depIds: { type: 'array', items: { type: 'string' }, description: '事项前置依赖事项 ID 列表（不可成环）。' },
+  involvement: { type: 'string', enum: [...INVOLVEMENT_MODES], description: '介入程度：deep（重点参与）或 auto（托管少打扰）。' },
+  targetMilestone: { type: 'string', enum: [...MILESTONES], description: '目标完成阶段。' },
+  acceptanceCriteria: { type: 'string', description: '事项验收标准。' },
+  pinned: { type: 'boolean', description: '是否置顶。' },
+  logText: { type: 'string', description: 'add_project_log 或 add_matter_log 的进展记录文本。' },
+  reason: { type: 'string', description: 'delete_project / delete_matter / pause_matter 的可选原因说明。' },
+};
+
+export const projectToolDefinitions = Object.freeze([
+  {
+    name: projectReadToolName,
+    description: '只读查询「项目管理」视图的项目、计划/备忘/卡点/待归类事项、前置依赖、进展日志与可还原回收站列表。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        view: { type: 'string', enum: READ_VIEWS, description: '查询视图，默认 summary。' },
+        projectId: { type: 'string', description: 'project_detail 必填；matters 视图可选筛选，传 "__unassigned__" 查待归类。' },
+        matterId: { type: 'string', description: 'matter_detail 必填，目标事项 ID。' },
+        statuses: { type: 'array', items: { type: 'string', enum: [...MATTER_STATUSES] }, description: 'matters 视图按状态筛选。' },
+        query: { type: 'string', description: '按名称/标题/目标/备注关键词模糊过滤。' },
+        includeDone: { type: 'boolean', description: '是否包含 done/cancelled 事项，默认 true。' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '最多返回条数，默认 50，最大 200。' },
+      },
+    },
+  },
+  {
+    name: projectWriteToolName,
+    description: '维护「项目管理」视图的项目、事项、随手记、进展日志、依赖关系、删除（自动移入回收站可随时还原）与还原操作；支持单条 op 或 operations 批量顺序提交。本工具仅管理项目台账，不派发后台部门工单。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ...writeOpSchemaProperties,
+        operations: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          description: '连续执行多条操作时使用（1–20 条），不可与顶层 op 同时传入。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['op'],
+            properties: writeOpSchemaProperties,
+          },
+        },
+      },
+    },
+  },
+]);
+
+function summarizeProjectBrief(project, matters) {
+  const own = matters.filter(m => m.projectId === project.id);
+  const byStatus = {};
+  for (const s of MATTER_STATUSES) byStatus[s] = 0;
+  for (const m of own) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
+  return {
+    id: project.id,
+    name: project.name,
+    mode: project.mode,
+    defaultOrgId: project.defaultOrgId,
+    groups: project.groups,
+    upstreamDeps: project.upstreamDeps,
+    openCount: own.filter(m => !['done', 'cancelled'].includes(m.status)).length,
+    counts: byStatus,
+    recentLogs: (project.logs || []).slice(0, 3),
+  };
+}
+
+function summarizeMatterBrief(matter) {
+  return {
+    id: matter.id,
+    projectId: matter.projectId,
+    group: matter.group,
+    title: matter.title,
+    status: matter.status,
+    ...(matter.actionType ? { actionType: matter.actionType } : {}),
+    involvement: matter.involvement,
+    targetMilestone: matter.targetMilestone,
+    shortSub: matter.shortSub,
+    nextAction: matter.nextAction,
+    note: matter.note,
+    depIds: matter.depIds,
+    workRefs: matter.workRefs,
+    ticketCount: matter.ticketCount ?? matter.workRefs.length,
+    fileCount: matter.fileCount ?? 0,
+    decisionCount: matter.decisionCount ?? (Array.isArray(matter.decisions) ? matter.decisions.length : 0),
+    ...((Array.isArray(matter.decisions) && matter.decisions.length) ? { recentDecisions: matter.decisions.slice(0, 3) } : {}),
+    updatedAt: matter.updatedAt,
+    ...(matter.doneAt ? { doneAt: matter.doneAt } : {}),
+  };
+}
+
+function summarizeTrashBrief(entry) {
+  return {
+    trashId: entry.id,
+    kind: entry.kind,
+    id: entry.kind === 'project' ? entry.project.id : entry.matter.id,
+    name: entry.kind === 'project' ? entry.project.name : undefined,
+    title: entry.kind === 'matter' ? entry.matter.title : undefined,
+    deletedAt: entry.deletedAt,
+    deletedBy: entry.deletedBy,
+    reason: entry.reason,
+    ...(entry.kind === 'project'
+      ? { detachedMattersCount: entry.detachedMatters.length, mode: entry.project.mode }
+      : { projectId: entry.matter.projectId, status: entry.matter.status }),
+  };
+}
+
+function matchesMatterQuery(matter, qLower) {
+  if (!qLower) return true;
+  const hay = `${matter.title} ${matter.scope || ''} ${matter.nextAction || ''} ${matter.note || ''} ${matter.group || ''} ${matter.shortSub || ''}`.toLowerCase();
+  return hay.includes(qLower);
+}
+
+async function executeReadProjectTool(store, rawArgs, options) {
+  const args = rawArgs === undefined ? {} : rawArgs;
+  rejectUnknownKeys(args, READ_ALLOWED_KEYS, '项目查询参数不正确');
+  const view = args.view === undefined ? 'summary' : args.view;
+  if (!READ_VIEWS.includes(view)) throw new UserError('不支持的项目查询视图', 400);
+
+  let limit = 50;
+  if (args.limit !== undefined) {
+    if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200) {
+      throw new UserError('limit 须为 1–200 之间的整数', 400);
+    }
+    limit = args.limit;
+  }
+  const includeDone = args.includeDone === undefined ? true : Boolean(args.includeDone);
+  const qLower = typeof args.query === 'string' && args.query.trim() ? args.query.trim().toLowerCase() : '';
+  const statusFilter = Array.isArray(args.statuses) && args.statuses.length ? new Set(args.statuses) : null;
+  if (statusFilter && [...statusFilter].some(s => !MATTER_STATUSES.includes(s))) {
+    throw new UserError('事项状态筛选值不在可选范围内', 400);
+  }
+
+  const data = await readProjectsMattersView(store, options);
+  const byStatus = {};
+  for (const s of MATTER_STATUSES) byStatus[s] = 0;
+  for (const m of data.matters) byStatus[m.status] = (byStatus[m.status] || 0) + 1;
+  const counts = {
+    projects: data.projects.length,
+    matters: data.matters.length,
+    unassigned: data.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length,
+    trash: data.trash.length,
+    byStatus,
+  };
+
+  if (view === 'project_detail') {
+    if (typeof args.projectId !== 'string' || !PROJECT_ID_PATTERN.test(args.projectId)) {
+      throw new UserError('请提供有效 projectId 查询项目详情', 400);
+    }
+    const project = data.projects.find(p => p.id === args.projectId);
+    if (!project) throw new UserError('未找到目标项目', 404);
+    const filtered = data.matters.filter(m => m.projectId === project.id
+      && (includeDone || !['done', 'cancelled'].includes(m.status))
+      && (!statusFilter || statusFilter.has(m.status))
+      && matchesMatterQuery(m, qLower));
+    return {
+      revision: data.revision,
+      view,
+      project,
+      mattersTotal: filtered.length,
+      matters: filtered.slice(0, limit).map(summarizeMatterBrief),
+      organizations: data.organizations,
+      organizationsAvailable: data.organizationsAvailable,
+    };
+  }
+
+  if (view === 'matter_detail') {
+    if (typeof args.matterId !== 'string' || !MATTER_ID_PATTERN.test(args.matterId)) {
+      throw new UserError('请提供有效 matterId 查询事项详情', 400);
+    }
+    const matter = data.matters.find(m => m.id === args.matterId);
+    if (!matter) throw new UserError('未找到目标事项', 404);
+    const project = matter.projectId ? data.projects.find(p => p.id === matter.projectId) || null : null;
+    return {
+      revision: data.revision,
+      view,
+      matter,
+      project: project ? { id: project.id, name: project.name, mode: project.mode, defaultOrgId: project.defaultOrgId } : null,
+    };
+  }
+
+  if (view === 'trash') {
+    const filteredTrash = data.trash.filter(entry => {
+      if (!qLower) return true;
+      const label = entry.kind === 'project' ? entry.project.name : entry.matter.title;
+      return `${label} ${entry.reason || ''}`.toLowerCase().includes(qLower);
+    });
+    return {
+      revision: data.revision,
+      view,
+      trashCount: data.trash.length,
+      trash: filteredTrash.slice(0, limit).map(summarizeTrashBrief),
+    };
+  }
+
+  if (view === 'projects') {
+    const filteredProjects = data.projects.filter(p => !qLower || `${p.name} ${p.goal || ''} ${p.guardrails || ''}`.toLowerCase().includes(qLower));
+    return {
+      revision: data.revision,
+      view,
+      counts,
+      projects: filteredProjects.slice(0, limit).map(p => summarizeProjectBrief(p, data.matters)),
+      organizations: data.organizations,
+      organizationsAvailable: data.organizationsAvailable,
+    };
+  }
+
+  if (view === 'matters') {
+    const filteredMatters = data.matters.filter(m => {
+      if (args.projectId === '__unassigned__') {
+        if (m.projectId !== null) return false;
+      } else if (typeof args.projectId === 'string' && args.projectId) {
+        if (m.projectId !== args.projectId) return false;
+      }
+      if (!includeDone && ['done', 'cancelled'].includes(m.status)) return false;
+      if (statusFilter && !statusFilter.has(m.status)) return false;
+      return matchesMatterQuery(m, qLower);
+    });
+    return {
+      revision: data.revision,
+      view,
+      counts,
+      totalMatched: filteredMatters.length,
+      matters: filteredMatters.slice(0, limit).map(summarizeMatterBrief),
+    };
+  }
+
+  // view === 'summary'
+  const openMatters = data.matters.filter(m => includeDone
+    ? (!statusFilter || statusFilter.has(m.status))
+    : (!['done', 'cancelled'].includes(m.status) && (!statusFilter || statusFilter.has(m.status))));
+  return {
+    revision: data.revision,
+    view,
+    counts,
+    projects: data.projects.map(p => summarizeProjectBrief(p, data.matters)),
+    openMattersTotal: openMatters.length,
+    openMatters: openMatters.slice(0, limit).map(summarizeMatterBrief),
+    trash: data.trash.slice(0, 10).map(summarizeTrashBrief),
+    organizations: data.organizations,
+    organizationsAvailable: data.organizationsAvailable,
+  };
+}
+
+function pickFields(source, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return out;
+}
+
+const MATTER_SIMPLE_STATUS_OPS = {
+  mark_done: 'mark_done',
+  restore_plan: 'restore_plan',
+  pause_matter: 'pause',
+  resume_matter: 'resume',
+  close_early: 'close_early',
+  cancel_matter: 'cancel',
+  reopen_matter: 'reopen',
+};
+
+function normalizeOptionalRefArg(value) {
+  return value === '__unassigned__' || value === '' ? null : value;
+}
+
+// Match the current user's complete command, never a quoted phrase, question or a model-supplied name alone.
+function userConfirmedEnd(store, turn, id, terminal, direct = false) {
+  const { state } = readNormalized(store);
+  const matter = state.matters.find(item => item.id === id);
+  if (!matter || (matter.conversationId && matter.conversationId !== turn.conversationId)) return false;
+  const tags = (turn.contextTagIds ?? []).filter(tag => tag.startsWith('matter:'));
+  if (tags.some(tag => tag !== 'matter:' + id) || (turn.selectedWorkRef && matter.activeWorkRef !== turn.selectedWorkRef)) return false;
+  let command = (turn.user || '').trim().replace(/^(?:请|麻烦)?(?:帮我)?(?:把|将)?/u, '').replace(/[！!。]+$/u, '').trim();
+  const anchored = tags.length === 1 || turn.selectedWorkRef && state.matters.filter(m => m.activeWorkRef === turn.selectedWorkRef).length === 1;
+  const names = [id];
+  if (state.matters.filter(m => m.title === matter.title).length === 1) names.push(matter.title);
+  const name = names.flatMap(value => ['「' + value + '」', '“' + value + '”', value]).find(value => command.includes(value));
+  if (name) command = command.replace(name, '').trim();
+  else if (!anchored) {
+    // A legacy personal plan may have no turn binding. Resolve it from stored state,
+    // never let the assistant choose among several plans or close a batch.
+    const plans = state.matters.filter(item => item.status === 'plan' && !item.workRefs.length && !item.conversationId);
+    return direct && terminal === 'done' && plans.length === 1 && plans[0].id === id &&
+      /^(?:关闭|完成)(?:这|该)(?:个事项|项)$/u.test(command);
+  }
+  return terminal === 'done'
+    ? /^(?:(?:这个|该|当前)?事项)?(?:确认完成|标记为?已?完成|提前结束|关闭该项|完成|验收通过)(?:该事项|这个事项|事项)?$/u.test(command)
+    : /^(?:(?:这个|该|当前)?事项)?(?:确认)?取消(?:该事项|这个事项|事项)?$/u.test(command);
+}
+
+async function runSingleProjectWriteOp(store, opObj, options) {
+  rejectUnknownKeys(opObj, WRITE_OP_ALLOWED_KEYS, '项目管理写入操作格式不正确');
+  const op = opObj.op;
+  if (typeof op !== 'string' || !WRITE_OP_SET.has(op)) throw new UserError('不支持的项目管理操作类型', 400);
+
+  const revision = store.setting(PROJECTS_MATTERS_SETTING_ID).revision;
+  const toolOptions = { ...options, deletedBy: 'jarvis' };
+  if (options.userTurn) {
+    const target = op === 'assign_matter' ? (opObj.targetStatus ?? opObj.status) : opObj.status;
+    const terminal = op === 'mark_done' || op === 'close_early' ? 'done' : op === 'cancel_matter' ? 'cancelled'
+      : ['assign_matter', 'create_matter', 'update_matter'].includes(op) && ['done', 'cancelled'].includes(target) ? target : null;
+    if (terminal && !userConfirmedEnd(store, options.userTurn, opObj.id ?? opObj.matterId, terminal)) {
+      throw new UserError('结束事项需要用户明确指定并确认完成或取消。', 403);
+    }
+  }
+  if (opObj.involvement === 'auto' && (detectExplicitInvolvementIntent(options.userTurn?.user ?? '') !== 'auto'
+    || (op !== 'create_matter' && !options.userTurn?.contextTagIds?.includes('matter:' + (opObj.id ?? opObj.matterId))))) {
+    throw new UserError('托管需要用户在当前对话明确授权并指定事项。', 403);
+  }
+
+  if (op === 'create_project') {
+    const id = opObj.id !== undefined ? opObj.id : (opObj.projectId !== undefined ? opObj.projectId : makeId('proj'));
+    const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
+    if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
+    const view = await mutateProject(store, { revision, action: 'create', id, ...fields }, toolOptions);
+    const created = view.projects.find(p => p.id === id);
+    return { view, receipt: { op, id, name: created?.name, mode: created?.mode } };
+  }
+
+  if (op === 'update_project') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const fields = pickFields(opObj, ['name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds']);
+    if (fields.defaultOrgId !== undefined) fields.defaultOrgId = normalizeOptionalRefArg(fields.defaultOrgId);
+    const view = await mutateProject(store, { revision, action: 'update', id, ...fields }, toolOptions);
+    const updated = view.projects.find(p => p.id === id);
+    return { view, receipt: { op, id, name: updated?.name, mode: updated?.mode } };
+  }
+
+  if (op === 'add_project_log') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const view = await mutateProject(store, { revision, action: 'add_log', id, ...pickFields(opObj, ['logText']) }, toolOptions);
+    return { view, receipt: { op, id } };
+  }
+
+  if (op === 'delete_project') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.projectId;
+    const view = await mutateProject(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
+    const createdTrash = view.trash[0];
+    return {
+      view,
+      receipt: {
+        op,
+        kind: 'project',
+        id,
+        name: createdTrash?.project?.name,
+        deleted: true,
+        trashId: createdTrash?.id,
+        restorable: true,
+        detachedMattersCount: createdTrash?.detachedMatters?.length ?? 0,
+      },
+    };
+  }
+
+  if (op === 'create_matter') {
+    const id = opObj.id !== undefined ? opObj.id : (opObj.matterId !== undefined ? opObj.matterId : makeId('m'));
+    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
+    const view = await mutateMatter(store, { revision, action: 'create', id, ...fields }, toolOptions);
+    const created = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, projectId: created?.projectId ?? null, title: created?.title, status: created?.status } };
+  }
+
+  if (op === 'update_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const prevInvolvement = typeof id === 'string'
+      ? readNormalized(store).state.matters.find(m => m.id === id)?.involvement
+      : undefined;
+    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
+    const view = await mutateMatter(store, { revision, action: 'update', id, ...fields }, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    if (fields.involvement === 'auto' && prevInvolvement !== 'auto' && updated && !['done', 'cancelled'].includes(updated.status)) {
+      await options.onInvolvementChange?.(updated, view.revision);
+    }
+    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, title: updated?.title, status: updated?.status } };
+  }
+
+  if (op === 'assign_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const rawTarget = opObj.targetProjectId !== undefined ? opObj.targetProjectId : opObj.projectId;
+    const targetProjectId = rawTarget !== undefined ? normalizeOptionalRefArg(rawTarget) : undefined;
+    const payload = { revision, action: 'assign', id, ...(targetProjectId !== undefined ? { targetProjectId } : {}) };
+    if (opObj.targetGroup !== undefined) payload.targetGroup = opObj.targetGroup;
+    else if (opObj.group !== undefined) payload.targetGroup = opObj.group;
+    if (opObj.targetStatus !== undefined) payload.targetStatus = opObj.targetStatus;
+    else if (opObj.status !== undefined) payload.targetStatus = opObj.status;
+    const view = await mutateMatter(store, payload, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, projectId: updated?.projectId ?? null, status: updated?.status } };
+  }
+
+  if (op === 'add_matter_log') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const view = await mutateMatter(store, { revision, action: 'add_log', id, ...pickFields(opObj, ['logText']) }, toolOptions);
+    return { view, receipt: { op, id } };
+  }
+
+  if (Object.hasOwn(MATTER_SIMPLE_STATUS_OPS, op)) {
+    const mappedAction = MATTER_SIMPLE_STATUS_OPS[op];
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const payload = { revision, action: mappedAction, id };
+    if (mappedAction === 'pause' && opObj.reason !== undefined) payload.reason = opObj.reason;
+    const view = await mutateMatter(store, payload, toolOptions);
+    const updated = view.matters.find(m => m.id === id);
+    return { view, receipt: { op, id, status: updated?.status } };
+  }
+
+  if (op === 'delete_matter') {
+    const id = opObj.id !== undefined ? opObj.id : opObj.matterId;
+    const view = await mutateMatter(store, { revision, action: 'delete', id, ...pickFields(opObj, ['reason']) }, toolOptions);
+    const createdTrash = view.trash[0];
+    return {
+      view,
+      receipt: {
+        op,
+        kind: 'matter',
+        id,
+        title: createdTrash?.matter?.title,
+        deleted: true,
+        trashId: createdTrash?.id,
+        restorable: true,
+      },
+    };
+  }
+
+  if (op === 'restore_trash') {
+    const trashId = opObj.trashId !== undefined ? opObj.trashId : opObj.id;
+    const preEntry = typeof trashId === 'string'
+      ? readNormalized(store).state.trash.find(e => e.id === trashId) || null
+      : null;
+    const view = await mutateTrash(store, { revision, action: 'restore', trashId }, toolOptions);
+    const restoredItem = preEntry?.kind === 'project'
+      ? view.projects.at(-1)
+      : preEntry?.kind === 'matter'
+        ? view.matters[0]
+        : null;
+    return {
+      view,
+      receipt: {
+        op,
+        trashId,
+        restored: true,
+        kind: preEntry?.kind || null,
+        id: restoredItem?.id || null,
+        ...(preEntry?.kind === 'project' ? { name: restoredItem?.name } : { title: restoredItem?.title }),
+      },
+    };
+  }
+
+  // op === 'purge_trash'
+  const trashId = opObj.trashId !== undefined ? opObj.trashId : opObj.id;
+  const view = await mutateTrash(store, { revision, action: 'purge', trashId }, toolOptions);
+  return { view, receipt: { op, trashId, purged: true } };
+}
+
+/** Execute native root Jarvis project-management read/write tools via real domain mutations. */
+export async function executeProjectTool(store, name, rawArgs, options = {}) {
+  if (name === projectReadToolName) {
+    return executeReadProjectTool(store, rawArgs, options);
+  }
+  if (name !== projectWriteToolName) {
+    throw new UserError('未知的项目管理工具', 400);
+  }
+  if (!isPlainObject(rawArgs)) throw new UserError('项目管理写入参数格式不正确', 400);
+
+  let opList;
+  if (Object.hasOwn(rawArgs, 'operations')) {
+    rejectUnknownKeys(rawArgs, ['operations'], '批量操作时只能在顶层传入 operations');
+    if (!Array.isArray(rawArgs.operations) || !rawArgs.operations.length || rawArgs.operations.length > 20) {
+      throw new UserError('operations 须包含 1–20 项操作', 400);
+    }
+    opList = rawArgs.operations;
+  } else {
+    opList = [rawArgs];
+  }
+
+  const results = [];
+  let lastView = null;
+  for (let i = 0; i < opList.length; i++) {
+    const opObj = opList[i];
+    if (!isPlainObject(opObj)) {
+      const prefix = results.length ? `前 ${results.length} 项已保存；` : '';
+      throw new UserError(`${prefix}第 ${i + 1} 项操作格式不正确`, 400);
+    }
+    try {
+      const { view, receipt } = await runSingleProjectWriteOp(store, opObj, options);
+      lastView = view;
+      results.push(receipt);
+    } catch (error) {
+      const prefix = results.length ? `前 ${results.length} 项已保存（${results.map(r => r.op).join('、')}）；` : '';
+      const message = error instanceof Error ? error.message : String(error);
+      throw new UserError(`${prefix}${opList.length > 1 ? `第 ${i + 1} 项（${opObj.op || 'unknown'}）失败：` : ''}${message}`, error?.status || 400);
+    }
+  }
+
+  return {
+    ok: true,
+    revision: lastView.revision,
+    results,
+    summary: {
+      projectsCount: lastView.projects.length,
+      mattersCount: lastView.matters.length,
+      trashCount: lastView.trash.length,
+    },
   };
 }

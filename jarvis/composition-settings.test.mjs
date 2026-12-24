@@ -1440,3 +1440,97 @@ test('copy dialog step 4 offers one-click batch bind when 2+ child parent-reposi
   await until(()=>bound.length===2&&!ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]'),'all step 4 follow-ups bound sequentially');
   assert.deepEqual(bound,['copy-req','copy-dev']);
 });
+
+test('the external Router model has its own draft, busy guard and scope across navigation and metadata saves',async t=>{
+  const ui=await openOrganization(t,organizationRoute);
+  let mountCount=0,unmounted=0,dirty=false,busy=false,options;
+  const change=(d,b=false)=>{dirty=d;busy=b;options.onDraftStateChange({dirty,busy});};
+  ui.w.superagentSettings.mountSuperagentRouterModel=(target,opts)=>{
+    mountCount++;options=opts;
+    target.innerHTML='<input id="router-standin">';
+    return {isDirty:()=>dirty,isBusy:()=>busy,discard:()=>change(false),unmount:()=>{unmounted++;}};
+  };
+  const current=organizationRoute+'/child/organization?focus=router';
+  await ui.go(current);await until(()=>ui.id('router-standin'),'router editor');
+  assert.equal(options.instanceId,'child');assert.equal(options.csrf,'fixture');
+  ui.input('router-standin','new-router');change(true);ui.submit('unit-form');
+  assert.equal(ui.requests.filter(r=>r.method==='PUT').length,0);
+  await ui.go(organizationRoute+'/child/organization');
+  assert.equal(mountCount,1);assert.equal(ui.id('router-standin').value,'new-router');
+  await ui.go(organizationRoute+'/child/engine/eval');
+  assert.equal(ui.id('settings-unsaved').hidden,false);ui.id('settings-stay').click();
+  assert.equal(unmounted,0);assert.equal(ui.id('router-standin').value,'new-router');
+  change(true,true);
+  await ui.go(organizationRoute+'/root/organization');
+  assert.equal(ui.w.location.hash,organizationRoute+'/child/organization');
+  assert.equal(unmounted,0);change(false);
+  assert.equal(ui.w.compositionUI.isDirty(),false,'editing Router inputs never dirties metadata');
+  ui.input('field-name','元数据草稿');change(true);
+  ui.submit('unit-form');assert.equal(ui.requests.filter(r=>r.method==='PUT').length,0);
+  change(false);ui.submit('unit-form');await until(()=>unmounted===1,'saved metadata');
+  assert.deepEqual(ui.requests.filter(r=>r.method==='PUT').map(r=>r.body.update),[{id:'child',changes:{name:'元数据草稿'}}]);
+});
+
+async function openRouterProjection(t) {
+  const ui=await openOrganization(t,organizationRoute);
+  let settings;
+  ui.w.superagentSettings.mountSuperagentRouterModel=(_target,options)=>{
+    settings=options;
+    return {isDirty:()=>false,isBusy:()=>false,discard(){},unmount(){}};
+  };
+  await ui.go(organizationRoute+'/child/organization');
+  await until(()=>settings?.instanceId==='child','child Router');
+  const child=ui.backend.system.nodes[1];
+  ui.backend.hook=({path,method,body})=>{
+    if(path==='/api/system/child' && method==='GET')return Response.json({
+      available:true,instanceId:'child',node:child,revision:ui.backend.system.revision,
+    });
+    if(path==='/api/system' && method==='PUT' && body.revision!==ui.backend.system.revision)
+      return Response.json({error:'系统配置版本已更新'},{status:409});
+  };
+  return {ui,child,async refresh(){
+    child.execution={evalModel:{provider:'provider',model:'new-router'}};
+    ui.backend.system.revision=4;
+    settings.onSettingsChanged();
+    await until(()=>ui.w.jarvisCompositionHelpers.node('child').execution?.evalModel?.model==='new-router','Router projection');
+  }};
+}
+
+for (const edited of [false,true]) test('a Router refresh preserves the metadata version when another tab renamed the organization '+(edited?'after typing':'before typing'),async t=>{
+  const {ui,child,refresh}=await openRouterProjection(t);
+  if(edited)ui.input('field-name','本窗口的草稿');
+  child.name='另一个窗口更新的组织名称';
+  await refresh();
+  assert.equal(ui.id('field-name').value,edited?'本窗口的草稿':'研发');
+  if(!edited)ui.input('field-name','本窗口的草稿');
+  ui.submit('unit-form');
+  await until(()=>ui.id('system-conflict-review')?.hidden===false,'explicit conflict review');
+  assert.match(ui.id('system-conflict-review').textContent,/另一个窗口更新的组织名称/);
+  assert.equal(ui.id('field-name').value,'本窗口的草稿');
+  assert.equal(ui.backend.system.nodes[1].name,'另一个窗口更新的组织名称');
+  assert.deepEqual(ui.requests.filter(r=>r.method==='PUT').map(r=>r.body),[
+    {revision:3,update:{id:'child',changes:{name:'本窗口的草稿'}}},
+  ]);
+});
+
+test('a Router refresh can accept an unrelated revision only after comparing the unchanged metadata',async t=>{
+  const {ui,refresh}=await openRouterProjection(t);
+  ui.backend.system.nodes[0].name='另一个窗口更新的集团名称';
+  await refresh();
+  ui.input('field-name','本窗口的新部门名');
+  ui.submit('unit-form');
+  await until(()=>!ui.id('unit-form'),'scoped save after Router refresh');
+  assert.equal(ui.backend.system.nodes[0].name,'另一个窗口更新的集团名称');
+  assert.deepEqual(ui.requests.filter(r=>r.method==='PUT').map(r=>r.body),[
+    {revision:4,update:{id:'child',changes:{name:'本窗口的新部门名'}}},
+  ]);
+});
+
+test('switching organizations after a Router refresh uses the matching topology and revision together',async t=>{
+  const {ui,refresh}=await openRouterProjection(t);
+  ui.backend.system.nodes[0].name='其他页面保存的集团名';
+  await refresh();
+  await ui.go(organizationRoute+'/root/organization');
+  await until(()=>ui.id('field-name')?.value==='其他页面保存的集团名','new root metadata');
+  assert.equal(ui.requests.filter(r=>r.method==='PUT').length,0);
+});

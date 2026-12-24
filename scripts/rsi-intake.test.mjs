@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { commandId } from '../lib/jarvis-gateway.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 
 function fixture(t, passes = false) {
-  const root = mkdtempSync(join(tmpdir(), 'intake-'))
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'intake-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   mkdirSync(join(root, 'scripts'))
   mkdirSync(join(root, 'jarvis/dsh'), { recursive: true })
@@ -312,7 +312,7 @@ async function organization(t, withSource = false, autoRepair = false) {
   }
   let gateway = open()
   const agent = { id:binding.dshSessionId, session:{snapshotEvents:()=>[
-    {type:'turn/start'}, {type:'user/message', data:{source:{kind:'user',rpcId:runtime.active.turn.id}}},
+    {type:'turn/start'}, {type:'user/message', surfaceOp:'append', data:{source:{kind:'user',rpcId:runtime.active.turn.id}}},
   ]} }
   function turn(id, text=request.text) {
     const entry = { ...binding, id, requestId:id, source:'user', user:text, createdAt:new Date().toISOString() }
@@ -607,6 +607,7 @@ test('source dispatch revalidates the current root assignment, recipient and per
   const child = { generation:1, phase:'running', config:{instanceId:'development',allowedParents:['root']},
     peer:{call:async (_, {request}) => sent.push(request)} }
   const manager = { instances:new Map([['root',parent],['development',child]]), capabilityHolds:new Map(),
+    scheduleBusinessIdle:ProcessManager.prototype.scheduleBusinessIdle,
     researchReader:f.manager.read,topologyTransitions:new Set(),capabilityTransitions:new Set() }
   const send = (ticket='current') => ProcessManager.prototype.delegate.call(manager,parent,1,{
     targetInstanceId:'development',delegationId:'delegation',commandId:'submit',operation:'submit',

@@ -22,6 +22,9 @@ export class NativeJournal {
       const old = this.db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
       if (old && old.value !== JSON.stringify(identity)) throw new Error('Native journal belongs to another instance');
       this.db.prepare("INSERT OR IGNORE INTO metadata VALUES ('identity',?)").run(JSON.stringify(identity));
+      // Both predicates read the same manifest as recovery. No parallel state cache or data rewrite.
+      this.db.exec(`CREATE INDEX IF NOT EXISTS deliveries_session_state ON deliveries (
+        json_extract(value, '$.input.sessionId'), json_extract(value, '$.state'))`);
     } catch (error) { this.db.close(); throw error; }
   }
   session(id) { const row = this.db.prepare('SELECT value FROM sessions WHERE id=?').get(id); return row && JSON.parse(row.value); }
@@ -32,7 +35,20 @@ export class NativeJournal {
     this.db.prepare('INSERT INTO sessions VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(value.id, JSON.stringify(value));
   }
   delivery(id) { const row = this.db.prepare('SELECT value FROM deliveries WHERE id=?').get(id); return row && JSON.parse(row.value); }
-  deliveries(sessionId) { return this.db.prepare('SELECT value FROM deliveries ORDER BY rowid').all().map(row => JSON.parse(row.value)).filter(row => !sessionId || row.input.sessionId === sessionId); }
+  deliveries(sessionId) {
+    const rows = sessionId
+      ? this.db.prepare("SELECT value FROM deliveries WHERE json_extract(value, '$.input.sessionId')=? ORDER BY rowid").all(sessionId)
+      : this.db.prepare('SELECT value FROM deliveries ORDER BY rowid').all();
+    return rows.map(row => JSON.parse(row.value));
+  }
+  hasPending(sessionId) {
+    return !!this.db.prepare(`SELECT 1 FROM deliveries WHERE json_extract(value, '$.input.sessionId')=?
+      AND COALESCE(json_extract(value, '$.state'), '') NOT IN ('acknowledged', 'revoked') LIMIT 1`).get(sessionId);
+  }
+  revokedRequests(sessionId) {
+    return this.db.prepare(`SELECT json_extract(value, '$.input.requestId') AS id FROM deliveries
+      WHERE json_extract(value, '$.input.sessionId')=? AND json_extract(value, '$.state')='revoked'`).all(sessionId).map(row => row.id);
+  }
   stage(id, input, authority) {
     const hash = nativeHash(input), old = this.delivery(id);
     if (old) { if (old.hash !== hash) throw new Error('Native delivery identity reused with different content'); return old; }

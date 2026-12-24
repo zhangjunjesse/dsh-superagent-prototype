@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
 import { controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
@@ -30,6 +31,7 @@ function organizationChain(leaf?: (turn: NativeTurn) => Promise<void>, configure
   const open = (id: Id) => {
     const config = configs[id]
     const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
       async run(request) {
         calls.push({ instance: id, role: request.role, text: request.text })
         const call = (name: string, args: unknown) => nodes[id].tool({ ...request, name, args }) as Promise<any>

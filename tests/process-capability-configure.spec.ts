@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -25,7 +26,7 @@ function configuration(patch: Partial<ProcessRuntimeConfig> = {}): ProcessRuntim
 function fixture(config: ProcessRuntimeConfig, run: (turn: NativeTurn) => Promise<void>, ports: Partial<ProcessHost> = {}) {
   const native = controlledNative(run)
   let runtime: ProcessRuntime
-  const host: ProcessHost = { run: async request => {
+  const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
     if (request.sessionKey.startsWith('delegation:')) await runtime.tool({ ...request, name: 'delegation_prepare', args: { summary: 'Preserve the exact parent task' } })
     return { text: 'Prepared the original authorized request', status: 'complete' }
   }, cancel: async () => ({ cancelled: true }), ...ports }

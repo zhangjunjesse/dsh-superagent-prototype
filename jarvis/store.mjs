@@ -30,6 +30,7 @@ export class Store {
     this.db = new DatabaseSync(file);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS autonomy_pending (matter_id TEXT PRIMARY KEY, message_id TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS turns (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session_binding (id INTEGER PRIMARY KEY CHECK (id=1), value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session_switches (id TEXT PRIMARY KEY, phase TEXT NOT NULL, value TEXT NOT NULL);
@@ -49,6 +50,12 @@ export class Store {
     return this.setting(id);
   }
   turns() { return this.db.prepare('SELECT value FROM turns ORDER BY seq').all().map(row => JSON.parse(row.value)); }
+  turnSnapshot() {
+    // Read the cursor and the payload from one SQLite snapshot. A separately
+    // queried maximum could skip a turn committed between the two reads.
+    const rows = this.db.prepare('SELECT seq, value FROM turns ORDER BY seq').all();
+    return { turns: rows.map(row => JSON.parse(row.value)), notificationCursor: Number(rows.at(-1)?.seq ?? 0) };
+  }
   turn(id) { const row = this.db.prepare('SELECT value FROM turns WHERE id = ?').get(id); return row ? JSON.parse(row.value) : null; }
   addTurn(turn) { this.db.prepare('INSERT INTO turns (id, value) VALUES (?, ?)').run(turn.id, JSON.stringify(turn)); }
   updateTurn(turn) { this.db.prepare('UPDATE turns SET value = ? WHERE id = ?').run(JSON.stringify(turn), turn.id); }

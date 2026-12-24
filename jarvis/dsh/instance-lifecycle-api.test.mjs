@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { prepareResearch } from './rsi-intake.mjs';
 import { tmpdir } from 'node:os';
@@ -16,7 +16,8 @@ import { GatewayLedger } from '../../lib/jarvis-gateway.js';
 // Real HTTP, daily Store and process lifecycle; model/controller responses are controlled.
 // Actual installed DSH request/tool boundaries have separate native fixture coverage.
 async function fixture(t, { readOrganizationDirectory, onUserMessage } = {}) {
-  const directory = mkdtempSync(join(tmpdir(), 'jarvis-lifecycle-api-'));
+  const temporaryRoot = realpathSync(tmpdir());
+  const directory = mkdtempSync(join(temporaryRoot, 'jarvis-lifecycle-api-'));
   const agents = new Map(), events = new Map(), started = Promise.withResolvers();
   let calls = 0, held, agent, manager;
   const on = (name, fn) => { const set = events.get(name) ?? new Set(); events.set(name, set); set.add(fn); return () => set.delete(fn); };
@@ -38,7 +39,7 @@ async function fixture(t, { readOrganizationDirectory, onUserMessage } = {}) {
       prompt: async ({ requestId, content }, signal) => {
         signal.throwIfAborted(); calls++;
         const history = agent.session.snapshotEvents(), turn = calls;
-        const add = (type, data) => history.push({ seq: history.length, type, data });
+        const add = (type, data) => history.push({ seq: history.length, type, data, ...(type === 'user/message' ? { surfaceOp: 'append' } : {}) });
         const slow = content[0].text === 'hold';
         if (slow) held = Promise.withResolvers();
         agent.status = 'working';
@@ -78,7 +79,7 @@ async function fixture(t, { readOrganizationDirectory, onUserMessage } = {}) {
     held?.resolve(); await manager.close(); await runtime.close();
     await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
     const target = resolve(directory);
-    if (dirname(target) !== resolve(tmpdir()) || !basename(target).startsWith('jarvis-lifecycle-api-')) throw new Error('Refusing cleanup outside the isolated daily HTTP fixture');
+    if (dirname(target) !== temporaryRoot || !basename(target).startsWith('jarvis-lifecycle-api-')) throw new Error('Refusing cleanup outside the isolated daily HTTP fixture');
     rmSync(target, { recursive: true, force: true });
   });
   const request = (path, method = 'GET', body, headers = {}) => fetch(`${origin}/jarvis/api${path}`, { method,
@@ -371,7 +372,11 @@ test('RSI suggestions recover only readable receipts from each accepted scope in
   store.updateTurn(turn);
   const db = gateway.organization.db;
   for (const change of ['UPDATE works SET owner=\'legacy\' WHERE work_ref=?',
-    'UPDATE research_requests SET generation=generation+1 WHERE work_ref=?']) {
+    'UPDATE research_requests SET generation=generation+1 WHERE work_ref=?',
+    "UPDATE research_requests SET command_id='other-command' WHERE work_ref=?",
+    "UPDATE research_requests SET received_at='other-receipt' WHERE work_ref=?",
+    "UPDATE research_sources SET snapshot='{}' WHERE issue IN (SELECT issue FROM research_requests WHERE work_ref=?)",
+    "UPDATE research_sources SET authorization='wrong scope' WHERE issue IN (SELECT issue FROM research_requests WHERE work_ref=?)"]) {
     db.exec('SAVEPOINT changed');
     try { db.prepare(change).run(draft); await check(other); }
     finally { db.exec('ROLLBACK TO changed; RELEASE changed'); }

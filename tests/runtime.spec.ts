@@ -108,12 +108,12 @@ function seed(store: Store, accounts: Accounts = {}): void {
   store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT(), ...accounts.github } }, ...feishu ? { feishu: { enabled: true, config: feishu } } : {} } }))
 }
 let restarts: ReturnType<typeof vi.fn<() => void>>
-async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
+async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}, options: ConstructorParameters<typeof Runtime>[3] = {}): Promise<Runtime> {
   await runtime.stop()
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts, options)
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -1652,6 +1652,23 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
   await runtime.idle()
   expect(runs()).toBe(before + 2)
   expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' })
+})
+
+it('records a final handoff failure before any worker delivery and clears the queued launch', async () => {
+  const prepareHandoff = vi.fn(async () => { throw new Error('Lost evidence grant') })
+  await restart({}, {}, { prepareHandoff })
+  await runtime.ready
+  runtime.sources.register(feishuKind)
+  runtime.sources.register(githubKind)
+  const { ticket, sessionId } = await acceptedTicket()
+  await runtime.idle()
+  const stored = runtime.store.tickets.get(ticket.id)!
+  expect(stored.assignments.at(-1)?.report).toMatchObject({ state: 'failed', undeliveredAtFailure: stored.undelivered })
+  expect(prepareHandoff).toHaveBeenCalledTimes(1)
+  expect(relays(sessionId)).toHaveLength(0)
+  runtime.executor.resume()
+  await runtime.idle()
+  expect(prepareHandoff).toHaveBeenCalledTimes(1)
 })
 
 it('launches a queued Assignment once when the host resumes, and gives a failed launch\'s slot back', async () => {

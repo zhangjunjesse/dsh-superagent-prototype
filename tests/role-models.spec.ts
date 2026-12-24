@@ -35,6 +35,14 @@ it('keeps prompt variables and initial routing on the role model without saving 
   await ctx.systemPrompt.assemble()
   expect(await request()).toEqual(selected)
 })
+it('retains a pending role selection when an earlier request reports its header late', async () => {
+  const { ctx, agent, record, request } = await fixture()
+  const next = { provider: 'next', model: 'router' }
+  await initializeRoleModel(ctx, agent, next)
+  record({ provider: 'old', model: 'earlier' })
+  await ctx.systemPrompt.assemble()
+  expect(await request()).toEqual(next)
+})
 it('lets a later explicit selection win without changing the in-flight assembled step', async () => {
   const { ctx, agent, host, request } = await fixture()
   await initializeRoleModel(ctx, agent, { provider: 'worker', model: 'one' })

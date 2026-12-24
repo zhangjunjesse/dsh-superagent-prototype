@@ -11,7 +11,7 @@ import { sameName } from '../infra/text.ts'
 import { family } from '../kv.ts'
 import { GithubDraftBranchesSchema, GithubDraftLocalProofSchema, GithubDraftSeedSchema,
   type GithubDraftLocalProof, type GithubDraftReceipt, type GithubDraftSeed } from './github-draft-contract.ts'
-import { authorizeDraft, bindDraftBranches, checkDraftPushDestination, claimDraftCandidate, deliverRemoteDraft, DraftError, draftPushes,
+import { authorizeDraft, beginDraftWrite, settleDraftWrite, bindDraftBranches, checkDraftPushDestination, claimDraftCandidate, deliverRemoteDraft, DraftError, draftPushes,
   readDraftBranches, readDraftRefs, releaseUnwrittenCandidate, withDraftBranch, type DraftBranchScope, type DraftIdentity, type DraftPush, type DraftRefRead, type RemoteDraftOwner,
   type RemoteDraftRequest } from './github-draft-owner.ts'
 
@@ -323,9 +323,17 @@ async function verifyTarget(state: string, dir: string, request: RemoteDraftRequ
 
 function rememberRead(owner: LocalDraftOwner, push: DraftPush, current: DraftRefRead): DraftPush {
   const updated = { ...push, lastRead: { headSha: current.headSha, baseSha: current.baseSha } }
-  if (push.step === 'submitted' && current.headSha === push.request.candidateSha) updated.step = 'observed'
+  const targetChanged = push.issuedBy && current.baseSha !== (push.pushBaseSha ?? push.request.baseSha)
+  if (push.step === 'submitted' && current.headSha === push.request.candidateSha) {
+    if (!targetChanged) updated.step = 'observed'
+  }
   else if (push.step === 'submitted' && current.headSha !== push.expectedHead) updated.step = 'conflict'
-  owner.store.set(draftPushes(push.request.operationId), updated)
+  owner.store.atomic(() => {
+    owner.store.set(draftPushes(push.request.operationId), updated)
+    if (updated.step === 'observed') settleDraftWrite(owner.store, push.request, push.repositoryId, 'push', push.issuedBy)
+  })
+  if (updated.step === 'submitted' && targetChanged)
+    throw new DraftError('目标与发送前核实的版本不一致，推送结果待核实。')
   return updated
 }
 
@@ -362,6 +370,7 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
       return
     }
     if (current.observation.headSha !== proof.expectedHead) throw conflict(proof.expectedHead, current.observation.headSha)
+    if (owner.delivery || prior.issuedBy) throw new DraftError('先前推送结果待核实，不得根据一次查无重复推送。')
   }
   await authorizeDraft(owner, request, 'push')
   const initial = await status()
@@ -390,8 +399,10 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
     if (proof.expectedHead === request.candidateSha) return
     const ref = 'refs/heads/' + request.head, submitted: DraftPush = { ...prepared, step: 'submitted', pushBaseSha: checked,
       lastRead: { headSha: proof.expectedHead, baseSha: checked } }
-    await authorizeDraft(owner, request, 'push')
+    await authorizeDraft(owner, request, 'push', seed.repositoryId)
     const newClaim = owner.store.atomic(() => {
+      beginDraftWrite(owner, request, seed.repositoryId, 'push')
+      if (owner.delivery) submitted.issuedBy = owner.delivery.token
       const acquired = claimDraftCandidate(owner.store, request, seed.repositoryId)
       owner.store.set(key, submitted)
       return acquired
@@ -407,6 +418,7 @@ async function prepareSource(owner: LocalDraftOwner, request: RemoteDraftRequest
       submitted.step = 'conflict'
       owner.store.atomic(() => {
         owner.store.set(key, submitted)
+        settleDraftWrite(owner.store, request, seed.repositoryId, 'push', submitted.issuedBy)
         if (newClaim) releaseUnwrittenCandidate(owner.store, request, seed.repositoryId)
       })
     }

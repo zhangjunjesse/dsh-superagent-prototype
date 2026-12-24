@@ -75,7 +75,7 @@ export class GithubDraftHistoryTracker {
     if (!work || work.ticketId && work.ticketId !== r.ticketId) return
     const prior = work.githubDraftHistory?.find(item => item.registration.operationId === r.operationId)
     // A confirmed PR only awaits the original ticket's ordinary receipt or a historical notification after interruption.
-    if (prior?.latest.state === 'pull') { this.record(due, work, prior.latest, prior.checkedAt); return }
+    if (prior?.latest.state === 'pull' && prior.latest.reconciliation !== 'pending') { this.record(due, work, prior.latest, prior.checkedAt); return }
     let observation: GithubDraftHistory
     try {
       observation = GithubDraftHistorySchema.parse(await read({ ...r }))
@@ -101,10 +101,11 @@ export class GithubDraftHistoryTracker {
     const fresh = verifiedFacts(latest)
     const lastVerified = fresh ? { observation: fresh, at: checkedAt } : prior?.lastVerified
     let summary = describe(r, latest)
+    if (latest.reconciliation === 'pending') summary += '\n写入仍待原连接核销，后续将继续查证，不会重复发送。'
     if (lastVerified && !fresh) summary += `\n上次核实（${lastVerified.at}）\n${describe(r, lastVerified.observation)}`
     const view: DraftHistoryView = { registration: r, latest, checkedAt, summary, ...(lastVerified && { lastVerified }) }
     const ticket = this.store.tickets.get(r.ticketId), report = ticket && latestAssignment(ticket)?.report
-    const alreadyDelivered = latest.state === 'pull' && ticket?.ended?.outcome === 'completed' && report?.state === 'ready' &&
+    const alreadyDelivered = latest.state === 'pull' && latest.reconciliation !== 'pending' && ticket?.ended?.outcome === 'completed' && report?.state === 'ready' &&
       report.summary.includes(latest.pull!.url) && report.summary.includes(r.candidateSha)
     const needsUpdate = !!ticket?.cancellation || !!ticket?.ended || report?.state === 'blocked' || report?.state === 'failed' ||
       latest.state === 'conflict' || latest.state === 'unavailable' || now - since >= notificationGrace
@@ -114,7 +115,7 @@ export class GithubDraftHistoryTracker {
       event = { id, semanticKey: id, workRef: r.workRef, conversationId: work.conversationId, kind: 'message', at, actionable: true, text: summary }
       notified = true
     }
-    const done = latest.state === 'pull' && (alreadyDelivered || notified)
+    const done = latest.state === 'pull' && latest.reconciliation !== 'pending' && (alreadyDelivered || notified)
     this.ledger.saveDraftRead(work, view, { due: done ? null : now + retryDelay(attempts), since, attempts, revision, notified }, event)
   }
 }

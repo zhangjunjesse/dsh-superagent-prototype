@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials, delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
 import { Engine, key, latestAssignment, type Trigger } from '../src/core/index.ts'
-import { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
+import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { OriginalProcess } from '../src/process-runtime/original-runtime.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
@@ -33,7 +34,7 @@ it('cannot start another delegation while the original producer is disconnected 
     scope: { scope: () => ({ listened: true, observed: false }) }, assessor: { request() {} }, outbox: { send() {}, withdraw() {}, status: () => undefined },
     executor: { start: (ticket, assignment) => { if (proxy.remote(ticket, assignment)) proxy.start(ticket, assignment) },
       stop: (ticket, assignment) => proxy.stop(ticket, assignment), deliver() {} } })
-  proxy = new DelegationExecutor(config, store, engine, async request => {
+  proxy = delegationWithHostMaterials(config, store, engine, async request => {
     calls.push({ id: request.delegationId, operation: request.operation })
     if (offline && request.delegationId === originalId) throw new Error('Old execution disconnected; outcome and cleanup remain unknown')
     const other = originalId && request.delegationId !== originalId, missing = !!other && request.operation === 'query'
@@ -74,7 +75,7 @@ it.each(['http', 'main', 'restart', 'cancel', 'owner-stop'] as const)('queues or
         : { allowedParents: ['management'] }) }
   }
   function open(id: 'management' | 'author', configuration = config(id)) {
-    const host: ProcessHost = { run: async request => {
+    const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async request => {
       const name = request.sessionKey.startsWith('delegation:') ? 'delegation_prepare' : 'jarvis_work_submit'
       await nodes[id].tool({ ...request, name, args: name === 'delegation_prepare' ? { summary: 'Continue only the original authorized marker work.' }
         : { operation: 'new', request: { quote: request.text, summary: request.text } } })
@@ -204,7 +205,7 @@ it.each(['never-submitted', 'lost-submit-ack'] as const)('treats a missing produ
     gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }), revalidate: () => true, admitsInferred: () => false }),
     scope: { scope: () => ({ listened: true, observed: false }) }, assessor: { request() {} }, outbox: { send() {}, withdraw() {}, status: () => undefined },
     executor: { start: (ticket, assignment) => proxy.start(ticket, assignment), stop: (ticket, assignment) => proxy.stop(ticket, assignment), deliver() {} } })
-  proxy = new DelegationExecutor({ instanceId: 'parent', workerTools: ['read'], delegationTargets: [
+  proxy = delegationWithHostMaterials({ instanceId: 'parent', workerTools: ['read'], delegationTargets: [
     { instanceId: 'child', organizationName: 'Child', description: 'Reads bounded work', tools: ['read'] },
   ] }, store, engine, async request => {
     calls.push(request.operation)
@@ -322,7 +323,7 @@ it.each(['missing-query', 'late-control', 'failed-control'] as const)('fences an
       if (proxy.retryReady(ticket, assignment, operationId)) return 'ready'
       proxy.requestRetry(ticket, assignment, operationId); return 'pending'
     } } })
-  proxy = new DelegationExecutor({ instanceId: 'parent', workerTools: ['read'], delegationTargets: [
+  proxy = delegationWithHostMaterials({ instanceId: 'parent', workerTools: ['read'], delegationTargets: [
     { instanceId: 'child', organizationName: 'Child', description: 'Reads the original work', tools: ['read'] },
   ] }, store, engine, async request => {
     operations.push({ id: request.delegationId, operation: request.operation, text: request.text })

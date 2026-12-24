@@ -325,3 +325,23 @@ describe('original Runtime capability admission and drain', () => {
     } finally { release.resolve(); await native.idle() }
   })
 })
+
+it('requires the current assignment for every native image authorization on an otherwise permitted Worker', async () => {
+  const started = Promise.withResolvers<NativeTurn>(), release = Promise.withResolvers<void>()
+  const native = controlledNative(async turn => {
+    if (!turn.text.startsWith('{')) return
+    if (turn.policy.role === 'orchestrator') { await routeOriginal(turn); return }
+    started.resolve(turn); await release.promise
+    await complete(turn)
+  })
+  const runtime = createProcessRuntime({ ...config(), workerTools: ['read', 'read_image'] }, host, { native: native.native })
+  runtimes.push(runtime)
+  try {
+    await submit(runtime, 'image-owner')
+    const turn = await started.promise
+    const authorize = (assignmentId?: string) => native.api().authorize(turn.sessionId, 'tool', 'read_image', { assignmentId, nativeFileAccess: false })
+    expect(() => authorize()).toThrow('current Worker assignment')
+    expect(() => authorize('revoked-assignment')).toThrow('current Worker assignment')
+    expect(() => authorize(turn.policy.assignmentId)).not.toThrow()
+  } finally { release.resolve(); await native.idle() }
+})

@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, type Assignment, type EngineForSettings, type EngineOptions, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, reasonText, type Assignment, type EngineForSettings, type EngineOptions, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -26,7 +26,8 @@ import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
 import { TextCache } from './cache.ts'
-import { Effects } from './effects.ts'
+import type { TaskMaterialRequirement } from '../process-runtime/task-materials.ts'
+import { Effects, Later } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { managementApi, registerHttp, type HttpHost, type ManagementRequest } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
@@ -39,12 +40,13 @@ import { Passes } from './passes.ts'
 import { Setup, type SetupHost } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
-import { Sessions } from './sessions.ts'
+import { Sessions, type SessionsHost } from './sessions.ts'
 import { Settings } from './settings.ts'
 import { GithubConnection } from './github-connection.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { recordWorkerDecisions } from './worker-decisions.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import type { RuntimeNativePorts } from './runtime-ports.ts'
 import { MachineSettings } from './machine-settings.ts'
@@ -53,6 +55,9 @@ import { MachineSettings } from './machine-settings.ts'
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
 const now = (): string => new Date().toISOString()
 export interface RuntimeOptions {
+  checkWorkerOperation?: SessionsHost['checkWorkerOperation']
+  materialFetch?: Pick<import('../process-runtime/material-fetch.ts').MaterialFetch, 'tools' | 'read' | 'authorizePath'>
+  delegationView?: ResourceHost['delegationView']
   native?: RuntimeNativePorts
   setup?: Pick<SetupHost, 'native' | 'allowLocal'>
   /** Observes the original setup and Session readiness, without replacing any lifecycle checks. */
@@ -73,6 +78,7 @@ export interface RuntimeOptions {
   workerSkills?(ticket: Ticket): readonly string[]
   parentRepository?: ExecutorToolsHost['parentRepository']
   githubDraft?: ExecutorToolsHost['githubDraft']
+  modelVerificationTools?: ExecutorToolsHost['modelVerificationTools']
   researchTools?: ExecutorToolsHost['researchTools']
   engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry'>
   /** Freezes launches/continuations for an exact forced-stop confirmation; replies remain available. */
@@ -85,16 +91,21 @@ export interface RuntimeOptions {
   executor?(local: DshExecutor): Executor
   prepareTicket?: EngineOptions['prepareTicket']
   routing?: {
+    prepareReviewCard?(ticketId: string, requestId: string, text: string): Promise<string>
     targets(trigger: Trigger): readonly unknown[] | Promise<readonly unknown[]>
     /** Refresh trusted availability before the synchronous target selection transaction. */
     prepare?(triggerId: string, target?: string): Promise<void>
-    select(triggerId: string, target?: string): void
-    prepareReview?(ticketId: string, target?: string, assignmentId?: string, reviewId?: string): Promise<void>
+    select(triggerId: string, target?: string, materialRequirements?: readonly TaskMaterialRequirement[]): void
+    prepareAcceptance?: MainToolsHost['prepareAcceptance']
+    prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void>
   }
+  confirmHelp?: ExecutorToolsHost['confirmHelp']
   prepareResearch?: ExecutorToolsHost['prepareResearch']
+  workerDecisionOwner?: { instanceId: string; organizationName: string }
   reportArtifacts?: ExecutorToolsHost['reportArtifacts']
-  prepareHandoff?(ticket: Ticket, assignment: Assignment): Promise<unknown[]>
+  prepareHandoff?(ticket: Ticket, assignment: Assignment, register: (verify: () => void) => void): Promise<unknown[]>
   waitForDepartment?: MainToolsHost['waitForDepartment']
+  resolveHelp?: MainToolsHost['resolveHelp']
   holdForDepartment?: MainToolsHost['holdForDepartment']
   deferDepartment?: MainToolsHost['deferDepartment']
   resumeDepartment?: MainToolsHost['resumeDepartment']
@@ -173,14 +184,23 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx, native: options.native?.sessions,
+      const resources: ResourceHost = { materialFetch: options.materialFetch, delegationView: options.delegationView, store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx, native: options.native?.sessions,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+        prepareReviewCard: options.routing?.prepareReviewCard,
         native: options.native?.sessions, masterDirectory: options.masterDirectory ?? machine.stateDir, workerTools: options.workerTools, workerSkills: options.workerSkills,
         nativeEnvironment: () => setup.workerEnvironment, skillDirectory: () => executionRoot(store.settings(), machine.stateDir),
-        localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile,
+        localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile, materialFetch: options.materialFetch,
+        checkWorkerOperation: options.checkWorkerOperation,
         authorizeCapabilityStop: options.authorizeCapabilityStop,
+        router: () => this.engine.router,
+        retryReview: target => {
+          const ticket = store.tickets.get(target.ticketId), assignment = ticket && latestAssignment(ticket)
+          const review = assignment?.resultReviews?.at(-1)
+          if (ticket && assignment?.id === target.assignmentId && review?.id === target.id)
+            options.engine?.resultReview?.request(ticket, assignment, review, target)
+        },
         sourceContext: (sessionId, triggerId) => {
           const trigger = store.triggers.get(triggerId)
           if (!trigger || sessionId !== masterId) throw new Error('Source context is not owned by this assessment Session')
@@ -197,7 +217,7 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       this.githubConnection = new GithubConnection({ stateDir: machine.stateDir, settings: this.settings, lifetime: this.lifetime })
       this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
-        native: options.native?.executor, workerEnvironment: () => setup.workerEnvironment,
+        native: options.native?.executor, delegationView: options.delegationView, workerEnvironment: () => setup.workerEnvironment,
         localTicket: options.localTicket, prepareHandoff: options.prepareHandoff,
         prepareCommand: (ticket, configured) => options.localTasks && sourceTrigger({ store }, ticket)?.source !== 'github' ? '' : configured,
         workspaceContext: options.localTasks ? ticket => ({ kind: sourceTrigger({ store }, ticket)?.source === 'github' ? 'github' : 'local',
@@ -208,15 +228,43 @@ export class Runtime extends Service implements SourceHost {
         image: options.native ? (sessionId, trigger, message, imageKey, signal) => options.native!.sessions.readSourceImage(sessionId,
           { trigger, message, imageKey, stateDir: machine.stateDir }, signal) : undefined,
         settings: () => store.settings(), paused: () => this.paused() || options.executionHeld?.() === true, threadContext: trigger => sources.threadContext(trigger),
+        interruptedTurn: id => sessions.interruptedAssessment(id),
+        resumeAssessment: async (triggerId, evalId, threadKey, turn) => {
+          const current = () => {
+            const evaluation = store.threads.get(threadKey)?.evaluating
+            const disposition = store.triggers.disposition(triggerId)
+            if (evaluation?.id !== evalId || !evaluation.delivered || !evaluation.triggerIds.includes(triggerId)
+              || disposition?.evalId !== evalId || disposition.consumption) return false
+            // Reassessment preserves the previous transient decision on this trigger.
+            if (disposition.decisionId) {
+              const prior = store.decisions.get(disposition.decisionId)
+              if (!prior || prior.evalId === evalId || prior.kind !== 'unavailable' || prior.threadKey !== threadKey
+                || !prior.triggerIds.includes(triggerId)) return false
+            }
+            if (evaluation.pausedAt || this.paused() || options.executionHeld?.() || this.closing()) throw new Later('Assessment suspended')
+            return Date.parse(evaluation.deadline) > Date.now()
+          }
+          if (!current() || sessions.interruptedAssessment(evalId) !== turn || options.native?.sessions.current(masterId)?.status !== 'idle') return
+          // Resume the same Eval without replaying its card, resetting its clock or creating a second decision.
+          const text = JSON.stringify({ kind: 'resume_candidate', trigger_id: triggerId, eval_id: evalId,
+            next_action: 'The previous turn was interrupted. Continue the still-pending candidate under its original constraints. Check its current status before deciding.' })
+          await sessions.prompt(masterId, 'resume-candidate:' + evalId + ':' + turn, text, 'steer', () => {
+            if (!current()) throw new Error('Interrupted assessment is no longer active')
+          })
+        },
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: async candidate => ({ ...await candidateCard(links, candidate),
           ...(options.routing ? { execution_targets: await options.routing.targets(candidate.triggers[0]!) } : {}) }),
         prepareTarget: options.routing?.prepare,
-        selectTarget: options.routing ? (id, target, run) => store.atomic(() => { options.routing!.select(id, target); return run() }) : undefined })
+        selectTarget: options.routing ? (id, target, run, materialRequirements) => store.atomic(() => {
+          options.routing!.select(id, target, materialRequirements)
+          return run ? run() : undefined as never
+        }) : undefined })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor } = this, executor = options.executor?.(this.executor) ?? this.executor
       const policy = () => settingsPolicy(store.settings(), sources)
       const engine = this.engine = new Engine({ repo: store, scope: options.scope ?? sources, policy, assessor, executor,
         ...options.engine,
+        managedCommand: trigger => trigger.source === 'jarvis' ? sources.kind(trigger.source)?.managedCommand?.(trigger) : undefined,
         outbox, prepareTicket: (ticket, outcome) => {
           const prepared = this.executor.prepare(ticket, outcome)
           return options.prepareTicket ? options.prepareTicket(prepared, outcome) : prepared
@@ -238,17 +286,27 @@ export class Runtime extends Service implements SourceHost {
         } })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
-      const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
+      const evaluateDue = () => { engine.evaluateDue(); sessions.resumeRouter(); evals.set(evalsHealth(store)) }
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => setup.configured(), closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
+      this.toolHost = { materialTools: (ticket: Ticket) => options.materialFetch?.tools(ticket) ?? [], context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         parentRepository: options.parentRepository, githubDraft: options.githubDraft, researchTools: options.researchTools,
-        prepareTarget: options.routing?.prepare, selectTarget: options.routing?.select, prepareReview: options.routing?.prepareReview,
-        prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
+        modelVerificationTools: options.modelVerificationTools,
+        prepareTarget: options.routing?.prepare,
+        selectTarget: options.routing ? (id, target, run, materialRequirements) => store.atomic(() => {
+          options.routing!.select(id, target, materialRequirements)
+          return run ? run() : undefined as never
+        }) : undefined,
+        prepareReview: options.routing?.prepareReview,
+        prepareAcceptance: options.routing?.prepareAcceptance,
+        confirmHelp: options.confirmHelp, prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
+        reportDecisions: (ticket, inputs) => recordWorkerDecisions(store, ticket,
+          options.workerDecisionOwner ?? { instanceId: 'standalone', organizationName: 'Superagent' }, inputs),
         waitForDepartment: options.waitForDepartment,
+        resolveHelp: options.resolveHelp,
         holdForDepartment: options.holdForDepartment, deferDepartment: options.deferDepartment, resumeDepartment: options.resumeDepartment,
         reportMissingDepartment: options.reportMissingDepartment,
         get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
@@ -346,6 +404,7 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
+      if (!this.options.managementOnly) this.engine.pauseEvalsForShutdown()
       await this.githubConnection.drain()
       const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id))]
       if (this.options.managementOnly) {

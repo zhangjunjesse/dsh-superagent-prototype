@@ -78,6 +78,7 @@
   const taskRequests = new Map();
   let editor = null, editorTab = 'basic', engineTab = 'source', editorReturn = 'overview', pendingDestination = null, toastTimer;
   let engineMount = null, engineMountEpoch = 0, engineQuery = {}, engineSettingsTouched = null;
+  let routerModelMount = null, routerModelMountEpoch = 0, routerModelTouched = null;
   const projectionSeq = new Map();
   const modelPickers = new Map();
   let overviewMode = 'topology', railSearch = '', railFilter = 'all', railCollapsed = false, pendingBatchAction = null, batchProgress = null, pendingControl = null;
@@ -117,6 +118,7 @@
   const organizationBase = '#settings/organization';
   const savedConfigurationText = () => organizationMode()?'组织配置已保存':'系统配置已保存';
   const rolePaths = { basic:'organization', brain:'jarvis', router:'engine/eval', access:'engine/execution', workspace:'engine/execution', prompts:'engine/prompts', connections:'engine/source', runtime:'runtime' };
+  const routerModelRoute = id => editorRoute(id,'basic')+'?focus=router';
   const engineGroups = new Set(['source','eval','execution','prompts','deployment']);
   const engineAliases = {sources:'source',routing:'eval',worker:'execution',workspace:'execution'};
   let requestedEditorRoute = null, lastRequestedRoute = null;
@@ -137,6 +139,9 @@
   const visible = () => !page.hidden && !document.getElementById('settings-page')?.hidden && !containingFrame?.hidden && document.visibilityState !== 'hidden';
   const runtimeOf = id => service.snapshot?.runtime?.instances?.find(item => item.instanceId === id);
   const phaseName = phase => ({ ready:'运行中', running:'运行中', starting:'启动中', stopping:'停止中', stopped:'已停止', failed:'启动失败', exited:'已退出', created:'未启动' }[phase] || phase || '未启动');
+  const sleepName = '空闲休眠', sleepHint = '可按需唤醒';
+  const idleSleeping = runtime => runtime?.phase === 'stopped' && runtime.sleepReason === 'idle' &&
+    !runtime.explicitlyStopped && !runtime.cleanupPending && !runtime.error && runtime.startup?.state !== 'starting';
   function runtimeLabel(id) {
     if (!connected()) return '运行状态未同步';
     if (service.error) return '状态未同步';
@@ -145,9 +150,12 @@
     if (pendingControl?.id === id && !['starting', 'stopping'].includes(runtime?.phase) && runtime?.startup?.state !== 'starting') {
       return { start: '启动中', stop: '停止中', restart: '重启中' }[pendingControl.action] || '处理中';
     }
+    if (canRetryRecovery(runtime)) return '恢复未完成';
     if (runtime?.cleanupPending && !['starting','stopping'].includes(runtime.phase)) return '停止未完成';
     if (runtime?.phase==='running' && runtime.startup?.state==='starting') return '启动中';
     if (runtime?.phase==='running' && runtime.startup?.state==='blocked') return '等待设置';
+    if (idleSleeping(runtime)) return sleepName + ' · ' + sleepHint;
+    if (runtime?.phase === 'stopped' && runtime.explicitlyStopped) return '已手动停止';
     return phaseName(runtime?.phase);
   }
   function runtimeStateAttr(id) {
@@ -160,6 +168,7 @@
     if (['starting', 'stopping'].includes(runtime.phase) || runtime.startup?.state === 'starting') return 'starting';
     if (runtime.phase === 'running' && runtime.startup?.state === 'blocked') return 'blocked';
     if (['ready', 'running'].includes(runtime.phase)) return 'running';
+    if (idleSleeping(runtime)) return 'sleeping';
     return 'stopped';
   }
   function blockedGuide(id, runtime = runtimeOf(id)) {
@@ -193,6 +202,8 @@
   const orgBlockedCalloutHtml = guide => `<div><strong>待完成配置</strong><span>${escape(guide.shortReason)}</span></div><a class="org-blocked-cta" href="${escape(guide.href)}">${escape(guide.actionLabel)}</a>`;
   function runtimeCategory(id) {
     const attr = runtimeStateAttr(id);
+    // Sleep changes the indicator, not the process state used by the directory filter.
+    if (attr === 'sleeping') return 'stopped';
     return attr === 'blocked' || attr === 'failed' ? 'issue' : attr;
   }
   function flattenHierarchy(parentId = rootId(), depth = 0) {
@@ -211,14 +222,42 @@
     const rootModel = apiClient()?.state?.model?.value;
     return item.kind === 'root' && rootModel?.model ? { provider: rootModel.endpoint, model: rootModel.model, reasoningEffort: rootModel.reasoning } : item.model;
   }
-  const effectiveEvalModel = item => item?.execution?.evalModel ?? item?.roleModels?.router ?? item?.model;
-  const effectiveWorkerModel = item => item?.execution?.workerModel ?? item?.roleModels?.worker ?? item?.model;
+  // roleModels only seeds a new settings store. An empty or unavailable engine value
+  // must never be replaced by the original seed or the Jarvis chat model.
+  function executionModel(item, role, field) {
+    if (!item || item.executionError || !Object.hasOwn(item, 'execution')) return undefined;
+    if (item.execution === null) return item.roleModels?.[role] ?? null;
+    return item.execution?.[field];
+  }
+  const effectiveEvalModel = item => executionModel(item, 'router', 'evalModel');
+  const effectiveWorkerModel = item => organizationMode() ? executionModel(item, 'worker', 'workerModel')
+    : item?.execution?.workerModel ?? item?.roleModels?.worker ?? item?.model;
+  function roleSummary(item, model, reasoning = false) {
+    if (organizationMode()) {
+      if (service.error || service.readinessError || item?.executionError) return '未同步';
+      if (model === undefined) return settingsPending() && item && !Object.hasOwn(item, 'execution') ? '读取中…' : '未同步';
+    }
+    return [organizationMode() && item?.execution === null ? '初始配置' : '', modelSummaryText(model),
+      reasoning ? model?.reasoningEffort : ''].filter(Boolean).join(' · ');
+  }
+  const routerModelSummary = item => roleSummary(item, effectiveEvalModel(item), true);
+  const workerModelSummary = item => roleSummary(item, effectiveWorkerModel(item));
   function modelSummaryText(model) {
     if (!model?.model) return '未配置';
     const groups = apiClient()?.state?.models?.groups ?? [];
     const providerName = window.jarvisModels?.providerName?.({ groups }, model.provider) || model.provider || '';
     const descriptor = window.jarvisModels?.find?.({ groups }, { provider: model.provider, model: model.model });
     return [providerName, descriptor?.name || model.model].filter(Boolean).join(' · ');
+  }
+  function canRetryRecovery(runtime) {
+    return runtime?.phase === 'failed' && runtime.cleanupPending && runtime.canRetryRecovery === true &&
+      typeof runtime.recoveryId === 'string' && !!runtime.recoveryId &&
+      !runtime.pid && !runtime.explicitlyStopped && !runtime.capabilityHold && !runtime.capabilityTransitioning;
+  }
+  function runtimeRequest(action, id) {
+    const runtime = runtimeOf(id);
+    const recovery = action === 'start' && canRetryRecovery(runtime) ? { recoveryId: runtime.recoveryId } : {};
+    return { revision: service.snapshot.revision, view: 'topology', ...recovery };
   }
   function canBatchStart(runtime) {
     return !['ready', 'running', 'starting', 'stopping'].includes(runtime?.phase) && !runtime?.cleanupPending;
@@ -250,19 +289,24 @@
     }
     return parts.join('');
   }
-  function inlineActionButton(id, compact = false) {
-    if (!connected() || !service.snapshot?.configured) return '';
+  function inlineControlState(id) {
     const runtime = runtimeOf(id);
     const phase = runtime?.phase;
     const isPending = pendingControl?.id === id;
     const transitional = ['starting', 'stopping'].includes(phase) || runtime?.startup?.state === 'starting';
     const loading = isPending || transitional;
     const pendingAction = isPending ? pendingControl.action : phase === 'stopping' ? 'stop' : 'start';
-    const active = Boolean(runtime?.pid || runtime?.cleanupPending || ['ready', 'running'].includes(phase));
+    const retry = canRetryRecovery(runtime);
+    const active = !retry && Boolean(runtime?.pid || runtime?.cleanupPending || ['ready', 'running'].includes(phase));
     const action = active ? 'rail-stop' : 'rail-start';
-    const label = loading ? ({ start: '启动中…', stop: '停止中…', restart: '重启中…' }[pendingAction] || '处理中…') : active ? '停止' : '启动';
-    const disabled = service.busy || settingsPending() || !!service.error || loading || (active ? !runtime?.pid && !runtime?.cleanupPending : !!runtime?.cleanupPending);
+    const label = loading ? ({ start: '启动中…', stop: '停止中…', restart: '重启中…' }[pendingAction] || '处理中…') : retry ? '重试恢复' : active ? '停止' : '启动';
+    const disabled = service.busy || settingsPending() || !!service.error || loading || (active ? !runtime?.pid && !runtime?.cleanupPending : !!runtime?.cleanupPending && !retry);
     const glyph = loading ? 'spinner' : active ? 'stop' : 'play';
+    return { active, action, label, disabled, loading, glyph };
+  }
+  function inlineActionButton(id, compact = false) {
+    if (!connected() || !service.snapshot?.configured) return '';
+    const { active, action, label, disabled, loading, glyph } = inlineControlState(id);
     return `<button type="button" class="org-inline-ctrl ${active ? 'stop' : 'start'}${compact ? ' is-compact' : ''}${loading ? ' is-loading' : ''}" data-action="${action}" data-id="${escape(id)}" data-compact="${compact ? '1' : '0'}" aria-label="${escape(label + ' ' + nameOf(id))}"${loading ? ' aria-busy="true"' : ''} title="${escape(label)}"${disabled ? ' disabled' : ''}>${icon(glyph)}${compact ? '' : `<span>${label}</span>`}</button>`;
   }
   function workerStatus(id) {
@@ -286,7 +330,7 @@
   const organizationChanges = (value, original) => Object.fromEntries(organizationFields
     .map(key=>[key,typeof value[key]==='string'?value[key].trim():value[key]])
     .filter(([key,next])=>!sameField(key,next,original[key])));
-  const pill = n => `<span class="status-pill ${connected()?'neutral':'pending'}" data-runtime-state="${runtimeStateAttr(n.id)}" data-runtime-label="${escape(n.id)}"><i></i>${connected()?escape(runtimeLabel(n.id)):n.kind === 'root' ? '状态未同步' : '待连接'}</span>`;
+  const pill = n => `<span class="status-pill ${connected()?'neutral':'pending'}" data-runtime-state="${runtimeStateAttr(n.id)}" data-runtime-label="${escape(n.id)}"><i aria-hidden="true"></i><span>${connected()?escape(runtimeLabel(n.id)):n.kind === 'root' ? '状态未同步' : '待连接'}</span></span>`;
   const button = (label, action, id = '', style = 'secondary', glyph = '') => `<button type="button" class="btn ${style}" data-action="${action}"${id ? ` data-id="${escape(id)}"` : ''}>${glyph ? icon(glyph) : ''}<span>${label}</span></button>`;
   function announce(message) {
     const toast = byId('composition-toast'); clearTimeout(toastTimer); toast.textContent = message; toast.hidden = false;
@@ -339,6 +383,35 @@
     });
     return service.readiness;
   }
+  async function readFullSettings(client, epoch) {
+    const topology = service.snapshot;
+    if (!organizationMode() || topology?.view !== 'topology') return client.api('/api/system');
+    if (service.error) {
+      // A retry must not present any row from the interrupted response as current.
+      for (const item of [...topology.nodes, ...state.nodes]) {
+        delete item.execution;
+        delete item.executionError;
+      }
+      service.error = '';
+      updateRuntimeStatus();
+    }
+    let active = true;
+    try {
+      return await client.api('/api/system', 'GET', undefined, undefined, row => {
+        if (!active || epoch !== service.epoch || topology !== service.snapshot || topology.revision !== row?.revision) return;
+        const target = topology.nodes.find(item => item.id === row.instanceId);
+        if (!target || !Object.hasOwn(row, 'execution')) return;
+        // Do not advance the snapshot version, enable controls, or replace a form.
+        for (const item of [target, node(target.id)]) {
+          if (!item) continue;
+          item.execution = structuredClone(row.execution);
+          if (row.executionError) item.executionError = row.executionError;
+          else delete item.executionError;
+        }
+        updateExecutionLabels(target.id);
+      });
+    } finally { active = false; }
+  }
   async function refreshService(initial = false) {
     if (service.request) return service.request;
     const client = apiClient(); if (!client) { service.phase='unavailable'; return; }
@@ -348,7 +421,8 @@
       try {
         if (!organizationMode() && !await readiness) return;
         const steadyPoll = organizationMode() && !initial && service.clientReady && connected() && !settingsPending() && !service.error;
-        let snapshot = await client.api(organizationMode() && (initial || !service.clientReady || steadyPoll) ? '/api/system?view=topology' : '/api/system');
+        let snapshot = organizationMode() && (initial || !service.clientReady || steadyPoll)
+          ? await client.api('/api/system?view=topology') : await readFullSettings(client, epoch);
         if (epoch!==service.epoch) return;
         if (steadyPoll) {
           if (snapshot?.view === 'topology') {
@@ -367,7 +441,7 @@
           if (!editor) render(); else updateRuntimeStatus();
           if (!await readiness || epoch!==service.epoch) { updateRuntimeStatus(); return; }
           // Older hosts return the full response for the query; only new topology snapshots need hydration.
-          if (snapshot.view === 'topology') snapshot = await client.api('/api/system');
+          if (snapshot.view === 'topology') snapshot = await readFullSettings(client, epoch);
         }
         if (epoch!==service.epoch) return;
         const hydrated = settingsPending();
@@ -391,6 +465,7 @@
   function mergeNodeProjection(detail) {
     if (!detail?.available || !detail.instanceId || !service.snapshot) return;
     const id = detail.instanceId;
+    if ((detail.node && detail.node.id !== id) || (Number.isSafeInteger(detail.revision) && detail.revision < service.snapshot.revision)) return;
     service.details.set(id, detail);
     const incoming = detail.node;
     if (incoming && typeof incoming === 'object') {
@@ -425,32 +500,32 @@
       if (rtIdx >= 0) service.snapshot.runtime.instances[rtIdx] = structuredClone(detail.runtime);
       else service.snapshot.runtime.instances.push(structuredClone(detail.runtime));
     }
-    if (Number.isSafeInteger(detail.revision) && detail.revision > service.snapshot.revision) {
-      service.snapshot.revision = detail.revision;
-    }
-    if (editor && !editor.isNew && editor.value?.id === id && Number.isSafeInteger(detail.revision)
-      && (!Number.isSafeInteger(editor.revision) || detail.revision > editor.revision)) {
+    // The form still displays the original metadata even when the user has not typed yet.
+    // Advance its scoped save version only if every editable field still matches that form.
+    if (organizationMode() && editor && !editor.dirty && !editor.isNew && editor.original?.id === id
+      && incoming?.id === id && incoming.kind === editor.original.kind && Number.isSafeInteger(detail.revision) && detail.revision > editor.revision
+      && organizationFields.every(key => sameField(key, editor.original[key], key === 'brainName' ? brainNameOf(incoming) : incoming[key]))) {
       editor.revision = detail.revision;
     }
     document.dispatchEvent(new Event('jarvis:organization-updated'));
   }
-  async function refreshOrganizationProjection(id, { syncRevision = false } = {}) {
+  async function refreshOrganizationProjection(id) {
     if (!connected() || !id) return null;
     const client = apiClient();
     if (!client) return null;
     const seq = (projectionSeq.get(id) ?? 0) + 1;
     projectionSeq.set(id, seq);
     const epoch = service.epoch;
-    const prevRevision = service.snapshot?.revision;
     try {
       const detail = await client.api('/api/system/' + encodeURIComponent(id));
       if (epoch !== service.epoch || projectionSeq.get(id) !== seq) return null;
       if (detail?.instanceId === id) {
         mergeNodeProjection(detail);
         updateRuntimeStatus();
-        if (syncRevision && Number.isSafeInteger(detail.revision) && Number.isSafeInteger(prevRevision) && detail.revision > prevRevision + 1) {
+        // A single node cannot validate the global revision of other organizations.
+        if (Number.isSafeInteger(detail.revision) && detail.revision > service.snapshot.revision) {
           const topology = await client.api('/api/system?view=topology').catch(() => null);
-          if (epoch === service.epoch && projectionSeq.get(id) === seq && topology?.available && topology.revision >= service.snapshot.revision) {
+          if (epoch === service.epoch && projectionSeq.get(id) === seq && topology?.available && topology.revision >= detail.revision && topology.revision >= service.snapshot.revision) {
             installSnapshot({ ...topology, view: service.snapshot?.view || 'configuration' }, !editor);
             updateRuntimeStatus();
           }
@@ -623,7 +698,7 @@
   }
   function openMoveDialog(id) {
     if (!connected() || !service.clientReady || service.busy) return;
-    if (editor && (editor.dirty || engineDirty())) {
+    if (editor && (editor.dirty || engineDirty() || routerModelDirty())) {
       announce('请先保存或取消当前编辑草稿，再移动组织。');
       return;
     }
@@ -712,7 +787,7 @@
   }
   function render() {
     topologyObserver?.disconnect();
-    if (currentView!=='editor') unmountEngine();
+    if (currentView!=='editor') { unmountEngine(); unmountRouterModel(); }
     ensureService();
     if (service.phase === 'loading') { rail.hidden=true; page.classList.remove('has-directory-rail','rail-collapsed'); page.classList.remove('topology-mode'); main.innerHTML=`<div class="empty-state" role="status"><h1 id="composition-title" tabindex="-1">${organizationMode()?'组织架构管理':'系统管理'}</h1><p>正在读取系统配置…</p></div>`; return; }
     if (organizationMode() && !connected()) { rail.hidden=true; page.classList.remove('has-directory-rail','rail-collapsed'); page.classList.remove('topology-mode'); main.innerHTML=`<div class="empty-state" role="status"><h1 id="composition-title" tabindex="-1">暂时无法读取组织配置</h1><p>${escape(service.error || '请重新连接后再试。')}</p>${button('重新连接','system-retry','','secondary')}</div>`; return; }
@@ -856,7 +931,7 @@
       const guide = blockedGuide(org.id, runtimeOf(org.id));
       const statusText = guide ? `等待设置 · ${guide.shortTag}` : runtimeLabel(org.id);
       const titleText = guide ? `${org.name} · ${guide.shortReason}` : `${org.name} · ${statusText}`;
-      return `<div class="org-rail-item${selected ? ' is-active' : ''}" data-rail-org="${escape(org.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><button type="button" class="org-rail-select" data-action="rail-select" data-id="${escape(org.id)}" title="${escape(titleText)}"${selected ? ' aria-current="true"' : ''}><i class="org-dot" aria-hidden="true"></i><span class="org-rail-name">${escape(org.name)}</span><span class="org-rail-state" data-rail-status="${escape(org.id)}">${escape(statusText)}</span></button><div class="org-rail-item-actions">${inlineActionButton(org.id, true)}${org.kind === 'instance' ? `<button type="button" class="org-rail-copy" data-action="copy-org-open" data-id="${escape(org.id)}" aria-label="复制 ${escape(org.name)}" title="复制…"${settingsPending() ? ' disabled' : ''}>${icon('copy')}</button><button type="button" class="org-rail-move" data-action="move-org-open" data-id="${escape(org.id)}" aria-label="移动 ${escape(org.name)}" title="移动到…"${!service.clientReady ? ' disabled' : ''}>${icon('move')}</button>` : ''}<button type="button" class="org-rail-cfg" data-action="rail-config" data-id="${escape(org.id)}" aria-label="设置 ${escape(org.name)}" title="组织设置"${settingsPending() ? ' disabled' : ''}>${icon('settings')}</button></div></div>`;
+      return `<div class="org-rail-item${selected ? ' is-active' : ''}" data-rail-org="${escape(org.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><button type="button" class="org-rail-select" data-action="rail-select" data-id="${escape(org.id)}" title="${escape(titleText)}"${selected ? ' aria-current="true"' : ''}><i class="org-dot" aria-hidden="true"></i><span class="org-rail-name">${escape(org.name)}</span><span class="org-rail-state" data-rail-status="${escape(org.id)}">${stateAttr === 'sleeping' ? sleepName + '<span class="sr-only"> · ' + sleepHint + '</span>' : escape(statusText)}</span></button><div class="org-rail-item-actions">${inlineActionButton(org.id, true)}${org.kind === 'instance' ? `<button type="button" class="org-rail-copy" data-action="copy-org-open" data-id="${escape(org.id)}" aria-label="复制 ${escape(org.name)}" title="复制…"${settingsPending() ? ' disabled' : ''}>${icon('copy')}</button><button type="button" class="org-rail-move" data-action="move-org-open" data-id="${escape(org.id)}" aria-label="移动 ${escape(org.name)}" title="移动到…"${!service.clientReady ? ' disabled' : ''}>${icon('move')}</button>` : ''}<button type="button" class="org-rail-cfg" data-action="rail-config" data-id="${escape(org.id)}" aria-label="设置 ${escape(org.name)}" title="组织设置"${settingsPending() ? ' disabled' : ''}>${icon('settings')}</button></div></div>`;
     }).join('') : `<p class="org-rail-empty">${allOrgs.length ? '没有匹配的组织' : '暂无组织'}</p>`;
     if (listEl._rendered !== rowsHtml) {
       listEl._rendered = rowsHtml;
@@ -869,14 +944,14 @@
     if (!hierarchy.length) return '<div class="empty-state"><p>当前视图下没有组织实例。</p></div>';
     return `<div class="org-list-workspace" id="org-list-view"><div class="org-list-cards">${hierarchy.map(({ node: item, depth }) => {
       const brainModel = effectiveBrainModel(item);
-      const workerModel = effectiveWorkerModel(item);
       const brainHref = item.kind === 'root' ? '#settings/model' : editorRoute(item.id, 'brain');
       const workerHref = editorRoute(item.id, 'access');
+      const routerFact = organizationMode() ? `<div><dt>Router 模型</dt><dd><span class="org-model-val" data-org-eval-model="${escape(item.id)}">${escape(routerModelSummary(item))}</span><a class="org-model-edit" href="${escape(routerModelRoute(item.id))}" aria-label="更换 ${escape(item.name)} Router 模型">更换</a></dd></div>` : '';
       const stateAttr = runtimeStateAttr(item.id);
       const guide = blockedGuide(item.id, runtimeOf(item.id));
       const copySource = item.origin ? (item.origin.sourceName || (item.origin.sourceId ? node(item.origin.sourceId)?.name || item.origin.sourceId : '')) : '';
       const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
-      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val" data-brain-model="${escape(item.id)}">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div><div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(modelSummaryText(workerModel))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}<span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchControlButtonsHtml(item.id)}</span>${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
+      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val" data-brain-model="${escape(item.id)}">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div>${routerFact}<div><dt>Worker 模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(workerModelSummary(item))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} Worker 模型">更换</a></dd></div><div><dt>并发上限</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}<span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchControlButtonsHtml(item.id)}</span>${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
     }).join('')}</div></div>`;
   }
   function renderOverview() {
@@ -942,12 +1017,15 @@
       content.push('<ul>');
       for (const row of rows) {
         const executor = row.execution || {};
-        const route = executor.kind === 'delegated' ? '委派给 ' + (executor.name || executor.instanceId)
+        const route = row.progress?.source === 'router' ? 'Router · ' + (executor.name || executor.instanceId || id)
+          : executor.kind === 'delegated' ? '委派给 ' + (executor.name || executor.instanceId)
           : executor.kind === 'local' ? '本级执行' : executor.kind === 'unassigned' ? '尚未分派' : '执行方待确认';
         const trace = row.logs?.traceId;
         const time = row.updatedAt && new Date(row.updatedAt);
         content.push('<li><strong>' + escape(row.title) + '</strong><span>' + escape([row.statusLabel,route].join(' · ')) + '</span>'
           + (row.workRef ? '<code>' + escape(row.workRef) + '</code>' : '')
+          + (row.matter?.title ? '<span>事项 · ' + escape(row.matter.title) + '</span>' : '<span class="muted">未关联事项</span>')
+          + (row.predecessorWorkRef ? '<span>前序工单 · ' + escape(row.predecessorWorkRef) + '</span>' : '')
           + (executor.workerId ? '<span>' + (executor.kind==='delegated'?'下级 Worker':'Worker') + ' · ' + escape(executor.workerId) + '</span>' : '')
           + (row.progress?.summary ? '<p>' + (row.progress.state==='blocked'?'受阻原因 · ':'') + escape(row.progress.summary) + '</p>' : '')
           + '<footer>' + (time && Number.isFinite(time.getTime()) ? '<time datetime="' + escape(row.updatedAt) + '">' + escape(time.toLocaleString('zh-CN',{hour12:false})) + '</time>' : '')
@@ -1068,7 +1146,7 @@
   // Ordinary Workers are allocated by task; old group records remain only for draft compatibility.
   function topologyWorkerPool(n) {
     const expanded = expandedPools.has(n.id), name = escape(n.name), id = escape(n.id);
-    const workerModelText = modelSummaryText(effectiveWorkerModel(n));
+    const workerModelText = workerModelSummary(n);
     return `<div class="topology-worker agent-worker worker-pool${expanded?' is-expanded':''}" data-worker-id="workers:${id}" data-worker-owner="${id}" data-worker-type="agent"><button type="button" class="topology-worker-main" data-action="topology-pool-toggle" data-id="${id}" aria-label="${expanded?'收起':'展开'}普通 Worker：${name}" aria-expanded="${expanded}"${expanded?` aria-controls="pool-${id}"`:''} title="${name} · 按任务自动分配 Worker"><span class="topology-role-icon agent" aria-hidden="true">${icon('bots')}</span><span class="worker-copy"><strong>普通 Worker</strong><small>DSH <span class="execution-type agent">Agent</span> · <span data-worker-capacity="${id}">${escape(workerCapacity(n))}</span></small><small class="worker-model-line" data-worker-model="${id}">${escape(workerModelText)}</small></span><span class="worker-purpose sr-only">按任务自动分配 Worker，共用本实例的执行配置。</span><span class="pool-disclosure">${icon('chevron')}</span></button><button type="button" class="topology-pool-config" data-action="topology-worker-config" data-id="${id}" aria-label="配置普通 Worker：${name}" title="更换 Worker 模型、工具与技能">${icon('settings')}</button>${expanded?`<div class="worker-pool-detail" id="pool-${id}" role="region" aria-label="${name}的普通 Worker 执行情况"><div class="pool-state">${icon('activity')}<span data-worker-status="${id}">${escape(workerStatus(n.id))}</span></div><small data-worker-capacity-detail="${id}">${escape(workerCapacityDetail(n))}</small></div>`:''}</div>`;
   }
   function topologyBranch(n) {
@@ -1214,9 +1292,17 @@
     } else if (hasCatalog && window.jarvisModels?.find && !window.jarvisModels.find({ groups }, brainModel)) {
       items.push({ level: 'error', text: `贾维斯模型在当前 DSH 目录中不可用：${brainModel.provider}/${brainModel.model}`, href: brainRoute, linkLabel: '更换模型' });
     }
+    const routerModel = effectiveEvalModel(n);
+    if (organizationMode() && routerModel !== undefined && !n.executionError) {
+      if (!routerModel?.provider || !routerModel?.model) {
+        items.push({ level: 'warn', text: 'Router 路由模型尚未指定。', href: routerModelRoute(n.id), linkLabel: '设置 Router' });
+      } else if (hasCatalog && window.jarvisModels?.find && !window.jarvisModels.find({ groups }, routerModel)) {
+        items.push({ level: 'warn', text: `当前模型目录未列出 Router 模型 ${routerModel.provider}/${routerModel.model}，请核对可用性。`, href: routerModelRoute(n.id), linkLabel: '检查 Router' });
+      }
+    }
     const workerModel = effectiveWorkerModel(n);
-    if (workerModel) {
-      if (!workerModel.provider || !workerModel.model) {
+    if (workerModel !== undefined) {
+      if (!workerModel?.provider || !workerModel?.model) {
         items.push({ level: 'error', text: 'Worker 模型尚未配置。', href: editorRoute(n.id, 'access'), linkLabel: '设置 Worker' });
       } else if (hasCatalog && window.jarvisModels?.find && !window.jarvisModels.find({ groups }, workerModel)) {
         items.push({ level: 'error', text: `Worker 模型在当前 DSH 目录中不可用：${workerModel.provider}/${workerModel.model}`, href: editorRoute(n.id, 'access'), linkLabel: '更换模型' });
@@ -1318,15 +1404,7 @@
   }
   function syncInlineCtrl(ctrl) {
     const id = ctrl.dataset.id, compact = ctrl.dataset.compact === '1';
-    const runtime = runtimeOf(id), phase = runtime?.phase;
-    const isPending = pendingControl?.id === id;
-    const transitional = ['starting', 'stopping'].includes(phase) || runtime?.startup?.state === 'starting';
-    const loading = isPending || transitional;
-    const pendingAction = isPending ? pendingControl.action : phase === 'stopping' ? 'stop' : 'start';
-    const active = Boolean(runtime?.pid || runtime?.cleanupPending || ['ready', 'running'].includes(phase));
-    const nextAction = active ? 'rail-stop' : 'rail-start';
-    const nextLabel = loading ? ({ start: '启动中…', stop: '停止中…', restart: '重启中…' }[pendingAction] || '处理中…') : active ? '停止' : '启动';
-    const nextDisabled = service.busy || settingsPending() || !!service.error || loading || (active ? !runtime?.pid && !runtime?.cleanupPending : !!runtime?.cleanupPending);
+    const { active, action: nextAction, label: nextLabel, disabled: nextDisabled, loading, glyph } = inlineControlState(id);
     if (ctrl.dataset.action !== nextAction) ctrl.dataset.action = nextAction;
     const nextClass = `org-inline-ctrl ${active ? 'stop' : 'start'}${compact ? ' is-compact' : ''}${loading ? ' is-loading' : ''}`;
     if (ctrl.className !== nextClass) ctrl.className = nextClass;
@@ -1335,10 +1413,23 @@
     const aria = `${nextLabel} ${nameOf(id)}`;
     if (ctrl.getAttribute('aria-label') !== aria) ctrl.setAttribute('aria-label', aria);
     if (ctrl.title !== nextLabel) ctrl.title = nextLabel;
-    const nextKey = `${active ? '1' : '0'}:${compact ? '1' : '0'}:${loading ? pendingAction : ''}`;
+    const nextKey = `${active ? '1' : '0'}:${compact ? '1' : '0'}:${nextLabel}`;
     if (ctrl.dataset.ctrlKey !== nextKey) {
       ctrl.dataset.ctrlKey = nextKey;
-      ctrl.innerHTML = `${icon(loading ? 'spinner' : active ? 'stop' : 'play')}${compact ? '' : `<span>${nextLabel}</span>`}`;
+      ctrl.innerHTML = `${icon(glyph)}${compact ? '' : `<span>${nextLabel}</span>`}`;
+    }
+  }
+  function updateExecutionLabels(id) {
+    for (const [attr, read] of [
+      ['data-worker-capacity', workerCapacity], ['data-worker-model', workerModelSummary],
+      ['data-org-eval-model', routerModelSummary], ['data-org-worker-model', workerModelSummary],
+    ]) {
+      for (const label of main.querySelectorAll('[' + attr + ']')) {
+        const owner = label.getAttribute(attr);
+        if (id && owner !== id) continue;
+        const value = read(node(owner));
+        if (label.textContent !== value) label.textContent = value;
+      }
     }
   }
   function updateRuntimeStatus() {
@@ -1363,12 +1454,9 @@
     }
     for (const label of main.querySelectorAll('[data-brain-runtime]')) { const t = '大脑 · '+runtimeLabel(label.dataset.brainRuntime); if (label.textContent !== t) label.textContent = t; }
     for (const label of main.querySelectorAll('[data-worker-status]')) { const t = workerStatus(label.dataset.workerStatus); if (label.textContent !== t) label.textContent = t; }
-    for (const label of main.querySelectorAll('[data-worker-capacity]')) { const t = workerCapacity(node(label.dataset.workerCapacity)); if (label.textContent !== t) label.textContent = t; }
+    updateExecutionLabels();
     for (const label of main.querySelectorAll('[data-brain-model]')) { const t = modelSummaryText(effectiveBrainModel(node(label.dataset.brainModel))); if (label.textContent !== t) label.textContent = t; }
-    for (const label of main.querySelectorAll('[data-worker-model]')) { const t = modelSummaryText(effectiveWorkerModel(node(label.dataset.workerModel))); if (label.textContent !== t) label.textContent = t; }
     for (const label of main.querySelectorAll('[data-org-brain-model]')) { const t = modelSummaryText(effectiveBrainModel(node(label.dataset.orgBrainModel))); if (label.textContent !== t) label.textContent = t; }
-    for (const label of main.querySelectorAll('[data-org-eval-model]')) { const t = modelSummaryText(effectiveEvalModel(node(label.dataset.orgEvalModel))); if (label.textContent !== t) label.textContent = t; }
-    for (const label of main.querySelectorAll('[data-org-worker-model]')) { const t = modelSummaryText(effectiveWorkerModel(node(label.dataset.orgWorkerModel))); if (label.textContent !== t) label.textContent = t; }
     const rootBrainFact = main.querySelector('[data-config="root-brain-model"] p');
     if (rootBrainFact) {
       const m = apiClient()?.state?.model?.value ?? {}, groups = apiClient()?.state?.models?.groups ?? [];
@@ -1381,7 +1469,8 @@
     for (const label of main.querySelectorAll('[data-runtime-label]')) {
       const text = runtimeLabel(label.dataset.runtimeLabel), s = runtimeStateAttr(label.dataset.runtimeLabel);
       if (label.dataset.runtimeState !== s) label.dataset.runtimeState = s;
-      if (label.textContent !== text) label.textContent=text;
+      const caption = label.querySelector('span');
+      if (caption.textContent !== text) caption.textContent = text;
     }
     for (const el of main.querySelectorAll('[data-org-blocked-guide]')) {
       const guide = blockedGuide(el.dataset.orgBlockedGuide);
@@ -1426,19 +1515,20 @@
     query.textContent=unavailable?service.error:runtimeControlPoll?.error||detail?.queryError||''; query.hidden=!query.textContent;
     const phase=runtime?.phase, transitional=['starting','stopping'].includes(phase)||runtime?.startup?.state==='starting';
     const running=['ready','running'].includes(phase), blocked=service.busy || transitional || unavailable || settingsPending() || !service.snapshot.configured;
+    const retry = canRetryRecovery(runtime);
     for (const control of panel.querySelectorAll('[data-action^="runtime-"]')) {
       const action=control.dataset.action; if (action==='runtime-config') continue;
       const verb=action.slice(8);
       const isLoading=(pendingControl?.id===id && pendingControl?.action===verb)
         || (verb==='start' && (phase==='starting' || runtime?.startup?.state==='starting'))
         || (verb==='stop' && phase==='stopping');
-      control.disabled=blocked || (action==='runtime-start'?(running||!!runtime?.cleanupPending):action==='runtime-stop'?!runtime?.pid&&!runtime?.cleanupPending:!runtime?.pid);
+      control.disabled=blocked || (action==='runtime-start'?(running||(runtime?.cleanupPending&&!retry)):action==='runtime-stop'?!runtime?.pid&&!runtime?.cleanupPending:!runtime?.pid);
       control.classList.toggle('is-loading', isLoading);
       if (isLoading) control.setAttribute('aria-busy', 'true'); else control.removeAttribute('aria-busy');
-      const loadKey = isLoading ? verb : '';
+      const loadKey = isLoading ? verb : retry && verb === 'start' ? 'retry' : '';
       if (control.dataset.loadingKey !== loadKey) {
         control.dataset.loadingKey = loadKey;
-        const defaults = { start: ['启动实例', ''], restart: ['重启实例', 'refresh'], stop: ['停止实例', ''] }[verb];
+        const defaults = { start: [retry ? '重试恢复' : '启动实例', ''], restart: ['重启实例', 'refresh'], stop: ['停止实例', ''] }[verb];
         if (isLoading) {
           control.innerHTML = `${icon('spinner')}<span>${{ start: '正在启动…', restart: '正在重启…', stop: '正在停止…' }[verb]}</span>`;
         } else if (defaults) {
@@ -1446,21 +1536,22 @@
         }
       }
     }
-    set('action-note',runtime?.startup?.state==='starting'?startupStages[runtime.startup.stage]||'正在启动…':service.busy?'正在处理…':transitional?'进程正在切换状态。':runtime?.cleanupPending?'会话清理未完成，可重试停止实例。':'');
+    set('action-note',runtime?.startup?.state==='starting'?startupStages[runtime.startup.stage]||'正在启动…':service.busy?'正在处理…':transitional?'进程正在切换状态。':retry?'重试恢复会先清理旧会话，再启动实例。停止实例会终止在途委派。':runtime?.cleanupPending?'会话清理未完成，可重试停止实例。':'');
     const lifecycle=panel.querySelector('[data-runtime-lifecycle]');
     const events=detail?.lifecycle||[];
-    const eventName = item => item.event==='startup-progress'?`${startupStages[item.stage]||'启动阶段'} · ${startupStageStates[item.status]||'状态已更新'}`:item.event.startsWith('startup-')?startupStates[item.event.slice(8)]||'启动状态已更新':({start:'开始启动',starting:'开始启动',started:'已启动',ready:'已就绪',stop:'停止',stopping:'开始停止',stopped:'已停止',exit:'进程退出',failed:'启动失败','initialization-failed':'初始化失败',restart:'重启'}[item.event]||item.event);
+    const eventName = item => item.event==='startup-progress'?`${startupStages[item.stage]||'启动阶段'} · ${startupStageStates[item.status]||'状态已更新'}`:item.event.startsWith('startup-')?startupStates[item.event.slice(8)]||'启动状态已更新':({'idle-sleep':'空闲休眠',start:'开始启动',starting:'开始启动',started:'已启动',ready:'已就绪',stop:'停止',stopping:'开始停止',stopped:'已停止',exit:'进程退出',failed:'启动失败','initialization-failed':'初始化失败',restart:'重启'}[item.event]||item.event);
     const markup=events.length?`<ol class="runtime-event-list">${events.slice(-20).reverse().map(item=>`<li><span>${escape(eventName(item))}</span><small>${escape(item.at)} · 第 ${escape(item.generation)} 代${item.pid?` · PID ${escape(item.pid)}`:''}${item.elapsedMs!==undefined?` · 累计 ${escape(seconds(item.elapsedMs))}`:''}${item.code!==undefined?` · 退出码 ${escape(item.code)}`:''}${item.signal?` · ${escape(item.signal)}`:''}</small></li>`).join('')}</ol>`:`<div class="empty-state compact">${icon('clock')}<p>${detail?.queryError?'维护记录暂不可用':'暂无运行维护记录'}</p></div>`;
     if (lifecycle.innerHTML!==markup) lifecycle.innerHTML=markup;
   }
   async function controlRuntime(action,id) {
     if (!connected() || settingsPending() || service.busy || id!==currentInstanceId || !service.snapshot.configured) return;
+    const payload = runtimeRequest(action, id);
     service.busy=true; service.epoch++; service.controlError=''; pendingControl={id,action,startedAt:Date.now()}; clearTimeout(service.pollTimer);
     announce({start:'正在启动',stop:'正在停止',restart:'正在重启'}[action]+` ${nameOf(id)}…`);
     const poll=runtimeControlPoll={id,action,previousAttempt:runtimeOf(id)?.startup?.id,requestedAt:Date.now(),error:'',timer:null};
     updateRuntimeStatus(); scheduleRuntimeControlPoll(poll);
     try {
-      let snapshot=await apiClient().api('/api/system/'+encodeURIComponent(id)+'/'+action,'POST',{revision:service.snapshot.revision,view:'topology'});
+      let snapshot=await apiClient().api('/api/system/'+encodeURIComponent(id)+'/'+action,'POST',payload);
       runtimeControlPoll=null; pendingControl=null; clearTimeout(poll.timer); service.epoch++;
       if (snapshot.view==='topology') {
         snapshot=snapshot.revision===service.snapshot.revision ? {...service.snapshot,runtime:snapshot.runtime} : await apiClient().api('/api/system');
@@ -1481,13 +1572,14 @@
   async function controlInstance(action, id) {
     if (!connected() || settingsPending() || service.busy || !service.snapshot.configured || !node(id)) return;
     if (id === currentInstanceId && currentView === 'runtime') { return controlRuntime(action, id); }
+    const payload = runtimeRequest(action, id);
     service.busy = true; service.epoch++; service.controlError = ''; pendingControl = { id, action, startedAt: Date.now() }; clearTimeout(service.pollTimer);
     announce(`${action === 'start' ? '正在启动' : '正在停止'} ${nameOf(id)}…`);
     const poll = action === 'start' ? (runtimeControlPoll = { id, action, previousAttempt: runtimeOf(id)?.startup?.id, requestedAt: Date.now(), error: '', timer: null }) : null;
     updateRuntimeStatus();
     if (poll) scheduleRuntimeControlPoll(poll);
     try {
-      let snapshot = await apiClient().api('/api/system/' + encodeURIComponent(id) + '/' + action, 'POST', { revision: service.snapshot.revision, view: 'topology' });
+      let snapshot = await apiClient().api('/api/system/' + encodeURIComponent(id) + '/' + action, 'POST', payload);
       runtimeControlPoll = null; pendingControl = null; if (poll) clearTimeout(poll.timer); service.epoch++;
       if (snapshot.view === 'topology') {
         snapshot = snapshot.revision === service.snapshot.revision ? { ...service.snapshot, runtime: snapshot.runtime } : await apiClient().api('/api/system');
@@ -1570,7 +1662,7 @@
       if (n.kind==='instance' && !draft.nodes.some(parent => parent?.id === n.parent && ['root','instance'].includes(parent.kind))) problems.push(`${label}：上级组织不存在。`);
       if (!Number.isInteger(n.concurrency)||n.concurrency<1||n.concurrency>16) problems.push(`${label}：任务并发须为 1–16。`);
       if (!n.model || typeof n.model!=='object' || !n.model.provider || !n.model.model) problems.push(`${label}：需要明确的模型服务和模型。`);
-      if (!Array.isArray(n.workerTools)||n.workerTools.some(tool=>!['read','glob','grep','read_image','write','edit','bash','pwsh','web_search','web_fetch'].includes(tool))) problems.push(`${label}：需要有效的 Worker 工具配置。`);
+      if (!Array.isArray(n.workerTools)||n.workerTools.some(tool=>!['read','glob','grep','read_image','write','edit','bash','pwsh','web_search','web_fetch','run_model_verification'].includes(tool))) problems.push(`${label}：需要有效的 Worker 工具配置。`);
     }
     if (!draft.nodes.some(n=>n?.id===rootId()&&n.kind==='root'&&n.parent===null)) problems.push('草稿缺少有效的根实例。');
     if (hasParentCycle(draft.nodes)) problems.push('组织的上级关系形成循环。');
@@ -1597,12 +1689,12 @@
     return { id: `unit-${Date.now().toString(36)}-${Math.random().toString(36).slice(2,7)}`, parent, kind: 'instance', name: '', brainName:'贾维斯', description: '', capabilities: '', mode: 'local', concurrency: 2, model: 'follow', workspace: '', endpoint: '', credential: '', scope: '', recovery: true, autostart: false };
   }
   function openEditor(id, isNew = false, tab = 'basic', section = 'source') {
-    if (service.busy || settingsPending()) return;
-    if (connected() && !editor) state={version:1,nodes:structuredClone(service.snapshot.nodes)};
-    if (!node(id) || node(id).kind === 'worker') return;
-    if (editor?.dirty) {
+    if (service.busy || engineBusy() || routerModelBusy() || settingsPending()) return;
+    if (editor?.dirty || engineDirty() || routerModelDirty()) {
       captureForm(); showLeaveRequest({ view: 'editor', id, isNew, tab }); return;
     }
+    if (connected()) state={version:1,nodes:structuredClone(service.snapshot.nodes)};
+    if (!node(id) || node(id).kind === 'worker') return;
     editorReturn = currentView === 'editor' ? editorReturn : currentView;
     deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
     editor = { isNew, value: structuredClone(isNew ? draftFor(id) : node(id)), dirty: false, revision:service.snapshot?.revision };
@@ -1635,8 +1727,17 @@
     engineMount?.controller?.unmount(); engineMount=null;
     if (touchedId && connected()) void refreshOrganizationProjection(touchedId);
   }
+  function unmountRouterModel() {
+    const touchedId = routerModelTouched;
+    routerModelTouched = null;
+    routerModelMountEpoch++;
+    routerModelMount?.controller?.unmount(); routerModelMount = null;
+    if (touchedId && connected()) void refreshOrganizationProjection(touchedId);
+  }
   const engineDirty = () => !!engineMount?.controller?.isDirty();
   const engineBusy = () => !!engineMount?.controller?.isBusy();
+  const routerModelDirty = () => !!routerModelMount?.controller?.isDirty();
+  const routerModelBusy = () => !!routerModelMount?.controller?.isBusy();
   const engineLocation = () => ({group:engineTab,...engineQuery});
   function openEngineSession(sessionId) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,199}$/.test(sessionId)) return Promise.reject(new Error('原生会话标识无效。'));
@@ -1671,7 +1772,7 @@
         onSettingsChanged:change=>{
           if (epoch!==engineMountEpoch || editor?.value.id!==identity) return;
           engineSettingsTouched=identity;
-          void refreshOrganizationProjection(identity,{syncRevision:change?.kind==='worker-capabilities'});
+          void refreshOrganizationProjection(identity);
           if (change?.kind==='parent-repository' || change?.kind==='github-connection' || change?.block==='source:github') {
             window.jarvisCopyUI?.syncOrgStatus(identity);
           }
@@ -1690,12 +1791,39 @@
       target.innerHTML=`<div class="engine-load-failure" role="alert"><p>${escape(error.message || '完整任务引擎设置暂时无法读取。')}</p>${button('重新读取','engine-retry','','secondary')}</div>`;
     });
   }
+  function mountRouterModel(n, target) {
+    const epoch=++routerModelMountEpoch, identity=n.id;
+    routerModelMount={id:identity,target,controller:null};
+    const load=window.superagentSettings?.mountSuperagentRouterModel
+      ? Promise.resolve(window.superagentSettings) : import(apiClient().url('/organization.js'));
+    load.then(module=>{
+      if (epoch!==routerModelMountEpoch || !target.isConnected || editor?.value.id!==identity || editorTab!=='basic') return;
+      if (typeof module.mountSuperagentRouterModel !== 'function') throw new Error('当前设置组件不支持 Router 模型配置，请刷新页面。');
+      routerModelMount.controller=module.mountSuperagentRouterModel(target,{instanceId:identity,csrf:apiClient().state.csrf,mountModelPicker:jarvisModels.mount,
+        onSettingsChanged:()=>{
+          if (epoch!==routerModelMountEpoch || editor?.value.id!==identity) return;
+          routerModelTouched=identity;
+          void refreshOrganizationProjection(identity);
+        },
+        onDraftStateChange:({dirty,busy})=>{
+          if (epoch!==routerModelMountEpoch || editor?.value.id!==identity) return;
+          const submit=byId('unit-form')?.querySelector('.form-footer [type="submit"]');
+          if (submit) submit.disabled=dirty || busy;
+          const indicator=byId('draft-indicator');
+          if (indicator) indicator.textContent=busy?'正在保存 Router 模型…':dirty?'请先在上方保存或放弃 Router 模型更改':editor.dirty?'有未保存的更改':'保存当前实例配置';
+        },
+      });
+    }).catch(error=>{
+      if (epoch!==routerModelMountEpoch || !target.isConnected) return;
+      target.innerHTML=`<div class="engine-load-failure" role="alert"><p>${escape(error.message || 'Router 模型暂时无法读取。')}</p>${button('重新读取','router-model-retry','','secondary')}</div>`;
+    });
+  }
   function renderEditor() {
     if (!editor) { navigate('overview'); return; }
     const n = editor.value, tabs = editorTabs(n); if (!tabs.some(([id])=>id===editorTab)) editorTab = 'basic';
     const title = editor.isNew ? '添加下级 SuperJarvis' : organizationMode() ? n.name+' · 设置' : '实例配置';
     const embedded=organizationMode() && editorTab==='engine' && !editor.isNew;
-    const saveNote=!connected()?'尚未应用到运行环境':editor.isNew?'可在集团运行时添加下级，当前对话和任务继续运行。保存后下级尚未启动，请进入下级的运行状态，启动后即可接单。':organizationMode()?'组织信息可在运行时保存，页面名称立即更新；大脑名称和路由说明在下次启动后生效。修改模型须先停止当前组织，保存后下次启动生效。更换上级须等相关旧工单与会话收尾，新关系保存后立即生效。':'修改运行中的实例前，请先停止该实例';
+    const saveNote=!connected()?'尚未应用到运行环境':editor.isNew?'可在集团运行时添加下级，当前对话和任务继续运行。保存后下级尚未启动，请进入下级的运行状态，启动后即可接单。':organizationMode()?'组织信息可在运行时保存，页面名称立即更新；大脑名称和路由说明在下次启动后生效。修改贾维斯模型须先停止当前组织，保存后下次启动生效。Router 模型单独保存，下次请求生效。更换上级须等相关旧工单与会话收尾，新关系保存后立即生效。':'修改运行中的实例前，请先停止该实例';
     if (embedded && engineMount?.id===n.id && engineMount.target.isConnected) {
       for (const tab of main.querySelectorAll('[data-action="editor-tab"]')) {
         const active=tab.dataset.id===editorTab;
@@ -1704,7 +1832,12 @@
       }
       engineMount.controller?.update(engineLocation()); return;
     }
+    // Preserve the React root (including pending drafts) through same-page hash changes,
+    // metadata validation errors and duplicate render events.
+    const retainedRouter = editorTab==='basic' && routerModelMount?.id===n.id && routerModelMount.target.isConnected
+      ? routerModelMount.target : null;
     unmountEngine();
+    if (!retainedRouter) unmountRouterModel();
     const blockersHtml = renderBlockersPanel(formBlockers);
     const content=embedded?`<div class="editor-content superagent-engine-host" id="superagent-engine-host"><p role="status">正在读取完整任务引擎设置…</p></div>`:`<form class="editor-content" id="unit-form" novalidate><div class="editor-form-body">${editorFields(n)}<p class="field-error" id="form-error" role="alert" hidden></p><div class="form-blockers" id="form-blockers"${blockersHtml ? '' : ' hidden'}>${blockersHtml}</div><div id="system-conflict-review" hidden></div></div><div class="form-footer"><div class="save-scope"><span id="draft-indicator">${editor.dirty?'有未保存的更改':connected()?(organizationMode()?'保存当前实例配置':'保存到系统'):'保存到此窗口'}</span><small>${saveNote}</small></div><div>${button('取消','cancel-edit','','secondary')}<button class="btn primary" type="submit">${icon('check')}<span>${editor.isNew?'保存并添加':'保存配置'}</span></button></div></div></form>`;
     const branchCtrl = connected() && !editor.isNew ? `<span class="org-branch-actions" data-branch-actions="${escape(n.id)}">${branchControlButtonsHtml(n.id)}</span>` : '';
@@ -1716,9 +1849,22 @@
     const copyBanner = connected() && !editor.isNew && n.origin ? `<div id="org-copy-status-banner" data-copy-status-org="${escape(n.id)}" hidden></div>` : '';
     main.innerHTML = `<div class="editor-header" data-current-instance="${escape(currentInstanceId)}"><div class="editor-context">${breadcrumb()}<div class="editor-title-row"><h1 id="composition-title" tabindex="-1">${escape(title)}</h1>${originBadge}</div></div><div class="editor-header-actions">${branchCtrl}${moveBtn}<button class="back-link" type="button" data-action="cancel-edit">${icon('back')}<span>返回${{overview:'概览',children:'下级实例',workers:'普通 Worker',runtime:'运行状态'}[editorReturn]}</span></button></div></div>${copyBanner}<div class="editor-layout"><nav class="editor-nav" aria-label="配置分区">${tabs.map(([id,label])=>`<button type="button" class="${editorTab===id?'active':''}" data-action="editor-tab" data-id="${id}"${editorTab===id?' aria-current="page"':''}>${label}</button>`).join('')}</nav>${content}</div>`;
     if (embedded) mountEngine(n,byId('superagent-engine-host'));
+    else if (organizationMode() && editorTab==='basic' && !editor.isNew) {
+      const host=byId('superagent-router-model-host');
+      if (retainedRouter) {
+        host.replaceWith(retainedRouter);
+        byId('unit-form').querySelector('.form-footer [type="submit"]').disabled=routerModelBusy() || routerModelDirty();
+      } else mountRouterModel(n,host);
+      if (location.hash===routerModelRoute(n.id)) focusRouterModel();
+    }
     mountModelPickers();
     if (service.conflict) showConflictReview(service.conflict);
     if (connected() && !editor.isNew && n.origin) window.jarvisCopyUI?.syncOrgStatus(n.id);
+  }
+  function focusRouterModel() {
+    const host=byId('superagent-router-model-host');
+    host?.closest('section')?.scrollIntoView?.({block:'center'});
+    host?.focus({preventScroll:true});
   }
   function deleteBlockers(n) {
     const directChildren = children(n.id).filter(item => item.kind !== 'worker');
@@ -1800,15 +1946,17 @@
     const liveNode = node(n.id) || n;
     const rows = [
       ['大脑模型（贾维斯）', modelSummaryText(effectiveBrainModel(liveNode)), n.kind === 'root' ? '#settings/model' : editorRoute(n.id, 'brain'), '更换', `data-org-brain-model="${escape(n.id)}"`],
-      ['任务路由模型（Router）', modelSummaryText(effectiveEvalModel(liveNode)), editorRoute(n.id, 'router'), '在任务引擎更换', `data-org-eval-model="${escape(n.id)}"`],
-      ['Worker 执行模型', modelSummaryText(effectiveWorkerModel(liveNode)), editorRoute(n.id, 'access'), '在执行设置更换', `data-org-worker-model="${escape(n.id)}"`],
+      ['任务路由模型（Router）', routerModelSummary(liveNode), routerModelRoute(n.id), '在组织信息更换', `data-org-eval-model="${escape(n.id)}"`],
+      ['Worker 执行模型', workerModelSummary(liveNode), editorRoute(n.id, 'access'), '在执行设置更换', `data-org-worker-model="${escape(n.id)}"`],
     ];
-    return `<section class="form-section org-model-shortcuts" data-org-model-shortcuts><div class="section-title"><div><h2>模型分工与快捷入口</h2><p>架构图与组织清单显示各角色的生效模型；任务路由与 Worker 模型在任务引擎对应分区修改。</p></div></div><dl class="org-model-shortcut-list">${rows.map(([label, value, href, cta, attr]) => `<div><dt>${label}</dt><dd><span ${attr}>${escape(value)}</span><a class="org-model-edit" href="${escape(href)}">${cta}</a></dd></div>`).join('')}</dl></section>`;
+    return `<section class="form-section org-model-shortcuts" data-org-model-shortcuts><div class="section-title"><div><h2>模型分工与快捷入口</h2><p>贾维斯负责接单，Router 判断如何分派，Worker 执行任务。各角色的模型分别保存。</p></div></div><dl class="org-model-shortcut-list">${rows.map(([label, value, href, cta, attr]) => `<div><dt>${label}</dt><dd><span ${attr}>${escape(value)}</span><a class="org-model-edit" href="${escape(href)}">${cta}</a></dd></div>`).join('')}</dl></section>`;
   }
   function editorFields(n) {
     if (editorTab === 'basic') {
       const candidates = state.nodes.filter(item=>item.kind!=='worker' && item.id!==n.id && !ancestry(item.id).some(a=>a.id===n.id));
-      return section('','',`<div class="field-grid">${field('组织名称','name',n.name,{required:true,max:40,placeholder:'例如：研发',help:'例如研发中心，用于拓扑分组和组织层级。'})}${organizationMode()?'':field('大脑名称','brainName',n.brainName,{required:true,max:40,placeholder:'贾维斯',help:'组织内负责协调工作的助手，与组织名称独立。'})}${n.kind!=='root'&&(!connected()||!editor.isNew)?selectField('直属上级','parent',n.parent,candidates.map(item=>[item.id,ancestry(item.id).map(a=>a.name).join(' / ')]),'旧工单与会话结束后才能移动。工作区、权限身份、历史工单和成果保持；新派工按新归属校验。'):''}${field('职责','description',n.description,{wide:true,max:180,placeholder:'这个组织负责什么？'})}${field('能力标签','capabilities',n.capabilities,{wide:true,placeholder:'开发、测试、代码审查',help:n.kind==='root'?'描述本实例能力；标签不会自动启用工具或技能。':'供上级 Router 判断是否交给本实例；标签不会自动启用工具或技能。'})}</div><details class="identity-details"><summary>实例标识</summary><div class="field-grid">${field('实例 ID','instance-display',n.id,{readonly:true,help:'系统标识固定，修改名称不影响关联。'})}</div></details>`)+(connected()&&!organizationMode()?brainModelFields(n)+section('Router 模型','负责任务判断与分派，选择本地 Worker 或下级实例。',modelFields(n,'router')):'')+orgModelShortcuts(n)+deleteOrganizationSection(n);
+      const routerPanel = organizationMode() && connected() && !editor.isNew
+        ? section('任务路由模型（Router）','负责判断和分派任务。此处单独保存，下次请求生效，保留当前评估策略和超时。','<div id="superagent-router-model-host" data-router-model-host tabindex="-1"><p class="dt-hint">正在读取 Router 模型…</p></div>') : '';
+      return section('','',`<div class="field-grid">${field('组织名称','name',n.name,{required:true,max:40,placeholder:'例如：研发',help:'例如研发中心，用于拓扑分组和组织层级。'})}${organizationMode()?'':field('大脑名称','brainName',n.brainName,{required:true,max:40,placeholder:'贾维斯',help:'组织内负责协调工作的助手，与组织名称独立。'})}${n.kind!=='root'&&(!connected()||!editor.isNew)?selectField('直属上级','parent',n.parent,candidates.map(item=>[item.id,ancestry(item.id).map(a=>a.name).join(' / ')]),'旧工单与会话结束后才能移动。工作区、权限身份、历史工单和成果保持；新派工按新归属校验。'):''}${field('职责','description',n.description,{wide:true,max:180,placeholder:'这个组织负责什么？'})}${field('能力标签','capabilities',n.capabilities,{wide:true,placeholder:'开发、测试、代码审查',help:n.kind==='root'?'描述本实例能力；标签不会自动启用工具或技能。':'供上级 Router 判断是否交给本实例；标签不会自动启用工具或技能。'})}</div><details class="identity-details"><summary>实例标识</summary><div class="field-grid">${field('实例 ID','instance-display',n.id,{readonly:true,help:'系统标识固定，修改名称不影响关联。'})}</div></details>`)+routerPanel+(connected()&&!organizationMode()?brainModelFields(n)+section('Router 模型','负责任务判断与分派，选择本地 Worker 或下级实例。',modelFields(n,'router')):'')+orgModelShortcuts(n)+deleteOrganizationSection(n);
     }
     if (editorTab === 'brain') return section('贾维斯','负责接收上级交办，理解任务要求。',field('助手名称','brainName',n.brainName,{required:true,max:40}))+brainModelFields(n)+orgModelShortcuts(n);
     if (editorTab === 'engine') return engineFields(n);
@@ -1945,7 +2093,10 @@
     control?.setAttribute('aria-invalid','true'); control?.focus();
   }
   function saveEditor(event) {
-    event.preventDefault(); if (!editor || service.busy || settingsPending()) return; captureForm(); const value=structuredClone(editor.value);
+    event.preventDefault();
+    if (!editor || service.busy || settingsPending() || routerModelBusy()) return;
+    if (routerModelDirty()) { focusRouterModel(); announce('请先保存或放弃 Router 模型更改。'); return; }
+    captureForm(); const value=structuredClone(editor.value);
     // Organization relationships define routing; obsolete draft controls are no longer saved.
     delete value.redelegate; delete value.depth;
     if (connected()) { saveConnectedEditor(value); return; }
@@ -2046,10 +2197,10 @@
     byId('composition-title')?.focus();
   }
   function goTo(destination) {
-    if (service.busy || engineBusy()) return;
+    if (service.busy || engineBusy() || routerModelBusy()) return;
     if (editor) {
       captureForm();
-      if (editor.dirty || engineDirty()) { showLeaveRequest(destination); return; }
+      if (editor.dirty || engineDirty() || routerModelDirty()) { showLeaveRequest(destination); return; }
       editor=null; service.conflict=null;
     }
     if (destination.instanceId) {
@@ -2060,8 +2211,11 @@
     search=''; navigate(destination.view);
   }
   page.addEventListener('click', event => {
+    if (routerModelMount && event.target.closest('a.org-model-edit')?.getAttribute('href')===routerModelRoute(routerModelMount.id)) {
+      event.preventDefault(); focusRouterModel(); return;
+    }
     const target=event.target.closest('[data-action], [data-view]'); if(!target) return;
-    if (target.disabled || service.busy || engineBusy()) return;
+    if (target.disabled || service.busy || engineBusy() || routerModelBusy()) return;
     if(target.dataset.view) { event.preventDefault(); goTo({view:target.dataset.view,instanceId:target.dataset.instanceId}); return; }
     const {action,id}=target.dataset;
     if (action==='blocker-navigate') {
@@ -2121,6 +2275,7 @@
     if (action==='batch-cancel') { pendingBatchAction=null; syncDirectoryRail(); return; }
     if (action==='batch-confirm') { if (pendingBatchAction) void runBatchControl(pendingBatchAction.action, pendingBatchAction.scopeId); return; }
     if (action==='overview-mode') { if (overviewMode===id || !['topology','list'].includes(id)) return; overviewMode=id; render(); return; }
+    if (action==='router-model-retry') { captureForm(); unmountRouterModel(); renderEditor(); return; }
     if (action==='engine-retry') { unmountEngine(); renderEditor(); return; }
     if (action === 'topology-config' || action === 'topology-worker-config') { requestEditor(id,action === 'topology-worker-config'?'access':organizationMode()?'brain':'basic'); return; }
     if (action.startsWith('topology-')) { updateTopology(action,id); return; }
@@ -2130,6 +2285,9 @@
     if(action==='add-instance') { if(state.nodes.filter(n=>n.kind!=='worker').length>=60) { announce(connected()?'系统实例已达容量上限。':'当前配置草稿已达容量上限。'); return; } openEditor(currentInstanceId,true); }
     if(action==='editor-tab') { if(organizationMode()&&!editor.isNew) { location.hash=editorRoute(editor.value.id,id); return; } captureForm(); selectEditorTab(id); renderEditor(); }
     if(action==='mode') { captureForm(); editor.value.mode=id; editor.dirty=true; renderEditor(); }
+    if ((action==='delete-org-open' || action==='delete-org-confirm') && routerModelDirty()) {
+      announce('请先保存或放弃 Router 模型更改。'); return;
+    }
     if(action==='delete-org-open') {
       if (!editor || editor.isNew || !connected()) return;
       const { directChildren, activeInstances } = deleteBlockers(editor.value);
@@ -2149,7 +2307,7 @@
     if(action==='delete-org-confirm') { void deleteOrganization(id); return; }
     if(action==='cancel-edit') { deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = []; goTo({view:editorReturn}); }
     if(action==='discard') {
-      engineMount?.controller?.discard(); unmountEngine();
+      engineMount?.controller?.discard(); unmountEngine(); routerModelMount?.controller?.discard(); unmountRouterModel();
       const destination=pendingDestination || {view:editorReturn}; editor=null; pendingDestination=null; service.conflict=null; formBlockers = [];
       if(destination.view==='editor') openEditor(destination.id,destination.isNew,destination.tab); else goTo(destination);
     }
@@ -2172,7 +2330,7 @@
       const errEl=byId('org-delete-error'); if(errEl) { errEl.textContent=''; errEl.hidden=true; }
       return;
     }
-    if(event.target.closest('[data-org-delete-zone]')) return;
+    if(event.target.closest('[data-org-delete-zone], [data-router-model-host]')) return;
     if(event.target.id==='node-search') { search=event.target.value; renderRows(); }
     if(editor && event.target.closest('#unit-form')) {
       editor.dirty=true; byId('draft-indicator').textContent='有未保存的更改';
@@ -2182,12 +2340,12 @@
     if (event.target.id === 'org-rail-search' && !event.target.value) { railSearch = ''; syncDirectoryRail(); }
   });
   page.addEventListener('change', event=> {
-    if (!editor || !event.target.closest('#unit-form') || event.target.closest('[data-org-delete-zone]')) return;
+    if (!editor || !event.target.closest('#unit-form') || event.target.closest('[data-org-delete-zone], [data-router-model-host]')) return;
     editor.dirty=true; byId('draft-indicator').textContent='有未保存的更改';
     if (connected() && /^(brain|router|worker)(ModelProvider|ModelId|ReasoningEffort)$/.test(event.target.name)) syncModelChoices();
   });
   page.addEventListener('submit', event=> { if(event.target.id==='unit-form') saveEditor(event); });
-  window.addEventListener('beforeunload', event=> { if(editor?.dirty || engineDirty() || engineBusy()) { event.preventDefault(); event.returnValue=''; } });
+  window.addEventListener('beforeunload', event=> { if(editor?.dirty || engineDirty() || engineBusy() || routerModelDirty() || routerModelBusy()) { event.preventDefault(); event.returnValue=''; } });
   const visibilityChanged=() => { clearTimeout(service.pollTimer); if (visible()) { if (connected() && !service.busy) refreshService(); else if (service.phase==='idle') render(); } };
   document.addEventListener('visibilitychange',visibilityChanged);
   document.addEventListener('jarvis:catalog-updated',()=>{ syncModelChoices(); updateRuntimeStatus(); });
@@ -2232,8 +2390,8 @@
     announce,
     requestEditor,
     goTo,
-    isEditorDirty: () => !!(editor?.dirty || engineDirty()),
-    isBusy: () => !!(service.busy || engineBusy() || moveDialog?.busy),
+    isEditorDirty: () => !!(editor?.dirty || engineDirty() || routerModelDirty()),
+    isBusy: () => !!(service.busy || engineBusy() || routerModelBusy() || moveDialog?.busy),
     setServiceBusy: busy => { service.busy = !!busy; if (!service.busy) schedulePoll(); },
     selectInstanceAndRefresh: (snapshot, targetId) => {
       if (snapshot) installSnapshot(snapshot, true);
@@ -2252,9 +2410,11 @@
       const prefix=organizationBase+'/'+encodeURIComponent(editor.value.id)+'/';
       const path=hash.split('?')[0];
       if (!path.startsWith(prefix)) return false;
-      return !engineDirty() || /^(?:engine(?:\/|$)|router$|worker$|connections$)/.test(path.slice(prefix.length));
+      const next=path.slice(prefix.length);
+      if (routerModelDirty()) return next==='organization';
+      return !engineDirty() || /^(?:engine(?:\/|$)|router$|worker$|connections$)/.test(next);
     },
-    isBusy: () => service.busy || engineBusy(),
+    isBusy: () => service.busy || engineBusy() || routerModelBusy(),
     render(hash) {
       captureForm();
       if (organizationMode() && hash===organizationBase && hash!==lastRequestedRoute) { editor=null; requestedEditorRoute=null; currentInstanceId=rootId(); currentView='overview'; }
@@ -2265,7 +2425,7 @@
       if (match) { let id;try{id=decodeURIComponent(match[1]);}catch{id='';} requestedEditorRoute={id,tab:({organization:'basic',jarvis:'brain',router:'router',worker:'access',engine:'engine',connections:'connections',runtime:'runtime'})[match[2]],section:match[3]||'source'}; }
       render();
     },
-    isDirty: () => !!editor?.dirty || engineDirty(),
-    discard() { engineMount?.controller?.discard(); unmountEngine(); requestedEditorRoute=null; lastRequestedRoute=null; topologyObserver?.disconnect(); cancelTopologyLinks(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; railCollapsed=false; pendingBatchAction=null; batchProgress=null; collapsedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
+    isDirty: () => !!editor?.dirty || engineDirty() || routerModelDirty(),
+    discard() { engineMount?.controller?.discard(); unmountEngine(); routerModelMount?.controller?.discard(); unmountRouterModel(); requestedEditorRoute=null; lastRequestedRoute=null; topologyObserver?.disconnect(); cancelTopologyLinks(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; railCollapsed=false; pendingBatchAction=null; batchProgress=null; collapsedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
   };
 })();

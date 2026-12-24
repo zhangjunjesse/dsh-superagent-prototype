@@ -12,7 +12,7 @@ const installedRequire = createRequire(join(installed, 'package.json'));
 const load = name => import(pathToFileURL(installedRequire.resolve(name)));
 export const available = existsSync(join(installed, 'package.json'));
 
-export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, businessTool, realCapabilities = false, searchCapabilities = false, pwshTimeoutMs = 5000 } = {}) {
+export async function nativeFixture(t, { managementOnly = false, role = 'worker', allowedTools = ['read', 'todo_write', 'subagent', 'send_message', 'list_agents', 'interrupt_agent'], local = ['subagent'], inherited = ['read', 'write', 'todo_write', 'send_message', 'list_agents', 'interrupt_agent'], nativeTools, businessTool, realCapabilities = false, verificationOnly = false, searchCapabilities = false, bashCapabilities = false, isolatedShell = false, pwshTimeoutMs = 5000 } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'original-native-host-'));
   let rootContext, cleanup;
   t.after(async () => {
@@ -30,8 +30,8 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
   symlinkSync(fileURLToPath(new URL('../../prompts/', import.meta.url)), join(modules, 'prompts'), 'junction');
   symlinkSync(fileURLToPath(new URL('../../skills/', import.meta.url)), join(modules, 'skills'), 'junction');
   mkdirSync(join(modules, 'jarvis/process-runtime'), { recursive: true });
-  for (const name of ['native-host.mjs', 'native-wire.mjs', 'native-transport.mjs', 'native-journal.mjs', 'native-environment.mjs', 'worker-execution.mjs', 'ipc.mjs',
-    'manager.mjs', 'github-draft.mjs', 'github-draft-pack.mjs', 'control.mjs', 'parent-repository.mjs', 'capability-applications.mjs',
+  for (const name of ['native-host.mjs', 'native-wire.mjs', 'shell-recovery.mjs', 'native-transport.mjs', 'native-journal.mjs', 'native-environment.mjs', 'credential-execution.mjs', 'worker-execution.mjs', 'ipc.mjs',
+    'manager.mjs', 'model-isolation.mjs', 'worker-catalog.mjs', 'operation-permits.mjs', 'operation-changes.mjs', 'artifact-batch.mjs', 'workspace-boundary.mjs', 'delegation-activity.mjs', 'github-draft.mjs', 'github-draft-pack.mjs', 'control.mjs', 'organization-copy.mjs', 'parent-repository.mjs', 'capability-applications.mjs',
     'child.mjs', 'dsh-bridge.mjs', 'preparation-deadline.mjs', 'reply-progress.mjs', 'original-adoption.mjs', 'startup-progress.mjs']) copyFileSync(new URL(name, import.meta.url), join(modules, 'jarvis/process-runtime', name));
   const [cordis, scopeModule, promptModule, toolsModule, agentsModule, sessionModule, projectionModule, loopModule, llmModule, persistence, skillsModule, transportModule, hostModule, coreModule] = await Promise.all([
     load('@deepseek-ai/cordis'), load('@deepseek-ai/dsh-scope'), load('@deepseek-ai/dsh-system-prompt'), load('@deepseek-ai/dsh-tools'),
@@ -124,12 +124,12 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
     spawn(spec) { toolCalls.push({ kind: 'spawn', spec }); return { completion: Promise.resolve({ exitCode: 0, stdout: '', stderr: '' }) }; }
   }
   new Controller();
-  let nativePlugins;
+  let nativePlugins, installShell;
   if (realCapabilities) {
     const names = ['dsh-subprocess-local', 'dsh-working-directory', 'dsh-session-query-sqlite', 'dsh-subagent', 'dsh-subagent-spawn-in-process',
       'dsh-tool-subagent', 'dsh-tool-subagent-control', 'dsh-tool-todo', 'dsh-jobs-local', 'dsh-tool-jobs', 'dsh-pwsh-sandbox', 'dsh-tool-pwsh',
       'dsh-sandbox-local', 'dsh-sandbox-policy', 'dsh-user-approval', 'dsh-permission-presets', 'dsh-fs-local', 'dsh-tool-fs', 'dsh-shell-env',
-      ...(searchCapabilities ? ['dsh-tool-fs-search'] : [])];
+      ...(searchCapabilities ? ['dsh-tool-fs-search'] : []), ...(bashCapabilities ? ['dsh-bash-sandbox', 'dsh-tool-bash'] : [])];
     nativePlugins = Object.fromEntries(await Promise.all(names.map(async name => [name, await load('@deepseek-ai/' + name)])));
     // Installed DSH publishes services from sibling plugin fibers. Constructing
     // them on the root Context would accidentally permit undeclared reads in a
@@ -142,11 +142,12 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
     new nativePlugins['dsh-sandbox-policy'].SandboxPolicyService(ctx, { mode: 'danger-full-access', workspaceRoot: directory });
     new nativePlugins['dsh-sandbox-local'].LocalSandboxProvider(ctx, { runnerCommand: [], runnerFailureSignatures: [], probeTimeoutMs: 5000 });
     const live = value => ({ get: () => value });
-    const { SandboxPwshExecutor } = nativePlugins['dsh-pwsh-sandbox'];
-    await ctx.plugin({ name: 'fixture-pwsh-provider', inject: SandboxPwshExecutor.inject, apply(scope) {
-      new SandboxPwshExecutor(scope, { cwd: live(undefined), timeoutMs: live(pwshTimeoutMs), maxTimeoutMs: live(pwshTimeoutMs),
+    const Executor = bashCapabilities ? nativePlugins['dsh-bash-sandbox'].SandboxBashExecutor : nativePlugins['dsh-pwsh-sandbox'].SandboxPwshExecutor;
+    installShell = target => target.plugin({ name: 'fixture-pwsh-provider', inject: Executor.inject, apply(scope) {
+      new Executor(scope, { cwd: live(undefined), timeoutMs: live(pwshTimeoutMs), maxTimeoutMs: live(pwshTimeoutMs),
         maxOutputBytes: live(200000), maxSpillBytes: live(1000000), graceMs: live(1000), pwshPath: live(undefined) });
     } });
+    await installShell(ctx);
     new nativePlugins['dsh-user-approval'].ApprovalService(ctx, { policy: 'never' });
     const { PermissionPresetService } = nativePlugins['dsh-permission-presets'];
     await ctx.plugin({ name: 'fixture-permission-provider', inject: PermissionPresetService.inject, apply(scope) {
@@ -173,12 +174,17 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
       for (const name of inherited) { const definition = tool(name); definitions.set(name, definition); preset.ctx.tools.register(definition); }
       preset.ctx.systemPrompt.section({ name: 'native-tool-guidance', order: 100, text: 'Original inherited tool guidance' });
       for (const name of local) scope.tools.register(tool(name));
-      if (realCapabilities) {
-        const install = (name, config) => preset.ctx.plugin({ name: `fixture-${name}`, inject: nativePlugins[name].inject,
+      if (realCapabilities && !verificationOnly) {
+        const install = (name, config, owner = preset.ctx) => owner.plugin({ name: `fixture-${name}`, inject: nativePlugins[name].inject,
           apply: child => nativePlugins[name].apply(child, config) });
         await install('dsh-tool-fs', cordis.resolveConfig(nativePlugins['dsh-tool-fs'], { readImage: false }));
         if (searchCapabilities) await install('dsh-tool-fs-search', cordis.resolveConfig(nativePlugins['dsh-tool-fs-search'], { sampleOverCapGlobResults: false }));
-        await install('dsh-tool-pwsh', {});
+        const commandScope = isolatedShell ? preset.ctx.isolate('shell') : preset.ctx;
+        if (isolatedShell) {
+          await installShell(commandScope);
+          assert.notEqual(commandScope.get('shell')[cordis.symbols.original], ctx.get('shell')[cordis.symbols.original]);
+        }
+        await install(bashCapabilities ? 'dsh-tool-bash' : 'dsh-tool-pwsh', {}, commandScope);
         await install('dsh-tool-jobs', { waitTimeoutMs: 1000, maxWaitTimeoutMs: 5000 });
         await install('dsh-tool-subagent-control');
         await install('dsh-tool-todo', { allowParallelInProgress: true });

@@ -13,8 +13,10 @@ export type DraftBranchScope = z.infer<typeof GithubDraftBranchesSchema>
 export interface RemoteDraftOwner {
   store: Store
   commands: Commands
+  /** Negotiated only on the private V2 channel. check consumes the exact live grant inside the send transaction. */
+  delivery?: { token: string; ownerInstanceId: string; check(request: RemoteDraftRequest, phase: 'push' | 'create', repositoryId: number): void }
   /** Re-read the host-owned user grant and live assignment chain. Rejection reasons are safe for the original ticket. */
-  authorize(request: Readonly<DraftBranchScope & { operationId: string }>, phase: 'inspect' | 'create' | 'push'): void | Promise<void>
+  authorize(request: Readonly<DraftBranchScope & { operationId: string }>, phase: 'inspect' | 'create' | 'push', repositoryId?: number): void | Promise<void>
 }
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/)
@@ -37,6 +39,9 @@ interface DraftOperation {
   login: string
   accountId: number
   marker: string
+  createBaseSha?: string
+  issuedBy?: string
+  reconciledAt?: string
   step: DraftStep
   receipt?: GithubDraftReceipt
 }
@@ -52,10 +57,42 @@ export type DraftPush = DraftIdentity & {
   commitsDigest: string
   objectsDigest: string
   step: 'prepared' | 'submitted' | 'observed' | 'conflict'
+  issuedBy?: string
+  reconciledAt?: string
   pushBaseSha?: string
   lastRead?: DraftRefRead
 }
 export const draftPushes = family<DraftPush>('process-runtime:github-draft-push:')
+type PendingWrite = { operationId: string; phase: 'push' | 'create'; token: string; ownerInstanceId: string; submittedAt: string }
+const pendingWrites = family<PendingWrite, [number, string]>('process-runtime:github-draft-pending:v2:',
+  (repositoryId, head) => JSON.stringify([repositoryId, head]))
+const pendingMessage = '来源分支已有可能发出的写入，结果待核实，禁止重复提交。'
+
+/** Also fence legacy calls on a resource first claimed by the managed owner. Never re-key an uncertain write. */
+export function beginDraftWrite(owner: RemoteDraftOwner, request: RemoteDraftRequest, repositoryId: number, phase: PendingWrite['phase']) {
+  const { store, delivery } = owner, key = pendingWrites(repositoryId, request.head)
+  if (store.get(key)) throw new DraftError(pendingMessage)
+  if (!delivery) return
+  // Existing installations can have submitted entries without a V2 resource index. An empty remote list cannot clear those.
+  for (const name of store.keys(operations)) {
+    const op = store.get(name)!
+    if (op.repositoryId === repositoryId && op.request.head === request.head &&
+      (op.step.kind === 'submitted' || op.step.kind === 'reported')) throw new DraftError(pendingMessage)
+  }
+  for (const name of store.keys(draftPushes)) {
+    const push = store.get(name)!
+    if (push.repositoryId === repositoryId && push.request.head === request.head && push.step === 'submitted') throw new DraftError(pendingMessage)
+  }
+  try { delivery.check(request, phase, repositoryId) } catch { throw new DraftError('草稿发送资格已撤销、失效或无法核实。') }
+  store.set(key, { operationId: request.operationId, phase, token: delivery.token, ownerInstanceId: delivery.ownerInstanceId,
+    submittedAt: new Date().toISOString() })
+}
+
+/** Never remove another attempt's pending resource, even if its source now points to the same SHA. */
+export function settleDraftWrite(store: Store, request: RemoteDraftRequest, repositoryId: number, phase: PendingWrite['phase'], token?: string) {
+  const key = pendingWrites(repositoryId, request.head), pending = store.get(key)
+  if (pending && pending.phase === phase && pending.operationId === request.operationId && pending.token === token) store.delete(key)
+}
 const remoteCandidates = family<string, [number, string, string]>('process-runtime:github-draft-candidate-owner:',
   (repoId, head, candidateSha) => JSON.stringify([repoId, head, candidateSha]))
 // Runtime holds an exclusive state-directory lock. Within the live owner, serialize the source branch,
@@ -228,8 +265,8 @@ function pushedHead(store: Store, operationId: string, identity: DraftIdentity, 
 }
 
 export async function authorizeDraft(owner: RemoteDraftOwner, request: DraftBranchScope & { operationId: string },
-  phase: 'inspect' | 'create' | 'push'): Promise<void> {
-  try { await owner.authorize(request, phase) } catch (error) {
+  phase: 'inspect' | 'create' | 'push', repositoryId?: number): Promise<void> {
+  try { await owner.authorize(request, phase, repositoryId) } catch (error) {
     throw new DraftError(error instanceof Error ? error.message : '原工单授权或当前执行方已失效。')
   }
 }
@@ -264,6 +301,8 @@ function belongs(op: DraftOperation, pr: Pull): boolean {
 async function ownedPull(api: Api, op: DraftOperation, prNumber: number): Promise<Pull> {
   const pr = await api(pull, 'pulls/' + prNumber, 'PR #' + prNumber + ' 的实际状态')
   if (pr.number !== prNumber || !belongs(op, pr)) throw new DraftOwnershipConflict('读回的 PR 与本工单或管理部仓库的归属不符。')
+  if (op.issuedBy && !op.receipt && (pr.user?.id !== op.accountId || !pr.body?.split(/\r?\n/).includes(op.marker)))
+    throw new DraftOwnershipConflict('等待确认草稿的原作者身份和原操作标记。')
   return pr
 }
 
@@ -429,17 +468,23 @@ async function branches(api: Api, request: RemoteDraftRequest, verifiedBases: Se
 
 async function create(owner: RemoteDraftOwner, api: Api, op: DraftOperation, verifiedBases: Set<string>): Promise<Pull> {
   const { request } = op
+  if ((owner.delivery || op.issuedBy) && op.step.kind !== 'registered') throw new DraftError(pendingMessage)
   const current = await origin(api, request, op.repositoryId)
   if (!current.permissions.push) throw new DraftError('管理部的 GitHub 连接已失去该仓库的写权限。')
   if (await actualAccount(owner.commands, request, op.login) !== op.accountId) throw new DraftError('管理部的 GitHub 连接账号已变化。')
-  await branches(api, request, verifiedBases)
-  await authorizeDraft(owner, request, 'create')
+  const checkedBase = await branches(api, request, verifiedBases)
+  await authorizeDraft(owner, request, 'create', op.repositoryId)
   if (!sameName(configuredLogin(owner.commands, request), op.login)) throw new DraftError('管理部的 GitHub 连接账号已变化。')
   const submitted = { kind: 'submitted' } as const
   // The observed remote candidate and named source belong to one order, including the crash window
   // before GitHub receives the POST. Both records must commit before entering the external write.
   owner.store.atomic(() => {
+    beginDraftWrite(owner, request, op.repositoryId, 'create')
     claimDraftCandidate(owner.store, request, op.repositoryId)
+    if (owner.delivery) {
+      op.issuedBy = owner.delivery.token
+      op.createBaseSha = checkedBase
+    }
     owner.store.set(operations(request.operationId), { ...op, step: submitted })
   })
   op.step = submitted
@@ -474,13 +519,18 @@ async function deliver(owner: RemoteDraftOwner, request: RemoteDraftRequest): Pr
     const verifiedBases = new Set<string>()
     const pr = prior ?? await create(owner, api, op, verifiedBases)
     const base = await branches(api, request, verifiedBases)
+    if (op.issuedBy && !op.receipt && base !== (op.createBaseSha ?? request.baseSha))
+      throw new DraftError('目标与发送前核实的版本不一致，草稿结果待核实。')
     if (pr.state !== 'open' || !pr.draft || pr.head.ref !== request.head || pr.base.ref !== request.base
         || pr.head.sha !== request.candidateSha || pr.base.sha !== base)
       throw new DraftError('读回的 PR 状态、来源或目标与当前工单分支和提交不符。')
     await authorizeDraft(owner, request, 'inspect')
     const receipt = GithubDraftReceiptSchema.parse({ ...request, number: pr.number, url: pr.html_url, draft: true, observedBaseSha: pr.base.sha })
-    op.receipt = receipt
-    owner.store.set(operations(request.operationId), op)
+    const completed = { ...op, receipt }
+    owner.store.atomic(() => {
+      owner.store.set(operations(request.operationId), completed)
+      settleDraftWrite(owner.store, request, completed.repositoryId, 'create', completed.issuedBy)
+    })
     return receipt
   } catch (error) {
     const detail = error instanceof DraftError ? error.message : '管理部未能完成远端草稿交付核验。'
@@ -647,4 +697,74 @@ export async function observeIssuedDraft(owner: HistoricalOwner, operationId: st
   }
   const state = currentPull ? 'pull' : push && headSha === request.candidateSha ? 'pushed' : 'pending'
   return result(state, parts.join(''))
+}
+
+/** A successor may attest only the original owner's live, uniquely marked draft, never a cached observation or an advanced base. */
+export async function verifyPriorDraft(owner: HistoricalOwner, registration: GithubDraftHistoryRegistration): Promise<GithubDraftReceipt> {
+  const op = owner.store.get(operations(registration.operationId)), { repository, head, base, candidateSha, baseSha } = registration
+  if (!op || op.step.kind === 'registered' || op.request.operationId !== registration.operationId ||
+      !sameName(op.request.repository, repository) || op.request.head !== head || op.request.base !== base ||
+      op.request.candidateSha !== candidateSha || op.request.baseSha !== baseSha)
+    throw new DraftError('前序工单没有相符的草稿发送记录。')
+  const api = await confirmHistoryConnection(owner.commands, op.request, op)
+  const pr = await findOwnedPull(api, op, n => ownedPull(api, op, n), false)
+  if (!pr || pr.state !== 'open' || !pr.draft || pr.user?.id !== op.accountId ||
+      !pr.body?.split(/\r?\n/).includes(op.marker) || pr.head.ref !== head || pr.base.ref !== base ||
+      pr.head.sha !== candidateSha || pr.base.sha !== baseSha || op.receipt && op.receipt.number !== pr.number)
+    throw new DraftError('前序工单的草稿标记、连接身份、分支、版本或状态无法核实。')
+  const { observation } = await readDraftBranches(owner.commands, { repository, head, base }, op)
+  if (observation.headSha !== candidateSha || observation.baseSha !== baseSha) throw new DraftError('前序工单的分支已变化，需重新验证。')
+  return GithubDraftReceiptSchema.parse({ ...op.request, number: pr.number, url: pr.html_url, draft: true, observedBaseSha: baseSha })
+}
+
+export function draftWritePending(store: Store, operationId: string, token?: string): boolean {
+  const action = store.get(operations(operationId)) ?? store.get(draftPushes(operationId))
+  if (!action) return false
+  const pending = store.get(pendingWrites(action.repositoryId, action.request.head))
+  return pending?.operationId === operationId && (token === undefined || pending.token === token)
+}
+
+/** Settle only the original V2 owner's pending write. No ticket transition, new grant or external write is permitted. */
+export async function reconcileIssuedDraft(owner: Pick<RemoteDraftOwner, 'store' | 'commands'>,
+  record: GithubDraftHistoryRegistration): Promise<GithubDraftHistory> {
+  const { operationId, ownerInstanceId, repository, head, base, candidateSha, baseSha } = record
+  const { store } = owner
+  return withDraftBranch(record, async () => {
+    const operation = store.get(operations(operationId)), push = store.get(draftPushes(operationId))
+    const action = operation ?? push
+    if (action && (action.request.operationId !== operationId || !sameName(action.request.repository, repository) ||
+        action.request.head !== head || action.request.base !== base ||
+        action.request.candidateSha !== candidateSha || action.request.baseSha !== baseSha))
+      throw new DraftError('原始登记与待核实的操作不一致。')
+    const history = await observeIssuedDraft(owner, operationId)
+    if (!action || !operation?.issuedBy && !push?.issuedBy) return history
+    const result = (): GithubDraftHistory => ({ ...history,
+      reconciliation: draftWritePending(store, operationId) ? 'pending' : 'settled' })
+    if (history.actualHeadSha !== candidateSha) return result()
+    const key = pendingWrites(action.repositoryId, head)
+    store.atomic(() => {
+      const pending = store.get(key)
+      if (!pending || pending.ownerInstanceId !== ownerInstanceId || pending.operationId !== operationId ||
+          store.get(remoteCandidates(action.repositoryId, head, candidateSha)) !== operationId) return
+      const reconciledAt = new Date().toISOString()
+      // A forward target is valid only if verified and persisted before the write.
+      const checkedBase = (pending.phase === 'push' ? push?.pushBaseSha : operation?.createBaseSha) ?? baseSha
+      if (history.actualBaseSha !== checkedBase) return
+      if (pending.phase === 'push') {
+        if (history.state !== 'pushed' || push?.step !== 'submitted' || push.issuedBy !== pending.token ||
+            JSON.stringify(store.get(draftPushes(operationId))) !== JSON.stringify(push)) return
+        store.set(draftPushes(operationId), { ...push, reconciledAt, step: 'observed', lastRead: { headSha: candidateSha, baseSha: checkedBase } })
+      } else {
+        const pr = history.pull
+        if (history.state !== 'pull' || history.pullRead !== 'current' || !pr?.draft || pr.state !== 'open' ||
+            pr.headSha !== candidateSha || pr.baseSha !== checkedBase || operation?.issuedBy !== pending.token ||
+            operation.receipt || operation.step.kind === 'registered' ||
+            JSON.stringify(store.get(operations(operationId))) !== JSON.stringify(operation)) return
+        const receipt = GithubDraftReceiptSchema.parse({ ...operation.request, number: pr.number, url: pr.url, draft: true, observedBaseSha: checkedBase })
+        store.set(operations(operationId), { ...operation, reconciledAt, receipt, step: { kind: 'observed', actual: { ...pr, head, base } } })
+      }
+      settleDraftWrite(store, action.request, action.repositoryId, pending.phase, pending.token)
+    })
+    return result()
+  })
 }

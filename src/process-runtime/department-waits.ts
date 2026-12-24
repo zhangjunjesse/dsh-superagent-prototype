@@ -1,17 +1,22 @@
 /** Durable coordination on an original unresolved result review, not a second task lifecycle. */
 import { randomUUID } from 'node:crypto'
 import { key, latestAssignment, liveTicket, type Assignment, type ResultReview, type ResultReviewDecision, type Ticket } from '../core/index.ts'
-import type { Engine } from '../core/index.ts'
+import { retryRelay, type RouterDepartmentOwner, type RouterTodo } from '../core/router-recovery.ts'
+import type { Engine, RouterFailure } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { family } from '../kv.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../app/department-requirement.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
-import type { Capability, DepartmentWait } from './delegation-contract.ts'
+import { CapabilitySchema, type Capability, type DepartmentWait } from './delegation-contract.ts'
 const waits = family<DepartmentWait, [string]>('process-department:wait:')
 interface ReadyCycle {
   signature: string; generation: number; targets: string[]; owner?: string; decideBy?: number; deferredReason?: string; retryAt?: number; failures?: number
   matchingSignature?: string
+  workSignature?: string
+  modelFailure?: RouterFailure
+  reviewId?: string
+  cancelled?: boolean
 }
 const readyCycles = family<ReadyCycle, [string]>('process-department:readiness:')
 const readyAttempt = (waitId: string, cycle: ReadyCycle) => key('department-ready', waitId, String(cycle.generation), cycle.signature)
@@ -24,10 +29,14 @@ function matchesLegacyRefusal(cycle: ReadyCycle, targets: Capability[], reviews:
 }
 
 /** A wait belongs to the exact task and assignment that discovered it; only its original owner can resume it. */
-export class DepartmentWaits {
+export class DepartmentWaits implements RouterDepartmentOwner {
   private readonly owner = randomUUID()
   constructor(private config: { instanceId: string; organizationName: string }, private store: Store, private engine: Engine,
-    private sessions: Pick<Sessions, 'relay'>, private canReoffer: (requestId: string) => boolean = () => true) {}
+    private sessions: Pick<Sessions, 'relay'>, private canReoffer: (requestId: string) => boolean = () => true,
+    private canRetry: (ticket: Ticket) => boolean = () => true) {
+    engine.router.department = this
+  }
+  private targetsFor?: (ticket: Ticket) => Capability[]
 
   private current(wait: DepartmentWait): Ticket | undefined {
     const ticket = this.store.tickets.get(wait.ticketId), assignment = ticket && latestAssignment(ticket)
@@ -41,6 +50,76 @@ export class DepartmentWaits {
   }
   held(ticket: Ticket): boolean { return this.forTicket(ticket.id).length > 0 }
   active(): DepartmentWait[] { return this.store.keys(waits).map(name => this.store.get(name)!).filter(wait => this.current(wait)) }
+
+  /** Only the live, undecided offer can own a model incident. Neither wait text nor review id identifies a relay. */
+  pending() {
+    return this.active().flatMap(wait => {
+      const cycle = this.store.get(readyCycles(wait.id))
+      return cycle?.targets.length && !cycle.deferredReason && !cycle.cancelled ? [{ id: readyAttempt(wait.id, cycle), ticketId: wait.ticketId,
+        // Recompute using today's exact review and target signature. A predecessor with changed inputs cannot match.
+        ...(cycle.generation > 1 && { previousId: readyAttempt(wait.id, { ...cycle, generation: cycle.generation - 1 }) }),
+        assignmentId: wait.assignmentId, modelFailure: cycle.modelFailure, legacy: !cycle.workSignature }] : []
+    })
+  }
+  /** Verify the old offer's own full candidate set, even when only part of it is online during upgrade. */
+  restoreOffer(id: string, text: string): void {
+    let card
+    try { card = JSON.parse(text) } catch { return }
+    if (card?.kind !== 'department_ready' || card.ready_attempt_id !== id || typeof card.wait_id !== 'string') return
+    const wait = this.store.get(waits(card.wait_id)), cycle = wait && this.store.get(readyCycles(wait.id))
+    const ticket = wait && this.current(wait), assignment = ticket && latestAssignment(ticket)
+    const review = assignment?.resultReviews?.find(item => item.id === card.review_id)
+    if (!wait || !cycle || cycle.workSignature || !ticket || !assignment || !review || readyAttempt(wait.id, cycle) !== id
+      || ticket.id !== card.ticket_id || assignment.id !== card.assignment_id) return
+    const targets = CapabilitySchema.array().safeParse(card.execution_targets)
+    if (!targets.success || fingerprint([review.id, targets.data]) !== cycle.signature) return
+    const context = this.engine.departmentMatchContext(ticket, assignment)
+    if (cycle.matchingSignature !== 'v2:' + this.matchHash(review, targets.data)(context)) return
+    this.store.set(readyCycles(wait.id), { ...cycle, reviewId: review.id, workSignature: fingerprint([context, review.evidenceRef, review.summary]) })
+  }
+  save(todo: RouterTodo): void {
+    const wait = this.forTicket(todo.ticketId).find(item => item.assignmentId === todo.assignmentId)
+    const cycle = wait && this.store.get(readyCycles(wait.id))
+    if (!wait || !cycle || cycle.deferredReason || readyAttempt(wait.id, cycle) !== todo.id) return
+    const ticket = this.current(wait)!, assignment = latestAssignment(ticket)!, latest = assignment.resultReviews!.at(-1)!
+    const original = !cycle.workSignature && latest.id === wait.reviewId && this.engine.router.matchesReview(ticket, assignment, latest)
+    this.store.set(readyCycles(wait.id), { ...cycle, modelFailure: todo.modelFailure,
+      ...(original && { reviewId: latest.id,
+        workSignature: fingerprint([this.engine.departmentMatchContext(ticket, assignment), latest.evidenceRef, latest.summary]) }) })
+  }
+  /** Rotate the delivery address only on confirmed revocation. Capability cancellation cannot release a retry. */
+  withdrawn(id: string, turn: number, state: 'cancelled' | 'revoked'): void {
+    for (const wait of this.active()) {
+      const cycle = this.store.get(readyCycles(wait.id))
+      if (!cycle || cycle.deferredReason || cycle.cancelled || cycle.modelFailure?.turn !== turn
+        || cycle.modelFailure.retrySentAt || readyAttempt(wait.id, cycle) !== id) continue
+      this.store.set(readyCycles(wait.id), state === 'cancelled' ? { ...cycle, cancelled: true }
+        : { ...cycle, generation: cycle.generation + 1 })
+    }
+  }
+  private matchHash(latest: ResultReview, targets: Capability[]) {
+    // A refusal applies to the work and eligible departments the owner read, independent of transport and listing order.
+    const candidates = targets.map(target => [target.instanceId, target.organizationName, target.description, [...target.tools].sort()] as const)
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    return (authority: string) => fingerprint([authority, latest.evidenceRef, latest.summary, candidates])
+  }
+  /** Rebuild a retry only after this owner has checked the current catalog, permissions and original evidence. */
+  card(id: string, turn: number): string | undefined {
+    if (!this.targetsFor) return
+    for (const wait of this.active()) {
+      const cycle = this.store.get(readyCycles(wait.id))
+      if (!cycle || cycle.deferredReason || cycle.cancelled || cycle.modelFailure?.turn !== turn || readyAttempt(wait.id, cycle) !== id) continue
+      const ticket = this.current(wait)!, assignment = latestAssignment(ticket)!, review = assignment.resultReviews!.at(-1)!
+      if (!this.canRetry(ticket) || cycle.reviewId !== review.id || assignment.report?.summary !== review.summary) return
+      const targets = this.targetsFor(ticket).filter(target => wait.requiredTools.every(tool => target.tools.some(name => name === tool)))
+      if (!targets.length || cycle.matchingSignature !== 'v2:' + this.matchHash(review, targets)(this.engine.departmentMatchContext(ticket, assignment))) return
+      // A native receipt binds the exact bytes of this request, including all array and object ordering.
+      const ordered = targets.map(({ instanceId, organizationName, description, tools }) =>
+        ({ instanceId, organizationName, description, tools: [...tools].sort() }))
+        .sort((a, b) => a.instanceId < b.instanceId ? -1 : a.instanceId > b.instanceId ? 1 : 0)
+      return this.readyCard(wait, ticket, review, ordered, retryRelay(id, turn), turn)
+    }
+  }
 
   /** Initial admission can wait before any Worker is launched; partial evidence uses the same saved review. */
   stage(ticketId: string, requirement: DepartmentRequirement, summary: string): DepartmentWait {
@@ -81,25 +160,26 @@ export class DepartmentWaits {
   authorize(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision, targets: readonly Capability[]): void {
     const wait = this.forTicket(ticket.id).find(item => item.assignmentId === assignment.id)
     if (!wait) return
-    if (decision.kind !== 'continue' || !decision.targetInstanceId) throw new Error('The required department is still missing; the original goal cannot be accepted')
+    if (decision.kind !== 'continue' || !decision.targetInstanceId || decision.targetInstanceIds?.length) throw new Error('The required department is still missing; the original goal cannot be accepted')
     if (decision.instructions !== wait.instructions) throw new Error('Resume the retained department instructions without replacing the original unfinished work')
     if (!targets.some(target => target.instanceId === decision.targetInstanceId && wait.requiredTools.every(tool => target.tools.some(name => name === tool))))
       throw new Error('The selected direct department is not ready with all required tools within the original task authorization')
   }
   /** Availability observations only schedule original Session reasoning; they never select a department by its name. */
   reconcile(targetsFor: (ticket: Ticket) => Capability[]): void {
+    this.targetsFor = targetsFor
     for (const wait of this.active()) this.store.atomic(() => {
       const ticket = this.current(wait)!, assignment = latestAssignment(ticket)!, latest = assignment.resultReviews!.at(-1)!
       const targets = targetsFor(ticket).filter(target => wait.requiredTools.every(tool => target.tools.some(name => name === tool)))
       const previous = this.store.get(readyCycles(wait.id))
+      if (previous?.cancelled || previous?.modelFailure && !previous.deferredReason
+        && !this.canReoffer(retryRelay(readyAttempt(wait.id, previous), previous.modelFailure.turn))) return
       // A wait retains its instructions. Only the executor can publish replacement evidence or restore a superseded report.
       if (targets.length && assignment.report?.summary !== latest.summary) return
       const context = this.engine.departmentMatchContext(ticket, assignment)
-      // A refusal applies to the work and eligible departments the owner read, independent of transport and listing order.
-      const candidates = targets.map(target => [target.instanceId, target.organizationName, target.description, [...target.tools].sort()] as const)
-        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      const matchHash = (authority: string) => fingerprint([authority, latest.evidenceRef, latest.summary, candidates])
+      const matchHash = this.matchHash(latest, targets)
       const matchingSignature = 'v2:' + matchHash(context)
+      const workSignature = fingerprint([context, latest.evidenceRef, latest.summary])
       if (previous?.deferredReason) {
         if (previous.matchingSignature === matchingSignature) return
         if (!previous.matchingSignature?.startsWith('v2:')) {
@@ -114,7 +194,18 @@ export class DepartmentWaits {
         }
       }
       const review = targets.length ? this.engine.stageResultReview(ticket.id, assignment.id, latest.evidenceRef, latest.summary) : latest
+      // A model failure hands this offer to RouterRecovery. A timeout, restart, catalog reorder or an
+      // empty catalog on cold start must not turn it into a fresh, unbudgeted offer.
       const signature = fingerprint([review.id, targets])
+      if (previous?.modelFailure && !previous.deferredReason && (!targets.length || previous.matchingSignature === matchingSignature
+        || previous.workSignature === workSignature || previous.reviewId === review.id)) {
+        // Changing availability cannot repair a model failure or reset its budget. Refresh the exact bytes for
+        // a future retry only after any in-flight admission has settled, under a new delivery address.
+        if (targets.length && !previous.modelFailure.retrySentAt && (previous.reviewId !== review.id || previous.matchingSignature !== matchingSignature))
+          this.store.set(readyCycles(wait.id), { ...previous, reviewId: review.id, signature, matchingSignature, workSignature,
+            targets: targets.map(target => target.instanceId), generation: previous.generation + 1 })
+        return
+      }
       const now = Date.now()
       if (previous?.signature === signature && !previous.matchingSignature && previous.deferredReason) {
         this.store.set(readyCycles(wait.id), { ...previous, matchingSignature })
@@ -126,28 +217,33 @@ export class DepartmentWaits {
         const retryAt = previous.retryAt ?? (previous.owner === this.owner ? previous.decideBy : undefined)
         if ((retryAt ?? 0) > now || !this.canReoffer(readyAttempt(wait.id, previous))) return
       }
-      const cycle: ReadyCycle = { signature, matchingSignature, generation: (previous?.generation ?? 0) + 1, owner: this.owner,
+      const cycle: ReadyCycle = { signature, matchingSignature, workSignature, reviewId: review.id, generation: (previous?.generation ?? 0) + 1, owner: this.owner,
         decideBy: now + 60_000, targets: targets.map(target => target.instanceId),
         ...(previous?.signature === signature && previous.failures ? { failures: previous.failures } : {}) }
       this.store.set(readyCycles(wait.id), cycle)
       if (!targets.length) return
       const identity = readyAttempt(wait.id, cycle)
-      this.sessions.relay(identity, JSON.stringify({ kind: 'department_ready', ticket_id: ticket.id, assignment_id: assignment.id,
-        review_id: review.id, wait_id: wait.id, ready_attempt_id: identity, original_request: ticket.mandate.basis.via === 'delegation'
-          ? `delegation/${ticket.origin.triggerId}/source` : `trigger/${ticket.origin.triggerId}`,
-        original_assignment: `ticket/${ticket.id}/assignment`, inputs: `ticket/${ticket.id}/inputs`,
-        history: `ticket/${ticket.id}/assignments`, read: `ticket/${ticket.id}/review/${review.id}`,
-        missing_department: { responsibility: wait.responsibility, required_tools: wait.requiredTools, instructions: wait.instructions },
-        execution_targets: targets,
-        instruction: 'Read the original goal, inputs, evidence and configured responsibilities. Use orchestrator_department_resume for a qualified ready department. If none qualifies, record why with orchestrator_department_defer and the ready_attempt_id from this card. Continue the original mandate without a new user message.' }))
+      this.sessions.relay(identity, this.readyCard(wait, ticket, review, targets, identity))
     })
+  }
+  private readyCard(wait: DepartmentWait, ticket: Ticket, review: ResultReview, targets: Capability[], identity: string, turn?: number) {
+    return JSON.stringify({ kind: 'department_ready', ticket_id: ticket.id, assignment_id: wait.assignmentId,
+      ...(turn !== undefined && { retry_of_turn: turn }),
+      review_id: review.id, wait_id: wait.id, ready_attempt_id: identity, original_request: ticket.mandate.basis.via === 'delegation'
+        ? `delegation/${ticket.origin.triggerId}/source` : `trigger/${ticket.origin.triggerId}`,
+      original_assignment: `ticket/${ticket.id}/assignment`, inputs: `ticket/${ticket.id}/inputs`,
+      history: `ticket/${ticket.id}/assignments`, read: `ticket/${ticket.id}/review/${review.id}`,
+      missing_department: { responsibility: wait.responsibility, required_tools: wait.requiredTools, instructions: wait.instructions },
+      execution_targets: targets,
+      instruction: 'Read the original goal, inputs, evidence and configured responsibilities. Use orchestrator_department_resume for a qualified ready department. If none qualifies, record why with orchestrator_department_defer and the ready_attempt_id from this card. Continue the original mandate without a new user message.' })
   }
   /** A completed negative decision applies only to the exact review and set of candidates the main Session read. */
   defer(ticketId: string, assignmentId: string, reviewId: string, attemptId: string, reason: string): DepartmentWait {
     const wait = this.forTicket(ticketId).find(item => item.assignmentId === assignmentId)
     const ticket = wait && this.current(wait), cycle = wait && this.store.get(readyCycles(wait.id))
     if (!wait || !ticket || latestAssignment(ticket)?.resultReviews?.at(-1)?.id !== reviewId
-      || !cycle?.targets.length || readyAttempt(wait.id, cycle) !== attemptId) throw new Error('This readiness decision is no longer current')
+      || !cycle?.targets.length || cycle.cancelled || (cycle.modelFailure ? retryRelay(readyAttempt(wait.id, cycle), cycle.modelFailure.turn)
+        : readyAttempt(wait.id, cycle)) !== attemptId) throw new Error('This readiness decision is no longer current')
     this.store.set(readyCycles(wait.id), { ...cycle, deferredReason: reason, retryAt: undefined })
     return wait
   }

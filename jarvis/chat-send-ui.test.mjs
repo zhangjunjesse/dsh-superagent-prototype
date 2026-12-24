@@ -206,6 +206,17 @@ test('existing research retires a late detail on permission loss, typing or a co
   }
   assert.equal(ui.calls.length, 0);
 });
+test('existing research retires an open detail when the task API is disabled', async t => {
+  const backend = existingResearch(), ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
+  panel.querySelector('[data-rsi-work="draft"]').click();
+  await until(() => panel.querySelector('[data-rsi-work-detail]'), 'existing detail');
+  backend.state.tasksAvailable = false;
+  await ui.poll();
+  assert.equal(panel.querySelector('[data-rsi-work]'), null);
+  assert.equal(panel.querySelector('[data-rsi-work-detail]'), null);
+  assert.ok(!panel.textContent.includes(existingRef));
+  assert.equal(ui.calls.length, 0);
+});
 test('existing research lacks a work link when the task API is unavailable', async t => {
   const backend = existingResearch(); backend.state.tasksAvailable = false;
   const ui = await open(t, { backend }), panel = ui.byId('rsi-suggestions');
@@ -751,6 +762,117 @@ test('a persisted terminal reply completes the UI even when its final stream fra
   assert.equal(ui.byId('input').value, '等待期间写好的下一条');
   assert.equal(ui.status().length, 0);
   stream.end(); await delay(10);
+});
+
+function previousRegeneration() {
+  const payload = { id: 'matter-retry', text: '继续推进完成', retry: true, submissionId: 'regeneration-2',
+    binding: { conversationId: binding.conversationId, generation: binding.generation },
+    contextTagIds: ['matter:example', 'proj:example', 'org:example'] };
+  const turn = persisted(payload, { status: 'failed', error: '模型或工具执行失败', cancelReplyContext: true, contextTagIds: payload.contextTagIds });
+  return { turn, entry: { payload, scope: JSON.stringify(payload.binding), phase: 'uncertain' } };
+}
+
+for (const cancelReplyContext of [true, false]) test(`regenerating a tagged message preserves cancelReplyContext=${cancelReplyContext} through start and done`, async t => {
+  const { turn } = previousRegeneration(), backend = { state: stateFor() }, stream = responseStream();
+  const original = { ...turn, cancelReplyContext, ...(cancelReplyContext ? {} : { selectedWorkRef: 'JW-first', selectedQuestionId: 'question-1' }) };
+  backend.state.turns = [original];
+  backend.respond = () => stream.response;
+  const ui = await open(t, { backend });
+  ui.input('下一条草稿');
+  ui.button('重新生成').click();
+  const [sent] = ui.calls;
+  assert.equal(sent.retry, true);
+  assert.equal(sent.id, original.id);
+  assert.notEqual(sent.submissionId, original.submissionId);
+  for (const key of ['cancelReplyContext', 'selectedWorkRef', 'selectedQuestionId', 'contextTagIds']) assert.deepEqual(sent[key], original[key], key);
+  const started = { ...original, submissionId: sent.submissionId, submissionIds: [...original.submissionIds, sent.submissionId], status: 'streaming', error: '' };
+  stream.emit({ type: 'start', turn: started });
+  await until(() => ui.status()[0]?.textContent === '已发送，等待回复', 'regeneration accepted');
+  const done = { ...started, status: 'complete', assistant: '已完成' };
+  backend.state.turns = [done];
+  stream.emit({ type: 'done', turn: done }); stream.end();
+  await until(() => ui.byId('conversation-page').dataset.busy === 'false', 'regeneration complete');
+  assert.equal(ui.byId('chat-feedback').textContent, '');
+  assert.equal(ui.byId('input').value, '下一条草稿');
+  assert.equal(ui.calls.length, 1);
+  assert.deepEqual(JSON.parse(ui.stored()), []);
+  assert.match(ui.byId('thread').textContent, /已完成/);
+});
+
+test('a stored retry from before cancellation was copied reconciles a failed receipt without sending again', async t => {
+  const { turn, entry } = previousRegeneration(), state = stateFor();
+  state.turns = [turn];
+  const ui = await open(t, { backend: { state }, storage: JSON.stringify([entry]) });
+  assert.deepEqual(JSON.parse(ui.stored()), []);
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.button('重试发送'), undefined);
+  assert.ok(ui.button('重新生成'));
+  assert.equal(ui.byId('thread').querySelectorAll('.message.user').length, 1);
+});
+
+test('a late legacy cancellation receipt needs the exact attempt, conversation, body, work, question and ordered tags', async t => {
+  const { turn, entry } = previousRegeneration(), state = stateFor();
+  const mismatches = [
+    { submissionId: 'older-attempt', submissionIds: ['older-attempt'] }, { submissionId: undefined, submissionIds: undefined },
+    { conversationId: 'other' }, { generation: 1 }, { generation: undefined }, { user: '不同的内容' },
+    { selectedWorkRef: 'JW-other' }, { selectedQuestionId: 'other-question' }, { contextTagIds: turn.contextTagIds.toReversed() },
+  ];
+  const ui = await open(t, { backend: { state }, storage: JSON.stringify([entry]) });
+  await delay(0);
+  ui.input('后续草稿');
+  for (const mismatch of mismatches) {
+    state.turns = [{ ...turn, ...mismatch }];
+    await ui.poll();
+    assert.deepEqual(JSON.parse(ui.stored()), [entry], JSON.stringify(mismatch));
+  }
+  state.turns = [{ ...turn, submissionId: 'later-attempt', submissionIds: [turn.submissionId, 'later-attempt'] }];
+  await ui.poll();
+  assert.deepEqual(JSON.parse(ui.stored()), []);
+  assert.equal(ui.calls.length, 0);
+  assert.equal(ui.byId('input').value, '后续草稿');
+});
+
+test('explicit resends of a legacy retry require a recorded attempt even on the stream', async t => {
+  const { turn, entry } = previousRegeneration(), state = stateFor();
+  state.turns = [{ ...turn, submissionId: 'first-attempt', submissionIds: ['first-attempt'] }];
+  const backend = { state, respond: () => new Response(JSON.stringify({ type: 'done', turn: { ...turn, submissionId: undefined, submissionIds: undefined } }) + '\n') };
+  const ui = await open(t, { backend, storage: JSON.stringify([entry]) });
+  await delay(0);
+  ui.button('重试发送').click();
+  await until(() => ui.button('重试发送'), 'unproven legacy retry remains pending');
+  assert.match(ui.byId('chat-feedback').textContent, /回执不匹配/);
+  backend.respond = () => {
+    state.turns = [turn];
+    return new Response(JSON.stringify({ type: 'done', turn }) + '\n');
+  };
+  ui.button('重试发送').click();
+  await until(() => ui.button('重新生成'), 'confirmed legacy retry');
+  assert.equal(ui.byId('chat-feedback').textContent, '');
+  assert.deepEqual(ui.calls, [entry.payload, entry.payload]);
+  assert.deepEqual(JSON.parse(ui.stored()), []);
+});
+
+test('cancellation differences still reject non-retries, explicit conflicts and current retries after a reload', async t => {
+  const { turn, entry } = previousRegeneration(), state = stateFor();
+  state.turns = [turn];
+  for (const changes of [{ retry: false }, { cancelReplyContext: false }]) {
+    const storage = JSON.stringify([{ ...entry, payload: { ...entry.payload, ...changes } }]);
+    const ui = await open(t, { backend: { state }, storage });
+    await delay(0);
+    assert.equal(ui.stored(), storage);
+    assert.ok(ui.button('重试发送'));
+    assert.equal(ui.calls.length, 0);
+  }
+  state.turns = [{ ...turn, cancelReplyContext: undefined }];
+  const before = await open(t, { backend: { state, respond: async () => { throw new Error('断开'); } } });
+  before.button('重新生成').click();
+  await until(() => before.button('重试发送'), 'pending current retry');
+  state.turns = [{ ...turn, submissionId: before.calls[0].submissionId }];
+  const restored = await open(t, { backend: { state }, storage: before.stored() });
+  await delay(0);
+  assert.equal(restored.stored(), before.stored());
+  assert.ok(restored.button('重试发送'));
+  assert.equal(restored.calls.length, 0);
 });
 
 test('a 503 with ambiguous regeneration keeps the same attempt ID through old snapshots and a safe explicit resend', async t => {

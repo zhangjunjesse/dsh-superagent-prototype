@@ -1,11 +1,13 @@
+import { OperationChanges, fenceWorkerStop } from './operation-changes.mjs';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { createProcessRuntime } from '../../lib/process-runtime.js';
+import { openArtifactLease } from './artifact-batch.mjs';
 import { NativeTransport } from './native-transport.mjs';
 import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
-let runtime, native, initializing = false, closing = false;
+let runtime, native, operationChanges, initializing = false, closing = false;
 const requireRuntime = () => {
   if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
   return runtime;
@@ -15,7 +17,7 @@ async function initialize(config, managementOnly = false) {
     initializing = true;
     try {
       let startupReady = false;
-      const { capabilityHold, delegationLimits, ...businessConfig } = config;
+      const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot, ...businessConfig } = config;
       config = businessConfig;
       const adoption = readOriginalAdoption(config.stateDir, config.instanceId);
       native = new NativeTransport(peer, config, { managementOnly });
@@ -28,14 +30,55 @@ async function initialize(config, managementOnly = false) {
         // Lifecycle cleanup must remain available after ordinary native
         // admission is revoked, including a management-only recovery owner.
         delegate: input => managementOnly || closing ? peer.call('delegation.send', input) : native.wire.call('delegate', input),
+        historyIndex: async (input, remainingMs) => {
+          try { return await peer.call('delegation.historyIndex', input, remainingMs); }
+          catch (error) {
+            if (error.code === 'PROCESS_RPC_FAILED' && (error.message === 'Unsupported IPC operation' ||
+                error.message.startsWith('IPC delegation.historyIndex timed out;'))) return null;
+            throw error;
+          }
+        },
         delegationCatalog: () => peer.call('delegation.catalog', {}, 15000),
+        inspectDelegation: () => peer.call('delegation.inspect', { githubSourceVersion: 1 }, 3000),
+        // Material facts are issued by the parent host adapter. An absent
+        // adapter returns undefined and the business runtime fails closed.
+        ...(operationProtocol === 2 && {
+          withdrawWorker: (ticket, assignment) => operationChanges?.withdraw(ticket, assignment),
+          workerContract: (ticket, assignment, key) => {
+            const operation = native.operation.getStore();
+            if (operation && operationChanges) operation.contract = operationChanges.watch(ticket, assignment, { contract: key });
+          },
+          fenceWorkerStop: input => fenceWorkerStop(peer, operationChanges, input),
+        }),
+        ...(modelVerification === true && operationProtocol === 2 && pullProtocol === 1 && !managementOnly && {
+          modelVerification: (selection, signal) => {
+            const op = native.operation.getStore();
+            if (!op?.id || !op.contract || !op.sessionId) throw new Error('Model verification requires a current Worker operation');
+            return native.wire.call('modelVerification', { ...op, selection }, signal, 3600000);
+          },
+        }),
+        businessEvidence: input => peer.call('businessEvidence', input, 30000),
+        taskMaterials: input => {
+          if (!input.invocation) return peer.call('taskMaterials', input, 30000);
+          const operationId = native.operation.getStore()?.id;
+          const epoch = operationId && operationChanges?.watch(input.ticket.id, input.assignment.id, {
+            upstream: input.invocation.parent?.delegationId, trigger: input.ticket.originTriggerId,
+          });
+          return peer.call('taskMaterials.check', operationId ? { ...input, operationId, epoch } : input, 30000);
+        },
         deliverGithubDraft: input => peer.call('githubDraft.deliver', input, 250000),
         prepareGithubDraft: input => peer.call('githubDraft.prepare', input, 550000),
         deliverLocalGithubDraft: input => peer.call('githubDraft.deliverLocal', input, 550000),
         inspectGithubDraft: input => peer.call('githubDraft.inspectRequest', input, 180000),
         readDeliveredGithubFile: input => peer.call('githubDraft.readDeliveredFile', input, 180000),
+        verifyPriorDraft: input => peer.call('githubDraft.priorV2', input, 180000),
+        refreshPriorDraft: input => peer.call('githubDraft.refreshV2', input, 180000),
         readGithubDraftHistory: input => peer.call('githubDraft.history', input, 120000),
+        draftDeliveryProtocol: 2,
+        revokeGithubDrafts: input => peer.call('githubDraft.revokeV2', input, 15000),
         authorizeGithubDraft: input => requestDraftAuthorization(peer, input),
+        beginArtifactBatch: (grant, budget) => openArtifactLease(peer, grant, budget),
+        ...(pullProtocol === 1 && { authorizePull: request => peer.call('artifact.permit', request, 15000) }),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
       }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {
@@ -47,7 +90,9 @@ async function initialize(config, managementOnly = false) {
       native.delegationHandler = input => requireRuntime().delegation(input);
       native.stateHandler = () => requireRuntime().state();
       await runtime.ready;
-      return { pid: process.pid, instanceId: config.instanceId, ready: managementOnly || startupReady };
+      if (pullProtocol === 1 && operationProtocol === 2 && !managementOnly && typeof runtime.authorizeWorkerScope === 'function')
+        operationChanges = new OperationChanges(native.store, config.stateDir, peer, lockRoot);
+      return { ...(operationChanges && { operationProtocol }), pid: process.pid, instanceId: config.instanceId, artifactBatch: 1, ...(pullProtocol === 1 && { pullProtocol }), historyIndexVersion: 2, ready: managementOnly || startupReady };
     } catch (error) {
       try { await runtime?.close(); } finally { native?.close(); }
       throw error;
@@ -66,6 +111,26 @@ const peer = new ProcessPeer(process, {
   state: () => requireRuntime().state(),
   tool: input => requireRuntime().tool(input),
   delegation: input => requireRuntime().delegation(input),
+  'delegation.historyIndex': input => requireRuntime().delegationHistoryIndex(input),
+  'modelVerification.scope': input => requireRuntime().modelVerificationScope(input),
+  'taskMaterials.permitScope': ({ round, receiver, parent }) => {
+    if (!operationChanges || !round) throw new Error('Unsupported authorization protocol');
+    const answer = requireRuntime().authorizeWorkerScope({ receiver, parent });
+    const epoch = answer.authorized && operationChanges.watch(parent.ticketId, parent.assignmentId, {
+      upstream: answer.parent?.delegationId, target: receiver, delegation: parent.delegationId,
+    });
+    return { ...answer, round, epoch, binding: parent };
+  },
+  'taskMaterials.permit': ({ watchLaunch, ...input }) => {
+    let needed;
+    const answer = requireRuntime().authorizeWorkerOperation(input, check => { needed = check; });
+    if (!watchLaunch) return answer;
+    const epoch = operationChanges.watch(input.parent.ticketId, input.parent.assignmentId, {
+      upstream: answer.parent?.delegationId, target: input.receiver, delegation: input.parent.delegationId, needed,
+    });
+    return { ...answer, epoch };
+  },
+  'delegation.githubSource': input => requireRuntime().inspectGithubSource(input),
   'delegation.readiness': input => runtime ? runtime.delegationReadiness(input) : { ready: false },
   'githubDraft.binding': input => requireRuntime().githubDraftBinding(input),
   'githubDraft.fileBinding': input => requireRuntime().githubDraftFileBinding(input),
@@ -73,14 +138,26 @@ const peer = new ProcessPeer(process, {
   'githubDraft.remember': input => requireRuntime().rememberGithubDraft(input),
   'githubDraft.historyBinding': input => requireRuntime().githubDraftHistoryBinding(input),
   'githubDraft.observe': input => requireRuntime().observeGithubDraftHistory(input),
+  'githubDraft.priorBindingV2': input => requireRuntime().githubPriorBinding(input),
+  'githubDraft.priorReviewV2': input => requireRuntime().priorReviewBinding(input),
+  'githubDraft.priorRecordV2': input => requireRuntime().recordPriorDraft(input),
+  'githubDraft.verifyPriorV2': input => requireRuntime().verifyPriorDraft(input),
+  'githubDraft.permitV2': input => requireRuntime().registerGithubDraftPermit(input),
+  'githubDraft.revokeV2': input => requireRuntime().revokeGithubDraftPermit(input),
+  'githubDraft.performV2': input => requireRuntime().performGithubDraft(input, 2),
+  'githubDraft.performLocalV2': input => requireRuntime().performLocalGithubDraft(input, 2),
   'githubDraft.perform': input => requireRuntime().performGithubDraft(input),
   'githubDraft.inspect': input => requireRuntime().inspectGithubDraftBranches(input),
   'githubDraft.seed': input => requireRuntime().prepareGithubDraftSeed(input),
   'githubDraft.export': input => requireRuntime().exportGithubDraftCandidate(input),
   'githubDraft.performLocal': input => requireRuntime().performLocalGithubDraft(input),
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
+  'lifecycle.fenceMissing': input => runtime.fenceMissingDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),
-  'artifact.authorize': input => requireRuntime().authorizeArtifact(input),
+  'artifact.checkPull': input => requireRuntime().authorizePull(input),
+  'artifact.authorizeBatch': input => requireRuntime().authorizeArtifactBatch(input),
+  'artifact.authorize': input => input && Object.hasOwn(input, 'manifest')
+    ? requireRuntime().authorizeArtifactBatch(input) : requireRuntime().authorizeArtifact(input),
   'research.authorize': input => requireRuntime().authorizeResearch(input),
   'artifact.read': input => runtime.readArtifact(input),
   'artifact.readForHost': input => runtime.readArtifactForHost(input),
@@ -90,12 +167,14 @@ const peer = new ProcessPeer(process, {
   'capabilities.freeze': input => requireRuntime().capabilitiesFreeze(input),
   'capabilities.configure': input => requireRuntime().capabilitiesConfigure(input),
   'capabilities.stop': input => requireRuntime().capabilitiesStop(input),
+  'idle.prepare': input => requireRuntime().prepareIdle(input),
   'topology.prepare': input => requireRuntime().topologyPrepare(input),
   'topology.activity': () => requireRuntime().topologyActivity(),
   'topology.configure': input => requireRuntime().topologyConfigure(input),
   'topology.release': input => requireRuntime().topologyRelease(input),
   async close(input) {
     closing = true;
+    operationChanges?.close();
     if (runtime) await runtime.close(input);
     native?.close();
     return { stopped: true };
@@ -103,9 +182,10 @@ const peer = new ProcessPeer(process, {
 });
 process.once('disconnect', () => {
   const lostHost = !closing;
+  operationChanges?.close();
   closing = true;
   const deadline = setTimeout(() => process.exit(1), 5000);
   // A prior authenticated close keeps its stop semantics even if its acknowledgement was lost.
-  const stopped = lostHost ? runtime?.hostDisconnected() : runtime?.close({ preserveDepartmentWaits: true });
+  const stopped = lostHost ? runtime?.hostDisconnected() : runtime?.close({ preserveDepartmentWaits: true, suspendInFlight: true });
   Promise.resolve(stopped).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
 });

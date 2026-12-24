@@ -35,9 +35,14 @@ export async function handleArtifactRequest({ path, req, res, system }) {
   } catch { throw new UserError('未找到此任务成果', 404); }
   const task = index.version === 1 && Object.hasOwn(index.tasks ?? {}, ticketId) ? index.tasks[ticketId] : undefined;
   const version = /^@version\/([^/]+)\/([a-f0-9]{64})\/(.+)$/.exec(fileName);
-  const registered = version && task?.versions?.find(artifact => artifact.assignmentId === version[1]
-    && (artifact.version?.bundle ?? artifact.version?.sha256) === version[2] && artifact.version?.path === version[3] && artifact.path === version[3]);
-  if (version ? !registered : !task?.artifacts?.some(artifact => artifact.path === fileName)) throw new UserError('未找到已登记的任务成果', 404);
+  // Even a legacy unversioned link must never expose an unreported edit to a versioned draft.
+  const current = task?.currentBundle;
+  const registered = version ? task?.versions?.find(artifact => artifact.assignmentId === version[1]
+    && (artifact.version?.bundle ?? artifact.version?.sha256) === version[2] && artifact.version?.path === version[3] && artifact.path === version[3])
+    : task?.versions?.findLast(artifact => artifact.path === fileName && artifact.version?.path === fileName
+      && (!current || artifact.assignmentId === current.assignmentId && artifact.version.bundle === current.bundle));
+  if (version ? !registered : !task?.artifacts?.some(artifact => artifact.path === fileName) || current && !registered)
+    throw new UserError('未找到已登记的任务成果', 404);
   let handle;
   try {
     const root = await realpath(item.config.workspace), workspace = await (registered ? recordedDirectory(task.workspace) : realpath(task.workspace));

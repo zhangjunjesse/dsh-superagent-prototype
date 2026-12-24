@@ -477,6 +477,11 @@ test('failed startup and incomplete DSH cleanup never report lifecycle success',
     await rejectsStatus(control.action('root', 'stop', saved.revision), 503);
     let current = await control.get();
     assert.equal(status(current, 'root').phase, 'failed'); assert.equal(status(current, 'root').cleanupPending, true);
+    assert.equal(status(current, 'root').canRetryRecovery, undefined);
+    assert.equal(control.manager.lifecycleState('root').canRetryRecovery, undefined);
+    await rejectsStatus(control.action('root', 'start', saved.revision), 503);
+    await rejectsStatus(control.action('root', 'restart', saved.revision), 503);
+    assert.equal(control.rootIntent.desiredRunning, false);
     const changed = structuredClone(saved.nodes); changed[0].name = 'Cannot save over cleanup';
     await rejectsStatus(control.save({ revision: saved.revision, nodes: changed }), 409);
     blocked = false; await control.action('root', 'stop', saved.revision);
@@ -762,3 +767,45 @@ test('assertUniqueNames enforces global organization name uniqueness while loadi
   assert.equal(renamed.nodes.find(node => node.id === 'leaf-b').name, '唯一新研发部');
 });
 
+
+test('progressive settings read committed models before slow catalogs without starting owners or trusting a different workspace', async t => {
+  const { Store } = await import('../../lib/process-runtime.js');
+  const control = new SystemControl({}, options());
+  t.after(() => control.close());
+  const saved = await setup(control);
+  for (const { id, workspace } of saved.nodes) {
+    const dir = control.stateDirectory(id);
+    mkdirSync(dir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(dir, 'process-instance.json'), JSON.stringify({ instanceId: id, workspace }));
+    const store = new Store(join(dir, 'orchestrator.sqlite'));
+    try {
+      store.saveSettings({ executor: { directory: workspace, model: { ...defaultModel, model: 'model-b' }, maxWorkers: 5 },
+        eval: { model: null }, sources: { jarvis: { enabled: true, config: { deploymentId: id, principalId: 'local-user' } } } });
+    } finally { store.close(); }
+  }
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  control.capabilityCatalog = async () => { await gate; return { tools: [], skills: [], complete: true }; };
+  const rows = [], owners = [];
+  control.manager.management = async id => { owners.push(id); throw new Error('owner unavailable'); };
+  const full = control.get({ onExecution: row => rows.push(row) });
+  await new Promise(resolve => setImmediate(resolve));
+  release();
+  assert.deepEqual(owners, []);
+  assert.deepEqual(rows.map(r => r.instanceId), saved.nodes.map(n => n.id));
+  const result = await full;
+  for (const [index, { revision, execution }] of rows.entries()) {
+    assert.equal(revision, saved.revision);
+    assert.equal(execution.workerModel.model, 'model-b');
+    assert.equal(execution.evalModel, null);
+    assert.equal(execution.maxWorkers, 5);
+    assert.deepEqual(result.nodes[index].execution, execution);
+  }
+  const marker = join(control.stateDirectory('research'), 'process-instance.json');
+  writeFileSync(marker, JSON.stringify({ instanceId: 'research', workspace: saved.nodes[0].workspace }));
+  const next = await control.get({ onExecution() {} });
+  assert.deepEqual(owners, ['research']);
+  assert.equal(next.nodes[1].execution, null);
+  assert.ok(next.nodes[1].executionError);
+});

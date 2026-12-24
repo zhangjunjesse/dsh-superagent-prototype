@@ -135,3 +135,37 @@ test('model switching preserves parameters, rejects stale saves and refuses chan
   assert.equal(runtime.changing, false);
   assert.deepEqual(runtime.model(), saved);
 });
+
+test('show a specific, safe foreground provider failure during send and reconciliation', async t => {
+  const { runtime, ctx } = harness(t);
+  await runtime.ready();
+  let n = 0;
+  for (const [code, message, expected] of [
+    ['MALFORMED_RESPONSE', 'DeepSeek Messages SSE event type mismatch', /DeepSeek.*类型不匹配/],
+    ['MALFORMED_RESPONSE', 'private body', /数据格式异常/],
+    ['QUOTA', 'private body', /额度不足/],
+    ['AUTH', 'private body', /身份验证/],
+    ['RATE_LIMIT', 'private body', /已限流/],
+    ['OTHER', 'private body', /模型或工具执行失败/],
+  ]) {
+    const turn = ++n;
+    ctx.sessionController.prompt = async ({ requestId }) => {
+      const events = runtime.agent.session.snapshotEvents();
+      const seq = events.length + 1;
+      events.push({ seq, type: 'turn/start', data: { turn } },
+        { seq: seq + 1, type: 'user/message', data: { source: { rpcId: requestId } } },
+        { seq: seq + 2, type: 'turn/end', data: { turn, reason: { kind: 'error', error: { code, message } } } });
+    };
+    const id = 'failure-' + n;
+    const stream = [];
+    await runtime.chat({ id, text: 'test' }, e => stream.push(structuredClone(e)), new AbortController().signal);
+    const saved = runtime.store.turn(id);
+    assert.equal(saved.status, 'failed');
+    assert.match(saved.error, expected);
+    assert.doesNotMatch(saved.error, /private body/);
+    assert.equal(stream.at(-1).turn.error, saved.error);
+    runtime.store.updateTurn({ ...saved, status: 'interrupted', error: '服务已重启，此次回复未完成' });
+    runtime.reconcile();
+    assert.equal(runtime.store.turn(id).error, saved.error);
+  }
+});

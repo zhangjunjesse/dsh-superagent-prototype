@@ -12,8 +12,9 @@ interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
   admission?: EngineOptions['admission']
+  resultReview?: EngineOptions['resultReview']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, admission }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, admission, resultReview }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -43,6 +44,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, a
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
     ...admission ? { admission } : {},
+    ...resultReview ? { resultReview } : {},
     ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
@@ -1684,5 +1686,158 @@ describe('ignores from the card', () => {
     // Accepting an inferred candidate still takes an assessment's matched rules.
     h.engine.receive(trigger('5', { actor: guest })); h.engine.reevaluate('5'); h.pump()
     expect(() => h.engine.decide('5', { kind: 'accept', title: 'Fix', scope: 'small', reason: 'chat' })).toThrow(new UserError('notExplicit'))
+  })
+})
+
+describe('orchestrator model failure', () => {
+  const failure = { turn: 86, at: '2026-09-23T00:00:00.000Z', code: 'QUOTA', model: 'test/a' } as const
+  const setup = () => {
+    const request = vi.fn()
+    const h = harness({}, { resultReview: { request } })
+    const create = (id: string) => {
+      const ticketId = accepted(h, id, 't' + id).ticketId!
+      const assignment = runningAssignment(h.repo.tickets.get(ticketId)!)!
+      const review = h.engine.stageResultReview(ticketId, assignment.id, 'evidence-' + id, '等待主会话判断')
+      return { ticketId, assignment, review }
+    }
+    return { ...h, create, request, router: h.engine.router }
+  }
+  it('only marks exact live relays, preserves evidence and permits one retry after model change', () => {
+    const h = setup(), { ticketId, assignment, review } = h.create('1'), other = h.create('2')
+    const first = () => runningAssignment(h.repo.tickets.get(ticketId)!)!
+    const before = first().report
+    expect(h.router.failed(failure, id => id === review.id)).toBe(1)
+    expect(h.router.failed(failure, id => id === review.id)).toBe(0)
+    expect(first().report).toEqual(before)
+    expect(h.engine.stageResultReview(ticketId, assignment.id, 'evidence-1', review.summary).id).toBe(review.id)
+    expect(h.request).toHaveBeenCalledTimes(2)
+    expect(h.router.pending()).toHaveLength(1)
+    const { target } = h.router.pending()[0]!
+    expect(target.id).toBe(review.id)
+    expect(h.repo.tickets.get(other.ticketId)!.assignments[0]!.resultReviews![0]!.modelFailure).toBeUndefined()
+    expect(h.router.eligible(target, failure.model)).toBe(false)
+    expect(h.router.eligible(target, 'test/b')).toBe(true)
+    h.router.sent(target)
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+    h.engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary: 'verified' })
+    expect(h.router.pending()).toHaveLength(0)
+    expect(h.router.failed(failure, id => id === review.id)).toBe(0)
+  })
+  it('does not retry stale, blocked, cancelled, paused or unauthorized reviews', () => {
+    const h = setup(), { ticketId, review } = h.create('1')
+    h.router.failed(failure, id => id === review.id)
+    const { target } = h.router.pending()[0]!
+    h.setPaused(true)
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+    h.setPaused(false)
+    h.setVersion('revoked')
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+    h.setVersion('v1')
+    h.engine.report(ticketId, { state: 'blocked', summary: '模型暂不可用：需要人工确认权限' })
+    expect(h.router.pending()).toHaveLength(0)
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+    expect(h.router.failed(failure, () => true)).toBe(0)
+    expect(runningAssignment(h.repo.tickets.get(ticketId)!)!.report!.state).toBe('blocked')
+    h.engine.stopTicket(ticketId)
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+  })
+  it('requires a live producer witness for a failed review and never revives a later failure with the same summary', () => {
+    let bound = false, explicitRetry = false
+    const request = vi.fn()
+    const h = harness({}, { resultReview: { request, ownsFailedReview: () => bound, canRetry: () => !explicitRetry } })
+    const ticketId = accepted(h, '1', 't1').ticketId!
+    const current = () => runningAssignment(h.repo.tickets.get(ticketId)!)!
+    const report = { state: 'failed' as const, summary: 'Rejected downstream submission', question: null }
+    const review = h.engine.stageResultReview(ticketId, current().id, 'evidence', report.summary, undefined, report)
+    const before = structuredClone(current().report)
+    const router = h.engine.router, consumed = (id: string) => id === review.id
+    expect(router.failed(failure, consumed)).toBe(0)
+    bound = true
+    expect(router.failed(failure, () => false)).toBe(0)
+    expect(router.failed(failure, consumed)).toBe(1)
+    const { target } = router.pending()[0]!
+    expect(router.eligible(target, 'changed/model')).toBe(true)
+    for (const condition of ['proof', 'explicit', 'policy', 'pause']) {
+      bound = condition !== 'proof'; explicitRetry = condition === 'explicit'
+      h.setVersion(condition === 'policy' ? 'revoked' : 'v1')
+      h.setPaused(condition === 'pause')
+      expect(router.eligible(target, 'changed/model')).toBe(false)
+    }
+    h.setPaused(false)
+    expect(router.eligible(target, 'changed/model')).toBe(true)
+    expect(current().report).toEqual(before)
+    h.tick(1)
+    h.engine.report(ticketId, { state: 'blocked', summary: 'A new problem' })
+    h.tick(1)
+    h.engine.report(ticketId, report)
+    expect(current().report?.state).toBe('failed')
+    expect(router.pending()).toEqual([])
+    expect(router.eligible(target, 'changed/model')).toBe(false)
+    expect(router.failed({ ...failure, turn: 87 }, consumed)).toBe(0)
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(1)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+  it('bounds repeated model failures and cannot replay a stale receipt', () => {
+    const h = setup(), { review } = h.create('1')
+    h.router.failed(failure, id => id === review.id)
+    for (const delay of [30, 120]) {
+      const { target } = h.router.pending()[0]!
+      h.tick(delay - 1)
+      expect(h.router.eligible(target, failure.model)).toBe(false)
+      h.tick(1)
+      expect(h.router.eligible(target, failure.model)).toBe(true)
+      h.router.sent(target)
+      const next = { ...failure, turn: target.turn + 1, at: h.router.pending()[0]!.failure.retryAt! }
+      expect(h.router.failed(next, id => id === review.id)).toBe(0)
+      expect(h.router.failed(next, id => id === 'router-retry:' + review.id + ':' + target.turn)).toBe(1)
+      h.router.sent(target)
+    }
+    h.tick(600)
+    const { target, failure: last } = h.router.pending()[0]!
+    expect(last.retryAt).toBeUndefined()
+    expect(h.router.eligible(target, failure.model)).toBe(false)
+    expect(h.router.eligible(target, 'test/b')).toBe(true)
+  })
+  it('honors longer provider delays and only resumes an authentication failure on another model', () => {
+    const h = setup(), { review } = h.create('1')
+    h.router.failed({ ...failure, providerRetryAfterMs: 90000 }, id => id === review.id)
+    const first = h.router.pending()[0]!
+    h.tick(89)
+    expect(h.router.eligible(first.target, failure.model)).toBe(false)
+    h.tick(1)
+    expect(h.router.eligible(first.target, failure.model)).toBe(true)
+    h.router.sent(first.target)
+    expect(h.router.failed({ ...failure, at: first.failure.retryAt!, turn: 87, code: 'AUTH' },
+      id => id === 'router-retry:' + review.id + ':86')).toBe(1)
+    h.tick(500)
+    const second = h.router.pending()[0]!
+    expect(second.failure.retryAt).toBeUndefined()
+    expect(h.router.eligible(second.target, failure.model)).toBe(false)
+    expect(h.router.eligible(second.target, 'test/b')).toBe(true)
+  })
+  it('binds a resumed candidate only to its preceding interrupted turn', () => {
+    const h = setup()
+    h.engine.receive(trigger('1')); h.pump()
+    const id = h.requests[0]!.evalId
+    h.engine.candidateDelivered(id)
+    const resumed = (request: string) => request === 'resume-candidate:' + id + ':85'
+    expect(h.router.failed(failure, resumed, 84)).toBe(0)
+    expect(h.router.failed(failure, resumed, 85)).toBe(1)
+    expect(h.router.pending()[0]!.target).toMatchObject({ kind: 'candidate', id, turn: 86 })
+  })
+  it('records a failure before any ticket exists and keeps the original deadline', () => {
+    const h = setup()
+    h.engine.receive(trigger('1')); h.pump()
+    const id = h.requests[0]!.evalId
+    h.engine.candidateDelivered(id)
+    const deadline = h.repo.threads.active()[0]!.evaluating!.deadline
+    expect(h.router.failed(failure, request => request === 'candidate:' + id)).toBe(1)
+    const target = h.router.pending()[0]!.target
+    expect(h.router.eligible(target, 'test/b')).toBe(true)
+    expect(h.repo.threads.active()[0]!.evaluating!.deadline).toBe(deadline)
+    h.tick(60)
+    expect(h.router.eligible(target, 'test/b')).toBe(false)
+    h.pump()
+    expect(h.router.pending()).toHaveLength(0)
   })
 })

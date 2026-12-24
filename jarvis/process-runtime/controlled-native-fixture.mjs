@@ -92,26 +92,54 @@ export function controlledNativeFactory(onTurn) {
           data: { id: messageId(row.input.requestId), role: 'user', content: [{ type: 'text', text: row.input.text }], source: { kind: 'dsh-superagent', form: typeof row.input.mode === 'object' ? 'notice' : 'relay' } } };
         session.events.push(entry); await event({ kind: 'event', sessionId: session.id, event: entry });
         if (typeof row.input.mode === 'object') return { accepted: true };
-        const pending = new Promise(resolveTurn => setImmediate(resolveTurn)).then(async () => {
+        let turnCancelled = false;
+        let turnStarted = false;
+        session.cancelCallbacks ??= new Set();
+        const cancelThisTurn = ({ queuedOnly = false } = {}) => {
+          if (!queuedOnly || !turnStarted) turnCancelled = true;
+        };
+        session.cancelCallbacks.add(cancelThisTurn);
+        const runTurn = async () => {
+          await new Promise(resolveTurn => setImmediate(resolveTurn));
+          if (turnCancelled) return;
+          turnStarted = true;
           const policy = await owner('policy', { sessionId: session.id, bind: true });
+          if (turnCancelled) return;
           session.status = 'running'; await event({ kind: 'status', sessionId: session.id, status: 'running', cancelled: false });
           const tool = async (name, args) => {
             await owner('authorize', { sessionId: session.id, operation: 'tool', toolName: name });
-            return owner('tool', { sessionId: session.id, name, args });
+            return owner('tool', { sessionId: session.id, name, args, assignmentId: policy.assignmentId });
           };
           await onTurn({ config, sessionId: session.id, text: row.input.text, policy, tool });
-        }).catch(error => { errors.push(error); console.error('Controlled native turn failed:', config.instanceId, session.id, error); }).finally(async () => {
-          session.status = 'idle';
-          if (!closed) await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: false }).catch(error => errors.push(error));
-          active.delete(pending);
-        });
+        };
+        const pending = (session.turnChain = (session.turnChain ?? Promise.resolve()).then(runTurn, runTurn))
+          .catch(error => { if (!turnCancelled) { errors.push(error); console.error('Controlled native turn failed:', config.instanceId, session.id, error); } })
+          .finally(async () => {
+            session.cancelCallbacks.delete(cancelThisTurn);
+            session.status = 'idle';
+            if (!closed && !turnCancelled) await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: false }).catch(error => errors.push(error));
+            active.delete(pending);
+          });
         active.add(pending); return { accepted: true };
       }
       const session = state.sessions.get(input.sessionId);
       if (method === 'holds') return [...state.deliveries.values()].some(row => row.input.sessionId === input.sessionId && row.input.requestId === input.requestId && row.state === 'acknowledged');
-      if (method === 'cancel') { if (session) { session.status = 'idle'; await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: true }); } return; }
+      if (method === 'cancel') {
+        if (session) {
+          for (const fn of [...(session.cancelCallbacks ?? [])]) fn({ queuedOnly: Boolean(input.keepInbox) });
+          session.status = 'idle';
+          await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: true });
+        }
+        return;
+      }
       if (method === 'whenIdle') { await Promise.allSettled([...active]); return; }
-      if (['removePending', 'stopBackground', 'stopSubagents', 'killJobs'].includes(method)) return;
+      if (method === 'stopBackground') {
+        if (session && input.keepInbox === false) {
+          for (const fn of [...(session.cancelCallbacks ?? [])]) fn({ queuedOnly: true });
+        }
+        return;
+      }
+      if (['removePending', 'stopSubagents', 'killJobs'].includes(method)) return;
       if (method === 'runningJobs') return [];
       if (method === 'collectJob') return null;
       if (method === 'untilQuiet') return true;

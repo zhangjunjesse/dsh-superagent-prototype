@@ -1,4 +1,5 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
+import { transferWorkerHelp, workerHelpPending } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson, withdrawn } from './model.ts'
@@ -187,11 +188,17 @@ export class Tickets extends EnginePart {
     return ticket
   }
   /** Replace a reviewed executor result with remaining authorized work, keeping all original inputs and evidence. */
-  continueReviewed(ticket: Ticket, previous: Assignment, reviewId: string, instructions: string, targetInstanceId?: string): Assignment {
+  continueReviewed(ticket: Ticket, previous: Assignment, reviewId: string, instructions: string, targetInstanceId?: string, targetInstanceIds?: string[]): Assignment {
+    if (workerHelpPending(ticket)) throw new Error('Cannot reassign pending Worker help to another recipient')
     this.endAssignment(ticket, previous, 'continuedAfterReview')
     this.requeueUntaken(ticket, previous)
     const assignment = this.newAssignment(ticket)
-    assignment.executionTarget = targetInstanceId ?? 'local'
+    if (targetInstanceIds && targetInstanceIds.length > 1) {
+      assignment.executionTargets = [...targetInstanceIds]
+      assignment.executionTarget = targetInstanceIds[0]!
+    } else {
+      assignment.executionTarget = targetInstanceIds?.[0] ?? targetInstanceId ?? 'local'
+    }
     assignment.continuation = { reviewId, instructions }
     ticket.updatedAt = this.now()
     delete ticket.attention
@@ -278,8 +285,15 @@ export class Tickets extends EnginePart {
     const policy = this.policy()
     if (policy.paused) return
     if (!this.dispatch.revalidate(ticket.mandate)) { this.refuse(ticket); return }
-    // Only a human's message resumes an ended ticket; bot/CI triggers wait alongside inputs from before the ticket ended.
-    const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => input?.kind === 'trigger' && input.human)
+    // The only machine input eligible for resume is a registered managed append
+    // to this exact resumable ticket. Ordinary bot/CI inputs still wait.
+    const first = ticket.undelivered.map(id => ticket.inputs.find(input => input.id === id)).find(input => {
+      if (input?.kind !== 'trigger') return false
+      if (input.human) return true
+      const trigger = input.delegated && this.repo.triggers.get(input.triggerId)
+      return trigger && trigger.dispatch?.operation === 'append' && trigger.dispatch.targetTicketId === ticketId
+        && !!this.options.managedCommand?.(trigger) && !this.dispatch.admission(trigger) && !this.dispatch.control(trigger)
+    })
     if (first?.kind !== 'trigger') return
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
@@ -354,7 +368,7 @@ export class Tickets extends EnginePart {
    * in the Session out, so its delivery is the only one. An earlier end let go of what earlier Assignments left.
    */
   private requeueUntaken(ticket: Ticket, replaced: Assignment): void {
-    const untaken = ticket.inputs.filter(input => input.kind === 'trigger' && input.readAt === null && input.deliveredTo === replaced.id
+    const untaken = ticket.inputs.filter(input => (input.kind === 'trigger' || input.kind === 'worker-help') && input.readAt === null && input.deliveredTo === replaced.id
       && !ticket.undelivered.includes(input.id))
     ticket.undelivered.unshift(...untaken.map(input => input.id))
   }
@@ -404,6 +418,7 @@ export class Tickets extends EnginePart {
    * change asks for no work.
    */
   private unfinished(ticket: Ticket, at: string): boolean {
+    if (workerHelpPending(ticket)) return true
     const review = latestAssignment(ticket)?.resultReviews?.at(-1)
     if (review && !review.decision) return true
     const until = readUntil(ticket, false)
@@ -419,8 +434,10 @@ export class Tickets extends EnginePart {
   private newAssignment(ticket: Ticket, replaced?: Assignment): Assignment {
     const assignment: Assignment = { id: key('assignment', ticket.id, String(ticket.assignments.length)), state: 'pending', createdAt: this.now() }
     if (replaced?.executionTarget) assignment.executionTarget = replaced.executionTarget
+    if (replaced?.executionTargets?.length) assignment.executionTargets = [...replaced.executionTargets]
     if (replaced?.continuation) assignment.continuation = { ...replaced.continuation }
     ticket.assignments.push(assignment)
+    if (replaced) transferWorkerHelp(ticket, assignment.id)
     delete ticket.delivery
     return assignment
   }

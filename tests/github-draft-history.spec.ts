@@ -246,3 +246,49 @@ it('refuses inconsistent durable registrations before contacting either reposito
   expect(await f.history()).toMatchObject({ state: 'conflict' })
   expect(f.run).not.toHaveBeenCalled()
 })
+
+it('only a fresh GET for the submitted push owner, candidate and exact target can release the pending branch', async () => {
+  const { beginDraftWrite, claimDraftCandidate, reconcileIssuedDraft } = await import('../src/process-runtime/github-draft-owner.ts')
+  const f = fixture(), owner = f.owner(), delivery = { token: 'be47872d-acd6-43d3-878d-592cf9d86cdd', ownerInstanceId: 'management', check() {} }
+  const registration = { ...request, ownerInstanceId: delivery.ownerInstanceId, ticketId: 'owner-ticket', workRef: 'JW-123' }
+  const check = () => reconcileIssuedDraft(f.owner(), registration)
+  const pending = () => f.owner().store.get(draftPushes(op))!
+  const prepared = f.pushRecord('prepared')
+  owner.store.atomic(() => {
+    beginDraftWrite({ ...owner, delivery }, request, prepared.repositoryId, 'push')
+    claimDraftCandidate(owner.store, request, prepared.repositoryId)
+    owner.store.set(draftPushes(op), { ...prepared, step: 'submitted', issuedBy: delivery.token })
+  })
+  f.restart()
+  f.refs.set(request.head, H)
+  await expect(check()).resolves.toMatchObject({ state: 'pending' })
+  f.refs.set(request.head, C)
+  f.refs.set(request.base, other)
+  await check()
+  expect(pending().step).toBe('submitted')
+  f.refs.set(request.base, B)
+  f.account.id++
+  await expect(check()).resolves.toMatchObject({ state: 'unavailable' })
+  expect(pending().step).toBe('submitted')
+  f.account.id--
+  f.repo.permissions.push = false
+  await expect(check()).resolves.toMatchObject({ state: 'pushed' })
+  f.restart()
+  expect(pending()).toMatchObject({ step: 'observed', reconciledAt: expect.any(String), lastRead: { headSha: C, baseSha: B } })
+  expect(() => beginDraftWrite(f.owner(), request, prepared.repositoryId, 'create')).not.toThrow()
+  expect(f.run.mock.calls.flatMap(([, args]) => args)).not.toContain('POST')
+})
+
+it('reports a verified fast-forward separately from settlement of a lost V2 creation', async () => {
+  const { reconcileIssuedDraft } = await import('../src/process-runtime/github-draft-owner.ts')
+  const f = fixture(), delivery = { token: 'be47872d-acd6-43d3-878d-592cf9d86cdd', ownerInstanceId: 'management', check() {} }
+  const record = { ...request, ownerInstanceId: delivery.ownerInstanceId, ticketId: 't1', workRef: 'JW-1' }
+  f.effects.losePost = true
+  await expect(deliverRemoteDraft({ ...f.owner(), delivery }, request)).rejects.toThrow()
+  f.restart(); f.effects.closed = false
+  f.refs.set(request.base, other); f.pulls[0]!.base.sha = other
+  await expect(reconcileIssuedDraft(f.owner(), record)).resolves.toMatchObject({ state: 'pull', reconciliation: 'pending' })
+  f.refs.set(request.base, B); f.pulls[0]!.base.sha = B
+  await expect(reconcileIssuedDraft(f.owner(), record)).resolves.toMatchObject({ state: 'pull', reconciliation: 'settled' })
+  expect(f.effects.posts).toBe(1)
+})

@@ -6,6 +6,7 @@ import { SystemControl, SystemControlError } from '../process-runtime/control.mj
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 async function host(t, system) {
   const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'signed-session' ? undefined : 401 } };
@@ -22,7 +23,7 @@ async function host(t, system) {
       }, response => {
         let data = '';
         response.setEncoding('utf8'); response.on('data', chunk => { data += chunk; });
-        response.on('end', () => { try { resolve({ status: response.statusCode, value: JSON.parse(data) }); } catch (error) { reject(error); } });
+        response.on('end', () => { try { resolve({ status: response.statusCode, value: response.headers['content-type']?.startsWith('application/x-ndjson') ? data.trimEnd().split('\n').map(line => JSON.parse(line)) : JSON.parse(data) }); } catch (error) { reject(error); } });
       });
       req.on('error', reject); req.end(payload);
     });
@@ -119,6 +120,71 @@ test('a lifecycle action can request only topology after authenticated admission
   assert.equal((await request(path, { method: 'POST', input: { ...input, view: 'unknown' } })).status, 400);
   assert.deepEqual((await request(path, { method: 'POST', input })).value, { revision: 3, view: 'topology' });
   assert.deepEqual(calls, [['research', 'start', 3, 'topology']]);
+});
+
+test('delayed recovery requests cannot reverse a later stop or consume another failure at the same revision', { timeout: 20000 }, async t => {
+  const rootDir = mkdtempSync(join(tmpdir(), 'system-recovery-'));
+  let fail = true, attempts = 0;
+  const participant = { bindLifecycle() {}, async resumeInstance() {}, async suspendInstance() {
+    attempts++;
+    if (fail) throw new Error('Previous daily owner is unavailable');
+  } };
+  const control = new SystemControl({}, { rootDir, defaultModel: { provider: 'controlled', model: 'test' }, validateModel: async () => true,
+    managerOptions: { lifecycleParticipants: { root: participant }, nativeFactory: () => null,
+      entry: fileURLToPath(new URL('../process-runtime/manager-fixture-child.mjs', import.meta.url)),
+      bridgeFactory: () => ({ close: async () => {} }) } });
+  t.after(async () => { fail = false; await control.close(); rmSync(rootDir, { recursive: true, force: true }); });
+  const initial = await control.get({ view: 'topology' });
+  const { revision } = await control.save({ revision: initial.revision, nodes: initial.nodes });
+  const request = await host(t, control);
+  const post = (action, recoveryId) => request('/api/system/root/' + action, { method: 'POST', input: { revision, view: 'topology', recoveryId } });
+  const current = async () => (await request('/api/system?view=topology')).value.runtime.instances[0];
+  assert.equal((await post('start')).status, 503);
+  const first = (await current()).recoveryId;
+  assert.ok(first);
+  assert.equal(control.manager.lifecycleState('root').recoveryId, first);
+  assert.equal((await post('stop', first)).status, 400);
+  assert.equal((await post('restart', first)).status, 400);
+  assert.equal((await post('start', null)).status, 400);
+  assert.equal((await post('start', first)).status, 503);
+  const second = (await current()).recoveryId, afterFailure = attempts;
+  assert.ok(second);
+  assert.notEqual(second, first);
+  assert.equal((await post('start', first)).status, 409);
+  assert.equal(attempts, afterFailure);
+  fail = false;
+  assert.equal((await post('stop')).status, 200);
+  const afterStop = attempts;
+  assert.equal((await post('start', second)).status, 409);
+  assert.equal((await current()).phase, 'stopped');
+  assert.equal(attempts, afterStop);
+  assert.equal(control.rootIntent.desiredRunning, false);
+
+  // A user can start again. Until that succeeds the old stop still prevents
+  // automatic wake, but a new failed preflight gets its own manual retry.
+  fail = true;
+  assert.equal((await post('start')).status, 503);
+  const retry = await current();
+  assert.ok(retry.recoveryId);
+  assert.notEqual(retry.recoveryId, second);
+  assert.equal(retry.explicitlyStopped, undefined);
+  assert.equal(control.manager.instance('root').explicitlyStopped, true);
+  const persisted = JSON.parse(readFileSync(join(rootDir, 'processes.json'), 'utf8')).instances[0];
+  assert.equal(persisted.explicitlyStopped, true);
+  assert.equal(persisted.recoveryId, undefined);
+  assert.equal(control.canRecoverInstance('root'), false);
+  assert.equal((await post('start', second)).status, 409);
+  fail = false;
+  const results = await Promise.all([post('start', retry.recoveryId), post('start', retry.recoveryId)]);
+  assert.deepEqual(results.map(row => row.status).sort(), [200, 409]);
+  assert.equal((await current()).generation, 1);
+  assert.equal((await current()).recoveryId, undefined);
+  assert.equal((await post('start', retry.recoveryId)).status, 409);
+  assert.equal((await post('stop')).status, 200);
+  assert.equal((await post('start')).status, 200);
+  assert.equal((await current()).generation, 2);
+  assert.equal((await post('start', retry.recoveryId)).status, 409);
+  assert.equal((await current()).generation, 2);
 });
 
 test('organization prompt preview uses the existing login and CSRF boundary and forwards its owning instance', async t => {
@@ -369,3 +435,23 @@ test('control.management maps instance lifecycle unavailability to clear 503 mes
   });
 });
 
+
+test('only authenticated same-origin system reads can opt into progressive settings and receive a complete final snapshot', async t => {
+  const row = { revision: 7, instanceId: 'root', execution: { workerModel: null, maxWorkers: 4 } };
+  const snapshot = { available: true, revision: 7, nodes: [{ id: 'root', execution: row.execution }], catalogs: {} };
+  const calls = [];
+  const request = await host(t, { get: async options => {
+    calls.push(Boolean(options?.onExecution));
+    options?.onExecution?.(row);
+    return snapshot;
+  } });
+  const headers = { accept: 'application/x-ndjson' };
+  assert.equal((await request('/api/system', { headers: { ...headers, 'x-test-session': '' } })).status, 401);
+  assert.equal((await request('/api/system', { headers: { ...headers, 'sec-fetch-site': 'cross-site' } })).status, 403);
+  assert.deepEqual(calls, []);
+  assert.deepEqual((await request('/api/system', { headers })).value, [
+    { type: 'execution', value: row }, { type: 'snapshot', value: snapshot },
+  ]);
+  assert.deepEqual((await request()).value, snapshot);
+  assert.deepEqual(calls, [true, false]);
+});

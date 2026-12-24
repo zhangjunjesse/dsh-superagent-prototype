@@ -5,16 +5,17 @@ import { readFileSync } from 'node:fs'
 import { expect, it, vi } from 'vitest'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { ApiError, caller, type ApiResponse } from '../src/client/api.ts'
-import { mountSuperagentSettings, type OrganizationSettingsController, type OrganizationSettingsLocation } from '../src/client/organization.tsx'
+import { mountSuperagentRouterModel, mountSuperagentSettings, type RouterModelController, type OrganizationSettingsController, type OrganizationSettingsLocation } from '../src/client/organization.tsx'
 import { zh } from '../src/client/locales.ts'
+import '../jarvis/public/model-catalog.js'
 import type { SettingsGroup } from '../src/client/route.ts'
 import { withOverrides } from '../src/client/prompt-config.ts'
 import { effectiveWorkerTools } from '../src/process-runtime/worker-capabilities.ts'
 import { all, click, field, find, settle, tab, text, type } from './fixtures/panel.tsx'
 import { promptVersion, server, usePanelServer } from './fixtures/panel-server.ts'
 
-let controller: OrganizationSettingsController | undefined, host: HTMLElement | undefined
-usePanelServer(() => { act(() => { controller?.unmount() }); controller = undefined; host?.remove() })
+let router: RouterModelController | undefined, controller: OrganizationSettingsController | undefined, host: HTMLElement | undefined
+usePanelServer(() => { act(() => { controller?.unmount(); router?.unmount() }); controller = undefined; router = undefined; host?.remove() })
 async function mount(group: OrganizationSettingsLocation['group'] = 'source', instanceId = 'root', openSession?: (id: string) => Promise<void>) {
   host = document.createElement('div'); document.body.append(host)
   await act(async () => { controller = mountSuperagentSettings(host!, { instanceId, csrf: 'organization-csrf', location: { group },
@@ -501,4 +502,73 @@ it('emits onSettingsChanged for engine mutations and shares settings, capabiliti
     { kind: 'block', block: 'eval' },
     { kind: 'prompts' },
   ])
+})
+
+async function mountRouter(instanceId: string, onSettingsChanged = vi.fn()) {
+  host = document.createElement('form'); document.body.append(host)
+  const container = document.createElement('div')
+  host.append(container)
+  await act(async () => { router = mountSuperagentRouterModel(container, { instanceId, csrf: 'router-csrf',
+    mountModelPicker: window.jarvisModels.mount, onSettingsChanged }) })
+  await settle()
+}
+
+it('the organization Router picker saves only its eval model and links back from the read-only engine field', async () => {
+  server.settings.eval = { ...server.settings.eval, model: { provider: 'old', model: 'old-router' }, timeoutSeconds: 180 }
+  const before = structuredClone(server.settings), changed = vi.fn(), submit = vi.fn((event: Event) => event.preventDefault())
+  await mountRouter('department', changed)
+  host!.addEventListener('submit', submit)
+  const id = (name: string) => document.getElementById('dt-router-model-' + name)!
+  await click(id('toggle')); await click(id('model-entry'))
+  await click(id('results').querySelector<HTMLElement>('[data-provider="worker-provider"][data-model="worker-model"]')!)
+  await click(id('toggle')); await click(id('effort-entry'))
+  await click(id('efforts').querySelector<HTMLElement>('[data-effort="high"]')!)
+  expect(router!.isDirty()).toBe(true)
+  expect(text()).not.toContain(zh.modelInherit)
+  expect(server.requests.every(r => r.method === 'GET')).toBe(true)
+  await click(zh.save)
+  const model = { provider: 'worker-provider', model: 'worker-model', reasoningEffort: 'high' }
+  expect(submit).not.toHaveBeenCalled()
+  expect(changed).toHaveBeenCalledExactlyOnceWith({ kind: 'block', block: 'eval' })
+  expect(server.settings).toEqual({ ...before, eval: { ...before.eval, model } })
+  const puts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'PUT')
+  expect(puts).toHaveLength(1)
+  expect(puts[0]?.[0]).toBe('/jarvis/api/system/instances/department/superagent/settings/eval')
+  expect(puts[0]?.[1]?.headers).toMatchObject({ 'x-jarvis-csrf': 'router-csrf' })
+  expect(router!.isDirty()).toBe(false)
+  act(() => router!.unmount()); host!.remove()
+  await mount('eval', 'department')
+  expect(document.querySelector('[data-settings-group="eval"] .dt-model')).toBeNull()
+  expect(find(zh.routerModelEdit).getAttribute('href')).toBe('#settings/organization/department/organization?focus=router')
+  expect(text()).toContain('worker-provider · worker-model · high')
+  await type(field<HTMLInputElement>(zh.evalTimeout), '240')
+  await saveWithin('[data-settings-group="eval"] .dt-savebar')
+  expect(server.settings.eval).toEqual({ ...before.eval, timeoutSeconds: 240, model })
+})
+
+it('Router drafts are scoped to the organization, survive conflicts, and are discarded before an immediate unmount', async () => {
+  server.settings.eval.model = { provider: 'old', model: 'previous' }
+  await mountRouter('department')
+  await type(field<HTMLInputElement>(zh.modelName), 'next')
+  expect(router!.isDirty()).toBe(true)
+  act(() => router!.unmount()); host!.remove()
+  await mountRouter('other')
+  expect(field<HTMLInputElement>(zh.modelName).value).toBe('previous')
+  expect(router!.isDirty()).toBe(false)
+  act(() => router!.unmount()); host!.remove()
+  await mountRouter('department')
+  expect(field<HTMLInputElement>(zh.modelName).value).toBe('next')
+  server.settings.eval.timeoutSeconds = 210
+  server.revisions.eval = (server.revisions.eval ?? 0) + 1
+  await click(zh.save)
+  expect(router!.isDirty()).toBe(true)
+  expect(server.settings.eval.model.model).toBe('previous')
+  await click(zh.save)
+  expect(server.settings.eval.timeoutSeconds).toBe(210)
+  expect(server.settings.eval.model.model).toBe('next')
+  await type(field<HTMLInputElement>(zh.modelName), 'discarded')
+  act(() => { router!.discard(); router!.unmount() }); host!.remove()
+  await mountRouter('department')
+  expect(field<HTMLInputElement>(zh.modelName).value).toBe('next')
+  expect(router!.isDirty()).toBe(false)
 })

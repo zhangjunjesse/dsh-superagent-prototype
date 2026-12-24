@@ -32,7 +32,7 @@ function fixture(t, config = {}) {
         prompts++;
         const agent = agents.get(input.sessionId), events = agent.session.snapshotEvents(), turn = prompts;
         events.push({ seq: events.length, type: 'turn/start', data: { turn } },
-          { seq: events.length + 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } },
+          { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: input.requestId } } },
           { seq: events.length + 2, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text: 'complete reply' }] } } },
           { seq: events.length + 3, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
@@ -104,7 +104,7 @@ test('reply stop keeps the instance running; full suspend retains canonical part
   };
   f.ctx.sessionController.prompt = async input => {
     agent.status = 'running';
-    events.push({ seq: 0, type: 'turn/start', data: { turn: 1 } }, { seq: 1, type: 'user/message', data: { source: { kind: 'user', rpcId: input.requestId } } });
+    events.push({ seq: 0, type: 'turn/start', data: { turn: 1 } }, { seq: 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: input.requestId } } });
     entered.resolve();
   };
   const pending = f.runtime.chat({ id: 'streamed-partial', text: 'long answer' }, () => {}, signal()); await entered.promise;

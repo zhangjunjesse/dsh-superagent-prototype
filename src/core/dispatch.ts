@@ -130,6 +130,14 @@ export class Dispatches {
   /** Machine commands need an independent trusted proof; a permissive human or bot Policy cannot grant one. */
   gate(trigger: Trigger, thread: Thread, tickets: Ticket[], policy: Policy = this.options.policy()): GateResult {
     if (trigger.human || !trigger.dispatch) return policy.gate(trigger, thread, tickets)
+    const principalId = this.options.managedCommand?.(trigger)
+    if (principalId && trigger.dispatch.operation !== 'stop') {
+      const basis = { via: 'autonomy' as const, source: trigger.source, scope: trigger.meta, addressed: 'direct' as const,
+        commandId: trigger.dispatch.commandId, principalId }
+      if (!this.revalidate({ actor: trigger.actor, basis, strength: 'explicit', scope: '', policyVersion: policy.version }))
+        return { admissible: false, reason: 'mandateRevoked' }
+      return { admissible: true, strength: 'explicit', basis }
+    }
     const authority = this.options.delegation?.authorize(trigger)
     if (!authority || !validAuthority(authority) || trigger.actor.id !== authority.parentInstanceId
       || trigger.actor.source !== trigger.source || trigger.addressed !== 'direct') return { admissible: false, reason: 'delegationUnverified' }
@@ -139,6 +147,13 @@ export class Dispatches {
 
   /** Delegated mandates are revalidated by their trusted owner, never by the human sender list. */
   revalidate(mandate: Mandate): boolean {
+    if (mandate.basis.via === 'autonomy') {
+      const { source, commandId, principalId } = mandate.basis
+      const trigger = source && this.repo.triggers.byCommand(source, commandId)
+      return !!trigger && !trigger.human && mandate.strength === 'explicit' && trigger.actor.id === mandate.actor.id
+        && trigger.actor.source === mandate.actor.source && this.options.managedCommand?.(trigger) === principalId
+        && this.options.policy().revalidate({ ...mandate, actor: { source, id: principalId } })
+    }
     if (mandate.basis.via !== 'delegation') return this.options.policy().revalidate(mandate)
     const { delegation, source } = mandate.basis
     return mandate.strength === 'explicit' && validAuthority(delegation) && mandate.actor.source === source
@@ -151,14 +166,19 @@ export class Dispatches {
     const ticket = this.repo.tickets.get(c.targetTicketId)
     if (!ticket) return { outcome: 'conflict', reason: 'unknownTarget' }
     if (ticket.decisionId !== c.controlPrecondition?.mandateDecisionId) return { outcome: 'conflict', reason: 'mandateChanged' }
-    if (!trigger.human) {
+    const managed = !trigger.human && c.operation !== 'stop' && this.options.managedCommand?.(trigger)
+    if (managed) {
+      const owner = ticket.mandate.basis.via === 'autonomy' ? ticket.mandate.basis.principalId : ticket.mandate.actor.id
+      if (ticket.mandate.actor.source !== trigger.source || owner !== managed || ticket.mandate.strength !== 'explicit'
+        || ticket.mandate.basis.via === 'delegation') return { outcome: 'denied', reason: 'delegationTargetMismatch' }
+    } else if (!trigger.human) {
       const authority = this.options.delegation?.authorize(trigger)
       if (!authority || ticket.mandate.basis.via !== 'delegation' || ticket.mandate.actor.source !== trigger.source
         || ticket.mandate.actor.id !== trigger.actor.id || canonical(authority) !== canonical(ticket.mandate.basis.delegation)) {
         return { outcome: 'denied', reason: 'delegationTargetMismatch' }
       }
     }
-    const resumesCompleted = this.options.resumeCompletedCommands === true && trigger.human && c.operation === 'append'
+    const resumesCompleted = this.options.resumeCompletedCommands === true && (trigger.human || !!managed) && c.operation === 'append'
       && ticket.ended?.outcome === 'completed' && ticket.ended.by !== 'human'
     if (!liveTicket(ticket) && !resumesCompleted) return { outcome: c.operation === 'stop' ? 'ignored' : 'conflict', reason: 'targetEnded' }
     if (!this.revalidate(ticket.mandate)) return { outcome: 'denied', reason: 'mandateRevoked' }

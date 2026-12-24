@@ -4,6 +4,7 @@ import { join, relative, isAbsolute, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { redactText } from './redact.mjs';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
+import { reviewAdmission, reviewKeys } from './correlation.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 
 const PAGE=200;
@@ -22,11 +23,10 @@ const parsed=value=>{try{return typeof value==='string'?JSON.parse(value):value;
 const iso=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
 const metadata=(id,name)=>({organizationId:id,organizationName:name||id});
 const summary=value=>typeof value==='string'?value:JSON.stringify(value??{});
-const kindNames={command:'交办命令',work_links:'任务关联',events:'后台反馈',deliveries:'通知投递',ticket:'任务',trigger:'收到请求',disposition:'请求去向',decision:'路由决策',outbox:'结果投递',effect:'待执行操作','session-switch':'会话切换',request:'会话请求','process-runtime/turn':'用户轮次','process-runtime/request':'执行请求','process-delegation/out':'向下级交办','process-delegation/in':'接收上级交办','process-delegation/route':'任务路由'};
+const kindNames={'process-delegation/help':'部门求助','process-runtime/material-pull':'领取资料',command:'交办命令',work_links:'任务关联',events:'后台反馈',deliveries:'通知投递',ticket:'任务',trigger:'收到请求',disposition:'请求去向',decision:'路由决策',outbox:'结果投递',effect:'待执行操作','session-switch':'会话切换',request:'会话请求','process-runtime/turn':'用户轮次','process-runtime/request':'执行请求','process-delegation/out':'向下级交办','process-delegation/in':'接收上级交办','process-delegation/route':'任务路由'};
 const lifecycleNames={start:'开始启动',ready:'启动完成',stop:'开始停止',exit:'进程退出','initialization-failed':'启动失败'};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 const identity=(...parts)=>hash(JSON.stringify(parts));
-const sessionRefs=key=>typeof key==='string'&&key.startsWith('worker:')?{ticketId:key.slice(7)}:typeof key==='string'&&key.startsWith('delegation:')?{delegationId:key.slice(11)}:{};
 const sameWorkspace=(first,second)=>{
   // Keep historical equal paths readable, and recognize junctions after a directory move.
   if(relative(first,second)==='')return true;
@@ -116,24 +116,55 @@ export class Sources {
       decisionId:table==='decision'?value.id:value.decisionId,commandId:value.dispatch?.commandId??value.consumption?.commandId,
       assignmentId:value.assignmentId??value.assignments?.at(-1)?.id,evalId:value.evalId};
     if(table==='ticket'&&source==='core:main')this.bind('worker-'+value.id,org,'worker',{ticketId:value.id});
-    if(table==='ticket')this.links.delegationIn(org.organizationId,value);
+    if(table==='ticket'&&row.id===value.id)this.links.delegationIn(org.organizationId,value);
     const link=this.links.find(org.organizationId,refs);this.links.remember(org.organizationId,refs,link.traceId);
+    if(table==='ticket'&&row.id===value.id&&source==='core:'+org.organizationId)Object.assign(refs,reviewKeys(value));
     this.snapshot('core',table,`${source}:${row.id??row.kind+':'+row.key}`,record,org,table==='decision'?'router':table==='effect'?'system':'worker',refs,
       value.updatedAt??value.at??value.createdAt??row.since,link.traceId);
   }
   processRow(row,org) {
     const record=parsed(row.value),key=String(row.key);
+    // Inbound history without a transferable index is persisted as JSON null.
+    // Keep that observation without inferring a delegation or losing its page.
+    if (record === null) {
+      this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,'runtime');
+      return;
+    }
     if(key.startsWith('process-runtime:turn:')&&record.id)this.links.userRequest(org.organizationId,{id:record.id,requestId:'user:'+identity(record.id).slice(0,32),conversationId:'process:'+org.organizationId});
+    if (key.startsWith('process-delegation:help:') || key.startsWith('process-runtime:material-pull:')) {
+      const help = key.startsWith('process-delegation:help:');
+      const refs = { ticketId: record.ticketId, assignmentId: record.assignmentId,
+        delegationId: record.delegationId ?? record.parent?.delegationId, requestId: record.id ?? record.stamp?.id };
+      const problem = record.failure || (!record.decision && !record.superseded && record.modelFailure?.code);
+      const status = help ? problem ? '协调受阻' : record.reply ? '已答复，等待接收方核实' : record.attentionId ? '等待用户决定'
+        : record.supplier ? '已安排补件' : record.forwarded ? '已转上级' : '已收到，待处理'
+        : ({ activating: '核对授权', active: '正在领取', ready: '已校验', invalid: '材料失效', interrupted: '领取中断' })[record.status] ?? '待核实';
+      const stamp = record.verified ?? record.started;
+      const at = help ? record.decidedAt ?? record.modelFailure?.at ?? record.receivedAt
+        : Number.isFinite(stamp) && Math.abs(stamp) <= 8640000000000000 ? new Date(stamp).toISOString() : undefined;
+      const brief = help ? { missing: record.request?.missing, checks: record.request?.checks, continuing: record.request?.continuing,
+        target: record.decision?.target_instance_id, receivedAt: record.receivedAt, decidedAt: record.decidedAt,
+        model: record.modelFailure?.model, retryAt: record.modelFailure?.retryAt } :
+        { purpose: record.purpose, attempts: record.attempts, bytes: record.transferred, manifest: record.manifest, files: record.artifacts?.length };
+      const error = problem || (!help && ['interrupted','invalid'].includes(record.status) ? status : undefined);
+      const summary = [brief.missing ?? brief.purpose, status, brief.target, problem].filter(Boolean).join(' · ');
+      this.snapshot('instance', help ? 'process-delegation/help' : 'process-runtime/material-pull', key,
+        { ...brief, status, error, summary }, org, help ? 'router' : 'worker', refs, at);
+      return;
+    }
     const outbound=key.startsWith('process-delegation:out:');
-    const refs={...sessionRefs(record.sessionKey),...(outbound?{ticketId:record.request?.parentTicketId,assignmentId:record.request?.parentAssignmentId}:{}),delegationId:record.request?.delegationId??sessionRefs(record.sessionKey).delegationId,
+    const session=this.links.sessionRefs(org.organizationId,record.sessionKey,record.requestId);
+    const refs={...session,...(outbound?{ticketId:record.request?.parentTicketId,assignmentId:record.request?.parentAssignmentId}:{}),delegationId:record.request?.delegationId??session.delegationId,
       requestId:record.requestId,sessionKey:record.sessionKey,userMessageId:key.startsWith('process-runtime:turn:')?record.id:undefined};
     let link=this.links.find(org.organizationId,refs);
     if(outbound) {
-      this.links.delegationOut(org.organizationId,record.request,record.snapshot);
+      this.links.delegationOut(org.organizationId,record.request,record.snapshot,record.submitAttempted);
       this.links.remember(org.organizationId,refs,link.traceId);
     }
     if(key.startsWith('process-delegation:in:')) {
-      refs.delegationId=record.request?.delegationId;link=this.links.find(org.organizationId,refs);
+      refs.delegationId=record.request?.delegationId;
+      if(refs.delegationId&&key==='process-delegation:in:'+refs.delegationId)this.links.receivedSubmit(org.organizationId,record);
+      link=this.links.find(org.organizationId,refs);
     }
     const role=key.includes('delegation')?'runtime':['jarvis','router','worker'].includes(record.role)?record.role:'jarvis';
     this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,role,refs,record.at,link.traceId);
@@ -198,7 +229,8 @@ export class Sources {
       if(journal)this.table(journal.db,`native:${id}`,'deliveries',row=>{
         const record=parsed(row.value),binding=this.sessions.get(record.input?.sessionId);
         if(!binding||binding.organizationId!==id)throw new Error('Native delivery has no verified Session');
-        this.snapshot('instance','native-delivery',`${id}:${row.id}`,record,org,binding.role,{...binding.refs,sessionId:binding.sessionId,deliveryId:row.id},record.at);
+        this.snapshot('instance','native-delivery',`${id}:${row.id}`,record,org,binding.role,{...binding.refs,sessionId:binding.sessionId,deliveryId:row.id,
+          ...(binding.role==='router'?reviewAdmission(row,record):{})},record.at);
       });
     }finally{journal?.close();}
   }
@@ -219,10 +251,10 @@ export class Sources {
           if(file){if(statSync(file).size>16*1024*1024)throw new Error('Bridge state exceeds the 16 MiB read limit');state=JSON.parse(readFileSync(file,'utf8'));}
           if(state)this.validateBridge(state,item,id,root);
           for(const binding of Object.values(state?.sessions??{})) {
-            const refs={sessionKey:binding.sessionKey,...sessionRefs(binding.sessionKey)};
+            const refs={sessionKey:binding.sessionKey,...this.links.sessionRefs(id,binding.sessionKey)};
             this.bind(binding.sessionId,org,binding.role,refs);
           }
-          for(const request of Object.values(state?.requests??{}))this.snapshot('instance','request',`${id}:${request.sessionKey}:${request.requestId}`,request,org,request.role,{...sessionRefs(request.sessionKey),sessionKey:request.sessionKey,requestId:request.requestId,messageId:request.messageId},null);
+          for(const request of Object.values(state?.requests??{}))this.snapshot('instance','request',`${id}:${request.sessionKey}:${request.requestId}`,request,org,request.role,{...this.links.sessionRefs(id,request.sessionKey,request.requestId),sessionKey:request.sessionKey,requestId:request.requestId,messageId:request.messageId},null);
           if(file)this.fileSigs.set(bridgeKey,sig); else this.fileSigs.delete(bridgeKey);
         }
       }catch(error){this.fileSigs.delete(bridgeKey);this.status('instances','组织运行','partial','部分桥接记录未读取：'+redactText(error.message));}

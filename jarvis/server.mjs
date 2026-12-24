@@ -6,11 +6,11 @@ import { Store, assertChatSubmission, replaysChatTurn } from './store.mjs';
 import { vault as systemVault } from './vault.mjs';
 import { parseName, parseModel, UserError } from './config.mjs';
 import { normalizeContextTagIds, readContextTagsView, saveContextTags as persistContextTags, resolveContextTagsSnapshotSync } from './context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, getMatterById, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from './projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, getMatterById, extractAndApplyMatterUpdate, stripMatterDirectiveBlock } from './projects-matters.mjs';
 import { generate, makeRequest } from './model.mjs';
 
 const publicDir = fileURLToPath(new URL('./public/', import.meta.url));
-const assets = { '/operation-logs.js': ['operation-logs.js', 'text/javascript'], '/operation-logs.css': ['operation-logs.css', 'text/css'], '/model-catalog.js': ['model-catalog.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/ui.css': ['ui.css', 'text/css'], '/identity.js': ['identity.js', 'text/javascript'], '/layout.js': ['layout.js', 'text/javascript'], '/projects-matters.js': ['projects-matters.js', 'text/javascript'], '/projects-matters.css': ['projects-matters.css', 'text/css'], '/settings.js': ['settings.js', 'text/javascript'], '/context-tags.js': ['context-tags.js', 'text/javascript'], '/context-tags.css': ['context-tags.css', 'text/css'], '/chat.js': ['chat.js', 'text/javascript'], '/capabilities.js': ['capabilities.js', 'text/javascript'], '/capabilities.css': ['capabilities.css', 'text/css'], '/composition.html': ['composition.html', 'text/html'], '/composition.css': ['composition.css', 'text/css'], '/composition.js': ['composition.js', 'text/javascript'] };
+const assets = { '/operation-logs.js': ['operation-logs.js', 'text/javascript'], '/operation-logs.css': ['operation-logs.css', 'text/css'], '/model-catalog.js': ['model-catalog.js', 'text/javascript'], '/model-picker.js': ['model-picker.js', 'text/javascript'], '/': ['index.html', 'text/html'], '/index.html': ['index.html', 'text/html'], '/ui.css': ['ui.css', 'text/css'], '/identity.js': ['identity.js', 'text/javascript'], '/layout.js': ['layout.js', 'text/javascript'], '/projects-matters.js': ['projects-matters.js', 'text/javascript'], '/projects-matters.css': ['projects-matters.css', 'text/css'], '/project-hub.js': ['project-hub.js', 'text/javascript'], '/project-hub.css': ['project-hub.css', 'text/css'], '/settings.js': ['settings.js', 'text/javascript'], '/context-tags.js': ['context-tags.js', 'text/javascript'], '/context-tags.css': ['context-tags.css', 'text/css'], '/chat.js': ['chat.js', 'text/javascript'], '/capabilities.js': ['capabilities.js', 'text/javascript'], '/capabilities.css': ['capabilities.css', 'text/css'], '/composition.html': ['composition.html', 'text/html'], '/composition.css': ['composition.css', 'text/css'], '/composition.js': ['composition.js', 'text/javascript'] };
 assets['/prompts.js'] = ['prompts.js', 'text/javascript'];
 assets['/prompts.css'] = ['prompts.css', 'text/css'];
 function json(res, status, body) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); }
@@ -67,6 +67,9 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     if (requestedTagIds?.length && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(user.trim())) {
       throw new UserError('研发调查授权消息不能附带上下文标签，请清空标签后再发送', 400);
     }
+    for (const field of ['selectedWorkRef', 'selectedQuestionId']) if (!existing && input[field] !== undefined &&
+      (typeof input[field] !== 'string' || !input[field].trim() || input[field].length > 200)) throw new UserError('任务回复关联不正确');
+    if (!existing && input.cancelReplyContext !== undefined && typeof input.cancelReplyContext !== 'boolean') throw new UserError('问题回复取消标记不正确');
     const resolvedTags = existing
       ? { contextTagIds: existing.contextTagIds, contextTags: existing.contextTags }
       : resolveContextTagsSnapshotSync(store, requestedTagIds);
@@ -75,6 +78,10 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
       conversationId: binding.conversationId, generation: binding.generation, ...(input.submissionId ? { submissionId: input.submissionId } : {}),
       ...(input.submissionId || existing?.submissionId || existing?.submissionIds?.length ? {
         submissionIds: [...new Set([...(existing?.submissionIds || []), ...(existing?.submissionId ? [existing.submissionId] : []), ...(input.submissionId ? [input.submissionId] : [])])] } : {}),
+      ...Object.fromEntries(['selectedWorkRef', 'selectedQuestionId', 'cancelReplyContext'].flatMap(field => {
+        const value = existing ? existing[field] : input[field];
+        return value === undefined ? [] : [[field, value]];
+      })),
       ...(resolvedTags.contextTagIds?.length ? { contextTagIds: resolvedTags.contextTagIds, contextTags: resolvedTags.contextTags } : {}) };
     const context = [...store.turns().filter(row => row.id !== turn.id), turn];
     const body = makeRequest(config, store.setting('basic').value.assistantName, context);
@@ -148,6 +155,7 @@ export function createApp({ dataFile, vault = systemVault, fetcher = fetch }) {
     if (req.method === 'GET' && path === '/api/projects-matters') return json(res, 200, await readProjectsMattersView(store));
     if (req.method === 'PUT' && path === '/api/projects-matters/projects') return json(res, 200, await mutateProject(store, await readJson(req, 1_048_576)));
     if (req.method === 'PUT' && path === '/api/projects-matters/matters') return json(res, 200, await mutateMatter(store, await readJson(req, 1_048_576)));
+    if (req.method === 'PUT' && path === '/api/projects-matters/trash') return json(res, 200, await mutateTrash(store, await readJson(req, 1_048_576)));
     const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
     if (auditMatch && req.method === 'GET') {
       const found = getMatterById(store, auditMatch[1]);

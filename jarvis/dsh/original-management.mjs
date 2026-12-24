@@ -42,9 +42,11 @@ export function createOriginalManagementHandler(ctx, { system, systemError } = {
       const url = new URL(req.url ?? '/', `http://${host}`);
       if (!url.pathname.startsWith('/orchestrator/api/')) throw reject(404, 'Unknown operation');
       if (!system) throw reject(503, systemError || 'The adopted root management service is unavailable');
+      if (system.closing) throw reject(503, 'The adopted root management service is stopping');
       const path = url.pathname.slice('/orchestrator/api/'.length), method = req.method ?? 'GET';
       const input = { method, path: path + url.search };
       if (['POST', 'PUT'].includes(method)) input.body = await readBody(req, await bodyLimit(system, path));
+      if (system.closing) throw reject(503, 'The adopted root management service is stopping');
       const response = await system.management('root', input);
       return json(res, response.status, response.body);
     } catch (error) {

@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
-import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
+import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, worktreeNameCorrection, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -13,7 +13,9 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { ResolveHelpSchema, type ResolveHelp } from '../help.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
+import type { TaskMaterialRequirement } from '../../process-runtime/task-materials.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
@@ -33,11 +35,14 @@ export interface MainToolsHost {
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
   /** A process owner may choose a configured direct child inside the same routing transaction. */
-  selectTarget?(triggerId: string, target?: string): void
+  selectTarget?(triggerId: string, target?: string, run?: () => Decision, materialRequirements?: readonly TaskMaterialRequirement[]): Decision | void
   /** Refreshes child availability before the original atomic routing decision. */
   prepareTarget?(triggerId: string, target?: string): Promise<void>
-  prepareReview?(ticketId: string, target?: string, assignmentId?: string, reviewId?: string): Promise<void>
+  /** Refresh dynamic verification facts before the unchanged synchronous review CAS. */
+  prepareAcceptance?(ticketId: string, assignmentId: string, reviewId: string): Promise<void>
+  prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void>
   waitForDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
+  resolveHelp?(decision: ResolveHelp): unknown
   holdForDepartment?(ticketId: string, assignmentId: string, reviewId: string, requirement: DepartmentRequirement, summary: string): unknown
   deferDepartment?(ticketId: string, assignmentId: string, reviewId: string, attemptId: string, reason: string): unknown
   resumeDepartment?(ticketId: string, assignmentId: string, reviewId: string, target: string, summary: string): Promise<unknown>
@@ -89,7 +94,10 @@ function invalid(item: RouteItem): string | undefined {
       continue
     }
     const checked = check.safeParse(value)
-    if (!checked.success) return `${field}: ${checked.error.issues[0]?.message ?? 'invalid'}`
+    if (!checked.success) {
+      const error = `${field}: ${checked.error.issues[0]?.message ?? 'invalid'}`
+      return field === 'worktree_name' ? `${error} ${worktreeNameCorrection}` : error
+    }
   }
   return undefined
 }
@@ -110,6 +118,8 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
       if (item.target_instance_id && !host.selectTarget) return { refused: 'This application has no delegated execution targets' }
       const decision = host.store.atomic(() => {
+        // The authenticated host adapter derives the complete material
+        // contract from the task. Model text never supplies evidence.
         host.selectTarget?.(item.trigger_id, item.target_instance_id ?? undefined)
         const accepted = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
           acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
@@ -184,6 +194,16 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    ...host.resolveHelp ? [tool({
+      name: 'orchestrator_resolve_help',
+      description: 'Decide one pending worker_help request in the original mandate. Give a source hint, delegate only the missing deliverable to a direct producer, escalate to your parent, or explain why unavailable. Keep independent work running. This does not grant access or approve the result.',
+      schema: ResolveHelpSchema,
+      execute: async args => {
+        const receipt = await host.resolveHelp!(args)
+        host.requestPass()
+        return receipt
+      },
+    })] : [],
     ...host.holdForDepartment ? [tool({
       name: 'orchestrator_department_wait',
       description: 'Wait for a qualified direct department to become ready. Record the responsibility, required tools and remaining instructions. A changed catalog is reconsidered automatically.',
@@ -208,21 +228,38 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
     })] : [],
     tool({
       name: 'orchestrator_result_review',
-      description: 'Judge a saved result against the original request, accepted scope, all later inputs and actual evidence. Read the review and linked sources first. Accept only when every completion condition is evidenced for the delivered version; a child saying completed is insufficient. Otherwise continue the remaining authorized work on the same ticket. Omit target_instance_id for this organization\'s Worker, or select a current execution_targets child. This cannot widen the original mandate or tools. Only the latest bound review can change task state.',
+      description: 'Judge a saved result against the original request, accepted scope, later inputs and evidence after reading the review and linked sources. Accept only when every completion condition is evidenced for the delivered version. Otherwise continue remaining authorized work on the same ticket: omit target_instance_id for local Worker, set target_instance_id for one execution_targets child, or set target_instance_ids for 2–8 distinct parallel execution_targets children.',
       schema: z.object({ ticket_id: z.string().min(1), assignment_id: z.string().min(1), review_id: z.string().min(1),
         decision: z.discriminatedUnion('kind', [
           z.object({ kind: z.literal('accept'), summary: z.string().trim().min(1).max(20000) }).strict(),
           z.object({ kind: z.literal('continue'), summary: z.string().trim().min(1).max(20000),
-            instructions: z.string().trim().min(1).max(100000), target_instance_id: z.string().min(1).max(80).optional() }).strict(),
+            instructions: z.string().trim().min(1).max(100000),
+            target_instance_id: z.string().min(1).max(80).optional(),
+            target_instance_ids: z.array(z.string().min(1).max(80)).min(2).max(8).optional(),
+          }).strict(),
         ]) }).strict(),
       execute: async (args, signal) => {
+        if (args.decision.kind === 'continue') {
+          if (args.decision.target_instance_id && args.decision.target_instance_ids) {
+            throw new Error('Specify either target_instance_id or target_instance_ids, not both')
+          }
+          if (args.decision.target_instance_ids && new Set(args.decision.target_instance_ids).size !== args.decision.target_instance_ids.length) {
+            throw new Error('target_instance_ids must contain distinct child instances')
+          }
+        }
         const committed = host.store.tickets.get(args.ticket_id)?.assignments.find(item => item.id === args.assignment_id)
           ?.resultReviews?.find(item => item.id === args.review_id)?.decision
-        if (args.decision.kind === 'continue' && !committed) await host.prepareReview?.(args.ticket_id, args.decision.target_instance_id, args.assignment_id, args.review_id)
+        const reviewTarget = args.decision.kind === 'continue'
+          ? (args.decision.target_instance_ids ?? args.decision.target_instance_id)
+          : undefined
+        if (args.decision.kind === 'accept' && !committed && host.prepareAcceptance)
+          await host.prepareAcceptance(args.ticket_id, args.assignment_id, args.review_id)
+        if (args.decision.kind === 'continue' && !committed) await host.prepareReview?.(args.ticket_id, reviewTarget, args.assignment_id, args.review_id)
         signal.throwIfAborted()
         const decision = args.decision.kind === 'accept' ? args.decision : { kind: 'continue' as const,
           summary: args.decision.summary, instructions: args.decision.instructions,
-          ...(args.decision.target_instance_id ? { targetInstanceId: args.decision.target_instance_id } : {}) }
+          ...(args.decision.target_instance_ids ? { targetInstanceIds: args.decision.target_instance_ids }
+            : args.decision.target_instance_id ? { targetInstanceId: args.decision.target_instance_id } : {}) }
         const updated = host.engine.resolveResultReview(args.ticket_id, args.assignment_id, args.review_id, decision)
         return routed(host, { reason: args.decision.kind === 'accept' ? 'Result accepted against the original goal' : 'Remaining work assigned under the original mandate', ticketId: updated.id })
       },

@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { key } from '../src/core/index.ts'
 import { OriginalProcess } from '../src/process-runtime/original-runtime.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
@@ -14,7 +15,7 @@ const goal = 'Verify the file registered for the original task.'
 const quote = 'Verify the existing file at the originally selected revision. Return its verification receipt.'
 const followup = 'The old order is for historical context only. ' + quote
 
-async function scenario(mode: 'current' | 'old' | 'automatic' | 'repeat-failure' = 'current') {
+async function scenario(mode: 'current' | 'old' | 'automatic' | 'repeat-failure' | 'review' = 'current') {
   const directory = mkdtempSync(join(tmpdir(), 'followup-admission-'))
   const config = (id: 'parent' | 'child'): ProcessRuntimeConfig => {
     const workspace = join(directory, id, 'work'), stateDir = join(directory, id, 'state')
@@ -42,10 +43,23 @@ async function scenario(mode: 'current' | 'old' | 'automatic' | 'repeat-failure'
   }, cancel: async () => ({ cancelled: true }) }, { native: childNative.native })
   const operations: { id: string; operation: string }[] = []
   const transport = { offline: false, changedDuringCleanup: false }
+  const reviewed: { summary: string; failedAdmissions: unknown }[] = [], allowReview = Promise.withResolvers<void>()
   const options = config('parent'), parentNative = controlledNative(async turn => {
-    if (turn.policy.role === 'orchestrator' && turn.text.startsWith('{')) await routeOriginal(turn, goal, 'child')
+    if (turn.policy.role !== 'orchestrator' || !turn.text.startsWith('{')) return
+    const card = JSON.parse(turn.text)
+    if (mode !== 'review' || card.kind !== 'result_review' || card.producer_state !== 'failed') {
+      await routeOriginal(turn, goal, 'child')
+      return
+    }
+    reviewed.push({ summary: JSON.parse(await originalText(turn, card.read)).summary, failedAdmissions: card.failed_admissions })
+    await allowReview.promise
+    await turn.tool('orchestrator_result_review', {
+      ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
+      decision: { kind: 'continue', target_instance_id: 'child', instructions: goal,
+        summary: 'The previous submission failed before the child admitted the task. The original verification is still required.' },
+    })
   })
-  const host: ProcessHost = { run: async () => { throw new Error('The parent uses its native Router') }, cancel: async () => ({ cancelled: true }),
+  const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async () => { throw new Error('The parent uses its native Router') }, cancel: async () => ({ cancelled: true }),
     delegationCatalog: async () => ({ targets: options.delegationTargets ?? [], readyInstanceIds: ['child'] }),
     delegate: async request => {
       operations.push({ id: request.delegationId, operation: request.operation })
@@ -60,7 +74,7 @@ async function scenario(mode: 'current' | 'old' | 'automatic' | 'repeat-failure'
   const openParent = () => new OriginalProcess(options, host, { native: parentNative.native }, {
     prepare: async () => { throw new Error('The parent has no machine preparation') }, cancel: async () => {} })
   let parent = openParent()
-  cleanups.push(async () => { await parent.close(); await child.close(); rmSync(directory, { recursive: true, force: true }) })
+  cleanups.push(async () => { allowReview.resolve(); await parent.close(); await child.close(); rmSync(directory, { recursive: true, force: true }) })
   await Promise.all([parent.ready, child.ready])
   const origin = (id: string, text: string) => ({ conversationId: 'business', userMessageId: id, source: 'user' as const, text, at: new Date().toISOString() })
   const initial = parent.gateway.submit({ operation: 'new', request: { quote: goal, summary: goal } }, origin('initial', goal))
@@ -80,13 +94,30 @@ async function scenario(mode: 'current' | 'old' | 'automatic' | 'repeat-failure'
   const author = { ...origin('additional-input', followup), selectedWorkRef: initial.workRef, ...(mode === 'old' && { at: old.createdAt }) }
   const append = () => parent.gateway.submit(input, author)
   if (mode === 'automatic') parent.runtime.engine.note(old.id, 'Automated progress observed by the owner.')
-  else {
+  else if (mode !== 'review') {
     expect(append().status).toBe('queued'); await parent.pump.tick()
     await wait(() => expect(ticket().inputs.some(i => i.kind === 'trigger' && !old.origin.triggerIds.includes(i.triggerId))).toBe(true))
   }
-  return { get parent() { return parent }, child, old, originalBinding, operations, workRead, transport, ticket, append,
+  return { get parent() { return parent }, child, old, originalBinding, operations, workRead, transport, ticket, append, reviewed, allowReview,
     reopen: async () => { await parent.close(); parent = openParent(); await parent.ready } }
 }
+
+it('relays an unadmitted failure to the parent Router and continues the original mandate only after review and cleanup', async () => {
+  const s = await scenario('review')
+  await wait(() => expect(s.reviewed).toEqual([{ summary: 'The child could not prepare the task.', failedAdmissions: [{
+    instance_id: 'child', submit_receipt: 'unavailable', child_ticket_created: false, worker_consumed_input: false, stop_confirmed: false,
+  }] }]))
+  expect(s.operations.filter(op => op.operation !== 'query')).toEqual([{ id: s.originalBinding, operation: 'submit' }])
+  expect(s.ticket().assignments).toHaveLength(1)
+  s.allowReview.resolve()
+  await wait(async () => { await s.parent.delegated.tick(); expect(s.workRead).toHaveLength(1) })
+  expect(s.ticket().id).toBe(s.old.id)
+  expect(s.ticket().mandate).toEqual(s.old.mandate)
+  expect(s.ticket().assignments).toHaveLength(2)
+  expect(s.ticket().assignments[0]?.resultReviews?.[0]?.decision?.kind).toBe('continue')
+  expect(s.operations.filter(op => op.operation !== 'query').map(op => op.operation)).toEqual(['submit', 'stop', 'submit'])
+  expect(s.reviewed).toHaveLength(1)
+}, 15000)
 
 it.each(['live', 'restart'] as const)('continues the original order once with the full verified follow-up after failed child admission (%s)', async mode => {
   const s = await scenario()

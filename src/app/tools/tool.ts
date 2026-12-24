@@ -12,7 +12,7 @@ export interface Tool<S extends z.ZodType = z.ZodType> {
   description: string
   schema: S
   /** Only native invocations with both file tools can attest to the current assignment. */
-  execute: (args: z.infer<S>, signal: AbortSignal, nativeFileAssignment?: string) => Promise<unknown>
+  execute: (args: z.infer<S>, signal: AbortSignal, nativeFileAssignment?: string, workerAssignment?: string) => Promise<unknown>
 }
 export type RegisterTool = <S extends z.ZodType>(name: string, description: string, schema: S, execute: Tool<S>['execute']) => void
 export const tool = <S extends z.ZodType>(definition: Tool<S>): Tool => definition as unknown as Tool
@@ -25,7 +25,7 @@ export const AcknowledgementSchema = z.string().trim().min(1)
  * Executor Session (which may read only its own ticket and messages that reached it).
  */
 export function readTool(description: string, executor: boolean,
-  read: (resource: string, offset: number, limit: number | undefined, signal: AbortSignal) => Promise<unknown>): Tool {
+  read: (resource: string, offset: number, limit: number | undefined, signal: AbortSignal, workerAssignment?: string) => Promise<unknown>): Tool {
   return tool({
     name: 'orchestrator_read',
     description,
@@ -35,6 +35,6 @@ export function readTool(description: string, executor: boolean,
       limit: z.number().int().min(1).max(8000).optional()
         .describe('Characters of a text, 4000 by default and 8000 at most, or items of a list, 20 by default and 50 at most.'),
     }).strict(),
-    execute: async (args, signal) => read(args.resource, args.offset, args.limit, signal),
+    execute: async (args, signal, _native, assignment) => read(args.resource, args.offset, args.limit, signal, executor ? assignment : undefined),
   })
 }

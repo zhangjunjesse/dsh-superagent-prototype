@@ -12,6 +12,8 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import { modelName, RouterTurn } from './router-turn.ts'
+import { retryRelay, type RouterRecovery, type RouterRetry } from '../core/router-recovery.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
@@ -19,7 +21,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
-import type { NativeSession, NativeSessionEvent, NativeSessionPolicy, NativeSourceContext, SessionNativePort } from './runtime-ports.ts'
+import type { NativeSession, NativeSessionAuthority, NativeSessionEvent, NativeSessionPolicy, NativeSourceContext, SessionNativePort } from './runtime-ports.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -43,15 +45,20 @@ export interface SessionsHost {
   /** Organization and delegated-mandate ceiling, intersected with the original role tools. */
   workerTools?(ticket: Ticket): readonly string[]
   workerSkills?(ticket: Ticket): readonly string[]
+  prepareReviewCard?(ticketId: string, requestId: string, text: string): Promise<string>
   sourceContext?(sessionId: string, triggerId: string): NativeSourceContext
   nativeEnvironment?(): Record<string, string | undefined>
   skillDirectory?(): string
   localTicket?(ticket: Ticket): boolean
   /** Freeze new model requests and input deliveries while an exact stop set is confirmed. */
   executionHeld?(): boolean
+  materialFetch?: Pick<import('../process-runtime/material-fetch.ts').MaterialFetch, 'authorizePath'>
+  checkWorkerOperation?(ticket: Ticket, name: string, assignmentId?: string): Promise<void> | void
   beforeWorkerFile?(ticket: Ticket, nativeFileAssignment?: string): void
   /** Independent of execution admission: permits only exact frozen-owner receipt cancellation. */
   authorizeCapabilityStop?(operationId: string): void
+  router(): RouterRecovery
+  retryReview(target: Extract<RouterRetry, { kind: 'review' }>): void
 }
 
 /**
@@ -111,17 +118,79 @@ export function noWait({ name, arguments: input }: { name: string; arguments: un
 export class Sessions {
   private readonly agentDelivery?: AgentDelivery
   private nativeDispose?: () => void
+  private interrupted?: { turn: number; previous?: number; messages: Set<string> }
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  private restoredInbox: 'clear' | 'passive' | 'pending' = 'clear'
+  // Scan persisted owners once on startup. Only this Session listener can add new Router failures.
+  private checkRouterFailures = true
+  private readonly routerTurn = new RouterTurn(() => this.routerModel(), (event, messages, previous) => {
+    this.host.router().failed(event, id => messages.has(this.promptedId(id)), previous)
+    this.checkRouterFailures = true
+    this.refreshRouterHealth()
+  }, (event, messages) => {
+    const router = this.host.router()
+    if ((router.help || router.department) && router.failed(event, id => messages.has(this.promptedId(id)), undefined, true)) {
+      this.checkRouterFailures = true
+      this.refreshRouterHealth()
+    }
+  })
+  private lastModelFailure?: { detail: string; at: string }
+  private appliedModel?: string
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     if (!host.native) this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    host.effects.handle('relay', async ({ text, inspectReview, retry }, requestId) => {
+      const current = () => !retry || requestId === retryRelay(retry.id, retry.turn) && this.canResume(retry)
+      if (!current() || (retry && !this.routerIdle(retry))) return
+      const body = inspectReview && host.prepareReviewCard ? await host.prepareReviewCard(inspectReview, requestId, text) : text
+      if (!retry) return this.prompt(host.masterId, requestId, body, 'steer')
+      if (!current() || !this.routerIdle(retry)) return
+      await this.prompt(host.masterId, requestId, body, 'steer', () => {
+        if (!current()) throw new Error('Router request was suspended or superseded')
+      })
+      host.router().sent(retry)
+    }, { ordered: true })
+    host.effects.handle('help', async (payload, requestId) => {
+      if ('text' in payload) return this.retryDepartment(payload.retry, requestId, payload.text)
+      const { id, retry } = payload
+      const router = host.router()
+      if (!router.help) throw new Later('Waiting for the delegation owner')
+      const card = router.help.card(id)
+      if (!card || requestId !== (retry ? retryRelay(id, retry.turn) : id)) return
+      if (retry && (!this.canResume(retry) || !this.routerIdle(retry))) return
+      if (this.host.executionHeld?.()) throw new Later('Worker capability update')
+      await this.prompt(host.masterId, requestId, card, 'steer', () => {
+        if (!router.help?.card(id) || retry && !this.canResume(retry)) throw new Later('Help request changed')
+      })
+      if (retry) router.sent(retry)
+    })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
+  }
+  /** Resolve a lost native acknowledgement before inspecting a newer review or resending an old card. */
+  private async retryDepartment(retry: Extract<RouterRetry, { kind: 'department' }>, requestId: string, text: string): Promise<void> {
+    const host = this.host, router = host.router()
+    if (requestId !== retryRelay(retry.id, retry.turn) || !router.department) return
+    const current = () => this.canResume(retry) && router.department?.card(retry.id, retry.turn) === text
+    const withdraw = !current() || !this.routerIdle(retry)
+    let staged = false
+    const authorize = () => {
+      if (!current() || !staged && !this.routerIdle(retry)) throw new Later('Department readiness changed before admission')
+      staged = true // The native stage itself may wake this Session before the second check.
+    }
+    if (host.native?.recoverRouterDelivery) {
+      const state = await host.native.recoverRouterDelivery({ sessionId: host.masterId, requestId: key(requestId), text, mode: 'steer' }, withdraw, authorize)
+      if (state === 'accepted') return router.sent(retry)
+      if (state === 'revoked' || state === 'cancelled') router.department.withdrawn(retry.id, retry.turn, state)
+      return
+    }
+    if (withdraw) return
+    await this.prompt(host.masterId, requestId, text, 'steer', authorize)
+    router.sent(retry)
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
   install(): void {
@@ -129,11 +198,23 @@ export class Sessions {
       if (this.nativeDispose) return
       this.nativeDispose = this.host.native.install({
         policy: (id, bind) => this.nativePolicy(id, bind),
-        authorize: (id, operation, tool, file) => {
+        operationPolicy: id => this.nativeAuthority(id, this.ticketForId(id)),
+        authorize: (id, operation, tool, file, invocationAssignment) => {
           this.authorizeNative(id, operation, tool)
+          if (operation === 'tool' && tool && !file && WORK_TOOLS.includes(tool)) {
+            const ticket = this.ticketForId(id)
+            if (ticket) return this.host.checkWorkerOperation?.(ticket, tool, invocationAssignment)
+          }
           if (operation === 'tool' && file) {
             const ticket = this.ticketForId(id)
+            if (tool === 'read_image' && (!ticket || !file.assignmentId || latestAssignment(ticket)?.id !== file.assignmentId
+              || latestAssignment(ticket)?.state === 'ended')) throw new Error('The image read requires the current Worker assignment')
             if (ticket) this.host.beforeWorkerFile?.(ticket, file.nativeFileAccess === true ? file.assignmentId : undefined)
+            if (file.materialPath !== undefined) {
+              if (!ticket || !file.assignmentId || !this.host.materialFetch || (tool !== 'read' && tool !== 'read_image'))
+                throw new Error('Native material read requires the original Worker')
+              return this.host.materialFetch.authorizePath(ticket, file.assignmentId, file.materialPath)
+            }
           }
         },
         authorizeCapabilityStop: operationId => {
@@ -150,7 +231,18 @@ export class Sessions {
           if (ticket && (assignmentId !== undefined || definition.requiresAssignment) && (!assignmentId || latestAssignment(ticket)?.id !== assignmentId))
             throw new Error('Worker tool invocation belongs to an obsolete or unknown assignment')
           signal.throwIfAborted()
-          return definition.execute(definition.schema.parse(args), signal, nativeFileAccess && ticket ? assignmentId : undefined)
+          const check = ticket && this.host.checkWorkerOperation?.(ticket, name, assignmentId)
+          if (check) {
+            await check
+            signal.throwIfAborted()
+            this.authorizeNative(id, 'tool', name)
+            const current = this.ticketForId(id)
+            if (!current || latestAssignment(current)?.id !== assignmentId) throw new Error('Obsolete Worker invocation')
+            const fresh = this.host.tools({ id: id as SessionId }, current).find(tool => tool.name === name)
+            if (!fresh) throw new Error('Worker tool permission changed')
+            return fresh.execute(fresh.schema.parse(args), signal, nativeFileAccess ? assignmentId : undefined, assignmentId)
+          }
+          return definition.execute(definition.schema.parse(args), signal, nativeFileAccess && ticket ? assignmentId : undefined, ticket ? assignmentId : undefined)
         },
         event: event => this.nativeEvent(event),
         sourceContext: this.host.sourceContext?.bind(this.host),
@@ -166,6 +258,7 @@ export class Sessions {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
+      if (agent.id === this.host.masterId) this.routerTurn.observe(event)
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
     })
@@ -192,8 +285,10 @@ export class Sessions {
       const settings = this.host.store.settings()
       // Attachment snapshots and following events share the native journal's
       // order. A separate inspect/restore here can race a newer retry event.
-      return this.host.native.ensure({ sessionId: id, cwd, title, role,
+      const session = await this.host.native.ensure({ sessionId: id, cwd, title, role,
         model: role === 'orchestrator' ? settings.eval.model : settings.executor.model })
+      if (role === 'orchestrator') this.appliedModel = modelName(settings.eval.model)
+      return session
     }
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -208,6 +303,10 @@ export class Sessions {
     const settings = this.host.store.settings()
     await initializeRoleModel(ctx, result.agent, role === 'orchestrator' ? settings.eval.model : settings.executor.model,
       { syncExisting: role === 'orchestrator' })
+    if (role === 'orchestrator') {
+      this.appliedModel = modelName(settings.eval.model)
+      this.routerTurn.restore(result.agent.session.snapshotEvents())
+    }
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
@@ -221,11 +320,13 @@ export class Sessions {
       if (!this.host.native.current(this.host.masterId) || this.host.executionHeld?.()) return
       await this.host.native.ensure({ sessionId: this.host.masterId, cwd: this.host.masterDirectory ?? '',
         title: 'dsh-superagent orchestrator', role: 'orchestrator', model })
+      this.appliedModel = modelName(model)
       return
     }
     const live = this.ctx.agents.get(this.host.masterId as SessionId)
     if (!live) return
     await initializeRoleModel(this.ctx, live, model, { syncExisting: true })
+    this.appliedModel = modelName(model)
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
@@ -244,7 +345,12 @@ export class Sessions {
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
-  relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
+  relay(requestId: string, text: string, inspectReview?: string, retry?: RouterRetry): void {
+    this.host.effects.enqueue('relay', requestId, { text, ...(retry && { retry }), ...(inspectReview ? { inspectReview } : {}) })
+  }
+  relayHelp(id: string, retry?: Extract<RouterRetry, { kind: 'help' }>): void {
+    this.host.effects.enqueue('help', retry ? retryRelay(id, retry.turn) : id, { id, ...(retry && { retry }) })
+  }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
   /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
@@ -305,9 +411,54 @@ export class Sessions {
   }
   private updateModelHealth(): void {
     const retries = this.retryHealth.list()
+    if (this.lastModelFailure) {
+      this.host.health.set({ state: 'error', detail: `Router 模型异常 · ${this.lastModelFailure.detail}`, at: this.lastModelFailure.at })
+      return
+    }
     this.host.health.set(retries.length
       ? { state: 'error', detail: retries.slice(0, 5).map(item => `${item.sessionId}: ${item.provider} is over its model budget; retried ${item.attempts} times, waiting since ${item.since}; the model and retry policy are unchanged`).join('; ') + (retries.length > 5 ? `; ${retries.length - 5} more Sessions` : ''), at: retries.at(-1)!.lastAt }
       : { state: 'ready', detail: 'No managed Session is waiting on a model budget retry' })
+  }
+  private routerModel(): string { return this.appliedModel ?? modelName(this.host.store.settings().eval.model) }
+  private canResume(target: RouterRetry): boolean {
+    return !this.host.closing() && !this.host.lifetime.aborted && !this.host.executionHeld?.()
+      && this.host.router().eligible(target, this.routerTurn.model)
+  }
+  private refreshRouterHealth() {
+    const pending = this.host.router().pending()
+    const first = pending[0]?.failure
+    const recovery = pending[0]?.target.kind === 'department' && first?.code === 'MALFORMED_RESPONSE' && !first.retrySentAt
+      ? ' · 已暂停重复检查部门，切换任务路由模型后可继续' : ''
+    this.lastModelFailure = first && { at: first.at, detail: first.model + ' · ' + first.code + ' · ' + pending.length + ' 项待处理' + recovery }
+    this.updateModelHealth()
+    return pending
+  }
+  private routerIdle(target: RouterRetry): boolean {
+    const id = this.host.masterId
+    if (this.host.native) return (this.restoredInbox === 'clear' || this.restoredInbox === 'passive' && target.kind !== 'candidate')
+      && this.host.native.current(id)?.status === 'idle'
+    const master = this.ctx.agents.get(id as SessionId)
+    return master?.status === 'idle' && !master.inbox.nextStep.length && !master.inbox.nextTurn.length
+  }
+  /** Run on a normal business pass. Only an idle Router can receive a new recovery relay. */
+  resumeRouter(): void {
+    if (!this.checkRouterFailures) return
+    const pending = this.refreshRouterHealth()
+    if (!pending.length) { this.checkRouterFailures = false; return }
+    for (const { target } of pending) {
+      if (!this.routerIdle(target)) continue
+      const requestId = retryRelay(target.id, target.turn)
+      if (this.host.effects.pending(target.kind === 'help' || target.kind === 'department' ? 'help' : 'relay', requestId) || !this.canResume(target)) continue
+      if (target.kind === 'candidate') {
+        this.relay(requestId, JSON.stringify({ kind: 'resume_candidate', eval_id: target.id, trigger_id: target.triggerId,
+          retry_of_turn: target.turn, next_action: 'The model request failed. Check this still-pending candidate and decide under its original constraints.' }), undefined, target)
+      } else if (target.kind === 'help') this.relayHelp(target.id, target)
+      else if (target.kind === 'department') {
+        const card = this.host.router().department?.card(target.id, target.turn)
+        if (card) this.host.effects.enqueue('help', requestId, { text: card, retry: target })
+      } else this.host.retryReview(target)
+      break
+    }
   }
   private ticketOf(agent: Agent): Ticket | undefined {
     return this.ticketForId(agent.id)
@@ -329,18 +480,26 @@ export class Sessions {
       if (ceiling && !ceiling.includes(toolName)) throw new Error('Tool is outside the organization or delegated capability')
     }
   }
+  /** Derive the same identity and native tools at binding time and on each shell invocation. */
+  private nativeAuthority(sessionId: string, ticket: Ticket | undefined): NativeSessionAuthority {
+    const master = sessionId === this.host.masterId
+    if (!master && !ticket) throw new Error('Session does not belong to this application')
+    const ceiling = ticket && this.host.workerTools?.(ticket)
+    return { sessionId, role: master ? 'orchestrator' : 'worker', ...(ticket ? { ticketId: ticket.id, assignmentId: latestAssignment(ticket)?.id } : {}),
+      allowedTools: master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
+        : WORK_TOOLS.filter(name => !ceiling || ceiling.includes(name)) }
+  }
   /** Uses the same original composition, skill text and version binding as the local DSH path. */
   nativePolicy(sessionId: string, bind: boolean): NativeSessionPolicy {
-    const ticket = this.ticketForId(sessionId), master = sessionId === this.host.masterId
-    if (!master && !ticket) throw new Error('Session does not belong to this application')
+    const ticket = this.ticketForId(sessionId), authority = this.nativeAuthority(sessionId, ticket)
+    const master = authority.role === 'orchestrator'
     // Preview/recovery reads never admit work. Binding a real request still requires the current live owner.
     if (bind) this.authorizeNative(sessionId, 'request')
     const version = this.versionFor(sessionId, bind), settings = this.host.store.settings()
     const prompt = this.host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', ticket ? this.host.environment(ticket) : undefined)
-    const ceiling = ticket && this.host.workerTools?.(ticket)
     const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
     const instructions = ticket ? tools.flatMap(tool => tool.workerInstructions ? [tool.workerInstructions] : []).join('\n') : ''
-    return { sessionId, role: master ? 'orchestrator' : 'worker', ...(ticket ? { ticketId: ticket.id, assignmentId: latestAssignment(ticket)?.id } : {}),
+    return { ...authority,
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
       prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}${instructions ? '\n' + instructions : ''}`,
       complete: master, skillDirectory: this.host.skillDirectory?.() ?? this.host.masterDirectory ?? '',
@@ -348,11 +507,86 @@ export class Sessions {
       ...(ticket && this.host.workerSkills ? { selectedSkills: [...this.host.workerSkills(ticket)] } : {}),
       tools: tools.map(tool => ({ name: tool.name, description: tool.description,
         parameters: JSON.parse(JSON.stringify(z.toJSONSchema(tool.schema))) as Record<string, unknown> })),
-      allowedTools: master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
-        : WORK_TOOLS.filter(name => !ceiling || ceiling.includes(name)),
       initialModel: master ? settings.eval.model : settings.executor.model }
   }
+  /** Only the last interrupted turn can prove that a restored idle Router consumed a specific relay. */
+  private interruptedInput(event: Extract<NativeSessionEvent, { kind: 'restored' }>): Sessions['interrupted'] {
+    if (event.status !== 'idle' || !event.inboxEmpty) return
+    const end = event.events.findLastIndex(item => item.type === 'turn/end' || item.type === 'turn/start')
+    const last = event.events[end]
+    if (last?.type !== 'turn/end' || last.data.reason.kind !== 'interrupted') return
+    const messages = new Set<string>()
+    for (let i = end - 1; i >= 0; i--) {
+      const item = event.events[i]!
+      if (item.type === 'turn/end') return
+      if (item.type === 'turn/start') {
+        if (item.data.turn !== last.data.turn || !messages.size) return
+        for (let j = i - 1; j >= 0; j--) {
+          const prior = event.events[j]!
+          if (prior.type === 'turn/end') return { turn: last.data.turn, previous: prior.data.turn, messages }
+        }
+        return { turn: last.data.turn, messages }
+      }
+      if (item.type === 'user/message' && item.data.source.kind === 'dsh-superagent' && item.data.source.form === 'relay')
+        messages.add(item.data.id)
+    }
+  }
+  /** Request identities, never model text, bind an original or previously resumed candidate to its interrupted turn. */
+  interruptedAssessment(evalId: string): number | undefined {
+    const row = this.interrupted
+    if (!row) return
+    if (row.messages.has(this.promptedId('candidate:' + evalId)) || row.previous !== undefined &&
+        row.messages.has(this.promptedId('resume-candidate:' + evalId + ':' + row.previous))) return row.turn
+  }
+  /** Older releases could redeliver a malformed readiness request immediately before shutdown.
+   * Require both consumed relay ids and matching turns. Aborting a normal offer alone is not a model fault. */
+  private restoreDepartmentFailure(event: Extract<NativeSessionEvent, { kind: 'restored' }>): void {
+    const owner = this.host.router().department
+    if (!owner) return
+    const events = event.events, start = events.findLastIndex(item => item.type === 'turn/start')
+    const first = events[start], end = events.findLast(item => item.type === 'turn/end')
+    if (start <= 0 || first?.type !== 'turn/start' || end?.data.reason.kind !== 'aborted' || first.data.turn !== end.data.turn) return
+    const aborted = new Set(events.slice(start).flatMap(item => item.type === 'user/message' && item.seq < end.seq
+      && item.data.role === 'user' && item.data.source.kind === 'dsh-superagent' && item.data.source.form === 'relay' ? [item.data.id] : []))
+    const candidates = owner.pending().filter(item => !item.modelFailure && item.previousId && aborted.has(this.promptedId(item.id)))
+    if (!candidates.length) return
+    const previous = new RouterTurn(() => this.routerModel(), (failure, messages) => {
+      if (failure.code !== 'MALFORMED_RESPONSE' || failure.turn >= end.data.turn) return
+      for (const item of candidates) {
+        if (!item.previousId || !messages.has(this.promptedId(item.previousId))) continue
+        owner.save({ ...item, modelFailure: { turn: failure.turn, at: failure.at, code: failure.code, model: failure.model,
+          selectedModel: failure.selectedModel, previousRelay: item.previousId, attempt: 1 } })
+        this.checkRouterFailures = true
+        this.refreshRouterHealth()
+      }
+    })
+    previous.restore(events.slice(0, start), new Set(candidates.map(item => this.promptedId(item.previousId!))))
+  }
   private nativeEvent(event: NativeSessionEvent): void {
+    if (event.sessionId === this.host.masterId) {
+      if (event.kind === 'restored') {
+        this.restoredInbox = event.inboxEmpty === true ? 'clear'
+          : event.inboxEmpty === false && event.status === 'idle' && event.passiveReviewInbox === true ? 'passive' : 'pending'
+        const departments = this.host.router().department
+        const untracked = departments?.pending().filter(item => !item.modelFailure) ?? []
+        const legacy = new Map(untracked.filter(item => item.legacy).map(item => [this.promptedId(item.id), item.id]))
+        if (legacy.size) for (const item of event.events) {
+          if (item.type !== 'user/message' || item.data.role !== 'user' || item.data.source.kind !== 'dsh-superagent'
+            || item.data.source.form !== 'relay') continue
+          const id = legacy.get(item.data.id), body = item.data.content?.[0]
+          if (id && body?.type === 'text') departments!.restoreOffer(id, body.text)
+        }
+        this.routerTurn.restore(event.events, new Set(untracked.map(item => this.promptedId(item.id))))
+        this.restoreDepartmentFailure(event)
+      }
+      // A host attestation covers only the snapshot that produced it.
+      if (this.restoredInbox === 'passive' && (event.kind === 'claimed' ||
+        event.kind === 'event' && event.event.type === 'agent/inbox/spliced')) this.restoredInbox = 'pending'
+      if (event.kind === 'event' && event.event.type === 'turn/start') this.restoredInbox = 'clear'
+      if (event.kind === 'event') this.routerTurn.observe(event.event)
+      if (event.kind === 'restored') this.interrupted = this.interruptedInput(event)
+      else if (event.kind === 'disposed' || event.kind === 'event' && event.event.type === 'turn/start') this.interrupted = undefined
+    }
     // The original local listener observes only this application's main and
     // ticket Workers. A guarded native subagent is not an additional managed
     // Worker and must not contribute to the application's model health.

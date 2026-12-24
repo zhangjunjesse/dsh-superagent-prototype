@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
 import { createProcessRuntime, type ProcessRuntime } from '../src/process-runtime/runtime.ts'
 import { TaskFiles } from '../src/process-runtime/task-files.ts'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { controlledNative, routeOriginal } from './fixtures/native-ports.ts'
 
 const sha = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -198,6 +199,7 @@ it('authorizes only a live root submit from the actual original ticket and rejec
   runtime = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root-brain',
     stateDir: join(root, 'state'), workspace, model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'],
     maxWorkers: 1, delegationTargets: targets }, {
+    taskMaterials: declaredTaskMaterials,
     async run(input) {
       await runtime.tool({ sessionKey: input.sessionKey, role: input.role, requestId: input.requestId,
         name: 'jarvis_work_submit', args: { operation: 'new', request: { quote: text, summary: 'Review metrics' } } })

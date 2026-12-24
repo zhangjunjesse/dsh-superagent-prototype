@@ -1,13 +1,17 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
+import { GlobalCredentials } from './credentials.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { developmentPreview, developmentSuggestions, prepareResearch } from './rsi-intake.mjs';
-import { canVerifyResearchSource } from '../../lib/process-runtime.js';
+import { fixedDailyInstructions } from './prompts.mjs';
+import { canVerifyResearchSource, fixedRoleInstructions } from '../../lib/process-runtime.js';
 import { compareMetricLedgers } from './rsi-compare.mjs';
 import { captureConversationModel } from './conversation-model.mjs';
 import { UserError } from '../config.mjs';
+import { ensureWorkspaceBoundary } from '../process-runtime/workspace-boundary.mjs';
 import { SystemControl, SystemControlError } from '../process-runtime/control.mjs';
 import { workerCatalog } from '../process-runtime/worker-catalog.mjs';
 import { handleConversationRequest } from '../process-runtime/conversation-http.mjs';
@@ -15,7 +19,11 @@ import { handleArtifactRequest } from '../process-runtime/artifact-http.mjs';
 import { OperationLogs } from '../operation-logs/index.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 import { registerOriginalManagement } from './original-management.mjs';
+import { localShutdownState, registerLocalShutdown } from './local-shutdown.mjs';
 import { TaskVisibility } from './task-visibility.mjs';
+import { workersIsolated } from '../process-runtime/model-isolation.mjs';
+import { verificationRuntime } from '../model-test/runner.mjs';
+import { ModelTests } from '../model-test/service.mjs';
 import { getMatterById } from '../projects-matters.mjs';
 
 export const name = 'dsh-superagent-jarvis';
@@ -25,9 +33,9 @@ const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
-async function body(req, limit = 100000) {
+async function readJsonBody(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
   const chunks = []; let size = 0;
   for await (const chunk of req) { size += chunk.length; if (size > limit) throw new UserError('请求内容过长', 413); chunks.push(chunk); }
@@ -38,16 +46,21 @@ async function body(req, limit = 100000) {
 export async function apply(ctx, config) {
   if (!config || !isAbsolute(config.stateDir || '') || !isAbsolute(config.workspace || '')) throw new Error('Jarvis requires absolute stateDir and workspace');
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Jarvis requires a loopback DSH web server');
+  mkdirSync(config.workspace, { recursive: true });
+  ensureWorkspaceBoundary(config.workspace);
   const rootStateDir = join(config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'), 'instances', 'root', 'state');
   const adoption = config.systemManagement !== false ? readOriginalAdoption(rootStateDir) : undefined;
   const gatewayOptions = adoption ? { adoptedRoot: { stateDir: rootStateDir, identity: adoption.identity } } : {};
-  let system, systemError;
+  let system, systemError, modelTests;
   const readOrganizationDirectory = config.systemManagement === false ? undefined : () => {
     if (!system) throw new UserError('组织目录暂不可用，请检查实例管理状态', 503);
     return system.organizationDirectory();
   };
   const runtime = new JarvisRuntime(ctx, { ...config, lifecycleManaged: config.systemManagement !== false,
     dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, { readOrganizationDirectory });
+  // Keep the private store in the DSH owner. Only references cross into Agent sessions.
+  runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
+  runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
   const csrf = randomBytes(32).toString('hex');
   let cachedModelCatalog, modelCatalogAt = 0, modelCatalogPending = null;
   const invalidateModelCatalog = () => { cachedModelCatalog = undefined; modelCatalogAt = 0; };
@@ -71,13 +84,33 @@ export async function apply(ctx, config) {
     if (config.systemManagement !== false) runtime.gateway.connectOrganization(undefined, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
     await runtime.ready();
   } catch (error) { await runtime.close(); throw error; }
+  const modelConfig = config.systemManagement?.modelTest;
+  if (config.systemManagement !== false) {
+    try {
+      modelTests = new ModelTests({ stateDir: config.stateDir, store: runtime.store,
+        config: modelConfig, departments: () => system?.nodes ?? [],
+        plan: config.systemManagement?.businessPlan, observer: config.systemManagement?.businessEvidence }, {
+        isolated: () => !!verificationRuntime() && workersIsolated(system, ctx),
+      });
+      if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement, businessPlan: modelTests.plan };
+    } catch { ctx.logger.warn('项目测试凭据服务初始化失败，真实模型验证已停用'); }
+  }
+  const modelVerification = modelConfig && modelTests ? modelTests.execute : undefined;
+  if (modelTests) modelTests.start();
   try {
     if (config.systemManagement !== false) system = new SystemControl(ctx, {
       rootDir: config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'),
-      capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis'),
+      autoWakeChildren: config.systemManagement?.autoWakeChildren !== false,
+      capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis', !!modelVerification),
       // Daily conversation settings are captured per user turn, independently of instance execution models.
-      managerOptions: { preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
+      managerOptions: { credentials: runtime.credentials, preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
         modelCatalog: sharedModelCatalog,
+        // Private, in-process host adapters only. Serialized model, organization
+        // or browser settings cannot install a verifier or attest a job.
+        taskMaterials: config.systemManagement?.taskMaterials,
+        modelVerification,
+        businessEvidence: modelVerification ? modelTests.evidence : config.systemManagement?.businessEvidence &&
+          (query => query.requirements?.plan?.modelChecks ? undefined : config.systemManagement.businessEvidence(query)),
         lifecycleParticipants: { root: runtime } },
       defaultModel: () => {
         const value = runtime.model().value;
@@ -105,37 +138,100 @@ export async function apply(ctx, config) {
     logs = undefined;
     ctx.logger.warn('运行日志暂不可用，原对话和任务服务继续运行');
   }
+  // A local shutdown runs while the session and job services are still live.
+  // Cordis subsequently disposes all plugins in parallel. Join the same close
+  // operation so that no disposer reopens a store or repeats cancellation.
+  let closing, stopping = false;
+  const pending = [
+    ['组织和任务', () => system?.close()],
+    ['项目测试凭据', () => modelTests?.close()],
+    ['日常会话', () => runtime.close()],
+    ['运行日志', () => logs?.close()],
+  ];
+  function close() {
+    stopping = true;
+    closing ??= Promise.resolve().then(async () => {
+      while (pending.length) {
+        await pending[0][1]();
+        pending.shift();
+      }
+    }).catch(error => {
+      closing = undefined;
+      const kind = error instanceof AggregateError ? '多项清理未确认' : '清理失败';
+      ctx.logger.warn(`SuperJarvis 停止服务，${pending[0][0]}${kind}，未确认退出。`);
+      throw error;
+    });
+    return closing;
+  }
   ctx.effect(() => async () => {
-    try { await system?.close(); } finally {
-      try { await runtime.close(); } finally { await logs?.close(); }
+    try { await close(); }
+    finally {
+      // A non-local Cordis unload must still release the remaining resources
+      // on failure, as it did before the local shutdown hook was installed.
+      if (pending.length > 1) {
+        try { if (pending.length === 3) await runtime.close(); }
+        finally { await logs?.close(); }
+      }
     }
   });
+  ctx.effect(() => registerLocalShutdown(close));
   const tasks = new TaskVisibility({ runtime, system });
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler: createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks, invalidateModelCatalog }) }));
+  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, invalidateModelCatalog, isStopping: () => stopping });
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler }));
   ctx.logger.info('Jarvis available at /jarvis/');
 }
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
-export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, logs, tasks, invalidateModelCatalog }) {
+export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, invalidateModelCatalog, isStopping }) {
+  const ensureServing = () => {
+    if (isStopping?.()) throw new UserError('服务正在停止，请稍后重试', 503);
+  };
+  const body = async (req, limit) => {
+    const value = await readJsonBody(req, limit);
+    ensureServing();
+    return value;
+  };
   return async (req, res) => {
     try {
       const host = req.headers.host;
       if (![ `127.0.0.1:${ctx.webServer.port}`, `localhost:${ctx.webServer.port}` ].includes(host) ||
         (req.headers.origin && req.headers.origin !== `http://${host}`) || req.headers['sec-fetch-site'] === 'cross-site') throw new UserError('不允许跨站访问', 403);
       const path = new URL(req.url, `http://${host}`).pathname.slice('/jarvis'.length);
+      if (req.method === 'GET' && path === '/api/health') {
+        const local = localShutdownState();
+        const ready = !isStopping?.() && !local?.shutdown;
+        return json(res, ready ? 200 : 503, { ready, app: 'jarvis', runtime: 'dsh', pid: process.pid, ...local });
+      }
+      ensureServing();
+      const credentialsPath = path === '/api/credentials';
       const systemPath = path === '/api/system' || path.startsWith('/api/system/');
       const logsPath = path === '/api/logs' || path.startsWith('/api/logs/');
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
       const projectsMattersPath = path === '/api/projects-matters' || path.startsWith('/api/projects-matters/');
       const comparePath = path === '/api/rsi/compare';
-      if (systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
+      if (credentialsPath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
         if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('当前宿主未提供 DSH 登录认证', 503);
         const rejection = ctx.connection.requestRejection(req);
         if (rejection !== undefined) throw new UserError(rejection === 401
           ? 'DSH 登录已失效，请通过宿主入口重新打开' : 'DSH 不允许访问此资源', rejection);
       }
       if (!['GET', 'HEAD'].includes(req.method) && req.headers['x-jarvis-csrf'] !== csrf) throw new UserError('页面会话已失效，请刷新页面', 403);
+      if (credentialsPath) {
+        if (!runtime.credentials) throw new UserError('当前工作区尚未就绪。', 503);
+        const current = () => {
+          ensureServing();
+          const peer = ctx.connection.admit?.(req)?.peer;
+          if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner')
+            throw new UserError('请从当前工作区的浏览器页面管理凭据。', 403);
+        };
+        current();
+        if (req.method === 'GET') return json(res, 200, runtime.credentials.list());
+        if (req.method !== 'PUT') throw new UserError('凭据仅支持读取和保存。', 405);
+        const input = await body(req, 410_000);
+        current();
+        return json(res, 200, await runtime.credentials.save(input, current));
+      }
       if (tasksPath) {
         if (!tasks) throw new UserError('任务状态暂不可读取，请稍后重试', 503);
         if (req.method !== 'GET') throw new UserError('任务状态只支持读取', 405);
@@ -176,6 +272,17 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (await handleConversationRequest({ path, req, res, system, readBody: body })) return;
         if (path === '/api/system' && req.method === 'GET') {
           const view = new URL(req.url, `http://${host}`).searchParams.get('view');
+          if (!view && req.headers.accept === 'application/x-ndjson') {
+            const write = frame => {
+              if (res.destroyed || res.writableEnded) return;
+              if (!res.headersSent) res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store' });
+              res.write(JSON.stringify(frame) + '\n');
+            };
+            const snapshot = await system.get({ onExecution: value => write({ type: 'execution', value }) });
+            write({ type: 'snapshot', value: snapshot });
+            res.end();
+            return;
+          }
           return json(res, 200, await system.get(view === 'topology' ? { view } : undefined));
         }
         if (path === '/api/system' && req.method === 'PUT') return json(res, 200, await system.save(await body(req, 400000)));
@@ -191,23 +298,43 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         if (match && !match[2] && req.method === 'GET') return json(res, 200, await system.detail(match[1]));
         if (match?.[2] && req.method === 'POST') {
           const input = await body(req);
-          if (Object.keys(input).some(key => !['revision', 'view'].includes(key)) || !Number.isSafeInteger(input.revision)
+          if (Object.keys(input).some(key => !['revision', 'view', 'recoveryId'].includes(key)) || !Number.isSafeInteger(input.revision)
+            || input.recoveryId !== undefined && (match[2] !== 'start' || typeof input.recoveryId !== 'string' || !input.recoveryId || input.recoveryId.length > 128)
             || input.revision < 0 || input.view !== undefined && input.view !== 'topology') throw new UserError('实例操作参数不正确');
-          return json(res, 200, await system.action(match[1], match[2], input.revision, { view: input.view }));
+          return json(res, 200, await system.action(match[1], match[2], input.revision, { view: input.view, recoveryId: input.recoveryId }));
         }
         throw new UserError('未找到此实例操作', 404);
       }
-      if (req.method === 'GET' && path === '/api/health') return json(res, 200, { ready: true, app: 'jarvis', runtime: 'dsh', pid: process.pid });
-      if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf, ...(tasks ? { tasksAvailable: true } : {}) });
+      if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf,
+        ...(runtime.credentials ? { globalCredentials: true, verificationProjects: modelTests?.verificationProjects?.() ?? [] } : {}),
+        ...(tasks ? { tasksAvailable: true } : {}) });
       if (path === '/api/context-tags') {
         if (req.method === 'GET') return json(res, 200, await runtime.contextTags());
         if (req.method === 'PUT') return json(res, 200, await runtime.saveContextTags(await body(req, 2_097_152)));
         throw new UserError('不支持此上下文标签操作', 405);
       }
       if (projectsMattersPath) {
-        if (path === '/api/projects-matters' && req.method === 'GET') return json(res, 200, await runtime.projectsMatters());
+        const modelTest = /^\/api\/projects-matters\/projects\/([a-z0-9][a-z0-9_-]{0,47})\/model-test$/.exec(path);
+        if (modelTest) {
+          if (!modelTests) throw new UserError('项目模型验证尚未就绪', 503);
+          if (!['GET', 'PUT'].includes(req.method)) throw new UserError('不支持此配置操作', 405);
+          // A live API peer can pass requestRejection too. Only DSH's
+          // authenticated browser owner controls this local profile's projects.
+          const owner = () => {
+            const peer = ctx.connection.admit?.(req)?.peer;
+            return !!peer && peer === ctx.connection.browserPeer && peer.principal?.kind === 'owner';
+          };
+          if (!owner()) throw new UserError('仅此本机工作区的负责人可管理测试连接', 403);
+          const change = req.method === 'PUT' ? await body(req, 16384) : undefined;
+          return json(res, 200, await modelTests.api(modelTest[1], change, owner));
+        }
+        if (path === '/api/projects-matters' && req.method === 'GET') {
+          const view = await runtime.projectsMatters();
+          return json(res, 200, modelTests ? modelTests.mark(view) : view);
+        }
         if (path === '/api/projects-matters/projects' && req.method === 'PUT') return json(res, 200, await runtime.saveProject(await body(req, 1_048_576)));
         if (path === '/api/projects-matters/matters' && req.method === 'PUT') return json(res, 200, await runtime.saveMatter(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/trash' && req.method === 'PUT') return json(res, 200, await runtime.saveProjectsTrash(await body(req, 1_048_576)));
         const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
         if (auditMatch && req.method === 'GET') return json(res, 200, matterAudit(runtime, tasks, auditMatch[1]));
         throw new UserError('未找到此项目与事项操作', 404);
@@ -232,7 +359,10 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
         const available = typeof workspace === 'string' && isAbsolute(workspace) &&
           runtime.config.systemManagement !== false && runtime.allowed('jarvis_work_submit');
         if (path === '/api/rsi/suggestions') {
-          return json(res, 200, { suggestions: available ? await developmentSuggestions(workspace) : [] });
+          const suggestions = available ? await developmentSuggestions(workspace) : [];
+          if (!suggestions.length || workspace !== runtime.config?.workspace || runtime.config.systemManagement === false ||
+            !runtime.allowed('jarvis_work_submit')) return json(res, 200, { suggestions: [] });
+          return json(res, 200, researchSuggestions(runtime, system, tasks, suggestions));
         }
         if (!available) throw new UserError('当前不能预览研发交办', 403);
         const params = new URL(req.url, `http://${host}`).searchParams;
@@ -311,6 +441,42 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, l
   };
 }
 
+function researchSuggestions(runtime, system, tasks, suggestions) {
+  const page = { suggestions };
+  const organization = runtime.gateway?.organization;
+  if (!tasks || !system?.manager || organization?.manager !== system.manager || !runtime.allowed('jarvis_work_query')) return page;
+  const binding = runtime.store.sessionBinding(), workspace = runtime.config.workspace;
+  if (binding?.status !== 'ready') return page;
+  for (const item of suggestions) {
+    const modes = item.sourceAvailable ? ['investigate', 'verify', 'draft', 'repair'] : ['investigate'];
+    for (const mode of modes) {
+      try {
+        const withSource = mode !== 'investigate', scope = withSource ? mode : 'verify';
+        const { request, snapshot } = prepareResearch(workspace, item.id, withSource, scope);
+        const receipt = organization.acceptedResearch(request.issue, binding, snapshot);
+        if (!receipt) continue;
+        const turn = runtime.store.turn(receipt.userMessageId);
+        if (turn?.id !== receipt.userMessageId || turn.source !== 'user' || turn.role === 'assistant' ||
+          turn.conversationId !== binding.conversationId || turn.generation !== binding.generation ||
+          turn.dshSessionId !== binding.dshSessionId || turn.selectedWorkRef || turn.selectedQuestionId ||
+          turn.replyContext || turn.contextTagIds?.length || turn.contextTags?.length ||
+          !turn.gatewayReceipts?.some(row => row.operation === 'new' && ['queued', 'replayed'].includes(row.status) &&
+            row.commandId === receipt.commandId && row.workRef === receipt.workRef && row.receivedAt === receipt.receivedAt)) continue;
+        // A new observation may reproduce the same failure. Rebuild the
+        // original authorization; never substitute the new observation ID.
+        const id = /^\[RSI-RESEARCH\/([a-f0-9]{64})\]/.exec(turn.user)?.[1];
+        if (!id) continue;
+        const original = id === item.id ? request : prepareResearch(workspace, id, withSource, scope).request;
+        if (original.issue !== request.issue || original.text !== turn.user || withSource && receipt.authorization !== turn.user ||
+          !tasks.matchesResearchReceipt(binding, receipt, turn.user)) continue;
+        (item.works ??= {})[mode] = receipt.workRef;
+        page.binding = binding;
+      } catch { /* Missing or stale records cannot authorize a historical link. */ }
+    }
+  }
+  return page;
+}
+
 function releaseBinding(runtime, system, { id, workRef, conversationId, userMessageId }) {
   const { workspace } = runtime.config;
   const organization = runtime.gateway.organization;
@@ -358,15 +524,21 @@ function matterAudit(runtime, tasks, matterId) {
 
   for (const workRef of matter.workRefs) {
     let item = null;
-    if (tasks && params) {
-      try { item = tasks.detail(workRef, params)?.item || null; } catch { item = null; }
+    if (tasks) {
+      if (params) {
+        try { item = tasks.detail(workRef, params)?.item || null; } catch { item = null; }
+      }
+      if (!item && typeof tasks.detailByRef === 'function') {
+        try { item = tasks.detailByRef(workRef) || null; } catch { item = null; }
+      }
     }
+    const departments = new Set([item?.execution?.name, ...(item?.admissions ?? []).map(entry => entry.name)].filter(Boolean));
     tickets.push({
       workRef,
       traceId: item?.logs?.traceId || null,
-      organizationName: item?.execution?.name || item?.organization?.name || '',
-      status: item?.state?.label || item?.state?.status || (item ? '' : '暂无实时快照'),
-      summary: item?.result?.summary || item?.request?.summary || '',
+      organizationName: [...departments].join('、') || item?.organization?.name || '',
+      status: item?.statusLabel || item?.status || (item ? '' : '暂无实时快照'),
+      summary: item?.acceptance?.summary || item?.progress?.summary || item?.title || '',
     });
     if (Array.isArray(item?.delegations)) {
       for (const del of item.delegations) {

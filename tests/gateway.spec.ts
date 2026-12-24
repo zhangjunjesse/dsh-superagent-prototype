@@ -5,14 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, reportReference, type ConsumptionReceipt, type EngineOptions, type Ticket } from '../src/core/index.ts'
 import { GatewayLedger } from '../src/jarvis-gateway/ledger.ts'
 import { GatewayService } from '../src/jarvis-gateway/service.ts'
-import { GatewayPump, snapshotEvents } from '../src/jarvis-gateway/pump.ts'
+import { ProcessRuntime } from '../src/process-runtime/runtime.ts'
+import { GatewayPump, snapshotEvents, type WorkerStopNotice } from '../src/jarvis-gateway/pump.ts'
 import { jarvisKind, SourceBackend, triggerFor } from '../src/jarvis-gateway/source.ts'
 import { commandId, GatewayFault, type Command, type GatewayEvent, type SuperagentBackend, type UserTurn } from '../src/jarvis-gateway/contracts.ts'
 
 const identity = { deploymentId: 'test-deployment', principalId: 'owner' }
 const disposers: (() => void)[] = []
 afterEach(() => { disposers.splice(0).reverse().forEach(dispose => dispose()) })
-function fixture() {
+function fixture(resumeCompletedCommands = false) {
   const directory = mkdtempSync(join(tmpdir(),'jarvis-gateway-'))
   disposers.push(() => rmSync(directory,{recursive:true,force:true}))
   const path = join(directory,'gateway.sqlite')
@@ -25,6 +26,8 @@ function fixture() {
     revalidate: () => true, admitsInferred: () => false }),
     assessor: { request: vi.fn(),release: vi.fn() }, executor: { start: vi.fn(),stop: vi.fn(),deliver: vi.fn() },
     outbox: { send: vi.fn(),status: () => undefined,withdraw: vi.fn() } }
+  options.resumeCompletedCommands = resumeCompletedCommands
+  options.managedCommand = trigger => jarvisKind(ledger, identity).managedCommand?.(trigger)
   const engine = new Engine(options)
   let now = Date.parse('2026-11-13T00:00:00Z'), online = true, crashAfterReceive = false
   const submit = vi.fn(async (command: Command) => {
@@ -36,8 +39,8 @@ function fixture() {
       const receipt = engine.commandReceipt(id)
       return receipt ? { state: receipt.consumption ? 'terminal' : 'pending',consumption: receipt.consumption } : { state: 'missing' }
     } }
-  const service = () => new GatewayService(ledger,backend,identity,() => now)
-  const pump = () => new GatewayPump(ledger,backend,() => now)
+  const service = () => new GatewayService(ledger,backend,identity,() => now, { resumeCompletedCommands })
+  const pump = (notify?: (notice: WorkerStopNotice) => Promise<void>) => new GatewayPump(ledger,backend,() => now,undefined,notify)
   const origin = (id = 'm1',text = '请修复登录问题'): UserTurn => ({ source:'user',userMessageId:id,conversationId:'conversation-1',text,at:new Date(now).toISOString() })
   const enqueue = (id = 'm1') => service().submit({operation:'new',request:{quote:'请修复登录问题',summary:'登录修复'}},origin(id))
   const accept = (id: string) => engine.decide(id,{kind:'accept',title:'登录修复',scope:'修复登录',reason:'requested'})
@@ -47,7 +50,223 @@ function fixture() {
     reopen: () => { ledger.close(); ledger = new GatewayLedger(path,identity) } }
 }
 
+describe('Gateway stop acknowledgement and crash recovery', () => {
+  async function stopping() {
+    const h = fixture(), created = h.enqueue()
+    if (!('commandId' in created)) throw new Error('receipt missing')
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(created.commandId)!.command.triggerId).ticketId!
+    h.advance(); await h.pump().tick()
+    h.submit.mockClear()
+    const decisionId = h.repo.tickets.get(ticketId)!.decisionId
+    const { targetToken } = h.service().query({ operation:'get', workRef:created.workRef }) as { targetToken:string }
+    const origin = { ...h.origin('stop-1','停止'), selectedWorkRef:created.workRef }
+    const input = { operation:'stop', targetToken, request:{ quote:'停止', summary:'停止' } }
+    const operationId = commandId(identity, origin)
+    const notice = { operationId, ticketId, decisionId }
+    const notify = vi.fn(async (_input: WorkerStopNotice) => {})
+    const pump = h.pump(notify), revokeGithubDrafts = vi.fn(async () => {})
+    const session = { role:'jarvis' as const, sessionKey:'jarvis', requestId:'turn' }
+    const runtime = Object.assign(Object.create(ProcessRuntime.prototype), {
+      gateway:h.service(), ready:Promise.resolve(), options:{}, tick:vi.fn(async () => {}),
+      pump, ledger:h.ledger, original:{ capabilityDrain:{ frozen:false } }, host:{ fenceWorkerStop:notify, revokeGithubDrafts },
+      active:new Map([['jarvis',{ ...session, origin }]]),
+    }) as ProcessRuntime
+    const request = { operation:'submit', origin, input }
+    const submit = (from = 'gateway') => from === 'tool'
+      ? runtime.tool({ ...session, name:'jarvis_work_submit', args:input })
+      : runtime.gatewayRequest(request)
+    return { h, notify, notice, pump, request, runtime, submit, revokeGithubDrafts }
+  }
+  it.each(['gateway','tool'])('waits for the same host acknowledgement at %s and transport, and never reopens a settled stop', async from => {
+    const { h, notify, notice, pump, submit, revokeGithubDrafts, runtime } = await stopping()
+    const { operationId, ticketId, decisionId } = notice
+    const wait = Promise.withResolvers<void>(), sent = Promise.withResolvers<void>()
+    notify.mockImplementationOnce(() => { sent.resolve(); return wait.promise })
+    const accepted = submit(from)
+    await sent.promise
+    expect(h.ledger.workerStop(operationId)).toEqual({ ...notice, phase:'pending' })
+    expect(notify).toHaveBeenCalledWith({ ...notice, phase:'pending' })
+    expect(revokeGithubDrafts).toHaveBeenCalledWith({ ticketId })
+    expect(pump.workerStopPending(ticketId, decisionId)).toBe(true)
+    expect(pump.workerStopPending(ticketId, 'other')).toBe(false)
+    expect(pump.workerStopPending('other', decisionId)).toBe(false)
+    const edge = { receiver:'test', parent:{ ticketId,decisionId,assignmentId:'a',instanceId:'parent',delegationId:'child' } }
+    expect(() => runtime.authorizeWorkerScope(edge)).toThrow(/Worker stop pending/)
+    expect(() => runtime.authorizeWorkerOperation({ ...edge, tool:'bash' })).toThrow(/Worker stop pending/)
+    const delivering = pump.tick()
+    await Promise.resolve()
+    expect(h.submit).not.toHaveBeenCalled()
+    wait.resolve()
+    expect(await accepted).toMatchObject({ status:'queued', commandId:operationId })
+    await delivering
+    expect(h.submit).toHaveBeenCalledTimes(1)
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(h.ledger.command(operationId)?.consumption).toBeUndefined()
+    h.engine.decide(h.ledger.command(operationId)!.command.triggerId,{ kind:'stop', ticketId, reason:'withdrawn' })
+    h.advance(); await pump.tick()
+    expect(h.ledger.command(operationId)?.consumption?.outcome).toBe('applied')
+    expect(notify).toHaveBeenLastCalledWith({ ...notice, phase:'settled' })
+    expect(pump.workerStopPending(ticketId, decisionId)).toBe(false)
+    expect(await submit(from)).toMatchObject({ status:'replayed' })
+    expect(notify).toHaveBeenCalledTimes(2)
+  })
+  it('refuses to notify the host for mismatched selections, stale references, machine turns and unquoted requests', async () => {
+    const { request, pump, notify, runtime, h } = await stopping()
+    for (const invalid of [
+      { ...request, origin:{ ...request.origin, selectedWorkRef:'other' } },
+      { ...request, origin:{ ...request.origin, selectedWorkRef:undefined } },
+      { ...request, origin:{ ...request.origin, source:'background' } },
+      { ...request, origin:{ ...request.origin, text:'请继续' } },
+      { ...request, input:{ ...request.input, targetToken:'stale' } },
+    ]) expect(await runtime.gatewayRequest(invalid)).not.toHaveProperty('commandId')
+    await pump.tick()
+    expect(notify).not.toHaveBeenCalled()
+    expect(h.submit).not.toHaveBeenCalled()
+  })
+  it('keeps an unknown host result pending and reasserts it after restart despite an unexpired transport lease', async () => {
+    const { h, notify, notice, pump, submit } = await stopping()
+    notify.mockRejectedValue(new GatewayFault('denied','ack lost'))
+    await expect(submit()).rejects.toThrow(/ack lost/)
+    await pump.tick()
+    expect(h.submit).not.toHaveBeenCalled()
+    expect(h.ledger.command(notice.operationId)?.transport).not.toBe('rejected')
+    h.advance()
+    expect(h.ledger.claim(Date.parse(h.origin().at))).toHaveLength(1)
+    h.reopen()
+    notify.mockResolvedValue(undefined).mockClear()
+    const recovered = h.pump(notify)
+    await recovered.recoverWorkerStops()
+    expect(notify.mock.calls).toEqual([[{ ...notice, phase:'pending' }]])
+    await recovered.tick()
+    expect(h.submit).not.toHaveBeenCalled()
+    h.advance(); await recovered.tick()
+    expect(h.submit).toHaveBeenCalledTimes(1)
+    expect(notify).toHaveBeenCalledTimes(1)
+  })
+  it('recovers an unacknowledged terminal notification without resubmitting or touching previously acknowledged history', async () => {
+    const { h, notify, notice, pump, submit } = await stopping()
+    await submit()
+    notify.mockRejectedValueOnce(new Error('lost terminal ACK'))
+    h.submit.mockRejectedValueOnce(new GatewayFault('conflict','control refused'))
+    await pump.tick()
+    expect(h.ledger.command(notice.operationId)?.transport).toBe('rejected')
+    expect(h.ledger.workerStop(notice.operationId)).toEqual({ ...notice, phase:'settled' })
+    h.reopen()
+    notify.mockClear()
+    await h.pump(notify).recoverWorkerStops()
+    h.reopen()
+    await h.pump(notify).recoverWorkerStops()
+    expect(notify.mock.calls).toEqual([[{ ...notice, phase:'settled' }]])
+    expect(h.submit).toHaveBeenCalledTimes(1)
+  })
+  it('retains the stop after an apparent rejection if Core already received it, and retries a lost final ACK', async () => {
+    const { h, notify, notice, pump, submit } = await stopping()
+    await submit()
+    h.submit.mockImplementationOnce(async command => {
+      h.engine.receive(triggerFor(command))
+      throw new GatewayFault('conflict','response lost after receive')
+    })
+    await pump.tick()
+    const command = h.ledger.command(notice.operationId)!.command
+    expect(h.ledger.command(notice.operationId)?.transport).toBe('recorded')
+    expect(notify).toHaveBeenCalledTimes(1)
+    expect(() => h.ledger.settle(command.id, { commandId:command.id, payloadHash:command.hash,
+      triggerId:command.triggerId, ticketId:'other-ticket', outcome:'applied', at:h.origin().at, outcomeRevision:1 })).toThrow(/stop target/)
+    h.engine.decide(command.triggerId, { kind:'stop', ticketId:notice.ticketId, reason:'withdrawn' })
+    notify.mockRejectedValueOnce(new Error('terminal ACK lost'))
+    h.advance(); await pump.tick()
+    expect(h.ledger.workerStop(notice.operationId)?.phase).toBe('settled')
+    expect(pump.workerStopPending(notice.ticketId, notice.decisionId)).toBe(true)
+    h.advance(); await pump.tick()
+    expect(h.ledger.workerStop(notice.operationId)).toBeUndefined()
+    expect(notify.mock.calls.map(([value]) => value.phase)).toEqual(['pending','settled','settled'])
+    expect(h.submit).toHaveBeenCalledTimes(1)
+  })
+  it('holds just the affected work across a failed restart handshake and retries the same stop', async () => {
+    const { h, submit, notice, notify } = await stopping()
+    await submit()
+    h.reopen()
+    notify.mockRejectedValue(new Error('lost during restart'))
+    const restored = h.pump(notify)
+    await restored.recoverWorkerStops()
+    expect(restored.workerStopPending(notice.ticketId, notice.decisionId)).toBe(true)
+    expect(restored.workerStopPending('unrelated', notice.decisionId)).toBe(false)
+    expect(restored.delayedStopCount).toBe(1)
+    await restored.tick()
+    expect(h.submit).not.toHaveBeenCalled()
+    notify.mockResolvedValue(undefined)
+    h.advance()
+    await restored.tick()
+    expect(restored.delayedStopCount).toBe(0)
+    expect(h.submit).toHaveBeenCalledTimes(1)
+    expect(restored.workerStopPending(notice.ticketId, notice.decisionId)).toBe(true)
+  })
+  it('sends at most one pending notice per retry even when the same stop is due for transport', async () => {
+    const { h, submit, notice, notify } = await stopping()
+    await submit()
+    h.reopen()
+    notify.mockClear().mockRejectedValue(new Error('no host response'))
+    const restored = h.pump(notify)
+    await restored.recoverWorkerStops()
+    await restored.tick()
+    expect(notify).toHaveBeenCalledTimes(1)
+    h.advance()
+    await restored.tick()
+    expect(notify).toHaveBeenCalledTimes(2)
+    expect(h.submit).not.toHaveBeenCalled()
+    expect(restored.workerStopPending(notice.ticketId, notice.decisionId)).toBe(true)
+    expect(h.ledger.workerStop(notice.operationId)).toEqual({ ...notice, phase:'pending' })
+    notify.mockResolvedValue(undefined)
+    h.advance()
+    await restored.tick()
+    expect(notify).toHaveBeenCalledTimes(3)
+    expect(h.submit).toHaveBeenCalledTimes(1)
+  })
+  it('does not bypass an existing stop when reopened without the host acknowledgement protocol', async () => {
+    const { h, submit, notice } = await stopping()
+    await submit()
+    h.reopen()
+    const old = h.pump()
+    expect(old.workerStopPending(notice.ticketId, notice.decisionId)).toBe(true)
+    await old.tick()
+    expect(h.submit).not.toHaveBeenCalled()
+    expect(h.ledger.workerStop(notice.operationId)).toEqual({ ...notice, phase:'pending' })
+  })
+})
+
 describe('Gateway commands and durable transport', () => {
+  it('reads matter availability from the original ledger without advancing a pending command, creating a token or serving details', async () => {
+    const h = fixture(true), receipt = h.enqueue()
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    const target = vi.spyOn(h.ledger, 'target')
+    const runtime = Object.assign(Object.create(ProcessRuntime.prototype), {
+      gateway: h.service(), ready: Promise.resolve(), tick: vi.fn(() => { throw new Error('unexpected scheduling') }),
+      options: { managementOnly: false },
+    }) as ProcessRuntime
+    const query = (workRefs: string[]) => runtime.gatewayRequest({ operation: 'workAvailability', workRefs })
+    const { workRef } = receipt
+    expect(await query([workRef, 'JW-unknown'])).toEqual([{ workRef, canSubmit:false }, { workRef:'JW-unknown', canSubmit:false }])
+    expect(h.submit).not.toHaveBeenCalled()
+    await expect(query([])).rejects.toThrow()
+    await expect(query(Array(201).fill(workRef))).rejects.toThrow()
+    await expect(runtime.gatewayRequest({ operation:'workAvailability', workRefs:[workRef], owner:'other' })).rejects.toThrow()
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    h.advance(); await h.pump().tick()
+    expect(await query([workRef])).toEqual([{ workRef, canSubmit:true }])
+    h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
+    h.engine.report(ticketId, { state:'ready', summary:'Complete' })
+    h.advance(); await h.pump().tick()
+    expect(h.repo.tickets.get(ticketId)?.ended?.outcome).toBe('completed')
+    expect(await query([workRef])).toEqual([{ workRef, canSubmit:true }])
+    expect(h.service().workAvailability([workRef]).get(workRef)).toEqual({ canSubmit:true })
+    h.offline()
+    expect(await query([workRef])).toEqual([{ workRef, canSubmit:false }])
+    expect(target).not.toHaveBeenCalled()
+    Object.assign(runtime, { stopping: true })
+    await expect(query([workRef])).rejects.toThrow(/stopping/)
+  })
   it('refuses a completed task when its executor cannot safely continue the original work', async () => {
     const h = fixture(), receipt = h.enqueue()
     if (!('commandId' in receipt)) throw new Error('receipt missing')
@@ -57,6 +276,7 @@ describe('Gateway commands and durable transport', () => {
     h.engine.report(ticketId, { state:'ready', summary:'Child deliverable complete' })
     h.advance(); await h.pump().tick()
     const service = new GatewayService(h.ledger, h.backend, identity, Date.now, { resumeCompletedCommands:true, canResumeCompleted:() => false })
+    expect(service.submissionHints([receipt.workRef])).toEqual([{ workRef:receipt.workRef, canSubmit:false }])
     const target = service.query({operation:'get',workRef:receipt.workRef}) as { targetToken:string; canSubmit:boolean }
     expect(target.canSubmit).toBe(false)
     const result = service.submit({operation:'append',targetToken:target.targetToken,request:{quote:'再修改颜色',summary:'修改颜色'}},
@@ -474,4 +694,66 @@ describe('Gateway commands and durable transport', () => {
     expect(page.items.map(item => item.id)).toEqual(['already-shown'])
     expect(h.ledger.eventPage('conversation-1',page.nextCursor,1).items.map(item => item.id)).toEqual(['pending'])
   })
+})
+
+it('requires a persisted machine command for L2 and fences unknown acknowledgements across reopen', async () => {
+  const h = fixture(), first = h.enqueue()
+  if (!('commandId' in first)) throw new Error('receipt missing')
+  await h.pump().tick()
+  const ticketId = h.accept(h.ledger.command(first.commandId)!.command.triggerId).ticketId!
+  h.advance(); await h.pump().tick()
+  const ticket = h.repo.tickets.get(ticketId)!
+  ticket.attention = { id: 'q', question: '具体安排？' }
+  h.repo.tickets.save(ticket)
+  const target = h.service().query({ operation: 'get', workRef: first.workRef }) as { targetToken: string }
+  const input = { operation: 'answer', targetToken: target.targetToken, questionToken: 'q', request: { quote: '按原方案', summary: '确认' } }
+  const origin = (batchId: string, ordinal = 1): UserTurn => ({
+    ...h.origin('matter-autonomy:m-a:' + batchId, '授权边界：禁止部署。按原方案'),
+    source: 'background', generation: 0, sessionId: 'session', userContext: { involvement: 'auto' },
+    selectedWorkRef: first.workRef, selectedQuestionId: 'q',
+    autonomy: { grantId: 'grant-abc', scopeHash: 'a'.repeat(64), matterId: 'm-a', batchId, revision: 2,
+      operation: 'answer', workRef: first.workRef, ordinal },
+  })
+  expect(h.service().submit(input, origin('a')).status).toBe('denied')
+  expect(h.service().submit(input, { ...origin('a'), source: 'user', autonomy: undefined }).status).toBe('denied')
+  expect(h.service().submitAutonomous(input, origin('a', 5)).status).toBe('denied')
+  expect(h.service().resolveAutonomy(origin('lost'))).toEqual({ status: 'denied' })
+  h.reopen()
+  expect(h.service().submitAutonomous(input, origin('lost')).status).toBe('conflict')
+  const result = h.service().submitAutonomous(input, origin('a'))
+  if (!('commandId' in result)) throw new Error(result.reason)
+  h.reopen()
+  expect(h.service().resolveAutonomy(origin('a'))).toMatchObject({ status: 'replayed', commandId: result.commandId })
+  expect(h.service().submitAutonomous(input, origin('b')).status).toBe('conflict')
+  const trigger = triggerFor(h.ledger.command(result.commandId)!.command)
+  expect(trigger).toMatchObject({ human: false, actor: { id: 'matter-autonomy' }, text: origin('a').text })
+  expect(jarvisKind(h.ledger, identity).managedCommand?.({ ...trigger, text: '改为部署' })).toBeUndefined()
+  await h.pump().tick()
+  h.engine.attach(ticketId, trigger.id, '按授权范围继续')
+  expect(h.engine.commandReceipt(trigger.id)?.consumption?.outcome).toBe('applied')
+  expect(h.repo.tickets.get(ticketId)!.inputs.at(-1)).toMatchObject({ delegated: true })
+})
+
+it('resumes a completed local assignment only for its verified managed append', async () => {
+  const h = fixture(true), first = h.enqueue()
+  if (!('commandId' in first)) throw new Error('receipt missing')
+  await h.pump().tick()
+  const ticketId = h.accept(h.ledger.command(first.commandId)!.command.triggerId).ticketId!
+  h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
+  h.engine.report(ticketId, { state: 'ready', summary: 'done' })
+  h.advance(); await h.pump().tick()
+  expect(h.repo.tickets.get(ticketId)!.ended?.outcome).toBe('completed')
+  const service = h.service()
+  const target = service.query({ operation: 'get', workRef: first.workRef }) as { targetToken: string }
+  const result = service.submitAutonomous({ operation: 'append', targetToken: target.targetToken, request: { quote: '复查', summary: '复查' } },
+    { ...h.origin('matter-autonomy:m-b:append', '复查'), selectedWorkRef: first.workRef, source: 'background',
+      userContext: { involvement: 'auto' }, generation: 1, sessionId: 'session',
+      autonomy: { grantId: 'grant-abc', scopeHash: 'a'.repeat(64), matterId: 'm-b', batchId: 'append', revision: 1,
+        operation: 'append', workRef: first.workRef, ordinal: 1 } })
+  if (!('commandId' in result)) throw new Error(result.reason)
+  h.advance(); await h.pump().tick()
+  h.engine.attach(ticketId, h.ledger.command(result.commandId)!.command.triggerId)
+  const resumed = h.repo.tickets.get(ticketId)!
+  expect(resumed.ended).toBeUndefined()
+  expect(resumed.assignments).toHaveLength(2)
 })

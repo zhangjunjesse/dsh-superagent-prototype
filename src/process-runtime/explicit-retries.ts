@@ -11,7 +11,7 @@ interface RetryIntent {
 }
 const intents = family<RetryIntent, [string]>('process-retry:intent:')
 const context = (ticket: Ticket, assignment: Assignment) => fingerprint([ticket.decisionId, ticket.mandate, ticket.origin,
-  assignment.id, assignment.executionTarget, assignment.continuation])
+  assignment.id, assignment.executionTarget, ...(assignment.executionTargets?.length ? [assignment.executionTargets] : []), assignment.continuation])
 
 /** The intent grants no new work or tools: the Core's original retry command alone creates the replacement. */
 export class ExplicitRetries {

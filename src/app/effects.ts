@@ -6,19 +6,26 @@ export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
 export const FAILURES_BEFORE_ERROR = 3
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
+import type { RouterRetry } from '../core/router-recovery.ts'
 import type { Store } from './store.ts'
 
 export interface EffectPayloads {
   /** Confirm an explicitly retried task's original execution stopped before the Core replaces its assignment. */
   retry: { operationId: string }
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
-  assessment: { triggerId: string }
+  assessment: { triggerId: string; interrupted?: { threadKey: string; turn: number } }
   /** Launch a pending Assignment; the key is the Assignment ID. */
   launch: { ticketId: string; assignmentId: string }
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
-  relay: { text: string }
+  relay: { text: string; inspectReview?: string; retry?: RouterRetry }
+  /** Independent Router coordination turns use the same master inbox without blocking unrelated ordered relays. */
+  help: { id: string; retry?: Extract<RouterRetry, { kind: 'help' }> }
+    | { text: string; retry: Extract<RouterRetry, { kind: 'department' }> }
+  preflight: { ticketId: string }
+  /** Verify the fixed assignment's host materials before creating any outbound binding. */
+  delegationAdmission: { ticketId: string; decisionId: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
   notice: { value: Record<string, unknown>; summary: string }
   /** Send a message for a Channel through its Source; the key is the message ID, whose receipt the Outbox keeps. */

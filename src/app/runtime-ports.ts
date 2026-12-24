@@ -16,21 +16,28 @@ export interface NativeSession { id: string; status: 'idle' | 'running' }
 export type NativeDeliveryMode = 'queue' | 'steer' | { inject: string }
 export interface NativeTool { name: string; description: string; parameters: Record<string, unknown> }
 export interface NativeSkill { name: string; description: string; content: string; resourceDirectory?: string }
-export interface NativeSessionPolicy {
-  sessionId: string; role: 'orchestrator' | 'worker'; ticketId?: string; assignmentId?: string; cwd: string;
+/** Current identity and native tool ceiling only. Never substitutes for a bound Session policy. */
+export interface NativeSessionAuthority {
+  sessionId: string; role: 'orchestrator' | 'worker'; ticketId?: string; assignmentId?: string;
+  /** Original role limits intersected with configured organization/mandate capabilities. */
+  allowedTools: string[];
+}
+export interface NativeSessionPolicy extends NativeSessionAuthority {
+  cwd: string;
   promptRevision: number; prompt: string; complete: boolean;
   /** Original Settings/environment.root, sampled with this policy; distinct from a ticket's cwd. */
   skillDirectory: string;
   skills: NativeSkill[]; tools: NativeTool[];
   /** Organization-selected native skills; loading a skill never grants its referenced tools. */
   selectedSkills?: string[];
-  /** Original role limits intersected with configured organization/mandate capabilities. */
-  allowedTools: string[]; initialModel: RoleModel | null;
+  initialModel: RoleModel | null;
   environment: Record<string, string | undefined>;
 }
 export type NativeSessionEvent =
   /** Captured synchronously on real attachment and ordered before subsequent native events. */
-  | { kind: 'restored'; sessionId: string; status: 'idle' | 'running'; events: readonly SessionEvent[] }
+  | { kind: 'restored'; sessionId: string; status: 'idle' | 'running'; inboxEmpty?: boolean;
+    /** Only host-acknowledged next-step notices, with no pending turn or claimed input. */
+    passiveReviewInbox?: true; events: readonly SessionEvent[] }
   | { kind: 'status'; sessionId: string; status: 'idle' | 'running'; cancelled: boolean }
   | { kind: 'claimed'; sessionId: string; human: boolean }
   | { kind: 'event'; sessionId: string; event: SessionEvent }
@@ -40,9 +47,11 @@ export type NativeSessionEvent =
 export interface NativeSessionCallbacks {
   /** Called before each real prompt assembly; bind=true persists its original prompt revision. */
   policy(sessionId: string, bind: boolean): Promise<NativeSessionPolicy> | NativeSessionPolicy;
+  /** Synchronous live lookup for native Worker shell invocations. Authorize still runs separately. */
+  operationPolicy(sessionId: string): NativeSessionAuthority;
   /** Validate against the actual owner before native execution, never a copied Ticket. */
   authorize(sessionId: string, operation: 'request' | 'tool' | 'delivery', toolName?: string,
-    fileInvocation?: { assignmentId?: string; nativeFileAccess: boolean }): Promise<void> | void;
+    fileInvocation?: { assignmentId?: string; nativeFileAccess: boolean; materialPath?: string }, invocationAssignment?: string): Promise<void | { materialRead: true }> | void;
   /** Synchronously authorize receipt cancellation; the transport writes its terminal receipt without an await. */
   authorizeCapabilityStop(operationId: string): void;
   /** Synchronous owner state for atomic receipt arbitration; never grants execution authority. */
@@ -77,6 +86,9 @@ export interface SessionNativePort {
    */
   deliver(input: { sessionId: string; requestId: string; text: string; mode: NativeDeliveryMode },
     callbacks?: { authorize?: () => void; accepted?: () => void }): Promise<void>;
+  /** A staged native transport must settle this immutable department recovery before changing its address. */
+  recoverRouterDelivery?(input: { sessionId: string; requestId: string; text: string; mode: 'steer' },
+    withdraw: boolean, authorize: () => void): Promise<'accepted' | 'revoked' | 'cancelled' | 'absent'>;
   inspect(sessionId: string): Promise<readonly SessionEvent[]>;
   /** Preserve the original source image reader and actual model/attachment validation. */
   readSourceImage(sessionId: string, input: { trigger: Trigger; message: { id: string; text: string }; imageKey: string; stateDir: string }, signal: AbortSignal): Promise<unknown>;

@@ -21,13 +21,14 @@ function* saveSummary(callId, summary) {
 }
 
 // Fire the actual bridge timers at the model boundary. DSH and its persistence keep their own clock.
-function deadlines(t, shortenDrain) {
+function deadlines(t, shortenDrain, preparation = false) {
   const schedule = globalThis.setTimeout;
+  const expected = preparation ? 120_000 : 90_000;
   let expire, expired = false;
   t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
     if (shortenDrain && expired && ms === 10_000) return schedule(fn, 5, ...args);
     const handle = schedule(fn, ms, ...args);
-    if (ms === 90_000 && !expire) {
+    if (ms === expected && !expire) {
       expire = () => { clearTimeout(handle); expired = true; fn(...args); };
     }
     return handle;
@@ -97,7 +98,7 @@ test('only drained native preparation deadlines carry a confirmed business save 
     const input = { sessionKey, requestId, role: 'jarvis', text: 'Prepare this fixed request', systemPrompt: 'Call delegation_prepare with the original scope.' };
     const requestHash = createHash('sha256').update(JSON.stringify([input.role, input.text, input.systemPrompt])).digest('hex');
     const lookup = { sessionKey, requestId, requestHash };
-    const expire = deadlines(s, scenario.hang), entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const expire = deadlines(s, scenario.hang, true), entered = Promise.withResolvers(), release = Promise.withResolvers();
     acknowledge = !scenario.rejected;
     let steps = 0;
     host.setResponder(async function* (options) {
@@ -220,7 +221,7 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) te
       const schedule = globalThis.setTimeout;
       globalThis.setTimeout = (fn, ms, ...args) => {
         const handle = schedule(fn, ms, ...args);
-        if (ms === 90_000) timers.set(input.sessionKey, () => { clearTimeout(handle); fn(...args); });
+        if (ms === 120_000) timers.set(input.sessionKey, () => { clearTimeout(handle); fn(...args); });
         return handle;
       };
       try { return run(input, options); } finally { globalThis.setTimeout = schedule; }
@@ -357,3 +358,203 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) te
   writeFileSync(join(rootDir, 'result.json'), JSON.stringify({ pids, calls, evidence, dropped, lookups, candidates, workers,
     commandIds: Object.keys(row.commands), ticketId: child.tickets[0].id, triggerId: row.commands['original-command'].trigger.id }, null, 2));
 });
+
+test('installed DSH checkpoint replacements preserve the admitted turn, tool chain and deadline proof',
+  { skip: !available, timeout: 20000 }, async t => {
+    const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
+    const { DshBridge } = await import(pathToFileURL(join(host.modules, 'jarvis/process-runtime/dsh-bridge.mjs')));
+    const { TokenMeter } = await host.load('@deepseek-ai/dsh-token-meter');
+    const { BasicCompactionEngine } = await host.load('@deepseek-ai/dsh-compaction-basic');
+    new TokenMeter(host.ctx);
+    const engine = new BasicCompactionEngine(host.ctx, { auto: false });
+    const calls = [];
+    const bridge = new DshBridge(host.ctx, host.config, async call => {
+      calls.push(call);
+      return call.name === 'delegation_context_read' ? { text: 'Original scope' } : { prepared: call.sessionKey !== 'delegation:unconfirmed' };
+    });
+    host.beforeClose(() => bridge.close());
+    for (const mode of ['saved', 'empty', 'prepared', 'unconfirmed', 'tampered']) await t.test(mode, async s => {
+      const directSave = mode === 'prepared' || mode === 'unconfirmed';
+      const input = { role: 'jarvis', sessionKey: 'delegation:' + mode, requestId: 'prepare:' + mode,
+        text: 'Original material '.repeat(1000), systemPrompt: 'Prepare the original task.' };
+      const expire = deadlines(s, false, true);
+      let active, step = 0, summaries = 0;
+      // Use the installed meter, compactor, surface replacement, loop and persistence. Only model output is controlled.
+      host.setResponder(async function* (options) {
+        if (options.purpose === 'compaction') {
+          const text = 'Scope '.repeat(++summaries === 1 ? 500 : 1);
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+          return yield { type: 'finish', reason: { kind: 'stop' } };
+        }
+        active = bridge.active.get(input.sessionKey);
+        const { agent } = active;
+        if (++step === 1) {
+          for (const source of ['superjarvis-process', 'compact-checkpoint']) {
+            const selected = agent.session.snapshotEvents().findLast(event => event.data.source?.kind === source);
+            await engine.compactRegion(selected.seq, selected.seq, agent, options.signal);
+          }
+          if (directSave) return yield* saveSummary('save', 'Original scope');
+          const id = 'read-' + mode, name = 'delegation_context_read', args = JSON.stringify({ section: 'source' });
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: args };
+          yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: args } };
+          return yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        }
+        if (mode === 'saved' && step === 2) return yield* saveSummary('save', 'Original scope');
+        if (mode === 'tampered') {
+          const snapshot = agent.session.snapshotEvents.bind(agent.session);
+          s.mock.method(agent.session, 'snapshotEvents', (...args) => snapshot(...args).map(event =>
+            event.data.source?.kind === 'compact-checkpoint' ? { ...event, sourceEventSeqs: [0] } : event));
+        }
+        expire();
+        if (!options.signal.aborted) await new Promise(done => options.signal.addEventListener('abort', done, { once: true }));
+      });
+      const result = await bridge.run(input);
+      assert.equal(summaries, 2, result.error);
+      const { events } = await host.ctx.sessionController.inspect(active.agent.id);
+      const ownCalls = calls.filter(call => call.sessionKey === input.sessionKey);
+      assert.deepEqual(ownCalls.map(call => call.name), directSave ? ['delegation_prepare'] : mode === 'saved'
+        ? ['delegation_context_read', 'delegation_prepare'] : ['delegation_context_read']);
+      assert.equal(step, 2);
+      if (mode === 'saved') {
+        assert.equal(result.status, 'complete');
+        assert.deepEqual(ownCalls[1].preparationCall, { sessionId: active.agent.id, turn: active.admittedTurn, callId: 'save' });
+        verifyCheckpointProvenance(bridge, active, events);
+      } else {
+        assert.match(result.error, /deadline exceeded/);
+        assert.equal(result.preparationDeadline?.kind, ['empty', 'prepared'].includes(mode) ? mode : undefined);
+        if (mode === 'prepared') assert.equal(result.preparationDeadline.summary, 'Original scope');
+      }
+      assert.deepEqual(await bridge.run(input), result);
+      assert.equal(step, 2);
+    });
+  });
+
+function verifyCheckpointProvenance(bridge, active, events) {
+  const start = events.findLastIndex(event => event.type === 'turn/start');
+  const [first, second] = events.filter(event => event.data.source?.kind === 'compact-checkpoint');
+  assert.equal(bridge.ownedInputs(active, [first.data]), false, 'a raw inbox message cannot claim checkpoint status');
+  assert.equal(bridge.ownedTurnInputs(active, events, start), true);
+  assert.equal(bridge.ownedTurnInputs({ ...active, admittedTurn: active.admittedTurn + 1 }, events, start), false);
+  assert.equal(bridge.ownedTurnInputs({ ...active, binding: { ...active.binding, sessionId: 'other' } }, events, start), false);
+  const mutations = {
+    'missing owner': copy => { copy[first.sourceEventSeqs[2]].data.source.kind = 'runtime-context'; },
+    'extra user input': copy => { copy.push({ seq: copy.length, type: 'user/message', data: { id: 'extra', source: { kind: 'web' } } }); },
+    'wrong turn': copy => { copy[first.sourceEventSeqs[0]].data.turn++; copy[first.seq + 1].data.turn++; },
+    'wrong owner': copy => { copy[first.sourceEventSeqs[2]].data.source.requestId = 'other'; },
+    'unrelated command': copy => { copy[first.sourceEventSeqs[0]].data.sourceCommandId = 'manual'; },
+    'appended user input': copy => { copy[first.seq].surfaceOp = 'append'; },
+    'unlinked summary': copy => { copy[first.seq].sourceEventSeqs[1] = start; },
+    'forged content': copy => { copy[first.seq].data.content[1].text = 'different'; },
+    'forged summary and content': copy => { copy[first.seq].data.content[1].text = copy[first.seq - 1].data.summary[0].text = 'different'; },
+    'different material': copy => { copy[first.seq - 1].data.shadowedSeqs = [start]; },
+    'failed commit': copy => { copy[first.seq + 1].data.error = 'failed'; },
+    'stale replacement': copy => { copy[second.seq].surfaceOp = first.surfaceOp; },
+    'replayed message': copy => { copy[second.seq].data.id = first.data.id; },
+    'replayed transaction': copy => {
+      for (const seq of [second.sourceEventSeqs[0], second.seq - 1, second.seq + 1]) copy[seq].data.compactionId = first.data.source.compactionId;
+      copy[second.seq].data.source.compactionId = first.data.source.compactionId;
+    }
+  };
+  for (const [label, mutate] of Object.entries(mutations)) {
+    const copy = JSON.parse(JSON.stringify(events));
+    mutate(copy);
+    assert.equal(bridge.ownedTurnInputs(active, copy, start), false, label);
+  }
+}
+
+test('installed DSH concludes only a unique, acknowledged preparation after reading the original material',
+  { skip: !available, timeout: 20000 }, async t => {
+    const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
+    const { DshBridge } = await import(pathToFileURL(join(host.modules, 'jarvis/process-runtime/dsh-bridge.mjs')));
+    for (const mode of ['unique', 'same-step', 'unconfirmed', 'owner-stop', 'late-input', 'exception']) await t.test(mode, async () => {
+      const input = { role: 'jarvis', sessionKey: 'delegation:' + mode, requestId: 'prepare:' + mode,
+        text: 'Read and prepare the fixed source', systemPrompt: 'Keep the original scope.' };
+      const names = [];
+      const bridge = new DshBridge(host.ctx, host.config, async call => {
+        names.push(call.name);
+        if (call.name === 'delegation_context_read') return { resource: 'source', text: 'Original scope' };
+        if (mode === 'exception') throw new Error('No successful save');
+        if (mode === 'owner-stop') bridge.cancel({ sessionKey: input.sessionKey, requestId: input.requestId });
+        if (mode === 'late-input') bridge.active.get(input.sessionKey).agent.steer({ id: 'late', role: 'user',
+          content: [{ type: 'text', text: 'Late change' }], source: { kind: 'fixture' } });
+        return { prepared: mode !== 'unconfirmed' };
+      });
+      let steps = 0;
+      host.setResponder(async function* () {
+        const step = ++steps;
+        if (step > 2) {
+          yield { type: 'block-start', index: 0, blockType: 'text' };
+          yield { type: 'text-delta', index: 0, text: 'End' };
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: 'End' } };
+          return yield { type: 'finish', reason: { kind: 'stop' } };
+        }
+        const read = ['delegation_context_read', { section: 'source' }];
+        const calls = step === 1 ? [read] : [['delegation_prepare', { summary: 'Original scope' }], ...mode === 'same-step' ? [read] : []];
+        for (const [index, [name, args]] of calls.entries()) {
+          const id = mode + '-' + step + '-' + index, raw = JSON.stringify(args);
+          yield { type: 'block-start', index, blockType: 'tool-call' };
+          yield { type: 'tool-call-delta', index, id, name, argumentsDelta: raw };
+          yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: raw } };
+        }
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      });
+      try {
+        const outcome = await bridge.run(input);
+        const agent = bridge.sessions.get(input.sessionKey).agent;
+        const { events } = await host.ctx.sessionController.inspect(agent.id);
+        assert.deepEqual(names, ['delegation_context_read', 'delegation_prepare', ...mode === 'same-step' ? ['delegation_context_read'] : []]);
+        assert.equal(outcome.preparationDeadline, undefined);
+        if (['owner-stop', 'late-input'].includes(mode)) assert.notEqual(outcome.status, 'complete');
+        else {
+          assert.equal(outcome.status, 'complete');
+          assert.equal(steps, mode === 'unique' ? 2 : 3);
+          assert.equal(events.findLast(e => e.type === 'turn/end').data.reason.kind, 'completed');
+          assert.equal(events.filter(e => e.type === 'tool/result').length, names.length);
+        }
+        assert.equal(agent.status, 'idle');
+        assert.deepEqual(await bridge.run(input), outcome);
+      } finally { await bridge.close(); }
+    });
+  });
+
+test('native preparation continues only the verified completed Session and preserves independent turns across restart',
+  { skip: !available, timeout: 30_000 }, async t => {
+    const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
+    const { DshBridge } = await import(pathToFileURL(join(host.modules, 'jarvis/process-runtime/dsh-bridge.mjs')));
+    const calls = [], open = () => new DshBridge(host.ctx, host.config, async call => { calls.push(call); return { prepared: true }; });
+    let bridge = open(), step = 0;
+    host.beforeClose(() => bridge.close());
+    host.setResponder(async function* () {
+      if (++step % 2) return yield* saveSummary('save-' + step, 'Bounded scope ' + step);
+      const text = 'Prepared.';
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text };
+      yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    });
+    const sessionKey = 'delegation:origin', digest = createHash('sha256').update(JSON.stringify(sessionKey)).digest('hex');
+    const input = { role: 'jarvis', sessionKey, text: 'First assignment', requestId: 'prepare:origin', systemPrompt: 'Prepare only this assignment.' };
+    const next = { ...input, requestId: 'prepare-next:' + digest + ':second', text: 'New bounded assignment' };
+    await assert.rejects(bridge.run(next), /completed predecessor/);
+    assert.equal((await bridge.run(input)).status, 'complete');
+    const sessionId = bridge.sessions.get(sessionKey).sessionId;
+    await bridge.close();
+    bridge = open();
+    for (const changed of [{ sessionKey: 'jarvis' }, { sessionKey: 'delegation:foreign' }, { role: 'worker' },
+      { requestId: 'prepare-next:' + digest + ':origin' }, { requestId: 'prepare-next:' + digest + ':' },
+      { requestId: 'prepare-next:' + digest + ':' + 'x'.repeat(123) }])
+      await assert.rejects(bridge.run({ ...next, ...changed }), /continuation binding|Invalid requestId/);
+    const second = await bridge.run(next);
+    assert.equal(second.status, 'complete', second.error);
+    assert.deepEqual(await bridge.run(next), second);
+    assert.equal(bridge.sessions.get(sessionKey).sessionId, sessionId);
+    assert.deepEqual(calls.map(call => call.requestId), [input.requestId, next.requestId]);
+    assert.ok(calls.every(call => call.preparationCall.sessionId === sessionId));
+    assert.ok(calls[0].preparationCall.turn < calls[1].preparationCall.turn);
+    const { events } = await host.ctx.sessionController.inspect(sessionId);
+    assert.deepEqual(events.filter(event => event.type === 'user/message').map(event => event.data.source.requestId), [input.requestId, next.requestId]);
+    assert.equal(step, 4);
+  });

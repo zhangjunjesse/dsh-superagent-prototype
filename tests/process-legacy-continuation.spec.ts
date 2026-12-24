@@ -83,6 +83,7 @@ it('reopens a legacy completed task in its original workspace without inventing 
   expect(() => runtime.readArtifact({ ...read, artifact: { ...artifact, ticketId: 'different-task' } })).toThrow('matching original task execution binding')
   expect(() => runtime.readArtifact({ ...read, artifact: { ...artifact, instanceId: 'different-organization' } })).toThrow('producer identity')
   expect(() => runtime.authorizeArtifact({ ...read, ticketId: original.id, assignmentId: current.assignments.at(-1)!.id })).toThrow('no verified version')
+  expect(() => runtime.authorizeArtifact({ ...read, ticketId: original.id, assignmentId: 'not-current' })).toThrow('no authorized handoff')
   expect(JSON.parse(readFileSync(join(config.stateDir, 'task-files.json'), 'utf8'))).toEqual(index)
   release.resolve()
   await vi.waitFor(async () => expect((await runtime.state()).tickets[0]?.ended?.outcome).toBe('completed'), { timeout: 4000, interval: 20 })

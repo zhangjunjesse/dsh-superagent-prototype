@@ -8,9 +8,10 @@ import { Commands } from '../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { GithubDraftObservationSchema } from '../src/process-runtime/github-draft-contract.ts'
+import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { controlledNative, routeOriginal, acceptOriginalReview } from './fixtures/native-ports.ts'
 
-it.each(['normal', 'lost response and cancelled', 'file review'] as const)('returns management’s remote facts to the original group order (%s)', async scenario => {
+it.each(['normal', 'lost response and cancelled', 'file review', 'disabled owner'] as const)('returns management’s remote facts to the original group order (%s)', async scenario => {
   const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'delegated-github-draft-')))
   const order = '请在 acme/widgets 从 feature/filters 到 main 开一个草稿 PR。'
   const repository = { id: 291, full_name: 'acme/widgets', html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
@@ -58,6 +59,7 @@ it.each(['normal', 'lost response and cancelled', 'file review'] as const)('retu
   function open(id: Id) {
     const config = configs[id], child = config.delegationTargets?.[0]?.instanceId as Id | undefined
     const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
       async run(request) {
         const call = (name: string, args: unknown) => nodes.get(id)!.tool({ ...request, name, args })
         if (request.sessionKey.startsWith('delegation:')) await call('delegation_prepare', { summary: order })
@@ -141,12 +143,20 @@ it.each(['normal', 'lost response and cancelled', 'file review'] as const)('retu
     const management = new Store(join(configs.management.stateDir, 'orchestrator.sqlite'))
     try {
       const settings = management.settings()
-      management.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: false,
+      management.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: scenario !== 'disabled owner',
         config: { repository: repository.full_name, cli: process.execPath } } } })
     } finally { management.close() }
     for (const id of [...ids].reverse()) await open(id).ready
     const group = nodes.get('group')!
     await group.chat({ id: 'original', text: order })
+    if (scenario === 'disabled owner') {
+      await vi.waitFor(() => expect(nativeErrors.flat().map(String).join(' ')).toMatch(/没有连接/), { timeout: 12000 })
+      expect(external).not.toHaveBeenCalled()
+      expect(writers).toEqual([])
+      expect(pulls).toEqual([])
+      expect((await group.state()).tickets.some(ticket => ticket.ended?.outcome === 'completed')).toBe(false)
+      return
+    }
     if (scenario !== 'lost response and cancelled') await vi.waitFor(async () => {
       expect(nativeErrors.flat().map(String)).toEqual([])
       const state = await group.state()
@@ -185,5 +195,133 @@ it.each(['normal', 'lost response and cancelled', 'file review'] as const)('retu
   } finally {
     try { for (const id of ids) await nodes.get(id)?.close() }
     finally { external.mockRestore(); rmSync(directory, { recursive: true, force: true }) }
+  }
+}, 60000)
+
+it('V2 verifies a terminal predecessor through its real gateway and refreshes the original owner before accepting the successor', async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'prior-draft-order-')))
+  const scope = { repository: 'acme/widgets', head: 'feature/prior', base: 'main' }
+  const head = 'a'.repeat(40), base = 'b'.repeat(40), login = 'management-bot'
+  const repository = { id: 291, full_name: scope.repository, html_url: 'https://github.com/acme/widgets', permissions: { push: true } }
+  const user = { login, id: 71 }, url = repository.html_url + '/pull/31', calls: string[] = []
+  let marker: string | undefined
+  const external = vi.spyOn(Commands.prototype, 'run').mockImplementation(async function (this: Commands, program, args) {
+    expect(this.deployment.github?.login).toBe(login)
+    expect(program).toBe(process.execPath)
+    const path = args[1]!, prefix = 'repos/' + scope.repository, route = path.slice(prefix.length + 1)
+    calls.push(args.includes('POST') ? 'POST' : route)
+    if (path === 'user') return JSON.stringify(user)
+    if (path === prefix) return JSON.stringify(repository)
+    for (const [name, sha] of [[scope.head, head], [scope.base, base]]) {
+      if (route === 'branches/' + encodeURIComponent(name!)) return JSON.stringify({ name, commit: { sha } })
+    }
+    if (route === 'pulls' && args.includes('POST')) marker = args.find(item => item.startsWith('body='))!.slice(5)
+    const pr = { number: 31, body: marker, html_url: url, draft: true, state: 'open', user,
+      head: { ref: scope.head, sha: head, repo: repository }, base: { ref: scope.base, sha: base, repo: repository } }
+    if (route.startsWith('pulls?')) return JSON.stringify([marker ? [pr] : []])
+    if (route === 'pulls/31' || route === 'pulls' && args.includes('POST')) return JSON.stringify(pr)
+    throw new Error('Unexpected call')
+  })
+  const brokerModule = '../jarvis/process-runtime/github-draft.mjs', { DelegatedGithubDrafts } = await import(brokerModule)
+  const peers = new Map<string, { config: ProcessRuntimeConfig; phase: string; generation: number; peer: { call(name: string, input: unknown): unknown } }>()
+  const instances = new Map<string, ProcessRuntime>(), failures: unknown[][] = []
+  const broker = new DelegatedGithubDrafts((id: string) => peers.get(id), () => false, { protocol: 2 })
+  let order = '请在 acme/widgets 从 feature/prior 到 main 开一个草稿 PR。'
+  let successor = false, checks = 0
+  function open(id: string) {
+    const child = id === 'development' ? undefined : id === 'group' ? 'management' : 'development'
+    const tools = ['read', 'write'] as const
+    const config: ProcessRuntimeConfig = { instanceId: id, organizationName: id, brainName: id,
+      stateDir: join(root, id, 'state'), workspace: join(root, id, 'work'), workerTools: [...tools], maxWorkers: 1,
+      model: { provider: 'fixture', model: 'fixture' }, allowedParents: id === 'group' ? [] : [id === 'management' ? 'group' : 'management'],
+      delegationTargets: child ? [{ instanceId: child, organizationName: child, description: 'Development', tools: [...tools] }] : [] }
+    mkdirSync(config.workspace, { recursive: true })
+    const controlled = controlledNative(async turn => {
+      if (!turn.text.startsWith('{')) return
+      const card = JSON.parse(turn.text)
+      if (turn.policy.role === 'orchestrator') {
+        if (card.kind === 'candidate') await routeOriginal(turn, order, child)
+        if (card.kind === 'result_review' && card.producer_state === 'completed') await acceptOriginalReview(turn, '已复核。')
+      } else if (card.ticket_id) {
+        if (!successor) await turn.tool('orchestrator_deliver_github_draft', { ...scope, candidate_sha: head, base_sha: base })
+        else {
+          await expect(turn.tool('orchestrator_verify_prior_github_draft', scope)).resolves.toMatchObject({ prior: true, receipt: { url } })
+          await turn.tool('orchestrator_report', { state: 'ready', summary: '已核验前序版本。' })
+        }
+      }
+    })
+    failures.push(controlled.errors)
+    controlled.native.deployment.probe = async (argv, stateDir) => {
+      if (argv[1] === 'api') return JSON.stringify(argv[2] === 'user' ? user : { name: repository.full_name, push: true })
+      if (argv[0] === 'git' && argv.at(-1) === 'credential.https://github.com.helper')
+        return [`file:${workerGitConfig(stateDir)}`, credentialHelper(process.execPath), ''].join('\0')
+      return ''
+    }
+    const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials,
+      async run(input) {
+        const prepare = input.sessionKey.startsWith('delegation:')
+        await instances.get(id)!.tool({ ...input, name: prepare ? 'delegation_prepare' : 'jarvis_work_submit',
+          args: prepare ? { summary: order } : { operation: 'new', request: { quote: order, summary: order } } })
+        return { status: 'complete', text: 'Queued' }
+      },
+      async cancel() {},
+      async delegationCatalog() { return { targets: config.delegationTargets ?? [], readyInstanceIds: child ? [child] : [] } },
+      async delegate(request) {
+        const envelope = { sourceInstanceId: id, request }, target = instances.get(request.targetInstanceId)!
+        return ['query', 'stop'].includes(request.operation) ? target.lifecycleDelegation(envelope) : target.delegation(envelope)
+      },
+      draftDeliveryProtocol: 2, deliverGithubDraft: input => broker.deliver(peers.get(id), 1, input),
+      verifyPriorDraft: input => broker.prior(peers.get(id), 1, input), refreshPriorDraft: input => broker.refresh(peers.get(id), 1, input),
+      authorizeGithubDraft: input => broker.authorize(peers.get(id), 1, input),
+    }
+    const node = createProcessRuntime(config, host, { native: controlled.native })
+    instances.set(id, node)
+    peers.set(id, { config, generation: 1, phase: 'running', peer: { call(name, input) {
+      switch (name) {
+        case 'githubDraft.binding': return node.githubDraftBinding(input)
+        case 'githubDraft.remember': return node.rememberGithubDraft(input)
+        case 'githubDraft.permitV2': return node.registerGithubDraftPermit(input)
+        case 'githubDraft.revokeV2': return node.revokeGithubDraftPermit(input)
+        case 'githubDraft.performV2': return node.performGithubDraft(input, 2)
+        case 'githubDraft.priorBindingV2': return node.githubPriorBinding(input)
+        case 'githubDraft.priorReviewV2': return node.priorReviewBinding(input)
+        case 'githubDraft.priorRecordV2': return node.recordPriorDraft(input)
+        case 'githubDraft.verifyPriorV2': checks++; return node.verifyPriorDraft(input)
+        default: throw new Error('Unexpected private method ' + name)
+      }
+    } } })
+    return node
+  }
+  try {
+    const first = open('management')
+    await first.ready
+    await first.close()
+    const db = new Store(join(root, 'management', 'state', 'orchestrator.sqlite'))
+    const settings = db.settings()
+    db.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: { repository: scope.repository, cli: process.execPath } } } })
+    db.close()
+    for (const id of ['development', 'management', 'group']) await open(id).ready
+    const group = instances.get('group')!
+    await group.chat({ id: 'original', text: order })
+    const ready = async (count: number) => vi.waitFor(async () => {
+      expect(failures.flat().map(String)).toEqual([])
+      const state = await group.state()
+      expect(state.tickets.filter(t => t.ended?.outcome === 'completed'), JSON.stringify(state.events.items)).toHaveLength(count)
+    }, { timeout: 20000, interval: 60 })
+    await ready(1)
+    const selectedWorkRef = (await group.state()).events.items[0]!.workRef
+    order = '请在 acme/widgets 从 feature/prior 到 main 核实并复用前序工单的草稿 PR。'
+    successor = true
+    await group.chat({ id: 'successor', text: order, selectedWorkRef })
+    await ready(2)
+    expect(checks).toBe(2)
+    expect(calls.filter(call => call === 'POST')).toHaveLength(1)
+    const state = await group.state()
+    expect(state.events.items.some(e => e.workRef !== selectedWorkRef && e.text.includes(selectedWorkRef) && e.text.includes(url))).toBe(true)
+    expect(state.tickets.every(ticket => !ticket.follows?.length)).toBe(true)
+  } finally {
+    try { for (const id of ['group', 'management', 'development']) await instances.get(id)?.close() }
+    finally { external.mockRestore(); rmSync(root, { recursive: true, force: true }) }
   }
 }, 60000)

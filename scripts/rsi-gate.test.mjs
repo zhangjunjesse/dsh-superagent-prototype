@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -11,11 +11,12 @@ test('default check builds before serial npm package, worker, recovery and nativ
   assert.deepEqual(manifest.scripts.check.split(/\s*&&\s*/), [
     'pnpm typecheck', 'pnpm build', 'pnpm test', 'pnpm check:rsi',
   ])
-  const cwd = mkdtempSync(join(tmpdir(), 'rsi-gate-'))
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'rsi-gate-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
   mkdirSync(join(cwd, 'jarvis/operation-logs'), { recursive: true })
   mkdirSync(join(cwd, 'jarvis/process-runtime'))
+  mkdirSync(join(cwd, 'jarvis/model-test'))
   writeFileSync(join(cwd, 'jarvis/config.mjs'), '')
   writeFileSync(join(cwd, 'jarvis/operation-logs/operation-logs.test.mjs'),
     "import test from 'node:test'; test('log privacy', () => {})")
@@ -43,16 +44,22 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const run = () => spawnSync('npm run check:rsi', {
     cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', shell: true, windowsHide: true, timeout: 12000,
   })
-  const jarvisSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
-    'jarvis/process-runtime/research-draft-native-binding.test.mjs']
-  for (const path of jarvisSuites) writeFileSync(join(cwd, path), `
+  const additionalSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
+    'jarvis/process-runtime/research-draft-native-binding.test.mjs',
+    'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
+    'jarvis/model-test/runner.test.mjs', 'jarvis/model-test/vault-client.test.mjs',
+    'jarvis/process-runtime/model-verification.test.mjs', 'jarvis/process-runtime/model-isolation.test.mjs',
+    'jarvis/process-runtime/operation-stops.test.mjs', 'jarvis/process-runtime/operation-changes.test.mjs',
+    'jarvis/process-runtime/operation-recovery.test.mjs', 'jarvis/process-runtime/operation-permits.test.mjs',
+    'scripts/delegation-experiment.test.mjs']
+  for (const path of additionalSuites) writeFileSync(join(cwd, path), `
     import { writeFileSync } from 'node:fs'
     import test from 'node:test'
-    test('chat authorization', () => writeFileSync('${path}.ran', 'yes'))
+    test('execute ${path}', () => writeFileSync('${path}.ran', 'yes'))
   `)
   const passed = run()
   assert.equal(passed.status, 0, passed.stdout + passed.stderr)
-  for (const path of jarvisSuites) assert.equal(readFileSync(join(cwd, path + '.ran'), 'utf8'), 'yes')
+  for (const path of additionalSuites) assert.equal(readFileSync(join(cwd, path + '.ran'), 'utf8'), 'yes')
   assert.deepEqual(readFileSync(join(cwd, 'ran'), 'utf8').trim().split('\n').sort(), required.sort())
   const ledger = join(cwd, '.artifacts/rsi-observations')
   const reports = () => readdirSync(ledger).map(name => JSON.parse(readFileSync(join(ledger, name))))

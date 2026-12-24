@@ -127,7 +127,6 @@ div.dt-preview-head { color: var(--dsw-alias-label-secondary); }
 .dt-github-card { gap: 20px; padding: 22px; background: var(--dsw-alias-bg-layer-1, #fff); }
 .dt-github-card .dt-card-head { align-items: flex-start; }
 .dt-github-card .dt-card-title { font-size: 17px; line-height: 24px; font-weight: 600; }
-.dt-github-brand { display: grid; place-items: center; width: 40px; height: 40px; flex: none; border: 0.5px solid var(--dsw-alias-border-l3, #e7e9ed); border-radius: 12px; color: var(--dsw-alias-label-secondary, #4b5563); }
 .dt-github-connection, .dt-github-connect-form { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
 .dt-github-status { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 16px; border: 0.5px solid var(--dsw-alias-border-l3, #e7e9ed); border-radius: 12px; background: var(--dsw-alias-bg-layer-3, #f8f9fb); }
 .dt-github-status[data-state='error'] { border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 28%, var(--dsw-alias-border-l3, #e7e9ed)); }

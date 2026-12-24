@@ -33,7 +33,10 @@ test('two processes share the host, retain isolated state and restart independen
     assert.notEqual(first.instances[0].pid, first.instances[1].pid);
     assert.notEqual(first.instances[0].pid, process.pid);
     await Promise.all([manager.chat('alpha', { id: 'a', text: 'ALPHA' }), manager.chat('beta', { id: 'b', text: 'BETA' })]);
-    assert.equal((await manager.state('alpha')).secretInherited, false);
+    const state = await manager.state('alpha');
+    assert.equal(state.secretInherited, false);
+    assert.deepEqual(state.home, Object.fromEntries(['HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME']
+      .map(name => [name, process.env[name]]).filter(([, value]) => value !== undefined)));
     await manager.restart('alpha');
     const second = manager.status();
     assert.notEqual(second.instances[0].pid, first.instances[0].pid);
@@ -43,6 +46,20 @@ test('two processes share the host, retain isolated state and restart independen
     const recorded = JSON.parse(readFileSync(join(options.rootDir, 'processes.json'), 'utf8'));
     assert.deepEqual(recorded.instances, second.instances);
   } finally { delete process.env.SUPERJARVIS_TEST_SECRET; await manager.close(); }
+});
+
+test('absent external material adapter issues an explicit empty contract only when no prerequisite was declared', { timeout: 10000 }, async () => {
+  const manager = new ProcessManager({}, config(), { bridgeFactory: idleBridge, nativeFactory: () => null, entry });
+  try {
+    await manager.start('alpha');
+    const peer = manager.instance('alpha').peer;
+    const empty = await peer.call('taskMaterials', { targetInstanceIds: ['beta'] });
+    assert.deepEqual(empty, { requirements: [], facts: [] });
+    const requirement = { id: 'repo-head', kind: 'repository', resource: 'github/repository', operation: 'verify',
+      repository: 'demo/app', headSha: '2222222222222222222222222222222222222222', description: 'Exact source revision', required: true };
+    const unresolved = await peer.call('taskMaterials', { targetInstanceIds: ['beta'], declaredRequirements: [requirement] });
+    assert.deepEqual(unresolved, { requirements: [requirement], facts: [] });
+  } finally { await manager.close(); }
 });
 
 test('crash fails the pending request, closes its bridge, and leaves the other instance usable', { timeout: 10000 }, async () => {
@@ -112,13 +129,28 @@ test('failed DSH cleanup retains ownership and prevents starting another process
 test('failed executable spawn settles without waiting for an exit that cannot happen', { timeout: 8000 }, async () => {
   const options = config();
   const manager = new ProcessManager({}, options, { entry, nativeFactory: () => null, bridgeFactory: idleBridge });
-  // A removed working directory causes an actual spawn ENOENT before a PID exists.
-  const { rmdirSync } = await import('node:fs');
-  rmdirSync(options.instances[0].workspace);
+  // Missing workspaces are now caught before fork. Use a missing executable for a real spawn ENOENT.
+  const executable = process.execPath;
   try {
+    process.execPath = join(options.rootDir, 'missing-node');
     await assert.rejects(manager.start('alpha'), /connected|delivery|IPC|exited/);
     assert.equal(manager.status().instances[0].phase, 'failed');
     assert.equal(manager.status().instances[0].pid, null);
+  } finally { process.execPath = executable; await manager.close(); }
+});
+
+test('a removed workspace fails before spawn without recreating or replacing the assigned directory', { timeout: 8000 }, async () => {
+  const options = config();
+  const manager = new ProcessManager({}, options, { entry, nativeFactory: () => null, bridgeFactory: idleBridge });
+  const { rmdirSync, unlinkSync } = await import('node:fs');
+  const { workspace } = options.instances[0];
+  try {
+    unlinkSync(join(workspace, '.jarvis-workspace-root'));
+    rmdirSync(workspace);
+    await assert.rejects(manager.start('alpha'), { code: 'ENOENT' });
+    assert.equal(manager.status().instances[0].phase, 'failed');
+    assert.equal(manager.status().instances[0].pid, null);
+    assert.equal(existsSync(workspace), false);
   } finally { await manager.close(); }
 });
 
@@ -232,6 +264,9 @@ test('capability impact compares the full derived delegation catalog without res
     const selectedSkill = structuredClone(options.instances); selectedSkill[1].workerSkills = ['fixture-skill'];
     assert.deepEqual(manager.affectedInstances(selectedSkill), ['beta']);
     const sharedTool = structuredClone(options.instances); sharedTool[1].workerTools.push('write');
+    // A never-started child can initialize its catalog without restarting the parent.
+    assert.deepEqual(manager.affectedInstances(sharedTool), ['beta']);
+    await manager.start('beta');
     assert.deepEqual(manager.affectedInstances(sharedTool), ['alpha', 'beta']);
     const unrelatedTool = structuredClone(options.instances); unrelatedTool[1].workerTools.push('glob');
     assert.deepEqual(manager.affectedInstances(unrelatedTool), ['beta']);

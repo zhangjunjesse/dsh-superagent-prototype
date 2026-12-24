@@ -15,6 +15,10 @@ export class NativeWire {
       [`${local}.part`]: input => this.part(input),
       [`${local}.upload`]: input => this.upload(input),
       [`${local}.release`]: ({ id }) => { this.transfers.delete(id); },
+      [`${local}.abortRunning`]: ({ id }) => {
+        this.operations.get(id)?.abort(new Error('Native call deadline exceeded'));
+        this.transfers.delete(id);
+      },
       [`${local}.cancel`]: ({ id }) => { this.cancelled.add(id); this.operations.get(id)?.abort(new Error('Native caller cancelled')); },
     };
     for (const [name, fn] of Object.entries(this.methods)) {
@@ -22,10 +26,10 @@ export class NativeWire {
       peer.handlers[name] = fn;
     }
   }
-  encode(value) {
+  encode(value, id = randomUUID()) {
     const text = JSON.stringify(value ?? null);
     if (text.length <= PART) return { value: JSON.parse(text) };
-    const id = randomUUID(), transfer = { text, sha256: digest(text), parts: Math.ceil(text.length / PART) };
+    const transfer = { text, sha256: digest(text), parts: Math.ceil(text.length / PART) };
     this.transfers.set(id, transfer);
     return { transfer: { id, sha256: transfer.sha256, parts: transfer.parts } };
   }
@@ -58,23 +62,38 @@ export class NativeWire {
     if (this.operations.has(id)) throw new Error('Native operation is already running');
     const controller = new AbortController(); this.operations.set(id, controller);
     if (this.cancelled.delete(id)) controller.abort(new Error('Native caller cancelled'));
-    try { return this.encode(await this.handler(method, this.decodeLocal(payload), controller.signal)); }
+    try {
+      const result = await this.handler(method, this.decodeLocal(payload), controller.signal);
+      controller.signal.throwIfAborted();
+      return this.encode(result, id);
+    }
     finally { this.operations.delete(id); this.cancelled.delete(id); }
   }
-  async decodeRemote(envelope) {
+  async decodeRemote(envelope, remaining = () => delay, bounded = false) {
     if (!object(envelope)) throw new Error('Invalid native response');
     if (Object.hasOwn(envelope, 'value')) return envelope.value;
     const transfer = envelope.transfer;
     if (!transfer || !Number.isSafeInteger(transfer.parts) || transfer.parts < 1) throw new Error('Invalid native response transfer');
     const chunks = [];
     try {
-      for (let index = 0; index < transfer.parts; index++) chunks.push(await this.peer.call(`${this.remote}.part`, { id: transfer.id, index }, delay));
+      for (let index = 0; index < transfer.parts; index++) chunks.push(await this.peer.call(`${this.remote}.part`, { id: transfer.id, index }, remaining()));
       const text = chunks.join('');
       if (digest(text) !== transfer.sha256) throw new Error('Native response checksum changed');
       return JSON.parse(text);
-    } finally { await this.peer.call(`${this.remote}.release`, { id: transfer.id }, 5000).catch(() => {}); }
+    } finally {
+      const released = this.peer.call(`${this.remote}.release`, { id: transfer.id }, 5000).catch(() => {});
+      if (!bounded) await released;
+    }
   }
-  async call(method, value = {}, signal) {
+  async call(method, value = {}, signal, timeoutMs) {
+    // One deadline covers encoding, upload, execution and the full reply, including parts.
+    const deadline = timeoutMs === undefined ? undefined : performance.now() + timeoutMs;
+    const remaining = () => {
+      if (deadline === undefined) return delay;
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms < 1) throw new Error('IPC operation timed out; outcome must be checked before retry');
+      return ms;
+    };
     if (this.closed) throw new Error('Native transport is closed');
     signal?.throwIfAborted();
     const id = randomUUID(), encoded = this.encode(value);
@@ -84,18 +103,30 @@ export class NativeWire {
       try {
         for (let index = 0; index < transfer.parts; index++) {
           signal?.throwIfAborted();
-          await this.peer.call(`${this.remote}.upload`, { ...encoded.transfer, index, text: transfer.text.slice(index * PART, (index + 1) * PART) }, delay);
+          await this.peer.call(`${this.remote}.upload`, { ...encoded.transfer, index, text: transfer.text.slice(index * PART, (index + 1) * PART) }, remaining());
         }
         uploaded = true;
       } finally {
         this.transfers.delete(encoded.transfer.id);
-        if (!uploaded) await this.peer.call(`${this.remote}.release`, { id: encoded.transfer.id }, 5000).catch(() => {});
+        if (!uploaded) void this.peer.call(`${this.remote}.release`, { id: encoded.transfer.id }, 5000).catch(() => {});
       }
     }
     const abort = () => { void this.peer.call(`${this.remote}.cancel`, { id }, 5000).catch(() => {}); };
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
-    try { return await this.decodeRemote(await this.peer.call(`${this.remote}.invoke`, { id, method, payload: encoded }, delay)); }
+    try {
+      const response = await this.peer.call(`${this.remote}.invoke`, { id, method, payload: encoded }, remaining());
+      const result = await this.decodeRemote(response, remaining, deadline !== undefined);
+      remaining();
+      return result;
+    }
+    catch (error) {
+      if (deadline !== undefined && /timed out/.test(error.message)) {
+        void this.peer.call(`${this.remote}.abortRunning`, { id }, 5000).catch(() => {});
+        if (encoded.transfer) void this.peer.call(`${this.remote}.release`, { id: encoded.transfer.id }, 5000).catch(() => {});
+      }
+      throw error;
+    }
     finally { signal?.removeEventListener('abort', abort); }
   }
   close() {
