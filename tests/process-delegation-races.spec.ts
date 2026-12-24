@@ -1,6 +1,7 @@
 /** Independent regressions for late IPC responses and newer parent requirements. */
 import { mkdtempSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -55,10 +56,11 @@ function fixture(send: (request: DelegationRequest) => Promise<DelegationSnapsho
     prepareTicket: ticket => task ? { ...ticket, execution: { name: 'bounded-task', directory, assignment: task.assignment } } : ticket,
     now: () => new Date(Date.UTC(2026, 10, 15, 0, 0, clock++)).toISOString() })
   proxy = delegationWithHostMaterials(config, store, engine, send, () => held, id => id === 'child')
-  const message = (id: string, operation: 'new' | 'append' = 'new', target?: Ticket): Trigger => ({
+  const message = (id: string, operation: 'new' | 'append' | 'answer' = 'new', target?: Ticket): Trigger => ({
     id, source: 'jarvis', threads: [{ source: 'jarvis', id }], actor: { source: 'jarvis', id: 'user' },
     human: true, addressed: 'direct', at: '2026-11-15T00:00:00.000Z', text: `read requirement ${id}`, meta: {},
     dispatch: { commandId: `command:${id}`, payloadHash: key(id, operation), operation, expectedInitialRecipients: [],
+      ...(operation === 'answer' && { attentionId: target!.attention!.id }),
       ...(target ? { targetTicketId: target.id, controlPrecondition: { mandateDecisionId: target.decisionId } } : {}) },
   })
   const original = message('original')
@@ -67,8 +69,8 @@ function fixture(send: (request: DelegationRequest) => Promise<DelegationSnapsho
   const decision = engine.decide(original.id, { kind: 'accept', title: 'Inspect', scope: task?.scope ?? original.text, reason: 'explicit user request' })
   const ticketId = decision.ticketId!
   const current = () => store.tickets.get(ticketId)!
-  const append = (id: string, text?: string) => {
-    const trigger = message(id, 'append', current())
+  const append = (id: string, text?: string, operation: 'append' | 'answer' = 'append') => {
+    const trigger = message(id, operation, current())
     if (text !== undefined) trigger.text = text
     engine.receive(trigger); engine.attach(ticketId, trigger.id)
     return current().inputs.find(input => input.kind === 'trigger' && input.triggerId === trigger.id)!
@@ -79,6 +81,212 @@ function fixture(send: (request: DelegationRequest) => Promise<DelegationSnapsho
   }
   return { store, engine, proxy, current, append, accept, config, policy, localStarts, reviews, freeze: (value: boolean) => { held = value } }
 }
+
+describe('passive result review polling', () => {
+  it.each(['completed', 'failed'] as const)('waits locally for a verified %s review and resumes on changed authority and new input', async status => {
+    const operations: string[] = [], receipts: DelegationSnapshot['receipts'] = {}
+    const send = async (request: DelegationRequest) => {
+      operations.push(request.operation)
+      if (request.operation === 'append') receipts[request.commandId] = 'applied'
+      return childSnapshot(request, { status, receipts: { ...receipts }, ...(status === 'failed' && { executionStopped: true }) })
+    }
+    const h = fixture(send)
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const original = latestAssignment(h.current())!.resultReviews!.at(-1)!
+    const restarted = delegationWithHostMaterials(h.config, h.store, h.engine, send)
+    for (let i = 0; i < 12; i++) await (i % 2 ? restarted : h.proxy).tick()
+    expect(operations).toEqual(['query'])
+    expect(h.reviews).toEqual([original.id])
+    expect(h.proxy.list()[0]!.finished).not.toBe(true)
+    expect(h.proxy.list()[0]!.snapshot!.executionStopped).toBe(status === 'failed' ? true : undefined)
+    h.policy.version = 'v2'
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query'])
+    expect(h.reviews).toHaveLength(2)
+    const input = h.append('additional-check')
+    await h.proxy.tick()
+    expect(operations.slice(-2)).toEqual(['query', 'append'])
+    expect(h.current().undelivered).not.toContain(input.id)
+    expect(h.reviews).toHaveLength(3)
+    await h.proxy.tick()
+    expect(operations).toHaveLength(4)
+  })
+
+  it('continues polling a recoverable failure through the return to running', async () => {
+    let status: DelegationSnapshot['status'] = 'failed'
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      return childSnapshot(request, { status, receipts })
+    })
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    expect(h.reviews).toHaveLength(1)
+    expect(h.proxy.list()[0]!.snapshot!.executionStopped).toBeUndefined()
+    await h.proxy.tick()
+    status = 'running'
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query', 'query'])
+    expect(h.proxy.list()[0]!.snapshot!.status).toBe('running')
+  })
+
+  it.each(['blocked', 'attention'])('queries a completed child when the parent retains %s', async blocker => {
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      return childSnapshot(request, { status: 'completed', receipts })
+    })
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const ticket = h.current(), assignment = latestAssignment(ticket)!
+    expect(assignment.report!.state).toBe('waiting')
+    if (blocker === 'blocked') assignment.report!.state = 'blocked'
+    else ticket.attention = { id: 'prior', question: 'Which file?', answeredBy: { commandId: 'cmd', triggerId: 'answer', at: assignment.report!.at } }
+    h.store.tickets.save(ticket)
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query'])
+  })
+
+  it.each(['completed', 'failed'] as const)('keeps a note unconsumed after a %s result and fences acceptance', async status => {
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      // Core holds automatic inputs added after a failed report. Queue the fact while running.
+      return childSnapshot(request, { status: operations.length === 1 ? 'running' : status, receipts })
+    })
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const note = h.engine.note(h.current().id, 'Another ticket found a missing check').inputs.at(-1)!
+    expect(h.current().undelivered).toContain(note.id)
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query'])
+    expect(h.proxy.list()[0]!.snapshot!.status).toBe(status)
+    expect(h.current().undelivered).toContain(note.id)
+    expect(h.accept).toThrow(/Unconsumed task inputs/)
+    expect(h.current().ended).toBeUndefined()
+  })
+
+  it.each([false, true])('fails closed across a receiver downgrade after query (legacy pending command=%s)', async legacy => {
+    const oldOperation = z.enum(['submit', 'query', 'append', 'answer', 'stop', 'help'])
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = [], triggers: string[] = []
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      if (request.operation === 'query') return childSnapshot(request, { receipts, noteProtocol: 1 })
+      // A replacement owner parses its legacy operation enum before creating any Trigger.
+      const operation = oldOperation.parse(request.operation)
+      if (operation === 'append') triggers.push(request.commandId)
+      return childSnapshot(request, { receipts })
+    })
+    const row = h.proxy.list()[0]!
+    receipts[row.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const input = h.engine.note(h.current().id, 'Fact only').inputs.at(-1)!
+    const commandId = 'note:v1:' + key(row.request.delegationId, 'note', input.id)
+    if (legacy) {
+      const saved = h.proxy.list()[0]!
+      saved.commands[commandId] = { inputId: input.id, request: { ...saved.request, operation: 'append', text: 'Fact only', commandId } }
+      h.store.set(h.store.keys('process-delegation:out:')[0]!, saved)
+    }
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query', 'note'])
+    expect(triggers).toEqual([])
+    expect(h.current().undelivered).toContain(input.id)
+    const failed = h.proxy.list()[0]!
+    expect(failed.failures).toBe(1)
+    expect(failed.commands[commandId]!.request.operation).toBe('note')
+    expect(failed.commands[commandId]!.settled).not.toBe(true)
+    expect(failed.snapshot!.receipts[commandId]).toBeUndefined()
+  })
+
+  it('keeps the parent fact pending on an explicit note rejection', async () => {
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      if (request.operation === 'note') receipts[request.commandId] = 'denied'
+      return childSnapshot(request, { receipts: { ...receipts }, noteProtocol: 1 })
+    })
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const input = h.engine.note(h.current().id, 'Rejected fact').inputs.at(-1)!
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query', 'note'])
+    expect(h.current().undelivered).toContain(input.id)
+    expect(h.current().delivery).toBeDefined()
+  })
+
+  it('never downgrades a note to a legacy append and keeps it when completion races admission', async () => {
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    let supported = false
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      return { ...childSnapshot(request, { status: request.operation === 'note' ? 'completed' : 'running', receipts }),
+        ...(supported && { noteProtocol: 1 }) }
+    })
+    receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+    await h.proxy.tick()
+    const input = h.engine.note(h.current().id, 'A late fact').inputs.at(-1)!
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query'])
+    expect(h.current().undelivered).toContain(input.id)
+    supported = true
+    await h.proxy.tick()
+    expect(operations).toEqual(['query', 'query', 'query', 'note'])
+    expect(h.current().undelivered).toContain(input.id)
+    expect(h.accept).toThrow(/Unconsumed task inputs/)
+  })
+
+  it('preserves a note across transport failure and reconciles a lost acknowledgement by query', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    const receipts: DelegationSnapshot['receipts'] = {}, operations: string[] = []
+    try {
+      const h = fixture(async request => {
+        operations.push(request.operation)
+        if (request.operation === 'note') {
+          receipts[request.commandId] = 'applied'
+          throw new Error('lost note acknowledgement')
+        }
+        return { ...childSnapshot(request, { receipts: { ...receipts } }), noteProtocol: 1 }
+      })
+      receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+      await h.proxy.tick()
+      const input = h.engine.note(h.current().id, 'Delivery interrupted').inputs.at(-1)!
+      await h.proxy.tick()
+      expect(h.current().undelivered).toContain(input.id)
+      expect(latestAssignment(h.current())!.report!.state).toBe('blocked')
+      now.mockReturnValue(2001)
+      await h.proxy.tick()
+      expect(operations).toEqual(['query', 'query', 'note', 'query'])
+      expect(h.current().undelivered).not.toContain(input.id)
+    } finally { now.mockRestore() }
+  })
+
+  it('polls running work and retries an unconfirmed stop even after a completed offer went quiet', async () => {
+    const operations: string[] = [], now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    let completed = false, drained = false
+    const receipts: DelegationSnapshot['receipts'] = {}
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      return childSnapshot(request, { status: completed ? 'completed' : 'running', receipts,
+        ...(request.operation === 'stop' && drained ? { executionStopped: true } : {}) })
+    })
+    try {
+      receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
+      await h.proxy.tick(); await h.proxy.tick()
+      completed = true
+      await h.proxy.tick(); await h.proxy.tick()
+      expect(operations).toEqual(['query', 'query', 'query'])
+      expect(h.proxy.requestCancellation(h.current().id)).toBe(true)
+      await h.proxy.tick()
+      expect(operations.slice(-2)).toEqual(['query', 'stop'])
+      expect(h.proxy.list()[0]).toMatchObject({ stopped: true, finished: false, failures: 1 })
+      drained = true; now.mockReturnValue(2001)
+      await h.proxy.tick(); await h.proxy.tick()
+      expect(operations.slice(3)).toEqual(['query', 'stop', 'query', 'stop'])
+      expect(h.proxy.list()[0]).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
+    } finally { now.mockRestore() }
+  })
+})
 
 describe('failed child admission', () => {
   const summary = 'DSH request deadline exceeded; tools are closed and this Session is quarantined'
@@ -261,6 +469,301 @@ it('stages a non-admission review after an append without fabricating a child re
 })
 
 describe('idle delegation polling', () => {
+  function waiting() {
+    const operations: string[] = [], receipts: DelegationSnapshot['receipts'] = {}
+    const h = fixture(async request => {
+      operations.push(request.operation)
+      if (request.operation !== 'query') receipts[request.commandId] = 'applied'
+      if (request.operation === 'stop') return childSnapshot(request, { status: 'stopped', executionStopped: true, receipts: { ...receipts } })
+      if (request.operation === 'answer' || request.operation === 'append') return childSnapshot(request, { receipts: { ...receipts } })
+      return childSnapshot(request, { status: 'blocked', noteProtocol: 1, question: { id: 'child-question', text: 'Which file?' },
+        receipts: { ...receipts } })
+    })
+    const name = h.store.keys('process-delegation:out:')[0]!, binding = h.proxy.list()[0]!
+    receipts[binding.request.commandId] = 'applied'
+    h.store.set(name, { ...binding, submitAttempted: true })
+    return { ...h, operations, name }
+  }
+
+  it('quietly waits for the mapped question in memory and polls at the deadline without touching the WAL', async () => {
+    const h = waiting(), now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      await h.proxy.tick()
+      const before = h.proxy.list()[0]!
+      expect(before.question).toEqual({ parentId: h.current().attention!.id, childId: 'child-question' })
+      const write = vi.spyOn(h.store, 'set'), read = vi.spyOn(h.store, 'get')
+      for (const time of [1000, 2000, 3999]) { now.mockReturnValue(time); await h.proxy.tick() }
+      expect(h.operations).toEqual(['query'])
+      expect(read).not.toHaveBeenCalledWith(h.name)
+      now.mockReturnValue(4000)
+      await h.proxy.tick()
+      expect(h.operations).toEqual(['query', 'query'])
+      expect(write).not.toHaveBeenCalled()
+      expect(h.proxy.list()[0]).toEqual(before)
+    } finally { now.mockRestore() }
+  })
+
+  it.each(['answer', 'append', 'held note', 'queued note', 'stop', 'retry'] as const)(
+    'wakes the exact waiting binding for %s without waiting for time to advance', async event => {
+      const h = waiting()
+      await h.proxy.tick()
+      await h.proxy.tick()
+      expect(h.operations).toEqual(['query'])
+      const ticket = h.current(), assignment = latestAssignment(ticket)!
+      if (event === 'retry') {
+        h.proxy.requestRetry(ticket, assignment, 'retry-now')
+        await h.proxy.tick()
+        expect(h.operations).toEqual(['query'])
+        expect(await h.proxy.prepareRetry(ticket.id, assignment.id, 'retry-now')).toBe(true)
+      } else {
+        if (event === 'answer' || event === 'append') h.append(event, 'Read marker.txt', event)
+        else if (event === 'stop') h.engine.stopTicket(ticket.id, 'Cancelled')
+        else {
+          const updated = h.engine.note(ticket.id, 'A new fact')
+          // Core holds a new automatic note during a blocker. Also exercise an already queued fact.
+          if (event === 'queued note') {
+            updated.undelivered.push(updated.inputs.at(-1)!.id)
+            h.store.tickets.save(updated)
+          }
+        }
+        await h.proxy.tick()
+      }
+      const operation = event === 'retry' ? 'stop' : event === 'queued note' ? 'note' : event
+      expect(h.operations).toEqual(['query', 'query', ...event === 'held note' ? [] : [operation]])
+      if (operation === 'stop') expect(h.proxy.list()[0]).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
+      else expect(h.current().undelivered).toEqual([])
+    })
+
+  it('invalidates quiet waits on another connection, a rollback and same-timestamp ticket changes', async () => {
+    const h = waiting(), external = new DatabaseSync(h.store.db.location()!)
+    try {
+      await h.proxy.tick()
+      const row = h.proxy.list()[0]!, ticket = h.current()
+      expect(() => h.store.atomic(() => {
+        h.store.delete(h.name)
+        throw new Error('rollback')
+      })).toThrow('rollback')
+      await h.proxy.tick()
+      external.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify({ ...row, reportHash: 'refresh' }), h.name)
+      await h.proxy.tick()
+      expect(h.proxy.list()[0]!.reportHash).toBe(row.reportHash)
+      await h.proxy.tick()
+      expect(h.operations).toHaveLength(3)
+      h.store.tickets.save({ ...ticket, attention: undefined })
+      await h.proxy.tick()
+      await h.proxy.tick()
+      expect(h.operations).toHaveLength(5)
+    } finally { external.close() }
+  })
+
+  it('writes nothing for ten identical running queries, but saves a changed artifact even with the same report hash', async () => {
+    let title = 'Original'
+    const url = '/jarvis/api/system/child/artifacts/child-ticket/file.txt'
+    const send = vi.fn(async (request: DelegationRequest) => childSnapshot(request, {
+      artifacts: [{ instanceId: 'child', ticketId: 'child-ticket', url, downloadUrl: url + '?download=1', title }],
+    }))
+    const { proxy, store } = fixture(send)
+    await proxy.tick()
+    const write = vi.spyOn(store, 'set'), changes = () => store.db.prepare('SELECT total_changes() AS n').get()!.n
+    const initial = changes()
+    for (let i = 0; i < 10; i++) await proxy.tick()
+    expect(send).toHaveBeenCalledTimes(11)
+    expect(write).not.toHaveBeenCalled()
+    expect(changes()).toBe(initial)
+    title = 'Updated'
+    await proxy.tick()
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(proxy.list()[0]!.snapshot?.artifacts?.[0]?.title).toBe(title)
+  })
+
+  it('only decodes locally changed history while a live binding changes on every tick', async () => {
+    let sequence = 0
+    const { proxy, store } = fixture(async request => childSnapshot(request, { summary: 'progress ' + ++sequence }))
+    const [live] = store.keys('process-delegation:out:'), initial = proxy.list()[0]!
+    const history = Array.from({ length: 40 }, (_, index) => 'process-delegation:out:history-' + index)
+    const done = { ...initial, finished: true, request: { ...initial.request, parentTicketId: 'history', text: 'a'.repeat(32000) } }
+    for (const name of history) store.set(name, done)
+    await proxy.tick()
+    const read = vi.spyOn(store, 'get'), historyReads = () => read.mock.calls.map(([name]) => name).filter(name => history.includes(name))
+    for (let i = 0; i < 10; i++) {
+      store.set('unrelated', i)
+      await proxy.tick()
+    }
+    expect(historyReads()).toEqual([])
+    expect(store.get<typeof initial>(live!)?.snapshot?.summary).toBe('progress 11')
+    store.set(history[0]!, { ...done, accepted: true })
+    store.delete(history[1]!)
+    await proxy.tick()
+    expect(historyReads()).toEqual([history[0]])
+    store.set(history[1]!, done)
+    await proxy.tick()
+    expect(historyReads()).toEqual(history.slice(0, 2))
+    store.db.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify({ ...done, accepted: true }), history[2]!)
+    await proxy.tick()
+    expect(historyReads()).toEqual(history.slice(0, 3))
+  })
+
+  it('caches finished handoffs, replacements and old controls with exactly their skip dependencies', async () => {
+    const send = vi.fn(async (request: DelegationRequest) => childSnapshot(request))
+    const { proxy, store, current } = fixture(send)
+    const parent = current(), base = proxy.list()[0]!, name = store.keys('process-delegation:out:')[0]!
+    latestAssignment(parent)!.state = 'ended'
+    store.tickets.save(parent)
+    const done = { ...base, finished: true }
+    const handoff = { reviewId: 'review', evidenceRef: 'evidence', stopping: false }
+    const replacement = { ...done, replacement: { operationId: 'replace' }, error: 'old failure', retryAt: 1 }
+    const command = { request: { ...base.request, operation: 'append' as const, commandId: 'late' } }
+    store.set(name, { ...done, handoff })
+    store.set(name + '-stopped', { ...done, handoff, stopped: true })
+    store.set(name + '-replacement', replacement)
+    store.set(name + '-unsettled', { ...done, commands: { late: command } })
+    const read = vi.spyOn(store, 'get'), ticketRead = vi.spyOn(store.tickets, 'get')
+    await proxy.tick()
+    expect(read).toHaveBeenCalledTimes(4)
+    expect(ticketRead).toHaveBeenCalledTimes(1)
+    read.mockClear(); ticketRead.mockClear()
+    for (let i = 0; i < 10; i++) await proxy.tick()
+    expect(read).not.toHaveBeenCalled()
+    expect(ticketRead).not.toHaveBeenCalled()
+
+    store.tickets.save({ ...parent, title: 'Same timestamp, changed parent' })
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name]])
+    expect(ticketRead.mock.calls).toEqual([[parent.id]])
+    store.set(name + '-replacement', { ...replacement, retryAt: 2 })
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name], [name + '-replacement']])
+    expect(ticketRead).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it.each(['local', 'external'] as const)('recovers a finished handoff when the missing parent is restored (%s writer)', async writer => {
+    const h = fixture(async request => childSnapshot(request, { status: 'completed', executionStopped: request.operation === 'stop' }))
+    const { store, proxy } = h
+    await proxy.tick()
+    const parent = h.current(), assignment = latestAssignment(parent)!
+    await proxy.prepareReview(parent.id, assignment.id, assignment.resultReviews!.at(-1)!.id)
+    const name = store.keys('process-delegation:out:')[0]!
+    expect(proxy.list()[0]).toMatchObject({ finished: true, handoff: { stopped: { executionStopped: true } } })
+    store.db.prepare('DELETE FROM ticket WHERE id=?').run(parent.id)
+    const read = vi.spyOn(store, 'get')
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name]])
+
+    let scan!: Promise<void>
+    expect(() => store.atomic(() => {
+      store.tickets.save({ ...parent, cancellation: { by: 'human', at: parent.updatedAt } })
+      scan = proxy.tick()
+      throw new Error('rollback')
+    })).toThrow('rollback')
+    await scan
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name], [name], [name]])
+    read.mockClear()
+    store.tickets.save({ ...parent, cancellation: { by: 'human', at: parent.updatedAt } })
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name]])
+    store.db.prepare('DELETE FROM ticket WHERE id=?').run(parent.id)
+    await proxy.tick()
+    await proxy.tick()
+    expect(read.mock.calls).toEqual([[name], [name]])
+    expect(h.reviews).toHaveLength(1)
+
+    if (writer === 'local') store.tickets.save(parent)
+    else {
+      const other = new DatabaseSync(store.db.location()!)
+      try { other.prepare('INSERT INTO ticket(id,value) VALUES (?,?)').run(parent.id, JSON.stringify(parent)) }
+      finally { other.close() }
+    }
+    await proxy.tick()
+    expect(h.reviews).toHaveLength(2)
+    expect(proxy.list()[0]!.handoff?.recoveryGeneration).toBe(1)
+    await proxy.tick()
+    expect(h.reviews).toHaveLength(2)
+  })
+
+  it('checks stopped supply proof and settles unread help before caching the post-write version', async () => {
+    const { proxy, store } = fixture(async request => childSnapshot(request))
+    const base = proxy.list()[0]!, name = store.keys('process-delegation:out:')[0]!
+    const help = { id: 'missing', revision: 1, text: 'Found', assignmentId: 'child-assignment' }
+    const command = { request: { ...base.request, operation: 'help' as const, commandId: 'reply', help, text: help.text } }
+    const row = { ...base, finished: true, stopped: true, supply: { subscribers: [] }, commands: { reply: command } }
+    const snapshot = childSnapshot(base.request, { executionStopped: true, receipts: { reply: 'applied' }, awaitingWorker: ['reply'] })
+    store.set(name, { ...row, snapshot })
+    await expect(proxy.tick()).rejects.toThrow(/execution cleanup/)
+    await expect(proxy.tick()).rejects.toThrow(/execution cleanup/)
+    store.set(name, { ...row, snapshot: { ...snapshot, status: 'stopped' } })
+    await proxy.tick()
+    expect(store.get(name)).toMatchObject({ commands: { reply: { settled: true, rejected: true } } })
+    const read = vi.spyOn(store, 'get')
+    await proxy.tick()
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  it('drains a previously finished binding reactivated by another writer during the scan', async () => {
+    const stopped: string[] = []
+    const { proxy, store } = fixture(async request => {
+      if (request.operation === 'stop') {
+        stopped.push(request.delegationId)
+        return childSnapshot(request, { status: 'stopped', executionStopped: true })
+      }
+      return childSnapshot(request)
+    })
+    const live = store.keys('process-delegation:out:')[0]!, original = proxy.list()[0]!
+    const name = 'process-delegation:out:!prior'
+    const prior = { ...original, request: { ...original.request, delegationId: 'prior', parentTicketId: 'other' }, submitAttempted: true }
+    store.set(name, { ...prior, finished: true })
+    await proxy.tick()
+    const writer = new DatabaseSync(store.db.location()!), get = store.get.bind(store)
+    let changed = false
+    const read = vi.spyOn(store, 'get').mockImplementation(key => {
+      if (!changed && key === live) {
+        writer.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify({ ...prior, stopped: true }), name)
+        changed = true
+      }
+      return get(key)
+    })
+    try {
+      await proxy.tick()
+      expect(stopped).toEqual(['prior'])
+      expect(store.get(name)).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
+    } finally { read.mockRestore(); writer.close() }
+  })
+
+  it('does not remember a finished binding observed inside a rolled-back savepoint or lose a committed reactivation', async () => {
+    const send = vi.fn(async (request: DelegationRequest) => childSnapshot(request))
+    const { proxy, store } = fixture(send)
+    const name = store.keys('process-delegation:out:')[0]!, row = proxy.list()[0]!
+    store.set(name, { ...row, finished: true })
+    await proxy.tick()
+    let scan!: Promise<void>
+    store.atomic(() => {
+      store.set(name, row)
+      expect(() => store.atomic(() => {
+        store.set(name, { ...row, finished: true })
+        scan = proxy.tick()
+        throw new Error('nested rollback')
+      })).toThrow('nested rollback')
+    })
+    await scan
+    expect(send).not.toHaveBeenCalled()
+    await proxy.tick()
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(() => store.atomic(() => {
+      store.delete(name)
+      scan = proxy.tick()
+      throw new Error('outer rollback')
+    })).toThrow('outer rollback')
+    await scan
+    await proxy.tick()
+    expect(send).toHaveBeenCalledTimes(2)
+  })
+
   it('skips unchanged inbound history, never caching a rollback or a pending admission', async () => {
     const h = fixture(async request => childSnapshot(request)), request = h.proxy.list()[0]!.request
     let admitted = false
@@ -786,7 +1289,7 @@ describe('delegation completion fences', () => {
     } finally { now.mockRestore() }
   })
 
-  it.each([false, true])('keeps pre-answer reports stale and distinguishes final failure before delivery (%s)', async beforeDelivery => {
+  async function answerPair() {
     const childDir = mkdtempSync(join(tmpdir(), 'process-delegation-answer-race-')), childStore = new Store(join(childDir, 'core.sqlite'))
     opened.push({ directory: childDir, store: childStore })
     let childClock = 0, childIngress!: InboundDelegations
@@ -809,16 +1312,242 @@ describe('delegation completion fences', () => {
       cancel: async () => {},
     })
 
-    try {
-      const parent = fixture(async request => childIngress.receive({ sourceInstanceId: 'parent', request }),
-        { text: 'ai助手的输入框录音图标位置跳动', scope: '修复录音图标位置跳动', assignment: '排查并修复' })
+    const receive = (request: DelegationRequest) => childIngress.receive({ sourceInstanceId: 'parent', request })
+    const send = vi.fn(receive)
+    const parent = fixture(send, { text: 'ai助手的输入框录音图标位置跳动', scope: '修复录音图标位置跳动', assignment: '排查并修复' })
+    expect(parent.store.db.location()).not.toBe(childStore.db.location())
+    await parent.proxy.tick()
+    childIngress.tick()
+    await childIngress.idle(parent.proxy.list()[0]!.request.delegationId)
+    childEngine.evaluateDue()
+    expect(childTriggers.length).toBe(1)
+    const accepted = childEngine.decide(childTriggers[0]!, { kind: 'accept', title: 'Child task', scope: '修复录音图标位置跳动', reason: 'delegated' })
+    const childTicketId = accepted.ticketId!
+    const child = () => childStore.tickets.get(childTicketId)!
+    const deliver = () => childEngine.inputsDelivered(childTicketId, latestAssignment(child())!.id, child().undelivered)
+    const ask = async () => {
+      childEngine.assignmentStarted(childTicketId, latestAssignment(child())!.id)
+      deliver()
+      childEngine.report(childTicketId, { state: 'blocked', summary: 'Need input', question: 'Which file?' })
       await parent.proxy.tick()
-      childIngress.tick()
-      await childIngress.idle(parent.proxy.list()[0]!.request.delegationId)
-      childEngine.evaluateDue()
-      expect(childTriggers.length).toBe(1)
-      const accepted = childEngine.decide(childTriggers[0]!, { kind: 'accept', title: 'Child task', scope: '修复录音图标位置跳动', reason: 'delegated' })
-      const childTicketId = accepted.ticketId!
+      expect(parent.current().attention?.question).toBe('Which file?')
+      send.mockClear()
+      await parent.proxy.tick()
+      expect(send).not.toHaveBeenCalled()
+    }
+    return { parent, childEngine, childStore, childIngress, childTriggers, childTicketId, child, send, receive, ask, deliver }
+  }
+
+  it('wakes a mapped question on capability changes, including direct grant writes and changes during IPC', async () => {
+    const { parent, ask, send, receive, childIngress } = await answerPair()
+    try {
+      await ask()
+      const { store, proxy, config } = parent
+      const name = store.keys('process-delegation:target-grant:')[0]!
+      const grant = store.get<{ tools: string[] }>(name)!
+      store.atomic(() => proxy.narrowCapabilities([], config.delegationTargets))
+      expect(store.get(name)).toMatchObject({ tools: [] })
+      await proxy.tick()
+      await proxy.tick()
+      expect(send).toHaveBeenCalledTimes(1)
+      store.set(name, { ...grant, tools: [] })
+      send.mockImplementationOnce(async request => {
+        const result = await receive(request)
+        store.delete(name)
+        return result
+      })
+      await proxy.tick()
+      await proxy.tick()
+      expect(send).toHaveBeenCalledTimes(3)
+      // A legacy binding might no longer have a grant row to update.
+      proxy.narrowCapabilities([], config.delegationTargets)
+      await proxy.tick()
+      await proxy.tick()
+      expect(send.mock.calls.map(([r]) => r.operation)).toEqual(['query', 'query', 'query', 'query'])
+    } finally { await childIngress.close() }
+  })
+
+  it('observes an independent same-text question change at three seconds and rotates the parent identity', async () => {
+    const { parent, ask, send, childEngine, childTicketId, childIngress, child } = await answerPair()
+    const now = vi.spyOn(Date, 'now').mockReturnValue(5000)
+    try {
+      await ask()
+      const old = parent.current().attention!
+      childEngine.report(childTicketId, { state: 'blocked', summary: 'Need input', question: old.question, questionBinding: 'second' })
+      now.mockReturnValue(7999)
+      await parent.proxy.tick()
+      expect(send).not.toHaveBeenCalled()
+      now.mockReturnValue(8000)
+      await parent.proxy.tick()
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(parent.current().attention!.id).not.toBe(old.id)
+      expect(parent.proxy.list()[0]!.question).toEqual({ parentId: parent.current().attention!.id, childId: child().attention!.id })
+      await parent.proxy.tick()
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally { now.mockRestore(); await childIngress.close() }
+  })
+
+  it.each(['stopped', 'completed', 'failed', 'cleared', 'replaced', 'retried'] as const)(
+    'reconciles an obsolete answer before sending when the independent child is %s', async change => {
+      const { parent, ask, send, childEngine, childTicketId, childIngress, child, childTriggers, deliver } = await answerPair()
+      try {
+        await ask()
+        const old = parent.current().attention!, oldChild = child().attention!
+        if (change === 'stopped') childEngine.stopTicket(childTicketId, 'Stopped independently')
+        if (change === 'completed') childEngine.report(childTicketId, { state: 'ready', summary: 'Finished independently' })
+        if (change === 'failed') childEngine.report(childTicketId, { state: 'failed', summary: 'Failed independently' })
+        if (change === 'cleared') childEngine.report(childTicketId, { state: 'progress', summary: 'Resuming', question: null })
+        if (change === 'replaced') childEngine.report(childTicketId, { state: 'blocked', summary: 'Need location', question: 'Which folder?' })
+        if (change === 'retried') {
+          const retry = childEngine.retryTicket(childTicketId)
+          childEngine.assignmentStarted(childTicketId, latestAssignment(retry)!.id)
+          expect(child().attention!.id).toBe(oldChild.id)
+        }
+        const stale = parent.append('old-answer', 'marker.txt', 'answer')
+        await parent.proxy.tick()
+        expect(send.mock.calls.map(([r]) => r.operation)).toEqual(['query'])
+        const row = parent.proxy.list()[0]!, ticket = parent.current()
+        expect(row.snapshot?.status).toBe(change === 'cleared' ? 'running' : ['retried', 'replaced'].includes(change) ? 'blocked' : change)
+        expect(row.error).toBeUndefined()
+        expect(ticket.delivery).toBeUndefined()
+        expect(ticket.undelivered).toEqual([])
+        const original = ticket.inputs.find(input => input.id === stale.id)!
+        expect(original.kind === 'trigger' && original.readAt).toBeNull()
+        expect(original.kind === 'trigger' && original.deliveredTo).toBeUndefined()
+        expect(parent.engine.commandReceipt('old-answer')?.consumption).toMatchObject({ outcome: 'applied', attentionId: old.id })
+        expect(Object.values(row.commands).find(c => c.inputId === stale.id)).toMatchObject({ settled: true, superseded: true })
+        if (change !== 'replaced' && change !== 'retried') {
+          expect(row.question).toBeUndefined()
+          expect(ticket.attention).toBeUndefined()
+          if (change === 'completed') expect(() => parent.accept()).toThrow(/Unconsumed/)
+          await parent.proxy.tick()
+          expect(parent.current().delivery).toBeUndefined()
+          expect(send.mock.calls.some(([r]) => r.operation === 'answer')).toBe(false)
+          return
+        }
+        expect(ticket.attention!.id).not.toBe(old.id)
+        expect(ticket.attention!.answeredBy).toBeUndefined()
+        expect(row.question).toEqual({ parentId: ticket.attention!.id, childId: child().attention!.id })
+        const answer = parent.append('current-answer', 'src', 'answer')
+        await parent.proxy.tick()
+        childEngine.evaluateDue()
+        childEngine.attach(childTicketId, childTriggers[1]!)
+        await parent.proxy.tick()
+        expect(parent.current().undelivered).toEqual([answer.id])
+        deliver()
+        childEngine.report(childTicketId, { state: 'ready', summary: 'Used the new choice' })
+        await parent.proxy.tick()
+        const answers = send.mock.calls.map(([r]) => r).filter(r => r.operation === 'answer')
+        expect(answers).toMatchObject([{ text: 'src', questionId: row.question!.childId }])
+        expect(parent.current().undelivered).toEqual([])
+        expect(parent.current().delivery).toBeUndefined()
+        expect(parent.accept().ended?.outcome).toBe('completed')
+      } finally { await childIngress.close() }
+    })
+
+  it.each(['targetEnded', 'attentionChangedOrAnswered'] as const)(
+    'reconciles a real %s conflict after the query without replaying the answer or losing other inputs', async reason => {
+      const { parent, ask, send, receive, childEngine, childTicketId, childIngress, childStore } = await answerPair()
+      try {
+        await ask()
+        const answer = parent.append('racing-answer', 'marker.txt', 'answer')
+        send.mockImplementation(async request => {
+          if (request.operation !== 'answer') return receive(request)
+          if (reason === 'targetEnded') childEngine.stopTicket(childTicketId, 'Concurrent stop')
+          else childEngine.report(childTicketId, { state: 'blocked', summary: 'Changed', question: 'Which folder?' })
+          const pending = await receive(request)
+          const trigger = childStore.triggers.byCommand('delegation', request.commandId)!
+          expect(() => childEngine.attach(childTicketId, trigger.id)).toThrow()
+          expect(childEngine.commandReceipt(trigger.id)?.consumption).toMatchObject({ outcome: 'conflict', reason })
+          return reason === 'targetEnded' ? pending : receive(send.mock.calls[0]![0])
+        })
+        await parent.proxy.tick()
+        const sent = send.mock.calls.map(([r]) => r).find(r => r.operation === 'answer')!
+        expect(parent.proxy.list()[0]!.error).toBeUndefined()
+        if (reason === 'targetEnded') expect(parent.current().undelivered).toContain(answer.id)
+        const extra = parent.append('other-input', 'An independent requirement')
+        parent.freeze(true)
+        await parent.proxy.tick()
+        await parent.proxy.tick()
+        const binding = parent.proxy.list()[0]!
+        expect(binding.snapshot!.receipts[sent.commandId]).toBe('conflict')
+        expect(binding.commands[sent.commandId]).toMatchObject({ settled: true, superseded: true })
+        expect(send.mock.calls.filter(([r]) => r.operation === 'answer')).toHaveLength(1)
+        expect(parent.current().delivery).toBeUndefined()
+        expect(parent.current().undelivered).toEqual([extra.id])
+        expect(binding.error).toBeUndefined()
+        expect(parent.current().attention?.question).toBe(reason === 'targetEnded' ? undefined : 'Which folder?')
+      } finally { await childIngress.close() }
+    })
+
+  it('checks the response to an earlier append before dispatching an answer from the same batch', async () => {
+    const { parent, ask, receive, send, childEngine, childTicketId, childIngress } = await answerPair()
+    try {
+      await ask()
+      const extra = parent.append('append-first')
+      const stale = parent.append('old-answer', 'marker.txt', 'answer')
+      send.mockImplementation(request => {
+        if (request.operation === 'append') childEngine.report(childTicketId, { state: 'blocked', summary: 'Updated', question: 'Which directory?' })
+        return receive(request)
+      })
+      await parent.proxy.tick()
+      expect(send.mock.calls.map(([r]) => r.operation)).toEqual(['query', 'append'])
+      expect(parent.current().undelivered).toEqual([extra.id])
+      expect(parent.current().attention?.question).toBe('Which directory?')
+      expect(parent.current().delivery).toBeUndefined()
+      const commands = Object.values(parent.proxy.list()[0]!.commands)
+      expect(commands.find(c => c.inputId === stale.id)).toMatchObject({ settled: true, superseded: true })
+      expect(commands.find(c => c.inputId === extra.id)?.settled).toBeFalsy()
+    } finally { await childIngress.close() }
+  })
+
+  it.each(['conflict', 'denied'] as const)('reconciles a durable %s receipt after owner restart without masking authorization failures', async outcome => {
+    const { parent, ask, send, childEngine, childTicketId, childIngress, childStore } = await answerPair()
+    try {
+      await ask()
+      const input = parent.append('racing-answer', 'marker.txt', 'answer')
+      await parent.proxy.tick()
+      const sent = send.mock.calls.map(([r]) => r).find(r => r.operation === 'answer')!
+      const trigger = childStore.triggers.byCommand('delegation', sent.commandId)!
+      childEngine.report(childTicketId, { state: 'blocked', summary: 'Changed', question: 'Which directory?' })
+      const parents = childIngress['config'].allowedParents
+      try {
+        if (outcome === 'denied') childIngress['config'].allowedParents = []
+        expect(() => childEngine.attach(childTicketId, trigger.id)).toThrow()
+      } finally { childIngress['config'].allowedParents = parents }
+      expect(childEngine.commandReceipt(trigger.id)?.consumption?.outcome).toBe(outcome)
+      if (outcome === 'conflict') {
+        // Reproduce the pre-fix parent record, including its genuine final child receipt.
+        const row = parent.proxy.list()[0]!
+        row.snapshot = childIngress.list()[0]!
+        Object.assign(row.commands[sent.commandId]!, { settled: true, rejected: true })
+        parent.store.set(parent.store.keys('process-delegation:out:')[0]!, row)
+        parent.engine.deliveryFailed(parent.current().id, row.request.parentAssignmentId, 'Child rejected answer: conflict')
+      }
+      const restarted = delegationWithHostMaterials(parent.config, parent.store, parent.engine, send)
+      await restarted.tick()
+      await restarted.tick()
+      const binding = restarted.list()[0]!, command = binding.commands[sent.commandId]!
+      expect(send.mock.calls.filter(([r]) => r.operation === 'answer')).toHaveLength(1)
+      expect(binding.snapshot!.receipts[sent.commandId]).toBe(outcome)
+      expect(binding.error).toBeUndefined()
+      expect(parent.current().attention?.question).toBe('Which directory?')
+      if (outcome === 'conflict') {
+        expect(command.superseded).toBe(true)
+        expect(parent.current().delivery).toBeUndefined()
+        expect(parent.current().undelivered).toEqual([])
+      } else {
+        expect(command.rejected).toBe(true)
+        expect(command.superseded).toBeUndefined()
+        expect(parent.current().delivery?.error).toBe('Child rejected answer: denied')
+        expect(parent.current().undelivered).toEqual([input.id])
+      }
+    } finally { await childIngress.close() }
+  })
+
+  it.each([false, true])('keeps pre-answer reports stale and distinguishes final failure before delivery (%s)', async beforeDelivery => {
+    const { parent, childEngine, childStore, childIngress, childTriggers, childTicketId } = await answerPair()
+    try {
       if (beforeDelivery) {
         await parent.proxy.tick()
         const extra = parent.append('early-append', 'Verify the additional request')

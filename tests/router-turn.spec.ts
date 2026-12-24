@@ -55,6 +55,94 @@ it('ignores successful turns, notices, incomplete messages and unclassified non-
   expect(failed).not.toHaveBeenCalled()
 })
 
+it.each(['completed', 'interrupted'] as const)('restores a consumed %s review even before a later unrelated turn', kind => {
+  const failed = vi.fn(), omitted = vi.fn(), tracker = new RouterTurn(() => 'default', failed, omitted)
+  const events: SessionEvent[] = [
+    { type: 'model/selection', seq: SessionSeq(8), time, data: { provider: 'service', model: 'alias' } },
+    start, relay,
+    { type: 'request/header', seq: SessionSeq(11), time, data: { reason: 'initial', header: { config: { provider: 'service', model: 'resolved' } } } },
+    { ...end(''), data: { turn, reason: { kind } } },
+    { ...start, seq: SessionSeq(13), data: { turn: turn + 1 } },
+    { ...end(''), seq: SessionSeq(14), data: { turn: turn + 1, reason: { kind: 'completed' } } },
+  ]
+  tracker.restore(events, new Set(['unrelated']))
+  expect(failed).not.toHaveBeenCalled()
+  expect(omitted).not.toHaveBeenCalled()
+  tracker.restore(events, new Set([id]))
+  expect((kind === 'completed' ? omitted : failed).mock.calls).toEqual([[
+    { turn, at: new Date(time).toISOString(), model: 'service/resolved', selectedModel: 'service/alias', code: 'INTERRUPTED' },
+    new Set([id]), undefined,
+  ]])
+  expect(kind === 'completed' ? failed : omitted).not.toHaveBeenCalled()
+})
+
+it('recovers only the earlier consumed review while the next turn is running', () => {
+  const failed = vi.fn(), omitted = vi.fn(), tracker = new RouterTurn(() => 'default', failed, omitted)
+  const nextId = messageId('still-running-review')
+  tracker.restore([
+    start, relay, { ...end(''), data: { turn, reason: { kind: 'completed' } } },
+    { ...start, seq: SessionSeq(13), data: { turn: turn + 1 } },
+    { ...relay, seq: SessionSeq(14), data: { ...relay.data, id: nextId } },
+  ], new Set([id, nextId]), false)
+  expect(omitted.mock.calls).toEqual([[{ turn, at: new Date(time).toISOString(), model: 'default', code: 'INTERRUPTED' },
+    new Set([id]), undefined]])
+  expect(failed).not.toHaveBeenCalled()
+  tracker.observe({ ...end(''), seq: SessionSeq(15), data: { turn: turn + 1, reason: { kind: 'completed' } } })
+  expect(omitted.mock.calls[1]).toEqual([expect.objectContaining({ turn: turn + 1 }), new Set([nextId]), undefined])
+})
+
+it('requires a matching terminal event and excludes the busy final turn and explicit aborts from immediate review recovery', () => {
+  const recover = vi.fn()
+  const tracker = new RouterTurn(() => 'default', recover, recover)
+  const completed: SessionEvent<'turn/end'> = { ...end(''), data: { turn, reason: { kind: 'completed' } } }
+  tracker.restore([start, relay], new Set([id]), false)
+  expect(recover).not.toHaveBeenCalled()
+  tracker.observe(completed)
+  expect(recover.mock.calls[0]![0]).not.toHaveProperty('skipReview')
+  recover.mockClear()
+  tracker.restore([start, relay, { ...completed, data: { ...completed.data, turn: turn + 1 } }])
+  tracker.restore([start, { ...relay, data: { ...relay.data, source: { kind: 'dsh-superagent', form: 'notice' as const, summary: 'notice' } } }, completed])
+  expect(recover).not.toHaveBeenCalled()
+  tracker.restore([start, relay, completed], new Set([id]), false)
+  tracker.restore([start, relay, { ...completed, data: { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } } }])
+  expect(recover).toHaveBeenCalledTimes(2)
+  for (const [event] of recover.mock.calls) expect(event.skipReview).toBe(true)
+})
+
+it.each(['UNKNOWN', '', undefined])('retains omission handling for other owners but recovers reviews after error code %s', code => {
+  const failed = vi.fn(), omitted = vi.fn(), tracker = new RouterTurn(() => 'default', failed, omitted)
+  const terminal = end(code ?? '')
+  if (code === undefined && terminal.data.reason.kind === 'error') Reflect.deleteProperty(terminal.data.reason.error, 'code')
+  tracker.restore([start, relay, terminal])
+  expect(failed).not.toHaveBeenCalled()
+  expect(omitted).toHaveBeenCalledTimes(1)
+  const [event, messages] = omitted.mock.calls[0]!
+  expect(messages).toEqual(new Set([id]))
+  expect(event.skipReview).toBeUndefined()
+  expect(event.code).toBe('INTERRUPTED')
+  expect(event.reviewError).toEqual({ code: 'PROVIDER' })
+  expect(JSON.stringify(event)).not.toContain('secret')
+})
+
+it('defers only the busy final receipt once and retains UNKNOWN status and provider delay through rollback', () => {
+  const failed = vi.fn(), omitted = vi.fn(), tracker = new RouterTurn(() => 'default', failed, omitted)
+  const terminal: SessionEvent<'turn/end'> = { ...end(''), data: { turn, reason: { kind: 'error',
+    error: { code: 'UNKNOWN', message: 'secret', status: 429, providerRetryAfterMs: 180000 } } } }
+  tracker.restore([start, relay, terminal], new Set([id]), false)
+  expect(failed).not.toHaveBeenCalled()
+  expect(omitted.mock.calls[0]![0].skipReview).toBe(true)
+  const consume = vi.fn().mockImplementationOnce(() => { throw new Error('rollback') })
+  expect(() => tracker.flushDeferredReview(consume)).toThrow('rollback')
+  tracker.flushDeferredReview(consume)
+  tracker.flushDeferredReview(consume)
+  expect(consume).toHaveBeenCalledTimes(2)
+  expect(consume.mock.calls[1]).toEqual([{ model: 'default', turn, at: new Date(time).toISOString(), code: 'INTERRUPTED',
+    reviewError: { code: 'RATE_LIMIT', providerRetryAfterMs: 180000 } }, new Set([id])])
+  expect(tracker.hasDeferredReview).toBe(false)
+  tracker.restore([start, relay, { ...terminal, data: { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } } }], new Set([id]), false)
+  expect(tracker.hasDeferredReview).toBe(false)
+})
+
 it('tracks the previous interruption across live events and restored history', () => {
   const events: SessionEvent[] = [
     { type: 'turn/start', seq: SessionSeq(6), time, data: { turn: 85 } },

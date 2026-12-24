@@ -229,7 +229,7 @@ describe('nested organization delegation through the complete original runtimes'
 
   it('preserves the original user choice and fixed identity through both authenticated machine hops', async () => {
     const choice = '选‘已结束’。办理中的规则照旧。', seen: unknown[] = []
-    const began = Date.now(), proofDirectory = join(process.cwd(), '.artifacts/delegation-user-input')
+    const began = Date.now(), proofDirectory = process.env.DELEGATION_TIMING_DIR ?? join(process.cwd(), '.artifacts/delegation-user-input')
     mkdirSync(proofDirectory, { recursive: true })
     const stamp = (phase: string) => appendFileSync(join(proofDirectory, 'multilevel-timing.jsonl'), JSON.stringify({ began, phase, elapsedMs: Date.now() - began }) + '\n')
     stamp('starting')

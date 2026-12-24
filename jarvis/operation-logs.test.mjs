@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
+import { OperationLogs } from './operation-logs/index.mjs';
 
 const publicRoot = new URL('./public/', import.meta.url);
 const html = readFileSync(new URL('index.html', publicRoot), 'utf8');
@@ -388,6 +389,77 @@ test('quick filter chips filter logs by level and role, support reset, and searc
   await until(() => ui.listRequests().length === beforeSearch + 1 && ui.listRequests().at(-1).query.get('q') === '思考');
   assert.equal(ui.id('logs-list').children.length, 1);
   assert.equal(ui.id('logs-list').children[0].querySelector('[data-log-id]').dataset.logId, '3');
+});
+
+test('the real log projection keeps a ready guard inspectable and out of both error filters until a genuine error arrives', async t => {
+  const logs = new OperationLogs({}, { dataFile: ':memory:' });
+  await logs.start();
+  t.after(() => logs.close());
+  const trace = 'work:root:JW-ready', other = 'work:root:JW-failed';
+  const worker = { organizationId: 'ops', organizationName: '发布运维部', role: 'worker',
+    sessionId: 'worker-ready', historyId: 'history-ready', refs: { ticketId: 'ready' } };
+  logs.links.remember('ops', worker.refs, trace);
+  logs.links.remember('ops', { ticketId: 'failed' }, other);
+  const at = new Date(1700000000001).toISOString();
+  const saveTicket = outcome => logs.sources.coreRow('ticket', { id: 'ready', value: JSON.stringify({
+    id: 'ready', updatedAt: at, ended: { outcome, by: 'executor', at },
+    assignments: [{ id: 'assignment', state: 'ended', report: { state: 'ready', summary: 'released', at } }],
+  }) }, { organizationId: 'ops', organizationName: '发布运维部' }, 'core:ops');
+  const emit = (binding, seq, type, data, sources) => logs.sessionEvent(binding,
+    { seq, type, time: 1700000000000 + seq, data, ...(sources ? {sourceEventSeqs:sources} : {}) }, false);
+  const callId = 'report', message = 'Ticket ended; new work needs a new authorized ticket';
+  emit(worker, 0, 'tool/call', { turn: 1, step: 1, name: 'orchestrator_report', callId, arguments: '{"state":"ready","summary":"released"}' });
+  emit(worker, 1, 'tool/result', { turn: 1, step: 1, message: { callId, isError: false, content: [{ type: 'text', text: '{"reported":true}' }] } }, [0]);
+  emit(worker, 2, 'turn/end', { turn: 1, reason: { kind: 'error', error: { message } } });
+  assert.equal((await logs.list({trace,level:'error'})).total, 1, 'a ready response alone does not prove completion');
+  saveTicket('completed');
+  emit({ ...worker, sessionId: 'worker-failed', historyId: 'history-failed', refs: { ticketId: 'failed' } }, 0, 'turn/end',
+    { turn: 1, reason: { kind: 'error', error: { message: 'IPC timeout' } } });
+  const ui = await open(t, { hash: '#logs?trace=' + encodeURIComponent(trace), async hook(request) {
+    if (request.path === '/api/logs') return Response.json(await logs.list(request.query));
+    if (/^\/api\/logs\/\d+$/.test(request.path)) return Response.json(await logs.detail(Number(request.path.split('/').at(-1))));
+  } });
+  const card = id => ui.id('logs-trace-list').querySelector(`[data-pick-trace="${id}"]`);
+  const rail = () => ui.id('logs-handoff-rail').querySelector('[data-pipeline-org="ops"]');
+  await until(() => card(trace) && card(other) && rail());
+  assert.doesNotMatch(card(trace).textContent, /报错/);
+  assert.doesNotMatch(rail().textContent, /报错|✕/);
+  const guard = ui.id('logs-list').querySelector('[data-level="warn"]');
+  assert.ok(guard.textContent.includes(message));
+  guard.click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent).detail.sessionEvent.data.reason,
+    { kind: 'error', error: { message } });
+  ui.id('logs-close-detail').click();
+  ui.d.querySelector('[data-trace-tab="error"]').click();
+  assert.equal(card(trace), null);
+  assert.match(card(other).textContent, /1 报错/);
+  ui.d.querySelector('[data-quick-filter="level:error"]').click();
+  await until(() => !ui.id('logs-empty').hidden);
+  assert.equal(ui.id('logs-list').children.length, 0);
+  await ui.tick();
+  assert.equal(card(trace), null);
+  const fingerprint = logs.store.eventReceipt(worker.historyId,1);
+  const replace = logs.store.db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=1');
+  replace.run('conflicting-fingerprint',worker.historyId);
+  await ui.tick();
+  await until(() => card(trace) && ui.id('logs-list').textContent.includes(message));
+  assert.match(card(trace).textContent,/1 报错/);
+  replace.run(fingerprint,worker.historyId);
+  await ui.tick();
+  await until(() => !card(trace) && !ui.id('logs-empty').hidden);
+  emit(worker, 3, 'tool/result', { turn: 2, message: { isError: true, content: [{ type: 'text', text: 'deployment failed' }] } });
+  await ui.tick();
+  await until(() => card(trace) && ui.id('logs-list').textContent.includes('deployment failed'));
+  assert.match(card(trace).textContent, /1 报错/);
+  assert.match(rail().textContent, /累计 1 条报错/);
+  assert.equal(ui.id('logs-list').children.length, 1);
+  saveTicket('stopped');
+  await ui.tick();
+  await until(() => ui.id('logs-list').children.length === 2);
+  assert.match(card(trace).textContent, /2 报错/);
+  assert.match(rail().textContent, /累计 2 条报错/);
+  assert.ok(ui.id('logs-list').textContent.includes(message));
 });
 
 test('handoff rail distinguishes failed admission from ended history and subsequent progress on refresh', async t => {

@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { symbols } from '@deepseek-ai/cordis';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
 import { GlobalCredentials } from './credentials.mjs';
 import { JarvisRuntime } from './runtime.mjs';
@@ -43,6 +44,40 @@ async function readJsonBody(req, limit = 100000) {
   catch { throw new UserError('请求内容不是有效 JSON'); }
 }
 
+/** Keep the backend's identity across Cordis lookups without keeping a
+ * disposed provider alive. Only the JSONL reader's internal file traversal
+ * is independent of the caller's scope. Leave all other services traced. */
+export function operationLogContext(ctx) {
+  let provider, reader;
+  return {
+    on: (...args) => ctx.on?.(...args),
+    get: name => ctx.get?.(name) ?? ctx[name],
+    get sessionPersistence() {
+      const service = ctx.sessionPersistence;
+      const current = service?.[symbols.original];
+      // A scoped Cordis mixin may override even an internal reader method.
+      // Preserve tracing for those overrides and for any other provider.
+      if (current?.name !== 'session-persistence-jsonl' || current.constructor?.name !== 'JsonlSessionPersistence'
+          || current[symbols.tracker]?.associate !== 'sessionPersistence' || current[symbols.tracker]?.property !== 'ctx'
+          || !ctx.reflect?.props || Object.keys(ctx.reflect.props).some(key => key.startsWith('sessionPersistence.'))) {
+        provider = reader = undefined;
+        return service;
+      }
+      if (current !== provider) {
+        provider = current;
+        reader = {
+          stat: (id, options) => current.stat(id, options),
+          open: (id, access, options) => {
+            if (access !== 'read') throw new Error('Operation logs require a read-only session');
+            return current.open(id, access, options);
+          },
+        };
+      }
+      return reader;
+    },
+  };
+}
+
 export async function apply(ctx, config) {
   if (!config || !isAbsolute(config.stateDir || '') || !isAbsolute(config.workspace || '')) throw new Error('Jarvis requires absolute stateDir and workspace');
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Jarvis requires a loopback DSH web server');
@@ -62,23 +97,6 @@ export async function apply(ctx, config) {
   runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
   runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
   const csrf = randomBytes(32).toString('hex');
-  let cachedModelCatalog, modelCatalogAt = 0, modelCatalogPending = null;
-  const invalidateModelCatalog = () => { cachedModelCatalog = undefined; modelCatalogAt = 0; };
-  const sharedModelCatalog = async () => {
-    if (runtime.desktopModels) return runtime.desktopModels.catalog();
-    if (cachedModelCatalog && Date.now() - modelCatalogAt < 15000) return structuredClone(cachedModelCatalog);
-    if (!modelCatalogPending) {
-      modelCatalogPending = Promise.resolve()
-        .then(() => ctx.sessionController.modelCatalog())
-        .then(value => {
-          cachedModelCatalog = value;
-          modelCatalogAt = Date.now();
-          return value;
-        })
-        .finally(() => { modelCatalogPending = null; });
-    }
-    return structuredClone(await modelCatalogPending);
-  };
   // Session-switch recovery needs its durable notification ledgers before optional engine management initializes.
   try {
     if (config.systemManagement !== false) runtime.gateway.connectOrganization(undefined, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
@@ -104,7 +122,7 @@ export async function apply(ctx, config) {
       capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis', !!modelVerification),
       // Daily conversation settings are captured per user turn, independently of instance execution models.
       managerOptions: { credentials: runtime.credentials, preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
-        modelCatalog: sharedModelCatalog,
+        modelCatalog: () => runtime.modelCatalog(),
         // Private, in-process host adapters only. Serialized model, organization
         // or browser settings cannot install a verifier or attest a job.
         taskMaterials: config.systemManagement?.taskMaterials,
@@ -131,7 +149,7 @@ export async function apply(ctx, config) {
   if (adoption) ctx.effect(() => registerOriginalManagement(ctx, { adoption, system, systemError }));
   let logs;
   try {
-    logs = new OperationLogs(ctx, { dataFile: join(config.stateDir, 'operation-logs.sqlite'), runtime, system });
+    logs = new OperationLogs(operationLogContext(ctx), { dataFile: join(config.stateDir, 'operation-logs.sqlite'), runtime, system });
     await logs.start();
   } catch {
     try { await logs?.close(); } catch { /* Optional log cleanup must not affect the conversation service. */ }
@@ -176,13 +194,13 @@ export async function apply(ctx, config) {
   });
   ctx.effect(() => registerLocalShutdown(close));
   const tasks = new TaskVisibility({ runtime, system });
-  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, invalidateModelCatalog, isStopping: () => stopping });
+  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, isStopping: () => stopping });
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler }));
   ctx.logger.info('Jarvis available at /jarvis/');
 }
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
-export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, invalidateModelCatalog, isStopping }) {
+export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, isStopping }) {
   const ensureServing = () => {
     if (isStopping?.()) throw new UserError('服务正在停止，请稍后重试', 503);
   };
@@ -230,7 +248,9 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         if (req.method !== 'PUT') throw new UserError('凭据仅支持读取和保存。', 405);
         const input = await body(req, 410_000);
         current();
-        return json(res, 200, await runtime.credentials.save(input, current));
+        const saved = await runtime.credentials.save(input, current);
+        runtime.invalidateModelCatalog?.();
+        return json(res, 200, saved);
       }
       if (tasksPath) {
         if (!tasks) throw new UserError('任务状态暂不可读取，请稍后重试', 503);
@@ -395,7 +415,6 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         return json(res, 200, saved);
       }
       if (req.method === 'POST' && path === '/api/models/refresh') {
-        invalidateModelCatalog?.();
         return json(res, 200, await runtime.refreshModels((await body(req)).force === true));
       }
       if (req.method === 'POST' && path === '/api/stop') return json(res, 200, { stopped: runtime.stop((await body(req)).id) });

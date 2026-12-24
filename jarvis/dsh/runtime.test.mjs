@@ -3,6 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Context, Service, symbols } from '@deepseek-ai/cordis';
+import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm';
+import { GlobalCredentials } from './credentials.mjs';
+import { createJarvisHandler, operationLogContext } from './index.mjs';
 import { JarvisRuntime, defaults, parseDshModel } from './runtime.mjs';
 
 function harness(t) {
@@ -22,8 +27,266 @@ function harness(t) {
   } };
   const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir });
   t.after(async () => { await runtime.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { runtime, ctx, model: value => { resolveModel = value; } };
+  return { runtime, ctx, model: value => { resolveModel = value; },
+    emit: name => { for (const listener of eventListeners.get(name) || []) listener(); } };
 }
+
+test('only the scoped JSONL history reader has a stable read-only identity and bypasses recursive Cordis wrappers', async t => {
+  const instances = [];
+  class JsonlSessionPersistence extends Service {
+    constructor(ctx) { super(ctx, 'sessionPersistence'); this.name = 'session-persistence-jsonl'; }
+    stat(id, options) { return this.readStamp(id, options); }
+    readStamp(id, options) { instances.push(this); return { id, options }; }
+    open(id, access, options) { instances.push(this); return { id, access, options }; }
+  }
+  const first = new Context(), second = new Context();
+  t.after(async () => { await first.fiber.dispose(); await second.fiber.dispose(); });
+  const original = new JsonlSessionPersistence(first), replacement = new JsonlSessionPersistence(second);
+  let active = first;
+  const ctx = { get sessionPersistence() { return active.sessionPersistence; }, get reflect() { return active.reflect; },
+    get: name => active.get(name), on: (...args) => active.on(...args) };
+  const scope = operationLogContext(ctx), reader = scope.sessionPersistence;
+  const options = { signal: new AbortController().signal };
+  assert.notEqual(first.sessionPersistence, first.sessionPersistence);
+  assert.equal(reader, scope.sessionPersistence);
+  assert.equal(scope.get('sessionPersistence')[symbols.original], original);
+  assert.deepEqual(reader.stat('id', options), { id: 'id', options });
+  assert.deepEqual(reader.open('id', 'read', options), { id: 'id', access: 'read', options });
+  assert.throws(() => reader.open('id', 'write', options), /read-only/);
+  assert.equal(instances.length, 2);
+  assert.ok(instances.every(value => value === original));
+  active = second;
+  assert.notEqual(scope.sessionPersistence, reader);
+  scope.sessionPersistence.stat('id', options);
+  assert.equal(instances.at(-1), replacement);
+  second.reflect.props['sessionPersistence.custom'] = { type: 'accessor' };
+  assert.equal(scope.sessionPersistence[symbols.original], replacement);
+  delete second.reflect.props['sessionPersistence.custom'];
+  replacement.name = 'different-reader';
+  assert.equal(scope.sessionPersistence[symbols.original], replacement);
+  const unknown = { open() {} };
+  assert.equal(operationLogContext({ sessionPersistence: unknown }).sessionPersistence, unknown);
+});
+
+test('daily state, discovery and native consumers share one catalog per provider without sharing mutable overlays', async t => {
+  const { runtime, ctx, emit } = harness(t);
+  let now = 0, calls = 0;
+  t.mock.method(performance, 'now', () => now);
+  const controller = ctx.sessionController;
+  controller.modelCatalog = async () => ({ groups: [{ id: 'fixture', models: [{ id: 'one', reasoning: {
+    efforts: [{ id: 'high' }], defaultEffort: 'low' } }] }], version: ++calls });
+  // Cordis supplies a different proxy on every property lookup.
+  Object.defineProperty(ctx, 'sessionController', { get: () => new Proxy(controller, {
+    get: (target, prop) => prop === symbols.original ? target : target[prop],
+  }) });
+  await runtime.ready();
+  runtime.modelDiscovery.route = { provider: 'fixture' };
+  runtime.modelDiscovery.defaults.one = 'high';
+  const [state, native] = await Promise.all([runtime.state(), runtime.modelCatalog()]);
+  assert.equal(calls, 1);
+  assert.equal(state.models.groups[0].models[0].reasoning.defaultEffort, 'high');
+  assert.equal(native.groups[0].models[0].reasoning.defaultEffort, 'low');
+  native.groups[0].models.length = 0;
+  now = 14999;
+  assert.equal((await runtime.modelCatalog()).groups[0].models.length, 1);
+  assert.equal(calls, 1);
+  now++;
+  await Promise.all(Array.from({ length: 12 }, () => runtime.state()));
+  assert.equal(calls, 2);
+  emit('credentials/record-updated');
+  assert.equal((await runtime.modelCatalog()).version, 3);
+  emit('settings/document-updated');
+  assert.equal((await runtime.state()).models.version, 4);
+});
+
+test('failed and partial catalogs retry immediately and a stale provider cannot replace a refreshed catalog', async t => {
+  const { runtime, ctx } = harness(t);
+  let calls = 0;
+  const old = Promise.withResolvers(), refresh = Promise.withResolvers();
+  ctx.sessionController.modelCatalog = async () => {
+    calls++;
+    if (calls === 1) throw new Error('offline');
+    if (calls === 2) return { groups: [], failures: ['unavailable'] };
+    return old.promise;
+  };
+  const failed = await Promise.allSettled([runtime.modelCatalog(), runtime.modelDiscovery.catalog()]);
+  assert.ok(failed.every(item => item.status === 'rejected' && item.reason.message === 'offline'));
+  assert.equal(calls, 1);
+  assert.deepEqual((await runtime.modelCatalog()).failures, ['unavailable']);
+  assert.equal(calls, 2);
+  const stale = runtime.modelCatalog();
+  await Promise.resolve();
+  assert.equal(calls, 3);
+  ctx.sessionController = { ...ctx.sessionController, modelCatalog: async () => ++calls === 4
+    ? refresh.promise : { groups: [], version: 'current' } };
+  const earlier = runtime.modelCatalog();
+  await Promise.resolve();
+  assert.equal(calls, 4);
+  assert.equal((await runtime.refreshModels(true)).version, 'current');
+  refresh.resolve({ groups: [], version: 'before-refresh' });
+  old.resolve({ groups: [], version: 'obsolete-provider' });
+  for (const value of await Promise.all([earlier, stale, runtime.modelCatalog()])) assert.equal(value.version, 'current');
+  assert.equal(calls, 5);
+});
+
+for (const outcome of ['success', 'partial failure', 'rejection']) {
+  test(`daily state stops joining a stalled catalog after 10s and survives its late ${outcome}`, async t => {
+    const { runtime, ctx } = harness(t);
+    let now = 0, calls = 0;
+    t.mock.method(performance, 'now', () => now);
+    const old = Promise.withResolvers(), replacement = Promise.withResolvers();
+    ctx.sessionController.modelCatalog = () => ++calls === 1 ? old.promise : replacement.promise;
+    const first = runtime.state();
+    now = 9_999;
+    const waiting = Promise.allSettled([first, runtime.modelCatalog()]);
+    await Promise.resolve();
+    assert.equal(calls, 1);
+    now = 10_000;
+    const next = runtime.state();
+    await Promise.resolve();
+    assert.equal(calls, 2, 'the new request starts while A is still pending');
+    now = 12_000;
+    replacement.resolve({ groups: [], version: 'B' });
+    assert.equal((await next).models.version, 'B');
+    now = 13_000;
+    if (outcome === 'rejection') old.reject(new Error('late failure'));
+    else old.resolve({ groups: [], version: 'A', failures: outcome === 'success' ? [] : ['unavailable'] });
+    for (const result of await waiting) {
+      assert.equal(result.status, outcome === 'rejection' ? 'rejected' : 'fulfilled');
+    }
+    now = 26_999;
+    assert.equal((await runtime.modelCatalog()).version, 'B');
+    assert.equal(calls, 2, 'A must neither replace nor evict B');
+    now++;
+    await runtime.modelCatalog();
+    assert.equal(calls, 3, 'the 15s TTL starts when B settles');
+  });
+}
+
+test('a controller replacement during discovery is detected even without an event or another reader', async t => {
+  const { runtime, ctx } = harness(t);
+  const old = Promise.withResolvers();
+  ctx.sessionController.modelCatalog = () => old.promise;
+  const pending = runtime.modelCatalog();
+  await Promise.resolve();
+  const replacement = t.mock.fn(() => ({ groups: [], version: 'B' }));
+  ctx.sessionController = { ...ctx.sessionController, modelCatalog: replacement };
+  old.resolve({ groups: [], version: 'A' });
+  assert.equal((await pending).version, 'B');
+  assert.equal((await runtime.modelCatalog()).version, 'B');
+  assert.equal(replacement.mock.callCount(), 1);
+});
+
+test('registerAdapter().replace() invalidates a late catalog on the same session controller', async t => {
+  const bus = new Context();
+  new LlmRuntime(bus);
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), requests = [];
+  class Adapter extends LlmAdapter {
+    async listModels(provider) {
+      requests.push(provider);
+      return [{ provider, id: 'fixture', name: 'Fixture' }];
+    }
+    async resolveModel(provider, model, signal) {
+      if (provider === 'A') { started.resolve(); await release.promise; }
+      return super.resolveModel(provider, model, signal);
+    }
+  }
+  const ctx = { on: (...args) => bus.on(...args), llm: bus.llm, agentDefaultModel: { currentSelection: () => ({}) },
+    tools: { get: () => undefined }, sessionPersistence: { flush: async () => {} } };
+  ctx.sessionController = { ctx, modelCatalog: SessionController.prototype.modelCatalog };
+  const registration = ctx.llm.registerAdapter(['A'], new Adapter());
+  const runtime = new JarvisRuntime(ctx, { dataFile: ':memory:' });
+  t.after(async () => { await runtime.close(); await bus.fiber.dispose(); });
+  const pending = runtime.state();
+  await started.promise;
+  registration.replace(['B']);
+  release.resolve();
+  assert.deepEqual((await pending).models.routableProviders, ['B']);
+  assert.deepEqual((await runtime.modelCatalog()).routableProviders, ['B']);
+  assert.deepEqual(requests, ['A', 'B']);
+});
+
+for (const change of ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated',
+  'llm/models-updated', 'saveModel', 'close']) {
+  test(`${change} prevents late catalog A from replacing B on the same controller`, async t => {
+    const { runtime, ctx, emit } = harness(t);
+    const old = Promise.withResolvers();
+    let calls = 0;
+    ctx.sessionController.modelCatalog = () => ++calls === 1 ? old.promise : { groups: [], version: 'B' };
+    const stale = runtime.modelCatalog();
+    await Promise.resolve();
+    if (change === 'saveModel') await runtime.saveModel({ revision: runtime.model().revision, value: { ...defaults, endpoint: 'B', model: 'fixture' } });
+    else if (change === 'close') await runtime.close();
+    else emit(change);
+    const current = runtime.modelCatalog();
+    await Promise.resolve();
+    assert.equal(calls, 2);
+    assert.equal((await current).version, 'B');
+    old.resolve({ groups: [], version: 'A' });
+    assert.equal((await stale).version, 'B');
+    assert.equal((await runtime.modelCatalog()).version, 'B');
+    assert.equal(calls, 2);
+  });
+}
+
+test('a catalog read retries at most once across repeated invalidations and never caches the stale retry', async t => {
+  const { runtime, ctx, emit } = harness(t);
+  let calls = 0;
+  ctx.sessionController.modelCatalog = () => {
+    if (++calls <= 2) emit('settings/document-updated');
+    return { groups: [], version: calls };
+  };
+  await runtime.modelCatalog();
+  assert.equal(calls, 2);
+  assert.equal((await runtime.modelCatalog()).version, 3);
+  assert.equal((await runtime.modelCatalog()).version, 3);
+});
+
+test('unavailable, partial and malformed catalogs are never reused', async t => {
+  const { runtime, ctx } = harness(t);
+  const responses = [{ groups: [], failures: ['offline'] }, { groups: [], available: false },
+    { groups: 42 }, {}, null, { groups: [], failures: [], available: true }];
+  let calls = 0;
+  ctx.sessionController.modelCatalog = () => responses[calls++];
+  for (const response of responses) assert.deepEqual(await runtime.modelCatalog(), response);
+  assert.deepEqual(await runtime.modelCatalog(), responses.at(-1));
+  assert.equal(calls, responses.length);
+});
+
+test('/api/credentials invalidates the model catalog only after successful create, update and remove', async t => {
+  const { runtime, ctx } = harness(t);
+  let record, calls = 0;
+  const provider = {
+    readRecord: async () => record,
+    modifyRecord: async (_, modify) => { record = await modify(record) ?? record; return record; },
+  };
+  runtime.credentials = new GlobalCredentials(runtime.store, () => provider);
+  ctx.sessionController.modelCatalog = () => ({ groups: [], version: ++calls });
+  const peer = { principal: { kind: 'owner' } };
+  const connection = { browserPeer: peer, admit: () => ({ peer }), requestRejection: () => undefined };
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection }, runtime, { csrf: 'fixture' });
+  const request = async input => {
+    const req = { method: input ? 'PUT' : 'GET', url: '/jarvis/api/credentials',
+      headers: { host: '127.0.0.1:4200', 'content-type': 'application/json', 'x-jarvis-csrf': 'fixture' },
+      async *[Symbol.asyncIterator]() { if (input) yield Buffer.from(JSON.stringify(input)); } };
+    const res = { writeHead(status) { this.status = status; }, end(body) { this.body = JSON.parse(body); } };
+    await handler(req, res);
+    return res;
+  };
+  const name = 'FIXTURE_KEY';
+  const create = { action: 'create', revision: 0, name, description: 'fixture', value: 'test-value-one' };
+  assert.equal((await runtime.modelCatalog()).version, 1);
+  for (const input of [create, { ...create, action: 'update', revision: 1, previousName: name, value: 'test-value-two' },
+    { action: 'remove', revision: 2, name }]) {
+    const saved = await request(input);
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.revision, input.revision + 1);
+    assert.equal((await runtime.state()).models.version, input.revision + 2);
+    assert.equal((await request()).status, 200);
+    assert.equal((await request(input)).status, 409);
+    assert.equal((await runtime.modelCatalog()).version, input.revision + 2);
+  }
+});
 
 test('recover UI projection from committed DSH events; ignore failed stream attempts', async t => {
   const { runtime } = harness(t); await runtime.ready();

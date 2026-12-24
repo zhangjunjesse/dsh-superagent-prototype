@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync,rmSync,readFileSync,mkdirSync,writeFileSync,realpathSync,symlinkSync } from 'node:fs';
+import { mkdtempSync,rmSync,readFileSync,statSync,mkdirSync,writeFileSync,realpathSync,symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join,resolve } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -80,6 +80,103 @@ test('redacts common authentication headers, env secrets, tokens, embedded JSON/
   const ui=await fixture(t);ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'call-a',name:'pwsh',arguments:JSON.stringify(values)}));
   const [entry]=await ui.list({});assert.equal(JSON.stringify(await ui.logs.detail(entry.id)).includes('env-canary'),false);
   const stored=ui.logs.store.db.prepare('SELECT detail FROM entries').all().map(row=>row.detail).join();assert.equal(stored.includes('env-canary'),false);
+});
+
+test('Keychain command passwords and environment suffixes are masked in the full archived tool event', async t => {
+  const commands = [
+    "security add-generic-password -s service -a user -w 'canary-one extra' -U",
+    '/usr/bin/security add-internet-password -a user -w "canary-two words" -s host',
+    'security add-generic-password -w canary-three\\ escaped -U',
+    'security add-generic-password -w=canary-four',
+    'client --password "canary-five words" --token=canary-six',
+    'security add-generic-password -s svc -w \\\n  "canary-seven words"',
+    'security add-generic-password -a user "-w" "canary-eight words" -U',
+    "security add-generic-password '-w' canary-nine -U",
+    'security add-internet-password "-w"=\'canary-ten words\' -U',
+    "security add-generic-password '-w'=\"canary-eleven words\" -U",
+    "client '--password' 'canary-twelve words'",
+  ];
+  const env = { DEPLOY_TOKEN: 'canary-token', SERVICE_SECRET: 'canary-secret', DB_PASSWORD: 'canary-password', SIGNING_KEY: 'canary-key' };
+  const ordinary = { maxTokens: 500, inputTokens: 100, outputTokens: 50, totalTokens: 150, key: 'normal', workRef: 'JW-safe' };
+  const input = { commands, env, ordinary, argv: ['security','add-generic-password','-w','canary-argv','-U'],
+    script: Object.entries(env).map(([k,v]) => 'export ' + k + '=' + v).join('\n') };
+  const clean = redact(input);
+  assert.deepEqual(clean.ordinary, ordinary);
+  assert.ok(Object.values(clean.env).every(value => value === '[REDACTED]'));
+  assert.equal(clean.commands[0], 'security add-generic-password -s service -a user -w [REDACTED] -U');
+  assert.equal(clean.argv[3], '[REDACTED]');
+  assert.equal(clean.commands[6], 'security add-generic-password -a user "-w" [REDACTED] -U');
+  assert.equal(clean.commands[8], 'security add-internet-password "-w"=[REDACTED] -U');
+  assert.deepEqual(redact(['security','add-generic-password','"-w"','canary-argv']),['security','add-generic-password','"-w"','[REDACTED]']);
+  assert.doesNotMatch(JSON.stringify(clean), /canary|extra|escaped|words/);
+  assert.equal(redactText('curl -w response-time'), 'curl -w response-time');
+  const ui = await fixture(t);
+  ui.emit('known-session', event(0,'tool/call',{ turn: 1, step: 1, callId: 'secret-command', name: 'bash',
+    arguments: JSON.stringify({ command: commands[0], ...input }) }));
+  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  assert.doesNotMatch(row.summary + row.detail, /canary|extra|escaped|words/);
+  const saved = JSON.parse(JSON.parse(row.detail).sessionEvent.data.arguments);
+  assert.deepEqual(saved.ordinary, ordinary);
+  assert.equal(saved.command, clean.commands[0]);
+});
+
+test('quoted shell assignments mask nested command passwords without changing ordinary variables', async t => {
+  const commands = ['cmd="security add-generic-password -w canary-one"; sh -c "$cmd"',
+    "cmd_2='security add-internet-password -w canary-two'; curl -w response-time"];
+  for (const command of commands) {
+    const expected = command.replace(/canary-\w+/,'[REDACTED]');
+    assert.equal(redactText(command),expected);
+    assert.equal(redactText(expected),expected);
+  }
+  const ordinary = 'label="normal words"; formatter=\'curl -w response-time\'';
+  assert.equal(redactText(ordinary),ordinary);
+  const ui = await fixture(t);
+  ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'assigned',name:'bash',arguments:JSON.stringify({commands})}));
+  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  assert.doesNotMatch(row.summary+row.detail,/canary/);
+});
+
+test('shell option fragments are masked within each command without consuming a later curl formatter', async t => {
+  const commands = [];
+  for (const separator of [' && ',' || ',';',' | ','\n']) {
+    const command = 'security add-generic-password -s "svc;name" -"w" "canary && private"' + separator + 'curl -w response-time';
+    commands.push(command);
+    assert.equal(redactText(command),command.replace('"canary && private"','[REDACTED]'));
+    const reversed = 'curl -w response-time' + separator + 'security add-internet-password -w canary';
+    assert.equal(redactText(reversed),reversed.replace('canary','[REDACTED]'));
+  }
+  for (const flag of ['"-password"', "'-token'", '-secret', '"--pass"word', "--to'ke'n", '-"secret"']) {
+    commands.push('client '+flag+' "canary one" '+flag+"='canary two'");
+    assert.equal(redactText(commands.at(-1)),'client '+flag+' [REDACTED] '+flag+'=[REDACTED]');
+    assert.deepEqual(redact(['client',flag,'canary']),['client',flag,'[REDACTED]']);
+  }
+  const args = ['security','add-generic-password','-"w"','canary','&&','curl','-w','response-time'];
+  assert.deepEqual(redact(args),args.with(3,'[REDACTED]'));
+  const ui = await fixture(t);
+  ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'mixed',name:'bash',arguments:JSON.stringify({commands,args})}));
+  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  assert.doesNotMatch(row.summary+row.detail,/canary|private/);
+  assert.match(row.detail,/curl -w response-time/);
+});
+
+test('LogStore waits ten seconds for locks and closes the handle if index initialization fails', t => {
+  const store = new LogStore(':memory:');
+  try { assert.equal(store.db.prepare('PRAGMA busy_timeout').get().timeout, 10000); }
+  finally { store.close(); }
+  const dir = mkdtempSync(join(tmpdir(), 'operation-logs-init-')), file = join(dir, 'invalid.sqlite');
+  t.after(() => rmSync(dir,{ recursive:true, force:true }));
+  const invalid = new DatabaseSync(file);
+  invalid.exec('CREATE TABLE entries (id INTEGER PRIMARY KEY)');
+  invalid.close();
+  const original = DatabaseSync.prototype.close, closed = [];
+  const close = t.mock.method(DatabaseSync.prototype, 'close', function () {
+    original.call(this);
+    closed.push(this);
+  });
+  try { assert.throws(() => new LogStore(file), /no such column: trace_id/); }
+  finally { close.mock.restore(); }
+  assert.equal(closed.length, 1);
+  assert.equal(closed[0].isOpen, false);
 });
 
 test('GitHub CLI credentials are redacted in archived tool arguments and stdout while usage remains readable', async t => {
@@ -408,6 +505,395 @@ test('a single matter spans a completed work and a distinct continuation, never 
   matters.push({...matter,id:'m-2'});
   assert.equal((await ui.logs.list({})).traces.find(t=>t.workRef==='JW-second').matter,undefined);
   assert.equal(ui.db.prepare('SELECT total_changes() AS n').get().n,before);
+});
+
+const endedMessage = 'Ticket ended; new work needs a new authorized ticket';
+function readyTicket(logs, binding, overrides = {}) {
+  const { organizationId, organizationName } = binding, id = binding.refs.ticketId;
+  const at = new Date(1700000000001).toISOString();
+  const ticket = { id, updatedAt: at, ended: { outcome: 'completed', by: 'executor', at },
+    assignments: [{ id: binding.refs.assignmentId ?? 'a-' + id, state: 'ended', report: { state: 'ready', summary: '交付', at } }],
+    ...overrides };
+  return logs.sources.coreRow('ticket', { id, value: JSON.stringify(ticket) }, { organizationId, organizationName }, 'core:' + organizationId);
+}
+function readyEvents({ state = 'ready', reported = true, failed = false, code = 'UNKNOWN' } = {}) {
+  const step = { turn: 1, step: 9 }, callId = 'report-9';
+  return [
+    event(0, 'tool/call', { ...step, name: 'orchestrator_report', callId, arguments: JSON.stringify({ state, summary: '交付' }) }),
+    { ...event(1, 'tool/result', { ...step, message: { role: 'tool', source: { kind: 'tool', callId },
+      toolCallId: callId, isError: failed, content: [{ type: 'text', text: JSON.stringify({ reported, notification: 'internal_only' }) }] } }),
+      sourceEventSeqs: [0] },
+    event(2, 'step/end', step),
+    event(3, 'turn/end', { turn: 1, reason: { kind: 'error', error: { message: endedMessage, code } } }),
+  ];
+}
+
+test('a confirmed Worker ready receipt keeps the native end guard readable without a work or department error', async t => {
+  const ui = await fixture(t), { logs } = ui, trace = 'work:root:JW-guard';
+  const org = { organizationId: 'ops', organizationName: '发布运维部' };
+  const binding = { ...org, role: 'worker', sessionId: 'worker-deploy', historyId: hash('deploy'), refs: { ticketId: 'deploy' } };
+  logs.links.remember('ops', binding.refs, trace);
+  readyTicket(logs, binding);
+  const events = readyEvents();
+  for (const e of events) logs.sessionEvent(binding, e, false);
+  const verify = async () => {
+    const page = await logs.list({ trace, mode: 'key' });
+    const guard = page.items.find(row => row.event === 'turn/end');
+    assert.equal(page.traces[0].errorCount, 0);
+    assert.equal(page.traces[0].warnCount, 1);
+    assert.equal(page.traces[0].status, 'done');
+    assert.equal(page.pipeline[0].errorCount, 0);
+    assert.equal(page.pipeline[0].state, 'done');
+    assert.equal(guard.level, 'warn');
+    assert.match(guard.title, /工单已结束/);
+    assert.equal(page.traces[0].latestTitle, guard.title);
+    assert.equal(page.pipeline[0].lastTitle, guard.title);
+    assert.equal(page.rawTotal, events.length + 1, 'the independent ticket proof and all four native events remain readable');
+    assert.equal((await logs.list({ trace, level: 'error' })).total, 0);
+    assert.equal((await logs.list({ level: 'error', mode: 'milestones' })).rawTotal, 0);
+    assert.deepEqual((await ui.list({ level: 'warn', organization: 'ops', mode: 'milestones' })).map(row => row.id), [guard.id]);
+    const detail = await logs.detail(guard.id);
+    assert.equal(detail.level, guard.level);
+    assert.equal(detail.title, guard.title);
+    assert.equal(detail.summary, endedMessage);
+    assert.deepEqual(detail.detail.sessionEvent, events.at(-1));
+    assert.equal((await ui.list({ trace, q: endedMessage }))[0].id, guard.id);
+    return guard.id;
+  };
+  const id = await verify();
+  // Existing archives retain the DSH error and the complete original event.
+  const raw = () => logs.store.db.prepare('SELECT level,detail FROM entries WHERE id=?').get(id);
+  const stored = raw();
+  assert.equal(stored.level, 'error');
+  logs.store.close();
+  logs.store = logs.links.store = logs.sources.store = new LogStore(logs.dataFile);
+  assert.equal(await verify(), id);
+  assert.deepEqual(raw(), stored);
+  logs.sessionEvent(binding, event(4, 'tool/result', { turn: 2, message: { isError: true,
+    content: [{ type: 'text', text: endedMessage }] } }), false);
+  logs.sessionEvent(binding, event(5, 'turn/end', { turn: 2, reason: { kind: 'error', error: { message: 'IPC timeout' } } }), false);
+  readyTicket(logs, binding, { title: '验收已完成' });
+  const errors = await logs.list({ trace, level: 'error' });
+  assert.deepEqual(errors.items.map(row => row.summary), ['IPC timeout', endedMessage]);
+  assert.equal(errors.total, 2);
+  assert.equal(errors.traces[0].errorCount, 2);
+  assert.equal(errors.pipeline[0].errorCount, 2);
+});
+
+test('a ready call alone, a failed report, another history or turn, or a separate fault cannot excuse a Worker error', async t => {
+  const ui = await fixture(t), { logs } = ui;
+  for (const [name, options] of Object.entries({
+    unconfirmed: { reported: false }, failed: { failed: true }, blocked: { state: 'blocked' }, timeout: { code: 'ETIMEDOUT' },
+    history: {}, turn: {}, ticket: {}, call: {}, intervening: {}, missing: {}, provider: {}, mixed: {},
+  })) {
+    const trace = 'work:root:JW-' + name, binding = { organizationId: 'root', organizationName: '集团',
+      sessionId: 'worker-' + name, role: 'worker', historyId: hash(name), refs: { ticketId: name } };
+    logs.links.remember('root', binding.refs, trace);
+    const events = readyEvents(options);
+    if (name === 'call') events[1].sourceEventSeqs = [99];
+    if (name === 'turn') events[3].data.turn = 2;
+    if (name === 'intervening') events[2].type = 'assistant/message';
+    if (name === 'provider') events[3].data.reason.failure = { code: 'AUTH' };
+    if (name === 'mixed') events[3].data.error = { message: 'IPC timeout' };
+    for (const e of events) {
+      if (name === 'missing' && e.seq === 1) continue;
+      const other = e.seq === 3 ? {} : name === 'history' ? { historyId: hash('prior') }
+        : name === 'ticket' ? { refs: { ticketId: 'unrelated' } } : {};
+      logs.sessionEvent({ ...binding, ...other }, e, true);
+    }
+    const errors = await logs.list({ trace, level: 'error' });
+    const expected = options.failed ? 2 : 1;
+    assert.equal(errors.total, expected, name);
+    assert.equal(errors.traces.find(row => row.traceId === trace).errorCount, expected, name);
+    assert.equal(errors.pipeline[0].errorCount, expected, name);
+    assert.equal(errors.pipeline[0].state, 'error', name);
+    assert.equal(errors.items[0].event, 'turn/end', name);
+  }
+});
+
+test('out-of-order native history resolves the guard only after the matching ready call arrives', async t => {
+  const ui = await fixture(t), { logs } = ui, trace = 'work:root:JW-history';
+  const binding = { organizationId: 'root', organizationName: '集团', role: 'worker', sessionId: 'worker-a', historyId: hash('worker-a'), refs: { ticketId: 'a' } };
+  logs.links.remember('root', binding.refs, trace);
+  readyTicket(logs, binding);
+  const [call, result, step, end] = readyEvents();
+  logs.sessionEvent(binding, end, false);
+  assert.equal((await logs.list({ trace })).traces[0].errorCount, 1);
+  for (const e of [result, step]) logs.sessionEvent(binding, e, true);
+  assert.equal((await logs.list({ trace, level: 'error' })).total, 1);
+  logs.sessionEvent(binding, call, true);
+  const completed = await logs.list({ trace, level: 'error' });
+  assert.equal(completed.total, 0);
+  assert.equal(completed.traces[0].errorCount, 0);
+  assert.equal(completed.pipeline[0].errorCount, 0);
+  assert.deepEqual((await logs.detail((await ui.list({ trace, level: 'warn' }))[0].id)).detail.sessionEvent, end);
+});
+
+test('ready guards fail closed on waits, conflicting identities, status, reversed time, unfinished writes and receipt collisions', async t => {
+  const { logs } = await fixture(t);
+  clearTimeout(logs.timer);
+  for (const name of ['valid', 'unconfirmed', 'failed-report', 'department_wait', 'missing_department', 'stopped', 'blocked', 'running', 'no-proof',
+    'wrong-org', 'wrong-ticket', 'wrong-assignment', 'assignmentId', 'requestId', 'missing-history', 'blank-history',
+    'status', 'earlier', 'open-write', 'failed-write', 'collision', 'rewind']) {
+    const trace = 'work:root:JW-' + name;
+    const binding = { organizationId: 'ops', organizationName: '发布运维部', role: 'worker', sessionId: 'worker-' + name,
+      historyId: name === 'missing-history' ? undefined : name === 'blank-history' ? ' ' : hash(name),
+      refs: { ticketId: name, assignmentId: 'a-' + name, requestId: 'r-' + name } };
+    logs.links.remember('ops', binding.refs, trace);
+    const overrides = {};
+    if (name === 'stopped') overrides.ended = { outcome: 'stopped', at: new Date(1700000000001).toISOString() };
+    if (name === 'running') overrides.ended = undefined;
+    if (name === 'blocked' || name === 'wrong-assignment') overrides.assignments = [{
+      id: name === 'blocked' ? binding.refs.assignmentId : 'other', state: 'ended',
+      report: { state: name === 'blocked' ? 'blocked' : 'ready', at: new Date(1700000000001).toISOString() },
+    }];
+    if (name !== 'no-proof') readyTicket(logs, name === 'wrong-org' ? { ...binding, organizationId: 'other' }
+      : name === 'wrong-ticket' ? { ...binding, refs: { ticketId: 'other' } } : binding, overrides);
+    const [call, result, step, end] = readyEvents();
+    if (name === 'unconfirmed') result.data.message.content[0].text = '{"reported":false}';
+    if (name === 'failed-report') result.data.message.isError = true;
+    if (name === 'department_wait') result.data.message.content[0].text = JSON.stringify({ reported: true, department_wait: { state: 'waiting' } });
+    if (name === 'missing_department') call.data.arguments = JSON.stringify({ state: 'ready', missing_department: { responsibility: 'review' } });
+    if (name === 'status') end.data.reason.error.status = 403;
+    if (name === 'earlier') end.time = result.time - 1;
+    const writes = [];
+    if (name === 'open-write' || name === 'failed-write') {
+      writes.push(event(0, 'tool/call', { turn: 1, step: 9, name: 'write', callId: 'write', arguments: '{}' }));
+      if (name === 'failed-write') writes.push(event(1, 'tool/result', { turn: 1, step: 9, message: { callId: 'write',
+        isError: true, content: [{ type: 'text', text: 'write failed' }] } }));
+      for (const native of [call, result, step, end]) native.seq += writes.length;
+      result.sourceEventSeqs = [call.seq];
+    }
+    for (const native of [...writes, call, result, step, end]) {
+      const mismatch = (name === 'assignmentId' && native === call) || (name === 'requestId' && native === result);
+      logs.sessionEvent(mismatch ? { ...binding, refs: { ...binding.refs, [name]: 'other' } } : binding, native, false);
+    }
+    if (name === 'collision' || name === 'rewind') {
+      assert.equal((await logs.list({ trace, level: 'error' })).total, 0);
+      if (name === 'collision') assert.equal(logs.sessionEvent(binding, { ...call, time: call.time + 1 }, true).failed, true);
+      else logs.store.gap('rewind:history-v2:' + binding.historyId, { reason: 'rewound' });
+    }
+    const errors = await logs.list({ trace, level: 'error' });
+    const expected = name === 'valid' ? 0 : ['failed-write','failed-report'].includes(name) ? 2 : 1;
+    assert.equal(errors.total, expected, name);
+    assert.equal(errors.pipeline[0].errorCount, expected, name);
+    assert.equal(logs.store.traceSummaryRows().find(row => row.trace_id === trace).error_count, expected, name);
+    const [guard] = (await logs.list({ trace, q: endedMessage })).items;
+    assert.equal(guard.level, name === 'valid' ? 'warn' : 'error', name);
+    assert.deepEqual((await logs.detail(guard.id)).detail.sessionEvent, end, name);
+  }
+});
+
+test('a ready guard requires explicit sources, a continuous receipt chain, settled writes and a consistent final report', async t => {
+  const {logs} = await fixture(t);
+  clearTimeout(logs.timer);
+  for (const scenario of ['no-source','missing-event','missing-receipt','middle-collision','complete-chain',
+    'open-write','failed-write','failed-shell','settled-write','unreviewed','failure','summary','report-time']) {
+    const trace = 'work:root:JW-' + scenario;
+    const binding = { organizationId:'ops', organizationName:'Ops', role:'worker', sessionId:'w-' + scenario,
+      historyId:hash(scenario), refs:{ticketId:scenario} };
+    logs.links.remember('ops',binding.refs,trace);
+    const changes = {}, at = new Date(1700000000001).toISOString();
+    if (['unreviewed','summary','report-time'].includes(scenario)) changes.assignments = [{
+      id:'a-'+scenario, state:'ended', report:{state:'ready',summary:scenario==='summary' ? 'a different delivery' : '交付',
+        at:scenario==='report-time' ? new Date(1700000000002).toISOString() : at},
+      ...(scenario==='unreviewed' ? {resultReviews:[{id:'review-without-decision'}]} : {}),
+    }];
+    if (scenario==='report-time') changes.ended={outcome:'completed',at:new Date(1700000000002).toISOString()};
+    readyTicket(logs,binding,changes);
+    const [call, result, step, end] = readyEvents(), events = [];
+    if (scenario === 'no-source') delete result.sourceEventSeqs;
+    if (scenario === 'failure') result.data.message.content[0].text = JSON.stringify({reported:true,failure:{code:'ERROR'}});
+    if (['open-write','failed-write','failed-shell','settled-write'].includes(scenario)) {
+      events.push({ ...event(0,'tool/call',{turn:1,step:8,name:scenario==='failed-shell'?'bash':'write',callId:'w',arguments:'{}'}),time:1699999999998 });
+      if (scenario !== 'open-write') events.push({ ...event(1,'tool/result',{turn:1,step:8,
+        message:{callId:'w',isError:scenario!=='settled-write',content:[{type:'text',text:'write result'}]}}),
+        sourceEventSeqs:[0],time:1699999999999 });
+      for (const e of [call,result,step,end]) e.seq += events.length;
+      result.sourceEventSeqs = [call.seq];
+    }
+    events.push(call);
+    if (['missing-event','missing-receipt','middle-collision','complete-chain'].includes(scenario)) {
+      for (const e of [result,step,end]) e.seq++;
+      const middle = event(1,'job/settled',{turn:1,step:9,status:'completed'});
+      if (scenario === 'missing-event') logs.store.eventMatches(binding.historyId,middle,true);
+      else events.push(middle);
+    }
+    for (const e of [...events,result,step,end]) logs.sessionEvent(binding,e,false);
+    if (scenario === 'missing-receipt') logs.store.db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=1').run(binding.historyId);
+    if (scenario === 'middle-collision') logs.store.gap('collision:'+binding.historyId+':1',{reason:'conflict'});
+    const allowed = ['settled-write','complete-chain'].includes(scenario);
+    const expected = allowed ? 0 : ['failed-write','failed-shell'].includes(scenario) ? 2 : 1;
+    const page = await logs.list({trace,level:'error'});
+    assert.equal(page.total,expected,scenario);
+    assert.equal(page.pipeline[0].errorCount,expected,scenario);
+    assert.equal((await logs.list({trace,level:'warn'})).total,allowed?1:0,scenario);
+  }
+});
+
+test('a ready guard cannot overlook pending tools with string or larger step numbers in the same turn', async t => {
+  const {logs} = await fixture(t);
+  clearTimeout(logs.timer);
+  for (const [name,step] of [['write','8'],['write',10],['read',8]]) {
+    const id = name+'-'+step, trace = 'work:root:JW-'+id;
+    const binding = {organizationId:'ops',organizationName:'Ops',role:'worker',sessionId:'s-'+id,
+      historyId:hash(id),refs:{ticketId:id}};
+    logs.links.remember('ops',binding.refs,trace);
+    readyTicket(logs,binding);
+    const pending = event(0,'tool/call',{turn:1,step,name,callId:'pending',arguments:'{}'});
+    pending.time--;
+    const final = readyEvents();
+    for (const e of final) e.seq++;
+    final[1].sourceEventSeqs = [1];
+    for (const e of [pending,...final]) logs.sessionEvent(binding,e,false);
+    const errors = await logs.list({trace,level:'error'});
+    assert.equal(errors.total,1,id);
+    assert.equal(errors.pipeline[0].errorCount,1,id);
+    assert.equal((await logs.list({trace,level:'warn'})).total,0,id);
+  }
+});
+
+test('prior writes and reports require matching archived calls, results and intact native receipts even with a warm cache', async t => {
+  const {logs} = await fixture(t);
+  clearTimeout(logs.timer);
+  const db = logs.store.db;
+  for (const scenario of ['ok','reported','open-report','failed-report','missing-call','missing-result','deleted-pair','no-receipt',
+    'changed-receipt','collision','failure','error','edit-call','edit-result','wrong-source']) {
+    const trace = 'work:root:JW-prior-'+scenario, historyId = hash('prior-'+scenario);
+    const binding = {organizationId:'ops',organizationName:'Ops',role:'worker',sessionId:'s-'+scenario,
+      historyId,refs:{ticketId:scenario}};
+    logs.links.remember('ops',binding.refs,trace);
+    readyTicket(logs,binding);
+    const name = scenario.includes('report') ? 'orchestrator_report' : 'write';
+    const call = event(0,'tool/call',{turn:1,step:8,name,callId:'prior',arguments:'{}'});
+    const result = event(1,'tool/result',{turn:1,step:8,message:{callId:'prior',isError:scenario==='failed-report',
+      content:[{type:'text',text:name==='write'?'written':'{"reported":true}'}]}});
+    result.sourceEventSeqs = [0];
+    if (scenario==='failure' || scenario==='error') result.data[scenario]={message:'write rejected'};
+    call.time-=2; result.time-=2;
+    const previous = scenario==='open-report' ? [call] : [call,result];
+    const final = readyEvents();
+    for (const e of final) e.seq+=previous.length;
+    final[1].sourceEventSeqs=[final[0].seq];
+    for (const e of [...previous,...final]) logs.sessionEvent(binding,e,false);
+    const check = async allowed => {
+      const page = await logs.list({trace,level:'error'});
+      const count = allowed?0:scenario==='failed-report'?2:1;
+      assert.equal(page.total,count,scenario);
+      assert.equal(page.pipeline[0].errorCount,count,scenario);
+      assert.equal((await logs.list({trace,level:'warn'})).total,allowed?1:0,scenario);
+    };
+    await check(!['open-report','failed-report','failure','error'].includes(scenario));
+    const key = seq => hash('dsh:history:'+historyId+':'+seq);
+    if (scenario.startsWith('missing-')) db.prepare('DELETE FROM entries WHERE source_key=?').run(key(scenario==='missing-call'?0:1));
+    if (scenario==='deleted-pair') db.prepare('DELETE FROM entries WHERE source_key IN (?,?)').run(key(0),key(1));
+    if (scenario==='no-receipt') db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=1').run(historyId);
+    if (scenario==='changed-receipt') db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=0').run(hash('changed'),historyId);
+    if (scenario==='collision') logs.store.gap('collision:'+historyId+':1',{reason:'conflict'});
+    if (scenario.startsWith('edit-')) {
+      const id = key(scenario==='edit-call'?0:1);
+      const {detail} = db.prepare('SELECT detail FROM entries WHERE source_key=?').get(id);
+      db.prepare("UPDATE entries SET detail=json_set(detail,'$.sessionEvent.data.unverified',1) WHERE source_key=?").run(id);
+      await check(false);
+      db.prepare('UPDATE entries SET detail=? WHERE source_key=?').run(detail,id);
+      await check(true);
+      continue;
+    }
+    if (scenario==='wrong-source') db.prepare('UPDATE entries SET source_key=? WHERE source_key=?').run(hash('wrong'),key(0));
+    await check(['ok','reported'].includes(scenario));
+  }
+});
+
+test('receipt edits and deletions immediately revoke a cached ready warning, even without new entries', async t => {
+  const {logs}=await fixture(t), trace='work:root:JW-receipts';
+  const binding={organizationId:'ops',organizationName:'Ops',role:'worker',sessionId:'receipt-worker',historyId:hash('receipts'),refs:{ticketId:'receipt'}};
+  logs.links.remember('ops',binding.refs,trace);
+  readyTicket(logs,binding);
+  for (const e of readyEvents()) logs.sessionEvent(binding,e,false);
+  const check = async n => {
+    const errors = await logs.list({trace,level:'error'});
+    assert.equal(errors.total,n);
+    assert.equal(errors.traces[0].errorCount,n);
+    assert.equal((await logs.list({trace,level:'warn'})).total,1-n);
+  };
+  const db = logs.store.db;
+  for (const seq of [0,1,2,3]) {
+    const key = [binding.historyId,seq], fingerprint = logs.store.eventReceipt(...key);
+    await check(0);
+    db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=?').run(hash('other'),...key);
+    await check(1);
+    db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=?').run(fingerprint,...key);
+    await check(0);
+    db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=?').run(...key);
+    await check(1);
+    db.prepare('INSERT INTO session_receipts VALUES (?,?,?)').run(...key,fingerprint);
+    await check(0);
+  }
+});
+
+test('only authentic native chunks can verify a compacted legacy ready argument string', async t => {
+  const {logs} = await fixture(t);
+  for (const variant of ['exact','different','absent']) {
+    const trace='work:root:JW-chunks-'+variant, binding={organizationId:'ops',organizationName:'Ops',role:'worker',
+      sessionId:'worker-'+variant,historyId:hash('chunk-'+variant),refs:{ticketId:variant}};
+    logs.links.remember('ops',binding.refs,trace);
+    readyTicket(logs,binding);
+    const [call,result,step,end] = readyEvents(), {name,callId} = call.data;
+    const raw = '{ "state": "ready", "summary": "交付" }';
+    call.data.arguments=raw;
+    for(const e of [call,result,step,end]) e.seq++;
+    result.sourceEventSeqs=[1];
+    const assistant=event(0,'assistant/message',{turn:1,step:9,message:{
+      content:[{type:'tool-call',name,id:callId,arguments:raw}]},stream:variant==='absent'?[]:[
+        {type:'tool-call-chunks',name,id:callId,index:0,args:[raw.slice(0,10)]},
+        {type:'tool-call-chunks',id:callId,index:0,args:[raw.slice(10),variant==='different'?' ':'']},
+      ]});
+    for(const e of [assistant,call,result,step,end]) logs.sessionEvent(binding,e,false);
+    assert.equal((await logs.list({trace,level:'error'})).total,variant==='exact'?0:1,variant);
+  }
+});
+
+test('a conflicting backfill receipt remains a gap after the history page rolls back', async t => {
+  const ui = await fixture(t), { logs } = ui, sessionId = 'worker-conflict';
+  clearTimeout(logs.timer);
+  const header = { id:sessionId, createdAt:10 }, historyId = identity(sessionId,header.createdAt,null,0);
+  const org = { organizationId:'ops',organizationName:'Ops' }, refs = {ticketId:'conflict'};
+  const binding = { ...org, sessionId,historyId,refs,role:'worker' }, trace = 'work:root:JW-conflict';
+  logs.sources.bind(sessionId,org,'worker',refs);
+  logs.links.remember('ops',refs,trace);
+  readyTicket(logs,binding);
+  const events = readyEvents();
+  for (const e of events) logs.sessionEvent(binding,e,false);
+  assert.equal((await logs.list({trace,level:'error'})).total,0);
+  const open = ui.ctx.sessionPersistence.open;
+  ui.ctx.sessionPersistence.open = async (id,...args) => ({ ...await open(id,...args), ...(id===sessionId ? {header} : {}) });
+  ui.history.set(sessionId,events.map(e => e.seq === 1 ? { ...e,time:e.time+1 } : e));
+  await logs.refresh();
+  assert.equal(logs.store.cursor('history-v2:'+historyId),0);
+  assert.equal(logs.store.gaps().count,1);
+  assert.equal((await logs.list({trace,level:'error'})).total,1);
+  assert.equal((await logs.list({trace,level:'warn'})).total,0);
+});
+
+test('only an ignored targetEnded disposition is neutral, not a conflict or a separate business failure', async t => {
+  const { logs } = await fixture(t), trace = 'work:root:JW-dispositions';
+  const add = (name, outcome, other) => logs.store.append({ at: new Date().toISOString(), organizationId: 'root',
+    organizationName: '集团', role: 'worker', level: 'error', event: 'core/disposition/snapshot',
+    title: '请求去向状态快照', summary: name, refs: {}, traceId: trace,
+    detail: { record: { consumption: { outcome, reason: 'targetEnded' }, ...other } } }, name);
+  add('cleanup', 'ignored');
+  assert.equal((await logs.list({ trace, level: 'error' })).total, 0);
+  const [cleanup] = (await logs.list({ trace })).items;
+  assert.match(cleanup.title, /已忽略/);
+  assert.equal((await logs.detail(cleanup.id)).detail.record.consumption.reason, 'targetEnded');
+  add('unauthorized append', 'conflict');
+  add('transport', 'ignored', { error: 'IPC timeout' });
+  add('unrecovered', 'ignored', { status: 'failed' });
+  const result = await logs.list({ trace, level: 'error' });
+  assert.deepEqual(result.items.map(item => item.summary), ['unrecovered', 'transport', 'unauthorized append']);
+  assert.equal(result.traces[0].errorCount, 3);
+  assert.equal(result.pipeline[0].errorCount, 3);
+  assert.equal(result.pipeline[0].state, 'error');
 });
 
 test('model error summaries use credential and status codes before quota, never provider prose', async t => {
@@ -793,6 +1279,212 @@ test('Router review usage needs an exact consumed relay, acknowledged host journ
   assert.equal(usage()[1].workAttribution,'incomplete');
 });
 
+test('history revision skips only a complete verified page from the same persistence service', async t => {
+  const ui = await fixture(t), { logs } = ui, id = 'known-session';
+  const persistence = ui.ctx.sessionPersistence, open = persistence.open;
+  const header = { id, createdAt: 10 };
+  let revision = 'initial', probes = 0;
+  persistence.stat = async sessionId => {
+    assert.equal(sessionId, id);
+    probes++;
+    return { header, revision, eventCount: ui.history.get(id).length };
+  };
+  persistence.open = async (...args) => ({ ...await open(...args), header });
+  ui.history.set(id, Array.from({ length: 201 }, (_, seq) => event(seq, 'turn/start', { turn: seq })));
+  ui.opened.length = 0;
+  await logs.refresh();
+  assert.equal((await logs.list({})).total, 200);
+  await logs.refresh();
+  assert.equal((await logs.list({})).total, 201);
+  const initialProbes = probes;
+  await logs.refresh();
+  assert.equal(probes, initialProbes + 1);
+  assert.equal(ui.opened.length, 2, 'no full reopen once the page is complete');
+  revision = 'appended';
+  ui.history.get(id).push(event(201, 'turn/end', { turn: 200, reason: { kind: 'error', error: { message: 'IPC timeout' } } }));
+  await logs.refresh();
+  assert.equal((await logs.list({ level: 'error' })).total, 1);
+  assert.equal(ui.opened.length, 3);
+  ui.ctx.sessionPersistence = { ...persistence };
+  await logs.refresh();
+  assert.equal(ui.opened.length, 4, 'equal revisions from another provider are unrelated');
+  await logs.refresh();
+  assert.equal(ui.opened.length, 4);
+  const history = (await ui.list({}))[0].refs.historyId;
+  logs.store.setCursor('history-v2:' + history, 201);
+  await logs.refresh();
+  assert.equal(ui.opened.length, 5, 'a changed cursor is rechecked');
+  assert.equal((await logs.list({})).total, 202);
+  logs.store.db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=201').run(history);
+  await logs.refresh();
+  assert.equal(ui.opened.length, 6, 'an absent receipt cannot be masked by a stable revision');
+  assert.match(logs.store.gaps().recent[0].reason, /历史倒退/);
+  assert.equal(logs.coverage().sources.find(row => row.id === 'sessions').status, 'partial');
+});
+
+test('short history reads keep advancing until stat eventCount is covered, even at a stable revision', async t => {
+  const ui = await fixture(t), { logs } = ui, id = 'known-session';
+  clearTimeout(logs.timer);
+  const persistence = ui.ctx.sessionPersistence, open = persistence.open, header = { id, createdAt: 22 };
+  const events = Array.from({ length: 5 }, (_, seq) => event(seq,'turn/start',{ turn:seq }));
+  ui.history.set(id,events);
+  let count = 5;
+  const offsets = [];
+  persistence.stat = async () => ({ header, revision: 'fixed', eventCount: count });
+  persistence.open = async (...args) => {
+    const handle = await open(...args);
+    return { ...handle, header, read(offset,length) {
+      offsets.push(offset);
+      return handle.read(offset, Math.min(length,2));
+    } };
+  };
+  for (const size of [2,3,4,5]) {
+    await logs.refresh();
+    assert.equal((await logs.list({})).total,size);
+    assert.equal(logs.completed.has(id),size === 5);
+    assert.equal(logs.coverage().sources.find(row => row.id === 'sessions').status, size === 5 ? 'ready' : 'partial');
+  }
+  await logs.refresh();
+  assert.deepEqual(offsets,[0,1,2,3]);
+  count = 6;
+  await logs.refresh();
+  assert.equal(logs.completed.has(id),false,'overlap alone cannot certify a longer history');
+  assert.deepEqual(offsets.slice(-2),[4,5],'one boundary event is followed by a direct read');
+  events.push(event(5,'turn/end',{ turn:4,reason:{kind:'completed'} }));
+  await logs.refresh();
+  assert.equal((await logs.list({})).total,6);
+  assert.equal(logs.completed.get(id).next,6);
+  count = undefined;
+  await logs.refresh();
+  await logs.refresh();
+  assert.equal(logs.completed.has(id),false,'no proof without a count');
+  assert.deepEqual(offsets.slice(-5),[4,5,6,5,6]);
+});
+
+test('one-event providers advance past the overlap and never certify missing, untyped or unreceipted middle events', async t => {
+  const ui = await fixture(t), {logs} = ui, id = 'known-session';
+  clearTimeout(logs.timer);
+  const persistence = ui.ctx.sessionPersistence, open = persistence.open, header = {id,createdAt:33};
+  const events = Array.from({length:4},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+  const history = identity(id,33,null,0), cursor = () => logs.store.cursor('history-v2:'+history);
+  let missing = true;
+  const reads = [];
+  persistence.stat = async () => ({header,revision:'stable',eventCount:4});
+  persistence.open = async (...args) => {
+    const handle = await open(...args);
+    return {...handle,header,async read(offset) {
+      reads.push(offset);
+      if (missing && offset === 1) return {events:[events[2]]};
+      return {events:events.slice(offset,offset+1)};
+    }};
+  };
+  await logs.refresh();
+  assert.equal(cursor(),1);
+  await logs.refresh();
+  assert.equal(cursor(),1);
+  assert.equal(logs.completed.has(id),false);
+  missing = false;
+  const second = events[1];
+  events[1] = {seq:1,time:second.time,data:second.data};
+  await logs.refresh();
+  assert.equal(cursor(),1);
+  assert.equal(logs.store.eventReceipt(history,1),undefined);
+  assert.equal(logs.completed.has(id),false);
+  events[1] = second;
+  for (const n of [2,3,4]) {
+    await logs.refresh();
+    assert.equal(cursor(),n);
+    assert.equal(logs.completed.has(id),n===4);
+  }
+  assert.deepEqual(reads,[0,0,1,0,1,0,1,1,2,2,3]);
+  assert.equal((await logs.list({})).total,4);
+  await logs.refresh();
+  assert.equal(reads.length,11);
+  logs.store.db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=1').run(history);
+  await logs.refresh();
+  assert.equal(logs.completed.has(id),false);
+  assert.equal(logs.coverage().sources.find(row=>row.id==='sessions').status,'partial');
+});
+
+test('history coverage requires the matching archived middle entry alongside each receipt, including masked events', async t => {
+  const ui=await fixture(t), {logs}=ui, id='known-session';
+  clearTimeout(logs.timer);
+  const persistence=ui.ctx.sessionPersistence, open=persistence.open, header={id,createdAt:71,isSeeded:true};
+  const events=[event(0,'turn/start',{turn:0}),event(1,'turn/start',{turn:1}),
+    {...event(2,'user/message',{source:{kind:'jarvis-credential-history'}}),surfaceOp:{op:'replace'}},
+    event(3,'turn/end',{turn:1})];
+  ui.history.set(id,events);
+  persistence.stat=async()=>({header,revision:'stable',eventCount:events.length});
+  persistence.open=async(...args)=>({...await open(...args),header,inheritedEventCount:1});
+  const db=logs.store.db, history=identity(id,71,null,1);
+  const status=()=>logs.coverage().sources.find(row=>row.id==='sessions').status;
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,4);
+  assert.equal(status(),'ready');
+  assert.equal(logs.store.eventReceipt(history,0),undefined);
+  const middle=db.prepare("SELECT * FROM entries WHERE event='credential/history-mask'").get();
+  assert.equal(JSON.parse(middle.refs).sessionSeq,2);
+  const checkMissing=async()=>{
+    assert.ok(logs.store.eventReceipt(history,2));
+    await logs.refresh();
+    assert.equal(logs.completed.has(id),false);
+    assert.equal(status(),'partial');
+  };
+  db.prepare("UPDATE entries SET organization_id='other' WHERE id=?").run(middle.id);
+  await checkMissing();
+  db.prepare('UPDATE entries SET organization_id=?,refs=json_set(refs,\'$.sessionId\',\'wrong\') WHERE id=?').run(middle.organization_id,middle.id);
+  await checkMissing();
+  db.prepare('UPDATE entries SET refs=? WHERE id=?').run(middle.refs,middle.id);
+  await logs.refresh();
+  assert.equal(status(),'ready');
+  db.prepare('DELETE FROM entries WHERE id=?').run(middle.id);
+  await checkMissing();
+  logs.store.setCursor('history-v2:'+history,2);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,4);
+  assert.equal(status(),'ready');
+  assert.equal(db.prepare("SELECT count(*) AS n FROM entries WHERE event='credential/history-mask'").get().n,1);
+});
+
+test('racing revisions, unavailable probes and truncation still use the contiguous history checks', async t => {
+  const ui = await fixture(t), { logs } = ui, id = 'known-session';
+  const persistence = ui.ctx.sessionPersistence, open = persistence.open, header = { id, createdAt: 20 };
+  let revision = 'one', race = true;
+  persistence.stat = async () => ({ header, revision, eventCount: ui.history.get(id).length });
+  persistence.open = async (...args) => {
+    const handle = await open(...args);
+    return { ...handle, header, async read(...slice) {
+      const result = await handle.read(...slice);
+      if (race) {
+        race = false;
+        ui.history.get(id).push(event(1, 'turn/end', { turn: 1, reason: { kind: 'completed' } }));
+        revision = 'two';
+      }
+      return result;
+    } };
+  };
+  ui.history.set(id, [event(0, 'turn/start', { turn: 1 })]);
+  ui.opened.length = 0;
+  await logs.refresh();
+  await logs.refresh();
+  assert.equal((await logs.list({})).total, 2, 'the read did not certify a newer revision');
+  await logs.refresh();
+  assert.equal(ui.opened.length, 2);
+  revision = null;
+  await logs.refresh();
+  assert.equal(ui.opened.length, 3);
+  persistence.stat = async () => { throw new Error('metadata unavailable'); };
+  await logs.refresh();
+  assert.equal(ui.opened.length, 4);
+  persistence.stat = async () => ({ header, revision: 'three', eventCount: ui.history.get(id).length });
+  await logs.refresh();
+  ui.history.get(id).pop();
+  persistence.stat = async () => ({ header, revision: 'truncated', eventCount: ui.history.get(id).length });
+  await logs.refresh();
+  assert.equal(ui.opened.length, 6);
+  assert.match(logs.store.gaps().recent[0].reason, /历史倒退/);
+});
+
 test('a rebuilt session reusing its ID and seq starts a separate history without inheriting calls or charging forked prefixes',async t=>{
   const ui=await fixture(t),id='known-session',open=ui.ctx.sessionPersistence.open;
   let createdAt=1,inheritedEventCount=0;
@@ -928,6 +1620,590 @@ for(const scenario of ['junction','different','missing-equal'])test(`adopted nat
   await ui.logs.refresh();
   assert.equal(ui.opened.includes('adopted-router'),scenario!=='different');
   if(scenario==='different')assert.match(ui.logs.coverage().sources.find(source=>source.id==='instances').detail,/conflicts with adopted ownership/);
+});
+
+test('unchanged daily and Core pages avoid decoding rows, including after local and external in-place edits', async t => {
+  const turn = { id: 'user-turn', requestId: 'req', dshSessionId: 'known-session', conversationId: 'first', generation: 1 };
+  const ui = await fixture(t, { rows: [turn], core: true }), { logs, db } = ui;
+  db.prepare('INSERT INTO ticket VALUES (?,?)').run('owner', JSON.stringify({ id: 'owner', title: 'initial' }));
+  const requests = [], tickets = [];
+  const request = logs.links.userRequest.bind(logs.links), visit = logs.sources.coreRow.bind(logs.sources);
+  logs.links.userRequest = (org, entry) => { requests.push(entry.conversationId); return request(org, entry); };
+  logs.sources.coreRow = (table, row, ...args) => {
+    if (table === 'ticket') tickets.push(JSON.parse(row.value).title);
+    return visit(table, row, ...args);
+  };
+  await logs.refresh();
+  await logs.refresh();
+  const update = (connection, label) => {
+    connection.prepare('UPDATE turns SET value=? WHERE id=?').run(JSON.stringify({ ...turn, conversationId: label }), turn.id);
+    connection.prepare('UPDATE ticket SET value=? WHERE id=?').run(JSON.stringify({ id: 'owner', title: label }), 'owner');
+  };
+  update(db, 'local');
+  await logs.refresh();
+  await logs.refresh();
+  const other = new DatabaseSync(join(ui.directory, 'business.sqlite'));
+  try { update(other, 'external'); } finally { other.close(); }
+  await logs.refresh();
+  await logs.refresh();
+  assert.deepEqual(requests, ['first', 'local', 'external']);
+  assert.deepEqual(tickets, ['initial', 'local', 'external']);
+  const rows = await ui.list({ trace: 'ticket:root:owner' });
+  assert.deepEqual(rows.map(row => row.summary), ['external', 'local', 'initial']);
+});
+
+test('upgrading 6221 legacy snapshots without snapshot_entries preserves IDs and repairs deleted receipts and entries', t => {
+  const dir = mkdtempSync(join(tmpdir(),'operation-logs-upgrade-')), file = join(dir,'legacy.sqlite');
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const n = 6221, at = '2026-12-24T08:00:00.000Z';
+  const key = i => 'snapshot:core:root:ticket:core:main:t-' + i;
+  const record = i => ({
+    at,organizationId:'root',organizationName:'Root',role:'worker',level:'info',event:'core/ticket/snapshot',
+    title:'任务状态快照',summary:'ticket '+i,traceId:'ticket:root:t-'+i,refs:{ticketId:'t-'+i},historical:true,
+    detail:{provenance:'snapshot',observedAt:at,sourceAt:at,record:{id:'t-'+i,title:'ticket '+i}},
+  });
+  const old = new DatabaseSync(file);
+  try {
+    old.exec(`CREATE TABLE entries (id INTEGER PRIMARY KEY AUTOINCREMENT, source_key TEXT UNIQUE NOT NULL,
+      at TEXT NOT NULL, organization_id TEXT NOT NULL, organization_name TEXT NOT NULL, role TEXT NOT NULL,
+      level TEXT NOT NULL, event TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, trace_id TEXT NOT NULL,
+      refs TEXT NOT NULL, historical INTEGER NOT NULL, detail TEXT NOT NULL);
+      CREATE TABLE snapshots (key TEXT PRIMARY KEY, hash TEXT NOT NULL); BEGIN`);
+    const add = old.prepare('INSERT INTO entries VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+    const snap = old.prepare('INSERT INTO snapshots VALUES (?,?)');
+    for (let i=0; i<n; i++) {
+      const r = record(i);
+      add.run(hash('old:'+i),r.at,r.organizationId,r.organizationName,r.role,r.level,r.event,r.title,r.summary,
+        r.traceId,JSON.stringify(r.refs),1,JSON.stringify(r.detail));
+      snap.run(key(i),hash(JSON.stringify(r.detail.record)));
+    }
+    old.exec('COMMIT');
+    assert.equal(old.prepare("SELECT 1 FROM sqlite_schema WHERE name='snapshot_entries'").get(),undefined);
+  } finally { old.close(); }
+
+  let store = new LogStore(file);
+  const counts = () => Object.values(store.db.prepare(`SELECT (SELECT COUNT(*) FROM entries) AS archived,
+    (SELECT COUNT(*) FROM snapshots) AS receipts, (SELECT COUNT(*) FROM snapshot_entries) AS linked,
+    (SELECT COUNT(*) FROM legacy_snapshot_hashes) AS unresolved`).get());
+  const rescan = () => {
+    let added = 0;
+    store.db.exec('BEGIN');
+    try {
+      for (let i=0; i<n; i++) if (store.snapshot(key(i),record(i)).inserted) added++;
+      store.db.exec('COMMIT');
+    } catch (error) { store.db.exec('ROLLBACK'); throw error; }
+    return added;
+  };
+  try {
+    assert.deepEqual(counts(),[n,n,n,0]);
+    const ids = () => store.db.prepare('SELECT id FROM entries ORDER BY id').all().map(r => r.id);
+    const before = ids();
+    assert.equal(rescan(),0);
+    store.db.exec('DELETE FROM snapshots');
+    assert.deepEqual(counts(),[n,0,n,0]);
+    assert.equal(rescan(),0);
+    assert.deepEqual(ids(),before);
+    assert.deepEqual(counts(),[n,n,n,0]);
+    const i = 3110;
+    store.db.prepare('DELETE FROM entries WHERE id=?').run(i+1);
+    assert.equal(store.snapshotHash(key(i)),undefined);
+    assert.deepEqual(counts(),[n-1,n-1,n-1,0]);
+    assert.equal(store.snapshot(key(i),record(i)).inserted,true);
+    assert.equal(store.snapshot(key(i),record(i)).inserted,false);
+    assert.equal(store.db.prepare('SELECT entry_id FROM snapshot_entries WHERE key=?').get(key(i)).entry_id,n+1);
+    assert.deepEqual(counts(),[n,n,n,0]);
+  } finally { store.close(); }
+  store = new LogStore(file);
+  try {
+    assert.deepEqual(counts(),[n,n,n,0]);
+    assert.equal(rescan(),0);
+  } finally { store.close(); }
+});
+
+test('ambiguous legacy digests survive receipt cleanup without guessed entry IDs until a real transition', t => {
+  const dir = mkdtempSync(join(tmpdir(),'operation-logs-ambiguous-')), file = join(dir,'legacy.sqlite');
+  t.after(() => rmSync(dir,{recursive:true,force:true}));
+  const key = id => 'snapshot:core:root:ticket:core:main:'+id;
+  const record = {at:'2026-12-24T08:00:00.000Z',organizationId:'root',organizationName:'Root',role:'worker',
+    level:'info',event:'core/ticket/snapshot',title:'状态快照',summary:'identical',traceId:'work:root:shared',
+    refs:{},historical:true,detail:{record:{state:'identical'}}};
+  let store = new LogStore(file);
+  try {
+    for (const id of ['a','b']) {
+      store.append(record,'old:'+id);
+      store.db.prepare('INSERT INTO snapshots VALUES (?,?)').run(key(id),hash(JSON.stringify(record.detail.record)));
+    }
+  } finally { store.close(); }
+  store = new LogStore(file);
+  try {
+    const counts = () => Object.values(store.db.prepare(`SELECT (SELECT COUNT(*) FROM entries) AS archived,
+      (SELECT COUNT(*) FROM snapshot_entries) AS linked, (SELECT COUNT(*) FROM legacy_snapshot_hashes) AS unresolved`).get());
+    assert.deepEqual(counts(),[2,0,2]);
+    store.db.exec('DELETE FROM snapshots');
+    for (const id of ['a','b']) assert.equal(store.snapshot(key(id),record).inserted,false);
+    assert.deepEqual(counts(),[2,0,2]);
+    assert.equal(store.snapshot(key('a'),{...record,detail:{record:{state:'changed'}}}).inserted,true);
+    assert.deepEqual(counts(),[3,1,1]);
+    assert.equal(store.snapshot(key('a'),record).inserted,true);
+    assert.equal(store.snapshot(key('a'),record).inserted,false);
+    store.db.exec('DELETE FROM entries');
+    assert.deepEqual(counts(),[0,0,0]);
+    assert.equal(store.snapshot(key('b'),record).inserted,true);
+    assert.deepEqual(counts(),[1,1,0]);
+  } finally { store.close(); }
+});
+
+test('legacy snapshots reject conflicting trace keys and recheck unresolved receipts after scoped partial deletion', t => {
+  const dir=mkdtempSync(join(tmpdir(),'operation-logs-legacy-scope-')), file=join(dir,'log.sqlite');
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const key=(org,id)=>'snapshot:core:'+org+':ticket:core:main:'+id;
+  const record=(org,traceId,state)=>({at:'2026-12-24T08:00:00.000Z',organizationId:org,organizationName:org,
+    role:'worker',level:'info',event:'core/ticket/snapshot',title:'状态快照',summary:state,traceId,refs:{},
+    historical:true,detail:{record:{state}}});
+  let store=new LogStore(file);
+  try {
+    for(const [org,id,trace,state] of [
+      ['root','t1','snapshot:root:core:ticket:core:main:other','singleton'],
+      ['root','t2','ticket:root:other','another'],
+      ['root','x','work:root:shared','ambiguous'],['root','y','work:root:shared','ambiguous'],
+      ['ops','x','work:root:shared','ambiguous'],['ops','y','work:root:shared','ambiguous'],
+    ]){
+      const r=record(org,trace,state);
+      store.append(r,'legacy:'+org+':'+id);
+      store.db.prepare('INSERT INTO snapshots VALUES (?,?)').run(key(org,id),hash(JSON.stringify(r.detail.record)));
+    }
+  } finally { store.close(); }
+  store=new LogStore(file);
+  try {
+    assert.deepEqual(store.db.prepare('SELECT key FROM snapshot_entries').all(),[]);
+    const current=record('root','work:root:shared','ambiguous');
+    assert.equal(store.snapshot(key('root','x'),current).inserted,false);
+    const other=new DatabaseSync(file);
+    try { other.prepare('DELETE FROM entries WHERE source_key=?').run(hash('legacy:root:x')); } finally { other.close(); }
+    assert.equal(store.snapshotHash(key('root','x')),undefined);
+    assert.equal(store.snapshot(key('root','x'),current).inserted,true);
+    assert.equal(store.snapshot(key('root','x'),current).inserted,false);
+    assert.equal(store.snapshot(key('ops','x'),record('ops','work:root:shared','ambiguous')).inserted,false);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM entries').get().n,6);
+  } finally { store.close(); }
+});
+
+test('clearing snapshot receipts or archived rows locally and externally invalidates stable source pages', async t => {
+  const ui = await fixture(t,{core:true}), { logs, db } = ui;
+  clearTimeout(logs.timer);
+  db.exec(`INSERT INTO ticket VALUES ('ticket','{"id":"ticket","title":"retained ticket"}');
+    INSERT INTO kv VALUES ('process-runtime:request:pending','{"summary":"retained request"}')`);
+  await logs.refresh();
+  const archive = logs.store.db, external = new DatabaseSync(logs.dataFile);
+  ui.cleanup.push(() => external.close());
+  const state = () => [
+    archive.prepare('SELECT COUNT(*) AS n FROM entries').get().n,
+    archive.prepare('SELECT COUNT(*) AS n FROM snapshots').get().n,
+  ];
+  const original = archive.prepare('SELECT id FROM entries ORDER BY id').all();
+  assert.deepEqual(state(), [2,2]);
+  for (const writer of [archive,external]) {
+    const before = archive.prepare('SELECT id FROM entries ORDER BY id').all();
+    writer.exec('DELETE FROM snapshots');
+    assert.deepEqual(state(), [2,0]);
+    await logs.refresh();
+    assert.deepEqual(state(), [2,2]);
+    assert.deepEqual(archive.prepare('SELECT id FROM entries ORDER BY id').all(),before);
+    writer.exec("DELETE FROM entries WHERE event='core/ticket/snapshot'");
+    await logs.refresh();
+    assert.deepEqual(state(), [2,2]);
+    assert.equal((await ui.list({ q:'retained ticket' })).length,1);
+    writer.exec('DELETE FROM entries; DELETE FROM snapshots');
+    assert.deepEqual(state(), [0,0]);
+    await logs.refresh();
+    await logs.refresh();
+    assert.deepEqual(state(), [2,2]);
+    assert.equal((await ui.list({ q:'retained request' })).length,1);
+  }
+  assert.notDeepEqual(archive.prepare('SELECT id FROM entries ORDER BY id').all(),original);
+  assert.equal(logs.storageFailure,'');
+});
+
+for (const failFirst of [false,true]) test(failFirst
+  ? 'rolled-back Gateway pages restore in-memory correlations and retry the SQL relink'
+  : 'a late Gateway ticket mapping reaches cached Core triggers without another Core write', async t => {
+  const ui = await fixture(t,{ core:true }), { logs, db } = ui;
+  clearTimeout(logs.timer);
+  db.exec(`INSERT INTO ticket VALUES ('t','{"id":"t","origin":{"triggerId":"tr"}}');
+    INSERT INTO trigger VALUES ('tr','{"id":"tr"}');
+    INSERT INTO kv VALUES ('process-runtime:request:large','{"summary":"large"}')`);
+  await logs.refresh();
+  const coreWrites = () => db.prepare('SELECT total_changes() AS n').get().n, before = coreWrites();
+  const traces = () => logs.store.db.prepare("SELECT trace_id FROM entries WHERE event IN ('core/ticket/snapshot','core/trigger/snapshot') ORDER BY id").all().map(row => row.trace_id);
+  assert.deepEqual(traces(),['ticket:root:t','ticket:root:t']);
+  const gateway = syntheticStore(join(ui.directory,'late.sqlite'));
+  ui.cleanup.push(() => gateway.close());
+  const insert = gateway.prepare('INSERT INTO commands VALUES (?,?,?,?,?,?)');
+  insert.run('c', JSON.stringify({ id:'c',workRef:'JW-late',origin:{userMessageId:'m'} }), 'accepted',1,null,'{"ticketId":"t"}');
+  if (failFirst) insert.run('fail',JSON.stringify({id:'fail',workRef:'JW-other',origin:{}}),'accepted',1,null,null);
+  ui.services.jarvisGateway = {ledger:{db:gateway}};
+  const visit = logs.sources.coreRow.bind(logs.sources), process = logs.sources.processRow.bind(logs.sources);
+  let decoded = 0;
+  logs.sources.coreRow = (...args) => { decoded++; return visit(...args); };
+  logs.sources.processRow = (...args) => { decoded++; return process(...args); };
+  if (failFirst) {
+    const capture = logs.capture.bind(logs);
+    logs.capture = (record,...args) => record.refs.commandId === 'fail' ? {failed:true} : capture(record,...args);
+    await logs.refresh();
+    assert.match(logs.coverage().sources.find(s=>s.id==='gateway').detail,/cursor retained/);
+    assert.deepEqual(traces(),['ticket:root:t','ticket:root:t']);
+    assert.equal(logs.links.find('root',{ticketId:'t'}).traceId,'ticket:root:t');
+    assert.equal(logs.links.find('root',{commandId:'c'}).traceId,null);
+    assert.equal(logs.links.worksByMessage.size,0);
+    assert.equal((await ui.list({ trace:'work:root:JW-late' })).length,0);
+    logs.capture = capture;
+  }
+  await logs.refresh();
+  assert.deepEqual(traces(),['work:root:JW-late','work:root:JW-late']);
+  assert.equal(logs.links.find('root',{triggerId:'tr'}).traceId,'work:root:JW-late');
+  assert.equal(coreWrites(),before);
+  assert.equal(decoded,0,'late correlation must not replay stable Core or KV rows');
+});
+
+test('outer archive rollbacks cannot publish page progress, row checks, session bindings or relinks', async t => {
+  const ui=await fixture(t,{core:true}), {db,logs}=ui, archive=logs.store.db;
+  clearTimeout(logs.timer);
+  db.exec(`INSERT INTO ticket VALUES ('outer','{"id":"outer","origin":{"triggerId":"late"}}');
+    INSERT INTO kv VALUES ('process-runtime:request:w','{"summary":"committed source"}')`);
+  const scan=()=>logs.sources.coreDatabase(db,{organizationId:'root',organizationName:'集团中枢'},'core:main');
+  const count=()=>archive.prepare('SELECT COUNT(*) AS n FROM entries').get().n;
+  archive.exec('BEGIN');
+  scan();
+  assert.ok(archive.isTransaction);
+  archive.exec('ROLLBACK');
+  assert.equal(count(),0);
+  assert.equal(logs.sessions.has('worker-outer'),false);
+  assert.equal(logs.links.find('root',{triggerId:'late'}).traceId,null);
+  assert.throws(()=>logs.links.atomicPage(()=>{ scan(); throw new Error('abort outer page'); }),/abort outer page/);
+  assert.equal(count(),0);
+  assert.equal(logs.sessions.has('worker-outer'),false);
+  assert.equal(logs.links.find('root',{triggerId:'late'}).traceId,null);
+  scan();
+  assert.equal(count(),2);
+  assert.ok(logs.sessions.has('worker-outer'));
+  assert.equal(logs.links.find('root',{triggerId:'late'}).traceId,'ticket:root:outer');
+  db.exec(`UPDATE kv SET value='{"summary":"changed"}'`);
+  archive.exec('BEGIN');
+  scan();
+  archive.exec('ROLLBACK');
+  assert.equal(count(),2);
+  scan();scan();
+  assert.equal(count(),3,'retry sees the changed source exactly once');
+});
+
+test('uncommitted daily, Gateway, Core and KV rows never become log entries or session bindings', async t => {
+  const ui = await fixture(t,{core:true}), {logs,db} = ui;
+  clearTimeout(logs.timer);
+  ui.services.jarvisGateway = {ledger:{db}};
+  const stage = () => db.exec(`BEGIN;
+    INSERT INTO turns VALUES ('user','{"id":"user","dshSessionId":"uncommitted","requestId":"r"}');
+    INSERT INTO session_switches VALUES ('s','{"target":{"dshSessionId":"uncommitted"}}');
+    INSERT INTO commands VALUES ('c','{"id":"c","workRef":"JW-new","origin":{}}','ok',1,NULL,'{"ticketId":"t"}');
+    INSERT INTO ticket VALUES ('t','{"id":"t"}');
+    INSERT INTO kv VALUES ('process-runtime:request:r','{"requestId":"r"}')`);
+  for (const decision of ['ROLLBACK','COMMIT']) {
+    stage();
+    assert.equal(db.isTransaction,true);
+    await logs.refresh();
+    assert.equal((await logs.list({})).total,0);
+    assert.equal(logs.sessions.has('worker-t'),false);
+    assert.equal(logs.sessions.has('uncommitted'),false);
+    assert.equal(logs.store.db.prepare('SELECT COUNT(*) AS n FROM snapshots').get().n,0);
+    assert.equal(db.isTransaction,true);
+    db.exec(decision);
+    await logs.refresh();
+    assert.equal((await logs.list({})).total,decision==='COMMIT' ? 4 : 0);
+  }
+  assert.ok(logs.sessions.has('worker-t'));
+  assert.ok(logs.sessions.has('uncommitted'));
+  assert.equal(logs.storageFailure,'');
+});
+
+test('managed scans do not repeat shorter tables or cache a partial, changed or failed pass', async t => {
+  const ui = await fixture(t), { logs } = ui, root = join(ui.directory, 'managed');
+  const state = join(root, 'instances', 'ops', 'state');
+  mkdirSync(state, { recursive: true });
+  const db = syntheticStore(join(state, 'jarvis-gateway.sqlite'));
+  ui.cleanup.push(() => db.close());
+  db.exec('PRAGMA journal_mode=WAL; BEGIN');
+  db.prepare('INSERT INTO commands VALUES (?,?,?,?,?,?)').run('cmd', JSON.stringify({
+    id: 'cmd', workRef: 'JW-many', triggerId: 'trigger', origin: { conversationId: 'c' },
+  }), 'recorded', 1, null, null);
+  const insert = db.prepare('INSERT INTO events VALUES (?,?)');
+  for (let row = 0; row < 201; row++) insert.run('event-' + row, JSON.stringify({ id: row, workRef: 'JW-many', summary: 'item-' + row }));
+  db.exec('COMMIT');
+  logs.system = { rootDir: root, manager: { instances: new Map([['ops', { config: { organizationName: 'Ops', workspace: root } }]]) } };
+  const capture = logs.capture.bind(logs);
+  let commands = 0, events = 0, fail = false;
+  logs.capture = (record, ...args) => {
+    if (record.event === 'gateway/command/snapshot') {
+      commands++;
+      if (fail) return { failed: true };
+    }
+    if (record.event === 'gateway/events/snapshot') events++;
+    return capture(record, ...args);
+  };
+  await logs.refresh();
+  assert.deepEqual([commands, events], [1, 200]);
+  await logs.refresh();
+  await logs.refresh();
+  assert.deepEqual([commands, events], [1, 201]);
+  const change = text => db.prepare("UPDATE events SET value=? WHERE id='event-0'").run(JSON.stringify({ id: 0, workRef: 'JW-many', summary: text }));
+  change('first mutation');
+  await logs.refresh();
+  assert.equal(logs.store.cursor('gateway:ops:events'), 200);
+  change('changed during pagination');
+  await logs.refresh();
+  await logs.refresh();
+  assert.equal((await ui.list({ q: 'changed during pagination' })).length, 1);
+  await logs.refresh();
+  const complete = [commands, events];
+  await logs.refresh();
+  assert.deepEqual([commands, events], complete);
+  db.exec("UPDATE commands SET transport='rejected' WHERE id='cmd'");
+  fail = true;
+  await logs.refresh();
+  assert.match(logs.coverage().sources.find(row => row.id === 'gateway').detail, /读取失败/);
+  fail = false;
+  await logs.refresh();
+  assert.equal((await ui.list({ q: 'rejected' })).length, 1, 'zero offsets after failure never certify untouched rows');
+});
+
+async function pagedCore(t) {
+  const ui = await fixture(t), { logs } = ui, root = join(ui.directory, 'managed');
+  clearTimeout(logs.timer);
+  const state = join(root, 'instances', 'ops', 'state');
+  mkdirSync(state, { recursive: true });
+  const writer = syntheticStore(join(state, 'orchestrator.sqlite'));
+  ui.cleanup.push(() => writer.close());
+  writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN');
+  const insert = writer.prepare('INSERT INTO kv VALUES (?,?)');
+  const payload = (summary, password = 'raw-canary') => JSON.stringify({
+    summary, nested: { password, material: '资料'.repeat(32768) },
+  });
+  // Real 48300 page shape: 131 unrelated keys, then 200 selected rows through
+  // rowid 331 and another 108. Keep a large record on both sides of the cut.
+  for (let i = 0; i < 131; i++) insert.run('other:' + i, '0');
+  for (let i = 0; i < 308; i++) insert.run('process-runtime:request:' + i,
+    i === 0 || i === 307 ? payload('original-' + i) : JSON.stringify({ summary: 'item-' + i }));
+  writer.exec(`INSERT INTO ticket VALUES ('t','{"id":"t","origin":{"triggerId":"tr"}}');
+    INSERT INTO trigger VALUES ('tr','{"id":"tr"}');
+    INSERT INTO effect VALUES ('send','e','{}',1,NULL,1,'start'); COMMIT`);
+  logs.system = { rootDir: root, manager: { instances: new Map([['ops', { config: { organizationName: 'Ops', workspace: root } }]]) } };
+  const cursor = () => logs.store.cursor('core:ops:kv');
+  const update = (n, ...args) => writer.prepare('UPDATE kv SET value=? WHERE key=?').run(payload(...args),'process-runtime:request:' + n);
+  const reads = { pages: 0, decoded: 0 };
+  const core = logs.sources.coreDatabase.bind(logs.sources), processRow = logs.sources.processRow.bind(logs.sources);
+  logs.sources.coreDatabase = (...args) => { reads.pages++; return core(...args); };
+  logs.sources.processRow = (...args) => { reads.decoded++; return processRow(...args); };
+  const snapshots = [], snapshot = logs.store.snapshot.bind(logs.store);
+  logs.store.snapshot = (key, record) => {
+    if (record.organizationId === 'ops') snapshots.push(record.summary);
+    return snapshot(key, record);
+  };
+  const refresh = async (changeWal = true) => {
+    snapshots.length = 0;
+    if (changeWal) writer.exec("UPDATE kv SET value=CAST(value+1 AS TEXT) WHERE key='other:0'");
+    await logs.refresh();
+    return [...snapshots];
+  };
+  const count = () => logs.store.db.prepare("SELECT COUNT(*) AS n FROM entries WHERE organization_id='ops'").get().n;
+  return { logs, writer, cursor, update, refresh, count, payload, reads };
+}
+
+test('WAL churn skips unchanged large Core and KV snapshots, including across a page boundary', async t => {
+  const { logs, writer, cursor, refresh, count, update, payload, reads } = await pagedCore(t);
+  assert.equal((await refresh()).length, 203);
+  assert.equal(cursor(), 331);
+  update(0, 'revision-0');
+  assert.equal((await refresh()).length, 108);
+  assert.equal(cursor(), 0);
+  assert.deepEqual(await refresh(), ['revision-0'], 'recheck the changed prefix after a different WAL revision');
+  assert.equal(count(), 312);
+  const before = { ...reads };
+  for (let pass = 0; pass < 4; pass++) {
+    assert.deepEqual(await refresh(), [], 'no recursive redaction or snapshot hashing on unrelated commits');
+    assert.equal(cursor(), 0);
+  }
+  assert.deepEqual(reads, { pages: before.pages + 4, decoded: before.decoded }, 'all four commits were checked without re-parsing KV');
+  assert.deepEqual(await refresh(false), []);
+  assert.equal(reads.pages, before.pages + 4, 'stable signatures skip reopening the source');
+  update(0, 'original-0');
+  update(307, 'revision-307');
+  assert.deepEqual(await refresh(), ['original-0', 'revision-307'], 'same-size edits and reversions keep both transitions');
+  update(307, 'revision-307', 'new-canary');
+  assert.deepEqual(await refresh(), ['revision-307'], 'a secret-only edit must still go through redaction');
+  assert.equal(count(), 314, 'equal sanitized records remain deduplicated');
+  assert.deepEqual(await refresh(), []);
+  const key = 'snapshot:instance:ops:process-runtime/request:process-runtime:request:307';
+  assert.equal(logs.store.snapshotHash(key), hash(JSON.stringify(redact(JSON.parse(payload('revision-307'))))));
+  const details = logs.store.db.prepare("SELECT detail FROM entries WHERE organization_id='ops'").all();
+  assert.doesNotMatch(JSON.stringify(details), /raw-canary|new-canary/);
+  assert.match(JSON.stringify(details), /REDACTED/);
+  writer.exec("UPDATE effect SET attempts=2,error='IPC timeout' WHERE key='e'");
+  assert.equal((await refresh()).length, 1, 'a non-JSON effect column also invalidates its row');
+  const effect = logs.store.db.prepare("SELECT detail FROM entries WHERE event='core/effect/snapshot' ORDER BY id DESC LIMIT 1").get();
+  assert.equal(JSON.parse(effect.detail).record.error, 'IPC timeout');
+  logs.links.command('ops', { id: 'command', workRef: 'JW-late', origin: {} }, { ticketId: 't' });
+  assert.deepEqual(await refresh(), []);
+  const trigger = logs.store.db.prepare("SELECT trace_id FROM entries WHERE event='core/trigger/snapshot'").get();
+  assert.equal(trigger.trace_id, 'work:ops:JW-late', 'late evidence propagates through a cached ticket');
+  assert.equal(logs.storageFailure, '');
+});
+
+test('managed file signatures cannot hide an externally deleted large snapshot on an unchanged WAL', async t => {
+  const { logs, refresh, count, reads, cursor } = await pagedCore(t);
+  await refresh(false);
+  await refresh(false);
+  await refresh(false);
+  assert.equal(count(),311);
+  const before = { ...reads };
+  const other = new DatabaseSync(logs.dataFile);
+  try {
+    other.exec("DELETE FROM entries WHERE summary='original-307'");
+    assert.equal(count(),310);
+    assert.deepEqual(await refresh(false), ['original-307']);
+    assert.equal(count(),311);
+    assert.equal(cursor(),0);
+    assert.deepEqual(await refresh(false), []);
+    assert.deepEqual(reads,{ pages:before.pages+1, decoded:before.decoded+1 });
+  } finally { other.close(); }
+});
+
+test('a restart at rowid 331 verifies the missing prefix once and retries rolled-back snapshots', async t => {
+  const { logs, cursor, refresh, count, update, payload, reads } = await pagedCore(t);
+  logs.store.setCursor('core:ops:kv', 331);
+  assert.equal((await refresh(false)).length, 111);
+  assert.equal(cursor(), 0);
+  assert.equal((await refresh(false)).length, 200);
+  assert.equal(cursor(), 0, 'the already verified suffix does not need another page');
+  assert.deepEqual(await refresh(false), []);
+  assert.deepEqual(await refresh(), []);
+  assert.equal(reads.decoded, 308, 'no duplicate decoding of the previously scanned suffix');
+  assert.equal(count(), 311);
+  update(0, 'retry-first');
+  update(307, 'retry-last');
+  const capture = logs.capture.bind(logs);
+  logs.capture = (record, ...args) => record.summary === 'retry-last' ? { failed: true } : capture(record, ...args);
+  assert.deepEqual(await refresh(), ['retry-first']);
+  assert.equal(count(), 311, 'a failure in the last row rolls back the first one too');
+  assert.match(logs.coverage().sources.find(row => row.id === 'instances').detail, /cursor retained/);
+  logs.capture = capture;
+  assert.deepEqual(await refresh(false), ['retry-first', 'retry-last']);
+  assert.equal(count(), 313);
+  assert.deepEqual(await refresh(), []);
+  logs.sources.processRow({ key: 'process-runtime:request:0', value: payload('other-source') },
+    { organizationId: 'ops', organizationName: 'Ops' });
+  assert.deepEqual(await refresh(), ['retry-first'], 'a changed archive hash invalidates the prior row receipt');
+  assert.deepEqual(await refresh(), []);
+  assert.equal(count(), 315);
+  assert.equal(cursor(), 0);
+});
+
+test('polling reuses work evidence and the selected page across lifecycle writes, then sees new and relinked errors', async t => {
+  const { logs } = await fixture(t), { store } = logs, trace = 'work:root:JW-poll', query = { trace, mode: 'key' };
+  const append = (key, overrides = {}) => store.append({
+    at: new Date().toISOString(), organizationId: 'root', organizationName: 'Root', role: 'worker',
+    level: 'info', event: 'tool/result', title: '工具返回', summary: key, refs: {}, traceId: trace, ...overrides,
+  }, key);
+  const lifecycle = (key, changes) => append(key, { role: 'runtime', traceId: 'lifecycle:ops:1:2',
+    organizationId: 'ops', organizationName: 'Ops', event: 'instance/management-open', ...changes });
+  append('work');
+  append('shared', { traceId: 'turn:root:1', refs: { userMessageId: 'u' } });
+  append('pending', { traceId: 'turn:root:2', refs: { requestId: 'r' } });
+  const prepared = [], prepare = store.db.prepare.bind(store.db);
+  store.db.prepare = sql => { prepared.push(sql); return prepare(sql); };
+  const view = () => logs.list(query);
+  const cold = await view(), evidence = store.traceEvidence(), summary = store.traceSummaryRows();
+  assert.equal(cold.total, 1);
+  cold.items[0].refs.mutation = true;
+  cold.pipeline[0].errorCount = 100;
+  const warm = await view();
+  assert.equal(warm.items[0].refs.mutation, undefined);
+  assert.equal(warm.pipeline[0].errorCount, 0);
+  lifecycle('open');
+  const updated = await view();
+  assert.equal(updated.total, 1);
+  assert.deepEqual(updated.organizations.map(row => row.id), ['ops', 'root']);
+  assert.equal(store.traceEvidence(), evidence);
+  assert.equal(store.traceSummaryRows(), summary);
+  for (const pattern of [/SELECT trace_id,COUNT\(\*\) AS raw_count/, /json_each\(entries.refs,'\$\.relatedWorkRefs'/,
+    /AS latest_key/, /AS call_args FROM entries/, /SELECT COUNT\(\*\) AS raw,/]) {
+    assert.equal(prepared.filter(sql => pattern.test(sql)).length, 1, pattern.source);
+  }
+  // Explain the production statements captured above, so the checks also
+  // catch a predicate drifting away from its partial index.
+  for (const [prefix, params, index] of [
+    ['SELECT id,at,organization_id,event,refs,detail FROM entries', [], 'entries_errors'],
+    ['SELECT id,event,at,level,organization_id,role,refs,detail FROM entries WHERE event IN', ['worker', 1, 'history', 1, 2], 'entries_turn_outcomes'],
+    ['SELECT id,event,at,level,organization_id,role,refs,detail FROM entries INDEXED BY', ['worker', 1, 'history', 9], 'entries_tool_steps'],
+    ['SELECT level,refs,detail FROM entries WHERE organization_id=', ['root','ticket'], 'entries_org_ticket'],
+    ['SELECT id,event,level,trace_id,refs,json_extract', ['router', 1, 'history', 2, 'root'], 'entries_turn_outcomes'],
+    ['SELECT trace_id,COUNT(*) AS raw_count', ['[]', '[]'], 'entries_work_summary'],
+  ]) {
+    const sql = prepared.find(statement => statement.trimStart().replace(/\s+/g,' ').startsWith(prefix));
+    assert.ok(sql, prefix);
+    const plan = prepare('EXPLAIN QUERY PLAN ' + sql).all(...params).map(row => row.detail).join(' | ');
+    assert.ok(plan.includes(index), plan);
+    assert.doesNotMatch(plan, /SCAN entries(?:$| \|)/);
+  }
+  const priorId = evidence.maxId;
+  store.relatedWork('root', 'u', 'JW-poll');
+  assert.equal((await view()).total, 2);
+  store.attachRequest('root', 'r', { relatedWorkRefs: ['JW-poll'] });
+  const linked = await view();
+  assert.equal(linked.total, 3);
+  assert.equal(linked.traces[0].rawCount, 1, 'shared turns are not billed as exclusive work');
+  assert.equal(store.traceEvidence().maxId, priorId);
+  assert.equal((await logs.list({ ...query, level: 'error' })).total, 0);
+  lifecycle('close', { event: 'instance/management-close' });
+  append('timeout', { level: 'error' });
+  const failed = await logs.list({ ...query, level: 'error' });
+  assert.deepEqual(failed.items.map(row => row.summary), ['timeout']);
+  assert.equal(failed.pipeline[0].errorCount, 1);
+  assert.equal(failed.traces[0].errorCount, 1);
+  assert.notEqual(store.traceSummaryRows(), summary);
+});
+
+test('incremental unscoped counts, organization names, pagination and external edits match a fresh log reader', async t => {
+  const { logs } = await fixture(t), store = logs.store;
+  const append = (key, name, level = 'info') => store.append({
+    at: new Date().toISOString(), organizationId: 'ops', organizationName: name, role: 'runtime',
+    level, event: 'instance/management-close', title: '进程退出', summary: key, refs: {}, traceId: 'lifecycle:ops:1:2',
+  }, key);
+  const query = { mode: 'milestones', limit: '1' };
+  append('initial', 'Ops', 'error');
+  assert.equal((await logs.list(query)).total, 1);
+  append('new', 'Z');
+  const folded = await logs.list(query);
+  assert.deepEqual([folded.total, folded.rawTotal, folded.foldedCount], [1, 2, 1]);
+  assert.equal(folded.organizations[0].name, 'Z');
+  append('changed', 'A', 'error');
+  const first = await logs.list(query);
+  assert.deepEqual([first.total, first.rawTotal, first.foldedCount], [2, 3, 1]);
+  assert.equal(first.organizations[0].name, 'Z');
+  const before = String(first.nextCursor);
+  assert.equal((await logs.list({ ...query, before })).items[0].summary, 'initial');
+  append('another', 'AA', 'warn');
+  const history = await logs.list({ ...query, before });
+  assert.equal(history.items[0].summary, 'initial');
+  assert.equal(history.total, 3);
+  assert.equal(history.rawTotal, 4);
+  const writer = new DatabaseSync(logs.dataFile);
+  try { writer.exec("UPDATE entries SET level='info',organization_name='New' WHERE organization_id='ops'"); }
+  finally { writer.close(); }
+  const changed = await logs.list({ ...query, before });
+  assert.equal(changed.total, 0);
+  assert.equal(changed.rawTotal, 4);
+  assert.equal(changed.organizations[0].name, 'New');
+  const reader = new LogStore(logs.dataFile);
+  try { assert.deepEqual(store.list(parseQuery(query)), reader.list(parseQuery(query))); }
+  finally { reader.close(); }
 });
 
 test('partial expression indexes cover relink, request, work, and tool queries and unchanged refreshes skip redundant DB rescans', async t => {
@@ -1422,4 +2698,159 @@ test('material and help snapshots expose the real assignment, progress and safe 
   assert.equal(receipt.refs.assignmentId, base.assignmentId);
   assert.match(receipt.summary, /已校验/);
   assert.doesNotMatch(JSON.stringify(receipt), /private\/content/);
+});
+
+test('managed byte comparisons detect a single interior byte with stable rowid and length, even in a secret', async t => {
+  const { logs, writer, refresh, count } = await pagedCore(t);
+  const key = 'process-delegation:out:byte';
+  const value = (letter,secret) => JSON.stringify({
+    summary:'byte', material:'a'.repeat(180001)+letter+'z'.repeat(180001), password:'hidden-byte-'+secret,
+  });
+  writer.prepare('INSERT INTO kv VALUES (?,?)').run(key,value('A','1'));
+  await refresh(false);
+  await refresh(false);
+  const shape = () => writer.prepare('SELECT rowid,octet_length(value) AS n FROM kv WHERE key=?').get(key);
+  const initial = shape(), before = count();
+  for (const [letter,secret,added] of [['B','1',1],['B','2',1],['A','2',2]]) {
+    writer.prepare('UPDATE kv SET value=? WHERE key=?').run(value(letter,secret),key);
+    assert.deepEqual(shape(),initial);
+    assert.deepEqual(await refresh(false),['byte']);
+    assert.equal(count(),before+added);
+    assert.deepEqual(await refresh(false),[]);
+  }
+  const rows = logs.store.db.prepare("SELECT detail FROM entries WHERE summary='byte' ORDER BY id").all();
+  assert.deepEqual(rows.map(row => JSON.parse(row.detail).record.material[180001]), ['A','B','A']);
+  assert.doesNotMatch(JSON.stringify(rows),/hidden-byte/);
+  for (const suffix of ['', '-wal']) assert.equal(readFileSync(logs.dataFile+suffix).includes('hidden-byte-'),false);
+  assert.deepEqual(logs.store.db.prepare('PRAGMA database_list').all().map(row=>row.name).filter(n=>n!=='temp'),['main']);
+});
+
+test('managed KV keeps both LIKE families, filters unrelated keys and batches live receipts across 512 rows', async t => {
+  const { logs, writer, refresh, reads } = await pagedCore(t);
+  const insert = writer.prepare('INSERT INTO kv VALUES (?,?)');
+  writer.exec('BEGIN');
+  for (let i=0;i<260;i++) insert.run('process-runtime:future:'+i,JSON.stringify({summary:'future-'+i}));
+  for (const key of ['process-runtime:', 'Process-Delegation:unknown:1','process-delegation:unlisted',
+    'process-runtime','process-delegationX:test','prefix:process-runtime:request','other:large'])
+    insert.run(key,JSON.stringify({summary:key,material:'a'.repeat(131072)}));
+  writer.exec('COMMIT');
+  const eligible = writer.prepare("SELECT key FROM kv WHERE rowid>0 AND (key LIKE 'process-runtime:%' OR key LIKE 'process-delegation:%') ORDER BY rowid").all();
+  const seen = [], visit = logs.sources.processRow.bind(logs.sources);
+  logs.sources.processRow = (row,org) => { seen.push(row.key); return visit(row,org); };
+  for (let i=0;i<3;i++) await refresh(false);
+  assert.deepEqual(seen,eligible.map(row=>row.key));
+  const batch = t.mock.method(logs.store,'snapshotHashes');
+  const point = t.mock.method(logs.store,'snapshotHash');
+  assert.deepEqual(await refresh(),[]);
+  assert.equal(point.mock.callCount(),0);
+  assert.ok(batch.mock.calls.some(call=>call.result.size===eligible.length));
+  const scanned = { ...reads };
+  batch.mock.resetCalls();
+  await refresh(false);
+  assert.deepEqual(reads,scanned);
+  assert.equal(batch.mock.callCount(),0);
+  writer.exec("UPDATE kv SET key='other:excluded' WHERE key='process-runtime:future:250'");
+  assert.deepEqual(await refresh(false),[]);
+  writer.exec(`UPDATE kv SET key='process-runtime:future:250',value='{"summary":"reentered"}' WHERE key='other:excluded'`);
+  assert.deepEqual(await refresh(false),['reentered']);
+});
+
+test('legacy tool step index upgrades once without changing observations or sorting either production query', async t => {
+  const dir = mkdtempSync(join(tmpdir(),'operation-logs-index-')), file = join(dir,'logs.sqlite');
+  let store = new LogStore(file);
+  t.after(()=>{ if(store.db.isOpen)store.close();rmSync(dir,{recursive:true,force:true}); });
+  store.db.exec(`DROP INDEX entries_tool_steps;
+    CREATE INDEX entries_tool_steps ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),
+      json_extract(refs,'$.historyId'),IFNULL(json_extract(detail,'$.sessionEvent.data.step'),-1),
+      json_extract(refs,'$.sessionSeq'),event,level,json_extract(refs,'$.toolName'),json_extract(refs,'$.callId'),
+      json_extract(detail,'$.sessionEvent.sourceEventSeqs')) WHERE event IN ('tool/call','tool/result')`);
+  store.append({event:'tool/call',organizationId:'ops',organizationName:'Ops',role:'worker',level:'info',
+    at:'2026-12-23T00:00:00Z',traceId:'old',title:'prior',summary:'prior',historical:true,
+    refs:{sessionId:'s',nativeTurn:1,historyId:'h',sessionSeq:3},detail:{sessionEvent:{data:{step:1}}}},'tool-legacy');
+  const rows = () => store.db.prepare('SELECT * FROM entries').all();
+  const original = rows();
+  store.close();
+  store = new LogStore(file);
+  assert.deepEqual(rows(),original);
+  const version = () => store.db.prepare('PRAGMA schema_version').get().schema_version, after = version();
+  store.close();
+  store = new LogStore(file);
+  assert.equal(version(),after);
+  const prepared = [], prepare = store.db.prepare.bind(store.db);
+  store.db.prepare = sql => { if (/INDEXED BY entries_tool_steps/.test(sql)) prepared.push(sql); return prepare(sql); };
+  store.traceEvidence();
+  assert.equal(prepared.length,2);
+  for (const sql of prepared) {
+    const plan = prepare('EXPLAIN QUERY PLAN '+sql).all().map(row=>row.detail).join(' | ');
+    assert.match(plan,/SEARCH entries USING (COVERING )?INDEX entries_tool_steps/);
+    assert.doesNotMatch(plan,/TEMP B-TREE/);
+  }
+});
+
+test('large WAL retries passive checkpoint after a pinned reader and limits retention on reuse', t => {
+  const dir = mkdtempSync(join(tmpdir(),'operation-logs-wal-')), file = join(dir,'logs.sqlite');
+  const store = new LogStore(file), reader = new DatabaseSync(file,{readOnly:true});
+  t.after(()=>{reader.close();store.close();rmSync(dir,{recursive:true,force:true});});
+  const {db} = store;
+  assert.equal(db.prepare('PRAGMA synchronous').get().synchronous,2);
+  assert.equal(db.prepare('PRAGMA journal_size_limit').get().journal_size_limit,16*1024*1024);
+  db.exec('CREATE TABLE wal_test (body BLOB)');
+  reader.exec('BEGIN; SELECT * FROM wal_test');
+  db.exec('INSERT INTO wal_test VALUES (zeroblob(18874368))');
+  const pinned = store.checkpoint();
+  assert.ok(pinned.log>pinned.checkpointed);
+  assert.equal(reader.prepare('SELECT COUNT(*) AS n FROM wal_test').get().n,0);
+  reader.exec('COMMIT');
+  db.exec('BEGIN');
+  assert.equal(store.checkpoint(),undefined);
+  db.exec('ROLLBACK');
+  const complete = store.checkpoint();
+  assert.equal(complete.log,complete.checkpointed);
+  assert.equal(store.checkpoint(),undefined);
+  store.setCursor('resume',1);
+  assert.ok(statSync(file+'-wal').size<=16*1024*1024);
+  assert.equal(reader.prepare('SELECT length(body) AS n FROM wal_test').get().n,18874368);
+});
+
+test('idle polling backs off only after quiet passes and list activity restores two-second discovery', async t => {
+  const {logs,db} = await fixture(t,{core:true});
+  const collect = t.mock.method(logs,'collect');
+  await Promise.all([logs.refresh(),logs.refresh()]);
+  assert.equal(collect.mock.callCount(),1);
+  for (let i=0;i<3;i++) await logs.refresh();
+  assert.equal(logs.pollDelay(),8000);
+  db.exec(`INSERT INTO kv VALUES ('process-runtime:request:active','{"summary":"active"}')`);
+  await logs.refresh();
+  assert.equal(logs.pollDelay(),2000);
+  for (let i=0;i<3;i++) await logs.refresh();
+  logs.schedule();
+  const previous = logs.timer;
+  await logs.list(new URLSearchParams());
+  assert.equal(logs.pollDelay(),2000);
+  assert.notEqual(logs.timer,previous);
+  assert.ok(logs.due<=Date.now()+2000);
+});
+
+test('a UTF-16 managed source keeps exact byte checks when SQLite cannot attach it to the UTF-8 reader', async t => {
+  const ui = await fixture(t), {logs} = ui, root = join(ui.directory,'managed');
+  clearTimeout(logs.timer);
+  const state = join(root,'instances','old','state'), file = join(state,'orchestrator.sqlite');
+  mkdirSync(state,{recursive:true});
+  const seed = new DatabaseSync(file);
+  seed.exec("PRAGMA encoding='UTF-16le'; CREATE TABLE legacy (id INTEGER PRIMARY KEY)");
+  seed.close();
+  const writer = syntheticStore(file);
+  ui.cleanup.push(()=>writer.close());
+  writer.exec(`PRAGMA journal_mode=WAL;
+    INSERT INTO kv VALUES ('process-runtime:future:old','{"summary":"old-A"}'),('other:0','0')`);
+  logs.system = {rootDir:root,manager:{instances:new Map([['old',{config:{workspace:root}}]])}};
+  const read = t.mock.method(logs.sources,'processRow');
+  await logs.refresh();
+  writer.exec("UPDATE kv SET value='1' WHERE key='other:0'");
+  await logs.refresh();
+  writer.exec(`UPDATE kv SET value='{"summary":"old-B"}' WHERE key LIKE 'process-runtime:%'`);
+  await logs.refresh();
+  assert.equal(read.mock.callCount(),2);
+  assert.deepEqual(logs.store.db.prepare("SELECT summary FROM entries WHERE organization_id='old' ORDER BY id").all()
+    .map(row=>row.summary),['old-A','old-B']);
 });

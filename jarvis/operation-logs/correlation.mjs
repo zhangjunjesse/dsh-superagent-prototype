@@ -80,10 +80,46 @@ function reviewRelay(binding,data,payload) {
 export class Correlations {
   incoming = new Map();
   outgoing = new Map();
+  ticketAliases = new Map();
   parentAssignments = new Map();
   receivedSubmits = new Map();
   retryRequests = new Map();
   constructor(store) { this.store=store; this.links=new Map(); this.turns=new Map(); this.requests=new Map();this.turnStarts=new Map();this.worksByMessage=new Map();this.routerTurns=new Map(); }
+  // Capture only mutations made by this synchronous page. Copying every
+  // historical binding for each table would make idle refreshes expensive.
+  atomicPage(run) {
+    const db = this.store.db, parent = this.undo, undo = [];
+    // An external BEGIN has no commit hook for our JS state. Leave the
+    // collection pending until this reader can own the outer transaction.
+    if (db.isTransaction !== false && !parent) return false;
+    db.exec('SAVEPOINT log_page');
+    this.undo = undo;
+    try {
+      run();
+      db.exec('RELEASE log_page');
+      if (parent) for (const revert of undo) parent.push(revert);
+      return !parent;
+    } catch (error) {
+      try { db.exec('ROLLBACK TO log_page; RELEASE log_page'); }
+      finally {
+        for (let i = undo.length - 1; i >= 0; i--) undo[i]();
+        this.store.traceCache = null;
+      }
+      throw error;
+    } finally { this.undo = parent; }
+  }
+  put(map, key, value) {
+    if (this.undo) {
+      const had = map.has(key), before = map.get(key);
+      this.undo.push(() => had ? map.set(key,before) : map.delete(key));
+    }
+    map.set(key,value);
+  }
+  include(set, value) {
+    if (set.has(value)) return;
+    this.undo?.push(() => set.delete(value));
+    set.add(value);
+  }
   key(org,kind,id) { return `${org}\0${kind}\0${id}`; }
   find(org,refs={}) {
     for(const kind of ['ticketId','commandId','triggerId','delegationId']) {
@@ -91,6 +127,22 @@ export class Correlations {
     }
     if(refs.workRef)return {traceId:`work:${org}:${refs.workRef}`,refs};
     return {traceId:refs.ticketId?`ticket:${org}:${refs.ticketId}`:null,refs};
+  }
+  // Core can identify a ticket and its triggers before Gateway names the
+  // work. Keep those explicit pairs across pages, independent of JSON caches.
+  core(org, refs) {
+    if (refs.ticketId && (refs.triggerId || refs.commandId)) {
+      const key = this.key(org,'ticketId',refs.ticketId);
+      if (!this.ticketAliases.has(key)) this.put(this.ticketAliases,key,new Map());
+      const aliases = this.ticketAliases.get(key);
+      for (const kind of ['triggerId','commandId']) if (refs[kind]) {
+        const alias = this.key(org,kind,refs[kind]);
+        if (!aliases.has(alias)) this.put(aliases,alias,{ [kind]: refs[kind] });
+      }
+    }
+    const link = this.find(org,refs);
+    this.remember(org,refs,link.traceId);
+    return link;
   }
   remember(org,refs,traceId,visited=new Set()) {
     if(!traceId)return;
@@ -102,7 +154,7 @@ export class Correlations {
       const sameRefs=sameTrace && JSON.stringify(old.refs)===JSON.stringify(nextRefs);
       if(!sameTrace)this.store.relink(kind,refs[kind],traceId,org);
       if(!sameRefs){
-        this.links.set(key,{traceId,refs:nextRefs});
+        this.put(this.links,key,{traceId,refs:nextRefs});
         changed=true;
       }
     }
@@ -111,6 +163,11 @@ export class Correlations {
     const parentKey=this.key(org,'ticketId',refs.ticketId);
     if(visited.has(parentKey))return;
     visited.add(parentKey);
+    for (const [key, alias] of this.ticketAliases.get(parentKey) ?? []) {
+      const prior = this.links.get(key)?.traceId;
+      if (!prior || prior === `ticket:${org}:${refs.ticketId}`)
+        this.remember(org,{...alias, ticketId:refs.ticketId, workRef:this.links.get(parentKey)?.refs.workRef},traceId,visited);
+    }
     for(const edge of this.outgoing.get(parentKey)?.values()??[])this.linkDelegation(edge,traceId,visited);
   }
   linkDelegation(edge,traceId,visited) {
@@ -144,12 +201,12 @@ export class Correlations {
         request.path.includes(target) || new Set(request.path).size !== request.path.length ||
         ![key('delegation', parent, ticket, assignment), key('delegation', parent, ticket, assignment, target)].includes(id))) return;
     const parentKey = this.key(parent, 'ticketId', ticket);
-    if (!this.outgoing.has(parentKey)) this.outgoing.set(parentKey, new Map());
+    if (!this.outgoing.has(parentKey)) this.put(this.outgoing,parentKey,new Map());
     // Keep immutable identifiers and the digest, not potentially large task materials.
     const edge = { parent, request: { targetInstanceId: target, delegationId: id, parentTicketId: ticket,
       parentAssignmentId: assignment, parentDecisionId: request.parentDecisionId },
       ...(snapshot?.ticketId ? { snapshot: { ticketId: snapshot.ticketId } } : { submitHash: nativeHash(request) }) };
-    this.outgoing.get(parentKey).set(id, edge);
+    this.put(this.outgoing.get(parentKey),id,edge);
     const trace = this.find(parent, { ticketId: ticket }).traceId;
     if (trace?.startsWith('work:')) this.linkDelegation(edge, trace, new Set([parentKey]));
   }
@@ -177,7 +234,7 @@ export class Correlations {
       const index = this.key(org, 'retry', requestId);
       if (this.retryRequests.has(index)) continue;
       const refs = { preparationBinding: nativeHash([sessionKey, requestId]), delegationId };
-      this.retryRequests.set(index, refs);
+      this.put(this.retryRequests,index,refs);
       this.store.attachRequest(org, requestId, refs);
       const traceId = this.find(org, refs).traceId;
       if (traceId) this.store.relink('delegationId', delegationId, traceId, org);
@@ -189,7 +246,7 @@ export class Correlations {
     if (!source || request?.targetInstanceId !== org || typeof request.delegationId !== 'string' ||
         request.operation !== 'submit' || !submit?.hash ||
         submit.hash !== nativeHash(request) || submit.hash !== nativeHash(submit.request)) return;
-    this.receivedSubmits.set(this.key(org, 'delegationId', request.delegationId), { source, hash: submit.hash });
+    this.put(this.receivedSubmits,this.key(org, 'delegationId', request.delegationId), { source, hash: submit.hash });
     this.retryBindings(org, record, submit.hash);
     const parentKey = this.key(source, 'ticketId', request.parentTicketId);
     const edge = this.outgoing.get(parentKey)?.get(request.delegationId);
@@ -198,12 +255,12 @@ export class Correlations {
   }
   delegationIn(org,ticket) {
     if (ticket.id && ticket.decisionId && Array.isArray(ticket.assignments))
-      this.parentAssignments.set(this.key(org, 'ticketId', ticket.id), {
+      this.put(this.parentAssignments,this.key(org, 'ticketId', ticket.id), {
         decision: ticket.decisionId, assignments: new Set(ticket.assignments.map(assignment => assignment.id)),
       });
     const authority=ticket.mandate?.basis?.via==='delegation' && ticket.mandate.basis.delegation;
     if(!authority?.delegationId)return;
-    this.incoming.set(this.key(org,'delegationId',authority.delegationId),{id:ticket.id,authority});
+    this.put(this.incoming,this.key(org,'delegationId',authority.delegationId),{id:ticket.id,authority});
     const parent=authority.parentInstanceId, key=this.key(parent,'ticketId',authority.parentTicketId);
     const edge=this.outgoing.get(key)?.get(authority.delegationId);
     const trace=this.find(parent,{ticketId:authority.parentTicketId}).traceId;
@@ -211,13 +268,15 @@ export class Correlations {
   }
   relateRouter(org) {
     for(const turn of this.routerTurns.values())if(turn.organizationId===org){
-      for(const triggerId of turn.triggerIds){const work=this.find(org,{triggerId}).refs?.workRef;if(work)turn.workRefs.add(work);}
-      for(const commandId of turn.commandIds){const work=this.find(org,{commandId}).refs?.workRef;if(work)turn.workRefs.add(work);}
+      for(const triggerId of turn.triggerIds){const work=this.find(org,{triggerId}).refs?.workRef;if(work)this.include(turn.workRefs,work);}
+      for(const commandId of turn.commandIds){const work=this.find(org,{commandId}).refs?.workRef;if(work)this.include(turn.workRefs,work);}
       if(turn.nativeTurn!==undefined){
         const triggerList=[...turn.triggerIds],workList=[...turn.workRefs];
         const sig=JSON.stringify([[...triggerList].sort(),[...workList].sort()]);
         if(turn.lastPersisted!==sig){
           this.store.relateTurn(turn.sessionId,turn.nativeTurn,{relatedTriggerIds:triggerList,relatedWorkRefs:workList},turn.historyId);
+          const previous = turn.lastPersisted;
+          this.undo?.push(() => { if (previous === undefined) delete turn.lastPersisted; else turn.lastPersisted = previous; });
           turn.lastPersisted=sig;
         }
       }
@@ -229,7 +288,7 @@ export class Correlations {
     const works=this.worksByMessage.get(this.key(org,'message',turn.id));if(works)refs.relatedWorkRefs=[...works];
     const key=this.key(org,'request',turn.requestId),prev=this.requests.get(key);
     if(prev && JSON.stringify(prev)===JSON.stringify(refs))return;
-    this.requests.set(key,refs);this.store.attachRequest(org,turn.requestId,refs);
+    this.put(this.requests,key,refs);this.store.attachRequest(org,turn.requestId,refs);
   }
   command(org,command,extra={}) {
     const refs={workRef:command.workRef,commandId:command.id,triggerId:command.triggerId,
@@ -238,7 +297,7 @@ export class Correlations {
     let addedWork=false;
     if(command.origin?.userMessageId){
       const key=this.key(org,'message',command.origin.userMessageId),works=this.worksByMessage.get(key)??new Set();
-      if(!works.has(command.workRef)){works.add(command.workRef);this.worksByMessage.set(key,works);addedWork=true;}
+      if(!works.has(command.workRef)){this.include(works,command.workRef);this.put(this.worksByMessage,key,works);addedWork=true;}
     }
     if(addedWork)this.store.relatedWork(org,command.origin?.userMessageId,command.workRef);
     this.remember(org,refs,traceId); return {traceId,refs};
@@ -246,7 +305,7 @@ export class Correlations {
   event(binding,event) {
     const owner=binding.historyId??binding.sessionId;
     const data=event.data??{},starts=this.turnStarts.get(owner)??new Map();
-    if(event.type==='turn/start'&&data.turn!==undefined){starts.set(event.seq,data.turn);this.turnStarts.set(owner,starts);}
+    if(event.type==='turn/start'&&data.turn!==undefined){this.put(starts,event.seq,data.turn);this.put(this.turnStarts,owner,starts);}
     let prior=-1,previousTurn;for(const [seq,turn] of starts)if(seq<=event.seq&&seq>prior){prior=seq;previousTurn=turn;}
     if(data.turn===undefined){const persisted=this.store.turnStart(binding.sessionId,event.seq,binding.historyId);if(persisted&&persisted.seq>prior)previousTurn=persisted.turn;}
     const nativeTurn=data.turn??previousTurn,turnKey=`${owner}\0${nativeTurn}`;
@@ -272,12 +331,12 @@ export class Correlations {
         if(legacy&&typeof payload.trigger_id==='string')refs.triggerId=payload.trigger_id;
         if(legacy&&typeof payload.dispatch?.command_id==='string')refs.commandId=payload.dispatch.command_id;
         const turn=this.routerTurns.get(turnKey)??{organizationId:binding.organizationId,sessionId:binding.sessionId,historyId:binding.historyId,nativeTurn,triggerIds:new Set(),commandIds:new Set(),workRefs:new Set()};
-        if(refs.triggerId)turn.triggerIds.add(refs.triggerId);if(refs.commandId)turn.commandIds.add(refs.commandId);
-        if(legacy)for(const peer of payload.batch??[])if(typeof peer?.trigger_id==='string')turn.triggerIds.add(peer.trigger_id);
-        this.routerTurns.set(turnKey,turn);this.relateRouter(binding.organizationId);
+        if(refs.triggerId)this.include(turn.triggerIds,refs.triggerId);if(refs.commandId)this.include(turn.commandIds,refs.commandId);
+        if(legacy)for(const peer of payload.batch??[])if(typeof peer?.trigger_id==='string')this.include(turn.triggerIds,peer.trigger_id);
+        this.put(this.routerTurns,turnKey,turn);this.relateRouter(binding.organizationId);
       }
       // Router may receive several candidates in one model turn. Shared model/tool events retain all explicit related tasks.
-      this.turns.set(turnKey,binding.role==='router'?{...binding.refs,sessionId:binding.sessionId,nativeTurn}:refs);
+      this.put(this.turns,turnKey,binding.role==='router'?{...binding.refs,sessionId:binding.sessionId,nativeTurn}:refs);
     }else if(nativeTurn!==undefined){
       const persisted=this.turns.get(turnKey)??this.store.turnContext(binding.sessionId,nativeTurn,event.seq,binding.historyId);
       if(persisted){

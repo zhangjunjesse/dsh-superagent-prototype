@@ -188,6 +188,121 @@ test('feedback import needs no old work row and recovers a lost cursor without d
   assert.equal(f.bridge.currentQuestion(first.workRef), undefined);
 });
 
+test('unchanged work, question, artifact and cursor snapshots are read-only across empty pages and restart', async t => {
+  const f = fixture(t), conversationId = origin().conversationId, workRef = 'JW-read-only';
+  const url = '/jarvis/api/system/root/artifacts/task/notes.txt';
+  const work = { workRef, conversationId, title: 'Read marker', receivedAt: origin().at,
+    inheritedArtifactCount: 0, artifacts: [{ title: 'Notes', url, downloadUrl: url + '?download=1' }] };
+  const question = { workRef, questionId: 'q1' };
+  const page = { items: [], nextCursor: 0, works: [work], questionStates: [question, { workRef: 'unknown', questionId: 'other' }] };
+  f.manager.gateway = async () => structuredClone(page);
+  assert.equal(await f.bridge.sync(), true);
+  assert.equal(f.bridge.currentQuestion(workRef), 'q1');
+  const writes = db => db.prepare('SELECT total_changes() AS n').get().n;
+  const readOnly = async bridge => {
+    const databases = [bridge.db, bridge.feedbackLedger.db, f.ledger.db];
+    const before = databases.map(writes);
+    for (const db of databases) db.exec('PRAGMA query_only=ON');
+    try {
+      for (let i = 0; i < 10; i++) {
+        assert.equal(await bridge.sync(), false);
+        assert.equal(bridge.ledger.reserve(conversationId, 1, 'session'), undefined);
+      }
+      assert.deepEqual(databases.map(writes), before);
+    } finally { for (const db of databases) db.exec('PRAGMA query_only=OFF'); }
+  };
+  await readOnly(f.bridge);
+  await f.bridge.close();
+  const bridge = f.create();
+  await readOnly(bridge);
+  const before = writes(bridge.db);
+  question.questionId = null;
+  assert.equal(await bridge.sync(), true);
+  assert.equal(bridge.currentQuestion(workRef), undefined);
+  assert.equal(writes(bridge.db), before + 1);
+  await readOnly(bridge);
+  work.title = 'Updated';
+  work.inheritedArtifactCount = 1;
+  page.nextCursor = 9;
+  assert.equal(await bridge.sync(), true);
+  assert.equal(bridge.work(workRef).title, 'Updated');
+  assert.equal(bridge.ownArtifactsFor(workRef).length, 0);
+  assert.equal(writes(bridge.db), before + 4);
+  await readOnly(bridge);
+  work.inheritedArtifactCount = 2;
+  await assert.rejects(bridge.sync(), /Invalid inherited artifact boundary/);
+  work.inheritedArtifactCount = 1;
+  work.artifacts[0].downloadUrl = 'invalid';
+  await assert.rejects(bridge.sync(), /Invalid verified organization artifacts/);
+  work.conversationId = 'wrong';
+  await assert.rejects(bridge.sync(), /conversation mismatch/);
+  assert.equal(writes(bridge.db), before + 4);
+});
+
+test('an unchanged question snapshot still retires late stale actionable events exactly once', async t => {
+  const f = fixture(t), workRef = 'JW-late', conversationId = origin().conversationId;
+  f.bridge.rememberWork(workRef, 'root', conversationId);
+  f.manager.gateway = async () => ({ items: [], nextCursor: 0, works: [], questionStates: [{ workRef, questionId: 'current' }] });
+  assert.equal(await f.bridge.sync(), true);
+  const ledger = f.bridge.feedbackLedger;
+  const late = { id: 'late', semanticKey: 'late', conversationId, workRef, kind: 'question',
+    attentionId: 'old', actionable: true, at: origin().at, text: 'Obsolete?' };
+  ledger.receiveEvent(late.id, late, late);
+  const writes = () => ledger.db.prepare('SELECT total_changes() AS n').get().n;
+  const before = writes();
+  await f.bridge.sync();
+  assert.equal(ledger.eventPage(conversationId).items[0].actionable, false);
+  assert.equal(f.bridge.currentQuestion(workRef), 'current');
+  assert.equal(await f.bridge.sync(), false);
+  assert.equal(writes(), before + 1);
+});
+
+test('reserving and checking retry status do not decode projected history from either ledger', t => {
+  const f = fixture(t), conversationId = origin().conversationId;
+  const manifest = (id, state) => ({ batchId: id, conversationId, generation: 1, sessionId: 'session', state,
+    deliveryId: id + ':0', payloadHash: 'hash-' + id, events: [], attempt: 0 });
+  for (const [index, ledger] of [f.ledger, f.bridge.feedbackLedger].entries())
+    ledger.saveDelivery(manifest('archived-manifest-' + index, 'projected'));
+  f.ledger.saveDelivery(manifest('old-reserved', 'reserved'));
+  f.ledger.saveDelivery({ ...manifest('old-error', 'parked'), lastFailure: 'retry me' });
+  f.bridge.feedbackLedger.saveDelivery(manifest('local-admitted', 'admitted'));
+  const parse = JSON.parse;
+  let archivedParses = 0;
+  t.mock.method(JSON, 'parse', (text, ...rest) => {
+    if (typeof text === 'string' && text.includes('archived-manifest-')) archivedParses++;
+    return parse(text, ...rest);
+  });
+  const ledger = f.bridge.ledger;
+  const item = ledger.reserve(conversationId, 1, 'session');
+  assert.equal(item.batchId, 'local-admitted');
+  assert.deepEqual(ledger.parkedDeliveries(conversationId).map(item => item.batchId), ['old-error']);
+  assert.throws(() => ledger.saveDelivery({ ...item, payloadHash: 'changed' }), /immutable/);
+  ledger.saveDelivery({ ...item, state: 'projected' });
+  assert.equal(ledger.reserve(conversationId, 1, 'session').batchId, 'old-reserved');
+  assert.equal(archivedParses, 0);
+  assert.equal(ledger.deliveries(conversationId).length, 5);
+  assert.equal(archivedParses, 2);
+});
+
+test('a replaced process manager cannot import late feedback or wake the next owner', async t => {
+  const f = fixture(t), gate = Promise.withResolvers(), signals = [];
+  let wake, detached = 0;
+  f.bridge.onActivity = () => signals.push('active');
+  const manager = { gateway: () => gate.promise, observeDelegations(fn) { wake = fn; return () => detached++; } };
+  f.bridge.connectManager(manager);
+  const pending = f.bridge.sync();
+  wake();
+  f.bridge.connectManager(f.manager);
+  assert.equal(detached, 1);
+  wake();
+  gate.resolve({ items: [], nextCursor: 7, works: [{ workRef: 'obsolete', conversationId: origin().conversationId }] });
+  await assert.rejects(pending, /owner changed/);
+  assert.equal(f.bridge.work('obsolete'), undefined);
+  assert.equal(await f.bridge.sync(), false);
+  assert.equal(f.calls.at(-1).input.cursor, 0);
+  assert.deepEqual(signals, ['active']);
+});
+
 test('question expression checks the live owner and supersedes an obsolete reserved question', async t => {
   const f = fixture(t), first = await f.bridge.submit(request(), origin());
   f.state.events.push({ cursor: 1, id: 'question-event', semanticKey: 'question:1', workRef: first.workRef, conversationId: origin().conversationId,

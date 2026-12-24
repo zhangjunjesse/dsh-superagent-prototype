@@ -72,7 +72,7 @@ export type ResearchSource = z.infer<typeof ResearchSourceSchema>
 /** The host binds sourceInstanceId; model tool arguments cannot set any identity or grant. */
 export const DelegationRequestSchema = z.object({
   targetInstanceId: id, delegationId: id, parentTicketId: id, parentAssignmentId: id, parentDecisionId: id,
-  operation: z.enum(['submit', 'query', 'append', 'answer', 'stop', 'help']), commandId: id,
+  operation: z.enum(['submit', 'query', 'append', 'answer', 'stop', 'help', 'note']), commandId: id,
   help: WorkerHelpAnswerSchema.extend({ assignmentId: id, artifacts: z.array(ArtifactReferenceSchema).optional() }).optional(),
   text: z.string().min(1).max(1_000_000).optional(), tools: z.array(WorkerToolSchema),
   questionId: id.optional(), path: z.array(id).min(1).max(60),
@@ -83,6 +83,8 @@ export const DelegationRequestSchema = z.object({
   /** Original admitted human material for this control; supplied by the owning runtime, not model arguments. */
   inputContext: DelegationSourceInputSchema.optional(),
 }).strict().superRefine((request, context) => {
+  if (request.operation === 'note' && (!request.text?.trim() || request.questionId !== undefined || request.inputContext !== undefined))
+    context.addIssue({ code: 'custom', message: 'A delegated note requires only factual text without a question or user control' })
   if (request.operation === 'help' ? !request.help || request.taskContext?.materialMode !== 'pull'
     || request.questionId !== undefined || request.inputContext !== undefined || request.text !== undefined && request.text !== request.help.text
     : request.help !== undefined)
@@ -159,6 +161,8 @@ export const DepartmentWaitSchema = z.object({
 }).strict()
 export type DepartmentWait = z.infer<typeof DepartmentWaitSchema>
 export interface DelegationSnapshot {
+  /** Receiving owner supports factual inputs without a delegated control Trigger. */
+  noteProtocol?: 1;
   delegationId: string; parentTicketId: string; parentAssignmentId: string; childInstanceId: string;
   status: 'pending' | 'running' | 'blocked' | 'failed' | 'completed' | 'stopped' | 'missing';
   ticketId?: string; assignmentId?: string; summary?: string; question?: { id: string; text: string };

@@ -6,6 +6,7 @@ import { NativeWire } from './native-wire.mjs';
 // Never route a framed call to an arbitrary peer method.
 const framedMethods = new Set(['gateway', 'lifecycle.delegation', 'lifecycle.fenceMissing', 'delegation.send', 'delegation']);
 const LIMIT = 2 * 1024 * 1024;
+const checkedFrame = Symbol('size-checked JSON frame');
 // The host enforces the saved 1–3600s reply deadline. Transport must leave time for cancellation and persistence.
 export const CONVERSATION_RPC_TIMEOUT_MS = 3600000 + 30000;
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -20,7 +21,15 @@ export class ProcessPeer {
       return this.handlers[method](input);
     });
     this.pending = new Map(); this.incoming = new Set(); this.closed = false;
-    this.onMessage = message => { void this.receive(message); };
+    this.onMessage = frame => {
+      if (this.closed) return;
+      if (typeof frame !== 'string') return void this.receive(frame);
+      if (Buffer.byteLength(frame) > LIMIT) return this.close('IPC message exceeds limit');
+      let message;
+      try { message = JSON.parse(frame); }
+      catch { return this.close('Invalid IPC JSON frame'); }
+      void this.receive(message, checkedFrame);
+    };
     this.onDisconnect = () => this.close('Instance process disconnected');
     channel.on('message', this.onMessage);
     channel.on('disconnect', this.onDisconnect);
@@ -28,8 +37,11 @@ export class ProcessPeer {
   }
   send(message) {
     if (this.closed || !this.channel.connected) throw errorOf('Instance process is not connected');
-    if (Buffer.byteLength(JSON.stringify(message)) > LIMIT) throw errorOf('IPC message exceeds limit');
-    this.channel.send(message, error => { if (error) this.close('IPC delivery failed'); });
+    // The fork transports a string via V8. Check and send the very same
+    // JSON bytes, including the envelope and escaping, exactly once.
+    const frame = JSON.stringify(message);
+    if (Buffer.byteLength(frame) > LIMIT) throw errorOf('IPC message exceeds limit');
+    this.channel.send(frame, error => { if (error) this.close('IPC delivery failed'); });
   }
   call(method, value = {}, timeoutMs = this.timeoutMs) {
     if (this.closed) return Promise.reject(errorOf('Instance process is not connected'));
@@ -46,10 +58,19 @@ export class ProcessPeer {
       catch (error) { clearTimeout(timer); this.pending.delete(id); reject(error); }
     });
   }
-  async receive(message) {
+  async receive(message, checked) {
     if (this.closed) return;
+    // Object senders (including diagnostic fixtures) must satisfy the same
+    // JSON semantics. V8 itself can otherwise transport Maps and cycles.
+    if (checked !== checkedFrame) {
+      if (!object(message)) return;
+      try {
+        const frame = JSON.stringify(message);
+        if (Buffer.byteLength(frame) > LIMIT) return this.close('IPC message exceeds limit');
+        message = JSON.parse(frame);
+      } catch { return this.close('Invalid IPC JSON frame'); }
+    }
     if (!object(message) || message.v !== 1 || typeof message.id !== 'string' || message.id.length > 100) return;
-    if (Buffer.byteLength(JSON.stringify(message)) > LIMIT) { this.close('IPC message exceeds limit'); return; }
     if (message.type === 'response') {
       const waiting = this.pending.get(message.id);
       if (!waiting) return;

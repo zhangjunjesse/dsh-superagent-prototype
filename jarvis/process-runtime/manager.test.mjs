@@ -554,3 +554,30 @@ test('manageStopped caches GET settings across management close and invalidates 
     assert.equal(openCount, beforeSixth + 1);
   } finally { await manager.close(); }
 });
+
+test('configureCapabilities replaces a dead offline owner before holding and configuring it', { timeout: 20000 }, async t => {
+  const options = config(), operationId = 'offline-configure';
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const manager = new ProcessManager({}, options, { bridgeFactory: idleBridge, nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected execution')).factory,
+    initialCapabilityHolds: [{ instanceId: 'alpha', operationId, frozen: true }] });
+  t.after(() => manager.close());
+  await manager.initialization;
+  const item = manager.instance('alpha'), previous = await manager.openManagement(item);
+  previous.child.kill();
+  await previous.exited;
+  assert.equal(previous.ended, true);
+  assert.equal(item.management, previous);
+  const updated = structuredClone(options);
+  updated.instances[0].workerTools = ['read', 'grep'];
+  let commits = 0;
+  await manager.configureCapabilities(['alpha'], operationId, updated.instances, () => { commits++; });
+  assert.equal(commits, 1);
+  assert.equal(item.phase, 'stopped');
+  assert.equal(item.management, undefined);
+  assert.deepEqual(item.config.workerTools, ['read', 'grep']);
+  const events = readFileSync(join(item.config.stateDir, 'lifecycle.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const opens = events.filter(event => event.event === 'management-open');
+  assert.equal(opens.length, 2);
+  assert.notEqual(opens[1].managementPid, previous.child.pid);
+  assert.equal(events.filter(event => event.event === 'management-close').length, 2);
+});

@@ -29,6 +29,15 @@ const peer = new ProcessPeer(process, {
     return { text: input.text };
   },
   'delegation.readiness'() { return { ready: true }; },
+  'capabilities.activity'() { return { busy: active, tasks: [] }; },
+  'idle.prepare'() { return { prepared: !active }; },
+  initializeManagement(input) { config = input; return { pid: process.pid, instanceId: config.instanceId }; },
+  management() { return { status: 200, body: {}, pid: process.pid }; },
+  'lifecycle.drain'() { return { stopped: true }; },
+  'lifecycle.delegation'({ request, sourceInstanceId }) {
+    if (sourceInstanceId !== 'root' || request.targetInstanceId !== config.instanceId) throw new Error('Incorrect owner');
+    return { status: 'completed', commandId: request.commandId, pid: process.pid, executionStopped: request.operation === 'stop' };
+  },
   state() {
     const file = join(config.stateDir, 'fixture-value.json');
     return { instanceId: config.instanceId, value: existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null,
@@ -767,6 +776,73 @@ test('assertUniqueNames enforces global organization name uniqueness while loadi
   assert.equal(renamed.nodes.find(node => node.id === 'leaf-b').name, '唯一新研发部');
 });
 
+
+test('idle sleep keeps inspection offline, shares terminal query owners and still drains a real stop', { timeout: 15000 }, async t => {
+  const { Store } = await import('../../lib/process-runtime.js');
+  const config = options({ autoWakeChildren: true });
+  Object.assign(config.managerOptions, { businessIdleMs: 50, managementIdleMs: 500,
+    bridgeFactory: () => ({ ...idleBridge(), capabilityActivity: () => ({ busy: false, work: [] }) }) });
+  const control = new SystemControl({}, config), manager = control.manager;
+  t.after(() => control.close());
+  const saved = await setup(control), node = saved.nodes.find(node => node.id === 'research');
+  await manager.start('root');
+  await manager.start(node.id);
+  const item = manager.instance(node.id), dir = control.stateDirectory(node.id);
+  const events = () => readFileSync(join(dir, 'lifecycle.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line).event);
+  for (let i = 0; i < 200 && item.sleepReason !== 'idle'; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.ok(events().includes('idle-sleep'));
+  writeFileSync(join(dir, 'process-instance.json'), JSON.stringify({ instanceId: node.id, workspace: node.workspace }));
+  const save = maxWorkers => {
+    const store = new Store(join(dir, 'orchestrator.sqlite'));
+    try {
+      store.saveSettings({ executor: { directory: node.workspace, model: defaultModel, maxWorkers }, eval: { model: null },
+        sources: { jarvis: { enabled: true, config: { deploymentId: node.id, principalId: 'local-user' } } } });
+    } finally { store.close(); }
+  };
+  save(5);
+  for (let i = 0; i < 12; i++) {
+    if (i === 6) save(7);
+    assert.equal((await control.executionView(node)).execution.maxWorkers, i < 6 ? 5 : 7);
+    assert.equal(status(await control.get({ view: 'topology' }), node.id).sleepReason, 'idle');
+  }
+  assert.equal(events().includes('management-open'), false);
+  const root = manager.instance('root');
+  const call = (operation, commandId) => manager.delegate(root, root.generation, {
+    targetInstanceId: node.id, delegationId: 'delegation-1', parentTicketId: 'ticket-1', parentAssignmentId: 'assignment-1',
+    parentDecisionId: 'decision-1', operation, commandId, tools: ['read'], path: ['root'],
+    ...(operation === 'stop' ? { text: 'Stop the original assignment.' } : {}) });
+  const reads = await Promise.all(Array.from({ length: 5 }, (_, i) => call('query', 'query-' + i)));
+  assert.deepEqual(reads.map(row => row.commandId), ['query-0', 'query-1', 'query-2', 'query-3', 'query-4']);
+  assert.equal(new Set(reads.map(row => row.pid)).size, 1);
+  assert.equal(events().filter(event => event === 'management-open').length, 1);
+  assert.equal((await call('stop', 'stop-1')).executionStopped, true);
+  assert.equal(item.management, undefined);
+  assert.equal(item.phase, 'stopped');
+  assert.equal(events().filter(event => event === 'management-close').length, 1);
+  await call('query', 'later');
+  const timer = item.management.idleTimer;
+  assert.equal((await control.executionView(node)).execution.maxWorkers, 7);
+  assert.equal(item.management.idleTimer, timer, 'inspection must not renew a borrowed management process');
+  for (let i = 0; i < 200 && item.management; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(item.management, undefined, 'the last passive reader must release the idle owner');
+  assert.equal(events().filter(event => event === 'management-close').length, 2);
+  for (const operation of ['query', 'stop']) {
+    await call('query', 'open-before-' + operation);
+    const previous = item.management;
+    previous.child.kill();
+    await previous.exited;
+    assert.equal(previous.ended, true);
+    assert.equal(item.management, previous);
+    const next = await call(operation, 'recover-' + operation);
+    assert.notEqual(next.pid, previous.child.pid);
+    if (operation === 'stop') assert.equal(next.executionStopped, true);
+    else assert.equal(next.commandId, 'recover-query');
+  }
+  const opens = events().filter(event => event === 'management-open').length;
+  writeFileSync(join(dir, 'process-instance.json'), JSON.stringify({ instanceId: 'different', workspace: node.workspace }));
+  assert.ok((await control.executionView(node)).executionError);
+  assert.equal(events().filter(event => event === 'management-open').length, opens + 1, 'unverified settings require the owner');
+});
 
 test('progressive settings read committed models before slow catalogs without starting owners or trusting a different workspace', async t => {
   const { Store } = await import('../../lib/process-runtime.js');

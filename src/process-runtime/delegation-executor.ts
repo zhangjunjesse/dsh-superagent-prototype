@@ -1,5 +1,5 @@
 /** Proxy executor: persistent bindings and polling, without occupying a local Worker slot. */
-import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTransport, type Assignment, type ResultReviewDecision, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTransport, type Assignment, type ResultReviewDecision, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { ResolveHelp } from '../app/help.ts'
 import { ParentHelp, pendingHelp, settleStoppedHelp, verifyHelpSnapshot, type Supply } from './parent-help.ts'
@@ -8,7 +8,7 @@ import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DelegationRequestSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
 import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, type DelegationSourceInput } from '../sources/delegation-context.ts'
-import { delegationScanVersion, type InboundDelegations } from './delegation-ingress.ts'
+import { acceptsNote, notePrefix, type InboundDelegations } from './delegation-ingress.ts'
 import { isPullTicket } from './pull-policy.ts'
 import { hasOperationGrant, type OperationAuthority, type OperationScope } from './material-checks.ts'
 import { artifactIdentity, ArtifactReferenceSchema, type ArtifactReference } from './artifact-contract.ts'
@@ -22,7 +22,7 @@ export interface DelegationBinding {
   request: DelegationRequest; accepted?: boolean; stopped?: boolean; finished?: boolean;
   parallelTarget?: string;
   supply?: Supply;
-  commands: Record<string, { request: DelegationRequest; inputId?: string; settled?: boolean; rejected?: boolean }>;
+  commands: Record<string, { request: DelegationRequest; inputId?: string; settled?: boolean; rejected?: boolean; superseded?: true }>;
   snapshot?: DelegationSnapshot; reportHash?: string; question?: { parentId: string; childId: string }; error?: string;
   retryAt?: number; failures?: number; submitAttempted?: boolean;
   reviewId?: string;
@@ -35,6 +35,8 @@ export interface DelegationBinding {
 const selections = family<string | { target: string; materialRequirements?: TaskMaterialRequirement[] }, [string]>('process-delegation:route:')
 type Binding = DelegationBinding
 const outgoing = family<Binding, [string]>('process-delegation:out:')
+type BindingKey = ReturnType<typeof outgoing>
+const questionPollMs = 3_000
 // SQLite derives these keys from the authoritative row itself. INSERT, UPDATE, DELETE, rollback and
 // WAL recovery advance the row and its index under the same SQLite commit sequence, including old writers.
 const parentIndex = 'process_delegation_parent_v1'
@@ -69,6 +71,10 @@ function bindingsFor(store: Store, ticketId: string): Binding[] {
 }
 
 const targetGrants = family<{ ticketId: string; target: string; tools: string[] }, [string]>('process-delegation:target-grant:')
+type QuestionGrant = { name: string; version: symbol; generation: number }
+type IdleBinding =
+  | { version: symbol; ticketId?: never; question?: never }
+  | { version: symbol; ticketId: string; ticket: symbol; question?: { grant: QuestionGrant; since: number } }
 /** Root contracts are fixed at the first host admission and reused by retries. */
 const taskMaterialBindings = family<TaskMaterialBundle, [string]>('process-delegation:task-materials:')
 // Keep this exact legacy projection recognizable after restart, including rows whose error/hash were already cleared.
@@ -89,13 +95,38 @@ function failedSubmission(row: Binding, snapshot: DelegationSnapshot): boolean {
     && admissionRejected(snapshot, row.request.commandId)
 }
 
+/** A retry can keep the attention id while replacing its receiving assignment. */
+function openQuestion(snapshot?: DelegationSnapshot) {
+  if (snapshot?.ticketId && snapshot.assignmentId && !snapshot.executionStopped && !snapshot.launchFailure
+    && (snapshot.status === 'blocked' || snapshot.status === 'running')) return snapshot.question
+}
+function sameQuestion(row: Binding, snapshot: DelegationSnapshot): boolean {
+  const question = openQuestion(snapshot), previous = row.snapshot
+  return !!question && row.question?.childId === question.id && previous?.question?.id === question.id
+    && previous.question.text === question.text && previous.ticketId === snapshot.ticketId && previous.assignmentId === snapshot.assignmentId
+}
+
+/** Withdrawing a stale delivery does not authorize completion over the user's last answer. */
+function unconsumedAnswer(row: Binding, ticket: Ticket): boolean {
+  if (!Object.values(row.commands).some(command => command.superseded)) return false
+  for (let i = ticket.inputs.length - 1; i >= 0; i--) {
+    const id = key(row.request.delegationId, 'input', ticket.inputs[i]!.id), command = row.commands[id]
+    if (command?.request.operation === 'answer') return !!command.superseded || !command.settled || !!command.rejected
+      || row.snapshot?.receipts[id] !== 'applied' || !!row.snapshot.awaitingWorker?.includes(id)
+  }
+  return true
+}
+
 /** Keeps one parent Assignment bound to one child and reconciles its commands and evidence. */
 export class DelegationExecutor {
   /** Durable intent survives a crash; only a live promise can hold off another attempt in this owner. */
   private readonly preparing = new Map<string, Promise<void>>()
   /** One fresh review CAS per owner boot; repeated poll ticks do not repeatedly wake the main Session. */
   private readonly recovered = new Set<string>()
-  private idleVersion?: string
+  private scan?: { directory: symbol; names: BindingKey[] }
+  private capabilityGeneration = 0
+  /** Cache only the dependencies of the decision to skip this binding. */
+  private readonly idle = new Map<BindingKey, IdleBinding>()
   constructor(private config: Config, private store: Store, private engine: Engine,
     private send?: (request: DelegationRequest) => Promise<DelegationSnapshot>, private frozen: () => boolean = () => false,
     private ready: (instanceId: string) => boolean = () => false,
@@ -117,7 +148,7 @@ export class DelegationExecutor {
         if (!this.incoming) throw new Error('Cannot verify the original material requirements')
         return taskRequirementsForTarget(this.incoming.operationRequirements(ticket), target)
       },
-      save: row => this.store.set(this.rowKey(row), row), targets: () => this.config.delegationTargets ?? [],
+      save: row => this.store.setIfChanged(this.rowKey(row), row), targets: () => this.config.delegationTargets ?? [],
       ready: id => !!this.send && this.ready(id), tools: (ticket, target) => this.targetTools(ticket, target),
       pinned: (ticket, target, tools) => {
         const name = targetGrants(key(ticket.id, target.instanceId))
@@ -216,6 +247,9 @@ export class DelegationExecutor {
   }
   /** A target already used by this task cannot regain capabilities removed by later settings. */
   narrowCapabilities(workerTools: readonly string[], targets: readonly Capability[]): void {
+    // configureCapabilities also covers pre-grant bindings and polls already awaiting a reply.
+    this.capabilityGeneration++
+    for (const [name, entry] of this.idle) if (entry.question) this.idle.delete(name)
     for (const name of this.store.keys(targetGrants)) {
       const saved = this.store.get(name)!, target = targets.find(item => item.instanceId === saved.target)
       this.store.set(name, { ...saved, tools: saved.tools.filter(tool => workerTools.includes(tool) && target?.tools.some(name => name === tool)) })
@@ -337,7 +371,7 @@ export class DelegationExecutor {
         const current = this.store.tickets.get(ticket.id), currentAssignment = current && latestAssignment(current)
         if (current && liveTicket(current) && currentAssignment?.id === assignment.id && currentAssignment.state !== 'ended'
           && currentAssignment.report?.summary !== summary)
-          this.engine.report(ticket.id, { state: 'blocked', summary })
+          this.report(current, { state: 'blocked', summary })
       })
       return
     }
@@ -354,7 +388,7 @@ export class DelegationExecutor {
         const current = this.store.tickets.get(ticket.id), currentAssignment = current && latestAssignment(current)
         if (current && liveTicket(current) && currentAssignment?.id === assignment.id && currentAssignment.state !== 'ended'
           && currentAssignment.report?.summary !== summary)
-          this.engine.report(ticket.id, { state: 'blocked', summary })
+          this.report(current, { state: 'blocked', summary })
       })
       return
     }
@@ -386,7 +420,7 @@ export class DelegationExecutor {
         const current = this.store.tickets.get(ticket.id), currentAssignment = current && latestAssignment(current)
         if (current && liveTicket(current) && currentAssignment?.id === assignment.id && currentAssignment.state !== 'ended'
           && currentAssignment.report?.summary !== summary)
-          this.engine.report(ticket.id, { state: 'blocked', summary })
+          this.report(current, { state: 'blocked', summary })
       })
       return
     }
@@ -484,12 +518,12 @@ export class DelegationExecutor {
   stop(ticket: Ticket, assignment: Assignment): void {
     for (const { name, row } of bindingEntriesFor(this.store, ticket.id)) {
       if (row.request.parentAssignmentId !== assignment.id || row.finished) continue
-      if (row.supply) { row.stopped = true; this.store.set(name, row); continue }
+      if (row.supply) { row.stopped = true; this.store.setIfChanged(name, row); continue }
       // Completion of this proxy's own verified report is not a new stop request.
       if (row.snapshot?.status === 'completed' && (assignment.report?.state === 'ready' || assignment.endedReason === 'continuedAfterReview')) {
-        row.finished = true; this.store.set(name, row); continue
+        row.finished = true; this.store.setIfChanged(name, row); continue
       }
-      row.stopped = true; this.store.set(name, row)
+      row.stopped = true; this.store.setIfChanged(name, row)
     }
   }
   owns(ticket: Ticket): boolean { return this.remote(ticket) }
@@ -508,6 +542,10 @@ export class DelegationExecutor {
   }
   /** Only an applied submission with its original failed evidence can authorize a review relay. */
   ownsFailedReview(ticket: Ticket, assignment: Assignment, review: { id: string; evidenceRef: string }): boolean {
+    return this.matchesReviewedBindings(ticket, assignment, review, 'failed')
+  }
+  private matchesReviewedBindings(ticket: Ticket, assignment: Assignment, review: { id: string; evidenceRef: string },
+    outcome: 'completed' | 'failed', polling = false): boolean {
     const targets = this.targets(ticket, assignment)
     if (!this.helpReady(ticket, assignment) || !targets.length || new Set(targets).size !== targets.length) return false
     const entries = this.entriesFor(ticket.id, assignment.id)
@@ -516,17 +554,36 @@ export class DelegationExecutor {
     try {
       for (const [index, { row }] of entries.entries()) {
         const { request, snapshot } = row
-        if (!row.accepted || row.stopped || row.finished || row.error || row.handoff || row.replacement || row.question
+        if (!row.accepted || row.stopped || row.finished || row.error || row.handoff || row.replacement
           || row.reviewId !== review.id || request.operation !== 'submit' || request.targetInstanceId !== targets[index]
           || request.parentTicketId !== ticket.id || request.parentAssignmentId !== assignment.id || request.parentDecisionId !== ticket.decisionId
           || !snapshot?.ticketId || !snapshot.assignmentId || snapshot.question || snapshot.admissionFence || snapshot.awaitingWorker?.length
           || snapshot.receipts[request.commandId] !== 'applied' || !['completed', 'failed'].includes(snapshot.status)
-          || Object.values(row.commands).some(command => !command.settled || command.rejected)) return false
+          || Object.values(row.commands).some(command => !command.settled || command.rejected) || unconsumedAnswer(row, ticket)) return false
+        if (polling) {
+          if ((snapshot.status === 'failed' && snapshot.executionStopped !== true) || (outcome === 'failed' && row.question)
+            || row.supply || row.retryAt !== undefined || row.failures || snapshot.departmentWaits?.length
+            || pendingHelp(row, snapshot) || Object.values(snapshot.receipts).includes('pending')) return false
+          // The question mapping survives a delivered answer. Only a matching receipt can retire it for polling.
+          if (row.question && !Object.values(row.commands).some(({ request: answer }) => answer.operation === 'answer'
+            && answer.questionId === row.question!.childId && snapshot.receipts[answer.commandId] === 'applied')) return false
+        } else if (row.question) return false
         this.verify(row, snapshot)
         if (snapshot.status === 'failed') failed = true
       }
-      return failed && this.combinedEvidence(entries) === review.evidenceRef
+      return failed === (outcome === 'failed') && this.combinedEvidence(entries) === review.evidenceRef
     } catch { return false }
+  }
+  /** A durable offer waits locally. It is neither acceptance nor proof of native cleanup. */
+  private waitingForReview(row: Binding, ticket: Ticket): boolean {
+    if (!row.reviewId || row.supply || row.stopped || row.handoff || row.replacement || row.error
+      || ticket.cancellation || ticket.delivery || ticket.attention || ticket.undelivered.length) return false
+    const assignment = latestAssignment(ticket)!, review = assignment.resultReviews?.at(-1), report = assignment.report
+    if (assignment.state !== 'running' || !review || review.id !== row.reviewId || review.decision
+      || !report || report.summary !== review.summary || report.at > review.at
+      || !['waiting', 'failed'].includes(report.state)) return false
+    return this.matchesReviewedBindings(ticket, assignment, review, report.state === 'failed' ? 'failed' : 'completed', true)
+      && this.engine.router.matchesReview(ticket, assignment, review)
   }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
@@ -574,14 +631,14 @@ export class DelegationExecutor {
     if (!entries.length || entries.some(e => e.row.request.parentDecisionId !== ticket.decisionId)) throw new Error('The original retry producer binding is unavailable')
     for (const { name, row } of bindingEntriesFor(this.store, ticket.id)) {
       if (row.supply && row.request.parentAssignmentId === assignment.id && !row.finished)
-        this.store.set(name, { ...row, stopped: true, retryAt: undefined })
+        this.store.setIfChanged(name, { ...row, stopped: true, retryAt: undefined })
     }
     for (const { name, row } of entries) {
       if (row.replacement && row.replacement.operationId !== operationId) throw new Error('The original assignment already has another retry intent')
       // A contradictory read-back requires a fresh explicit decision before cleanup may stop a live producer.
       // A pre-upgrade retry may already have sent its immutable stop command. Keep its original bytes on recovery.
       const replacement = row.replacement?.operationId === operationId ? row.replacement : undefined
-      this.store.set(name, { ...row, replacement: replacement?.needsDecision
+      this.store.setIfChanged(name, { ...row, replacement: replacement?.needsDecision
         ? { operationId, ...(replacement.explicitReason && { explicitReason: true }) } : replacement ?? { operationId, explicitReason: true } })
     }
   }
@@ -614,13 +671,13 @@ export class DelegationExecutor {
         if (query.status === 'stopped' && !query.ticketId && query.receipts[stopId] === 'applied') return
         const retained = this.store.get(name)!
         this.store.atomic(() => {
-          this.store.set(name, { ...retained, replacement: { ...before.replacement!, needsDecision: true } })
+          this.store.setIfChanged(name, { ...retained, replacement: { ...before.replacement!, needsDecision: true } })
           this.engine.deliveryFailed(ticketId, assignmentId, 'The child admission outcome changed. Inspect the original execution before retrying.')
         })
         throw new Later('Child admission failure is no longer confirmed')
       }, before.parallelTarget)
       const row = this.store.get(name)!
-      this.store.set(name, { ...row, finished: true, snapshot: stopped,
+      this.store.setIfChanged(name, { ...row, finished: true, snapshot: stopped,
         replacement: { operationId, stopped, ...(before.replacement?.explicitReason && { explicitReason: true }) }, error: undefined, retryAt: undefined })
       if (!current) allCurrent = false
     }
@@ -655,14 +712,14 @@ export class DelegationExecutor {
       if (initial.handoff?.stopped?.executionStopped && initial.handoff.reviewId === reviewId && initial.handoff.evidenceRef === evidenceRef) continue
       const singleEvidence = this.evidence(initial.snapshot!)
       const prior = initial.handoff?.evidenceRef === evidenceRef ? initial.handoff : undefined
-      this.store.set(name, { ...initial, handoff: { ...prior, reviewId, evidenceRef, stopping: true, error: undefined } })
+      this.store.setIfChanged(name, { ...initial, handoff: { ...prior, reviewId, evidenceRef, stopping: true, error: undefined } })
       try {
         const { query, stopped, current } = await this.confirmStopped(ticketId, assignmentId, key('handoff', reviewId), query => {
           const retryStopped = prior?.stopAttempted && query.status === 'stopped'
             && fingerprint([query.help]) === fingerprint([initial.snapshot?.help])
             && fingerprint(verifiedDelegationArtifacts(query)) === fingerprint(verifiedDelegationArtifacts(initial.snapshot!))
           if (this.evidence(query) !== singleEvidence && !retryStopped) {
-            this.store.atomic(() => { const row = this.store.get(name)!; delete row.handoff; this.apply(row, query); this.store.set(name, row) })
+            this.store.atomic(() => { const row = this.store.get(name)!; delete row.handoff; this.apply(row, query); this.store.setIfChanged(name, row) })
             throw new Error('The producer result changed during verification; read the current review before reassigning')
           }
           for (const artifact of verifiedDelegationArtifacts(query)) {
@@ -670,16 +727,16 @@ export class DelegationExecutor {
             ArtifactReferenceSchema.parse({ instanceId: artifact.instanceId, ticketId: artifact.ticketId, assignmentId: artifact.assignmentId, version: artifact.version })
           }
           const beforeStop = this.store.get(name)!
-          this.store.set(name, { ...beforeStop, handoff: { ...beforeStop.handoff!, queried: query, stopAttempted: true } })
+          this.store.setIfChanged(name, { ...beforeStop, handoff: { ...beforeStop.handoff!, queried: query, stopAttempted: true } })
         }, initial.parallelTarget)
         if (fingerprint([query.help]) !== fingerprint([stopped.help])) {
-          this.store.atomic(() => { const row = this.store.get(name)!; delete row.handoff; this.apply(row, stopped); this.store.set(name, row) })
+          this.store.atomic(() => { const row = this.store.get(name)!; delete row.handoff; this.apply(row, stopped); this.store.setIfChanged(name, row) })
           throw new Error('The final help checkpoint changed during cleanup. Review the updated evidence.')
         }
         // Cleanup may change the status/summary; the registered artifact versions must stay identical.
         if (fingerprint(verifiedDelegationArtifacts(stopped)) !== fingerprint(verifiedDelegationArtifacts(query))) throw new Error('Producer artifacts changed while stopping; inspect the current versions before handoff')
         const row = this.store.get(name)!
-        this.store.set(name, { ...row, finished: true, error: undefined, retryAt: undefined, failures: undefined, snapshot: { ...row.snapshot!, executionStopped: true },
+        this.store.setIfChanged(name, { ...row, finished: true, error: undefined, retryAt: undefined, failures: undefined, snapshot: { ...row.snapshot!, executionStopped: true },
           handoff: { ...row.handoff!, reviewId, evidenceRef, stopping: false, stopped, error: undefined, retryAt: undefined } })
         if (!current) throw new Error('The original assignment was cancelled or replaced during handoff cleanup')
       } catch (error) {
@@ -693,7 +750,7 @@ export class DelegationExecutor {
     const row = this.store.get(name)!, handoff = row.handoff
     if (!handoff || row.stopped || !this.current(row)) return
     const failures = (handoff.failures ?? 0) + 1
-    this.store.set(name, { ...row, handoff: { ...handoff, error: String(error), failures,
+    this.store.setIfChanged(name, { ...row, handoff: { ...handoff, error: String(error), failures,
       retryAt: Date.now() + Math.min(30000, 500 * 2 ** Math.min(failures - 1, 6)) } })
   }
   private async recoverHandoff(name: ReturnType<DelegationExecutor['name']>): Promise<void> {
@@ -724,11 +781,11 @@ export class DelegationExecutor {
       for (const item of freshEntries) {
         if (announce) item.row.handoff!.recoveryGeneration = (item.row.handoff!.recoveryGeneration ?? 0) + 1
         delete item.row.handoff!.error; delete item.row.handoff!.retryAt
-        this.store.set(item.name, item.row)
+        this.store.setIfChanged(item.name, item.row)
       }
-      const review = this.engine.stageResultReview(ticket.id, assignment.id, handoff.evidenceRef, original.summary)
+      const review = this.stageReview(ticket, assignment.id, handoff.evidenceRef, original.summary)
       for (const item of freshEntries) {
-        item.row.reviewId = review.id; item.row.handoff!.reviewId = review.id; this.store.set(item.name, item.row)
+        item.row.reviewId = review.id; item.row.handoff!.reviewId = review.id; this.store.setIfChanged(item.name, item.row)
       }
       if (announce) this.store.afterCommit(() => this.recovered.add(groupKey))
     })
@@ -756,9 +813,11 @@ export class DelegationExecutor {
       }
       for (const { row } of entries) {
         this.verify(row, row.snapshot!)
-        if (decision.kind === 'accept' && row.snapshot!.status !== 'completed') {
+        if (decision.kind === 'accept' && (row.snapshot!.status !== 'completed' || row.snapshot!.question)) {
           throw new Error('The child did not complete the task; arrange remaining work or ask the user through the parent conversation')
         }
+        if (decision.kind === 'accept' && unconsumedAnswer(row, ticket))
+          throw new Error('Unconsumed task inputs prevent completion; arrange the remaining work')
         if (decision.kind === 'continue') {
           const review = assignment.resultReviews?.at(-1), handoff = row.handoff
           if (!review || !handoff?.stopped?.executionStopped || handoff.stopping || handoff.error
@@ -823,9 +882,22 @@ export class DelegationExecutor {
     verifiedGithubDraftReceipt(snapshot)
     verifiedGithubDraftFileCheck(snapshot)
   }
-  private controls(row: Binding, ticket: Ticket): void {
+  private controls(row: Binding, ticket: Ticket, snapshot: DelegationSnapshot, phase: 'send' | 'apply'): void {
     if (row.supply) return
     for (const input of ticket.inputs.filter(input => ticket.undelivered.includes(input.id))) {
+      if (input.kind === 'note') {
+        const commandId = notePrefix + key(row.request.delegationId, 'note', input.id)
+        if (acceptsNote(snapshot)) {
+          // Upgrade a pending pre-migration command before it can reach a different owner.
+          const saved = row.commands[commandId]
+          if (!saved) row.commands[commandId] = { inputId: input.id, request: { ...row.request, operation: 'note', commandId, text: input.text } }
+          else if (!saved.settled && saved.request.operation === 'append') saved.request.operation = 'note'
+        } else if (['completed', 'failed', 'stopped'].includes(snapshot.status) && !snapshot.receipts[commandId] && !row.commands[commandId]?.settled) {
+          // Completion raced delivery. A fresh review can continue with the unconsumed note.
+          delete row.commands[commandId]
+        }
+        continue
+      }
       if (input.kind !== 'trigger' || ticket.origin.triggerIds.includes(input.triggerId)) continue
       const trigger = this.store.triggers.get(input.triggerId), operation = trigger?.dispatch?.operation
       if (!trigger || !operation || !['append', 'answer'].includes(operation)) continue
@@ -837,7 +909,8 @@ export class DelegationExecutor {
           if (row.question?.parentId !== trigger.dispatch?.attentionId) {
             const siblings = this.entriesFor(ticket.id, row.request.parentAssignmentId)
             const expected = this.targets(ticket, latestAssignment(ticket)).length
-            const anyMatch = siblings.some(entry => entry.row.question?.parentId === trigger.dispatch?.attentionId)
+            const anyMatch = siblings.some(entry => entry.row.question?.parentId === trigger.dispatch?.attentionId
+              || Object.values(entry.row.commands).some(c => c.inputId === input.id && c.request.operation === 'answer'))
             if (!anyMatch && siblings.length === expected && siblings.every(entry => !!entry.row.snapshot)) {
               this.engine.deliveryFailed(ticket.id, row.request.parentAssignmentId, 'Parent question no longer maps to any parallel child question')
               throw new Error('Parent question no longer maps to any parallel child question')
@@ -847,16 +920,57 @@ export class DelegationExecutor {
         } else if (row.question?.parentId !== trigger.dispatch?.attentionId) {
           throw new Error('Parent question no longer maps to the child question')
         }
+        // Record an already obsolete input only in the atomic reconciliation below. It must
+        // never appear as an outstanding delivery intent, even across a process interruption.
+        if (phase === 'send' && !sameQuestion(row, snapshot)) continue
       }
       const inputContext = this.sourceInput(ticket, input)
       row.commands[commandId] = { inputId: input.id, request: { ...row.request, operation: operation as 'append' | 'answer', commandId,
         text: trigger.text, ...(inputContext ? { inputContext } : {}), ...(operation === 'answer' ? { questionId: row.question!.childId } : {}) } }
     }
   }
+  /** Match only the original, admitted parent answer. Never redirect its text to a new question. */
+  private answerInput(row: Binding, ticket: Ticket, command: Binding['commands'][string]) {
+    const input = ticket.inputs.find(item => item.id === command.inputId)
+    const receipt = input?.kind === 'trigger' && this.engine.commandReceipt(input.triggerId)?.consumption
+    if (!input || input.kind !== 'trigger' || !receipt || receipt.outcome !== 'applied' || !receipt.attentionId
+      || receipt.triggerId !== input.triggerId || row.commands[command.request.commandId] !== command
+      || receipt.ticketId !== ticket.id || receipt.inputId !== input.id || ticket.decisionId !== row.request.parentDecisionId
+      || command.request.commandId !== key(row.request.delegationId, 'input', input.id))
+      throw new Error('Delegated answer no longer matches its admitted parent input')
+    return { input, parentId: receipt.attentionId }
+  }
+
+  /** An absent command on a fresh query or a final conflict can prove that an answer expired.
+   * Pending and applied receipts still belong to the normal admission/Worker delivery protocol. */
+  private reconcileAnswers(row: Binding, ticket: Ticket, snapshot: DelegationSnapshot, mapped: boolean): void {
+    if (!ticket.undelivered.length || !snapshot.ticketId || !snapshot.assignmentId || snapshot.status === 'pending') return
+    let changed = false
+    for (const [id, command] of Object.entries(row.commands)) {
+      if (command.request.operation !== 'answer' || command.superseded || !command.inputId
+        || !ticket.undelivered.includes(command.inputId)) continue
+      const receipt = snapshot.receipts[id]
+      if (receipt !== undefined && receipt !== 'conflict') continue
+      const conflict = row.parallelTarget ? `Child ${row.request.targetInstanceId} rejected answer: conflict` : 'Child rejected answer: conflict'
+      if (command.settled && !(command.rejected && receipt === 'conflict' && ticket.delivery?.error === conflict)) continue
+      const { input, parentId } = this.answerInput(row, ticket, command)
+      if (mapped && row.question?.childId === command.request.questionId && row.question?.parentId === parentId) continue
+      // Retire this one obsolete address atomically with the new projection. Retain the input,
+      // original command and actual receipt, without claiming the child received or read it.
+      if (command.settled && ticket.delivery?.error === conflict) delete ticket.delivery
+      command.settled = true
+      command.superseded = true
+      delete command.rejected
+      ticket.undelivered = ticket.undelivered.filter(item => item !== input.id)
+      input.readAt ??= null
+      changed = true
+    }
+    if (changed) this.store.tickets.save(ticket)
+  }
   /** Mark the original fixed bindings before awaiting any remote control. */
   requestCancellation(ticketId: string): boolean {
     const pending = bindingsFor(this.store, ticketId).filter(row => row.snapshot?.executionStopped !== true)
-    for (const row of pending) this.store.set(this.rowKey(row),
+    for (const row of pending) this.store.setIfChanged(this.rowKey(row),
       { ...row, stopped: true, finished: false, retryAt: undefined })
     return pending.length > 0
   }
@@ -881,7 +995,7 @@ export class DelegationExecutor {
     for (const row of rows) {
       const ticket = this.current(row)
       if (ticket && !retained.has(row.request.delegationId)) this.engine.stopTicket(ticket.id, 'Owning organization runtime stopped.')
-      if (!retained.has(row.request.delegationId)) this.store.set(this.rowKey(row), { ...this.store.get(this.rowKey(row))!, stopped: true })
+      if (!retained.has(row.request.delegationId)) this.store.setIfChanged(this.rowKey(row), { ...this.store.get(this.rowKey(row))!, stopped: true })
     }
     const errors: Error[] = []
     for (const pending of rows) {
@@ -897,14 +1011,42 @@ export class DelegationExecutor {
         const finished = { ...this.store.get(name)!, stopped: retained.has(row.request.delegationId) ? row.stopped : true, finished: true,
           snapshot: this.stoppedSnapshot(row, snapshot), error: undefined, retryAt: undefined }
         settleStoppedHelp(finished)
-        this.store.set(name, finished)
+        this.store.setIfChanged(name, finished)
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        this.store.set(name, { ...this.store.get(name)!, stopped: retained.has(row.request.delegationId) ? row.stopped : true, error: message })
+        this.store.setIfChanged(name, { ...this.store.get(name)!, stopped: retained.has(row.request.delegationId) ? row.stopped : true, error: message })
         errors.push(new Error(`${row.request.targetInstanceId}/${row.request.delegationId}: ${message}`))
       }
     }
     if (errors.length) throw new AggregateError(errors, errors.map(error => error.message).join('; '))
+  }
+  // Core holds automatic inputs on a local blocked/failed report. A remote
+  // report cannot acknowledge a parent's queued facts. Preserve just those
+  // still pending *after* applying receipts, in the same commit as the report.
+  private relay<T>(ticket: Ticket, emit: () => T): T {
+    if (!ticket.undelivered.length || !ticket.inputs.some(input => input.kind === 'note' && ticket.undelivered.includes(input.id))) return emit()
+    return this.store.atomic(() => {
+      const before = this.store.tickets.get(ticket.id)!
+      const result = emit()
+      const after = this.store.tickets.get(ticket.id)!
+      if (!liveTicket(after) || latestAssignment(before)?.id !== latestAssignment(after)?.id) return result
+      const queued = new Set(before.undelivered), pending = new Set(after.undelivered)
+      for (const input of before.inputs) {
+        if (input.kind === 'note' && queued.has(input.id)) pending.add(input.id)
+      }
+      if (pending.size > after.undelivered.length) {
+        after.undelivered = [...before.undelivered.filter(id => pending.has(id)), ...after.undelivered.filter(id => !queued.has(id))]
+        this.store.tickets.save(after)
+      }
+      return result
+    })
+  }
+  private report(ticket: Ticket, report: WorkerReport) {
+    return this.relay(ticket, () => this.engine.report(ticket.id, report))
+  }
+  private stageReview(ticket: Ticket, assignmentId: string, evidence: string, summary: string,
+    recovery?: Parameters<Engine['stageResultReview']>[4], report?: WorkerReport) {
+    return this.relay(ticket, () => this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery, report))
   }
   private applyParallel(row: Binding, snapshot: DelegationSnapshot, ticket: Ticket): void {
     const assignmentId = row.request.parentAssignmentId
@@ -931,7 +1073,7 @@ export class DelegationExecutor {
       }
     }
     delete row.error
-    this.store.set(selfName, row)
+    this.store.setIfChanged(selfName, row)
 
     // SQLite reads return detached copies. The caller also saves its current row after apply, so all
     // aggregate mutations, including the question binding and review id, must reach that very row.
@@ -949,7 +1091,7 @@ export class DelegationExecutor {
       if (!matchingCmds.length) continue
       const isAnswer = matchingCmds.some(c => c.request.operation === 'answer')
       const allApplied = isAnswer
-        ? matchingCmds.some(c => c.settled && !c.rejected)
+        ? matchingCmds.some(c => c.settled && !c.rejected && !c.superseded)
         : (entries.length === expectedCount && matchingCmds.length === expectedCount && matchingCmds.every(c => c.settled && !c.rejected))
       if (allApplied) {
         this.engine.inputsDelivered(ticket.id, assignmentId, [inputId])
@@ -960,27 +1102,27 @@ export class DelegationExecutor {
     // One visible parent question at a time. A later question cannot displace it, even if it is
     // earlier in the target list. Keep the binding while the accepted answer is still being routed.
     const active = entries.find(({ row }) => row.question && row.question.parentId === ticket.attention?.id
-      && row.question.childId === row.snapshot?.question?.id)
+      && row.question.childId === openQuestion(row.snapshot)?.id)
     if (active) return
-    const questionEntry = entries.find(e => e.row.snapshot?.question)
+    const questionEntry = entries.find(e => openQuestion(e.row.snapshot))
     if (questionEntry?.row.snapshot?.question) {
       const qSnap = questionEntry.row.snapshot, question = qSnap.question!
       const qHash = fingerprint(['parallel-question', qSnap.childInstanceId, question])
-      const attention = this.engine.report(ticket.id, {
+      const attention = this.report(ticket, {
         state: 'blocked',
         summary: '[' + qSnap.childInstanceId + '] ' + (qSnap.summary ?? 'Child delegation blocked awaiting answer'),
-        question: question.text, questionBinding: key(questionEntry.row.request.delegationId, question.id),
+        question: question.text, questionBinding: key(questionEntry.row.request.delegationId, qSnap.assignmentId!, question.id),
       }).attention
       if (!attention) throw new Error('Missing parent question for delegated answer')
       questionEntry.row.question = { parentId: attention.id, childId: question.id }
       questionEntry.row.reportHash = qHash
-      this.store.set(questionEntry.name, questionEntry.row)
+      this.store.setIfChanged(questionEntry.name, questionEntry.row)
       return
     }
 
     const isSettled = (item: Binding): boolean => {
       const snap = item.snapshot
-      if (!snap || snap.question) return false
+      if (!snap || openQuestion(snap)) return false
       if (Object.values(item.commands).some(c => !c.settled)) return false
       if (admissionRejected(snap, item.request.commandId)) return true
       return ['completed', 'blocked', 'failed', 'stopped'].includes(snap.status)
@@ -989,7 +1131,7 @@ export class DelegationExecutor {
 
     if (entries.length < expectedCount || !entries.every(e => isSettled(e.row)) || !this.helpReady(ticket, latestAssignment(ticket)!)) {
       const statusSummary = entries.map(e => `${e.row.request.targetInstanceId}: ${e.row.snapshot?.status ?? 'pending'}`).join(', ')
-      this.engine.report(ticket.id, { state: 'waiting', summary: `Parallel child execution in progress (${statusSummary}).`, question: null })
+      this.report(ticket, { state: 'waiting', summary: `Parallel child execution in progress (${statusSummary}).`, question: null })
       return
     }
 
@@ -1020,15 +1162,17 @@ export class DelegationExecutor {
     const reviewReport = !allCompleted
       ? { state: (anyFailed ? 'failed' : 'blocked') as 'failed' | 'blocked', summary, question: null }
       : ticket.attention ? { state: 'waiting' as const, summary, question: null } : undefined
-    const reviewId = this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery, reviewReport).id
+    const reviewId = this.stageReview(ticket, assignmentId, evidence, summary, recovery, reviewReport).id
     for (const e of entries) {
       e.row.reviewId = reviewId
       e.row.reportHash = evidence
-      this.store.set(e.name, e.row)
+      this.store.setIfChanged(e.name, e.row)
     }
   }
   private apply(row: Binding, snapshot: DelegationSnapshot): void {
-    this.verify(row, snapshot); row.snapshot = snapshot
+    this.verify(row, snapshot)
+    const mapped = sameQuestion(row, snapshot), question = openQuestion(snapshot)
+    row.snapshot = snapshot
     const before = this.current(row)
     if (!before) return
     this.coordination?.observe(row, before)
@@ -1046,7 +1190,13 @@ export class DelegationExecutor {
       return
     }
     // IPC yields to user turns. Capture all inputs committed while a child reply was in flight.
-    this.controls(row, ticket)
+    this.controls(row, ticket, snapshot, 'apply')
+    this.reconcileAnswers(row, ticket, snapshot, mapped)
+    // Retain the existing delivery proof for a normally answered question. A withdrawal,
+    // replacement or retry must instead retire its old parent token, even with identical text.
+    const expired = !!row.question && !mapped && (!!question || !Object.values(row.commands).some(({ request }) =>
+      request.operation === 'answer' && request.questionId === row.question!.childId && snapshot.receipts[request.commandId] === 'applied'))
+    if (expired) { delete row.question; delete row.reportHash }
     if (row.request.taskContext?.materialMode === 'pull' && this.coordination?.asking(ticket)) return
     if (row.parallelTarget) {
       this.applyParallel(row, snapshot, ticket)
@@ -1076,10 +1226,10 @@ export class DelegationExecutor {
       }
     }
     // Never accept a result while a newer user input is still awaiting child admission.
-    if (snapshot.help) this.store.set(this.rowKey(row), row)
+    if (snapshot.help) this.store.setIfChanged(this.rowKey(row), row)
     const unsettled = Object.values(row.commands).some(command => !command.settled) || !this.helpReady(ticket, latestAssignment(ticket)!)
-    const rejected = Object.values(row.commands).some(command => command.rejected)
-    const hash = fingerprint([snapshot.status, snapshot.summary, snapshot.question, snapshot.departmentWaits, unsettled, rejected])
+    const rejected = Object.values(row.commands).some(command => command.rejected) || unconsumedAnswer(row, ticket)
+    const hash = fingerprint([snapshot.status, snapshot.summary, question, snapshot.departmentWaits, unsettled, rejected])
     // Older bindings may already have a failed report and its hash, but no review. A terminal
     // receipt authorizes review only, never consumption of the input or proof of native cleanup.
     const refused = failedSubmission(row, snapshot)
@@ -1089,26 +1239,27 @@ export class DelegationExecutor {
     if ((snapshot.admissionFence || refused) && !unsettled) {
       const summary = refused ? reportSummary : snapshot.summary || 'Child was explicitly stopped before admission. No input was consumed.'
       delete row.error
-      this.store.set(this.name(ticket.id, assignmentId), row)
-      row.reviewId = this.engine.stageResultReview(ticket.id, assignmentId, this.evidence(snapshot), summary, undefined,
+      this.store.setIfChanged(this.name(ticket.id, assignmentId), row)
+      row.reviewId = this.stageReview(ticket, assignmentId, this.evidence(snapshot), summary, undefined,
         { state: 'failed', summary, question: null }).id
       row.reportHash = hash
       return
     }
     if (snapshot.status === 'completed' && unsettled) {
       if (row.reportHash !== hash) {
-        this.engine.report(ticket.id, { state: 'blocked', summary: 'Child completed before the newer input was admitted; review the result and pending request.' })
+        this.report(ticket, { state: 'blocked', summary: 'Child completed before the newer input was admitted; review the result and pending request.',
+          ...(expired && { question: null }) })
       }
       row.reportHash = hash
       return
     }
     const repeated = hash === row.reportHash && snapshot.status !== 'completed' && !row.error
-    if (['completed', 'blocked', 'failed', 'stopped'].includes(snapshot.status) && !snapshot.question
+    if (['completed', 'blocked', 'failed', 'stopped'].includes(snapshot.status) && !question
       && snapshot.ticketId && snapshot.assignmentId && snapshot.summary?.trim() && !unsettled) {
       const evidence = this.evidence(snapshot)
       // Persist the transport binding in the same transaction as the review relay; completion remains the parent's decision.
       delete row.error
-      this.store.set(this.name(ticket.id, assignmentId), row)
+      this.store.setIfChanged(this.name(ticket.id, assignmentId), row)
       const reviewPrefix = snapshot.status === 'completed' && rejected
         ? 'Child completed before the newer input was admitted; review the result and arrange remaining work for the unconsumed input.\n\n'
         : ''
@@ -1123,23 +1274,24 @@ export class DelegationExecutor {
         ? { ...priorReport, state: 'blocked' as const } : undefined
       // Identical child evidence can follow a new input or permission change. Let Core compare the
       // full review context before publishing either the report or its relay, as for parallel results.
-      const reviewReport = snapshot.status === 'completed' ? undefined
+      const reviewReport = snapshot.status === 'completed' ? (expired ? { state: 'waiting' as const, summary, question: null } : undefined)
         : { state: (snapshot.status === 'blocked' ? 'blocked' : 'failed') as 'blocked' | 'failed', summary, question: null }
-      row.reviewId = this.engine.stageResultReview(ticket.id, assignmentId, evidence, summary, recovery, reviewReport).id
+      row.reviewId = this.stageReview(ticket, assignmentId, evidence, summary, recovery, reviewReport).id
     } else if (repeated) return
-    else if (['blocked', 'failed', 'stopped'].includes(snapshot.status)) {
+    else if (question || ['blocked', 'failed', 'stopped'].includes(snapshot.status)) {
       const hasPendingControl = !!snapshot.ticketId && Object.values(row.commands).some(command => !command.settled)
-      if (hasPendingControl && snapshot.status !== 'stopped') return
+      if (hasPendingControl && snapshot.status !== 'stopped' && !expired) return
       const previous = latestAssignment(ticket)?.report
       // A transport interruption can clear the cached hash. Re-reading the identical refusal is not a new failure after the person's input.
       if (previous?.state === 'failed' && previous.summary === reportSummary && admissionRejected(snapshot, row.request.commandId)) {
         row.reportHash = hash; return
       }
-      this.engine.report(ticket.id, { state: snapshot.status === 'blocked' ? 'blocked' : 'failed',
-        summary: reportSummary, question: snapshot.question?.text ?? null })
+      this.report(ticket, { state: question || snapshot.status === 'blocked' ? 'blocked' : 'failed',
+        summary: reportSummary, question: question?.text ?? null,
+        ...(question && !mapped && { questionBinding: key(row.request.delegationId, snapshot.assignmentId!, question.id) }) })
       const attention = this.store.tickets.get(ticket.id)?.attention
-      if (snapshot.question && attention) row.question = { parentId: attention.id, childId: snapshot.question.id }
-    } else this.engine.report(ticket.id, { state: 'waiting', summary: snapshot.departmentWaits?.length
+      if (question && attention) row.question = { parentId: attention.id, childId: question.id }
+    } else this.report(ticket, { state: 'waiting', summary: snapshot.departmentWaits?.length
       ? `Waiting for required departments: ${snapshot.departmentWaits.map(wait => wait.responsibility).join('; ')}`
       : snapshot.ticketId ? 'Child accepted the task and is executing.' : 'Waiting for child admission.', question: null })
     row.reportHash = hash
@@ -1165,31 +1317,74 @@ export class DelegationExecutor {
     try {
       this.engine.retryTicket(ticket.id)
       const name = this.name(ticket.id, assignmentId), accepted = this.store.get(name)
-      if (accepted?.replacement) this.store.set(name, { ...accepted, replacement: { ...accepted.replacement, followupInputId: followup.id } })
+      if (accepted?.replacement) this.store.setIfChanged(name, { ...accepted, replacement: { ...accepted.replacement, followupInputId: followup.id } })
     }
     catch (error) {
       // The original policy or admission fence can reject recovery. Keep a truthful, actionable failure.
       this.engine.deliveryFailed(ticket.id, assignmentId, `The child could not receive the follow-up. ${String(error)}`)
     }
   }
-  async tick(): Promise<void> {
-    if (!this.send) return
-    let idle = delegationScanVersion(this.store)
-    if (idle !== undefined && this.idleVersion === idle) return
-    const urgent: ReturnType<typeof outgoing>[] = []
+  /** Only arm after a successful poll. Re-read the committed mapping, including inputs that arrived
+   * during IPC. Even an automatic note held by Core updates the ticket and wakes the next tick. */
+  private waitForAnswer(name: BindingKey, grant: QuestionGrant): void {
+    const versions = this.store.committedVersions()
+    if (!versions || grant.generation !== this.capabilityGeneration || grant.version !== versions.row('kv', grant.name)) return
+    const version = versions.row('kv', name), row = this.store.get(name), snapshot = row?.snapshot
+    if (!row?.accepted || row.finished || row.stopped || row.supply || row.handoff || row.replacement
+      || row.error || row.failures || row.retryAt !== undefined || !row.question || snapshot?.status !== 'blocked'
+      || !snapshot.ticketId || !snapshot.assignmentId || snapshot.executionStopped || snapshot.question?.id !== row.question.childId
+      || snapshot.launchFailure || snapshot.awaitingWorker?.length || snapshot.departmentWaits?.length || pendingHelp(row, snapshot)
+      || Object.values(snapshot.receipts).includes('pending') || Object.values(row.commands).some(c => !c.settled || c.rejected)) return
+    const ticketId = row.request.parentTicketId, token = versions.row('ticket', ticketId), ticket = this.current(row)
+    if (!ticket || ticket.decisionId !== row.request.parentDecisionId || ticket.delivery || ticket.undelivered.length
+      || ticket.attention?.id !== row.question.parentId || ticket.attention.answeredBy
+      || ticket.attention.question !== snapshot.question.text || latestAssignment(ticket)?.report?.state !== 'blocked') return
+    this.idle.set(name, { version, ticketId, ticket: token, question: { grant, since: Date.now() } })
+  }
+  private pollQueue(versions: ReturnType<Store['committedVersions']>): BindingKey[] {
+    const names = versions && this.scan?.directory === versions.directory ? this.scan.names : this.store.keys(outgoing)
+    if (versions && names !== this.scan?.names) {
+      const present = new Set(names)
+      for (const name of this.idle.keys()) if (!present.has(name)) this.idle.delete(name)
+      this.scan = { directory: versions.directory, names }
+    }
+    const urgent: BindingKey[] = []
     const byTicket = new Map<string, typeof urgent>()
     const recovering = new Set<string>()
-    for (const name of this.store.keys(outgoing)) {
-      const row = this.store.get(name)!
+    for (const name of names) {
+      let version = versions?.row('kv', name)
+      const cached = this.idle.get(name)
+      if (versions && cached && cached.version === version
+        && (cached.ticketId === undefined || cached.ticket === versions.row('ticket', cached.ticketId))) {
+        const wait = cached.question
+        if (!wait) continue
+        const elapsed = Date.now() - wait.since
+        if (elapsed >= 0 && elapsed < questionPollMs && wait.grant.version === versions.row('kv', wait.grant.name)) continue
+      }
+      this.idle.delete(name)
+      const row = this.store.get(name)
+      if (!row) continue
       // A pre-upgrade stop could commit the cleanup proof while leaving its unread command in flight.
       if (row.supply && row.finished && row.snapshot?.executionStopped && Object.values(row.commands).some(c => c.request.help && !c.settled)) {
         this.verify(row, row.snapshot, 'stop')
         this.stoppedSnapshot(row, row.snapshot)
         settleStoppedHelp(row)
-        this.store.set(name, row)
+        this.store.setIfChanged(name, row)
+        version = versions?.row('kv', name)
       }
-      if (row.finished && !row.handoff && !row.replacement) continue
-      idle = undefined
+      if (row.finished) {
+        if (!row.handoff || row.stopped) {
+          if (version) this.idle.set(name, { version })
+          continue
+        }
+        // Only an unstopped handoff can need recovery. Observe even an absent parent before
+        // checking current(), so inserting or restoring that ticket wakes this binding.
+        const ticketId = row.request.parentTicketId, ticket = versions?.row('ticket', ticketId)
+        if (!this.current(row)) {
+          if (version && ticket) this.idle.set(name, { version, ticketId, ticket })
+          continue
+        }
+      }
       if (row.stopped) { urgent.push(name); continue }
       if (row.handoff) {
         const group = this.name(row.request.parentTicketId, row.request.parentAssignmentId)
@@ -1211,17 +1406,26 @@ export class DelegationExecutor {
         if (group.length > i + 1) more = true
       }
     }
+    // A foreign commit can race the directory or a cached skip. Rebuild from the database
+    // without reusing or publishing tokens in that case. Never keep a transaction across IPC.
+    if (versions && versions.external !== this.store.committedVersions()?.external) return this.pollQueue(undefined)
+    return queue
+  }
+  async tick(): Promise<void> {
+    if (!this.send) return
+    const queue = this.pollQueue(this.store.committedVersions())
     let next = 0
     const run = async () => {
       while (next < queue.length) await this.pollBinding(queue[next++]!)
     }
     const outcomes = await Promise.allSettled(Array.from({ length: Math.min(4, queue.length) }, run))
     for (const result of outcomes) if (result.status === 'rejected') throw result.reason
-    this.idleVersion = idle
   }
   private async pollBinding(name: ReturnType<typeof outgoing>): Promise<void> {
     if (!this.send) return
+    this.idle.delete(name)
     let row = this.store.get(name)!
+    if (!row) return
     if (row.replacement && !row.stopped) return
     if (row.handoff && this.current(row) && !row.stopped) {
       try { await this.recoverHandoff(name) } catch (error) {
@@ -1231,15 +1435,26 @@ export class DelegationExecutor {
     }
     // Human cancellation drains the fixed binding even if a continuation's query/stop was interrupted or is still awaiting IPC.
     if (row.finished || (row.retryAt ?? 0) > Date.now()) return
+    // Reload unconditionally after IPC. Between synchronous checks, a local update, foreign
+    // commit or open transaction forces another read, including before applying a late reply.
+    let version: symbol | undefined
+    const reload = () => {
+      version = this.store.committedVersions()?.row('kv', name)
+      return this.store.get(name)!
+    }
+    const refresh = () => version && version === this.store.committedVersions()?.row('kv', name) ? row : reload()
     try {
       const ticket = this.current(row)
+      if (ticket && this.waitingForReview(row, ticket)) return
       if ((!ticket || row.supply && !this.coordination?.needed(row)) && !row.stopped) {
         if (ticket && row.supply) row.supply.withdrawn = true
         row.stopped = true
-        this.store.set(name, row)
+        this.store.setIfChanged(name, row)
       }
+      const grantName = targetGrants(key(row.request.parentTicketId, row.request.targetInstanceId))
+      const grantVersion = this.store.committedVersions()?.row('kv', grantName), generation = this.capabilityGeneration
       let snapshot = await this.send({ ...row.request, operation: 'query', commandId: key(row.request.delegationId, 'query'), text: undefined })
-      row = this.store.get(name)!
+      row = reload()
       if (this.pollSuperseded(row)) return
       this.verify(row, snapshot)
       const owner = this.current(row)
@@ -1250,14 +1465,14 @@ export class DelegationExecutor {
           row.stopped = true
         } else if (!this.coordination?.needed(row)) { row.supply.withdrawn = true; row.stopped = true }
       }
-      if (!owner || row.stopped) { row.stopped = true; this.store.set(name, row) }
+      if (!owner || row.stopped) { row.stopped = true; this.store.setIfChanged(name, row) }
       // Query before every possible submit: a lost acknowledgement never creates another task.
       if (row.stopped && this.missingBeforeSubmit(row, snapshot)) {
         this.store.atomic(() => {
           row.snapshot = this.stoppedSnapshot(row, snapshot)
           row.finished = true
           settleStoppedHelp(row)
-          this.store.set(name, row)
+          this.store.setIfChanged(name, row)
           if (row.supply) this.coordination?.complete(row)
         })
         return
@@ -1271,19 +1486,18 @@ export class DelegationExecutor {
             throw new Later('Supplemental producer is no longer ready or authorized')
         }
         row.submitAttempted = true
-        this.store.set(name, row)
+        this.store.setIfChanged(name, row)
         snapshot = await this.send(row.request)
-        row = this.store.get(name)!
+        row = reload()
         if (this.pollSuperseded(row)) return
         this.verify(row, snapshot)
       }
-      // Reload because a human stop or a new input can arrive while the IPC request is in flight.
-      row = this.store.get(name)!
+      row = refresh()
       if (this.pollSuperseded(row)) return
       if (row.stopped) {
         const request: DelegationRequest = { ...row.request, operation: 'stop', commandId: key(row.request.delegationId, 'stop'), text: 'Parent ended this assignment. Stop this delegated task.' }
         snapshot = await this.send(request)
-        row = this.store.get(name)!
+        row = reload()
         if (this.pollSuperseded(row)) return
         this.verify(row, snapshot)
         row.snapshot = snapshot
@@ -1294,38 +1508,57 @@ export class DelegationExecutor {
       } else {
         const current = this.current(row)
         if (!current) return
-        this.store.atomic(() => { this.controls(row, current); this.store.set(name, row) })
-        if (snapshot.ticketId) for (const command of Object.values(row.commands)) {
-          row = this.store.get(name)!
+        if (current.undelivered.length) this.store.atomic(() => {
+          this.controls(row, current, snapshot, 'send')
+          this.store.setIfChanged(name, row)
+        })
+        if (snapshot.ticketId) for (const id of Object.keys(row.commands)) {
+          row = refresh()
           if (this.pollSuperseded(row)) return
-          if (row.commands[command.request.commandId]?.settled) continue
+          const command = row.commands[id]
+          if (!command || command.settled) continue
           if (snapshot.receipts[command.request.commandId] === 'applied') continue
           if (command.request.help && (!snapshot.help?.requests.some(req => req.id === command.request.help!.id
             && req.revision === command.request.help!.revision && req.assignmentId === command.request.help!.assignmentId
             && req.status === 'open') || snapshot.receipts[command.request.commandId])) continue
+          if (command.request.operation === 'note' && !acceptsNote(snapshot)) continue
+          if (command.request.operation === 'append' && command.request.commandId.startsWith(notePrefix)) continue
           if (this.frozen()) break
-          if (row.stopped || !this.current(row)) break
+          const owner = this.current(row)
+          if (row.stopped || !owner) break
+          if (command.request.operation === 'answer') {
+            // A response to an earlier control in this batch can also have changed the question.
+            // Never replay a recorded command. apply() reconciles it from the latest receipts.
+            if (snapshot.receipts[id] || !sameQuestion(row, snapshot) || command.request.questionId !== row.question?.childId) continue
+            const { input, parentId } = this.answerInput(row, owner, command)
+            if (parentId !== row.question?.parentId || owner.attention?.id !== parentId
+              || owner.attention.answeredBy?.triggerId !== input.triggerId || !owner.undelivered.includes(input.id)) continue
+          }
           if (command.request.help && !this.coordination?.maySend(row, command.request.commandId)) continue
           snapshot = await this.send(command.request)
-          row = this.store.get(name)!
+          row = reload()
           if (this.pollSuperseded(row)) return
           this.verify(row, snapshot)
         }
         // A stop during control delivery fences late reports as well.
-        row = this.store.get(name)!
+        row = refresh()
         if (this.pollSuperseded(row) || row.stopped) return
         this.store.atomic(() => {
           this.apply(row, snapshot)
-          this.store.set(name, row)
+          this.store.setIfChanged(name, row)
           if (row.supply && row.finished) this.coordination?.complete(row)
         })
       }
-      delete row.error; delete row.retryAt; delete row.failures
       this.store.atomic(() => {
-        this.store.set(name, row)
+        if (row.stopped || row.error !== undefined || row.retryAt !== undefined || row.failures !== undefined) {
+          delete row.error; delete row.retryAt; delete row.failures
+          this.store.setIfChanged(name, row)
+        }
         if (row.supply) this.coordination?.complete(row)
         else if (!row.stopped) this.recoverUndeliveredAppend(row, snapshot)
       })
+      if (grantVersion && row.question && snapshot.status === 'blocked' && snapshot.question)
+        this.waitForAnswer(name, { name: grantName, version: grantVersion, generation })
     } catch (error) {
       const latest = this.store.get(name)!
       if (this.pollSuperseded(latest)) return
@@ -1333,15 +1566,15 @@ export class DelegationExecutor {
       const assignment = ticket && latestAssignment(ticket), report = assignment?.report
       const preserve = assignment?.resultReviews?.at(-1)?.decision?.kind === 'accept'
         || report && ['blocked', 'failed'].includes(report.state) && report.summary !== TRANSPORT_UNAVAILABLE
-      if (ticket && !latest.supply && !preserve && latest.error !== message) this.engine.report(ticket.id, { state: 'blocked', summary: TRANSPORT_UNAVAILABLE })
+      if (ticket && !latest.supply && !preserve && latest.error !== message) this.report(ticket, { state: 'blocked', summary: TRANSPORT_UNAVAILABLE })
       delete latest.reportHash
       const failures = (latest.failures ?? 0) + 1
-      this.store.set(name, { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) })
+      this.store.setIfChanged(name, { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) })
     }
   }
   /** Late replies from ordinary polling cannot deliver inputs or overwrite another operation's cleanup proof. */
   private pollSuperseded(row: Binding): boolean {
-    return !!row.finished || (!row.stopped && (!!row.replacement || !!row.handoff))
+    return !row || !!row.finished || (!row.stopped && (!!row.replacement || !!row.handoff))
   }
   list() { return this.store.keys(outgoing).map(name => this.store.get(name)!) }
   /** Give the Router verified admission facts separately from the producer's free-form error. */

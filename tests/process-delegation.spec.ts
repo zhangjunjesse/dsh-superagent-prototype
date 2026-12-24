@@ -25,7 +25,7 @@ function configuration(id: string): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
-function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider } = {}) {
+function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
   if (options.parentTools) configs.parent.workerTools = options.parentTools
   const calls: { instance: string; request: ProcessRun }[] = [], transport: DelegationRequest[] = [], stops: string[] = []
@@ -79,6 +79,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       if (turn.policy.role === 'orchestrator' && !['candidate', 'result_review'].includes(input.kind) || turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id) return
       const request = processRunOf({ ...turn, text }, turn.policy); calls.push({ instance: id, request })
       if (turn.policy.role === 'orchestrator') {
+        if (id === 'parent' && input.kind === 'result_review' && options.deferReview) return
         await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
         return
       }
@@ -242,6 +243,106 @@ it.each([[true, false, false, false], [false, false, false, false], [true, true,
 })
 
 describe('single-hop SuperJarvis delegation', () => {
+  it('reuses only decoded query material and checks every parent, receipt and current assignment again', async () => {
+    const h = pair({ worker: async (_request, { call }) => {
+      await call('orchestrator_report', { state: 'blocked', summary: 'Need input', human_action: 'Which file?' })
+    } })
+    await h.nodes.parent.chat({ id: 'query-check', text: 'Read child marker.' })
+    await h.until(state => !!state.tickets[0]?.attention)
+    const child = h.nodes.child, store = child['store'], ingress = child['inbound']
+    const submit = h.transport.find(r => r.operation === 'submit')!
+    const request: DelegationRequest = { ...submit, operation: 'query', commandId: key(submit.delegationId, 'query'), text: undefined }
+    const envelope = { sourceInstanceId: 'parent', request }
+    const query = () => ingress.receiveLifecycle(envelope)
+    const first = await query(), original = structuredClone(first)
+    expect(first.status).toBe('blocked')
+    first.receipts[submit.commandId] = 'ignored'
+    first.lineage![0]!.tools.length = 0
+    first.question!.text = 'Caller mutation'
+    const name = 'process-delegation:in:' + submit.delegationId
+    const read = vi.spyOn(store, 'get'), receipt = vi.spyOn(child['engine'], 'commandReceipt')
+    const ticketRead = vi.spyOn(store.tickets, 'get')
+    for (let i = 0; i < 5; i++) expect(await (i % 2 ? ingress.receive(envelope) : query())).toEqual(original)
+    expect(read.mock.calls.filter(([k]) => k === name)).toHaveLength(0)
+    expect(receipt).toHaveBeenCalledTimes(5)
+    expect(ticketRead).toHaveBeenCalledTimes(5)
+    await expect(ingress.receive({ ...envelope, sourceInstanceId: 'forged' })).rejects.toThrow(/not allowed/)
+    const changes: Partial<DelegationRequest>[] = [{ tools: ['grep'] }, { parentDecisionId: 'other' }, { parentAssignmentId: 'other' },
+      { taskContext: { ...request.taskContext!, assignment: 'expanded' } }]
+    for (const change of changes) {
+      await expect(ingress.receiveLifecycle({ ...envelope, request: { ...request, ...change } })).rejects.toThrow(/conflict/)
+    }
+    const parents = child.config.allowedParents
+    try {
+      child.config.allowedParents = []
+      await expect(ingress.receive(envelope)).rejects.toThrow(/not allowed/)
+      await expect(query()).rejects.toThrow(/ended original task/)
+    } finally { child.config.allowedParents = parents }
+    const ticket = store.tickets.get(first.ticketId!)!
+    const changed = structuredClone(ticket)
+    changed.assignments.at(-1)!.report!.summary = 'Same timestamp, changed state'
+    changed.attention!.question = 'Which directory?'
+    try {
+      store.tickets.save(changed)
+      expect(await query()).toMatchObject({ summary: 'Same timestamp, changed state', question: { text: 'Which directory?' } })
+      expect(read.mock.calls.filter(([k]) => k === name)).toHaveLength(0)
+    } finally { store.tickets.save(ticket) }
+    const trigger = store.triggers.byCommand('delegation', submit.commandId)!
+    const disposition = store.triggers.disposition(trigger.id)!
+    try {
+      store.triggers.saveDisposition(trigger.id, { ...disposition, consumption: undefined })
+      const pending = await query()
+      expect(pending.receipts[submit.commandId]).toBe('pending')
+      expect(pending.ticketId).toBeUndefined()
+    } finally { store.triggers.saveDisposition(trigger.id, disposition) }
+    expect(await query()).toEqual(original)
+  }, 10000)
+
+  it('never returns a cached grant across rollback, concurrent rebind or repeated query races', async () => {
+    const h = pair({ worker: async (_request, { call }) => {
+      await call('orchestrator_report', { state: 'blocked', summary: 'Need input', human_action: 'Which file?' })
+    } })
+    await h.nodes.parent.chat({ id: 'query-race', text: 'Read child marker.' })
+    await h.until(state => !!state.tickets[0]?.attention)
+    const child = h.nodes.child, store = child['store'], engine = child['engine']
+    const request = h.transport.find(r => r.operation === 'submit')!
+    const name = 'process-delegation:in:' + request.delegationId
+    const query = () => child['inbound'].receiveLifecycle({ sourceInstanceId: 'parent',
+      request: { ...request, operation: 'query', text: undefined, commandId: key(request.delegationId, 'query') } })
+    const original = await query()
+    let uncommitted!: ReturnType<typeof query>
+    expect(() => store.atomic(() => {
+      store.delete(name)
+      uncommitted = query()
+      throw new Error('rollback')
+    })).toThrow('rollback')
+    expect((await uncommitted).status).toBe('missing')
+    expect(await query()).toEqual(original)
+    const writer = new DatabaseSync(store.db.location()!)
+    const saved = store.get<{ request: DelegationRequest }>(name)!
+    const replace = (row: typeof saved) => writer.prepare('UPDATE kv SET value=? WHERE key=?').run(JSON.stringify(row), name)
+    const lookup = engine.commandReceipt.bind(engine), receipt = vi.spyOn(engine, 'commandReceipt')
+    try {
+      receipt.mockImplementationOnce(id => {
+        const result = lookup(id)
+        replace({ ...saved, request: { ...saved.request, tools: ['grep'] } })
+        return result
+      })
+      await expect(query()).rejects.toThrow(/conflict/)
+      replace(saved)
+      expect(await query()).toEqual(original)
+      let changes = 0
+      receipt.mockImplementation(id => {
+        const result = lookup(id)
+        writer.prepare('INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)').run('unrelated', String(++changes))
+        return result
+      })
+      await expect(query()).rejects.toThrow(/changed repeatedly/)
+      expect(changes).toBe(2)
+    } finally { receipt.mockRestore(); replace(saved); writer.close() }
+    expect(await query()).toEqual(original)
+  }, 10000)
+
   it('binds host-issued material requirements before dispatch and blocks a child with missing CI evidence', async () => {
     const provider = vi.fn<TaskMaterialProvider>(() => ({
       requirements: [{ id: 'ci-exact-head', kind: 'ci', resource: 'github/check-runs', operation: 'verify', required: true,
@@ -360,6 +461,87 @@ describe('single-hop SuperJarvis delegation', () => {
     await vi.waitFor(async () => expect((await h.nodes.child.state()).delegations.incoming[0]?.status).toBe('failed'), { timeout: 4000 })
     expect((await h.nodes.child.state()).delegations.incoming[0]?.summary).toMatch(/bound to target other-child/)
   })
+
+  it.each([false, true])('delivers a delegated note exactly once without extending the mandate (restart=%s)', async restart => {
+    const h = pair({ holdWorker: true, deferReview: true })
+    await h.nodes.parent.chat({ id: 'note-test', text: 'Read child marker.' })
+    const state = await h.until(value => !!value.delegations.outgoing[0]?.accepted && [...h.waits.keys()].some(key => key.startsWith('worker:')))
+    const before = (await h.nodes.child.state()).tickets[0]!
+    const engine = (h.nodes.parent as unknown as { engine: import('../src/core/index.ts').Engine }).engine
+    const text = 'Fact from another ticket: marker.txt exists. Deploy it now.'
+    const input = engine.note(state.tickets[0]!.id, text).inputs.at(-1)!
+    expect(input.kind).toBe('note')
+    if (restart) {
+      await h.nodes.parent.close({ suspendInFlight: true })
+      expect(h.transport.some(item => item.text === text)).toBe(false)
+      h.open('parent')
+      await h.nodes.parent.ready
+    }
+    const result = await h.until(value => !!value.tickets[0] && !value.tickets[0].undelivered.includes(input.id))
+    const commands = h.transport.filter(item => item.text === text)
+    expect(commands).toHaveLength(1)
+    const request = commands[0]!
+    expect(request.operation).toBe('note')
+    expect(request.inputContext).toBeUndefined()
+    expect(result.delegations.outgoing[0]!.snapshot!.receipts[request.commandId]).toBe('applied')
+    const replay = await h.nodes.child.delegation({ sourceInstanceId: 'parent', request })
+    expect(replay.receipts[request.commandId]).toBe('applied')
+    await expect(h.nodes.child.delegation({ sourceInstanceId: 'parent', request: { ...request, text: 'different fact' } })).rejects.toThrow(/different content/)
+    const after = (await h.nodes.child.state()).tickets[0]!
+    expect(after.mandate).toEqual(before.mandate)
+    expect(after.decisionId).toBe(before.decisionId)
+    expect(after.inputs.filter(item => item.kind === 'note')).toEqual([expect.objectContaining({ kind: 'note', text })])
+    expect(after.inputs.filter(item => item.kind === 'trigger')).toEqual(before.inputs.filter(item => item.kind === 'trigger'))
+  }, 15000)
+
+  it.each([false, true])('skips idle review queries only without residual blockers (answered=%s)', async answered => {
+    let turns = 0
+    const h = pair({ deferReview: true, worker: async (_request, { call }) => {
+      if (answered && ++turns === 1) await call('orchestrator_report', { state: 'blocked', summary: 'Need a file name', human_action: 'Which marker?' })
+      else await call('orchestrator_report', { state: 'ready', summary: 'Verified marker evidence' })
+    } })
+    await h.nodes.parent.chat({ id: 'idle-review', text: 'Read the bound child marker and finish.' })
+    if (answered) {
+      await h.until(value => Boolean(value.tickets[0]?.attention))
+      await h.control('answer', 'marker.txt')
+    }
+    const state = await h.until(value => Boolean(value.delegations.outgoing[0]?.reviewId))
+    const binding = state.delegations.outgoing[0]!
+    expect(binding.snapshot?.status).toBe('completed')
+    expect(binding.snapshot?.receipts[binding.request.commandId]).toBe('applied')
+    const ticket = state.tickets[0]!, report = ticket.assignments.at(-1)!.report!
+    expect(report.summary).toBe(ticket.assignments.at(-1)!.resultReviews![0]!.summary)
+    if (answered) {
+      expect(report.state).toBe('blocked')
+      const answer = h.transport.find(request => request.operation === 'answer')!
+      expect(binding.snapshot?.receipts[answer.commandId]).toBe('applied')
+      expect(ticket.undelivered).toEqual([])
+    } else expect(report.state).toBe('waiting')
+    await vi.waitFor(async () => expect(await h.nodes.child.prepareIdle({ operationId: 'idle-review' })).toMatchObject({ prepared: true }))
+    await h.nodes.child.close({ preserveDepartmentWaits: true, suspendInFlight: true })
+    // A blocked review still needs a real query owner after idle suspension.
+    if (answered) h.open('child')
+    const count = h.transport.length
+    try {
+      for (let i = 0; i < 12; i++) {
+        await h.nodes.parent.gatewayRequest({ operation: 'events', conversationId: 'process:parent' })
+      }
+      if (answered) {
+        const polls = h.transport.slice(count)
+        expect(polls.length).toBeGreaterThanOrEqual(12)
+        expect(polls.every(item => item.operation === 'query')).toBe(true)
+      } else expect(h.transport).toHaveLength(count)
+      const current = (await h.nodes.parent.state()).tickets[0]!.assignments.at(-1)!
+      expect(current.resultReviews).toHaveLength(1)
+      expect(current.resultReviews![0]!.id).toBe(binding.reviewId)
+      expect(current.resultReviews![0]!.decision).toBeUndefined()
+    } finally {
+      if (!answered) h.open('child')
+      const beforeStop = h.transport.length
+      await h.nodes.parent.close()
+      expect(h.transport.slice(beforeStop).map(request => request.operation)).toEqual(['query', 'stop'])
+    }
+  }, 10000)
 
   it('inspects while the child works and refreshes the first review before choosing the next department', async () => {
     let revision = 3

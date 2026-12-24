@@ -1,12 +1,21 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, statSync, realpathSync, readFileSync, openSync, readSync, closeSync } from 'node:fs';
 import { join, relative, isAbsolute, sep } from 'node:path';
+import { totalmem } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { constants, zstdCompressSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { redactText } from './redact.mjs';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
 import { reviewAdmission, reviewKeys } from './correlation.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 
+// Only the private reader holds source bytes. Nothing from this cache is
+// attached to the log store, serialized with a receipt or written to disk.
+const compact = bytes => zstdCompressSync(bytes ?? '', {params:{[constants.ZSTD_c_compressionLevel]:-3}});
+// Admission is estimated from source files, including their WAL. Allow
+// smaller hosts/containers to keep more of the working set compressed.
+const MIRROR_BYTES = Math.min(512 * 1024 * 1024, (process.constrainedMemory() || totalmem()) / 32);
 const PAGE=200;
 const GATEWAY_TABLES=['commands','work_links','events','deliveries'];
 const CORE_TABLES=['ticket','trigger','disposition','decision','outbox','effect'];
@@ -18,6 +27,14 @@ const statPart=(path)=>{
 const fileSignature=(path,sqlite=false)=>sqlite
   ?`${statPart(path)}|${statPart(path+'-wal')}|${statPart(path+'-journal')}`
   :statPart(path);
+// data_version only sees commits from other connections. The daily and
+// in-process stores also receive local updates, including in-place edits.
+function databaseStamp(db, org) {
+  if (db.isTransaction !== false) return;
+  const state = db.prepare(`SELECT total_changes() AS writes,data_version,schema_version
+    FROM pragma_data_version,pragma_schema_version`).get();
+  return { source: db, version: JSON.stringify([org.organizationName, state]) };
+}
 const within=(root,path)=>{const part=relative(root,path);return part===''||!isAbsolute(part)&&part!=='..'&&!part.startsWith('..'+sep);};
 const parsed=value=>{try{return typeof value==='string'?JSON.parse(value):value;}catch{return {invalidJson:true};}};
 const iso=value=>typeof value==='string'&&Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
@@ -35,33 +52,118 @@ const sameWorkspace=(first,second)=>{
 
 /** Reads only known application stores and fixed artifacts in the managed instance state tree. */
 export class Sources {
+  pages = new Map();
+  #coreChecks = new Map();
+  #compact = new WeakMap();
+  #readers = new Map();
+  #generation = 0;
+  close() {
+    for (const {db} of this.#readers.values()) if (db?.isOpen) db.close();
+    this.#readers.clear();
+    this.#compact = new WeakMap();
+    this.#coreChecks.clear();
+  }
+  releaseReader(source) {
+    const reader = this.#readers.get(source);
+    if (reader?.db?.isOpen) reader.db.close();
+    this.#readers.delete(source);
+    this.fileSigs.delete(source);
+    for (const table of [...CORE_TABLES,'kv']) {
+      this.pages.delete(source+':'+table);
+      this.#coreChecks.delete(source+':'+table);
+    }
+  }
+  // Keep only volatile SQLite pages between passes. Detach on every exit:
+  // no long-lived file handles, WAL read marks, or writes to a business DB.
+  managedCore(path,org,source,stamp) {
+    let reader = this.#readers.get(source);
+    if (reader && reader.path !== path) { this.releaseReader(source); reader = undefined; }
+    const size = statSync(path).size + (statSync(path+'-wal',{throwIfNoEntry:false})?.size ?? 0);
+    let budget = MIRROR_BYTES;
+    for (const item of this.#readers.values()) if (item !== reader) budget -= item.size;
+    if (!reader) {
+      reader = {path,size:0};
+      this.#readers.set(source,reader);
+    }
+    // Stay on one representation through pagination, even if checkpointing
+    // makes the WAL alternate above and below the admission threshold.
+    if (size > budget) reader.compact = true;
+    if (!reader.compact) {
+      try {
+        if (!reader.db) {
+          reader.db = new DatabaseSync(':memory:');
+          reader.db.exec('PRAGMA page_size=16384; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA trusted_schema=OFF');
+          for (const table of [...CORE_TABLES,'kv'])
+            reader.db.exec(`CREATE TABLE prior_${table}(id INTEGER PRIMARY KEY, generation INTEGER NOT NULL, bytes BLOB)`);
+        }
+        reader.db.prepare('ATTACH DATABASE ? AS business').run(pathToFileURL(path).href+'?mode=ro');
+        reader.db.exec('PRAGMA business.mmap_size=268435456');
+      } catch {
+        // SQLite cannot attach databases of a different text encoding.
+        // The independent read-only path also reports genuine open errors.
+        reader.compact = true;
+      }
+    }
+    if (reader.compact) {
+      if (reader.db?.isOpen) reader.db.close();
+      reader.db = undefined;
+      reader.size = 0;
+      const db = new DatabaseSync(path,{readOnly:true});
+      try { this.coreDatabase(db,org,source,stamp); } finally { db.close(); }
+      return;
+    }
+    reader.size = size;
+    try { this.coreDatabase(reader.db,org,source,stamp); }
+    finally {
+      try { reader.db.exec('DETACH DATABASE business'); }
+      catch (error) { this.releaseReader(source); throw error; }
+    }
+  }
   constructor(owner) { this.owner=owner; this.store=owner.store; this.links=owner.links; this.sessions=owner.sessions; this.fileSigs=new Map(); }
-  cursorsZero(keys) { return keys.every(key=>this.store.cursor(key)===0); }
+  checkArchive() {
+    const revision = this.store.archiveRevision();
+    if (this.archiveStore === this.store && revision === this.archiveRevision) return;
+    this.archiveStore = this.store;
+    this.archiveRevision = revision;
+    this.pages.clear();
+    this.fileSigs.clear();
+    this.owner.completed.clear();
+    // Keep byte comparisons. Each hit must still match a live snapshot hash.
+  }
+  samePage(key, stamp, offset) {
+    const page = this.pages.get(key);
+    return !!stamp && page?.source === stamp.source && page.version === stamp.version && page.next === offset;
+  }
   status(id,label,status,detail){this.owner.mark(id,label,status,detail);}
   bind(sessionId,organization,role,refs={}) {
     if(typeof sessionId!=='string'||!sessionId||sessionId.length>500)return;
     const prior=this.sessions.get(sessionId);
     if(prior && (prior.organizationId!==organization.organizationId || prior.role!==role))throw new Error('Session log ownership conflicts with an existing binding');
-    this.sessions.set(sessionId,{...organization,role,sessionId,refs:{...prior?.refs,...refs}});
+    this.links.put(this.sessions,sessionId,{...organization,role,sessionId,refs:{...prior?.refs,...refs}});
   }
   service(name) { try{return this.owner.ctx.get?.(name)??this.owner.ctx[name];}catch{return undefined;} }
   daily() {
     const runtime=this.owner.runtime;
     if(!runtime?.store){this.status('jarvis','贾维斯对话','unavailable','日常对话数据源尚未连接。');return;}
+    if (runtime.store.db?.isTransaction) {
+      this.status('jarvis','贾维斯对话','partial','等待当前对话数据库事务结束后再采集。');
+      return;
+    }
     const org=metadata('root',this.owner.system?.nodes?.find(node=>node.id==='root')?.name||'集团中枢');
     const binding=runtime.store.sessionBinding?.();
     this.bind(binding?.dshSessionId,org,'jarvis',{conversationId:binding?.conversationId,generation:binding?.generation});
     this.bind(runtime.agent?.id,org,'jarvis',{conversationId:binding?.conversationId,generation:binding?.generation});
     if(runtime.store.db) {
+      const stamp = databaseStamp(runtime.store.db, org);
       this.page(runtime.store.db,'daily-turn-bindings',`SELECT rowid AS log_rowid,json_extract(value,'$.id') AS id,json_extract(value,'$.requestId') AS requestId,
         json_extract(value,'$.dshSessionId') AS dshSessionId,json_extract(value,'$.conversationId') AS conversationId,json_extract(value,'$.generation') AS generation
         FROM turns WHERE rowid>? ORDER BY rowid LIMIT ?`,row=>{
         this.bind(row.dshSessionId,org,'jarvis',{conversationId:row.conversationId,generation:row.generation});this.links.userRequest('root',row);
-      });
+      },stamp);
       this.page(runtime.store.db,'daily-switches','SELECT rowid AS log_rowid,value FROM session_switches WHERE rowid>? ORDER BY rowid LIMIT ?',row=>{
         const record=parsed(row.value);for(const part of [record.from,record.target])this.bind(part?.dshSessionId,org,'jarvis',{conversationId:part?.conversationId,generation:part?.generation});
         this.snapshot('jarvis','session-switch',row.log_rowid,record,org,'jarvis',{sessionId:record.target?.dshSessionId},record.createdAt);
-      });
+      },stamp);
     }
     let gateway;try{gateway=runtime.gateway?.service?.();}catch{/* Optional late service. */}
     if(gateway?.ledger?.db)this.gateway(gateway.ledger.db,org,'gateway:daily');
@@ -70,43 +172,142 @@ export class Sources {
   core() {
     const service=this.service('orchestrator'),org=metadata('root',this.owner.system?.nodes?.find(node=>node.id==='root')?.name||'集团中枢');
     if(!service?.store?.db)return;
-    this.bind(service.masterId,org,'router',{});this.coreDatabase(service.store.db,org,'core:main');
+    if (!service.store.db.isTransaction) this.bind(service.masterId,org,'router',{});
+    this.coreDatabase(service.store.db,org,'core:main');
     const gateway=this.service('jarvisGateway');if(gateway?.ledger?.db)this.gateway(gateway.ledger.db,org,'gateway:core');
     this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
   }
-  page(db,key,sql,visit) {
-    const offset=this.store.cursor(key),rows=db.prepare(sql).all(offset,PAGE);
-    this.store.db.exec('SAVEPOINT log_page');
-    try{for(const row of rows)visit(row);this.store.setCursor(key,rows.length===PAGE?Number(rows.at(-1).log_rowid):0);this.store.db.exec('RELEASE log_page');}
-    catch(error){this.store.db.exec('ROLLBACK TO log_page; RELEASE log_page');throw error;}
-    return rows.length;
+  page(db,key,sql,visit,stamp,check) {
+    if (db.isTransaction !== false) return 0;
+    this.checkArchive();
+    const offset = this.store.cursor(key), continuing = this.samePage(key, stamp, offset);
+    if (!offset && continuing) return 0;
+    // A saved cursor alone cannot certify the prefix after a restart, failure
+    // or source change. Finish the suffix, then revisit the prefix from zero.
+    this.pages.delete(key);
+    let count = 0, last = offset, next = 0;
+    const committed = this.links.atomicPage(() => {
+      for (const row of db.prepare(sql).iterate(offset, check ? -1 : PAGE)) {
+        const change = check ? check.changed(row) : row;
+        if (!change) { last = Number(row.log_rowid); continue; }
+        // A restored cursor may have already covered the entire suffix. Only
+        // schedule a further checked page when another change actually exists.
+        if (count === PAGE) { next = last; break; }
+        visit(change);
+        last = Number(row.log_rowid);
+        count++;
+      }
+      if (!check && count === PAGE) next = last;
+      this.store.setCursor(key,next);
+    });
+    if (!committed) return 0;
+    check?.commit(offset, next);
+    if (stamp && (!offset || continuing)) this.pages.set(key, { ...stamp, next });
+    return count;
   }
-  table(db,source,table,visit,condition='') {
-    return this.page(db,`${source}:${table}`,`SELECT rowid AS log_rowid,* FROM ${table} WHERE rowid>? ${condition} ORDER BY rowid LIMIT ?`,visit);
+  table(db,source,table,visit,condition='',stamp) {
+    return this.page(db,`${source}:${table}`,`SELECT rowid AS log_rowid,* FROM ${table} WHERE rowid>? ${condition} ORDER BY rowid LIMIT ?`,visit,stamp);
   }
-  gateway(db,org,source) {
+  coreTable(db,source,table,org,visit,stamp) {
+    const condition = table === 'kv' ? "AND (key LIKE 'process-runtime:%' OR key LIKE 'process-delegation:%')" : '';
+    const key = `${source}:${table}`, prior = this.#coreChecks.get(key);
+    if (!stamp || db.isTransaction !== false) return 0;
+    const scope = JSON.stringify([org.organizationId, org.organizationName]);
+    const known = prior?.source === stamp.source && prior.scope === scope ? prior.rows : new Map();
+    const pending = new Map();
+    // processRow also archives unknown subtypes and JSON null. Preserve
+    // SQLite LIKE semantics (including ASCII case) before touching values.
+    const mirrored = this.#readers.get(source)?.db === db;
+    const from = mirrored ? 'business.'+table : table;
+    const columns = table === 'kv' ? 'key' : table === 'effect' ? 'kind,key,attempts,error,due,since' : 'id';
+    // The scalar subquery compares the entire BLOB in SQLite. A rowid,
+    // length, WAL timestamp or short digest alone can never prove equality.
+    const compare = mirrored
+      ? `(SELECT generation FROM prior_${table} WHERE id=current.rowid AND bytes IS CAST(current.value AS BLOB)) AS matched`
+      : 'CAST(value AS BLOB) AS bytes';
+    const sql = `SELECT rowid AS log_rowid,${columns},typeof(value) AS storage,${compare}
+      FROM ${from} AS current WHERE rowid>? ${condition} ORDER BY rowid LIMIT ?`;
+    let read, save, live;
+    const capture = ({id,fields,packed}) => {
+      // The iterator pins the original committed source snapshot. Give each
+      // replacement a fresh generation: a failed archive page cannot make
+      // new bytes match an old receipt, even after a retry or a reversion.
+      read ??= db.prepare(`SELECT rowid AS log_rowid,* FROM ${from} WHERE rowid=?`);
+      const receipt = visit(read.get(id));
+      if (!receipt?.hash) return;
+      const entry = { fields, ...receipt };
+      if (mirrored) {
+        save ??= db.prepare(`INSERT OR REPLACE INTO prior_${table}
+          SELECT rowid,?,CAST(value AS BLOB) FROM ${from} WHERE rowid=?`);
+        entry.generation = ++this.#generation;
+        save.run(entry.generation,id);
+      } else {
+        // zlib returns slices of at least 16 KiB, even for tiny values.
+        this.#compact.set(entry,Buffer.from(packed));
+      }
+      pending.set(id,entry);
+      live?.set(receipt.key,receipt.hash);
+    };
+    return this.page(db,key,sql,capture,stamp,{
+      changed: ({bytes,matched,...metadata}) => {
+        const id = metadata.log_rowid, previous = known.get(id), fields = JSON.stringify(metadata);
+        // Shared in-process connections must never have temporary tables or
+        // settings changed. Use lossless, private frames there and over budget.
+        const packed = mirrored ? undefined : compact(bytes);
+        const same = previous?.fields === fields && (mirrored
+          ? matched != null && matched === previous.generation
+          : this.#compact.get(previous)?.equals(packed));
+        if (same) live ??= this.store.snapshotHashes(known.values());
+        if (same && live.get(previous.key) === previous.hash) {
+          // New Gateway or parent evidence may now connect these identifiers.
+          if (previous.refs) this.links.remember(org.organizationId,previous.refs,this.links.find(org.organizationId,previous.refs).traceId);
+          if (previous.turn) this.links.userRequest(org.organizationId,previous.turn);
+          pending.set(id, previous);
+          return;
+        }
+        return {id,fields,packed};
+      },
+      commit: (offset,next) => {
+        // Publish only after the page and its cursor have committed together.
+        // A complete scan also evicts deleted rows.
+        if (mirrored && !next) db.exec(`DELETE FROM prior_${table} WHERE id NOT IN
+          (SELECT rowid FROM ${from} WHERE rowid>0 ${condition})`);
+        if (offset || next) for (const [id, entry] of pending) known.set(id,entry);
+        this.#coreChecks.set(key,{source:stamp.source,scope,rows:offset || next ? known : pending});
+      },
+    });
+  }
+  gateway(db,org,source,stamp=databaseStamp(db,org)) {
+    if (!stamp || db.isTransaction !== false) {
+      this.status('gateway','交办与反馈','partial','等待当前交办数据库事务结束后再采集。');
+      return;
+    }
     if(this.visited?.has(db))return;this.visited??=new WeakSet();this.visited.add(db);
     try {
       this.table(db,source,'commands',row=>{
         const command=parsed(row.value),receipt=parsed(row.consumption),refs=this.links.command(org.organizationId,command,{...(receipt?.ticketId?{ticketId:receipt.ticketId}:{}),...(receipt?.decisionId?{decisionId:receipt.decisionId}:{})});
         this.snapshot('gateway','command',`${source}:${row.id}`,{...command,transport:row.transport,attempts:row.attempts,error:row.error,consumption:receipt},org,'gateway',refs.refs,command.receivedAt,refs.traceId);
-      });
+      },'',stamp);
       for(const table of ['work_links','events','deliveries'])this.table(db,source,table,row=>{
         const record=parsed(row.value),refs={workRef:record.workRef,commandId:record.commandId,ticketId:record.ticketId,conversationId:record.conversationId,
           deliveryId:record.deliveryId,batchId:record.batchId,attentionId:record.attentionId};
         const link=this.links.find(org.organizationId,refs);this.links.remember(org.organizationId,refs,link.traceId);
         this.snapshot('gateway',table,`${source}:${row.work_ref??row.id??row.batch_id}`,record,org,'gateway',refs,record.at??record.receivedAt,link.traceId);
-      });
+      },'',stamp);
       this.status('gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。');
     }catch(error){this.status('gateway','交办与反馈','partial','部分交办记录读取失败：'+redactText(error.message));}
   }
-  coreDatabase(db,org,source) {
+  coreDatabase(db,org,source,stamp=databaseStamp(db,org)) {
+    if (!stamp || db.isTransaction !== false) {
+      this.status('core','任务与派工','partial','等待当前任务数据库事务结束后再采集。');
+      return;
+    }
     this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
-    for(const table of ['ticket','trigger','disposition','decision','outbox','effect']) {
-      try{this.table(db,source,table,row=>this.coreRow(table,row,org,source));}
+    for(const table of CORE_TABLES) {
+      try{this.coreTable(db,source,table,org,row=>this.coreRow(table,row,org,source),stamp);}
       catch(error){this.status('core','任务与派工','partial',`部分 ${table} 状态无法读取：${redactText(error.message)}`);}
     }
-    try{this.table(db,source,'kv',row=>this.processRow(row,org),"AND (key LIKE 'process-runtime:%' OR key LIKE 'process-delegation:%')");}
+    try{this.coreTable(db,source,'kv',org,row=>this.processRow(row,org),stamp);}
     catch(error){this.status('instances','组织运行','partial','部分独立运行状态无法读取：'+redactText(error.message));}
   }
   coreRow(table,row,org,source) {
@@ -117,20 +318,21 @@ export class Sources {
       assignmentId:value.assignmentId??value.assignments?.at(-1)?.id,evalId:value.evalId};
     if(table==='ticket'&&source==='core:main')this.bind('worker-'+value.id,org,'worker',{ticketId:value.id});
     if(table==='ticket'&&row.id===value.id)this.links.delegationIn(org.organizationId,value);
-    const link=this.links.find(org.organizationId,refs);this.links.remember(org.organizationId,refs,link.traceId);
-    if(table==='ticket'&&row.id===value.id&&source==='core:'+org.organizationId)Object.assign(refs,reviewKeys(value));
-    this.snapshot('core',table,`${source}:${row.id??row.kind+':'+row.key}`,record,org,table==='decision'?'router':table==='effect'?'system':'worker',refs,
+    const link=this.links.core(org.organizationId,refs);
+    const evidence=table==='ticket'&&row.id===value.id&&source==='core:'+org.organizationId?{...refs,...reviewKeys(value)}:refs;
+    const receipt=this.snapshot('core',table,`${source}:${row.id??row.kind+':'+row.key}`,record,org,table==='decision'?'router':table==='effect'?'system':'worker',evidence,
       value.updatedAt??value.at??value.createdAt??row.since,link.traceId);
+    return {...receipt,refs};
   }
   processRow(row,org) {
     const record=parsed(row.value),key=String(row.key);
     // Inbound history without a transferable index is persisted as JSON null.
     // Keep that observation without inferring a delegation or losing its page.
     if (record === null) {
-      this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,'runtime');
-      return;
+      return this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,'runtime');
     }
-    if(key.startsWith('process-runtime:turn:')&&record.id)this.links.userRequest(org.organizationId,{id:record.id,requestId:'user:'+identity(record.id).slice(0,32),conversationId:'process:'+org.organizationId});
+    const turn=key.startsWith('process-runtime:turn:')&&record.id?{id:record.id,requestId:'user:'+identity(record.id).slice(0,32),conversationId:'process:'+org.organizationId}:undefined;
+    if(turn)this.links.userRequest(org.organizationId,turn);
     if (key.startsWith('process-delegation:help:') || key.startsWith('process-runtime:material-pull:')) {
       const help = key.startsWith('process-delegation:help:');
       const refs = { ticketId: record.ticketId, assignmentId: record.assignmentId,
@@ -148,9 +350,8 @@ export class Sources {
         { purpose: record.purpose, attempts: record.attempts, bytes: record.transferred, manifest: record.manifest, files: record.artifacts?.length };
       const error = problem || (!help && ['interrupted','invalid'].includes(record.status) ? status : undefined);
       const summary = [brief.missing ?? brief.purpose, status, brief.target, problem].filter(Boolean).join(' · ');
-      this.snapshot('instance', help ? 'process-delegation/help' : 'process-runtime/material-pull', key,
+      return this.snapshot('instance', help ? 'process-delegation/help' : 'process-runtime/material-pull', key,
         { ...brief, status, error, summary }, org, help ? 'router' : 'worker', refs, at);
-      return;
     }
     const outbound=key.startsWith('process-delegation:out:');
     const session=this.links.sessionRefs(org.organizationId,record.sessionKey,record.requestId);
@@ -167,17 +368,20 @@ export class Sources {
       link=this.links.find(org.organizationId,refs);
     }
     const role=key.includes('delegation')?'runtime':['jarvis','router','worker'].includes(record.role)?record.role:'jarvis';
-    this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,role,refs,record.at,link.traceId);
+    const receipt=this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,role,refs,record.at,link.traceId);
+    return {...receipt,refs:outbound?refs:undefined,turn};
   }
   snapshot(source,kind,id,record,org,role,refs={},sourceAt,traceId) {
     const observedAt=new Date().toISOString(),at=iso(sourceAt),link=this.links.find(org.organizationId,refs);
     const cleanRefs=Object.fromEntries(Object.entries({...link.refs,...refs,observedAt,sourceAt:at,timeBasis:at?'source':'observed'}).filter(([,value])=>value!==undefined));
     const detail={provenance:'snapshot',observedAt,sourceAt:at,record};
+    const key=`snapshot:${source}:${org.organizationId}:${kind}:${id}`;
     const result=this.owner.capture({at:at??observedAt,...org,role,level:record?.error||record?.status==='failed'?'warn':'info',event:`${source}/${kind}/snapshot`,
       title:`${kindNames[kind]??'运行记录'}状态快照`,
       summary:summary(record?.summary??record?.title??record?.transport??record?.status??record?.phase??record?.state??kind),
-      traceId:traceId??link.traceId??`snapshot:${org.organizationId}:${source}:${kind}:${id}`,refs:cleanRefs,historical:true,detail},`snapshot:${source}:${org.organizationId}:${kind}:${id}`,true);
+      traceId:traceId??link.traceId??`snapshot:${org.organizationId}:${source}:${kind}:${id}`,refs:cleanRefs,historical:true,detail},key,true);
     if(result?.failed)throw new Error('State snapshot could not be indexed; cursor retained');
+    return {key,hash:result?.hash};
   }
   managedFile(root,id,name) {
     if(typeof root!=='string'||!isAbsolute(root)||!/^[a-z][a-z0-9-]{0,47}$/.test(id))return null;
@@ -194,7 +398,7 @@ export class Sources {
     for(const [key,row]of Object.entries(state.requests))if(key!==identity(row.sessionKey,row.requestId)||state.sessions[hash(row.sessionKey)]?.role!==row.role||!['pending','settled'].includes(row.state)||row.messageId!==`sjp:${identity(namespace,row.sessionKey,row.requestId)}`||!/^[a-f0-9]{64}$/.test(row.fingerprint??''))throw new Error('Invalid bridge request binding');
     return state;
   }
-  nativeSessions(root,id,item,org) {
+  nativeSessions(root,id,item,org,stamp) {
     const file=this.managedFile(root,id,'native-host.sqlite');
     const manifest=this.managedFile(root,id,'original-adoption.json');
     if(!file&&!manifest)return;
@@ -231,11 +435,19 @@ export class Sources {
         if(!binding||binding.organizationId!==id)throw new Error('Native delivery has no verified Session');
         this.snapshot('instance','native-delivery',`${id}:${row.id}`,record,org,binding.role,{...binding.refs,sessionId:binding.sessionId,deliveryId:row.id,
           ...(binding.role==='router'?reviewAdmission(row,record):{})},record.at);
-      });
+      },'',stamp);
     }finally{journal?.close();}
   }
   instances() {
+    if (this.store.db.isTransaction !== false) {
+      this.status('instances','组织运行','partial','等待日志库事务结束后再采集。');
+      return;
+    }
+    this.checkArchive();
     const system=this.owner.system,manager=system?.manager;
+    for (const source of this.#readers.keys()) {
+      if (!manager?.instances?.has(source.slice('core:'.length))) this.releaseReader(source);
+    }
     if(!manager?.instances){this.status('instances','组织运行','unavailable','独立组织运行服务尚未连接。');return;}
     for(const [id,item] of manager.instances) {
       const org=metadata(id,item.config?.organizationName),root=system.rootDir;
@@ -262,10 +474,11 @@ export class Sources {
       try{
         const nativeFile=this.managedFile(root,id,'native-host.sqlite'),manifest=this.managedFile(root,id,'original-adoption.json');
         const sig=(nativeFile||manifest)?`${itemScope}|${fileSignature(nativeFile,true)}|${fileSignature(manifest)}`:null;
+        const stamp={source:nativeFile,version:sig};
         const ready=sig && this.fileSigs.get(nativeKey)===sig && (!nativeFile || this.store.cursor(`native:${id}:deliveries`)===0);
         if(!ready){
-          this.nativeSessions(root,id,item,org);
-          if(sig && (!nativeFile || this.store.cursor(`native:${id}:deliveries`)===0))this.fileSigs.set(nativeKey,sig);
+          this.nativeSessions(root,id,item,org,stamp);
+          if(sig && (!nativeFile || this.samePage(`native:${id}:deliveries`,stamp,0)))this.fileSigs.set(nativeKey,sig);
           else this.fileSigs.delete(nativeKey);
         }
       }catch(error){this.fileSigs.delete(nativeKey);this.status('instances','组织运行','partial','部分原生会话关联未读取：'+redactText(error.message));}
@@ -287,20 +500,29 @@ export class Sources {
         const dbKey=`${kind}:${id}`;
         try{
           const path=this.managedFile(root,id,name);
-          if(!path){this.fileSigs.delete(dbKey);continue;}
+          if (!path) {
+            if (kind === 'core' && this.#readers.has(dbKey)) this.releaseReader(dbKey);
+            else this.fileSigs.delete(dbKey);
+            continue;
+          }
           const prefix=`${kind}:${id}`;
           const cursorKeys=kind==='gateway'
             ?GATEWAY_TABLES.map(t=>`${prefix}:${t}`)
             :[...CORE_TABLES.map(t=>`${prefix}:${t}`),`${prefix}:kv`];
           const sig=`${org.organizationName}\0${fileSignature(path,true)}`;
-          if(this.fileSigs.get(dbKey)===sig && this.cursorsZero(cursorKeys)){
+          const stamp={source:path,version:sig};
+          if(this.fileSigs.get(dbKey)===sig && cursorKeys.every(key=>this.store.cursor(key)===0)){
             if(kind==='gateway')this.status('gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。');
             else this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
             continue;
           }
           const preMain=statPart(path);
-          const db=new DatabaseSync(path,{readOnly:true});try{if(kind==='gateway')this.gateway(db,org,prefix);else this.coreDatabase(db,org,prefix);}finally{db.close();}
-          if(this.cursorsZero(cursorKeys)){
+          if (kind === 'core') this.managedCore(path,org,prefix,stamp);
+          else {
+            const db=new DatabaseSync(path,{readOnly:true});
+            try { this.gateway(db,org,prefix,stamp); } finally { db.close(); }
+          }
+          if(cursorKeys.every(key=>this.samePage(key,stamp,0))){
             const postSig=`${org.organizationName}\0${fileSignature(path,true)}`;
             const walSize=statSync(path+'-wal',{throwIfNoEntry:false})?.size;
             this.fileSigs.set(dbKey,(postSig===sig||(statPart(path)===preMain&&(walSize===undefined||walSize===0)))?postSig:sig);

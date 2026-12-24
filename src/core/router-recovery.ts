@@ -9,6 +9,13 @@ export type RouterRetry = { turn: number; id: string } & (
   { kind: 'help'; ticketId: string; assignmentId: string } |
   { kind: 'review'; ticketId: string; assignmentId: string })
 export const retryRelay = (id: string, turn: number) => 'router-retry:' + id + ':' + turn
+export type RouterTurnFailure = Pick<RouterFailure, 'turn' | 'at' | 'code' | 'model' | 'selectedModel'> & {
+  providerRetryAfterMs?: number
+  /** An unclassified error remains an omission for other owners. Only the exact review records the error. */
+  reviewError?: { code: RouterFailure['code']; providerRetryAfterMs?: number }
+  /** Other owners have their own interruption protocols. This observation cannot establish a missed review. */
+  skipReview?: true
+}
 
 export interface RouterTodo {
   id: string
@@ -43,51 +50,69 @@ export class RouterRecovery extends EnginePart {
     return review.contextRef === this.reviews.context(ticket, assignment)
   }
 
-  /** A failed child still needs its owner's judgement. Never retry the child or replace its report here. */
+  /** Apply the same evidence and ownership fences at failure capture and at delivery, for every failure code. */
   private reviewable(ticket: Ticket, assignment: Assignment, review: ResultReview): boolean {
-    const report = assignment.report
-    if (!report || report.summary !== review.summary) return false
-    if (report.state === 'waiting') return true
-    return report.state === 'failed' && assignment.state === 'running' && report.at <= review.at
-      && !ticket.delivery && !ticket.attention && !ticket.undelivered.length
-      && this.options.resultReview?.ownsFailedReview?.(ticket, assignment, review) === true
+    // Unconsumed notes require continuation. A completed child can retain its answered blocker.
+    return this.reviews.matchesReport(assignment, review) && !ticket.delivery
+      && (!ticket.attention || assignment.report?.state === 'blocked' && !!ticket.attention.answeredBy)
+      && (assignment.report?.state !== 'failed' || this.options.resultReview?.ownsFailedReview?.(ticket, assignment, review) === true)
+      && this.options.resultReview?.canRetry?.(ticket) !== false && this.matchesReview(ticket, assignment, review)
+  }
+
+  private *openReviews() {
+    for (const ticket of this.repo.tickets.active()) {
+      const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1)
+      // Exclude obsolete evidence even on upgrade. Temporary holds must not remove pending failures from the clock.
+      if (!liveTicket(ticket) || !assignment || !review || review.decision || !this.reviews.matchesReport(assignment, review)) continue
+      yield { ticket, assignment, review }
+    }
+  }
+
+  /** Only the still-current relay can lack a terminal receipt after a restart, including a lost retry receipt. */
+  *reviewRelays() {
+    for (const { review } of this.openReviews()) {
+      yield review.modelFailure ? retryRelay(review.id, review.modelFailure.turn) : review.id
+    }
   }
 
   /** Match durable DSH message ids through the caller's trusted relay mapping. A restored turn is idempotent. */
-  failed({ providerRetryAfterMs, ...event }: Pick<RouterFailure, 'turn' | 'at' | 'code' | 'model' | 'selectedModel'> & { providerRetryAfterMs?: number },
+  failed({ providerRetryAfterMs, skipReview, reviewError, ...event }: RouterTurnFailure,
     consumed: (requestId: string) => boolean, interruptedTurn?: number, omissionsOnly = false) {
     return this.repo.atomic(() => {
       let count = 0
-      const update = (owner: Evaluation | ResultReview | RouterTodo, original: string, reportRef?: string, kind?: 'department' | 'help') => {
+      const update = (owner: Evaluation | ResultReview | RouterTodo, kind: RouterRetry['kind'], reportRef?: string, verify?: () => boolean) => {
         const prior = owner.modelFailure
         // Ordinary interruptions retain their original assessment / handoff protocol.
-        if (!prior && event.code === 'INTERRUPTED' && kind !== 'help') return false
+        if (!prior && event.code === 'INTERRUPTED' && kind !== 'help' && kind !== 'review') return false
         if (prior && (event.turn <= prior.turn || prior.reportRef !== reportRef)) return false
         const resumed = !prior && 'triggerIds' in owner && interruptedTurn !== undefined && interruptedTurn < event.turn
           && consumed('resume-candidate:' + owner.id + ':' + interruptedTurn)
+        const original = kind === 'candidate' ? 'candidate:' + owner.id : owner.id
         if (!resumed && !consumed(prior ? retryRelay(owner.id, prior.turn) : original)) return false
-        const attempt = prior && prior.model === event.model ? prior.attempt + 1 : 1
+        if (verify && !verify()) return false
+        const attempt = prior && (prior.model === event.model || kind === 'review' && prior.selectedModel && prior.selectedModel === event.selectedModel)
+          ? prior.attempt + 1 : 1
+        const { code, providerRetryAfterMs: retryAfter } = kind === 'review' && reviewError
+          ? reviewError : { code: event.code, providerRetryAfterMs }
         // A broken response format cannot be fixed by reissuing the same readiness decision every minute.
-        const delay = event.code === 'AUTH' || kind === 'department' && event.code === 'MALFORMED_RESPONSE' ? undefined : [30_000, 120_000][attempt - 1]
-        owner.modelFailure = { ...event, attempt, ...(reportRef && { reportRef }),
-          ...(delay && { retryAt: new Date(Date.parse(event.at) + Math.max(delay, providerRetryAfterMs ?? 0)).toISOString() }) }
+        const delay = code === 'AUTH' || kind === 'department' && code === 'MALFORMED_RESPONSE' ? undefined : [30_000, 120_000][attempt - 1]
+        owner.modelFailure = { ...event, code, attempt, ...(reportRef && { reportRef }),
+          ...(delay && { retryAt: new Date(Date.parse(event.at) + Math.max(delay, retryAfter ?? 0)).toISOString() }) }
         count++
         return true
       }
       this.help?.consumed(event.turn, consumed)
       for (const kind of ['help', 'department'] as const) for (const todo of this[kind]?.pending() ?? []) {
-        if (update(todo, todo.id, undefined, kind)) this[kind]!.save(todo)
+        if (update(todo, kind)) this[kind]!.save(todo)
       }
-      if (omissionsOnly) return count
-      for (const thread of this.repo.threads.active()) {
+      if (!omissionsOnly) for (const thread of this.repo.threads.active()) {
         const evaluation = thread.evaluating
-        if (evaluation && update(evaluation, 'candidate:' + evaluation.id)) this.repo.threads.save(thread)
+        if (evaluation && update(evaluation, 'candidate')) this.repo.threads.save(thread)
       }
-      for (const ticket of this.repo.tickets.active()) {
-        const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1)
-        if (!liveTicket(ticket) || !assignment || assignment.state === 'ended' || !review || review.decision
-          || !this.reviewable(ticket, assignment, review)) continue
-        if (update(review, review.id, reportReference(assignment))) this.repo.tickets.save(ticket)
+      if (skipReview) return count
+      for (const { ticket, assignment, review } of this.openReviews()) {
+        const verify = () => this.reviewable(ticket, assignment, review)
+        if (update(review, 'review', reportReference(assignment), verify)) this.repo.tickets.save(ticket)
       }
       return count
     })
@@ -102,10 +127,9 @@ export class RouterRecovery extends EnginePart {
       if (evaluation && triggerId && failure) pending.push({ failure, target: { kind: 'candidate', id: evaluation.id,
         turn: failure.turn, threadKey: thread.key, triggerId } })
     }
-    for (const ticket of this.repo.tickets.active()) {
-      const assignment = latestAssignment(ticket), review = assignment?.resultReviews?.at(-1), failure = review?.modelFailure
-      if (!liveTicket(ticket) || !assignment || assignment.state === 'ended' || !review || review.decision
-        || !failure || failure.reportRef !== reportReference(assignment)) continue
+    for (const { ticket, assignment, review } of this.openReviews()) {
+      const failure = review.modelFailure
+      if (!failure || failure.reportRef !== reportReference(assignment)) continue
       pending.push({ failure, target: { kind: 'review', id: review.id, turn: failure.turn, ticketId: ticket.id, assignmentId: assignment.id } })
     }
     for (const kind of ['help', 'department'] as const) for (const todo of this[kind]?.pending() ?? []) {
@@ -128,7 +152,7 @@ export class RouterRecovery extends EnginePart {
     const policy = this.policy(), now = this.now()
     if (policy.paused || this.options.admission?.frozen?.()) return false
     const due = (failure?: RouterFailure) => !!failure && failure.turn === target.turn && !failure.retrySentAt
-      && (failure.model !== model && (target.kind !== 'department' || failure.selectedModel !== model)
+      && (failure.model !== model && (target.kind !== 'department' && target.kind !== 'review' || failure.selectedModel !== model)
         || !!failure.retryAt && failure.retryAt <= now)
     if (target.kind === 'candidate') {
       const evaluation = this.repo.threads.get(target.threadKey)?.evaluating
@@ -148,12 +172,10 @@ export class RouterRecovery extends EnginePart {
         && item.assignmentId === target.assignmentId)?.modelFailure)
       && (target.kind !== 'department' || !!review && !review.decision && review.contextRef === this.reviews.context(ticket, assignment)
         && !!this.department?.card(target.id, target.turn))
-    return !!ticket && liveTicket(ticket) && !ticket.delivery && !ticket.attention && !ticket.undelivered.length
-      && assignment?.id === target.assignmentId && assignment.state === 'running'
-      && review?.id === target.id && !review.decision && this.reviewable(ticket, assignment, review)
+    return !!ticket && liveTicket(ticket) && assignment?.id === target.assignmentId && review?.id === target.id && !review.decision
       && due(review.modelFailure) && review.modelFailure!.reportRef === reportReference(assignment)
+      && this.reviewable(ticket, assignment, review)
       && this.options.admission?.resume(ticket) !== false && this.dispatch.revalidate(ticket.mandate)
-      && this.options.resultReview?.canRetry?.(ticket) !== false && review.contextRef === this.reviews.context(ticket, assignment)
   }
 
   /** Acknowledgment cannot clear a later failure or replace the original evidence. */
@@ -174,7 +196,8 @@ export class RouterRecovery extends EnginePart {
         const ticket = this.repo.tickets.get(target.ticketId), assignment = ticket && latestAssignment(ticket)
         const review = assignment?.resultReviews?.at(-1)
         if (!ticket || !liveTicket(ticket) || assignment?.id !== target.assignmentId || review?.id !== target.id
-          || review.decision || review.modelFailure?.turn !== target.turn) return
+          || review.decision || review.modelFailure?.turn !== target.turn || !this.reviews.matchesReport(assignment, review)
+          || review.modelFailure.reportRef !== reportReference(assignment)) return
         review.modelFailure.retrySentAt ??= this.now()
         this.repo.tickets.save(ticket)
       }
