@@ -55,6 +55,13 @@ export class ResultReviews extends EnginePart {
     const json = purpose === 'execution' ? JSON.stringify(material) : JSON.stringify(material, (_key, value) => matchingValue(value, purpose))
     return key('review-context', ticket.decisionId, assignment.id, json)
   }
+  /** Repeated text cannot bind a newer producer report to a historical review. */
+  matchesReport(assignment: Assignment, review: ResultReview): boolean {
+    const report = assignment.report
+    return assignment.state === 'running' && !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
+      && report.summary === review.summary && report.at <= review.at
+  }
+
   private current(ticketId: string, assignmentId: string): { ticket: Ticket; assignment: Assignment } {
     const ticket = this.require(ticketId), assignment = latestAssignment(ticket)
     if (!liveTicket(ticket)) throw new UserError('ticketEnded')
@@ -75,7 +82,7 @@ export class ResultReviews extends EnginePart {
     // The same blocker can be handed off after its human question becomes obsolete.
     const clearsAttention = !!ticket.attention && (report?.question === null || report?.state === 'ready')
     if (!clearsAttention && previous?.evidenceRef === evidenceRef && previous.contextRef === contextRef && previous.summary === summary
-      && (previous.decision || assignment.report?.summary === summary)) {
+      && (previous.decision || this.matchesReport(assignment, previous))) {
       // Recovered transport does not revoke an already committed judgement about this exact evidence and request.
       if (recovering && previous.decision?.kind === 'accept' && !ticket.delivery && !ticket.attention && !ticket.undelivered.length)
         this.reportAcceptance(ticket, assignment, previous.decision.summary)
@@ -110,7 +117,7 @@ export class ResultReviews extends EnginePart {
     const { ticket, assignment } = this.current(ticketId, assignmentId)
     const review = assignment.resultReviews?.at(-1)
     if (!review || review.id !== reviewId || review.contextRef !== this.context(ticket, assignment)) throw new Error('Result review is stale; read the current task and evidence')
-    if (assignment.report?.summary !== review.summary) throw new Error('Result review was superseded by a newer executor report')
+    if (!this.matchesReport(assignment, review)) throw new Error('Result review was superseded by a newer executor report')
     if (this.policy().paused || this.options.admission?.frozen?.() || this.options.admission?.resume(ticket) === false) throw new Error('Result review is held by maintenance or pause')
     if (!this.dispatch.revalidate(ticket.mandate)) throw new UserError('mandateRevoked')
     if (!decision.summary.trim() || decision.kind === 'continue' && !decision.instructions.trim()) throw new Error('Result review requires its judgement and remaining work')

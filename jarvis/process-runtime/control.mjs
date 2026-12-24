@@ -638,9 +638,18 @@ export class SystemControl {
     }
     this.executionViewRequests.delete(id);
   }
-  async executionView(node) {
+  async executionView(node, { inspection = true } = {}) {
     if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) {
       return { execution: null };
+    }
+    // A sleeping owner's committed Store is sufficient for display. Keep writes,
+    // validation, adoption, pending migrations and uncertain snapshots on the owner path.
+    const item = inspection && this.manager.instances.get(node.id);
+    if (item && item.phase === 'stopped' && item.sleepReason === 'idle' && !item.explicitlyStopped
+        && !item.child && !item.bridge && !item.native && !item.operation && !item.cleanupPending
+        && !item.management?.connectionPending && !this.manager.reconfiguring && !this.manager.closing) {
+      const execution = this.savedExecution(node);
+      if (execution) return { execution };
     }
     let pending = this.executionViewRequests.get(node.id);
     if (!pending) {
@@ -672,7 +681,7 @@ export class SystemControl {
   async workerCapabilitiesSnapshot(id) {
     const node = this.nodes?.find(item => item.id === id);
     if (!node) throw new SystemControlError(404, '请先保存当前组织');
-    const view = await this.executionView(node);
+    const view = await this.executionView(node, { inspection: false });
     if (view.executionError && !this.capabilities.affected(id)) throw new SystemControlError(503, view.executionError);
     const catalog = view.executionError ? { tools: [], skills: [], complete: false, error: view.executionError }
       : this.capabilityCatalog ? await this.catalog(view.execution?.directory ?? node.workspace)
@@ -903,7 +912,7 @@ export class SystemControl {
     }
   }
   async checkExecution(node) {
-    const view = await this.executionView(node);
+    const view = await this.executionView(node, { inspection: false });
     if (view.executionError) throw new SystemControlError(503, view.executionError);
     const roleModels = view.execution ? [view.execution.evalModel, view.execution.workerModel] : Object.values(node.roleModels ?? {});
     for (const model of [node.model, ...roleModels].filter(Boolean)) await this.checkModel(model);

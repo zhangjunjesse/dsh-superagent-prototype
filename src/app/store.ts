@@ -203,6 +203,59 @@ export class Store implements Repositories {
   }
   /** Deletes the KV record at `name`. */
   delete(name: string): void { this.db.prepare('DELETE FROM kv WHERE key=?').run(name) }
+  /** Compare the entire encoded record inside the write transaction, without decoding another copy in JS. */
+  setIfChanged<V>(name: Key<V>, value: V): void {
+    const save = () => {
+      if (!this.db.prepare('SELECT 1 FROM kv WHERE key=? AND value=?').get(name, JSON.stringify(value))) this.set(name, value)
+    }
+    if (this.db.isTransaction) save()
+    else this.atomic(save)
+  }
+
+  private readonly observed = { kv: new Map<string, symbol>(), ticket: new Map<string, symbol>() }
+  private directory = Symbol()
+  private external?: number
+  private readonly rowVersion = (table: 'kv' | 'ticket', id: string): symbol => {
+    const rows = this.observed[table]
+    let token = rows.get(id)
+    if (!token) rows.set(id, token = Symbol())
+    return token
+  }
+  /** Observe keys only, including direct SQL on this connection. A rolled-back write still retires
+   * its old in-memory token. There are no durable triggers, change-log rows or post-commit gaps. */
+  private observeWrites(): void {
+    for (const [table, key] of [['kv', 'key'], ['ticket', 'id']] as const) {
+      const invalidate = `orchestrator_invalidate_${table}`
+      this.db.function(invalidate, (before, after) => {
+        if (typeof before === 'string') this.observed[table].delete(before)
+        if (typeof after === 'string') this.observed[table].delete(after)
+        if (table === 'kv' && before !== after) this.directory = Symbol()
+        return null
+      })
+      for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
+        const before = operation === 'INSERT' ? 'NULL' : `OLD.${key}`
+        const after = operation === 'DELETE' ? 'NULL' : `NEW.${key}`
+        this.db.exec(`CREATE TEMP TRIGGER ${invalidate}_${operation} AFTER ${operation} ON main.${table}
+          BEGIN SELECT ${invalidate}(${before}, ${after}); END`)
+      }
+    }
+  }
+  /** Sample once per synchronous scan. Never consult or populate a cache from a savepoint.
+   * Another connection cannot run our TEMP triggers, so a foreign commit retires all tokens. */
+  committedVersions() {
+    if (this.db.isTransaction) return
+    const sample = this.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get()!
+    const external = Number(sample.external)
+    if (this.external === undefined) this.atomic(() => this.observeWrites())
+    if (external !== this.external) {
+      this.external = external
+      this.directory = Symbol()
+      this.observed.kv.clear()
+      this.observed.ticket.clear()
+    }
+    return { external, revision: `${sample.local}:${external}`, directory: this.directory, row: this.rowVersion }
+  }
+
   /** Returns all KV keys belonging to `family` or starting with `prefix`. */
   keys<V>(family: Family<V, never>): Key<V>[]
   keys(prefix: string): string[]

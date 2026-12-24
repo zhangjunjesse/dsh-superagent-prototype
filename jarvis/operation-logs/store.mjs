@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { UserError } from '../config.mjs';
@@ -35,13 +35,10 @@ export function toolCallPreview(name, rawArgs) {
   if (typeof rawArgs === 'string') {
     const trimmed = rawArgs.trim();
     if (!trimmed) return '';
-    try { parsed = JSON.parse(trimmed); } catch {
-      const masked = trimmed.replace(/\b(add-(?:generic|internet)-password\b[^\n]*?\s-w\s+)(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)/gi, '$1[REDACTED]');
-      return cleanLine(redactText(masked), 220);
-    }
+    try { parsed = JSON.parse(trimmed); } catch { return cleanLine(redactText(trimmed), 220); }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return cleanLine(redactText(String(parsed)), 220);
+    return cleanLine(redactText(String(redact(parsed))), 220);
   }
   const safe = redact(parsed);
   const tool = String(name || '').toLowerCase();
@@ -50,9 +47,8 @@ export function toolCallPreview(name, rawArgs) {
     const cmd = typeof safe.command === 'string' ? safe.command
       : typeof safe.cmd === 'string' ? safe.cmd
       : typeof safe.script === 'string' ? safe.script : '';
-    const maskedCmd = cmd.replace(/\b(add-(?:generic|internet)-password\b[^\n]*?\s-w\s+)(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|\S+)/gi, '$1[REDACTED]');
     const desc = typeof safe.description === 'string' ? safe.description : '';
-    text = desc && maskedCmd ? `${desc} · ${maskedCmd}` : (maskedCmd || desc);
+    text = desc && cmd ? `${desc} · ${cmd}` : (cmd || desc);
   } else if (['read', 'write', 'edit', 'read_image', 'view_file', 'write_to_file', 'replace_file_content'].includes(tool)) {
     text = safe.file_path || safe.filePath || safe.path || safe.TargetFile || safe.AbsolutePath || '';
   } else if (['grep', 'glob', 'grep_search', 'find_by_name'].includes(tool)) {
@@ -115,6 +111,7 @@ const RELINK_SQL = {
 const modelEvents="'assistant/message','assistant/attempt','compaction/start','compaction/summary','compaction/end','llm/retry','llm/retry-started'";
 const compactionEvents="'compaction/start','compaction/summary','compaction/end'";
 const routeEvents="'request/header','request/context'";
+const outcomeEvents="'turn/end','assistant/message','assistant/attempt','tool/result','step/end'";
 
 // Keep the provider's error object in the redacted raw event. The list only
 // needs a bounded diagnosis and the actual model selected for this call.
@@ -351,6 +348,232 @@ const traceWithFailures = '(trace_id=? OR id IN (SELECT value FROM json_each(?))
 const targetEnded = `(event='core/disposition/snapshot' AND json_extract(detail,'$.record.consumption.outcome')='ignored'
   AND json_extract(detail,'$.record.consumption.reason')='targetEnded')`;
 const alreadyEnded = '目标工单已结束，已忽略请求';
+const endedGuard = 'Ticket ended; new work needs a new authorized ticket';
+const guardedTitle = '工单已结束，已拦截后续请求';
+const businessError = `(level='error' AND id NOT IN (SELECT value FROM json_each(?)))`;
+const displayedWarning = `(level='warn' OR id IN (SELECT value FROM json_each(?)))`;
+
+// Native errors remain intact. A ready receipt alone also covers requests for
+// a missing department, and is not evidence that the ticket actually closed.
+const nonempty = value => typeof value === 'string' && value.trim().length > 0 && value !== '[REDACTED]';
+const waitsForDepartment = value => ['department_wait', 'missing_department', 'departmentWait', 'missingDepartment']
+  .some(field => Object.hasOwn(value, field));
+const nativeFailure = data => data?.error || data?.isError || data?.failure || data?.message?.isError ||
+  data?.result?.isError || data?.result?.error || data?.reason?.failure;
+
+function completedTicket(row, refs, args, start, resultTime, finish) {
+  if (!row || row.level !== 'info') return false;
+  const ticket = JSON.parse(row.detail)?.record, proof = JSON.parse(row.refs);
+  const assignment = Array.isArray(ticket?.assignments) && ticket.assignments.at(-1);
+  if (ticket?.id !== refs.ticketId || ticket.ended?.outcome !== 'completed' ||
+      (ticket.ended.by != null && ticket.ended.by !== 'executor') || ticket.cancellation || ticket.attention ||
+      assignment?.state !== 'ended' || assignment.report?.state !== 'ready' || waitsForDepartment(assignment.report) ||
+      assignment.report.failure || assignment.report.error ||
+      (assignment.resultReviews != null && (!Array.isArray(assignment.resultReviews) ||
+        assignment.resultReviews.some(review => !review?.decision))) ||
+      (proof.assignmentId != null && proof.assignmentId !== assignment.id) ||
+      (refs.assignmentId != null && refs.assignmentId !== assignment.id) ||
+      (refs.requestId != null && proof.requestId != null && refs.requestId !== proof.requestId)) return false;
+  // Core appends decision and artifact audit text to the original summary.
+  const summary = assignment.report.summary;
+  if (summary !== args.summary && !(nonempty(args.summary) && typeof summary === 'string' &&
+      (args.decisions?.length || args.artifacts?.length) && summary.startsWith(args.summary + '\n\n'))) return false;
+  const reported = Date.parse(assignment.report.at), ended = Date.parse(ticket.ended.at);
+  return start <= reported && reported <= resultTime && reported <= ended && ended <= finish;
+}
+
+// Older archives compacted a tool's JSON argument string while sanitizing it.
+// Recover only the actual native chunks from the same step's assistant message.
+// Both the archived arguments and the original receipt must independently match.
+function originalCallMatches(message, call, expected) {
+  if (message?.type !== 'assistant/message' || message.seq >= call.seq ||
+      message.data?.turn !== call.data.turn || message.data.step !== call.data.step ||
+      !Array.isArray(message.data.message?.content) || !Array.isArray(message.data.stream)) return false;
+  const { callId, name, arguments: archived } = call.data;
+  const blocks = message.data.message.content;
+  const index = blocks.findIndex(b => b?.type === 'tool-call' && b.id === callId && b.name === name && b.arguments === archived);
+  if (index < 0) return false;
+  const chunks = message.data.stream.filter(c => c?.type === 'tool-call-chunks' && c.index === index);
+  if (chunks[0]?.name !== name || chunks.some(c => c.id !== callId || (c.name != null && c.name !== name) ||
+      !Array.isArray(c.args) || c.args.some(arg => typeof arg !== 'string'))) return false;
+  const raw = chunks.flatMap(chunk => chunk.args).join('');
+  try {
+    return JSON.stringify(JSON.parse(raw)) === archived &&
+      eventFingerprint({ ...call, data: { ...call.data, arguments: raw } }) === expected;
+  } catch { return false; }
+}
+
+// A later status report cannot settle an earlier write, edit, or shell action.
+const writeTools = new Set(['write','edit','write_file','write_to_file','replace_file_content','apply_patch','multi_edit',
+  'bash','pwsh','shell','exec_command','run_command','todo_write','job_kill','send_message','orchestrator_report']);
+function writesSettled(rows, report, reportResult, source, matches, store) {
+  const pending = new Map();
+  for (const row of rows) {
+    if (row.seq === report.seq || row.seq >= reportResult.seq || row.level !== 'info' || !nonempty(row.callId) || !nonempty(row.name)) return false;
+    // The covering index only identifies candidates. Verify the canonical
+    // archive row and its native receipt before accepting either half.
+    const entry = source(row.seq);
+    if (!entry || entry.id !== row.id) return false;
+    const native = JSON.parse(entry.detail)?.sessionEvent, refs = JSON.parse(entry.refs);
+    const latest = row.seq < report.seq ? report.time : reportResult.time;
+    if (!matches(entry,native,refs) || native.time > latest || native.data.step !== row.step ||
+        native.data.failure != null || native.data.error != null) return false;
+    if (row.event === 'tool/call') {
+      if (pending.has(row.callId) || native.data.callId !== row.callId || native.data.name !== row.name) return false;
+      pending.set(row.callId,{...row,time:native.time});
+    } else {
+      const call = pending.get(row.callId);
+      if (!call || call.name !== row.name || call.step !== row.step || native.time < call.time ||
+          !native.data.message || native.sourceEventSeqs === undefined || store.pairedCall(refs,native)?.id !== call.id) return false;
+      if (row.name === 'orchestrator_report') {
+        const content = native.data.message.content;
+        if (content?.length !== 1 || content[0]?.type !== 'text') return false;
+        let receipt;
+        try { receipt = JSON.parse(content[0].text); } catch { return false; }
+        if (receipt?.reported !== true || receipt.error || receipt.failure != null || receipt.isError || waitsForDepartment(receipt)) return false;
+      }
+      pending.delete(row.callId);
+    }
+  }
+  return pending.size === 0;
+}
+
+function confirmedClosures(store) {
+  const ids = new Set();
+  const rows = store.db.prepare(`SELECT id,at,organization_id,event,refs,detail FROM entries
+    WHERE level='error' AND ((event='turn/end' AND role='worker') OR ${targetEnded})`);
+  const ticket = store.db.prepare(`SELECT level,refs,detail FROM entries WHERE organization_id=?
+    AND json_extract(refs,'$.ticketId')=? AND event='core/ticket/snapshot' ORDER BY id DESC LIMIT 1`);
+  const preceding = store.db.prepare(`SELECT id,event,at,level,organization_id,role,refs,detail FROM entries
+    WHERE event IN (${outcomeEvents}) AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+      AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq') BETWEEN ? AND ?
+    ORDER BY json_extract(refs,'$.sessionSeq') DESC`);
+  const tools = store.db.prepare(`SELECT id,event,at,level,organization_id,role,refs,detail FROM entries INDEXED BY entries_tool_steps
+    WHERE json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+      AND json_extract(refs,'$.historyId')=? AND event IN ('tool/call','tool/result')
+      AND IFNULL(json_extract(detail,'$.sessionEvent.data.step'),-1) IN (?,-1)
+    ORDER BY json_extract(refs,'$.sessionSeq')`);
+  const gap = store.db.prepare('SELECT 1 FROM gaps WHERE key=?');
+  const bySource = store.db.prepare('SELECT id,event,at,level,organization_id,role,refs,detail FROM entries WHERE source_key=?');
+  const assistant = store.db.prepare(`SELECT json_extract(refs,'$.sessionSeq') AS seq FROM entries
+    WHERE event IN (${outcomeEvents}) AND event='assistant/message'
+      AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+      AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq')<?
+    ORDER BY json_extract(refs,'$.sessionSeq') DESC LIMIT 1`);
+  const firstReceipt = store.db.prepare('SELECT MIN(seq) AS seq FROM session_receipts WHERE history=?');
+  const earlier = store.db.prepare(`SELECT id,event,level,json_extract(refs,'$.sessionSeq') AS seq,
+      IFNULL(json_extract(detail,'$.sessionEvent.data.step'),-1) AS step,
+      json_extract(refs,'$.toolName') AS name,json_extract(refs,'$.callId') AS callId FROM entries INDEXED BY entries_tool_steps
+    WHERE json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=? AND json_extract(refs,'$.historyId')=?
+      AND event IN ('tool/call','tool/result') AND id NOT IN (?,?)
+    ORDER BY json_extract(refs,'$.sessionSeq')`);
+  for (const row of rows.iterate()) {
+    const { record, sessionEvent: end } = JSON.parse(row.detail);
+    if (row.event === 'core/disposition/snapshot') {
+      if (!record.error && !record.failure && !record.consumption?.error && record.status !== 'failed') ids.add(row.id);
+      continue;
+    }
+    const data = end?.data, reason = data?.reason, error = reason?.error;
+    if (end?.type !== 'turn/end' || reason?.kind !== 'error' || error?.message !== endedGuard ||
+        (error.code != null && !['UNKNOWN', 'targetEnded'].includes(error.code)) ||
+        Object.keys(error).some(field => !['message','code'].includes(field) && error[field] != null) ||
+        nativeFailure(data) || !Number.isSafeInteger(end.time) || end.time < 0 || Date.parse(row.at) !== end.time) continue;
+    const refs = JSON.parse(row.refs);
+    const { sessionId, historyId, ticketId, nativeTurn, sessionSeq } = refs;
+    if (![row.organization_id,sessionId,historyId,ticketId].every(nonempty) ||
+        [refs.assignmentId,refs.requestId].some(value => value !== undefined && !nonempty(value)) ||
+        !Number.isSafeInteger(nativeTurn) || nativeTurn < 0 || nativeTurn !== data.turn ||
+        !Number.isSafeInteger(sessionSeq) || sessionSeq !== end.seq || sessionSeq < 2) continue;
+    const source = seq => bySource.get(digest(`dsh:history:${historyId}:${seq}`));
+    const conflict = seq => gap.get(digest(`collision:${historyId}:${seq}`));
+    const received = native => {
+      const expected = store.eventReceipt(historyId,native.seq);
+      if (!expected || conflict(native.seq)) return false;
+      if (eventFingerprint(native) === expected) return true;
+      if (native.type !== 'tool/call' || !writeTools.has(native.data.name) || native.seq < 1) return false;
+      // Several writes can share a single assistant message. Keep the final
+      // report's adjacency requirement and authenticate every call separately.
+      const seq = native.data.name === 'orchestrator_report' ? native.seq-1
+        : assistant.get(sessionId,nativeTurn,historyId,native.seq)?.seq;
+      if (!Number.isSafeInteger(seq) || seq < 0 || conflict(seq)) return false;
+      const prior = source(seq);
+      if (prior?.event !== 'assistant/message' || prior.organization_id !== row.organization_id || prior.role !== 'worker' ||
+          prior.level !== 'info' || !sameBinding(JSON.parse(prior.refs))) return false;
+      const message = JSON.parse(prior.detail).sessionEvent;
+      return message?.seq === seq && originalCallMatches(message,native,expected);
+    };
+    const sameBinding = other => ['sessionId','historyId','ticketId','nativeTurn','assignmentId','requestId']
+      .every(key => refs[key] === other[key]);
+    if (!received(end) || gap.get(digest('rewind:history-v2:' + historyId))) continue;
+    const matches = (entry, event, other) =>
+      entry.level === 'info' && entry.role === 'worker' && entry.organization_id === row.organization_id &&
+      sameBinding(other) &&
+      event?.type === entry.event && event.data?.turn === nativeTurn && !nativeFailure(event.data) &&
+      Number.isSafeInteger(event.seq) && event.seq >= 0 && event.seq < sessionSeq && event.seq === other.sessionSeq &&
+      Number.isSafeInteger(event.time) && event.time >= 0 && event.time <= end.time && Date.parse(entry.at) === event.time &&
+      received(event);
+    const [last, previous] = preceding.all(sessionId, nativeTurn, historyId, sessionSeq - 2, sessionSeq - 1);
+    const step = last?.event === 'step/end' && JSON.parse(last.detail).sessionEvent;
+    if (last?.event === 'step/end' && (!matches(last,step,JSON.parse(last.refs)) || step.seq !== sessionSeq - 1)) continue;
+    const result = step ? previous : last;
+    if (result?.event !== 'tool/result') continue;
+    const event = JSON.parse(result.detail).sessionEvent, message = event?.data?.message;
+    if (!matches(result,event,JSON.parse(result.refs)) || event.sourceEventSeqs === undefined ||
+        event.seq !== sessionSeq - (step ? 2 : 1) ||
+        !Number.isSafeInteger(event.data.step) || event.data.step < 0 ||
+        (step && (step.data.step !== event.data.step || step.time < event.time)) ||
+        (data.step != null && data.step !== event.data.step) ||
+        message?.content?.length !== 1 || message.content[0]?.type !== 'text') continue;
+    // The preview's legacy call-ID fallback is never authoritative for closure.
+    const pending = new Map();
+    let report, invalid = false;
+    for (const tool of tools.iterate(sessionId,nativeTurn,historyId,event.data.step)) {
+      const native = JSON.parse(tool.detail).sessionEvent, other = JSON.parse(tool.refs);
+      if (!matches(tool,native,other) || native.data.step !== event.data.step || native.seq > event.seq || !nonempty(other.callId)) {
+        invalid = true; break;
+      }
+      if (tool.event === 'tool/call') {
+        if (native.data.callId !== other.callId || pending.has(other.callId)) { invalid = true; break; }
+        pending.set(other.callId, { id: tool.id, native });
+      } else {
+        const opened = pending.get(other.callId), paired = store.pairedCall(other,native);
+        if (native.sourceEventSeqs === undefined || !opened || paired?.id !== opened.id || opened.native.time > native.time) { invalid = true; break; }
+        pending.delete(other.callId);
+        if (tool.id === result.id && paired.toolName === 'orchestrator_report' && opened.native.data.name === paired.toolName)
+          report = { ...opened.native, entryId: opened.id };
+      }
+    }
+    if (invalid || pending.size || !report) continue;
+    let args, receipt;
+    try {
+      args = JSON.parse(report.data.arguments);
+      receipt = JSON.parse(message.content[0].text);
+    } catch { continue; }
+    if (args?.state !== 'ready' || receipt?.reported !== true || receipt.error || receipt.failure != null || receipt.isError ||
+        waitsForDepartment(args) || waitsForDepartment(receipt)) continue;
+    // Check each intervening sequence against its own archived event and native
+    // receipt. The result, optional step/end and turn/end were verified above.
+    for (let seq = report.seq + 1; seq < event.seq; seq++) {
+      const middle = source(seq), native = middle && JSON.parse(middle.detail).sessionEvent;
+      if (native?.seq !== seq || !matches(middle,native,JSON.parse(middle.refs)) ||
+          native.time < report.time || native.time > event.time) { invalid = true; break; }
+    }
+    if (invalid) continue;
+    // Neither half of a deleted write pair will appear in the tool index.
+    const turn = store.turnStart(sessionId,report.seq,historyId);
+    const start = turn?.turn === nativeTurn ? turn.seq : firstReceipt.get(historyId).seq;
+    if (!Number.isSafeInteger(start) ||
+        !store.historyCovered(historyId,start,report.seq,{organizationId:row.organization_id,sessionId,historyId}) ||
+        !writesSettled(earlier.iterate(sessionId,nativeTurn,historyId,report.entryId,result.id),report,event,source,matches,store)) continue;
+    if (completedTicket(ticket.get(row.organization_id,ticketId),refs,args,report.time,event.time,end.time)) ids.add(row.id);
+  }
+  return { ids, json: JSON.stringify([...ids]) };
+}
+
+function displayedEntry(row, closures) {
+  if (closures.ids.has(row?.id)) return { ...row, level: 'warn', title: row.ignored ? alreadyEnded : guardedTitle };
+  return row?.ignored ? { ...row, title: alreadyEnded } : row;
+}
 
 /**
  * Offline review of a single profile's operation log. Pass its existing SQLite path,
@@ -416,17 +639,85 @@ export function readModelUsage(dataFile,{after=0,limit=200}={}) {
   } finally {db.close();}
 }
 
+// The normal snapshot envelope ends with the already sanitized JSON value.
+// Hash those UTF-8 bytes directly during migration. Other archive formats
+// still use the exact record/proof projection used by snapshot().
+function archivedSnapshotHash(detail, proof) {
+  if (detail instanceof Uint8Array) {
+    const bytes = Buffer.from(detail.buffer,detail.byteOffset,detail.byteLength);
+    const prefix = /^\{"provenance":"snapshot","observedAt":"[0-9T:.Z+-]+","sourceAt":(?:null|"[0-9T:.Z+-]+"),"record":/
+      .exec(bytes.toString('latin1',0,192));
+    if (prefix && bytes.at(-1) === 125) {
+      const hash = createHash('sha256');
+      if (proof) hash.update('[');
+      hash.update(bytes.subarray(prefix[0].length,-1));
+      if (proof) hash.update(',').update(JSON.stringify(proof)).update(']');
+      return hash.digest('hex');
+    }
+    detail = bytes.toString('utf8');
+  }
+  const parsed = JSON.parse(detail);
+  if (parsed?.omitted) return;
+  const value = parsed && Object.hasOwn(parsed,'record') ? parsed.record : parsed;
+  return digest(JSON.stringify(proof ? [value,proof] : value));
+}
+
+// A digest identifies the observed value, not the business entity. In
+// particular two keys may have identical state after redaction.
+function legacySnapshotKey(row, keys) {
+  const [source,...parts] = row.event.slice(0,-'/snapshot'.length).split('/');
+  const kind = parts.join('/'), prefix = `snapshot:${source}:${row.organization_id}:${kind}:`;
+  const scope = keys.filter(k => k.startsWith(prefix) || !k.startsWith('snapshot:'));
+  const trace = row.trace_id;
+  if (trace.startsWith('snapshot:')) {
+    return scope.find(k => k.startsWith(prefix) &&
+      trace === `snapshot:${row.organization_id}:${source}:${kind}:${k.slice(prefix.length)}`);
+  }
+  // Work traces may span several tickets. Compare IDs only when the trace
+  // explicitly names the same kind of entity as the source key.
+  const entity = kind === 'work_links' ? 'work' : kind;
+  if (trace.startsWith(entity+':')) {
+    const owner = `${entity}:${row.organization_id}:`;
+    if (!trace.startsWith(owner)) return;
+    const id = trace.slice(owner.length);
+    const matches = scope.filter(key => {
+      const suffix = key.startsWith(prefix) ? key.slice(prefix.length) : key;
+      return id && (suffix === id || suffix.endsWith(':'+id));
+    });
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  return scope.length === 1 ? scope[0] : undefined;
+}
+
 export class LogStore {
   constructor(file) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(file);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
+    this.wal = file === ':memory:' ? null : file + '-wal';
+    try {
+      this.initialize();
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
+  }
+  initialize() {
+    // Reconstruct the exact source / organization / kind prefix from the
+    // deleted snapshot event. A slash inside a kind is part of its identity.
+    const legacyScope = `'snapshot:' || substr(OLD.event,1,instr(OLD.event,'/')-1) || ':' || OLD.organization_id || ':' ||
+      substr(OLD.event,instr(OLD.event,'/')+1,length(OLD.event)-instr(OLD.event,'/')-9) || ':'`;
+    const uncertain = `key NOT GLOB 'snapshot:*' OR instr(key,${legacyScope})=1`;
+    this.db.exec(`PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+      PRAGMA journal_size_limit=16777216; PRAGMA wal_autocheckpoint=1000;
       CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY AUTOINCREMENT, source_key TEXT UNIQUE NOT NULL,
         at TEXT NOT NULL, organization_id TEXT NOT NULL, organization_name TEXT NOT NULL, role TEXT NOT NULL,
         level TEXT NOT NULL, event TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL, trace_id TEXT NOT NULL,
         refs TEXT NOT NULL, historical INTEGER NOT NULL, detail TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS entries_trace ON entries(trace_id,id);
+      CREATE INDEX IF NOT EXISTS entries_errors ON entries(id) WHERE level='error';
+      CREATE INDEX IF NOT EXISTS entries_turn_outcomes ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),
+        json_extract(refs,'$.historyId'),json_extract(refs,'$.sessionSeq')) WHERE event IN (${outcomeEvents});
       CREATE INDEX IF NOT EXISTS entries_model_events ON entries(id) WHERE event IN (${modelEvents});
       CREATE INDEX IF NOT EXISTS entries_model_routes ON entries(json_extract(refs,'$.sessionId'), json_extract(refs,'$.historyId'),
         json_extract(refs,'$.sessionSeq')) WHERE event IN (${routeEvents});
@@ -443,6 +734,8 @@ export class LogStore {
       CREATE INDEX IF NOT EXISTS entries_turn_inputs ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),json_extract(refs,'$.sessionSeq')) WHERE event='user/message';
       CREATE INDEX IF NOT EXISTS entries_session_turn ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'))
         WHERE json_extract(refs,'$.sessionId') IS NOT NULL AND json_extract(refs,'$.nativeTurn') IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_history_coverage ON entries(organization_id,json_extract(refs,'$.sessionId'),
+        json_extract(refs,'$.historyId'),json_extract(refs,'$.sessionSeq')) WHERE json_extract(refs,'$.sessionSeq') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS entries_org_ticket ON entries(organization_id, json_extract(refs,'$.ticketId')) WHERE json_extract(refs,'$.ticketId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS entries_org_trigger ON entries(organization_id, json_extract(refs,'$.triggerId')) WHERE json_extract(refs,'$.triggerId') IS NOT NULL;
       CREATE INDEX IF NOT EXISTS entries_org_command ON entries(organization_id, json_extract(refs,'$.commandId')) WHERE json_extract(refs,'$.commandId') IS NOT NULL;
@@ -454,11 +747,116 @@ export class LogStore {
       CREATE TABLE IF NOT EXISTS cursors (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS session_receipts (history TEXT NOT NULL, seq INTEGER NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(history,seq)) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS snapshots (key TEXT PRIMARY KEY, hash TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS gaps (key TEXT PRIMARY KEY, detail TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS gaps (key TEXT PRIMARY KEY, detail TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS snapshot_entries (entry_id INTEGER PRIMARY KEY, key TEXT UNIQUE NOT NULL, hash TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS legacy_snapshot_hashes (key TEXT PRIMARY KEY, hash TEXT NOT NULL);
+      INSERT OR IGNORE INTO metadata VALUES ('archive-revision','0');
+      INSERT OR IGNORE INTO metadata VALUES ('receipt-revision','0');
+      CREATE TRIGGER IF NOT EXISTS log_receipt_removed AFTER DELETE ON session_receipts BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_receipt_changed AFTER UPDATE ON session_receipts BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_receipt_added AFTER INSERT ON session_receipts BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='receipt-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_gap_added AFTER INSERT ON gaps BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='receipt-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_entry_changed AFTER UPDATE ON entries BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='receipt-revision';
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision' AND (
+          OLD.organization_id IS NOT NEW.organization_id OR OLD.source_key IS NOT NEW.source_key OR
+          OLD.event IS NOT NEW.event OR (OLD.refs IS NOT NEW.refs AND
+          json_extract(OLD.refs,'$.historyId','$.sessionId','$.sessionSeq') IS NOT
+          json_extract(NEW.refs,'$.historyId','$.sessionId','$.sessionSeq')));
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_entry_removed AFTER DELETE ON entries BEGIN
+        DELETE FROM snapshots WHERE key=(SELECT key FROM snapshot_entries WHERE entry_id=OLD.id);
+        DELETE FROM snapshot_entries WHERE entry_id=OLD.id;
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_archive_empty AFTER DELETE ON entries WHEN NOT EXISTS (SELECT 1 FROM entries) BEGIN
+        DELETE FROM snapshots;
+        DELETE FROM cursors;
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_legacy_empty AFTER DELETE ON entries WHEN NOT EXISTS (SELECT 1 FROM entries) BEGIN
+        DELETE FROM legacy_snapshot_hashes;
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_legacy_scope_removed AFTER DELETE ON entries
+        WHEN OLD.event GLOB '*/snapshot' AND EXISTS(SELECT 1 FROM legacy_snapshot_hashes) BEGIN
+        DELETE FROM snapshots WHERE key IN (SELECT key FROM legacy_snapshot_hashes WHERE ${uncertain});
+        DELETE FROM legacy_snapshot_hashes WHERE ${uncertain};
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_snapshot_removed AFTER DELETE ON snapshots BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision';
+      END;
+      CREATE TRIGGER IF NOT EXISTS log_snapshot_changed AFTER UPDATE ON snapshots
+        WHEN OLD.key<>NEW.key OR NOT EXISTS (SELECT 1 FROM snapshot_entries WHERE key=NEW.key AND hash=NEW.hash) BEGIN
+        UPDATE metadata SET value=value+1 WHERE key='archive-revision';
+      END;`);
+    // Both tool queries fix the first three expressions. A multi-step IN
+    // predicate before the sequence used to require merging sorted runs.
+    const toolIndex = `CREATE INDEX entries_tool_steps ON entries(json_extract(refs,'$.sessionId'),json_extract(refs,'$.nativeTurn'),
+      json_extract(refs,'$.historyId'),json_extract(refs,'$.sessionSeq'),
+      IFNULL(json_extract(detail,'$.sessionEvent.data.step'),-1),event,level,json_extract(refs,'$.toolName'),
+      json_extract(refs,'$.callId'),json_extract(detail,'$.sessionEvent.sourceEventSeqs')) WHERE event IN ('tool/call','tool/result')`;
+    if (this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name='entries_tool_steps'").get()?.sql !== toolIndex) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.exec('DROP INDEX IF EXISTS entries_tool_steps');
+        this.db.exec(toolIndex);
+        this.db.exec('COMMIT');
+      } catch (error) {
+        if (this.db.isTransaction) this.db.exec('ROLLBACK');
+        throw error;
+      }
+    }
     this.relinkStmts = new Map();
+    this.linkLegacySnapshots();
     this.indexFailedAttempts();
     this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('since', new Date().toISOString());
     this.since = String(this.db.prepare("SELECT value FROM metadata WHERE key='since'").get().value);
+  }
+  // Legacy snapshot source keys contain a random UUID. Match the latest
+  // sanitized observation by its original digest and scope, never by row order
+  // alone. A pruned, size-limited or ambiguous record keeps its old receipt
+  // separately until the next real transition, without inventing an entry ID.
+  linkLegacySnapshots() {
+    const missing = `SELECT s.key,s.hash FROM snapshots s
+      WHERE NOT EXISTS(SELECT 1 FROM snapshot_entries e WHERE e.key=s.key)
+        AND NOT EXISTS(SELECT 1 FROM legacy_snapshot_hashes h WHERE h.key=s.key)`;
+    if (!this.db.prepare(missing + ' LIMIT 1').get()) return;
+    this.db.exec('SAVEPOINT log_legacy_snapshots');
+    try {
+      const receipts = new Map();
+      for (const {key,hash} of this.db.prepare(missing).iterate()) {
+        if (!receipts.has(hash)) receipts.set(hash,[]);
+        receipts.get(hash).push(key);
+      }
+      const linked = new Set();
+      const attach = this.db.prepare('INSERT INTO snapshot_entries(entry_id,key,hash) VALUES (?,?,?)');
+      const column = this.db.prepare('PRAGMA encoding').get().encoding === 'UTF-8' ? 'CAST(detail AS BLOB)' : 'detail';
+      const entries = this.db.prepare(`SELECT id,organization_id,event,trace_id,refs,${column} AS detail FROM entries
+        WHERE event GLOB '*/snapshot' AND NOT EXISTS(SELECT 1 FROM snapshot_entries s WHERE s.entry_id=entries.id)
+        ORDER BY id DESC`);
+      for (const row of entries.iterate()) {
+        const refs = JSON.parse(row.refs), proof = refs.reviewAdmission ?? refs.reviewKeys;
+        const hash = archivedSnapshotHash(row.detail,proof);
+        const keys = receipts.get(hash);
+        if (!keys) continue;
+        const key = legacySnapshotKey(row,keys);
+        if (!key || linked.has(key)) continue;
+        attach.run(row.id,key,hash);
+        linked.add(key);
+      }
+      this.db.exec('INSERT INTO legacy_snapshot_hashes(key,hash) ' + missing);
+      this.db.exec('RELEASE log_legacy_snapshots');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO log_legacy_snapshots; RELEASE log_legacy_snapshots');
+      throw error;
+    }
   }
   // Older archives classified a failed finish chunk as ordinary protocol
   // noise. Correct only the searchable projection, never the event or receipt.
@@ -481,7 +879,43 @@ export class LogStore {
       throw error;
     }
   }
-  cursor(key) { return Number(this.db.prepare('SELECT value FROM cursors WHERE key=?').get(key)?.value ?? 0); }
+  changes() {
+    this.readChanges ??= this.db.prepare('SELECT total_changes() AS n');
+    return this.readChanges.get().n;
+  }
+  checkpoint() {
+    // Auto-checkpoint handles ordinary commits. Retry a large backlog after
+    // readers leave, even when there has been no further write. PASSIVE never
+    // waits for their locks. Size retention applies on the next WAL reset.
+    if (!this.wal || this.db.isTransaction) return;
+    const stat = statSync(this.wal,{throwIfNoEntry:false});
+    if (!stat || stat.size <= 16777216) { this.checkedWal = undefined; return; }
+    const version = [stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':');
+    if (version === this.checkedWal) return;
+    const result = this.db.prepare('PRAGMA wal_checkpoint(PASSIVE)').get();
+    if (!result.busy && result.log === result.checkpointed) this.checkedWal = version;
+    return result;
+  }
+  cursor(key) {
+    this.readCursor ??= this.db.prepare('SELECT value FROM cursors WHERE key=?');
+    return Number(this.readCursor.get(key)?.value ?? 0);
+  }
+  snapshotHashes(receipts) {
+    // Run inside log_page, including when an external connection repaired
+    // or deleted receipts. Bound both parameter size and SQL compilation.
+    this.readHashes ??= this.db.prepare('SELECT key,hash FROM snapshots WHERE key IN (SELECT value FROM json_each(?))');
+    const live = new Map(), keys = [];
+    const flush = () => {
+      for (const {key,hash} of this.readHashes.iterate(JSON.stringify(keys))) live.set(key,hash);
+      keys.length = 0;
+    };
+    for (const receipt of receipts) {
+      keys.push(receipt.key);
+      if (keys.length === 512) flush();
+    }
+    if (keys.length) flush();
+    return live;
+  }
   legacyEvent(sessionId,event) {
     const row=this.db.prepare('SELECT detail FROM entries WHERE source_key=?').get(digest(`dsh:${sessionId}:${event.seq}`));
     if(!row)return;
@@ -493,10 +927,30 @@ export class LogStore {
   eventMatches(history, event, remember=false) {
     const fingerprint=eventFingerprint(event);
     if(remember)this.db.prepare('INSERT OR IGNORE INTO session_receipts VALUES (?,?,?)').run(history,event.seq,fingerprint);
-    return this.db.prepare('SELECT fingerprint FROM session_receipts WHERE history=? AND seq=?').get(history,event.seq)?.fingerprint===fingerprint;
+    return this.eventReceipt(history,event.seq)===fingerprint;
   }
-  setCursor(key, value) { this.db.prepare('INSERT INTO cursors VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value); }
-  gap(key,detail) { this.db.prepare('INSERT OR IGNORE INTO gaps VALUES (?,?)').run(digest(key),JSON.stringify(redact(detail))); }
+  eventReceipt(history,seq) {
+    this.readReceipt ??= this.db.prepare('SELECT fingerprint FROM session_receipts WHERE history=? AND seq=?');
+    return this.readReceipt.get(history,seq)?.fingerprint;
+  }
+  historyCovered(history,start,next,owner) {
+    // Receipt keys are unique. Count each only if the owning Session still
+    // has an archived entry, including credential masks and omitted details.
+    // Unary + removes INTEGER affinity from the right operand so SQLite can
+    // use all four expression-index columns, including the exact JSON sequence.
+    this.coveredReceipts ??= this.db.prepare(`SELECT COUNT(*) AS n FROM session_receipts r
+      WHERE r.history=? AND r.seq>=? AND r.seq<? AND EXISTS (
+        SELECT 1 FROM entries e WHERE e.organization_id=? AND json_extract(e.refs,'$.sessionId')=?
+          AND json_extract(e.refs,'$.historyId') IS ? AND json_extract(e.refs,'$.sessionSeq') = +r.seq
+          AND json_extract(e.refs,'$.sessionSeq') IS NOT NULL)`);
+    return next >= start && this.coveredReceipts.get(history,start,next,
+      owner.organizationId,owner.sessionId,owner.historyId??null).n === next-start;
+  }
+  setCursor(key, value) { this.db.prepare('INSERT INTO cursors VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value').run(key,value); }
+  gap(key,detail) {
+    const result = this.db.prepare('INSERT OR IGNORE INTO gaps VALUES (?,?)').run(digest(key),JSON.stringify(redact(detail)));
+    if (result.changes) this.traceCache = null;
+  }
   gaps() {
     const count=Number(this.db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n);
     return {count,recent:this.db.prepare('SELECT detail FROM gaps ORDER BY rowid DESC LIMIT 3').all().map(row=>JSON.parse(row.detail))};
@@ -528,7 +982,7 @@ export class LogStore {
     const native=seq!==undefined;
     if(!native&&!resultId)return;
     const prior=native?"json_extract(refs,'$.sessionSeq')<?":"json_extract(refs,'$.sessionSeq') IS NULL AND id<?";
-    const rows=this.db.prepare(`SELECT id,at,json_extract(refs,'$.toolName') AS toolName,
+    const rows=this.db.prepare(`SELECT id,at,organization_id,role,json_extract(refs,'$.ticketId') AS ticketId,json_extract(refs,'$.toolName') AS toolName,
         json_extract(detail,'$.sessionEvent.data.arguments') AS args FROM entries
       WHERE event='tool/call' AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.historyId') IS ?
         AND json_extract(refs,'$.callId')=? AND json_extract(refs,'$.nativeTurn') IS ?
@@ -564,16 +1018,33 @@ export class LogStore {
     }
     return { inserted: Number(result.changes) > 0, limited };
   }
+  snapshotHash(key) {
+    this.readSnapshotHash ??= this.db.prepare('SELECT hash FROM snapshots WHERE key=?');
+    return this.readSnapshotHash.get(key)?.hash;
+  }
+  archiveRevision() {
+    this.readArchiveRevision ??= this.db.prepare("SELECT value FROM metadata WHERE key='archive-revision'");
+    return this.readArchiveRevision.get()?.value;
+  }
   snapshot(key, record) {
     const value=redact(record.detail && Object.hasOwn(record.detail,'record') ? record.detail.record : record.detail);
     const proof=record.refs.reviewAdmission??record.refs.reviewKeys;
     const hash=digest(JSON.stringify(proof?[value,proof]:value));
-    if (this.db.prepare('SELECT hash FROM snapshots WHERE key=?').get(key)?.hash === hash) return { inserted: false };
+    if (this.snapshotHash(key) === hash) return { inserted: false, hash };
     this.db.exec('SAVEPOINT log_snapshot');
     try {
-      const result = this.append(record, `snapshot:${key}:${randomUUID()}`);
+      // Link the sanitized digest to its actual entry. If just the deduplication
+      // table was cleared, repair it without duplicating a surviving observation.
+      const present = this.db.prepare(`SELECT 1 FROM snapshot_entries AS s JOIN entries AS e ON e.id=s.entry_id
+        WHERE s.key=? AND s.hash=? UNION ALL SELECT 1 FROM legacy_snapshot_hashes WHERE key=? AND hash=? LIMIT 1`).get(key,hash,key,hash);
+      const result = present ? { inserted:false } : this.append(record, `snapshot:${key}:${randomUUID()}`);
+      if (!present) {
+        if (!result.inserted) throw new Error('Snapshot was not archived');
+        this.db.prepare('INSERT OR REPLACE INTO snapshot_entries VALUES (last_insert_rowid(),?,?)').run(key,hash);
+        this.db.prepare('DELETE FROM legacy_snapshot_hashes WHERE key=?').run(key);
+      }
       this.db.prepare('INSERT INTO snapshots VALUES (?,?) ON CONFLICT(key) DO UPDATE SET hash=excluded.hash').run(key,hash);
-      this.db.exec('RELEASE log_snapshot'); return result;
+      this.db.exec('RELEASE log_snapshot'); return { ...result, hash };
     } catch (error) { this.db.exec('ROLLBACK TO log_snapshot; RELEASE log_snapshot'); throw error; }
   }
   relink(field, value, traceId, organizationId) {
@@ -603,6 +1074,7 @@ export class LogStore {
     if(!userMessageId||!workRef)return;
     const rows=this.db.prepare("SELECT id,refs FROM entries WHERE organization_id=? AND json_extract(refs,'$.userMessageId')=?").all(org,userMessageId);
     const update=this.db.prepare('UPDATE entries SET refs=? WHERE id=?');
+    if (rows.length) this.traceCache = null;
     for(const row of rows){const refs=JSON.parse(row.refs);update.run(JSON.stringify(redact({...refs,relatedWorkRefs:[...new Set([...(refs.relatedWorkRefs??[]),workRef])]})),row.id);}
   }
   attachRequest(org,requestId,extra) {
@@ -611,20 +1083,34 @@ export class LogStore {
     for(const row of rows){
       const refs=JSON.parse(row.refs);
       if(extra.preparationBinding && extra.preparationBinding!==refs.preparationBinding)continue;
+      this.traceCache = null;
       update.run(JSON.stringify(redact({...refs,...extra,relatedWorkRefs:[...new Set([...(refs.relatedWorkRefs??[]),...(extra.relatedWorkRefs??[])])]})),row.id);
     }
   }
   // Resolve at read time. Receipts and verified cross-department links can
   // arrive after the model call. Keep shared turns intact in the archive.
   traceEvidence() {
-    const { maxId } = this.db.prepare('SELECT COALESCE(MAX(id),0) AS maxId FROM entries').get();
-    if (this.traceCache?.maxId === maxId) return this.traceCache;
+    const { maxId, version, receipts } = this.db.prepare(`SELECT COALESCE((SELECT MAX(id) FROM entries),0) AS maxId,
+      (SELECT value FROM metadata WHERE key='receipt-revision') AS receipts,
+      data_version AS version FROM pragma_data_version`).get();
+    const prior = this.traceCache, revision = this.archiveRevision();
+    if (prior?.version === version && prior.revision === revision && prior.receipts === receipts) {
+      if (prior.maxId === maxId) return prior;
+      // Lifecycle rows have their own trace, no work links and no Session evidence.
+      // Inspect only the committed tail. A mixed batch must invalidate the whole view.
+      if (prior.maxId < maxId && !this.db.prepare(`SELECT 1 FROM entries WHERE id>? AND NOT (
+          trace_id GLOB 'lifecycle:*' AND role='runtime' AND event GLOB 'instance/*' AND event NOT GLOB '*/snapshot'
+          AND json_type(refs,'$.relatedWorkRefs') IS NULL) LIMIT 1`).get(prior.maxId)) {
+        prior.maxId = maxId;
+        return prior;
+      }
+    }
     const failures = new Map(), byEvent = new Map(), review = routerReviewReader(this.db), commands = commandLinks(this.db);
     const candidates = candidateInputs(this.db), delegated = delegatedCandidateReader(this.db);
     const attempts = this.db.prepare(`SELECT id,organization_id,trace_id,refs FROM entries INDEXED BY entries_model_events
       WHERE event IN (${modelEvents}) AND role='router' AND level='error' AND event='assistant/attempt' ORDER BY id`);
     const next = this.db.prepare(`SELECT id,event,level,trace_id,refs,json_extract(detail,'$.sessionEvent.data.reason.kind') AS reason
-      FROM entries WHERE json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+      FROM entries WHERE event IN (${outcomeEvents}) AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
       AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq')>? AND organization_id=?
       AND event IN ('turn/end','assistant/message','assistant/attempt') ORDER BY json_extract(refs,'$.sessionSeq') LIMIT 1`);
     const scoped = new Set();
@@ -661,19 +1147,20 @@ export class LogStore {
       }
       for (const { link, ticket, proof } of verified) attach(link[0], { ticket, proof });
     }
-    return this.traceCache = { maxId, failures, byEvent, scoped: JSON.stringify([...scoped]), commands, projections: new Map() };
+    return this.traceCache = { maxId, version, revision, receipts, failures, byEvent, scoped: JSON.stringify([...scoped]), commands,
+      closures: confirmedClosures(this), projections: new Map() };
   }
   traceParameters(trace) {
     return [trace, JSON.stringify([...(this.traceEvidence().failures.get(trace)?.keys() ?? [])])];
   }
   traceProjection(row, includeRail = false) {
-    const { commands, failures, projections } = this.traceEvidence();
+    const { commands, failures, projections, closures } = this.traceEvidence();
     const trace = row.trace_id, command = commands.get(trace);
     const key = includeRail ? 'rail:' + trace : trace;
     if (projections.has(key)) return projections.get(key);
     const params = this.traceParameters(trace);
-    const latest = this.db.prepare(`SELECT organization_name,organization_id,level,title,summary,
-      ${targetEnded} AS ignored FROM entries WHERE id=?`).get(failures.get(trace)?.get(row.latest_id)?.attempt ?? row.latest_id);
+    const latest = displayedEntry(this.db.prepare(`SELECT id,organization_name,organization_id,level,title,summary,
+      ${targetEnded} AS ignored FROM entries WHERE id=?`).get(failures.get(trace)?.get(row.latest_id)?.attempt ?? row.latest_id), closures);
     const match = /^work:([^:]+):(.+)$/.exec(trace);
     const owner = match?.[1], workRef = match?.[2] ?? trace;
     const orgRows = this.db.prepare(`SELECT organization_id, MAX(organization_name) AS name
@@ -778,7 +1265,7 @@ export class LogStore {
       orgCount: orgRows.length, organizations: orgRows.map(o => ({ id: o.organization_id, name: o.name || o.organization_id })),
       latestId: row.latest_id, latestAt: row.latest_at,
       latestOrgName: latest?.organization_name || latest?.organization_id || '',
-      latestTitle: latest?.ignored ? alreadyEnded : latest?.title || '',
+      latestTitle: latest?.title || '',
       latestSummary: cleanLine(latest?.summary || '', 80),
       status: state?.status ?? (latest?.level === 'error' ? 'error' : 'done'),
       statusLabel: state?.statusLabel ?? '暂无工单状态',
@@ -793,10 +1280,10 @@ export class LogStore {
       const rows = this.db.prepare(`
         SELECT trace_id,COUNT(*) AS raw_count,
           SUM(CASE WHEN ${KEY_MODE_SQL} THEN 1 ELSE 0 END) AS key_count,
-          SUM(CASE WHEN level='error' THEN 1 ELSE 0 END) AS error_count,
-          SUM(CASE WHEN level='warn' THEN 1 ELSE 0 END) AS warn_count,
+          SUM(CASE WHEN ${businessError} THEN 1 ELSE 0 END) AS error_count,
+          SUM(CASE WHEN ${displayedWarning} THEN 1 ELSE 0 END) AS warn_count,
           MAX(id) AS latest_id,MAX(at) AS latest_at
-        FROM entries WHERE trace_id LIKE 'work:%' GROUP BY trace_id`).all();
+        FROM entries WHERE trace_id LIKE 'work:%' GROUP BY trace_id`).all(cache.closures.json, cache.closures.json);
       const events = this.db.prepare('SELECT id,at FROM entries WHERE id IN (SELECT value FROM json_each(?))');
       for (const row of rows) {
         if (!cache.failures.has(row.trace_id)) continue;
@@ -823,6 +1310,7 @@ export class LogStore {
   }
   tracePipeline(traceId) {
     if (!traceId) return [];
+    const { closures, failures: allFailures } = this.traceEvidence();
     const params = this.traceParameters(traceId);
     const rows = this.db.prepare(`
       SELECT organization_id AS id,
@@ -832,19 +1320,19 @@ export class LogStore {
         MAX(at) AS last_at,
         COUNT(*) AS raw_count,
         SUM(CASE WHEN ${KEY_MODE_SQL} THEN 1 ELSE 0 END) AS key_count,
-        SUM(CASE WHEN level='error' THEN 1 ELSE 0 END) AS error_count
+        SUM(CASE WHEN ${businessError} THEN 1 ELSE 0 END) AS error_count
       FROM entries
       WHERE ${traceWithFailures}
       GROUP BY organization_id
       ORDER BY first_id ASC
-    `).all(...params);
+    `).all(closures.json, ...params);
     if (!rows.length) return [];
     const summary = traceId.startsWith('work:') && this.traceSummaryRows().find(row => row.trace_id === traceId);
     const projection = summary && this.traceProjection(summary, true);
-    const failures = this.traceEvidence().failures.get(traceId);
-    const lastKeyStmt = this.db.prepare(`SELECT title, event, level, ${targetEnded} AS ignored FROM entries WHERE id=?`);
+    const failures = allFailures.get(traceId);
+    const lastKeyStmt = this.db.prepare(`SELECT id, title, event, level, ${targetEnded} AS ignored FROM entries WHERE id=?`);
     return rows.map(row => {
-      const lastKey = lastKeyStmt.get(failures?.get(row.latest_key)?.attempt ?? row.latest_key);
+      const lastKey = displayedEntry(lastKeyStmt.get(failures?.get(row.latest_key)?.attempt ?? row.latest_key), closures);
       const errCount = Number(row.error_count || 0);
       const department = projection?.departments?.get(row.id);
       const state = department?.status ?? (lastKey?.level === 'error' ? 'error' : 'done');
@@ -855,38 +1343,84 @@ export class LogStore {
         keyCount: Number(row.key_count || 0),
         errorCount: errCount,
         lastAt: row.last_at,
-        lastTitle: lastKey?.ignored ? alreadyEnded : cleanLine(lastKey?.title || '', 36),
+        lastTitle: cleanLine(lastKey?.title || '', 36),
         ...(department?.historical ? { historical: true } : {}),
         ...(department?.railLabel ? { statusLabel: department.railLabel } : {}),
         state,
       };
     });
   }
+  organizationNames({ maxId, version }) {
+    const prior = this.orgCache;
+    if (prior?.version === version && prior.maxId === maxId) return prior.rows;
+    // MAX over the prior groups and the new rows uses the same SQLite collation
+    // as the original aggregate, including when a department is renamed.
+    const rows = prior?.version === version && prior.maxId < maxId
+      ? this.db.prepare(`SELECT id, MAX(name) AS name FROM (
+          SELECT organization_id AS id, organization_name AS name FROM entries WHERE entries.id>?
+          UNION ALL SELECT json_extract(value,'$.id'),json_extract(value,'$.name') FROM json_each(?)
+        ) GROUP BY id ORDER BY id`).all(prior.maxId, JSON.stringify(prior.rows))
+      : this.db.prepare('SELECT organization_id AS id,MAX(organization_name) AS name FROM entries GROUP BY organization_id ORDER BY organization_id').all();
+    this.orgCache = { maxId, version, rows };
+    return rows;
+  }
   list(query, { resolveTraceInfo } = {}) {
+    const cache = this.traceEvidence(), key = JSON.stringify(query);
+    // Keep just one page. Matter titles, ownership and source coverage are
+    // request-local and can change independently of the operation log.
+    const previous = cache.page?.key === key ? cache.page : null;
+    if (!previous || (previous.maxId !== cache.maxId && !query.trace?.startsWith('work:'))) {
+      cache.page = { key, maxId: cache.maxId, result: this.readPage(query, cache, previous) };
+    }
+    return {
+      ...structuredClone(cache.page.result),
+      organizations: this.organizationNames(cache).map(row => ({ ...row })),
+      ...(query.before === null ? { traces: this.recentTraces(query.trace, resolveTraceInfo) } : {}),
+    };
+  }
+  readPage(query, cache, previous) {
     const where = [], values = [];
-    for (const [key,column] of [['organization','organization_id'],['role','role'],['level','level']]) if (query[key]) { where.push(`${column}=?`); values.push(query[key]); }
+    for (const [key,column] of [['organization','organization_id'],['role','role']]) if (query[key]) { where.push(`${column}=?`); values.push(query[key]); }
+    if (query.level === 'error' || query.level === 'warn') {
+      where.push(query.level === 'error' ? businessError : displayedWarning);
+      values.push(cache.closures.json);
+    } else if (query.level) { where.push('level=?'); values.push(query.level); }
     if(query.trace){
       const workMatch=/^work:([^:]+):(.+)$/.exec(query.trace);
       const ticketMatch=/^ticket:([^:]+):(.+)$/.exec(query.trace);
-      if(workMatch){where.push(`(${traceWithFailures} OR (organization_id=?
-        AND id NOT IN (SELECT value FROM json_each(?))
-        AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)))`);values.push(...this.traceParameters(query.trace),workMatch[1],this.traceEvidence().scoped,workMatch[2]);}
+      if (workMatch) {
+        // Shared turns belong in the list but are not exclusive work evidence.
+        // Resolve once instead of expanding the owner's JSON refs for every
+        // count, page, level change and poll. Keep the admission exclusions.
+        if (cache.related?.trace !== query.trace) {
+          const ids = new Set(cache.failures.get(query.trace)?.keys());
+          const related = this.db.prepare(`SELECT id FROM entries WHERE organization_id=?
+            AND id NOT IN (SELECT value FROM json_each(?))
+            AND EXISTS (SELECT 1 FROM json_each(entries.refs,'$.relatedWorkRefs') WHERE value=?)`);
+          for (const row of related.iterate(workMatch[1], cache.scoped, workMatch[2])) ids.add(row.id);
+          cache.related = { trace: query.trace, json: JSON.stringify([...ids]) };
+        }
+        where.push(traceWithFailures);
+        values.push(query.trace, cache.related.json);
+      }
       else if(ticketMatch){where.push("(trace_id=? OR (organization_id=? AND json_extract(entries.refs,'$.ticketId')=?))");values.push(query.trace,ticketMatch[1],ticketMatch[2]);}
       else{where.push('trace_id=?');values.push(query.trace);}
     }
     if (query.q) { where.push("(title LIKE ? ESCAPE '!' OR summary LIKE ? ESCAPE '!' OR trace_id LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!')"); const pattern='%'+query.q.replace(/[!%_]/g,'!$&')+'%'; values.push(pattern,pattern,pattern,pattern); }
-    const baseClause = where.length ? ' WHERE ' + where.join(' AND ') : '';
-    const rawTotal = Number(this.db.prepare('SELECT COUNT(*) AS n FROM entries' + baseClause).get(...values).n);
     const mode = query.mode || 'all';
-    const modeWhere = [...where];
-    if (mode === 'key') modeWhere.push(KEY_MODE_SQL);
-    else if (mode === 'milestones') modeWhere.push(MILESTONE_MODE_SQL);
-    const clause = modeWhere.length ? ' WHERE ' + modeWhere.join(' AND ') : '';
-    const total = mode === 'all'
-      ? rawTotal
-      : Number(this.db.prepare('SELECT COUNT(*) AS n FROM entries' + clause).get(...values).n);
+    const modeFilter = mode === 'key' ? KEY_MODE_SQL : mode === 'milestones' ? MILESTONE_MODE_SQL : '';
+    // A surviving page at a newer maxId means only independent lifecycle
+    // records arrived. Count that suffix only, preserving totals across pages.
+    const countWhere = previous ? [...where, 'id>?'] : where;
+    const countValues = previous ? [...values, previous.maxId] : values;
+    const counts = this.db.prepare('SELECT COUNT(*) AS raw' +
+      (modeFilter ? `,COUNT(*) FILTER (WHERE ${modeFilter}) AS visible` : '') +
+      ' FROM entries' + (countWhere.length ? ' WHERE ' + countWhere.join(' AND ') : '')).get(...countValues);
+    const rawTotal = (previous?.result.rawTotal ?? 0) + counts.raw;
+    const total = (previous?.result.total ?? 0) + (counts.visible ?? counts.raw);
     const foldedCount = Math.max(0, rawTotal - total);
-    const pagedWhere = [...modeWhere], pagedValues = [...values];
+    const pagedWhere = [...where], pagedValues = [...values];
+    if (modeFilter) pagedWhere.push(modeFilter);
     if (query.before !== null) { pagedWhere.push('id<?'); pagedValues.push(query.before); }
     const rows = this.db.prepare(`SELECT id,at,organization_id,organization_name,role,level,event,title,summary,trace_id,refs,historical,
       CASE WHEN ${targetEnded} THEN 1 END AS ignored,CASE WHEN event='tool/call' THEN json_extract(detail,'$.sessionEvent.data.arguments') ELSE NULL END AS call_args FROM entries`
@@ -895,8 +1429,7 @@ export class LogStore {
     const resultEvent = this.db.prepare(`SELECT json_remove(json_extract(detail,'$.sessionEvent'),
       '$.data.message.content','$.data.error','$.data.meta') AS event FROM entries WHERE id=?`);
     const items = rows.slice(0, query.limit).map(row => {
-      const entry = item(row);
-      if (row.ignored) entry.title = alreadyEnded;
+      const entry = item(displayedEntry(row, cache.closures));
       if (row.event === 'tool/call') {
         const preview = toolCallPreview(entry.refs?.toolName || row.title?.replace(/^调用工具 · /, ''), row.call_args);
         if (preview) entry.commandPreview = preview;
@@ -923,8 +1456,6 @@ export class LogStore {
       }
       return entry;
     });
-    const cache = this.traceEvidence();
-    cache.organizations ??= this.db.prepare('SELECT organization_id AS id,MAX(organization_name) AS name FROM entries GROUP BY organization_id ORDER BY organization_id').all();
     return {
       items,
       nextCursor: rows.length > query.limit ? Number(rows[query.limit - 1].id) : null,
@@ -933,8 +1464,6 @@ export class LogStore {
       foldedCount,
       mode,
       supportsModes: true,
-      organizations: cache.organizations,
-      ...(query.before === null ? { traces: this.recentTraces(query.trace, resolveTraceInfo) } : {}),
       pipeline: query.trace ? this.tracePipeline(query.trace) : [],
     };
   }
@@ -943,9 +1472,9 @@ export class LogStore {
     const row = this.db.prepare('SELECT * FROM entries WHERE id=?').get(id);
     if (!row) throw new UserError('未找到此日志记录',404);
     const detail = JSON.parse(row.detail), receipt = detail.record?.consumption;
-    const related = this.traceEvidence().byEvent.get(row.id);
-    return { ...item(row), detail,
-      ...(row.event === 'core/disposition/snapshot' && receipt?.outcome === 'ignored' && receipt.reason === 'targetEnded' ? { title: alreadyEnded } : {}),
+    const { byEvent, closures } = this.traceEvidence(), related = byEvent.get(row.id);
+    row.ignored = row.event === 'core/disposition/snapshot' && receipt?.outcome === 'ignored' && receipt.reason === 'targetEnded';
+    return { ...item(displayedEntry(row, closures)), detail,
       ...(related ? { relatedTraces: [...related] } : {}) };
   }
   close() { this.db.close(); }

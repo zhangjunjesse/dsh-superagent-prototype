@@ -23,6 +23,16 @@ function historyBinding(binding,session) {
 
 const legacyReason='旧日志没有持久历史身份，禁止把两代统计直接相加。';
 const receiptOwner=binding=>binding.historyId??'legacy:'+binding.sessionId;
+// DSH revisions are comparable only for one persistence service and Session.
+// A missing/unsupported metadata probe always falls back to the verified read.
+async function historyStamp(persistence, sessionId, signal) {
+  if (typeof persistence.stat !== 'function') return;
+  try {
+    const snapshot = await persistence.stat(sessionId, { signal });
+    if (snapshot?.header?.id === sessionId && typeof snapshot.revision === 'string' && snapshot.revision)
+      return snapshot;
+  } catch { signal.throwIfAborted(); }
+}
 const validTime=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?new Date(value).toISOString():null;
 const statusRank={ready:0,partial:1,unavailable:2};
 const textOf=value=>Array.isArray(value)?value.filter(block=>block?.type==='text').map(block=>block.text).join('\n'):'';
@@ -96,7 +106,7 @@ function modelUsage(store,binding,event) {
 export class OperationLogs {
   constructor(ctx,{dataFile,runtime,system}={}) {
     this.ctx=ctx;this.dataFile=dataFile;this.runtime=runtime;this.system=system;
-    this.sessions=new Map();this.statuses=new Map();this.completed=new Set();this.sessionIndex=0;this.closed=false;this.storageFailure='';
+    this.sessions=new Map();this.statuses=new Map();this.completed=new Map();this.sessionIndex=0;this.closed=false;this.storageFailure='';
   }
   async start() {
     if(this.store||this.closing)return;
@@ -109,7 +119,7 @@ export class OperationLogs {
         catch(error){this.storageFailure=redactText(error.message);}
       });
       await this.refresh();this.schedule();
-    }catch(error){this.unsubscribe?.();this.store.close();this.store=null;throw error;}
+    }catch(error){this.unsubscribe?.();this.sources.close();this.store.close();this.store=null;throw error;}
   }
   mark(id,label,status,detail) {
     const statuses=this.pendingStatuses??this.statuses,prior=statuses.get(id),next={id,label,status,detail:redactText(detail)};
@@ -130,8 +140,9 @@ export class OperationLogs {
       if(event.seq<(binding.inherited??0))return;
       const owner=receiptOwner(binding);
       if(!this.store.eventMatches(owner,event,true)){
-        this.store.gap('collision:'+owner+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'});
-        return {failed:true};
+        const collision = ['collision:'+owner+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'}];
+        this.store.gap(...collision);
+        return {failed:true,collision};
       }
       const legacy=binding.historyId&&this.store.legacyEvent(binding.sessionId,event);
       if(legacy){
@@ -160,14 +171,31 @@ export class OperationLogs {
         detail:{provenance:'event',observedAt,timeBasis:at?'source':'observed-fallback',sessionEvent:event}},`dsh:${binding.historyId?'history:'+binding.historyId:binding.sessionId}:${event.seq}`);
     }catch(error){this.storageFailure=redactText(error.message);return {failed:true};}
   }
-  schedule() {
+  schedule(delay = this.pollDelay()) {
     clearTimeout(this.timer);if(this.closing||this.closed)return;
-    this.timer=setTimeout(()=>{this.refresh().catch(error=>{this.storageFailure=redactText(error.message);}).finally(()=>this.schedule());},2000);
+    this.due = Date.now() + delay;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.refresh().catch(error => { this.storageFailure=redactText(error.message); })
+        .finally(() => this.schedule());
+    },delay);
     this.timer.unref?.();
+  }
+  pollDelay() {
+    if (Date.now() < this.foregroundUntil || !this.quiet) return 2000;
+    return this.quiet < 3 ? 4000 : 8000;
   }
   async refresh() {
     if(this.closing||this.closed)return;if(this.refreshing)return this.refreshing;
-    this.refreshing=this.collect().finally(()=>{this.refreshing=null;});return this.refreshing;
+    const before = this.lastChanges ?? this.store.changes();
+    this.refreshing=this.collect().then(() => {
+      try { this.store.checkpoint(); }
+      catch (error) { this.storageFailure = redactText(error.message); }
+      this.lastChanges = this.store.changes();
+      this.quiet = this.lastChanges === before && !this.backfillPending
+        ? (this.quiet ?? 0) + 1 : 0;
+    }).finally(()=>{this.refreshing=null;});
+    return this.refreshing;
   }
   async collect() {
     const statuses=new Map();this.pendingStatuses=statuses;this.sources.visited=new WeakSet();
@@ -184,12 +212,30 @@ export class OperationLogs {
     }finally{this.pendingStatuses=null;}
   }
   async backfill() {
+    this.backfillPending = false;
     const known=[...this.sessions.values()],persistence=this.ctx.sessionPersistence;
+    if (this.historyProvider !== persistence) {
+      this.completed.clear();
+      this.historyProvider = persistence;
+    }
     if(!persistence?.open){this.mark('sessions','模型与工具会话','unavailable','会话持久记录读取接口不可用；仅能接收已知会话的新事件。');return;}
+    const exhausted = new Set();
     for(let count=0;count<Math.min(known.length,4);count++) {
       const binding=known[this.sessionIndex++%known.length],legacy='history:'+binding.sessionId;let handle;
       const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),4000);timer.unref?.();
       try {
+        const prior = this.completed.get(binding.sessionId);
+        const stamp = await historyStamp(persistence, binding.sessionId, controller.signal);
+        if (prior && stamp?.revision === prior.revision && stamp.eventCount === prior.next &&
+            historyBinding(binding, { header: stamp.header, inheritedEventCount: prior.inherited }).historyId === prior.historyId &&
+            this.store.cursor(prior.key) === prior.next &&
+            (prior.next === prior.inherited || this.store.eventReceipt(prior.historyId, prior.next - 1) === prior.fingerprint)) {
+          if (this.store.cursor(legacy) > 0) {
+            this.store.gap(legacy,{reason:legacyReason});
+            this.mark('sessions','模型与工具会话','partial',legacyReason);
+          }
+          continue;
+        }
         handle=await persistence.open(binding.sessionId,'read',{signal:controller.signal});
         const owner=historyBinding(binding,handle),key=owner.historyId?'history-v2:'+owner.historyId:legacy;
         const offset=Math.max(owner.inherited??0,this.store.cursor(key));
@@ -204,19 +250,57 @@ export class OperationLogs {
           this.store.gap('rewind:'+key,{reason:'会话历史倒退或游标内容变化，计量不完整。'});
           throw new Error('Session history cursor changed');
         }
-        let next=offset;this.store.db.exec('SAVEPOINT log_history');
-        try{for(const event of page.events.slice(overlap)) {
-          if(this.closed)break;
-          if(event.seq!==next)throw new Error('Session history sequence is not contiguous');
-          if(this.sessionEvent(owner,event,true)?.failed)throw new Error('Session event could not be indexed');
-          next++;
-        }this.store.setCursor(key,next);this.store.db.exec('RELEASE log_history');}
-        catch(error){this.store.db.exec('ROLLBACK TO log_history; RELEASE log_history');throw error;}
-        if(page.events.length<200+overlap)this.completed.add(binding.sessionId);else this.completed.delete(binding.sessionId);
+        let pending = page.events.slice(overlap);
+        // A provider may cap the read at one event. Keep the verified overlap
+        // and resume at the next sequence instead of asking for it forever.
+        if (overlap && !pending.length && (stamp?.eventCount == null || stamp.eventCount > offset))
+          pending = (await handle.read(offset,200,{signal:controller.signal})).events;
+        let next=offset,collision;
+        try {
+          const committed = this.links.atomicPage(() => {
+            for(const event of pending) {
+              if(this.closed)break;
+              if(event?.seq!==next || typeof event.type !== 'string' || !event.type.trim())
+                throw new Error('Session history sequence or event type is invalid');
+              const result = this.sessionEvent(owner,event,true);
+              if(result?.failed) {
+                collision = result.collision;
+                throw new Error('Session event could not be indexed');
+              }
+              next++;
+            }
+            this.store.setCursor(key,next);
+          });
+          if (!committed) { this.completed.delete(binding.sessionId); continue; }
+        } catch(error) {
+          // The failed page rolled back, but a conflict with a committed receipt
+          // must remain visible and must disqualify a purported ready closure.
+          if (collision) this.store.gap(...collision);
+          throw error;
+        }
+        this.completed.delete(binding.sessionId);
+        // A provider may cap a page by bytes. Only the matching absolute event
+        // count can certify the end of a history, even on a very short read.
+        if (owner.historyId && stamp?.eventCount === next && Number.isSafeInteger(next) &&
+            this.store.historyCovered(owner.historyId,owner.inherited,next,owner)) {
+          const after = await historyStamp(persistence, binding.sessionId, controller.signal);
+          if (after?.revision === stamp.revision && after.eventCount === next &&
+              historyBinding(binding, { header: stamp.header, inheritedEventCount: owner.inherited }).historyId === owner.historyId &&
+              historyBinding(binding, { header: after.header, inheritedEventCount: owner.inherited }).historyId === owner.historyId) {
+            const fingerprint = next > owner.inherited ? this.store.eventReceipt(owner.historyId, next - 1) : null;
+            if (next === owner.inherited || fingerprint)
+              this.completed.set(binding.sessionId, { revision: stamp.revision, historyId: owner.historyId, inherited: owner.inherited, key, next, fingerprint });
+          }
+        } else if (!stamp && !pending.length &&
+            this.store.historyCovered(receiptOwner(owner),owner.inherited??0,next,owner)) {
+          // Legacy readers can report exhaustion for this pass only.
+          exhausted.add(binding.sessionId);
+        }
       }catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','部分已知会话历史暂不可读，将继续回补：'+redactText(error.message));}
-      finally{clearTimeout(timer);try{if(handle?.close)await handle.close();else await handle?.[Symbol.asyncDispose]?.();}catch(error){this.mark('sessions','模型与工具会话','partial','会话读取句柄未正常关闭：'+redactText(error.message));}}
+      finally{clearTimeout(timer);try{if(handle?.close)await handle.close();else await handle?.[Symbol.asyncDispose]?.();}catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','会话读取句柄未正常关闭：'+redactText(error.message));}}
     }
-    const caught=known.filter(binding=>this.completed.has(binding.sessionId)).length;
+    const caught=known.filter(binding=>this.completed.has(binding.sessionId)||exhausted.has(binding.sessionId)).length;
+    this.backfillPending = caught < known.length;
     this.mark('sessions','模型与工具会话',caught===known.length?'ready':'partial',`只归档已关联的 ${known.length} 个会话；${caught} 个已完成当前历史页回补。按事件序号继续分页，不读取其他 DSH 会话。`);
   }
   coverage() {
@@ -239,6 +323,10 @@ export class OperationLogs {
   }
   async list(parameters) {
     const query = parseQuery(parameters);
+    // Visible list polling renews the short cadence. Never run a source scan
+    // synchronously on the API path or postpone an already earlier timer.
+    this.foregroundUntil = Date.now() + 10000;
+    if (this.timer && this.due > Date.now() + 2000) this.schedule(0);
     const result = this.store.list(query, { resolveTraceInfo: query.before === null ? this.matterLookup() : undefined });
     return { ...result, coverage: this.coverage() };
   }
@@ -251,6 +339,7 @@ export class OperationLogs {
       try{await this.refreshing;}catch{/* Coverage already records collection failures. */}
       const failures=[];
       try{await this.unsubscribe?.();this.unsubscribe=undefined;}catch(error){failures.push(error);}
+      try { this.sources?.close(); } catch(error) { failures.push(error); }
       // Always attempt store cleanup even if unsubscription failed. Retry only unconfirmed resources.
       if(!this.storeClosed)try{await this.store?.close();this.storeClosed=true;}catch(error){failures.push(error);}
       if(failures.length===1)throw failures[0];

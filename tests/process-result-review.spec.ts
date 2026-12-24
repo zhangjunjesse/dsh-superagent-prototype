@@ -3,14 +3,19 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createAssistantMessage } from '@deepseek-ai/dsh-llm'
+import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { afterEach, expect, it, vi } from 'vitest'
+import { messageId } from '../src/app/delivery.ts'
 import { declaredTaskMaterials } from './fixtures/authorized-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
-import { latestAssignment } from '../src/core/index.ts'
+import { key, latestAssignment, reportReference } from '../src/core/index.ts'
+import { retryRelay } from '../src/core/router-recovery.ts'
 import { acceptOriginalReview, controlledNative, originalText, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 
 const directories: string[] = [], owners: ProcessRuntime[] = [], releases: (() => void)[] = []
 afterEach(async () => {
+  vi.useRealTimers()
   for (const release of releases.splice(0)) release()
   for (const owner of owners.splice(0).reverse()) await owner.close()
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
@@ -28,8 +33,28 @@ function configuration(id: 'parent' | 'child'): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 
-it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continues %s validation, checks its version and only then delivers completion', async scenario => {
-  const indexed = scenario === 'indexed child', target = indexed ? 'child' : scenario
+function textOnly(input: NativeTurn, turn: number, time: number): SessionEvent[] {
+  const seq = turn * 10
+  return [
+    { type: 'turn/start', seq: SessionSeq(seq), time, data: { turn } },
+    { type: 'user/message', seq: SessionSeq(seq + 1), time, surfaceOp: 'append', data: { id: messageId(input.requestId),
+      role: 'user', content: [{ type: 'text', text: input.text }], source: { kind: 'dsh-superagent', form: 'relay' } } },
+    { type: 'assistant/message', seq: SessionSeq(seq + 2), time, surfaceOp: 'append', data: { turn, step: 10, stream: [],
+      message: createAssistantMessage({ content: [{ type: 'text', text: 'I have read the material.' }], source: input.policy.initialModel! }) } },
+    { type: 'turn/end', seq: SessionSeq(seq + 3), time, data: { turn, reason: { kind: 'completed' } } },
+  ]
+}
+
+it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission', 'restart interruption',
+  'busy restart', 'before idle', 'unknown retry', 'exhausted', 'answered blocker'] as const)('reviews a repair, continues %s validation, checks its version and only then delivers completion', async scenario => {
+  const indexed = scenario === 'indexed child', target = indexed || scenario === 'child' ? 'child' : 'local'
+  const busy = scenario === 'busy restart' || scenario === 'before idle'
+  const restart = scenario === 'restart omission' || scenario === 'restart interruption' || busy
+  const answered = scenario === 'answered blocker'
+  const recovery = answered || scenario === 'live omission' || restart || scenario === 'exhausted' || scenario === 'unknown retry'
+  const unsuccessfulTurns = scenario === 'exhausted' ? 3 : scenario === 'unknown retry' ? 2 : 1
+  const omitted: NativeTurn[] = []
+  let history: SessionEvent[] | undefined
   const repeated = indexed ? 'review-sample'.repeat(90) : ''
   const reads: string[] = []
   const configs = { parent: configuration('parent'), child: configuration('child') }
@@ -59,7 +84,12 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
           reads.push('preparation')
         }
         if (request.sessionKey.startsWith('delegation:')) await call('delegation_prepare', { summary: 'Execute the exact remaining scope and return versioned evidence.' })
-        else if (request.role === 'jarvis') await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
+        else if (answered && request.text === 'Use repair.txt') {
+          const search = await call('jarvis_work_query', { operation: 'search' }) as { items: { targetToken: string; question: { id: string } }[] }
+          const work = search.items[0]!
+          await call('jarvis_work_submit', { operation: 'answer', targetToken: work.targetToken, questionToken: work.question.id,
+            request: { quote: request.text, summary: request.text } })
+        } else if (request.role === 'jarvis') await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
         else throw new Error('All task work must pass through the original native Runtime')
         return { status: 'complete', text: 'Work accepted.' }
       },
@@ -92,6 +122,22 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
         const saved = JSON.parse(await originalText(turn, card.read))
         expect(await originalText(turn, card.original_request)).toContain(source)
         expect(card.scope).toBe('Repair and validate marker')
+        if (recovery && !reviews.length) {
+          if (omitted.length) {
+            const original = JSON.parse(omitted[0]!.text)
+            expect(card).toMatchObject({ review_id: original.review_id, assignment_id: original.assignment_id,
+              ticket_id: original.ticket_id, evidence_ref: original.evidence_ref, retry_of_turn: 145 + omitted.length })
+            expect(turn.requestId).toBe(key(retryRelay(original.review_id, card.retry_of_turn)))
+            expect(card.instruction).toContain(original.instruction)
+            expect(card.instruction).toMatch(/must call orchestrator_result_review/i)
+            expect(card.instruction).toContain('orchestrator_report')
+            expect(card.instruction).toMatch(/notes.*unconsumed.*accept is forbidden.*decision.kind=continue/)
+          }
+          if (omitted.length < unsuccessfulTurns) {
+            omitted.push(turn)
+            return
+          }
+        }
         reviews.push({ turn, saved })
         if (reviews.length === 1) {
           await expect(turn.tool('orchestrator_reply', { ticket_id: card.ticket_id, purpose: 'result', text: 'Done prematurely.' })).rejects.toThrow('not ready')
@@ -121,6 +167,10 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
       await expect(turn.tool('orchestrator_result_review', { ticket_id: card.ticket_id, assignment_id: 'invented', review_id: 'invented',
         decision: { kind: 'accept', summary: 'Worker cannot accept its own result.' } })).rejects.toThrow()
       await expect(turn.authorize('grep')).rejects.toThrow()
+      if (answered && workers.length === 1) {
+        await turn.tool('orchestrator_report', { state: 'blocked', summary: 'Need the file name', human_action: 'Which file?' })
+        return
+      }
       if (!repairedFile) {
         repairedFile = join(turn.policy.cwd, 'repair.txt'); writeFileSync(repairedFile, 'repaired-marker-v1\n')
         revision = digest(repairedFile)
@@ -152,6 +202,20 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
           artifacts: [{ path: 'validation.txt', title: 'Versioned validation evidence' }] })
       }
     })
+    if (id === 'parent' && history) {
+      const ensure = native.native.sessions.ensure
+      native.native.sessions.ensure = async input => {
+        const session = await ensure(input)
+        if (input.role === 'orchestrator') {
+          expect(session.id).toBe(omitted[0]!.sessionId)
+          if (busy) session.status = 'running'
+          const restored = { kind: 'restored', sessionId: session.id, status: session.status, inboxEmpty: true, events: history! } as const
+          native.emit(restored)
+          native.emit(restored)
+        }
+        return session
+      }
+    }
     natives[id] = native
     nodes[id] = createProcessRuntime(configs[id], host, { native: native.native }); owners.push(nodes[id])
   }
@@ -163,6 +227,104 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
     return (result as { artifacts: { title: string }[] }).artifacts
   }
   await nodes.parent.chat({ id: 'repair-and-validate', text: source })
+  if (answered) {
+    const work = await vi.waitFor(async () => {
+      const { works } = await nodes.parent.state()
+      const match = 'items' in works && works.items?.find(item => 'targetToken' in item && 'question' in item)
+      if (!match) throw new Error('Waiting for the child question')
+      return match as { workRef: string; question: { id: string } }
+    }, { timeout: 6000 })
+    await nodes.parent.chat({ id: 'answer-file', selectedWorkRef: work.workRef, selectedQuestionId: work.question.id, text: 'Use repair.txt' })
+  }
+  if (recovery) {
+    await vi.waitFor(() => expect(omitted).toHaveLength(1), { timeout: 6000 })
+    await natives.parent.idle()
+    const ticket = (await nodes.parent.state()).tickets[0]!, assignment = latestAssignment(ticket)!, review = assignment.resultReviews!.at(-1)!
+    expect(assignment.report).toMatchObject({ state: answered ? 'blocked' : 'waiting', summary: review.summary })
+    if (answered) {
+      expect(ticket.undelivered).toEqual([])
+      expect(!ticket.attention || !!ticket.attention.answeredBy).toBe(true)
+      expect(transports.some(item => item.operation === 'answer')).toBe(true)
+    }
+    expect(review.modelFailure).toBeUndefined()
+    const sessionId = omitted[0]!.sessionId
+    const emit = (event: SessionEvent) => natives.parent.emit({ kind: 'event', sessionId, event })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    for (let i = 0; i < unsuccessfulTurns; ++i) {
+      await vi.waitFor(() => { expect(natives.parent.errors).toEqual([]); expect(omitted).toHaveLength(i + 1) }, { timeout: 4000 })
+      await natives.parent.idle()
+      const time = Date.now(), events = textOnly(omitted[i]!, 146 + i, time)
+      const unknown = scenario === 'unknown retry' && i === 1
+      if (restart) {
+        natives.parent.sessions.get(sessionId)!.status = 'running'
+        natives.parent.emit({ kind: 'restored', sessionId, status: 'running', inboxEmpty: true, events })
+        expect(latestAssignment((await nodes.parent.state()).tickets[0]!)!.resultReviews![0]!.modelFailure).toBeUndefined()
+        await nodes.parent.close({ suspendInFlight: true })
+        owners.splice(owners.indexOf(nodes.parent), 1)
+        history = events
+        if (scenario === 'busy restart') history.push({ type: 'turn/start', seq: SessionSeq(1470), time, data: { turn: 147 } })
+        if (scenario === 'restart interruption') history = [...events.slice(0, -1),
+          { type: 'turn/end', seq: SessionSeq(1463), time, data: { turn: 146, reason: { kind: 'interrupted' } } },
+          { type: 'turn/start', seq: SessionSeq(1470), time, data: { turn: 147 } },
+          { type: 'turn/end', seq: SessionSeq(1471), time, data: { turn: 147, reason: { kind: 'completed' } } }]
+        if (busy) {
+          vi.useRealTimers()
+          vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+        }
+        vi.setSystemTime(time + 60_000)
+        open('parent')
+        await nodes.parent.ready
+        if (busy) {
+          // A business pass with the master still running must preserve turn 146 without sending anything.
+          await vi.advanceTimersByTimeAsync(2100)
+          const pending = latestAssignment((await nodes.parent.state()).tickets[0]!)!.resultReviews![0]!.modelFailure
+          if (scenario === 'before idle') expect(pending).toBeUndefined()
+          else {
+            expect(pending).toMatchObject({ turn: 146, attempt: 1 })
+            expect(pending!.retrySentAt).toBeUndefined()
+            emit({ type: 'turn/end', seq: SessionSeq(1471), time: Date.now(), data: { turn: 147, reason: { kind: 'completed' } } })
+          }
+          expect(natives.parent.deliveries).toHaveLength(0)
+          natives.parent.sessions.get(sessionId)!.status = 'idle'
+          natives.parent.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+          await vi.advanceTimersByTimeAsync(2100)
+        }
+      } else if (unknown) {
+        const prior = latestAssignment((await nodes.parent.state()).tickets[0]!)!.resultReviews![0]!.modelFailure
+        expect(prior).toMatchObject({ turn: 146, retrySentAt: expect.any(String) })
+        events.slice(0, 2).forEach(emit)
+        const terminal: SessionEvent<'turn/end'> = { type: 'turn/end', seq: SessionSeq(1472), time,
+          data: { turn: 147, reason: { kind: 'error', error: { code: 'UNKNOWN', message: 'private-error' } } } }
+        emit(terminal); emit(terminal)
+      } else events.forEach(emit)
+      const state = await nodes.parent.state(), current = latestAssignment(state.tickets[0]!)!
+      expect(current.report).toEqual(assignment.report)
+      expect(current.resultReviews).toHaveLength(1)
+      expect(current.resultReviews![0]!.decision).toBeUndefined()
+      const failure = current.resultReviews![0]!.modelFailure
+      expect(failure).toMatchObject({ turn: 146 + i, attempt: i + 1, code: unknown ? 'PROVIDER' : 'INTERRUPTED', reportRef: reportReference(assignment) })
+      if (unknown) {
+        expect(failure!.retrySentAt).toBeUndefined()
+        expect(JSON.stringify([state.health, failure])).not.toContain('private-error')
+      }
+      if (i < 2) {
+        const due = time + (i === 0 ? 30_000 : 120_000)
+        expect(failure!.retryAt).toBe(new Date(due).toISOString())
+        if (!restart) vi.setSystemTime(due)
+      } else {
+        expect(failure!.retryAt).toBeUndefined()
+        expect(failure!.retrySentAt).toBeUndefined()
+        expect(state.health.models).toMatchObject({ state: 'error', detail: expect.stringMatching(/复核.*重试.*耗尽.*切换/) })
+        expect(state.health.models!.detail).toContain(ticket.id)
+        expect(state.tickets[0]!.ended).toBeUndefined()
+        expect(state.tickets[0]!.attention).toBeUndefined()
+        expect(state.tickets[0]!.delivery).toBeUndefined()
+        emit({ type: 'model/selection', seq: SessionSeq(1490), time: Date.now(), data: { provider: 'fixture', model: 'replacement' } })
+      }
+    }
+    expect(workers).toHaveLength(answered ? 2 : 1)
+    expect(transports.filter(item => item.operation === 'submit')).toHaveLength(1)
+  }
   await vi.waitFor(() => expect(reviews).toHaveLength(1), { timeout: 6000 })
   let state = await nodes.parent.state(), original = state.tickets[0]!
   expect(original.ended).toBeUndefined()
@@ -189,12 +351,16 @@ it.each(['local', 'child', 'indexed child'] as const)('reviews a repair, continu
   finalGate.resolve()
   await vi.waitFor(async () => expect((await nodes.parent.state()).tickets[0]?.ended?.outcome).toBe('completed'), { timeout: 6000 })
   await vi.waitFor(() => expect(delivered).toBe(true))
+  if (scenario === 'exhausted') {
+    await vi.waitFor(async () => expect((await nodes.parent.state()).health.models?.state).toBe('ready'), { timeout: 4000 })
+    expect((await nodes.parent.state()).health.models?.detail).not.toContain('复核受阻')
+  }
   expect((await nodes.parent.feedback()).items.some(event => event.kind === 'result' && event.text.includes(revision))).toBe(true)
   expect(natives.parent.errors).toEqual([]); expect(natives.child.errors).toEqual([])
   const submitted = transports.filter(item => item.operation === 'submit')
   expect(submitted).toHaveLength(target === 'local' ? 1 : 2)
   expect(new Set(submitted.map(item => item.delegationId)).size).toBe(submitted.length)
   if (indexed) expect(reads).toEqual(expect.arrayContaining(['preparation', 'router-full', 'worker']))
-  expect(workers).toHaveLength(2)
-  expect((await nodes.parent.conversation()).turns).toHaveLength(1)
+  expect(workers).toHaveLength(answered ? 3 : 2)
+  expect((await nodes.parent.conversation()).turns).toHaveLength(answered ? 2 : 1)
 }, 15000)

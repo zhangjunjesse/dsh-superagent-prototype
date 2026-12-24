@@ -260,6 +260,8 @@ export class ProcessManager {
   operationPermits = new OperationPermits(this);
   #draftDrains = new Map();
   #processObservers = new Set();
+  #delegationObservers = new Set();
+  #delegationProgress = new Map();
   constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
       { preset, credentials, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
@@ -318,6 +320,28 @@ export class ProcessManager {
   observeProcesses(observer) {
     this.#processObservers.add(observer);
     return () => this.#processObservers.delete(observer);
+  }
+  /** A wake-up hint only. No ticket data or permission crosses this hook. */
+  observeDelegations(observer) {
+    this.#delegationObservers.add(observer);
+    return () => {
+      this.#delegationObservers.delete(observer);
+      if (!this.#delegationObservers.size) this.#delegationProgress.clear();
+    };
+  }
+  #delegationActivity(source, target, request, result) {
+    if (!this.#delegationObservers.size || this.closing || this.reconfiguring || source.phase !== 'running') return;
+    // Repeated receipt queries must not turn into another event poll. Keep
+    // only small progress fields, never a cached delegation response.
+    const key = `${source.config.instanceId}:${source.generation}:${target.config.instanceId}:${target.generation}:${request.delegationId}`;
+    const before = this.#delegationProgress.get(key);
+    const progress = [result?.status, result?.ticketId, result?.assignmentId, result?.question?.id, result?.help?.sequence, result?.executionStopped];
+    if (request.operation === 'query' && before && progress.every((value, i) => value === before[i])) return;
+    this.#delegationProgress.set(key, progress);
+    if (this.#delegationProgress.size > 512) this.#delegationProgress.delete(this.#delegationProgress.keys().next().value);
+    for (const observer of this.#delegationObservers) {
+      try { observer(); } catch { /* Feedback polling will recover; the delegation receipt is authoritative. */ }
+    }
   }
   #notifyProcessObservers(item, child, owner) {
     const failures = [];
@@ -544,7 +568,7 @@ export class ProcessManager {
         const id = item.config.instanceId;
         let peer = item.peer, metadata = item.runtimeMetadata, native = item.native;
         if (item.phase === 'stopped' && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
-          const management = item.management ?? await this.openManagement(item);
+          const management = await this.#managementOwner(item);
           await this.requireConnectionIdle(item, management);
           clearTimeout(management.idleTimer); peer = management.peer; metadata = management.metadata; native = management.native;
         }
@@ -669,7 +693,7 @@ export class ProcessManager {
         } else {
           if (item.phase !== 'stopped' || item.child || item.cleanupPending) throw new Error('Worker capability owner is not available');
           if (!existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) return;
-          const owner = item.management ?? await this.openManagement(item);
+          const owner = await this.#managementOwner(item);
           clearTimeout(owner.idleTimer);
           try {
             await owner.peer.call('capabilities.hold', { operationId, held: true, frozen: true });
@@ -838,9 +862,7 @@ export class ProcessManager {
       // A never-initialized instance cannot contain a durable hold. Preserve
       // that state instead of creating a Store merely to clear an absent key.
       if (!existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) return;
-      let owner = item.management;
-      if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
-      if (!owner) owner = await this.openManagement(item);
+      const owner = await this.#managementOwner(item);
       clearTimeout(owner.idleTimer);
       try { await owner.peer.call('capabilities.hold', { operationId, held: false }); }
       finally { await this.releaseReader(item, owner); }
@@ -975,7 +997,7 @@ export class ProcessManager {
     try {
       stdout = openSync(join(item.config.stateDir, 'stdout.log'), 'a'); stderr = openSync(join(item.config.stateDir, 'stderr.log'), 'a');
       child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [],
-      windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'json', env: childEnvironment() }); }
+      windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() }); }
     catch (error) { item.phase = 'failed'; item.error = error.message; this.finishStartup(item, 'failed'); throw error; }
     finally { if (stdout !== undefined) closeSync(stdout); if (stderr !== undefined) closeSync(stderr); }
     item.child = child;
@@ -1273,10 +1295,11 @@ export class ProcessManager {
       if (!includeGithub) return fact;
       if (!mutual.includes('read')) return { ...fact, github_source: { state: usable || !allowed ? 'forbidden' : 'unknown' } };
       const query = { parent, repository: fact.parent_repository.state === 'single_commit' ? fact.parent_repository.repository : null };
-      const config = target.config, peer = target.peer ?? target.management?.peer, targetEpoch = target.stopEpoch;
+      const currentPeer = () => target.peer ?? (target.management?.ended ? undefined : target.management?.peer);
+      const config = target.config, peer = currentPeer(), targetEpoch = target.stopEpoch;
       const { phase, generation: ownerGeneration } = target;
       guards.set(instanceId, () => this.instances.get(instanceId) === target && target.config === config &&
-        target.generation === ownerGeneration && target.phase === phase && peer === (target.peer ?? target.management?.peer)
+        target.generation === ownerGeneration && target.phase === phase && peer === currentPeer()
         && !peer?.closed && target.stopEpoch === targetEpoch && !target.cleanupPending && !target.explicitlyStopped &&
         !this.capabilityHolds.has(instanceId) && !this.capabilityTransitions.has(instanceId) && !this.topologyTransitions.has(instanceId));
       let github_source = { state: 'unknown' };
@@ -1396,7 +1419,7 @@ export class ProcessManager {
       guard(true);
       return this.exclusive(target, async () => {
         guard(true);
-        const owner = target.management ?? await this.openManagement(target);
+        const owner = await this.#managementOwner(target);
         try {
           guard(true);
           if (request.taskContext?.materialMode === 'pull' && owner.pullProtocol !== 1)
@@ -1459,9 +1482,20 @@ export class ProcessManager {
             suspendInFlight: !intent?.pending || intent.suspendInFlight === true,
           });
         }
-        const owner = target.management ?? await this.openManagement(target);
-        try { return await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000); }
-        finally { await this.releaseReader(target, owner); }
+        const owner = await this.#managementOwner(target);
+        let snapshot;
+        try {
+          snapshot = await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000);
+          return snapshot;
+        } finally {
+          // Several parents' receipts can arrive together at the sleep boundary.
+          // Share only the idle owner. Every query still verifies the actual binding,
+          // and a stop or failed RPC retains the original one-shot drain semantics.
+          if (request.operation === 'query' && target.sleepReason === 'idle' && !target.explicitlyStopped
+              && !target.cleanupPending && !this.closing && !this.reconfiguring
+              && ['completed', 'failed'].includes(snapshot?.status)) this.idleManagement(target, owner);
+          else await this.releaseReader(target, owner);
+        }
       }, { kind: 'management', queue: true });
     } else {
       current(target, targetGeneration);
@@ -1471,7 +1505,10 @@ export class ProcessManager {
     }
     if (managementOwner) {
       if (source.management !== managementOwner || managementOwner.ended) throw new Error('Delegation cleanup owner changed');
-    } else current(source, sourceGeneration, sourcePeer);
+    } else {
+      current(source, sourceGeneration, sourcePeer);
+      this.#delegationActivity(source, target, request, result);
+    }
     return result;
   }
   /** An authenticated receiver must prove a current task grant; the producer resolves only its own registered version. */
@@ -1493,14 +1530,14 @@ export class ProcessManager {
       if (item.operationKind === 'idle' && item.operation) await item.operation;
       if (item.generation !== expected || item.peer !== peer || item.phase !== 'running') throw new Error('Instance generation changed');
     }
-    const key = `${id}:${randomUUID()}`;
+    const key = method === 'chat' ? `${id}:${randomUUID()}` : undefined;
     if (method === 'chat') this.foregroundRequests.set(key, { instanceId: id, id: `conversation:${input?.id ?? key}`, title: String(input?.text ?? '日常对话').slice(0, 200), kind: 'conversation', status: 'running' });
     try {
       const result = await peer.call(method, input,
         id === 'root' && method === 'chat' ? CONVERSATION_RPC_TIMEOUT_MS : undefined);
       if (item.generation !== expected || item.peer !== peer || item.phase !== 'running') throw new Error('Instance generation changed');
       return result;
-    } finally { this.foregroundRequests.delete(key); }
+    } finally { if (key) this.foregroundRequests.delete(key); }
   }
   chat(id, input, options) { return this.conversationCall(id, 'chat', input, options); }
   conversation(id, { generation, ...input } = {}) { return this.conversationCall(id, 'conversation', input, { generation }); }
@@ -1553,9 +1590,7 @@ export class ProcessManager {
       const cached = sig ? this.stoppedSettingsCache.get(id) : null;
       if (cached && cached.sig === sig) return structuredClone(cached.response);
     }
-    let owner = item.management;
-    if (owner?.ended) { await this.closeManagement(item); owner = undefined; }
-    if (!owner) owner = await this.openManagement(item);
+    const owner = await this.#managementOwner(item);
     clearTimeout(owner.idleTimer);
     const connection = ['github/connection', 'github/connection/cancel'].includes(request?.path);
     if (connection && isMutating) owner.connectionPending = true;
@@ -1575,13 +1610,18 @@ export class ProcessManager {
       this.idleManagement(item, owner);
     }
   }
+  // Called under the lifecycle slot. An exited peer can remain registered until cleanup.
+  async #managementOwner(item) {
+    if (item.management?.ended) await this.closeManagement(item);
+    return item.management ?? this.openManagement(item);
+  }
   async openManagement(item, signal) {
     signal?.throwIfAborted();
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
     const stdout = openSync(join(item.config.stateDir, 'management-stdout.log'), 'a'), stderr = openSync(join(item.config.stateDir, 'management-stderr.log'), 'a');
     let child;
     try { child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [], windowsHide: true,
-      stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'json', env: childEnvironment() }); }
+      stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() }); }
     finally { closeSync(stdout); closeSync(stderr); }
     const owner = { child, id: randomUUID(), active: true, ended: false, phase: 'starting', native: undefined, peer: undefined, metadata: metadata(item.config) };
     item.management = owner;
@@ -1712,7 +1752,7 @@ export class ProcessManager {
       preserveDepartmentWaits = intent.preserveDepartmentWaits === true;
     }
     if (!suspendInFlight && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
-      const owner = item.management ?? await this.openManagement(item);
+      const owner = await this.#managementOwner(item);
       try { await owner.peer.call('lifecycle.drain', preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}, 30000); }
       finally { await this.closeManagement(item); }
     }
@@ -1851,6 +1891,7 @@ export class ProcessManager {
               owner && (owner.phase !== 'ready' || owner.ended || owner.closing || !owner.active))
             throw new Error('草稿撤销期间原连接所属部门已变化。');
         };
+        if (item.management?.ended) await this.closeManagement(item);
         const existing = item.management, file = join(stateDir, 'orchestrator.sqlite');
         check(existing);
         if (!statSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file)

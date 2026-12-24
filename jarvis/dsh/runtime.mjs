@@ -10,6 +10,7 @@ import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, exe
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
+import { symbols } from '@deepseek-ai/cordis';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
 const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
@@ -78,8 +79,12 @@ export class JarvisRuntime {
     this.nativeSessionIds = new Set(); this.nativeSessionAgents = new Set(); this.nativeRoots = new Set(); this.nativeSessionRoots = new Map(); this.missingNativeServices = new Set();
     this.nativeUnknownJobs = new Map();
     if (this.lifecycleManaged) this.installNativeServices();
+    this.catalogEpoch = 0;
     this.desktopModels = config.desktopModels === true ? new DesktopModels(ctx) : undefined;
-    this.modelDiscovery = this.desktopModels ?? new ModelDiscovery(ctx, config.modelDiscovery);
+    this.modelDiscovery = this.desktopModels ?? new ModelDiscovery({
+      get: name => ctx.get(name),
+      sessionController: { modelCatalog: () => this.modelCatalog() },
+    }, config.modelDiscovery);
     this.store = new Store(config.dataFile);
     const insert = this.store.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)');
     insert.run('dsh-model', JSON.stringify(defaults));
@@ -97,6 +102,10 @@ export class JarvisRuntime {
     this.disposers.push(ctx.on('session/event', (session, event) => {
       if (this.lifecycleManaged && this.nativeSessionIds.has(session.id)) this.recordNativeJobUncertainty(session.id, [event]);
     }));
+    const invalidateCatalog = () => this.invalidateModelCatalog();
+    for (const event of ['settings/document-updated', 'credentials/record-updated', 'credentials/reference-updated',
+      'llm/adapters-updated', 'llm/models-updated'])
+      this.disposers.push(ctx.on(event, invalidateCatalog));
     if (this.lifecycleManaged) {
       this.refreshRetiredSessions();
       const existing = this.ctx.agents?.get(this.sessionId());
@@ -484,7 +493,7 @@ export class JarvisRuntime {
     held(); return this.capabilityActivity();
   }
   async ready() {
-    const catalog = this.desktopModels ? await this.desktopModels.start() : await this.ctx.sessionController.modelCatalog();
+    const catalog = this.desktopModels ? await this.desktopModels.start() : await this.modelCatalog();
     const setting = this.model();
     if (!setting.value.endpoint && this.config.initialModel) {
       this.store.save('dsh-model', setting.revision, parseDshModel(this.config.initialModel));
@@ -741,16 +750,61 @@ export class JarvisRuntime {
     try { await this.ctx.llm.resolveCallConfig(callConfig(value)); }
     catch { throw new UserError('该模型或推理强度不可用，请检查模型服务配置'); }
     this.idle();
-    return this.store.save('dsh-model', input.revision, value);
+    const saved = this.store.save('dsh-model', input.revision, value);
+    this.invalidateModelCatalog();
+    return saved;
+  }
+  invalidateModelCatalog() {
+    this.catalogEpoch++;
+    this.catalogEntry = undefined;
+  }
+  // One raw catalog per live provider for both the daily UI and native
+  // instances. ModelDiscovery overlays reasoning defaults on its own copy.
+  // Selection and execution still resolve the current call config every time.
+  async modelCatalog(retried = false) {
+    if (this.desktopModels) return this.desktopModels.catalog();
+    const controller = this.ctx.sessionController;
+    const owner = controller[symbols.original] ?? controller;
+    const epoch = this.catalogEpoch;
+    const now = performance.now();
+    let entry = this.catalogEntry;
+    // Limit how long new callers join a pending read, independently of the successful result's TTL.
+    if (!entry || entry.owner !== owner || now >= (entry.settled ? entry.expires : entry.pendingExpires)) {
+      entry = this.catalogEntry = { owner, pendingExpires: now + 10_000,
+        promise: Promise.resolve().then(() => controller.modelCatalog()) };
+    }
+    let value;
+    try { value = await entry.promise; }
+    catch (error) {
+      if (this.catalogEntry === entry) this.catalogEntry = undefined;
+      throw error;
+    }
+    const current = this.ctx.sessionController;
+    const stale = this.catalogEpoch !== epoch || (current?.[symbols.original] ?? current) !== owner;
+    if (this.catalogEntry === entry && !entry.settled) {
+      if (!stale && value && typeof value === 'object' && Array.isArray(value.groups) &&
+          value.available !== false && !value.failures?.length) {
+        entry.settled = true;
+        entry.expires = performance.now() + 15_000;
+      } else this.catalogEntry = undefined;
+    }
+    if (stale && !retried) return this.modelCatalog(true);
+    return structuredClone(value);
   }
   async refreshModels(force = false) {
+    if (!this.desktopModels) this.idle();
+    this.invalidateModelCatalog();
     if (this.desktopModels) {
       await this.desktopModels.refresh(force);
       return this.desktopModels.catalog();
     }
-    this.idle();
     this.changing = true;
-    try { await this.modelDiscovery.refresh(force); return await this.modelDiscovery.catalog(); }
+    try {
+      await this.modelDiscovery.refresh(force);
+      // A read started before the settings commit must not refill this slot.
+      this.invalidateModelCatalog();
+      return await this.modelDiscovery.catalog();
+    }
     finally { this.changing = false; }
   }
   saveBasic(input) { return this.store.save('basic', input.revision, { assistantName: parseName(input.value?.assistantName) }); }
@@ -809,7 +863,7 @@ export class JarvisRuntime {
     const { turns, notificationCursor } = this.store.turnSnapshot();
     return { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
       models, turns: this.gateway.viewTurns(turns), notificationCursor, active: this.active?.turn?.id || null,
-      activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(),
+      activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(turns),
       instance: this.instanceState(),
       binding: this.store.sessionBinding(), gateway: this.gateway.connected(), pendingNotifications: this.gateway.pending(), ...this.gateway.notificationStatus() };
   }
@@ -899,6 +953,7 @@ export class JarvisRuntime {
     const cancel = (_reason, options) => { stopped = true; operation.abort(); agentForTurn?.cancel({ kind: 'user' }, options); };
     const active = this.active = { kind: 'user', turn, cancel, done: finished.promise, promptSnapshot, lease };
     try {
+      this.gateway.wake();
       const agent = agentForTurn = await this.ensureAgent(); this.assertLease(lease); operationSignal.throwIfAborted();
       await this.gateway.prepareUser(agent, lease); this.assertLease(lease); operationSignal.throwIfAborted();
       await this.protectCredentialHistory(agent, active, binding, operationSignal);
@@ -1032,6 +1087,7 @@ export class JarvisRuntime {
   close() {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
+    this.invalidateModelCatalog();
     // Install the shared promise before suspension synchronously revokes leases.
     // An acknowledged step, especially a closed SQLite ledger, must not run again.
     const { promise, resolve, reject } = Promise.withResolvers();

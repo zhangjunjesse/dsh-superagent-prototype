@@ -2,11 +2,17 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { Sessions } from '../src/app/sessions.ts'
+import { Prompts } from '../src/app/prompts.ts'
+import { controlledNative } from './fixtures/native-ports.ts'
 import { afterEach, expect, it, vi } from 'vitest'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
-import { canRetry, Engine, latestAssignment, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
+import { canRetry, Engine, latestAssignment, reportReference, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
+import { retryRelay } from '../src/core/router-recovery.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import type { Capability, DelegationRequest, DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
@@ -16,7 +22,7 @@ afterEach(() => { for (const item of opened.splice(0)) { item.store.close(); rmS
 const config = { instanceId: 'parent', workerTools: ['read'], delegationTargets: [
   { instanceId: 'child', organizationName: 'Child', description: 'Checks the source', tools: ['read'] },
 ] as Capability[] }
-function owner(store: Store) {
+function owner(store: Store, canRetryReview?: (ticket: Ticket) => boolean) {
   const effects = new Effects(store, new HealthBoard()), local = vi.fn()
   let proxy: DelegationExecutor
   const policy: Policy = { version: 'policy-v1', paused: false, evalTimeoutMs: 60000,
@@ -27,7 +33,7 @@ function owner(store: Store) {
       deliver: vi.fn(), stop: (ticket, assignment) => proxy.stop(ticket, assignment) },
     resultReview: { request: (ticket, assignment, review) => effects.enqueue('relay', review.id,
       { text: JSON.stringify({ ticketId: ticket.id, assignmentId: assignment.id, review }) }),
-      context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
+      canRetry: canRetryReview, context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
       authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) } })
   const send = vi.fn(async (request: DelegationRequest): Promise<DelegationSnapshot> => ({ delegationId: request.delegationId,
     parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: 'child',
@@ -36,6 +42,225 @@ function owner(store: Store) {
   proxy = delegationWithHostMaterials(config, store, engine, send, () => false, () => true)
   return { effects, engine, proxy, send, local }
 }
+
+async function stagedReview() {
+  const directory = mkdtempSync(join(tmpdir(), 'review-fences-')), store = new Store(join(directory, 'core.sqlite'))
+  opened.push({ directory, store })
+  const h = owner(store)
+  const trigger: Trigger = { id: 'review', source: 'jarvis', threads: [{ source: 'jarvis', id: 'review' }],
+    actor: { source: 'jarvis', id: 'human' }, human: true, addressed: 'direct', at: new Date().toISOString(), text: 'Verify result.', meta: {} }
+  h.engine.receive(trigger); h.proxy.select(trigger.id, 'child')
+  const ticketId = h.engine.decide(trigger.id, { kind: 'accept', title: trigger.text, scope: trigger.text, reason: 'explicit' }).ticketId!
+  await h.proxy.tick()
+  const ticket = () => store.tickets.get(ticketId)!, assignment = latestAssignment(ticket())!
+  return { ...h, ticket, ticketId, assignment, review: assignment.resultReviews!.at(-1)!, router: h.engine.router, store, directory }
+}
+
+it('recovers the new review after an undelivered note without accepting it or repeating the handoff', async () => {
+  const { engine, proxy, router, ticket, ticketId, assignment, review, local } = await stagedReview()
+  const instructions = 'Also verify the published version.'
+  const note = engine.note(ticketId, instructions).inputs.at(-1)!
+  expect(note).toMatchObject({ kind: 'note', text: instructions })
+  await proxy.tick()
+  const current = latestAssignment(ticket())!.resultReviews!.at(-1)!
+  expect(current.id).not.toBe(review.id)
+  expect([...router.reviewRelays()]).toEqual([current.id])
+  expect(ticket().undelivered).toContain(note.id)
+  const fail = (id: string) => router.failed({ turn: 146, at: current.at, model: 'test/router', code: 'INTERRUPTED' }, key => key === id, undefined, true)
+  expect(fail(review.id)).toBe(0)
+  expect(fail(current.id)).toBe(1)
+  expect(fail(current.id)).toBe(0)
+  expect(router.eligible(router.pending()[0]!.target, 'test/replacement')).toBe(true)
+  expect(() => engine.resolveResultReview(ticketId, assignment.id, current.id, { kind: 'accept', summary: 'Ignore note' })).toThrow('Unconsumed')
+  await proxy.prepareReview(ticketId, assignment.id, current.id)
+  const decision = { kind: 'continue' as const, summary: 'Note remains', instructions }
+  engine.resolveResultReview(ticketId, assignment.id, current.id, decision)
+  engine.resolveResultReview(ticketId, assignment.id, current.id, decision)
+  expect(local).toHaveBeenCalledTimes(1)
+  expect(ticket().undelivered).toContain(note.id)
+  expect(ticket().ended).toBeUndefined()
+})
+
+it.each(['question', 'delivery', 'cleared'] as const)('checks the blocked review gate with %s', async blocker => {
+  const { engine, router, ticketId, assignment, ticket } = await stagedReview()
+  engine.report(ticketId, { state: 'blocked', summary: 'Need confirmation', question: 'Which file?' })
+  if (blocker !== 'question') engine.report(ticketId, { state: 'blocked', summary: 'Confirmed', question: null })
+  if (blocker === 'delivery') engine.deliveryFailed(ticketId, assignment.id, 'Delivery blocked')
+  const review = engine.stageResultReview(ticketId, assignment.id, 'verified-result', 'Child finished')
+  expect(latestAssignment(ticket())!.report?.state).toBe('blocked')
+  if (blocker === 'cleared') expect([...router.reviewRelays()]).toEqual([review.id])
+  const count = router.failed({ turn: 146, at: review.at, model: 'test/router', code: 'INTERRUPTED' }, id => id === review.id, undefined, true)
+  expect(count).toBe(blocker === 'cleared' ? 1 : 0)
+  if (blocker === 'cleared') expect(router.eligible(router.pending()[0]!.target, 'test/replacement')).toBe(true)
+  else expect(router.pending()).toEqual([])
+})
+
+it.each(['stage', 'accept', 'continue'] as const)('fences %s after a newer report repeats the reviewed summary', async operation => {
+  const { engine, ticketId, assignment, review, ticket, router, effects } = await stagedReview()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    vi.setSystemTime(Date.parse(review.at) + 1000)
+    engine.report(ticketId, { state: 'progress', summary: 'New work' })
+    engine.report(ticketId, { state: 'waiting', summary: review.summary })
+    if (operation !== 'stage') {
+      const decision = operation === 'accept' ? { kind: operation, summary: 'Verified' }
+        : { kind: operation, summary: 'Need validation', instructions: 'Check the version' }
+      expect(() => engine.resolveResultReview(ticketId, assignment.id, review.id, decision)).toThrow('superseded')
+      expect(latestAssignment(ticket())!.resultReviews![0]!.decision).toBeUndefined()
+    }
+    const stage = () => engine.stageResultReview(ticketId, assignment.id, review.evidenceRef, review.summary)
+    const next = stage()
+    expect(next.id).not.toBe(review.id)
+    expect(stage()).toEqual(next)
+    expect(latestAssignment(ticket())!.resultReviews).toHaveLength(2)
+    expect(effects.pending('relay', next.id)).toBe(true)
+    expect([...router.reviewRelays()]).toEqual([next.id])
+    engine.resolveResultReview(ticketId, assignment.id, next.id, { kind: 'accept', summary: 'Verified again' })
+    expect(ticket().ended?.outcome).toBe('completed')
+  } finally { vi.useRealTimers() }
+})
+
+it.each(['drained', 'next-step', 'next-turn', 'in flight', 'extra claim', 'canceled', 'unknown'] as const)(
+  'reconciles a running inbox snapshot between turn start and claim (%s)', async remaining => {
+    const { store, effects, router, directory, review } = await stagedReview()
+    const native = controlledNative(), retryReview = vi.fn(), sessionId = 'router'
+    const sessions = new Sessions({ context: new Context(), native: native.native.sessions, store, effects, masterDirectory: directory,
+      prompts: new Prompts(store, () => 100_000, () => [], () => false), health: new HealthBoard().claim('models'), masterId: sessionId,
+      lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [], router: () => router, retryReview })
+    sessions.install()
+    try {
+      native.sessions.set(sessionId, { id: sessionId, status: 'running' })
+      const time = Date.now() - 60_000
+      const message = (id: string): SessionEvent<'agent/inbox/spliced'>['data']['inserted'][number] => ({
+        id: sessions.promptedId(id), role: 'user', content: [{ type: 'text', text: id }], source: { kind: 'dsh-superagent', form: 'relay' },
+      })
+      const relay = message(review.id), other = message('other')
+      const events: SessionEvent[] = [
+        { type: 'agent/inbox/spliced', seq: SessionSeq(7236), time, data: { target: 'next-step', start: 0, inserted: [relay] } },
+        { type: 'turn/start', seq: SessionSeq(7237), time, data: { turn: 146 } },
+      ]
+      const emit = (event: SessionEvent) => native.emit({ kind: 'event', sessionId, event })
+      native.emit({ kind: 'restored', sessionId, status: 'running', inboxEmpty: remaining === 'unknown' ? undefined : false, events })
+      sessions.resumeRouter()
+      const pop: SessionEvent = { type: 'agent/inbox/spliced', seq: SessionSeq(7238), time,
+        data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } }
+      emit(pop); emit(pop)
+      native.emit({ kind: 'claimed', sessionId, human: false })
+      emit({ type: 'user/message', seq: SessionSeq(7239), time, surfaceOp: 'append', data: relay })
+      if (remaining === 'extra claim') native.emit({ kind: 'claimed', sessionId, human: true })
+      if (remaining === 'next-step' || remaining === 'next-turn' || remaining === 'in flight' || remaining === 'canceled') {
+        emit({ type: 'agent/inbox/spliced', seq: SessionSeq(7240), time,
+          data: { target: remaining === 'next-turn' ? 'next-turn' : 'next-step', start: 0, inserted: [other] } })
+        if (remaining === 'in flight') emit({ ...pop, seq: SessionSeq(7241) })
+        if (remaining === 'canceled') emit({ ...pop, seq: SessionSeq(7241), data: { ...pop.data, outcome: 'canceled' } })
+      }
+      emit({ type: 'turn/end', seq: SessionSeq(7281), time, data: { turn: 146, reason: { kind: 'completed' } } })
+      expect(router.pending()[0]!.failure).toMatchObject({ turn: 146, attempt: 1 })
+      sessions.resumeRouter()
+      expect(retryReview).not.toHaveBeenCalled()
+      native.sessions.get(sessionId)!.status = 'idle'
+      native.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+      sessions.resumeRouter()
+      const drained = remaining === 'drained' || remaining === 'canceled'
+      expect(retryReview).toHaveBeenCalledTimes(drained ? 1 : 0)
+      if (drained) expect(retryReview).toHaveBeenCalledWith(router.pending()[0]!.target)
+    } finally { sessions.dispose() }
+  })
+
+it.each(['completed', 'interrupted'] as const)('bounds %s omissions on the consumed review only and retains exhaustion across restart', async kind => {
+  const directory = mkdtempSync(join(tmpdir(), 'review-omission-')), file = join(directory, 'core.sqlite')
+  const item = { directory, store: new Store(file) }; opened.push(item)
+  let held = false
+  const h = owner(item.store, () => !held), router = h.engine.router
+  const input = (id: string): Trigger => ({ id, source: 'jarvis', threads: [{ source: 'jarvis', id }],
+    actor: { source: 'jarvis', id: 'human' }, human: true, addressed: 'direct', at: new Date().toISOString(), text: 'Verify the result.', meta: {} })
+  const create = (id: string) => {
+    const trigger = input(id)
+    h.engine.receive(trigger); h.proxy.select(id, 'child')
+    return h.engine.decide(id, { kind: 'accept', title: trigger.text, scope: trigger.text, reason: 'explicit' }).ticketId!
+  }
+  const ticketId = create('reviewed'), other = create('untouched')
+  await h.proxy.tick()
+  const current = () => latestAssignment(item.store.tickets.get(ticketId)!)!
+  const review = current().resultReviews!.at(-1)!, report = current().report
+  const untouched = item.store.tickets.get(other)!
+  h.engine.receive(input('candidate')); h.engine.evaluateDue()
+  const evalId = h.engine.candidate('candidate')!.evalId
+  h.engine.candidateDelivered(evalId)
+  const candidate = h.engine.candidate('candidate')
+  const model = 'test/actual', selectedModel = 'test/alias'
+  const fail = (turn: number, request: string, at: string) => router.failed({ turn, at, model, selectedModel, code: 'INTERRUPTED' },
+    id => id === request || id === 'candidate:' + evalId, undefined, kind === 'completed')
+  let at = new Date(Date.now() - 600000).toISOString(), relay = review.id
+  held = true
+  expect(fail(145, relay, at)).toBe(0)
+  held = false
+  expect(fail(145, 'unconsumed', at)).toBe(0)
+  for (const [i, delay] of [30_000, 120_000, 0].entries()) {
+    const turn = 146 + i
+    expect(fail(turn, relay, at)).toBe(1)
+    expect(fail(turn, relay, at)).toBe(0)
+    expect(fail(turn + 1, review.id, at)).toBe(0)
+    expect(router.pending()).toHaveLength(1)
+    const { target, failure } = router.pending()[0]!
+    expect(target).toMatchObject({ id: review.id, kind: 'review', ticketId, turn })
+    expect(failure).toMatchObject({ attempt: i + 1, model, selectedModel, at })
+    expect(current().report).toEqual(report)
+    expect(current().resultReviews![0]!.decision).toBeUndefined()
+    expect(item.store.tickets.get(other)).toEqual(untouched)
+    expect(h.engine.candidate('candidate')).toEqual(candidate)
+    if (!delay) break
+    at = new Date(Date.parse(at) + delay).toISOString()
+    expect(failure.retryAt).toBe(at)
+    expect(router.eligible(target, selectedModel)).toBe(true)
+    router.sent(target)
+    expect(router.eligible(target, selectedModel)).toBe(false)
+    relay = retryRelay(review.id, turn)
+  }
+  item.store.close(); item.store = new Store(file)
+  const restarted = owner(item.store), recovered = restarted.engine.router
+  const { target, failure } = recovered.pending()[0]!
+  expect(failure.retryAt).toBeUndefined()
+  expect(failure.retrySentAt).toBeUndefined()
+  expect(recovered.eligible(target, model)).toBe(false)
+  expect(recovered.eligible(target, selectedModel)).toBe(false)
+  expect(recovered.eligible(target, 'test/replacement')).toBe(true)
+  expect(item.store.tickets.get(ticketId)!.assignments).toHaveLength(1)
+  expect(restarted.send).not.toHaveBeenCalled()
+})
+
+it.each(['INTERRUPTED', 'RATE_LIMIT', 'QUOTA', 'PROVIDER', 'AUTH', 'MALFORMED_RESPONSE'] as const)(
+  'refuses %s on a newer waiting report with the original summary, including a stale persisted retry', async code => {
+    const directory = mkdtempSync(join(tmpdir(), 'review-report-time-')), store = new Store(join(directory, 'core.sqlite'))
+    opened.push({ directory, store })
+    const h = owner(store), router = h.engine.router
+    const trigger: Trigger = { id: 'review', source: 'jarvis', threads: [{ source: 'jarvis', id: 'review' }],
+      actor: { source: 'jarvis', id: 'human' }, human: true, addressed: 'direct', at: new Date().toISOString(), text: 'Verify result.', meta: {} }
+    h.engine.receive(trigger); h.proxy.select(trigger.id, 'child')
+    const ticketId = h.engine.decide(trigger.id, { kind: 'accept', title: trigger.text, scope: trigger.text, reason: 'explicit' }).ticketId!
+    await h.proxy.tick()
+    const original = latestAssignment(store.tickets.get(ticketId)!)!, review = original.resultReviews!.at(-1)!
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(Date.parse(review.at) + 1000)
+      h.engine.report(ticketId, { state: 'progress', summary: 'New executor activity' })
+      h.engine.report(ticketId, { state: 'waiting', summary: review.summary })
+    } finally { vi.useRealTimers() }
+    const saved = store.tickets.get(ticketId)!, assignment = latestAssignment(saved)!
+    expect(assignment.report!.at > review.at).toBe(true)
+    expect(assignment.report!.summary).toBe(review.summary)
+    const failure = { turn: 146, at: review.at, code, model: 'test/router' }
+    expect(router.failed(failure, id => id === review.id)).toBe(0)
+    expect(store.tickets.get(ticketId)).toEqual(saved)
+    // Recreate the older release's erroneous binding: even a matching hash cannot authorize this report.
+    assignment.resultReviews!.at(-1)!.modelFailure = { ...failure, attempt: 1, reportRef: reportReference(assignment) }
+    store.tickets.save(saved)
+    expect(router.eligible({ kind: 'review', ticketId, assignmentId: assignment.id, id: review.id, turn: 146 }, 'test/other')).toBe(false)
+    expect(router.pending()).toEqual([])
+    expect([...router.reviewRelays()]).toEqual([])
+    // This producer was already complete at the initial query, so even one submission would duplicate work.
+    expect(h.send.mock.calls.map(([request]) => request.operation)).toEqual(['query'])
+  })
 
 it('recovers the pending relay and one immutable continuation from the original Store', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'result-review-recovery-')), file = join(directory, 'core.sqlite')
@@ -135,6 +360,9 @@ it('keeps an accepted review and ready report unchanged while its followed threa
   h.engine.bindThread(ticketId, pull, true); await h.proxy.tick()
   const assignment = latestAssignment(store.tickets.get(ticketId)!)!, review = assignment.resultReviews!.at(-1)!, summary = 'The completed evidence satisfies the original goal; waiting for the followed merge.'
   h.engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary })
+  expect(h.engine.router.failed({ turn: 146, at: new Date().toISOString(), model: 'test/model', code: 'INTERRUPTED' },
+    id => id === review.id, undefined, true)).toBe(0)
+  expect([...h.engine.router.reviewRelays()]).toEqual([])
   expect(store.tickets.get(ticketId)!.ended).toBeUndefined()
   await h.proxy.tick(); await h.proxy.tick()
   const unchanged = latestAssignment(store.tickets.get(ticketId)!)!

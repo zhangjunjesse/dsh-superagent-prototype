@@ -21,14 +21,25 @@ class DeliveryLedgers {
     this.sources();
     if (this.expected() && !this.legacy()?.ledger && !this.direct) throw new UserError('旧任务反馈服务暂不可联系，无法安全清空对话；请恢复服务后重试。', 409);
   }
-  deliveries(conversationId) {
-    return this.sources().flatMap(ledger => ledger.deliveries(conversationId).map(delivery => {
-      this.batches.set(delivery.batchId, ledger); return delivery;
-    }));
+  deliveries(conversationId, selection, batchId) {
+    return this.sources().flatMap(ledger => {
+      // Only our own ledger has a known, transactional state column. External
+      // services may use a different store and must keep their original API.
+      let rows;
+      if (selection && ledger instanceof GatewayLedger && ledger.deliveries === GatewayLedger.prototype.deliveries) {
+        const filter = selection === 'batch' ? 'batch_id=?'
+          : selection === 'parked' ? "state='parked'" : "state NOT IN ('projected','parked')";
+        rows = ledger.db.prepare(`SELECT value FROM deliveries WHERE conversation_id=? AND ${filter} ORDER BY rowid`)
+          .all(conversationId, ...(selection === 'batch' ? [batchId] : [])).map(row => JSON.parse(row.value));
+      } else rows = ledger.deliveries(conversationId);
+      for (const delivery of rows) this.batches.set(delivery.batchId, ledger);
+      return rows;
+    });
   }
+  parkedDeliveries(conversationId) { return this.deliveries(conversationId, 'parked').filter(item => item.state === 'parked'); }
   pendingCount(conversationId) { return this.sources().reduce((count, ledger) => count + ledger.pendingCount(conversationId), 0); }
   reserve(conversationId, generation, sessionId) {
-    const active = this.deliveries(conversationId).filter(delivery => !['projected', 'parked'].includes(delivery.state));
+    const active = this.deliveries(conversationId, 'active').filter(delivery => !['projected', 'parked'].includes(delivery.state));
     const admitted = active.find(delivery => ['admitted', 'committed'].includes(delivery.state));
     if (admitted || active.length) return admitted ?? active[0];
     for (const ledger of this.sources()) {
@@ -41,7 +52,10 @@ class DeliveryLedgers {
     if (!ledger || !this.sources().includes(ledger)) throw new Error('Original notification ledger is unavailable');
     return ledger;
   }
-  saveDelivery(delivery) { this.deliveries(delivery.conversationId); this.owner(delivery.batchId).saveDelivery(delivery); }
+  saveDelivery(delivery) {
+    this.deliveries(delivery.conversationId, 'batch', delivery.batchId);
+    this.owner(delivery.batchId).saveDelivery(delivery);
+  }
   supersede(batchId, ids) { this.owner(batchId).supersede(batchId, ids); }
   hasProjectedEvent(...args) { return this.sources().some(ledger => ledger.hasProjectedEvent?.(...args)); }
   transfer(...args) { this.assertComplete(); for (const ledger of this.sources()) ledger.transfer(...args); }
@@ -49,8 +63,9 @@ class DeliveryLedgers {
 
 /** Preserves native daily history/delivery while new task authority stays inside its owning process. */
 export class OrganizationGateway {
-  constructor({ dataFile, manager, legacy, binding, adoptedRoot, onWorkerDecisions }) {
+  constructor({ dataFile, manager, legacy, binding, adoptedRoot, onWorkerDecisions, onActivity }) {
     this.onWorkerDecisions = onWorkerDecisions;
+    this.onActivity = onActivity;
     mkdirSync(dirname(dataFile), { recursive: true });
     this.manager = manager; this.legacy = adoptedRoot ? () => undefined : legacy; this.binding = binding;
     this.rootIdentity = adoptedRoot?.identity ?? { deploymentId: 'root', principalId: 'local-user' };
@@ -94,10 +109,15 @@ export class OrganizationGateway {
   connectManager(manager) {
     this.removeResearchReader?.();
     this.removeResearchReader = undefined;
+    this.removeActivityObserver?.();
     this.manager = manager;
+    this.removeActivityObserver = undefined;
     this.removeResearchReader = manager?.registerResearchReader?.(source => {
       if (manager !== this.manager) throw new Error('Research source owner changed');
       return this.researchSource(source);
+    });
+    this.removeActivityObserver = this.onActivity && manager?.observeDelegations?.(() => {
+      if (this.manager === manager && !this.closing) this.onActivity();
     });
   }
   matchesResearchWork(issue, workRef, origin, authorization, releaseSnapshot) {
@@ -185,11 +205,13 @@ export class OrganizationGateway {
   rememberWork(workRef, owner, conversationId, title = '', receivedAt = '', artifacts, inheritedArtifactCount) {
     const old = this.work(workRef);
     if (old && (old.owner !== owner || old.conversation_id !== conversationId)) throw new Error('Task ownership cannot change');
-    this.db.prepare(`INSERT INTO works VALUES (?,?,?,?,?) ON CONFLICT(work_ref) DO UPDATE SET
+    const changed = !old || title !== '' && old.title !== title || receivedAt !== '' && old.received_at !== receivedAt;
+    if (changed) this.db.prepare(`INSERT INTO works VALUES (?,?,?,?,?) ON CONFLICT(work_ref) DO UPDATE SET
       title=CASE WHEN excluded.title='' THEN works.title ELSE excluded.title END,
       received_at=CASE WHEN excluded.received_at='' THEN works.received_at ELSE excluded.received_at END`)
       .run(workRef, owner, conversationId, title, receivedAt);
-    if (artifacts !== undefined) this.rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount);
+    const artifactsChanged = artifacts !== undefined && this.rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount);
+    return changed || artifactsChanged;
   }
   rememberArtifacts(workRef, owner, artifacts, inheritedArtifactCount) {
     if (!Array.isArray(artifacts) || artifacts.some(item => {
@@ -212,8 +234,11 @@ export class OrganizationGateway {
     if (!Number.isSafeInteger(inheritedArtifactCount) || inheritedArtifactCount < 0 || inheritedArtifactCount > artifacts.length) {
       throw new Error('Invalid inherited artifact boundary');
     }
-    this.db.prepare('INSERT OR REPLACE INTO artifact_snapshots VALUES (?,?,?)')
-      .run(workRef, JSON.stringify(artifacts), inheritedArtifactCount);
+    const value = JSON.stringify(artifacts);
+    if (this.db.prepare('SELECT 1 FROM artifact_snapshots WHERE work_ref=? AND inherited_count=? AND value=?')
+      .get(workRef, inheritedArtifactCount, value)) return false;
+    this.db.prepare('INSERT OR REPLACE INTO artifact_snapshots VALUES (?,?,?)').run(workRef, value, inheritedArtifactCount);
+    return true;
   }
   ownArtifactsFor(workRef) {
     const snapshot = this.db.prepare('SELECT * FROM artifact_snapshots WHERE work_ref=?').get(workRef);
@@ -259,8 +284,7 @@ export class OrganizationGateway {
     if (projection.artifacts !== undefined) this.rememberArtifacts(projection.workRef, owner, projection.artifacts, inheritedArtifactCount);
     const effectiveArtifacts = this.artifactsFor(projection.workRef);
     if (projection.targetToken) this.db.prepare('INSERT OR IGNORE INTO targets VALUES (?,?)').run(projection.targetToken, projection.workRef);
-    this.db.prepare('INSERT INTO questions VALUES (?,?) ON CONFLICT(work_ref) DO UPDATE SET question_id=excluded.question_id')
-      .run(projection.workRef, projection.question?.id ?? null);
+    this.rememberQuestion(projection.workRef, projection.question?.id ?? null);
     return projection.artifacts !== undefined ? { ...visible, artifacts: effectiveArtifacts } : visible;
   }
   call(owner, input) {
@@ -374,7 +398,7 @@ export class OrganizationGateway {
     if (owner !== 'legacy' && this.manager?.status && this.manager.status().instances.find(instance => instance.instanceId === owner)?.phase !== 'running') { release(); return unavailable(); }
     let result;
     try { result = owner === 'legacy' ? await legacy.submit(input, origin) : await this.call(owner, { operation: 'submit', input, origin }); }
-    catch { return uncertain(); }
+    catch { this.onActivity?.(); return uncertain(); }
     if (owner !== 'legacy' && ['queued', 'replayed'].includes(result?.status)) {
       if (predecessorWorkRef && predecessorWorkRef !== result.workRef) {
         this.db.prepare('INSERT OR IGNORE INTO predecessors VALUES (?,?)').run(result.workRef, predecessorWorkRef);
@@ -383,6 +407,7 @@ export class OrganizationGateway {
       if (issue) this.db.prepare('UPDATE research_requests SET command_id=?,work_ref=?,received_at=? WHERE issue=? AND message_id=?')
         .run(result.commandId, result.workRef, result.receivedAt, issue, origin.userMessageId);
     } else if (['needs_clarification', 'denied', 'unsupported', 'unavailable'].includes(result?.status)) release();
+    if (['queued', 'replayed'].includes(result?.status)) this.onActivity?.();
     return result;
   }
   async get(workRef) {
@@ -469,6 +494,15 @@ export class OrganizationGateway {
     if (this.work(workRef)) return this.db.prepare('SELECT question_id FROM questions WHERE work_ref=?').get(workRef)?.question_id ?? undefined;
     return this.legacy()?.query?.({ operation: 'get', workRef })?.question?.id;
   }
+  rememberQuestion(workRef, questionId) {
+    const known = this.db.prepare(`SELECT q.question_id FROM works w LEFT JOIN questions q ON q.work_ref=w.work_ref
+      WHERE w.work_ref=?`).get(workRef);
+    if (!known) return undefined;
+    if (known.question_id === questionId) return false;
+    this.db.prepare('INSERT INTO questions VALUES (?,?) ON CONFLICT(work_ref) DO UPDATE SET question_id=excluded.question_id')
+      .run(workRef, questionId);
+    return true;
+  }
   async sync() {
     if (this.closing || this.closed || !this.ledger) return;
     if (this.syncing) return this.syncing;
@@ -476,15 +510,19 @@ export class OrganizationGateway {
     return this.syncing;
   }
   async importEvents() {
+    const manager = this.manager;
+    let changed = false;
     for (const conversation of this.db.prepare('SELECT * FROM conversations').all()) {
       const page = await this.call('root', { operation: 'events', conversationId: conversation.id, cursor: Number(conversation.cursor), limit: 50 });
+      if (this.manager !== manager) throw new Error('Organization feedback owner changed');
       if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.nextCursor) || page.nextCursor < Number(conversation.cursor)) throw new Error('Invalid organization feedback page');
       for (const work of page.works ?? []) {
         if (work.conversationId !== conversation.id) throw new Error('Organization feedback conversation mismatch');
-        this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt, work.artifacts, work.inheritedArtifactCount);
+        if (this.rememberWork(work.workRef, 'root', work.conversationId, work.title, work.receivedAt, work.artifacts, work.inheritedArtifactCount)) changed = true;
         if (work.workerDecisions?.length) this.onWorkerDecisions?.(work.workRef, work.conversationId, work.workerDecisions);
       }
       for (const item of page.items) {
+        changed = true;
         const { cursor, ...event } = item;
         if (event.conversationId !== conversation.id || !event.id || !event.semanticKey || !this.work(event.workRef)) throw new Error('Organization feedback has no verified task binding');
         // A real source event is immutable evidence; import before advancing the cursor so retries are safe.
@@ -493,13 +531,19 @@ export class OrganizationGateway {
         if (!this.directLedger) this.feedbackLedger.receiveEvent(identity, evidence, { ...event, id: identity, semanticKey: `organization:root:${event.semanticKey}` });
       }
       for (const item of page.questionStates ?? []) {
-        if (!this.work(item.workRef)) continue;
-        this.db.prepare('INSERT INTO questions VALUES (?,?) ON CONFLICT(work_ref) DO UPDATE SET question_id=excluded.question_id')
-          .run(item.workRef, item.questionId ?? null);
+        const updated = this.rememberQuestion(item.workRef, item.questionId ?? null);
+        if (updated === undefined) continue;
+        if (updated) changed = true;
+        // A late event or an interrupted import may still need deactivation
+        // even when the reply button already shows the correct question.
         (this.directLedger ?? this.feedbackLedger).currentQuestion(item.workRef, item.questionId ?? undefined);
       }
-      this.db.prepare('UPDATE conversations SET cursor=? WHERE id=?').run(page.nextCursor, conversation.id);
+      if (page.nextCursor !== Number(conversation.cursor)) {
+        changed = true;
+        this.db.prepare('UPDATE conversations SET cursor=? WHERE id=?').run(page.nextCursor, conversation.id);
+      }
     }
+    return changed;
   }
   async reviewDelivery(delivery) {
     const original = delivery.events.filter(event => !this.work(event.workRef));
@@ -532,6 +576,7 @@ export class OrganizationGateway {
   close() {
     this.closing = true;
     this.closeSteps ??= [
+      () => this.removeActivityObserver?.(),
       () => this.removeResearchReader?.(),
       // A failed poll leaves its durable cursor for the next launch.
       () => this.syncing?.catch(() => {}),

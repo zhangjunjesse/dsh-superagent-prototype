@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../store.mjs';
 import { extractAndApplyMatterUpdate, getMatterById, mutateMatter } from '../projects-matters.mjs';
 import { JarvisRuntime } from './runtime.mjs';
@@ -415,6 +416,168 @@ for (const alreadyQueued of [false, true]) test(`regenerating a selected task in
   assert.equal(stored.origin.userMessageId, request.id);
   assert.deepEqual(ledger.claim(Date.now() + 1000).map(row => row.command.id), [stored.id]);
   assert.equal(h.runtime.store.turn(request.id).gatewayReceipts[0].commandId, stored.id);
+});
+
+test('idle event polls read only root and leave an unchanged organization cursor untouched', async t => {
+  const h = await notificationHarness(t), gateway = h.runtime.gateway, calls = [];
+  let cursor = 0;
+  gateway.connectOrganization({ async gateway(owner, input) {
+    calls.push([owner, input.operation, input.cursor]);
+    return { items: [], nextCursor: cursor, works: [], questionStates: [] };
+  } }, join(h.directory, 'organization-gateway.sqlite'));
+  clearInterval(gateway.timer); gateway.timer = undefined;
+  await gateway.poll();
+  const changes = () => gateway.organization.db.prepare('SELECT total_changes() AS writes').get().writes;
+  const before = changes();
+  calls.length = 0;
+  for (let i = 0; i < 10; i++) await gateway.poll();
+  assert.deepEqual(calls, Array.from({ length: 10 }, () => ['root', 'events', 0]));
+  assert.equal(changes(), before);
+  cursor = 3;
+  await gateway.poll(); await gateway.poll();
+  assert.deepEqual(calls.slice(-2), [['root', 'events', 0], ['root', 'events', 3]]);
+  assert.equal(changes(), before + 1);
+});
+
+async function pollingHarness(t, events) {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = harness(t), gateway = h.runtime.gateway, calls = [];
+  let delegate;
+  const tick = async ms => { t.mock.timers.tick(ms); await new Promise(resolve => setImmediate(resolve)); };
+  gateway.connectOrganization({
+    observeDelegations(listener) { delegate = listener; return () => { delegate = undefined; }; },
+    async gateway(owner, input) {
+      assert.equal(owner, 'root');
+      if (input.operation === 'events') {
+        calls.push(input.cursor);
+        return await events?.(input) ?? { items: [], nextCursor: input.cursor, works: [], questionStates: [] };
+      }
+      if (input.operation === 'query') return { workRef: input.input.workRef, status: 'working', title: 'Task',
+        canSubmit: true, targetToken: 'token-1', question: { id: 'q1', text: 'Proceed?' } };
+      return { status: 'queued', workRef: 'JW-live', commandId: input.origin.userMessageId, receivedAt: input.origin.at };
+    },
+  }, join(h.directory, 'organization-gateway.sqlite'));
+  await h.runtime.ready();
+  await tick(0);
+  return { ...h, tick, gateway, calls, delegate: () => delegate?.() };
+}
+
+test('idle polls back off to 4.5s, then chat, a real answer receipt and delegation wake immediately', async t => {
+  const { runtime, gateway, tick, calls, delegate } = await pollingHarness(t);
+  assert.equal(calls.length, 1);
+  const interval = async ms => {
+    const count = calls.length;
+    await tick(ms - 1); assert.equal(calls.length, count);
+    await tick(1); assert.equal(calls.length, count + 1);
+  };
+  for (const ms of [1500, 1500, 2250, 3000, 3750, 4500, 4500]) await interval(ms);
+  const before = calls.length;
+  await runtime.chat({ id: 'wake-user-1', text: 'hello' }, () => {}, new AbortController().signal);
+  await tick(0);
+  assert.equal(calls.length, before + 1);
+  await interval(1500);
+  const bridge = gateway.organization, binding = runtime.store.sessionBinding();
+  bridge.rememberWork('JW-live', 'root', binding.conversationId);
+  const view = await bridge.query({ operation: 'get', workRef: 'JW-live' });
+  const reply = { conversationId: binding.conversationId, userMessageId: 'wake-reply', at: new Date().toISOString(),
+    selectedWorkRef: 'JW-live', selectedQuestionId: 'q1', source: 'user', text: 'Proceed.' };
+  const receipt = await bridge.submit({ operation: 'answer', targetToken: view.targetToken, questionToken: 'q1',
+    request: { quote: reply.text, summary: 'Confirm' } }, reply);
+  assert.equal(receipt.status, 'queued');
+  await tick(0); assert.equal(calls.length, before + 3);
+  for (let i = 0; i < 20; i++) delegate();
+  await tick(0); assert.equal(calls.length, before + 4);
+  await interval(1500);
+  gateway.pause();
+  delegate(); await tick(15000);
+  assert.equal(calls.length, before + 5);
+  assert.equal(gateway.timer, undefined);
+});
+
+test('concurrent wakeups during a slow read coalesce to one fresh cursor request and errors restore fast polling', async t => {
+  let block, fail = false, running = 0, max = 0;
+  const h = await pollingHarness(t, async input => {
+    max = Math.max(max, ++running);
+    try {
+      if (fail) { fail = false; throw new Error('transient'); }
+      if (block) return await block.promise;
+    } finally { running--; }
+  });
+  const { gateway, tick, calls, delegate } = h;
+  block = Promise.withResolvers();
+  await tick(1500);
+  const first = gateway.poll();
+  assert.equal(gateway.poll(), first);
+  for (let i = 0; i < 15; i++) { delegate(); gateway.wake(); }
+  await tick(15000);
+  assert.deepEqual(calls, [0, 0]);
+  block.resolve({ items: [], works: [], questionStates: [], nextCursor: 7 });
+  block = undefined;
+  await first; await tick(0);
+  assert.deepEqual(calls, [0, 0, 7]);
+  assert.equal(max, 1);
+  await tick(1500); await tick(1500);
+  fail = true; await tick(2250);
+  const count = calls.length;
+  await tick(1499); assert.equal(calls.length, count);
+  await tick(1); assert.equal(calls.length, count + 1);
+  assert.equal(calls.at(-1), 7);
+});
+
+test('an old poll paused during autonomy recovery cannot issue IPC or reinstall its timer after resume', async t => {
+  const { gateway, calls, tick } = await pollingHarness(t);
+  const gate = Promise.withResolvers(), recover = gateway.recoverAutonomy.bind(gateway);
+  gateway.recoverAutonomy = () => gate.promise;
+  const prior = gateway.poll();
+  gateway.wake(); gateway.pause();
+  gateway.recoverAutonomy = recover;
+  gateway.start(); await tick(0);
+  const timer = gateway.timer;
+  gate.resolve(false);
+  assert.equal(await prior, false);
+  await tick(0);
+  assert.equal(gateway.timer, timer);
+  assert.deepEqual(calls, [0, 0]);
+  await tick(1500);
+  assert.deepEqual(calls, [0, 0, 0]);
+});
+
+test('idle notifications reuse only committed presentation data while checking live questions and same-cursor edits', async t => {
+  const h = await notificationHarness(t);
+  const { store } = h.runtime, binding = store.sessionBinding();
+  const turn = { id: 'shown-question', conversationId: binding.conversationId, generation: binding.generation,
+    dshSessionId: binding.dshSessionId, source: 'gateway', role: 'assistant', status: 'complete',
+    assistant: 'First?', workRefs: [{ workRef: 'JW-live', questionId: 'q1' }] };
+  store.notification(turn);
+  let live = 'q1';
+  h.service.currentQuestion = () => live;
+  const history = t.mock.method(store, 'turns');
+  const first = h.runtime.notifications();
+  first.replyContext.text = 'mutated';
+  const read = () => h.runtime.notifications(first.nextCursor);
+  live = 'q2';
+  assert.equal(read().replyContext.text, 'First?');
+  assert.deepEqual(read().questionStates, [{ workRef: 'JW-live', questionId: 'q2' }]);
+  assert.equal(history.mock.callCount(), 1);
+  store.updateTurn({ ...turn, assistant: 'Second?' });
+  assert.equal(read().replyContext.text, 'Second?');
+  assert.throws(() => store.atomic(() => {
+    store.updateTurn({ ...turn, assistant: 'Uncommitted?' });
+    assert.equal(read().replyContext.text, 'Uncommitted?');
+    throw new Error('rollback');
+  }), /rollback/);
+  assert.equal(read().replyContext.text, 'Second?');
+  const other = new DatabaseSync(join(h.directory, 'state.sqlite'));
+  try { other.prepare('UPDATE turns SET value=? WHERE id=?').run(JSON.stringify({ ...turn, assistant: 'External?' }), turn.id); }
+  finally { other.close(); }
+  assert.equal(read().replyContext.text, 'External?');
+  assert.equal(read().items.length, 0);
+  const calls = history.mock.callCount();
+  await h.runtime.state();
+  assert.equal(history.mock.callCount(), calls, 'state already has its own coherent turn snapshot');
+  await h.runtime.clear();
+  assert.equal(read().replyContext, null);
+  assert.deepEqual(read().questionStates, []);
 });
 
 test('daily native conversation awaits organization task RPC and retains its authoritative receipt', async t => {

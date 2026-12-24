@@ -187,7 +187,7 @@ function observe(manager) {
       }
     };
     peer.send = message => { observeMessage(message, 'host'); return send(message); };
-    child.prependListener('message', message => observeMessage(message, 'child'));
+    child.prependListener('message', frame => observeMessage(typeof frame === 'string' ? JSON.parse(frame) : frame, 'child'));
   }
   return events;
 }

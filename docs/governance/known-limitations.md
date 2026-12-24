@@ -205,3 +205,10 @@ TTJF 各隔离补丁与研发部实际 PR 分开。远端 CI、原单新提交�
 **2026-12-24 UTC · 凭据误拦原对话**
 
 [工作台凭据历史修复](../delegation-efficiency/credential-history-replay.md)覆盖贾维斯日常会话中已结束轮次、来源可证实的用户消息。旧记录、备份和此前可能接收过该值的系统不会因遮盖而清除。曾发送的密钥建议轮换。实时输入、工具结果、其他来源、无法安全遮盖的片段仍由最后发送检查阻断。旧失败回执保留，恢复须由用户在原消息下重试。
+
+## 2026-12-24 UTC · 复核恢复与三路性能优化遗留边界
+
+- **跨组织 `answer` 协议并发重试 TOCTOU（既有协议限制）**：`delegation-contract.ts` 的 `answer` 协议仅携带 `questionId`、尚未绑定预期子级 `assignmentId`；若父级 `query` 返回后与 `answer` 送达前子级并发重试并保留同一 `attention.id`，旧答复可能进入新 Assignment，留待后续协议升级在子级消费原子事务中补齐校验。
+- **活跃大绑定 3s 轮询载荷**：对于仍处于活跃/等待答复态且单行快照达 MB 级的委派绑定，`operation: 'query'` 仍每 3s 搬运完整快照 JSON；后续可通过轻量 `snapshotHash` / `{ unchanged: true }` 短路进一步压低活跃态 CPU。
+- **Worker Shell 跨组织读取边界**：`jarvis/process-runtime/worker-execution.mjs` 与 `native-host.mjs` 对 Shell 工具仅校验当前实例工作目录，未像 `read` 工具那样约束跨组织工作区读取边界，留待后续专项收口。
+- **运行日志既有范围外边界**：`operation-logs` 尚未接入 `GlobalCredentials` 动态凭据值脱敏（存量明文与 KV key 明文不经重放清除）；共享 `relatedWorkRefs` 错误在 `list(level=error)` 与 `traceSummaryRows()` / `tracePipeline()` `errorCount` 间沿用既有差异；歧义旧快照作用域在人工直删单条 `entries` 后全量重扫可能多写一条保守快照。

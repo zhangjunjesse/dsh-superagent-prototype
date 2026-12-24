@@ -244,15 +244,43 @@ test('empty parent-child tool intersection rejects submit without running a targ
   } finally { await manager.close(); }
 });
 
+test('only authenticated delegation activity wakes observers, and a replacement owner invalidates receipt suppression', async t => {
+  const manager = new ProcessManager({}, config(), { bridgeFactory: idleBridge, nativeFactory: () => null, entry });
+  t.after(() => manager.close());
+  await manager.start('alpha'); await manager.start('beta');
+  const hints = [];
+  const detachBroken = manager.observeDelegations(() => { throw new Error('observer unavailable'); });
+  const detach = manager.observeDelegations((...args) => hints.push(args));
+  await assert.rejects(manager.chat('alpha', request({ path: ['gamma'] })), /authenticated source/);
+  assert.deepEqual(hints, []);
+  assert.equal((await manager.chat('alpha', request())).status, 'completed');
+  const query = commandId => manager.chat('alpha', request({ operation: 'query', commandId }));
+  assert.equal((await query('query-1')).receipts['query-1'], 'applied');
+  assert.equal((await query('query-2')).receipts['query-2'], 'applied');
+  assert.deepEqual(hints, [[]]);
+  assert.equal((await manager.state('beta')).received.length, 3, 'all queries still reached the authenticated owner');
+  await manager.stop('beta'); await manager.start('beta');
+  assert.equal((await query('new-generation')).status, 'completed');
+  assert.deepEqual(hints, [[], []]);
+  detach(); detachBroken();
+  assert.equal((await manager.chat('alpha', request({ delegationId: 'another', commandId: 'submit-2' }))).status, 'completed');
+  assert.deepEqual(hints, [[], []]);
+});
+
 test('target stopping during a pending delegation cannot return its late success', async () => {
   const manager = new ProcessManager({}, config(), { bridgeFactory: idleBridge, nativeFactory: () => null, entry });
   try {
     await manager.start('alpha'); await manager.start('beta');
+    let hints = 0;
+    const detach = manager.observeDelegations(() => hints++);
     const pending = manager.chat('alpha', request({ text: 'hold' }));
     const rejected = assert.rejects(pending, /generation is no longer active|closed|disconnected|exited/);
     await received(manager, 'beta'); await manager.stop('beta'); await rejected;
+    assert.equal(hints, 0);
     await manager.start('beta');
     assert.equal((await manager.chat('alpha', request({ commandId: 'query-after-restart', operation: 'query' }))).status, 'completed');
+    assert.equal(hints, 1);
+    detach();
   } finally { await manager.close(); }
 });
 
@@ -360,7 +388,9 @@ test('a suspended long submit can prepare from its original material before its 
     assert.deepEqual(native.errors, []);
   });
 
-test('continued real child owners exchange only an attested history index and preserve full evidence at both tools',
+for (const pull of [false, true]) test(pull
+  ? 'continued real pull owners keep private prior reports out of both child tools'
+  : 'continued real child owners exchange only an attested history index and preserve full evidence at both tools',
   { timeout: 30000 }, async t => {
     const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
     const options = config(), evidence = 'original source 😀 with \\ and "quote"\n'.repeat(45);
@@ -377,7 +407,10 @@ test('continued real child owners exchange only an attested history index and pr
         } else if (card.kind === 'result_review') {
           const review = await tool('orchestrator_read', { resource: card.read });
           assert.equal(config.instanceId, 'alpha');
+          assert.equal(card.producer_state, 'completed');
+          assert.equal(card.material_mode === 'pull', pull);
           if (reviews === 0) assert.ok(JSON.parse(review.text).summary.includes(evidence.trim()));
+          else assert.ok(JSON.parse(review.text).summary.includes('Validation passed.'));
           await tool('orchestrator_result_review', { ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id,
             decision: reviews ? { kind: 'accept', summary: 'Validated the same evidence.' }
               : { kind: 'continue', summary: 'Independent validation remains.', instructions: 'Validate the original marker.', target_instance_id: 'beta' } });
@@ -390,9 +423,14 @@ test('continued real child owners exchange only an attested history index and pr
       if (++workers === 2) {
         const ticket = await tool('orchestrator_read', { resource: 'ticket/' + card.ticket_id });
         const source = await tool('orchestrator_read', { resource: 'trigger/' + ticket.trigger_id });
-        const view = source.delegation.assignment.preferred;
+        const assignment = source.delegation.assignment;
+        if (pull) assert.equal(assignment.preferred, undefined);
+        const view = pull ? assignment : assignment.preferred;
         const page = await tool('orchestrator_read', { resource: view.read, limit: view.limit });
-        assert.ok(page.text.includes('previous_results[0].summary'));
+        if (pull) {
+          assert.ok(page.text.includes('Validate the original marker.'));
+          assert.ok(!page.text.includes('original source'));
+        } else assert.ok(page.text.includes('previous_results[0].summary'));
         assert.equal(page.next_offset, null);
         reads.push('worker');
       }
@@ -403,13 +441,20 @@ test('continued real child owners exchange only an attested history index and pr
         const call = (name, args) => invoke({ ...input, name, args });
         const card = JSON.parse(input.text);
         if (workers) {
-          const { tool, chars, ...args } = card.assignment.preferred;
-          const raw = await call(tool, { section: 'assignment', limit: 32000 });
-          const projected = await call(tool, args);
-          assert.equal(projected.text.length, chars);
-          assert.ok(projected.text.length < raw.text.length);
-          assert.equal(projected.text.split('original source').length, 46);
-          assert.equal(raw.text.split('original source').length, 91);
+          const raw = await call('delegation_context_read', { section: 'assignment', limit: 32000 });
+          if (pull) {
+            assert.equal(card.assignment.preferred, undefined);
+            assert.equal(raw.next_offset, null);
+            assert.ok(raw.text.includes('Validate the original marker.'));
+            assert.ok(!raw.text.includes('original source'));
+          } else {
+            const { tool, chars, ...args } = card.assignment.preferred;
+            const projected = await call(tool, args);
+            assert.equal(projected.text.length, chars);
+            assert.ok(projected.text.length < raw.text.length);
+            assert.equal(projected.text.split('original source').length, 46);
+            assert.equal(raw.text.split('original source').length, 91);
+          }
           reads.push('preparation');
         }
         await call('delegation_prepare', { summary: 'Follow the same original scope.' });
@@ -417,6 +462,8 @@ test('continued real child owners exchange only an attested history index and pr
       },
       cancel: async () => {}, close: async () => {},
     }) });
+    // Only the pre-pull handshake permits sharing indexed raw prior reports.
+    if (!pull) manager.pullProtocol = undefined;
     t.after(() => manager.close());
     await manager.start('alpha'); await manager.start('beta');
     const text = 'Read a marker and validate the evidence.';

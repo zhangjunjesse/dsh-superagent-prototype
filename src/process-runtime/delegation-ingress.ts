@@ -16,7 +16,13 @@ import { hasAutoRepairGrant, researchReceipts } from './research-receipt.ts'
 import type { ProcessRunResult } from './runtime.ts'
 import { evaluateTaskMaterialAdmission, formatTaskMaterialBlock } from './task-materials.ts'
 
-interface Command { helpReceipt?: 'applied' | 'ignored'; request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
+// Preserve durable command identities across the migration from tagged appends.
+export const notePrefix = 'note:v1:'
+export function acceptsNote(snapshot: DelegationSnapshot): boolean {
+  return !!snapshot.ticketId && !snapshot.executionStopped && ['running', 'blocked'].includes(snapshot.status)
+    && snapshot.noteProtocol === 1
+}
+interface Command { noteReceipt?: 'applied'; helpReceipt?: 'applied' | 'ignored'; request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
 interface Continuation { originId: string; previousId: string }
 interface PreparationAttempt {
   continuation?: Continuation; completedNormally?: true
@@ -77,9 +83,7 @@ const retryFits = (start: number, deadlineAt: number) => start + PREPARATION_RUN
 /** Sample before scanning. Never reuse a transaction snapshot, which could be rolled back.
  * total_changes sees this connection's writes and data_version sees commits from other connections. */
 export function delegationScanVersion(store: Store): string | undefined {
-  if (store.db.isTransaction) return
-  const row = store.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get()!
-  return `${row.local}:${row.external}`
+  return store.committedVersions()?.revision
 }
 
 /** Owns durable machine commands and task-specific preparation before core admission. */
@@ -89,6 +93,7 @@ export class InboundDelegations {
   private idleVersion?: string
   // One decoded SQLite row, never an authorization, receipt or file proof.
   private handoffRow?: { id: string; revision: string; row: Incoming }
+  private readonly queryRows = new Map<string, { version: symbol; row: Incoming }>()
   constructor(private config: Config, private store: Store, private engine: Engine,
     private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean }) {}
 
@@ -102,6 +107,12 @@ export class InboundDelegations {
     return this.related(source, request) && request.tools.length > 0 && (bound ? bound.source === source
         && (bound.request === request || sameDelegationParent(bound.request, request))
         : request.tools.every(tool => this.config.workerTools.includes(tool) && this.parentTools(source)?.includes(tool) !== false))
+  }
+  /** Compare the full incoming contract once per command, including on a decoded-row hit. */
+  private checkPermission(source: string, request: DelegationRequest, row?: Incoming) {
+    if (this.permitted(source, request, row)) return
+    if (row && (row.source !== source || !sameDelegationParent(row.request, request))) throw new Error('Delegation identity or permission conflict')
+    throw new Error('Delegation relationship, path or tools are not allowed')
   }
   private parentTools(source: string): readonly string[] | undefined {
     const stored = this.store.get(capabilityLimits)
@@ -179,10 +190,11 @@ export class InboundDelegations {
   }
   /** Prove a retained descendant result against the exact receiving assignment that sent it. */
   resultLink(delegationId: string, assignmentId: string): DelegationLink {
-    const row = this.store.get(incoming(delegationId)), ticket = row && this.ticket(row)
-    const assignment = ticket?.assignments.find(item => item.id === assignmentId)
-    if (!row || !ticket || !assignment) throw new Error('Artifact path has no matching original receiving assignment')
-    return this.link(row, ticket, assignment)
+    return this.projectIncoming(delegationId, row => {
+      const ticket = row && this.ticket(row), assignment = ticket?.assignments.find(item => item.id === assignmentId)
+      if (!row || !ticket || !assignment) throw new Error('Artifact path has no matching original receiving assignment')
+      return this.link(row, ticket, assignment)
+    })
   }
   /** Extend only this incoming ticket's durable binding; never reconstruct ancestry from model text. */
   forward(ticket: Ticket, assignment: Assignment) {
@@ -304,17 +316,20 @@ export class InboundDelegations {
     return ticket.inputs.some(input => input.kind === 'worker-help' && ticket.workerHelp?.forwarded?.includes(input.answer.id)
       && this.handoff(ticket, true, input.answer).some(same))
   }
-  private ticket(row: Incoming): Ticket | undefined {
+  private submission(row: Incoming) {
     const command = row.commands[row.request.commandId], trigger = command?.trigger
     const receipt = trigger && this.engine.commandReceipt(trigger.id)?.consumption
-    return receipt?.outcome === 'applied' && receipt.ticketId ? this.store.tickets.get(receipt.ticketId) : undefined
+    const ticket = receipt?.outcome === 'applied' && receipt.ticketId ? this.store.tickets.get(receipt.ticketId) : undefined
+    return { receipt, ticket }
   }
+  private ticket(row: Incoming): Ticket | undefined { return this.submission(row).ticket }
   private snapshot(row: Incoming): DelegationSnapshot {
-    const ticket = this.ticket(row), assignment = ticket && latestAssignment(ticket), report = assignment?.report
+    const { receipt, ticket } = this.submission(row), assignment = ticket && latestAssignment(ticket), report = assignment?.report
     const receipts: DelegationSnapshot['receipts'] = {}
     for (const [id, command] of Object.entries(row.commands)) receipts[id] = command.trigger
-      ? this.engine.commandReceipt(command.trigger.id)?.consumption?.outcome ?? 'pending'
-      : command.helpReceipt ?? (row.phase === 'stopped' ? (command.request.operation === 'stop' ? 'applied' : 'ignored') : row.phase === 'failed' ? 'unavailable' : 'pending')
+      ? id.startsWith(notePrefix) ? 'denied'
+        : (id === row.request.commandId ? receipt : this.engine.commandReceipt(command.trigger.id)?.consumption)?.outcome ?? 'pending'
+      : command.noteReceipt ?? command.helpReceipt ?? (row.phase === 'stopped' ? (command.request.operation === 'stop' ? 'applied' : 'ignored') : row.phase === 'failed' ? 'unavailable' : 'pending')
     const rejected = receipts[row.request.commandId] && !['pending', 'applied'].includes(receipts[row.request.commandId]!)
     const unanswered = ticket?.attention && !ticket.attention.answeredBy ? ticket.attention : undefined
     const hasUndeliveredControl = !!ticket && ticket.undelivered.some(id => {
@@ -354,7 +369,9 @@ export class InboundDelegations {
       ? this.store.get(researchReceipts(assignment.id)) : undefined
     return { ...(researchVerification ? { researchVerification } : {}), delegationId: row.request.delegationId, parentTicketId: row.request.parentTicketId,
       parentAssignmentId: row.request.parentAssignmentId, childInstanceId: this.config.instanceId, status, receipts,
-      ...(row.admissionFence && { admissionFence: row.admissionFence, executionStopped: true }),
+      ...(ticket && liveTicket(ticket) && (status === 'running' || status === 'blocked')
+        && { noteProtocol: 1 as const }),
+      ...(row.admissionFence && { admissionFence: { ...row.admissionFence }, executionStopped: true }),
       ...(row.request.taskContext?.materialMode === 'pull' && { help: ticket ? workerHelpSnapshot(ticket) : { sequence: 0, requests: [] } }),
       ...(launchFailure && { launchFailure }),
       ...(awaitingWorker.length && { awaitingWorker }),
@@ -384,16 +401,64 @@ export class InboundDelegations {
       return this.snapshot(row)
     })
   }
+  /** Keep at most one polling batch of decoded rows. Receipts, Ticket and Assignment are read
+   * live even when updatedAt is unchanged. Do not combine reads from different commits. */
+  private projectIncoming<T>(id: string, project: (row: Incoming | undefined) => T): T {
+    const name = incoming(id)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const versions = this.store.committedVersions(), cached = this.queryRows.get(id)
+      const row = cached && versions && cached.version === versions.row('kv', name) ? cached.row : this.store.get(name)
+      const result = project(row)
+      if (!versions) return result
+      this.queryRows.delete(id)
+      if (versions.revision !== delegationScanVersion(this.store)) continue
+      if (row) {
+        this.queryRows.set(id, { version: versions.row('kv', name), row })
+        if (this.queryRows.size > 4) this.queryRows.delete(this.queryRows.keys().next().value!)
+      }
+      return result
+    }
+    throw new Error('Delegation binding changed repeatedly during query')
+  }
+  private query(source: string, request: DelegationRequest): DelegationSnapshot {
+    return this.projectIncoming<DelegationSnapshot>(request.delegationId, row => {
+      this.checkPermission(source, request, row)
+      return row ? this.snapshot(row) : { delegationId: request.delegationId,
+        parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: this.config.instanceId, status: 'missing', receipts: {} }
+    })
+  }
   async receive(envelope: DelegationEnvelope): Promise<DelegationSnapshot> {
     const request = DelegationRequestSchema.parse(envelope.request), source = envelope.sourceInstanceId
     if (!this.related(source, request)) throw new Error('Delegation relationship, path or tools are not allowed')
+    if (request.operation === 'query') return this.query(source, request)
     let row = this.store.get(incoming(request.delegationId))
-    if (row && (row.source !== source || !sameDelegationParent(row.request, request))) throw new Error('Delegation identity or permission conflict')
-    if (!this.permitted(source, request, row)) throw new Error('Delegation relationship, path or tools are not allowed')
-    if (request.operation === 'query') return row ? this.snapshot(row) : { delegationId: request.delegationId,
-      parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: this.config.instanceId, status: 'missing', receipts: {} }
+    this.checkPermission(source, request, row)
     const hash = fingerprint(request), old = row?.commands[request.commandId]
-    if (old) { if (old.hash !== hash) throw new Error('Command identity was reused with different content'); return this.snapshot(row!) }
+    if (old) {
+      // A pre-upgrade receipt may match the same fact under its old wire operation.
+      // A delegated Trigger is never evidence that a note was accepted.
+      const legacy = request.operation === 'note' && request.commandId.startsWith(notePrefix)
+        && old.noteReceipt === 'applied' && !old.trigger && old.request.operation === 'append'
+        && old.hash === fingerprint({ ...request, operation: 'append' })
+      if (old.hash !== hash && !legacy) throw new Error('Command identity was reused with different content')
+      return this.snapshot(row!)
+    }
+    if (request.operation === 'note') {
+      if (!row || !request.text?.trim()) throw new Error('Invalid delegated note')
+      const bound = row, text = request.text
+      return this.store.atomic(() => {
+        const ticket = this.ticket(bound), snapshot = this.snapshot(bound)
+        if (!acceptsNote(snapshot)) return snapshot
+        if (this.closing || bound.phase !== 'routed' || !this.originalSubmit(request.delegationId, bound)
+          || !ticket || !this.matchesTicket(bound, ticket)) throw new Error('Delegated note has no authorized receiving ticket')
+        // Commit the fact and its receipt together. No Trigger, human source or mandate change.
+        this.engine.note(ticket.id, text)
+        bound.commands[request.commandId] = { request, hash, at: new Date().toISOString(), noteReceipt: 'applied' }
+        this.store.set(incoming(request.delegationId), bound)
+        return this.snapshot(bound)
+      })
+    }
+    if (request.commandId.startsWith(notePrefix)) throw new Error('A delegated note requires the note operation')
     if (request.operation === 'help') {
       if (!row || !request.help) throw new Error('No original receiving delegation for help')
       return this.receiveHelp(row, request, hash)
@@ -467,16 +532,17 @@ export class InboundDelegations {
     const request = DelegationRequestSchema.parse(envelope.request)
     if (!['query', 'stop'].includes(request.operation)) throw new Error('Lifecycle delegation permits query and stop only')
     if (!this.related(envelope.sourceInstanceId, request)) {
-      const row = this.store.get(incoming(request.delegationId))
-      if (!row || row.source !== envelope.sourceInstanceId || !sameDelegationParent(row.request, request)
-        || request.targetInstanceId !== this.config.instanceId || request.path.at(-1) !== envelope.sourceInstanceId)
-        throw new Error('Historical delegation does not match the original parent binding')
-      const historical = this.snapshot(row)
-      if (!['completed', 'stopped'].includes(historical.status)) throw new Error('Historical lifecycle controls require an ended original task')
-      return historical
+      return this.projectIncoming(request.delegationId, row => {
+        if (!row || row.source !== envelope.sourceInstanceId || !sameDelegationParent(row.request, request)
+          || request.targetInstanceId !== this.config.instanceId || request.path.at(-1) !== envelope.sourceInstanceId)
+          throw new Error('Historical delegation does not match the original parent binding')
+        const historical = this.snapshot(row)
+        if (!['completed', 'stopped'].includes(historical.status)) throw new Error('Historical lifecycle controls require an ended original task')
+        return historical
+      })
     }
-    const snapshot = await this.receive({ ...envelope, request })
-    if (request.operation !== 'stop') return snapshot
+    if (request.operation === 'query') return this.query(envelope.sourceInstanceId, request)
+    await this.receive({ ...envelope, request })
     const row = this.store.get(incoming(request.delegationId))!, command = row.commands[request.commandId]
     const trigger = command?.trigger
     if (trigger && !this.engine.commandReceipt(trigger.id)?.consumption) {

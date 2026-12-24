@@ -15,6 +15,7 @@ function requirementReceipt(origin) {
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
+const pollDelays = [1500, 1500, 1500, 2250, 3000, 3750, 4500];
 class QueueDeferred extends Error {}
 const referenceContract = 'references 只收当前用户原文中出现的完整 HTTP/HTTPS 链接；工作目录中的附件或文件路径不是已授权 URL。无符合条件的引用时省略 references。'
   + '用户提交完整 [RSI-RESEARCH/编号] 研发授权时只能用 new，quote 逐字引用完整消息，summary 必须为“' + researchSummary + '”，省略其他参数。';
@@ -75,7 +76,7 @@ export class JarvisGateway {
         if (this.boundService !== service) return;
         this.boundService = undefined;
         if (!this.organization) {
-          clearInterval(this.timer); this.timer = undefined;
+          this.stopPolling();
           if (runtime.active?.kind === 'background') runtime.active.cancel?.('unavailable');
           runtime.removeGatewayTools?.();
         }
@@ -90,11 +91,13 @@ export class JarvisGateway {
   connectOrganization(manager, dataFile, { adoptedRoot } = {}) {
     if (this.organization instanceof OrganizationGateway) {
       this.organization.connectManager(manager);
+      this.wake();
       return;
     }
     const legacy = () => this.legacyService();
     try {
       this.organization = new OrganizationGateway({ manager, dataFile, legacy, adoptedRoot,
+        onActivity: () => this.wake(),
         onWorkerDecisions: (...args) => recordWorkerDecisions(this.runtime.store, ...args),
         binding: () => this.runtime.store.sessionBinding() });
     } catch {
@@ -119,27 +122,76 @@ export class JarvisGateway {
     this.started = true;
     if (this.timer || !this.connected() || this.runtime.closing || !this.runtime.instanceState().canChat) return;
     this.paused = false;
-    this.timer = setInterval(() => { this.poll().catch(() => {}); }, 1500);
-    this.timer.unref?.();
+    this.emptyPolls = 0;
+    this.schedulePoll(pollDelays[0]);
     this.poll().catch(() => {});
   }
-  async poll() {
-    if (this.paused || !this.runtime.instanceState().canChat) return false;
-    const lease = this.runtime.captureLease();
+  schedulePoll(delay) {
+    clearTimeout(this.timer);
+    this.immediatePoll = delay === 0;
+    const timer = this.timer = setTimeout(() => {
+      if (this.timer === timer) this.poll().catch(() => {});
+    }, delay);
+    timer.unref?.();
+  }
+  stopPolling() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    this.polling = undefined;
+    this.immediatePoll = false;
+    this.wakePending = false;
+  }
+  wake() {
+    if (!this.timer || this.paused || this.runtime.closing) return;
+    this.emptyPolls = 0;
+    // A command arriving after a read began needs one more read. Do not
+    // merge it into the old cursor request or re-enter a delegation handler.
+    if (this.polling) this.wakePending = true;
+    else if (!this.immediatePoll) this.schedulePoll(0);
+  }
+  poll() {
+    if (this.polling) return this.polling.promise;
+    const pass = this.polling = {};
+    pass.promise = this.pollOnce(pass);
+    return pass.promise;
+  }
+  async pollOnce(pass) {
+    const timer = this.timer;
+    clearTimeout(timer);
+    this.immediatePoll = false;
     try {
-      await this.recoverAutonomy();
-      await this.service()?.sync?.();
+      if (this.paused || this.runtime.closing || !this.runtime.instanceState().canChat) return false;
+      const lease = this.runtime.captureLease();
+      let idle = false;
+      try {
+        const recovering = await this.recoverAutonomy();
+        this.runtime.assertLease(lease);
+        if (this.runtime.closing || this.paused || this.polling !== pass) return false;
+        const changed = await this.service()?.sync?.();
+        idle = changed === false && !recovering && !this.runtime.active && !this.draining;
+      } catch { /* The source ledger and its cursor retain feedback for the next bounded pass. */ }
+      try { this.runtime.assertLease(lease); } catch { return false; }
+      if (this.runtime.closing || this.paused || this.polling !== pass) return false;
+      this.emptyPolls = idle && !this.wakePending ? Math.min((this.emptyPolls ?? 0) + 1, pollDelays.length - 1) : 0;
+      return this.kick();
+    } finally {
+      // Schedule after synchronization, without waiting for a long model
+      // turn. A paused or replaced generation cannot reinstall its timer.
+      if (this.polling === pass) {
+        this.polling = undefined;
+        if (timer && timer === this.timer && !this.paused && !this.runtime.closing) {
+          this.schedulePoll(this.wakePending ? 0 : pollDelays[this.emptyPolls]);
+          this.wakePending = false;
+        }
+      }
     }
-    catch { /* The source ledger and its cursor retain feedback for the next bounded pass. */ }
-    try { this.runtime.assertLease(lease); } catch { return false; }
-    if (!this.runtime.closing && !this.paused) return this.kick();
   }
   pause(reason = 'instance-stop') {
-    this.paused = true; clearInterval(this.timer); this.timer = undefined;
+    this.paused = true; this.stopPolling();
     if (this.runtime.active?.kind === 'background') this.runtime.active.cancel?.(reason);
   }
   async close() {
-    this.started = false; clearInterval(this.timer); this.timer = undefined;
+    this.started = false; this.paused = true; this.stopPolling();
     if (this.runtime.active?.kind === 'background') this.runtime.active.cancel?.('shutdown');
     await this.draining;
     await this.organization?.close?.();
@@ -227,7 +279,9 @@ export class JarvisGateway {
   }
   notificationStatus() {
     const binding = this.runtime.store.sessionBinding();
-    const parked = this.service()?.ledger?.deliveries?.(binding.conversationId).filter(item => item.generation === binding.generation &&
+    const ledger = this.service()?.ledger;
+    const rows = ledger?.parkedDeliveries?.(binding.conversationId) ?? ledger?.deliveries?.(binding.conversationId);
+    const parked = rows?.filter(item => item.generation === binding.generation &&
       item.sessionId === binding.dshSessionId && item.state === 'parked' && item.lastFailure) || [];
     return { gatewayError: this.lastError || parked[0]?.lastFailure, notificationRetryable: parked.length > 0 };
   }
@@ -281,8 +335,9 @@ export class JarvisGateway {
     if (binding.status !== 'ready' || runtime.agent?.status && runtime.agent.status !== 'idle') return Promise.resolve(false);
     let manifest;
     try { manifest = service.ledger.reserve(binding.conversationId, binding.generation, binding.dshSessionId); }
-    catch { this.lastError = '后台通知暂不可读取，原事件仍保留。'; return Promise.resolve(false); }
+    catch { this.emptyPolls = 0; this.lastError = '后台通知暂不可读取，原事件仍保留。'; return Promise.resolve(false); }
     if (!manifest) return Promise.resolve(false);
+    this.emptyPolls = 0;
     if (manifest.nextAttemptAt > Date.now()) return Promise.resolve(false);
     if (manifest.generation !== binding.generation || manifest.sessionId !== binding.dshSessionId) {
       service.ledger.saveDelivery({ ...manifest, state: 'parked' });
@@ -729,8 +784,8 @@ export class JarvisGateway {
       ...(persisted.selectedQuestionId ? { selectedQuestionId: persisted.selectedQuestionId } : {}),
       ...(userContext ? { userContext } : {}) };
   }
-  replyContexts() { return pendingReplyContexts(this.runtime.store.turns(), this.runtime.store.sessionBinding()); }
-  replyContextView() { const contexts = this.replyContexts(); return contexts.length === 1 ? contexts[0] : null; }
+  replyContexts(turns = this.runtime.store.turns()) { return pendingReplyContexts(turns, this.runtime.store.sessionBinding()); }
+  replyContextView(turns) { const contexts = this.replyContexts(turns); return contexts.length === 1 ? contexts[0] : null; }
   async captureReplyContext(cancelled, lease) {
     if (cancelled) return undefined;
     const contexts = this.replyContexts(), service = this.service();
@@ -827,11 +882,13 @@ export class JarvisGateway {
   async recoverAutonomy() {
     const service = this.service();
     if (!service?.resolveAutonomy || !this.runtime.store.db) return;
-    for (const row of this.runtime.store.db.prepare('SELECT * FROM autonomy_pending').all()) {
+    const pending = this.runtime.store.db.prepare('SELECT * FROM autonomy_pending').all();
+    for (const row of pending) {
       if (this.pendingSubmissions?.has(row.message_id)) continue;
       const value = JSON.parse(row.value);
       this.settleAutonomy(value, await service.resolveAutonomy(value.origin));
     }
+    return pending.length > 0;
   }
   async submit(agent, args, lease = this.runtime.active?.lease ?? this.runtime.captureLease()) {
     this.runtime.assertLease(lease);
@@ -930,18 +987,46 @@ export class JarvisGateway {
   }
   notifications(cursor, limit) {
     const page = this.runtime.store.messagePage(cursor, limit);
-    const questions = this.currentQuestions(this.runtime.store.turns());
+    const { references, replyContext } = this.notificationHistory();
+    const questions = this.resolveQuestions(references);
     const turns = this.viewTurns(page.items.map(row => row.turn), questions);
-    return { ...page, items: page.items.map((item, index) => ({ ...item, turn: turns[index] })), pending: this.pending(), replyContext: this.replyContextView(), ...this.notificationStatus(),
+    return { ...page, items: page.items.map((item, index) => ({ ...item, turn: turns[index] })), pending: this.pending(), replyContext, ...this.notificationStatus(),
       questionStates: [...questions].map(([workRef, questionId]) => ({ workRef, questionId: questionId || null })) };
   }
-  currentQuestions(turns) {
+  // Only the presentation derived from committed turns can be reused. The
+  // task owner, live questions, pending deliveries and submit checks are fresh.
+  notificationHistory() {
+    const store = this.runtime.store, db = store.db;
+    // total_changes covers same-connection edits (including updates without a
+    // new cursor), data_version covers commits by other SQLite connections.
+    const stamp = () => db?.isTransaction === false
+      ? db.prepare('SELECT total_changes() AS changes, data_version FROM pragma_data_version').get() : undefined;
+    const before = stamp();
+    const unchanged = entry => before && entry && entry.changes === before.changes && entry.data_version === before.data_version;
+    const cached = this.notificationIndex;
+    if (cached?.db === db && unchanged(cached))
+      return { references: cached.references, replyContext: structuredClone(cached.replyContext) };
+    const history = store.turns();
+    const references = this.questionReferences(history), replyContext = this.replyContextView(history);
+    if (before && unchanged(stamp()))
+      this.notificationIndex = { db, ...before, references, replyContext: structuredClone(replyContext) };
+    return { references, replyContext };
+  }
+  questionReferences(turns) {
+    const refs = new Set();
+    for (let i = turns.length - 1; i >= 0 && refs.size < 20; i--) for (const ref of turns[i].workRefs || []) {
+      if (ref.questionId) refs.add(ref.workRef);
+      if (refs.size === 20) break;
+    }
+    return [...refs];
+  }
+  currentQuestions(turns) { return this.resolveQuestions(this.questionReferences(turns)); }
+  resolveQuestions(references) {
     const questions = new Map(), service = this.service();
-    for (const turn of [...turns].reverse()) for (const ref of turn.workRefs || []) {
-      if (!ref.questionId || questions.has(ref.workRef) || questions.size >= 20) continue;
-      try { questions.set(ref.workRef, typeof service?.currentQuestion === 'function'
-        ? service.currentQuestion(ref.workRef) : service?.query?.({ operation: 'get', workRef: ref.workRef })?.question?.id); }
-      catch { questions.set(ref.workRef, undefined); }
+    for (const workRef of references) {
+      try { questions.set(workRef, typeof service?.currentQuestion === 'function'
+        ? service.currentQuestion(workRef) : service?.query?.({ operation: 'get', workRef })?.question?.id); }
+      catch { questions.set(workRef, undefined); }
     }
     return questions;
   }
