@@ -13,22 +13,22 @@
     dialog.className = 'cred-dialog';
     dialog.setAttribute('aria-labelledby', 'cred-title');
     dialog.innerHTML = `<header><div><h2 id="cred-title">凭据管理</h2>
-      <p>所有项目和部门共用。AI 可以按名称使用凭据，只能查看变量名和描述。</p></div>
+      <p>所有项目和部门共用。AI 可以按名称使用凭据，只能看到凭据名称和描述。</p></div>
       <button class="cred-close" type="button" aria-label="关闭凭据管理">×</button></header>
       <div class="cred-scroll">
         <div class="cred-status" role="status"></div>
         <div class="cred-list">
           <div class="cred-toolbar">
-            <label><span class="sr-only">搜索凭据</span><input type="search" placeholder="搜索变量名或描述" autocomplete="off"></label>
+            <label><span class="sr-only">搜索凭据</span><input type="search" placeholder="搜索凭据名称或描述" autocomplete="off"></label>
             <button type="button" class="cred-primary" data-action="add">＋ 添加凭据</button>
           </div>
           <div class="cred-rows"></div>
         </div>
         <form hidden autocomplete="off" spellcheck="false">
-          <label>变量名<input name="variable" required maxlength="128" pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" autocapitalize="none" placeholder="例如 DEEPSEEK_API_KEY"></label>
+          <label>名称（如 DEEPSEEK_API_KEY）<input name="variable" required maxlength="128" pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" autocapitalize="none" placeholder="可用英文字母、数字和下划线，不能以数字开头"></label>
           <label>描述<input name="description" maxlength="500" autocomplete="off" placeholder="例如 应用测试使用的 DeepSeek 密钥"></label>
-          <label>凭据值<input name="secret" type="password" autocomplete="new-password" placeholder="输入密码、令牌或密钥"></label>
-          <p class="cred-help">描述会提供给 AI，请勿在里面填写密码。保存后无法查看原值。</p>
+          <label>密钥内容<input name="secret" type="password" autocomplete="new-password" placeholder="输入密码、令牌或密钥"></label>
+          <p class="cred-help">AI 能看到名称和描述，请勿在这两处填写密码或密钥。保存后无法查看密钥内容。</p>
           <footer><button type="button" data-action="back">取消</button><button type="submit" class="cred-primary">保存</button></footer>
         </form>
         <div class="cred-remove" hidden><h3>删除凭据</h3><p></p>
@@ -98,7 +98,7 @@
         row.append(text, button('编辑', item.name, () => edit(item)), button('删除', item.name, () => {
           editing = item;
           show(removeBox);
-          find('.cred-remove p').textContent = '删除 ' + item.name + ' 后，所有部门的新命令都将无法引用它。正在运行的程序不受影响。';
+          find('.cred-remove p').textContent = '删除 ' + item.name + ' 后，所有部门之后运行的命令都将无法使用它。正在运行的程序不受影响。';
           find('.cred-remove [data-action=back]').focus();
         }));
         rows.append(row);
@@ -117,7 +117,7 @@
       variable.value = item?.name ?? '';
       description.value = item?.description ?? '';
       secret.required = !item;
-      secret.placeholder = item ? '已保存，留空保留原值' : '输入密码、令牌或密钥';
+      secret.placeholder = item ? '已保存，留空则不更改' : '输入密码、令牌或密钥';
       show(form);
       variable.focus();
     }
@@ -137,7 +137,7 @@
         const replacing = Boolean(change && Object.hasOwn(change, 'value'));
         if (replacing) {
           secret.required = true;
-          secret.placeholder = '请重新输入要保存的凭据值';
+          secret.placeholder = '请重新输入要保存的密钥内容';
         }
         const request = jarvis.api('/api/credentials', change ? 'PUT' : 'GET', change, controller.signal);
         // The client serializes synchronously. Don't keep a second copy in UI state.
@@ -156,8 +156,8 @@
         succeeded = true;
       } catch (error) {
         if (closed) return;
-        const messages = { 403: '登录已失效，请重新打开工作台。', 409: '变量名重复或列表已变更，请检查名称或刷新。', 413: '凭据值过长，请检查后重试。', 503: '无法访问本机凭据，请稍后重试。' };
-        const detail = error.status === 400 ? '请检查变量名、描述和凭据值。值最长 64 KB，变量名和描述不能包含密码。' : '';
+        const messages = { 403: '登录已失效，请重新打开工作台。', 409: '凭据名称重复或列表已更新，请检查名称或刷新。', 413: '密钥内容过长，请检查后重试。', 503: '无法访问本机凭据，请稍后重试。' };
+        const detail = error.status === 400 ? '请检查凭据名称、描述和密钥内容。密钥内容不能超过 64 KB，名称和描述不能包含密码。' : '';
         show(panel, messages[error.status] || detail || (change ? '保存未确认，请刷新核对后再试。' : '读取失败，请重试。'), true);
       } finally {
         clearTimeout(timeout);

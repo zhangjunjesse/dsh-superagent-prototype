@@ -76,7 +76,8 @@
 #composition-page .instance-summary small { font-weight:400; font-size:13px; color:var(--muted); }
 /* The overview is a full workspace: compact controls above a top-down network. */
 #composition-page.topology-mode { padding:0; }
-#composition-page .topology-workspace { position:relative; display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; overflow:hidden; background:var(--panel); }
+#composition-page .topology-workspace { position:relative; display:flex; flex:1; flex-direction:column; min-width:0; min-height:0; overflow:hidden; container-type:inline-size; background:var(--panel); }
+#composition-page .topology-workspace:has(.topology-canvas) { background-color:#fafbfc; background-image:radial-gradient(#dce0e5 .8px,transparent .8px); background-size:20px 20px; }
 #composition-page .topology-commandbar { position:relative; z-index:4; display:flex; align-items:center; flex-shrink:0; gap:16px; min-height:54px; min-width:0; padding:7px 24px; border-bottom:1px solid var(--line); background:var(--panel); }
 #composition-page .topology-context { display:flex; align-items:center; min-width:0; flex:1 1 240px; }
 #composition-page .topology-context .instance-breadcrumb { min-width:0; max-width:100%; margin:0; padding:0; gap:8px; }
@@ -87,20 +88,26 @@
 #composition-page .topology-command-actions { display:flex; align-items:center; flex:0 0 auto; gap:6px; }
 #composition-page .topology-command-actions .btn { min-height:36px; padding:6px 10px; border-radius:8px; color:#4d5561; }
 #composition-page .topology-command-actions .btn svg { width:15px; height:15px; }
-#composition-page .topology-canvas { flex:1; min-width:0; min-height:0; overflow:auto; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:var(--line-strong) transparent; background-color:#fafbfc; background-image:radial-gradient(#dce0e5 .8px,transparent .8px); background-size:20px 20px; }
+#composition-page .topology-canvas { flex:1; min-width:0; min-height:0; margin-bottom:66px; overflow:auto; overflow-anchor:none; overscroll-behavior:contain; scrollbar-width:thin; scrollbar-color:var(--line-strong) transparent; cursor:grab; touch-action:none; }
 #composition-page .topology-canvas:focus-visible { outline:2px solid var(--blue); outline-offset:-3px; }
-#composition-page .topology-tree { --topology-worker-gap:88px; --topology-level-gap:40px; position:relative; isolation:isolate; display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; min-height:100%; padding:30px 48px 90px; transform-origin:top left; }
-#composition-page .topology-groups { position:absolute; inset:0; z-index:0; pointer-events:none; }
-#composition-page .topology-group-frame { position:absolute; border:1px solid #d3d9e1; border-radius:18px; background:#ffffffb8; }
-#composition-page .topology-group-label { position:absolute; top:-11px; left:12px; display:flex; align-items:center; gap:6px; max-width:min(var(--group-label-width),calc(100% - 24px)); padding:0 7px; background:#fafbfc; color:#596371; font-size:14px; line-height:22px; }
+#composition-page .topology-canvas.is-pan-ready, #composition-page .topology-canvas.is-pan-ready * { cursor:grab; user-select:none; }
+#composition-page .topology-canvas.is-panning, #composition-page .topology-canvas.is-panning * { cursor:grabbing; user-select:none; }
+#composition-page .topology-plane { position:relative; overflow:clip; }
+#composition-page .topology-tree { --topology-worker-gap:32px; --topology-level-gap:26px; position:absolute; top:0; left:0; isolation:isolate; display:flex; flex-direction:column; align-items:center; width:max-content; padding:34px 12px 12px; transform-origin:top left; }
+#composition-page .topology-groups { position:absolute; inset:0; z-index:1; pointer-events:none; }
+#composition-page .topology-group-frame { position:absolute; border:1px solid #cdd5e0; border-radius:16px; background:#ffffffdb; }
+#composition-page .topology-group-frame.is-centered { border-color:var(--blue); box-shadow:0 0 0 2px var(--primary-soft,#eff6ff); }
+#composition-page .topology-group-label { position:absolute; top:3px; left:8px; display:flex; align-items:center; gap:6px; max-width:calc(100% - 16px); padding:1px 5px; border:0; border-radius:5px; background:transparent; color:#414d5c; font-size:14px; line-height:22px; cursor:pointer; pointer-events:auto; }
+#composition-page .topology-group-label:hover { color:var(--blue); background:var(--primary-soft,#eff6ff); }
 #composition-page .topology-group-label svg { flex:none; width:16px; height:16px; }
 #composition-page .topology-group-label strong { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:550; }
 #composition-page .topology-links { position:absolute; inset:0; z-index:1; width:100%; height:100%; overflow:visible; pointer-events:none; }
 #composition-page .topology-links :is(.brain-worker-link,.proxy-brain-link) { fill:none; stroke-width:1.6px; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke; }
 #composition-page .topology-links .brain-worker-link { stroke:#9aa0aa; }
 #composition-page .topology-links .proxy-brain-link { stroke:#7c8490; stroke-dasharray:5 5; }
-#composition-page .topology-instance { position:relative; display:flex; flex:none; flex-direction:column; align-items:center; min-width:264px; }
-#composition-page .topology-brain-node { position:relative; z-index:2; flex:none; width:264px; }
+#composition-page .topology-instance { position:relative; display:flex; flex:none; flex-direction:column; align-items:center; min-width:236px; }
+#composition-page .topology-descendants { display:flex; align-items:flex-start; justify-content:center; gap:var(--topology-worker-gap); margin-top:96px; }
+#composition-page .topology-brain-node { position:relative; z-index:2; flex:none; width:236px; }
 #composition-page .org-tasks { margin-top:4px; background:var(--panel); border:1px solid var(--line); border-radius:9px; color:var(--text); font-size:13px; }
 #composition-page .org-tasks > summary { padding:8px 10px; cursor:pointer; }
 #composition-page .org-tasks > summary strong { font-weight:550; }
@@ -113,7 +120,8 @@
 #composition-page .org-task-page p { margin:2px 0; }
 #composition-page .org-task-page code, #composition-page .org-task-page footer { font-size:12px; color:var(--muted); }
 #composition-page .org-task-page footer, #composition-page .org-task-page nav { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px; }
-#composition-page .topology-brain { display:flex; align-items:center; gap:12px; width:264px; min-width:0; height:80px; padding:10px 14px; border:1px solid var(--line-strong); border-left:3px solid var(--line-strong); border-radius:12px; color:var(--text); background:var(--panel); box-shadow:var(--shadow-xs,0 1px 2px rgba(15,23,42,.05)); text-align:left; cursor:pointer; }
+#composition-page .topology-brain { display:flex; align-items:center; gap:9px; width:236px; min-width:0; min-height:80px; padding:9px 10px; border:1px solid var(--line-strong); border-left:3px solid var(--line-strong); border-radius:12px; color:var(--text); background:var(--panel); box-shadow:var(--shadow-xs,0 1px 2px rgba(15,23,42,.05)); text-align:left; cursor:pointer; }
+#composition-page .topology-brain:has(+ .topology-node-actions button) { padding-right:41px; }
 #composition-page .topology-brain[data-runtime-state='running'] { border-left-color:var(--green); }
 #composition-page .topology-brain[data-runtime-state='blocked'],
 #composition-page .topology-brain[data-runtime-state='starting'] { border-left-color:var(--amber); }
@@ -121,46 +129,47 @@
 #composition-page .topology-brain:hover { border-color:#94a3b8; background:var(--surface-subtle,#f8fafc); }
 #composition-page .brain-orb { display:inline-flex; align-items:center; justify-content:center; flex-shrink:0; width:36px; height:36px; border:1px solid #d4d9e0; border-radius:11px; color:#4b5461; background:#e9edf1; }
 #composition-page .brain-orb svg { width:21px; height:21px; }
-#composition-page .brain-copy { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; flex:1; gap:2px 8px; min-width:0; }
+#composition-page .brain-copy { display:grid; grid-template-columns:minmax(0,1fr); align-items:center; flex:1; gap:2px 8px; min-width:0; }
 #composition-page .brain-copy small { grid-column:1/-1; overflow:hidden; color:#707885; font-size:14px; line-height:1.4; text-overflow:ellipsis; white-space:nowrap; }
 #composition-page .brain-copy strong { overflow:hidden; min-width:0; font-size:16px; font-weight:600; line-height:1.4; text-overflow:ellipsis; white-space:nowrap; }
-#composition-page .brain-copy > span { color:#666f7c; font-size:14px; line-height:1.4; white-space:nowrap; }
-#composition-page .topology-node-actions { position:absolute; top:0; left:100%; display:flex; flex-direction:column; gap:4px; padding-left:6px; }
+#composition-page .brain-copy > span { color:#666f7c; font-size:12px; line-height:1.4; overflow-wrap:anywhere; }
+#composition-page .topology-node-actions { position:absolute; top:8px; right:7px; display:flex; flex-direction:column; gap:4px; }
 #composition-page .topology-node-actions button { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; padding:6px; border:1px solid var(--line); border-radius:8px; background:var(--panel); color:#737d8b; cursor:pointer; }
 #composition-page .topology-brain-node:is(:hover,:focus-within) .topology-node-actions button { opacity:1; background:var(--panel); }
 #composition-page .topology-node-actions button:hover { border-color:var(--line); background:var(--panel); color:#3f4855; }
 #composition-page .topology-node-actions svg { width:16px; height:16px; }
-#composition-page .topology-worker-grid { position:relative; display:flex; align-items:flex-start; justify-content:center; flex:none; gap:var(--topology-worker-gap); margin-top:var(--topology-level-gap); }
-#composition-page .topology-worker-branch { display:flex; flex:none; flex-direction:column; align-items:center; min-width:264px; }
-#composition-page .topology-worker-branch > .topology-instance { margin-top:calc(var(--topology-level-gap) + var(--worker-row-offset,0px)); }
-#composition-page .topology-worker { position:relative; z-index:2; display:flex; flex:none; align-items:stretch; width:264px; min-width:0; height:80px; border:1px solid #d2d8df; border-radius:12px; background:var(--panel); color:var(--text); box-shadow:0 2px 5px #20273107; }
+#composition-page .topology-worker-grid { position:relative; display:flex; align-items:flex-start; justify-content:center; flex:none; gap:12px; margin-top:var(--topology-level-gap); }
+#composition-page .topology-worker-branch { display:flex; flex:none; flex-direction:column; align-items:center; }
+#composition-page .topology-worker { position:relative; z-index:2; display:flex; flex:none; align-items:stretch; width:236px; min-width:0; min-height:80px; border:1px solid #d2d8df; border-radius:12px; background:var(--panel); color:var(--text); box-shadow:0 2px 5px #20273107; }
 #composition-page .topology-worker.agent-worker { border-color:#d2d8df; }
-#composition-page .topology-worker.proxy-worker { border:1px dashed #9fa8b5; border-radius:40px; background:#fcfcfd; box-shadow:none; }
+#composition-page .topology-worker.proxy-worker { width:200px; border:1px dashed #9fa8b5; border-radius:40px; background:#fcfcfd; box-shadow:none; }
 #composition-page .topology-worker:hover { border-color:#939daa; background:#f7f8fa; }
 #composition-page .topology-worker-main { position:relative; display:flex; align-items:center; flex:1; gap:10px; min-width:0; height:100%; padding:10px 14px; border:0; border-radius:11px; background:transparent; color:inherit; text-align:left; cursor:pointer; }
 #composition-page .topology-role-icon { display:inline-flex; align-items:center; justify-content:center; flex:0 0 34px; width:34px; height:34px; border:1px solid #e0e4e9; border-radius:9px; background:#f5f6f8; color:#626c79; }
 #composition-page .topology-role-icon svg { width:21px; height:21px; }
-#composition-page .topology-role-icon.proxy { flex-basis:28px; width:28px; height:34px; border:0; border-radius:0; background:transparent; color:#536071; }
+#composition-page .topology-role-icon.proxy { flex-basis:22px; width:22px; height:34px; border:0; border-radius:0; background:transparent; color:#536071; }
 #composition-page .topology-role-icon.proxy svg { width:25px; height:25px; }
 #composition-page .worker-copy { display:flex; flex:1; flex-direction:column; gap:4px; min-width:0; }
 #composition-page .execution-type { color:#616c7a; font-weight:500; }
 #composition-page .worker-copy strong { overflow:hidden; min-width:0; font-size:15px; font-weight:550; line-height:1.5; text-overflow:ellipsis; white-space:nowrap; }
 #composition-page .worker-copy small { color:#707986; font-size:14px; line-height:1.5; white-space:nowrap; }
-#composition-page .proxy-worker .topology-worker-main { gap:9px; padding:10px 18px 10px 12px; border-radius:40px 8px 8px 40px; }
+#composition-page .proxy-worker .worker-copy strong { font-size:14px; line-height:1.35; white-space:normal; overflow-wrap:anywhere; }
+#composition-page .proxy-worker .worker-copy small { font-size:12px; }
+#composition-page .proxy-worker .topology-worker-main { gap:6px; padding:9px 16px 9px 10px; border-radius:40px 8px 8px 40px; }
 #composition-page .proxy-disclosure { position:absolute; right:1px; top:50%; display:inline-flex; align-items:center; justify-content:center; color:#647080; transform:translateY(-50%); pointer-events:none; }
 #composition-page .proxy-disclosure svg { width:14px; height:14px; transform:rotate(90deg); }
 #composition-page .topology-worker-main[aria-expanded=true] .proxy-disclosure svg { transform:rotate(-90deg); }
-#composition-page .topology-proxy-config { display:inline-flex; align-items:center; justify-content:center; align-self:center; flex:0 0 30px; width:30px; height:34px; min-width:0; margin:0 5px; padding:0; border:0; border-radius:7px; background:transparent; color:#737d8b; cursor:pointer; }
+#composition-page .topology-proxy-config { display:inline-flex; align-items:center; justify-content:center; align-self:center; flex:0 0 26px; width:26px; height:34px; min-width:0; margin:0 6px 0 2px; padding:0; border:0; border-radius:7px; background:transparent; color:#737d8b; cursor:pointer; }
 #composition-page .topology-proxy-config:hover { background:#eceff3; color:#3f4855; }
 #composition-page .topology-proxy-config svg { width:16px; height:16px; }
 /* A pool keeps its connection anchor and summary row fixed while its detail grows below. */
 #composition-page .topology-worker.worker-pool { height:auto; min-height:92px; display:grid; grid-template-columns:minmax(0,1fr) 40px; grid-template-rows:auto; }
 #composition-page .topology-worker.worker-pool.is-expanded { height:auto; grid-template-rows:auto auto; }
-#composition-page .worker-pool .topology-worker-main { grid-column:1; grid-row:1; display:grid; grid-template-columns:28px minmax(0,1fr) 14px; grid-template-rows:24px auto auto; align-content:center; gap:3px 10px; height:auto; min-height:90px; padding:10px 4px 10px 14px; border-radius:11px 0 0 11px; }
+#composition-page .worker-pool .topology-worker-main { grid-column:1; grid-row:1; display:grid; grid-template-columns:28px minmax(0,1fr) 14px; grid-template-rows:24px auto auto; align-content:center; gap:3px 7px; height:auto; min-height:90px; padding:10px 2px 10px 12px; border-radius:11px 0 0 11px; }
 #composition-page .worker-pool .topology-role-icon { grid-column:1; grid-row:1; width:28px; height:28px; border-radius:8px; }
 #composition-page .worker-pool .worker-copy { display:contents; }
 #composition-page .worker-pool .worker-copy strong { grid-column:2; grid-row:1; align-self:center; }
-#composition-page .worker-pool .worker-copy small { grid-column:1/-1; grid-row:2; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#composition-page .worker-pool .worker-copy small { grid-column:1/-1; grid-row:2; font-size:12px; white-space:normal; }
 #composition-page .worker-pool .worker-copy small.worker-model-line { grid-column:1/-1; grid-row:3; font-size:12px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #composition-page .pool-disclosure { grid-column:3; grid-row:1; display:inline-flex; align-items:center; justify-content:center; color:#647080; pointer-events:none; }
 #composition-page .pool-disclosure svg { width:14px; height:14px; transform:rotate(90deg); }
@@ -173,10 +182,10 @@
 #composition-page .pool-state svg { width:16px; height:16px; }
 #composition-page .pool-state span { min-width:0; overflow-wrap:anywhere; }
 #composition-page .worker-pool-detail > small { color:#707986; font-size:14px; line-height:1.5; overflow-wrap:anywhere; }
-#composition-page .topology-workspace > .topology-legend { position:absolute; z-index:4; left:24px; bottom:20px; display:flex; align-items:center; gap:16px; max-width:calc(100% - 48px); padding:9px 13px; border:1px solid var(--line); border-radius:10px; background:#ffffffed; box-shadow:var(--shadow); color:var(--muted); font-size:13px; }
+#composition-page .topology-workspace > .topology-legend { position:absolute; z-index:4; left:16px; bottom:12px; display:flex; align-items:center; gap:16px; max-width:calc(100% - 48px); padding:9px 13px; border:1px solid var(--line); border-radius:10px; background:#ffffffed; box-shadow:var(--shadow); color:var(--muted); font-size:13px; }
 #composition-page .topology-legend > span { display:inline-flex; align-items:center; gap:7px; white-space:nowrap; }
 #composition-page .topology-legend svg { width:16px; height:16px; color:#67717e; }
-#composition-page .topology-workspace > .topology-controls { position:absolute; z-index:4; right:24px; bottom:20px; display:flex; align-items:center; justify-content:flex-end; gap:4px; max-width:calc(100% - 48px); padding:5px; border:1px solid var(--line); border-radius:10px; background:#ffffffed; box-shadow:var(--shadow); }
+#composition-page .topology-workspace > .topology-controls { position:absolute; z-index:4; right:16px; bottom:12px; display:flex; align-items:center; justify-content:flex-end; gap:4px; max-width:calc(100% - 48px); padding:5px; border:1px solid var(--line); border-radius:10px; background:#ffffffed; box-shadow:var(--shadow); }
 #composition-page .topology-controls button { display:inline-flex; align-items:center; justify-content:center; gap:5px; min-width:30px; min-height:32px; padding:5px 8px; border:0; border-radius:6px; background:transparent; color:var(--text); font-size:14px; line-height:1.5; white-space:nowrap; cursor:pointer; }
 #composition-page .topology-controls button:hover:not(:disabled) { background:var(--surface); color:#3f4855; }
 #composition-page .topology-controls button:disabled { color:var(--muted); opacity:.5; cursor:not-allowed; }
@@ -381,7 +390,7 @@
   #composition-page .form-footer > div { width:100%; justify-content:flex-end; }
   #composition-page .review-strip { flex-wrap:wrap; }
 }
-@media (max-width:1100px) {
+@container (max-width:1080px) {
   #composition-page .topology-commandbar { flex-wrap:wrap; gap:4px 18px; padding:6px 18px; }
   #composition-page .topology-context { flex-basis:calc(100% - 430px); }
   #composition-page .topology-commandbar .composition-views { order:3; flex-basis:100%; gap:24px; }
@@ -389,17 +398,26 @@
   #composition-page .topology-workspace > .topology-legend { left:18px; bottom:16px; gap:10px; padding:8px 10px; }
   #composition-page .topology-workspace > .topology-controls { right:18px; bottom:16px; }
 }
-@media (max-width:640px) {
+@container (max-width:880px) {
+  #composition-page .topology-workspace > .topology-legend { display:none; }
+  #composition-page .topology-command-actions { flex-wrap:wrap; }
+  #composition-page .topology-commandbar .composition-views { max-width:100%; }
+}
+@container (max-width:640px) {
   #composition-page .topology-commandbar { gap:4px 10px; padding:6px 12px; }
   #composition-page .topology-context { flex:1 1 0; }
   #composition-page .topology-command-actions { gap:4px; }
   #composition-page .topology-command-actions .btn { padding:6px; font-size:13px; }
   #composition-page .topology-command-actions .btn svg { display:none; }
   #composition-page .topology-commandbar .composition-views { gap:20px; }
-  #composition-page .topology-tree { padding:24px 24px 110px; }
-  #composition-page .topology-workspace > .topology-legend { left:12px; bottom:62px; padding:6px 9px; gap:9px; font-size:12px; }
+  #composition-page .topology-command-actions { flex:1 1 100%; }
   #composition-page .topology-workspace > .topology-controls { right:12px; bottom:12px; max-width:calc(100% - 24px); }
   #composition-page .topology-controls button { min-width:28px; padding:5px 6px; font-size:13px; }
+}
+@container (max-width:500px) {
+  #composition-page .topology-canvas { margin-bottom:100px; }
+  #composition-page .topology-workspace > .topology-controls { flex-wrap:wrap; gap:2px; }
+  #composition-page .topology-controls svg { display:none; }
 }
 @media (prefers-reduced-motion:reduce) {
   #composition-page * { transition:none!important; scroll-behavior:auto!important; }
@@ -490,11 +508,11 @@
 #composition-page.has-directory-rail { display:flex; flex-direction:row; padding:0; gap:0; }
 #composition-page.has-directory-rail #composition-main { flex:1; min-width:0; padding:16px 24px; }
 #composition-page.has-directory-rail.topology-mode #composition-main { padding:0; }
-#composition-page .org-directory-rail { width:268px; flex-shrink:0; display:flex; flex-direction:column; min-height:0; background:var(--surface-subtle,#f8fafc); border-right:1px solid var(--line); }
-#composition-page.rail-collapsed .org-directory-rail { width:48px; }
+#composition-page .org-directory-rail { width:304px; flex-shrink:0; display:flex; flex-direction:column; min-height:0; overflow:auto; background:var(--surface-subtle,#f8fafc); border-right:1px solid var(--line); }
+#composition-page.rail-collapsed .org-directory-rail { width:52px; }
 #composition-page.rail-collapsed .org-rail-title-row h2,
 #composition-page.rail-collapsed .org-rail-add,
-#composition-page.rail-collapsed .org-rail-summary,
+#composition-page.rail-collapsed .org-rail-overview,
 #composition-page.rail-collapsed .org-rail-controls,
 #composition-page.rail-collapsed .org-rail-list { display:none; }
 #composition-page.rail-collapsed .org-rail-header { padding:10px 8px; border-bottom:0; background:transparent; display:flex; justify-content:center; }
@@ -504,12 +522,18 @@
 #composition-page .org-rail-head-actions { display:flex; align-items:center; gap:4px; }
 #composition-page .org-rail-add,
 #composition-page .org-rail-collapse { display:inline-flex; align-items:center; justify-content:center; gap:4px; height:28px; padding:0 8px; border:1px solid var(--line); border-radius:7px; background:var(--panel); color:var(--text-secondary,var(--text)); font-size:12px; font-weight:500; cursor:pointer; }
-#composition-page .org-rail-collapse { width:28px; padding:0; }
+#composition-page .org-rail-collapse svg { transform:rotate(180deg); }
+#composition-page.rail-collapsed .org-rail-collapse { flex-direction:column; gap:6px; height:auto; padding:10px 8px; border-radius:16px; box-shadow:var(--shadow-xs); color:var(--blue); }
+#composition-page.rail-collapsed .org-rail-collapse svg { transform:none; }
+#composition-page.rail-collapsed .org-rail-collapse span { writing-mode:vertical-rl; letter-spacing:2px; }
 #composition-page .org-rail-add svg,
 #composition-page .org-rail-collapse svg { width:14px; height:14px; }
 #composition-page .org-rail-add:hover:not(:disabled),
 #composition-page .org-rail-collapse:hover { background:var(--surface); border-color:var(--line-strong); }
-#composition-page .org-rail-summary { margin-top:6px; font-size:11.5px; color:var(--muted); }
+#composition-page .org-rail-overview { display:flex; align-items:center; justify-content:space-between; gap:4px; margin-top:6px; }
+#composition-page .org-rail-summary { margin:0; font-size:11.5px; color:var(--muted); }
+#composition-page .org-rail-overview button { flex:none; background:none; color:var(--blue); border:0; padding:3px 0; font-size:12px; cursor:pointer; }
+#composition-page .org-rail-overview button:hover { text-decoration:underline; }
 #composition-page .org-rail-controls { display:flex; flex-direction:column; gap:8px; padding:10px 12px; border-bottom:1px solid var(--line); background:var(--surface-subtle,#f8fafc); flex-shrink:0; }
 #composition-page .org-rail-search { display:flex; align-items:center; gap:7px; height:32px; padding:0 9px; border:1px solid var(--line-strong); border-radius:8px; background:var(--panel); color:var(--muted); }
 #composition-page .org-rail-search:focus-within { border-color:var(--blue); }
@@ -535,10 +559,15 @@
 #composition-page .org-batch-actions .btn { min-height:26px; padding:3px 9px; font-size:11.5px; }
 #composition-page .org-rail-list { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; padding:8px; display:flex; flex-direction:column; gap:2px; scrollbar-width:thin; scrollbar-color:var(--line-strong) transparent; }
 #composition-page .org-rail-empty { padding:20px 8px; text-align:center; font-size:12px; color:var(--muted); }
-#composition-page .org-rail-item { display:flex; align-items:center; gap:4px; padding:4px 6px 4px calc(8px + var(--org-depth,0) * 12px); border:1px solid transparent; border-radius:8px; transition:background 120ms ease,border-color 120ms ease; }
+#composition-page .org-rail-item { position:relative; display:flex; align-items:center; gap:3px; padding:3px 6px 3px calc(2px + var(--org-depth,0) * 12px); border:1px solid transparent; border-radius:8px; transition:background 120ms ease,border-color 120ms ease; }
+#composition-page :is(.org-rail-disclosure,.org-rail-indent) { flex:none; width:22px; }
+#composition-page .org-rail-disclosure { display:grid; place-items:center; align-self:flex-start; height:24px; padding:0; border:0; border-radius:6px; background:transparent; color:var(--text-secondary,var(--text)); font-size:17px; cursor:pointer; }
+#composition-page .org-rail-disclosure:hover:enabled { background:var(--surface); color:var(--blue); }
+#composition-page .org-rail-disclosure:disabled { color:var(--muted); cursor:default; }
+#composition-page .org-rail-child-count { display:inline-block; margin-left:5px; padding:0 5px; border-radius:9px; background:var(--primary-soft,#eff6ff); color:var(--blue); font-size:11px; line-height:17px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 #composition-page .org-rail-item:hover { background:var(--panel); border-color:var(--line); }
 #composition-page .org-rail-item.is-active { background:var(--primary-soft,#eff6ff); border-color:var(--primary-border,#bfdbfe); }
-#composition-page .org-rail-select { flex:1; min-width:0; display:grid; grid-template-columns:7px minmax(0,1fr); grid-template-rows:auto auto; align-items:center; gap:1px 7px; padding:2px 0; border:0; background:transparent; text-align:left; cursor:pointer; }
+#composition-page .org-rail-select { flex:1; min-width:0; display:grid; grid-template-columns:7px minmax(0,1fr); grid-template-rows:auto minmax(26px,auto); align-items:center; gap:0 7px; padding:2px 0 0; border:0; background:transparent; text-align:left; cursor:pointer; }
 #composition-page .org-dot { grid-column:1; grid-row:1; width:7px; height:7px; border-radius:50%; background:#94a3b8; }
 #composition-page .org-rail-item[data-runtime-state='running'] .org-dot,
 #composition-page .org-list-card[data-runtime-state='running'] .org-dot,
@@ -556,10 +585,19 @@
   background:radial-gradient(circle 5.5px at 74% 26%, transparent 90%, #6246c0 106%);
 }
 #composition-page .org-rail-item[data-runtime-state='sleeping'] .org-rail-state { color:#5942af; }
-#composition-page .org-rail-name { grid-column:2; grid-row:1; font-size:13px; font-weight:550; color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#composition-page .org-rail-name { grid-column:2; grid-row:1; font-size:13px; line-height:20px; font-weight:550; color:var(--text); white-space:normal; overflow-wrap:anywhere; }
 #composition-page .org-rail-item.is-active .org-rail-name { color:var(--blue); font-weight:600; }
 #composition-page .org-rail-state { grid-column:2; grid-row:2; font-size:11px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#composition-page .org-rail-item-actions { display:inline-flex; align-items:center; gap:2px; flex-shrink:0; }
+#composition-page .org-rail-item-actions { display:inline-flex; align-items:center; flex-shrink:0; }
+/* Keep the full name line. The extra actions share the status line and stay in the tab order. */
+#composition-page .org-rail-secondary { position:absolute; right:36px; bottom:3px; display:flex; align-items:center; gap:2px; opacity:0; pointer-events:none; }
+#composition-page .org-rail-item:is(:hover,:focus-within,.is-selected) .org-rail-secondary { opacity:1; pointer-events:auto; }
+#composition-page .org-rail-item:is(:hover,:focus-within,.is-selected) .org-rail-state { margin-right:86px; }
+#composition-page .org-rail-item :is(.org-rail-cfg,.org-rail-move,.org-rail-copy):hover:enabled { color:var(--blue); border-color:var(--blue); }
+@media (hover:none) {
+  #composition-page .org-rail-secondary { opacity:1; pointer-events:auto; }
+  #composition-page .org-rail-state { margin-right:86px; }
+}
 #composition-page .org-inline-ctrl,
 #composition-page .org-rail-cfg,
 #composition-page .org-rail-move,
@@ -666,7 +704,13 @@
 #composition-page .readiness-link:hover { text-decoration:underline; }
 @media (max-width:960px) {
   #composition-page.has-directory-rail { flex-direction:column; }
-  #composition-page .org-directory-rail { width:100%; max-height:260px; border-right:0; border-bottom:1px solid var(--line); }
+  #composition-page .org-directory-rail { width:100%; max-height:min(45vh,340px); border-right:0; border-bottom:1px solid var(--line); }
+  #composition-page .org-rail-list { min-height:72px; }
+  #composition-page .org-rail-collapse svg { transform:rotate(-90deg); }
+  #composition-page.rail-collapsed .org-rail-header { padding:5px; }
+  #composition-page.rail-collapsed .org-rail-collapse { flex-direction:row; padding:5px 12px; }
+  #composition-page.rail-collapsed .org-rail-collapse svg { transform:rotate(90deg); }
+  #composition-page.rail-collapsed .org-rail-collapse span { writing-mode:horizontal-tb; letter-spacing:normal; }
   #composition-page.rail-collapsed .org-directory-rail { width:100%; max-height:none; }
   #composition-page .org-list-card { flex-direction:column; align-items:stretch; margin-left:0; }
   #composition-page .org-list-facts { grid-template-columns:1fr; gap:6px; }

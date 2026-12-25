@@ -246,11 +246,11 @@ it('shows automatic native tool names and their actual boundaries without new au
   expect(automatic.map(row => row.dataset.automaticTool)).toEqual(['job_output', 'job_list', 'job_kill', 'skill', 'todo_write',
     'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent'])
   expect(automatic.every(row => !row.querySelector('input,button,select'))).toBe(true)
-  expect(automatic.find(row => row.dataset.automaticTool === 'job_kill')?.textContent).toContain('当前 Worker 会话已获准启动的后台任务')
-  expect(automatic.find(row => row.dataset.automaticTool === 'job_kill')?.textContent).toContain('依赖已允许工具：pwsh')
+  expect(automatic.find(row => row.dataset.automaticTool === 'job_kill')?.textContent).toContain('当前执行会话已获准启动的后台任务')
+  expect(automatic.find(row => row.dataset.automaticTool === 'job_kill')?.textContent).toContain('需要已获准使用的工具：pwsh')
   expect(automatic.find(row => row.dataset.automaticTool === 'skill')?.textContent).toContain('技能不授予新的文件、命令或网络权限')
-  expect(automatic.find(row => row.dataset.automaticTool === 'todo_write')?.textContent).toContain('内部待办状态')
-  expect(automatic.find(row => row.dataset.automaticTool === 'subagent')?.textContent).toContain('同一任务内的子 Agent')
+  expect(automatic.find(row => row.dataset.automaticTool === 'todo_write')?.textContent).toContain('当前任务的待办状态')
+  expect(automatic.find(row => row.dataset.automaticTool === 'subagent')?.textContent).toContain('同一任务下的子助手')
   expect(controller!.isDirty()).toBe(false)
   expect(server.requests.some(request => request.method !== 'GET')).toBe(false)
 })
@@ -324,8 +324,8 @@ it('saves busy Worker authorization as pending, keeps old permissions explicit a
   expect(server.workerCapabilities.applied.tools).toEqual(['read', 'glob', 'grep'])
   const status = document.querySelector('[data-capability-application]')!
   expect(status.textContent).toContain('已保存，等待相关工作结束后自动应用')
-  expect(status.textContent).toContain('日常对话在等待期间可以继续')
-  expect(status.textContent).toContain('只等人答复的工单会保留')
+  expect(status.textContent).toContain('等待期间可以继续对话')
+  expect(status.textContent).toContain('只等人回复的工单会保留')
   expect(status.textContent).toContain('产品组织')
   expect(status.textContent).toContain('修复回归')
   expect(status.textContent).toContain('t1')
@@ -339,12 +339,12 @@ it('saves busy Worker authorization as pending, keeps old permissions explicit a
 it('cancels pending application explicitly and returns editing to current effective authorization without stopping work', async () => {
   server.capabilitiesRunning = true
   await mount('execution'); await click(capability('读取文件')); await saveWithin('.dt-worker-capabilities')
-  await click('取消待应用')
+  await click('取消这次更改')
   expect(server.workerCapabilities.application?.state).toBe('cancelled')
   expect(server.workerCapabilities.tools).toEqual(['read', 'glob', 'grep'])
   expect(server.workerCapabilities.applied.tools).toEqual(['read', 'glob', 'grep'])
   expect(capability('读取文件')).toMatchObject({ checked: true, disabled: false })
-  expect(text()).toContain('已取消待应用，继续使用当前生效设置')
+  expect(text()).toContain('已取消这次更改，继续使用当前设置')
   expect(server.requests.filter(request => request.method === 'POST').map(request => request.body)).toEqual([
     { revision: 5, applicationId: 'capabilities-5', action: 'cancel' }])
   expect(controller!.isDirty()).toBe(false)
@@ -356,9 +356,9 @@ it('retries failed application and distinguishes a committed settings change fro
     error: 'Could not resume organization', canCancel: false, canRetry: true, canApplyNow: false }
   await mount('execution')
   expect(text()).toContain('Could not resume organization')
-  expect(text()).toContain('设置已生效，恢复相关组织运行失败')
+  expect(text()).toContain('设置已生效，但相关组织未能恢复运行')
   expect(text()).not.toContain('等待期间仍使用当前生效的工具与技能')
-  expect(all('button').some(button => button.textContent === '取消待应用')).toBe(false)
+  expect(all('button').some(button => button.textContent === '取消这次更改')).toBe(false)
   await click('重试应用')
   expect(server.workerCapabilities.application?.state).toBe('applied')
   expect(text()).not.toContain('Could not resume organization')
@@ -414,12 +414,12 @@ it('preserves a restored local draft while pending application locks saving, and
   expect(controller!.isDirty()).toBe(true)
   const save = document.querySelector<HTMLButtonElement>('.dt-worker-capabilities .dt-savebar .dt-btn-primary')!
   expect(save.disabled).toBe(true)
-  expect((find('取消待应用') as HTMLButtonElement).disabled).toBe(true)
+  expect((find('取消这次更改') as HTMLButtonElement).disabled).toBe(true)
   expect(JSON.parse(sessionStorage.getItem(key)!).value.tools).toContain('write')
   await click(zh.discard)
   expect(controller!.isDirty()).toBe(false)
   expect(sessionStorage.getItem(key)).toBeNull()
-  expect((find('取消待应用') as HTMLButtonElement).disabled).toBe(false)
+  expect((find('取消这次更改') as HTMLButtonElement).disabled).toBe(false)
   expect(capability('写入文件').checked).toBe(false)
   expect(server.requests.filter(request => request.method !== 'GET')).toHaveLength(1)
 })
@@ -428,7 +428,7 @@ it('keeps pending and applied settings distinct after an application action fail
   server.capabilitiesRunning = true
   await mount('execution'); await click(capability('读取文件')); await saveWithin('.dt-worker-capabilities')
   server.capabilitiesActionError = { status: 500, message: 'Cancellation is unavailable' }
-  await click('取消待应用')
+  await click('取消这次更改')
   expect(text()).toContain('Cancellation is unavailable')
   expect(server.workerCapabilities.application?.state).toBe('waiting')
   expect(server.workerCapabilities.tools).toEqual(['glob', 'grep'])
@@ -436,7 +436,7 @@ it('keeps pending and applied settings distinct after an application action fail
   expect(capability('读取文件').disabled).toBe(true)
   expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(1)
   server.capabilitiesActionError = undefined
-  await click('取消待应用')
+  await click('取消这次更改')
   expect(server.workerCapabilities.application?.state).toBe('cancelled')
   expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(2)
 })

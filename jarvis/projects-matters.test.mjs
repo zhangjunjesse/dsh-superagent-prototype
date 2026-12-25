@@ -13,7 +13,9 @@ import {
   PROJECTS_MATTERS_SETTING_ID,
   LIMITS,
   MILESTONES,
+  detectExplicitInvolvementIntent,
   matterRequirements,
+  reworkRequest,
   readProjectsMattersView,
   mutateProject,
   mutateMatter,
@@ -57,6 +59,214 @@ function assertActive(matter) {
   assert.deepEqual(matter.options, []);
   assert.deepEqual(matter.acceptanceChecks, []);
 }
+
+test('tagged rework accepts both labels and both colons without relying on a work selection', async t => {
+  const { read, setting, store, apply } = lifecycleFixture(t);
+  const history = { at: '2026-12-01T00:00:00.000Z', text: '已打回修改：历史原文', wait: false };
+  for (const status of ['attention', 'done']) {
+    for (const prefix of ['退回修改：', '退回修改:', '打回修改：', '打回修改:']) {
+      const id = 'review', text = prefix + '  缺少复测结果：请补上';
+      store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [], matters: [{
+        id, title: '核对提醒', status, actionType: 'accept', conversationId: 'conv',
+        requirementsEpoch: 3, timeline: [history], createdAt: history.at, updatedAt: history.at, doneAt: status === 'done' ? history.at : null,
+        shortSub: history.text, workRefs: ['JW-review'], activeWorkRef: 'JW-review',
+      }] });
+      const before = read(id);
+      assert.equal(before.shortSub, history.text);
+      const expected = reworkRequest(before, text);
+      assert.deepEqual(expected, { revision: 4, reason: '缺少复测结果：请补上', excluded: [] });
+      const contextTags = [{ kind: 'matter', matterId: id }];
+      apply({ userText: text, contextTags, conversationId: 'foreign' });
+      apply({ userText: text, contextTags: [] });
+      assert.deepEqual(read(id), before);
+      apply({ userText: text, contextTags });
+      const changed = read(id);
+      assertActive(changed);
+      assert.equal(changed.doneAt, null);
+      assert.equal(changed.activeWorkRef, 'JW-review');
+      assert.equal(changed.requirementsEpoch, expected.revision);
+      assert.deepEqual(changed.rework, { reason: expected.reason, excluded: [] });
+      assert.equal(changed.shortSub, '已退回修改：缺少复测结果：请补上');
+      assert.equal(changed.timeline[0].text, '验收未通过，退回修改：「缺少复测结果：请补上」');
+      assert.equal(changed.timeline.at(-1).text, history.text);
+      apply({ userText: text, contextTags });
+      assert.equal(read(id).requirementsEpoch, expected.revision);
+    }
+  }
+  for (const status of ['active', 'paused', 'plan', 'blocked', 'idea', 'cancelled']) {
+    assert.equal(reworkRequest({ status }, '退回修改：不要重开'), undefined);
+  }
+  for (const text of ['退回修改是什么意思？', '可以退回修改：测试吗？', '退回：测试', null,
+    '退回修改：', '退回修改:  \n\t', '打回修改：　', '打回修改:', '打回修改是什么意思？', '打回车键会怎样？', '打回修改补测试', '打回：']) {
+    assert.equal(reworkRequest({ status: 'done' }, text), undefined);
+    assert.equal(reworkRequest({ status: 'attention' }, text), undefined);
+  }
+  assert.equal(reworkRequest({ status: 'done' }, '打回：补充测试').reason, '补充测试');
+});
+
+test('plain and legacy collaboration commands grant and revoke the selected matter only on explicit requests', async t => {
+  const { store, mutate, read, apply } = lifecycleFixture(t);
+  const contextTags = [{ kind: 'matter', matterId: 'a' }];
+  await mutate('create', 'a', { title: '检查上线时间' });
+  const current = async () => (await readProjectsMattersView(store)).matters[0];
+  const enable = ['开启自动推进', '改为自动推进', '自动推进', '托管', '切为托管', '托管少打扰', '你直接定'];
+  const disable = ['取消自动推进', '关闭自动推进', '切回重要节点问我', '改为重要节点问我', '重要节点问我', '取消托管', '重点参与'];
+  for (const [index, command] of enable.entries()) {
+    assert.equal(detectExplicitInvolvementIntent(command), 'auto', command);
+    apply({ userText: command, contextTags });
+    assert.equal((await current()).autonomyGranted, true, command);
+    assert.equal(read('a').involvement, 'auto');
+    const revoke = disable[index];
+    assert.equal(detectExplicitInvolvementIntent(revoke), 'deep', revoke);
+    apply({ userText: revoke, contextTags });
+    assert.equal((await current()).autonomyGranted, false, revoke);
+    assert.equal(read('a').involvement, 'deep', revoke);
+    assert.equal(read('a').autonomyGrant, undefined, revoke);
+  }
+  for (const text of ['不要开启自动推进', '如何开启自动推进？', '“自动推进”', '请修复自动推进按钮',
+    '取消自动推进是什么意思？', '不要关闭自动推进', '重要节点问我吗？', '他提到「托管」']) {
+    assert.equal(detectExplicitInvolvementIntent(text), undefined, text);
+  }
+  for (const text of ['我想取消托管', '该事项退出托管', '请帮我关闭自动推进']) {
+    assert.equal(detectExplicitInvolvementIntent(text), 'deep', text);
+  }
+  assert.equal(detectExplicitInvolvementIntent('请帮我开启自动推进'), 'auto');
+});
+
+test('explicit revocation still takes effect before a separate follow-up question', async t => {
+  const { store, mutate, apply, read } = lifecycleFixture(t);
+  const contextTags = [{ kind: 'matter', matterId: 'a' }];
+  await mutate('create', 'a', { title: '核对提醒', status: 'active' });
+  const granted = async () => (await readProjectsMattersView(store)).matters[0].autonomyGranted;
+  for (const userText of [
+    '取消自动推进。现在进度如何？', '取消自动推进，然后告诉我还缺什么', '取消自动推进，能不能告诉我还差什么？',
+    '关闭自动推进，进度如何？', '切回重要节点问我。还缺什么？', '改为重要节点问我；现在进度如何？',
+    '取消托管。还要多久？', '退出托管，然后告诉我下一步是什么', '改为重点参与。现在进度如何？',
+  ]) {
+    await mutate('update', 'a', { involvement: 'auto' });
+    assert.equal(await granted(), true, userText);
+    assert.equal(detectExplicitInvolvementIntent(userText), 'deep', userText);
+    apply({ userText, contextTags });
+    assert.equal(read('a').involvement, 'deep', userText);
+    assert.equal(read('a').autonomyGrant, undefined, userText);
+    assert.equal(await granted(), false, userText);
+  }
+});
+
+test('questions, rework and quoted copy neither grant nor renew or revoke autonomy', async t => {
+  const { store, setting, mutate, apply, read } = lifecycleFixture(t);
+  const contextTags = [{ kind: 'matter', matterId: 'a' }];
+  const messages = [
+    '自动推进，是什么意思？', '请解释一下，开启自动推进，会发生什么？', '托管，是什么意思？',
+    '自动推进，什么意思', '请解释一下，开启自动推进', '说明一下，自动推进', '介绍一下，托管',
+    '开启自动推进，会发生什么', '自动推进，怎么用', '自动推进，如何使用', '自动推进，区别是什么',
+    '如果这样做，开启自动推进', '假设我选了，托管', '取消自动推进，可以吗？', '重要节点问我，行不行?',
+    '取消自动推进是什么意思？', '取消自动推进，是什么意思？', '请解释一下，取消自动推进', '关闭自动推进？',
+    '退回修改：请修复以下文案\n开启自动推进', '请修改按钮文案：\n开启自动推进',
+    '退回修改:请修复按钮\n开启自动推进', '打回修改：修复按钮\n自动推进', '打回修改:修复按钮\n托管',
+    '请修改按钮:\r\n开启自动推进', '请检查这段文案\n开启自动推进', '请核对示例\n开启自动推进',
+    '原文\n\n开启自动推进', '内容如下\n第一行\n开启自动推进',
+  ];
+  await mutate('create', 'a', { title: '核对提醒', status: 'active' });
+  for (const userText of messages) {
+    assert.equal(detectExplicitInvolvementIntent(userText), undefined, userText);
+    apply({ userText, contextTags });
+    assert.equal(read('a').status, 'active', userText);
+    assert.equal(read('a').involvement, 'deep', userText);
+    assert.equal(read('a').autonomyGrant, undefined, userText);
+  }
+  await mutate('update', 'a', { involvement: 'auto' });
+  const { revision, value } = setting();
+  const grantId = value.matters[0].autonomyGrant.id;
+  value.matters[0].autoContinueCount = 4;
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  for (const userText of messages) {
+    apply({ userText, contextTags });
+    const matter = read('a');
+    assert.equal(matter.status, 'active', userText);
+    assert.equal(matter.involvement, 'auto', userText);
+    assert.equal(matter.autonomyGrant?.id, grantId, userText);
+    assert.equal(matter.autoContinueCount, 4, userText);
+  }
+});
+
+test('multiple selected matters never authorize rework or collaboration changes on the first one', async t => {
+  const { store, setting, apply, read } = lifecycleFixture(t);
+  const tags = ['a', 'b'].map(matterId => ({ kind: 'matter', matterId }));
+  for (const status of ['done', 'attention']) {
+    store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [], matters: tags.map(({ matterId: id }) => ({
+      id, title: id, status, actionType: 'accept', conversationId: 'conv', workRefs: ['JW-group'], activeWorkRef: 'JW-group',
+      requirementsEpoch: 2, createdAt: '2026-12-01T00:00:00Z', updatedAt: '2026-12-01T00:00:00Z',
+    })) });
+    const before = setting();
+    for (const contextTags of [tags, [...tags].reverse()]) {
+      for (const userText of ['退回修改:复测', '打回修改：复测', '自动推进', '取消自动推进']) {
+        assert.equal(apply({ userText, contextTags }).matterId, null);
+        assert.equal(apply({ userText, contextTags, selectedWorkRef: 'JW-group',
+          directive: { matterId: contextTags[0].matterId, status: 'active' } }).matterId, null);
+      }
+    }
+    for (const id of ['a', 'b']) {
+      assert.equal(read(id).status, status);
+      assert.equal(read(id).rework, undefined);
+      assert.equal(read(id).autonomyGrant, undefined);
+    }
+    assert.deepEqual(setting(), before);
+  }
+});
+
+test('a project batch acknowledgement associates both matters without renewing consent or claiming work', async t => {
+  const { store, setting, mutate, apply, read, dispatch } = lifecycleFixture(t);
+  await mutateProject(store, { revision: 0, action: 'create', id: 'p', name: '提醒' });
+  for (const id of ['a', 'b']) await mutate('create', id, {
+    title: id, status: 'plan', projectId: 'p', nextAction: '核实时间 ' + id, involvement: id === 'a' ? 'auto' : 'deep',
+  });
+  const { revision, value } = setting();
+  value.matters.find(m => m.id === 'a').autoContinueCount = 2;
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const originalGrant = read('a').autonomyGrant;
+  await mutate('batch_dispatch', undefined, { ids: ['a', 'b'] });
+  const contextTags = [{ kind: 'project', projectId: 'p' }, ...['a', 'b'].map(matterId => ({ kind: 'matter', matterId }))];
+  const turn = { assistant: '收到', cancelReplyContext: true };
+  const before = setting();
+  for (const userText of ['自动推进', '取消自动推进', '退回修改:复测']) {
+    assert.equal(apply({ turn, contextTags, userText }).matterId, null);
+    assert.deepEqual(setting(), before);
+  }
+  assert.equal(apply({ turn, contextTags }).matterId, null);
+  for (const id of ['a', 'b']) {
+    assert.equal(read(id).conversationId, 'conv');
+    assert.equal(read(id).shortSub, '核实时间 ' + id);
+    assert.deepEqual(read(id).workRefs, []);
+  }
+  assert.deepEqual(read('a').autonomyGrant, originalGrant);
+  assert.equal(read('a').autoContinueCount, 2);
+  assert.equal(read('b').autonomyGrant, undefined);
+  const associated = setting();
+  apply({ turn, contextTags, conversationId: 'foreign' });
+  assert.deepEqual(setting(), associated);
+  dispatch('JW-confirmed', { contextTags });
+  for (const id of ['a', 'b']) {
+    assert.equal(read(id).activeWorkRef, 'JW-confirmed');
+    assert.match(read(id).shortSub, /JW-confirmed/);
+  }
+});
+
+test('pause and early completion use the same plain terms in the summary, timeline and project log', async t => {
+  const { read, mutate, store, setting } = lifecycleFixture(t);
+  await mutateProject(store, { revision: 0, action: 'create', id: 'p', name: '提醒' });
+  await mutate('create', 'task', { title: '核对明日提醒', projectId: 'p' });
+  await mutate('pause', 'task', { reason: '等测试设备' });
+  assert.equal(read('task').shortSub, '已暂停：等测试设备');
+  assert.equal(read('task').timeline[0].text, '用户暂停该事项（等测试设备）');
+  await mutate('resume', 'task');
+  await mutate('pause', 'task');
+  assert.equal(read('task').timeline[0].text, '用户暂停该事项');
+  await mutate('close_early', 'task');
+  assert.equal(read('task').shortSub, '已提前完成');
+  assert.equal(read('task').timeline[0].text, '用户确认提前完成');
+  assert.equal(setting().value.projects[0].logs[0].text, '提前完成「核对明日提醒」。');
+});
 
 async function sharedBatch(t) {
   const fixture = lifecycleFixture(t);
@@ -826,7 +1036,7 @@ test('inquiry settlement vetoes empty answers, structured failures, cancellation
   apply({ kind: 'background', workRefs: [workRef], deliveryEvents: [result], directive: { status: 'cancelled' } });
   assertActive(read(matterId));
   assert.equal(read(matterId).doneAt, null);
-  assert.ok(!read(matterId).timeline.some(entry => entry.text.includes('自动结项')));
+  assert.ok(!read(matterId).timeline.some(entry => /自动结项|自动结束/.test(entry.text)));
   for (const text of ['', '   ', undefined, 123]) {
     deliver([{ ...result, text }], '已拿到清单');
     assertActive(read(matterId));
@@ -866,7 +1076,7 @@ test('inquiry questions outrank results until answered, then a final result clos
   assert.equal(done.needAction, '');
   assert.deepEqual(done.options, []);
   assert.deepEqual(done.acceptanceChecks, []);
-  assert.deepEqual(done.timeline[0], { at: done.doneAt, text: '后台已答复，只读询问自动结项', wait: false, workRef });
+  assert.deepEqual(done.timeline[0], { at: done.doneAt, text: '已收到答复，仅查询的事项已自动结束', wait: false, workRef });
   const after = setting();
   deliver([result, question]);
   assert.deepEqual(setting(), after);
@@ -928,7 +1138,7 @@ test('inquiry results respect dependencies, scoped holds, historical work and fo
   await mutate('update', asked, { depIds: [task] });
   for (const action of ['accept_done', 'accept_advance']) {
     const before = read(asked);
-    await assert.rejects(mutate(action, asked), err => err.status === 409 && /只读询问/.test(err.message));
+    await assert.rejects(mutate(action, asked), err => err.status === 409 && /仅查询/.test(err.message));
     assert.deepEqual(read(asked), before);
   }
   report(['JW-current']);
@@ -1138,7 +1348,7 @@ test('batch_dispatch rejects inquiries atomically in either order and leaves the
   for (const kind of ['task', 'inquiry']) await mutate('create', kind, { title: kind, kind, projectId: 'p', status: 'plan' });
   const before = setting();
   for (const ids of [['task', 'inquiry'], ['inquiry', 'task'], ['inquiry']]) {
-    await assert.rejects(mutate('batch_dispatch', undefined, { ids }), { status: 400, message: '只读询问事项不支持批量交办' });
+    await assert.rejects(mutate('batch_dispatch', undefined, { ids }), { status: 400, message: '仅查询的事项不能批量交给贾维斯' });
     assert.deepEqual(setting(), before);
   }
 });
@@ -1308,13 +1518,13 @@ test('closing and cancelling use neutral summaries and timelines for missing, te
       const { matterId } = dispatch('JW-' + action.replace('_', '-') + '-' + index);
       const result = await mutateMatter(store, { action, id: matterId, revision: setting().revision }, option);
       const matter = read(matterId);
-      assert.equal(matter.shortSub, action === 'cancel' ? '已取消' : '已提前结项');
-      assert.equal(matter.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+      assert.equal(matter.shortSub, action === 'cancel' ? '已取消' : '已提前完成');
+      assert.equal(matter.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前完成');
       assert.equal(result.matters.find(item => item.id === matterId).shortSub, matter.shortSub);
     }
     await mutate('create', action, { title: '没有关联工单' });
     await mutateMatter(store, { action, id: action, revision: setting().revision }, { hasLiveWork: true });
-    assert.equal(read(action).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+    assert.equal(read(action).shortSub, action === 'cancel' ? '已取消' : '已提前完成');
   }
 });
 
@@ -1328,15 +1538,15 @@ test('closing and cancelling are neutral for live batch work and reject stale re
     const close = (id, options) => mutateMatter(store, { action, revision: setting().revision, id }, options);
     const [first, second] = tags.map(tag => tag.matterId);
     await close(first, { hasLiveWork: true });
-    assert.equal(read(first).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
+    assert.equal(read(first).shortSub, action === 'cancel' ? '已取消' : '已提前完成');
     let calls = 0;
     await close(second, { inspectWorks: async refs => {
       calls++;
       return new Map(refs.map(workRef => [workRef, { canSubmit: workRef === ref }]));
     } });
     assert.equal(calls, 1);
-    assert.equal(read(second).shortSub, action === 'cancel' ? '已取消' : '已提前结项');
-    assert.equal(read(second).timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+    assert.equal(read(second).shortSub, action === 'cancel' ? '已取消' : '已提前完成');
+    assert.equal(read(second).timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前完成');
     assert.equal(read(second).timeline[0].workRef, ref);
   }
   const { matterId } = dispatch('JW-cas');
@@ -1350,7 +1560,7 @@ test('closing and cancelling are neutral for live batch work and reject stale re
   assert.equal(read(matterId).title, '并发修改');
   assertActive(read(matterId));
   await mutateMatter(store, { action: 'close_early', revision: setting().revision, id: matterId }, { canSubmitWork: async () => true });
-  assert.equal(read(matterId).shortSub, '已提前结项');
+  assert.equal(read(matterId).shortSub, '已提前完成');
 });
 
 test('only an admitted stop receipt adds a stop note after close or cancel, without reopening or editing the matter', async t => {
@@ -1362,8 +1572,8 @@ test('only an admitted stop receipt adds a stop note after close or cancel, with
       { inspectWork: () => ({ workRef, status: 'working', canSubmit: true }) });
     assert.equal(view.matters.find(m => m.id === matterId).activeWorkCanSubmit, true);
     const before = read(matterId);
-    assert.equal(before.shortSub, action === 'cancel' ? '已取消' : '已提前结项');
-    assert.equal(before.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前结项');
+    assert.equal(before.shortSub, action === 'cancel' ? '已取消' : '已提前完成');
+    assert.equal(before.timeline[0].text, action === 'cancel' ? '用户取消该事项' : '用户确认提前完成');
     const stop = (status, conversationId = 'conv') => apply({ conversationId,
       gatewayReceipts: [{ operation: 'stop', workRef, status, commandId: 'stop-' + action }],
       directive: { matterId, status: 'active', title: '不应覆盖', timelineNote: '后续执行终止' } });
@@ -1392,8 +1602,8 @@ test('closing a shared work protects a peer that has advanced to a successor in 
   assert.deepEqual(read('two').workRefs, ['JW-next', 'JW-batch']);
   const inspectWork = workRef => ({ workRef, canSubmit: true, status: 'running' });
   await mutateMatter(store, { action: 'close_early', id: 'one', revision: setting().revision }, { inspectWork });
-  assert.equal(read('one').shortSub, '已提前结项');
-  assert.equal(read('one').timeline[0].text, '用户确认提前结项');
+  assert.equal(read('one').shortSub, '已提前完成');
+  assert.equal(read('one').timeline[0].text, '用户确认提前完成');
   assertActive(read('two'));
   await mutateMatter(store, { action: 'cancel', id: 'two', revision: setting().revision }, { inspectWork });
   assert.equal(read('two').shortSub, '已取消');
@@ -1789,7 +1999,7 @@ test('review regression fixes: B1 malformed directives, I2 background boundaries
   assert.ok(allBadChecks.matterId);
   const afterBadChecks = getMatterById(app.store, b1Matter.id).matter;
   assert.equal(afterBadChecks.acceptanceChecks.length, 1);
-  assert.match(afterBadChecks.acceptanceChecks[0], /阶段交付，待你验收/);
+  assert.match(afterBadChecks.acceptanceChecks[0], /未提供验证说明，请核对这个阶段的成果后再验收/);
 
   // M2: terminal states forbid accept_done / accept_advance / close_early / cancel
   const doneView = await mutateMatter(app.store, {
@@ -2000,8 +2210,8 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
 
   // Prompt formatting includes external tag + goal + blocked item, excludes plan & idea
   const promptText = formatProjectsMattersForPrompt(store, { kind: 'user' });
-  assert.match(promptText, /外部商务合作（外部人工推进）｜目标: 完成一季度渠道签约/);
-  assert.match(promptText, /TTJF 移动端（默认部门: dept-ttjf）｜目标: 完成孩子端与家长端核心体验升级/);
+  assert.match(promptText, /外部商务合作（手动跟进）｜目标: 完成一季度渠道签约/);
+  assert.match(promptText, /TTJF 移动端（默认负责部门: dept-ttjf）｜目标: 完成孩子端与家长端核心体验升级/);
   assert.match(promptText, /\[m-dep-a\]/);
   assert.doesNotMatch(promptText, /\[m-sj-plan1\]/);
   assert.doesNotMatch(promptText, /\[m-sj-idea1\]/);
@@ -2011,7 +2221,7 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
   const projTag = resolvedTags.find(t => t.id === 'proj:proj-ext');
   const matterTag = resolvedTags.find(t => t.id === 'matter:m-dep-a');
   assert.ok(projTag);
-  assert.match(projTag.contextText, /外部人工推进项目/);
+  assert.match(projTag.contextText, /跟进方式：手动跟进/);
   assert.match(projTag.contextText, /完成一季度渠道签约/);
   assert.equal(projTag.orgId, undefined);
   assert.ok(matterTag);
@@ -2082,7 +2292,7 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
   });
   assert.equal(view.matters.find(m => m.id === 'm-sj-plan1').status, 'active');
   assert.equal(view.matters.find(m => m.id === 'm-inbox-1').status, 'active');
-  assert.ok(view.projects.find(p => p.id === 'proj-sj').logs.some(lg => lg.text.includes('已下发 2 项需求')));
+  assert.ok(view.projects.find(p => p.id === 'proj-sj').logs.some(lg => lg.text.includes('已选择 2 项待办交给贾维斯')));
 
   // batch_dispatch rejects attention items (409) and already-done items (409)
   const attnTurn = extractAndApplyMatterUpdate(store, {
@@ -2358,7 +2568,8 @@ test('mixed notifications, stale questions and generated metadata cannot transfe
     assert.equal(read(id).autonomyGrant, undefined);
   }
   const elevate = { op: 'update_matter', matterId: 'a', involvement: 'auto' };
-  for (const userTurn of [{ user: '查看进度', contextTagIds: ['matter:a'] }, { user: '你直接定', contextTagIds: ['matter:b'] }]) {
+  for (const userTurn of [{ user: '查看进度', contextTagIds: ['matter:a'] }, { user: '你直接定', contextTagIds: ['matter:b'] },
+    { user: '开启自动推进', contextTagIds: ['matter:a', 'matter:b'] }]) {
     await assert.rejects(executeProjectTool(store, projectWriteToolName, elevate, { userTurn }), err => err.status === 403);
   }
   assert.equal(read('a').involvement, 'deep');

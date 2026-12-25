@@ -79,7 +79,7 @@ test('system initializes from the service after Jarvis readiness and retains old
   assert.equal(ui.requests.length,0);assert.match(ui.page.textContent,/正在读取系统配置/);assert.doesNotMatch(ui.page.textContent,/旧窗口实例|研发|质量保障/);
   ready.resolve();await until(()=>ui.page.querySelector('[data-brain-id="root"]'),'root from service');
   assert.deepEqual([...ui.page.querySelectorAll('[data-topology-instance]')].map(n=>n.dataset.topologyInstance),['root']);
-  assert.match(ui.page.textContent,/尚未注册实例/);assert.equal(ui.w.sessionStorage.getItem(storageKey),JSON.stringify(draft));
+  assert.match(ui.page.textContent,/尚未注册组织/);assert.equal(ui.w.sessionStorage.getItem(storageKey),JSON.stringify(draft));
   ui.nav('runtime');for(const name of ['start','stop','restart'])assert.equal(ui.action('runtime-'+name,'root').disabled,true);
   ui.action('edit','root').click();ui.save();await until(()=>!ui.page.querySelector('#unit-form'),'root persisted');
   const write=ui.requests.find(r=>r.method==='PUT');assert.equal(write.body.revision,0);assert.equal(write.body.nodes.length,1);assert.equal(write.body.nodes[0].workspace,'');
@@ -255,7 +255,7 @@ test('revision conflicts preserve the focused form and rebase only after reviewi
 test('a running-instance save rejection keeps the draft and does not invent a revision conflict',async t=>{
   const initial=snapshot();initial.runtime.instances.push({instanceId:'root',pid:500,phase:'ready',generation:2});
   const ui=await open(t,{initial});ui.action('edit','root').click();const name=ui.input('name','运行中保留的名称');
-  assert.match(ui.query('.save-scope').textContent,/请先停止该实例/);
+  assert.match(ui.query('.save-scope').textContent,/请先停止该组织/);
   ui.backend.hook=request=>{if(request.method==='PUT')throw Object.assign(new Error('请先停止受影响的实例，再保存配置。'),{status:409});};
   ui.save();await until(()=>!ui.query('#form-error').hidden&&!ui.query('#unit-form').inert,'running save rejected');
   assert.match(ui.query('#form-error').textContent,/请先停止受影响的实例/);assert.equal(ui.query('#system-conflict-review').hidden,true);
@@ -270,6 +270,7 @@ test('runtime actions use the selected instance and expose actual PID, generatio
   ui.action('runtime-start','child').click();await until(()=>ui.query('[data-runtime-pid]').textContent==='201','child start');
   await until(()=>ui.action('runtime-stop','child').disabled===false,'control completion');
   assert.equal(ui.query('[data-runtime-phase]').textContent,'运行中');assert.equal(ui.query('[data-runtime-generation]').textContent,'1');assert.equal(ui.query('[data-runtime-host]').textContent,'101');
+  assert.equal(ui.query('[data-runtime-restarts]').textContent,'0','the initial start is not a restart');
   assert.equal(ui.query('[data-runtime-workers]').textContent,'2');assert.equal(ui.query('[data-runtime-tickets]').textContent,'1');assert.match(ui.query('#runtime-records').textContent,/开始启动/);
   ui.action('runtime-restart','child').click();await until(()=>ui.query('[data-runtime-pid]').textContent==='202'&&!ui.action('runtime-stop','child').disabled,'child restart');
   ui.backend.controlError='进程启动失败 <img src=x onerror=alert(1)>';ui.action('runtime-restart','child').click();
@@ -320,7 +321,7 @@ test('startup progress polls the status path while its POST is still pending and
   assert.match(ui.query('[data-startup-stage="github"]').textContent,/GitHub 连接检查 · 进行中/);
   assert.match(ui.query('[data-startup-stage="environment"]').textContent,/等待/);
   assert.equal(ui.query('[data-runtime-pid]').textContent,'500');
-  assert.doesNotMatch(ui.query('#composition-toast').textContent,/实例已启动/);
+  assert.doesNotMatch(ui.query('#composition-toast').textContent,/组织已启动/);
   const live=ui.backend.snapshot.runtime.instances[0];live.startup.stage='environment';live.startup.elapsedMs=2200;
   live.startup.stages[1].status='complete';live.startup.stages.push({stage:'environment',status:'running',durationMs:1000});
   await ui.poll();assert.match(ui.query('[data-startup-stage="environment"]').textContent,/准备执行环境 · 进行中/);
@@ -328,7 +329,7 @@ test('startup progress polls the status path while its POST is still pending and
   assert.ok(ui.requests.filter(r=>r.method==='GET'&&r.path.includes('?view=topology')).length>=2);
   live.phase='running';live.startup.state='ready';live.startup.stages.at(-1).status='complete';
   pending.resolve(ui.backend.snapshot);await until(()=>!ui.w.compositionUI.isBusy(),'startup acknowledged');
-  assert.match(ui.query('[data-runtime-startup]').textContent,/已就绪/);assert.match(ui.query('#composition-toast').textContent,/实例已启动/);
+  assert.match(ui.query('[data-runtime-startup]').textContent,/已就绪/);assert.match(ui.query('#composition-toast').textContent,/组织已启动/);
 });
 
 test('a late progress poll cannot overwrite the startup POST final result',async t=>{
@@ -355,7 +356,7 @@ test('a process awaiting real setup displays the refusal and does not announce r
   ui.action('runtime-start','root').click();await until(()=>!ui.w.compositionUI.isBusy(),'blocked startup acknowledged');
   assert.equal(ui.query('[data-runtime-phase]').textContent,'等待设置');
   assert.match(ui.query('[data-runtime-startup]').textContent,/GitHub 连接检查 · 等待设置/);
-  assert.match(ui.query('#composition-toast').textContent,/等待设置/);assert.doesNotMatch(ui.query('#composition-toast').textContent,/实例已启动/);
+  assert.match(ui.query('#composition-toast').textContent,/等待设置/);assert.doesNotMatch(ui.query('#composition-toast').textContent,/组织已启动/);
 });
 
 test('persisted cancellation and interruption remain visible when the process is stopped',async t=>{
@@ -370,7 +371,7 @@ test('legacy or unsupported draft fields are reviewed explicitly and rejected wi
   const draft={version:1,nodes:[{...instance(),autostart:true,unknownSetting:'retain'},instance('child','grandchild'),{...instance('grandchild','child'),redelegate:true},{...instance('old-worker','root'),kind:'worker'}]};
   const ui=await open(t,{draft}),before=ui.w.sessionStorage.getItem(storageKey);
   assert.equal(ui.requests.some(r=>r.method==='PUT'),false);assert.equal(ui.page.querySelector('[data-topology-instance="child"]'),null);
-  ui.action('draft-review').click();assert.match(ui.page.textContent,/autostart.*unknownSetting/);assert.match(ui.page.textContent,/上级关系形成循环/);assert.match(ui.page.textContent,/旧 Worker 组/);
+  ui.action('draft-review').click();assert.match(ui.page.textContent,/autostart.*unknownSetting/);assert.match(ui.page.textContent,/上级关系形成循环/);assert.match(ui.page.textContent,/旧版执行组/);
   assert.equal(ui.action('draft-save').disabled,true);ui.action('draft-save').click();assert.equal(ui.requests.some(r=>r.method==='PUT'),false);
   assert.equal(ui.w.sessionStorage.getItem(storageKey),before);ui.action('draft-close').click();assert.ok(ui.query('[data-brain-id="root"]'));
 });
@@ -379,7 +380,7 @@ test('supported window drafts save only after explicit review and keep the sourc
   const draft={version:1,nodes:[{...instance(),name:'核对后的根名称'},instance('reviewed-child','root'),instance('reviewed-team','reviewed-child')]};
   const ui=await open(t,{draft}),before=ui.w.sessionStorage.getItem(storageKey);
   assert.equal(ui.requests.some(r=>r.method==='PUT'),false);ui.action('draft-review').click();assert.equal(ui.action('draft-save').disabled,false);
-  assert.match(ui.page.textContent,/保存将替换系统的实例配置/);ui.action('draft-save').click();await until(()=>ui.page.querySelector('[data-brain-id="reviewed-child"]'),'explicit draft import');
+  assert.match(ui.page.textContent,/保存将替换系统的组织设置/);ui.action('draft-save').click();await until(()=>ui.page.querySelector('[data-brain-id="reviewed-child"]'),'explicit draft import');
   assert.equal(ui.backend.snapshot.nodes[0].name,'核对后的根名称');assert.equal(ui.w.sessionStorage.getItem(storageKey),before);assert.equal(ui.requests.filter(r=>r.method==='PUT').length,1);
   assert.equal(ui.backend.snapshot.nodes.find(org => org.id === 'reviewed-team').parent, 'reviewed-child');
 });
@@ -416,8 +417,8 @@ test('failed session cleanup can be retried through stop even after the child pr
 test('runtime describes the whole instance and never announces stop completion while shutdown is pending',async t=>{
   const initial=snapshot();initial.runtime.instances.push({instanceId:'root',pid:500,phase:'ready',generation:2});
   const ui=await open(t,{initial});ui.nav('runtime');
-  assert.match(ui.query('[data-runtime-summary]').textContent,/贾维斯对话、任务路由和 Worker/);
-  assert.match(ui.query('.runtime-operation-note').textContent,/下级实例按任务绑定接收停止请求，其独立进程在各自的运行状态中管理/);
+  assert.match(ui.query('[data-runtime-summary]').textContent,/贾维斯对话、任务分派和执行团队/);
+  assert.match(ui.query('.runtime-operation-note').textContent,/相关下级组织只会收到对应任务的停止请求。要停止下级组织，请前往它的运行状态页/);
   let changes=0;ui.d.addEventListener('jarvis:instance-updated',()=>{changes++;});
   ui.backend.hook=request=>{if(request.path==='/api/system/root/stop'){
     Object.assign(ui.backend.snapshot.runtime.instances[0],{phase:'stopping'});return ui.backend.snapshot;
@@ -425,7 +426,7 @@ test('runtime describes the whole instance and never announces stop completion w
   ui.action('runtime-stop','root').click();
   await until(()=>ui.query('[data-runtime-phase]').textContent==='停止中'&&changes===1,'stop still in progress');
   assert.match(ui.query('#composition-toast').textContent,/停止中/);
-  assert.doesNotMatch(ui.query('#composition-toast').textContent,/实例已停止/);
+  assert.doesNotMatch(ui.query('#composition-toast').textContent,/组织已停止/);
   Object.assign(ui.backend.snapshot.runtime.instances[0],{pid:null,phase:'stopped',cleanupPending:true});await ui.poll();
   assert.equal(ui.query('[data-runtime-phase]').textContent,'停止未完成');
   assert.equal(ui.action('runtime-start','root').disabled,true);
@@ -438,7 +439,7 @@ test('failed recovery exposes safe start in details, separate from stopping dele
   const ui = await open(t, { initial });
   ui.nav('runtime');
   assert.equal(ui.query('[data-runtime-phase]').textContent, '恢复未完成');
-  assert.match(ui.query('[data-runtime-action-note]').textContent, /停止实例会终止在途委派/);
+  assert.match(ui.query('[data-runtime-action-note]').textContent, /停止组织会终止进行中的委派任务/);
   const start = ui.action('runtime-start', 'root');
   assert.equal(start.textContent, '重试恢复');
   assert.equal(start.disabled, false);
@@ -451,6 +452,6 @@ test('failed recovery exposes safe start in details, separate from stopping dele
   };
   start.click();
   await until(() => ui.query('[data-runtime-phase]').textContent === '运行中', 'recovery via start');
-  assert.equal(ui.action('runtime-start', 'root').textContent, '启动实例');
+  assert.equal(ui.action('runtime-start', 'root').textContent, '启动组织');
   assert.deepEqual(ui.requests.filter(r => r.method === 'POST').map(r => [r.path, r.body.recoveryId]), [['/api/system/root/start', 'failed-attempt']]);
 });

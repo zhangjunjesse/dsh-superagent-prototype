@@ -70,20 +70,44 @@ const MATTER_FENCE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*(?:\r?\n([\s\S]*?))?(?
 const MATTER_FENCE_COMPLETE_RE = /(?:^|\r?\n)```jarvis-matter[ \t]*\r?\n([\s\S]*?)\r?\n?```[ \t]*(?=\r?\n|$)/gi;
 
 export function detectExplicitInvolvementIntent(rawText) {
-  if (typeof rawText !== 'string' || !rawText.trim()) return undefined;
-  const clauses = rawText.replace(/[“「『‘"'`][^”」』’"'`]*[”」』’"'`]/g, '')
-    .replace(/[^，。；！？,.;!?\n]*[?？]/g, '').split(/[\r\n，。；！？,.;!?]+/).map(c => c.trim()).filter(Boolean);
+  const message = typeof rawText === 'string' ? rawText.trim() : '';
+  if (!message || reworkReason(message)) return undefined;
+
+  // Lines after a copy or example introduction are content, not commands.
+  const lines = message.split(/\r\n?|\n/u);
+  const intro = lines.findIndex(line => /[:：]\s*$|文案|示例|原文|如下|引用|样例/u.test(line));
+  const prose = (intro < 0 ? message : lines.slice(0, intro + 1).join('\n'))
+    .replace(/[“「『‘"'`][^”」』’"'`]*[”」』’"'`]/g, '');
+  const questionOrExample = /[?？]|请问|如何|怎么|能否|是不是|是否|解释|说明一下|介绍一下|意思|假如|假设|如果|比如|例如|什么|[吗呢](?=[\s，。；！,.;!]|$)/u;
+  const commands = [];
+  for (const sentence of prose.split(/[\r\n。；！.;!]+|(?<=[?？])/u)) {
+    const clauses = sentence.split(/[，,]/u).map(c => c.trim()).filter(Boolean);
+    for (const [index, clause] of clauses.entries()) {
+      if (questionOrExample.test(clause)) break;
+      const command = clause.replace(/^(?:请|麻烦)?(?:帮我)?(?:把|将)?(?:这个事项|该事项|这件事|这次|接下来|以后)?(?:请|由|让)?/u, '')
+        .replace(/(?:吧|即可|就好)$/u, '');
+      const revoke = /^(?:我想|我要)?(?:取消|关闭|退出)(?:(?:这个事项|该事项|这件事)的?)?(?:自动推进|托管(?:模式|少打扰)?)$/u.test(command);
+      const consult = /^(?:(?:切换?|改|设置?)(?:回|为|成|到)?)?(?:重要节点问我|重点参与|先问我|找我确认)$/u.test(command);
+      if (revoke || consult) {
+        // “取消自动推进，可以吗？” asks about the change itself. A separate
+        // progress question must not prevent an explicit revocation.
+        const followUp = clauses[index + 1] ?? '';
+        if (/^(?:可以吗|行不行|好吗|好不好|能不能|可以不)[?？]*$/u.test(followUp)
+          || /^(?:(?:这个?)?是?什么意思|怎么用|请?解释|说明一下|介绍一下)/u.test(followUp)) break;
+        return 'deep';
+      }
+      commands.push({ clause, command });
+    }
+  }
+
+  // Granting or renewing autonomy requires an unambiguous message as a whole.
+  if (questionOrExample.test(message)) return undefined;
   let intent;
-  for (const clause of clauses) {
-    if (/(?:请问|如何|怎么|能否|是不是|是否|解释|意思|假如|假设|如果|比如|例如|什么|吗$|呢$)/.test(clause)) continue;
-    const negatedAuto = /(?:不要|不想|不应|不打算|别|勿|不能|不可|取消|关闭|退出|禁止).{0,6}(?:你直接定|直接定|切(?:为|成|到)?托管|托管(?:模式|少打扰)?|少打扰|全权定)/.test(clause);
+  for (const { clause, command } of commands) {
+    const negatedAuto = /(?:不要|不想|不应|不打算|别|勿|不能|不可|取消|关闭|退出|禁止).{0,6}(?:你直接定|直接定|切(?:为|成|到)?托管|托管(?:模式|少打扰)?|自动推进|少打扰|全权定)/.test(clause);
     const positiveDeep = !/(?:不要|别|不用|无需|不必).{0,6}(?:先问我|找我确认|让我拍板|由我拍板|重点参与)/.test(clause)
       && /(?:切回重点|改回重点|重点参与|重要细节问我|先问我|找我确认|让我拍板|由我拍板)/.test(clause);
     if (positiveDeep) {
-      intent = 'deep';
-      continue;
-    }
-    if (/(?:取消|关闭|退出)(?:该事项的?)?托管/.test(clause)) {
       intent = 'deep';
       continue;
     }
@@ -91,9 +115,9 @@ export function detectExplicitInvolvementIntent(rawText) {
       if (intent === 'auto') intent = undefined;
       continue;
     }
-    // Mentioning a mode in a help request or quoting an example is not consent.
-    const positiveAuto = /^(?:请|麻烦)?(?:把|将)?(?:这个事项|该事项|这件事|这次|接下来|以后)?(?:请|由|让)?(?:你直接定|你?全权定(?:夺)?|(?:切换?|改|设|设置)(?:为|成|到)?托管(?:模式|少打扰)?|(?:开启|启用)?托管少打扰|(?:别|不要|不用|无需)(?:老|事事|总是|每次都?)问我|少打扰)(?:吧|即可|就好)?$/.test(clause);
-    if (positiveAuto) intent = 'auto';
+    const enable = /^(?:(?:切换?|改|设置?)(?:为|成|到)?|开启|启用)?(?:自动推进|托管(?:模式|少打扰)?)$/u.test(command);
+    const delegate = /^(?:你直接定|你?全权定(?:夺)?|(?:别|不要|不用|无需)(?:老|事事|总是|每次都?)问我|少打扰)$/u.test(command);
+    if (enable || delegate) intent = 'auto';
   }
   return intent;
 }
@@ -213,18 +237,18 @@ function normalizeOptions(raw, { truncate = false } = {}) {
   if (raw === undefined) return [];
   if (!Array.isArray(raw)) {
     if (truncate) return [];
-    throw new UserError('拍板选项格式不正确', 400);
+    throw new UserError('可选方案格式不正确', 400);
   }
   const slice = truncate ? raw.slice(0, LIMITS.maxOptions) : raw;
   if (slice.length > LIMITS.maxOptions) {
-    throw new UserError(`拍板选项最多 ${LIMITS.maxOptions} 项`, 400);
+    throw new UserError(`可选方案最多 ${LIMITS.maxOptions} 项`, 400);
   }
   const seen = new Set();
   const options = [];
   for (const item of slice) {
     if (!isPlainObject(item)) {
       if (truncate) continue;
-      throw new UserError('拍板选项条目格式不正确', 400);
+      throw new UserError('选项内容格式不正确', 400);
     }
     if (truncate && typeof item.title !== 'string') continue;
     const title = cleanSingleLine(item.title ?? '', LIMITS.maxOptionTitleChars, '选项标题', { required: !truncate, truncate });
@@ -415,11 +439,18 @@ function submissionStamp(verification, productionCheck) {
   return { workRef: ref.workRef, reportRef: ref.reportRef, sources: [...sources] };
 }
 
+function reworkReason(text) {
+  if (typeof text !== 'string') return;
+  // Even the legacy short command needs a delimiter and an actual reason.
+  return /^(?:退回修改|打回(?:修改)?)[ \t]*[:：]([\s\S]*)$/u.exec(text.trim())?.[1].trim() || undefined;
+}
+
 // Resolve the same revision before the submit RPC and when committing the user's turn.
 // A new report number alone cannot turn prior observations into a fresh retest.
 export function reworkRequest(matter, text) {
-  if (!matter || !['attention', 'done'].includes(matter.status) || !/^打回/u.test(text.trim())) return;
-  const reason = text.trim().replace(/^打回(?:修改)?[:：]?\s*/u, '') || text.trim();
+  if (!matter || !['attention', 'done'].includes(matter.status)) return;
+  const reason = reworkReason(text);
+  if (!reason) return;
   const previous = submissionStamp(matter.verification, matter.productionCheck) ?? matter.lastSubmission;
   const excluded = [...new Set([...(matter.rework?.excluded ?? []), ...(previous?.sources ?? [])])];
   return { reason, excluded, revision: (matter.requirementsEpoch ?? 0) + 1 };
@@ -681,17 +712,17 @@ function normalizeProjectGroups(raw, { truncate = false } = {}) {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) {
     if (truncate) return [];
-    throw new UserError('分类模块格式不正确', 400);
+    throw new UserError('分组格式不正确', 400);
   }
   const slice = truncate ? raw.slice(0, LIMITS.maxProjectGroups) : raw;
   if (slice.length > LIMITS.maxProjectGroups) {
-    throw new UserError(`分类模块最多设置 ${LIMITS.maxProjectGroups} 个`, 400);
+    throw new UserError(`分组最多设置 ${LIMITS.maxProjectGroups} 个`, 400);
   }
   const seen = new Set();
   const list = [];
   for (const item of slice) {
     if (truncate && typeof item !== 'string') continue;
-    const name = cleanSingleLine(item ?? '', LIMITS.maxGroupNameChars, '分类模块名称', { required: !truncate, truncate });
+    const name = cleanSingleLine(item ?? '', LIMITS.maxGroupNameChars, '分组名称', { required: !truncate, truncate });
     if (!name) continue;
     if (!seen.has(name)) {
       seen.add(name);
@@ -1259,7 +1290,7 @@ function assertUniqueProjectName(projects, name, excludeId = null) {
 function validateOptionalOrgId(orgId) {
   if (orgId === undefined || orgId === null || orgId === '') return null;
   if (typeof orgId !== 'string' || !ORG_ID_PATTERN.test(orgId)) {
-    throw new UserError('默认归口部门标识不正确', 400);
+    throw new UserError('默认负责部门标识不正确', 400);
   }
   return orgId;
 }
@@ -1335,10 +1366,10 @@ function validateDepIds(state, selfId, rawDeps) {
 const MATTER_STATUS_LABELS = Object.freeze({
   attention: '待我处理',
   active: '正在推进',
-  blocked: '卡点与待定',
+  blocked: '阻塞与待处理',
   plan: '计划与需求',
   idea: '备忘与想法',
-  paused: '已搁置',
+  paused: '已暂停',
   done: '已完成',
   cancelled: '已取消',
 });
@@ -1366,7 +1397,7 @@ export async function mutateProject(store, input, options = {}) {
       if (!PROJECT_MODES.includes(mode)) throw new UserError('项目推进方式不正确', 400);
       const defaultOrgId = mode === 'external' ? null : validateOptionalOrgId(input.defaultOrgId);
       const goal = input.goal === undefined ? '' : cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
-      const guardrails = input.guardrails === undefined ? '' : cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+      const guardrails = input.guardrails === undefined ? '' : cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '规则与注意事项');
       const groups = normalizeProjectGroups(input.groups);
       const upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
       const defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
@@ -1454,7 +1485,7 @@ export async function mutateProject(store, input, options = {}) {
       project.goal = cleanMultiLine(input.goal, LIMITS.maxProjectGoalChars, '项目目标');
     }
     if (input.guardrails !== undefined) {
-      project.guardrails = cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '默认约束与护栏');
+      project.guardrails = cleanMultiLine(input.guardrails, LIMITS.maxProjectGuardrailsChars, '规则与注意事项');
     }
     if (input.groups !== undefined) {
       project.groups = normalizeProjectGroups(input.groups);
@@ -1535,32 +1566,32 @@ export async function mutateMatter(store, input, options = {}) {
         throw new UserError('新建事项状态不在可选范围内', 400);
       }
       const group = projectId && input.group !== undefined
-        ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分组', { required: false })
         : '';
       const scope = input.scope === undefined ? '' : cleanMultiLine(input.scope, LIMITS.maxMatterScopeChars, '目标与边界');
       const nextAction = input.nextAction === undefined ? '' : cleanMultiLine(input.nextAction, LIMITS.maxMatterNextActionChars, '下一步动作');
       const note = input.note === undefined ? '' : cleanSingleLine(input.note, LIMITS.maxMatterNoteChars, '重点标注', { required: false });
       const depIds = validateDepIds(state, id, input.depIds);
       const involvement = input.involvement === undefined ? 'deep' : input.involvement;
-      if (!INVOLVEMENT_MODES.includes(involvement)) throw new UserError('介入程度设置不正确', 400);
+      if (!INVOLVEMENT_MODES.includes(involvement)) throw new UserError('协作方式设置不正确', 400);
       const targetMilestone = validateMilestone(input.targetMilestone) || '方案设计';
       const acceptanceCriteria = input.acceptanceCriteria === undefined ? '' : cleanMultiLine(input.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准');
       const defaultShortSub = status === 'plan'
-        ? '待下发或推进的计划'
+        ? '等待安排的待办'
         : status === 'blocked'
-          ? '存在阻塞卡点，待处理'
+          ? '受阻，等待处理'
           : status === 'idea'
-            ? '备忘与想法暂存'
+            ? '已保存想法'
             : '已立项，等待下一步安排';
       const shortSub = status !== 'active' && nextAction
         ? nextAction.split(/\r?\n/)[0].slice(0, LIMITS.maxShortSubChars)
         : defaultShortSub;
       const createLogText = status === 'idea'
-        ? '速记入暂存或备忘'
+        ? '已记下想法'
         : status === 'plan'
-          ? '记入计划清单'
+          ? '已加入待办清单'
           : status === 'blocked'
-            ? '记为卡点与待定事项'
+            ? '已标为受阻'
             : '创建事项并纳入项目跟进';
       const matter = normalizeStoredMatter({
         id,
@@ -1599,7 +1630,7 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'batch_dispatch') {
       if (!Array.isArray(input.ids) || !input.ids.length || input.ids.length > LIMITS.maxBatchIds) {
-        throw new UserError(`批量下发需选择 1–${LIMITS.maxBatchIds} 项事项`, 400);
+        throw new UserError(`一次可交给贾维斯 1–${LIMITS.maxBatchIds} 项事项`, 400);
       }
       const uniqueIds = [];
       const seen = new Set();
@@ -1614,39 +1645,39 @@ export async function mutateMatter(store, input, options = {}) {
       }
       const selected = uniqueIds.map(mid => state.matters.find(item => item.id === mid));
       if (selected.some(m => !m)) throw new UserError('包含不存在的事项，请刷新后重试', 404);
-      if (selected.some(m => m.kind === 'inquiry')) throw new UserError('只读询问事项不支持批量交办', 400);
+      if (selected.some(m => m.kind === 'inquiry')) throw new UserError('仅查询的事项不能批量交给贾维斯', 400);
       const targets = [];
       for (const m of selected) {
         const proj = m.projectId ? state.projects.find(p => p.id === m.projectId) : null;
         if (!proj || proj.mode === 'external') {
-          throw new UserError('只有接入 SuperJarvis 的项目事项才支持下发，请先归入对应项目', 400);
+          throw new UserError('请先把事项移入 AI 协作项目，再交给贾维斯', 400);
         }
         if (m.status === 'attention') {
-          throw new UserError('待你拍板或验收的事项请先处理后再下发', 409);
+          throw new UserError('请先作出决定或验收，再交给贾维斯', 409);
         }
         if (['done', 'cancelled'].includes(m.status)) {
-          throw new UserError('已结束或已取消的事项不能下发', 409);
+          throw new UserError('已结束或已取消的事项不能交给贾维斯', 409);
         }
         targets.push({ matter: m, proj });
       }
       const groupedTitles = new Map();
       for (const { matter, proj } of targets) {
+        // Preparing a chat message is neither fresh consent nor a work receipt.
+        // Preserve the original grant, allowance, summary and pending request.
+        // activateMatter clears the request when the gateway actually binds work.
         matter.status = 'active';
         matter.actionType = null;
         matter.activeQuestionId = null;
-        matter.needAction = '';
         matter.options = [];
         matter.acceptanceChecks = [];
-        grantAutonomy(matter, state, revision + 1);
         matter.doneAt = null;
-        matter.shortSub = '已下发至集团贾维斯承接推进';
-        pushTimeline(matter, '在项目管理中一键下发至集团贾维斯', { at: timestamp });
+        pushTimeline(matter, '已在项目中选择交给贾维斯，等待发送', { at: timestamp });
         matter.updatedAt = timestamp;
         if (!groupedTitles.has(proj.id)) groupedTitles.set(proj.id, { proj, titles: [] });
         groupedTitles.get(proj.id).titles.push(matter.title);
       }
       for (const { proj, titles } of groupedTitles.values()) {
-        pushProjectLog(proj, `已下发 ${titles.length} 项需求：${titles.join('、')}`, { at: timestamp });
+        pushProjectLog(proj, `已选择 ${titles.length} 项待办交给贾维斯：${titles.join('、')}`, { at: timestamp });
         proj.updatedAt = timestamp;
       }
       return state;
@@ -1713,7 +1744,7 @@ export async function mutateMatter(store, input, options = {}) {
         }
         matter.kind = input.kind;
         matter.targetMilestone = matter.kind === 'inquiry' ? '' : '方案设计';
-        notes.push(matter.kind === 'inquiry' ? '改为只读询问' : '改为正式任务');
+        notes.push(matter.kind === 'inquiry' ? '改为仅查询' : '改为正式任务');
       }
       if (input.title !== undefined) {
         const title = cleanSingleLine(input.title, LIMITS.maxMatterTitleChars, '事项标题');
@@ -1753,12 +1784,12 @@ export async function mutateMatter(store, input, options = {}) {
           if (input.group === undefined) {
             if (!nextProjObj || !nextProjObj.groups?.includes(matter.group)) matter.group = '';
           }
-          notes.push(`归入「${nextProjObj?.name || '未归类'}」`);
+          notes.push(`归入「${nextProjObj?.name || '待归类'}」`);
         }
       }
       if (input.group !== undefined) {
         matter.group = matter.projectId
-          ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+          ? cleanSingleLine(input.group, LIMITS.maxGroupNameChars, '分组', { required: false })
           : '';
       }
       if (input.status !== undefined) {
@@ -1775,7 +1806,8 @@ export async function mutateMatter(store, input, options = {}) {
           if (input.status !== 'attention') {
             matter.actionType = null;
             matter.activeQuestionId = null;
-            matter.needAction = '';
+            // Undoing an unconfirmed dispatch must not erase the original request.
+            if (prevStatus !== 'active' || !isOpenMatter(matter)) matter.needAction = '';
             matter.options = [];
             matter.acceptanceChecks = [];
           }
@@ -1783,12 +1815,12 @@ export async function mutateMatter(store, input, options = {}) {
         }
       }
       if (input.involvement !== undefined) {
-        if (!INVOLVEMENT_MODES.includes(input.involvement)) throw new UserError('介入程度设置不正确', 400);
+        if (!INVOLVEMENT_MODES.includes(input.involvement)) throw new UserError('协作方式设置不正确', 400);
         if (input.involvement !== matter.involvement || (input.involvement === 'auto'
           && !hasAutonomyGrant(matter, state.projects.find(item => item.id === matter.projectId)))) {
           matter.involvement = input.involvement;
           grantAutonomy(matter, state, revision + 1);
-          notes.push(input.involvement === 'auto' ? '切换为「托管少打扰」' : '切换回「重点参与」');
+          notes.push(input.involvement === 'auto' ? '切换为「自动推进」' : '切换回「重要节点问我」');
         }
       }
       if (notes.length) pushTimeline(matter, notes.join('；'), { at: timestamp });
@@ -1800,7 +1832,7 @@ export async function mutateMatter(store, input, options = {}) {
       const nextProjId = validateProjectRef(state, input.targetProjectId);
       const nextProjObj = nextProjId ? state.projects.find(p => p.id === nextProjId) : null;
       const nextGroup = nextProjId && input.targetGroup !== undefined
-        ? cleanSingleLine(input.targetGroup, LIMITS.maxGroupNameChars, '分类模块', { required: false })
+        ? cleanSingleLine(input.targetGroup, LIMITS.maxGroupNameChars, '分组', { required: false })
         : '';
       matter.projectId = nextProjId;
       matter.group = nextGroup;
@@ -1818,7 +1850,7 @@ export async function mutateMatter(store, input, options = {}) {
           matter.acceptanceChecks = [];
         }
       }
-      pushTimeline(matter, `归入「${nextProjObj?.name || '未归类'}」`, { at: timestamp });
+      pushTimeline(matter, `归入「${nextProjObj?.name || '待归类'}」`, { at: timestamp });
       matter.updatedAt = timestamp;
       return state;
     }
@@ -1855,7 +1887,7 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'restore_plan') {
       if (!['done', 'cancelled', 'paused'].includes(matter.status)) {
-        throw new UserError('只有已完成、已取消或已搁置的事项才能恢复到计划', 409);
+        throw new UserError('只有已完成、已取消或已暂停的事项才能恢复到计划', 409);
       }
       matter.status = 'plan';
       matter.doneAt = null;
@@ -1880,19 +1912,19 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'pause') {
-      if (!['attention', 'active', 'blocked', 'plan'].includes(matter.status)) throw new UserError('只有进行中、计划中或待处理的事项才能搁置', 409);
-      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxShortSubChars, '搁置说明', { required: false });
+      if (!['attention', 'active', 'blocked', 'plan'].includes(matter.status)) throw new UserError('只有进行中、计划中或待处理的事项才能暂停', 409);
+      const reason = input.reason === undefined ? '' : cleanSingleLine(input.reason, LIMITS.maxShortSubChars, '暂停说明', { required: false });
       matter.status = 'paused';
       matter.actionType = null;
       matter.activeQuestionId = null;
-      matter.shortSub = reason ? `已搁置：${reason}` : '已暂缓推进，可随时恢复';
-      pushTimeline(matter, reason ? `用户搁置该事项（${reason}）` : '用户暂搁置该事项，等待后续恢复', { at: timestamp });
+      matter.shortSub = reason ? `已暂停：${reason}` : '已暂停，可随时恢复';
+      pushTimeline(matter, reason ? `用户暂停该事项（${reason}）` : '用户暂停该事项', { at: timestamp });
       matter.updatedAt = timestamp;
       return state;
     }
 
     if (action === 'resume') {
-      if (matter.status !== 'paused') throw new UserError('只有已搁置的事项才能恢复推进', 409);
+      if (matter.status !== 'paused') throw new UserError('只有已暂停的事项才能恢复推进', 409);
       matter.status = 'active';
       matter.actionType = null;
       if (options.deletedBy !== 'jarvis') grantAutonomy(matter, state, revision + 1);
@@ -1903,7 +1935,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'record_decision') {
-      if (matter.status !== 'attention') throw new UserError('当前事项不在待拍板/待处理状态', 409);
+      if (matter.status !== 'attention') throw new UserError('这件事当前不需要你决定或处理', 409);
       let chosen = null;
       if (typeof input.optionId === 'string') chosen = matter.options.find(opt => opt.id === input.optionId) || null;
       else if (Number.isSafeInteger(input.optionIndex)) chosen = matter.options[input.optionIndex] || null;
@@ -1914,7 +1946,7 @@ export async function mutateMatter(store, input, options = {}) {
         actorRole: 'user',
         actorName: '用户',
         title: matter.needAction || `确认「${matter.title}」推进方案`,
-        situation: matter.needAction || '事项处于待用户拍板节点',
+        situation: matter.needAction || '这件事需要你决定',
         options: (matter.options || []).map(opt => opt.title).filter(Boolean),
         chosen: label,
         rationale: chosen?.desc || (typeof input.reason === 'string' ? input.reason : '用户在事项面板确认采用该方案'),
@@ -1926,17 +1958,17 @@ export async function mutateMatter(store, input, options = {}) {
       matter.options = [];
       grantAutonomy(matter, state, revision + 1);
       matter.shortSub = `已确认方案：${label}`.slice(0, LIMITS.maxShortSubChars);
-      pushTimeline(matter, `用户拍板：${label}`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      pushTimeline(matter, `用户决定：${label}`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
       if (matter.projectId) {
         const proj = state.projects.find(p => p.id === matter.projectId);
-        pushProjectLog(proj, `已拍板「${matter.title}」→ ${label}`, { at: timestamp });
+        pushProjectLog(proj, `已为「${matter.title}」选择「${label}」`, { at: timestamp });
       }
       return state;
     }
 
     if (action === 'accept_done') {
-      if (matter.kind === 'inquiry') throw new UserError('只读询问不支持阶段验收', 409);
+      if (matter.kind === 'inquiry') throw new UserError('仅查询的事项不需要阶段验收', 409);
       if (!['attention', 'active'].includes(matter.status)) {
         throw new UserError('只有待处理或推进中的事项才能执行验收操作', 409);
       }
@@ -1959,7 +1991,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'accept_advance') {
-      if (matter.kind === 'inquiry') throw new UserError('只读询问没有下一验收阶段', 409);
+      if (matter.kind === 'inquiry') throw new UserError('仅查询的事项没有下一验收阶段', 409);
       if (!['attention', 'active'].includes(matter.status)) {
         throw new UserError('只有待处理或推进中的事项才能执行验收操作', 409);
       }
@@ -1984,7 +2016,7 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'close_early' || action === 'cancel') {
       if (['done', 'cancelled'].includes(matter.status)) {
-        throw new UserError('已结束或已取消的事项不能重复结项或取消', 409);
+        throw new UserError('已结束或已取消的事项不能重复完成或取消', 409);
       }
       const closing = action === 'close_early';
       matter.status = closing ? 'done' : 'cancelled';
@@ -1995,12 +2027,12 @@ export async function mutateMatter(store, input, options = {}) {
       matter.options = [];
       matter.acceptanceChecks = [];
       // Chat submits a stop separately. Only a gateway receipt confirms that request.
-      matter.shortSub = closing ? '已提前结项' : '已取消';
-      pushTimeline(matter, closing ? '用户确认提前结项' : '用户取消该事项', { at: timestamp, workRef: matter.activeWorkRef || undefined });
+      matter.shortSub = closing ? '已提前完成' : '已取消';
+      pushTimeline(matter, closing ? '用户确认提前完成' : '用户取消该事项', { at: timestamp, workRef: matter.activeWorkRef || undefined });
       matter.updatedAt = timestamp;
       if (closing && matter.projectId) {
         const proj = state.projects.find(p => p.id === matter.projectId);
-        pushProjectLog(proj, `提前结项「${matter.title}」。`, { at: timestamp });
+        pushProjectLog(proj, `提前完成「${matter.title}」。`, { at: timestamp });
       }
       return state;
     }
@@ -2089,7 +2121,7 @@ export async function mutateTrash(store, input, options = {}) {
           other.sharedWorkMatterIds = other.sharedWorkMatterIds.map(id => id === entry.matter.id ? restoredId : id);
         }
       }
-      const restoredText = owners.length ? '从回收站还原该事项，保留原批量下发时的共用工单' : '从回收站还原该事项';
+      const restoredText = owners.length ? '从回收站还原该事项，保留原来共用的任务' : '从回收站还原该事项';
       pushTimeline(restoredMatter, restoredText, { at: timestamp, workRef: restoredMatter.activeWorkRef || undefined });
       state.matters.unshift(restoredMatter);
       if (options[toolWriteResult]) options[toolWriteResult].restored = { kind: 'matter', id: restoredMatter.id, title: restoredMatter.title };
@@ -2203,12 +2235,12 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user', canReadPr
     ? projects.map(p => {
       if (background) return JSON.stringify({ id: p.id, name: p.name, mode: p.mode, defaultOrgId: p.defaultOrgId,
         goal: p.goal, guardrails: p.guardrails });
-      const modeTag = p.mode === 'external' ? '外部人工推进' : (p.defaultOrgId ? `默认部门: ${p.defaultOrgId}` : 'SuperJarvis');
+      const modeTag = p.mode === 'external' ? '手动跟进' : (p.defaultOrgId ? `默认负责部门: ${p.defaultOrgId}` : 'SuperJarvis');
       const goalPart = p.goal ? `｜目标: ${p.goal.slice(0, 100)}` : '';
-      const guardPart = p.guardrails ? `｜护栏: ${p.guardrails.slice(0, 120)}` : '';
+      const guardPart = p.guardrails ? `｜长期注意事项: ${p.guardrails.slice(0, 120)}` : '';
       return `- [${p.id}] ${p.name}（${modeTag}）${goalPart}${guardPart}`;
     }).join('\n')
-    : '（暂无已建项目，需要时可归为未归类 null）';
+    : '（暂无已建项目，需要时可归为待归类 null）';
 
   const matterLines = openMatters.length
     ? openMatters.map(m => {
@@ -2216,19 +2248,19 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user', canReadPr
         status: m.status, actionType: m.actionType, involvement: m.involvement, scope: m.scope,
         targetMilestone: m.targetMilestone, acceptanceCriteria: m.acceptanceCriteria,
         workRefs: m.workRefs.filter(ref => batchRefs.has(ref)) });
-      const pName = m.projectId ? (projectMap.get(m.projectId)?.name || m.projectId) : '未归类';
+      const pName = m.projectId ? (projectMap.get(m.projectId)?.name || m.projectId) : '待归类';
       const refs = m.workRefs.length ? `｜工单: ${m.workRefs.join(',')}` : '';
-      const stage = m.kind === 'inquiry' ? '只读询问' : `阶段: ${m.targetMilestone || '未设定'}`;
-      return `- [${m.id}] (${pName}) ${m.title}｜状态: ${m.status}${m.actionType ? '/' + m.actionType : ''}｜介入: ${m.involvement}｜${stage}${refs}`;
+      const stage = m.kind === 'inquiry' ? '仅查询' : `阶段: ${m.targetMilestone || '未设定'}`;
+      return `- [${m.id}] (${pName}) ${m.title}｜状态: ${m.status}${m.actionType ? '/' + m.actionType : ''}｜协作方式: ${m.involvement}｜${stage}${refs}`;
     }).join('\n')
     : '（当前无进行中或待处理事项）';
 
   const extraDigest = kind !== 'background' && (planCount || ideaCount || unassignedCount || trashCount)
-    ? `补充概览：另有待推进计划 ${planCount} 项、备忘与想法 ${ideaCount} 项、未归类开放事项 ${unassignedCount} 项、回收站可还原 ${trashCount} 项。`
+    ? `补充概览：另有待推进计划 ${planCount} 项、备忘与想法 ${ideaCount} 项、待归类开放事项 ${unassignedCount} 项、回收站可还原 ${trashCount} 项。`
     : '';
 
   const autonomyHeader = background && autoAutonomyMatter
-    ? `- 【托管少打扰（L2 集团贾维斯自主代决与续推）已激活｜事项 ${autoAutonomyMatter.id}｜授权终点：${autoAutonomyMatter.targetMilestone || '当前阶段'}｜剩余自动续推额度：${Math.max(0, LIMITS.maxAutoContinuePerMatter - (autoAutonomyMatter.autoContinueCount || 0))} 次】：`
+    ? `- 【自动推进（由集团贾维斯在 L2 授权范围内决定并继续处理）已激活｜事项 ${autoAutonomyMatter.id}｜授权终点：${autoAutonomyMatter.targetMilestone || '当前阶段'}｜剩余自动续推额度：${Math.max(0, LIMITS.maxAutoContinuePerMatter - (autoAutonomyMatter.autoContinueCount || 0))} 次】：`
     : undefined;
   return projectInstructions({ background, projectLines, matterLines, extraDigest, autonomyHeader, canReadProjects, canWriteProjects });
 }
@@ -2246,7 +2278,7 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
   const backgroundRules = background
     ? [
       '当前为后台反馈轮次约束：',
-      '- kind="inquiry" 是只读询问，直接转达答复即可，收到最终结果后系统自动结项，无需申请阶段验收。仍有问题或阻塞时请明确标为 attention 或 blocked。',
+      '- kind="inquiry" 表示仅查询，直接转达答复即可，收到最终结果后系统自动结束该事项，无需申请阶段验收。仍有问题或阻塞时请明确标为 attention 或 blocked。',
       '- 绝不可将 status 设为 done 或 cancelled；若团队已真正完成并验证了该事项设定的 targetMilestone（「更新生产」须分开记录已部署的版本、服务检查与功能实测），请将 status 设为 "attention"、actionType 设为 "accept"，并在 acceptanceChecks 列出 1–5 条实测交付要点供用户验收。',
       '- 界面功能需按真实用户路径核对。注明目标版本和环境、普通用户角色与数据前提，从正常起点找到可见入口，实际操作、刷新读回并检查下游展示，附可复核的截图或测试记录。接口调用、直接改状态、静态资源一致和健康检查均不能证明入口可用。缺证据时在授权范围内继续核验或明确报告阻塞，不得宣称全流程通过。禁止为验证擅自写入生产数据。',
       '- 仅当本批当前工单的最终结果有独立的「生产实测 」单行 JSON 记录，包含 version、role、entry、action、observed、evidence，且没有未答问题、失败或继续交办时，才可提交「更新生产」验收。只引用本单记录，缺失时先要求负责部门补测。',
@@ -2255,10 +2287,10 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
       '- 绝不可修改 matter.involvement 或项目配置；只能操作本次后台反馈关联的事项与真实 workRef。',
       ...(autonomyHeader !== undefined ? [
         autonomyHeader,
-        '  1) 若当前尚未达成 targetMilestone，且后台部门抛出了问题（question）：先调用 jarvis_work_query(get) 查清问题与项目护栏/事项边界；凡属授权范围内、不突破安全护栏、无不可逆破坏风险的跨模块/范围/方案确认，直接由你（集团贾维斯）调用 jarvis_work_submit(operation="answer") 代用户明确拍板回复，保持 status="active"，并在 jarvis-matter 的 decisions 数组中记录本次 L2 决策（actorRole="root", actorName="集团贾维斯", title, situation, options, chosen, rationale）。',
+        '  1) 若当前尚未达成 targetMilestone，且后台部门抛出了问题（question）：先调用 jarvis_work_query(get) 查清问题与项目规则和事项范围；凡属授权范围内、不突破安全限制、无不可逆破坏风险的跨模块/范围/方案确认，直接由你（集团贾维斯）调用 jarvis_work_submit(operation="answer") 代用户作出明确决定并回复，保持 status="active"，并在 jarvis-matter 的 decisions 数组中记录本次 L2 决策（actorRole="root", actorName="集团贾维斯", title, situation, options, chosen, rationale）。',
         '  2) 若当前尚未达成 targetMilestone，且收到阻塞/超时/中断/阶段完结反馈：先调用 jarvis_work_query(get) 核对 canSubmit 与已有成果：若 canSubmit === true（原工单仍存活且集团 Router 仍在自动复核/可接收指令），严禁调用 operation="new"，也不要让用户手动回复重发——若需补充恢复或衔接指令，直接调用 jarvis_work_submit(operation="append", targetToken=...) 追加说明并保持 status="active"；仅当 canSubmit === false（原工单已终态结束为 stopped/rejected/dropped/completed 且未达 targetMilestone）时，才调用 jarvis_work_submit(operation="new") 发起续接新单继承已核验成果，保持 status="active"，并在 decisions 中记录本次 L2 决策。',
         '  3) 若后台报告中含有子部门/研发管理部的自主决策，一并整理进 decisions（tier="L1", actorRole="department"|"management", actorName 填实际部门名）供用户事后回看。',
-        '  4) 仅当触碰项目安全护栏、超出 targetMilestone 授权范围、存在高风险破坏性变更，或 targetMilestone 已全部达成待用户最终验收时，才将 status 设为 "attention" 请求用户介入。',
+        '  4) 仅当触碰项目安全限制、超出 targetMilestone 授权范围、存在高风险破坏性变更，或 targetMilestone 已全部达成待用户最终验收时，才将 status 设为 "attention" 请求用户介入。',
       ] : []),
     ].join('\n')
     : [
@@ -2266,15 +2298,15 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
       '- 进度询问与团队报告不能替用户确认验收。不要在事项指令中填写 done 或 cancelled。用户明确要求结束指定事项时使用项目管理工具，验收使用事项上的确认操作。',
       '- 交办界面功能时，把真实用户路径写进事项验收标准和交办要求，列明用户角色、数据前提、正常起点、可见入口、操作、刷新读回与下游结果，要求测试和审核部门记录同一版本的独立实测证据。',
       '- 纯闲聊、普通咨询、无需交办的进度查询或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
-      '- 调用 jarvis_work_submit 时，operation: "new" 的普通交办请在顶层填写 matterTitle（8–25 字，概括目标，避免照抄口语），明确归属时从项目列表填写 projectId。只读询问、查进度或核对现状填 workKind: "inquiry"，不设阶段；开发、修复或交付填 "task"。新建事项指令的 kind 与 workKind 一致。',
-      '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或抛出需要用户拍板/澄清的决策选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
-      '- 用户明示少打扰/全权定夺/直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（托管少打扰）；该策略会自动透传给后台团队，常规实现与通用交互细节由子部门（L1）与集团贾维斯（L2）分层自主决策并写入 decisions 供事后回溯。',
+      '- 调用 jarvis_work_submit 时，operation: "new" 的普通交办请在顶层填写 matterTitle（8–25 字，概括目标，避免照抄口语），明确归属时从项目列表填写 projectId。仅查询、查进度或核对现状填 workKind: "inquiry"，不设阶段；开发、修复或交付填 "task"。新建事项指令的 kind 与 workKind 一致。',
+      '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或列出需要用户决定或澄清的选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
+      '- 用户明确授权少打扰、全权决定或直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（自动推进）；该策略会自动透传给后台团队，常规实现与通用交互细节由子部门（L1）与集团贾维斯（L2）分层自主决策并写入 decisions 供事后回溯。',
       ...(canReadProjects ? [`- 用户询问项目计划、待归类暂存、依赖关系、重大决策记录、项目进展或回收站内容时，先调用 ${projectReadToolName} 按需查询准确 ID 与详情。`] : []),
-      ...(canWriteProjects ? [`- 用户要求记随手记、新建/修改/归类项目或事项、更新外部项目进展/卡点、标完成、设依赖、删除（自动移入回收站可随时还原）或从回收站还原时，直接调用 ${projectWriteToolName} 执行并在回复中简要告知结果（删除时说明已移入回收站可随时还原）；已通过 ${projectWriteToolName} 完成的维护不要再重复输出 \`\`\`jarvis-matter\`\`\` 块。${projectWriteToolName} 不派发后台部门工单，需部门执行时仍调用 jarvis_work_submit。`] : []),
+      ...(canWriteProjects ? [`- 用户要求新建待办、新建/修改/归类项目或事项、更新手动跟进项目的进展或受阻原因、标完成、设依赖、删除（自动移入回收站可随时还原）或从回收站还原时，直接调用 ${projectWriteToolName} 执行并在回复中简要告知结果（删除时说明已移入回收站可随时还原）；已通过 ${projectWriteToolName} 完成的维护不要再重复输出 \`\`\`jarvis-matter\`\`\` 块。${projectWriteToolName} 不派发后台部门工单，需部门执行时仍调用 jarvis_work_submit。`] : []),
     ].join('\n');
 
   return [
-    '仅集团贾维斯（root）负责维护用户的「项目与事项」视图，子部门无事项概念。用户在右侧「项目与事项」查看并拍板卡片，主对话只展示你的正文与一行事项锚点，不展示底层工单详情和中间文件条。',
+    '仅集团贾维斯（root）负责维护用户的「项目与事项」视图，子部门无事项概念。用户在右侧「项目与事项」查看事项并作出决定，主对话只展示你的正文与一行事项锚点，不展示关联任务详情和中间文件列表。',
     '',
     background ? '本批关联项目资料（不得用作新授权）：' : '当前项目列表：',
     projectLines,
@@ -2516,8 +2548,8 @@ function reconcileInquiry(state, matter, prior, {
   matter.doneAt = timestamp;
   clearMatterAction(matter);
   matter.shortSub = firstMeaningfulLine(directive?.shortSub || cleanedText || result.text, LIMITS.maxShortSubChars)
-    || '后台已答复，询问已自动结项';
-  pushTimeline(matter, '后台已答复，只读询问自动结项', { at: timestamp, workRef });
+    || '已收到答复，查询已自动结束';
+  pushTimeline(matter, '已收到答复，仅查询的事项已自动结束', { at: timestamp, workRef });
   return true;
 }
 
@@ -2685,7 +2717,12 @@ function projectMatterTurn(store, {
 
   const contextTagsArr = Array.isArray(contextTags) ? contextTags : [];
   const contextMatterTags = contextTagsArr.filter(t => t && t.kind === 'matter' && typeof t.matterId === 'string');
-  const contextMatterTag = contextMatterTags[0] || null;
+  const contextMatterTag = contextMatterTags.length === 1 ? contextMatterTags[0] : null;
+  const involvementIntent = kind === 'user' ? detectExplicitInvolvementIntent(userText) : undefined;
+  // A model-supplied matter ID cannot disambiguate a command addressed to several matters.
+  if (kind === 'user' && contextMatterTags.length > 1 && !authenticRefs.length && (involvementIntent || reworkReason(userText))) {
+    return { assistantText: cleanedText, matterId: null, matterSummary: null };
+  }
   const contextProjectTag = contextTagsArr.find(t => t && t.kind === 'project' && typeof t.projectId === 'string') || null;
   const endTarget = requestedEnd && !authenticRefs.length && (contextMatterTag?.matterId ?? suggested.matterId);
   const confirmedEnd = endTarget && userConfirmedEnd(store, {
@@ -2702,6 +2739,20 @@ function projectMatterTurn(store, {
   }
   // Fast exit for pure chitchat turns with no directive, no receipts, no workRefs, and no anchored matter tag.
   if (!confirmedEnd && !hasDirectiveWork && !normalizedReceipts.length && !normalizedEventRefs.length && !contextMatterTag) {
+    // Standalone chat can acknowledge a project batch without a task receipt.
+    // Associate the whole eligible group with the conversation, without
+    // attributing an individual command, a work binding or consent to it.
+    if (kind === 'user' && conversationId && contextProjectTag && turn?.cancelReplyContext === true && !hintWorkRef
+      && contextMatterTags.length > 1 && contextMatterTags.length <= LIMITS.maxBatchIds) {
+      store.atomic(() => {
+        const { revision, state } = readNormalized(store);
+        const group = contextMatterTags.map(tag => state.matters.find(m => m.id === tag.matterId));
+        if (group.some(m => !m || m.status !== 'active' || m.projectId !== contextProjectTag.projectId
+          || !inConversation(m, conversationId)) || group.every(m => m.conversationId)) return;
+        for (const m of group) m.conversationId ||= conversationId;
+        store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
+      });
+    }
     return { assistantText: cleanedText, matterId: null, matterSummary: null };
   }
 
@@ -2713,10 +2764,14 @@ function projectMatterTurn(store, {
           const { revision, state } = readNormalized(store);
           const projectIds = new Set(state.projects.map(p => p.id));
           const timestamp = nowIso();
+          // A real batch receipt needs a member for the shared binding, never for a single-matter command.
+          const batchMember = newReceipt && contextMatterTags.length > 1
+            ? contextMatterTags.find(tag => state.matters.some(m => m.id === tag.matterId && isOpenMatter(m) && inConversation(m, conversationId)))
+            : null;
           const idx = memberId ? state.matters.findIndex(m => m.id === memberId) : resolveTargetMatterIndex(state.matters, {
             kind,
             directive: confirmedEnd ? { matterId: endTarget } : directive,
-            contextMatterTag,
+            contextMatterTag: contextMatterTag ?? batchMember,
             selectedWorkRef: hintWorkRef,
             authenticRefs,
             newReceipt,
@@ -2795,7 +2850,7 @@ function projectMatterTurn(store, {
               createdAt: timestamp,
               updatedAt: timestamp,
             }, projectIds);
-            if (kind === 'user' && hasNewReceipt && detectExplicitInvolvementIntent(userText) === 'auto') {
+            if (hasNewReceipt && contextMatterTags.length <= 1 && involvementIntent === 'auto') {
               matter.involvement = 'auto';
               grantAutonomy(matter, state, revision + 1);
             }
@@ -2993,7 +3048,7 @@ function projectMatterTurn(store, {
                     matter.shortSub = '实测结论已核对，待你验收';
                     matter.needAction = '请核对本次交付与实测记录，确认是否符合原验收标准。';
                   } else {
-                    matter.acceptanceChecks = parsedChecks.length ? parsedChecks : ['未提供实测要点。请核对阶段交付，待你验收'];
+                    matter.acceptanceChecks = parsedChecks.length ? parsedChecks : ['未提供验证说明，请核对这个阶段的成果后再验收'];
                   }
                 }
               }
@@ -3063,7 +3118,7 @@ function projectMatterTurn(store, {
                     actorRole: 'user',
                     actorName: '用户',
                     title: prior.needAction || `主对话回复确认（${receipt.workRef}）`,
-                    situation: prior.needAction || '后台工单等待用户澄清或拍板',
+                    situation: prior.needAction || '任务需要你澄清或决定',
                     options: (prior.options || []).map(opt => opt.title).filter(Boolean),
                     chosen: trimmedUser.slice(0, LIMITS.maxDecisionChosenChars),
                     rationale: '用户在主对话直接答复并推进',
@@ -3084,10 +3139,11 @@ function projectMatterTurn(store, {
             }
 
             if (contextMatterTag?.matterId === matter.id && trimmedUser) {
-              if (/^打回/.test(trimmedUser) && (prior.status === 'attention' || prior.status === 'done')) {
+              const rework = reworkRequest(prior, trimmedUser);
+              if (rework) {
                 // Capture the pre-turn record even if an append or replacement order changed the binding above.
                 retireReport(matter, prior);
-                const { reason, revision, excluded } = reworkRequest(prior, trimmedUser);
+                const { reason, revision, excluded } = rework;
                 matter.rework = { reason, excluded };
                 matter.requirementsEpoch = revision;
                 matter.status = 'active';
@@ -3097,16 +3153,16 @@ function projectMatterTurn(store, {
                 matter.needAction = '';
                 matter.options = [];
                 matter.acceptanceChecks = [];
-                matter.shortSub = `已打回修改：${reason}`.slice(0, LIMITS.maxShortSubChars);
-                pushTimeline(matter, `验收未通过，打回修改：「${reason.slice(0, 120)}」`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
-              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'auto') {
+                matter.shortSub = `已退回修改：${reason}`.slice(0, LIMITS.maxShortSubChars);
+                pushTimeline(matter, `验收未通过，退回修改：「${reason.slice(0, 120)}」`, { at: timestamp, workRef: matter.activeWorkRef || undefined });
+              } else if (involvementIntent === 'auto') {
                 matter.involvement = 'auto';
                 grantAutonomy(matter, state, revision + 1);
-                pushTimeline(matter, '在主对话切换为「托管少打扰」（安全护栏保持锁定）', { at: timestamp });
-              } else if (detectExplicitInvolvementIntent(trimmedUser) === 'deep') {
+                pushTimeline(matter, '在主对话切换为「自动推进」（原有安全限制仍然有效）', { at: timestamp });
+              } else if (involvementIntent === 'deep') {
                 matter.involvement = 'deep';
                 delete matter.autonomyGrant;
-                pushTimeline(matter, '在主对话切换回「重点参与」', { at: timestamp });
+                pushTimeline(matter, '在主对话切换回「重要节点问我」', { at: timestamp });
               } else if (!normalizedReceipts.length && !hasDirectiveWork && matter.status === 'active') {
                 pushTimeline(matter, `主对话补充：「${trimmedUser.slice(0, 120)}」`, { at: timestamp });
               }
@@ -3141,13 +3197,13 @@ function projectMatterTurn(store, {
                       tier: 'L2',
                       actorRole: 'root',
                       actorName: '集团贾维斯',
-                      title: receipt.operation === 'answer' ? `托管代答后台待决问题（${receipt.workRef}）` : `托管补充后台推进要求（${receipt.workRef}）`,
+                      title: receipt.operation === 'answer' ? `自动回复待确认问题（${receipt.workRef}）` : `自动补充任务要求（${receipt.workRef}）`,
                       situation: qEvent?.text ? firstMeaningfulLine(qEvent.text, 240) : '后台部门请求范围或方案确认',
-                      chosen: receipt.summary || firstMeaningfulLine(cleanedText, 200) || '按事项范围与项目护栏自主代答继续推进',
-                      rationale: `事项处于「托管少打扰」模式，在授权阶段「${matter.targetMilestone || '当前阶段'}」与安全护栏内由集团贾维斯直接决策`,
+                      chosen: receipt.summary || firstMeaningfulLine(cleanedText, 200) || '已按事项范围和项目规则自动答复并继续处理',
+                      rationale: `已开启自动推进，贾维斯在授权阶段「${matter.targetMilestone || '当前阶段'}」和安全限制内作出决定`,
                     }, { at: timestamp, workRef: receipt.workRef });
                   }
-                  pushTimeline(matter, `集团贾维斯托管代决并回复推进（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
+                  pushTimeline(matter, `贾维斯已自动作出决定并回复（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
                 } else if (receipt.operation === 'new') {
                   matter.activeQuestionId = null;
                   if (directive?.status !== 'attention') {
@@ -3162,14 +3218,14 @@ function projectMatterTurn(store, {
                       tier: 'L2',
                       actorRole: 'root',
                       actorName: '集团贾维斯',
-                      title: `托管自动续推工单（${receipt.workRef}）`,
+                      title: `自动继续处理任务（${receipt.workRef}）`,
                       situation: `前序工单尚未达成目标阶段「${matter.targetMilestone || '当前阶段'}」即停止或中断`,
                       chosen: receipt.summary || `创建续接工单 ${receipt.workRef} 继承已有成果继续推进`,
-                      rationale: `事项处于「托管少打扰」模式，自动续推次数 ${matter.autoContinueCount}/${LIMITS.maxAutoContinuePerMatter}`,
+                      rationale: `已开启自动推进，已自动继续处理 ${matter.autoContinueCount}/${LIMITS.maxAutoContinuePerMatter}`,
                     }, { at: timestamp, workRef: receipt.workRef });
                   }
                   matter.shortSub = `集团贾维斯已自动续推（${receipt.workRef}）`.slice(0, LIMITS.maxShortSubChars);
-                  pushTimeline(matter, `集团贾维斯托管自动续推新工单（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
+                  pushTimeline(matter, `贾维斯已自动创建后续任务（${receipt.workRef}）`, { at: timestamp, workRef: receipt.workRef });
                 }
               }
             }
@@ -3231,7 +3287,7 @@ function projectMatterTurn(store, {
               if (batch === contextMatterTags && predecessor && peer.activeWorkRef && peer.activeWorkRef !== predecessor) continue;
               peer.workRefs = normalizeWorkRefs([newReceipt.workRef, ...peer.workRefs]);
               peer.activeWorkRef = newReceipt.workRef;
-              activateMatter(peer, `已随批量下发交办后台团队推进（${newReceipt.workRef}）`);
+              activateMatter(peer, `已随这批事项一起提交给团队（${newReceipt.workRef}）`);
               if (conversationId && !peer.conversationId) peer.conversationId = conversationId;
               trackVerification(peer, [], normalizedReceipts);
               recheckSubmission(peer, state.projects);
@@ -3317,10 +3373,10 @@ export function recordBackgroundAutonomyReceipt(store, { matterId, batchId, rece
           if (proof && receipt.commandId) {
             pushDecision(matter, {
               tier: 'L2', actorRole: 'root', actorName: '集团贾维斯',
-              title: receipt.operation === 'new' ? `托管自动续推工单（${receipt.workRef}）`
-                : receipt.operation === 'answer' ? `托管代答后台待决问题（${receipt.workRef}）` : `托管补充后台推进要求（${receipt.workRef}）`,
+              title: receipt.operation === 'new' ? `自动继续处理任务（${receipt.workRef}）`
+                : receipt.operation === 'answer' ? `自动回复待确认问题（${receipt.workRef}）` : `自动补充任务要求（${receipt.workRef}）`,
               chosen: receipt.summary, evidence: receipt.commandId,
-              rationale: `已按本轮托管授权登记第 ${proof.ordinal} 次操作，执行结果以工单回报为准`,
+              rationale: `这是本轮自动推进授权下的第 ${proof.ordinal} 次操作，执行结果请查看任务反馈`,
             }, { at: receipt.receivedAt, workRef: receipt.workRef });
           }
           counted.push(countKey);
@@ -3395,29 +3451,29 @@ const WRITE_OP_ALLOWED_KEYS = [
 const writeOpSchemaProperties = {
   op: { type: 'string', enum: PROJECT_WRITE_OPS, description: '要执行的项目管理写操作。' },
   id: { type: 'string', description: '可选目标或自定义 ID（项目或事项 ID）。' },
-  projectId: { type: 'string', description: '项目操作时表示目标项目 ID；事项 create/update/assign 时表示所属项目 ID（传空字符串 "" 或 "__unassigned__" 表示未归类）。' },
+  projectId: { type: 'string', description: '项目操作时表示目标项目 ID；事项 create/update/assign 时表示所属项目 ID（传空字符串 "" 或 "__unassigned__" 表示待归类）。' },
   matterId: { type: 'string', description: '事项操作时指定目标事项 ID。' },
   trashId: { type: 'string', description: 'restore_trash / purge_trash 必填，回收站条目 ID。' },
   targetProjectId: { type: 'string', description: 'assign_matter 目标项目 ID（传空字符串 "" 或 "__unassigned__" 表示移入待归类）。' },
   name: { type: 'string', description: '项目名称（最多 32 字）。' },
-  mode: { type: 'string', enum: [...PROJECT_MODES], description: '项目推进方式：sj（SuperJarvis 组织）或 external（外部人工推进）。' },
-  defaultOrgId: { type: 'string', description: 'sj 项目默认归口部门 ID（仅直属组织；传空字符串 "" 清除；external 自动清空）。' },
+  mode: { type: 'string', enum: [...PROJECT_MODES], description: '项目推进方式：sj（SuperJarvis 组织）或 external（手动跟进）。' },
+  defaultOrgId: { type: 'string', description: 'sj 项目默认负责部门 ID（仅直属组织；传空字符串 "" 清除；external 自动清空）。' },
   goal: { type: 'string', description: '项目一句话目标（最多 500 字）。' },
-  guardrails: { type: 'string', description: '项目默认约束与护栏（最多 1000 字）。' },
-  groups: { type: 'array', items: { type: 'string' }, description: '项目内分类模块名称列表。' },
+  guardrails: { type: 'string', description: '项目规则与注意事项（最多 1000 字）。' },
+  groups: { type: 'array', items: { type: 'string' }, description: '项目内分组名称列表。' },
   upstreamDeps: { type: 'array', items: { type: 'string' }, description: '项目前置依赖事项 ID 列表。' },
   defaultTagIds: { type: 'array', items: { type: 'string' }, description: '项目默认附带上下文标签 ID 列表。' },
   title: { type: 'string', description: '事项标题（最多 80 字）。' },
-  kind: { type: 'string', enum: [...MATTER_KINDS], description: '事项类型，正式任务 task 或只读询问 inquiry。' },
+  kind: { type: 'string', enum: [...MATTER_KINDS], description: '事项类型，正式任务 task 或仅查询 inquiry。' },
   status: { type: 'string', enum: [...MATTER_STATUSES], description: '事项状态（新建仅支持 active/blocked/plan/idea）。' },
-  group: { type: 'string', description: '所属项目内分类模块名。' },
-  targetGroup: { type: 'string', description: 'assign_matter 目标分类模块名。' },
+  group: { type: 'string', description: '所属项目内分组名。' },
+  targetGroup: { type: 'string', description: 'assign_matter 目标分组名。' },
   targetStatus: { type: 'string', enum: ['plan', 'active', 'idea', 'blocked'], description: 'assign_matter 可选目标状态。' },
   scope: { type: 'string', description: '事项目标与边界说明。' },
   nextAction: { type: 'string', description: '事项下一步要求/动作（最多 1000 字）。' },
   note: { type: 'string', description: '事项重点标注（最多 64 字）。' },
   depIds: { type: 'array', items: { type: 'string' }, description: '事项前置依赖事项 ID 列表（不可成环）。' },
-  involvement: { type: 'string', enum: [...INVOLVEMENT_MODES], description: '介入程度：deep（重点参与）或 auto（托管少打扰）。' },
+  involvement: { type: 'string', enum: [...INVOLVEMENT_MODES], description: '协作方式：deep（重要节点问我）或 auto（自动推进）。' },
   targetMilestone: { type: 'string', enum: [...MILESTONES], description: '目标完成阶段。' },
   acceptanceCriteria: { type: 'string', description: '事项验收标准。' },
   pinned: { type: 'boolean', description: '是否置顶。' },
@@ -3428,7 +3484,7 @@ const writeOpSchemaProperties = {
 export const projectToolDefinitions = Object.freeze([
   {
     name: projectReadToolName,
-    description: '只读查询「项目管理」视图的项目、计划/备忘/卡点/待归类事项、前置依赖、进展日志与可还原回收站列表。',
+    description: '只读查询「项目管理」视图的项目、待办、备忘、受阻和待归类事项、前置依赖、进展日志与可还原回收站列表。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -3445,7 +3501,7 @@ export const projectToolDefinitions = Object.freeze([
   },
   {
     name: projectWriteToolName,
-    description: '维护「项目管理」视图的项目、事项、随手记、进展日志、依赖关系、删除（自动移入回收站可随时还原）与还原操作；支持单条 op 或 operations 批量顺序提交。本工具仅管理项目台账，不派发后台部门工单。',
+    description: '维护「项目管理」视图的项目、事项、待办、进展日志、依赖关系、删除（自动移入回收站可随时还原）与还原操作；支持单条 op 或 operations 批量顺序提交。本工具仅管理项目台账，不派发后台部门工单。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -3727,9 +3783,13 @@ async function runSingleProjectWriteOp(store, opObj, options) {
       throw new UserError('结束事项需要用户明确指定并确认完成或取消。', 403);
     }
   }
-  if (opObj.involvement === 'auto' && (detectExplicitInvolvementIntent(options.userTurn?.user ?? '') !== 'auto'
-    || (op !== 'create_matter' && !options.userTurn?.contextTagIds?.includes('matter:' + (opObj.id ?? opObj.matterId))))) {
-    throw new UserError('托管需要用户在当前对话明确授权并指定事项。', 403);
+  if (opObj.involvement !== undefined) {
+    const matterTags = (options.userTurn?.contextTagIds ?? []).filter(id => typeof id === 'string' && id.startsWith('matter:'));
+    if (matterTags.length > 1) throw new UserError('请先选中一个事项，再更改协作方式。', 403);
+    if (opObj.involvement === 'auto' && (detectExplicitInvolvementIntent(options.userTurn?.user ?? '') !== 'auto'
+      || (op !== 'create_matter' && matterTags[0] !== 'matter:' + (opObj.id ?? opObj.matterId)))) {
+      throw new UserError('自动推进需要用户在当前对话中明确授权并指定事项。', 403);
+    }
   }
 
   if (op === 'create_project') {

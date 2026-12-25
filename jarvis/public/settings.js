@@ -128,7 +128,7 @@
     const sections=[['organization','组织信息'],['jarvis/model','贾维斯'],['engine/sources','任务引擎'],['runtime','部署与运行']];
     const tabs=[['basic','身份'],['model','模型'],['tools','工具'],['skills','技能']];
     if(jarvis.state.promptManagement===true&&promptsUI)tabs.push(['prompts','提示词']);
-    roleHeader.innerHTML='<div class="organization-context"><a href="'+organizationBase+'">'+htmlText(context.name)+'</a><span> / </span><strong>'+htmlText(context.brainName)+'</strong></div><p class="organization-purpose">与你对话、理解目标和反馈进展；这里的设置只属于当前组织的贾维斯。</p><nav class="organization-sections" aria-label="实例配置分区">'+sections.map(([path,label])=>'<a href="'+organizationBase+'/root/'+path+'"'+(path.startsWith('jarvis')?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav><nav class="organization-role-tabs" aria-label="贾维斯设置">'+tabs.map(([id,label])=>'<a href="'+rootRoleBase+id+'"'+(id===category?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav>';
+    roleHeader.innerHTML='<div class="organization-context"><a href="'+organizationBase+'">'+htmlText(context.name)+'</a><span> / </span><strong>'+htmlText(context.brainName)+'</strong></div><p class="organization-purpose">贾维斯会与你对话，了解目标并告诉你进展。这里的设置只对当前组织的贾维斯生效。</p><nav class="organization-sections" aria-label="组织设置分区">'+sections.map(([path,label])=>'<a href="'+organizationBase+'/root/'+path+'"'+(path.startsWith('jarvis')?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav><nav class="organization-role-tabs" aria-label="贾维斯设置">'+tabs.map(([id,label])=>'<a href="'+rootRoleBase+id+'"'+(id===category?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav>';
   }
   document.addEventListener('jarvis:organization-updated',renderRoleHeader);
   document.addEventListener('jarvis:organization-navigation',()=>{ currentRoute=location.hash; });
@@ -202,7 +202,7 @@
     key.value = '';
     keyRemoved = false;
     key.placeholder = jarvis.state.model.hasKey ? '已保存，留空不修改' : '输入 API Key';
-    byId('connection-status').textContent = saved.endpoint && saved.model ? '已配置 · 待连接' : '未配置';
+    byId('connection-status').textContent = saved.endpoint && saved.model ? '已设置 · 未测试连接' : '尚未设置';
     hideKey();
     byId('settings-unsaved').hidden = true;
     setFeedback('无未保存的修改');
@@ -307,7 +307,7 @@
   document.addEventListener('jarvis:model-updated', () => {
     if (modelRevision === jarvis.state.model.revision) return;
     if (!isModelDirty()) { saved = { ...jarvis.state.model.value }; loadSaved(); }
-    else setFeedback('模型配置已在其他位置更新；当前草稿已保留，返回对话后重新打开设置可加载最新配置', true);
+    else setFeedback('模型设置已在其他地方更新。草稿已保留，返回对话后重新打开设置可查看最新内容', true);
   });
   document.addEventListener('jarvis:catalog-updated', () => {
     if (dsh) updateDshChoices(fields.endpoint.value, fields.model.value, fields.reasoning.value);

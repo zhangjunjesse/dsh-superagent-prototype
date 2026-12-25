@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createApp } from './server.mjs';
 import { defaultModel } from './config.mjs';
 import { Store, replaysChatTurn } from './store.mjs';
+import { mutateMatter, mutateProject } from './projects-matters.mjs';
 import { createHash } from 'node:crypto';
 import {
   readContextTagsView,
@@ -61,6 +62,28 @@ test('context tags validation rejects invalid shapes, control chars, unknown cat
   }
 });
 
+test('project and matter tags distinguish a current autonomy grant from an unconfirmed preference', async t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const setting = () => store.setting('projects-matters');
+  await mutateProject(store, { action: 'create', revision: 0, id: 'p', name: '提醒',
+    defaultOrgId: 'qa', guardrails: '不得发布' });
+  await mutateMatter(store, { action: 'create', revision: setting().revision, id: 'a', title: '检查提醒',
+    projectId: 'p', involvement: 'auto' });
+  const snapshot = async () => (await resolveContextTagsSnapshot(store, ['proj:p', 'matter:a'])).contextTags;
+  const [project, granted] = await snapshot();
+  assert.match(project.contextText, /默认负责部门：qa。.*长期注意事项：不得发布/);
+  assert.match(granted.contextText, /协作方式：自动推进）。/u);
+  const { revision, value } = setting();
+  value.projects[0].guardrails = '仅限本地验证';
+  value.matters[0].workRefs = ['JW-a'];
+  store.save('projects-matters', revision, value);
+  const pending = (await snapshot())[1];
+  assert.match(pending.contextText, /协作方式：自动推进待确认）。.*关联任务：JW-a。/u);
+  assert.match(granted.contextText, /协作方式：自动推进）。/u);
+  assert.equal(setting().revision, revision + 1, 'reading tags never changes authorization');
+});
+
 test('direct child organizations synthesize live org: tags while preserving orgNotes and graceful fallback', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-ct-org-'));
   const store = new Store(join(dir, 'state.sqlite'));
@@ -83,8 +106,8 @@ test('direct child organizations synthesize live org: tags while preserving orgN
   assert.equal(view1.systemRevision, 7);
   const orgTags = view1.tags.filter(tag => tag.kind === 'org');
   assert.deepEqual(orgTags.map(tag => tag.id), ['org:dept-ttjf', 'org:dept-sj'], 'only direct children of root become selectable org tags');
-  assert.match(orgTags[0].contextText, /运行中.*可直接作为交办接收方/);
-  assert.match(orgTags[1].contextText, /已停止.*先启动该实例/);
+  assert.match(orgTags[0].contextText, /运行中.*可以直接接收任务/);
+  assert.match(orgTags[1].contextText, /已停止.*先启动该部门/);
 
   const saved = await saveContextTags(store, {
     revision: 0,

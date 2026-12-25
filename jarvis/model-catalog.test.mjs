@@ -36,7 +36,7 @@ test('DSH menu has two rows, drills into a compact provider list, and keeps exac
   const ui = open(t), picker = ui.mount(); picker.update(catalog(), current()); picker.trigger.click();
   assert.equal(picker.panel.parentElement, ui.d.body, 'the floating menu escapes scrolling and transformed settings containers');
   assert.equal(picker.panel.dataset.view, 'menu');
-  assert.deepEqual([...picker.panel.querySelectorAll('.model-catalog-cell-label')].map(item => item.textContent), ['模型', '推理等级']);
+  assert.deepEqual([...picker.panel.querySelectorAll('.model-catalog-cell-label')].map(item => item.textContent), ['模型', '思考深度']);
   assert.equal(ui.d.getElementById('fixture-models-page').hidden, true);
   assert.equal(ui.d.getElementById('fixture-efforts-page').hidden, true);
   assert.equal(picker.panel.querySelector('.model-catalog-status').hidden, true);
@@ -50,7 +50,7 @@ test('DSH menu has two rows, drills into a compact provider list, and keeps exac
   assert.deepEqual(ui.rows().map(row => row.getAttribute('aria-selected')), ['true', 'false']);
   assert.equal(ui.rows()[0].textContent, '同名模型 已订阅', 'only the model label and official badge occupy the option row');
   assert.match(ui.rows()[0].title, /原始说明 <img src=x>/);
-  assert.match(ui.rows()[0].getAttribute('aria-description'), /思考：Low \(low\) \/ Max \(max\)/);
+  assert.match(ui.rows()[0].getAttribute('aria-description'), /思考深度：Low \(low\) \/ Max \(max\)/);
   assert.equal(ui.rows()[0].querySelector('img'), null, 'catalog descriptions stay safe text in the accessible detail');
   assert.doesNotMatch(picker.panel.textContent, /desktop:/, 'routing keys are not shown as product text');
   ui.rows()[1].click();
@@ -267,7 +267,7 @@ test('official provider order and localized badges preserve duplicate routes and
   assert.equal(ui.rows().length, 4); assert.equal(ui.rows().find(row => row.getAttribute('aria-selected') === 'true').dataset.provider, directory.default.provider);
   assert.deepEqual([...picker.panel.querySelectorAll('.model-catalog-group-title')].map(item => item.textContent), ['DeepSeek 账号', 'deepseek-official', 'custom-first', 'custom-second']);
   assert.match(ui.rows()[0].querySelector('.model-catalog-option-name').textContent, /^同名官方模型 官方$/);
-  assert.match(ui.rows()[0].title, /思考：深度思考 \(max\)/); ui.rows()[0].click(); assert.equal(ui.selections[0].provider, 'desktop:deepseek-account');
+  assert.match(ui.rows()[0].title, /思考深度：深度思考 \(max\)/); ui.rows()[0].click(); assert.equal(ui.selections[0].provider, 'desktop:deepseek-account');
   picker.update(directory, ui.selections[0]); assert.equal(ui.host.querySelector('.model-catalog-current-name').textContent, '官方 同名官方模型');
   assert.equal(ui.w.jarvisModels.providerName(directory, 'desktop:deepseek-account'), 'DeepSeek 账号');
   ui.d.documentElement.lang = 'en'; picker.update(directory, ui.selections[0]);

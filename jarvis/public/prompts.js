@@ -5,7 +5,7 @@
   const client = window.jarvis || (typeof jarvis === 'undefined' ? null : jarvis);
   const route = '#settings/organization/root/jarvis/prompts';
   const text = byId('prompt-text'), preview = byId('prompt-preview');
-  const contextNote = '查看下一轮对话使用的系统提示词；对话历史和工具说明另行提供。';
+  const contextNote = '查看下一轮对话使用的系统提示词。对话历史和工具说明另行提供。';
   let saved = null, visible = false, reading = false, saving = false, conflicted = false;
   let readSequence = 0, previewSequence = 0, previewTimer, previewText = null, draftText = '';
   const supported = () => client?.state?.runtime === 'dsh' && client.state.promptManagement === true;
@@ -52,7 +52,7 @@
     for (const item of value.sections) {
       const section = document.createElement('section'); section.className = 'prompt-section';
       const heading = document.createElement('h2'); heading.textContent = item.name;
-      const kind = document.createElement('span'); kind.textContent = item.editable ? '角色文本 · 可编辑' : '系统附加 · 自动生成';
+      const kind = document.createElement('span'); kind.textContent = item.editable ? '角色文本 · 可编辑' : '系统自动补充';
       heading.append(kind);
       const body = document.createElement('pre'); body.textContent = item.text;
       section.append(heading, body); sections.append(section);
@@ -76,7 +76,7 @@
     try {
       const value = requirePreview(await client.api('/api/prompts/preview', 'POST', { text: draft }));
       if (sequence !== previewSequence || !visible || draft !== draftText) return;
-      renderPreview(value, draft); previewFeedback('已按当前草稿生成；保存后才生效');
+      renderPreview(value, draft); previewFeedback('已按当前草稿生成预览，保存后才生效');
     } catch (error) {
       if (sequence === previewSequence && visible) previewFeedback('预览失败：' + error.message + '。草稿已保留。', true);
     }
@@ -95,7 +95,7 @@
       byId('prompt-latest-text').textContent = value.text;
       invalidatePreview();
       if (!preserveDraft) renderPreview(value, value.text);
-      feedback(preserveDraft && isDirty() ? '已读取最新内容，当前草稿已保留；请核对后保存。' : '已读取保存的提示词');
+      feedback(preserveDraft && isDirty() ? '已读取最新内容，当前草稿已保留。请核对后保存。' : '已读取保存的提示词');
       if (preview.open) refreshPreview();
     } catch (error) {
       if (sequence === readSequence && visible) feedback('读取失败：' + error.message + (saved ? '。当前草稿已保留。' : '。请重试。'), true);
@@ -127,7 +127,7 @@
   text.addEventListener('input', () => {
     draftText = text.value;
     text.removeAttribute('aria-invalid'); invalidatePreview();
-    if (!conflicted) feedback(isDirty() ? '草稿尚未保存；保存后下一轮对话生效' : '无未保存的修改');
+    if (!conflicted) feedback(isDirty() ? '草稿尚未保存，保存后下一轮对话生效' : '无未保存的修改');
     if (preview.open) previewTimer = setTimeout(refreshPreview, 350);
   });
   byId('prompt-reload').addEventListener('click', load);

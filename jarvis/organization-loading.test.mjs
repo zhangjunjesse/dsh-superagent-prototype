@@ -71,13 +71,13 @@ test('organization topology appears while full native settings are still pending
   assert.match(ui.page.textContent, /真实集团|真实下级/);
   assert.doesNotMatch(ui.page.textContent, /正在读取系统配置/);
   assert.equal(ui.page.querySelector('[data-brain-runtime="root"]').textContent, '大脑 · 运行中');
-  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '并发上限未同步');
+  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '可同时执行的任务数未同步');
   assert.match(ui.page.textContent, /正在读取执行设置/);
   assert.equal(ui.action('add-instance').disabled, true, 'configuration writes wait for the full snapshot');
   assert.equal(ui.action('topology-worker-config', 'root').disabled, true);
   ui.action('enter-instance', 'child').click();
   held.resolve(snapshot);
-  await until(() => ui.page.querySelector('[data-worker-capacity="child"]')?.textContent === '并发上限 8', 'execution summary hydration');
+  await until(() => ui.page.querySelector('[data-worker-capacity="child"]')?.textContent === '最多同时执行 8 个任务', 'execution summary hydration');
   assert.equal(ui.page.querySelector('[data-current-instance]').dataset.currentInstance, 'child', 'hydration preserves graph navigation');
   assert.equal(ui.action('topology-worker-config', 'child').disabled, false);
   assert.equal(ui.requests.filter(request => request.path === '/api/system').length, 1);
@@ -110,7 +110,7 @@ test('failed full settings retain the authoritative topology, keep writes closed
   assert.match(ui.page.textContent, /已保留最近一次配置/);
   failing = false; ui.action('system-retry').click();
   await until(() => !ui.action('add-instance').disabled, 'full read retry recovery');
-  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '并发上限 8');
+  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '最多同时执行 8 个任务');
   assert.equal(ui.requests.filter(request => request.path === '/api/system?view=topology').length, 1);
 });
 
@@ -119,7 +119,7 @@ test('older hosts that return a full snapshot for the topology query remain usab
   const ui = await open(t, { read: () => snapshot });
   await until(() => ui.page.querySelector('[data-brain-id="root"]'), 'legacy full snapshot');
   assert.equal(ui.action('add-instance').disabled, false);
-  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '并发上限 8');
+  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '最多同时执行 8 个任务');
   assert.equal(ui.requests.filter(request => request.path === '/api/system').length, 0);
   assert.equal(ui.requests.filter(request => request.path === '/api/system?view=topology').length, 1);
 });
@@ -132,7 +132,7 @@ test('returning to the graph cancels a deep link queued during hydration', async
   ui.w.location.hash = '#settings/organization'; ui.w.compositionUI.render('#settings/organization');
   assert.ok(ui.page.querySelector('[data-brain-id="root"]'));
   held.resolve(snapshot);
-  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 8', 'graph hydration');
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '最多同时执行 8 个任务', 'graph hydration');
   assert.equal(ui.page.querySelector('#unit-form'), null);
 });
 
@@ -263,7 +263,7 @@ test('steady-state 5s poll uses lightweight topology when revision is unchanged 
   const snapshot = complete();
   let topoSnapshot = topology(snapshot);
   const ui = await open(t, { capturePolls: true, read: path => path === '/api/system?view=topology' ? topoSnapshot : snapshot });
-  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 8', 'initial hydration');
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '最多同时执行 8 个任务', 'initial hydration');
   assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 1);
   assert.equal(ui.requests.filter(r => r.path === '/api/system?view=topology').length, 1);
 
@@ -273,7 +273,7 @@ test('steady-state 5s poll uses lightweight topology when revision is unchanged 
   topoSnapshot = stoppedRoot;
   ui.runPoll();
   await until(() => ui.page.querySelector('[data-brain-runtime="root"]')?.textContent === '大脑 · 已停止', 'lightweight runtime update');
-  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '并发上限 8');
+  assert.equal(ui.page.querySelector('[data-worker-capacity="root"]').textContent, '最多同时执行 8 个任务');
   assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 1, 'steady poll skips full /api/system');
   assert.equal(ui.requests.filter(r => r.path === '/api/system?view=topology').length, 2);
 
@@ -282,7 +282,7 @@ test('steady-state 5s poll uses lightweight topology when revision is unchanged 
   snapshot.nodes[0].execution.maxWorkers = 12;
   topoSnapshot = topology(snapshot);
   ui.runPoll();
-  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 12', 're-hydration on revision change');
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '最多同时执行 12 个任务', 're-hydration on revision change');
   assert.equal(ui.requests.filter(r => r.path === '/api/system').length, 2);
 });
 
@@ -294,7 +294,7 @@ test('organization polling pauses when document visibilityState becomes hidden',
     getVisibility: () => visibility,
     read: path => path === '/api/system?view=topology' ? topology(snapshot) : snapshot,
   });
-  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '并发上限 8', 'hydrated state');
+  await until(() => ui.page.querySelector('[data-worker-capacity="root"]')?.textContent === '最多同时执行 8 个任务', 'hydrated state');
   assert.equal(ui.pollTimers.size, 1, 'visible view schedules 5s poll');
   visibility = 'hidden';
   ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));

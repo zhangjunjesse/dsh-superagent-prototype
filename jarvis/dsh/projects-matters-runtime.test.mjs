@@ -273,7 +273,7 @@ test('DSH projects new dispatch metadata without changing Gateway replay and set
   assert.equal(matter.targetMilestone, '');
   assert.equal(matter.shortSub, answer.assistant);
   assert.ok(matter.doneAt);
-  assert.equal(matter.timeline[0].text, '后台已答复，只读询问自动结项');
+  assert.equal(matter.timeline[0].text, '已收到答复，仅查询的事项已自动结束');
 });
 
 test('DSH matter receipts validate legacy predecessor hints and exclude denied submissions', async t => {

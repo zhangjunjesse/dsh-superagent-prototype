@@ -354,7 +354,7 @@
       state.auditCache.set(matterId, { loading: false, error: '', data });
     } catch (error) {
       if (epoch !== auditEpoch) return;
-      state.auditCache.set(matterId, { loading: false, error: error.message || '读取工单与文件明细失败', data: null });
+      state.auditCache.set(matterId, { loading: false, error: error.message || '读取关联任务与文件失败', data: null });
     }
     if (epoch === auditEpoch && state.activeMatterId === matterId) renderSheet();
   }
@@ -419,9 +419,9 @@
     const ref = liveWorkRef(m);
     if (!ref) return { ref: null, hint: '不会向主对话发送消息。' };
     if (sharesWorkOrder(ref, m.id)) {
-      return { ref: null, shared: true, hint: '其他未结束事项仍在使用这张共享工单，不会停止工单。' };
+      return { ref: null, shared: true, hint: '其他未完成的事项仍在使用这项共享任务，不会停止该任务。' };
     }
-    return { ref, hint: '将通知团队停止当前工单。' };
+    return { ref, hint: '将通知团队停止当前任务。' };
   }
 
   function openInMainChatWithTag(matter, prefillText = '', { bindWork = false } = {}) {
@@ -467,14 +467,14 @@
       const chatRes = await jarvis.submitFromMatter?.(notice);
       const admitted = chatRes?.admitted == null || (await chatRes.admitted)?.ok === true;
       if (!chatRes?.submitted) {
-        const request = stopWork ? '通知团队停止工单' : '通知团队';
+        const request = stopWork ? '通知团队停止任务' : '通知团队';
         return showToast(`主对话当前忙碌或未就绪，未自动${request}。${baseToast}`, { warning: true });
       }
       if (admitted) return showToast(baseToast);
     } catch {
       // Submission or admission can reject after the local change was saved.
     }
-    showToast(`${stopWork ? '停止工单的' : ''}通知未确认，请在主对话中核对。${baseToast}`, { warning: true });
+    showToast(`${stopWork ? '停止任务的' : ''}通知未确认，请在主对话中核对。${baseToast}`, { warning: true });
   }
 
   async function confirmOptionOnMatter(m, idx) {
@@ -492,7 +492,7 @@
       text: replyText,
       workRef: m.activeWorkRef,
       ...(m.activeQuestionId && liveWorkRef(m) ? { questionId: m.activeQuestionId } : {}),
-    }, `已拍板：${opt?.title || '继续推进'}`);
+    }, `已决定：${opt?.title || '继续推进'}`);
     return res;
   }
 
@@ -553,9 +553,9 @@
     }
     if (ref && (!check?.ok || check.error)) {
       const shortOutcome = action === 'delete' ? '已移入回收站' : outcome;
-      return showToast(`无法核实关联工单最新状态，未自动通知停止工单（${shortOutcome}），请按需在对话中确认`, { warning: true });
+      return showToast(`无法核实关联任务的最新状态，未自动通知停止任务（${shortOutcome}），请按需在对话中确认`, { warning: true });
     }
-    if (shared || sharesWorkOrder(ref, m.id)) return showToast(`${outcome}，未请求停止共享工单`);
+    if (shared || sharesWorkOrder(ref, m.id)) return showToast(`${outcome}，未请求停止共享任务`);
     if (!ref) return showToast(outcome);
     const stillLive = action === 'delete'
       ? deletedWorkStillLive(m.id, ref, res.data.trash, state.trash)
@@ -565,8 +565,8 @@
   }
 
   function closeEarlyOnMatter(m) {
-    return finishMatter(m, 'close_early', '已提前结项',
-      ref => `请停止事项「${m.title}」当前工单（${ref}）的后续执行，我已提前结项。`);
+    return finishMatter(m, 'close_early', '已提前完成',
+      ref => `请停止事项「${m.title}」当前工单（${ref}）的后续执行，我已提前完成。`);
   }
 
   function cancelOnMatter(m) {
@@ -662,7 +662,7 @@
     };
 
     if (zone === 'row') {
-      addItem('open', '打开处理浮层', m.status === 'attention' ? 'attention' : 'active', false, () => openMatter(m.id));
+      addItem('open', '查看详情', m.status === 'attention' ? 'attention' : 'active', false, () => openMatter(m.id));
       addItem('chat', '在对话中聊', 'chat', false, () => openInMainChatWithTag(m));
     } else {
       addItem('edit', '修改标题与标准', 'edit', false, () => {
@@ -691,7 +691,7 @@
     addItem('assign', m.projectId ? '调整所属项目…' : '归入项目…', 'plus', false, () => showMatterAction(m, 'assign'));
 
     if (PAUSABLE_STATUSES.includes(m.status)) {
-      addItem('pause', '搁置…', 'paused', false, () => showMatterAction(m, 'pause'));
+      addItem('pause', '暂停…', 'paused', false, () => showMatterAction(m, 'pause'));
     } else if (m.status === 'paused') {
       addItem('resume', '恢复推进', 'active', false, async () => {
         const res = await sendMutation('/api/projects-matters/matters', { action: 'resume', id: m.id }, m);
@@ -701,7 +701,7 @@
 
     menu.append(el('div', 'pm-menu-divider'));
     if (!ENDED_STATUSES.includes(m.status)) {
-      addItem('closeEarly', '提前结项…', 'done', false, () => showMatterAction(m, 'closeEarly'));
+      addItem('closeEarly', '提前完成…', 'done', false, () => showMatterAction(m, 'closeEarly'));
       addItem('cancel', '取消事项…', 'cancelled', true, () => showMatterAction(m, 'cancel'));
     } else {
       addItem('reopen', '重新打开', 'active', false, async () => {
@@ -722,17 +722,17 @@
     const sum = document.createElement('summary');
     sum.className = 'pm-audit-summary';
     sum.append(
-      el('span', '', '底层工单与交付文件'),
-      el('span', 'pm-audit-counts', `${m.ticketCount ?? (m.workRefs?.length || 0)} 工单 · ${m.fileCount ?? 0} 文件`),
+      el('span', '', '关联任务与文件'),
+      el('span', 'pm-audit-counts', `${m.ticketCount ?? (m.workRefs?.length || 0)} 个任务 · ${m.fileCount ?? 0} 个文件`),
     );
     drawer.append(sum);
 
     const body = el('div', 'pm-audit-body');
     const cached = state.auditCache.get(m.id);
     if (!m.workRefs?.length) {
-      body.append(el('div', 'pm-audit-note', '当前事项尚未关联底层后台工单。'));
+      body.append(el('div', 'pm-audit-note', '当前事项尚未关联任务。'));
     } else if (!cached || cached.loading) {
-      body.append(el('div', 'pm-audit-note', '正在读取工单快照与文件清单…'));
+      body.append(el('div', 'pm-audit-note', '正在读取关联任务与文件…'));
     } else if (cached.error) {
       const errWrap = el('div', 'pm-audit-note');
       errWrap.append(document.createTextNode(cached.error + ' '));
@@ -782,7 +782,7 @@
           body.append(fRow);
         }
       } else {
-        body.append(el('div', 'pm-audit-note', '暂无已登记交付文件。'));
+        body.append(el('div', 'pm-audit-note', '暂无交付文件。'));
       }
     }
 
@@ -798,9 +798,9 @@
   function buildProgressBlock(m) {
     if (m.kind === 'inquiry') {
       const note = {
-        cancelled: '只读询问 · 已取消',
-        done: '只读询问 · 已结项',
-      }[m.status] || '只读询问 · 收到后台答复后自动结项';
+        cancelled: '仅查询 · 已取消',
+        done: '仅查询 · 已结束',
+      }[m.status] || '仅查询 · 查完自动结束';
       return el('div', 'pm-meta-block pm-inquiry-note', note);
     }
 
@@ -852,7 +852,7 @@
     const isInquiry = m.kind === 'inquiry';
     const nextAttn = findNextAttentionMatter(m.id);
     const isMenuOpen = state.openMenuScope?.zone === 'stage' && state.openMenuScope.matterId === m.id;
-    const statusLabels = { attention: '需要我', active: '推进中', blocked: '卡点与待定', plan: '计划中', idea: '备忘', paused: '已搁置', done: '已完成', cancelled: '已取消' };
+    const statusLabels = { attention: '需要我', active: '推进中', blocked: '阻塞与待处理', plan: '计划中', idea: '备忘', paused: '已暂停', done: '已完成', cancelled: '已取消' };
 
     const sheet = el('div', 'pm-matter-sheet');
     sheet.setAttribute('role', 'dialog');
@@ -869,7 +869,7 @@
     backBtn.addEventListener('click', () => closeSheet());
 
     const titleEl = el('h3', 'pm-sheet-title', m.title);
-    const projBtn = el('button', 'pm-proj-chip-btn', `${proj ? proj.name : '未归类'} ▾`);
+    const projBtn = el('button', 'pm-proj-chip-btn', `${proj ? proj.name : '待归类'} ▾`);
     projBtn.type = 'button';
     projBtn.id = 'pm-sheet-proj-btn';
     projBtn.addEventListener('click', () => {
@@ -880,7 +880,7 @@
     const chip = el('span', `pm-status-chip ${m.status}`);
     chip.append(svgIcon(m.status, 11), el('span', '', statusLabels[m.status] || m.status));
     hLeft.append(backBtn, titleEl, projBtn, chip);
-    if (isInquiry) hLeft.append(el('span', 'pm-mini-badge inquiry', '询问'));
+    if (isInquiry) hLeft.append(el('span', 'pm-mini-badge inquiry', '仅查询'));
 
     const hRight = el('div', 'pm-sheet-head-right');
     if (window.projectHubUI) {
@@ -920,7 +920,7 @@
     hRight.append(editBtn);
 
     if (PAUSABLE_STATUSES.includes(m.status)) {
-      const pauseBtn = el('button', 'pm-tool-btn', '搁置');
+      const pauseBtn = el('button', 'pm-tool-btn', '暂停');
       pauseBtn.type = 'button';
       pauseBtn.id = 'pm-sheet-pause-btn';
       pauseBtn.addEventListener('click', () => {
@@ -1004,7 +1004,7 @@
       eScope.id = 'pm-edit-scope';
       eScope.className = 'pm-input full';
       eScope.value = draft.scope;
-      eScope.placeholder = '目标与边界说明';
+      eScope.placeholder = '目标和范围说明';
       eScope.addEventListener('input', () => { draft.scope = eScope.value; });
 
       grid.append(eTitle, eCrit, eScope);
@@ -1063,7 +1063,7 @@
           pBtn.disabled = state.saving;
           pBtn.addEventListener('click', async () => {
             if (isInquiry && p.id !== m.projectId && getProject(p.id)?.mode === 'external') {
-              showToast('目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+              showToast('这个项目已改为手动跟进。仅查询的事项需要 AI 协作，请选择其他项目。');
               if (state.activeMatterId === m.id && state.stageInlineMode === 'assign') renderSheet();
               return;
             }
@@ -1075,32 +1075,32 @@
           });
           btns.append(pBtn);
         }
-        const unBtn = el('button', !m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', '未归类');
+        const unBtn = el('button', !m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', '待归类');
         unBtn.type = 'button';
         unBtn.disabled = state.saving;
         unBtn.addEventListener('click', async () => {
           const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, projectId: null }, m);
           if (res.ok) {
             state.stageInlineMode = null;
-            showToast('已移入「未归类」');
+            showToast('已移入「待归类」');
           }
         });
         btns.append(unBtn);
       } else if (state.stageInlineMode === 'pause') {
-        inner.append(el('span', 'pm-inline-label', '暂缓推进该事项（可随时恢复）：'));
-        const okPause = el('button', 'pm-btn-solid', '确认搁置');
+        inner.append(el('span', 'pm-inline-label', '暂时停一下这件事，随时可以恢复。'));
+        const okPause = el('button', 'pm-btn-solid', '确认暂停');
         okPause.type = 'button';
         okPause.id = 'pm-confirm-pause-btn';
         okPause.disabled = state.saving;
         okPause.addEventListener('click', async () => {
           const res = await sendMutation('/api/projects-matters/matters', { action: 'pause', id: m.id }, m);
-          if (res.ok) showToast('已搁置该事项');
+          if (res.ok) showToast('已暂停该事项');
         });
         btns.append(okPause);
       } else if (state.stageInlineMode === 'closeEarly') {
         const { ref, hint } = stopNoticeFor(m);
-        inner.append(el('span', 'pm-inline-label', `确认提前结项？已有成果将保留。${hint}`));
-        const okEarly = el('button', 'pm-btn-solid', ref ? '提前结项并请求停止工单' : '确认结项');
+        inner.append(el('span', 'pm-inline-label', `确认提前完成？已有成果将保留。${hint}`));
+        const okEarly = el('button', 'pm-btn-solid', ref ? '提前完成并请求停止任务' : '确认提前完成');
         okEarly.type = 'button';
         okEarly.id = 'pm-confirm-close-early-btn';
         okEarly.disabled = state.saving;
@@ -1165,7 +1165,7 @@
       const curIdx = MILESTONES.indexOf(m.targetMilestone || '方案设计');
       const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
       if (!isInquiry && nextMs) {
-        const nextBtn = el('button', 'pm-btn-ghost primary-tint', `满意，推到「${nextMs}」`);
+        const nextBtn = el('button', 'pm-btn-ghost primary-tint', `通过，进入「${nextMs}」`);
         nextBtn.type = 'button';
         nextBtn.id = 'pm-accept-next-btn';
         nextBtn.disabled = state.saving;
@@ -1173,10 +1173,10 @@
         foot.append(nextBtn);
       }
 
-      const rejectBtn = el('button', 'pm-btn-ghost', '打回修改');
+      const rejectBtn = el('button', 'pm-btn-ghost', '退回修改');
       rejectBtn.type = 'button';
       rejectBtn.id = 'pm-reject-btn';
-      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '打回修改：', { bindWork: Boolean(m.activeWorkRef) }));
+      rejectBtn.addEventListener('click', () => openInMainChatWithTag(m, '退回修改：', { bindWork: Boolean(m.activeWorkRef) }));
       foot.append(rejectBtn);
 
       hero.append(foot);
@@ -1185,7 +1185,7 @@
       const options = m.options || [];
       const hRow = el('div', 'pm-hero-head-row');
       const dLabel = el('div', 'pm-decision-label');
-      dLabel.append(svgIcon('attention', 14), el('span', '', m.actionType === 'clarify' ? '需要你澄清或回复' : '需要你拍板定夺'));
+      dLabel.append(svgIcon('attention', 14), el('span', '', m.actionType === 'clarify' ? '需要你澄清或回复' : '需要你决定'));
       hRow.append(dLabel);
       if (options.length > 0) hRow.append(el('span', 'pm-kbd-guide', '快捷键 1/2/3 选 · ⌘↵ 确认'));
       actionCol.append(hRow);
@@ -1213,7 +1213,7 @@
           if (opt.desc) txt.append(el('div', 'pm-opt-desc', opt.desc));
           left.append(txt);
 
-          const quickBtn = el('button', 'pm-opt-confirm-btn', '选用并推进');
+          const quickBtn = el('button', 'pm-opt-confirm-btn', '选这个方案');
           quickBtn.type = 'button';
           quickBtn.disabled = state.saving;
           quickBtn.setAttribute('data-quick-confirm-idx', String(idx));
@@ -1236,7 +1236,7 @@
 
         if (m.involvement === 'auto') {
           const recIdx = Math.max(0, options.findIndex(opt => opt.recommended));
-          const autoBtn = el('button', 'pm-btn-ghost primary-tint', '按推荐放行');
+          const autoBtn = el('button', 'pm-btn-ghost primary-tint', '采用推荐方案');
           autoBtn.type = 'button';
           autoBtn.id = 'pm-auto-resolve-btn';
           autoBtn.disabled = state.saving;
@@ -1246,7 +1246,7 @@
         actionCol.append(foot);
       } else {
         const foot = el('div', 'pm-action-footer');
-        const replyBtn = el('button', 'pm-btn-solid', '去主对话回复 →');
+        const replyBtn = el('button', 'pm-btn-solid', '去对话回复 →');
         replyBtn.type = 'button';
         replyBtn.id = 'pm-reply-in-chat-btn';
         replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
@@ -1262,12 +1262,13 @@
       }
     } else {
       const hero = el('div', 'pm-status-hero');
+      const work = m.status === 'active' && liveWorkRef(m);
       const heroTitle = {
-        active: isInquiry
-          ? '团队正在后台核实并整理答复，收到后会同步给你并自动结项'
-          : '团队正在推进中，有关键进展或结论时会同步给你',
-        blocked: '该事项存在阻塞卡点，需先解除后推进',
-        paused: '该事项已暂搁置',
+        active: !work || !m.workRefs?.includes(work) ? '等待安排处理'
+          : isInquiry ? '团队正在核实，查完会把答复发给你，这件事会自动结束。'
+            : '团队正在处理，有重要进展或结果会告诉你。',
+        blocked: '这件事受阻了，解决问题后才能继续。',
+        paused: '这件事已暂停',
         done: '该事项已完成并归档',
         cancelled: '该事项已取消',
       }[m.status] || statusLabels[m.status] || m.status;
@@ -1302,7 +1303,7 @@
 
     if (m.modelTestResume === true && liveWorkRef(m) && !m.activeQuestionId && proj?.mode === 'sj') {
       const row = el('div', 'pm-action-footer');
-      const resume = el('button', 'pm-btn-ghost primary-tint', '通知原工单继续核验');
+      const resume = el('button', 'pm-btn-ghost primary-tint', '请团队继续验证原任务');
       resume.type = 'button';
       resume.id = 'pm-sheet-model-resume';
       resume.addEventListener('click', async () => {
@@ -1311,17 +1312,17 @@
         const current = getMatter(m.id);
         if (!refreshed.ok || !current?.modelTestResume || current.projectId !== m.projectId ||
             liveWorkRef(current) !== m.activeWorkRef || current.activeQuestionId || state.activeMatterId !== m.id) {
-          showToast('原工单或验证状态已变化，请重新核对');
+          showToast('原任务或验证状态已变化，请重新核对');
           return;
         }
         const sent = await jarvis.submitFromMatter?.({ matterId: m.id, workRef: m.activeWorkRef,
           text: '项目测试连接已配置。请在原工单核对当前授权，只继续尚未发送的模型验证，结果未知的请求不要重发。' });
         const admitted = sent?.submitted && await sent.admitted;
         if (!admitted?.ok) return showToast('通知未确认，请查看原对话');
-        showToast('已通知贾维斯核对原工单，尚未确认执行');
+        showToast('已通知贾维斯核对原任务，尚未确认执行');
         closeSheet({ silent: true });
       });
-      row.append(el('span', '', '已配置测试连接，等待原工单核验。'), resume);
+      row.append(el('span', '', '测试连接已设置，正在等待团队核对原任务。'), resume);
       actionCol.prepend(row);
     }
     if (window.projectHubUI?.hasProjectVerification?.(proj?.id) && m.modelTestRequired === true && proj && proj.mode !== 'external' && window.projectHubUI?.openModelTest) {
@@ -1341,22 +1342,22 @@
 
     const invBlock = el('div', 'pm-meta-block');
     const invRow = el('div', 'pm-meta-label-row');
-    invRow.append(el('span', 'pm-meta-label', '介入程度'));
+    invRow.append(el('span', 'pm-meta-label', '协作方式'));
     const invSeg = el('div', 'pm-seg-toggle');
-    for (const [key, baseLabel] of [['deep', '重点'], ['auto', '托管']]) {
+    for (const [key, baseLabel] of [['deep', '重要节点问我'], ['auto', '自动推进']]) {
       const needsReconfirm = key === 'auto' && m.involvement === 'auto' && m.autonomyGranted === false;
       const isActive = m.involvement === key && !needsReconfirm;
-      const label = needsReconfirm ? '确认托管' : baseLabel;
+      const label = needsReconfirm ? '确认自动推进' : baseLabel;
       const btn = el('button', `pm-seg-btn${isActive ? ' active' : ''}`, label);
       btn.type = 'button';
       btn.setAttribute('data-involvement', key);
       btn.setAttribute('aria-pressed', String(isActive));
-      if (needsReconfirm) btn.title = '范围或旧记录尚无本轮核实授权，点击重新确认托管';
+      if (needsReconfirm) btn.title = '请重新确认是否允许贾维斯在当前范围内自动推进';
       btn.disabled = state.saving;
       btn.addEventListener('click', async () => {
         if (m.involvement === key && !needsReconfirm) return;
         const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, involvement: key }, m);
-        if (res.ok) showToast(key === 'auto' ? '已确认「托管少打扰」（安全护栏保持锁定）' : '已切回「重点参与」');
+        if (res.ok) showToast(key === 'auto' ? '已确认自动推进，原有安全限制仍然有效' : '已切回「重要节点问我」');
       });
       invSeg.append(btn);
     }
@@ -1366,15 +1367,15 @@
 
     const critBlock = el('div', 'pm-meta-block');
     critBlock.append(el('div', 'pm-meta-label', '验收标准'));
-    critBlock.append(el('div', 'pm-contract-value', m.acceptanceCriteria || '未指定固定验收标准，按目标推进并确认'));
+    critBlock.append(el('div', 'pm-contract-value', m.acceptanceCriteria || '还没设置验收标准，完成后请对照目标核对'));
     metaCol.append(critBlock);
 
     if (m.scope || proj?.guardrails) {
       const scopeBlock = el('div', 'pm-meta-block');
-      scopeBlock.append(el('div', 'pm-meta-label', '目标与边界'));
+      scopeBlock.append(el('div', 'pm-meta-label', '目标和范围'));
       if (m.scope) scopeBlock.append(el('div', 'pm-scope-text', m.scope));
       if (proj?.defaultOrgId || proj?.guardrails) {
-        const orgNote = proj.defaultOrgId ? `默认归口：${proj.defaultOrgId}` : '';
+        const orgNote = proj.defaultOrgId ? `默认负责部门：${proj.defaultOrgId}` : '';
         scopeBlock.append(el('div', 'pm-audit-note', [orgNote, proj.guardrails].filter(Boolean).join(' · ')));
       }
       metaCol.append(scopeBlock);
@@ -1382,15 +1383,15 @@
 
     if (Array.isArray(m.decisions) && m.decisions.length > 0) {
       const decBlock = el('div', 'pm-meta-block');
-      decBlock.append(el('div', 'pm-meta-label', `重大决策记录 (${m.decisions.length})`));
+      decBlock.append(el('div', 'pm-meta-label', `关键决定记录（${m.decisions.length} 条）`));
       const decList = el('div', 'pm-decision-list');
       for (const dec of m.decisions.slice(0, 8)) {
         const card = el('div', 'pm-decision-item');
         const head = el('div', 'pm-dec-head');
         const roleTone = dec.actorRole === 'user' ? 'user' : dec.actorRole === 'root' ? 'root' : 'dept';
         head.append(
-          el('span', `pm-dec-badge tone-${roleTone}`, dec.actorName || (dec.actorRole === 'root' ? '集团贾维斯' : dec.actorRole === 'user' ? '用户' : '承办部门')),
-          el('span', 'pm-dec-title', dec.title || dec.chosen || '决策记录'),
+          el('span', `pm-dec-badge tone-${roleTone}`, dec.actorName || (dec.actorRole === 'root' ? '集团贾维斯' : dec.actorRole === 'user' ? '用户' : '负责部门')),
+          el('span', 'pm-dec-title', dec.title || dec.chosen || '决定记录'),
           el('span', 'pm-dec-time', formatClock(dec.at)),
         );
         card.append(head);
@@ -1466,15 +1467,15 @@
       const proj = getProject(m.projectId);
       if (proj) top.append(el('span', 'pm-mini-badge', proj.name));
     }
-    if (m.kind === 'inquiry') top.append(el('span', 'pm-mini-badge inquiry', '询问'));
+    if (m.kind === 'inquiry') top.append(el('span', 'pm-mini-badge inquiry', '仅查询'));
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
-    if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '卡点'));
+    if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '受阻'));
     main.append(top);
     if (m.shortSub) main.append(el('div', 'pm-row-sub', m.shortSub));
 
     const right = el('div', 'pm-row-right');
     if (m.status === 'attention') {
-      const ctaText = m.actionType === 'accept' ? '验收 ›' : m.actionType === 'clarify' ? '澄清 ›' : '拍板 ›';
+      const ctaText = m.actionType === 'accept' ? '验收 ›' : m.actionType === 'clarify' ? '澄清 ›' : '去决定 ›';
       right.append(el('span', 'pm-row-cta', ctaText));
     } else if (m.updatedAt) {
       right.append(el('span', 'pm-row-time', formatClock(m.updatedAt)));
@@ -1588,7 +1589,7 @@
       const scroller = el('div', 'pm-side-scroll');
       const box = el('div', 'pm-empty-box');
       box.append(el('div', 'pm-empty-title', '运营板块暂未开放'));
-      box.append(el('div', 'pm-empty-desc', '先集中管好各个「项目」下的事项进度与关键决策；运营视角后续按真实场景再接。'));
+      box.append(el('div', 'pm-empty-desc', '请先到「项目」查看事项进度和需要你决定的事。'));
       scroller.append(box);
       root.append(scroller);
       sidebar.replaceChildren(root);
@@ -1604,7 +1605,7 @@
     const tabItems = [
       { key: 'all', name: '全部', attn: countAttention(radarMattersAll) },
       ...radarProjects.map(p => ({ key: p.id, name: p.name, attn: countAttention(mattersForTab(p.id)) })),
-      ...((unassignedCount > 0 || state.activeProjectTab === 'unassigned') ? [{ key: 'unassigned', name: '未归类', attn: countAttention(mattersForTab('unassigned')) }] : []),
+      ...((unassignedCount > 0 || state.activeProjectTab === 'unassigned') ? [{ key: 'unassigned', name: '待归类', attn: countAttention(mattersForTab('unassigned')) }] : []),
     ];
     for (const tab of tabItems) {
       const tBtn = el('button', `pm-proj-tab${state.activeProjectTab === tab.key ? ' active' : ''}`);
@@ -1651,7 +1652,7 @@
       const orgSelect = document.createElement('select');
       orgSelect.id = 'pm-new-proj-org';
       orgSelect.className = 'pm-select';
-      orgSelect.append(el('option', '', '不固定默认归口部门'));
+      orgSelect.append(el('option', '', '不指定默认部门'));
       orgSelect.firstChild.value = '';
       for (const org of state.organizations) {
         const opt = el('option', '', org.name);
@@ -1664,7 +1665,7 @@
       const guardInput = document.createElement('textarea');
       guardInput.id = 'pm-new-proj-guard';
       guardInput.className = 'pm-textarea';
-      guardInput.placeholder = '长期约束与护栏（可选，如：不合并 main、不发布）';
+      guardInput.placeholder = '长期注意事项（可选，如：不合并 main、不发布）';
       guardInput.value = npDraft.guardrails;
       guardInput.addEventListener('input', () => { npDraft.guardrails = guardInput.value; });
 
@@ -1708,9 +1709,9 @@
       const strip = el('div', 'pm-proj-strip');
       const orgObj = activeProj.defaultOrgId ? state.organizations.find(o => o.id === activeProj.defaultOrgId) : null;
       const summary = [
-        orgObj ? `归口：${orgObj.name}` : (activeProj.defaultOrgId ? `归口：${activeProj.defaultOrgId}` : ''),
+        orgObj ? `默认负责部门：${orgObj.name}` : (activeProj.defaultOrgId ? `默认负责部门：${activeProj.defaultOrgId}` : ''),
         activeProj.guardrails || '',
-      ].filter(Boolean).join(' · ') || '点击设置可配置默认部门与长期护栏';
+      ].filter(Boolean).join(' · ') || '可在设置里选择默认负责部门、填写长期注意事项';
       strip.append(el('span', 'pm-proj-strip-meta', summary));
       const setBtn = el('button', 'pm-text-btn', state.showProjectSettings ? '收起设置' : '设置');
       setBtn.type = 'button';
@@ -1752,7 +1753,7 @@
         const pOrg = document.createElement('select');
         pOrg.id = 'pm-edit-proj-org';
         pOrg.className = 'pm-select';
-        pOrg.append(el('option', '', '不固定默认归口部门'));
+        pOrg.append(el('option', '', '不指定默认部门'));
         pOrg.firstChild.value = '';
         for (const org of state.organizations) {
           const opt = el('option', '', org.name);
@@ -1766,7 +1767,7 @@
         pGuard.id = 'pm-edit-proj-guard';
         pGuard.className = 'pm-textarea';
         pGuard.value = epDraft.guardrails;
-        pGuard.placeholder = '默认约束与护栏';
+        pGuard.placeholder = '长期注意事项';
         pGuard.addEventListener('input', () => { epDraft.guardrails = pGuard.value; });
 
         const acts = el('div', 'pm-form-actions');
@@ -1779,7 +1780,7 @@
           if (res.ok) {
             state.showProjectSettings = false;
             state.editProjDraft = null;
-            showToast(`已删除项目「${activeProj.name}」，旗下事项已归入未归类`);
+            showToast(`已删除项目「${activeProj.name}」，相关事项已移到「待归类」`);
           }
         });
         const saveBtn = el('button', 'pm-btn-solid', '保存');
@@ -1831,7 +1832,7 @@
     } else if (!filtered.length) {
       const empty = el('div', 'pm-empty-box');
       empty.append(el('div', 'pm-empty-title', '当前暂无事项'));
-      empty.append(el('div', 'pm-empty-desc', '在左侧与集团贾维斯交代真实工作时，会自动收口到这里；也可先点右上角 + 新建项目。'));
+      empty.append(el('div', 'pm-empty-desc', '在对话中交给贾维斯的事项会自动同步到这里。也可以点右上角的「+」新建项目。'));
       scroller.append(empty);
     } else {
       if (attnMatters.length) {
@@ -1879,7 +1880,7 @@
         sum.className = 'pm-collapsed-summary';
         const chev = el('span', 'pm-chevron');
         chev.append(svgIcon('chevron', 12));
-        sum.append(chev, document.createTextNode(`已搁置 · ${pausedMatters.length}`));
+        sum.append(chev, document.createTextNode(`已暂停 · ${pausedMatters.length}`));
         const body = el('div', 'pm-collapsed-body');
         for (const m of pausedMatters) body.append(buildMatterRow(m, showProjTag));
         det.append(sum, body);
@@ -2066,15 +2067,15 @@
   }
 
   function acceptanceReport(matter) {
-    const checks = matter.acceptanceChecks?.length ? matter.acceptanceChecks : ['团队未提供实测要点，请对照验收标准核对'];
+    const checks = matter.acceptanceChecks?.length ? matter.acceptanceChecks : ['团队未提供验证说明，请对照验收标准核对'];
     if (matter.targetMilestone !== '更新生产') return checks;
     const record = matter.productionCheck;
     if (!record || !record.workRef || record.workRef !== matter.activeWorkRef)
       return ['本次报告未附可追溯的生产实测记录，请先核对用户操作和结果。', ...checks];
     return [
-      `实测原文摘录 · 工单 ${record.workRef} · 版本 ${record.version}`,
+      `验证记录摘录 · 任务 ${record.workRef} · 版本 ${record.version}`,
       `${record.role} · ${record.entry} → ${record.action}`,
-      `观察结果 · ${record.observed}`,
+      `实际结果 · ${record.observed}`,
       `证据位置 · ${record.evidence}`,
       ...checks,
     ];

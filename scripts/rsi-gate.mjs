@@ -19,7 +19,7 @@ for (const name of readdirSync('scripts').sort()) {
   if (/^rsi-.*\.(test|native|e2e)\.mjs$/.test(name)) files.add(name)
 }
 const paths = Array.from(files, name => 'scripts/' + name)
-paths.push('jarvis/operation-logs/operation-logs.test.mjs', 'jarvis/chat-send-ui.test.mjs',
+paths.push('jarvis/operation-logs/operation-logs.test.mjs', 'jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs',
   'jarvis/dsh/instance-lifecycle-api.test.mjs', 'jarvis/process-runtime/research-draft-native-binding.test.mjs',
   'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
   'jarvis/model-test/runner.test.mjs', 'jarvis/model-test/vault-client.test.mjs',

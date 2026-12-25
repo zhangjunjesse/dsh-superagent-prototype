@@ -75,7 +75,7 @@ test('composer uses the DSH two-row menu and saves real settings, per-model leve
   id('input').value = '保留聊天草稿';
   await ui.open();
   assert.match(id('quick-model-model-entry').textContent, /模型.*Flash/);
-  assert.match(id('quick-model-effort-entry').textContent, /推理等级.*high/);
+  assert.match(id('quick-model-effort-entry').textContent, /思考深度.*high/);
   assert.equal(id('quick-model-models-page').hidden, true, 'search and the long catalog only appear after entering the model row');
   id('quick-model-effort-entry').click();
   assert.deepEqual([...id('quick-model-efforts').querySelectorAll('[data-effort]')].map(item => item.dataset.effort), ['default', 'low', 'high', 'max']);
@@ -126,7 +126,7 @@ test('composer uses the DSH two-row menu and saves real settings, per-model leve
   state.model = { revision: state.model.revision + 1, value: { ...state.model.value, reasoning: 'max' } };
   // Another tab changes the model: the draft keeps its original revision.
   const script = w.document.createElement('script'); script.textContent = 'jarvis.refresh().then(() => document.dispatchEvent(new Event("jarvis:model-updated")))'; w.document.body.append(script);
-  await until(() => id('settings-feedback').textContent.includes('当前草稿已保留'));
+  await until(() => id('settings-feedback').textContent.includes('模型设置已在其他地方更新。草稿已保留'));
   assert.equal(id('setting-timeout').value, '150');
   id('settings-form').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
   await until(() => id('settings-feedback').textContent.includes('重新加载'));

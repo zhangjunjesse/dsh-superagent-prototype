@@ -9,7 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { createApp } from './server.mjs';
 import { Store } from './store.mjs';
-import { mutateProject, mutateMatter, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
+import { extractAndApplyMatterUpdate, mutateProject, mutateMatter, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
+import { readContextTagsView, resolveContextTagsSnapshotSync } from './context-tags.mjs';
 
 const root = new URL('./public/', import.meta.url);
 
@@ -156,8 +157,8 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
 
   const anchor = ui.d.querySelector('#thread .matter-anchor-bar');
   assert.match(anchor.textContent, /TTJF/);
-  assert.match(anchor.textContent, /待你拍板/);
-  assert.match(anchor.textContent, /去拍板 →/);
+  assert.match(anchor.textContent, /待你决定/);
+  assert.match(anchor.textContent, /去决定 →/);
 
   // Click anchor bar -> opens masked floating sheet; scrim click dismisses; re-open & Escape dismisses sheet first
   anchor.click();
@@ -199,7 +200,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   const auditDrawer = ui.d.querySelector('.pm-audit-drawer');
   auditDrawer.open = true;
   auditDrawer.dispatchEvent(new ui.w.Event('toggle'));
-  await until(() => auditDrawer.textContent.includes('尚未关联底层后台工单'), 'lazy audit loaded');
+  await until(() => auditDrawer.textContent.includes('尚未关联任务'), 'lazy audit loaded');
 
   // 在对话中聊 mounts matter tag while keeping attention status
   ui.byId('pm-discuss-btn').click();
@@ -241,10 +242,10 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   assert.match(report({ ...production, productionCheck: quoted }).join(' '), /JW-release.*abcd1234.*普通用户.*提醒详情.*点击提前完成.*刷新后.*操作录像/);
   assert.match(report({ ...production, productionCheck: { ...quoted, workRef: 'JW-old' } })[0], /未附可追溯/);
 
-  // 打回修改 prefill
+  // Rework prefill
   ui.byId('pm-reject-btn').click();
   assert.equal(ui.byId('pm-sheet-overlay').hidden, true);
-  assert.equal(ui.byId('input').value, '打回修改：');
+  assert.equal(ui.byId('input').value, '退回修改：');
   assert.ok(ui.getJarvis().contextTags.getSelectedIds().includes('matter:m-accept'));
 
   // Test CAS 409 recovery when remote revision jumped
@@ -526,7 +527,7 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   const d = w.document;
   const project = { id: 'project', name: '积分' };
   const matters = [
-    { id: 'question', kind: 'inquiry', title: '核实上线时间', targetMilestone: '' },
+    { id: 'question', kind: 'inquiry', title: '核实上线时间', targetMilestone: '', activeWorkRef: 'JW-question', workRefs: ['JW-question'] },
     { id: 'task', kind: 'task', title: '优化动效', targetMilestone: '交互 Demo' },
     { id: 'legacy', title: '调整布局', targetMilestone: '合并 main' },
   ].map(m => ({ ...m, status: 'active', projectId: project.id }));
@@ -555,17 +556,17 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   const badge = '.pm-mini-badge.inquiry';
 
   assert.equal(pm.getState().loaded, false);
-  assert.equal(anchor('question').querySelector(`.anchor-proj + ${badge}`).textContent, '询问');
+  assert.equal(anchor('question').querySelector(`.anchor-proj + ${badge}`).textContent, '仅查询');
   for (const id of ['task', 'legacy']) assert.equal(anchor(id).querySelector(badge), null);
   initialLoad.resolve();
   await until(() => pm.getState().loaded, 'live matters loaded');
   assert.equal(anchor('question').querySelector('.anchor-proj').textContent, project.name);
   assert.equal(anchor('question').querySelectorAll(badge).length, 1);
-  assert.equal(row('question').querySelector(`.pm-row-top ${badge}`).textContent, '询问');
+  assert.equal(row('question').querySelector(`.pm-row-top ${badge}`).textContent, '仅查询');
   anchor('question').click();
-  assert.equal(sheet().querySelector(`.pm-status-chip + ${badge}`).textContent, '询问');
-  assert.equal(sheet().querySelector('.pm-status-hero-title').textContent, '团队正在后台核实并整理答复，收到后会同步给你并自动结项');
-  assert.match(sheet().querySelector('.pm-sheet-meta-col').textContent, /只读询问 · 收到后台答复后自动结项/);
+  assert.equal(sheet().querySelector(`.pm-status-chip + ${badge}`).textContent, '仅查询');
+  assert.equal(sheet().querySelector('.pm-status-hero-title').textContent, '团队正在核实，查完会把答复发给你，这件事会自动结束。');
+  assert.match(sheet().querySelector('.pm-sheet-meta-col').textContent, /仅查询 · 查完自动结束/);
   assert.equal(sheet().querySelector('.pm-milestones-track, [data-milestone]'), null);
   assert.doesNotMatch(sheet().textContent, /做到哪一步/);
 
@@ -573,14 +574,14 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   await pm.refresh();
   assert.equal(anchor('question').querySelector('.anchor-status').textContent, '已完成');
   assert.equal(anchor('question').querySelectorAll(badge).length, 1);
-  assert.equal(row('question').querySelector(badge).textContent, '询问');
-  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '只读询问 · 已结项');
+  assert.equal(row('question').querySelector(badge).textContent, '仅查询');
+  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '仅查询 · 已结束');
   assert.doesNotMatch(sheet().textContent, /收到后台答复后|做到哪一步/);
   assert.equal(sheet().querySelector('.pm-milestones-track'), null);
 
   snapshot = { ...snapshot, revision: 3, matters: matters.map(m => m.kind === 'inquiry' ? { ...m, status: 'cancelled' } : m) };
   await pm.refresh();
-  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '只读询问 · 已取消');
+  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '仅查询 · 已取消');
   assert.equal(sheet().querySelector('.pm-milestones-track'), null);
 
   for (const id of ['task', 'legacy']) {
@@ -588,7 +589,8 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
     assert.equal(anchor(id).querySelector(badge), null);
     row(id).click();
     assert.equal(sheet().querySelector(badge), null);
-    assert.doesNotMatch(sheet().textContent, /只读询问/);
+    assert.equal(sheet().querySelector('.pm-status-hero-title').textContent, '等待安排处理');
+    assert.doesNotMatch(sheet().textContent, /只读询问|仅查询/);
     assert.deepEqual([...sheet().querySelectorAll('.pm-milestones-track [data-milestone]')].map(el => el.textContent),
       ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
     assert.equal(sheet().querySelector('.pm-ms-pill.is-target').textContent, pm.getMatter(id).targetMilestone);
@@ -633,6 +635,68 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = 
   return { w, d, pm, store, byId, row, menuItem, footerButton, writes, notices };
 }
 
+test('rework is sent and displayed verbatim after typing, editing the colon or clearing the work selection', async t => {
+  const prefixes = ['退回修改：', '退回修改:', '打回修改：', '打回修改:'];
+  const matters = prefixes.map((_, i) => ({
+    id: 'review-' + i, title: '核对提醒 ' + i, status: 'attention', actionType: 'accept',
+    activeWorkRef: 'JW-' + i, workRefs: ['JW-' + i], involvement: i === 0 ? 'auto' : 'deep',
+  }));
+  const { w, d, byId, pm, store } = await openLifecyclePage(t, matters);
+  const api = w.jarvis.api;
+  Object.assign(w.jarvis, {
+    ready: Promise.resolve(), url: path => path,
+    state: { contextTags: true, projectsMatters: true, csrf: 'test', turns: [], model: { value: { endpoint: 'test' } } },
+    api: async (path, ...args) => {
+      if (path === '/api/context-tags') return readContextTagsView(store);
+      if (path === '/api/state') return w.jarvis.state;
+      if (path === '/api/rsi/suggestions') return { suggestions: [] };
+      return api(path, ...args);
+    },
+  });
+  w.assistantIdentity = { name: '贾维斯' };
+  w.TextDecoder = TextDecoder;
+  const sent = [];
+  w.fetch = async (url, options) => {
+    assert.equal(url, '/api/chat');
+    const payload = JSON.parse(options.body);
+    sent.push(payload);
+    const { contextTags } = resolveContextTagsSnapshotSync(store, payload.contextTagIds);
+    const turn = { ...payload, contextTags, user: payload.text, assistant: '收到', status: 'complete' };
+    extractAndApplyMatterUpdate(store, { kind: 'user', userText: turn.user, turn, contextTags });
+    w.jarvis.state.turns.push(turn);
+    return new Response(JSON.stringify({ type: 'done', turn }) + '\n');
+  };
+  for (const name of ['context-tags', 'chat']) await w.eval(readFileSync(new URL(name + '.js', root), 'utf8'));
+  const type = value => {
+    byId('input').value = value;
+    byId('input').dispatchEvent(new w.Event('input', { bubbles: true }));
+  };
+  for (const [index, prefix] of prefixes.entries()) {
+    const { id, activeWorkRef } = matters[index];
+    pm.openMatter(id);
+    byId('pm-reject-btn').click();
+    assert.equal(byId('input').value, '退回修改：');
+    const [tag] = w.jarvis.contextTags.getSelectedSnapshot();
+    assert.equal(tag.id, 'matter:' + id);
+    assert.ok(tag.contextText.includes(index === 0 ? '协作方式：自动推进待确认' : '协作方式：重要节点问我'));
+    if (index !== 0) {
+      type('');
+      d.querySelector('.reply-context button').click();
+    }
+    const text = prefix + '补充说明 ' + index;
+    type(text);
+    byId('composer').requestSubmit();
+    await until(() => sent.length === index + 1 && byId('conversation-page').dataset.busy === 'false', 'rework persisted');
+    assert.equal(sent[index].text, text);
+    assert.equal(sent[index].selectedWorkRef, index === 0 ? activeWorkRef : undefined);
+    assert.deepEqual(sent[index].contextTagIds, ['matter:' + id]);
+    const saved = store.setting('projects-matters').value.matters.find(m => m.id === id);
+    assert.equal(saved.status, 'active');
+    assert.equal(saved.rework.reason, '补充说明 ' + index);
+    assert.deepEqual([...d.querySelectorAll('#thread .message.user .bubble > p')].map(p => p.textContent), sent.map(p => p.text));
+  }
+});
+
 test('Inquiry UI: external inquiries without work references stay on the workbench except plans and ideas', async t => {
   const { store, pm, row, byId, d } = await openLifecyclePage(t, []);
   store.save('projects-matters', pm.getState().revision, {
@@ -676,7 +740,7 @@ test('Inquiry UI: a stale sheet assignment button rejects a newly external proje
   target.click();
   assert.deepEqual(writes, []);
   assert.equal(byId('pm-toast').hidden, false);
-  assert.equal(byId('pm-toast').textContent, '目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+  assert.equal(byId('pm-toast').textContent, '这个项目已改为手动跟进。仅查询的事项需要 AI 协作，请选择其他项目。');
   assert.notEqual(d.querySelector('.pm-inline-strip'), strip);
   assert.doesNotMatch(d.querySelector('.pm-inline-strip').textContent, /目标项目/);
   assert.equal(byId('pm-edit-title').value, '未保存的标题');
@@ -719,7 +783,7 @@ test('Matter lifecycle: blocked, paused, planned and ended sheets only offer val
     pm.openMatter(status);
     const pausable = ['blocked', 'attention', 'active', 'plan'].includes(status);
     const ended = ['done', 'cancelled'].includes(status);
-    assert.equal(byId('pm-sheet-pause-btn')?.textContent, pausable ? '搁置' : undefined, status);
+    assert.equal(byId('pm-sheet-pause-btn')?.textContent, pausable ? '暂停' : undefined, status);
     assert.equal(byId('pm-sheet-resume-btn')?.textContent, status === 'paused' ? '恢复推进' : undefined, status);
     assert.equal(byId('pm-sheet-reopen-btn')?.textContent, ended ? '重新打开' : undefined, status);
     if (status === 'blocked' || status === 'paused' || ended) {
@@ -735,8 +799,8 @@ test('Matter lifecycle: blocked, paused, planned and ended sheets only offer val
       assert.equal(d.querySelector('.pm-inline-strip'), null);
     }
     byId('pm-sheet-more-btn').click();
-    assert.equal(Boolean(menuItem('搁置…')), pausable, status);
-    assert.equal(Boolean(menuItem('提前结项…')), !ended, status);
+    assert.equal(Boolean(menuItem('暂停…')), pausable, status);
+    assert.equal(Boolean(menuItem('提前完成…')), !ended, status);
     assert.equal(Boolean(menuItem('取消事项…')), !ended, status);
     assert.equal(Boolean(menuItem('重新打开')), ended, status);
     assert.ok(menuItem('移入回收站…').classList.contains('danger'), status);
@@ -768,8 +832,8 @@ test('Matter lifecycle: sidebar trash requires confirmation, removes only that c
   assert.equal(d.querySelector('.pm-side-scroll').scrollTop, 240, 'opening the menu retains the list position');
   assert.equal(d.activeElement, d.querySelector('.pm-menu-item'));
   assert.ok(Number(w.getComputedStyle(row('duplicate')).zIndex) > 0, 'open row is above its siblings');
-  assert.ok(menuItem('搁置…'));
-  assert.ok(menuItem('提前结项…'));
+  assert.ok(menuItem('暂停…'));
+  assert.ok(menuItem('提前完成…'));
   assert.ok(menuItem('取消事项…'));
   assert.ok(menuItem('移入回收站…').classList.contains('danger'));
   menuItem('移入回收站…').click();
@@ -798,6 +862,24 @@ test('Matter lifecycle: sidebar trash requires confirmation, removes only that c
 
 const liveOrders = { inspectWork: workRef => ({ workRef, status: 'running', canSubmit: true }) };
 
+test('active matter details only claim work is underway for a live current binding', async t => {
+  const { d, row, w } = await openLifecyclePage(t, [
+    { id: 'unbound', title: '待安排', status: 'active' },
+    { id: 'inquiry', title: '待核实', kind: 'inquiry', status: 'active' },
+    { id: 'history', title: '历史任务', status: 'active', workRefs: ['JW-old'] },
+    workMatter('finished', 'JW-ended', 'active'),
+    workMatter('live', 'JW-current', 'active'),
+  ], liveOrders);
+  w.jarvis.isWorkTerminal = ref => ref === 'JW-ended';
+  const title = () => d.querySelector('.pm-status-hero-title').textContent;
+  for (const id of ['unbound', 'inquiry', 'history', 'finished']) {
+    row(id).click();
+    assert.equal(title(), '等待安排处理', id);
+  }
+  row('live').click();
+  assert.equal(title(), '团队正在处理，有重要进展或结果会告诉你。');
+});
+
 function workMatter(id, ref, status = 'blocked') {
   return { id, title: `事项-${id}`, status, activeWorkRef: ref, workRefs: [ref] };
 }
@@ -818,7 +900,7 @@ function holdCommittedReply(w) {
 }
 
 for (const [label, action, confirmId, success] of [
-  ['提前结项…', 'close_early', 'pm-confirm-close-early-btn', '已提前结项'],
+  ['提前完成…', 'close_early', 'pm-confirm-close-early-btn', '已提前完成'],
   ['取消事项…', 'cancel', 'pm-confirm-cancel-btn', '已取消该事项'],
   ['移入回收站…', 'delete', 'pm-confirm-delete-btn', '已移入回收站（可在项目管理回收站还原）'],
 ]) {
@@ -835,8 +917,8 @@ for (const [label, action, confirmId, success] of [
       byId('pm-sheet-more-btn').click();
       menuItem(label).click();
       const copy = d.querySelector('.pm-inline-label').textContent;
-      assert.doesNotMatch(copy, /2 张关联工单推进中/);
-      if (live) assert.match(copy, /通知团队.*停止.*工单/);
+      assert.doesNotMatch(copy, /2 张关联工单推进中|2 项关联任务推进中/);
+      if (live) assert.match(copy, /通知团队.*停止.*任务/);
       else assert.doesNotMatch(copy, /停止|通知团队|推进中/);
       byId(confirmId).click();
       await until(() => !pm.isSaving() && !pm.getState().loading && !byId(confirmId), `${action} saved for ${id}`);
@@ -869,9 +951,9 @@ for (const [label, action, confirmId, success] of [
       menuItem(label).click();
       const copy = d.querySelector('.pm-inline-label').textContent;
       if (id === 'last') {
-        assert.match(copy, /通知团队.*停止.*工单/);
+        assert.match(copy, /通知团队.*停止.*任务/);
       } else {
-        assert.match(copy, /其他.*事项.*共享工单.*不会停止/);
+        assert.match(copy, /其他.*事项.*共享任务.*不会停止/);
         assert.doesNotMatch(byId(confirmId).textContent, /停止/);
       }
       byId(confirmId).click();
@@ -879,7 +961,7 @@ for (const [label, action, confirmId, success] of [
       if (id !== 'last') {
         assert.equal(pm.getMatter('last').activeWorkCanSubmit, true, 'a shared order must not obscure another live order');
         assert.deepEqual(notices, []);
-        assert.match(byId('pm-toast').textContent, /未.*停止.*共享工单/);
+        assert.match(byId('pm-toast').textContent, /未.*停止.*共享任务/);
       }
     }
     assert.deepEqual(notices.map(item => item.workRef), ['JW-last']);
@@ -929,7 +1011,7 @@ for (const [label, action, confirmId, success] of [
     assert.equal(pm.getState().revision, restored.revision);
     assert.ok(row('peer'));
     assert.deepEqual(notices, []);
-    assert.match(byId('pm-toast').textContent, /未.*停止.*共享工单/);
+    assert.match(byId('pm-toast').textContent, /未.*停止.*共享任务/);
   });
 
   test(`Matter lifecycle: ${action} rechecks the server projection when work stops after commit`, async t => {
@@ -979,7 +1061,7 @@ for (const [label, action, confirmId, success] of [
     assert.deepEqual(notices, []);
     const toast = byId('pm-toast');
     assert.ok(toast.classList.contains('warning'));
-    assert.match(toast.textContent, /^无法核实.*工单.*未自动通知停止工单.*对话.*确认/);
+    assert.match(toast.textContent, /^无法核实.*任务.*未自动通知停止任务.*对话.*确认/);
     assert.ok(toast.textContent.includes(success.split('（')[0]));
   });
 }
@@ -1016,7 +1098,7 @@ test('Matter lifecycle: failed delete keeps the card and sheet, with no stop req
   assert.deepEqual(notices, []);
   byId('pm-confirm-delete-btn').click();
   await until(() => byId('pm-toast').textContent.includes('主对话当前忙碌'), 'stop notification warning');
-  assert.match(byId('pm-toast').textContent, /^主对话当前忙碌.*未.*通知.*停止工单.*已移入回收站/);
+  assert.match(byId('pm-toast').textContent, /^主对话当前忙碌.*未.*通知.*停止任务.*已移入回收站/);
   assert.equal(notices.length, 1);
   assert.equal(notices[0].workRef, 'JW-stuck');
   assert.equal(pm.isSheetOpen(), false);
@@ -1093,7 +1175,7 @@ test('Matter lifecycle: menu, edit and confirmation layers block quick decisions
     byId('pm-sheet-edit-btn').click();
     blocked();
     byId('pm-sheet-edit-btn').click();
-    for (const label of ['取消事项…', '提前结项…', '移入回收站…']) {
+    for (const label of ['取消事项…', '提前完成…', '移入回收站…']) {
       byId('pm-sheet-more-btn').click();
       blocked();
       menuItem(label).click();
@@ -1211,7 +1293,7 @@ test('Matter lifecycle: a vanished pause action never transfers Enter or Space t
     if (zone === 'stage') row(id).click();
     const trigger = () => zone === 'stage' ? byId('pm-sheet-more-btn') : row(id).querySelector('.pm-row-more-btn');
     trigger().click();
-    menuItem('搁置…').focus();
+    menuItem('暂停…').focus();
     await mutateMatter(store, { action, id, revision: pm.getState().revision }, liveOrders);
     await pm.refresh({ force: true });
     assert.equal(d.querySelector('.pm-menu'), null);
@@ -1271,7 +1353,7 @@ test('Matter lifecycle: negative and rejected admissions warn first, wrap and re
     if (id === 'rejected') admission.reject(new Error('connection lost'));
     else admission.resolve({ ok: false, error: 'not admitted' });
     await until(() => timer.mock.callCount() > prior, 'failed admission warning');
-    assert.match(toast.textContent, /^停止工单.*通知未确认.*主对话.*已取消该事项/);
+    assert.match(toast.textContent, /^停止任务.*通知未确认.*主对话.*已取消该事项/);
     assert.ok(timer.mock.calls.at(-1).arguments[1] >= 4500);
   }
 });

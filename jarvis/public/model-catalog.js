@@ -102,7 +102,7 @@
   }
   function modelDescription(group, model, locale) {
     const efforts = model.reasoning?.efforts || [];
-    return [groupName(group, locale) + ' · ' + model.id, model.description, efforts.length ? (locale === 'en' ? 'Reasoning: ' : '思考：') + efforts.map(item => `${effortName(item, locale)} (${item.id})`).join(' / ') : ''].filter(Boolean).join('\n');
+    return [groupName(group, locale) + ' · ' + model.id, model.description, efforts.length ? (locale === 'en' ? 'Reasoning: ' : '思考深度：') + efforts.map(item => `${effortName(item, locale)} (${item.id})`).join(' / ') : ''].filter(Boolean).join('\n');
   }
   // Match the ordered letters used by DSH search; provider identity remains searchable too.
   function matchScore(value, query) {
@@ -135,14 +135,14 @@
     }
     trigger.setAttribute('aria-haspopup', 'menu'); trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', id + '-panel');
     const panel = node('div', 'model-catalog-panel'); panel.id = id + '-panel'; panel.hidden = true;
-    panel.setAttribute('aria-label', copy(label + '与推理等级', label + ' and reasoning effort'));
+    panel.setAttribute('aria-label', copy(label + '与思考深度', label + ' and reasoning effort'));
     const menu = node('div', 'model-catalog-menu');
     function cell(kind, name) {
       const button = node('button', 'model-catalog-cell'); button.type = 'button'; button.id = id + '-' + kind + '-entry'; button.setAttribute('role', 'menuitem');
       const value = node('span', 'model-catalog-cell-value'), chevron = node('span', 'model-catalog-cell-chevron'); chevron.append(icon('right'));
       button.append(node('span', 'model-catalog-cell-label', name), value, chevron); menu.append(button); return { button, value };
     }
-    const modelCell = cell('model', copy('模型', 'Model')), effortCell = cell('effort', copy('推理等级', 'Effort'));
+    const modelCell = cell('model', copy('模型', 'Model')), effortCell = cell('effort', copy('思考深度', 'Effort'));
     const modelPage = node('div', 'model-catalog-page'); modelPage.id = id + '-models-page';
     const filters = node('div', 'model-catalog-filters'); filters.append(icon('search'));
     const search = node('input'); search.type = 'search'; search.id = id + '-search'; search.placeholder = copy('搜索模型或来源', 'Search models or providers'); search.autocomplete = 'off';
@@ -157,7 +157,7 @@
     const feedback = node('p', 'model-catalog-feedback'); feedback.setAttribute('role', 'status'); feedback.hidden = true;
     tools.append(failures, refresh, feedback); modelPage.append(filters, warning, results, count, tools);
     const effortPage = node('div', 'model-catalog-page'), efforts = node('div', 'model-catalog-efforts'); effortPage.id = id + '-efforts-page';
-    efforts.id = id + '-efforts'; efforts.setAttribute('role', 'listbox'); efforts.setAttribute('aria-label', copy('推理等级', 'Reasoning effort')); effortPage.append(efforts);
+    efforts.id = id + '-efforts'; efforts.setAttribute('role', 'listbox'); efforts.setAttribute('aria-label', copy('思考深度', 'Reasoning effort')); effortPage.append(efforts);
     const status = node('p', 'model-catalog-status'); status.id = id + '-status'; status.hidden = true; status.setAttribute('role', 'status');
     panel.append(menu, modelPage, effortPage, status); host.replaceChildren(root); document.body.append(panel);
     let catalog = {}, selection = {}, disabled = false, triggerDisabled = initialDisabled, refreshing = false, destroyed = false, view = 'menu', highlighted = 0, animationFrame = 0, lastAnchor = '', openVersion = 0;
@@ -183,7 +183,7 @@
       current.replaceChildren(modelLabel(model, fallback, 'current', locale), node('span', 'model-catalog-current-effort', ' · ' + effort));
       modelCell.value.replaceChildren(modelLabel(model, fallback, 'option', locale)); effortCell.value.textContent = effort;
       trigger.title = [origin, selection.model, effort].filter(Boolean).join(' · ');
-      trigger.setAttribute('aria-label', copy(label + '：' + (model?.name || fallback) + '，' + origin + '，推理等级：' + effort, label + ': ' + (model?.name || fallback) + ', ' + origin + ', reasoning effort: ' + effort));
+      trigger.setAttribute('aria-label', copy(label + '：' + (model?.name || fallback) + '，' + origin + '，思考深度：' + effort, label + ': ' + (model?.name || fallback) + ', ' + origin + ', reasoning effort: ' + effort));
       const missing = selection.model && !model;
       warning.hidden = !missing && !unavailable();
       const reason = typeof catalog.status === 'string' && catalog.status ? catalog.status.replace(/[。.!！]$/, '') + '。' : '';

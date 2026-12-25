@@ -11,10 +11,10 @@ it('walks a Thread timeline newest first with dispositions as tags and its Decis
   await mount()
   await click(zh['tab.trigger'])
   expect(document.querySelector('.dt-ticket .dt-stage')?.textContent).toBe(zh.threadSubscribed)
-  expect(text()).toContain('扇出给 修复回归')
+  expect(text()).toContain('同步给 修复回归')
   await click('这个文案好奇怪')
   expect(document.querySelector('.dt-page-head .dt-btn')?.textContent).toBe(zh['term.trigger'])
-  expect(text()).not.toContain('扇出到 1 个工单')
+  expect(text()).not.toContain('同步给 1 个工单')
   expect(text()).toContain('已过滤：发送者不在这个来源的名单里')
   expect(text()).toContain(zh['term.correlation'])
   expect(all('.dt-event .dt-event-text').map(element => element.textContent)).toEqual(['message e4', 'message e3'])
@@ -85,7 +85,7 @@ it('shows a follow-up delivered to its Ticket without an Eval, a hand-back with 
   await mount()
   const events = () => all('.dt-event').map(event => [event.querySelector('.dt-event-text')?.textContent,
     [...event.querySelectorAll('.dt-tag')].map(tag => tag.textContent), event.querySelector('.dt-hint')?.textContent])
-  expect(events()).toEqual([['message f2', [zh.dispositionQueued], '“修复回归”的执行器把这条触发交回评估：Asks for a new page'],
+  expect(events()).toEqual([['message f2', [zh.dispositionQueued], '“修复回归”的执行助手已将这条消息交回评估：Asks for a new page'],
     ['message f1', [zh.dispositionDelivered], undefined]])
   expect(document.querySelector(`.dt-tag[title="${zh.dispositionDeliveredHint}"]`)).not.toBeNull()
   expect(all('.dt-list .dt-ticket').map(row => [row.querySelector('.dt-open')?.textContent, row.querySelector('.dt-tag')?.textContent]))

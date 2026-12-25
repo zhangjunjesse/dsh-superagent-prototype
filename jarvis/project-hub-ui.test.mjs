@@ -96,6 +96,108 @@ async function openInquiryHub(t, hash, data = inquiryHubData()) {
   return { w, d, byId, pm, store, writes };
 }
 
+test('failed batch dispatch from the drawer restores a paused matter with its pending request', async t => {
+  const data = inquiryHubData();
+  data.projects[0].createdAt = '2026-12-01T00:00:00.000Z';
+  data.matters.push({ id: 'paused', projectId: 'p', title: '核对提醒', status: 'paused', needAction: '请核对', shortSub: '已暂停' });
+  const { w, byId, pm, store, writes } = await openInquiryHub(t, '#projects/item/paused', data);
+  const settled = Promise.withResolvers();
+  w.jarvis = {
+    canSubmitFromMatter: () => true,
+    submitFromMatter: async () => ({ submitted: true, admitted: Promise.resolve({ ok: true }), settled: settled.promise }),
+  };
+  assert.equal(byId('ph-dr-status').value, 'paused');
+  byId('ph-dr-save-dispatch').click();
+  const toast = () => byId('ph-toast-host').textContent;
+  await until(() => toast() === '已发给贾维斯，等待确认安排', 'paused matter sent');
+  assert.equal(pm.getMatter('paused').status, 'active');
+  settled.resolve({ ok: false, hasWork: false, error: '对话失败' });
+  await until(() => toast().includes('恢复'), 'paused matter rollback');
+  assert.deepEqual(writes.map(write => write.action), ['update', 'batch_dispatch', 'update']);
+  assert.equal(pm.getMatter('paused').status, 'paused');
+  assert.equal(pm.getMatter('paused').needAction, '请核对');
+  const saved = (await readProjectsMattersView(store)).matters.find(m => m.id === 'paused');
+  assert.equal(saved.status, 'paused');
+  assert.equal(saved.needAction, '请核对');
+  assert.equal(saved.shortSub, '已暂停');
+  assert.match(toast(), /已恢复事项原状态/);
+});
+
+for (const failure of ['partial', 'conflict', 'new work', 'summary changed', 'request changed', 'grant revoked']) test('batch dispatch distinguishes pending delivery and restore outcome: ' + failure, async t => {
+  const data = inquiryHubData();
+  Object.assign(data.matters.find(m => m.id === 'legacy'), { involvement: 'auto', shortSub: '待复核布局' });
+  data.matters.push({ id: 'second', projectId: 'p', status: 'plan', title: '更新说明', shortSub: '待补图片' });
+  const { w, d, byId, pm, store } = await openInquiryHub(t, '#projects/p/p', data);
+  await mutateMatter(store, { revision: pm.getState().revision, action: 'update', id: 'second', involvement: 'auto' });
+  await pm.refresh({ force: true });
+  const originalGrant = pm.getMatter('second').autonomyGrant.id;
+  assert.equal(pm.getMatter('legacy').autonomyGranted, false);
+  assert.equal(pm.getMatter('second').autonomyGranted, true);
+  const settled = Promise.withResolvers();
+  w.jarvis = {
+    canSubmitFromMatter: () => true,
+    submitFromMatter: async () => ({ submitted: true, admitted: Promise.resolve({ ok: true }), settled: settled.promise }),
+  };
+  for (const id of ['legacy', 'second']) {
+    const check = d.querySelector(`.ph-plan-row[data-ph-item-id="${id}"] .ph-row-check`);
+    check.checked = true;
+    check.dispatchEvent(new w.Event('change', { bubbles: true }));
+  }
+  byId('ph-batch-dispatch').click();
+  const toast = () => byId('ph-toast-host').textContent;
+  await until(() => toast() === '已发给贾维斯，等待确认安排', 'waiting for dispatch confirmation');
+  assert.equal(pm.getMatter('legacy').status, 'active');
+  assert.equal(pm.getMatter('second').status, 'active');
+  assert.equal(pm.getMatter('legacy').autonomyGranted, false, 'preparing a message cannot authorize a legacy matter');
+  assert.equal(pm.getMatter('second').autonomyGrant.id, originalGrant);
+  const send = pm.sendMutation;
+  let attempts = 0;
+  pm.sendMutation = async (endpoint, payload, original) => {
+    if (payload.id === 'second' && ++attempts === 1) {
+      if (failure === 'partial') return { ok: false };
+      if (failure !== 'conflict') {
+        const { revision, value } = store.setting('projects-matters');
+        const current = value.matters.find(m => m.id === 'second');
+        if (failure === 'new work') {
+          current.workRefs = ['JW-abc000000001'];
+          current.activeWorkRef = current.workRefs[0];
+        } else {
+          current.status = 'plan'; // The status alone now looks restored.
+          if (failure === 'summary changed') current.shortSub = '其他窗口更新的说明';
+          else if (failure === 'request changed') current.needAction = '请核对新版本';
+          else delete current.autonomyGrant;
+        }
+        store.save('projects-matters', revision, value);
+        await pm.refresh({ force: true });
+      }
+      return { ok: false, conflict: true };
+    }
+    return send(endpoint, payload, original);
+  };
+  settled.resolve({ ok: false, hasWork: false, error: '对话失败' });
+  await until(() => toast().includes('恢复'), 'restore outcome');
+  assert.equal(pm.getMatter('legacy').status, 'plan');
+  assert.equal(pm.getMatter('legacy').autonomyGranted, false);
+  assert.equal(pm.getMatter('legacy').shortSub, '待复核布局');
+  const saved = await readProjectsMattersView(store);
+  const second = saved.matters.find(m => m.id === 'second');
+  assert.equal(second.autonomyGranted, failure !== 'grant revoked');
+  assert.equal(second.autonomyGrant?.id, failure === 'grant revoked' ? undefined : originalGrant);
+  assert.equal(second.shortSub, failure === 'summary changed' ? '其他窗口更新的说明' : '待补图片');
+  if (failure === 'conflict') {
+    assert.equal(attempts, 2);
+    assert.match(toast(), /已恢复事项原状态/);
+    assert.equal(pm.getMatter('second').status, 'plan');
+  } else {
+    assert.equal(attempts, 1);
+    assert.match(toast(), /部分事项未能恢复，请刷新核对/);
+    assert.doesNotMatch(toast(), /已恢复事项原状态/);
+    assert.equal(pm.getMatter('second').status, ['summary changed', 'request changed', 'grant revoked'].includes(failure) ? 'plan' : 'active');
+    if (failure === 'request changed') assert.equal(second.needAction, '请核对新版本');
+    if (failure === 'new work') assert.equal(pm.getMatter('second').activeWorkRef, 'JW-abc000000001');
+  }
+});
+
 test('Inquiry UI: project lists, counts, inbox, overview and top navigation only include formal tasks', async t => {
   const { d, byId, pm } = await openInquiryHub(t, '#projects/p/p');
   const tab = id => d.querySelector(`[data-ph-project-tab="${id}"]`);
@@ -209,7 +311,7 @@ test('Inquiry UI: save preserves the draft without a PUT if the selected project
   assert.deepEqual(pm.getMatter(inquiry.id), original);
   byId('ph-dr-save').click();
   assert.deepEqual(writes, []);
-  assert.equal(byId('ph-toast-host').textContent, '目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+  assert.equal(byId('ph-toast-host').textContent, '这个项目已改为手动跟进。仅查询的事项需要 AI 协作，请选择其他项目。');
   assert.equal(byId('ph-detail-backdrop').hidden, false);
   assert.equal(byId('ph-dr-note').value, '保留这条草稿');
   assert.equal(byId('ph-dr-project').value, 'other');
@@ -221,9 +323,9 @@ test('Inquiry UI: pending autonomy needs an explicit checkbox and one save to re
   Object.assign(data.matters.find(m => m.id === 'q-active'), { involvement: 'auto', autonomyGranted: false });
   const { w, byId, pm, writes, store } = await openInquiryHub(t, '#projects/item/q-active', data);
   const confirm = () => byId('ph-dr-reconfirm-autonomy');
-  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '托管待确认');
+  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '自动推进待确认');
   assert.equal(confirm().checked, false);
-  assert.match(confirm().labels[0].textContent, /重新确认托管/);
+  assert.match(confirm().labels[0].textContent, /重新确认自动推进/);
   assert.equal(w.projectHubUI.isDirty(), false);
   confirm().click();
   assert.equal(w.projectHubUI.isDirty(), true);
@@ -233,7 +335,7 @@ test('Inquiry UI: pending autonomy needs an explicit checkbox and one save to re
   assert.equal(writes[0].involvement, 'auto');
   assert.equal((await readProjectsMattersView(store)).matters.find(m => m.id === 'q-active').autonomyGranted, true);
   assert.equal(confirm(), null);
-  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '托管少打扰');
+  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '自动推进');
   assert.equal(w.projectHubUI.isDirty(), false);
 });
 
@@ -323,7 +425,7 @@ test('Inquiry UI: direct and workbench routes open the drawer, and trash restore
   const trash = byId('ph-trash-backdrop');
   assert.equal(drawer.hidden, false);
   assert.equal(byId('ph-dr-title').value, '核实状态-done');
-  assert.equal(drawer.querySelector(badge).textContent, '询问');
+  assert.equal(drawer.querySelector(badge).textContent, '仅查询');
   assert.equal(byId('ph-dr-milestone'), null);
   assert.equal(w.projectHubUI.isDirty(), false);
   assert.equal(d.querySelector('[data-ph-item-id="q-done"]'), null);
@@ -353,7 +455,7 @@ test('Inquiry UI: direct and workbench routes open the drawer, and trash restore
     assert.equal(byId('ph-trash-btn').textContent, '回收站 · 1');
     byId('ph-trash-btn').click();
     assert.equal(trash.querySelector('.ph-trash-title').textContent, '核实状态-active');
-    assert.equal(trash.querySelector(badge).textContent, '询问');
+    assert.equal(trash.querySelector(badge).textContent, '仅查询');
   };
   await moveToTrash();
   trash.querySelector('[data-ph-trash-restore]').click();
@@ -564,7 +666,7 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
   const inboxRow = d.querySelector(`[data-ph-item-id="${inboxItemId}"]`);
   const targetSel = inboxRow.querySelector('select[aria-label="选择目标项目"]');
   setVal(targetSel, sjProjId);
-  const assignBtn = [...d.querySelector(`[data-ph-item-id="${inboxItemId}"]`).querySelectorAll('button')].find(b => b.textContent.trim() === '归入');
+  const assignBtn = [...d.querySelector(`[data-ph-item-id="${inboxItemId}"]`).querySelectorAll('button')].find(b => b.textContent.trim() === '移入');
   assignBtn.click();
   await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === inboxItemId)?.projectId === sjProjId, 'assigned to SJ project');
 
@@ -734,7 +836,7 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
   const rollbackId = w.jarvisProjectsMatters.getState().matters.find(m => m.title === '验证下发失败自动回滚').id;
   failNextUpstream = true;
   const rbRow = d.querySelector(`.ph-plan-row[data-ph-item-id="${rollbackId}"]`);
-  const rbDispatchBtn = [...rbRow.querySelectorAll('button')].find(b => b.textContent.trim() === '下发');
+  const rbDispatchBtn = [...rbRow.querySelectorAll('button')].find(b => b.textContent.trim() === '交给贾维斯');
   rbDispatchBtn.click();
   await until(() => byId('ph-toast-host').textContent.includes('已恢复事项原状态'), 'dispatch failure toast triggered rollback');
   await until(() => w.jarvisProjectsMatters.getState().matters.find(m => m.id === rollbackId)?.status === 'plan', 'matter status rolled back to plan');

@@ -13,7 +13,7 @@ const organization = (id, parent) => ({ id, parent, kind: parent ? 'instance' : 
 const event = (id, changes = {}) => ({ id, at: `2026-11-${id === 1 ? '17' : '16'}T0${id}:00:00Z`, organizationId: 'root', organizationName: '集团中枢',
   role: id === 2 ? 'router' : 'worker', level: 'info', event: id === 2 ? 'task.snapshot' : 'tool/result', title: `事件 ${id}`, summary: `任务 task-${id} 已有进展`,
   traceId: id === 2 ? 'work:root:JW-two' : 'work:root:JW-one', refs: {}, historical: id === 2, ...changes });
-const coverage = { since: '2026-11-16T00:00:00Z', sources: [{ id: 'sessions', label: '模型与工具事件', status: 'ready', detail: '已开始收录' },
+const coverage = { since: '2026-11-16T00:00:00Z', sources: [{ id: 'sessions', label: '模型与工具事件', status: 'ready', detail: '已开始记录' },
   { id: 'history', label: '历史数据', status: 'partial', detail: '只保留已有记录，不补造缺失环节' }] };
 const until = async (predicate, label = 'UI condition') => {
   const deadline = Date.now() + 2500;
@@ -86,6 +86,104 @@ async function open(t, { hash = '#logs', runtime = 'dsh', rows = [event(3), even
   return { w, d, id, go, input, submit, backend, requests, listRequests, tick, timers, setVisibility, downloads, blobs };
 }
 
+test('all four topbars reserve a centered navigation slot and log controls occupy a separate wrapping row', t => {
+  const { window } = new JSDOM(html);
+  t.after(() => window.close());
+  const d = window.document;
+  for (const file of ['ui.css', 'operation-logs.css']) {
+    const style = d.createElement('style');
+    style.textContent = readFileSync(new URL(file, publicRoot), 'utf8');
+    d.head.append(style);
+  }
+  const css = element => window.getComputedStyle(element);
+  assert.equal(d.querySelector('#rsi-suggestions small').textContent, '请核对授权内容。填入输入框后，仍需你手动发送才会发起请求。');
+  for (const id of ['conversation-page', 'projects-page', 'settings-page', 'operation-logs-page']) {
+    const header = d.querySelector('#' + id + ' > header');
+    assert.equal(header.children.length, 3, id);
+    const [brand, nav, actions] = header.children;
+    assert.ok(brand.querySelector('[data-assistant-initial]'));
+    assert.ok(brand.querySelector('[data-assistant-name]'));
+    assert.ok(nav.matches('.app-nav'));
+    assert.deepEqual([...nav.children].map(tab => tab.firstChild.textContent), ['工作台', '项目管理', '组织架构', '运行日志']);
+    const link = header.querySelector('[data-dsh-host-link]');
+    assert.ok(actions.contains(link));
+    assert.equal(link.textContent, '原生工作区');
+    assert.equal(link.title, '打开原生工作区');
+    assert.equal(css(header).display, 'grid', id);
+    assert.equal(css(header).gridTemplateColumns.replaceAll(' ', ''), 'minmax(0,1fr)max-contentminmax(max-content,1fr)', id);
+    assert.equal(css(nav).justifySelf, 'center', id);
+    assert.equal(css(brand).minWidth, '0px', id);
+  }
+  const header = d.querySelector('#operation-logs-page > .logs-topbar');
+  assert.ok(header.firstElementChild.matches('.logs-topbar-brand'));
+  assert.ok(header.lastElementChild.matches('[data-dsh-host-link]'));
+  assert.equal(header.querySelectorAll('button, details, [role="status"]').length, 0);
+  const bar = header.nextElementSibling;
+  assert.ok(bar.matches('.logs-status-bar'));
+  assert.ok(bar.nextElementSibling.matches('.logs-workspace'));
+  for (const id of ['logs-count', 'logs-refresh-status', 'logs-refresh', 'logs-toggle-refresh', 'logs-coverage',
+    'logs-coverage-summary', 'logs-coverage-since', 'logs-coverage-sources']) {
+    assert.equal(d.querySelectorAll('#' + id).length, 1, id);
+    assert.equal(header.querySelector('#' + id), null, id);
+    assert.ok(bar.contains(d.getElementById(id)), id);
+  }
+  assert.equal(css(bar).display, 'flex');
+  assert.equal(css(bar).flexWrap, 'wrap');
+  assert.equal(css(bar).justifyContent, 'space-between');
+  const popover = bar.querySelector('#logs-coverage .logs-coverage-popover');
+  assert.equal(css(popover).position, 'absolute');
+  assert.equal(css(popover).overflow, 'auto');
+  assert.ok(Number(css(bar).zIndex) > 0);
+  for (let parent = popover.parentElement; parent !== header.parentElement; parent = parent.parentElement) {
+    assert.doesNotMatch(css(parent).overflow, /hidden|clip|auto|scroll/);
+  }
+});
+
+test('status row keeps manual refresh, pause, resume and the coverage disclosure interactive', async t => {
+  const ui = await open(t);
+  await until(() => !ui.id('logs-coverage').hidden);
+  const bar = ui.d.querySelector('.logs-status-bar');
+  const refresh = bar.querySelector('#logs-refresh'), toggle = bar.querySelector('#logs-toggle-refresh');
+  const info = bar.querySelector('#logs-coverage'), summary = bar.querySelector('#logs-coverage-summary');
+  assert.equal(ui.id('logs-refresh-status').textContent, '自动刷新中');
+  assert.match(summary.textContent, /2 项来源.*1 项记录不完整/);
+  summary.click();
+  assert.equal(info.open, true);
+  assert.equal(info.querySelectorAll('#logs-coverage-sources li').length, 2);
+  ui.id('logs-coverage-since').click();
+  assert.equal(info.open, true);
+  ui.d.dispatchEvent(new ui.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  assert.equal(info.open, false);
+  summary.click();
+  toggle.click();
+  assert.equal(info.open, false);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(ui.id('logs-refresh-status').textContent, '已暂停更新');
+  const before = ui.listRequests().length;
+  await ui.tick();
+  assert.equal(ui.listRequests().length, before);
+  ui.backend.rows.unshift(event(4));
+  refresh.click();
+  await until(() => ui.id('logs-count').textContent === '匹配 4 条 · 已显示 2 条');
+  assert.equal(ui.listRequests().length, before + 1);
+  assert.equal(toggle.textContent, '恢复更新');
+  toggle.click();
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  await ui.tick();
+  assert.equal(ui.listRequests().length, before + 2);
+  assert.ok(ui.listRequests().every(request => request.method === 'GET'));
+});
+
+test('coverage keeps every failure reason and its separators when describing task forwarding', async t => {
+  const detail = '部分交办记录读取失败：文件 A 无法打开；部分交办记录读取失败：文件 B 已损坏;保留这条补充说明。';
+  const ui = await open(t);
+  ui.backend.coverage = { ...coverage, sources: [{ id: 'gateway', status: 'partial', label: '交办与反馈', detail }] };
+  ui.id('logs-refresh').click();
+  await until(() => ui.id('logs-coverage-sources').textContent.includes('文件 B'));
+  const note = ui.id('logs-coverage-sources').querySelector('li span:last-child');
+  assert.equal(note.textContent, ' · 部分任务转发记录读取失败：文件 A 无法打开；部分任务转发记录读取失败：文件 B 已损坏;保留这条补充说明。');
+});
+
 test('logs are an independent DSH page and preserve conversation DOM, input and original organization navigation', async t => {
   const ui = await open(t, { hash: '' });
   const messages = [...ui.id('thread').children]; ui.input('input', '尚未发送的内容');
@@ -100,7 +198,9 @@ test('logs are an independent DSH page and preserve conversation DOM, input and 
   assert.equal(ui.id('operation-logs-page').parentElement, ui.d.body);
   assert.equal(ui.id('logs-count').textContent, '匹配 3 条 · 已显示 2 条');
   assert.deepEqual([...ui.id('logs-list').querySelectorAll('[data-log-id]')].map(button => button.dataset.logId), ['3', '2']);
-  assert.match(ui.id('logs-coverage').textContent, /同一流程仅展示已收录事件/);
+  assert.match(ui.id('logs-coverage-since').textContent, /^记录开始时间：.*每个流程只显示已保存的记录/);
+  assert.equal(ui.id('logs-list-heading-title').textContent, '最新记录');
+  assert.equal(ui.id('logs-list-heading-sub').textContent, '按时间顺序');
   await ui.go(''); assert.deepEqual([...ui.id('thread').children], messages); assert.equal(ui.id('input').value, '尚未发送的内容');
   ui.w.superagentSettings = { mountSuperagentSettings(target, options) {
     target.dataset.instance = options.instanceId; target.dataset.section = options.location.group;
@@ -296,11 +396,138 @@ test('message inputs and outputs remain readable, while snapshots and omitted da
   ui.id('logs-list').querySelector('[data-log-id="3"]').click(); await until(() => ui.id('logs-readable').textContent.includes('请核对'));
   assert.match(ui.id('logs-readable').textContent, /^输入请核对/);
   ui.id('logs-list').querySelector('[data-log-id="2"]').click(); await until(() => ui.id('logs-readable').textContent.includes('等待确认验收'));
-  assert.match(ui.id('logs-record-note').textContent, /状态快照/);
+  assert.match(ui.id('logs-record-note').textContent, /当时状态/);
+  assert.match(ui.id('logs-readable').textContent, /状态详情.*等待确认验收/);
   ui.backend.details.get(3).detail = { omitted: true, reason: '记录超过明细大小上限', originalBytes: 5000000, sha256: 'known-hash' };
   ui.id('logs-list').querySelector('[data-log-id="3"]').click(); await until(() => ui.id('logs-readable').textContent.includes('known-hash'));
-  assert.match(ui.id('logs-detail-status').textContent, /未完整收录/); assert.match(ui.id('logs-readable').textContent, /5000000/);
+  assert.match(ui.id('logs-detail-status').textContent, /详情未完整保存/); assert.match(ui.id('logs-readable').textContent, /详情未完整保存.*5000000/);
   assert.equal(ui.id('logs-detail-status').hidden, false);
+});
+
+test('archived system titles and statuses read naturally while original data and exports stay exact', async t => {
+  const cases = [
+    ['core/outbox/snapshot', '结果投递状态快照', 'sent', '结果已发送', '已发送给上级'],
+    ['instance/process-delegation/in/snapshot', '接收上级交办状态快照', 'trigger', '已收到上级安排', '触发执行'],
+    ['core/trigger/snapshot', '收到请求状态快照', 'disposition', '已收到新请求', '处理方式'],
+    ['core/outbox/snapshot', '结果投递状态快照', 'failed', '结果发送失败', '处理失败'],
+    ['core/outbox/snapshot', '结果投递状态快照', 'pending', '结果等待发送', '等待处理'],
+  ];
+  const rows = cases.map(([kind, title, summary], index) => event(index + 1, { role: 'gateway', event: kind, title, summary }));
+  const traceId = rows[0].traceId;
+  const traces = [{ traceId, workRef: 'JW-one', title: '任务记录', latestId: rows[0].id, latestTitle: rows[0].title, latestSummary: 'sent' }];
+  const pipeline = [{ id: 'root', name: '集团', keyCount: 3, lastTitle: rows[2].title }];
+  const ui = await open(t, { rows, hash: '#logs?trace=' + encodeURIComponent(traceId), hook: request => request.path === '/api/logs' ?
+    Response.json({ items: rows, supportsModes: true, nextCursor: null, total: rows.length, coverage, traces, pipeline }) : undefined });
+  await until(() => ui.id('logs-list').children.length === rows.length);
+  const traceTitle = () => ui.d.querySelector('[data-pick-trace="work:root:JW-one"] .logs-tc-sub:last-child').textContent;
+  const railTitle = () => ui.d.querySelector('[data-pipeline-org="root"]').title;
+  assert.equal(traceTitle(), '结果已发送');
+  assert.equal(railTitle(), '集团 · 已收到新请求');
+  assert.equal(ui.id('logs-role').querySelector('[value="gateway"]').textContent, '任务转发');
+  assert.equal(ui.id('logs-detail-raw').querySelector('summary').textContent, '原始数据 (JSON)');
+  for (const [index, row] of rows.entries()) {
+    const [, , status, title, summary] = cases[index];
+    const original = ui.backend.details.get(row.id);
+    original.detail = { provenance: 'snapshot', record: { status, id: 'sent' } };
+    const button = ui.id('logs-list').querySelector('[data-log-id="' + row.id + '"]');
+    assert.equal(button.querySelector('.logs-event-title').textContent, title);
+    assert.equal(button.querySelector('.logs-event-summary').textContent, summary);
+    button.click();
+    await until(() => !ui.id('logs-export').disabled);
+    assert.equal(ui.id('logs-detail-title').textContent, title);
+    assert.equal(ui.id('logs-detail-summary').textContent, summary);
+    assert.equal(ui.id('logs-readable').textContent, '状态详情状态' + summary + 'idsent');
+    assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), original);
+    ui.id('logs-export').click();
+    assert.deepEqual(JSON.parse(await ui.blobs.at(-1).text()), original);
+  }
+  ui.d.querySelector('[data-log-mode="all"]').click();
+  await until(() => ui.id('logs-list').children.length === rows.length);
+  assert.deepEqual([...ui.d.querySelectorAll('.logs-event-title')].map(title => title.textContent), rows.map(row => row.title));
+  assert.equal(traceTitle(), rows[0].title);
+  assert.equal(railTitle(), '集团 · ' + rows[2].title);
+  assert.equal(ui.id('logs-detail-title').textContent, rows.at(-1).title);
+  assert.equal(ui.id('logs-detail-summary').textContent, 'pending');
+  ui.d.querySelector('[data-log-mode="milestones"]').click();
+  await until(() => ui.id('logs-list').children.length === rows.length);
+  assert.equal(ui.id('logs-detail-summary').textContent, '等待处理');
+  assert.equal(ui.id('logs-detail-title').textContent, '结果等待发送');
+  assert.equal(ui.id('logs-list-heading-sub').textContent, '部门交接与结果');
+  assert.equal(traceTitle(), '结果已发送');
+  assert.equal(railTitle(), '集团 · 已收到新请求');
+});
+
+test('custom titles ending in 快照 and unrelated sent values survive in the list, detail and trace', async t => {
+  const rows = [
+    event(3, { event: 'gateway/events/snapshot', title: '请保存快照', summary: 'sent' }),
+    event(2, { event: 'notification/send', title: '通知已发送', summary: 'sent' }),
+    event(1, { event: 'core/outbox/snapshot', title: '结果投递状态快照', summary: 'sent' }),
+  ];
+  const traceId = rows[0].traceId;
+  const traces = [{ traceId, workRef: 'JW-one', title: '工作进展', latestId: 3, latestTitle: rows[0].title, latestSummary: 'sent' }];
+  const ui = await open(t, { hash: '#logs?trace=' + encodeURIComponent(traceId), rows, hook: request => request.path === '/api/logs' ?
+    Response.json({ items: rows, total: rows.length, nextCursor: null, supportsModes: true, traces,
+      pipeline: [{ id: 'root', name: '集团', keyCount: 3, lastTitle: rows[0].title }] }) : undefined });
+  await until(() => ui.id('logs-list').children.length === rows.length);
+  const button = id => ui.id('logs-list').querySelector('[data-log-id="' + id + '"]');
+  assert.equal(button(3).querySelector('.logs-event-title').textContent, '请保存快照');
+  assert.match(ui.id('logs-trace-list').textContent, /请保存快照/);
+  assert.match(ui.d.querySelector('[data-pipeline-org="root"]').title, /请保存快照/);
+  assert.equal(button(2).querySelector('.logs-event-summary').textContent, 'sent');
+  assert.equal(button(3).querySelector('.logs-event-summary').textContent, 'sent');
+  assert.equal(button(1).querySelector('.logs-event-summary').textContent, '已发送给上级');
+  ui.backend.details.get(3).detail = { provenance: 'snapshot', record: { status: 'sent' } };
+  button(3).click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-detail-title').textContent, '请保存快照');
+  assert.equal(ui.id('logs-detail-summary').textContent, 'sent');
+  assert.equal(ui.id('logs-readable').textContent, '状态详情状态sent');
+});
+
+test('non-snapshot titles containing 状态快照 stay verbatim in every log mode', async t => {
+  const rows = [
+    event(3, { kind: 'event', event: 'user/message', title: '请保存状态快照' }),
+    // An explicit record kind takes precedence over a legacy event code.
+    event(1, { kind: 'event', event: 'core/outbox/snapshot', title: '请保存订单状态快照', summary: 'sent' }),
+  ];
+  const traceId = rows[0].traceId;
+  const traces = [{ traceId, workRef: 'JW-one', latestId: rows[1].id, latestTitle: rows[1].title }];
+  const pipeline = [{ id: 'root', name: '集团', lastTitle: rows[1].title, keyCount: 2 }];
+  const ui = await open(t, { hash: '#logs?trace=' + encodeURIComponent(traceId), rows, hook: request => request.path === '/api/logs' ?
+    Response.json({ items: rows, supportsModes: true, nextCursor: null, total: rows.length, traces, pipeline }) : undefined });
+  for (const mode of ['key', 'milestones', 'all']) {
+    if (mode !== 'key') ui.d.querySelector('[data-log-mode="' + mode + '"]').click();
+    await until(() => ui.listRequests().at(-1)?.query.get('mode') === mode && ui.id('logs-list').children.length === rows.length);
+    assert.deepEqual([...ui.d.querySelectorAll('.logs-event-title')].map(el => el.textContent), rows.map(row => row.title), mode);
+    assert.equal(ui.d.querySelector('[data-log-id="1"] .logs-event-summary').textContent, 'sent', mode);
+    assert.equal(ui.d.querySelector('[data-pick-trace="work:root:JW-one"] .logs-tc-sub:last-child').textContent, rows[1].title, mode);
+    assert.equal(ui.d.querySelector('[data-pipeline-org="root"]').title, '集团 · ' + rows[1].title, mode);
+    for (const row of rows) {
+      ui.d.querySelector('[data-log-id="' + row.id + '"]').click();
+      await until(() => !ui.id('logs-export').disabled);
+      assert.equal(ui.id('logs-detail-title').textContent, row.title, mode);
+      assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).title, row.title, mode);
+    }
+  }
+});
+
+test('the key heading reports a merge only when both recorded tool rows are present', async t => {
+  const call = event(1, { event: 'tool/call', title: '调用工具 · read' });
+  const result = event(2, { event: 'tool/result', title: '工具返回 · read', pairedCall: { id: 1, toolName: 'read' } });
+  const rows = [result];
+  const ui = await open(t, { rows, hook: request => request.path === '/api/logs' ?
+    Response.json({ items: rows, total: rows.length, nextCursor: null, supportsModes: true }) : undefined });
+  await until(() => ui.id('logs-list').children.length === 1);
+  const heading = ui.id('logs-list-heading-sub');
+  assert.equal(heading.textContent, '关键步骤');
+  rows.push(call);
+  await ui.tick();
+  assert.equal(heading.textContent, '关键步骤 · 已合并同类工具记录');
+  assert.equal(ui.id('logs-list').children.length, 1);
+  ui.d.querySelector('[data-log-mode="all"]').click();
+  await until(() => ui.id('logs-list').children.length === 2);
+  assert.equal(ui.d.querySelector('[data-log-id="2"] .logs-event-title').textContent, result.title);
+  assert.equal(ui.d.querySelector('[data-log-id="2"] .logs-event-summary').textContent, result.summary);
 });
 
 test('explicit related work references open separate task flows without joining all tasks in one turn', async t => {
@@ -355,6 +582,42 @@ test('narrow-screen selection brings readable details into view without opening 
   assert.equal(ui.id('logs-detail-raw').open, false);
   const css = readFileSync(new URL('operation-logs.css', publicRoot), 'utf8');
   assert.match(css, /@media \(max-width:720px\)/); assert.match(css, /grid-template-columns:minmax\(0,1fr\) minmax\(0,1fr\)/);
+});
+
+test('desktop scrolls the log pane while mobile lets the page grow through the last row and load-more button', t => {
+  const { window } = new JSDOM(html);
+  t.after(() => window.close());
+  const d = window.document;
+  const addCSS = text => {
+    const style = d.createElement('style');
+    style.textContent = text;
+    d.head.append(style);
+    return style.sheet;
+  };
+  const sheet = addCSS(readFileSync(new URL('operation-logs.css', publicRoot), 'utf8'));
+  const page = d.getElementById('operation-logs-page');
+  page.hidden = false;
+  const css = element => window.getComputedStyle(element);
+  const panel = page.querySelector('.logs-list-panel');
+  assert.equal(css(page).height, '100dvh');
+  assert.equal(css(page).overflow, 'hidden');
+  assert.equal(css(panel).overflow, 'auto');
+  // jsdom does not evaluate viewport widths. Apply the matching rules in source order.
+  const mobileRules = [...sheet.cssRules].filter(rule => {
+    const match = rule.conditionText?.match(/^\(max-width:\s*(\d+)px\)$/);
+    return match && Number(match[1]) >= 320;
+  });
+  addCSS(mobileRules.flatMap(rule => [...rule.cssRules].map(child => child.cssText)).join('\n'));
+  assert.equal(css(page).minHeight, '100dvh');
+  for (const id of ['logs-list', 'logs-more']) {
+    for (let element = d.getElementById(id).parentElement; element !== d.body; element = element.parentElement) {
+      const style = css(element);
+      assert.equal(style.height, 'auto', element.className);
+      assert.equal(style.maxHeight, 'none', element.className);
+      assert.equal(style.overflow, 'visible', element.className);
+      if (element !== page) assert.equal(style.flexShrink, '0', element.className);
+    }
+  }
 });
 
 test('quick filter chips filter logs by level and role, support reset, and search input debounces cleanly', async t => {
@@ -577,7 +840,12 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   assert.equal(ui.id('logs-trace-sidebar').hidden, false);
   assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
   assert.equal(ui.id('logs-noise-fold').hidden, false);
-  assert.match(ui.id('logs-noise-fold-text').textContent, /7 条/);
+  assert.equal(ui.id('logs-noise-fold-text').textContent, '已隐藏 7 条系统内部过程记录');
+  assert.equal(ui.id('logs-mode-switch').getAttribute('aria-label'), '日志显示范围');
+  assert.deepEqual([...ui.d.querySelectorAll('[data-log-mode]')].map(b => b.textContent), ['关键步骤', '部门交接与结果', '全部明细']);
+  assert.equal(ui.id('logs-list-heading-sub').textContent, '关键步骤 · 已合并同类工具记录');
+  assert.match(ui.id('logs-trace-list').textContent, /全部动态包含所有部门和系统记录/);
+  assert.match(ui.id('logs-trace-list').textContent, /3 条关键（共 10 条）/);
   // Paired tool/call (id 10) is collapsed into paired tool/result (id 11) in key mode without q.
   assert.equal(ui.id('logs-list').querySelector('[data-log-id="10"]'), null);
   const pairedRow = ui.id('logs-list').querySelector('[data-log-id="11"]');
@@ -585,12 +853,13 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   assert.match(pairedRow.textContent, /bash/);
   assert.match(pairedRow.textContent, /运行构建检查 · pnpm build/);
   assert.match(pairedRow.textContent, /2\.0s/);
-  assert.equal(ui.id('logs-count').textContent, '匹配 4 条 · 已显示 3 项动作');
+  assert.equal(ui.id('logs-count').textContent, '匹配 4 条 · 已显示 3 条');
 
   // Entering q unhides tool/call so exact text search matches remain clickable.
   ui.input('logs-query', 'bash');
   await until(() => ui.listRequests().at(-1)?.query.get('q') === 'bash' && ui.id('logs-list').querySelector('[data-log-id="10"]') !== null);
   assert.match(ui.id('logs-list').querySelector('[data-log-id="10"]').textContent, /xss/);
+  assert.equal(ui.id('logs-list-heading-sub').textContent, '关键步骤');
   ui.input('logs-query', '');
   ui.submit('logs-filters');
   await until(() => !ui.listRequests().at(-1)?.query.get('q') && ui.id('logs-list').querySelector('[data-log-id="11"]') !== null && ui.id('logs-list').querySelector('[data-log-id="10"]') === null);
@@ -598,7 +867,7 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   // Clicking paired tool/result opens on-demand drawer and loads both input command & output while preserving exact JSON for primary event 11.
   ui.id('logs-list').querySelector('[data-log-id="11"]').click();
   await until(() => ui.id('logs-body').classList.contains('has-detail') && !ui.id('logs-export').disabled);
-  assert.match(ui.id('logs-readable').textContent, /配对输入命令 \/ 参数/);
+  assert.match(ui.id('logs-readable').textContent, /调用的工具.*执行参数/);
   assert.match(ui.id('logs-readable').textContent, /pnpm build/);
   assert.match(ui.id('logs-readable').textContent, /build succeeded/);
   assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, 11);
@@ -619,6 +888,8 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   ui.id('logs-trace-list').querySelector('[data-pick-trace="work:child:JW-beta"]').click();
   await until(() => ui.listRequests().at(-1)?.query.get('trace') === 'work:child:JW-beta' && !ui.id('logs-handoff-rail').hidden);
   assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('logs-handoff-rail').getAttribute('aria-label'), '部门流转');
+  assert.equal(ui.id('logs-handoff-rail').querySelector('.logs-rail-label').textContent, '部门流转');
   assert.equal(ui.id('operation-logs-page').querySelector('img,script'), null);
 
   // Handoff rail org pill toggles organization filter; sidebar collapse toggles; noise fold switches to mode=all.
