@@ -87,6 +87,7 @@ test('prompt API keeps the briefing read-only in saved and draft views of a pre-
     assert.equal(value.text, text);
     const briefing = value.sections.find(section => section.name === '表达与汇报规范');
     assert.equal(briefing.editable, false);
+    assert.match(briefing.text, /^日常对话与派活口语规范[\s\S]*绝不念任务编号[\s\S]*只回 1–2 句/);
     assert.match(briefing.text, /jarvis-actions[\s\S]*ledger_sync/);
     assert.match(briefing.text, /updates 包含 1–10 项更新.*note 必须为单行且最多 64 字/);
     const lookup = value.sections.find(section => section.name === '查询近期汇报');

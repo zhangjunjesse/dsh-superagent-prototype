@@ -64,7 +64,9 @@ test('regenerating an ordinary reply preserves user text and scopes recovery gui
 test('role defaults initialize once; previews do not persist; saving and restoring defaults keep their own revision', async t => {
   const f = fixture(t); await f.runtime.ready();
   const first = await f.runtime.prompts(); assert.equal(first.revision, 0); assert.equal(first.text, defaultPromptText);
-  assert.match(defaultPromptText, /耗时执行/); assert.match(defaultPromptText, /收到回执后简短告知已交办并结束当前轮次/);
+  assert.match(defaultPromptText, /耗时执行/);
+  assert.match(defaultPromptText, /当前真实用户的授权.*request\.quote 引用当前用户原文.*queued 只表示可靠收到.*不能声称.*已开始或已完成/);
+  assert.match(defaultPromptText, /1–2 句.*口语.*不念任务编号.*内部.*结束当前轮次.*不等待结果.*不反复轮询/);
   const text = '  custom role\n{{literal}}\twith whitespace  ';
   const preview = await f.runtime.previewPrompts({ text }); assert.equal(preview.text, text); assert.ok(preview.effectiveText.includes(text));
   assert.equal((await f.runtime.prompts()).revision, 0); assert.equal((await f.runtime.prompts()).text, defaultPromptText);
@@ -73,6 +75,25 @@ test('role defaults initialize once; previews do not persist; saving and restori
   await assert.rejects(f.runtime.savePrompts({ revision: 0, text: 'stale' }), error => error.status === 409);
   const restored = await f.runtime.savePrompts({ revision: 1, text: first.defaultText }); assert.equal(restored.revision, 2); assert.equal(restored.text, first.defaultText);
   assert.equal((await f.runtime.state()).promptManagement, true);
+});
+
+test('fixed briefing puts short spoken handoffs first and keeps task numbers and internal checklists out of replies', async t => {
+  const { runtime } = fixture(t); await runtime.ready();
+  const { text } = runtime.promptSettings.snapshot().sections.find(section => section.name === '表达与汇报规范');
+  assert.match(text, /^日常对话与派活口语规范.*最高优先级/);
+  assert.match(text, /面对面正常聊天.*简短.*直白.*禁止书面往来腔/);
+  assert.match(text, /正文绝不念任务编号（JW-\.\.\.）或内部工单号.*底部.*事项卡片.*展示编号/);
+  assert.match(text, /交给部门时.*只回 1–2 句.*20–50 字.*哪个部门.*有结果马上.*缺关键信息/);
+  assert.match(text, /绝不复述用户刚说过的话.*排查清单.*详细步骤.*commit 哈希.*内部方案/);
+  assert.match(text, /好，我让研发部去查一下，有结果马上跟你说。对了，你是在哪个页面没看到？/);
+  assert.match(text, /对话正文、表格状态、折叠标题和 jarvis-actions 按钮文字.*讲人话/);
+  assert.doesNotMatch(text, /只读核查|只读询问|卡点|拍板|下发|承接|护栏|归口|收口|搁置|结项|打回|回执|技术证据|推进中/);
+  const fixed = fixedDailyInstructions();
+  const frames = fixedFrames(fixedRoleInstructions(), fixed);
+  for (const section of [text, defaultPromptText, runtime.promptSettings.snapshot('retry').sections.find(s => s.name === '重新生成回复').text]) {
+    assert.ok(fixed.includes(section));
+    for (const line of section.split('\n')) assert.equal(frames.system(line), '');
+  }
 });
 
 test('user and background turns retain one fixed briefing across default and custom roles without exempting custom text', async t => {
@@ -84,10 +105,10 @@ test('user and background turns retain one fixed briefing across default and cus
   assert.match(defaultPromptText, /后台反馈本身.*不授权新增交办、修改代码、合并或部署.*独立核验.*L2 托管授权仍有效.*专属托管协议/);
   assert.match(briefing.text, /表达与汇报规范.*后台任务反馈或部门报告.*归纳结果.*内部代号.*实际影响.*不照搬技术日志/);
   assert.match(briefing.text, /1–2 句.*250 字以内/);
-  assert.match(briefing.text, /2 项及以上.*3–4 列.*Markdown 表格.*已上线.*待确认.*失败/);
+  assert.match(briefing.text, /2 项及以上.*3–4 列.*Markdown 表格.*已上线、已完成、进行中、待确认、受阻、待安排、失败/);
   assert.match(briefing.text, /业务含义.*实际影响.*未解释.*G1–G4.*ORIG-1~8/);
-  assert.match(briefing.text, /<details>\n<summary>查看技术证据与明细<\/summary>[\s\S]+<\/details>/);
-  assert.match(briefing.text, /1–3 个.*建议.*只读询问.*直接收尾/);
+  assert.match(briefing.text, /原始记录.*折叠块.*\n<details>\n<summary>查看详细过程<\/summary>[\s\S]+<\/details>/);
+  assert.match(briefing.text, /用户决定.*1–3 个.*建议.*仅查询.*直接收尾/);
   assert.match(briefing.text, /失败、阻塞、未测限制和待核对项.*不得编造.*越权新增交办/);
   assert.match(briefing.text, /1500 字符.*截断.*….*脱敏的文件或制品引用.*jarvis_work_query.*只读核对完整证据.*再下结论.*待核对.*不得猜测/);
   assert.match(briefing.text, /反馈本身不授予新权限.*不得据此新增交办、修改代码、合并或部署.*独立核验.*L2 托管授权仍有效.*本轮已激活.*专属协议.*否则只查询.*不得新增交办/);

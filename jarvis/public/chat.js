@@ -1759,7 +1759,53 @@
     if (matter.status === 'paused') return { text: '已暂停', cta: '查看事项 →' };
     if (matter.status === 'done') return { text: '已完成', cta: '查看事项 →' };
     if (matter.status === 'cancelled') return { text: '已取消', cta: '查看事项 →' };
-    return { text: '推进中', cta: '查看事项 →' };
+    return { text: matter.kind === 'inquiry' && matter.status === 'active' ? '查询中' : '进行中', cta: '查看事项 →' };
+  }
+  const anchorCopyTimers = new Map();
+  function clearAnchorCopyTimer(button) {
+    clearTimeout(anchorCopyTimers.get(button));
+    anchorCopyTimers.delete(button);
+  }
+  function createMatterAnchorRef(workRef) {
+    const button = taskNode('button', 'matter-anchor-ref');
+    button.type = 'button';
+    button.value = workRef;
+    button.setAttribute('aria-live', 'polite');
+    let copySeq = 0;
+    function reset() {
+      if (button.textContent !== workRef) button.textContent = workRef;
+      button.title = '点击复制编号';
+      button.setAttribute('aria-label', `复制任务编号 ${workRef}`);
+    }
+    reset();
+    button.addEventListener('click', async event => {
+      event.stopPropagation();
+      const seq = ++copySeq;
+      clearAnchorCopyTimer(button);
+      reset();
+      let copied = false;
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(workRef);
+          copied = true;
+        }
+      } catch { /* Fall back to manual copying. */ }
+      if (seq !== copySeq || !button.isConnected) return;
+      if (copied) {
+        button.textContent = button.title = '已复制';
+      } else {
+        button.textContent = workRef;
+        button.title = '没能自动复制，请手动复制';
+        try { window.getSelection()?.selectAllChildren(button); }
+        catch { /* The user can still select the number manually. */ }
+      }
+      button.setAttribute('aria-label', button.title);
+      anchorCopyTimers.set(button, setTimeout(() => {
+        anchorCopyTimers.delete(button);
+        reset();
+      }, 1500));
+    });
+    return button;
   }
   function updateMatterAnchorBarNode(anchor, matter) {
     const pm = window.jarvisProjectsMatters;
@@ -1768,31 +1814,46 @@
     const pres = matterStatusPresentation(matter);
     anchor.className = `matter-anchor-bar is-${status}`;
     anchor.setAttribute('data-open-matter-id', matter.id);
-    anchor.replaceChildren();
 
-    const main = document.createElement('span'); main.className = 'anchor-main';
+    const main = anchor.querySelector('.anchor-main');
     const icon = document.createElement('span'); icon.className = `anchor-icon ${status}`;
     icon.append(matterAnchorSvg(status));
     const projSpan = document.createElement('span'); projSpan.className = 'anchor-proj';
     projSpan.textContent = proj ? proj.name : '待归类';
     const titleSpan = document.createElement('span'); titleSpan.className = 'anchor-title';
     titleSpan.textContent = matter.title || '事项';
-    main.append(icon, projSpan);
+    main.replaceChildren(icon, projSpan);
     if (matter.kind === 'inquiry') main.append(taskNode('span', 'pm-mini-badge inquiry', '仅查询'));
     main.append(titleSpan);
 
-    const right = document.createElement('span'); right.className = 'anchor-right';
-    const st = document.createElement('span'); st.className = `anchor-status ${status}`;
+    // Keep focus and pending copy feedback through live matter refreshes.
+    const right = anchor.querySelector('.anchor-right');
+    const workRef = matter.activeWorkRef || anchor.dataset.turnWorkRef;
+    const ref = right.querySelector('.matter-anchor-ref');
+    if (ref?.value !== workRef) {
+      if (ref) {
+        clearAnchorCopyTimer(ref);
+        ref.remove();
+      }
+      if (workRef) right.prepend(createMatterAnchorRef(workRef));
+    }
+    const st = right.querySelector('.anchor-status');
+    st.className = `anchor-status ${status}`;
     st.textContent = pres.text;
-    const cta = document.createElement('span'); cta.className = 'anchor-cta';
+    const cta = right.querySelector('.anchor-cta');
     cta.textContent = pres.cta;
-    right.append(st, cta);
-
-    anchor.append(main, right);
+    cta.setAttribute('aria-label', pres.cta.replace(' →', '') + '，' + titleSpan.textContent);
   }
-  function createMatterAnchorBar(matter) {
-    const anchor = document.createElement('button');
-    anchor.type = 'button';
+  function createMatterAnchorBar(matter, turn) {
+    const anchor = document.createElement('div');
+    const first = turn.workRefs?.[0];
+    const fallback = typeof first === 'string' ? first : first?.workRef;
+    if (typeof fallback === 'string' && fallback) anchor.dataset.turnWorkRef = fallback;
+    const right = taskNode('span', 'anchor-right');
+    const cta = taskNode('button', 'anchor-cta');
+    cta.type = 'button';
+    right.append(taskNode('span', 'anchor-status'), cta);
+    anchor.append(taskNode('span', 'anchor-main'), right);
     updateMatterAnchorBarNode(anchor, matter);
     anchor.addEventListener('click', () => window.jarvisProjectsMatters?.openMatter?.(anchor.getAttribute('data-open-matter-id')));
     return anchor;
@@ -1860,6 +1921,7 @@
       if (renderedReplies.has(node.content)) previousReplies.set(id, node.content);
       if (node.content.querySelector('.chat-details, .chat-table-wrap')) replyViews.set(id, replyView(node.content));
     }
+    for (const button of anchorCopyTimers.keys()) clearAnchorCopyTimer(button);
     thread.replaceChildren(); nodes.clear(); taskCards.clear();
     const projection = projectedTurns();
     const lastArtifactTurn = new Map();
@@ -1939,7 +2001,7 @@
         const pmLoaded = Boolean(pm?.getState?.()?.loaded);
         const linkedMatter = pm?.findMatterForTurn?.(turn) || (!pmLoaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
         if (linkedMatter) {
-          node.body.append(createMatterAnchorBar(linkedMatter));
+          node.body.append(createMatterAnchorBar(linkedMatter, turn));
           // A delivery may combine ordinary matter updates and research.
           // Keep only independently registered research downloads in chat.
           if (Array.isArray(turn.researchArtifactUrls)) {
