@@ -6,7 +6,9 @@ import { join, dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { JarvisRuntime } from './runtime.mjs';
-import { MAX_PROMPT_CHARS, defaultPromptText } from './prompts.mjs';
+import { MAX_PROMPT_CHARS, defaultPromptText, fixedDailyInstructions } from './prompts.mjs';
+import { fixedFrames } from './credential-guard.mjs';
+import { fixedRoleInstructions } from '../../lib/process-runtime.js';
 
 function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
   const dir = directory ?? mkdtempSync(join(tmpdir(), 'jarvis-prompts-'));
@@ -71,6 +73,49 @@ test('role defaults initialize once; previews do not persist; saving and restori
   await assert.rejects(f.runtime.savePrompts({ revision: 0, text: 'stale' }), error => error.status === 409);
   const restored = await f.runtime.savePrompts({ revision: 1, text: first.defaultText }); assert.equal(restored.revision, 2); assert.equal(restored.text, first.defaultText);
   assert.equal((await f.runtime.state()).promptManagement, true);
+});
+
+test('user and background turns retain one fixed briefing across default and custom roles without exempting custom text', async t => {
+  const { runtime } = fixture(t); await runtime.ready();
+  const prompts = runtime.promptSettings, custom = '  自定义角色\n{{literal}}\t原样保留  ';
+  const briefing = prompts.snapshot().sections.find(section => section.name === '表达与汇报规范');
+  assert.ok(briefing && !briefing.editable && Object.isFrozen(briefing));
+  assert.match(defaultPromptText, /白话.*结论.*Markdown 表格.*折叠块/);
+  assert.match(defaultPromptText, /后台反馈本身.*不授权新增交办、修改代码、合并或部署.*独立核验.*L2 托管授权仍有效.*专属托管协议/);
+  assert.match(briefing.text, /表达与汇报规范.*后台任务反馈或部门报告.*归纳结果.*内部代号.*实际影响.*不照搬技术日志/);
+  assert.match(briefing.text, /1–2 句.*250 字以内/);
+  assert.match(briefing.text, /2 项及以上.*3–4 列.*Markdown 表格.*已上线.*待确认.*失败/);
+  assert.match(briefing.text, /业务含义.*实际影响.*未解释.*G1–G4.*ORIG-1~8/);
+  assert.match(briefing.text, /<details>\n<summary>查看技术证据与明细<\/summary>[\s\S]+<\/details>/);
+  assert.match(briefing.text, /1–3 个.*建议.*只读询问.*直接收尾/);
+  assert.match(briefing.text, /失败、阻塞、未测限制和待核对项.*不得编造.*越权新增交办/);
+  assert.match(briefing.text, /1500 字符.*截断.*….*脱敏的文件或制品引用.*jarvis_work_query.*只读核对完整证据.*再下结论.*待核对.*不得猜测/);
+  assert.match(briefing.text, /反馈本身不授予新权限.*不得据此新增交办、修改代码、合并或部署.*独立核验.*L2 托管授权仍有效.*本轮已激活.*专属协议.*否则只查询.*不得新增交办/);
+  const fixed = fixedDailyInstructions(), frames = fixedFrames(fixedRoleInstructions(), fixed);
+  assert.ok(fixed.includes(briefing.text));
+  assert.equal(frames.system(briefing.text).trim(), '');
+  const editedLine = briefing.text.split('\n')[0] + '个人附加内容';
+  assert.equal(frames.system(editedLine), editedLine);
+
+  for (const [revision, role] of [[0, defaultPromptText], [1, custom]]) {
+    if (revision) await runtime.savePrompts({ revision: 0, text: role });
+    for (const kind of ['user', 'background']) {
+      const snapshot = prompts.snapshot(kind);
+      const turn = { source: kind === 'background' ? 'gateway' : 'user' };
+      const prepared = await prompts.prepare(snapshot, runtime.agent, { turn, kind });
+      assert.ok(prepared.sections.some(section => section.name === '项目与事项管理协议'));
+      for (const view of [snapshot, prepared]) {
+        assert.equal(view.revision, revision);
+        assert.equal(view.text, role);
+        assert.deepEqual(view.sections.filter(section => section.editable), [{ name: '角色提示词', text: role, editable: true }]);
+        assert.deepEqual(view.sections.filter(section => section.name === briefing.name), [briefing]);
+        assert.equal(view.effectiveText.split(briefing.text).length, 2);
+        assert.ok(view.effectiveText.includes(role));
+        if (revision) assert.ok(frames.system(view.effectiveText).includes(custom));
+      }
+    }
+    assert.deepEqual(runtime.store.setting('dsh-prompts'), { revision, value: { text: role } });
+  }
 });
 
 test('strict text, shape, control characters and safe revision validation preserve all settings on rejection', async t => {
@@ -228,6 +273,8 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   } finally { backgroundRelease.resolve(); await expressing; }
   assert.equal(renderPrompt(background[0]), renderPrompt(background[1])); assert.match(renderPrompt(background[0]), /后台任务反馈/);
   assert.match(renderPrompt(background[0]), /\["jarvis_work_query"\]/); assert.match(renderPrompt(background[0]), /Use the read tool/);
+  const briefing = first.sections.find(section => section.name === '表达与汇报规范');
+  for (const assembly of [actual[0], background[0]]) assert.ok(renderPrompt(assembly).includes(briefing.text));
   assert.doesNotMatch(renderPrompt(background[0]), /Background concurrent draft|Saved during native background|coding agent/);
   assert.match((await f.runtime.prompts()).effectiveText, /Saved during native background/);
 });

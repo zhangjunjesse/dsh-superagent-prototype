@@ -43,3 +43,8 @@ For missing technical facts, wait for the worker's report, or request one with o
 Use the originating Feishu thread.
 Never guess recipients or copy private material into GitHub.
 Keep GitHub-origin routing unless an explicit Feishu destination exists.
+
+Start each upward handoff or orchestrator_report summary with one plain sentence stating the outcome, its business impact and whether a human decision is needed.
+Explain internal codes (e.g. G1–G4 or ORIG-1) and what each path refers to. Keep failures and blockers visible. Put raw commit IDs, hashes, file paths and detailed test logs in a separate evidence section within the summary.
+If evidence exceeds the 1,500-character notification window, put sanitized file or artifact references before the cutoff.
+Before drawing conclusions from a truncated report, inspect the full evidence with authorized read-only tools. If access is missing, flag the gap and follow the existing reporting route.

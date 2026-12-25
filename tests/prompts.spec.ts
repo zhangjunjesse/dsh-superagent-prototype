@@ -71,6 +71,38 @@ describe('department handoffs', () => {
     })
   })
 
+  it('upgrades the exact 7935b9f management procedure once and rejects edits to any of its three copies', () => {
+    const name = 'sj-rd-management'
+    const previous = `在 result_review 读本次结果和原授权。需求部因缺实现证据正式上报 blocked 时，核对已有直属研发部，在这张管理工单上调用 orchestrator_result_review，带入卡上的 ticket_id、assignment_id、review_id，decision.kind 取 continue，target_instance_id 取实际候选的实例 ID，在 summary 和 instructions 写清取证问题、版本、预期证据及接收条件。研发答复后读取已登记成果并核对版本，在该结果评审继续派回需求部，交还原需求和同版证据，由新承办执行核对交接文件后完成需求。已有部门的普通取证无须用户答复或登记缺部门。每次续派核对回执，只保留一个有效的下一步。
+
+需求与验收就绪后依原授权决定下一步。若范围包含实现与验收，将需求及验收材料交研发。收到候选后，核准候选标识、可取得的精确版本和验收清单，按同一管理工单继续派独立测试。核对接手方能读取同一候选及前序验收材料，所需早期文件未随本次交接时补齐。
+
+先按原单判断验收终点。仅要求测试并出具报告时，核对受测版本、必测项、结论和证据。报告完整就 accept 并经集团原单交付，保留失败结论，不得派研发整改。必测项未测时只补齐授权内的测试条件和报告，无法补齐则说明阻塞。仅分析或仅调查也按约定终点验收。
+
+只有原任务要求产品验收通过且已授权整改时，才带失败证据续派研发，修改产生新候选必须重新独测。缺少整改授权时回报缺口。按原单完成所需质审及其他授权步骤，同版验收通过后才 accept 并经集团原单交付。`
+    const section = '\n\n' + heading + '\n\n' + previous + '\n'
+    const config = team(name)
+    config.overrides['runtime/orchestrator'].text += section
+    config.skills[name] += section
+    const skill = installed(name) + section.replaceAll('\n', '\r\n')
+    const upgraded = prepareHandoffs({ revision: 7, config }, skill)
+    expect(upgraded).toEqual(prepareHandoffs({ revision: 7, config: team(name) }, installed(name)))
+    expect(upgraded.skill).toContain('实际业务影响')
+    expect(prepareHandoffs({ revision: 8, config: upgraded.request.config }, upgraded.skill))
+      .toEqual({ request: { ...upgraded.request, baseRevision: 8 }, skill: upgraded.skill })
+
+    for (const copy of ['role', 'saved skill', 'installed skill']) {
+      const local = structuredClone(config)
+      const edit = (text: string) => text.replace('不得派研发整改', '须派研发整改')
+      if (copy === 'role') local.overrides['runtime/orchestrator'].text = edit(local.overrides['runtime/orchestrator'].text)
+      if (copy === 'saved skill') local.skills[name] = edit(local.skills[name]!)
+      const before = structuredClone(local)
+      expect(() => prepareHandoffs({ revision: 7, config: local }, copy === 'installed skill' ? edit(skill) : skill))
+        .toThrow('Review the existing handoff section')
+      expect(local).toEqual(before)
+    }
+  })
+
   it('upgrades the previously installed test procedure across the role and both skill copies', () => {
     const name = 'sj-independent-test'
     const previous = '收到送测委派后先读取交接材料，记录实际取得的候选标识、版本与验收清单。确保运行的是该版本后独立执行，用实际输入和可观察输出逐项记录预期、实际、通过、失败或未测。通过 ready 登记达到本次测试派工终点的报告与证据，报告明确结论，失败可形成已完成的测试报告。缺少候选、规格或权限以致无法开始或完成测试时，用 blocked 向管理部交待具体缺口和恢复条件。复测须核对新的候选版本。'
@@ -125,6 +157,25 @@ it('assembles every role from fixed sections around the team sections, whatever 
   }
   expect(composePrompt(config, 'orchestrator')).toContain(mainAdmissionPolicy)
   expect(composePrompt(config, 'worker')).not.toContain(mainAdmissionPolicy)
+})
+
+it('loads upward reporting in the active worker and replies parts while honoring independent overrides', () => {
+  const defaults = defaultPrompts()
+  const parts = promptParts(defaults, 'worker')
+  for (const key of ['runtime/worker', 'runtime/replies']) {
+    const text = parts.find(part => part.name === key)!.text
+    expect(text).toContain('business impact')
+    expect(text).toContain('human decision')
+    expect(text).toContain('evidence section')
+    expect(text).toContain('1,500')
+    expect(text).toContain('sanitized')
+    expect(text).toContain('read-only')
+    const custom = { ...defaults, overrides: { [key]: { text: 'Local procedure' } } }
+    const prompt = composePrompt(custom, 'worker')
+    expect(prompt).toContain('Local procedure')
+    expect(prompt).not.toContain(text)
+    expect(prompt).toContain('business impact')
+  }
 })
 
 it('reads a prompt file whatever its line ends and blank lines, and names a missing or empty one', () => {

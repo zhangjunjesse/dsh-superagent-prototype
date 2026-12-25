@@ -576,16 +576,66 @@
     }
   }
 
+  const statusTones = new Map(Object.entries({
+    success: '已上线 已完成 验收通过 已通过 通过 正常 已解决',
+    progress: '推进中 进行中 已入队 处理中 执行中 核对中',
+    warn: '待确认 待拍板 待答复 待验收 待核对 卡点 阻塞 受阻 部分通过',
+    danger: '失败 未通过 异常 已取消 已停止 驳回',
+    neutral: '待安排 计划中 未开始 已搁置 只读询问 无变更',
+  }).flatMap(([tone, words]) => words.split(' ').map(word => [word, tone])));
+
+  // Pair exact backtick runs in linear time, including unmatched openers. The
+  // same boundaries protect pipes and details markers inside literal spans.
+  function codeSpans(text) {
+    const runs = Array.from(text.matchAll(/`+/g));
+    const next = new Map(), spans = new Map();
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const { index, 0: run } = runs[i];
+      const close = next.get(run.length);
+      if (close !== undefined) spans.set(index, close + run.length);
+      next.set(run.length, index);
+    }
+    return spans;
+  }
+
+  function* inlineTokens(text, pattern) {
+    const spans = codeSpans(text);
+    let match;
+    while ((match = pattern.exec(text))) {
+      const start = match.index;
+      if (match[0][0] === '`') {
+        const end = spans.get(start);
+        if (!end) continue;
+        pattern.lastIndex = end;
+        yield { start, token: text.slice(start, end), ticks: match[0].length };
+      } else yield { start, token: match[0], ticks: 0 };
+    }
+  }
+
+  function inlineMarkup(source) {
+    return inlineTokens(source, /`+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^\s)]+\)/g);
+  }
+
   // Build readable model output from text nodes; model-supplied HTML is never executed.
   function inline(parent, source, executionContext) {
-    const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^\s)]+\))/g;
+    if (parent.tagName === 'TD') {
+      // Match the entire leading field so e.g. 未通过 cannot become 通过.
+      const keyword = /^[^\s(（·：:]+/.exec(source)?.[0];
+      const tone = statusTones.get(keyword);
+      if (tone) {
+        parent.append(taskNode('span', 'chat-status-pill tone-' + tone, keyword));
+        source = source.slice(keyword.length).trimStart();
+        if (source) parent.append(document.createTextNode(' '));
+      }
+    }
     let offset = 0;
-    for (const match of source.matchAll(pattern)) {
-      parent.append(document.createTextNode(source.slice(offset, match.index)));
-      const token = match[0];
+    for (const { start, token, ticks } of inlineMarkup(source)) {
+      parent.append(document.createTextNode(source.slice(offset, start)));
       let node;
-      if (token.startsWith('`')) {
-        node = document.createElement('code'); node.textContent = token.slice(1, -1);
+      if (ticks) {
+        const code = token.slice(ticks, -ticks).replace(/\n/g, ' ');
+        node = document.createElement('code');
+        node.textContent = code.startsWith(' ') && code.endsWith(' ') && code.trim() ? code.slice(1, -1) : code;
       } else if (token.startsWith('**')) {
         node = document.createElement('strong'); inline(node, token.slice(2, -2), executionContext);
       } else {
@@ -606,48 +656,554 @@
           node.target = '_blank'; node.rel = 'noopener noreferrer'; node.textContent = parts[1];
         } else node = document.createTextNode(token);
       }
-      parent.append(node); offset = match.index + token.length;
+      parent.append(node); offset = start + token.length;
     }
     parent.append(document.createTextNode(source.slice(offset)));
   }
+
+  const detailsStart = /^\s*<details(\s+open)?>/i;
+  const summaryStart = /^\s*<summary>/i;
+  function stripQuotes(line, limit = Infinity) {
+    const marker = /[ \t\u00a0]*>[ \t\u00a0]?/y;
+    let depth = 0, offset = 0;
+    while (depth < limit && marker.exec(line)) { depth++; offset = marker.lastIndex; }
+    return { depth, text: line.slice(offset) };
+  }
+
+  // Scan paragraph code spans once with the same exact-run matcher as inline().
+  // Mask their contents at equal UTF-16 offsets. Only the structural scanner
+  // sees the mask. Rendering and Copy always slice the original source.
+  function maskInlineCode(source) {
+    if (!source.includes('`')) return source;
+    let syntax = '', offset = 0;
+    for (const { start, token, ticks } of inlineMarkup(source)) {
+      if (!ticks && !token.startsWith('**')) continue;
+      syntax += source.slice(offset, start);
+      syntax += ticks ? 'x'.repeat(token.length) : '**' + maskInlineCode(token.slice(2, -2)) + '**';
+      offset = start + token.length;
+    }
+    return syntax + source.slice(offset);
+  }
+
+  function paragraphSyntax(lines) {
+    const rows = [];
+    const tableRow = text => rows.push({ syntax: maskInlineCode(text), end: text.length });
+    scan: for (let i = 0; i < lines.length;) {
+      const first = i, parts = [];
+      const depth = stripQuotes(lines[i]).depth;
+      while (i < lines.length) {
+        const quote = stripQuotes(lines[i]);
+        const { kind } = blockStart(quote.text);
+        const isolated = (kind !== 'text' && kind !== 'html') || /^\s*:::\s*$/.test(quote.text);
+        if (i > first && (isolated || quote.depth !== depth)) break;
+        if (quote.text.includes('|') && i + 1 < lines.length) {
+          const next = stripQuotes(lines[i + 1]);
+          if (next.depth === depth && tableHeader(quote.text, next.text)) {
+            if (i > first) break;
+            // Code spans cannot cross a table row or reach the next paragraph.
+            tableRow(quote.text);
+            tableRow(next.text);
+            i += 2;
+            while (i < lines.length) {
+              const row = stripQuotes(lines[i]);
+              if (row.depth !== depth || !tableRowCells(blockStart(row.text))) break;
+              tableRow(row.text);
+              i++;
+            }
+            continue scan;
+          }
+        }
+        parts.push(quote.text);
+        i++;
+        if (isolated) break;
+      }
+      const syntax = maskInlineCode(parts.join('\n'));
+      let end = -1;
+      for (const part of parts) {
+        end += 1 + part.length;
+        rows.push({ syntax, end });
+      }
+    }
+    return rows;
+  }
+
+  // Invalid openers and their matching closers stay in the literal text slice.
+  // A rejected opener may span lines, but only a single-line tag is structural.
+  function detailsBoundary(line, frame, row) {
+    const base = row.end - line.length;
+    if (!line.includes('<') || !/<(?:details\b|\/details>|\/summary>)/i.test(row.syntax.slice(base, row.end))) return null;
+    const summary = frame.kind === 'summary';
+    const pattern = /<details\b[^<>]*>|<\/details>|<\/summary>/gi;
+    pattern.lastIndex = base;
+    let match;
+    while ((match = pattern.exec(row.syntax)) && match.index < row.end) {
+      const tag = match[0];
+      const part = { start: match.index - base, token: tag };
+      if (/^<\/summary>$/i.test(tag)) {
+        if (summary) return part;
+      } else if (/^<\/details>$/i.test(tag)) {
+        if (!frame.inertDetailsDepth) return part;
+        frame.inertDetailsDepth--;
+      } else if (!summary && pattern.lastIndex <= row.end && /^<details(?:\s+open)?>$/i.test(tag)) {
+        return part;
+      } else {
+        frame.inertDetailsDepth++;
+      }
+    }
+    return null;
+  }
+
+  function fenceMarker(line) {
+    const match = /^[ \t\u00a0]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
+    return { run: match[1], info: match[2].trim() };
+  }
+
+  function isMatterFence(marker, lastLine) {
+    const info = marker.info.toLowerCase();
+    return info === 'jarvis-matter' || (lastLine && info !== '' && 'jarvis-matter'.startsWith(info));
+  }
+
+  // Treat a private fence glued to even an inert or unmatched closer as a
+  // virtual new line. Never split an example in inline or fenced code.
+  function trailingMatter(line, row, lastLine) {
+    // Only the last unmasked closer can have a private fence as its entire tail.
+    let keep = 0;
+    for (const match of line.matchAll(/<\/details>/gi)) {
+      if (row.syntax[row.end - line.length + match.index] === '<') keep = match.index + match[0].length;
+    }
+    if (!keep) return null;
+    const marker = fenceMarker(line.slice(keep));
+    return marker && isMatterFence(marker, lastLine) ? { keep, run: marker.run } : null;
+  }
+
+  // One delimiter rule for literal examples, hidden matter records and rendering.
+  // Only strip the opening block's quote prefix when looking for a closer.
+  function fenceEnd(lines, start, run, quotes = 0, matter = false) {
+    for (let i = start + 1; i < lines.length; i++) {
+      let line = lines[i];
+      if (quotes) {
+        const { depth, text } = stripQuotes(line);
+        if (depth < quotes && !matter) return { end: i, next: i };
+        if (depth > quotes) continue;
+        line = text;
+      }
+      const end = fenceMarker(line);
+      if (end && end.run[0] === run[0] && end.run.length >= run.length && !end.info) return { end: i, next: i + 1 };
+    }
+    return { end: lines.length, next: lines.length };
+  }
+
   function stripMatterFence(text) {
     if (typeof text !== 'string' || !text) return '';
-    let out = text.replace(/(?:^|\r?\n)```jarvis-matter[ \t]*\r?\n[\s\S]*?(?:\r?\n?```[ \t]*(?=\r?\n|$)|$)/gi, '');
-    const tail = /(?:^|\r?\n)(```[a-z-]*)$/i.exec(out);
-    if (tail && '```jarvis-matter'.startsWith(tail[1].toLowerCase()) && tail[1].length >= 4) out = out.slice(0, tail.index);
-    return out.replace(/\n{3,}/g, '\n\n').trim();
-  }
-  function renderReply(content, source, executionContext) {
-    const fragment = document.createDocumentFragment();
-    const lines = stripMatterFence(source).replace(/\r\n/g, '\n').split('\n');
-    let paragraph = [];
-    const flush = () => {
-      if (!paragraph.length) return;
-      const p = document.createElement('p'); inline(p, paragraph.join('\n'), executionContext); fragment.append(p); paragraph = [];
+    if (!/`{3}|~{3}/.test(text)) return text;
+    const lines = text.split(/\r\n?|\n/), hidden = [];
+    // The renderer's structural scan is the sole authority on fence boundaries.
+    // Keep source offsets rather than serializing parsed Markdown for Copy.
+    replyBlocks(lines, (start, next, keep) => hidden.push({ start, next, keep }));
+    if (!hidden.length) return text;
+    const endings = text.match(/\r\n?|\n/g) || [], visible = [];
+    let cursor = 0, previous = -1;
+    const append = (index, line) => {
+      if (previous >= 0) visible.push(endings[previous]);
+      visible.push(line); previous = index;
     };
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\s*```/.test(line)) {
-        flush(); const codeLines = [];
-        while (++i < lines.length && !/^\s*```/.test(lines[i])) codeLines.push(lines[i]);
-        const pre = document.createElement('pre'); const code = document.createElement('code');
-        code.textContent = codeLines.join('\n'); pre.append(code); fragment.append(pre);
-      } else if (/^#{1,4}\s+/.test(line)) {
-        flush(); const heading = document.createElement('h3'); inline(heading, line.replace(/^#+\s+/, ''), executionContext); fragment.append(heading);
-      } else if (/^\s*(?:[-*+] |\d+[.)] )/.test(line)) {
-        flush(); const ordered = /^\s*\d+[.)] /.test(line);
-        const list = document.createElement(ordered ? 'ol' : 'ul');
-        if (ordered) list.start = parseInt(line.trim(), 10);
-        const pattern = ordered ? /^\s*\d+[.)] (.*)$/ : /^\s*[-*+] (.*)$/;
-        do {
-          const item = document.createElement('li'); inline(item, pattern.exec(lines[i])[1], executionContext); list.append(item);
-          i++;
-        } while (i < lines.length && pattern.test(lines[i]));
-        i--; fragment.append(list);
-      } else if (!line.trim()) flush();
-      else paragraph.push(line);
+    for (const { start, next, keep } of hidden) {
+      while (cursor < start) { append(cursor, lines[cursor]); cursor++; }
+      if (keep) append(start, lines[start].slice(0, keep));
+      cursor = next;
     }
-    flush(); content.replaceChildren(fragment);
+    while (cursor < lines.length) { append(cursor, lines[cursor]); cursor++; }
+    return visible.join('');
+  }
+
+  function tableCells(line) {
+    if (!line.includes('|')) return null;
+    const text = line.trim(), cells = [];
+    let start = 0;
+    // Only structural pipes delimit cells. Consume paired backslashes and complete
+    // code spans first, so an unmatched backtick cannot hide the rest of a row.
+    for (const { start: index, token } of inlineTokens(text, /`+|\\[\\|]|\|/g)) {
+      if (token !== '|') continue;
+      if (index) cells.push(text.slice(start, index));
+      start = index + 1;
+    }
+    if (!start) return null;
+    if (start < text.length) cells.push(text.slice(start));
+    return cells.map(cell => cell.trim().replace(/\\\|/g, '|'));
+  }
+
+  function tableRowCells(block) {
+    return block.kind === 'text' ? tableCells(block.line) : null;
+  }
+
+  function tableHeader(line, separator) {
+    if (!line.includes('|') || !separator || !/^[\s:|-]+$/.test(separator)) return null;
+    const labels = tableCells(line);
+    const markers = tableCells(separator) || [separator.trim()];
+    if (!labels?.length || labels.length !== markers.length || !markers.every(mark => /^:?-+:?$/.test(mark))) return null;
+    const align = markers.map(mark => !mark.endsWith(':') ? 'left' : mark.startsWith(':') ? 'center' : 'right');
+    return { labels, align };
+  }
+
+  const MAX_TABLE_COLS = 20, MAX_TABLE_CELLS = 600, MAX_TOTAL_TABLE_CELLS = 1800;
+  const MAX_DETAILS_DEPTH = 2, MAX_QUOTE_DEPTH = 4;
+
+  function renderTable({ labels, align, rows, raw }, executionContext, budget) {
+    // Count the header and every padded cell before constructing any table DOM.
+    const cost = (raw.length - 1) * labels.length;
+    if (labels.length > MAX_TABLE_COLS || cost > MAX_TABLE_CELLS || cost > budget.remaining) {
+      return taskNode('p', '', raw.map(block => block.line).join('\n'));
+    }
+    budget.remaining -= cost;
+    const wrap = taskNode('div', 'chat-table-wrap');
+    const table = taskNode('table', 'chat-table');
+    const head = document.createElement('thead'), body = document.createElement('tbody');
+    const addRow = (section, tag, cells) => {
+      const row = document.createElement('tr');
+      align.forEach((alignment, column) => {
+        const cell = document.createElement(tag);
+        if (tag === 'th') cell.scope = 'col';
+        cell.style.textAlign = alignment;
+        inline(cell, cells[column] ?? '', executionContext);
+        row.append(cell);
+      });
+      section.append(row);
+    };
+    addRow(head, 'th', labels);
+    for (const cells of rows) addRow(body, 'td', cells);
+    table.append(head, body); wrap.append(table); return wrap;
+  }
+
+  // Classify once, so row continuation and ordinary block rendering agree.
+  function blockStart(line, row, base = row && row.end - line.length) {
+    const marker = fenceMarker(line);
+    if (marker) return { kind: 'code', ...marker };
+    let match;
+    if ((match = detailsStart.exec(line)) && (!row || row.syntax[base + line.length - line.trimStart().length] === '<')) {
+      return { kind: 'html', open: !!match[1], length: match[0].length };
+    }
+    if ((match = /^\s*:::details(?:\s+(.*))?$/i.exec(line))) return { kind: 'fence', title: match[1]?.trim() };
+    if (/^\s*(?:-{3,}|\*{3,})\s*$/.test(line)) return { kind: 'hr', line };
+    if ((match = /^\s*#{1,6}\s+(.*)$/.exec(line))) return { kind: 'heading', text: match[1] };
+    if ((match = /^\s*(?:[-*+]|(\d+)[.)])\s+(.*)$/.exec(line))) {
+      return { kind: match[1] ? 'ol' : 'ul', number: Number(match[1]), text: match[2], line };
+    }
+    return { kind: line.trim() ? 'text' : 'blank', line };
+  }
+
+  function readSummary(lines, index, rest, depth, rows) {
+    const original = { index, rest };
+    while (!rest.trim() && index + 1 < lines.length) {
+      const next = stripQuotes(lines[++index]);
+      if (next.depth !== depth) return original;
+      rest = next.text;
+    }
+    const start = summaryStart.exec(rest);
+    if (!start) return original;
+    rest = rest.slice(start[0].length);
+    const title = [], frame = { kind: 'summary', inertDetailsDepth: 0 };
+    while (true) {
+      const close = detailsBoundary(rest, frame, rows[index]);
+      if (close) {
+        title.push(rest.slice(0, close.start));
+        const end = close.start + (/^<\/summary>$/i.test(close.token) ? close.token.length : 0);
+        return { index, rest: rest.slice(end), title: title.join('\n').trim() };
+      }
+      title.push(rest);
+      if (index + 1 === lines.length || trailingMatter(rest, rows[index], false)) break;
+      const next = stripQuotes(lines[index + 1]);
+      // An unfinished summary must not consume a following private record.
+      if (next.depth !== depth || fenceMarker(next.text)) break;
+      index++; rest = next.text;
+    }
+    return { index, rest: '', title: title.join('\n').trim() };
+  }
+
+  // Each quote level has its own details stack. Consume openers, bodies and
+  // tails iteratively so even thousands of inline wrappers cannot exhaust the
+  // call stack. Both the privacy pass and the DOM pass use this same scanner.
+  function replyBlocks(lines, onHidden) {
+    const rows = paragraphSyntax(lines);
+    const scopes = [{ blocks: [], stack: [] }];
+    const overflow = [];
+    function scopeAt(depth) {
+      const level = Math.min(depth, MAX_QUOTE_DEPTH);
+      if (scopes.length > level + 1) scopes.length = level + 1;
+      while (scopes.length <= level) {
+        const blocks = [];
+        scopes.at(-1).blocks.push({ kind: 'quote', children: blocks });
+        scopes.push({ blocks, stack: [] });
+      }
+      // Flatten excess quote levels only for presentation. A closing tag in
+      // a deeper quote must never close a shallower details block.
+      while (overflow.length && overflow.at(-1).depth > depth) overflow.pop();
+      if (depth <= MAX_QUOTE_DEPTH) return scopes[level];
+      if (overflow.at(-1)?.depth !== depth) overflow.push({ depth, blocks: scopes[level].blocks, stack: [] });
+      return overflow.at(-1);
+    }
+
+    scan: for (let i = 0; i < lines.length; i++) {
+      let { text: line, depth } = stripQuotes(lines[i]);
+      let keep = 0;
+      while (true) {
+        // A quote can begin immediately after an opener or summary. Its inline
+        // closing tag still belongs to the surrounding details element.
+        const prefix = stripQuotes(line);
+        if (prefix.depth) {
+          const owner = scopeAt(depth).stack.at(-1);
+          const boundary = owner?.kind === 'html' && !fenceMarker(prefix.text) && detailsBoundary(prefix.text, owner, rows[i]);
+          if (boundary && !detailsStart.test(prefix.text)) {
+            const body = prefix.text.slice(0, boundary.start);
+            scopeAt(depth + prefix.depth).blocks.push(blockStart(body, rows[i], rows[i].end - prefix.text.length));
+            line = prefix.text.slice(boundary.start);
+            continue;
+          }
+          depth += prefix.depth; line = prefix.text;
+        }
+        const { blocks, stack } = scopeAt(depth);
+        const block = blockStart(line, rows[i]);
+        if (block.kind === 'code') {
+          const hidden = isMatterFence(block, i === lines.length - 1);
+          const { end, next } = fenceEnd(lines, i, block.run, depth, hidden);
+          if (hidden) onHidden?.(i, next, keep);
+          else {
+            const code = lines.slice(i + 1, end).map(row => stripQuotes(row, depth).text);
+            blocks.push({ kind: 'code', text: code.join('\n') });
+          }
+          i = next - 1;
+          continue scan;
+        }
+        if (block.kind === 'html') {
+          const summary = readSummary(lines, i, line.slice(block.length), depth, rows);
+          blocks.push({ kind: 'details', title: summary.title, open: block.open });
+          stack.push({ kind: 'html', inertDetailsDepth: 0 });
+          i = summary.index; line = summary.rest;
+        } else if (block.kind === 'fence') {
+          blocks.push({ kind: 'details', title: block.title });
+          stack.push({ kind: 'fence' });
+          break;
+        } else if (stack.at(-1)?.kind === 'fence' && /^\s*:::\s*$/.test(line)) {
+          stack.pop(); blocks.push({ kind: 'end' });
+          break;
+        } else {
+          const frame = stack.at(-1);
+          const boundary = frame?.kind === 'html' && detailsBoundary(line, frame, rows[i]);
+          if (!boundary) { blocks.push(block); break; }
+          const body = line.slice(0, boundary.start);
+          if (body.trim()) blocks.push(blockStart(body, rows[i], rows[i].end - line.length));
+          // Feed a nested opener back through blockStart and readSummary.
+          line = line.slice(boundary.start);
+          if (boundary.token[1] === '/') {
+            stack.pop(); blocks.push({ kind: 'end' });
+            line = line.slice(boundary.token.length);
+          }
+        }
+        keep = lines[i].length - line.length;
+        if (!line.trim()) break;
+      }
+      const tail = onHidden && trailingMatter(lines[i], rows[i], i === lines.length - 1);
+      if (tail) {
+        const { next } = fenceEnd(lines, i, tail.run, depth, true);
+        onHidden(i, next, tail.keep);
+        i = next - 1;
+      }
+    }
+    return scopes[0].blocks;
+  }
+
+  // A complete block is the unit of reuse. Keep the source tokens so a line
+  // that changes the preceding block (e.g. a table separator) invalidates it.
+  function* replySections(tokens, detailsDepth) {
+    for (let i = 0; i < tokens.length; i++) {
+      const start = i, block = tokens[i];
+      if (block.kind === 'blank' || block.kind === 'end') continue;
+      if (block.kind === 'details' && detailsDepth >= MAX_DETAILS_DEPTH && !block.title) continue;
+      const header = block.kind === 'text' && tableHeader(block.line, tokens[i + 1]?.line);
+      if (header) {
+        i++; // separator
+        const rows = [];
+        while (i + 1 < tokens.length) {
+          const cells = tableRowCells(tokens[i + 1]);
+          if (!cells) break;
+          i++;
+          if (header.labels.length <= MAX_TABLE_COLS && (i - start) * header.labels.length <= MAX_TABLE_CELLS) rows.push(cells);
+        }
+        yield { kind: 'table', ...header, rows, raw: tokens.slice(start, i + 1) };
+        continue;
+      }
+      if (block.kind === 'details' && detailsDepth < MAX_DETAILS_DEPTH) {
+        let depth = 1;
+        while (depth && i + 1 < tokens.length) {
+          const kind = tokens[++i].kind;
+          if (kind === 'details') depth++;
+          if (kind === 'end') depth--;
+        }
+      } else if (block.kind === 'text') {
+        while (tokens[i + 1]?.kind === 'text' && !tableHeader(tokens[i + 1].line, tokens[i + 2]?.line)) i++;
+      } else if (['ol', 'ul'].includes(block.kind)) {
+        while (tokens[i + 1]?.kind === block.kind) i++;
+      }
+      yield { ...block, raw: tokens.slice(start, i + 1) };
+    }
+  }
+
+  function renderLeaf(block, executionContext, budget) {
+    const { kind, raw } = block;
+    if (kind === 'table') return renderTable(block, executionContext, budget);
+    if (kind === 'code') {
+      const pre = document.createElement('pre');
+      pre.append(taskNode('code', '', block.text)); return pre;
+    }
+    if (kind === 'hr') return taskNode('hr', 'chat-hr');
+    if (kind === 'ol' || kind === 'ul') {
+      const list = document.createElement(kind);
+      if (kind === 'ol') list.start = block.number;
+      for (const line of raw) {
+        const item = document.createElement('li'); inline(item, line.text, executionContext); list.append(item);
+      }
+      return list;
+    }
+    // Beyond the depth cap only the title is flattened. The body still goes
+    // through the same block parser, without further details recursion.
+    const node = document.createElement(kind === 'heading' ? 'h3' : 'p');
+    inline(node, block.title ?? block.text ?? raw.map(line => line.line).join('\n'), executionContext);
+    return node;
+  }
+
+  const renderedReplies = new WeakMap(), renderedBlocks = new WeakMap();
+
+  function bySignature(content, selector, signature) {
+    const groups = new Map();
+    for (const node of content.querySelectorAll(selector)) {
+      const key = signature(node);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(node);
+    }
+    return groups;
+  }
+  const tableGroups = content => bySignature(content, '.chat-table-wrap', wrap =>
+    Array.from(wrap.querySelectorAll('thead th'), th => th.textContent.trim().replace(/\s+/g, ' ')).join('\0'));
+
+  function replyView(content) {
+    const scroll = tableGroups(content), focused = document.activeElement;
+    for (const [key, nodes] of scroll) scroll.set(key, nodes.map(node => node.scrollLeft));
+    return { scroll, focused: content.contains(focused) && focused.matches('.chat-details-summary') ? focused : null };
+  }
+
+  function restoreReplyView(content, view) {
+    // Moving an existing node can blur its summary. Only restore that same
+    // element, never transfer state to an unrelated replacement.
+    const { focused } = view;
+    if (focused && focused !== document.activeElement && content.contains(focused)) focused.focus({ preventScroll: true });
+    for (const [key, wraps] of tableGroups(content)) {
+      const positions = view.scroll.get(key);
+      wraps.forEach((wrap, i) => {
+        if (positions?.[i] !== undefined && wrap.scrollLeft !== positions[i]) wrap.scrollLeft = positions[i];
+      });
+    }
+  }
+
+  function normalizedTitle(title = '') {
+    return title.replace(/[*_`]/g, '').trim().replace(/\s+/g, ' ');
+  }
+
+  function matchDetails(blocks, siblings) {
+    const incoming = blocks.filter(block => block.kind === 'details');
+    const existing = siblings.filter(node => node.matches('details.chat-details') && renderedBlocks.has(node));
+    const free = new Set(existing), matches = new Map();
+    // Reserve exact blocks globally before an edited duplicate can claim one
+    // by title. Reverse the queues so pop() preserves sibling occurrence order.
+    for (const signature of [item => item.key, item => normalizedTitle(item.title)]) {
+      const queues = new Map();
+      for (let i = existing.length - 1; i >= 0; i--) {
+        const node = existing[i];
+        if (!free.has(node)) continue;
+        const key = signature(renderedBlocks.get(node));
+        if (!queues.has(key)) queues.set(key, []);
+        queues.get(key).push(node);
+      }
+      for (const block of incoming) {
+        if (matches.has(block)) continue;
+        const node = queues.get(signature(block))?.pop();
+        if (node) { matches.set(block, node); free.delete(node); }
+      }
+    }
+    // Only a still-unclaimed sibling at the same details index can be the
+    // partially streamed title. A replacement with a different title is new.
+    incoming.forEach((block, i) => {
+      const node = existing[i];
+      if (matches.has(block) || !free.has(node)) return;
+      const from = normalizedTitle(renderedBlocks.get(node).title);
+      const to = normalizedTitle(block.title);
+      if (!from || to.startsWith(from) || from.startsWith(to)) {
+        matches.set(block, node); free.delete(node);
+      }
+    });
+    return matches;
+  }
+
+  // Plan matches before mutating siblings. Inserting before the cursor keeps
+  // unclaimed nodes available for later positions until the whole pass ends.
+  function reconcileBlocks(parent, tokens, executionContext, budget, detailsDepth = 0) {
+    const reusable = executionContext === undefined;
+    const blocks = [...replySections(tokens, detailsDepth)];
+    const siblings = reusable ? Array.from(parent.children) : [];
+    if (reusable) {
+      for (const block of blocks) block.key = JSON.stringify(block.raw);
+    }
+    const details = reusable && detailsDepth < MAX_DETAILS_DEPTH && siblings.length
+      ? matchDetails(blocks, siblings) : new Map();
+    let cursor = parent.firstElementChild;
+    for (const [index, block] of blocks.entries()) {
+      const isDetails = block.kind === 'details' && detailsDepth < MAX_DETAILS_DEPTH;
+      const existing = isDetails ? details.get(block) : siblings[index];
+      const old = existing && renderedBlocks.get(existing);
+      const before = budget.remaining;
+      let node;
+      if (old && old.key === block.key && old.before === before) {
+        budget.remaining -= old.cost;
+        node = existing;
+      } else if (isDetails) {
+        node = existing ?? taskNode('details', 'chat-details');
+        if (!existing) {
+          node.open = Boolean(block.open);
+          node.append(taskNode('summary', 'chat-details-summary'), taskNode('div', 'chat-details-body'));
+        }
+        if (!existing || old.title !== block.title) {
+          const summary = node.firstElementChild;
+          summary.replaceChildren();
+          inline(summary, block.title || '查看技术证据与明细', executionContext);
+        }
+        reconcileBlocks(node.lastElementChild, block.raw.slice(1), executionContext, budget, detailsDepth + 1);
+      } else if (block.kind === 'quote') {
+        node = old && existing.matches('blockquote.chat-quote') ? existing : taskNode('blockquote', 'chat-quote');
+        reconcileBlocks(node, block.children, executionContext, budget, detailsDepth);
+      } else {
+        node = renderLeaf(block, executionContext, budget);
+      }
+
+      if (reusable) renderedBlocks.set(node, { key: block.key, title: block.title, before, cost: before - budget.remaining });
+      if (node !== cursor) parent.insertBefore(node, cursor);
+      cursor = node.nextElementSibling;
+    }
+    while (cursor) {
+      const next = cursor.nextElementSibling;
+      cursor.remove(); cursor = next;
+    }
+  }
+
+  function renderReply(content, source, executionContext) {
+    const text = stripMatterFence(source).replace(/\r\n?/g, '\n').trimEnd();
+    // Report URLs must always be validated against the current execution.
+    const reusable = executionContext === undefined;
+    const previous = reusable && renderedReplies.get(content);
+    if (previous && previous.text === text) return;
+    const view = previous && replyView(content);
+    reconcileBlocks(content, replyBlocks(text.split('\n')), executionContext, { remaining: MAX_TOTAL_TABLE_CELLS });
+    if (reusable) renderedReplies.set(content, { text });
+    else renderedReplies.delete(content);
+    if (view) restoreReplyView(content, view);
   }
 
   function taskReportArtifactUrl(value, context) {
@@ -698,14 +1254,14 @@
     return { ...file, title: entry.title.trim() || file.name };
   }
   function taskReportView(summary, executionContext = {}, registered = []) {
-    const lines = (typeof summary === 'string' ? summary : '').replace(/\r\n?/g, '\n').split('\n');
+    const lines = stripMatterFence(summary).replace(/\r\n?/g, '\n').split('\n');
     const remaining = [], artifacts = [], seen = new Set();
     let fence = null;
     for (const line of lines) {
-      const delimiter = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+      const delimiter = fenceMarker(line);
       if (delimiter) {
-        if (!fence) fence = delimiter[1];
-        else if (delimiter[1][0] === fence[0] && delimiter[1].length >= fence.length && !delimiter[2].trim()) fence = null;
+        if (!fence) fence = delimiter.run;
+        else if (delimiter.run[0] === fence[0] && delimiter.run.length >= fence.length && !delimiter.info) fence = null;
         remaining.push(line); continue;
       }
       // Only the owner's generated, complete open/download row is promoted. Descriptive prose stays in the report.
@@ -734,7 +1290,7 @@
     return { preview, body, files: taskReportFiles(artifacts), hasMore };
   }
 
-  function message(role, text) {
+  function message(role, text, previousContent) {
     const article = document.createElement('article');
     article.className = `message ${role}`;
     const avatar = document.createElement('div');
@@ -743,7 +1299,7 @@
     avatar.textContent = role === 'jarvis' ? Array.from(assistantIdentity.name)[0] : '你';
     const body = document.createElement('div');
     const bubble = document.createElement('div'); bubble.className = 'bubble';
-    const content = document.createElement(role === 'jarvis' ? 'div' : 'p');
+    const content = previousContent ?? document.createElement(role === 'jarvis' ? 'div' : 'p');
     if (role === 'jarvis') renderReply(content, text); else content.textContent = text;
     bubble.append(content);
     const meta = document.createElement('div'); meta.className = 'message-meta';
@@ -800,6 +1356,20 @@
     return drawer;
   }
   const MATTER_SVG_NS = 'http://www.w3.org/2000/svg';
+  function copyReplyIcon(copied = false) {
+    const svg = document.createElementNS(MATTER_SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', copied ? '1.7' : '1.6');
+    svg.setAttribute('aria-hidden', 'true');
+    if (!copied) {
+      const rect = document.createElementNS(MATTER_SVG_NS, 'rect');
+      rect.setAttribute('x', '8'); rect.setAttribute('y', '8'); rect.setAttribute('rx', '3');
+      rect.setAttribute('width', '12'); rect.setAttribute('height', '12'); svg.append(rect);
+    }
+    const path = document.createElementNS(MATTER_SVG_NS, 'path');
+    path.setAttribute('d', copied ? 'm5 12 4 4L19 6' : 'M15 4H7a3 3 0 0 0-3 3v8');
+    svg.append(path); return svg;
+  }
   function matterAnchorSvg(status) {
     const svg = document.createElementNS(MATTER_SVG_NS, 'svg');
     svg.setAttribute('width', '13'); svg.setAttribute('height', '13');
@@ -914,6 +1484,11 @@
       const view = readCardView(element);
       if (view.parts.length || view.focus) views.set(JSON.stringify([element.dataset.turnId, element.dataset.workRef]), view);
     }
+    const replyViews = new Map(), previousReplies = new Map();
+    for (const [id, node] of nodes) {
+      if (renderedReplies.has(node.content)) previousReplies.set(id, node.content);
+      if (node.content.querySelector('.chat-details, .chat-table-wrap')) replyViews.set(id, replyView(node.content));
+    }
     thread.replaceChildren(); nodes.clear(); taskCards.clear();
     const projection = projectedTurns();
     const lastArtifactTurn = new Map();
@@ -964,17 +1539,19 @@
         }
       }
       if (turn.local) continue;
-      const node = message('jarvis', turn.assistant || '');
+      const node = message('jarvis', turn.assistant || '', previousReplies.get(turn.id));
+      previousReplies.delete(turn.id);
+      if (replyViews.has(turn.id)) restoreReplyView(node.content, replyViews.get(turn.id));
       node.delivery = delivery;
       const status = document.createElement('span'); status.className = 'turn-status'; status.textContent = statusLabel(turn); node.meta.append(status);
       if (turn.status === 'complete' && turn.assistant) {
         const actions = document.createElement('div'); actions.className = 'message-tools';
         const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'copy-reply'; copy.setAttribute('aria-label', '复制回复'); copy.title = '复制回复';
-        copy.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="3"/><path d="M15 4H7a3 3 0 0 0-3 3v8"/></svg>';
+        copy.append(copyReplyIcon());
         copy.addEventListener('click', async () => {
           try {
             await navigator.clipboard.writeText(stripMatterFence(turn.assistant)); copy.title = '已复制'; copy.setAttribute('aria-label', '已复制');
-            copy.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
+            copy.replaceChildren(copyReplyIcon(true));
           }
           catch { copy.title = '复制失败，请选择文字复制'; copy.setAttribute('aria-label', copy.title); }
         });
@@ -1640,7 +2217,7 @@
           if (payload.text.startsWith('[RSI-RESEARCH/') && stream.finalTurn?.gatewayReceipts?.some(row =>
             row.operation === 'new' && ['queued', 'replayed', 'resumed'].includes(row.status))) readSuggestions();
           scheduleStatePoll();
-          if (!busy && !byId('conversation-page').hidden) input.focus();
+          if (!busy && !byId('conversation-page').hidden && !document.activeElement?.matches('.chat-details-summary')) input.focus();
         }
       } else if (activeStream === stream) activeStream = null;
     }
