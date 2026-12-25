@@ -137,7 +137,9 @@ test('only exact leading fields in data cells receive pills, with all five tone 
   const rows = Object.values(words).flat().map(word => '|  ' + word + '  |');
   const body = report(['|失败|', '|---|', ...rows, '', '失败', '', '> 已上线', '- 验收通过'].join('\n'));
   for (const [tone, expected] of Object.entries(words)) {
-    assert.deepEqual(texts(body.querySelectorAll('td > .chat-status-pill.tone-' + tone)), expected);
+    assert.deepEqual(texts(body.querySelectorAll('td > .chat-status-pill.tone-' + tone)), expected.map(word => ({
+      已入队: '等待分配', 待拍板: '待你决定', 卡点: '受阻', 已搁置: '已暂停', 只读询问: '仅查询',
+    })[word] ?? word));
   }
   assert.equal(body.querySelectorAll('.chat-status-pill').length, rows.length);
   assert.equal(body.querySelector('th').textContent, '失败');
@@ -152,8 +154,8 @@ test('pill suffixes retain punctuation, Markdown, and spaces without matching se
     '已完成。', '异常，重试', '`失败`', '**通过**', '[已上线](https://example.org)'];
   const body = report(['状态 | 备注', '--- | ---', ...[...matches, ...plain].map(text => text + ' | 正文')].join('\n'));
   const cells = body.querySelectorAll('td:first-child');
-  assert.deepEqual(texts(body.querySelectorAll('.chat-status-pill')), ['已上线', '卡点', '失败', '待验收', '执行中', '已解决', '未通过', '正常']);
-  assert.deepEqual(texts(cells).slice(0, matches.length), ['已上线 （PR #50）', '卡点 · 缺配置', '失败 (回滚)', '待验收 ：测试',
+  assert.deepEqual(texts(body.querySelectorAll('.chat-status-pill')), ['已上线', '受阻', '失败', '待验收', '执行中', '已解决', '未通过', '正常']);
+  assert.deepEqual(texts(cells).slice(0, matches.length), ['已上线 （PR #50）', '受阻 · 缺配置', '失败 (回滚)', '待验收 ：测试',
     '执行中 : job_1', '已解决 工单', '未通过 ·复审', '正常 运行']);
   assert.equal(cells[3].querySelector('strong').textContent, '测试');
   assert.equal(cells[4].querySelector('code').textContent, 'job_1');
@@ -173,7 +175,7 @@ test('HTML-style details use only explicit open, handle inline closing and prese
   const blocks = body.querySelectorAll('details.chat-details');
   assert.deepEqual(Array.from(blocks, node => node.open), [false, true, false, false]);
   assert.deepEqual(texts(body.querySelectorAll('summary.chat-details-summary')),
-    ['查看技术证据', '结果 rev', '查看技术证据与明细', '查看技术证据与明细']);
+    ['查看技术证据', '结果 rev', '查看详细过程', '查看详细过程']);
   assert.equal(blocks[0].querySelector('.chat-details-body strong').textContent, '内文');
   assert.equal(blocks[0].nextElementSibling.textContent, '后续');
   assert.equal(blocks[1].querySelector('summary strong').textContent, '结果');
@@ -216,7 +218,7 @@ test('unfinished evidence is visible in the DOM and fenced code remains literal 
   for (const start of [':::details', '<details>', '<details><summary>标题</summary>', ':::DETAILS 标题']) {
     const body = report(start + '\n前文\n```html\n<details open>\n:::details 假标题\n:::\n</details>\n```\n尾行');
     assert.equal(body.querySelectorAll('details').length, 1);
-    assert.equal(body.querySelector('summary').textContent, start.includes('标题') ? '标题' : '查看技术证据与明细');
+    assert.equal(body.querySelector('summary').textContent, start.includes('标题') ? '标题' : '查看详细过程');
     assert.equal(body.querySelector('pre code').textContent, '<details open>\n:::details 假标题\n:::\n</details>');
     assert.deepEqual(texts(body.querySelectorAll('.chat-details-body p')), ['前文', '尾行']);
   }

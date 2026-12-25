@@ -70,7 +70,7 @@ async function open(t, { lifecycle = instance(), active = null } = {}) {
 test('stopped instances preserve readable history and editable drafts while blocking every chat submission', async t => {
   const ui = await open(t, { lifecycle: instance('stopped') });
   ui.input('停止时仍可编辑的草稿');
-  assert.match(ui.byId('instance-status').textContent, /实例已停止/);
+  assert.match(ui.byId('instance-status').textContent, /服务已停止/);
   assert.equal(ui.byId('instance-start').hidden, false);
   assert.equal(ui.byId('send-message').disabled, true);
   assert.equal(ui.byId('input').disabled, false);
@@ -92,14 +92,14 @@ test('idle lifecycle polling and visibility refresh disable retained retry contr
   ui.backend.state.instance = instance('stopping');
   await ui.poll();
   assert.match(ui.byId('instance-status').textContent, /正在停止/);
-  assert.doesNotMatch(ui.byId('instance-status').textContent, /实例已停止/);
+  assert.doesNotMatch(ui.byId('instance-status').textContent, /服务已停止/);
   assert.equal(ui.byId('send-message').disabled, true);
   retry.click(); ui.submit(); await delay(0);
   assert.equal(ui.backend.chats, 0, 'a detached retry button cannot bypass the lifecycle gate');
   await ui.visibility('hidden'); assert.equal(ui.polls.size, 0);
   ui.backend.state.instance = instance('stopped');
   await ui.visibility('visible');
-  await until(() => ui.byId('instance-status').textContent.includes('实例已停止'), 'visible state refresh');
+  await until(() => ui.byId('instance-status').textContent.includes('服务已停止'), 'visible state refresh');
   assert.equal(ui.byId('input').value, '另一页停机时保留的草稿');
   assert.equal(ui.retry(), undefined);
 });
@@ -142,8 +142,8 @@ test('start failure is visible and retryable without pretending the instance is 
 test('failed cleanup never claims a stopped instance or enables start', async t => {
   const ui = await open(t, { lifecycle: instance('failed', { cleanupPending: true, reason: '会话清理未完成' }) });
   ui.input('清理期间的草稿');
-  assert.match(ui.byId('instance-status').textContent, /清理未完成/);
-  assert.doesNotMatch(ui.byId('instance-status').textContent, /实例已停止/);
+  assert.match(ui.byId('instance-status').textContent, /上次停止尚未完成，请在组织状态里重试停止/);
+  assert.doesNotMatch(ui.byId('instance-status').textContent, /服务已停止/);
   assert.equal(ui.byId('instance-start').disabled, true);
   assert.equal(ui.byId('send-message').disabled, true);
 });
@@ -169,7 +169,7 @@ test('a frozen Worker switching window closes new messages even if canChat is st
   ui.backend.state.instance = instance('running', { canChat: true, capabilityHold: { operationId: 'switching-settings', frozen: true } });
   await ui.poll();
   assert.equal(ui.byId('send-message').disabled, true);
-  assert.match(ui.byId('instance-status').textContent, /Worker 设置正在切换/);
+  assert.match(ui.byId('instance-status').textContent, /正在更新执行助手的设置，请稍后再发消息/);
   assert.equal(ui.retry(), undefined);
   ui.submit(); await delay(0); assert.equal(ui.backend.chats, 0);
   ui.backend.state.instance = instance('running', { capabilityHold: { operationId: 'switching-settings', frozen: false } });
@@ -185,7 +185,7 @@ test('checking a Worker switching window temporarily closes new daily input and 
     capabilityHold: { operationId: 'checking-settings', frozen: false } });
   await ui.poll();
   assert.equal(ui.byId('send-message').disabled, true);
-  assert.match(ui.byId('instance-status').textContent, /Worker 设置正在切换/);
+  assert.match(ui.byId('instance-status').textContent, /正在更新执行助手的设置，请稍后再发消息/);
   ui.backend.state.instance.capabilityTransitioning = false; ui.backend.state.instance.canChat = true;
   await ui.poll();
   assert.equal(ui.byId('send-message').disabled, false);
@@ -211,7 +211,7 @@ test('a 503 response refreshes authoritative lifecycle and keeps the message vis
   const ui = await open(t); ui.input('尚未接收的消息');
   ui.backend.chatResponse = async () => { ui.backend.state.instance = instance('stopped'); return new Response(JSON.stringify({ error: '实例已停止' }), { status: 503 }); };
   ui.submit();
-  await until(() => ui.byId('instance-status').textContent.includes('实例已停止'), '503 state refresh');
+  await until(() => ui.byId('instance-status').textContent.includes('服务已停止'), '503 state refresh');
   assert.equal(ui.byId('send-message').disabled, true);
   assert.equal(ui.byId('input').value, '');
   assert.match(ui.byId('thread').textContent, /尚未接收的消息/);
@@ -239,7 +239,7 @@ test('an instance stopped during streaming refreshes history and cannot be reviv
   ui.backend.state.active = null;
   ui.backend.state.turns = [{ ...turn, status: 'stopped', error: '实例已停止' }];
   await ui.poll();
-  assert.match(ui.byId('instance-status').textContent, /实例已停止/);
+  assert.match(ui.byId('instance-status').textContent, /服务已停止/);
   assert.equal(ui.byId('send-message').disabled, true);
   assert.equal(ui.byId('stop-generation').hidden, true);
   emit({ type: 'delta', text: '不应覆盖已停止的记录' });
@@ -294,7 +294,7 @@ test('a state-sync failure blocks stale managed admission and recovers on the ne
   const ui = await open(t); ui.input('断线期间的草稿'); ui.backend.stateError = '服务暂不可用';
   await ui.poll();
   assert.equal(ui.byId('send-message').disabled, true);
-  assert.match(ui.byId('instance-status').textContent, /无法同步实例状态/);
+  assert.match(ui.byId('instance-status').textContent, /暂时连不上服务，请稍后重试/);
   ui.backend.stateError = null; await ui.poll();
   assert.equal(ui.byId('send-message').disabled, false);
   assert.equal(ui.byId('input').value, '断线期间的草稿');

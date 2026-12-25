@@ -12,12 +12,12 @@
 
   const ALLOWED_COLORS = ['blue', 'violet', 'emerald', 'cyan', 'amber', 'rose'];
   const COLOR_LABELS = {
-    blue: '科技蓝',
-    violet: '绛紫',
-    emerald: '翠青',
-    cyan: '湖青',
-    amber: '琥珀',
-    rose: '朱砂',
+    blue: '蓝',
+    violet: '紫',
+    emerald: '绿',
+    cyan: '青',
+    amber: '橙',
+    rose: '红',
   };
   const PHASE_LABELS = {
     running: '运行中',
@@ -190,10 +190,10 @@
         : window.jarvisProjectsMatters?.getProject?.(pid);
       if (!proj) return null;
       const parts = [`涉及项目「${proj.name}」。`];
-      if (proj.mode === 'external') parts.push('推进方式：外部人工推进项目。');
-      else if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+      if (proj.mode === 'external') parts.push('跟进方式：手动跟进。');
+      else if (proj.defaultOrgId) parts.push(`默认负责部门：${proj.defaultOrgId}。`);
       if (proj.goal) parts.push(`项目目标：${proj.goal}`);
-      if (proj.guardrails) parts.push(`长期约束与护栏：${proj.guardrails}`);
+      if (proj.guardrails) parts.push(`长期注意事项：${proj.guardrails}`);
       return {
         id,
         categoryId: 'cat-project',
@@ -213,12 +213,15 @@
       const projName = matter.projectName
         || (matter.projectId ? window.jarvisProjectsMatters?.getProject?.(matter.projectId)?.name : '')
         || '';
+      const collaboration = matter.involvement === 'auto'
+        ? (matter.autonomyGranted === false ? '自动推进待确认' : '自动推进')
+        : '重要节点问我';
       const parts = [
-        `当前对话明确围绕事项「${matter.title}」（${projName ? `所属项目：${projName}` : '未归类'}，阶段：${matter.targetMilestone || '未设定'}，介入程度：${matter.involvement === 'auto' ? '托管少打扰' : '重点参与'}）。`,
+        `当前事项是「${matter.title}」（${projName ? `所属项目：${projName}` : '待归类'}，阶段：${matter.targetMilestone || '未设定'}，协作方式：${collaboration}）。`,
       ];
-      if (Array.isArray(matter.workRefs) && matter.workRefs.length) parts.push(`关联底层工单：${matter.workRefs.join('、')}。`);
+      if (Array.isArray(matter.workRefs) && matter.workRefs.length) parts.push(`关联任务：${matter.workRefs.join('、')}。`);
       if (matter.nextAction) parts.push(`下一步要求：${matter.nextAction}`);
-      if (matter.scope) parts.push(`目标与边界：${matter.scope}`);
+      if (matter.scope) parts.push(`目标和范围：${matter.scope}`);
       return {
         id,
         categoryId: 'cat-matter',
@@ -292,7 +295,7 @@
     }
 
     const body = el('p', 'ct-hover-body', tag.contextText);
-    const hint = el('div', 'ct-hover-hint', selectedIds.includes(tag.id) ? '已附着，点击可移出' : '点击附着到本条消息的上下文');
+    const hint = el('div', 'ct-hover-hint', selectedIds.includes(tag.id) ? '已选中，点击取消选择' : '点击将这段说明带入本条消息');
     hoverCard.append(top, body, hint);
     hoverCard.hidden = false;
     positionHover(targetEl);
@@ -302,7 +305,7 @@
     if (!targetEl?.isConnected) return;
     hoverCard.replaceChildren();
     delete hoverCard.dataset.ctColor;
-    const top = el('div', 'ct-hover-top', `当前已附着的上下文（共 ${tags.length} 段）`);
+    const top = el('div', 'ct-hover-top', `已选中的上下文（共 ${tags.length} 段）`);
     const list = el('div', 'ct-hover-list');
     for (const tag of tags) {
       const cat = categoryById(tag.categoryId);
@@ -314,7 +317,7 @@
       item.append(head, el('div', 'ct-hover-item-line', tag.contextText));
       list.append(item);
     }
-    const hint = el('div', 'ct-hover-hint', '点击「上下文标签」在同一位置展开管理，发送时会自动带出');
+    const hint = el('div', 'ct-hover-hint', '点击「上下文标签」可修改选择，发送消息时会自动带上这些内容');
     hoverCard.append(top, list, hint);
     hoverCard.hidden = false;
     positionHover(targetEl);
@@ -358,7 +361,7 @@
     const bodyBtn = el('button', 'ct-chip-body');
     bodyBtn.type = 'button';
     bodyBtn.title = tag.kind === 'matter'
-      ? '打开该事项决策卡片'
+      ? '查看事项详情'
       : (tag.kind === 'project' ? (tag.contextText || '当前关联项目上下文') : '查看或编辑该标签代表的上下文');
     bodyBtn.append(el('span', 'ct-dot'), el('span', 'ct-chip-cat', cat.name), el('span', 'ct-chip-name', tag.name));
     bodyBtn.addEventListener('click', event => {
@@ -402,7 +405,7 @@
       await refresh();
     } catch (error) {
       const feedback = byId('chat-feedback');
-      if (feedback) feedback.textContent = error.message || '启动部门实例失败，请重试';
+      if (feedback) feedback.textContent = error.message || '部门启动失败，请重试';
     } finally {
       startingOrgId = null;
       render();
@@ -419,7 +422,7 @@
     previewPanel.replaceChildren();
     const head = el('div', 'ct-preview-head');
     const title = el('div', 'ct-preview-title');
-    title.append(iconEye(), el('span', '', `发给贾维斯的上下文预览（共 ${tags.length} 段，将随本条消息一并送达）`));
+    title.append(iconEye(), el('span', '', `随本条消息发给贾维斯的上下文（共 ${tags.length} 段）`));
     const closeBtn = el('button', 'ct-strip-clear', '收起');
     closeBtn.type = 'button';
     closeBtn.id = 'ct-close-preview-btn';
@@ -595,7 +598,7 @@
     const left = el('div', 'ct-stopped-left');
     left.append(
       iconWarn(),
-      el('span', '', `「${stoppedOrg.name}」当前${phaseLabel(stoppedOrg.phase)}；若须由该部门实际执行任务，需先启动实例。`),
+      el('span', '', `「${stoppedOrg.name}」当前${phaseLabel(stoppedOrg.phase)}。如需这个部门处理任务，请先启动。`),
     );
     stoppedNotice.append(left);
     if (jarvis.state?.runtime === 'dsh' && ['stopped', 'failed'].includes(stoppedOrg.phase)) {
@@ -776,13 +779,13 @@
       }
 
       if (matchingWorks.length) {
-        tagsCol.append(el('div', 'ct-lib-section-title', '当前会话可继续的工单'));
+        tagsCol.append(el('div', 'ct-lib-section-title', '本次对话中可以继续的任务'));
         for (const work of matchingWorks.slice(0, 5)) {
           const row = el('button', 'ct-work-row');
           row.type = 'button';
           row.append(
             el('span', '', `${work.workRef}${work.title ? ' · ' + work.title : ''}`),
-            el('span', '', work.questionId ? '回答待决问题' : '继续此任务'),
+            el('span', '', work.questionId ? '回答待确认问题' : '继续此任务'),
           );
           row.addEventListener('click', () => {
             libraryOpen = false;
@@ -813,7 +816,7 @@
     toggleBtn.setAttribute('aria-expanded', String(expanded));
     toggleBtn.title = expanded
       ? '收起上下文标签'
-      : tags.length ? '展开已附着的上下文标签并继续管理' : '展开上下文标签（或输入 # 呼出标签库）';
+      : tags.length ? '查看和管理已选中的上下文标签' : '展开上下文标签（或输入 # 打开标签库）';
 
     toggleBtn.replaceChildren();
     if (tags.length) {
@@ -864,7 +867,7 @@
       pill.append(xBtn);
       left.append(pill);
 
-      const openCardBtn = el('button', 'pm-ctx-open-sheet', '打开决策卡片 →');
+      const openCardBtn = el('button', 'pm-ctx-open-sheet', '查看事项详情 →');
       openCardBtn.type = 'button';
       openCardBtn.id = 'pm-open-matter-card-btn';
       openCardBtn.addEventListener('click', () => window.jarvisProjectsMatters?.openMatter?.(activeMatterMeta.id));
@@ -882,7 +885,7 @@
     pill.append(xBtn);
     left.append(pill);
     if (activeProjectMeta.defaultOrgId || activeProjectMeta.guardrails) {
-      left.append(el('span', 'pm-ctx-hint', '已自动带入默认部门与护栏'));
+      left.append(el('span', 'pm-ctx-hint', '已自动带入默认部门和注意事项'));
     }
     contextBanner.append(left);
   }
@@ -1046,7 +1049,7 @@
     const current = modalState;
     if (!current || current.saving || current.reloading) return;
     if (!catalogReady()) {
-      current.error = loadError || '标签列表尚未加载完成，请先读取最新列表后再保存';
+      current.error = loadError || '标签还没加载完，请获取最新列表后再保存';
       current.conflict = true;
       renderModal();
       return;
@@ -1163,7 +1166,7 @@
               current.editingTagId = null;
               current.originalTagSnapshot = null;
               current.tagCategoryId = latestUserCats[0]?.id || '';
-              current.error = '原标签已在其他窗口被删除或部门暂不可用；当前草稿已保留，可作为新标签保存或取消关闭。';
+              current.error = '这个标签已在其他窗口被删除，或对应的部门暂时不可用。草稿已保留，可以另存为新标签，也可以取消。';
             } else {
               const prev = current.originalTagSnapshot;
               const latestExtra = latest.extraNote || '';
@@ -1171,7 +1174,7 @@
               if (prev && (prev.name !== latest.name || prev.categoryId !== latest.categoryId ||
                 prev.contextText !== latest.contextText || prev.extraNote !== latestExtra || prev.pinned !== latestPinned)) {
                 current.remoteTag = latest;
-                current.remoteNotice = '该标签已在其他窗口更新，以下为最新已保存内容；继续保存将覆盖为当前草稿，或点击「采用最新内容」更新草稿。';
+                current.remoteNotice = '这个标签已在其他窗口更新。下方是最新内容，继续保存会用当前草稿覆盖它。点击「采用最新内容」可更新草稿。';
               }
               current.originalTagSnapshot = {
                 name: latest.name,
@@ -1285,17 +1288,17 @@
 
       if (isSystemTag) {
         const sysField = el('div', 'ct-field');
-        sysField.append(el('label', '', '系统同步上下文'), el('div', 'ct-readonly-box', editingTag.systemContext));
+        sysField.append(el('label', '', '系统提供的背景信息'), el('div', 'ct-readonly-box', editingTag.systemContext));
         body.append(sysField);
 
         const extraField = el('div', 'ct-field');
-        const extraLabel = el('label', '', '个人补充上下文（选填，将附加到系统描述末尾）');
+        const extraLabel = el('label', '', '补充说明（选填，放在系统说明后面）');
         extraLabel.htmlFor = 'ct-m-tag-extra';
         const extraArea = el('textarea', 'ct-textarea');
         extraArea.id = 'ct-m-tag-extra';
         extraArea.rows = 3;
         extraArea.maxLength = catalog.limits?.maxExtraNoteChars || 2000;
-        extraArea.placeholder = '例如：涉及该部门的问题，优先输出可执行方案再请我定夺…';
+        extraArea.placeholder = '例如：涉及该部门的问题，请先说明具体做法，再让我决定…';
         extraArea.value = modalState.tagExtraNote;
         extraArea.addEventListener('input', () => { modalState.tagExtraNote = extraArea.value; });
         extraField.append(extraLabel, extraArea);
@@ -1303,7 +1306,7 @@
       } else {
         const ctxField = el('div', 'ct-field');
         const ctxRow = el('div', 'ct-field-row');
-        const ctxLabel = el('label', '', '该标签代表的上下文正文');
+        const ctxLabel = el('label', '', '选中这个标签后发给贾维斯的内容');
         ctxLabel.htmlFor = 'ct-m-tag-context';
         const ctxLen = el('span', 'ct-field-helper', `${modalState.tagContext.length} 字`);
         ctxRow.append(ctxLabel, ctxLen);
@@ -1327,7 +1330,7 @@
       pinCheck.id = 'ct-m-tag-pinned';
       pinCheck.checked = modalState.tagPinned;
       pinCheck.addEventListener('change', () => { modalState.tagPinned = pinCheck.checked; });
-      pinRow.append(pinCheck, el('span', '', '固定到「常用」速选区'));
+      pinRow.append(pinCheck, el('span', '', '固定到「常用」'));
       body.append(pinRow);
 
       if (!editingTag) {
@@ -1337,7 +1340,7 @@
         attachCheck.id = 'ct-m-tag-attach';
         attachCheck.checked = modalState.attachAfterSave;
         attachCheck.addEventListener('change', () => { modalState.attachAfterSave = attachCheck.checked; });
-        attachRow.append(attachCheck, el('span', '', '保存后立即附着到当前输入框'));
+        attachRow.append(attachCheck, el('span', '', '保存后立即选中，随本条消息发送'));
         body.append(attachRow);
       }
 
@@ -1423,7 +1426,7 @@
       body.append(catNameField);
 
       const swatchField = el('div', 'ct-field');
-      swatchField.append(el('label', '', '分类标色'));
+      swatchField.append(el('label', '', '分类颜色'));
       const swatches = el('div', 'ct-swatches');
       for (const color of ALLOWED_COLORS) {
         const sw = el('button', `ct-swatch ${modalState.catColor === color ? 'selected' : ''}`);
@@ -1444,7 +1447,7 @@
       descInput.id = 'ct-m-cat-desc';
       descInput.type = 'text';
       descInput.maxLength = catalog.limits?.maxDescriptionChars || 160;
-      descInput.placeholder = '简述该分类收拢哪类上下文标签';
+      descInput.placeholder = '这里用来整理哪类标签？';
       descInput.value = modalState.catDesc;
       descInput.addEventListener('input', () => { modalState.catDesc = descInput.value; });
       descField.append(descLabel, descInput);
@@ -1561,7 +1564,7 @@
           }
           return { ok: true };
         }
-        loadError = '读取上下文标签返回格式异常';
+        loadError = '标签数据有误，请重新加载';
         render();
         return { ok: false, error: loadError };
       } catch (error) {

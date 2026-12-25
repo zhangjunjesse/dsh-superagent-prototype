@@ -33,7 +33,7 @@
       const level = document.createElement('span'); level.className = 'model-indicator-effort'; level.textContent = effort; label.append(' ', level);
     }
     button.title = value.model ? `${value.model} · ${provider} · ${effort} · 用于下一条消息` : '配置模型';
-    button.setAttribute('aria-label', value.model ? `对话模型：${name}，来源：${provider}，推理等级：${effort}，用于下一条消息` : '配置模型');
+    button.setAttribute('aria-label', value.model ? `对话模型：${name}，来源：${provider}，思考深度：${effort}，用于下一条消息` : '配置模型');
   }
   function controls() { catalogPicker.setDisabled(working || isBusy(), { trigger: false }); }
   function render() {

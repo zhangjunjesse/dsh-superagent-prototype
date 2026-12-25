@@ -147,20 +147,20 @@
     return fields.flatMap(([label, value]) => [taskNode('dt', '', label), taskNode('dd', '', value)]);
   }
   function taskExecution(item, ref) {
-    if (!item) return ref.status === 'queued' || ref.status === 'replayed' ? '等待确认接单与分派' : '执行方尚未同步';
+    if (!item) return ref.status === 'queued' || ref.status === 'replayed' ? '等待接单和分配' : '还不清楚由谁处理';
     const execution = item.execution;
     if (item.progress?.source === 'router') {
       const id = item.progress.organizationId;
       const org = [execution, item.organization, item.owner].find(value => id && value?.instanceId === id);
-      return [org?.name || id, 'Router'].filter(Boolean).join(' · ');
+      return [org?.name || id, '任务分派'].filter(Boolean).join(' · ');
     }
-    if (execution?.kind === 'unassigned') return '尚未分派';
-    if (!execution || execution.kind === 'unknown') return '执行方未获取';
+    if (execution?.kind === 'unassigned') return '尚未分配';
+    if (!execution || execution.kind === 'unknown') return '暂时无法确认由谁处理';
     const organization = execution.name || execution.instanceId || '组织名称未提供';
-    return execution.kind === 'delegated' ? `已委派给 ${organization}` : `${organization} · 本地执行`;
+    return execution.kind === 'delegated' ? `已转给 ${organization}` : `${organization} · 本地执行`;
   }
   function taskProgressSource(source) {
-    return ({ router: 'Router 模型状态', 'worker-report': '执行方最新回报', 'delegation-snapshot': '下级任务状态', question: '待回答问题', command: '交办回执' })[source] || '最近进展';
+    return ({ router: '任务分派状态', 'worker-report': '执行方最新反馈', 'delegation-snapshot': '下级任务状态', question: '待回答问题', command: '提交确认' })[source] || '最近进展';
   }
   function taskReceiptTrace(ref) {
     // These identifiers come from persisted message receipts, never assistant prose.
@@ -173,7 +173,7 @@
     // The existing daily Gateway accepts work through the root organization.
     return `work:${ref.instanceId || 'root'}:${ref.workRef}`;
   }
-  const reportStateText = value => ({ progress: '推进中', waiting: '等待事件', ready: '结果待验收', blocked: '受阻', failed: '失败', dropped: '已放弃' })[value] || value || '状态未提供';
+  const reportStateText = value => ({ progress: '推进中', waiting: '等待新消息或进展', ready: '结果待验收', blocked: '受阻', failed: '失败', dropped: '已放弃' })[value] || value || '状态未提供';
   function taskLogCandidate(entry, traceId) {
     return entry && Number.isSafeInteger(entry.id) && entry.id > 0 && entry.traceId === traceId && /^[a-z][a-z0-9-]*$/.test(entry.organizationId) &&
       ['core/ticket/snapshot', 'instance/process-delegation/out/snapshot', 'gateway/command/snapshot'].includes(entry.event);
@@ -297,8 +297,8 @@
     const title = item?.title || record?.title;
     const request = item?.originalRequest || record?.originalRequest;
     if (title && title !== request) body.append(taskNode('strong', '', title));
-    body.append(taskNode('p', '', request || (title ? '原始请求正文暂不可读。' : '正在关联原始任务记录。')));
-    if (item?.ticketTitle && item.ticketTitle !== title && item.ticketTitle !== request) body.append(taskNode('p', 'chat-task-note', `工单标题：${item.ticketTitle}`));
+    body.append(taskNode('p', '', request || (title ? '暂时无法查看原始请求。' : '正在查找原始任务记录。')));
+    if (item?.ticketTitle && item.ticketTitle !== title && item.ticketTitle !== request) body.append(taskNode('p', 'chat-task-note', `任务标题：${item.ticketTitle}`));
     return taskPart('request', '原始任务', body);
   }
   function taskExecutionRecord(item, ref, record) {
@@ -306,7 +306,7 @@
     if (record?.summary) {
       fields.append(...taskFields([
         ['任务编号', ref.workRef], [record.executionVerified ? '执行组织' : '记录组织', record.organizationName || record.organizationId],
-        ['Worker', record.workerId || '尚未取得实际 Worker 标识'], ['分派编号', record.assignmentId || '未提供'],
+        ['执行助手', record.workerId || '暂时无法确认执行助手'], ['执行编号', record.assignmentId || '未提供'],
         ['记录时间', taskDate(record.at)], ['采集时间', taskDate(record.observedAt)],
       ]));
     } else {
@@ -317,18 +317,18 @@
       fields.append(...taskFields([
         ['任务编号', ref.workRef], ['任务归属', item?.owner?.name || item?.owner?.instanceId || '未获取归属组织'], [router ? '当前环节' : '执行组织', taskExecution(item, ref)],
         ...(item?.matter?.title ? [['关联事项', item.matter.title]] : []),
-        ...(item?.predecessorWorkRef ? [['前序工单', item.predecessorWorkRef]] : []),
+        ...(item?.predecessorWorkRef ? [['上一项任务', item.predecessorWorkRef]] : []),
         ...(router ? [['处理状态', item.statusLabel]] : [
-          ['Worker', execution?.workerId || (execution?.kind === 'unassigned' ? '尚未分配' : '未获取 Worker 标识')],
+          ['执行助手', execution?.workerId || (execution?.kind === 'unassigned' ? '尚未分配' : '暂时无法确认执行助手')],
           ['分派状态', state(actualAssignment?.state)],
         ]),
-        ['分派编号', execution?.assignmentId || actualAssignment?.id || '未提供'],
+        ['执行编号', execution?.assignmentId || actualAssignment?.id || '未提供'],
         ['开始时间', taskDate(actualAssignment?.startedAt)], ['结束时间', taskDate(actualAssignment?.endedAt)], ['提交时间', taskDate(item?.receivedAt || ref.receivedAt)],
       ]));
       if (item?.assignment && item.assignment.id !== (execution?.assignmentId || actualAssignment?.id)) fields.append(...taskFields([
-        ['归属组织派工', item.assignment.id], ...(!router ? [['归属派工状态', state(item.assignment.state)]] : []),
+        ['所属组织的执行编号', item.assignment.id], ...(!router ? [['所属组织的处理状态', state(item.assignment.state)]] : []),
       ]));
-      if (item?.recordedStatus && item.recordedStatus !== item.status) fields.append(...taskFields([['最近留存状态', item.recordedStatus]]));
+      if (item?.recordedStatus && item.recordedStatus !== item.status) fields.append(...taskFields([['上次保存的状态', item.recordedStatus]]));
     }
     return taskPart('execution', '执行记录', fields);
   }
@@ -338,8 +338,8 @@
       const step = taskNode('li', '');
       step.append(taskNode('strong', '', `${hop.from.name} → ${hop.to.name}`));
       const fields = taskNode('dl', 'chat-task-detail-meta');
-      fields.append(...taskFields([['发起工单', hop.ticketId], ['派工编号', hop.assignmentId], ['委派编号', hop.delegationId],
-        ['接收工单', hop.childTicketId], ['接收方派工', hop.childAssignmentId], ['状态', hop.statusLabel]].filter(([, value]) => value)));
+      fields.append(...taskFields([['原任务', hop.ticketId], ['执行编号', hop.assignmentId], ['转交编号', hop.delegationId],
+        ['接收方任务', hop.childTicketId], ['接收方执行编号', hop.childAssignmentId], ['状态', hop.statusLabel]].filter(([, value]) => value)));
       step.append(fields);
       for (const gap of hop.help ?? []) {
         const details = taskNode('dl', 'chat-task-detail-meta');
@@ -355,7 +355,7 @@
       if (files.length) step.append(taskReportFiles(files));
       list.append(step);
     }
-    return taskPart('delegations', '部门派工记录', list);
+    return taskPart('delegations', '部门执行记录', list);
   }
   function taskDetailContent(item, ref, record) {
     const content = document.createDocumentFragment();
@@ -363,7 +363,7 @@
     const report = archived ? { ...record, state: record.reportState } : item?.progress;
     const result = taskNode('section', 'chat-task-result');
     const heading = taskNode('div', 'chat-task-result-heading');
-    const label = archived ? '历史回报' : report?.source === 'question' ? '待回答的问题' : item?.status === 'completed' ? '任务结果' : '任务进展';
+    const label = archived ? '历史反馈' : report?.source === 'question' ? '待回答的问题' : item?.status === 'completed' ? '任务结果' : '任务进展';
     const icon = taskNode('span', 'chat-task-result-icon');
     icon.setAttribute('aria-hidden', 'true');
     heading.append(icon, taskNode('h4', '', label));
@@ -376,7 +376,7 @@
     }
     result.append(heading);
     if (!archived && item?.acceptance?.summary) {
-      result.append(taskNode('p', 'chat-task-progress', '交办方验收意见：' + item.acceptance.summary));
+      result.append(taskNode('p', 'chat-task-progress', '验收意见：' + item.acceptance.summary));
     }
     content.append(result);
     if (report?.summary) {
@@ -386,7 +386,7 @@
       if (view.hasMore) {
         const preview = taskNode('div', 'chat-task-progress chat-task-report-body');
         if (view.preview) renderReply(preview, view.preview, context);
-        else preview.append(taskNode('p', '', taskExcerpt(view.body.querySelector('p, li, pre, h3')?.textContent || '查看详细回报')));
+        else preview.append(taskNode('p', '', taskExcerpt(view.body.querySelector('p, li, pre, h3')?.textContent || '查看详细反馈')));
         result.append(preview);
       } else if (view.body.textContent) {
         view.body.classList.add('chat-task-progress'); result.append(view.body);
@@ -396,9 +396,9 @@
         time.dateTime = report.at; result.append(time);
       }
       if (view.files) content.append(view.files);
-      if (view.hasMore) content.append(taskPart('report', '详细回报', view.body));
+      if (view.hasMore) content.append(taskPart('report', '详细反馈', view.body));
     } else {
-      result.append(taskNode('p', 'chat-task-progress', item ? '暂无可读取的进展记录。' : '提交回执仅确认入队，尚未确认接单或分派。'));
+      result.append(taskNode('p', 'chat-task-progress', item ? '暂无可读取的进展记录。' : '已提交，正等待分配处理。'));
     }
     content.append(taskRequirements(item, record), taskExecutionRecord(item, ref, record));
     if (item?.githubDraftHistory?.length) {
@@ -411,7 +411,7 @@
         if (row.checkedAt) entry.append(taskNode('time', 'chat-task-report-time', `最近核对 ${taskDate(row.checkedAt)}`));
         list.append(entry);
       }
-      content.append(taskPart('github-draft', 'GitHub 远端核实', list));
+      content.append(taskPart('github-draft', 'GitHub 核对结果', list));
     }
     if (item?.delegations?.length) content.append(taskDelegations(item.delegations));
     return content;
@@ -449,7 +449,7 @@
     const timestamp = item?.updatedAt || record?.at || record?.observedAt || ref.receivedAt;
     updated.textContent = `${item ? '更新于' : record?.summary ? record.at ? '记录于' : '采集于' : '提交于'} ${taskDate(timestamp)}`;
     if (timestamp) updated.dateTime = timestamp; else updated.removeAttribute('datetime');
-    const note = failure ? `${failure}${item ? ' 以下为上次读取的记录。' : ''}` : record?.summary ? '以下为已收录的最近记录，当前执行状态尚未同步。' : taskRecordsRead.has(ref.workRef) ? '尚未读取到完整的任务执行记录，请查看任务日志。' : item?.availability === 'stored' ? '当前展示已留存状态，执行服务尚未同步。' : item?.availability === 'unavailable' ? '任务执行状态暂不可用。' : '';
+    const note = failure ? `${failure}${item ? ' 以下为上次读取的记录。' : ''}` : record?.summary ? '以下为最近保存的记录，当前执行状态尚未同步。' : taskRecordsRead.has(ref.workRef) ? '尚未读取到完整的任务执行记录，请查看任务日志。' : item?.availability === 'stored' ? '这里显示的是上次保存的状态，最新进展尚未同步。' : item?.availability === 'unavailable' ? '任务执行状态暂不可用。' : '';
     error.textContent = note; error.hidden = !note;
     freshness.textContent = failure ? '状态未同步' : item?.availability === 'stored' ? '上次记录' : '';
     freshness.hidden = !freshness.textContent;
@@ -576,12 +576,20 @@
     }
   }
 
+  // Old model responses keep their original text for copying and replay.
+  const statusLabels = new Map([
+    ['待拍板', '待你决定'], // incoming-model-match
+    ['卡点', '受阻'], // incoming-model-match
+    ['已搁置', '已暂停'], // incoming-model-match
+    ['只读询问', '仅查询'], // incoming-model-match
+    ['已入队', '等待分配'],
+  ]);
   const statusTones = new Map(Object.entries({
     success: '已上线 已完成 验收通过 已通过 通过 正常 已解决',
-    progress: '推进中 进行中 已入队 处理中 执行中 核对中',
-    warn: '待确认 待拍板 待答复 待验收 待核对 卡点 阻塞 受阻 部分通过',
+    progress: '推进中 进行中 等待分配 处理中 执行中 核对中',
+    warn: '待确认 待你决定 待答复 待验收 待核对 阻塞 阻塞中 受阻 部分通过',
     danger: '失败 未通过 异常 已取消 已停止 驳回',
-    neutral: '待安排 计划中 未开始 已搁置 只读询问 无变更',
+    neutral: '待安排 计划中 未开始 已暂停 仅查询 无变更',
   }).flatMap(([tone, words]) => words.split(' ').map(word => [word, tone])));
 
   // Pair exact backtick runs in linear time, including unmatched openers. The
@@ -621,9 +629,10 @@
     if (parent.tagName === 'TD') {
       // Match the entire leading field so e.g. 未通过 cannot become 通过.
       const keyword = /^[^\s(（·：:]+/.exec(source)?.[0];
-      const tone = statusTones.get(keyword);
+      const label = statusLabels.get(keyword) || keyword;
+      const tone = statusTones.get(label);
       if (tone) {
-        parent.append(taskNode('span', 'chat-status-pill tone-' + tone, keyword));
+        parent.append(taskNode('span', 'chat-status-pill tone-' + tone, label));
         source = source.slice(keyword.length).trimStart();
         if (source) parent.append(document.createTextNode(' '));
       }
@@ -1173,7 +1182,7 @@
         if (!existing || old.title !== block.title) {
           const summary = node.firstElementChild;
           summary.replaceChildren();
-          inline(summary, block.title || '查看技术证据与明细', executionContext);
+          inline(summary, block.title || '查看详细过程', executionContext);
         }
         reconcileBlocks(node.lastElementChild, block.raw.slice(1), executionContext, budget, detailsDepth + 1);
       } else if (block.kind === 'quote') {
@@ -1389,10 +1398,10 @@
     if (matter.status === 'attention') {
       if (matter.actionType === 'accept') return { text: '待你验收', cta: '去验收 →' };
       if (matter.actionType === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
-      return { text: '待你拍板', cta: '去拍板 →' };
+      return { text: '待你决定', cta: '去决定 →' };
     }
-    if (matter.status === 'blocked') return { text: '卡点', cta: '查看事项 →' };
-    if (matter.status === 'paused') return { text: '已搁置', cta: '查看事项 →' };
+    if (matter.status === 'blocked') return { text: '受阻', cta: '查看事项 →' };
+    if (matter.status === 'paused') return { text: '已暂停', cta: '查看事项 →' };
     if (matter.status === 'done') return { text: '已完成', cta: '查看事项 →' };
     if (matter.status === 'cancelled') return { text: '已取消', cta: '查看事项 →' };
     return { text: '推进中', cta: '查看事项 →' };
@@ -1410,11 +1419,11 @@
     const icon = document.createElement('span'); icon.className = `anchor-icon ${status}`;
     icon.append(matterAnchorSvg(status));
     const projSpan = document.createElement('span'); projSpan.className = 'anchor-proj';
-    projSpan.textContent = proj ? proj.name : '未归类';
+    projSpan.textContent = proj ? proj.name : '待归类';
     const titleSpan = document.createElement('span'); titleSpan.className = 'anchor-title';
     titleSpan.textContent = matter.title || '事项';
     main.append(icon, projSpan);
-    if (matter.kind === 'inquiry') main.append(taskNode('span', 'pm-mini-badge inquiry', '询问'));
+    if (matter.kind === 'inquiry') main.append(taskNode('span', 'pm-mini-badge inquiry', '仅查询'));
     main.append(titleSpan);
 
     const right = document.createElement('span'); right.className = 'anchor-right';
@@ -1467,6 +1476,12 @@
     }
   }
   document.addEventListener('jarvis:matters-updated', syncAnchorBarsInPlace);
+  function waitingForReply(turn) {
+    // A regenerated or manually tagged message is not a new project dispatch.
+    return activeStream?.projectDispatch && activeStream.entry.payload.id === turn.id
+      && !turn.gatewayReceipts?.length && !turn.workRefs?.length
+      ? '已发给贾维斯，等待确认安排' : '已发送，等待回复';
+  }
   function render() {
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 100;
     const views = new Map();
@@ -1515,15 +1530,15 @@
         if (turn.contextTags?.length) jarvis.contextTags?.renderMessageTags?.(user.body, turn);
         delivery = document.createElement('span'); delivery.className = 'send-status'; delivery.setAttribute('role', 'status');
         delivery.textContent = turn.pending ? turn.pending.cancelled ? '已取消，发送状态待确认' : ({ sending: '发送中…', uncertain: '发送状态待确认', failed: '发送失败', cancelled: '已取消，发送状态待确认' })[turn.pending.phase]
-          : turn.status === 'streaming' && !turn.assistant ? '已发送，等待回复' : '';
+          : turn.status === 'streaming' && !turn.assistant ? waitingForReply(turn) : '';
         delivery.hidden = !turn.pending && (turn.status !== 'streaming' || Boolean(turn.assistant));
         user.body.append(delivery);
         if (!turn.pending && /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test(turn.user)) {
           const receipt = turn.gatewayReceipts?.find(row => row.operation === 'new' && row.workRef && row.commandId &&
             ['queued', 'replayed', 'resumed'].includes(row.status));
           const label = receipt
-            ? (receipt.status === 'queued' ? '系统回执 · 已提交调查 ' : '系统回执 · 已有工单 ') + receipt.workRef
-            : turn.status === 'streaming' ? '正在等待调查回执' : '系统未确认交办 · 尚未收到调查回执，请先核对任务列表。';
+            ? (receipt.status === 'queued' ? '已提交排查 · ' : '已有排查任务 · ') + receipt.workRef
+            : turn.status === 'streaming' ? '正在确认是否已提交排查' : '尚未确认提交，请检查任务列表。';
           const notice = taskNode('p', 'research-dispatch', label);
           notice.setAttribute('role', 'status');
           user.body.append(notice);
@@ -1573,7 +1588,7 @@
         } else {
           for (const ref of taskReferences(turn)) {
             const row = document.createElement('div'); row.className = 'pm-legacy-ref-row';
-            row.append(document.createTextNode(`历史工单 ${ref.workRef}`));
+            row.append(document.createTextNode(`历史任务 ${ref.workRef}`));
             const item = taskItems.get(ref.workRef)?.item;
             const traceId = item?.logs?.traceId || (!tasksAvailable ? taskReceiptTrace(ref) : null);
             if (traceId) {
@@ -1616,16 +1631,16 @@
     const retry = instance.phase === 'failed' && instance.cleanupPending && instance.canRetryRecovery === true && typeof instance.recoveryId === 'string' && !!instance.recoveryId &&
       !instance.capabilityHold && !instance.capabilityTransitioning;
     let label;
-    if (stateSyncError) label = '无法同步实例状态，暂时不能发送消息，请稍后重试。';
-    else if (startingInstance || instance.phase === 'starting') label = '实例正在启动，暂时不能对话。';
-    else if (retry) label = '集团恢复未完成，暂时不能对话。';
-    else if (instance.cleanupPending) label = '实例的会话清理未完成，暂时不能对话，请在运行状态中重试停止实例。';
-    else if (instance.phase === 'running' && (instance.capabilityHold?.frozen || instance.capabilityTransitioning)) label = 'Worker 设置正在切换，暂时不能发送新消息。';
+    if (stateSyncError) label = '暂时连不上服务，请稍后重试。';
+    else if (startingInstance || instance.phase === 'starting') label = '正在启动中，稍等片刻。';
+    else if (retry) label = '集团服务尚未恢复，暂时无法对话。';
+    else if (instance.cleanupPending) label = '上次停止尚未完成，请在组织状态里重试停止。';
+    else if (instance.phase === 'running' && (instance.capabilityHold?.frozen || instance.capabilityTransitioning)) label = '正在更新执行助手的设置，请稍后再发消息。';
     else label = ({
-      stopping: '实例正在停止，聊天、任务路由和 Worker 正在结束。',
-      stopped: '实例已停止，聊天、任务路由和 Worker 均已停止。历史记录可继续查看。',
-      failed: '实例运行失败，暂时不能对话，可以重新启动。',
-    })[instance.phase] || '实例暂时不能接收消息。';
+      stopping: '正在停止服务，暂时无法对话或处理任务。',
+      stopped: '服务已停止，历史记录仍可查看。',
+      failed: '服务运行出错，暂时无法对话，请重新启动。',
+    })[instance.phase] || '服务暂时无法接收消息。';
     const reason = !stateSyncError && typeof instance.reason === 'string' ? instance.reason.trim() : '';
     byId('instance-status-label').textContent = label + (reason ? ' ' + reason : '');
     instanceStart.hidden = !['stopped', 'failed'].includes(instance.phase) && !startingInstance;
@@ -1740,13 +1755,13 @@
     if (typeof ref === 'string' && /^JW-[A-Za-z0-9-]{1,196}$/.test(ref)) return ref;
   }
   function researchWorkButton(item, target, mode, label, workRef) {
-    const button = taskNode('button', '', label + ' · 查看工单 ' + workRef);
+    const button = taskNode('button', '', label + ' · 查看任务 ' + workRef);
     button.type = 'button';
     button.dataset.rsiWork = mode;
     button.addEventListener('click', async () => {
       if (!requests.contains(button) || suggestions.hidden || !tasksAvailable || !canRequestInvestigation()) return;
       requests.querySelector('.rsi-preview')?.remove();
-      const result = taskNode('div', 'rsi-preview', '正在核对工单…');
+      const result = taskNode('div', 'rsi-preview', '正在核对任务…');
       target.replaceChildren(result);
       const binding = taskBinding, epoch = taskEpoch, revision = draftRevision;
       const current = () => requests.contains(result) && !suggestions.hidden && epoch === taskEpoch &&
@@ -1771,7 +1786,7 @@
         result.replaceChildren(taskNode('strong', '', label + ' · ' + work.statusLabel), taskDetailContent(work, { workRef }));
         result.dataset.rsiWorkDetail = workRef;
       } catch {
-        if (current()) result.textContent = '暂时无法核对工单详情，请刷新后重试。';
+        if (current()) result.textContent = '暂时无法核对任务详情，请刷新后重试。';
       }
     });
     return button;
@@ -1796,7 +1811,7 @@
         const workRef = readableResearch(page, item, mode);
         if (workRef) {
           actions.append(tasksAvailable ? researchWorkButton(item, target, mode, label, workRef)
-            : taskNode('span', '', label + ' · 已交办，暂时无法读取详情'));
+            : taskNode('span', '', label + ' · 已提交，暂时无法读取详情'));
           return;
         }
         if (suggestedDraft?.investigation === item.text && suggestedDraft.mode === mode) retainDraft = true;
@@ -2058,8 +2073,9 @@
   async function readChatReply(response, stream, entry) {
     let gotDone = false;
     const acceptTurn = turn => {
-      if (!matchesSubmission(turn, entry, true)) throw new Error('消息回执不匹配，请核对当前对话');
+      if (!matchesSubmission(turn, entry, true)) throw new Error('收到的确认与发送的消息不符，请核对当前对话');
       confirmSubmission(turn, true); stream.accepted = true;
+      // This confirms delivery to the chat only. Task allocation needs a separate receipt.
       stream.onAdmitted?.({ ok: true });
       activeId = turn.status === 'streaming' ? turn.id : null; replaceTurn(turn);
     };
@@ -2086,7 +2102,7 @@
           turn.assistant = event.type === 'replace' ? event.text : turn.assistant + event.text;
           const node = nodes.get(turn.id);
           renderReply(node.content, turn.assistant);
-          if (node.delivery) { node.delivery.hidden = Boolean(turn.assistant); node.delivery.textContent = turn.assistant ? '' : '已发送，等待回复'; }
+          if (node.delivery) { node.delivery.hidden = Boolean(turn.assistant); node.delivery.textContent = turn.assistant ? '' : waitingForReply(turn); }
           if (bottom) thread.scrollTop = thread.scrollHeight;
         }
         if (event.type === 'done') {
@@ -2100,7 +2116,7 @@
     }
     return gotDone;
   }
-  async function submit(inputPayload, { consumeDraft = false, contextTags = null, onAdmitted = null, onSettled = null } = {}) {
+  async function submit(inputPayload, { consumeDraft = false, contextTags = null, projectDispatch = false, onAdmitted = null, onSettled = null } = {}) {
     let settled = false;
     const notifyAdmitted = res => {
       if (!settled) {
@@ -2116,7 +2132,7 @@
       }
     };
     if (busy || !canChat()) {
-      const error = '工作台当前忙碌或尚未就绪';
+      const error = '对话正忙或尚未就绪';
       notifyAdmitted({ ok: false, error });
       notifySettled({ ok: false, status: 'failed', error, hasWork: false });
       return;
@@ -2140,7 +2156,7 @@
       const investigationAllowed = gatewayConnected !== false && taskBinding?.status === 'ready' && !selection &&
         (!automaticReplyContext || dismissedReplyContexts.has(automaticReplyContext.id));
       if (!investigationAllowed) {
-        feedback.textContent = '请在任务交办可用时，退出任务回复后再发送调查请求。';
+        feedback.textContent = '请先退出任务回复，等可以安排任务时再发送排查请求。';
         notifyAdmitted({ ok: false, error: feedback.textContent });
         notifySettled({ ok: false, status: 'failed', error: feedback.textContent, hasWork: false });
         return;
@@ -2156,7 +2172,7 @@
     if (consumeDraft) { input.value = ''; clearSelection(); cancelReplyContext = false; restoredDraftId = null; jarvis.contextTags?.consumeAfterSubmit?.(); }
     const submittedDraftRevision = draftRevision, submittedSelectionRevision = selectionRevision;
     viewRevision++;
-    const stream = { revision: viewRevision, scope: entry.scope, entry, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
+    const stream = { revision: viewRevision, scope: entry.scope, entry, projectDispatch, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
     activeStream = stream;
     busy = true; activeId = null; feedback.textContent = ''; controls(); render();
     scheduleStatePoll();
@@ -2225,12 +2241,12 @@
   jarvis.canSubmitFromMatter = () => !busy && canChat() && Boolean(jarvis.state?.model?.value?.endpoint);
   jarvis.submitFromMatter = async ({ matterId, text, workRef, questionId, contextTagIds } = {}) => {
     if (!jarvis.canSubmitFromMatter()) {
-      const error = '工作台当前忙碌或尚未就绪';
+      const error = '对话正忙或尚未就绪';
       return { submitted: false, admitted: Promise.resolve({ ok: false, error }), settled: Promise.resolve({ ok: false, status: 'failed', error, hasWork: false }) };
     }
     const trimmed = typeof text === 'string' ? text.trim() : '';
     if (!trimmed) {
-      const error = '下发内容不能为空';
+      const error = '请填写要交给贾维斯的内容';
       return { submitted: false, admitted: Promise.resolve({ ok: false, error }), settled: Promise.resolve({ ok: false, status: 'failed', error, hasWork: false }) };
     }
     const mergedIds = [];
@@ -2252,7 +2268,10 @@
       ...(workRef ? { selectedWorkRef: workRef } : { cancelReplyContext: true }),
       ...(liveQuestionId ? { selectedQuestionId: liveQuestionId } : {}),
       ...(mergedIds.length ? { contextTagIds: mergedIds } : {}),
-    }, { consumeDraft: false, onAdmitted: resolveAdmitted, onSettled: resolveSettled, ...(contextTags?.length ? { contextTags } : {}) });
+    }, {
+      projectDispatch: !workRef && mergedIds.some(id => id.startsWith('proj:')) && mergedIds.some(id => id.startsWith('matter:')),
+      onAdmitted: resolveAdmitted, onSettled: resolveSettled, ...(contextTags?.length ? { contextTags } : {}),
+    });
     done.catch(() => {
       resolveAdmitted?.({ ok: false, error: '请求失败' });
       resolveSettled?.({ ok: false, status: 'failed', error: '请求失败', hasWork: false });
@@ -2307,11 +2326,11 @@
     startingInstance = true; startError = ''; viewRevision++; controls(); render();
     try {
       const system = await jarvis.api('/api/system?view=topology');
-      if (!Number.isInteger(system.revision)) throw new Error('无法读取实例配置版本，请重试。');
+      if (!Number.isInteger(system.revision)) throw new Error('无法读取组织设置的版本，请重试。');
       await jarvis.api('/api/system/root/start', 'POST', { revision: system.revision, view: 'topology', ...recovery });
       await refreshChatState();
     } catch (error) {
-      startError = error.message || '实例启动失败，请重试。';
+      startError = error.message || '服务启动失败，请重试。';
       try { await refreshChatState(); } catch { stateSyncError = true; }
     } finally { startingInstance = false; controls(); render(); scheduleStatePoll(); }
   });

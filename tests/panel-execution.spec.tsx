@@ -19,7 +19,7 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   expect(all('.dt-chip').map(chip => chip.textContent)).toContain('GitHub#7自动合并已开启')
   await click(zh.idleLabel)
   expect(server.requests.some(request => request.path === 'tickets?state=idle&limit=20')).toBe(true)
-  expect(text()).toContain('执行器结束了当前回合')
+  expect(text()).toContain('执行助手已结束这一轮工作')
   await click(zh['ticket.ended'])
   expect(text()).toContain('旧工单')
   expect(text()).toContain(zh['outcome.stopped'])
@@ -55,14 +55,14 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的消息', '订阅的讨论串'])
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
   expect(document.querySelector('.dt-status-line .dt-stage .dt-spinner')).not.toBeNull()
   // A Thread this Ticket follows reads as subscribed on its page, though no other Ticket follows it.
   expect(all('.dt-list .dt-ticket .dt-stage').map(stage => stage.textContent)).toContain(zh.threadSubscribed)
   expect(all('.dt-list .dt-ticket .dt-stage').map(stage => stage.textContent)).not.toContain(zh.threadUnsubscribed)
   expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual(['授权 明确', '发起 飞书 · Alice', expect.stringMatching(/^更新 /)])
-  for (const expected of ['修复登录页回归', '点名方式@ 智能体', '名单里的人明确请求，由主 Session 接单', '未送达：等待派工运行',
+  for (const expected of ['修复登录页回归', '点名方式@ 智能体', '名单内的用户明确提出了请求，由总控会话接单', '未送达：等待任务开始执行',
     'Alice：顺便改标题']) expect(text()).toContain(expected)
   expect(all('.dt-chip').map(chip => chip.textContent)).toContain('飞书团队群')
   await click(zh['term.channel'])
@@ -93,17 +93,17 @@ it('links a question to its Channel, folds consecutive automated messages among 
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(all('.dt-banner a').map(link => [link.textContent, link.getAttribute('href')])).toEqual([['去飞书回答',
     'https://applink.feishu.cn/client/chat/open?openChatId=oc_1']])
-  await click('已送达的输入 · 2')
+  await click('已送达的消息 · 2')
   expect(all('.dt-disclosure-body .dt-row-title').map(title => title.textContent)).toEqual(['自动通知：CI of PR #42 at abc1234: 10 checks, 1 failed, 0 running.'])
   await click('同一发送者之前还有 1 条自动消息')
   expect(text()).toContain('CI of PR #42 at abc1234: 10 checks, 0 failed, 0 running.')
   await click(zh['tab.eval'])
   await click(find(zh['tab.settings'], '.dt-status-head button'))
-  expect(text()).not.toContain('到期后记为未完成')
+  expect(text()).not.toContain('超时会记为未完成')
   const tip = field(zh.evalTimeout).closest('.dt-field')!.querySelector<HTMLElement>('.dt-info')!
   await act(async () => { tip.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })) })
-  expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('到期后记为未完成')
-  expect(tip.closest('.dt-field')!.textContent).not.toContain('到期后记为未完成')
+  expect(document.querySelector('[role="tooltip"]')?.textContent).toContain('超时会记为未完成')
+  expect(tip.closest('.dt-field')!.textContent).not.toContain('超时会记为未完成')
   await act(async () => { tip.dispatchEvent(new MouseEvent('mouseout', { bubbles: true })) })
   expect(document.querySelector('[role="tooltip"]')).toBeNull()
 })
@@ -207,7 +207,7 @@ it('words an ended Ticket by its outcome, on its row and its page, with a person
   await click('已合并的工单')
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh['outcome.merged'])
   expect(text()).toContain(zh['outcome.merged'])
-  expect(text()).not.toContain('执行器结束')
+  expect(text()).not.toContain('执行助手已结束')
   server.ticketDetails.t3 = { ...server.ticketDetails.t3, ended: { at: '2026-09-21T00:00:00Z', by: 'human', outcome: 'stopped',
     reason: '不需要了' } }
   await remount(en)

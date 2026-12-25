@@ -6,7 +6,7 @@
   const byId = id => page.querySelector('#' + id);
   const client = () => window.jarvis || (typeof jarvis === 'undefined' ? null : jarvis);
   const frame = window.frameElement;
-  const roles = new Map([['jarvis', '贾维斯'], ['router', '任务路由'], ['worker', 'Worker'], ['gateway', '交办与反馈'], ['runtime', '运行服务'], ['system', '系统']]);
+  const roles = new Map([['jarvis', '贾维斯'], ['router', '任务分派'], ['worker', '执行助手'], ['gateway', '任务转发'], ['runtime', '运行服务'], ['system', '系统']]);
   const levels = new Map([['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']]);
   const sourceLabels = { ready: '已接入', partial: '部分记录', unavailable: '暂不可用' };
   const filters = { organization: '', role: '', level: '', q: '', trace: '', mode: 'key' };
@@ -44,7 +44,52 @@
     if (ms < 1000) return `${Math.round(ms)}ms`;
     return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
   };
-  const historyLabel = item => item.detail?.provenance === 'snapshot' || /snapshot/i.test(item.event) ? '状态快照' : item.historical ? '历史记录' : '';
+  const deliveryResult = 'core/outbox/snapshot';
+  const snapshotTitles = new Map([
+    ['core/trigger/snapshot', '已收到新请求'], ['core/disposition/snapshot', '请求去向'],
+    ['core/ticket/snapshot', '任务'], ['core/decision/snapshot', '任务分派'], ['core/effect/snapshot', '待执行操作'],
+    ['instance/process-delegation/in/snapshot', '已收到上级安排'], ['instance/process-delegation/out/snapshot', '安排下级处理'],
+    ['instance/process-delegation/route/snapshot', '任务分派'], ['instance/process-delegation/help/snapshot', '部门求助'],
+    ['instance/process-runtime/material-pull/snapshot', '领取资料'], ['instance/process-runtime/turn/snapshot', '用户消息'],
+    ['instance/process-runtime/request/snapshot', '执行请求'], ['instance/request/snapshot', '会话请求'],
+    ['gateway/command/snapshot', '任务安排'], ['gateway/deliveries/snapshot', '通知发送情况'],
+    ['gateway/work_links/snapshot', '任务关联'], ['gateway/events/snapshot', '后台反馈'],
+    ['jarvis/session-switch/snapshot', '会话切换'], ['instance/native-delivery/snapshot', '运行记录'],
+  ]);
+  function isSnapshot(record) {
+    // Older lists encode the kind in the last segment of the event code.
+    const kind = record.kind ?? record.detail?.provenance ?? String(record.event).split(/[./]/).at(-1);
+    return kind === 'snapshot';
+  }
+  const historyLabel = item => isSnapshot(item) ? '当时状态' : item.historical ? '历史记录' : '';
+  function displayTitle(record, title = record?.title, summary = record?.summary) {
+    if (filters.mode === 'all' || !record || !isSnapshot(record)) return title;
+    const { event } = record;
+    // Feedback can carry a user-supplied title even on a snapshot.
+    if (event === 'gateway/events/snapshot' && title !== '后台反馈状态快照') return title;
+    if (event === deliveryResult) {
+      if (summary === 'failed') return '结果发送失败';
+      if (summary === 'pending' || summary === 'queued') return '结果等待发送';
+      return summary === 'sent' ? '结果已发送' : '结果发送情况';
+    }
+    return snapshotTitles.get(event) ?? title;
+  }
+  const internalLabels = new Map([
+    ['trigger', '触发执行'], ['disposition', '处理方式'],
+    ['pending', '等待处理'], ['queued', '已排队'], ['running', '正在处理'], ['waiting', '等待中'],
+    ['completed', '已完成'], ['failed', '处理失败'], ['stopped', '已停止'], ['recorded', '已记录'],
+    ['decision', '分派决定'], ['outbox', '发送结果'], ['ticket', '任务'], ['effect', '待执行操作'],
+    ['process-delegation/in', '已收到上级安排'], ['process-delegation/out', '安排下级处理'],
+  ]);
+  function internalText(value, event) {
+    if (filters.mode === 'all') return value;
+    if (event === deliveryResult && value === 'sent') return '已发送给上级';
+    return internalLabels.get(value) ?? value;
+  }
+  function displaySummary(item) {
+    if (!item) return '';
+    return isSnapshot(item) ? internalText(item.summary, item.event) : item.summary;
+  }
   const matterLabel = trace => trace.matter ? '事项 · ' + trace.matter.title : '暂无关联事项';
   const workState = trace => [trace.statusLabel, trace.endedAt && shortClock(trace.endedAt)].filter(Boolean).join(' · ');
   const workLinks = trace => [
@@ -79,7 +124,7 @@
 
   function computeVisibleItems() {
     if (!supportsModes || filters.mode !== 'key' || filters.q) return items;
-    const pairedIds = new Set(items.map(item => item.pairedCall?.id).filter(Boolean));
+    const pairedIds = new Set(items.filter(item => item.event === 'tool/result' && item.pairedCall?.id).map(item => item.pairedCall.id));
     if (!pairedIds.size) return items;
     return items.filter(item => !(item.event === 'tool/call' && pairedIds.has(item.id)));
   }
@@ -141,7 +186,7 @@
   }
   function renderControls() {
     const visibleCount = computeVisibleItems().length;
-    byId('logs-count').textContent = !supported && ready ? '运行日志不可用' : loading && !loaded ? '正在读取运行日志…' : loaded ? (visibleCount !== items.length ? `匹配 ${total} 条 · 已显示 ${visibleCount} 项动作` : `匹配 ${total} 条 · 已显示 ${items.length} 条`) : '准备读取运行日志';
+    byId('logs-count').textContent = !supported && ready ? '运行日志不可用' : loading && !loaded ? '正在读取运行日志…' : loaded ? `匹配 ${total} 条 · 已显示 ${visibleCount} 条` : '准备读取运行日志';
     syncQuickChips();
     byId('logs-refresh').disabled = !supported || loading;
     byId('logs-refresh').textContent = historyLoaded ? '返回最新' : '刷新';
@@ -177,8 +222,8 @@
       noiseFold.hidden = !showFold;
       if (showFold) {
         byId('logs-noise-fold-text').textContent = filters.mode === 'key'
-          ? `已自动折叠 ${foldedCount} 条底层协议/步骤心跳事件（step/*、job/*、delivery-accepted 等）`
-          : `当前仅看交接与里程碑 · 已折叠 ${foldedCount} 条过程明细事件`;
+          ? `已隐藏 ${foldedCount} 条系统内部过程记录`
+          : `只显示部门交接与结果，已隐藏 ${foldedCount} 条过程记录`;
       }
     }
 
@@ -187,9 +232,9 @@
     if (headingTitle && headingSub) {
       const activeTrace = traces.find(t => t.traceId === filters.trace);
       renderTraceContext(activeTrace);
-      headingTitle.textContent = activeTrace ? `${activeTrace.title} (${activeTrace.workRef})` : (filters.trace || '最新收录');
-      const modeNames = { key: '关键动作 · 已合并配对工具调用', milestones: '交接与交付里程碑', all: '完整原始事件流' };
-      headingSub.textContent = supportsModes ? (modeNames[filters.mode] || '按收录顺序') : '按收录顺序';
+      headingTitle.textContent = activeTrace ? (activeTrace.title ? `${activeTrace.title} (${activeTrace.workRef})` : activeTrace.workRef) : (filters.trace || '最新记录');
+      const modeNames = { key: visibleCount < items.length ? '关键步骤 · 已合并同类工具记录' : '关键步骤', milestones: '部门交接与结果', all: '全部明细' };
+      headingSub.textContent = supportsModes ? (modeNames[filters.mode] || '按时间顺序') : '按时间顺序';
     }
 
     byId('logs-empty').hidden = !supported || !loaded || loading || !!listError || items.length > 0;
@@ -212,8 +257,13 @@
       return true;
     });
     byId('logs-trace-total').textContent = `${matching.length} 条`;
+    // Trace summaries omit event codes. Only interpret headings backed by the same archived event.
+    const latestTitles = new Map(matching.map(trace => {
+      const row = items.find(item => item.id === trace.latestId && item.title === trace.latestTitle);
+      return [trace, displayTitle(row, trace.latestTitle, trace.latestSummary)];
+    }));
     const surface = JSON.stringify([filters.trace, traceFilterTab, matching.map(t => [t.traceId, t.title, t.matter,
-      t.status, workState(t), workLinks(t), t.rawCount, t.keyCount, t.errorCount, t.latestAt, t.latestOrgName, t.latestTitle])]);
+      t.status, workState(t), workLinks(t), t.rawCount, t.keyCount, t.errorCount, t.latestAt, t.latestOrgName, latestTitles.get(t)])]);
     if (surface === renderedTraces) return;
     renderedTraces = surface;
 
@@ -223,8 +273,8 @@
     allCard.dataset.pickTrace = '';
     if (!filters.trace) allCard.setAttribute('aria-current', 'true');
     const allTop = node('div', 'logs-tc-top');
-    allTop.append(node('span', 'logs-tc-dot'), node('span', 'logs-tc-title', '全部组织统一事件流'));
-    allCard.append(allTop, node('div', 'logs-tc-sub', '跨任务实时汇聚 · 含非任务系统事件'));
+    allTop.append(node('span', 'logs-tc-dot'), node('span', 'logs-tc-title', '全部动态'));
+    allCard.append(allTop, node('div', 'logs-tc-sub', '包含所有部门和系统记录'));
     nodes.push(allCard, node('div', 'logs-ts-sep'));
 
     for (const tr of matching) {
@@ -239,9 +289,12 @@
       title.title = title.textContent;
       top.append(node('span', `logs-tc-dot ${tr.status || 'done'}`), title, clock);
       const meta = node('div', 'logs-tc-meta');
-      meta.append(node('span', 'logs-tc-ref', tr.workRef), node('span', '', `${tr.rawCount} → ${tr.keyCount} 关键`));
+      meta.append(node('span', 'logs-tc-ref', tr.workRef));
+      if (Number.isSafeInteger(tr.keyCount) && Number.isSafeInteger(tr.rawCount)) {
+        meta.append(node('span', '', `${tr.keyCount} 条关键（共 ${tr.rawCount} 条）`));
+      }
       if (tr.errorCount > 0) meta.append(node('span', 'logs-tc-err', `${tr.errorCount} 报错`));
-      const subText = [tr.latestOrgName, tr.latestTitle].filter(Boolean).join(' · ') || `${tr.orgCount || 1} 部门参与`;
+      const subText = [tr.latestOrgName, latestTitles.get(tr)].filter(Boolean).join(' · ') || `${tr.orgCount || 1} 个部门参与`;
       const matter = node('div', 'logs-tc-sub', matterLabel(tr));
       matter.title = [tr.matter?.title, tr.matter?.id].filter(Boolean).join(' · ');
       btn.append(top, meta);
@@ -265,20 +318,24 @@
       rail.replaceChildren();
       return;
     }
-    const surface = JSON.stringify([filters.trace, filters.organization, pipeline]);
+    const lastTitles = pipeline.map(step => {
+      const row = items.find(item => item.traceId === filters.trace && item.organizationId === step.id && item.title === step.lastTitle);
+      return displayTitle(row, step.lastTitle, null);
+    });
+    const surface = JSON.stringify([filters.trace, filters.organization, pipeline, lastTitles]);
     if (surface === renderedPipeline) return;
     renderedPipeline = surface;
 
-    const children = [node('span', 'logs-rail-label', '部门接力链路')];
+    const children = [node('span', 'logs-rail-label', '部门流转')];
     const allPill = node('button', 'logs-dept-pill');
     allPill.type = 'button';
     allPill.dataset.pipelineOrg = '';
     allPill.setAttribute('aria-pressed', String(!filters.organization));
-    allPill.append(node('span', '', '全部部门'), node('span', 'logs-dp-sub', `${pipeline.length} 环节`));
+    allPill.append(node('span', '', '全部部门'), node('span', 'logs-dp-sub', `${pipeline.length} 个环节`));
     children.push(allPill);
 
     const icons = { done: '✓', running: '●', waiting: '◷', error: '✕', historical: '○' };
-    pipeline.forEach(step => {
+    pipeline.forEach((step, index) => {
       children.push(node('span', 'logs-rail-arrow', '→'));
       const pill = node('button', 'logs-dept-pill');
       pill.type = 'button';
@@ -286,7 +343,7 @@
       pill.setAttribute('aria-pressed', String(filters.organization === step.id));
       const state = step.historical === true ? 'historical' : step.state;
       const label = step.statusLabel || (step.historical === true ? '已结束' : '');
-      if (step.lastTitle) pill.title = [step.name, label, step.lastTitle].filter(Boolean).join(' · ');
+      if (step.lastTitle) pill.title = [step.name, label, lastTitles[index]].filter(Boolean).join(' · ');
       pill.append(
         node('span', `logs-dp-icon ${state || ''}`, icons[state] || '○'),
         node('span', '', step.name),
@@ -300,7 +357,7 @@
   }
   function renderList() {
     const visibleItems = computeVisibleItems();
-    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.title, item.summary, item.commandPreview, item.pairedCall?.id, item.pairedCall?.preview, item.pairedCall?.durationMs, historyLabel(item)])]);
+    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.event, item.title, item.summary, item.commandPreview, item.pairedCall?.id, item.pairedCall?.preview, item.pairedCall?.durationMs, historyLabel(item)])]);
     if (surface === renderedList) { renderControls(); return; }
     renderedList = surface;
     const focusedId = document.activeElement?.closest('[data-log-id]')?.dataset.logId;
@@ -320,19 +377,31 @@
       if (historyLabel(item)) meta.append(node('span', 'logs-history', historyLabel(item)));
 
       const mainLine = node('span', 'logs-event-main');
-      const titleText = item.pairedCall?.toolName ? `${item.pairedCall.toolName}` : item.title;
-      mainLine.append(node('strong', 'logs-event-title', titleText));
+      const title = displayTitle(item);
+      const paired = filters.mode !== 'all' && item.pairedCall;
+      mainLine.append(node('strong', 'logs-event-title', paired?.toolName || title));
       const cmdPreview = item.pairedCall?.preview || item.commandPreview;
       if (cmdPreview && supportsModes) {
         mainLine.append(node('span', 'logs-event-cmd', cmdPreview));
       }
-      const summaryText = item.pairedCall && item.title ? `${item.title}${item.summary ? ' · ' + item.summary : ''}` : item.summary;
+      const summary = displaySummary(item);
+      const summaryText = paired && title ? [title, summary].filter(Boolean).join(' · ') : summary;
       button.append(meta, mainLine, node('span', 'logs-event-summary', summaryText));
       row.append(button); return row;
     });
     byId('logs-list').replaceChildren(...rows);
     if (focusedId) [...byId('logs-list').querySelectorAll('[data-log-id]')].find(button => button.dataset.logId === focusedId)?.focus({ preventScroll: true });
     renderControls();
+  }
+  function coverageNote(source) {
+    if (source.id !== 'gateway' || typeof source.detail !== 'string') return source.detail;
+    // A source can report multiple notes. Keep any additional diagnostics intact.
+    return source.detail
+      .replace(/读取已登记命令、[^、。；;]+、任务映射与通知批次/g, '可查看任务安排、接收情况、关联任务和通知批次')
+      .replace(/这些记录有当前状态更新，不代表每次[^。；;]+尝试的历史/g, '这里只显示当前状态，可能缺少部分发送记录')
+      .replace(/等待当前[^。；;：:]+数据库事务结束后再采集/g, '任务保存后会自动更新记录')
+      .replace(/部分[^。；;：:]+记录读取失败(?=[：:])/g, '部分任务转发记录读取失败')
+      .replace(/(^|[。；;])(\s*)[^。；;：:]+账本尚未连接/g, '$1$2尚未连接任务转发记录');
   }
   function renderCoverage(coverage) {
     const surface = JSON.stringify(coverage);
@@ -343,12 +412,12 @@
     const sources = Array.isArray(coverage.sources) ? coverage.sources : [];
     const incomplete = sources.filter(source => source.status !== 'ready').length;
     byId('logs-coverage-summary').textContent = `记录范围 · ${sources.length} 项来源${incomplete ? ` · ${incomplete} 项记录不完整` : ''}`;
-    byId('logs-coverage-since').textContent = `开始收录：${dateText(coverage.since)}。同一流程仅展示已收录事件。`;
+    byId('logs-coverage-since').textContent = `记录开始时间：${dateText(coverage.since)}。每个流程只显示已保存的记录。`;
     byId('logs-coverage-sources').replaceChildren(...sources.map(source => {
-      const row = node('li'); row.append(node('strong', '', source.label || source.id));
+      const row = node('li'); row.append(node('strong', '', source.id === 'gateway' ? roles.get('gateway') : source.label || source.id));
       const status = ['ready', 'partial', 'unavailable'].includes(source.status) ? source.status : 'partial';
       row.append(node('span', `source-status source-${status}`, sourceLabels[status]));
-      if (source.detail) row.append(node('span', '', ` · ${source.detail}`));
+      if (source.detail) row.append(node('span', '', ` · ${coverageNote(source)}`));
       return row;
     }));
   }
@@ -394,8 +463,9 @@
     }
   }
   const hasReadableValue = value => value !== undefined && value !== null && value !== '' && (typeof value !== 'object' || Object.keys(value).length > 0);
-  function readableValue(value, depth = 0) {
-    if (value === null || typeof value !== 'object') return node('p', 'logs-record-text', value === null ? 'null' : value);
+  const stateFields = new Map([['status', '状态'], ['state', '状态'], ['transport', '发送情况'], ['phase', '阶段'], ['summary', '摘要'], ['kind', '类型']]);
+  function readableValue(value, depth = 0, snapshot = null) {
+    if (value === null || typeof value !== 'object') return node('p', 'logs-record-text', value === null ? 'null' : snapshot ? internalText(value, snapshot.event) : value);
     if (depth >= 2) return node('pre', '', JSON.stringify(value, null, 2));
     if (Array.isArray(value)) {
       const list = node('ul', 'logs-readable-list');
@@ -403,7 +473,13 @@
       return list;
     }
     const fields = node('dl', 'logs-readable-fields');
-    for (const [key, item] of Object.entries(value).filter(([, item]) => hasReadableValue(item))) { const content = node('dd'); content.append(readableValue(item, depth + 1)); fields.append(node('dt', '', key), content); }
+    for (const [key, item] of Object.entries(value)) {
+      if (!hasReadableValue(item)) continue;
+      const label = snapshot && filters.mode !== 'all' && stateFields.get(key);
+      const content = node('dd');
+      content.append(readableValue(item, depth + 1, label ? snapshot : null));
+      fields.append(node('dt', '', label || key), content);
+    }
     return fields;
   }
   function messageContent(content) {
@@ -412,42 +488,43 @@
     for (const block of content) {
       if (block?.type === 'text') body.append(node('p', '', block.text));
       else if (block?.type === 'reasoning') {
-        const disclosure = node('details'); disclosure.append(node('summary', '', '推理内容'), node('p', '', block.text)); body.append(disclosure);
+        const disclosure = node('details'); disclosure.append(node('summary', '', '思考过程'), node('p', '', block.text)); body.append(disclosure);
       } else body.append(readableValue(block));
     }
     return body;
   }
   function renderReadable() {
     const sections = [], detail = selectedDetail?.detail;
-    const add = (title, value, content = false) => {
+    const add = (title, value, format = readableValue) => {
       if (!hasReadableValue(value)) return;
-      const section = node('section', 'logs-readable-section'); section.append(node('h3', '', title), content ? messageContent(value) : readableValue(value)); sections.push(section);
+      const section = node('section', 'logs-readable-section'); section.append(node('h3', '', title), format(value)); sections.push(section);
     };
     const callData = selectedPairedCall?.detail?.sessionEvent?.type === 'tool/call' ? selectedPairedCall.detail.sessionEvent.data : null;
     if (callData) {
-      add('配对调用工具', { 工具名称: callData.name, 调用标识: callData.callId });
+      add('调用的工具', { 工具名称: callData.name, 调用标识: callData.callId });
       let callArgs = callData.arguments;
       try { callArgs = JSON.parse(callArgs); } catch { /* Preserve non-JSON arguments verbatim. */ }
-      add('配对输入命令 / 参数', callArgs);
+      add('执行参数', callArgs);
     }
     if (detail?.omitted) {
-      add('详情未完整收录', detail.reason);
+      add('详情未完整保存', detail.reason);
       add('原始数据标识', { 字节数: detail.originalBytes, SHA256: detail.sha256 });
     } else if (detail?.sessionEvent) {
       const { type } = detail.sessionEvent, data = detail.sessionEvent.data ?? {};
-      if (type === 'user/message') add('输入', data.content, true);
-      else if (type === 'assistant/message') { add('输出', data.message?.content, true); add('用量', data.usage); }
+      if (type === 'user/message') add('输入', data.content, messageContent);
+      else if (type === 'assistant/message') { add('输出', data.message?.content, messageContent); add('用量', data.usage); }
       else if (type === 'tool/call') {
         add('工具', { 工具名称: data.name, 调用标识: data.callId });
         let args = data.arguments; try { args = JSON.parse(args); } catch { /* Preserve invalid or non-JSON arguments verbatim. */ }
         add('输入', args);
       } else if (type === 'tool/result') {
         add('工具', { 调用标识: data.message?.callId ?? data.message?.toolCallId, 结果: data.message?.isError ? '执行失败' : '已返回' });
-        add('输出', data.message?.content, true); add('错误', data.error); add('工具补充信息', data.meta);
+        add('输出', data.message?.content, messageContent); add('错误', data.error); add('工具补充信息', data.meta);
       } else if (type === 'request/header') {
         add('模型', data.header?.config); add('可用工具', data.header?.tools); add('请求原因', data.reason);
       } else add('事件数据', data);
-    } else if (detail?.record !== undefined) add(historyLabel(selectedDetail) === '状态快照' ? '状态快照内容' : '运行记录', detail.record);
+    } else if (detail?.record !== undefined && isSnapshot(selectedDetail)) add('状态详情', detail.record, value => readableValue(value, 0, selectedDetail));
+    else if (detail?.record !== undefined) add('运行记录', detail.record);
     else add('事件数据', detail);
     byId('logs-readable').hidden = !sections.length;
     byId('logs-readable').replaceChildren(...sections);
@@ -465,7 +542,7 @@
     const visibleItems = computeVisibleItems();
     const selected = selectedDetail || items.find(item => item.id === selectedId);
     byId('logs-body')?.classList.toggle('has-detail', selectedId !== null);
-    byId('logs-detail-title').textContent = selected?.title || '事件详情';
+    byId('logs-detail-title').textContent = displayTitle(selected) || '事件详情';
     byId('logs-close-detail').hidden = selectedId === null;
     const prevBtn = byId('logs-prev-detail'), nextBtn = byId('logs-next-detail');
     const idx = visibleItems.findIndex(item => item.id === selectedId);
@@ -476,10 +553,10 @@
       nextBtn.disabled = idx < 0 || idx >= visibleItems.length - 1;
     }
     byId('logs-detail-status').hidden = !!selectedDetail && !selectedDetail.detail?.omitted && !detailLoading && !detailError;
-    byId('logs-detail-status').textContent = detailLoading ? '正在读取记录详情…' : detailError || (selectedDetail?.detail?.omitted ? '该事件的详情未完整收录，原因如下。' : '选择一条事件，查看记录详情。');
+    byId('logs-detail-status').textContent = detailLoading ? '正在读取记录详情…' : detailError || (selectedDetail?.detail?.omitted ? '这条记录的详情未完整保存，原因如下。' : '选择一条事件，查看记录详情。');
     byId('logs-detail-status').classList.toggle('error', !!detailError);
     byId('logs-detail-summary').hidden = !selectedDetail;
-    byId('logs-detail-summary').textContent = selectedDetail?.summary || '';
+    byId('logs-detail-summary').textContent = displaySummary(selectedDetail) || '';
     byId('logs-detail-meta').hidden = !selectedDetail;
     byId('logs-detail-actions').hidden = selectedId === null;
     byId('logs-show-trace').hidden = !selectedDetail?.traceId;
@@ -597,19 +674,17 @@
       applyFilters();
     }
   });
+  function changeMode(mode) {
+    if (!mode || filters.mode === mode) return;
+    filters.mode = mode;
+    if (selectedId !== null) renderDetail();
+    syncQuickChips();
+    resetFilterPage();
+  }
   byId('logs-mode-switch')?.addEventListener('click', event => {
-    const btn = event.target.closest('[data-log-mode]');
-    if (!btn || filters.mode === btn.dataset.logMode) return;
-    filters.mode = btn.dataset.logMode;
-    syncQuickChips();
-    resetFilterPage();
+    changeMode(event.target.closest('[data-log-mode]')?.dataset.logMode);
   });
-  byId('logs-noise-fold')?.addEventListener('click', () => {
-    if (filters.mode === 'all') return;
-    filters.mode = 'all';
-    syncQuickChips();
-    resetFilterPage();
-  });
+  byId('logs-noise-fold')?.addEventListener('click', () => changeMode('all'));
   byId('logs-trace-tabs')?.addEventListener('click', event => {
     const tab = event.target.closest('[data-trace-tab]');
     if (!tab || traceFilterTab === tab.dataset.traceTab) return;

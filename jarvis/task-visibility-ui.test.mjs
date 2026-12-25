@@ -130,9 +130,9 @@ test('a submission receipt shows pending assignment evidence and preserves the e
   assert.ok(card, 'the associated task exposes its status in the conversation');
   assert.match(card.textContent, /JW-submitted/);
   assert.match(card.textContent, /已提交/);
-  assert.match(card.textContent, /尚未确认接单|等待确认接单/);
-  assert.match(card.textContent, /尚未确认分派|等待确认.*分派/);
-  assert.doesNotMatch(card.textContent, /正在执行|已分派/);
+  assert.match(card.textContent, /等待接单/);
+  assert.match(card.textContent, /已提交，正等待分配处理/);
+  assert.doesNotMatch(card.textContent, /正在执行|已分派|已分配/);
   card.querySelector('summary').click();
   card.querySelector('.work-reference').click();
   assert.match(w.document.querySelector('.reply-context').textContent, /JW-submitted/);
@@ -148,15 +148,15 @@ test('the card separates original work from the actual delegated Worker report a
   await until(() => w.document.querySelector('.chat-task-state').textContent === '执行受阻', 'delegated task state');
   const card = w.document.querySelector('.chat-task-card');
   assert.equal(card.querySelector('.chat-task-title').textContent, '小红书获奖笔记 Markdown');
-  assert.match(card.querySelector('summary').textContent, /已委派给 文艺部/);
+  assert.match(card.querySelector('summary').textContent, /已转给 文艺部/);
   assert.equal(card.querySelector('summary .chat-task-progress'), null, 'full reports stay inside the disclosure');
   assert.match(card.querySelector('time').getAttribute('datetime'), /08:05/);
   card.querySelector('summary').click();
   await until(() => requests.some(path => path.startsWith('/api/tasks/JW-submitted?')), 'read-only task detail');
   assert.match(taskPart(card, 'request').textContent, /原始任务.*小红书获奖笔记 Markdown.*交付 Markdown/s);
-  assert.match(card.querySelector('.chat-task-result').textContent, /执行方最新回报.*Word 制作受阻/s);
+  assert.match(card.querySelector('.chat-task-result').textContent, /执行方最新反馈.*Word 制作受阻/s);
   assert.match(card.querySelector('.chat-task-progress').textContent, /Word 制作受阻/);
-  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /任务归属集团中枢.*执行组织已委派给 文艺部.*Workerworker-culture/s);
+  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /任务归属集团中枢.*执行组织已转给 文艺部.*执行助手worker-culture/s);
   assert.equal(card.querySelector('.chat-task-logs').getAttribute('href'), '#logs?trace=work%3Aroot%3AJW-submitted');
   assert.equal(card.querySelectorAll('img,script').length, 0, 'execution text is never interpreted as HTML');
   const query = new URL(requests[0], 'http://fixture').searchParams;
@@ -181,12 +181,12 @@ test('ownership alone never becomes assignment and status labels preserve waitin
   for (const [workRef, , label] of definitions) {
     const card = w.document.querySelector(`[data-work-ref="${workRef}"]`);
     assert.equal(card.querySelector('.chat-task-state').textContent, label);
-    assert.match(card.querySelector('summary').textContent, /尚未分派/);
+    assert.match(card.querySelector('summary').textContent, /尚未分配/);
     assert.doesNotMatch(card.querySelector('.chat-task-execution').textContent, /集团中枢.*执行/);
     card.querySelector('summary').click();
-    assert.match(card.querySelector('.chat-task-detail-meta').textContent, /Worker尚未分配/);
+    assert.match(card.querySelector('.chat-task-detail-meta').textContent, /执行助手尚未分配/);
   }
-  assert.match(w.document.querySelector('[data-work-ref="JW-unavailable"] .chat-task-note').textContent, /已留存状态/);
+  assert.match(w.document.querySelector('[data-work-ref="JW-unavailable"] .chat-task-note').textContent, /上次保存的状态/);
   assert.doesNotMatch(w.document.querySelector('[data-work-ref="JW-closed"] .chat-task-state').textContent, /完成/);
 });
 
@@ -298,7 +298,7 @@ test('overall waiting and a blocked Worker report remain separate observable fac
   w.document.querySelector('.chat-task-card summary').click();
   assert.equal(w.document.querySelector('.chat-task-state').textContent, '等待答复');
   assert.equal(w.document.querySelector('.chat-task-progress').textContent, '缺少交付所需材料。');
-  assert.match(w.document.querySelector('.chat-task-result').textContent, /执行方最新回报.*受阻/s);
+  assert.match(w.document.querySelector('.chat-task-result').textContent, /执行方最新反馈.*受阻/s);
 });
 
 const legacyRef = 'JW-123456abcdef';
@@ -345,7 +345,7 @@ test('an older host exposes the exact receipt log link and reads delegated histo
   card.querySelector('summary').click();
   await until(() => card.querySelector('.chat-task-state').textContent === '最近记录', 'recorded delegation evidence');
   assert.match(card.querySelector('summary').textContent, /执行组织（最近记录）· 文化创作 \/ 文艺部/);
-  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /Workerworker-child-ticket/);
+  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /执行助手worker-child-ticket/);
   assert.match(card.querySelector('.chat-task-progress').textContent, /《我的假期》Word/);
   assert.match(card.querySelector('.chat-task-result').textContent, /受阻/);
   assert.match(card.querySelector('.chat-task-title').textContent, /小红书获奖笔记 Markdown/);
@@ -367,7 +367,7 @@ test('missing exact task snapshots retain the receipt without claiming assignmen
   await until(() => card.querySelector('.chat-task-refresh').textContent === '已读取最近记录');
   assert.equal(card.querySelector('.chat-task-state').textContent, '已提交');
   assert.match(card.querySelector('.chat-task-note').textContent, /未读取到完整.*请查看任务日志/);
-  assert.match(card.querySelector('.chat-task-execution').textContent, /等待确认接单与分派/);
+  assert.match(card.querySelector('.chat-task-execution').textContent, /等待接单和分配/);
   assert.equal(requests.length, 3, 'only bounded role-filtered listings are read');
   assert.equal(requests.every(path => !/^\/api\/logs\/\d+$/.test(path)), true);
 });
@@ -423,7 +423,7 @@ test('13 or more Core snapshots cannot crowd out the original command and verifi
   await until(() => card.querySelector('.chat-task-state').textContent === '最近记录');
   assert.equal(card.querySelector('.chat-task-title').textContent, '小红书获奖笔记 Markdown');
   assert.match(card.querySelector('summary').textContent, /文化创作 \/ 文艺部/);
-  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /Workerworker-child-ticket/);
+  assert.match(card.querySelector('.chat-task-detail-meta').textContent, /执行助手worker-child-ticket/);
   assert.match(card.querySelector('.chat-task-progress').textContent, /Word 缺少必要材料/);
   const details = requests.filter(path => /^\/api\/logs\/\d+$/.test(path));
   assert.ok(details.includes('/api/logs/14') && details.includes('/api/logs/13') && details.includes('/api/logs/12'));
@@ -459,7 +459,7 @@ test('task cards start folded and a single summary click reveals the details and
   assert.equal(details.firstElementChild, summary, 'the whole card heading uses the native disclosure control');
   assert.ok(summary.contains(card.querySelector('.chat-task-title')));
   assert.ok(summary.contains(card.querySelector('.chat-task-state')));
-  assert.match(summary.textContent, /原始工作目标.*已委派给 文艺部/s);
+  assert.match(summary.textContent, /原始工作目标.*已转给 文艺部/s);
   assert.equal(summary.querySelector('button,a,.chat-task-progress,.chat-task-detail-meta'), null);
   for (const content of [card.querySelector('.chat-task-detail-body'), card.querySelector('.chat-task-actions'),
     card.querySelector('.work-reference'), card.querySelector('.chat-task-refresh'), card.querySelector('.chat-task-logs')]) {
@@ -476,7 +476,7 @@ test('task cards start folded and a single summary click reveals the details and
   assert.match(result.textContent, /正在核对资料/);
   assert.equal(result.closest('[data-task-part]'), null, 'the useful progress is visible immediately after expanding the card');
   assert.match(taskPart(card, 'request').textContent, /原始任务.*按原始范围完成工作/s);
-  assert.match(taskPart(card, 'execution').textContent, /Workerworker-culture/);
+  assert.match(taskPart(card, 'execution').textContent, /执行助手worker-culture/);
   for (const name of ['request', 'execution']) {
     const part = taskPart(card, name);
     assert.equal(part.open, false, `${name} details start as a secondary disclosure`);
@@ -562,7 +562,7 @@ test('short formatted progress distinguishes a pending result, a failure and a s
   assert.match(accepted.textContent, /结果已验收/);
   assert.match(accepted.textContent, /已核对两条导出记录/);
   assert.match(w.document.querySelector('[data-work-ref="JW-local-result"] .chat-task-result').textContent, /执行已完成/);
-  assert.match(ready.querySelector('.chat-task-result').textContent, /执行方最新回报.*结果待验收/s);
+  assert.match(ready.querySelector('.chat-task-result').textContent, /执行方最新反馈.*结果待验收/s);
   assert.equal(ready.querySelector('.chat-task-progress strong').textContent, '文件已生成');
   assert.equal(ready.querySelector('.chat-task-progress code').textContent, '验收');
   assert.equal(ready.dataset.status, 'running', 'a Worker ready report does not declare the overall task complete');
@@ -572,7 +572,7 @@ test('short formatted progress distinguishes a pending result, a failure and a s
   assert.equal(failed.dataset.status, 'failed');
   const stored = w.document.querySelector('[data-work-ref="JW-stored-snapshot"]');
   assert.match(stored.querySelector('.chat-task-result').textContent, /下级任务状态.*受阻.*缺少材料/s);
-  assert.match(stored.querySelector('.chat-task-note').textContent, /已留存状态/);
+  assert.match(stored.querySelector('.chat-task-note').textContent, /上次保存的状态/);
   assert.equal(stored.dataset.status, 'unknown', 'stored child state does not become the current overall task status');
 });
 
@@ -670,11 +670,11 @@ test('verified historical files remain usable without turning recorded evidence 
   const card = w.document.querySelector('.chat-task-card'); card.querySelector('summary').click();
   await until(() => card.querySelector('.chat-task-state').textContent === '最近记录');
   assert.equal(card.dataset.status, 'unknown');
-  assert.match(card.querySelector('.chat-task-result').textContent, /历史回报.*执行方最新回报.*结果待验收/s);
+  assert.match(card.querySelector('.chat-task-result').textContent, /历史反馈.*执行方最新反馈.*结果待验收/s);
   assert.match(card.querySelector('.chat-task-note').textContent, /当前执行状态尚未同步/);
   assert.equal(card.querySelector('.chat-task-file-open').getAttribute('href'), url);
   assert.equal(card.querySelector('.chat-task-file-download').getAttribute('href'), url + '?download=1');
-  assert.match(taskPart(card, 'execution').textContent, /Workerworker-child-ticket/);
+  assert.match(taskPart(card, 'execution').textContent, /执行助手worker-child-ticket/);
   assert.equal(taskPart(card, 'execution').open, false); assert.equal(taskPart(card, 'request').open, false);
   assert.equal(requests.some(path => path.startsWith('/api/tasks') || path.includes('/artifacts/')), false);
 });
@@ -812,7 +812,7 @@ test('Router failure in a delegated department stays distinct from an active Wor
     api: async path => path.startsWith('/api/tasks/') ? taskDetail(item) : taskPage([item]) });
   const card = w.document.querySelector('.chat-task-card');
   await until(() => card.textContent.includes('复核受阻'), 'management review');
-  assert.match(card.querySelector('summary').textContent, /研发管理部 · Router/);
-  assert.match(taskPart(card, 'execution').textContent, /关联事项提前完成提醒.*前序工单JW-abc000000001.*处理状态复核受阻/s);
-  assert.doesNotMatch(card.textContent, /未获取 Worker|本地执行|已委派给|派工状态执行中|分派状态执行中/);
+  assert.match(card.querySelector('summary').textContent, /研发管理部 · 任务分派/);
+  assert.match(taskPart(card, 'execution').textContent, /关联事项提前完成提醒.*上一项任务JW-abc000000001.*处理状态复核受阻/s);
+  assert.doesNotMatch(card.textContent, /未获取 Worker|暂时无法确认执行助手|本地执行|已委派给|已转给|派工状态执行中|分派状态执行中|所属组织的处理状态执行中/);
 });

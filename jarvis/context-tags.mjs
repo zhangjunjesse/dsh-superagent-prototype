@@ -1,4 +1,5 @@
 import { UserError } from './config.mjs';
+import { hasAutonomyGrant } from './projects-matters.mjs';
 
 export const CONTEXT_TAG_SETTING_ID = 'context-tags';
 export const SYSTEM_ORG_CATEGORY_ID = 'cat-org';
@@ -208,12 +209,12 @@ function buildOrgSystemContext(org) {
   const routingReady = org.routing?.available === true && org.phase === 'running';
   const routingAutoWake = org.routing?.available === true && org.phase !== 'running';
   const routingNote = routingReady
-    ? '该部门当前运行中，可直接作为交办接收方。'
+    ? '该部门正在运行中，可以直接接收任务。'
     : routingAutoWake
-      ? `该部门当前${phaseLabel}，派工时系统将按需自动唤醒，可直接作为交办接收方。`
+      ? `该部门当前${phaseLabel}，可以直接接收任务，系统会在需要时自动启动。`
       : org.phase === 'running'
-        ? '该部门实例处于运行状态，但当前尚未确认路由就绪。'
-        : `该部门当前${phaseLabel}，如须交办该部门实际执行或调研代码，需先启动该实例。`;
+        ? '该部门正在运行，还不能确认是否能接收任务。'
+        : `该部门当前${phaseLabel}，如需处理任务或查看代码，请先启动该部门。`;
   const parts = [
     `涉及集团直属部门：${org.name}（${org.id}，${phaseLabel}）。`,
   ];
@@ -329,10 +330,10 @@ function resolveDynamicProjectOrMatterTag(id, store) {
     const proj = projects.find(item => item && item.id === projectId);
     if (!proj) return null;
     const parts = [`涉及项目「${proj.name}」。`];
-    if (proj.mode === 'external') parts.push('推进方式：外部人工推进项目。');
-    else if (proj.defaultOrgId) parts.push(`默认归口部门：${proj.defaultOrgId}。`);
+    if (proj.mode === 'external') parts.push('跟进方式：手动跟进。');
+    else if (proj.defaultOrgId) parts.push(`默认负责部门：${proj.defaultOrgId}。`);
     if (proj.goal) parts.push(`项目目标：${proj.goal}`);
-    if (proj.guardrails) parts.push(`长期约束与护栏：${proj.guardrails}`);
+    if (proj.guardrails) parts.push(`长期注意事项：${proj.guardrails}`);
     return {
       id,
       name: proj.name,
@@ -349,14 +350,17 @@ function resolveDynamicProjectOrMatterTag(id, store) {
   const matter = matters.find(item => item && item.id === matterId);
   if (!matter) return null;
   const proj = matter.projectId ? projects.find(item => item && item.id === matter.projectId) : null;
+  const collaboration = matter.involvement === 'auto'
+    ? (hasAutonomyGrant(matter, proj) ? '自动推进' : '自动推进待确认')
+    : '重要节点问我';
   const parts = [
-    `当前对话明确围绕事项「${matter.title}」（${proj ? `所属项目：${proj.name}` : '未归类'}，阶段：${matter.targetMilestone || '未设定'}，介入程度：${matter.involvement === 'auto' ? '托管少打扰' : '重点参与'}）。`,
+    `当前事项是「${matter.title}」（${proj ? `所属项目：${proj.name}` : '待归类'}，阶段：${matter.targetMilestone || '未设定'}，协作方式：${collaboration}）。`,
   ];
   if (Array.isArray(matter.workRefs) && matter.workRefs.length) {
-    parts.push(`关联底层工单：${matter.workRefs.join('、')}。`);
+    parts.push(`关联任务：${matter.workRefs.join('、')}。`);
   }
   if (matter.nextAction) parts.push(`下一步要求：${matter.nextAction}`);
-  if (matter.scope) parts.push(`目标与边界：${matter.scope}`);
+  if (matter.scope) parts.push(`目标和范围：${matter.scope}`);
   return {
     id,
     name: `${proj ? `${proj.name} · ` : ''}${matter.title}`,
@@ -426,7 +430,7 @@ export async function resolveContextTagsSnapshot(store, rawIds, options = {}) {
 export function formatContextTagsForSystemPrompt(contextTags) {
   if (!Array.isArray(contextTags) || !contextTags.length) return '';
   const blocks = contextTags.map((tag, index) => {
-    const meta = tag.kind === 'org' && tag.phase ? `，实例状态：${Object.hasOwn(PHASE_LABELS, tag.phase) ? PHASE_LABELS[tag.phase] : tag.phase}` : '';
+    const meta = tag.kind === 'org' && tag.phase ? `，运行状态：${Object.hasOwn(PHASE_LABELS, tag.phase) ? PHASE_LABELS[tag.phase] : tag.phase}` : '';
     return `${index + 1}. 【${tag.categoryName} · ${tag.name}${meta}】\n${tag.contextText}`;
   }).join('\n\n');
 

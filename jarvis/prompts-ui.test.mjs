@@ -135,7 +135,7 @@ test('draft preview separates role and system sections, reflects unsaved text an
   ui.input(draft); await ui.expand();
   assert.deepEqual(ui.requests.find(request => request.path === '/api/prompts/preview').body, { text: draft });
   const sections = [...ui.id('prompt-sections').children];
-  assert.match(sections[0].textContent, /角色文本 · 可编辑/); assert.match(sections[1].textContent, /系统附加 · 自动生成/);
+  assert.match(sections[0].textContent, /角色文本 · 可编辑/); assert.match(sections[1].textContent, /系统自动补充/);
   assert.equal(sections[0].querySelector('pre').textContent, draft); assert.equal(ui.id('prompt-effective-text').textContent, preview(draft).effectiveText);
   assert.equal(ui.id('prompt-sections').querySelector('img'), null); assert.equal(ui.w.promptInjected, undefined);
   assert.equal(ui.backend.prompts.text, saved); assert.equal(ui.promptRequests('PUT').length, 0);

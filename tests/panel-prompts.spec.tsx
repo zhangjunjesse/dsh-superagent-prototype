@@ -19,7 +19,7 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   await click(tab(zh.promptViewFull))
   // The full prompt shows every part, team or built in, as editable, in the order the Session reads them.
   const parts = all('.dt-preview-part').map(part => [part.querySelector('b')?.textContent, part.hasAttribute('data-editable')])
-  expect(parts.slice(0, 5)).toEqual([['共享约定', true], ['主 Session 角色', true], ['沟通方式', true], ['工单范围', true], ['交付要求', true]])
+  expect(parts.slice(0, 5)).toEqual([['共享约定', true], ['总控会话角色', true], ['沟通方式', true], ['工单范围', true], ['交付要求', true]])
   expect(text()).toContain('Custom communication rule')
   await click(all('.dt-preview-part').find(part => part.querySelector('b')?.textContent === '沟通方式')!.querySelector('button')!)
   await click(zh.promptResetSection)
@@ -84,7 +84,7 @@ it('describes and restores the complete history draft including built-in overrid
   at({ page: 'settings', query: { group: 'prompts' } })
   await mount()
   await click(tab(zh.promptViewHistory))
-  expect(text()).toContain('内置段落和内置技能的自定义覆盖')
+  expect(text()).toContain('你改过的内置段落和内置技能')
   await click(zh.promptRestore)
   expect(server.requests.some(request => request.path === 'prompts' && request.method === 'PUT')).toBe(false)
   await click(zh.save)
@@ -216,7 +216,7 @@ it('shows the team\'s text against the new default when the default it was edite
   await click(builtInItem(zh['promptPart.runtime/dispatch']))
   const box = document.querySelector(`section[aria-label="${zh.promptDefaultUpdated}"]`)!
   // It says the lines are the team's text against the new default, not how the default changed.
-  expect(box.textContent).toContain('系统没有记录你编辑时的默认内容；下面是你的文本与新默认内容的对比。')
+  expect(box.textContent).toContain('系统没有记录你编辑时的默认内容。下面是你的文本与新默认内容的对比。')
   expect(box.textContent).not.toContain('下面是默认内容的变化。')
   expect([...box.querySelectorAll('del')].map(line => line.textContent)).toEqual(['Our routing.\n'])
   expect([...box.querySelectorAll('ins')].map(line => line.textContent).join('')).toBe(`${dispatch.text.split('\n').slice(1).join('\n')}\n`)

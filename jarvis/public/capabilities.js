@@ -54,7 +54,7 @@ const capabilitiesUI = (() => {
   }
   function status(entry) {
     if (category === 'tools') return { text: '未连接', tone: 'muted' };
-    return { text: entry.allowed ? '待就绪' : '草稿', tone: entry.allowed ? 'amber' : 'muted' };
+    return { text: entry.allowed ? '暂不可用' : '草稿', tone: entry.allowed ? 'amber' : 'muted' };
   }
   function switchControl(entry, list = false) {
     return `<button class="cap-switch" type="button" role="switch" aria-label="允许使用${escape(entry.name || title())}" aria-checked="${entry.allowed}" ${list ? `data-toggle="${escape(entry.id)}"` : 'id="cap-allowed"'}><span></span></button>`;
@@ -68,7 +68,7 @@ const capabilitiesUI = (() => {
       return `<article class="cap-row">
         <a class="cap-row-main" href="${route()}/${escape(entry.id)}" aria-label="${escape(entry.name)}，${category === 'tools' ? '配置工具' : '编辑技能'}">
           <span class="cap-icon ${category === 'skills' ? 'skill' : ''}">${icon(entry.icon)}</span>
-          <span class="cap-row-copy"><strong>${escape(entry.name)}</strong><span>${escape(entry.description)}</span><small>${scopeName(entry.scope)}${category === 'skills' ? ` · ${entry.dependencies.length} 个依赖工具` : ''}</small></span>
+          <span class="cap-row-copy"><strong>${escape(entry.name)}</strong><span>${escape(entry.description)}</span><small>${scopeName(entry.scope)}${category === 'skills' ? ` · ${entry.dependencies.length} 个工具` : ''}</small></span>
         </a>
         <span class="cap-status ${state.tone}"><i></i>${state.text}</span>
         <span class="cap-row-switch">${switchControl(entry, true)}</span>
@@ -91,7 +91,7 @@ const capabilitiesUI = (() => {
     renderRows();
   }
   function scopeField() {
-    return `<fieldset class="cap-scope"><legend>使用范围</legend>${[['chat', '助手对话', '在与你对话时使用'], ['work', '执行任务', '在推进具体任务时使用']].map(([value, label, note]) => `<label><input type="radio" name="scope" value="${value}" ${item.scope === value ? 'checked' : ''}><span><strong>${label}</strong><small>${note}</small></span></label>`).join('')}</fieldset>`;
+    return `<fieldset class="cap-scope"><legend>使用范围</legend>${[['chat', '助手对话', '在与你对话时使用'], ['work', '执行任务', '在处理任务时使用']].map(([value, label, note]) => `<label><input type="radio" name="scope" value="${value}" ${item.scope === value ? 'checked' : ''}><span><strong>${label}</strong><small>${note}</small></span></label>`).join('')}</fieldset>`;
   }
   const field = (name, label, value, options = '') => `<label class="cap-field"><span>${label}</span><input id="cap-${name}" name="${name}" value="${escape(value)}" ${options}></label>`;
   function toolFields() {
@@ -114,10 +114,10 @@ const capabilitiesUI = (() => {
     </section>`;
   }
   function sideFields() {
-    const dependencies = category === 'skills' ? `<section class="cap-aside-section"><h2>依赖工具</h2><div class="cap-dependencies">${data.tools.map(tool => `<label class="cap-dependency"><input type="checkbox" name="dependency" value="${escape(tool.id)}" ${item.dependencies.includes(tool.id) ? 'checked' : ''}><span>${escape(tool.name)}<small>未连接 · ${scopeName(tool.scope)}</small></span></label>`).join('')}</div><p class="cap-note" id="cap-dependency-note"></p><a class="cap-text-link" href="#settings/tools">管理工具 ${icon('arrow')}</a></section>` :
-      `<section class="cap-aside-section"><h2>关联技能</h2>${data.skills.filter(skill => skill.dependencies.includes(item.id)).map(skill => `<a class="cap-related" href="#settings/skills/${escape(skill.id)}">${escape(skill.name)}${icon('arrow')}</a>`).join('') || '<p class="cap-note">暂无技能依赖此工具</p>'}</section>`;
-    return `<aside class="cap-detail-aside"><div class="cap-state-box"><span class="cap-icon ${category === 'skills' ? 'skill' : ''}">${icon(item.icon)}</span><div><strong>${category === 'tools' ? '未连接' : '尚未就绪'}</strong><p>${category === 'tools' ? '完成连接后可使用' : '完成接入并连接依赖工具'}</p></div></div>
-      <section class="cap-aside-section">${scopeField()}<div class="cap-allow"><span>允许使用</span>${switchControl(item)}</div><p class="cap-note">${category === 'tools' ? '连接成功后，按所选范围使用。' : '就绪后，按所选范围使用。'}</p></section>${dependencies}</aside>`;
+    const dependencies = category === 'skills' ? `<section class="cap-aside-section"><h2>需要的工具</h2><div class="cap-dependencies">${data.tools.map(tool => `<label class="cap-dependency"><input type="checkbox" name="dependency" value="${escape(tool.id)}" ${item.dependencies.includes(tool.id) ? 'checked' : ''}><span>${escape(tool.name)}<small>未连接 · ${scopeName(tool.scope)}</small></span></label>`).join('')}</div><p class="cap-note" id="cap-dependency-note"></p><a class="cap-text-link" href="#settings/tools">管理工具 ${icon('arrow')}</a></section>` :
+      `<section class="cap-aside-section"><h2>关联技能</h2>${data.skills.filter(skill => skill.dependencies.includes(item.id)).map(skill => `<a class="cap-related" href="#settings/skills/${escape(skill.id)}">${escape(skill.name)}${icon('arrow')}</a>`).join('') || '<p class="cap-note">还没有技能使用这个工具</p>'}</section>`;
+    return `<aside class="cap-detail-aside"><div class="cap-state-box"><span class="cap-icon ${category === 'skills' ? 'skill' : ''}">${icon(item.icon)}</span><div><strong>${category === 'tools' ? '未连接' : '暂不可用'}</strong><p>${category === 'tools' ? '完成连接后可使用' : '技能和所需工具都连接后才能使用'}</p></div></div>
+      <section class="cap-aside-section">${scopeField()}<div class="cap-allow"><span>允许使用</span>${switchControl(item)}</div><p class="cap-note">${category === 'tools' ? '连接成功后，按所选范围使用。' : '连接后，技能只能在所选范围内使用。'}</p></section>${dependencies}</aside>`;
   }
   function renderEditor(id) {
     const found = data[category].find(entry => entry.id === id);
@@ -151,7 +151,7 @@ const capabilitiesUI = (() => {
     if (!note) return;
     const draft = readEditor();
     const mismatch = draft.dependencies.some(id => data.tools.find(tool => tool.id === id)?.scope !== draft.scope);
-    note.textContent = mismatch ? '部分工具的使用范围与此技能不同，需要调整。' : draft.dependencies.length ? `${draft.dependencies.length} 个工具尚未连接。` : '没有指定依赖工具。';
+    note.textContent = mismatch ? '部分工具的使用范围与此技能不同，需要调整。' : draft.dependencies.length ? `${draft.dependencies.length} 个工具尚未连接。` : '没有指定需要的工具。';
     note.classList.toggle('attention', mismatch);
   }
   function changed() {

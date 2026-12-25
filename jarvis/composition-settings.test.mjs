@@ -92,7 +92,7 @@ async function open(t, { hash = '', legacy = false } = {}) {
   };
   const current = instanceId => {
     assert.equal(id('composition-page').querySelector('[data-current-instance]').dataset.currentInstance, instanceId);
-    assert.equal(id('composition-page').querySelector('[aria-label="实例层级"] [aria-current="location"]').dataset.id, instanceId);
+    assert.equal(id('composition-page').querySelector('[aria-label="组织层级"] [aria-current="location"]').dataset.id, instanceId);
   };
   const editDevelopment = () => {
     action('enter-instance', 'development').click();
@@ -487,7 +487,7 @@ test('Jarvis identity has one authority, while legacy tool and skill links stay 
   assert.match(ui.id('capabilities-page').querySelector('a.cap-secondary').getAttribute('href'),/organization\/root\/jarvis\/tools$/);
   ui.id('capabilities-page').querySelector('[data-dsh-tool="read"]').click();await until(()=>ui.backend.tools.revision===2,'Jarvis tool saved');
   assert.deepEqual(ui.backend.system.nodes[0].workerTools,['read'],'Jarvis tool switches do not change Worker');
-  await ui.go('#settings/skills');assert.match(ui.id('capabilities-page').textContent,/贾维斯技能配置尚未接入/);assert.equal(ui.id('organization-role-header').hidden,false);
+  await ui.go('#settings/skills');assert.match(ui.id('capabilities-page').textContent,/暂时不能设置贾维斯的对话技能/);assert.equal(ui.id('organization-role-header').hidden,false);
   assert.deepEqual(ui.requests.filter(r=>r.method!=='GET').map(r=>r.path),['/api/basic','/api/tools']);
 });
 
@@ -516,7 +516,7 @@ test('organization home, brain nodes and direct links retain the intended instan
   assert.equal(ui.id('composition-page').querySelector('[data-current-instance]').dataset.currentInstance,'child');
   ui.id('organization-home').click();await until(()=>ui.w.location.hash===organizationRoute&&ui.id('composition-page').querySelector('[data-brain-id="root"]'),'organization home');
   assert.ok(ui.id('composition-page').querySelector('[data-brain-id="root"]'));
-  await ui.go(organizationRoute+'/missing/router');assert.match(ui.id('composition-page').textContent,/找不到此组织实例/);assert.equal(ui.id('unit-form'),null);
+  await ui.go(organizationRoute+'/missing/router');assert.match(ui.id('composition-page').textContent,/找不到此组织/);assert.equal(ui.id('unit-form'),null);
   await ui.go(organizationRoute);await until(()=>ui.id('composition-page').querySelector('[data-brain-id="root"]'),'recover overview');
   assert.equal(ui.requests.some(r=>r.method!=='GET'),false);
 });
@@ -689,7 +689,7 @@ test('running organization adds a stopped child through the existing CAS save an
   assert.equal(ui.id('field-name').value,'运行中新增的下级','switching sections retains the new child draft');
   ui.submit('unit-form');await until(()=>ui.backend.system.revision===4&&!ui.id('unit-form'),'new child saved while running');
   assert.equal(ui.w.location.hash,organizationRoute,'save keeps the existing return route');
-  assert.match(ui.id('composition-toast').textContent,/下级 SuperJarvis 已添加.*尚未启动.*运行状态.*启动后.*接单/);
+  assert.match(ui.id('composition-toast').textContent,/下级组织已添加.*尚未启动.*运行状态.*启动后.*接单/);
   assert.deepEqual(ui.backend.system.nodes.filter(item=>item.id!==addedId),before);
   assert.deepEqual(ui.backend.system.runtime.instances.filter(item=>item.instanceId!==addedId),running.instances);
   assert.equal(ui.backend.system.runtime.instances.find(item=>item.instanceId===addedId).phase,'stopped');
@@ -795,19 +795,19 @@ test('iframe Session navigation sends a scoped request and only accepts its exac
 test('organization Worker summaries use actual Settings capacity and refresh without a node revision, never displaying the old mirror as current',async t=>{
   const ui=await openOrganization(t,organizationRoute);await until(()=>ui.id('composition-page').querySelector('[data-worker-capacity="root"]'),'Worker capacity');
   const root=()=>ui.id('composition-page').querySelector('[data-worker-owner="root"]');
-  assert.match(root().textContent,/并发上限未同步/);assert.doesNotMatch(root().textContent,/并发上限 3/);
+  assert.match(root().textContent,/可同时执行的任务数未同步/);assert.doesNotMatch(root().textContent,/最多同时执行 3/);
   const revision=ui.backend.system.revision;
   ui.backend.execution.root={evalModel:null,workerModel:null,maxWorkers:7,directory:'/actual/root'};
   ui.w.document.dispatchEvent(new ui.w.Event('visibilitychange'));
-  await until(()=>root().textContent.includes('并发上限 7'),'actual configuration read');
+  await until(()=>root().textContent.includes('最多同时执行 7 个任务'),'actual configuration read');
   assert.equal(ui.backend.system.revision,revision);
   root().querySelector('[data-action="topology-pool-toggle"]').click();
   assert.match(root().textContent,/最多同时执行 7 个任务/);
   ui.backend.execution.root.maxWorkers=9;ui.w.document.dispatchEvent(new ui.w.Event('visibilitychange'));
-  await until(()=>root().textContent.includes('并发上限 9')&&root().textContent.includes('最多同时执行 9 个任务'),'updated Settings without node revision');
+  await until(()=>root().querySelector('[data-worker-capacity]').textContent==='最多同时执行 9 个任务'&&root().querySelector('[data-worker-capacity-detail]').textContent.includes('最多同时执行 9 个任务'),'updated Settings without node revision');
   ui.backend.execution.root=null;ui.w.document.dispatchEvent(new ui.w.Event('visibilitychange'));
-  await until(()=>root().textContent.includes('并发上限未同步'),'missing actual projection');
-  assert.doesNotMatch(root().textContent,/并发上限 [379]|同时执行 [379] 个/);
+  await until(()=>root().textContent.includes('可同时执行的任务数未同步'),'missing actual projection');
+  assert.doesNotMatch(root().textContent,/最多同时执行 [379]|同时执行 [379] 个/);
 });
 
 test('node metadata saves omit read-only execution projections and preserve initialized legacy routing fields',async t=>{
@@ -869,14 +869,19 @@ test('an existing department selects its new direct parent, retains blocked draf
 test('a failed readback preserves the committed metadata draft and distinguishes saved state from confirmation',async t=>{
   const ui=await openOrganization(t,organizationRoute+'/child/organization');await until(()=>ui.id('field-name'),'metadata');
   let written=false;
+  const refresh=Promise.withResolvers();
   ui.backend.hook=({path,method,query})=>{
     if(path==='/api/system'&&method==='PUT')written=true;
-    if(written&&path==='/api/system'&&method==='GET'&&query.get('view')==='topology')return Response.json({error:'回读暂不可用'},{status:503});
+    if(written&&path==='/api/system'&&method==='GET'&&query.get('view')==='topology')return refresh.promise;
   };
   ui.input('field-name','已经落盘的新名称');ui.submit('unit-form');
-  await until(()=>ui.id('form-error').textContent.includes('已保存，但未能回读确认')&&!ui.id('unit-form').inert,'readback failure');
+  await until(()=>ui.id('draft-indicator').textContent==='已保存，刷新确认中','refresh pending');
+  assert.equal(ui.id('unit-form').inert,true);
+  refresh.resolve(Response.json({error:'暂时无法刷新'},{status:503}));
+  await until(()=>ui.id('form-error').textContent.includes('已保存，但未能刷新确认')&&!ui.id('unit-form').inert,'readback failure');
   assert.equal(ui.backend.system.revision,4);assert.equal(ui.backend.system.nodes[1].name,'已经落盘的新名称');
-  assert.equal(ui.id('draft-indicator').textContent,'已保存，回读待确认');assert.equal(ui.id('field-name').value,'已经落盘的新名称');
+  assert.equal(ui.id('draft-indicator').textContent,'已保存，但未能刷新确认');assert.equal(ui.id('field-name').value,'已经落盘的新名称');
+  assert.doesNotMatch(ui.id('unit-form').textContent,/刷新确认中/);
   assert.equal(ui.w.compositionUI.isDirty(),true);assert.doesNotMatch(ui.id('composition-toast').textContent,/已保存/);
 });
 
@@ -1056,6 +1061,493 @@ test('quick-move button refuses silently dropping dirty editor drafts',async t=>
   assert.match(ui.id('composition-toast').textContent,/请先保存或取消当前编辑草稿/);
 });
 
+async function assertCopyRequestBlocked(ui, action) {
+  const helpers = ui.w.jarvisCompositionHelpers;
+  const target = ui.d.querySelector(`[data-action="${action}"]`);
+  assert.equal(target.disabled, false, action + ' is available before a conflicting operation starts');
+  const before = ui.requests.length;
+  helpers.setServiceBusy(true);
+  try {
+    target.click();
+    await delay(0);
+    assert.deepEqual(ui.requests.slice(before), [], action + ' must not start a competing request');
+    assert.equal(helpers.isBusy(), true);
+  } finally {
+    helpers.setServiceBusy(false);
+  }
+}
+
+test('copy commit and recovery respect a pending organization start and cannot release another operation’s lock',async t=>{
+  const ui = await openOrganization(t, organizationRoute);
+  const helpers = ui.w.jarvisCompositionHelpers;
+  const start = Promise.withResolvers(), commit = Promise.withResolvers();
+  const action = name => ui.d.querySelector(`[data-action="${name}"]`);
+  const writes = () => ui.requests.filter(r => r.method !== 'GET').map(r => r.method + ' ' + r.path);
+  const invalidCount = '<span data-bad-count>invalid</span>';
+  ui.backend.system.nodes[1].origin = { kind:'copy', sourceId:'root', requestId:'previous-copy' };
+  ui.backend.hook = ({ method, path }) => {
+    if (path.endsWith('/copy-seed/status')) return Response.json({ state:'failed', reason:'配置尚未生效' });
+    if (path.endsWith('/copy-context')) return Response.json({
+      revision:3, defaultParent:'root', repositories:[], units:[{ sourceId:'child', parentId:'root', name:'研发' }],
+    });
+    if (path === '/api/system/copy-plan') return Response.json({
+      digest:'test-plan', units:[{ sourceId:'child', node:{ name:'新研发' }, skillFileCount:invalidCount }],
+      untouched:[{ location:'SKILL.md', from:'研发', count:invalidCount }],
+    });
+    if (path === '/api/system/root/start' && method === 'POST') return start.promise;
+    if (path === '/api/system' && method === 'PUT') return commit.promise;
+  };
+  helpers.installSnapshot(ui.backend.system);
+  await ui.go(organizationRoute+'/child/organization');
+  await until(()=>action('copy-seed-discard'),'recovery actions');
+  await ui.w.jarvisCopyUI.openCopyDialog('child');
+  action('copy-to-preview').click();
+  await until(()=>action('copy-commit'),'copy preview');
+  assert.equal(ui.d.querySelector('[data-bad-count]'),null);
+  assert.match(ui.id('org-copy-modal').textContent,/0 个技能文件/);
+  assert.match(ui.id('org-copy-modal').textContent,/按原样复制.*「研发」0 处/s);
+  ui.requests.length = 0;
+  ui.d.querySelector('[data-action="rail-start"][data-id="root"]').click();
+  await until(()=>writes().includes('POST /api/system/root/start'),'real start request pending');
+  helpers.setServiceBusy(false);
+  assert.equal(helpers.isBusy(),true,'an unmatched helper release cannot unlock the native start');
+  action('copy-commit').click();
+  action('copy-seed-discard').click();
+  action('copy-seed-reapply').click();
+  assert.deepEqual(writes(),['POST /api/system/root/start']);
+  assert.equal(action('copy-commit').disabled,false,'blocked actions stay available for retry');
+  helpers.setServiceBusy(true);
+  helpers.setServiceBusy(true);
+  start.resolve(Response.json({...ui.backend.system, runtime:{ instances:[{ instanceId:'root', phase:'running', pid:43 }] }}));
+  await until(()=>ui.id('composition-toast').textContent.includes('已启动'),'start finished');
+  helpers.setServiceBusy(false);
+  assert.equal(helpers.isBusy(),true);
+  action('copy-commit').click();
+  action('copy-seed-discard').click();
+  assert.deepEqual(writes(),['POST /api/system/root/start']);
+  helpers.setServiceBusy(false);
+  assert.equal(helpers.isBusy(),false);
+  action('copy-commit').click();
+  await until(()=>writes().includes('PUT /api/system'),'commit started after unlock');
+  helpers.setServiceBusy(false);
+  helpers.setServiceBusy(true);
+  helpers.setServiceBusy(false);
+  assert.equal(ui.w.compositionUI.isBusy(),true);
+  action('copy-seed-discard').click();
+  action('copy-seed-reapply').click();
+  assert.deepEqual(writes(),['POST /api/system/root/start','PUT /api/system']);
+  commit.resolve(Response.json({error:'请检查名称'},{status:400}));
+  await until(()=>!helpers.isBusy() && action('copy-commit'),'failed commit released its lock');
+});
+
+async function openCopyStartBatch(t, runtimes, connection) {
+  const ui = await openOrganization(t, organizationRoute);
+  const {system} = ui.backend;
+  const action = name => ui.d.querySelector(`[data-action="${name}"]`);
+  const units = runtimes.map(({instanceId}, i) => ({
+    sourceId:i ? 'child-' + i : 'child', newId:instanceId, name:'新部门' + i,
+  }));
+  const starts = [], polls = new Map();
+  const setTimer = ui.w.setTimeout, clearTimer = ui.w.clearTimeout.bind(ui.w);
+  let nextTimer = 100000;
+  // Drive the connection poll and its retry explicitly, independent of wall time.
+  ui.w.setTimeout = (fn,ms,...args) => {
+    if (![800,3000].includes(ms)) return setTimer(fn,ms,...args);
+    polls.set(++nextTimer,fn);
+    return nextTimer;
+  };
+  ui.w.clearTimeout = id => { if (!polls.delete(id)) clearTimer(id); };
+  const poll = () => {
+    assert.equal(polls.size,1,'one connection status check is scheduled');
+    const [[id,fn]] = polls;
+    polls.delete(id);
+    return fn();
+  };
+  ui.backend.hook = async ({method,path,body}) => {
+    if (path.endsWith('/copy-context')) return Response.json({
+      revision:system.revision, defaultParent:'root', repositories:[],
+      units:units.map(({sourceId},i) => ({sourceId, parentId:i ? 'child' : 'root', name:'原部门'+i})),
+    });
+    if (path === '/api/system/copy-plan') return Response.json({
+      digest:'d'.repeat(64), units:units.map(({sourceId,name}) => ({sourceId,node:{name}})),
+    });
+    if (path === '/api/system' && method === 'PUT' && body.copy) {
+      system.revision++;
+      system.runtime.instances = runtimes;
+      for (const unit of units) system.nodes.push({...system.nodes[1],id:unit.newId,name:unit.name});
+      const followUps = connection ? [{
+        kind:'connect-github',instanceId:units[0].newId,name:units[0].name,repository:'org/repo',
+      }] : [];
+      return Response.json({...system,saved:{units,followUps}});
+    }
+    if (path.endsWith('/superagent/settings')) return Response.json({
+      sources:[{id:'github',revision:1,value:{enabled:false,config:{repository:'org/repo'}}}],
+    });
+    if (path.endsWith('/superagent/github/connection')) return Response.json(await connection(method));
+    if (path.endsWith('/superagent/github/connection/cancel')) return Response.json({job:{id:body.id,status:'cancelled'}});
+    const start = /^\/api\/system\/([^/]+)\/start$/.exec(path);
+    if (start && method === 'POST') {
+      starts.push(start[1]);
+      Object.assign(runtimes.find(rt=>rt.instanceId === start[1]),{phase:'running',pid:123});
+      return Response.json({...system,view:'topology'});
+    }
+  };
+  await ui.w.jarvisCopyUI.openCopyDialog('child');
+  action('copy-to-preview').click();
+  await until(()=>action('copy-commit'),'copy preview');
+  action('copy-commit').click();
+  const button = () => action('copy-start-batch');
+  const labels = () => [...ui.d.querySelectorAll('.org-copy-created-item .muted')].map(el=>el.textContent);
+  await until(()=>button() && !ui.w.compositionUI.isBusy() && !labels()[0].includes('正在读取'),'copy startup controls');
+  const batch = async () => {
+    assert.equal(button().disabled,false);
+    button().click();
+    await until(()=>!ui.w.compositionUI.isBusy(),'batch start finished');
+  };
+  return {...ui,action,starts,button,labels,batch,poll,pollCount:()=>polls.size};
+}
+
+test('an initial GitHub read failure blocks startup through incomplete replies until confirmed idle', async t => {
+  let view;
+  const ui = await openCopyStartBatch(t,[{instanceId:'github-org',phase:'stopped'}],()=>{
+    if (!view) throw new Error('连接状态读取超时');
+    return view;
+  });
+  assert.equal(ui.button().disabled,true);
+  assert.match(ui.labels()[0],/正在检查 GitHub/);
+  for (view of [{available:false},{available:true,connection:{configured:true}},{job:{status:'unknown'}}]) {
+    await ui.poll();
+    assert.equal(ui.button().disabled,true);
+    assert.equal(ui.action('copy-fu-connect').disabled,true);
+    ui.button().click();
+  }
+  assert.deepEqual(ui.starts,[]);
+  view = {available:true,job:null,connection:{configured:false}};
+  await ui.poll();
+  assert.equal(ui.action('copy-fu-connect').disabled,false);
+  await ui.batch();
+  assert.deepEqual(ui.starts,['github-org']);
+});
+
+test('an unconfirmed GitHub submission keeps polling and blocks only its organization until a terminal result', async t => {
+  let view = {available:true,job:null,connection:{configured:false}};
+  const ui = await openCopyStartBatch(t,[
+    {instanceId:'github-org',phase:'stopped'}, {instanceId:'other-org',phase:'stopped'},
+  ],method=>{
+    if (method === 'POST') throw new Error('提交后连接中断');
+    return view;
+  });
+  ui.action('copy-fu-connect').click();
+  await until(()=>!ui.w.compositionUI.isBusy(),'connection request settled');
+  assert.match(ui.labels()[0],/正在检查 GitHub/);
+  await ui.batch();
+  assert.deepEqual(ui.starts,['other-org']);
+  for (view of [
+    {available:true,job:null},
+    {available:true,job:{id:'setup',status:'saving'}},
+    {available:false,job:{id:'setup',status:'done'}},
+    {connection:{configured:true}},
+    {available:false,job:null,connection:{configured:true}},
+    {available:true,job:{id:'setup'}},
+  ]) {
+    await ui.poll();
+    assert.equal(ui.button().disabled,true,'incomplete progress must keep the start guard');
+    assert.equal(ui.action('copy-fu-connect').disabled,true);
+  }
+  view = {available:true,job:{id:'setup',status:'done'}};
+  await ui.poll();
+  assert.match(ui.id('org-copy-modal').textContent,/已连接/);
+  await ui.batch();
+  assert.deepEqual(ui.starts,['other-org','github-org']);
+});
+
+test('a GitHub timeout after closing the dialog keeps rail startup disabled until a confirmed idle read', async t => {
+  const submitted = Promise.withResolvers();
+  const idle = {available:true,job:null,connection:{configured:false}};
+  const ui = await openCopyStartBatch(t,[{instanceId:'github-org',phase:'stopped'}],
+    method=>method === 'POST' ? submitted.promise : idle);
+  ui.action('copy-fu-connect').click();
+  await until(()=>ui.requests.some(r=>r.method === 'POST' && r.path.endsWith('/github/connection')),'GitHub request sent');
+  ui.action('copy-dialog-close').click();
+  assert.equal(ui.id('org-copy-modal'),null);
+  submitted.reject(new Error('连接超时'));
+  await until(()=>!ui.w.compositionUI.isBusy(),'connection submission timeout');
+  const rail = () => ui.d.querySelector('[data-action="rail-start"][data-id="github-org"]');
+  assert.equal(rail().disabled,true);
+  assert.match(rail().title,/正在检查 GitHub/);
+  assert.deepEqual(ui.starts,[]);
+  await ui.poll();
+  assert.equal(rail().disabled,false);
+});
+
+test('a GitHub cancellation without a confirmed result retains the job until the next terminal poll', async t => {
+  let status = 'checking', cancel;
+  const ui = await openCopyStartBatch(t,[{instanceId:'github-org',phase:'stopped'}],
+    ()=>({available:true,job:{id:'setup',status}}));
+  const api = ui.backend.hook;
+  ui.backend.hook = request => request.path.endsWith('/github/connection/cancel') ? Response.json(cancel) : api(request);
+  for (cancel of [{cancelled:false,job:{id:'setup',status:'cancelled'}},{cancelled:true,job:null},{}]) {
+    ui.action('copy-fu-cancel').click();
+    await until(()=>!ui.w.compositionUI.isBusy(),'cancellation request settled');
+    assert.equal(ui.button().disabled,true);
+    assert.doesNotMatch(ui.id('org-copy-modal').textContent,/已取消连接检查/);
+    await ui.poll();
+    assert.equal(ui.button().disabled,true);
+  }
+  status = 'failed';
+  await ui.poll();
+  assert.equal(ui.action('copy-fu-connect').disabled,false);
+  await ui.batch();
+  assert.deepEqual(ui.starts,['github-org']);
+});
+
+test('confirmed GitHub cancellation with a null job releases startup and stops polling immediately', async t => {
+  const ui = await openCopyStartBatch(t,[{instanceId:'github-org',phase:'stopped'}],
+    ()=>({available:true,job:{id:'job-a',status:'checking'}}));
+  const api = ui.backend.hook;
+  ui.backend.hook = request => request.path.endsWith('/github/connection/cancel')
+    ? Response.json({available:true,cancelled:true,job:null}) : api(request);
+  assert.equal(ui.button().disabled,true);
+  assert.equal(ui.pollCount(),1);
+  ui.action('copy-fu-cancel').click();
+  await until(()=>!ui.w.compositionUI.isBusy(),'confirmed cancellation');
+  assert.equal(ui.pollCount(),0);
+  assert.equal(ui.button().disabled,false);
+  assert.equal(ui.action('copy-fu-connect').disabled,false);
+  assert.match(ui.id('org-copy-modal').textContent,/已取消连接检查/);
+  await ui.batch();
+  assert.deepEqual(ui.starts,['github-org']);
+});
+
+test('late GitHub cancellation for job A cannot unlock job B after the copy dialog closes', async t => {
+  let view = {available:true,job:{id:'job-a',status:'checking'}};
+  const ui = await openCopyStartBatch(t,[{instanceId:'github-org',phase:'stopped'}],()=>view);
+  const api = ui.backend.hook, cancel = Promise.withResolvers();
+  const rail = () => ui.d.querySelector('[data-action="rail-start"][data-id="github-org"]');
+  ui.backend.hook = request => request.path.endsWith('/github/connection/cancel') ? cancel.promise : api(request);
+  ui.action('copy-fu-cancel').click();
+  await until(()=>ui.requests.some(r=>r.path.endsWith('/connection/cancel') && r.body.id === 'job-a'),'cancelling job A');
+  ui.action('copy-dialog-close').click();
+  assert.equal(ui.id('org-copy-modal'),null);
+  view = {available:true,job:{id:'job-b',status:'saving'}};
+  await ui.poll();
+  cancel.resolve(Response.json({available:true,job:{id:'job-a',status:'cancelled'}}));
+  await until(()=>!ui.w.compositionUI.isBusy(),'job A cancellation returned');
+  assert.equal(rail().disabled,true);
+  assert.match(rail().title,/正在保存 GitHub 设置/);
+  assert.equal(ui.pollCount(),1);
+  view = {available:true,job:null};
+  await ui.poll();
+  assert.equal(rail().disabled,false);
+  assert.equal(ui.pollCount(),0);
+});
+
+test('copy startup treats pending as starting and ignores stale, unavailable or incomplete topology reads', async t => {
+  const runtimes = [
+    {instanceId:'queued',phase:'stopped',startup:{state:'pending'}},
+    {instanceId:'accepted',phase:'stopped'},
+    {instanceId:'lost',phase:'stopped'},
+  ];
+  const ui = await openCopyStartBatch(t,runtimes);
+  const api = ui.backend.hook, system = ui.backend.system;
+  let badRead;
+  ui.backend.hook = async request => {
+    if (badRead && request.method === 'GET' && request.query.get('view') === 'topology') {
+      const mode = badRead;
+      badRead = null;
+      if (mode === 'timeout') throw new Error('读取超时');
+      const instances = mode === 'missing' ? [] : runtimes.map(({instanceId})=>({instanceId,phase:'stopped'}));
+      const revision = system.revision + (mode === 'stale' ? -1 : 1);
+      return Response.json({available:mode !== 'unavailable',revision,runtime:{instances}});
+    }
+    if (request.path.endsWith('/accepted/start')) runtimes[1].startup = {state:'pending'};
+    const response = await api(request);
+    if (request.path.endsWith('/lost/start')) {
+      // The main view already saw the start, but the copy dialog lost its response.
+      ui.w.jarvisCompositionHelpers.installSnapshot(structuredClone(system),false);
+      badRead = 'stale';
+      throw new Error('启动响应超时');
+    }
+    return response;
+  };
+  badRead = 'missing';
+  await ui.batch();
+  assert.deepEqual(ui.starts,[],'a missing runtime cannot authorize a start from a cached stopped state');
+  assert.equal(ui.button().textContent,'刷新启动状态');
+  await ui.batch();
+  assert.deepEqual(ui.starts,[],'a successful status refresh does not start an organization');
+  assert.equal(ui.button().textContent,'一键启动新建组织');
+  await ui.batch();
+  assert.deepEqual(ui.starts,['accepted','lost']);
+  assert.deepEqual(ui.labels(),['启动中','启动中','已启动']);
+  for (const mode of ['unavailable','missing','timeout','stale']) {
+    badRead = mode;
+    await ui.batch();
+    assert.equal(badRead,null);
+    assert.deepEqual(ui.labels(),['启动中','启动中','已启动'],mode);
+    assert.deepEqual(ui.starts,['accepted','lost'],mode);
+  }
+  for (const runtime of runtimes) Object.assign(runtime,{phase:'running',startup:{state:'ready'}});
+  await ui.batch();
+  assert.equal(ui.button().textContent,'已全部启动');
+  assert.deepEqual(ui.starts,['accepted','lost']);
+});
+
+test('copy startup reconciles a lost start response with the latest runtime without a second POST', async t => {
+  const runtimes = ['started','pending','blocked'].map(instanceId=>({instanceId,phase:'stopped'}));
+  const ui = await openCopyStartBatch(t,runtimes);
+  const api = ui.backend.hook;
+  ui.backend.hook = async request => {
+    const response = await api(request);
+    if (request.method !== 'POST' || !request.path.endsWith('/start')) return response;
+    if (request.path.endsWith('/pending/start')) runtimes[1].phase = 'starting';
+    if (request.path.endsWith('/blocked/start')) runtimes[2].startup = {state:'blocked'};
+    throw new Error('启动请求超时');
+  };
+  await ui.batch();
+  assert.deepEqual(ui.starts,['started','pending','blocked']);
+  assert.deepEqual(ui.labels(),['已启动','启动中','等待设置，暂不能启动']);
+  assert.equal(ui.button().textContent,'刷新启动状态');
+  runtimes[1].phase = 'running';
+  runtimes[2].startup.state = 'ready';
+  await ui.batch();
+  assert.deepEqual(ui.starts,['started','pending','blocked']);
+  assert.equal(ui.button().textContent,'已全部启动');
+});
+
+test('a confirmed failed copy startup retains the reason and allows an explicit retry', async t => {
+  const runtime = {instanceId:'retry-org',phase:'stopped'};
+  const ui = await openCopyStartBatch(t,[runtime]);
+  const api = ui.backend.hook;
+  ui.backend.hook = request => {
+    if (request.method === 'POST' && request.path.endsWith('/start')) {
+      runtime.phase = 'failed';
+      return Response.json({error:'模型暂不可用'},{status:409});
+    }
+    return api(request);
+  };
+  await ui.batch();
+  assert.deepEqual(ui.labels(),['启动受阻：模型暂不可用']);
+  ui.backend.hook = api;
+  await ui.batch();
+  assert.deepEqual(ui.labels(),['已启动']);
+  assert.equal(ui.requests.filter(r=>r.method === 'POST' && r.path.endsWith('/start')).length,2);
+});
+
+test('copy startup waits for GitHub checking and saving even with an old connection, while other organizations start', async t => {
+  let status;
+  const ui = await openCopyStartBatch(t, [
+    {instanceId:'github-org',phase:'stopped'}, {instanceId:'other-org',phase:'stopped'},
+  ], method => {
+    if (method === 'POST') status = 'checking';
+    return {connection:{configured:!!status},job:status ? {id:'setup',status} : null};
+  });
+  ui.action('copy-fu-connect').click();
+  await until(()=>!ui.w.compositionUI.isBusy() && ui.labels()[0].includes('正在检查'),'checking GitHub');
+  await ui.batch();
+  assert.deepEqual(ui.starts,['other-org']);
+  assert.equal(ui.button().disabled,true);
+  status = 'saving';
+  await ui.poll();
+  assert.match(ui.labels()[0],/正在保存 GitHub 设置/);
+  assert.equal(ui.button().disabled,true);
+  ui.button().click();
+  assert.deepEqual(ui.starts,['other-org']);
+  status = 'connected';
+  await ui.poll();
+  await ui.batch();
+  assert.deepEqual(ui.starts,['other-org','github-org']);
+  assert.equal(ui.button().textContent,'已全部启动');
+});
+
+test('an existing GitHub job keeps rail startup disabled after closing the copy dialog until polling finishes', async t => {
+  let status = 'saving';
+  const ui = await openCopyStartBatch(t, [{instanceId:'github-org',phase:'stopped'}], () => {
+    if (!status) throw new Error('暂时无法读取连接状态');
+    return {connection:{configured:true},job:{id:'setup',status}};
+  });
+  assert.equal(ui.button().disabled,true);
+  ui.action('copy-dialog-close').click();
+  const rail = () => ui.d.querySelector('[data-action="rail-start"][data-id="github-org"]');
+  assert.equal(rail().disabled,true);
+  assert.match(rail().title,/正在保存 GitHub 设置/);
+  status = null;
+  await ui.poll();
+  assert.equal(rail().disabled,true,'a failed status read does not finish the job');
+  rail().click();
+  assert.deepEqual(ui.starts,[]);
+  status = 'connected';
+  await ui.poll();
+  assert.equal(rail().disabled,false);
+  rail().click();
+  await until(()=>!ui.w.compositionUI.isBusy(),'rail startup finished');
+  assert.deepEqual(ui.starts,['github-org']);
+});
+
+test('a stale GitHub poll cannot reinstate the start restriction after a confirmed cancellation', async t => {
+  const pending = Promise.withResolvers();
+  const checking = {connection:{configured:false},job:{id:'setup',status:'checking'}};
+  let reads = 0;
+  const ui = await openCopyStartBatch(t, [{instanceId:'github-org',phase:'stopped'}],
+    () => ++reads === 1 ? checking : pending.promise);
+  const poll = ui.poll();
+  await until(()=>reads === 2,'connection status request in progress');
+  ui.action('copy-fu-cancel').click();
+  await until(()=>!ui.w.compositionUI.isBusy() && !ui.button().disabled,'GitHub setup cancelled');
+  pending.resolve(checking);
+  await poll;
+  await ui.batch();
+  assert.deepEqual(ui.starts,['github-org']);
+});
+
+test('copy batch startup skips stopping, cleanup, blocked and active organizations using the latest runtime', async t => {
+  const runtimes = ['stopping','cleanup','blocked','running','starting','eligible'].map(instanceId=>({instanceId,phase:'stopped'}));
+  const ui = await openCopyStartBatch(t,runtimes);
+  runtimes[0].phase = 'stopping';
+  runtimes[1].cleanupPending = true;
+  runtimes[2].startup = {state:'blocked'};
+  runtimes[3].phase = 'running';
+  runtimes[4].phase = 'starting';
+  await ui.batch();
+  assert.deepEqual(ui.starts,['eligible']);
+  assert.deepEqual(ui.labels(),['停止中，请稍后启动','等待清理，暂不能启动','等待设置，暂不能启动','已启动','启动中','已启动']);
+  assert.equal(ui.button().textContent,'刷新启动状态');
+  runtimes[0].phase = 'stopped';
+  runtimes[1].cleanupPending = false;
+  delete runtimes[2].startup;
+  await ui.batch();
+  assert.deepEqual(ui.starts,['eligible'],'refresh does not submit new start requests');
+  await ui.batch();
+  assert.deepEqual(ui.starts,['eligible','stopping','cleanup','blocked']);
+});
+
+test('a failed editor status update releases its lock, and missing status elements allow a retry', async t => {
+  const ui = await openOrganization(t, organizationRoute+'/child/organization');
+  await until(()=>ui.id('field-name'),'metadata editor ready');
+  const indicator = ui.id('draft-indicator');
+  ui.input('field-name','更新后的研发部');
+  let threwWhileBusy = false;
+  Object.defineProperty(indicator, 'textContent', {
+    configurable:true,
+    set() {
+      delete indicator.textContent;
+      threwWhileBusy = ui.w.compositionUI.isBusy();
+      throw new Error('状态暂时无法显示');
+    },
+  });
+  ui.submit('unit-form');
+  assert.equal(threwWhileBusy, true);
+  assert.equal(ui.w.compositionUI.isBusy(), false);
+  assert.equal(ui.id('unit-form').inert, false);
+  assert.equal(ui.requests.some(r=>r.method==='PUT'), false);
+  indicator.remove();
+  ui.id('composition-toast').remove();
+  ui.submit('unit-form');
+  await until(()=>!ui.id('unit-form') && !ui.w.compositionUI.isBusy(),'save completed without the missing labels');
+  assert.equal(ui.backend.system.nodes[1].name,'更新后的研发部');
+  assert.equal(ui.requests.filter(r=>r.method==='PUT').length,1);
+});
+
 test('4-step copy dialog enforces uniqueness/length, updates excludedHits & planDigest, recovers lost response via requestId, and runs ordered follow-ups',async t=>{
   const tree=[
     {id:'root',parent:null,name:'集团中枢'},
@@ -1147,6 +1639,7 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
         ui.backend.system.revision++;
         ui.backend.system.nodes=[...ui.backend.system.nodes,mgmtNew,devNew];
         lastCreatedIds=['copy-mgmt','copy-dev'];
+        ui.backend.system.runtime.instances.push(...lastCreatedIds.map(instanceId=>({instanceId,phase:'stopped'})));
         return Response.json({error:'Gateway closed unexpectedly'},{status:502});
       }
     }
@@ -1182,6 +1675,7 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
     const startMatch=/^\/api\/system\/([^/]+)\/start$/.exec(path);
     if(startMatch&&method==='POST'){
       followUpState.started.add(startMatch[1]);
+      ui.backend.system.runtime.instances.find(item=>item.instanceId === startMatch[1]).phase = 'starting';
       return Response.json({...ui.backend.system,available:true});
     }
   };
@@ -1232,6 +1726,8 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   assert.match(ui.id('org-copy-modal').textContent,/\.dsh\/skills\/sj\/SKILL\.md/);
 
   const hitsBeforeReplan=planCallCount;
+  assert.match(ui.id('org-copy-modal').textContent,/含原组织配置与提示词 · 12 个技能文件/);
+  assert.match(ui.id('org-copy-modal').textContent,/默认配置 · 0 个技能文件/);
   const hitBoxes=[...ui.d.querySelectorAll('[data-copy-hit]')];
   assert.equal(hitBoxes.every(box=>box.checked),true);
   hitBoxes[1].checked=false;
@@ -1245,6 +1741,7 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
 
   // First 409 commit triggers failing copy-plan -> dialog must exit step3 cleanly back to step2 with error & enabled Close
   ui.d.querySelector('[data-action="copy-commit"]').click();
+  assert.match(ui.id('org-copy-modal').textContent,/正在创建新组织并复制配置、权限和技能…/);
   await until(()=>{
     const closeBtn=ui.d.querySelector('.org-modal-head [data-action="copy-dialog-close"]');
     const commitBtn=ui.d.querySelector('[data-action="copy-commit"]');
@@ -1259,15 +1756,28 @@ test('4-step copy dialog enforces uniqueness/length, updates excludedHits & plan
   assert.equal(ui.d.querySelector('[data-action="copy-fu-enable"]').disabled,true,'enable-github waits for connect-github');
   assert.equal(ui.d.querySelector('[data-action="copy-fu-parent-repo"]').disabled,true,'select-parent-repository waits for parent github');
 
+  await assertCopyRequestBlocked(ui,'copy-fu-connect');
   ui.d.querySelector('[data-action="copy-fu-connect"]').click();
   await until(()=>followUpState.connected.has('copy-mgmt')&&!ui.d.querySelector('[data-action="copy-fu-enable"]').disabled,'connect-github unlocked enable-github');
+  await assertCopyRequestBlocked(ui,'copy-fu-enable');
   ui.d.querySelector('[data-action="copy-fu-enable"]').click();
   await until(()=>followUpState.enabled.has('copy-mgmt')&&!ui.d.querySelector('[data-action="copy-fu-parent-repo"]').disabled,'enable-github unlocked select-parent-repository');
+  await assertCopyRequestBlocked(ui,'copy-fu-parent-repo');
   ui.d.querySelector('[data-action="copy-fu-parent-repo"]').click();
   await until(()=>followUpState.parentBound.has('copy-dev'),'select-parent-repository completed');
 
+  await assertCopyRequestBlocked(ui,'copy-start-batch');
   ui.d.querySelector('[data-action="copy-start-batch"]').click();
-  await until(()=>lastCreatedIds.every(id=>followUpState.started.has(id)),'all copied orgs started');
+  await until(()=>!ui.w.compositionUI.isBusy()&&lastCreatedIds.every(id=>followUpState.started.has(id)),'all copied orgs received start requests');
+  assert.equal(ui.d.querySelectorAll('.org-copy-created-item').length,2);
+  for (const row of ui.d.querySelectorAll('.org-copy-created-item')) assert.match(row.textContent,/启动中/);
+  assert.doesNotMatch(ui.id('org-copy-modal').textContent,/已全部启动|已启动/);
+  assert.equal(ui.d.querySelector('[data-action="copy-start-batch"]').textContent,'刷新启动状态');
+  for (const runtime of ui.backend.system.runtime.instances) runtime.phase='running';
+  ui.d.querySelector('[data-action="copy-start-batch"]').click();
+  await until(()=>!ui.w.compositionUI.isBusy(),'pending starts rechecked');
+  assert.equal(ui.d.querySelector('[data-action="copy-start-batch"]').textContent,'已全部启动');
+  assert.equal(ui.requests.filter(r=>r.method==='POST'&&r.path.endsWith('/start')).length,2,'refresh does not duplicate start requests');
 });
 
 test('copied organization resolves origin name from live node tree and uses real failed-seed recovery status shape',async t=>{
@@ -1363,6 +1873,7 @@ test('copied parent organization banner one-click binds all unbound direct child
   await ui.go(organizationRoute+'/copy-mgmt/organization');
   await until(()=>ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]'),'batch bind button visible in parent banner');
   assert.match(ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]').textContent,/一键为 2 个下级部门绑定上级仓库/);
+  await assertCopyRequestBlocked(ui,'copy-sync-children-parent-repo');
   ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]').click();
   await until(()=>putOrder.length===2&&!ui.d.querySelector('[data-action="copy-sync-children-parent-repo"]'),'all children bound and banner cleared');
   assert.deepEqual(putOrder,[
@@ -1436,6 +1947,7 @@ test('copy dialog step 4 offers one-click batch bind when 2+ child parent-reposi
   await until(()=>ui.d.querySelector('[data-action="copy-commit"]'),'step 2 ready');
   ui.d.querySelector('[data-action="copy-commit"]').click();
   await until(()=>ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]'),'step 4 batch bind button');
+  await assertCopyRequestBlocked(ui,'copy-fu-parent-repo-all');
   ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]').click();
   await until(()=>bound.length===2&&!ui.d.querySelector('[data-action="copy-fu-parent-repo-all"]'),'all step 4 follow-ups bound sequentially');
   assert.deepEqual(bound,['copy-req','copy-dev']);

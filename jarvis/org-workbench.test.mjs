@@ -232,11 +232,21 @@ test('overview switches cleanly between topology canvas and scannable list view'
   assert.equal(ui.queryAll('[data-list-org]').length, 3);
   assert.match(listView.textContent, /Gemini 4 Neon/);
   assert.match(listView.textContent, /DeepSeek Flash/);
-  assert.match(listView.textContent, /并发上限 4/);
+  assert.match(listView.textContent, /最多同时执行 4/);
 
   ui.action('overview-mode', 'topology').click();
   assert.ok(ui.query('#topology-canvas'), 'switches back to topology cleanly');
   assert.equal(ui.query('#org-list-view'), null);
+});
+
+test('the list renders unknown service node kinds only as ordinary organization tiles', async t => {
+  const fixture = makeFixture();
+  fixture.snapshot.nodes[1].kind = 'instance" data-untrusted-kind="unexpected';
+  const ui = await openWorkbench(t, { fixture });
+  ui.action('overview-mode', 'list').click();
+  assert.ok(ui.query('[data-list-org="root"] .icon-tile.root'));
+  assert.equal(ui.query('[data-list-org="dev"] .icon-tile').className, 'icon-tile instance');
+  assert.equal(ui.query('[data-untrusted-kind]'), null);
 });
 
 test('inline quick start/stop works without switching org and batch start/stop confirms and reports partial failures', async t => {
@@ -285,6 +295,121 @@ test('inline quick start/stop works without switching org and batch start/stop c
   assert.deepEqual(stopCalls, ['/api/system/dev/stop', '/api/system/root/stop'], 'batch stop runs children before parent');
 });
 
+test('a synchronous toast failure cannot leak the startup lock, and a missing toast does not block the retry', async t => {
+  const ui = await openWorkbench(t);
+  const toast = ui.query('#composition-toast');
+  const h = ui.w.jarvisCompositionHelpers;
+  let failedWhileBusy = false;
+  Object.defineProperty(toast, 'textContent', {
+    configurable: true,
+    set() {
+      delete toast.textContent;
+      failedWhileBusy = h.isBusy();
+      throw new Error('消息暂时无法显示');
+    },
+  });
+  ui.action('rail-start', 'dev').click();
+  await until(() => !h.isBusy(), 'failed start released its lock');
+  assert.equal(failedWhileBusy, true);
+  assert.equal(ui.requests.some(r => r.method === 'POST'), false);
+  toast.remove();
+  ui.action('rail-start', 'dev').click();
+  await until(() => !h.isBusy() && h.runtimeOf('dev').phase === 'running', 'retry after failure');
+  assert.deepEqual(ui.requests.filter(r => r.method === 'POST').map(r => r.path), ['/api/system/dev/start']);
+});
+
+test('batch stop distinguishes stopping and cleanup from a confirmed stop', async t => {
+  const fixture = makeFixture({ instances: ['root','dev','qa'].map((instanceId,i) => ({instanceId, phase:'running', pid:400+i})) });
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (method !== 'POST' || !path.endsWith('/stop')) return;
+      const runtime = fixture.snapshot.runtime.instances.find(item => path === '/api/system/' + item.instanceId + '/stop');
+      if (runtime.instanceId === 'dev') runtime.phase = 'stopping';
+      else Object.assign(runtime, { phase:'stopped', pid:null, cleanupPending:runtime.instanceId === 'qa' });
+      return { ...fixture.snapshot, view:'topology' };
+    },
+  });
+  ui.action('batch-request','stop').click();
+  ui.action('batch-confirm').click();
+  await until(() => ui.query('#org-batch-confirm').hidden, 'stop requests sent');
+  assert.equal(ui.query('#composition-toast').textContent, '已发起停止 3 个组织，1 个已停止，1 个停止中，1 个等待清理');
+  assert.equal(ui.query('[data-rail-status="dev"]').textContent, '停止中');
+  assert.equal(ui.query('[data-rail-status="qa"]').textContent, '停止未完成');
+  assert.equal(ui.query('[data-rail-status="root"]').textContent, '已停止');
+});
+
+test('batch start distinguishes accepted requests from running organizations for both startup signals', async t => {
+  const fixture = makeFixture();
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (method !== 'POST' || !path.endsWith('/start')) return;
+      const runtime = fixture.snapshot.runtime.instances.find(item => path === '/api/system/' + item.instanceId + '/start');
+      if (runtime.instanceId === 'dev') runtime.phase = 'starting';
+      else Object.assign(runtime, { phase:'running', pid:402, startup:{ state:'starting' } });
+      return { ...fixture.snapshot, view:'topology' };
+    },
+  });
+  ui.action('batch-request', 'start').click();
+  ui.action('batch-confirm').click();
+  await until(() => ui.query('#org-batch-confirm').hidden, 'both starts accepted');
+  assert.equal(ui.query('#composition-toast').textContent, '已发起启动 2 个组织，2 个启动中');
+  for (const id of ['dev', 'qa']) assert.equal(ui.query(`[data-rail-status="${id}"]`).textContent, '启动中');
+});
+
+test('batch startup rechecks every remaining organization against the preceding start response', async t => {
+  const ids = ['root','stopping','running','cleanup','blocked','starting','ready','eligible'];
+  const fixture = makeFixture({
+    nodes:ids.map(id=>makeNode(id,id === 'root' ? null : 'root')),
+    instances:ids.map(instanceId=>({instanceId,phase:'stopped'})),
+  });
+  const ui = await openWorkbench(t,{
+    fixture,
+    handleApi(path,method) {
+      if (path !== '/api/system/root/start' || method !== 'POST') return;
+      const instances = fixture.snapshot.runtime.instances;
+      for (const rt of instances) {
+        if (rt.instanceId === 'root') Object.assign(rt,{phase:'running',pid:400});
+        else if (rt.instanceId === 'cleanup') rt.cleanupPending = true;
+        else if (rt.instanceId === 'blocked') rt.startup = {state:'blocked'};
+        else if (rt.instanceId !== 'eligible') rt.phase = rt.instanceId;
+      }
+      return {...fixture.snapshot,view:'topology'};
+    },
+  });
+  ui.action('batch-request','start').click();
+  ui.action('batch-confirm').click();
+  await until(()=>ui.query('#org-batch-confirm').hidden,'batch rechecked each organization');
+  assert.deepEqual(ui.requests.filter(r=>r.method === 'POST').map(r=>r.path),[
+    '/api/system/root/start','/api/system/eligible/start',
+  ]);
+  const message = ui.query('#composition-toast').textContent;
+  assert.match(message,/2 个已启动.*跳过 6 个组织/);
+  assert.doesNotMatch(message,/请求失败|已批量启动 8 个组织/);
+});
+
+test('branch startup preserves pending and failed results in a single report', async t => {
+  const fixture = makeFixture();
+  const ui = await openWorkbench(t, {
+    fixture,
+    handleApi(path, method) {
+      if (method === 'POST' && path === '/api/system/dev/start') {
+        fixture.snapshot.runtime.instances.find(item => item.instanceId === 'dev').phase = 'starting';
+        return { ...fixture.snapshot, view:'topology' };
+      }
+      if (method === 'POST' && path === '/api/system/qa/start') throw new Error('请先设置模型');
+    },
+  });
+  ui.action('rail-select', 'dev').click();
+  ui.query('#org-rail-branch-batch [data-batch-action="start"]').click();
+  ui.action('batch-confirm').click();
+  await until(() => ui.query('#org-batch-confirm').hidden, 'pending and failed results');
+  const message = ui.query('#composition-toast').textContent;
+  assert.match(message, /「研发管理部」分支已发起启动 1 个组织，1 个启动中.*1 个请求失败.*测试验收部.*请先设置模型/);
+  assert.doesNotMatch(message, /成功|已启动/);
+});
+
 test('runtime panel collapses technical facts, displays readiness checklist with deep links, and skips redundant steady-state DOM writes', async t => {
   const fixture = makeFixture({
     nodes: [
@@ -310,6 +435,7 @@ test('runtime panel collapses technical facts, displays readiness checklist with
   assert.equal(techDetails.open, false, 'technical diagnostics start collapsed');
   assert.equal(ui.query('[data-runtime-pid]').textContent, '555');
   assert.equal(ui.query('[data-runtime-generation]').textContent, '7');
+  assert.equal(ui.query('[data-runtime-restarts]').textContent, '6');
   assert.equal(ui.query('[data-runtime-host]').textContent, '9001');
 
   const readiness = ui.query('[data-runtime-readiness]');
@@ -387,7 +513,7 @@ test('sub-department removal hides from root, enforces hierarchy/running blocker
   ui.action('rail-config', 'qa').click();
   await until(() => ui.query('#unit-form'), 'open qa editor');
   const qaZone = ui.query('[data-org-delete-zone]');
-  assert.match(qaZone.textContent, /移除前需先停止相关运行实例：研发管理部/);
+  assert.match(qaZone.textContent, /请先停止以下组织，再移除部门：研发管理部/);
   assert.equal(ui.action('delete-org-open', 'qa').disabled, true);
 
   // Stop parent inline from inside the danger zone and confirm blocker clears automatically.
@@ -399,7 +525,7 @@ test('sub-department removal hides from root, enforces hierarchy/running blocker
   const input = ui.query('#org-delete-confirm-input');
   const confirmBtn = ui.action('delete-org-confirm', 'qa');
   assert.equal(confirmBtn.disabled, true);
-  assert.equal(ui.query('#draft-indicator').textContent, '保存当前实例配置');
+  assert.equal(ui.query('#draft-indicator').textContent, '保存当前组织设置');
 
   input.value = '错误名称';
   input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
@@ -408,7 +534,7 @@ test('sub-department removal hides from root, enforces hierarchy/running blocker
   input.value = '测试验收部';
   input.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
   assert.equal(confirmBtn.disabled, false);
-  assert.equal(ui.query('#draft-indicator').textContent, '保存当前实例配置', 'typed confirmation never dirties unit form');
+  assert.equal(ui.query('#draft-indicator').textContent, '保存当前组织设置', 'typed confirmation never dirties unit form');
 
   confirmBtn.click();
   await until(() => ui.query('[data-current-instance]')?.dataset.currentInstance === 'dev', 'navigated to parent after removal');
@@ -474,7 +600,7 @@ test('topology, list view, readiness check, and editor shortcuts prefer effectiv
   assert.ok(workerModelLine, 'topology worker card displays effective worker model');
   assert.match(workerModelLine.textContent, /DeepSeek Flash/);
   assert.doesNotMatch(workerModelLine.textContent, /codex/);
-  assert.equal(ui.action('topology-worker-config', 'root').title, '更换 Worker 模型、工具与技能');
+  assert.equal(ui.action('topology-worker-config', 'root').title, '更换任务执行模型、工具与技能');
 
   ui.action('overview-mode', 'list').click();
   const devCard = ui.query('[data-list-org="dev"]');
@@ -741,12 +867,12 @@ test('onSettingsChanged, refreshDetail, and model/catalog events immediately ref
   ui.action('cancel-edit').click();
   await until(() => ui.query('[data-worker-id="workers:dev"]'), 'returned to topology overview');
   assert.match(ui.query('[data-worker-id="workers:dev"] [data-worker-model="dev"]').textContent, /GPT-6\.2 Astra/);
-  assert.equal(ui.query('[data-worker-id="workers:dev"] [data-worker-capacity="dev"]').textContent, '并发上限 7');
+  assert.equal(ui.query('[data-worker-id="workers:dev"] [data-worker-capacity="dev"]').textContent, '最多同时执行 7 个任务');
 
   ui.action('overview-mode', 'list').click();
   await until(() => ui.query('[data-list-org="dev"]'), 'list view rendered');
   assert.match(ui.query('[data-list-org="dev"] [data-worker-model="dev"]').textContent, /GPT-6\.2 Astra/);
-  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '并发上限 7');
+  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '最多同时执行 7 个任务');
 
   // refreshDetail merges detail.node.execution when entering Workers/Runtime view.
   devNode.execution.maxWorkers = 9;
@@ -756,7 +882,7 @@ test('onSettingsChanged, refreshDetail, and model/catalog events immediately ref
   await until(() => ui.w.jarvisCompositionHelpers.node('dev')?.execution?.maxWorkers === 9, 'refreshDetail merged node execution');
   ui.action('enter-instance', 'root').click();
   await until(() => ui.query('[data-list-org="root"]'), 'list re-rendered on root');
-  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '并发上限 9');
+  assert.equal(ui.query('[data-list-org="dev"] [data-worker-capacity="dev"]').textContent, '最多同时执行 9 个任务');
   assert.match(ui.query('[data-list-org="dev"] [data-worker-model="dev"]').textContent, /Gemini 4 Neon/);
 
   // jarvis:model-updated & jarvis:catalog-updated repaint root data-brain-model immediately.

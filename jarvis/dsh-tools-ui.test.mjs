@@ -97,7 +97,7 @@ test('only offered eligible read capabilities appear, and task controls have the
   const f = fixture(t, { revision: 7, tools: [...initial().tools, ...extra] }); await f.render();
   assert.deepEqual(f.names(), ['read', 'glob', 'grep', 'read_image', 'current_time', 'calculate', 'jarvis_organization_directory', 'jarvis_work_query', 'jarvis_work_submit']);
   const groups = [...f.host.querySelectorAll('section[aria-label]')];
-  assert.deepEqual(groups.map(group => group.getAttribute('aria-label')), ['读取、查询与计算', '任务控制']);
+  assert.deepEqual(groups.map(group => group.getAttribute('aria-label')), ['读取、查询与计算', '任务安排']);
   assert.deepEqual([...groups[1].querySelectorAll('[data-dsh-tool]')].map(button => button.dataset.dshTool), ['jarvis_work_query', 'jarvis_work_submit']);
   assert.equal(f.host.querySelector('#dsh-tool-feedback').textContent, '6 个已允许 · 9 个已提供');
   f.search('组织架构'); assert.deepEqual(f.names(), ['jarvis_organization_directory']);
@@ -122,7 +122,7 @@ test('project management tools appear under their own group, filter cleanly and 
     .map(name => ({ name, allowed: true, description: 'Tool ' + name, parameters: {} }));
   const f = fixture(t, { revision: 4, tools }); await f.render();
   const groups = [...f.host.querySelectorAll('section[aria-label]')];
-  assert.deepEqual(groups.map(g => g.getAttribute('aria-label')), ['读取、查询与计算', '项目管理', '任务控制']);
+  assert.deepEqual(groups.map(g => g.getAttribute('aria-label')), ['读取、查询与计算', '项目管理', '任务安排']);
   assert.deepEqual([...groups[1].querySelectorAll('[data-dsh-tool]')].map(b => b.dataset.dshTool), ['jarvis_projects_read', 'jarvis_projects_write']);
   f.search('回收站');
   assert.deepEqual(f.names(), ['jarvis_projects_read']);

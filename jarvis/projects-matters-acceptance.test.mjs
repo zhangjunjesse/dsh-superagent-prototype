@@ -141,6 +141,36 @@ test('a historical production report with an explicit failure, untested path or 
   assert.equal(report([{ ...legacy, text: legacy.text + '\n实测失败' }]).actionType, 'clarify');
 });
 
+test('gateway and persisted rework agree on both command labels, and prior evidence cannot be reused', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  for (const prefix of ['退回修改：', '退回修改:', '打回修改：', '打回修改:']) {
+    const { store, read, report, result, mutate, restart } = await fixture(t);
+    assert.equal(report([result]).actionType, 'accept');
+    await mutate('accept_done');
+    assert.equal(read().status, 'done');
+    const previous = matterRequirements(read(), undefined, businessPlan);
+    const gateway = new JarvisGateway({ store, config: { systemManagement: { businessPlan } }, ctx: {} });
+    const user = prefix + '请重新验证刷新后的积分';
+    const turn = { conversationId, user, contextTagIds: ['matter:' + id] };
+    const required = gateway.extractUserContext(turn).requirements;
+    assert.equal(required.rework.reason, '请重新验证刷新后的积分');
+    assert.ok(required.rework.excluded.length > 0);
+    assert.notEqual(required.requirementsRevision, previous.requirementsRevision);
+    assert.deepEqual(gateway.extractUserContext({ ...turn, selectedWorkRef: workRef }).requirements, required);
+    assert.equal(gateway.extractUserContext({ ...turn, conversationId: 'another' })?.requirements, undefined);
+    assert.equal(gateway.extractUserContext({ ...turn, user: '退回修改是什么意思？' })?.requirements, undefined);
+    extractAndApplyMatterUpdate(store, {
+      kind: 'user', userText: user, turn: { ...turn, assistant: '收到' }, conversationId,
+      contextTags: [{ kind: 'matter', matterId: id }],
+    });
+    restart();
+    assert.equal(read().status, 'active');
+    assert.deepEqual(matterRequirements(read(), undefined, businessPlan), required);
+    assert.equal(read().verification, undefined);
+    assert.notEqual(report([result]).actionType, 'accept');
+  }
+});
+
 test('the DSH gateway binds the persisted unique matter and projects the host verdict from the SQLite delivery', async t => {
   const { JarvisGateway, notificationText } = await import('./dsh/gateway.mjs');
   const { GatewayLedger, GatewayService, UserContextSchema } = await import('../lib/jarvis-gateway.js');

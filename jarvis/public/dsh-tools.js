@@ -7,7 +7,7 @@
   const toolRoute = name => rootTools+(name?'/'+encodeURIComponent(name):'');
   const legacyRoute = hash => hash.replace('#settings/organization/root/jarvis/','#settings/');
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-  const captions = { jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_projects_read: '查询项目、计划、依赖与回收站', jarvis_projects_write: '维护项目、事项、日志与删除还原', jarvis_work_query: '查询已交办任务', jarvis_work_submit: '交办任务与传递用户决定' };
+  const captions = { jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_projects_read: '查询项目、待办、前置事项和回收站', jarvis_projects_write: '管理项目、事项和进展记录，支持删除还原', jarvis_work_query: '查询已安排的任务', jarvis_work_submit: '安排任务并传递你的决定' };
   const projectTools = new Set(['jarvis_projects_read', 'jarvis_projects_write']);
   const taskControls = new Set(['jarvis_work_query', 'jarvis_work_submit']);
   const eligible = tool => Object.hasOwn(captions, tool.name);
@@ -18,12 +18,12 @@
     host.dataset.route = hash;
     const title = selected?.name || '工具';
     document.title = '组织架构管理 · ' + assistantIdentity.name;
-    host.innerHTML = `<div class="cap-heading"><div><p class="cap-eyebrow">贾维斯</p><h1 id="capabilities-title" tabindex="-1">${esc(title)}</h1><p class="cap-subtitle">${selected ? esc(captions[selected.name]) : esc(assistantIdentity.name) + ' 可直接读取、查询和计算，执行工作通过任务交办发送给后台。Worker 工具在本实例独立配置。开关修改后立即保存。'}</p></div>${selected ? '<a class="cap-secondary" href="'+toolRoute()+'">返回工具</a>' : ''}</div><div class="cap-scroll">${selected ? detail(selected) : `<div class="cap-toolbar"><label class="cap-search"><input id="dsh-tool-search" type="search" aria-label="搜索工具" placeholder="搜索工具" value="${esc(query)}"></label></div>${listing(query)}`}</div><footer class="cap-list-footer"><p role="status" id="dsh-tool-feedback">${current.tools.filter(tool => tool.allowed).length} 个已允许 · ${current.tools.length} 个已提供</p></footer>`;
+    host.innerHTML = `<div class="cap-heading"><div><p class="cap-eyebrow">贾维斯</p><h1 id="capabilities-title" tabindex="-1">${esc(title)}</h1><p class="cap-subtitle">${selected ? esc(captions[selected.name]) : esc(assistantIdentity.name) + ' 可以直接读取、查询和计算。需要执行的工作会通过「任务安排」交给后台。执行助手的工具在本组织单独设置。开关修改后立即保存。'}</p></div>${selected ? '<a class="cap-secondary" href="'+toolRoute()+'">返回工具</a>' : ''}</div><div class="cap-scroll">${selected ? detail(selected) : `<div class="cap-toolbar"><label class="cap-search"><input id="dsh-tool-search" type="search" aria-label="搜索工具" placeholder="搜索工具" value="${esc(query)}"></label></div>${listing(query)}`}</div><footer class="cap-list-footer"><p role="status" id="dsh-tool-feedback">${current.tools.filter(tool => tool.allowed).length} 个已允许 · ${current.tools.length} 个已提供</p></footer>`;
   }
   function listing(query) {
     const tools = current.tools.filter(tool => `${tool.name} ${captions[tool.name]} ${tool.description}`.toLowerCase().includes(query.toLowerCase()));
     const kindOf = name => taskControls.has(name) ? 'task' : projectTools.has(name) ? 'project' : 'read';
-    return [['read', '读取、查询与计算'], ['project', '项目管理'], ['task', '任务控制']].map(([groupKey, label]) => {
+    return [['read', '读取、查询与计算'], ['project', '项目管理'], ['task', '任务安排']].map(([groupKey, label]) => {
       const group = tools.filter(tool => kindOf(tool.name) === groupKey);
       return group.length ? `<section class="cap-section" aria-label="${label}"><h2>${label}</h2><div class="cap-list">${group.map(row).join('')}</div></section>` : '';
     }).join('') || '<p class="cap-empty">没有匹配的工具</p>';
@@ -43,7 +43,7 @@
     return `${row(tool)}<div class="cap-section dsh-tool-detail"><h2>工具说明</h2><p style="white-space:pre-wrap;line-height:1.8">${esc(tool.description)}</p></div><div class="cap-section dsh-tool-detail"><h2>调用参数</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(tool.parameters, null, 2))}</pre></div>`;
   }
   capabilitiesUI.render = hash => {
-    if (!legacyRoute(hash).startsWith('#settings/tools')) { request++; host.dataset.route = hash; host.innerHTML = '<div class="cap-heading"><div><h1 id="capabilities-title" tabindex="-1">技能</h1><p class="cap-subtitle">当前组织的贾维斯在对话中使用的技能。</p></div></div><div class="cap-empty"><h2>贾维斯技能配置尚未接入</h2><p>Worker 的执行技能已在本实例的 Worker 设置中单独管理。</p></div>'; return; }
+    if (!legacyRoute(hash).startsWith('#settings/tools')) { request++; host.dataset.route = hash; host.innerHTML = '<div class="cap-heading"><div><h1 id="capabilities-title" tabindex="-1">技能</h1><p class="cap-subtitle">当前组织的贾维斯在对话中使用的技能。</p></div></div><div class="cap-empty"><h2>暂时不能设置贾维斯的对话技能</h2><p>执行任务用的技能可在本组织的执行助手设置中单独管理。</p></div>'; return; }
     const revision = ++request;
     host.dataset.route = hash;
     host.innerHTML = '<div class="cap-heading"><h1 id="capabilities-title" tabindex="-1">工具</h1></div><p role="status">正在加载工具…</p>';

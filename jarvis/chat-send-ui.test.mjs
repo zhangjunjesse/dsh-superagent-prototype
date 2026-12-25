@@ -94,6 +94,29 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
   return { w, d, backend, byId, input, enter, calls, button, status, poll, stored };
 }
 
+test('project dispatch waits for confirmation after chat admission without claiming work started', async t => {
+  const stream = responseStream();
+  const backend = { state: stateFor(), respond: () => stream.response };
+  const ui = await open(t, { backend });
+  const request = await ui.w.jarvis.submitFromMatter({ text: '请帮我处理积分项目', matterId: 'm1', contextTagIds: ['proj:p'] });
+  assert.equal(ui.status()[0].textContent, '发送中…');
+  const turn = persisted(ui.calls[0], { contextTagIds: ui.calls[0].contextTagIds });
+  backend.state.turns = [turn];
+  backend.state.active = turn.id;
+  stream.emit({ type: 'start', turn });
+  assert.equal((await request.admitted).ok, true);
+  assert.equal(ui.status()[0].textContent, '已发给贾维斯，等待确认安排');
+  assert.doesNotMatch(ui.byId('thread').textContent, /已开始安排处理/);
+  const final = { ...turn, status: 'complete', assistant: '收到消息' };
+  backend.state.turns = [final];
+  backend.state.active = null;
+  stream.emit({ type: 'done', turn: final });
+  stream.end();
+  await request.done;
+  assert.equal((await request.settled).hasWork, false);
+  assert.equal(ui.status().length, 0);
+});
+
 const observationId = 'a'.repeat(64);
 test('research dispatch status uses only recorded new-work receipts, including after interruption', async t => {
   const state = stateFor();
@@ -114,7 +137,7 @@ test('research dispatch status uses only recorded new-work receipts, including a
   assert.equal(notices.length, 6);
   for (const i of [0, 1, 5]) assert.match(notices[i], /未确认/);
   for (const i of [2, 3, 4]) assert.match(notices[i], /JW-REAL/);
-  assert.match(notices[4], /已有工单/);
+  assert.match(notices[4], /已有排查任务/);
   assert.doesNotMatch(notices.join(''), /JW-FAKE/);
 });
 
@@ -376,7 +399,7 @@ test('development suggestions are read once, previewed literally and sent only b
   const panel = ui.byId('rsi-suggestions');
   assert.equal(panel.hidden, false);
   panel.querySelector('summary').click();
-  assert.match(panel.textContent, /本人发送/);
+  assert.match(panel.textContent, /请核对授权内容。填入输入框后，仍需你手动发送才会发起请求。/);
   assert.equal(panel.querySelector('p').textContent, suggestion.text);
   assert.equal(panel.querySelector('img'), null);
   assert.equal(ui.byId('input').value, '');
@@ -840,7 +863,7 @@ test('explicit resends of a legacy retry require a recorded attempt even on the 
   await delay(0);
   ui.button('重试发送').click();
   await until(() => ui.button('重试发送'), 'unproven legacy retry remains pending');
-  assert.match(ui.byId('chat-feedback').textContent, /回执不匹配/);
+  assert.match(ui.byId('chat-feedback').textContent, /收到的确认与发送的消息不符/);
   backend.respond = () => {
     state.turns = [turn];
     return new Response(JSON.stringify({ type: 'done', turn }) + '\n');

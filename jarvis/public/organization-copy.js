@@ -39,17 +39,33 @@
 
   let copyDialog = null;
   let batchBindContext = null;
-  const followUpPolls = new Map();
+  // The current job and its polling timer outlive the dialog, never its credentials.
+  const githubJobs = new Map();
   let statusEpoch = 0;
 
-  function clearFollowUpPolls() {
-    for (const timer of followUpPolls.values()) clearTimeout(timer);
-    followUpPolls.clear();
+  // Take the shared lock before the first read, including preview refreshes
+  // needed for a commit. A batch holds it across all of its child requests.
+  async function runCopyMutation(operation, ...args) {
+    const h = helpers();
+    if (!h) return;
+    if (h.isBusy()) return;
+    const release = h.acquireServiceBusy();
+    try {
+      await operation(...args);
+    } finally {
+      release();
+    }
+  }
+
+  function githubSetupNote(instanceId) {
+    const status = githubJobs.get(instanceId)?.status;
+    if (status === 'saving') return '正在保存 GitHub 设置，请稍后启动';
+    if (status === 'checking') return '正在检查 GitHub 连接，请稍后启动';
+    return status === 'loading' ? '正在读取 GitHub 设置，请稍后启动' : '';
   }
 
   function closeCopyDialog() {
     if (copyDialog?.busy || copyDialog?.phase === 'step3') return;
-    clearFollowUpPolls();
     copyDialog = null;
     renderCopyDialog();
   }
@@ -59,7 +75,7 @@
     const result = {};
     const trimmedPrefix = String(prefix || '').trim();
     const pickUnique = rawCandidate => {
-      let candidate = String(rawCandidate || '').trim().slice(0, 40) || '组织副本';
+      let candidate = String(rawCandidate || '').trim().slice(0, 40) || '新复制的组织';
       if (!taken.has(helpers().normalizeOrgName(candidate))) {
         taken.add(helpers().normalizeOrgName(candidate));
         return candidate;
@@ -212,7 +228,6 @@
     const src = h.node(sourceId);
     if (!src || src.kind !== 'instance') return;
 
-    clearFollowUpPolls();
     const dialog = {
       phase: 'loading',
       sourceId,
@@ -303,18 +318,16 @@
     }
     if (dialog.planStale) {
       await refreshCopyPlan(dialog, false);
-      if (!dialog.plan || dialog.planStale || dialog.error) return;
+      if (copyDialog !== dialog || dialog.phase !== 'step2' || !dialog.plan || dialog.planStale || dialog.error) return;
     }
-
-    dialog.phase = 'step3';
-    dialog.busy = true;
-    dialog.error = '';
-    dialog.notice = '';
-    h.setServiceBusy(true);
-    renderCopyDialog();
 
     const attemptRequestId = dialog.requestId;
     try {
+      dialog.phase = 'step3';
+      dialog.busy = true;
+      dialog.error = '';
+      dialog.notice = '';
+      renderCopyDialog();
       const payload = buildCopyRequestPayload(dialog);
       const res = await h.apiClient().api('/api/system', 'PUT', {
         revision: dialog.revision,
@@ -323,7 +336,7 @@
       if (copyDialog !== dialog) return;
       h.installSnapshot(res, true);
       enterStep4(dialog, res.saved?.units || [], res.saved?.followUps || []);
-      h.announce(`已创建 ${dialog.savedUnits.length} 个组织副本。`);
+      h.announce(`已复制 ${dialog.savedUnits.length} 个组织。`);
     } catch (error) {
       if (copyDialog !== dialog) return;
       if (error.status === 409) {
@@ -358,9 +371,9 @@
               }
               return { kind: item.kind, instanceId, name: item.name, repository: item.repository };
             });
-            dialog.notice = '已核实组织副本创建成功（提交响应曾中断，已自动衔接后续步骤）。';
+            dialog.notice = '已确认新复制的组织创建成功。提交时连接中断，现已自动继续。';
             enterStep4(dialog, savedUnits, followUps);
-            h.announce(`已创建 ${savedUnits.length} 个组织副本。`);
+            h.announce(`已复制 ${savedUnits.length} 个组织。`);
             return;
           }
         } catch {}
@@ -372,7 +385,6 @@
       }
     } finally {
       if (copyDialog === dialog) dialog.busy = false;
-      h.setServiceBusy(false);
       renderCopyDialog();
     }
   }
@@ -383,13 +395,14 @@
     dialog.savedUnits = savedUnits;
     dialog.followUps = followUps;
     dialog.followUpStates = new Map();
+    dialog.startRevision = helpers().getSnapshot()?.revision ?? dialog.revision;
     dialog.startStates = new Map(savedUnits.map(u => [u.newId, { status: 'idle', message: '' }]));
     for (const item of followUps) {
       const key = followUpKey(item);
       dialog.followUpStates.set(key, {
         key,
         item,
-        status: 'pending',
+        status: item.kind === 'connect-github' ? 'loading' : 'pending',
         method: 'existing',
         cli: '',
         token: '',
@@ -418,25 +431,17 @@
     const { item } = state;
     try {
       if (item.kind === 'connect-github') {
+        // Keep the initial check in force even if the dialog closes before the reply.
+        if (!githubJobs.has(item.instanceId)) githubJobs.set(item.instanceId, { status:'loading' });
         const [settings, conn] = await Promise.all([
-          h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/settings`),
-          h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/github/connection`),
+          h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/settings`).catch(() => null),
+          requestGithubConnection(item.instanceId),
         ]);
-        if (copyDialog !== dialog) return;
         const ghBlock = githubSourceBlock(settings);
         state.settingsRevision = ghBlock?.revision ?? null;
         state.githubConfig = ghBlock?.value ?? null;
-        state.connectionView = conn;
         if (!state.cli && conn?.cli) state.cli = conn.cli;
-        if (conn?.job?.status === 'connected' || conn?.connection?.configured) {
-          state.status = 'done';
-        } else if (conn?.job?.status === 'checking' || conn?.job?.status === 'saving') {
-          state.status = 'running';
-          scheduleFollowUpPoll(dialog, key);
-        } else if (conn?.job?.status === 'failed') {
-          state.status = 'failed';
-          state.error = conn.job.message || 'GitHub 连接校验失败';
-        }
+        applyGithubConnection(item.instanceId, conn);
       } else if (item.kind === 'enable-github') {
         const settings = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/settings`);
         if (copyDialog !== dialog) return;
@@ -452,7 +457,9 @@
           state.status = 'done';
         }
       }
-    } catch {}
+    } catch {
+      if (item.kind === 'connect-github') applyGithubConnection(item.instanceId, null);
+    }
     renderCopyDialog();
   }
 
@@ -460,48 +467,94 @@
     await Promise.all([...dialog.followUpStates.keys()].map(key => hydrateFollowUp(dialog, key)));
   }
 
-  function scheduleFollowUpPoll(dialog, key) {
-    clearTimeout(followUpPolls.get(key));
-    const timer = setTimeout(() => {
-      if (copyDialog === dialog) void pollConnectGithub(dialog, key);
-    }, 800);
-    followUpPolls.set(key, timer);
+  const githubSetupActive = status => status === 'checking' || status === 'saving';
+  const githubSetupFinished = status => ['connected', 'done', 'failed', 'cancelled', 'interrupted'].includes(status);
+
+  async function requestGithubConnection(instanceId, operation = 'read', body) {
+    const path = `/api/system/instances/${encodeURIComponent(instanceId)}/superagent/github/connection`;
+    try {
+      return await helpers().apiClient().api(operation === 'cancel' ? path + '/cancel' : path,
+        operation === 'read' ? 'GET' : 'POST', body);
+    } catch {
+      // A lost reply says nothing about whether a connection job started or finished.
+      return null;
+    }
   }
 
-  async function pollConnectGithub(dialog, key) {
-    const h = helpers();
-    const state = dialog.followUpStates.get(key);
-    if (!state || copyDialog !== dialog) return;
-    try {
-      const conn = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(state.item.instanceId)}/superagent/github/connection`);
-      if (copyDialog !== dialog) return;
-      state.connectionView = conn;
-      const status = conn?.job?.status;
-      if (status === 'checking' || status === 'saving') {
+  function observeGithubSetup(instanceId, view) {
+    if (!githubJobs.has(instanceId) && githubSetupActive(view?.job?.status)) applyGithubConnection(instanceId, view);
+    return githubSetupNote(instanceId);
+  }
+
+  function applyGithubConnection(instanceId, view, operation = 'read') {
+    const previous = githubJobs.get(instanceId);
+    if (previous) clearTimeout(previous.timer);
+    const state = copyDialog?.followUpStates.get('connect-github:' + instanceId);
+    const status = view?.job?.status;
+    const active = githubSetupActive(status);
+    // An explicit null job can end a known check. After a lost submission, wait
+    // for the job or a complete idle read before permitting another operation.
+    const hasConnection = typeof view?.connection?.configured === 'boolean';
+    const cancelled = view?.available === true && view.cancelled === true && view.job === null;
+    const idle = operation === 'read' && view?.job === null && (
+      (view.available === true && (!previous?.awaitingJob || hasConnection)) ||
+      (previous?.status === 'loading' && hasConnection)
+    );
+    const finished = githubSetupFinished(status) && !(operation === 'cancel' && view.cancelled === false);
+    const pending = view?.available === false || !(idle || cancelled || finished);
+    if (pending) {
+      const job = {
+        status: active ? status : previous?.status === 'saving' ? 'saving' : 'checking',
+        jobId: active ? view.job.id : previous?.jobId,
+        awaitingJob: !active && (operation === 'submit' || !!previous?.awaitingJob),
+      };
+      githubJobs.set(instanceId, job);
+      job.timer = setTimeout(() => pollConnectGithub(instanceId, job), active ? 800 : 3000);
+    } else {
+      githubJobs.delete(instanceId);
+    }
+    if (state) {
+      if (!pending || active) state.connectionView = view;
+      else if (operation === 'submit') state.connectionView = null;
+      state.error = '';
+      if (pending) {
         state.status = 'running';
-        scheduleFollowUpPoll(dialog, key);
-      } else if (status === 'connected' || conn?.connection?.configured) {
-        state.status = 'done';
-        state.error = '';
-        await hydrateFollowUp(dialog, `enable-github:${state.item.instanceId}`);
+        if (operation === 'cancel') state.error = '尚未确认取消结果，将继续检查 GitHub 设置。';
+        else if (!active) state.error = '暂时无法确认 GitHub 设置进度，稍后会自动重试。';
       } else if (status === 'failed' || status === 'interrupted') {
         state.status = 'failed';
-        state.error = conn.job.message || 'GitHub 连接失败，请检查配置后重试。';
-      } else if (status === 'cancelled') {
+        state.error = view.job.message || 'GitHub 连接失败，请检查配置后重试。';
+      } else if (cancelled || status === 'cancelled') {
         state.status = 'pending';
         state.error = '已取消连接检查。';
+      } else {
+        state.status = status === 'connected' || status === 'done' || view?.connection?.configured ? 'done' : 'pending';
       }
-    } catch (error) {
-      state.status = 'failed';
-      state.error = error.message || '查询 GitHub 连接状态失败。';
     }
+    if (previous?.status !== githubJobs.get(instanceId)?.status) {
+      document.dispatchEvent(new Event('jarvis:github-setup-updated'));
+    }
+    return state;
+  }
+
+  async function pollConnectGithub(instanceId, job) {
+    if (githubJobs.get(instanceId) !== job) return;
+    const conn = await requestGithubConnection(instanceId);
+    if (githubJobs.get(instanceId) !== job) return;
+    const state = applyGithubConnection(instanceId, conn);
+    if (!state) {
+      const banner = document.getElementById('org-copy-status-banner');
+      if (!githubJobs.has(instanceId) && banner?.dataset.copyStatusOrg === instanceId) void syncOrgStatus(instanceId);
+      return;
+    }
+    if (state.status === 'done') await hydrateFollowUp(copyDialog, `enable-github:${instanceId}`);
     renderCopyDialog();
   }
 
   async function executeConnectGithub(dialog, key) {
     const h = helpers();
     const state = dialog.followUpStates.get(key);
-    if (!state || state.status === 'running') return;
+    if (!state || state.status === 'running' || state.status === 'loading') return;
     const { item } = state;
     const repository = normalizeRepositoryInput(state.repository || item.repository);
     if (!repository) {
@@ -523,20 +576,11 @@
         ...(state.method === 'token' ? { token: state.token } : {}),
         ...(state.method === 'existing' && state.cli.trim() ? { cli: state.cli.trim() } : {}),
       };
-      const view = await h.apiClient().api(`/api/system/instances/${encodeURIComponent(item.instanceId)}/superagent/github/connection`, 'POST', body);
-      if (copyDialog !== dialog) return;
+      const view = await requestGithubConnection(item.instanceId, 'submit', body);
       state.token = '';
-      state.connectionView = view;
-      if (view?.job?.status === 'connected' || view?.connection?.configured) {
-        state.status = 'done';
-        await hydrateFollowUp(dialog, `enable-github:${item.instanceId}`);
-      } else if (view?.job?.status === 'failed') {
-        state.status = 'failed';
-        state.error = view.job.message || 'GitHub 连接检查失败。';
-      } else {
-        state.status = 'running';
-        scheduleFollowUpPoll(dialog, key);
-      }
+      applyGithubConnection(item.instanceId, view, 'submit');
+      if (copyDialog !== dialog) return;
+      if (state.status === 'done') await hydrateFollowUp(dialog, `enable-github:${item.instanceId}`);
     } catch (error) {
       if (copyDialog !== dialog) return;
       state.status = 'failed';
@@ -546,18 +590,12 @@
   }
 
   async function cancelConnectGithub(dialog, key) {
-    const h = helpers();
-    const state = dialog.followUpStates.get(key);
-    const jobId = state?.connectionView?.job?.id;
-    if (!state || !jobId) return;
-    clearTimeout(followUpPolls.get(key));
-    try {
-      await h.apiClient().api(`/api/system/instances/${encodeURIComponent(state.item.instanceId)}/superagent/github/connection/cancel`, 'POST', { id: jobId });
-      state.status = 'pending';
-      state.error = '已取消连接检查。';
-    } catch (error) {
-      state.error = error.message || '取消连接检查失败。';
-    }
+    const instanceId = dialog.followUpStates.get(key)?.item.instanceId;
+    const jobId = githubJobs.get(instanceId)?.jobId;
+    if (!jobId) return;
+    const view = await requestGithubConnection(instanceId, 'cancel', { id:jobId });
+    if (githubJobs.get(instanceId)?.jobId !== jobId) return;
+    applyGithubConnection(instanceId, view, 'cancel');
     renderCopyDialog();
   }
 
@@ -605,7 +643,7 @@
         h.apiClient().api(`/api/system/instances/${encodeURIComponent(parentId)}/superagent/settings`),
         h.apiClient().api(`/api/system/instances/${encodeURIComponent(parentId)}/superagent/github/connection`),
       ]);
-      return Boolean(githubSourceBlock(settings)?.value?.enabled && conn?.connection?.configured);
+      return Boolean(!observeGithubSetup(parentId, conn) && githubSourceBlock(settings)?.value?.enabled && conn?.connection?.configured);
     } catch {
       return false;
     }
@@ -643,9 +681,9 @@
 
   async function executeAllParentRepositories(dialog) {
     if (!dialog || dialog.batchParentBusy) return;
-    dialog.batchParentBusy = true;
-    renderCopyDialog();
     try {
+      dialog.batchParentBusy = true;
+      renderCopyDialog();
       const items = dialog.followUps.filter(item => item.kind === 'select-parent-repository');
       for (const item of items) {
         if (copyDialog !== dialog) return;
@@ -663,38 +701,84 @@
     }
   }
 
+  function canStartCopy(entry) {
+    return entry.status === 'idle' || entry.status === 'failed';
+  }
+
   async function startCopiedBatch(dialog) {
     const h = helpers();
     if (!dialog || dialog.busy || !dialog.savedUnits.length) return;
-    dialog.busy = true;
-    dialog.error = '';
-    renderCopyDialog();
     try {
-      let topology = await h.apiClient().api('/api/system?view=topology');
-      let revision = topology.revision;
+      dialog.busy = true;
+      dialog.error = '';
+      renderCopyDialog();
+      const startOutcome = runtime => runtime?.startup?.state === 'pending' ? 'starting' : h.startOutcome(runtime);
+      const eligible = (runtime, id) => runtime?.startup?.state !== 'pending' && h.canBatchStart(runtime, id);
+      const refreshTopology = async () => {
+        try { return await h.apiClient().api('/api/system?view=topology'); }
+        catch { return null; }
+      };
+      // A cached runtime can prevent a duplicate start, but cannot authorize a new one.
+      const knownProgress = id => {
+        const snapshot = h.getSnapshot();
+        if (snapshot?.available === false || (snapshot?.revision ?? 0) < dialog.startRevision) return;
+        const runtime = h.runtimeOf(id);
+        if (runtime && !eligible(runtime, id)) return runtime;
+      };
+      const runtimeFrom = (snapshot, id) => {
+        const revision = snapshot?.revision ?? 0;
+        const previous = Math.max(dialog.startRevision, h.getSnapshot()?.revision ?? 0);
+        const instances = snapshot?.runtime?.instances ?? snapshot?.runtimes;
+        if (snapshot?.available === false || !Number.isSafeInteger(revision) ||
+            revision < previous || !Array.isArray(instances)) return knownProgress(id);
+        const runtime = instances.find(item => item?.instanceId === id);
+        if (!runtime) return knownProgress(id);
+        dialog.startRevision = revision;
+        return runtime;
+      };
+      let topology = await refreshTopology();
       const orderedIds = dialog.savedUnits.map(u => u.newId);
       for (const id of orderedIds) {
+        if (copyDialog !== dialog) return;
+        if (githubSetupNote(id)) continue;
         const entry = dialog.startStates.get(id) || { status: 'idle', message: '' };
+        const current = runtimeFrom(topology, id);
+        if (!current) {
+          if (canStartCopy(entry)) entry.status = 'unknown';
+          continue;
+        }
+        const startable = eligible(current, id);
+        if (!startable || !canStartCopy(entry)) {
+          // Refresh pending requests without submitting them a second time.
+          entry.status = startable && current.phase === 'stopped' ? 'idle' : startOutcome(current);
+          if (entry.status === 'failed') entry.message = '请查看运行状态';
+          continue;
+        }
         entry.status = 'starting';
         entry.message = '';
         dialog.startStates.set(id, entry);
         renderCopyDialog();
+        let failure;
         try {
-          const started = await h.apiClient().api(`/api/system/${encodeURIComponent(id)}/start`, 'POST', { revision, view: 'topology' });
-          if (started?.available && Number.isInteger(started.revision)) revision = started.revision;
-          entry.status = 'started';
-          entry.message = '已启动';
+          topology = await h.apiClient().api(`/api/system/${encodeURIComponent(id)}/start`, 'POST', { revision:dialog.startRevision, view:'topology' });
         } catch (error) {
-          entry.status = 'failed';
-          entry.message = error.message || '启动失败';
-          try {
-            topology = await h.apiClient().api('/api/system?view=topology');
-            if (Number.isInteger(topology.revision)) revision = topology.revision;
-          } catch {}
+          failure = error.message || '启动失败';
+          topology = await refreshTopology();
         }
+        const latest = runtimeFrom(topology, id);
+        entry.status = startOutcome(latest);
+        if (failure && latest?.phase === 'stopped' && entry.status === 'unconfirmed') entry.status = 'failed';
+        if (entry.status === 'failed') entry.message = failure || '请查看运行状态';
         renderCopyDialog();
       }
       await h.refreshService();
+      for (const [id, entry] of dialog.startStates) {
+        if (!['unknown','unconfirmed'].includes(entry.status)) continue;
+        const runtime = knownProgress(id);
+        if (runtime) entry.status = startOutcome(runtime);
+      }
+    } catch (error) {
+      dialog.error = error.message || '暂时无法读取组织状态，请稍后重试。';
     } finally {
       if (copyDialog === dialog) dialog.busy = false;
       renderCopyDialog();
@@ -781,7 +865,7 @@
       return `<tr>
         <td>${esc(srcName)}</td>
         <td><input type="text" maxlength="40" data-copy-plan-name="${esc(unit.sourceId)}" value="${esc(val)}">${err ? `<p class="field-error">${esc(err)}</p>` : ''}</td>
-        <td>${unit.seed ? '含设置/提示词种子' : '默认配置'} · ${unit.skillFileCount || 0} 个技能文件</td>
+        <td>${unit.seed ? '含原组织配置与提示词' : '默认配置'} · ${Number(unit.skillFileCount) || 0} 个技能文件</td>
       </tr>`;
     }).join('');
 
@@ -796,7 +880,7 @@
 
     const untouched = plan?.untouched || [];
     const untouchedHtml = untouched.length
-      ? `<div class="org-copy-untouched"><p>以下技能目录文件将保持原字节复制（共 ${untouched.length} 处提及原词未自动改写，请在创建后按需调整）：</p><ul>${untouched.map(item => `<li><code>${esc(item.location)}</code>（含「${esc(item.from)}」${item.count} 处）</li>`).join('')}</ul></div>`
+      ? `<div class="org-copy-untouched"><p>以下技能文件将按原样复制。创建后可按需修改其中保留的原词。</p><ul>${untouched.map(item => `<li><code>${esc(item.location)}</code>（含「${esc(item.from)}」${Number(item.count) || 0} 处）</li>`).join('')}</ul></div>`
       : '';
 
     const warnings = plan?.warnings || [];
@@ -804,7 +888,7 @@
       ? `<div class="org-copy-warnings" role="status">${warnings.map(w => `<p>${esc(w.message)}</p>`).join('')}</div>`
       : '';
 
-    const followUps = plan?.followUps || [];
+    const followUps = Array.isArray(plan?.followUps) ? plan.followUps : [];
     const followUpPreview = followUps.length
       ? `<p class="muted">创建后将引导完成 ${followUps.length} 项仓库与来源接入步骤（GitHub 连接、开启来源、绑定上级仓库）。</p>`
       : '';
@@ -812,7 +896,7 @@
     return `
       ${dialog.notice ? `<div class="org-copy-notice" role="status">${esc(dialog.notice)}</div>` : ''}
       <div class="org-copy-section">
-        <h3>待创建的组织副本（${plan?.units?.length || 0} 个 · 默认停止状态）</h3>
+        <h3>即将创建的组织（${plan?.units?.length || 0} 个 · 默认停止状态）</h3>
         <table class="org-copy-preview-table"><thead><tr><th>源组织</th><th>新组织名称</th><th>将复制内容</th></tr></thead><tbody>${unitsHtml}</tbody></table>
       </div>
       <div class="org-copy-section">
@@ -830,7 +914,11 @@
 
     const unitsHtml = dialog.savedUnits.map(unit => {
       const startState = dialog.startStates.get(unit.newId) || { status: 'idle', message: '' };
-      const label = startState.status === 'started' ? '已启动' : startState.status === 'starting' ? '正在启动…' : startState.status === 'failed' ? `启动受阻：${startState.message}` : '已创建（未启动）';
+      const label = githubSetupNote(unit.newId) || {
+        started:'已启动', starting:'启动中', blocked:'等待设置，暂不能启动', unconfirmed:'已发起启动，状态待确认', unknown:'运行状态待确认',
+        stopping:'停止中，请稍后启动', cleanup:'等待清理，暂不能启动',
+        failed:`启动受阻：${startState.message}`, idle:'已创建（未启动）',
+      }[startState.status];
       return `<li class="org-copy-created-item"><span><strong>${esc(unit.name)}</strong> <small>${esc(unit.newId)}</small></span><span class="muted">${esc(label)}</span></li>`;
     }).join('');
 
@@ -839,7 +927,7 @@
           const key = followUpKey(item);
           const state = dialog.followUpStates.get(key);
           const done = state?.status === 'done';
-          const running = state?.status === 'running';
+          const running = state?.status === 'running' || state?.status === 'loading';
           let actionHtml = '';
           if (item.kind === 'connect-github') {
             const tokenSupported = !!state?.connectionView?.tokenSupported;
@@ -855,7 +943,7 @@
                   </div>
                   <div class="org-copy-fu-btns">
                     <button type="button" class="btn secondary" data-action="copy-fu-connect" data-key="${esc(key)}"${running ? ' disabled' : ''}>${running ? '正在连接检查…' : '验证并连接 GitHub'}</button>
-                    ${running && state?.connectionView?.job?.id ? `<button type="button" class="btn quiet" data-action="copy-fu-cancel" data-key="${esc(key)}">取消检查</button>` : ''}
+                    ${running && githubJobs.get(item.instanceId)?.jobId ? `<button type="button" class="btn quiet" data-action="copy-fu-cancel" data-key="${esc(key)}">取消检查</button>` : ''}
                   </div>
                 </div>`;
           } else if (item.kind === 'enable-github') {
@@ -939,13 +1027,17 @@
       footLeft = dialog.planStale ? '<span class="muted">名称已调整，提交前将重新生成摘要确认。</span>' : footLeft;
       footActions = `<button type="button" class="btn secondary" data-action="copy-back-step1"${dialog.planLoading || dialog.busy ? ' disabled' : ''}>上一步</button>${dialog.planStale ? `<button type="button" class="btn secondary" data-action="copy-refresh-plan"${dialog.planLoading || !valid ? ' disabled' : ''}>刷新预览</button>` : ''}<button type="button" class="btn primary" data-action="copy-commit"${dialog.planLoading || dialog.busy || !valid ? ' disabled' : ''}>${dialog.planLoading ? '正在刷新…' : '确认复制并创建'}</button>`;
     } else if (dialog.phase === 'step3') {
-      body = '<p role="status">正在原子写入新组织、权限边界、技能目录与初始配置种子…</p>';
+      body = '<p role="status">正在创建新组织并复制配置、权限和技能…</p>';
       footActions = `<button type="button" class="btn primary" disabled>正在创建…</button>`;
     } else if (dialog.phase === 'step4') {
       body = step4BodyHtml(dialog);
-      const allStarted = dialog.savedUnits.length > 0 && dialog.savedUnits.every(u => dialog.startStates.get(u.newId)?.status === 'started');
-      footLeft = '<span class="muted">可在此直接启动新建组织，或关闭后在组织列表中逐个启动。</span>';
-      footActions = `<button type="button" class="btn secondary" data-action="copy-start-batch"${dialog.busy || allStarted ? ' disabled' : ''}>${dialog.busy ? '正在启动…' : allStarted ? '已全部启动' : '一键启动新建组织'}</button><button type="button" class="btn primary" data-action="copy-dialog-close"${dialog.busy ? ' disabled' : ''}>完成</button>`;
+      const starts = [...dialog.startStates].filter(([,entry]) => entry.status !== 'started');
+      const allStarted = dialog.startStates.size > 0 && !starts.length;
+      const available = starts.filter(([id]) => !githubSetupNote(id));
+      const waiting = !allStarted && !available.length;
+      const startLabel = waiting ? '等待 GitHub 设置完成' : available.some(([,entry]) => canStartCopy(entry)) ? '一键启动新建组织' : '刷新启动状态';
+      footLeft = '<span class="muted">也可以关闭此窗口，在组织列表中查看运行状态。</span>';
+      footActions = `<button type="button" class="btn secondary" data-action="copy-start-batch"${dialog.busy || allStarted || waiting ? ' disabled' : ''}>${dialog.busy ? '正在处理…' : allStarted ? '已全部启动' : startLabel}</button><button type="button" class="btn primary" data-action="copy-dialog-close"${dialog.busy ? ' disabled' : ''}>完成</button>`;
     }
 
     modalHost.innerHTML = `<div class="org-modal-backdrop" role="presentation"><div class="org-modal is-wide" id="org-copy-modal" role="dialog" aria-modal="true" aria-labelledby="org-copy-title"><div class="org-modal-head"><div><h2 id="org-copy-title">复制组织 · ${esc(srcName)}</h2><p class="org-modal-sub">步骤 ${stepNum} / 4 · ${['配置范围与替换', '核对变更预览', '提交创建', '后续接入与启动'][stepNum - 1]}</p></div><button type="button" class="btn quiet" data-action="copy-dialog-close"${dialog.busy || dialog.phase === 'step3' ? ' disabled' : ''}>关闭</button></div><div class="org-modal-body">${body}<p class="field-error" id="org-copy-error" role="alert"${dialog.error && dialog.phase !== 'error' ? '' : ' hidden'}>${esc(dialog.error)}</p></div><div class="org-modal-foot">${footLeft}<div class="org-modal-actions">${footActions}</div></div></div></div>`;
@@ -1063,7 +1155,10 @@
       if (epoch !== statusEpoch || !host.isConnected) return;
       const ghBlock = githubSourceBlock(settings)?.value;
       const hasRepoConfig = Boolean(ghBlock?.config?.repository);
-      if (conn?.available && hasRepoConfig && !conn.connection?.configured) {
+      const setup = observeGithubSetup(instanceId, conn);
+      if (setup) {
+        items.push(setup);
+      } else if (conn?.available && hasRepoConfig && !conn.connection?.configured) {
         items.push(`尚未连接 GitHub 仓库（${ghBlock.config.repository}），请前往「任务引擎 → 来源」完成连接`);
       } else if (conn?.connection?.configured && !ghBlock?.enabled) {
         items.push(`GitHub 来源已连接（${ghBlock.config.repository}）但尚未开启`);
@@ -1074,7 +1169,7 @@
 
       let batchChildren = [];
       let batchRepository = '';
-      if (ghBlock?.enabled && ghBlock?.config?.repository && conn?.connection?.configured) {
+      if (!setup && ghBlock?.enabled && ghBlock?.config?.repository && conn?.connection?.configured) {
         const directChildren = (h.getNodes() || []).filter(child => child.parent === instanceId && child.kind !== 'worker');
         if (directChildren.length) {
           const childStates = await Promise.all(directChildren.map(async child => {
@@ -1098,7 +1193,7 @@
         host.replaceChildren();
         return;
       }
-      batchBindContext = batchChildren.length ? { instanceId, repository: batchRepository, children: batchChildren, busy: false } : null;
+      batchBindContext = batchChildren.length ? { instanceId, repository: batchRepository, children: batchChildren } : null;
       const originName = node.origin.sourceName || h.node(node.origin.sourceId)?.name || node.origin.sourceId || '原组织';
       const batchBindHtml = batchBindContext
         ? `<div class="org-copy-batch-bind">
@@ -1123,7 +1218,7 @@
         batchBindContext = null;
         if (error?.status && error.status >= 400) {
           host.hidden = false;
-          host.innerHTML = `<div class="org-copy-failed-banner" role="alert"><div><strong>暂时无法读取复制配置状态</strong><p>${h.escape(error.message || '请前往部署与运行检查实例状态后重试。')}</p></div></div>`;
+          host.innerHTML = `<div class="org-copy-failed-banner" role="alert"><div><strong>暂时无法读取复制配置状态</strong><p>${h.escape(error.message || '请前往部署与运行检查组织状态后重试。')}</p></div></div>`;
         } else {
           host.hidden = true;
           host.replaceChildren();
@@ -1136,8 +1231,7 @@
     const h = helpers();
     const ctx = batchBindContext;
     const host = document.getElementById('org-copy-status-banner');
-    if (!h || !ctx || ctx.busy || !ctx.children.length || !host) return;
-    ctx.busy = true;
+    if (!h || !ctx || !ctx.children.length || !host) return;
     const epochSnapshot = statusEpoch;
     const btn = host.querySelector('[data-action="copy-sync-children-parent-repo"]');
     if (btn) {
@@ -1146,10 +1240,7 @@
     }
     const remaining = [];
     for (const child of ctx.children) {
-      if (statusEpoch !== epochSnapshot || !host.isConnected) {
-        ctx.busy = false;
-        return;
-      }
+      if (statusEpoch !== epochSnapshot || !host.isConnected) return;
       const row = [...host.querySelectorAll('#org-copy-batch-bind-list [data-child-id]')].find(el => el.dataset.childId === child.id);
       const statusEl = row?.querySelector('[data-bind-status]');
       if (statusEl) {
@@ -1176,7 +1267,6 @@
         }
       }
     }
-    ctx.busy = false;
     if (statusEpoch !== epochSnapshot || !host.isConnected) return;
     ctx.children = remaining;
     if (!remaining.length) {
@@ -1198,7 +1288,7 @@
     for (const btn of banner.querySelectorAll('button')) btn.disabled = true;
     try {
       await h.apiClient().api(`/api/system/instances/${encodeURIComponent(instanceId)}/superagent/copy-seed/${kind}`, 'POST', {});
-      h.announce(kind === 'reapply' ? '已重新应用复制的初始配置，现在可以启动组织。' : '已清除失败的复制种子，可按默认配置启动。');
+      h.announce(kind === 'reapply' ? '已重新应用复制的初始配置，现在可以启动组织。' : '已清除未生效的复制配置，可按默认配置启动。');
       await syncOrgStatus(instanceId);
       await h.refreshService();
     } catch (error) {
@@ -1212,9 +1302,9 @@
     if (!target || target.disabled) return;
     const { action, id, key, index } = target.dataset;
     if (action === 'copy-org-open') { void openCopyDialog(id); return; }
-    if (action === 'copy-seed-reapply') { void handleSeedRecovery(id, 'reapply'); return; }
-    if (action === 'copy-seed-discard') { void handleSeedRecovery(id, 'discard'); return; }
-    if (action === 'copy-sync-children-parent-repo') { void handleBatchBindChildren(); return; }
+    if (action === 'copy-seed-reapply') { void runCopyMutation(handleSeedRecovery, id, 'reapply'); return; }
+    if (action === 'copy-seed-discard') { void runCopyMutation(handleSeedRecovery, id, 'discard'); return; }
+    if (action === 'copy-sync-children-parent-repo') { void runCopyMutation(handleBatchBindChildren); return; }
     if (!copyDialog) return;
 
     if (action === 'copy-dialog-close') { closeCopyDialog(); return; }
@@ -1244,13 +1334,13 @@
       return;
     }
     if (action === 'copy-refresh-plan') { void refreshCopyPlan(copyDialog, false); return; }
-    if (action === 'copy-commit') { void submitCopyPlan(copyDialog); return; }
-    if (action === 'copy-fu-connect' && key) { void executeConnectGithub(copyDialog, key); return; }
-    if (action === 'copy-fu-cancel' && key) { void cancelConnectGithub(copyDialog, key); return; }
-    if (action === 'copy-fu-enable' && key) { void executeEnableGithub(copyDialog, key); return; }
-    if (action === 'copy-fu-parent-repo' && key) { void executeSelectParentRepository(copyDialog, key); return; }
-    if (action === 'copy-fu-parent-repo-all') { void executeAllParentRepositories(copyDialog); return; }
-    if (action === 'copy-start-batch') { void startCopiedBatch(copyDialog); return; }
+    if (action === 'copy-commit') { void runCopyMutation(submitCopyPlan, copyDialog); return; }
+    if (action === 'copy-fu-connect' && key) { void runCopyMutation(executeConnectGithub, copyDialog, key); return; }
+    if (action === 'copy-fu-cancel' && key) { void runCopyMutation(cancelConnectGithub, copyDialog, key); return; }
+    if (action === 'copy-fu-enable' && key) { void runCopyMutation(executeEnableGithub, copyDialog, key); return; }
+    if (action === 'copy-fu-parent-repo' && key) { void runCopyMutation(executeSelectParentRepository, copyDialog, key); return; }
+    if (action === 'copy-fu-parent-repo-all') { void runCopyMutation(executeAllParentRepositories, copyDialog); return; }
+    if (action === 'copy-start-batch') { void runCopyMutation(startCopiedBatch, copyDialog); return; }
   });
 
   page.addEventListener('input', event => {
@@ -1343,7 +1433,6 @@
   });
 
   document.addEventListener('jarvis:composition-discard', () => {
-    clearFollowUpPolls();
     copyDialog = null;
     batchBindContext = null;
     statusEpoch++;
@@ -1352,6 +1441,7 @@
   });
 
   window.jarvisCopyUI = {
+    githubSetupNote,
     openCopyDialog,
     syncOrgStatus,
     closeCopyDialog,
