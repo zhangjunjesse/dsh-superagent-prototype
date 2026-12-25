@@ -188,7 +188,7 @@ test('short strings in a tool result are protected without matching protocol key
   assert.equal(await restarted.includesSecret(messageData({ model:'model', messages: [{role:'user', content:[{type:'text',text:'你好'}]}]})), false);
 });
 
-for (const secret of ['Markdown', '表达与汇报规范', '修改代码', '只读核对完整证据']) test(`background briefing passes while active and retired "${secret}" in relay fields are blocked`, async t => {
+for (const secret of ['Markdown', '表达与汇报规范', '修改代码', '只读核对完整证据', 'jarvis-actions', 'ledger_sync', '单行且最多 64 字']) test(`background briefing passes while active and retired "${secret}" in relay fields are blocked`, async t => {
   const f = fixture(t);
   await f.credentials.save(write(secret));
   for (const retired of [false, true]) {
@@ -219,6 +219,21 @@ for (const secret of ['Markdown', '表达与汇报规范', '修改代码', '只�
     }
     assert.equal(sent, 2);
   }
+});
+
+test('foreground report instructions are fixed, while edits and tool output remain subject to credential checks', async t => {
+  const f = fixture(t), secret = '之前怎么答复';
+  await f.credentials.save(write(secret));
+  const prompts = new JarvisPrompts({ store: f.store, gateway: { connected: () => false },
+    catalog: [{ name: 'jarvis_recent_reports_read' }], allowed: () => true });
+  const fixed = fixedFrames(fixedRoleInstructions(), fixedDailyInstructions());
+  const system = prompts.snapshot().effectiveText;
+  assert.match(system, /之前怎么答复.*jarvis_recent_reports_read/);
+  const input = text => messageData({ messages: [{ role: 'system', source: { kind: 'system-prompt' },
+    content: [{ type: 'text', text }] }] }, fixed);
+  assert.equal(await f.credentials.includesSecret(input(system)), false);
+  assert.equal(await f.credentials.includesSecret(input(system.replace(secret, secret + '（自定义）'))), true);
+  assert.equal(await f.credentials.includesSecret(toolData({ value: { items: [{ reportSummary: secret }] } }, 'jarvis_recent_reports_read')), true);
 });
 
 test('global credential HTTP uses the existing DSH session, current browser owner and CSRF, never a project grant', async t => {

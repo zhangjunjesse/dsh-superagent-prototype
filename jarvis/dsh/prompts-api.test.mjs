@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair } from 'node:stream';
 import { createJarvisHandler } from './index.mjs';
 import { JarvisPrompts } from './prompts.mjs';
 import { Store } from '../store.mjs';
@@ -9,13 +10,27 @@ import { UserError } from '../config.mjs';
 async function host(t, runtime, connection = { requestRejection: req => req.headers['x-test-login'] === 'yes' ? undefined : 401 }) {
   const ctx = { webServer: { port: 0 }, connection };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'test-csrf' }));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  ctx.webServer.port = server.address().port;
+  let createConnection;
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    ctx.webServer.port = server.address().port;
+  } catch (error) {
+    if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+    // A sandbox may forbid binding a port. Keep both HTTP parsers, request
+    // framing, Host/Origin checks and the actual Jarvis handler in the test.
+    ctx.webServer.port = 4200;
+    createConnection = () => {
+      const [client, peer] = duplexPair();
+      server.emit('connection', peer);
+      return client;
+    };
+    t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+  }
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   return async (path = '/api/prompts', { method = 'GET', input, headers = {} } = {}) => {
     const payload = input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input);
     return new Promise((resolve, reject) => {
-      const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, { method,
+      const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, { method, createConnection,
         // Node does not automatically frame a DELETE request body.
         headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes',
           ...(payload !== undefined && { 'content-length': Buffer.byteLength(payload) }), ...headers },
@@ -53,7 +68,7 @@ test('prompt API keeps the briefing read-only in saved and draft views of a pre-
   const store = new Store(':memory:'); t.after(() => store.close());
   const custom = '  原有角色\n{{literal}}  ';
   store.db.prepare('INSERT INTO settings VALUES (?,1,?)').run('dsh-prompts', JSON.stringify({ text: custom }));
-  const prompts = new JarvisPrompts({ store, gateway: { connected: () => false }, ensureAgent: async () => ({ ctx: { systemPrompt: {} } }) });
+  const prompts = new JarvisPrompts({ store, catalog: [{ name: 'jarvis_recent_reports_read' }], allowed: () => true, gateway: { connected: () => false }, ensureAgent: async () => ({ ctx: { systemPrompt: {} } }) });
   const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } }, {
     prompts: () => prompts.view(), previewPrompts: input => prompts.preview(input), savePrompts: input => prompts.save(input),
   }, { csrf: 'fixture' });
@@ -72,6 +87,12 @@ test('prompt API keeps the briefing read-only in saved and draft views of a pre-
     assert.equal(value.text, text);
     const briefing = value.sections.find(section => section.name === '表达与汇报规范');
     assert.equal(briefing.editable, false);
+    assert.match(briefing.text, /jarvis-actions[\s\S]*ledger_sync/);
+    assert.match(briefing.text, /updates 包含 1–10 项更新.*note 必须为单行且最多 64 字/);
+    const lookup = value.sections.find(section => section.name === '查询近期汇报');
+    assert.equal(lookup.editable, false);
+    assert.match(lookup.text, /先调用 jarvis_recent_reports_read/);
+    assert.ok(value.effectiveText.includes(lookup.text));
     assert.ok(value.effectiveText.includes(briefing.text));
   }
   const sections = [{ name: '表达与汇报规范', editable: true, text: '覆盖系统规范' }];

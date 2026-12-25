@@ -884,6 +884,517 @@ function workMatter(id, ref, status = 'blocked') {
   return { id, title: `事项-${id}`, status, activeWorkRef: ref, workRefs: [ref] };
 }
 
+const liveNow = Date.parse('2026-12-25T08:00:00Z');
+const liveTime = seconds => new Date(liveNow - seconds * 1000).toISOString();
+const liveTask = (workRef, fields = {}) => ({
+  workRef, status: 'running', statusLabel: '执行中', availability: 'live',
+  execution: { name: 'TTJF-研发管理部', assignment: { startedAt: liveTime(14) } },
+  progress: { summary: '正在核对输入框的位置' },
+  receivedAt: liveTime(128), updatedAt: liveTime(2), logs: { url: '#logs?trace=work%3Aroot%3A' + workRef },
+  ...fields,
+});
+
+// Exercise the real API helper and page markup. Only this window's clock and HTTP responses are controlled.
+async function openLivePage(t, matters, tasks, { hidden = false, chat = false } = {}) {
+  const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
+    url: 'https://example.invalid/jarvis/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => w.close());
+  const d = w.document, byId = id => d.getElementById(id);
+  const css = d.createElement('style');
+  css.textContent = readFileSync(new URL('projects-matters.css', root), 'utf8');
+  d.head.append(css);
+  const timers = new Map();
+  let now = liveNow, nextId = 0;
+  w.Date.now = () => now;
+  const schedule = repeat => (fn, ms) => {
+    timers.set(++nextId, { fn, ms, repeat, at: now + ms });
+    return nextId;
+  };
+  w.setTimeout = schedule(false);
+  w.setInterval = schedule(true);
+  w.clearTimeout = w.clearInterval = id => timers.delete(id);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  async function advance(ms) {
+    const end = now + ms;
+    for (;;) {
+      const next = [...timers].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!next || next[1].at > end) break;
+      const [id, timer] = next;
+      now = timer.at;
+      if (timer.repeat) timer.at += timer.ms;
+      else timers.delete(id);
+      timer.fn();
+      await settle();
+    }
+    now = end;
+  }
+  Object.defineProperty(d, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+  async function visibility(value) {
+    hidden = value === 'hidden';
+    d.dispatchEvent(new w.Event('visibilitychange'));
+    await settle();
+  }
+  const binding = { conversationId: '对话 + 1', generation: 3, dshSessionId: 's3', status: 'ready' };
+  const state = { binding, projectsMatters: true, tasksAvailable: true, turns: chat ? matters.map(m => ({
+    id: 'turn-' + m.id, user: m.title, assistant: '已收到', status: 'complete', matterId: m.id,
+  })) : [] };
+  const requests = [], errors = [];
+  const server = { matters, tasks, reads: 0 };
+  w.addEventListener('error', ev => errors.push(ev.message));
+  w.fetch = async (path, options) => {
+    const url = new URL(path, w.location.href);
+    if (url.pathname === '/jarvis/api/state') return Response.json(state);
+    if (url.pathname === '/jarvis/api/projects-matters') {
+      const revision = ++server.reads;
+      if (server.readMatters) return server.readMatters(revision);
+      return Response.json({ revision, projects: [], matters: server.matters });
+    }
+    if (url.pathname === '/jarvis/api/tasks') {
+      const refs = url.searchParams.getAll('workRef');
+      const request = { url, refs, ...options };
+      requests.push(request);
+      const current = structuredClone(w.jarvis.state.binding);
+      const result = typeof server.tasks === 'function' ? await server.tasks(request) : server.tasks;
+      if (result instanceof Response) return result;
+      return Response.json({ binding: current, conversationId: current.conversationId, available: true,
+        items: result.filter(item => refs.includes(item.workRef)).map(item => ({ conversationId: current.conversationId, ...item })) });
+    }
+    throw new Error('Unexpected request ' + path);
+  };
+  w.jarvis = w.eval(readFileSync(new URL('identity.js', root), 'utf8') + '\njarvis;');
+  w.assistantIdentity = { name: '贾维斯' };
+  w.eval(readFileSync(new URL('projects-matters.js', root), 'utf8'));
+  if (chat) await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  await settle();
+  assert.deepEqual(errors, []);
+  const pm = w.jarvisProjectsMatters;
+  assert.equal(pm.getState().loaded, true);
+  const strip = byId('pm-live-progress-strip');
+  assert.ok(strip?.matches('section.conversation > .pm-live-strip'));
+  assert.equal(strip.nextElementSibling, byId('composer'));
+  const button = text => [...strip.querySelectorAll('button')].find(node => node.textContent === text);
+  return { w, d, pm, strip, button, byId, server, requests, timers, advance, visibility, settle };
+}
+
+test('Live progress: idle, historical, paused, ended and other conversations do no polling', async t => {
+  const ui = await openLivePage(t, [
+    { id: 'pending', title: '待安排', status: 'active', workRefs: ['JW-history'] },
+    workMatter('paused', 'JW-paused', 'paused'), workMatter('ended', 'JW-done', 'done'),
+    { ...workMatter('other', 'JW-other', 'active'), conversationId: '另一段对话' },
+  ], []);
+  assert.equal(ui.strip.hidden, true);
+  assert.equal(ui.w.getComputedStyle(ui.strip).display, 'none');
+  await ui.visibility('hidden');
+  await ui.visibility('visible');
+  await ui.advance(16000);
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.timers.size, 0);
+  assert.equal(ui.pm.getLiveProgress('JW-history'), null);
+});
+
+test('Live progress: real chat anchors, newest task, parallel departments, cycling, actions and elapsed time', async t => {
+  const matters = [
+    { ...workMatter('ask', 'JW-ask', 'attention'), kind: 'inquiry' },
+    workMatter('build', 'JW-build', 'active'), workMatter('shared', 'JW-build', 'active'),
+  ];
+  const tasks = [
+    liveTask('JW-ask', { execution: { name: '集团中枢' }, status: 'routing', statusLabel: '正在分派', updatedAt: liveTime(5),
+      admissions: [{ name: '测试部', status: 'routing' }, { name: '质审部', status: 'waiting' },
+        { name: '测试部', status: 'routing' }, { name: '已结束的部门', status: 'completed' }],
+      logs: { url: '/jarvis/#logs?trace=work%3Aroot%3AJW-ask' } }),
+    liveTask('JW-build', { progress: { summary: '## 正在**核对**\n[输入框](https://example.invalid/) 的 `位置`' } }),
+  ];
+  const { w, d, pm, strip, button, requests, advance } = await openLivePage(t, matters, tasks, { chat: true });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].method, 'GET');
+  assert.equal(requests[0].url.searchParams.get('conversationId'), '对话 + 1');
+  assert.deepEqual(requests[0].refs.sort(), ['JW-ask', 'JW-build']);
+  assert.equal(requests[0].url.searchParams.get('limit'), '20');
+  assert.equal(strip.hidden, false);
+  assert.ok(strip.querySelector('.pm-live-dot'));
+  assert.match(strip.textContent, /事项-build/);
+  assert.match(strip.textContent, /正在核对 输入框 的 位置/);
+  assert.match(strip.textContent, /已用 14秒/);
+  assert.equal(w.getComputedStyle(strip).height, '34px');
+  assert.equal(w.getComputedStyle(strip.querySelector('.pm-live-title')).textOverflow, 'ellipsis');
+  assert.deepEqual({ ...pm.getLiveProgress('JW-build') }, {
+    workRef: 'JW-build', status: 'running', statusLabel: '执行中', department: 'TTJF-研发管理部',
+    stepText: '正在核对 输入框 的 位置', startedAt: liveTime(14), updatedAt: liveTime(2), active: true,
+    logsUrl: '#logs?trace=work%3Aroot%3AJW-build',
+  });
+  const pill = id => d.querySelector(`#thread [data-open-matter-id="${id}"] .matter-anchor-live`);
+  assert.match(pill('ask').textContent, /测试部 · 质审部 · 正在分派 · 已用 2分08秒/);
+  assert.match(pill('build').textContent, /TTJF-研发管理部 · 执行中 · 已用 14秒/);
+  assert.equal(pill('shared').textContent, pill('build').textContent);
+  await advance(1000);
+  assert.match(strip.textContent, /已用 15秒/);
+  assert.match(pill('build').textContent, /已用 15秒/);
+  await pm.refresh();
+  assert.equal(d.querySelectorAll('#thread .matter-anchor-live').length, 3, 'chat rewrites the anchor on refresh');
+  assert.equal(requests.length, 1);
+  button('+1 项也在进行').click();
+  assert.match(strip.textContent, /测试部 · 质审部/);
+  assert.match(strip.textContent, /已用 2分09秒/);
+  button('查看事项').click();
+  assert.equal(d.querySelector('.pm-sheet-title').textContent, '事项-ask');
+  pm.closeSheet();
+  button('查看日志').click();
+  assert.equal(w.location.hash, '#logs?trace=work%3Aroot%3AJW-ask');
+});
+
+test('Live progress: terminal transitions remove all pills, stop both clocks and refresh matters once', async t => {
+  const endings = ['completed', 'failed', 'stopped', 'rejected'];
+  const matters = endings.map(id => workMatter(id, 'JW-' + id, 'active'));
+  const { d, byId, pm, strip, server, advance, requests, timers, settle } =
+    await openLivePage(t, matters, matters.map(m => liveTask(m.activeWorkRef)));
+  const bar = d.createElement('button');
+  bar.className = 'matter-anchor-bar';
+  bar.dataset.matterId = 'completed';
+  byId('thread').append(bar);
+  await settle();
+  assert.match(bar.querySelector('.matter-anchor-live').textContent, /执行中/);
+  server.tasks = matters.map(m => liveTask(m.activeWorkRef, { status: m.id, statusLabel: '已结束' }));
+  await advance(3999);
+  assert.equal(requests.length, 1);
+  assert.equal(strip.hidden, false);
+  await advance(1);
+  assert.equal(requests.length, 2);
+  assert.equal(strip.hidden, true);
+  assert.equal(bar.querySelector('.matter-anchor-live'), null);
+  assert.equal(pm.getLiveProgress('JW-completed').active, false);
+  assert.equal(server.reads, 2, 'one initial read, one refresh for the entire batch');
+  assert.equal(timers.size, 0, 'the matter view can still contain the terminal references');
+  await advance(16000);
+  assert.equal(requests.length, 2);
+  assert.equal(server.reads, 2);
+});
+
+test('Live progress: untrusted fields stay literal and only a local logs route can be opened', async t => {
+  const name = '<img src=x onerror=unsafe()>', summary = '<svg onload=unsafe()>核实</svg>';
+  const bad = ['javascript:alert(1)', '//elsewhere.invalid/jarvis/#logs', 'https://elsewhere.invalid/jarvis/#logs',
+    '/other/#logs', '/jarvis/#logsX', '#logs?trace=<img src=x>', '#settings',
+    '#logs?trace=a\u0000b', '#logs?trace=a\u001fb', '#logs?trace=a\u007fb', '#logs?trace=a\n',
+    '#logs?trace=a\u0085b', '/jarvis/#logs?trace=a%C2%85b', '#logs?trace=%C2%9F',
+    '/jarvis/#logs?trace=a%0Ab', '#logs?trace=a%0db', '#logs?trace=%', '#logs?trace=%XX', '#logs?trace=%E0%A4'];
+  const task = url => liveTask('JW-xss', { execution: { name }, progress: { summary }, logs: { url } });
+  const { w, d, pm, strip, button, server, advance } = await openLivePage(t,
+    [{ ...workMatter('xss', 'JW-xss', 'active'), title: '<iframe>标题</iframe>' }], [task(bad[0])], { chat: true });
+  for (const url of bad) {
+    server.tasks = [task(url)];
+    await advance(4000);
+    assert.equal(button('查看日志'), undefined);
+    assert.equal(pm.getLiveProgress('JW-xss').logsUrl, null);
+    assert.equal(w.location.hash, '');
+  }
+  assert.ok(strip.textContent.includes(name));
+  assert.ok(strip.textContent.includes(summary));
+  assert.ok(strip.textContent.includes('<iframe>标题</iframe>'));
+  assert.ok(d.querySelector('.matter-anchor-live').textContent.includes(name));
+  assert.equal(d.querySelector('.pm-live-strip :is(img,svg,iframe,script), .matter-anchor-live :is(img,svg,iframe,script)'), null);
+  server.tasks = [liveTask('JW-xss', { progress: { summary: '**正在**\n核对' + '测试👋'.repeat(38) } })];
+  await advance(4000);
+  const text = strip.querySelector('.pm-live-step').textContent;
+  assert.match(text, /^执行中 · 正在 核对.*…$/);
+  assert.ok(Array.from(text).length <= 48);
+  assert.doesNotMatch(text, /\uFFFD/);
+  button('查看日志').click();
+  assert.equal(w.location.hash, '#logs?trace=work%3Aroot%3AJW-xss');
+});
+
+test('Live progress: hidden tabs stop timers and abort in-flight reads, late responses cannot overwrite a resumed poll', async t => {
+  const delayed = Promise.withResolvers();
+  const matter = workMatter('active', 'JW-active', 'active');
+  const ui = await openLivePage(t, [matter], [liveTask('JW-active')], { hidden: true });
+  const { strip, server, pm, requests, timers, advance, visibility, settle } = ui;
+  assert.equal(requests.length, 0);
+  await visibility('visible');
+  assert.match(strip.textContent, /已用 14秒/);
+  server.tasks = () => delayed.promise;
+  await advance(12000);
+  assert.equal(requests.length, 2, 'only one outstanding poll');
+  assert.match(strip.textContent, /已用 26秒/);
+  await visibility('hidden');
+  assert.ok(requests[1].signal.aborted);
+  assert.equal(timers.size, 0);
+  await advance(20000);
+  assert.equal(requests.length, 2);
+  server.tasks = [liveTask('JW-active', { execution: { name: '新部门' }, status: 'waiting', statusLabel: '等待答复' })];
+  await visibility('visible');
+  assert.equal(requests.length, 3);
+  assert.match(strip.textContent, /新部门.*等待答复.*已用 2分40秒/);
+  delayed.resolve([liveTask('JW-active', { status: 'completed', statusLabel: '已完成' })]);
+  await settle();
+  assert.equal(pm.getLiveProgress('JW-active').status, 'waiting');
+  assert.equal(server.reads, 1);
+  assert.equal(timers.size, 2);
+  await advance(4000);
+  assert.equal(requests.length, 4);
+  server.matters = [];
+  await pm.refresh();
+  assert.equal(timers.size, 0);
+  assert.equal(strip.hidden, true);
+  assert.equal(pm.getLiveProgress('JW-active'), null);
+});
+
+test('Live progress: resetting the conversation or changing its binding rejects stale work and clears the strip', async t => {
+  const pending = Promise.withResolvers();
+  const ui = await openLivePage(t, [workMatter('old', 'JW-old', 'active')], [liveTask('JW-old')]);
+  const { d, w, server, pm, strip, requests, timers, advance, settle } = ui;
+  server.tasks = () => pending.promise;
+  await advance(4000);
+  w.jarvis.state.binding = { ...w.jarvis.state.binding, generation: 4 };
+  server.matters = [workMatter('new', 'JW-new', 'attention')];
+  server.tasks = [liveTask('JW-new', { status: 'queued', statusLabel: '等待执行', execution: null, receivedAt: null })];
+  d.dispatchEvent(new w.Event('jarvis:turn-completed'));
+  await settle();
+  assert.equal(requests[1].signal.aborted, true);
+  assert.deepEqual(requests.at(-1).refs, ['JW-new']);
+  assert.equal(pm.getLiveProgress('JW-old'), null);
+  assert.match(strip.textContent, /等待分配部门.*等待执行.*已用 6秒/);
+  pending.resolve([liveTask('JW-old')]);
+  await settle();
+  assert.doesNotMatch(strip.textContent, /事项-old/);
+  assert.equal(pm.getLiveProgress('JW-old'), null);
+  w.jarvis.state.binding = null;
+  d.dispatchEvent(new w.Event('jarvis:turn-completed'));
+  await settle();
+  assert.equal(strip.hidden, true);
+  assert.equal(timers.size, 0);
+  assert.equal(pm.getLiveProgress('JW-new'), null);
+  assert.equal(requests.length, 3);
+});
+
+test('Live progress: a failed read after switching conversations cannot reuse the old matters on visibility changes', async t => {
+  const old = workMatter('old', 'JW-old', 'active'); // Older records can lack a conversationId.
+  const { w, d, pm, strip, server, requests, timers, visibility, settle, advance } =
+    await openLivePage(t, [old], [liveTask('JW-old')]);
+  const bar = d.createElement('button');
+  bar.className = 'matter-anchor-bar';
+  bar.dataset.matterId = 'old';
+  d.getElementById('thread').append(bar);
+  await settle();
+  assert.ok(bar.querySelector('.matter-anchor-live'));
+  server.readMatters = () => { throw new Error('offline'); };
+  w.jarvis.state.binding = { ...w.jarvis.state.binding, conversationId: 'B' };
+  d.dispatchEvent(new w.Event('jarvis:turn-completed'));
+  await settle();
+  assert.equal(pm.getState().error, 'offline');
+  await visibility('hidden');
+  await visibility('visible');
+  await advance(12000);
+  assert.equal(requests.length, 1, 'only the original conversation was polled');
+  assert.equal(strip.hidden, true);
+  assert.equal(bar.querySelector('.matter-anchor-live'), null);
+  assert.equal(pm.getLiveProgress('JW-old'), null);
+  assert.equal(timers.size, 0);
+  server.readMatters = null;
+  server.matters = [workMatter('new', 'JW-new', 'active')];
+  server.tasks = [liveTask('JW-new')];
+  await pm.refresh();
+  await settle();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url.searchParams.get('conversationId'), 'B');
+  assert.deepEqual(requests[1].refs, ['JW-new']);
+  assert.match(strip.textContent, /事项-new/);
+});
+
+test('Live progress: a late projects response from a prior conversation cannot overwrite a newer snapshot', async t => {
+  const old = workMatter('old', 'JW-old', 'active');
+  const { w, pm, strip, server, requests, settle } = await openLivePage(t, [old], [liveTask('JW-old')]);
+  const late = Promise.withResolvers();
+  server.readMatters = () => late.promise;
+  const read = pm.refresh();
+  w.jarvis.state.binding = { ...w.jarvis.state.binding, conversationId: 'B' };
+  server.readMatters = null;
+  server.matters = [workMatter('new', 'JW-new', 'active')];
+  server.tasks = [liveTask('JW-new')];
+  await pm.refresh({ force: true });
+  await settle();
+  late.resolve(Response.json({ revision: 99, projects: [], matters: [old] }));
+  assert.equal((await read).stale, true);
+  await settle();
+  assert.equal(pm.getMatter('old'), null);
+  assert.match(strip.textContent, /事项-new/);
+  assert.deepEqual(requests.map(r => r.refs), [['JW-old'], ['JW-new']]);
+});
+
+test('Live progress: a business update clears immediately and an A to B to A switch rejects first-visit reads', async t => {
+  const old = workMatter('old', 'JW-old', 'active');
+  const { w, d, pm, strip, server, requests, advance, settle } =
+    await openLivePage(t, [old], [liveTask('JW-old')], { chat: true });
+  const bindingA = w.jarvis.state.binding;
+  const switchTo = binding => {
+    w.jarvis.state.binding = binding;
+    d.dispatchEvent(new w.Event('jarvis:business-updated'));
+  };
+  assert.ok(d.querySelector('.matter-anchor-live'));
+  const late = Promise.withResolvers();
+  server.readMatters = () => late.promise;
+  const firstVisit = pm.refresh();
+  switchTo({ ...bindingA, conversationId: 'B' });
+  assert.equal(strip.hidden, true, 'do not wait for the 200 ms debounce');
+  assert.equal(d.querySelector('.matter-anchor-live'), null);
+  switchTo(bindingA);
+  assert.equal(pm.getLiveProgress('JW-old'), null);
+  server.readMatters = null;
+  server.matters = [workMatter('fresh', 'JW-fresh', 'active')];
+  server.tasks = [liveTask('JW-fresh')];
+  await advance(199);
+  assert.equal(server.reads, 2);
+  assert.equal(strip.hidden, true);
+  await advance(1);
+  assert.equal(server.reads, 3, 'the second visit needs its own read even with the same binding');
+  assert.match(strip.textContent, /事项-fresh/);
+  late.resolve(Response.json({ revision: 99, projects: [], matters: [old] }));
+  assert.equal((await firstVisit).stale, true);
+  await settle();
+  assert.equal(pm.getMatter('old'), null);
+  assert.match(strip.textContent, /事项-fresh/);
+  assert.deepEqual(requests.map(r => r.refs), [['JW-old'], ['JW-fresh']]);
+});
+
+test('Live progress: a single remaining admission takes precedence over the parent department', async t => {
+  const { pm, strip, d } = await openLivePage(t, [workMatter('review', 'JW-review', 'active')], [
+    liveTask('JW-review', { execution: { name: '管理部' }, admissions: [
+      { name: '研发部', status: 'completed' }, { name: '质审部', status: 'running' },
+    ] }),
+  ], { chat: true });
+  assert.equal(pm.getLiveProgress('JW-review').department, '质审部');
+  assert.equal(strip.querySelector('.pm-live-department').textContent, '质审部');
+  assert.match(d.querySelector('.matter-anchor-live').textContent, /^质审部 · /);
+});
+
+test('Live progress: two offline polls hide stale work, keep only the retry, then recover the clock and anchor', async t => {
+  const { d, pm, strip, server, requests, timers, advance, settle } =
+    await openLivePage(t, [workMatter('build', 'JW-build', 'active')], [liveTask('JW-build')]);
+  const bar = d.createElement('button');
+  bar.className = 'matter-anchor-bar';
+  bar.dataset.matterId = 'build';
+  d.getElementById('thread').append(bar);
+  await settle();
+  server.tasks = () => { throw new Error('offline'); };
+  await advance(4000);
+  assert.match(strip.textContent, /已用 18秒/);
+  await advance(4000);
+  assert.equal(strip.hidden, true);
+  assert.equal(bar.querySelector('.matter-anchor-live'), null);
+  assert.equal(pm.getLiveProgress('JW-build'), null);
+  assert.deepEqual([...timers.values()].map(timer => timer.ms), [4000]);
+  await pm.refresh();
+  assert.equal(strip.hidden, true, 'a matter refresh is not a fresh task read');
+  server.tasks = [liveTask('JW-build')];
+  await advance(4000);
+  assert.equal(requests.length, 4);
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /已用 26秒/);
+  await advance(1000);
+  assert.match(bar.querySelector('.matter-anchor-live').textContent, /已用 27秒/);
+  assert.equal(timers.size, 2);
+});
+
+test('Live progress: mismatched conversation responses retry without displaying another conversation', async t => {
+  const other = liveTask('JW-a', { conversationId: 'other' });
+  const { strip, pm, server, requests, advance } = await openLivePage(t, [workMatter('a', 'JW-a', 'active')],
+    () => Response.json({ conversationId: 'other', items: [other] }));
+  assert.equal(strip.hidden, true);
+  server.tasks = [other];
+  await advance(4000);
+  assert.equal(pm.getLiveProgress('JW-a'), null);
+  server.tasks = [liveTask('JW-a')];
+  await advance(4000);
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(req => req.url.searchParams.get('conversationId') === '对话 + 1'));
+  assert.equal(strip.hidden, false);
+});
+
+test('Live progress: a failed read is quiet and recoverable, missing tasks never keep a stale clock running', async t => {
+  const ui = await openLivePage(t, [workMatter('read', 'JW-read', 'active')], () => { throw new Error('offline'); });
+  const { server, pm, strip, requests, byId, timers, advance } = ui;
+  assert.equal(strip.hidden, true);
+  for (const failure of [Response.json({ error: 'missing' }, { status: 404 }), new Response('not JSON')]) {
+    server.tasks = () => failure;
+    await advance(4000);
+    assert.equal(strip.hidden, true);
+    assert.equal(pm.getState().error, '');
+    assert.equal(byId('pm-toast').hidden, true);
+    assert.ok(byId('context-sidebar').querySelector('.pm-matter-row'));
+  }
+  server.tasks = [liveTask('JW-read', { execution: null, receivedAt: 'invalid', updatedAt: null })];
+  await advance(4000);
+  assert.equal(requests.length, 4);
+  assert.equal(strip.hidden, false);
+  assert.match(strip.textContent, /集团中枢/);
+  assert.doesNotMatch(strip.textContent, /已用|NaN/);
+  server.tasks = [];
+  await advance(4000);
+  assert.equal(strip.hidden, true);
+  assert.equal(timers.size, 0);
+  assert.equal(pm.getLiveProgress('JW-read'), null);
+  assert.equal(server.reads, 1, 'no invented terminal transition');
+});
+
+test('Live progress: batches are sequential and bounded, deduplicate shared references, and retire only finished work', async t => {
+  const matters = Array.from({ length: 23 }, (_, i) => workMatter(String(i), 'JW-' + i, 'active'));
+  matters.push(workMatter('shared', 'JW-3', 'attention'));
+  const first = Promise.withResolvers();
+  const ui = await openLivePage(t, matters, () => first.promise);
+  const { strip, requests, advance, settle, server } = ui;
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].refs.length, 20);
+  const tasks = matters.slice(0, 23).map(m => liveTask(m.activeWorkRef));
+  server.tasks = tasks;
+  first.resolve(tasks);
+  await settle();
+  assert.deepEqual(requests.map(r => r.refs.length), [20, 3]);
+  assert.equal(new Set(requests.flatMap(r => r.refs)).size, 23);
+  assert.match(strip.textContent, /\+22 项也在进行/);
+  server.tasks = tasks.map((item, i) => i === 22 ? item : { ...item, status: 'stopped', statusLabel: '已停止' });
+  await advance(4000);
+  assert.equal(server.reads, 2);
+  assert.doesNotMatch(strip.textContent, /项也在进行/);
+  assert.match(strip.textContent, /事项-22/);
+  await advance(4000);
+  assert.deepEqual(requests.at(-1).refs, ['JW-22']);
+  assert.equal(server.reads, 2);
+});
+
+test('Live progress: a timeout in the first batch cannot starve task 21 or hide its confirmed updates', async t => {
+  const matters = Array.from({ length: 21 }, (_, i) => workMatter(String(i), 'JW-' + i, 'active'));
+  const tasks = matters.map(m => liveTask(m.activeWorkRef));
+  const { strip, pm, server, requests, advance } = await openLivePage(t, matters, tasks);
+  server.tasks = ({ refs, signal }) => refs.length === 20
+    ? new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    : [liveTask('JW-20', { execution: { name: '测试部' }, updatedAt: liveTime(0) })];
+  await advance(4000 + 30000);
+  assert.deepEqual(requests.map(req => req.refs.length), [20, 1, 20, 1]);
+  assert.equal(requests[2].signal.aborted, true);
+  assert.equal(requests[3].signal.aborted, false);
+  assert.match(strip.textContent, /测试部.*事项-20/);
+  await advance(4000 + 30000);
+  assert.equal(pm.getLiveProgress('JW-0'), null);
+  assert.equal(pm.getLiveProgress('JW-20').department, '测试部');
+  assert.doesNotMatch(strip.textContent, /项也在进行/);
+  assert.equal(requests.length, 6);
+});
+
+test('Live progress: completed work disappears before a slow second chunk resolves', async t => {
+  const matters = Array.from({ length: 21 }, (_, i) => workMatter(String(i), 'JW-' + i, 'active'));
+  const tasks = matters.map(m => liveTask(m.activeWorkRef));
+  const slow = Promise.withResolvers();
+  const { strip, pm, server, advance, settle } = await openLivePage(t, matters, tasks);
+  server.tasks = ({ refs }) => refs.length === 20
+    ? tasks.map(task => ({ ...task, status: 'completed', statusLabel: '已完成' })) : slow.promise;
+  await advance(4000);
+  assert.equal(pm.getLiveProgress('JW-0').active, false);
+  assert.equal(server.reads, 2, 'the first chunk refreshes the sidebar without waiting for the next one');
+  assert.match(strip.textContent, /事项-20/);
+  assert.doesNotMatch(strip.textContent, /项也在进行/);
+  slow.resolve([tasks[20]]);
+  await settle();
+  assert.equal(server.reads, 2);
+});
+
 // Hold only the PUT reply. SQLite has already committed when the newer GET starts.
 function holdCommittedReply(w) {
   const api = w.jarvis.api;

@@ -673,7 +673,7 @@
   const detailsStart = /^\s*<details(\s+open)?>/i;
   const summaryStart = /^\s*<summary>/i;
   function stripQuotes(line, limit = Infinity) {
-    const marker = /[ \t\u00a0]*>[ \t\u00a0]?/y;
+    const marker = /[\p{Zs}\t\uFEFF]*>[\p{Zs}\t\uFEFF]?/uy;
     let depth = 0, offset = 0;
     while (depth < limit && marker.exec(line)) { depth++; offset = marker.lastIndex; }
     return { depth, text: line.slice(offset) };
@@ -682,11 +682,12 @@
   // Scan paragraph code spans once with the same exact-run matcher as inline().
   // Mask their contents at equal UTF-16 offsets. Only the structural scanner
   // sees the mask. Rendering and Copy always slice the original source.
-  function maskInlineCode(source) {
+  function maskInlineCode(source, spans) {
     if (!source.includes('`')) return source;
     let syntax = '', offset = 0;
     for (const { start, token, ticks } of inlineMarkup(source)) {
       if (!ticks && !token.startsWith('**')) continue;
+      if (ticks && spans) spans.push({ start, end: start + token.length });
       syntax += source.slice(offset, start);
       syntax += ticks ? 'x'.repeat(token.length) : '**' + maskInlineCode(token.slice(2, -2)) + '**';
       offset = start + token.length;
@@ -698,11 +699,25 @@
     const rows = [];
     const tableRow = text => rows.push({ syntax: maskInlineCode(text), end: text.length });
     scan: for (let i = 0; i < lines.length;) {
-      const first = i, parts = [];
+      const first = i, parts = [], candidates = [];
+      let hasTicks = false, listItem = false;
       const depth = stripQuotes(lines[i]).depth;
       while (i < lines.length) {
         const quote = stripQuotes(lines[i]);
-        const { kind } = blockStart(quote.text);
+        const block = blockStart(quote.text), { kind } = block;
+        // A complete private example can sit between the two ends of an
+        // inline span. Keep it together for the exact-run check below. A
+        // fence's own backticks must never qualify as that enclosing span.
+        const candidate = hasTicks && quote.depth === depth &&
+          (kind === 'code' ? isMatterFence(block, false) && block : trailingMatter(quote.text, null, false));
+        if (candidate) {
+          const { end, next } = fenceEnd(lines, i, candidate, depth);
+          if (end < next) {
+            candidates.push({ start: i, end });
+            while (i < next) parts.push(stripQuotes(lines[i++], depth).text);
+            continue;
+          }
+        }
         const isolated = (kind !== 'text' && kind !== 'html') || /^\s*:::\s*$/.test(quote.text);
         if (i > first && (isolated || quote.depth !== depth)) break;
         if (quote.text.includes('|') && i + 1 < lines.length) {
@@ -723,14 +738,31 @@
           }
         }
         parts.push(quote.text);
+        hasTicks ||= quote.text.includes('`');
+        if (i === first && hasTicks && (kind === 'ul' || kind === 'ol')) listItem = true;
         i++;
-        if (isolated) break;
+        if (isolated && !listItem) break;
       }
-      const syntax = maskInlineCode(parts.join('\n'));
+      const spans = candidates.length ? [] : null;
+      const syntax = maskInlineCode(parts.join('\n'), spans);
       let end = -1;
       for (const part of parts) {
         end += 1 + part.length;
         rows.push({ syntax, end });
+      }
+      let span = 0;
+      for (const candidate of candidates) {
+        // A single span must cover both surrounding newlines. Two
+        // unrelated spans ending and starting in JSON are insufficient.
+        const before = rows[candidate.start - 1].end;
+        while (span < spans.length && spans[span].end <= before) span++;
+        if (span === spans.length || spans[span].start >= before || spans[span].end <= rows[candidate.end].end) continue;
+        for (let j = candidate.start; j <= candidate.end; j++) rows[j].inlineExample = true;
+        if (listItem && !rows[first].listEnd && spans[span].start < rows[first].end) {
+          let last = candidate.end + 1;
+          while (rows[last].end < spans[span].end) last++;
+          rows[first].listEnd = last;
+        }
       }
     }
     return rows;
@@ -762,56 +794,74 @@
     return null;
   }
 
-  function fenceMarker(line) {
-    const match = /^[ \t\u00a0]*(`{3,}|~{3,})(.*)$/.exec(line);
+  const replyLineBreak = /\r\n?|[\n\u2028\u2029]/g;
+  function fenceMarker(line, opening = true) {
+    let nestedQuotes = 0;
+    if (opening) {
+      const prefix = /[\p{Zs}\t\uFEFF]*(?:(>)|(?:[-*+]|\d+[.)])[\p{Zs}\t\uFEFF]+)/uy;
+      let part, offset = 0;
+      while ((part = prefix.exec(line))) {
+        if (part[1]) nestedQuotes++;
+        offset = prefix.lastIndex;
+      }
+      line = line.slice(offset);
+    }
+    const match = /^[\p{Zs}\t\uFEFF]*(`{3,}|~{3,})(.*)$/u.exec(line);
     if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
-    return { run: match[1], info: match[2].trim() };
+    return { run: match[1], info: match[2].trim(), nestedQuotes };
   }
 
+  const privateFences = ['jarvis-matter', 'jarvis-actions'];
   function isMatterFence(marker, lastLine) {
     const info = marker.info.toLowerCase();
-    return info === 'jarvis-matter' || (lastLine && info !== '' && 'jarvis-matter'.startsWith(info));
+    return privateFences.some(name => info === name || (lastLine && info !== '' && name.startsWith(info)));
   }
 
-  // Treat a private fence glued to even an inert or unmatched closer as a
+  // Treat a private fence glued to a summary tag or details closer as a
   // virtual new line. Never split an example in inline or fenced code.
   function trailingMatter(line, row, lastLine) {
-    // Only the last unmasked closer can have a private fence as its entire tail.
+    // Only the last unmasked tag can have a private fence as its entire tail.
     let keep = 0;
-    for (const match of line.matchAll(/<\/details>/gi)) {
-      if (row.syntax[row.end - line.length + match.index] === '<') keep = match.index + match[0].length;
+    for (const match of line.matchAll(/<(?:\/details|\/?summary)>/gi)) {
+      if (!row || row.syntax[row.end - line.length + match.index] === '<') keep = match.index + match[0].length;
     }
     if (!keep) return null;
     const marker = fenceMarker(line.slice(keep));
-    return marker && isMatterFence(marker, lastLine) ? { keep, run: marker.run } : null;
+    return marker && isMatterFence(marker, lastLine) ? { keep, ...marker } : null;
   }
 
   // One delimiter rule for literal examples, hidden matter records and rendering.
   // Only strip the opening block's quote prefix when looking for a closer.
-  function fenceEnd(lines, start, run, quotes = 0, matter = false) {
+  function fenceEnd(lines, start, { run, nestedQuotes }, quotes = 0, matter = false) {
     for (let i = start + 1; i < lines.length; i++) {
       let line = lines[i];
-      if (quotes) {
+      if (quotes || nestedQuotes) {
         const { depth, text } = stripQuotes(line);
         if (depth < quotes && !matter) return { end: i, next: i };
-        if (depth > quotes) continue;
+        if (depth > quotes + nestedQuotes) continue;
         line = text;
       }
-      const end = fenceMarker(line);
+      const end = fenceMarker(line, false);
       if (end && end.run[0] === run[0] && end.run.length >= run.length && !end.info) return { end: i, next: i + 1 };
     }
     return { end: lines.length, next: lines.length };
   }
 
-  function stripMatterFence(text) {
+  function stripMatterFence(text, onActions) {
     if (typeof text !== 'string' || !text) return '';
     if (!/`{3}|~{3}/.test(text)) return text;
-    const lines = text.split(/\r\n?|\n/), hidden = [];
+    const lines = text.split(replyLineBreak), hidden = [];
     // The renderer's structural scan is the sole authority on fence boundaries.
     // Keep source offsets rather than serializing parsed Markdown for Copy.
-    replyBlocks(lines, (start, next, keep) => hidden.push({ start, next, keep }));
+    replyBlocks(lines, (start, next, keep, marker, end, depth) => {
+      hidden.push({ start, next, keep });
+      if (!onActions || end === next || marker.info.toLowerCase() !== 'jarvis-actions') return;
+      const raw = lines.slice(start + 1, end).map(line => stripQuotes(line, depth + marker.nestedQuotes).text).join('\n');
+      const actions = parseActionPayload(raw, { preview: true });
+      if (actions) onActions(actions);
+    });
     if (!hidden.length) return text;
-    const endings = text.match(/\r\n?|\n/g) || [], visible = [];
+    const endings = text.match(replyLineBreak) || [], visible = [];
     let cursor = 0, previous = -1;
     const append = (index, line) => {
       if (previous >= 0) visible.push(endings[previous]);
@@ -886,6 +936,7 @@
 
   // Classify once, so row continuation and ordinary block rendering agree.
   function blockStart(line, row, base = row && row.end - line.length) {
+    if (row?.inlineExample) return { kind: 'text', line };
     const marker = fenceMarker(line);
     if (marker) return { kind: 'code', ...marker };
     let match;
@@ -911,6 +962,8 @@
     const start = summaryStart.exec(rest);
     if (!start) return original;
     rest = rest.slice(start[0].length);
+    const marker = fenceMarker(rest);
+    if (marker && isMatterFence(marker, index === lines.length - 1)) return { index, rest };
     const title = [], frame = { kind: 'summary', inertDetailsDepth: 0 };
     while (true) {
       const close = detailsBoundary(rest, frame, rows[index]);
@@ -923,7 +976,7 @@
       if (index + 1 === lines.length || trailingMatter(rest, rows[index], false)) break;
       const next = stripQuotes(lines[index + 1]);
       // An unfinished summary must not consume a following private record.
-      if (next.depth !== depth || fenceMarker(next.text)) break;
+      if (next.depth !== depth || (!rows[index + 1].inlineExample && fenceMarker(next.text))) break;
       index++; rest = next.text;
     }
     return { index, rest: '', title: title.join('\n').trim() };
@@ -932,7 +985,7 @@
   // Each quote level has its own details stack. Consume openers, bodies and
   // tails iteratively so even thousands of inline wrappers cannot exhaust the
   // call stack. Both the privacy pass and the DOM pass use this same scanner.
-  function replyBlocks(lines, onHidden) {
+  function replyBlocks(lines, onHidden, onCode) {
     const rows = paragraphSyntax(lines);
     const scopes = [{ blocks: [], stack: [] }];
     const overflow = [];
@@ -954,6 +1007,7 @@
 
     scan: for (let i = 0; i < lines.length; i++) {
       let { text: line, depth } = stripQuotes(lines[i]);
+      if (rows[i].inlineExample) onCode?.(i, i + 1);
       let keep = 0;
       while (true) {
         // A quote can begin immediately after an opener or summary. Its inline
@@ -972,12 +1026,21 @@
         }
         const { blocks, stack } = scopeAt(depth);
         const block = blockStart(line, rows[i]);
+        if (rows[i].listEnd && (block.kind === 'ul' || block.kind === 'ol')) {
+          const last = rows[i].listEnd;
+          onCode?.(i + 1, last + 1);
+          const continuation = lines.slice(i + 1, last + 1).map(part => stripQuotes(part, depth).text);
+          blocks.push({ ...block, text: [block.text, ...continuation].join('\n') });
+          i = last;
+          break;
+        }
         if (block.kind === 'code') {
           const hidden = isMatterFence(block, i === lines.length - 1);
-          const { end, next } = fenceEnd(lines, i, block.run, depth, hidden);
-          if (hidden) onHidden?.(i, next, keep);
+          const { end, next } = fenceEnd(lines, i, block, depth, hidden);
+          onCode?.(i, next);
+          if (hidden) onHidden?.(i, next, keep, block, end, depth);
           else {
-            const code = lines.slice(i + 1, end).map(row => stripQuotes(row, depth).text);
+            const code = lines.slice(i + 1, end).map(row => stripQuotes(row, depth + block.nestedQuotes).text);
             blocks.push({ kind: 'code', text: code.join('\n') });
           }
           i = next - 1;
@@ -1013,8 +1076,8 @@
       }
       const tail = onHidden && trailingMatter(lines[i], rows[i], i === lines.length - 1);
       if (tail) {
-        const { next } = fenceEnd(lines, i, tail.run, depth, true);
-        onHidden(i, next, tail.keep);
+        const { end, next } = fenceEnd(lines, i, tail, depth, true);
+        onHidden(i, next, tail.keep, tail, end, depth);
         i = next - 1;
       }
     }
@@ -1202,8 +1265,8 @@
     }
   }
 
-  function renderReply(content, source, executionContext) {
-    const text = stripMatterFence(source).replace(/\r\n?/g, '\n').trimEnd();
+  function renderReply(content, source, executionContext, onActions) {
+    const text = stripMatterFence(source, onActions).replace(replyLineBreak, '\n').trimEnd();
     // Report URLs must always be validated against the current execution.
     const reusable = executionContext === undefined;
     const previous = reusable && renderedReplies.get(content);
@@ -1263,18 +1326,15 @@
     return { ...file, title: entry.title.trim() || file.name };
   }
   function taskReportView(summary, executionContext = {}, registered = []) {
-    const lines = stripMatterFence(summary).replace(/\r\n?/g, '\n').split('\n');
+    const lines = stripMatterFence(summary).split(replyLineBreak);
     const remaining = [], artifacts = [], seen = new Set();
-    let fence = null;
-    for (const line of lines) {
-      const delimiter = fenceMarker(line);
-      if (delimiter) {
-        if (!fence) fence = delimiter.run;
-        else if (delimiter.run[0] === fence[0] && delimiter.run.length >= fence.length && !delimiter.info) fence = null;
-        remaining.push(line); continue;
-      }
+    const literal = new Uint8Array(lines.length);
+    if (lines.some(line => line.includes('：[打开]('))) {
+      replyBlocks(lines, undefined, (start, next) => literal.fill(1, start, next));
+    }
+    for (const [index, line] of lines.entries()) {
       // Only the owner's generated, complete open/download row is promoted. Descriptive prose stays in the report.
-      const row = !fence && /^- ([^\[\]\\\u0000-\u001f]+)：\[打开\]\((\S+)\) · \[下载\]\((\S+)\)$/.exec(line);
+      const row = !literal[index] && /^- ([^\[\]\\\u0000-\u001f]+)：\[打开\]\((\S+)\) · \[下载\]\((\S+)\)$/.exec(line);
       const file = row && taskReportArtifactUrl(row[2], executionContext);
       if (!file || file.download || row[3] !== file.downloadUrl) { remaining.push(line); continue; }
       const title = row[1].trim() || file.name, identity = JSON.stringify([file.url, title]);
@@ -1299,7 +1359,302 @@
     return { preview, body, files: taskReportFiles(artifacts), hasMore };
   }
 
-  function message(role, text, previousContent) {
+  const syncStatuses = new Map([
+    ['plan', '计划中'], ['active', '进行中'], ['blocked', '受阻'], ['paused', '已暂停'], ['done', '已完成'],
+  ]);
+  const syncFields = { status: '状态', note: '备注', nextAction: '下一步' };
+  function parseSyncUpdate(item, preview) {
+    const matterId = typeof item?.matterId === 'string' && item.matterId.trim();
+    if (!matterId || matterId.length > 80) return null;
+    const update = { matterId };
+    if (Object.hasOwn(item, 'status')) {
+      if (!syncStatuses.has(item.status)) return null;
+      update.status = item.status;
+    }
+    for (const [key, max] of [['note', 300], ['nextAction', 200]]) {
+      if (!Object.hasOwn(item, key)) continue;
+      if (typeof item[key] !== 'string') return null;
+      if (item[key].length > max) {
+        if (!preview) return null;
+        // Retain only the target and a local explanation. Never carry
+        // oversized values or any other proposed changes into a write.
+        const warning = syncFieldError(key, item[key], normalizeSyncField(key, item[key]))
+          || `对话中的${syncFields[key]}超过 ${max} 字，暂不可同步`;
+        return { matterId, warning };
+      }
+      // Single-line validation must see tabs and newlines even at either end.
+      update[key] = item[key];
+    }
+    return Object.keys(update).length > 1 ? update : null;
+  }
+
+  // An explicit empty list supersedes earlier actions. A malformed fence
+  // does not. Only the structural scanner supplies closed fences to chat.
+  function parseActionPayload(raw, { preview = false } = {}) {
+    if (typeof raw !== 'string') return null;
+    let data;
+    try { data = JSON.parse(raw); } catch { return null; }
+    const actions = Array.isArray(data) ? data : data?.actions;
+    if (!Array.isArray(actions)) return null;
+    const valid = [];
+    for (const action of actions.slice(0, 3)) {
+      const label = typeof action?.label === 'string' && action.label.trim();
+      if (!label || label.length > 32) continue;
+      const { kind } = action;
+      const misleading = /已同步|[✓✔✅☑]/u.test(label.replace(/[\s\p{Cf}\uFE0E\uFE0F]/gu, ''));
+      if (kind === 'prompt') {
+        const text = typeof action.text === 'string' && action.text.trim();
+        if (text && text.length <= 500) valid.push({ kind, label: misleading ? '填入输入框' : label, text });
+      } else if (kind === 'ledger_sync' && Array.isArray(action.updates)
+        && action.updates.length >= 1 && action.updates.length <= 10) {
+        const updates = action.updates.map(item => parseSyncUpdate(item, preview));
+        if (updates.every(Boolean)) valid.push({ kind, label: misleading ? '同步到项目管理' : label, updates });
+      }
+    }
+    return valid.length || !actions.length ? valid : null;
+  }
+
+  function parseChatActions(raw) {
+    return parseActionPayload(raw) ?? [];
+  }
+
+  let promptHintTimer;
+  function fillActionPrompt(text) {
+    input.value = text;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    const hint = '已填入输入框，核对后按回车发送';
+    feedback.textContent = hint;
+    clearTimeout(promptHintTimer);
+    promptHintTimer = setTimeout(() => {
+      if (feedback.textContent === hint) feedback.textContent = '';
+    }, 3000);
+  }
+
+  // Match cleanSingleLine and cleanMultiLine in projects-matters.mjs.
+  // The action protocol has separate raw input bounds (300 and 200).
+  function normalizeSyncField(key, value) {
+    if (key === 'note') return value.replace(/\s+/g, ' ').trim();
+    if (key === 'nextAction') return value.trim();
+    return value;
+  }
+  function syncFieldError(key, raw, normalized) {
+    if (key === 'note') {
+      if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) return '备注含换行、制表符或其他不支持的字符，暂不可同步';
+      if (normalized.length > 64) return '备注超过 64 字上限，暂不可同步';
+    }
+    if (key === 'nextAction') {
+      if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/.test(normalized)) return '下一步含不支持的字符，暂不可同步';
+      if (normalized.length > 1000) return '下一步超过 1000 字上限，暂不可同步';
+    }
+    return '';
+  }
+  function syncValue(key, value, matter) {
+    if (key !== 'status') return value || '（空）';
+    return syncStatuses.get(value) || (value === 'idea' ? '想法' : matterStatusPresentation(matter).text);
+  }
+
+  function syncPreviewRow(pm, update) {
+    const matter = pm.getMatter(update.matterId);
+    const row = taskNode('label', 'chat-sync-row');
+    const check = taskNode('input');
+    check.type = 'checkbox';
+    const body = taskNode('span', 'chat-sync-item');
+    row.append(check, body);
+    const changes = {};
+    let invalid = Boolean(update.warning);
+    if (!matter) {
+      body.append(taskNode('span', 'chat-sync-badge', '未找到对应事项（已跳过）'));
+    } else {
+      const project = matter.projectId && pm.getProject?.(matter.projectId);
+      const title = taskNode('strong', '', matter.title || '事项');
+      if (project?.name) title.append(taskNode('small', '', ' · ' + project.name));
+      body.append(title);
+      if (update.warning) body.append(taskNode('span', 'chat-sync-warning', update.warning));
+      for (const [key, name] of Object.entries(syncFields)) {
+        if (!Object.hasOwn(update, key)) continue;
+        const before = normalizeSyncField(key, matter[key] ?? '');
+        const after = normalizeSyncField(key, update[key]);
+        const error = syncFieldError(key, update[key], after);
+        if (error) {
+          invalid = true;
+          body.append(taskNode('span', 'chat-sync-warning', error));
+          continue;
+        }
+        if (before === after) continue;
+        changes[key] = after;
+        const diff = taskNode('span', 'chat-sync-diff');
+        diff.append(taskNode('span', '', name + '：'), taskNode('bdi', '', syncValue(key, before, matter)),
+          taskNode('span', '', ' → '), taskNode('bdi', '', syncValue(key, after, update)));
+        body.append(diff);
+      }
+      if (!invalid && !Object.keys(changes).length) body.append(taskNode('span', 'chat-sync-badge', '已是最新，无需更新'));
+      if (!invalid && changes.status && (matter.status === 'attention' || matter.acceptanceChecks?.length ||
+          (matter.needAction?.trim() && (changes.status === 'done' || matter.status !== 'active')))) {
+        body.append(taskNode('span', 'chat-sync-warning', '提示：同步后将结束当前的待确认或待验收提醒'));
+      }
+    }
+    check.checked = !invalid && Object.keys(changes).length > 0;
+    check.disabled = !check.checked;
+    if (check.disabled) row.classList.add('is-muted');
+    return { row, check, matter, changes: check.disabled ? null : changes, update };
+  }
+
+  const syncConflict = '部分项同步失败（可能已在别处修改），已刷新最新状态，请核对后重试';
+  function syncFailure(result) {
+    const error = result?.error ?? result;
+    if (result?.conflict || error?.code === 'CAS_CONFLICT') return syncConflict;
+    if (error?.status === 400 || error?.status === 422) return '事项内容不符合要求，请核对后再同步。' + (error.message || '');
+    if (error?.status === 409) return error.message || '当前事项还不能这样修改，请先检查前置事项。';
+    if (result?.stale || result?.committed) return '保存结果尚未确认，请核对最新内容。';
+    return '未能保存事项，请检查连接后重试。';
+  }
+
+  let savingSync = false;
+  function openSyncPreview(state, chip, updates) {
+    if (savingSync || chip.disabled) return;
+    state.close?.();
+    // resetTaskContext advances this on conversation clear or binding change.
+    const conversationEpoch = taskEpoch;
+    const panel = taskNode('section', 'chat-sync-preview');
+    const current = () => conversationEpoch === taskEpoch && panel.isConnected && state.panel === panel;
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', '核对要同步到项目管理的内容');
+    const header = taskNode('header');
+    const content = taskNode('div', 'chat-sync-content');
+    const footer = taskNode('footer');
+    const confirm = taskNode('button', 'action chat-sync-confirm');
+    confirm.type = 'button';
+    const close = () => {
+      panel.remove();
+      state.panel = state.close = null;
+      chip.setAttribute('aria-expanded', 'false');
+    };
+    function cancelButton() {
+      const button = taskNode('button', 'chat-sync-cancel', '取消');
+      button.type = 'button';
+      button.addEventListener('click', () => { close(); chip.focus(); });
+      return button;
+    }
+    header.append(taskNode('strong', '', '核对同步内容（确认后才会修改项目管理）'), cancelButton());
+    footer.append(confirm, cancelButton());
+    panel.append(header, content, footer);
+    state.panel = panel;
+    state.close = close;
+    state.bar.after(panel);
+    chip.setAttribute('aria-expanded', 'true');
+
+    let rows = [];
+    const selected = () => rows.filter(item => item.changes && !item.check.disabled && item.check.checked);
+    function count() {
+      const n = selected().length;
+      confirm.textContent = `确认同步 (${n} 项)`;
+      confirm.disabled = !n;
+    }
+    content.addEventListener('change', count);
+    async function preview(pending, saved = null, failures = new Map()) {
+      if (!current()) return;
+      rows = [];
+      count();
+      content.replaceChildren(taskNode('span', '', '正在读取最新事项…'));
+      const pm = window.jarvisProjectsMatters;
+      try {
+        const result = await pm?.refresh?.({ force: true });
+        if (!current()) return;
+        if (result?.ok !== true || result.stale || !pm.getMatter || !pm.sendMutation) {
+          throw new Error('无法读取项目管理');
+        }
+        rows = pending.map(update => syncPreviewRow(pm, update));
+      } catch {
+        if (!current()) return;
+        const retry = taskNode('button', 'action secondary', '重新读取');
+        retry.type = 'button';
+        retry.addEventListener('click', () => preview(pending, saved, failures));
+        content.replaceChildren(taskNode('span', 'chat-sync-warning',
+          (saved !== null ? `已同步 ${saved} 项，${pending.length} 项未确认。` : '') + '未能刷新最新状态，请先刷新页面后再同步'), retry);
+        return;
+      }
+      content.replaceChildren();
+      if (saved !== null) {
+        const reasons = new Set(failures.values());
+        const error = taskNode('div', 'chat-sync-warning', reasons.size === 1 ? [...reasons][0] : '部分事项未能同步，请逐项核对原因。');
+        if (reasons.size > 1) {
+          for (const { update, row } of rows) {
+            row.lastElementChild.append(taskNode('span', 'chat-sync-warning', failures.get(update)));
+          }
+        }
+        error.setAttribute('role', 'alert');
+        content.append(error, taskNode('small', '', `本次已同步 ${saved} 项，${pending.length} 项未确认。`));
+      }
+      content.append(taskNode('small', '', '当前 → 同步后'), ...rows.map(item => item.row));
+      count();
+      panel.scrollIntoView?.({ block: 'nearest' });
+    }
+    confirm.addEventListener('click', async () => {
+      if (savingSync || confirm.disabled || !current()) return;
+      const checked = selected();
+      if (!checked.length) return;
+      savingSync = true;
+      const pm = window.jarvisProjectsMatters;
+      const failed = new Map();
+      const controls = panel.querySelectorAll('button, input');
+      for (const control of controls) control.disabled = true;
+      for (const button of state.bar.querySelectorAll('[aria-expanded]')) button.disabled = true;
+      try {
+        for (const { matter, changes, update } of checked) {
+          if (!current()) return;
+          // Pass the exact record reviewed by the user for checkCurrentCard.
+          const payload = { action: 'update', id: matter.id, ...changes };
+          try {
+            const result = await pm.sendMutation('/api/projects-matters/matters', payload, matter);
+            if (result?.ok !== true) failed.set(update, syncFailure(result));
+          } catch (error) { failed.set(update, syncFailure(error)); }
+          if (!current()) return;
+        }
+        if (failed.size) {
+          await preview([...failed.keys()], checked.length - failed.size, failed);
+        } else {
+          chip.textContent = '已同步到项目管理 ✓';
+          chip.classList.add('is-synced');
+          close();
+          pm.showToast?.(`已同步 ${checked.length} 项到项目管理`);
+        }
+      } finally {
+        savingSync = false;
+        if (conversationEpoch === taskEpoch && state.bar.isConnected) {
+          for (const button of panel.querySelectorAll('.chat-sync-cancel')) button.disabled = false;
+          for (const button of state.bar.querySelectorAll('[aria-expanded]')) button.disabled = button.classList.contains('is-synced');
+        }
+      }
+    });
+    preview(updates);
+  }
+
+  // Reuse the controls alongside the turn's reusable reply, including during
+  // a matters-updated event fired in the middle of a sequential save.
+  const chatActionBars = new WeakMap();
+  function appendChatActions(node, actions) {
+    const signature = JSON.stringify([taskEpoch, actions]);
+    let state = chatActionBars.get(node.content);
+    if (state?.signature !== signature) {
+      state = { signature, bar: taskNode('div', 'chat-action-chips') };
+      for (const action of actions) {
+        const chip = taskNode('button', 'chat-action-chip', action.label);
+        chip.type = 'button';
+        if (action.kind === 'prompt') chip.addEventListener('click', () => fillActionPrompt(action.text));
+        else {
+          chip.setAttribute('aria-expanded', 'false');
+          chip.addEventListener('click', () => openSyncPreview(state, chip, action.updates));
+        }
+        state.bar.append(chip);
+      }
+      chatActionBars.set(node.content, state);
+    }
+    node.body.append(state.bar);
+    if (state.panel) node.body.append(state.panel);
+  }
+
+  function message(role, text, previousContent, onActions) {
     const article = document.createElement('article');
     article.className = `message ${role}`;
     const avatar = document.createElement('div');
@@ -1309,7 +1664,7 @@
     const body = document.createElement('div');
     const bubble = document.createElement('div'); bubble.className = 'bubble';
     const content = previousContent ?? document.createElement(role === 'jarvis' ? 'div' : 'p');
-    if (role === 'jarvis') renderReply(content, text); else content.textContent = text;
+    if (role === 'jarvis') renderReply(content, text, undefined, onActions); else content.textContent = text;
     bubble.append(content);
     const meta = document.createElement('div'); meta.className = 'message-meta';
     const author = document.createElement('span');
@@ -1486,6 +1841,7 @@
     const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 100;
     const views = new Map();
     const cardFocused = !!document.activeElement?.closest('.chat-task-card');
+    const actionFocus = document.activeElement?.closest('.chat-action-chips, .chat-sync-preview') && document.activeElement;
     const drawerFocus = (() => {
       const active = document.activeElement, drawer = active?.closest?.('.task-artifacts-drawer');
       if (!drawer || !drawer.dataset.turnId) return null;
@@ -1554,12 +1910,15 @@
         }
       }
       if (turn.local) continue;
-      const node = message('jarvis', turn.assistant || '', previousReplies.get(turn.id));
+      const complete = turn.status === 'complete' && turn.assistant;
+      let chatActions;
+      const node = message('jarvis', turn.assistant || '', previousReplies.get(turn.id),
+        complete ? actions => { chatActions = actions; } : undefined);
       previousReplies.delete(turn.id);
       if (replyViews.has(turn.id)) restoreReplyView(node.content, replyViews.get(turn.id));
       node.delivery = delivery;
       const status = document.createElement('span'); status.className = 'turn-status'; status.textContent = statusLabel(turn); node.meta.append(status);
-      if (turn.status === 'complete' && turn.assistant) {
+      if (complete) {
         const actions = document.createElement('div'); actions.className = 'message-tools';
         const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'copy-reply'; copy.setAttribute('aria-label', '复制回复'); copy.title = '复制回复';
         copy.append(copyReplyIcon());
@@ -1571,6 +1930,8 @@
           catch { copy.title = '复制失败，请选择文字复制'; copy.setAttribute('aria-label', copy.title); }
         });
         actions.append(copy); node.body.append(actions);
+        if (chatActions?.length) appendChatActions(node, chatActions);
+        else chatActionBars.delete(node.content);
       }
       const turnArtifacts = validTurnArtifacts(turn.artifacts).filter(artifact => lastArtifactTurn.get(artifact.url) === turn.id);
       if (jarvis.state?.projectsMatters) {
@@ -1619,7 +1980,8 @@
       }
       nodes.set(turn.id, node);
     }
-    if (!cardFocused && !drawerFocus && (bottom || turns.length <= 1)) thread.scrollTop = thread.scrollHeight;
+    if (actionFocus?.isConnected) actionFocus.focus({ preventScroll: true });
+    else if (!cardFocused && !drawerFocus && (bottom || turns.length <= 1)) thread.scrollTop = thread.scrollHeight;
     queueTasks();
   }
   function canChat() { return !startingInstance && (!instance || (instance.phase === 'running' && instance.canChat === true && !stateSyncError &&
@@ -1878,6 +2240,7 @@
   };
   // The overview spans conversations. Only the current chat can supply a reply target.
   jarvis.taskReportView = taskReportView;
+  jarvis.parseChatActions = parseChatActions;
   jarvis.taskFilesFor = row => {
     if (!row?.workRef || !taskBinding || row.conversationId !== taskBinding.conversationId) return [];
     const files = new Map();

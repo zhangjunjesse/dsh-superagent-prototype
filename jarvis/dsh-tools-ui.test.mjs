@@ -133,3 +133,16 @@ test('project management tools appear under their own group, filter cleanly and 
   f.button('jarvis_projects_write').click(); await settle();
   assert.equal(f.button('jarvis_projects_write').getAttribute('aria-checked'), 'false');
 });
+
+test('recent reports appear in read tools with a searchable caption and a persistent switch', async t => {
+  const name = 'jarvis_recent_reports_read';
+  const f = fixture(t, { revision: 1, tools: [{ name, description: '查看已保存的任务', allowed: true, parameters: {} }] });
+  await f.render();
+  assert.equal(f.button(name).closest('section').getAttribute('aria-label'), '读取、查询与计算');
+  f.search('快速查看近期部门汇报与任务成果');
+  assert.deepEqual(f.names(), [name]);
+  f.button(name).click(); await settle();
+  await f.render(name);
+  assert.equal(f.button(name).getAttribute('aria-checked'), 'false');
+  assert.deepEqual(f.calls.find(call => call.method === 'PUT').input, { name, revision: 1, allowed: false });
+});
