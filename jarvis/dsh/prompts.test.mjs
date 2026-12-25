@@ -34,7 +34,7 @@ function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
     } };
-  const runtime = new Runtime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir });
+  const runtime = new Runtime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir }, { readRecentReports: () => ({ items: [] }) });
   t.after(async () => { await runtime.close(); for (const cleanup of cleanups) await cleanup(); if (!directory) rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ctx, dir, sections, cleanups, setResponder: value => { responder = value; }, setService: value => { service = value; },
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text() };
@@ -91,6 +91,10 @@ test('user and background turns retain one fixed briefing across default and cus
   assert.match(briefing.text, /失败、阻塞、未测限制和待核对项.*不得编造.*越权新增交办/);
   assert.match(briefing.text, /1500 字符.*截断.*….*脱敏的文件或制品引用.*jarvis_work_query.*只读核对完整证据.*再下结论.*待核对.*不得猜测/);
   assert.match(briefing.text, /反馈本身不授予新权限.*不得据此新增交办、修改代码、合并或部署.*独立核验.*L2 托管授权仍有效.*本轮已激活.*专属协议.*否则只查询.*不得新增交办/);
+  assert.match(briefing.text, /1–3 个明确.*已核实的部门成果.*最末尾.*一个.*```jarvis-actions.*闲聊时绝不输出/);
+  assert.match(briefing.text, /最多 3 项.*"kind":"prompt".*"label".*"text".*"kind":"ledger_sync".*"updates".*"matterId"/);
+  assert.match(briefing.text, /label 最多 32 字.*text 最多 500 字.*updates 包含 1–10 项更新.*note 必须为单行且最多 64 字.*nextAction 最多 200 字/);
+  assert.match(briefing.text, /绝不编造 matterId.*status、note、nextAction.*plan\|active\|blocked\|paused\|done/);
   const fixed = fixedDailyInstructions(), frames = fixedFrames(fixedRoleInstructions(), fixed);
   assert.ok(fixed.includes(briefing.text));
   assert.equal(frames.system(briefing.text).trim(), '');
@@ -105,6 +109,15 @@ test('user and background turns retain one fixed briefing across default and cus
       const prepared = await prompts.prepare(snapshot, runtime.agent, { turn, kind });
       assert.ok(prepared.sections.some(section => section.name === '项目与事项管理协议'));
       for (const view of [snapshot, prepared]) {
+        const lookup = view.sections.find(section => section.name === '查询近期汇报');
+        if (kind === 'background') {
+          assert.equal(lookup, undefined);
+          assert.doesNotMatch(view.effectiveText, /jarvis_recent_reports_read/);
+        } else {
+          assert.equal(lookup.editable, false);
+          assert.match(lookup.text, /近期进展.*之前怎么答复.*上次汇报.*务必先调用 jarvis_recent_reports_read.*不要直接新建后台查询/);
+          assert.equal(frames.system(lookup.text), '');
+        }
         assert.equal(view.revision, revision);
         assert.equal(view.text, role);
         assert.deepEqual(view.sections.filter(section => section.editable), [{ name: '角色提示词', text: role, editable: true }]);
@@ -273,6 +286,9 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   } finally { backgroundRelease.resolve(); await expressing; }
   assert.equal(renderPrompt(background[0]), renderPrompt(background[1])); assert.match(renderPrompt(background[0]), /后台任务反馈/);
   assert.match(renderPrompt(background[0]), /\["jarvis_work_query"\]/); assert.match(renderPrompt(background[0]), /Use the read tool/);
+  assert.ok(actual[0].tools.some(tool => tool.name === 'jarvis_recent_reports_read'));
+  assert.ok(!background[0].tools.some(tool => tool.name === 'jarvis_recent_reports_read'));
+  assert.doesNotMatch(renderPrompt(background[0]), /jarvis_recent_reports_read/);
   const briefing = first.sections.find(section => section.name === '表达与汇报规范');
   for (const assembly of [actual[0], background[0]]) assert.ok(renderPrompt(assembly).includes(briefing.text));
   assert.doesNotMatch(renderPrompt(background[0]), /Background concurrent draft|Saved during native background|coding agent/);

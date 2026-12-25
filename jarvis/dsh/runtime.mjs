@@ -6,7 +6,7 @@ import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.m
 import { JarvisPrompts } from './prompts.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
-import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName } from './read-capabilities.mjs';
+import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
@@ -71,7 +71,8 @@ function applyMatterToTurn(store, turn, { onlyIfUnlinked = false } = {}) {
 
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
 export class JarvisRuntime {
-  constructor(ctx, config, { readOrganizationDirectory } = {}) {
+  constructor(ctx, config, { readOrganizationDirectory, readRecentReports } = {}) {
+    this.readRecentReports = readRecentReports;
     this.readOrganizationDirectory = readOrganizationDirectory;
     this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = []; this.projectToolDisposers = [];
     this.lifecycleManaged = config.lifecycleManaged === true; this.nativeWork = new Map(); this.nativeTurns = new WeakMap(); this.sessionGuardAgents = new WeakSet(); this.retiredSessionIds = new Set(); this.capabilitySnapshots = new Map(); this.nativeSequence = 0;
@@ -543,6 +544,7 @@ export class JarvisRuntime {
         execution?.signal?.throwIfAborted(); const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
         this.assertLease(lease);
         const result = definition.name === credentialTool.name ? this.credentials.lookup(args) : await executeReadCapability(definition.name, args, { timeZone: this.config.timeZone,
+          readRecentReports: query => this.queryRecentReports(agent, execution, query),
           readOrganizationDirectory: () => this.queryOrganizationDirectory(agent, execution) });
         this.assertLease(lease); return result;
       },
@@ -577,7 +579,7 @@ export class JarvisRuntime {
       const assembly = await next();
       if (context.signal) { this.assertLease(lease); context.signal.throwIfAborted(); }
       const showUserOnly = context.scope === agent && this.active?.kind !== 'background' && (!context.signal || this.active?.kind === 'user');
-      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && tool.name !== credentialTool.name && !projectToolNames.has(tool.name)) || showUserOnly)) };
+      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && tool.name !== recentReportsReadName && tool.name !== credentialTool.name && !projectToolNames.has(tool.name)) || showUserOnly)) };
     }, { prepend: true }));
     this.bindings.push(agent.ctx.systemPrompt.section({ name: 'jarvis-role', order: 9999, complete: true, interpolate: false,
       text: () => (this.active?.promptSnapshot ?? this.promptSettings.snapshot()).effectiveText }));
@@ -681,6 +683,7 @@ export class JarvisRuntime {
   }
   providesBrainTool(name) {
     if (name === credentialTool.name) return !!this.credentials;
+    if (name === recentReportsReadName) return typeof this.readRecentReports === 'function';
     if (name === organizationDirectoryName) return typeof this.readOrganizationDirectory === 'function';
     return isBrainDirectTool(name) || gatewayToolNames.has(name) || projectToolNames.has(name);
   }
@@ -705,6 +708,22 @@ export class JarvisRuntime {
       },
     });
     checkAccess();
+    return result;
+  }
+  async queryRecentReports(agent, execution, query) {
+    const turn = this.active;
+    const checkAccess = () => {
+      execution?.signal?.throwIfAborted();
+      const origin = turn?.kind === 'user' && execution?.agent === agent && this.agent === agent
+        && this.active === turn && this.allowed(recentReportsReadName) && this.gateway.origin(agent);
+      if (!origin?.conversationId) throw new UserError('只能在当前用户对话中查看近期汇报', 403);
+      return origin;
+    };
+    const origin = checkAccess();
+    const result = await this.readRecentReports(query, origin);
+    const current = checkAccess();
+    if (current.conversationId !== origin.conversationId || current.userMessageId !== origin.userMessageId)
+      throw new UserError('对话已切换，请重新查询近期汇报', 403);
     return result;
   }
   async queryOrganizationDirectory(agent, execution) {

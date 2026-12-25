@@ -3,6 +3,10 @@
   const MILESTONES = ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产'];
   const PAUSABLE_STATUSES = ['attention', 'active', 'blocked', 'plan'];
   const ENDED_STATUSES = ['done', 'cancelled'];
+  const LIVE_TASK_STATUSES = new Set(['queued', 'routing', 'running', 'waiting']);
+  const TERMINAL_TASK_STATUSES = new Set(['completed', 'failed', 'stopped', 'rejected']);
+  const LIVE_BATCH_SIZE = 20;
+  const LIVE_POLL_MS = 4000;
   const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/[a-z][a-z0-9-]{0,47}\/artifacts\/[^?#]+\/[^?#]+$/;
 
   const byId = id => document.getElementById(id);
@@ -109,7 +113,8 @@
 
   let toastTimer = null;
   let refreshTimer = null;
-  let loadPromise = null;
+  let loadPromise = null, loadScope = '', loadEpoch = 0;
+  let bindingEpoch = 0;
   let refreshSeq = 0, requestOrder = 0, appliedOrder = 0;
   let auditEpoch = 0;
   let openMatterSeq = 0, renderedMatter = null;
@@ -120,6 +125,8 @@
   const toggleBtn = byId('context-toggle');
   const conversationEl = document.querySelector('section.conversation');
   if (!sidebar || !conversationEl) return;
+
+  const live = setupLiveProgress();
 
   const toastNode = el('div', 'pm-toast');
   toastNode.id = 'pm-toast';
@@ -239,11 +246,17 @@
   function emitUpdated() {
     renderTopbarBadge();
     document.dispatchEvent(new Event('jarvis:matters-updated'));
+    // Chat may have replaced the contents of the existing anchors.
+    live.sync();
   }
 
   async function refresh({ force = false } = {}) {
+    if (live.scopeChanged()) live.reset();
     if (!jarvis.state?.projectsMatters) return { ok: false };
-    if (loadPromise && !force) return loadPromise;
+    const reqConversationId = jarvis.state.binding?.conversationId;
+    const reqScope = liveBindingKey(jarvis.state.binding);
+    const reqEpoch = bindingEpoch;
+    if (loadPromise && !force && reqEpoch === loadEpoch && reqScope === loadScope) return loadPromise;
     // Starting a new request covers earlier invalidations, including an explicit
     // refresh while the previous read is in flight. Later changes need one more read.
     clearTimeout(refreshTimer);
@@ -259,17 +272,20 @@
       try {
         const data = await jarvis.api('/api/projects-matters', 'GET', undefined, controller.signal);
         if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, stale: true };
+        if (reqEpoch !== bindingEpoch || reqScope !== liveBindingKey(jarvis.state?.binding)) return { ok: false, stale: true };
         if (!applyServerSnapshot(data, order)) {
           if (!state.loaded) throw new Error('项目与事项数据不完整');
           return { ok: false, stale: true };
         }
+        live.acceptSnapshot(reqConversationId, reqScope);
         if (isInlineFormFocused()) deferredRender = true;
         else renderAll();
         emitUpdated();
         return { ok: true, data };
       } catch (error) {
         if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, stale: true };
-        if (seq !== refreshSeq || order < appliedOrder) return { ok: false, stale: true };
+        if (seq !== refreshSeq || order < appliedOrder || reqEpoch !== bindingEpoch ||
+            reqScope !== liveBindingKey(jarvis.state?.binding)) return { ok: false, stale: true };
         state.error = controller.signal.aborted ? '读取项目与事项超时' : error.message || '读取项目与事项失败';
         return { ok: false, error: state.error };
       } finally {
@@ -288,6 +304,8 @@
         }
       }
     })();
+    loadScope = reqScope;
+    loadEpoch = reqEpoch;
     loadPromise = promise;
     return promise;
   }
@@ -313,10 +331,12 @@
     }
     state.saving = true;
     const order = ++requestOrder;
+    const reqScope = liveBindingKey(jarvis.state?.binding);
+    const reqEpoch = bindingEpoch;
     renderAll();
     try {
       const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
-      if (!applyServerSnapshot(next, order)) {
+      if (reqEpoch !== bindingEpoch || reqScope !== liveBindingKey(jarvis.state?.binding) || !applyServerSnapshot(next, order)) {
         // A newer GET may already show this write. Keep ok=false for callers
         // that must not chain a decision or dispatch from a superseded snapshot.
         showToast('事项已有更新，请核对最新状态后再继续');
@@ -1995,6 +2015,346 @@
     }
   });
 
+  function liveBindingKey(binding) {
+    return binding?.conversationId
+      ? JSON.stringify([binding.conversationId, binding.generation, binding.dshSessionId]) : '';
+  }
+
+  function liveLine(value) {
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+  }
+
+  function liveExcerpt(text) {
+    const chars = Array.from(text);
+    return chars.length > 48 ? chars.slice(0, 47).join('').trimEnd() + '…' : text;
+  }
+
+  function liveStep(summary) {
+    if (typeof summary !== 'string') return '';
+    return liveExcerpt(liveLine(summary
+      .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
+      .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+      .replace(/[\x60*]|~~|__/g, '')
+      .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2')));
+  }
+
+  function safeLogsUrl(url) {
+    const controls = /[\u0000-\u001f\u007f-\u009f]/;
+    if (typeof url !== 'string' || controls.test(url) || !/^(?:\/jarvis\/)?#logs(?:\?[^\s#<>"'\x60\\]*)?$/.test(url)) return null;
+    try {
+      // Check both literal and percent-encoded controls, but keep the original trace encoding.
+      if (controls.test(decodeURIComponent(url))) return null;
+    } catch {
+      return null;
+    }
+    return url.slice(url.indexOf('#'));
+  }
+
+  function normalizeLiveTask(task) {
+    const { workRef, status, execution } = task;
+    const names = new Set();
+    for (const admission of Array.isArray(task.admissions) ? task.admissions : []) {
+      const name = liveLine(admission?.name);
+      if (name && LIVE_TASK_STATUSES.has(admission.status)) names.add(name);
+    }
+    const department = [...names].join(' · ') || liveLine(execution?.name)
+      || (status === 'queued' || status === 'routing' ? '等待分配部门' : '集团中枢');
+    const validTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
+    const startedAt = [execution?.assignment?.startedAt, task.receivedAt, task.updatedAt].find(validTime) || null;
+    return Object.freeze({
+      workRef, status, statusLabel: liveLine(task.statusLabel), department, stepText: liveStep(task.progress?.summary),
+      startedAt, updatedAt: validTime(task.updatedAt) ? task.updatedAt : null,
+      active: LIVE_TASK_STATUSES.has(status), logsUrl: safeLogsUrl(task.logs?.url),
+    });
+  }
+
+  function liveElapsed(startedAt) {
+    if (!startedAt) return '';
+    const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000));
+    const minutes = Math.floor(seconds / 60);
+    return '已用 ' + (minutes ? minutes + '分' + String(seconds % 60).padStart(2, '0') : seconds) + '秒';
+  }
+
+  function setupLiveProgress() {
+    const composer = byId('composer'), thread = byId('thread');
+    const strip = el('div', 'pm-live-strip');
+    strip.id = 'pm-live-progress-strip';
+    strip.hidden = true;
+    strip.setAttribute('role', 'group');
+    strip.setAttribute('aria-label', '当前任务进度');
+    const dot = el('span', 'pm-live-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    const department = el('span', 'pm-live-department');
+    const title = el('span', 'pm-live-title');
+    const step = el('span', 'pm-live-step');
+    const elapsed = el('span', 'pm-live-elapsed');
+    const more = el('button', 'pm-live-more');
+    const count = el('span');
+    more.append(count, el('span', 'pm-live-long', ' 项也在进行'));
+    const details = el('button', 'pm-live-action');
+    const logs = el('button', 'pm-live-action');
+    for (const [button, label] of [[details, '事项'], [logs, '日志']]) {
+      button.append(el('span', 'pm-live-long', '查看'), document.createTextNode(label));
+    }
+    more.type = details.type = logs.type = 'button';
+    more.title = '切换到下一项';
+    strip.append(dot, department, title, step, elapsed, details);
+    if (composer?.parentElement === conversationEl) composer.parentElement.insertBefore(strip, composer);
+
+    const progress = new Map(), livePollFailures = new Map();
+    let scope = '', mattersConversationId = null, matters = new Map(), refs = new Set();
+    let livePollTimer = null, livePollInFlight = null, livePollSeq = 0, elapsedTimer = null;
+    let selectedRef = null, visible = [];
+    const bindingKey = () => liveBindingKey(jarvis.state?.binding);
+    const currentSnapshot = () => scope && scope === bindingKey() && mattersConversationId === jarvis.state?.binding?.conversationId;
+    const canShow = () => strip.isConnected && sidebar.isConnected && document.visibilityState !== 'hidden'
+      && !conversationEl.closest('[hidden]') && currentSnapshot();
+    const confirmed = ref => livePollFailures.get(ref) >= 2 ? null : progress.get(ref);
+    const get = ref => currentSnapshot() ? confirmed(ref) || null : null;
+
+    more.addEventListener('click', () => {
+      if (!canShow() || visible.length < 2) return;
+      selectedRef = visible[(visible.findIndex(item => item.ref === strip.dataset.workRef) + 1) % visible.length].ref;
+      render();
+    });
+    details.addEventListener('click', () => {
+      if (canShow() && !strip.hidden) openMatter(strip.dataset.matterId);
+    });
+    logs.addEventListener('click', () => {
+      const url = get(strip.dataset.workRef)?.logsUrl;
+      if (canShow() && !strip.hidden && url) location.hash = url;
+    });
+
+    const anchorSelector = '.matter-anchor-bar[data-matter-id], .matter-anchor-bar[data-open-matter-id]';
+    function updateAnchor(anchor) {
+      const matter = matters.get(anchor.dataset.matterId || anchor.dataset.openMatterId);
+      const item = get(matter?.activeWorkRef);
+      let pill = anchor.querySelector('.matter-anchor-live');
+      if (!item?.active || strip.hidden) {
+        pill?.remove();
+        return;
+      }
+      if (!pill) {
+        pill = el('span', 'matter-anchor-live');
+        anchor.insertBefore(pill, anchor.querySelector(':scope > .anchor-right'));
+      }
+      const text = [item.department, item.statusLabel, liveElapsed(item.startedAt)].filter(Boolean).join(' · ');
+      if (pill.textContent !== text) pill.textContent = text;
+      pill.title = text;
+    }
+
+    // Streaming and history renders can recreate cards between task reads. Watch only while live.
+    const anchors = new MutationObserver(records => {
+      for (const record of records) {
+        if (record.target.matches(anchorSelector)) updateAnchor(record.target);
+        for (const node of record.addedNodes) {
+          if (node.nodeType !== 1) continue;
+          if (node.matches(anchorSelector)) updateAnchor(node);
+          else node.querySelectorAll(anchorSelector).forEach(updateAnchor);
+        }
+      }
+    });
+
+    function tick() {
+      if (!currentSnapshot()) return reset();
+      if (!canShow() || strip.hidden) return pause();
+      elapsed.textContent = liveElapsed(progress.get(strip.dataset.workRef)?.startedAt);
+      thread?.querySelectorAll('.matter-anchor-live').forEach(pill => updateAnchor(pill.parentElement));
+    }
+
+    function hide() {
+      clearInterval(elapsedTimer);
+      elapsedTimer = null;
+      anchors.disconnect();
+      if (strip.hidden) return;
+      strip.hidden = true;
+      delete strip.dataset.workRef;
+      delete strip.dataset.matterId;
+      department.textContent = title.textContent = step.textContent = elapsed.textContent = '';
+      department.title = title.title = step.title = '';
+      more.remove();
+      logs.remove();
+      thread?.querySelectorAll('.matter-anchor-live').forEach(pill => pill.remove());
+    }
+
+    function render() {
+      const latest = new Map();
+      for (const matter of matters.values()) {
+        const ref = matter.activeWorkRef, item = confirmed(ref);
+        if (!item?.active) continue;
+        const previous = latest.get(ref);
+        if (!previous || (matter.updatedAt || '') > (previous.matter.updatedAt || '')) latest.set(ref, { ref, matter, item });
+      }
+      const time = ({ item, matter }) => Date.parse(item.updatedAt || item.startedAt || matter.updatedAt) || 0;
+      visible = [...latest.values()].sort((a, b) => time(b) - time(a));
+      if (!visible.some(entry => entry.ref === selectedRef)) selectedRef = null;
+      if (!visible.length || !canShow()) return hide();
+      const { ref, matter, item } = visible.find(entry => entry.ref === selectedRef) || visible[0];
+      strip.dataset.workRef = ref;
+      strip.dataset.matterId = matter.id;
+      department.textContent = department.title = item.department;
+      title.textContent = title.title = liveLine(matter.title);
+      step.title = [item.statusLabel, item.stepText].filter(Boolean).join(' · ');
+      step.textContent = liveExcerpt(step.title);
+      elapsed.textContent = liveElapsed(item.startedAt);
+      elapsed.hidden = !item.startedAt;
+      if (visible.length > 1) {
+        count.textContent = '+' + (visible.length - 1);
+        if (!more.isConnected) strip.insertBefore(more, details);
+      } else more.remove();
+      if (!item.logsUrl) logs.remove();
+      else if (!logs.isConnected) strip.append(logs);
+      strip.hidden = false;
+      thread?.querySelectorAll(anchorSelector).forEach(updateAnchor);
+      if (thread) anchors.observe(thread, { childList: true, subtree: true });
+      if (!visible.some(entry => entry.item.startedAt)) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      } else if (elapsedTimer === null) elapsedTimer = setInterval(tick, 1000);
+    }
+
+    function pause() {
+      livePollSeq++;
+      clearTimeout(livePollTimer);
+      livePollTimer = null;
+      livePollInFlight?.abort();
+      livePollInFlight = null;
+      hide();
+    }
+
+    function clearWork() {
+      pause();
+      pageVisibility.disconnect();
+      selectedRef = null;
+      visible = [];
+      matters.clear();
+      refs.clear();
+      progress.clear();
+      livePollFailures.clear();
+    }
+
+    function reset() {
+      // Remember each switch even when the previous visit still has a read in flight.
+      bindingEpoch++;
+      scope = bindingKey();
+      mattersConversationId = null;
+      clearWork();
+    }
+
+    // Only a successful read for this binding can make the matter list eligible for polling.
+    function acceptSnapshot(conversationId, reqScope) {
+      if (scope !== reqScope) reset();
+      mattersConversationId = conversationId;
+      scope = reqScope;
+    }
+
+    async function readChunk(query, cycleSignal) {
+      const chunkController = new AbortController();
+      // Move on at the deadline even if the transport is slow to acknowledge cancellation.
+      let abort;
+      const cancelled = new Promise(resolve => {
+        abort = () => {
+          chunkController.abort();
+          resolve(null);
+        };
+      });
+      const deadline = setTimeout(abort, 30000);
+      cycleSignal.addEventListener('abort', abort, { once: true });
+      try {
+        return await Promise.race([jarvis.api('/api/tasks?' + query, 'GET', undefined, chunkController.signal), cancelled]);
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(deadline);
+        cycleSignal.removeEventListener('abort', abort);
+      }
+    }
+
+    async function poll() {
+      livePollTimer = null;
+      if (livePollInFlight) return;
+      if (!currentSnapshot()) return reset();
+      if (!canShow()) return pause();
+      const pending = [...refs].filter(ref => !TERMINAL_TASK_STATUSES.has(progress.get(ref)?.status));
+      if (!pending.length) return;
+      const seq = ++livePollSeq;
+      const cycleController = new AbortController();
+      livePollInFlight = cycleController;
+      const { conversationId } = jarvis.state.binding;
+      let refreshRequested = false, retry = false;
+      for (let i = 0; i < pending.length; i += LIVE_BATCH_SIZE) {
+        const batch = pending.slice(i, i + LIVE_BATCH_SIZE);
+        const query = new URLSearchParams({ conversationId });
+        for (const ref of batch) query.append('workRef', ref);
+        query.set('limit', String(LIVE_BATCH_SIZE));
+        const data = await readChunk(query, cycleController.signal);
+        if (seq !== livePollSeq) return;
+        if (!currentSnapshot()) return reset();
+        if (!canShow()) return pause();
+        const validBatch = Array.isArray(data?.items)
+          && (data.conversationId === undefined || data.conversationId === conversationId)
+          && (data.binding === undefined || liveBindingKey(data.binding) === scope);
+        let finished = false;
+        for (const ref of batch) {
+          const task = validBatch && data.items.find(row => row?.workRef === ref);
+          if (!validBatch || (task && task.conversationId !== undefined && task.conversationId !== conversationId)
+            || (!task && data.available === false)) {
+            // A healthy batch cannot confirm the clocks of a different, failed batch.
+            livePollFailures.set(ref, (livePollFailures.get(ref) || 0) + 1);
+            retry = true;
+            continue;
+          }
+          livePollFailures.delete(ref);
+          if (!task) {
+            progress.delete(ref);
+            continue;
+          }
+          const item = normalizeLiveTask(task);
+          if (progress.get(ref)?.active && TERMINAL_TASK_STATUSES.has(item.status)) finished = true;
+          progress.set(ref, item);
+        }
+        render();
+        if (finished && !refreshRequested) {
+          refreshRequested = true;
+          if (loadPromise) refreshAfterLoad = true;
+          else refresh({ force: false });
+        }
+      }
+      livePollInFlight = null;
+      if (retry || visible.length) livePollTimer = setTimeout(poll, LIVE_POLL_MS);
+    }
+
+    const pageVisibility = new MutationObserver(sync);
+    function sync() {
+      if (scope !== bindingKey()) return reset();
+      if (!currentSnapshot() || !jarvis.state?.projectsMatters || jarvis.state.tasksAvailable === false) return clearWork();
+      const next = new Map(), nextRefs = new Set();
+      for (const matter of state.matters) {
+        if (!matter.activeWorkRef || !['active', 'attention'].includes(matter.status)
+          || (matter.conversationId && matter.conversationId !== jarvis.state.binding.conversationId)) continue;
+        next.set(matter.id, matter);
+        nextRefs.add(matter.activeWorkRef);
+      }
+      if (!nextRefs.size) return clearWork();
+      if (!refs.size) {
+        for (const node of [conversationEl, byId('conversation-page')]) {
+          if (node) pageVisibility.observe(node, { attributeFilter: ['hidden'] });
+        }
+      }
+      const changed = nextRefs.size !== refs.size || [...refs].some(ref => !nextRefs.has(ref));
+      matters = next;
+      refs = nextRefs;
+      for (const ref of progress.keys()) if (!refs.has(ref)) progress.delete(ref);
+      for (const ref of livePollFailures.keys()) if (!refs.has(ref)) livePollFailures.delete(ref);
+      if (!canShow()) return pause();
+      if (changed) pause();
+      render();
+      if (!livePollInFlight && livePollTimer === null) poll();
+    }
+
+    return { sync, get, pause, reset, acceptSnapshot, scopeChanged: () => scope !== bindingKey() };
+  }
+
   function isInlineFormFocused() {
     const activeEl = document.activeElement;
     if (!activeEl || !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) return false;
@@ -2003,7 +2363,7 @@
 
   function refreshAutomatically() {
     if (isInlineFormFocused()) deferredRefresh = true;
-    else if (loadPromise) refreshAfterLoad = true;
+    else if (loadPromise && loadEpoch === bindingEpoch && loadScope === liveBindingKey(jarvis.state?.binding)) refreshAfterLoad = true;
     else refresh();
   }
 
@@ -2017,14 +2377,19 @@
   }
 
   function scheduleRefresh() {
+    if (live.scopeChanged()) live.reset();
     clearTimeout(refreshTimer);
     if (document.visibilityState === 'hidden') refreshOnVisible = true;
     else refreshTimer = setTimeout(refreshWhenVisible, 200);
   }
 
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') live.pause();
+    else live.sync();
     if (refreshOnVisible && document.visibilityState !== 'hidden') refreshWhenVisible();
   });
+  window.addEventListener('pagehide', live.reset);
+  window.addEventListener('pageshow', event => { if (event.persisted) refresh(); });
 
   document.addEventListener('focusout', () => {
     if (!deferredRefresh && !deferredRender) return;
@@ -2058,6 +2423,7 @@
     if (ev.detail?.open && !state.loading) refresh({ force: !state.loaded });
   });
   document.addEventListener('jarvis:turn-completed', () => {
+    if (live.scopeChanged()) live.reset();
     auditEpoch++;
     state.auditCache.clear();
     refreshAutomatically();
@@ -2090,6 +2456,7 @@
     isSheetOpen: () => Boolean(state.activeMatterId),
     getMatter,
     getProject,
+    getLiveProgress: live.get,
     findMatterForTurn,
     sendMutation,
     checkCurrentCard,

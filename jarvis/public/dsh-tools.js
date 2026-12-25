@@ -7,7 +7,7 @@
   const toolRoute = name => rootTools+(name?'/'+encodeURIComponent(name):'');
   const legacyRoute = hash => hash.replace('#settings/organization/root/jarvis/','#settings/');
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-  const captions = { jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_projects_read: '查询项目、待办、前置事项和回收站', jarvis_projects_write: '管理项目、事项和进展记录，支持删除还原', jarvis_work_query: '查询已安排的任务', jarvis_work_submit: '安排任务并传递你的决定' };
+  const captions = { jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_recent_reports_read: '快速查看近期部门汇报与任务成果', jarvis_projects_read: '查询项目、待办、前置事项和回收站', jarvis_projects_write: '管理项目、事项和进展记录，支持删除还原', jarvis_work_query: '查询已安排的任务', jarvis_work_submit: '安排任务并传递你的决定' };
   const projectTools = new Set(['jarvis_projects_read', 'jarvis_projects_write']);
   const taskControls = new Set(['jarvis_work_query', 'jarvis_work_submit']);
   const eligible = tool => Object.hasOwn(captions, tool.name);

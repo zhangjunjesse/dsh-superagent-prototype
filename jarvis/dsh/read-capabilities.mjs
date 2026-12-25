@@ -1,12 +1,22 @@
 // Brain-owned read capabilities. This module never evaluates code or starts a process.
 export const organizationDirectoryName = 'jarvis_organization_directory';
-export const brainDirectToolNames = Object.freeze(['read', 'read_image', 'glob', 'grep', 'current_time', 'calculate', 'web_search', 'web_fetch', organizationDirectoryName]);
+export const recentReportsReadName = 'jarvis_recent_reports_read';
+export const brainDirectToolNames = Object.freeze(['read', 'read_image', 'glob', 'grep', 'current_time', 'calculate', 'web_search', 'web_fetch', organizationDirectoryName, recentReportsReadName]);
 const directNames = new Set(brainDirectToolNames);
 export const isBrainDirectTool = name => directNames.has(name);
 
 export const readCapabilityDefinitions = Object.freeze([
   { name: organizationDirectoryName, description: '查询集团已保存的组织层级、部门名称、大脑名称、职责与能力标签，以及当前能否作为集团 Router 的委派候选。查询分工时使用，停止的部门仍可负责相应工作。',
     parameters: { type: 'object', additionalProperties: false, properties: {} } },
+  { name: recentReportsReadName, description: '快速查看本次对话和项目事项中已保存的近期部门汇报、任务进展和成果名称。只查记录，不会启动部门或安排新任务。',
+    parameters: { type: 'object', additionalProperties: false, properties: {
+      query: { type: 'string', maxLength: 120, description: '按项目、事项、部门、任务编号、汇报内容或近期记录搜索。' },
+      projectId: { type: 'string', maxLength: 80, description: '只查这个项目。' },
+      matterId: { type: 'string', maxLength: 80, description: '只查这个事项。' },
+      workRef: { type: 'string', maxLength: 80, description: '只查这个任务编号。' },
+      organizationId: { type: 'string', maxLength: 80, description: '只查这个部门。' },
+      limit: { type: 'integer', minimum: 1, maximum: 10, default: 5, description: '最多返回几条，默认 5 条。' },
+    } } },
   { name: 'current_time', description: '读取真实当前时间，可指定 IANA 时区；不修改系统时间。',
     parameters: { type: 'object', additionalProperties: false, properties: {
       timeZone: { type: 'string', description: '可选 IANA 时区，例如 Asia/Shanghai、UTC、America/New_York。省略时使用组织时区。' },
@@ -155,6 +165,7 @@ export function executeReadCapability(name, args, options = {}) {
     fields(args, []);
     return options.readOrganizationDirectory();
   }
+  if (name === recentReportsReadName) return options.readRecentReports(args);
   if (name === 'current_time') return currentTime(args, options);
   if (name !== 'calculate') invalid('未知的只读工具');
   fields(args, ['operation', 'expression', 'value', 'from', 'to', 'start', 'end', 'date', 'amount', 'unit'], ['operation']);

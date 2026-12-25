@@ -21,6 +21,7 @@ import { OperationLogs } from '../operation-logs/index.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 import { registerOriginalManagement } from './original-management.mjs';
 import { localShutdownState, registerLocalShutdown } from './local-shutdown.mjs';
+import { readRecentReports } from './recent-reports.mjs';
 import { TaskVisibility } from './task-visibility.mjs';
 import { workersIsolated } from '../process-runtime/model-isolation.mjs';
 import { verificationRuntime } from '../model-test/runner.mjs';
@@ -92,7 +93,13 @@ export async function apply(ctx, config) {
     return system.organizationDirectory();
   };
   const runtime = new JarvisRuntime(ctx, { ...config, lifecycleManaged: config.systemManagement !== false,
-    dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, { readOrganizationDirectory });
+    dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, {
+    readOrganizationDirectory,
+    readRecentReports: (args, origin) => readRecentReports({
+      tasks, store: runtime.store, conversationId: origin.conversationId, organizationId: 'root',
+      includesSecret: values => runtime.credentials.includesSecret(values),
+    }, args),
+  });
   // Keep the private store in the DSH owner. Only references cross into Agent sessions.
   runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
   runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
