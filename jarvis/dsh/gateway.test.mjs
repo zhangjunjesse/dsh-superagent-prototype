@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Store } from '../store.mjs';
-import { extractAndApplyMatterUpdate, getMatterById, mutateMatter } from '../projects-matters.mjs';
+import { extractAndApplyMatterUpdate, getMatterById, mutateMatter, mutateProject } from '../projects-matters.mjs';
+import { prepareResearch } from './rsi-intake.mjs';
+import { observationInputs } from './rsi-evidence.mjs';
 import { JarvisRuntime } from './runtime.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
@@ -298,6 +301,187 @@ test('registered submission explains reference provenance and preserves the Gate
     assert.equal(result.status, 'queued'); return '已登记';
   });
   await h.runtime.chat({ id: 'reference-from-current-user', text: '调查两项依赖 https://example.invalid/task/1' }, () => {}, new AbortController().signal);
+});
+
+test('submission keeps sanitized matter hints on successful new receipts only, outside Core inputs', async t => {
+  const inputs = [];
+  const h = harness(t, { service: { query: () => ({}), submit(input, origin) {
+    inputs.push(input);
+    return { status: origin.userMessageId === 'metadata-denied' ? 'denied' : 'queued',
+      commandId: origin.userMessageId, workRef: 'JW-' + origin.userMessageId, receivedAt: origin.at };
+  } } });
+  await h.runtime.ready();
+  const { properties, required } = h.registrations.get(h.runtime.agent.id).get('jarvis_work_submit').parameters;
+  assert.deepEqual(required, ['operation', 'request']);
+  assert.equal(properties.matterTitle.maxLength, 60);
+  assert.equal(properties.projectId.maxLength, 48);
+  assert.deepEqual(properties.workKind.enum, ['task', 'inquiry']);
+  const hints = { matterTitle: '  核对\n  TTJF\t发布情况  ', projectId: ' ttjf ', workKind: 'inquiry' };
+  const submit = async (id, operation, metadata) => {
+    const command = { operation, request: { quote: '去问一下', summary: '确认进展' },
+      ...(operation !== 'new' && { targetToken: 'current' }), ...(operation === 'answer' && { questionToken: 'q-1' }) };
+    h.setResponder(async ({ tools, signal }) => {
+      await tools.get('jarvis_work_submit').execute({ ...command, ...metadata }, { signal });
+      return '已核对';
+    });
+    await h.runtime.chat({ id: 'metadata-' + id, text: command.request.quote }, () => {}, new AbortController().signal);
+    const turn = h.runtime.store.turn('metadata-' + id);
+    assert.equal(turn.status, 'complete', turn.error);
+    assert.deepEqual(inputs.at(-1), command);
+    return turn.gatewayReceipts?.[0];
+  };
+  const created = await submit('valid', 'new', hints);
+  assert.equal(created.matterTitle, '核对 TTJF 发布情况');
+  assert.equal(created.projectId, 'ttjf');
+  assert.equal(created.workKind, 'inquiry');
+  const bounded = await submit('long', 'new', { matterTitle: '问'.repeat(70), projectId: 'a'.repeat(49), workKind: 'task' });
+  assert.equal(bounded.matterTitle, '问'.repeat(60));
+  assert.equal(bounded.projectId, undefined);
+  assert.equal(bounded.workKind, 'task');
+  for (const operation of ['new', 'append', 'answer', 'stop']) {
+    const receipt = await submit(operation, operation, operation === 'new'
+      ? { matterTitle: ' \n\t ', projectId: 'bad/id', workKind: 'invalid' } : hints);
+    assert.equal(receipt.operation, operation);
+    for (const key of Object.keys(hints)) assert.ok(!Object.hasOwn(receipt, key), key);
+  }
+  assert.equal(await submit('denied', 'new', hints), undefined);
+});
+
+test('RSI submission ignores matter hints before key validation, retains the exact request and never records hints', async t => {
+  const h = harness(t);
+  const root = realpathSync(h.directory);
+  h.runtime.config.workspace = root;
+  mkdirSync(join(root, 'scripts'));
+  const file = 'scripts/rsi-metrics.test.mjs';
+  writeFileSync(join(root, file),
+    "import test from 'node:test'; import assert from 'node:assert/strict';\ntest('fixture', () => assert.equal(1, 2));");
+  // Node 22 lacks entryFile in the observer's stream. Build the intake fixture from two actual TAP failures.
+  const attempt = () => {
+    const started = new Date().toISOString(), start = performance.now();
+    const { digest, testHash } = observationInputs(root, 'metrics');
+    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap', file], {
+      cwd: root, env: { ...process.env, NODE_TEST_CONTEXT: undefined, FORCE_COLOR: '0' }, encoding: 'utf8', timeout: 15000,
+    });
+    assert.ifError(run.error);
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stdout, /not ok 1 - fixture/);
+    assert.match(run.stdout, /ERR_ASSERTION/);
+    const signature = hash(run.stdout.match(/1 !== 2/)[0]);
+    return { started, elapsedMs: performance.now() - start, complete: true, testHash,
+      before: digest, after: observationInputs(root, 'metrics').digest,
+      counts: { tests: 1, passed: 0, failed: 1, skipped: 0, cancelled: 0, todo: 0, suites: 0 },
+      cases: [{ name: 'fixture', line: 2, column: 1, passed: false, signature }] };
+  };
+  const attempts = [attempt(), attempt()];
+  const record = { source: 'scenario', scenario: 'metrics', file, status: 'reproduced', attempts,
+    testHash: attempts[0].testHash, inventory: [['fixture', 2, 1]], selected: { file, ...attempts[0].cases[0] } };
+  const id = hash(JSON.stringify(record));
+  const observations = join(root, '.artifacts/rsi-observations');
+  mkdirSync(observations, { recursive: true });
+  writeFileSync(join(observations, id + '.json'), JSON.stringify({ id, ...record }));
+  const { text, summary } = prepareResearch(root, id).request;
+  const calls = [];
+  await h.runtime.ready();
+  h.runtime.gateway.connectOrganization({ async gateway(owner, request) {
+    if (request.operation === 'events') return { items: [], nextCursor: request.cursor, works: [], questionStates: [] };
+    calls.push(request.input);
+    return { status: 'queued', commandId: 'research-command', workRef: 'JW-research', receivedAt: new Date().toISOString() };
+  } }, join(root, 'organization.sqlite'));
+  const hints = { matterTitle: '不要保存', projectId: 'ttjf', workKind: 'inquiry' };
+  const statuses = [];
+  h.setResponder(async ({ tools, signal }) => {
+    const command = { operation: 'new', request: { quote: text, summary } };
+    for (const extra of [{ ...hints, extra: 'forbidden' }, { ...hints, request: { ...command.request, question: '同意吗？' } }, hints, {}]) {
+      statuses.push((await tools.get('jarvis_work_submit').execute({ ...command, ...extra }, { signal })).status);
+    }
+    return '已确认研发交办';
+  });
+  await h.runtime.chat({ id: 'research-hints', text }, () => {}, new AbortController().signal);
+  const turn = h.runtime.store.turn('research-hints');
+  assert.equal(turn.status, 'complete', turn.error);
+  assert.deepEqual(statuses, ['denied', 'denied', 'queued', 'replayed']);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].request, { quote: text, summary });
+  assert.equal(turn.gatewayReceipts.length, 1);
+  for (const key of Object.keys(hints)) {
+    assert.ok(!Object.hasOwn(calls[0], key));
+    assert.ok(!Object.hasOwn(turn.gatewayReceipts[0], key));
+  }
+  assert.equal(turn.matterId, undefined);
+});
+
+test('replaying a command cannot erase or replace committed matter metadata or reuse a truncated title', async t => {
+  const h = await trustedReplyHarness(t);
+  const { store } = h.runtime;
+  const prefix = '核'.repeat(59) + '🚀';
+  await mutateProject(store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分' });
+  await mutateMatter(store, { revision: 1, action: 'create', title: prefix, projectId: 'ttjf', id: 'prefix' });
+  const text = '核实清单';
+  const statuses = [];
+  h.setResponder(async ({ tools, signal }) => {
+    const command = { operation: 'new', request: { quote: text, summary: text } };
+    for (const extra of [{ matterTitle: prefix + '补充', projectId: 'ttjf', workKind: 'task' },
+      {}, { matterTitle: '替换标题', projectId: 'different', workKind: 'inquiry' }]) {
+      statuses.push((await tools.get('jarvis_work_submit').execute({ ...command, ...extra }, { signal })).status);
+    }
+    return '已交办';
+  });
+  await h.runtime.chat({ id: 'replay-hints', text }, () => {}, new AbortController().signal);
+  const turn = store.turn('replay-hints');
+  assert.equal(turn.status, 'complete', turn.error);
+  assert.deepEqual(statuses, ['queued', 'replayed', 'replayed']);
+  assert.equal(turn.gatewayReceipts.length, 1);
+  const [receipt] = turn.gatewayReceipts;
+  assert.equal(receipt.matterTitle, prefix);
+  assert.equal(receipt.projectId, 'ttjf');
+  assert.equal(receipt.workKind, 'task');
+  assert.equal(turn.matterSummary.kind, 'task');
+  assert.notEqual(turn.matterId, 'prefix');
+  assert.deepEqual(getMatterById(store, 'prefix').matter.workRefs, []);
+});
+
+test('autonomous recovery retains new receipt metadata after a lost acknowledgement without resubmission', async t => {
+  const h = await notificationHarness(t);
+  const { runtime, ledger, service } = h;
+  const { store, gateway } = runtime;
+  const { conversationId, generation, dshSessionId: sessionId } = store.sessionBinding();
+  const workRef = 'JW-original';
+  await mutateMatter(store, { revision: 0, action: 'create', id: 'formal', title: '修复按钮', involvement: 'auto',
+    scope: '修复布局', targetMilestone: '方案设计', acceptanceCriteria: '交付设计方案' });
+  extractAndApplyMatterUpdate(store, { conversationId, contextTags: [{ kind: 'matter', matterId: 'formal' }],
+    gatewayReceipts: [{ operation: 'new', workRef }] });
+  h.add({ workRef, kind: 'failure' });
+  const delivery = ledger.reserve(conversationId, generation, sessionId);
+  const { matter, revision } = gateway.canBackgroundAutonomy(delivery);
+  const origin = { conversationId, generation, sessionId, userMessageId: 'auto-reservation', selectedWorkRef: workRef,
+    autonomy: { operation: 'new', batchId: delivery.batchId, matterId: matter.id, revision,
+      grantId: matter.autonomyGrant.id, ordinal: 1, workRef } };
+  const metadata = { matterTitle: '继续修复按钮布局', projectId: 'ttjf', workKind: 'task' };
+  const command = { operation: 'new', request: { quote: '继续', summary: '继续处理' } };
+  let submissions = 0;
+  service.submit = input => {
+    submissions++;
+    assert.deepEqual(input, command);
+    return { status: 'unavailable' };
+  };
+  service.resolveAutonomy = saved => {
+    assert.deepEqual(saved, origin);
+    return { status: 'replayed', commandId: 'auto-command', workRef: 'JW-next', receivedAt: new Date().toISOString() };
+  };
+  const active = { kind: 'background', delivery };
+  runtime.active = active;
+  try {
+    const result = await gateway.submitAutonomous(service, command, origin, active, runtime.captureLease(), metadata);
+    assert.equal(result.status, 'unavailable');
+  } finally { runtime.active = null; }
+  assert.equal(await gateway.recoverAutonomy(), true);
+  assert.equal(await gateway.recoverAutonomy(), false);
+  assert.equal(submissions, 1);
+  const { autonomyReceipts } = h.delivery();
+  assert.equal(autonomyReceipts.length, 1);
+  for (const [key, value] of Object.entries(metadata)) assert.equal(autonomyReceipts[0][key], value);
+  assert.equal(getMatterById(store, matter.id).matter.activeWorkRef, 'JW-next');
+  assert.equal(getMatterById(store, matter.id).matter.autoContinueCount, 1);
 });
 
 test('a daily user can look up organizational ownership with a saved custom role and disconnected Gateway', async t => {

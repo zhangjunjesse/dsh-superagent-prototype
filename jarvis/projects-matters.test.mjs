@@ -12,6 +12,7 @@ import { resolveContextTagsSnapshotSync } from './context-tags.mjs';
 import {
   PROJECTS_MATTERS_SETTING_ID,
   LIMITS,
+  MILESTONES,
   matterRequirements,
   readProjectsMattersView,
   mutateProject,
@@ -477,6 +478,467 @@ test('matter continuation cannot reopen a terminal, deleted or foreign owner or 
   }
 });
 
+test('summary titles and project attribution respect explicit overrides, boundaries and ambiguity', async t => {
+  const { store, setting, apply } = lifecycleFixture(t);
+  for (const [id, name] of [['ttjf', '天天积分 APP'], ['other', 'Team Calendar'], ['sj', '助理']]) {
+    await mutateProject(store, { revision: setting().revision, action: 'create', id, name });
+  }
+  let sequence = 0;
+  const create = (summary, fields = {}, input = {}) => apply({
+    userText: '去问一下', gatewayReceipts: [{ operation: 'new', workRef: 'JW-summary-' + ++sequence, summary, ...fields }],
+    ...input,
+  }).matterSummary;
+  const summary = '向 TTJF 研发管理部确认天天积分 APP（仓库 org/ttjf-app，生产 https://app.example.test）近期情况：1) 近期已合并/发布的代码清单...';
+  const inferred = create(summary);
+  assert.equal(inferred.title, '向 TTJF 研发管理部确认天天积分 APP 近期情况');
+  assert.equal(inferred.projectId, 'ttjf');
+  const queryUrl = 'https://example.org/x?project=ttjf&token=DEMO';
+  for (const url of [queryUrl, 'https://example.org/x!project=ttjf']) {
+    const result = create(url + '，核对近期情况');
+    assert.equal(result.title, '核对近期情况');
+    assert.equal(result.projectId, null);
+  }
+  assert.equal(create('确认TTjF近期发布记录').projectId, 'ttjf');
+  assert.equal(create('请核对 team CALENDAR 新版本').projectId, 'other');
+  for (const text of ['TTJF 和 Team Calendar', 'TTJF 与 OTHER', 'my-ttjf ttjf_api attjf ttjf1 SJ', '没有匹配']) {
+    assert.equal(create(text).projectId, null, text);
+  }
+  const metadata = { matterTitle: '核对新版本范围', projectId: 'other' };
+  const contextTags = [{ kind: 'project', projectId: 'ttjf' }];
+  assert.equal(create(summary, metadata).title, metadata.matterTitle);
+  assert.equal(create(summary, metadata).projectId, 'other');
+  assert.equal(create(summary, { projectId: 'unknown' }).projectId, null);
+  assert.equal(create(summary, metadata, { contextTags }).projectId, 'ttjf');
+  const explicit = create(summary, metadata, { contextTags, directive: { title: '确认最近发布的变更', projectId: null } });
+  assert.equal(explicit.title, '确认最近发布的变更');
+  assert.equal(explicit.projectId, null);
+  assert.equal(create(summary, {}, { directive: { projectId: null } }).projectId, null);
+  for (const delimiter of ['1)', '1.', '1、', ':', '：', ';', '；', '。']) {
+    assert.equal(create('调查发布进展 (分支 main) https://example.org/x ' + delimiter + ' 详情').title, '调查发布进展');
+  }
+  assert.equal(create('短句：继续核实版本号。').title, '短句：继续核实版本号');
+  assert.equal(create('问'.repeat(39) + '，其他内容').title, '问'.repeat(39));
+  assert.equal(create('（路径 /repo） https://example.org').title, '去问一下');
+  const prompt = formatProjectsMattersForPrompt(store);
+  assert.match(prompt, /jarvis_work_submit.*operation: "new".*matterTitle.*projectId.*workKind: "inquiry"/);
+});
+
+test('summary URLs consume balanced query parentheses and preserve following text and project IDs', async t => {
+  const { store, apply } = lifecycleFixture(t);
+  await mutateProject(store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分' });
+  let index = 0;
+  const create = summary => apply({
+    userText: '去问一下', gatewayReceipts: [{ operation: 'new', workRef: 'JW-url-' + ++index, summary }],
+  }).matterSummary;
+  const query = 'https://example.org/x?filter=(abc)&project=ttjf&token=DEMO';
+  const apostrophe = "https://example.org/x?name=O'Brien&project=ttjf&token=DEMO";
+  const quoted = "'https://example.org/x'";
+  for (const url of [query, apostrophe, quoted, 'https://example.org/x?filter=(a(b)c)&project=ttjf',
+    'https://example.org/x?filter=(foo/bar)&project=ttjf&token=DEMO', '(https://example.org/x)']) {
+    const result = create(url);
+    assert.equal(result.title, '去问一下', url);
+    assert.equal(result.projectId, null, url);
+  }
+  for (const summary of ['(https://example.org/x)确认TTJF进度', 'https://example.org/x!确认TTJF进度',
+    quoted + '确认TTJF进度', apostrophe + '，确认TTJF进度',
+    query + '，确认TTJF进度', '(https://example.org/x?filter=(abc))确认TTJF进度']) {
+    const result = create(summary);
+    assert.equal(result.title, '确认TTJF进度', summary);
+    assert.equal(result.projectId, 'ttjf', summary);
+  }
+});
+
+test('project inference ignores URLs and only matches whole ASCII project names, including punctuation', async t => {
+  const { store, setting, apply } = lifecycleFixture(t);
+  for (const [id, name] of [['environment-tools', 'env'], ['docs', 'A+B'], ['ttjf', '天天积分']]) {
+    await mutateProject(store, { revision: setting().revision, action: 'create', id, name });
+  }
+  let index = 0;
+  const project = summary => apply({ gatewayReceipts: [{ operation: 'new', workRef: 'JW-env-' + ++index, summary }] }).matterSummary.projectId;
+  for (const text of ['environment', 'my-env', 'env_backup', 'devENV', 'https://host/env/dev',
+    'HTTP://env/dev', 'https://host/ttjf/天天积分', 'AAB', '/env/dev', '/ttjf/dev', 'src/docs', 'ttjf/files']) {
+    assert.equal(project(text), null, text);
+  }
+  assert.equal(project("https://host/env/dev'TTJF"), null);
+  assert.equal(project("'https://host/env/dev'TTJF"), 'ttjf');
+  for (const separator of ['，', '。', '；', '：', '、', '！', '？', ')', '）', '】', '》', '"', "' ", '<', '>']) {
+    assert.equal(project('https://host/env/dev' + separator + 'TTJF'), 'ttjf', separator);
+  }
+  assert.equal(project('检查 ENV 现状'), 'environment-tools');
+  assert.equal(project('核对 a+b 数据'), 'docs');
+  assert.equal(project('天天积分 https://host/env/dev'), 'ttjf');
+});
+
+test('summary and user titles preserve Unicode, remove list markers and nested or unfinished metadata, and match full text', async t => {
+  const { store, mutate, apply } = lifecycleFixture(t);
+  await mutateProject(store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分' });
+  let index = 0;
+  const submit = (summary, userText, hints) => apply({ userText,
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-title-' + ++index, projectId: 'ttjf', summary, ...hints }],
+  }).matterSummary;
+  for (const marker of ['1)', '1.', '1、']) {
+    assert.equal(submit(marker + ' 核实项目当前情况（仓库 foo/bar（分支 main））').title, '核实项目当前情况');
+  }
+  assert.equal(submit('确认 TTJF（仓库 foo/bar (branch test)）进度（路径 /x').title, '确认 TTJF 进度');
+  assert.equal(submit('核对当前进度（仓库 foo/bar（分支 dev）').title, '核对当前进度');
+  assert.equal(submit('核对链接 https://host/env/dev，确认天天积分近期情况：详情').title, '核对链接，确认天天积分近期情况');
+  for (const separator of ['！', '？', ' !', ' ?', '，。；：、！？ ,.!?;: ']) {
+    assert.equal(submit('https://host/env/dev' + separator + '确认天天积分近期情况：详情').title, '确认天天积分近期情况', separator);
+  }
+  assert.equal(submit('核'.repeat(39) + '🚀后续').title, '核'.repeat(39) + '🚀');
+  assert.equal(submit('', '核'.repeat(59) + '🚀后续').title, '核'.repeat(59) + '🚀');
+  const prefix = '甲'.repeat(60);
+  await mutate('create', 'prefix', { title: prefix, projectId: 'ttjf' });
+  assert.notEqual(submit('', prefix + '不同内容').id, 'prefix');
+  assert.notEqual(submit('', '开始', { matterTitle: prefix + '另一件事' }).id, 'prefix');
+});
+
+test('matter kind survives CRUD, legacy reads default to task and inquiry dispatch only reuses its own kind', async t => {
+  const { store, setting, read, mutate, apply } = lifecycleFixture(t);
+  const title = '核对近期发布的功能', projectId = 'ttjf';
+  await mutateProject(store, { revision: 0, action: 'create', id: projectId, name: '天天积分' });
+  await mutate('create', 'formal', { title, projectId, status: 'plan' });
+  const legacy = setting();
+  delete legacy.value.matters[0].kind;
+  store.save(PROJECTS_MATTERS_SETTING_ID, legacy.revision, legacy.value);
+  assert.equal(read('formal').kind, 'task');
+  const submit = (workKind, workRef) => apply({ gatewayReceipts: [
+    { operation: 'new', workRef, projectId, matterTitle: title, workKind },
+  ] }).matterId;
+  const inquiry = submit('inquiry', 'JW-ask');
+  assert.notEqual(inquiry, 'formal');
+  assert.deepEqual(read('formal').workRefs, []);
+  assert.equal(submit('task', 'JW-task'), 'formal');
+  assert.equal(read('formal').targetMilestone, '方案设计');
+  assert.equal(read(inquiry).targetMilestone, '');
+  const view = await mutate('create', 'planned', { title: '其他询问', projectId, kind: 'inquiry', targetMilestone: '更新生产' });
+  assert.equal(view.matters.find(m => m.id === 'planned').kind, 'inquiry');
+  assert.equal(read('planned').targetMilestone, '');
+  const planned = workKind => apply({ directive: { title: '其他询问', projectId, kind: workKind },
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-other-' + workKind }] }).matterId;
+  assert.notEqual(planned('task'), 'planned');
+  assert.equal(planned('inquiry'), 'planned');
+  await assert.rejects(mutate('update', 'planned', { kind: 'task' }), { status: 409 });
+  await mutate('create', 'draft', { title: '待分类事项', kind: 'inquiry' });
+  await mutate('update', 'draft', { kind: 'task' });
+  assert.equal(read('draft').targetMilestone, '方案设计');
+  await mutate('update', 'draft', { kind: 'inquiry' });
+  assert.equal(setting().value.matters.find(m => m.id === 'draft').kind, 'inquiry');
+  assert.equal(read('draft').targetMilestone, '');
+  await assert.rejects(mutate('update', 'planned', { kind: 'other' }), /事项类型/);
+});
+
+test('valid directive milestones force task classification before title-only inquiry reuse', async t => {
+  const { store, mutate, apply, read } = lifecycleFixture(t);
+  const projectId = 'ttjf', title = '核对生产状态';
+  await mutateProject(store, { revision: 0, action: 'create', id: projectId, name: '天天积分' });
+  await mutate('create', 'planned', { title, projectId, kind: 'inquiry', status: 'plan' });
+  const before = read('planned');
+  let index = 0;
+  const submit = targetMilestone => apply({
+    directive: { title, projectId, kind: 'inquiry', targetMilestone },
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-stage-' + ++index, workKind: 'inquiry' }],
+  }).matterId;
+  for (const milestone of MILESTONES) {
+    const id = submit(milestone);
+    assert.notEqual(id, 'planned', milestone);
+    assert.equal(read(id).kind, 'task');
+    assert.equal(read(id).targetMilestone, milestone);
+    assert.deepEqual(read('planned'), before);
+  }
+  assert.equal(submit('未知阶段'), 'planned');
+});
+
+test('inquiry scope declarations exclude permission changes and configuration labels', t => {
+  const { apply } = lifecycleFixture(t);
+  let index = 0;
+  const classify = summary => apply({
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-scope-' + ++index, summary }],
+  }).matterSummary.kind;
+  for (const summary of [
+    '撤销只读查询权限', '取消只读查询权限', '不是仅查询，请冻结账号', '不是 仅查询',
+    '移除只读查询', '分配 只读查询', '开通只做只读询问', '取消仅核对', '仅核实后撤销邀请',
+    '仅查询后取消管理员权限', '仅核对后收回凭证', '仅核实后封禁用户', '仅查询后授予访问权',
+    '仅询问后执行授权变更', '仅询问进度，同时核对只读查询配置',
+  ]) {
+    assert.equal(classify(summary), 'task', summary);
+  }
+  for (const label of ['权限', '角色', '策略', '配置', '模式', '账号', '开关']) {
+    assert.equal(classify('只读查询 ' + label), 'task', label);
+  }
+  assert.equal(classify('向 TTJF 研发管理部确认…此为只读询问，不授权新开需求'), 'inquiry');
+});
+
+test('inquiry detection prefers directive and receipt, requires explicit markers and excludes delivery demands', t => {
+  const { apply, read } = lifecycleFixture(t);
+  let n = 0;
+  const check = (expected, summary, workKind, kind) => {
+    const { matterSummary } = apply({ directive: kind && { kind, title: '核对当前版本' },
+      gatewayReceipts: [{ operation: 'new', workRef: 'JW-kind-' + ++n, summary, workKind }] });
+    assert.equal(matterSummary.kind, expected, summary);
+    assert.equal(read(matterSummary.id).targetMilestone, expected === 'inquiry' ? '' : '方案设计');
+  };
+  check('task', '核对进度', 'task', 'inquiry');
+  check('inquiry', '核对进度', undefined, 'inquiry');
+  check('task', '只读查询', 'inquiry', 'task');
+  check('inquiry', '核对进度', 'inquiry', 'invalid');
+  check('task', '只读查询', 'task');
+  check('task', '核对进度');
+  for (const summary of [
+    '关闭只读模式并恢复写入', '将数据库从只读切换为可写', '不要仅查询，请禁用账号',
+    '只读', '只读模式', '只做只读', '不要 仅查询', '并非只读询问', '不仅只做只读查询',
+    '不止仅核对', '除了只查不改', '不 仅核实', '别 只读查询', '勿仅询问', '仅查询状态，并非只读询问',
+    '不仅查询状态，还要停止服务', '不仅核对版本，还要发布 v2.0', '仅查询后再关闭生产服务',
+    '不仅查询状态', '不仅核对版本', '非只读查询', '别只查不改', '无只读询问',
+    '仅查询状态，还要通知团队', '仅核对后停止服务', '仅查询后停服', '仅核实后发布 v2.0', '仅查询后发布3.0',
+  ]) {
+    check('task', summary);
+  }
+  for (const summary of ['不新增需求', '不授权新开需求', '不新增需求，发布新版本', '不新增需求，清空数据库']) {
+    check('task', summary);
+  }
+  for (const marker of ['只读询问', '只读查询', '只做只读询问', '只做只读查询', '仅询问', '仅查询', '只查不改', '仅核实', '仅核对']) {
+    check('inquiry', marker + '，核对近期情况');
+  }
+  check('inquiry', '不新增需求，仅核对近期发布情况');
+  for (const demand of ['关闭只读模式', '停止进程', '切换账号', '禁用账号', '写入数据', '恢复写入', '启用账号', '开启同步',
+    '清空数据库', '清理缓存', '重置配置', '发布新版本', '发布到测试环境']) {
+    check('task', '仅核实后' + demand);
+  }
+  for (const summary of ['仅查询近期发布情况', '仅查询发布清单', '只读查询 project 进度', '仅询问 Project 的最新进度']) {
+    check('inquiry', summary);
+  }
+  for (const demand of ['删除', '回滚', '重启', '迁移', '升级', '新建', '执行发布', '发布到生产',
+    '修复', '修 BUG', '修bug', '缺陷', '改码', '改代码', '修改', '重构', '上线', '发布', '部署', '合并',
+    '提交 PR', 'PR', '开发', '实现', '新增功能', '编写', '改动', '变更', '修改代码', '实现功能', '合并PR', '部署生产', '发布生产']) {
+    check('task', '仅查询后再' + demand);
+    check('task', '不新增需求，' + demand);
+  }
+});
+
+test('new formal dispatches ignore inquiry tags and directive IDs even without a predecessor', t => {
+  for (const via of ['tag', 'directive', 'both', 'milestone']) {
+    const { dispatch, apply, read } = lifecycleFixture(t);
+    const { matterId } = dispatch('JW-question', { directive: { title: '核对当前状态', kind: 'inquiry' } });
+    const before = read(matterId);
+    const milestone = via === 'milestone';
+    const receipt = { operation: 'new', workRef: 'JW-formal', workKind: milestone ? 'inquiry' : 'task' };
+    const result = apply({
+      contextTags: via === 'directive' ? [] : [{ kind: 'matter', matterId }],
+      directive: via === 'tag' ? undefined : { matterId, title: '修复按钮', ...(milestone && { targetMilestone: '更新生产' }) },
+      gatewayReceipts: [receipt],
+    });
+    assert.notEqual(result.matterId, matterId, via);
+    assert.equal(result.matterSummary.kind, 'task', via);
+    assert.equal(read(result.matterId).activeWorkRef, receipt.workRef);
+    assert.equal(read(result.matterId).targetMilestone, milestone ? '更新生产' : '方案设计');
+    assert.deepEqual(read(matterId), before);
+    apply({ kind: 'background', workRefs: [receipt.workRef],
+      deliveryEvents: [{ workRef: receipt.workRef, kind: 'result', text: '团队已回复' }] });
+    assertActive(read(result.matterId));
+  }
+});
+
+test('a formal dispatch cannot bind a second tagged inquiry as a batch peer', async t => {
+  const { mutate, dispatch, read } = lifecycleFixture(t);
+  for (const kind of ['task', 'inquiry']) await mutate('create', kind, { title: kind, kind });
+  const before = read('inquiry');
+  const contextTags = ['task', 'inquiry'].map(matterId => ({ kind: 'matter', matterId }));
+  const result = dispatch('JW-tagged-task', { contextTags });
+  assert.equal(result.matterId, 'task');
+  assert.equal(read('task').activeWorkRef, 'JW-tagged-task');
+  assert.deepEqual(read('inquiry'), before);
+});
+
+test('a formal continuation never binds to the predecessor inquiry, including a tagged or explicitly named owner', t => {
+  for (const [receipt, directive] of [
+    [{ workKind: 'task' }, { kind: 'inquiry' }],
+    [{ workKind: 'inquiry' }, { kind: 'task' }],
+    [{ workKind: 'inquiry' }, { targetMilestone: '更新生产' }],
+    [{ summary: '仅查询后修复缺陷' }, {}],
+    [{}, {}],
+  ]) {
+    const { apply, read, dispatch } = lifecycleFixture(t);
+    const { matterId } = dispatch('JW-before', { directive: { kind: 'inquiry', title: '检查当前状态' } });
+    const before = read(matterId);
+    const request = { operation: 'new', predecessorWorkRef: 'JW-before', workRef: 'JW-after', ...receipt };
+    const submit = status => apply({ contextTags: [{ kind: 'matter', matterId }], selectedWorkRef: 'JW-before',
+      directive: { matterId, title: '跟进处理', ...directive }, gatewayReceipts: [{ ...request, status }] });
+    const next = submit('queued');
+    assert.notEqual(next.matterId, matterId);
+    assert.equal(next.matterSummary.kind, 'task');
+    assert.equal(read(next.matterId).targetMilestone, directive.targetMilestone ?? '方案设计');
+    assert.equal(submit('replayed').matterId, next.matterId);
+    apply({ kind: 'background', workRefs: ['JW-after'], deliveryEvents: [{ workRef: 'JW-after', kind: 'result', text: '已处理' }] });
+    assertActive(read(next.matterId));
+    assert.deepEqual(read(matterId), before);
+  }
+});
+
+test('inquiry settlement accepts answers about historical failures in either the result or assistant reply', t => {
+  const { dispatch, read, apply } = lifecycleFixture(t);
+  const answer = '先前线上入口缺失已修复，不是功能失败，补测取消与恢复通过';
+  for (const [workRef, text, assistant] of [
+    ['JW-history-result', answer, ''],
+    ['JW-history-reply', '已核对记录', answer],
+    ['JW-history-both', '查询失败、未验证和检查失败的原因已查明', '原记录为 blocked / cancelled / error，现已恢复'],
+  ]) {
+    const { matterId } = dispatch(workRef, { directive: { kind: 'inquiry', title: '核对历史故障原因' } });
+    apply({ kind: 'background', workRefs: [workRef], turn: { assistant },
+      deliveryEvents: [{ workRef, kind: 'result', text, passed: true, outcome: 'passed' }] });
+    const matter = read(matterId);
+    assert.equal(matter.status, 'done', workRef);
+    assert.ok(matter.doneAt);
+    assert.equal(matter.shortSub, assistant || text);
+    assert.equal(matter.actionType, null);
+  }
+});
+
+test('inquiry settlement vetoes empty answers, structured failures, cancellation and failed host verification', t => {
+  const { dispatch, read, apply } = lifecycleFixture(t);
+  const workRef = 'JW-review';
+  const { matterId } = dispatch(workRef, { directive: { kind: 'inquiry', title: '核对近期情况' } });
+  const result = { workRef, kind: 'result', text: '已收到清单' };
+  const deliver = (deliveryEvents, assistant = '') => apply({ kind: 'background', workRefs: [workRef], deliveryEvents,
+    turn: { assistant } });
+  const adverse = [
+    { passed: false }, ...['failed', 'blocked', 'cancelled', 'stopped', 'error', 'untested', 'incomplete'].map(outcome => ({ outcome })),
+  ];
+  const bad = [
+    ...adverse,
+    { text: '' }, { text: '  \n' }, { text: undefined },
+    { verification: { outcome: 'failed' } }, { verification: { matterId } },
+    { verifications: [{ outcome: 'passed' }, { outcome: 'incomplete' }] },
+    { verification: { outcome: 'failed' }, verifications: [{ outcome: 'passed' }] },
+  ];
+  for (const item of bad) {
+    deliver([{ ...result, ...item }]);
+    assert.equal(read(matterId).status, 'active', JSON.stringify(item));
+  }
+  for (const event of [{ kind: 'failure' }, { kind: 'message', verification: { outcome: 'failed' } },
+    ...adverse.map(fields => ({ kind: 'message', ...fields })),
+    { kind: 'result', outcome: 'error' }, { kind: 'result', passed: false },
+    { kind: 'receipt', semanticKey: workRef + ':receipt:cancelled' },
+    { kind: 'receipt', semanticKey: workRef + ':receipt:cancelling' }]) {
+    deliver([result, { workRef, ...event }], '团队已回报');
+    assertActive(read(matterId));
+  }
+  apply({ kind: 'background', workRefs: [workRef], deliveryEvents: [result], directive: { status: 'cancelled' } });
+  assertActive(read(matterId));
+  assert.equal(read(matterId).doneAt, null);
+  assert.ok(!read(matterId).timeline.some(entry => entry.text.includes('自动结项')));
+  for (const text of ['', '   ', undefined, 123]) {
+    deliver([{ ...result, text }], '已拿到清单');
+    assertActive(read(matterId));
+    assert.equal(read(matterId).doneAt, null);
+  }
+  deliver([result, { kind: 'message', outcome: 'failed', workRef: 'JW-unrelated' }], '已拿到清单');
+  assert.equal(read(matterId).status, 'done');
+  assert.equal(read(matterId).shortSub, '已拿到清单');
+});
+
+test('inquiry questions outrank results until answered, then a final result closes once with no acceptance state', t => {
+  const { apply, read, setting } = lifecycleFixture(t);
+  const workRef = 'JW-ask', questionId = 'q-1';
+  const { matterId } = apply({ gatewayReceipts: [{ operation: 'new', workRef, summary: '仅查询近期情况' }] });
+  const result = { kind: 'result', workRef, text: '已发布三个版本' };
+  const question = { kind: 'question', workRef, attentionId: questionId, text: '想查哪个时间段？' };
+  const deliver = (deliveryEvents, extra) => apply({ kind: 'background', workRefs: [workRef], deliveryEvents, ...extra });
+  deliver([result, question], { directive: { status: 'active' } });
+  assert.equal(read(matterId).status, 'attention');
+  assert.equal(read(matterId).activeQuestionId, questionId);
+  assert.equal(read(matterId).actionType, 'clarify');
+  assert.equal(read(matterId).needAction, question.text);
+  deliver([result], { directive: { status: 'active' } });
+  assert.equal(read(matterId).status, 'attention');
+  assert.equal(read(matterId).activeQuestionId, questionId);
+  apply({ userText: '最近一周', gatewayReceipts: [{ operation: 'answer', workRef, questionId }] });
+  assertActive(read(matterId));
+  deliver([result], { directive: { status: 'blocked' } });
+  assert.equal(read(matterId).status, 'blocked');
+  deliver([result], { directive: { shortSub: '一周内已发布三个版本' } });
+  const done = read(matterId);
+  assert.equal(done.status, 'done');
+  assert.equal(done.doneAt, done.updatedAt);
+  assert.equal(done.shortSub, '一周内已发布三个版本');
+  assert.equal(done.actionType, null);
+  assert.equal(done.activeQuestionId, null);
+  assert.equal(done.needAction, '');
+  assert.deepEqual(done.options, []);
+  assert.deepEqual(done.acceptanceChecks, []);
+  assert.deepEqual(done.timeline[0], { at: done.doneAt, text: '后台已答复，只读询问自动结项', wait: false, workRef });
+  const after = setting();
+  deliver([result, question]);
+  assert.deepEqual(setting(), after);
+});
+
+test('inquiry settlement requires a current result, honors explicit holds and isolates shared pull tasks', async t => {
+  const { apply, dispatch, read, mutate, store, setting } = lifecycleFixture(t);
+  const workRef = 'JW-pull';
+  const { matterId } = dispatch(workRef, { directive: { kind: 'inquiry', title: '确认近期情况' } });
+  const result = { workRef, kind: 'result', text: '已回复', materialMode: 'pull', verifications: [{ matterId, outcome: 'passed' }] };
+  const deliver = (events, extra) => apply({ kind: 'background', workRefs: [workRef], deliveryEvents: events, ...extra });
+  for (const event of [{ ...result, workRef: 'JW-wrong' }, { ...result, conversationId: 'other' }, { ...result, kind: 'message' }]) {
+    deliver([event]);
+    assertActive(read(matterId));
+  }
+  deliver([result], { directive: { actionType: 'clarify' } });
+  assertActive(read(matterId));
+  deliver([result], { directive: { status: 'attention', actionType: 'clarify' } });
+  assert.equal(read(matterId).status, 'attention');
+  await mutate('update', matterId, { status: 'active' });
+  deliver([{ kind: 'question', attentionId: 'asked', workRef }, result], {
+    turn: { assistant: '' }, gatewayReceipts: [{ operation: 'answer', workRef, questionId: 'asked' }],
+  });
+  assert.equal(read(matterId).status, 'done');
+  assert.equal(read(matterId).shortSub, result.text);
+  for (const kind of ['inquiry', 'task']) await mutate('create', kind, { title: kind, kind });
+  // Older stores can contain a mixed binding that new formal dispatches must no longer create.
+  const legacy = setting();
+  for (const matter of legacy.value.matters.filter(m => ['task', 'inquiry'].includes(m.id))) {
+    matter.workRefs = ['JW-batch'];
+    matter.activeWorkRef = 'JW-batch';
+    matter.conversationId = 'conv';
+  }
+  store.save(PROJECTS_MATTERS_SETTING_ID, legacy.revision, legacy.value);
+  apply({ kind: 'background', workRefs: ['JW-batch'], deliveryEvents: [{ ...result, workRef: 'JW-batch', verifications: [] }] });
+  assert.equal(read('inquiry').status, 'done');
+  assert.equal(read('task').status, 'attention');
+  assert.equal(read('task').actionType, 'clarify');
+  assert.equal(read('task').doneAt, null);
+});
+
+test('inquiry results respect dependencies, scoped holds, historical work and formal task ownership', async t => {
+  const { apply, dispatch, read, mutate } = lifecycleFixture(t);
+  const task = dispatch('JW-dev', { directive: { title: '修复发布流程' } }).matterId;
+  const asked = dispatch('JW-old', { directive: { kind: 'inquiry', title: '查发布状态' } }).matterId;
+  const other = dispatch('JW-other', { directive: { kind: 'inquiry', title: '查测试进展' } }).matterId;
+  dispatch('JW-current', { directive: { kind: 'inquiry' } }, 'JW-old');
+  const report = (workRefs, directive) => apply({ kind: 'background', workRefs, directive,
+    deliveryEvents: workRefs.map(workRef => ({ workRef, kind: 'result', text: workRef + ' 已答复' })) });
+  report(['JW-old']);
+  assertActive(read(asked));
+  report(['JW-dev'], { kind: 'inquiry', status: 'active' });
+  assertActive(read(task));
+  assert.equal(read(task).kind, 'task');
+  report(['JW-current', 'JW-other'], { matterId: asked, status: 'blocked' });
+  assert.equal(read(asked).doneAt, null);
+  assert.equal(read(other).status, 'done');
+  assert.equal(read(other).shortSub, 'JW-other 已答复');
+  await mutate('update', asked, { depIds: [task] });
+  for (const action of ['accept_done', 'accept_advance']) {
+    const before = read(asked);
+    await assert.rejects(mutate(action, asked), err => err.status === 409 && /只读询问/.test(err.message));
+    assert.deepEqual(read(asked), before);
+  }
+  report(['JW-current']);
+  assert.equal(read(asked).status, 'blocked');
+  assert.equal(read(asked).doneAt, null);
+  await mutate('mark_done', task);
+  report(['JW-current']);
+  assert.equal(read(asked).status, 'done');
+});
+
 test('matter title reuse requires one exact normalized match in the same project and conversation', async t => {
   const { store, setting, mutate, apply, dispatch, read } = lifecycleFixture(t);
   for (const id of ['p', 'other']) await mutateProject(store, { revision: setting().revision, action: 'create', id, name: id });
@@ -634,6 +1096,53 @@ test('availability reads stop after two delta batches and include the latest com
   assert.equal(view.matters.find(m => m.activeWorkRef === 'JW-during-2').activeWorkCanSubmit, true);
 });
 
+test('kind changes reject in-flight work and unresolved attention or acceptance without committing other edits', async t => {
+  const { store, setting, dispatch, mutate, apply, read } = lifecycleFixture(t);
+  const { matterId } = dispatch('JW-task');
+  const pending = ['accept', 'clarify'].map(actionType => apply({
+    directive: { title: actionType, status: 'attention', actionType, needAction: '请核对' },
+  }).matterId);
+  const conflict = { status: 409, message: '关联进行中工单或待处理的事项不能切换类型' };
+  for (const id of [matterId, ...pending]) {
+    const before = setting();
+    const fields = { kind: 'inquiry', status: 'active', title: '不应提交' };
+    await assert.rejects(mutate('update', id, fields), conflict);
+    await assert.rejects(executeProjectTool(store, projectWriteToolName, { op: 'update_matter', id, ...fields }), conflict);
+    assert.deepEqual(setting(), before);
+    assert.equal(read(id).kind, 'task');
+  }
+  await mutate('update', matterId, { kind: 'task', note: '同类型仍可编辑' });
+  assert.equal(read(matterId).note, '同类型仍可编辑');
+});
+
+test('jarvis_projects_write forwards kind on single and batched create/update and returns the committed type', async t => {
+  const { store, read } = lifecycleFixture(t);
+  const properties = projectToolDefinitions.find(def => def.name === projectWriteToolName).parameters.properties;
+  for (const schema of [properties, properties.operations.items.properties]) assert.deepEqual(schema.kind.enum, ['task', 'inquiry']);
+  const write = input => executeProjectTool(store, projectWriteToolName, input);
+  const created = await write({ op: 'create_matter', title: '核实清单', id: 'ask', kind: 'inquiry' });
+  assert.equal(created.results[0].kind, 'inquiry');
+  assert.equal(read('ask').targetMilestone, '');
+  const updated = await write({ operations: [
+    { op: 'create_matter', id: 'draft', title: '待归类' },
+    { op: 'update_matter', matterId: 'draft', kind: 'inquiry' },
+  ] });
+  assert.deepEqual(updated.results.map(r => r.kind), ['task', 'inquiry']);
+  assert.equal(read('draft').kind, 'inquiry');
+  assert.equal(read('draft').targetMilestone, '');
+});
+
+test('batch_dispatch rejects inquiries atomically in either order and leaves the project log unchanged', async t => {
+  const { store, setting, mutate } = lifecycleFixture(t);
+  await mutateProject(store, { revision: 0, action: 'create', id: 'p', name: '测试' });
+  for (const kind of ['task', 'inquiry']) await mutate('create', kind, { title: kind, kind, projectId: 'p', status: 'plan' });
+  const before = setting();
+  for (const ids of [['task', 'inquiry'], ['inquiry', 'task'], ['inquiry']]) {
+    await assert.rejects(mutate('batch_dispatch', undefined, { ids }), { status: 400, message: '只读询问事项不支持批量交办' });
+    assert.deepEqual(setting(), before);
+  }
+});
+
 test('project tool receipts retain committed fields while the summary includes concurrent edits and deletions', async t => {
   for (const op of ['create_project', 'update_project', 'create_matter', 'update_matter', 'assign_matter', 'mark_done']) {
     const { store, dispatch, mutate, setting } = lifecycleFixture(t);
@@ -654,7 +1163,7 @@ test('project tool receipts retain committed fields while the summary includes c
     } });
     const result = await pending;
     const expected = project ? { op, id: 'p', name: '保存项目', mode: 'external' }
-      : { op, id: 'm', projectId: op === 'assign_matter' ? null : 'p',
+      : { op, id: 'm', kind: 'task', projectId: op === 'assign_matter' ? null : 'p',
         title: ['assign_matter', 'mark_done'].includes(op) ? '原事项' : '保存事项',
         status: op === 'assign_matter' ? 'plan' : op === 'mark_done' ? 'done' : 'blocked' };
     assert.deepEqual(result.results, [expected], op);

@@ -7,7 +7,8 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { createApp } from './server.mjs';
-import { extractAndApplyMatterUpdate } from './projects-matters.mjs';
+import { Store } from './store.mjs';
+import { extractAndApplyMatterUpdate, mutateMatter, mutateProject, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
 
 const root = new URL('./public/', import.meta.url);
 
@@ -35,6 +36,346 @@ async function until(check, label) {
     await delay(15);
   }
 }
+
+function inquiryHubData() {
+  return {
+    projects: [{ id: 'p', name: '积分' }, { id: 'other', name: '运营' }],
+    matters: [
+      ...['active', 'done', 'attention', 'plan', 'idea', 'blocked'].map(status => ({
+        id: 'q-' + status, kind: 'inquiry', title: '核实状态-' + status, status, targetMilestone: '',
+        projectId: status === 'blocked' ? null : 'p',
+      })),
+      { id: 'active', projectId: 'p', kind: 'task', status: 'active', title: '优化动效' },
+      { id: 'legacy', projectId: 'p', status: 'plan', title: '调整布局' },
+      { id: 'done', projectId: 'p', kind: 'task', status: 'done', title: '保存积分' },
+      { id: 'inbox', status: 'blocked', title: '确认预算' },
+    ],
+    trash: [],
+  };
+}
+
+async function openInquiryHub(t, hash, data = inquiryHubData()) {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  store.save('projects-matters', 0, data);
+  const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
+    url: 'http://example.invalid/' + hash, runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => w.close());
+  const d = w.document;
+  const byId = id => d.getElementById(id);
+  const errors = [];
+  const writes = [];
+  w.addEventListener('error', ev => errors.push(String(ev.error || ev.message)));
+  t.after(() => assert.deepEqual(errors, []));
+  const initialLoad = Promise.withResolvers();
+  w.fetch = async (path, { method, body }) => {
+    if (path === '/api/state') {
+      return Response.json({ projectsMatters: true, basic: store.setting('basic'), model: store.setting('model') });
+    }
+    if (path === '/api/projects-matters' && method === 'GET') {
+      await initialLoad.promise;
+      const view = await readProjectsMattersView(store);
+      delete view.matters.find(m => m.id === 'legacy').kind;
+      return Response.json(view);
+    }
+    assert.equal(method, 'PUT');
+    const payload = JSON.parse(body);
+    writes.push(payload);
+    if (path === '/api/projects-matters/matters') return Response.json(await mutateMatter(store, payload));
+    if (path === '/api/projects-matters/projects') return Response.json(await mutateProject(store, payload));
+    if (path === '/api/projects-matters/trash') return Response.json(await mutateTrash(store, payload));
+    throw new Error('Unexpected request ' + path);
+  };
+  await w.eval(['identity', 'layout', 'projects-matters', 'capabilities', 'project-hub', 'settings']
+    .map(name => readFileSync(new URL(name + '.js', root), 'utf8')).join('\n;\n'));
+  const pm = w.jarvisProjectsMatters;
+  assert.equal(pm.getState().loaded, false);
+  initialLoad.resolve();
+  await until(() => pm.getState().loaded, 'project hub initially loaded');
+  return { w, d, byId, pm, store, writes };
+}
+
+test('Inquiry UI: project lists, counts, inbox, overview and top navigation only include formal tasks', async t => {
+  const { d, byId, pm } = await openInquiryHub(t, '#projects/p/p');
+  const tab = id => d.querySelector(`[data-ph-project-tab="${id}"]`);
+  const inner = id => d.querySelector(`[data-ph-inner-tab="${id}"]`);
+  const listedIds = () => [...d.querySelectorAll('#ph-project-body [data-ph-item-id]')].map(el => el.dataset.phItemId);
+  assert.equal(tab('p').querySelector('.ph-proj-tab-count').textContent, '2');
+  assert.equal(tab('p').querySelector('.ph-proj-tab-warn'), null);
+  assert.equal(tab('other').querySelector('.ph-proj-tab-warn'), null);
+  assert.equal(tab('__inbox__').querySelector('.ph-proj-tab-count').textContent, '1');
+  assert.equal(inner('work').querySelector('.ph-inner-tab-cnt').textContent, '2');
+  assert.equal(inner('done').querySelector('.ph-inner-tab-cnt').textContent, '1');
+  assert.deepEqual(listedIds(), ['active', 'legacy']);
+  assert.doesNotMatch(byId('ph-project-body').textContent, /核实状态/);
+  d.querySelector('[data-ph-item-id="active"]').click();
+  assert.ok(byId('ph-dr-milestone'));
+  assert.doesNotMatch(byId('ph-detail-backdrop').textContent, /核实状态/);
+  byId('ph-close-drawer').click();
+  inner('done').click();
+  assert.deepEqual(listedIds(), ['done']);
+  tab('__inbox__').click();
+  assert.deepEqual(listedIds(), ['inbox']);
+  assert.match(byId('ph-project-body').textContent, /1 条待整理/);
+
+  byId('ph-subtab-overview').click();
+  await pm.refresh();
+  assert.equal(byId('ph-overview-badge').textContent, '1');
+  assert.deepEqual([...d.querySelectorAll('[data-ph-ov-item]')].map(el => el.dataset.phOvItem), ['inbox']);
+  assert.doesNotMatch(byId('ph-overview-body').textContent, /核实状态/);
+  assert.equal(d.querySelector('[data-ph-ov-proj="p"] .ph-ov-status-col').textContent, '推进中：优化动效');
+  assert.equal(d.querySelector('[data-ph-ov-proj="p"] .ph-ov-count-col').textContent, '2 项');
+  assert.equal(d.querySelector('[data-ph-ov-proj="__inbox__"] .ph-ov-count-col').textContent, '1 条');
+  assert.equal(byId('context-toggle').querySelector('.pm-toggle-badge').textContent, '1');
+  for (const badge of d.querySelectorAll('#nav-projects-badge, [data-projects-nav-badge]')) {
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, byId('ph-overview-badge').textContent);
+  }
+});
+
+test('Inquiry UI: saving a note or title never reconfirms autonomy, while explicit changes still save', async t => {
+  const data = inquiryHubData();
+  for (const id of ['active', 'q-active']) {
+    Object.assign(data.matters.find(m => m.id === id), { involvement: 'auto', autonomyGranted: false });
+  }
+  const { w, byId, pm, writes, store } = await openInquiryHub(t, '#projects/p/p', data);
+  const edit = async (field, value) => {
+    const control = byId(field);
+    control.value = value;
+    control.dispatchEvent(new w.Event(control.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    const before = writes.length;
+    byId('ph-dr-save').click();
+    await until(() => writes.length > before && !pm.isSaving(), 'drawer update received');
+    return writes.at(-1);
+  };
+  for (const [id, field] of [['active', 'ph-dr-title'], ['q-active', 'ph-dr-note']]) {
+    w.projectHubUI.enter('#projects/item/' + id);
+    assert.equal(pm.getMatter(id).autonomyGranted, false);
+    const payload = await edit(field, '仅修改文字');
+    assert.equal(payload.action, 'update');
+    assert.equal(Object.hasOwn(payload, 'involvement'), false);
+    const saved = (await readProjectsMattersView(store)).matters.find(m => m.id === id);
+    assert.equal(saved[field === 'ph-dr-note' ? 'note' : 'title'], '仅修改文字');
+    assert.equal(saved.involvement, 'auto');
+    assert.equal(saved.autonomyGranted, false);
+  }
+  assert.equal((await edit('ph-dr-involvement', 'deep')).involvement, 'deep');
+  assert.equal(pm.getMatter('q-active').involvement, 'deep');
+  assert.equal((await edit('ph-dr-involvement', 'auto')).involvement, 'auto');
+  assert.equal(pm.getMatter('q-active').autonomyGranted, true);
+});
+
+test('Inquiry UI: only previously assigned external projects appear, and switching a task to external omits hidden involvement', async t => {
+  const data = inquiryHubData();
+  data.projects.push({ id: 'ext', name: '外部', mode: 'external' }, { id: 'ext2', name: '其他外部', mode: 'external' });
+  data.matters.find(m => m.id === 'q-done').projectId = 'ext';
+  const { w, byId, pm, writes } = await openInquiryHub(t, '#projects/item/q-active', data);
+  const projects = () => [...byId('ph-dr-project').options].map(option => option.value);
+  assert.ok(projects().includes('p') && !projects().includes('ext'));
+  w.projectHubUI.enter('#projects/item/q-done');
+  assert.equal(byId('ph-dr-project').value, 'ext');
+  assert.ok(!projects().includes('ext2'));
+  assert.equal(byId('ph-dr-involvement'), null);
+
+  w.projectHubUI.enter('#projects/item/active');
+  byId('ph-dr-involvement').value = 'auto';
+  byId('ph-dr-involvement').dispatchEvent(new w.Event('change'));
+  byId('ph-dr-project').value = 'ext';
+  byId('ph-dr-project').dispatchEvent(new w.Event('change'));
+  assert.equal(byId('ph-dr-involvement'), null);
+  byId('ph-dr-save').click();
+  await until(() => writes.length && !pm.isSaving(), 'external assignment saved');
+  assert.equal(pm.getMatter('active').projectId, 'ext');
+  assert.equal(Object.hasOwn(writes[0], 'involvement'), false);
+  assert.notEqual(pm.getMatter('active').autonomyGranted, true);
+});
+
+test('Inquiry UI: save preserves the draft without a PUT if the selected project became external', async t => {
+  const data = inquiryHubData();
+  const inquiry = data.matters.find(m => m.id === 'q-active');
+  inquiry.createdAt = inquiry.updatedAt = '2026-12-24T00:00:00.000Z';
+  const { w, byId, pm, writes, store } = await openInquiryHub(t, '#projects/item/q-active', data);
+  const original = pm.getMatter(inquiry.id);
+  byId('ph-dr-project').value = 'other';
+  byId('ph-dr-project').dispatchEvent(new w.Event('change'));
+  const note = byId('ph-dr-note');
+  note.focus(); // Keep the existing drawer mounted during the background refresh.
+  note.value = '保留这条草稿';
+  note.dispatchEvent(new w.Event('input'));
+  await mutateProject(store, { action: 'update', revision: pm.getState().revision, id: 'other', mode: 'external' });
+  await pm.refresh();
+  assert.equal(pm.getProject('other').mode, 'external');
+  assert.deepEqual(pm.getMatter(inquiry.id), original);
+  byId('ph-dr-save').click();
+  assert.deepEqual(writes, []);
+  assert.equal(byId('ph-toast-host').textContent, '目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+  assert.equal(byId('ph-detail-backdrop').hidden, false);
+  assert.equal(byId('ph-dr-note').value, '保留这条草稿');
+  assert.equal(byId('ph-dr-project').value, 'other');
+  assert.equal(pm.getMatter('q-active').projectId, 'p');
+});
+
+test('Inquiry UI: pending autonomy needs an explicit checkbox and one save to reconfirm', async t => {
+  const data = inquiryHubData();
+  Object.assign(data.matters.find(m => m.id === 'q-active'), { involvement: 'auto', autonomyGranted: false });
+  const { w, byId, pm, writes, store } = await openInquiryHub(t, '#projects/item/q-active', data);
+  const confirm = () => byId('ph-dr-reconfirm-autonomy');
+  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '托管待确认');
+  assert.equal(confirm().checked, false);
+  assert.match(confirm().labels[0].textContent, /重新确认托管/);
+  assert.equal(w.projectHubUI.isDirty(), false);
+  confirm().click();
+  assert.equal(w.projectHubUI.isDirty(), true);
+  assert.equal(writes.length, 0);
+  byId('ph-dr-save').click();
+  await until(() => !pm.isSaving() && writes.length === 1, 'explicit reconfirmation saved');
+  assert.equal(writes[0].involvement, 'auto');
+  assert.equal((await readProjectsMattersView(store)).matters.find(m => m.id === 'q-active').autonomyGranted, true);
+  assert.equal(confirm(), null);
+  assert.equal(byId('ph-dr-involvement').selectedOptions[0].textContent, '托管少打扰');
+  assert.equal(w.projectHubUI.isDirty(), false);
+});
+
+test('Inquiry UI: existing inquiry dependencies remain visible, block completion, and can be removed beyond candidate limits', async t => {
+  const data = inquiryHubData();
+  data.projects.find(p => p.id === 'other').upstreamDeps = ['q-active'];
+  data.matters.find(m => m.id === 'active').depIds = ['q-active', 'q-done'];
+  data.matters.find(m => m.id === 'inbox').depIds = ['q-active'];
+  data.matters.push({ id: 'idea', projectId: 'p', title: '更换配色', status: 'idea', depIds: ['q-active'] });
+  data.matters.unshift(...Array.from({ length: 42 }, (_, i) => ({
+    id: 'old-' + i, projectId: 'p', title: '历史事项 ' + i, status: 'done',
+  })));
+  const { d, byId, pm, store } = await openInquiryHub(t, '#projects/p/p', data);
+  const tab = id => d.querySelector(`[data-ph-project-tab="${id}"]`);
+  const row = id => d.querySelector(`[data-ph-item-id="${id}"]`);
+  const bound = status => [...d.querySelectorAll('.ph-dep-opt')]
+    .find(label => label.textContent.includes('核实状态-' + status))?.querySelector('input');
+  assert.equal(row('q-active'), null);
+  assert.equal(row('active').querySelector('.ph-btn-soft-green').disabled, true);
+  assert.equal(row('idea').querySelector('.ph-row-check').disabled, true);
+  assert.ok(tab('other').querySelector('.ph-proj-tab-warn'));
+  assert.equal(byId('nav-projects-badge').textContent, '2');
+  assert.equal(byId('ph-overview-badge').textContent, '2');
+
+  row('active').click();
+  assert.equal(byId('ph-dr-done').disabled, true);
+  assert.equal(bound('active').checked, true);
+  assert.equal(bound('done').checked, true);
+  assert.equal(bound('attention'), undefined);
+  bound('active').click();
+  byId('ph-dr-save').click();
+  await until(() => pm.getMatter('active').depIds.length === 1 && !pm.isSaving(), 'item dependency removed');
+  assert.deepEqual((await readProjectsMattersView(store)).matters.find(m => m.id === 'active').depIds, ['q-done']);
+  assert.equal(bound('active'), undefined);
+  assert.equal(byId('ph-dr-done').disabled, false);
+  byId('ph-close-drawer').click();
+  assert.equal(row('active').querySelector('.ph-btn-soft-green').disabled, false);
+
+  byId('ph-subtab-overview').click();
+  assert.equal(d.querySelector('[data-ph-ov-item="inbox"] button').disabled, true);
+  assert.equal(d.querySelector('[data-ph-ov-item="q-active"]'), null);
+  d.querySelector('[data-ph-ov-proj="other"]').click();
+  assert.match(byId('ph-project-body').querySelector('.ph-upstream-strip').textContent, /核实状态-active/);
+  d.querySelector('[data-ph-inner-tab="about"]').click();
+  assert.match(d.querySelector('.ph-about-val button').textContent, /核实状态-active/);
+  byId('ph-edit-project-btn').click();
+  assert.equal(bound('active').checked, true);
+  assert.equal(bound('done'), undefined);
+  bound('active').click();
+  byId('ph-project-form').requestSubmit();
+  await until(() => byId('ph-project-backdrop').hidden && !pm.isSaving(), 'project dependency removed');
+  assert.deepEqual((await readProjectsMattersView(store)).projects.find(p => p.id === 'other').upstreamDeps, []);
+  assert.equal(tab('other').querySelector('.ph-proj-tab-warn'), null);
+  assert.equal(byId('nav-projects-badge').textContent, '1');
+  assert.equal(byId('ph-overview-badge').textContent, '1');
+
+  await mutateMatter(store, { action: 'mark_done', revision: pm.getState().revision, id: 'q-active' });
+  await pm.refresh();
+  tab('p').click();
+  assert.equal(row('idea').querySelector('.ph-row-check').disabled, false);
+  byId('ph-subtab-overview').click();
+  assert.equal(d.querySelector('[data-ph-ov-item="inbox"] button').disabled, false);
+});
+
+test('Inquiry UI: the drawer excludes hidden statuses for new transitions and preserves existing plan and idea values', async t => {
+  const { w, byId } = await openInquiryHub(t, '#projects/p/p');
+  const options = id => {
+    w.projectHubUI.enter('#projects/item/' + id);
+    const select = byId('ph-dr-status');
+    assert.equal(select.value, id.startsWith('q-') ? id.slice(2) : 'active');
+    return [...select.options].map(option => option.value);
+  };
+  for (const id of ['q-active', 'q-done', 'q-blocked', 'q-attention']) {
+    const values = options(id);
+    assert.ok(!values.includes('plan') && !values.includes('idea'), id);
+    assert.ok(values.includes('active') && values.includes('cancelled'), id);
+  }
+  for (const id of ['q-plan', 'q-idea']) assert.ok(options(id).includes('active'));
+  const task = options('active');
+  assert.ok(task.includes('plan') && task.includes('idea'));
+});
+
+test('Inquiry UI: direct and workbench routes open the drawer, and trash restores or purges without adding roadmap items', async t => {
+  const { w, d, byId, pm, store } = await openInquiryHub(t, '#projects/item/q-done');
+  const drawer = byId('ph-detail-backdrop');
+  const badge = '.pm-mini-badge.inquiry';
+  const trash = byId('ph-trash-backdrop');
+  assert.equal(drawer.hidden, false);
+  assert.equal(byId('ph-dr-title').value, '核实状态-done');
+  assert.equal(drawer.querySelector(badge).textContent, '询问');
+  assert.equal(byId('ph-dr-milestone'), null);
+  assert.equal(w.projectHubUI.isDirty(), false);
+  assert.equal(d.querySelector('[data-ph-item-id="q-done"]'), null);
+  byId('ph-close-drawer').click();
+
+  w.location.hash = '';
+  await until(() => !byId('conversation-page').hidden, 'returned to the workbench');
+  byId('context-toggle').click();
+  d.querySelector('.pm-matter-row[data-matter-id="q-active"]').click();
+  byId('pm-sheet-open-hub-btn').click();
+  await until(() => !drawer.hidden && !byId('projects-page').hidden, 'opened from the workbench sheet');
+  assert.equal(w.location.hash, '#projects/item/q-active');
+  assert.equal(byId('ph-dr-title').value, '核实状态-active');
+  assert.equal(byId('ph-dr-milestone'), null);
+  assert.equal(byId('ph-dr-save-dispatch'), null);
+  byId('ph-dr-note').value = '仅核实';
+  byId('ph-dr-note').dispatchEvent(new w.Event('input', { bubbles: true }));
+  byId('ph-dr-save').click();
+  await until(() => pm.getMatter('q-active')?.note === '仅核实' && !pm.isSaving(), 'inquiry metadata saved');
+  assert.equal(pm.getMatter('q-active').targetMilestone, '');
+  assert.equal(pm.getMatter('q-active').kind, 'inquiry');
+  assert.equal(w.projectHubUI.isDirty(), false);
+
+  const moveToTrash = async () => {
+    byId('ph-dr-delete').click();
+    await until(() => drawer.hidden && !pm.getMatter('q-active'), 'inquiry deleted');
+    assert.equal(byId('ph-trash-btn').textContent, '回收站 · 1');
+    byId('ph-trash-btn').click();
+    assert.equal(trash.querySelector('.ph-trash-title').textContent, '核实状态-active');
+    assert.equal(trash.querySelector(badge).textContent, '询问');
+  };
+  await moveToTrash();
+  trash.querySelector('[data-ph-trash-restore]').click();
+  await until(() => byId('ph-trash-empty-state'), 'inquiry restored');
+  byId('ph-trash-close').click();
+  assert.equal(pm.getMatter('q-active').kind, 'inquiry');
+  assert.ok(d.querySelector('.pm-matter-row[data-matter-id="q-active"] .pm-mini-badge.inquiry'));
+  assert.equal(d.querySelector('[data-ph-item-id="q-active"]'), null);
+  w.location.hash = '#projects/item/q-blocked';
+  await until(() => byId('ph-dr-title')?.value === '核实状态-blocked', 'unassigned inquiry opened');
+  assert.equal(byId('ph-dr-save-dispatch'), null);
+  assert.deepEqual([...d.querySelectorAll('.ph-inbox-row')].map(row => row.dataset.phItemId), ['inbox']);
+  w.location.hash = '#projects/item/q-active';
+  await until(() => byId('ph-dr-title')?.value === '核实状态-active', 'restored inquiry reopened');
+  await moveToTrash();
+  trash.querySelector('[data-ph-trash-purge]').click();
+  await until(() => byId('ph-trash-empty-state'), 'inquiry purged');
+  const persisted = await readProjectsMattersView(store);
+  assert.equal(persisted.trash.length, 0);
+  assert.equal(persisted.matters.some(m => m.id === 'q-active'), false);
+  assert.equal(persisted.matters.some(m => m.id === 'active'), true);
+});
 
 test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inbox, batch dispatch, drawer deps/logs, overview, XSS, CAS 409 & reload persistence', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-ph-ui-'));

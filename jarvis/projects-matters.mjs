@@ -4,6 +4,7 @@ import { UserError } from './config.mjs';
 
 export const PROJECTS_MATTERS_SETTING_ID = 'projects-matters';
 export const PROJECT_MODES = Object.freeze(['sj', 'external']);
+export const MATTER_KINDS = Object.freeze(['task', 'inquiry']);
 export const MILESTONES = Object.freeze(['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
 export const MATTER_STATUSES = Object.freeze(['attention', 'active', 'blocked', 'plan', 'idea', 'paused', 'done', 'cancelled']);
 export const ACTION_TYPES = Object.freeze(['decide', 'clarify', 'accept']);
@@ -124,6 +125,26 @@ function cleanSingleLine(value, maxChars, label, { required = true, truncate = f
     return normalized.slice(0, maxChars).trimEnd();
   }
   return normalized;
+}
+
+function singleLineTitle(value) {
+  return typeof value === 'string' ? value.replace(/[\s\u0000-\u001f\u007f-\u009f]+/gu, ' ').trim() : '';
+}
+
+function truncateTitle(title, max) {
+  return Array.from(title).slice(0, max).join('').trimEnd();
+}
+
+export function matterReceiptMetadata({ matterTitle, projectId, workKind }) {
+  const fullTitle = singleLineTitle(matterTitle);
+  const title = truncateTitle(fullTitle, 60);
+  const id = typeof projectId === 'string' ? projectId.trim() : '';
+  return {
+    ...(title && { matterTitle: title }),
+    ...(title !== fullTitle && { matterTitleTruncated: true }),
+    ...(PROJECT_ID_PATTERN.test(id) && !RESERVED_PROJECT_IDS.has(id) && { projectId: id }),
+    ...(MATTER_KINDS.includes(workKind) && { workKind }),
+  };
 }
 
 function cleanMultiLine(value, maxChars, label, { required = false, truncate = false } = {}) {
@@ -854,13 +875,14 @@ function grantAutonomy(matter, state, revision) {
 
 function normalizeStoredMatter(raw, validProjectIds) {
   if (!isPlainObject(raw) || typeof raw.id !== 'string' || !MATTER_ID_PATTERN.test(raw.id)) return null;
-  const title = typeof raw.title === 'string' ? raw.title.replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxMatterTitleChars) : '';
+  const title = truncateTitle(singleLineTitle(raw.title), LIMITS.maxMatterTitleChars);
   if (!title) return null;
   const projectId = typeof raw.projectId === 'string' && (!validProjectIds || validProjectIds.has(raw.projectId)) ? raw.projectId : null;
   const status = MATTER_STATUSES.includes(raw.status) ? raw.status : 'active';
+  const kind = raw.kind === 'inquiry' ? 'inquiry' : 'task';
   const actionType = status === 'attention' && ACTION_TYPES.includes(raw.actionType) ? raw.actionType : null;
   const involvement = INVOLVEMENT_MODES.includes(raw.involvement) ? raw.involvement : 'deep';
-  const targetMilestone = typeof raw.targetMilestone === 'string' && MILESTONES.includes(raw.targetMilestone) ? raw.targetMilestone : '';
+  const targetMilestone = kind === 'task' && MILESTONES.includes(raw.targetMilestone) ? raw.targetMilestone : '';
   const group = projectId && typeof raw.group === 'string'
     ? raw.group.replace(SINGLE_LINE_CONTROL, ' ').replace(/\s+/g, ' ').trim().slice(0, LIMITS.maxGroupNameChars)
     : '';
@@ -899,6 +921,7 @@ function normalizeStoredMatter(raw, validProjectIds) {
     ...(actionType === 'accept' && isPlainObject(raw.verification) && { verification: structuredClone(raw.verification) }),
     ...(quotes && { productionCheck: { ...quotes, workRef: activeWorkRef, reportRef: raw.productionCheck.reportRef } }),
     id: raw.id,
+    kind,
     projectId,
     title,
     group,
@@ -1452,12 +1475,15 @@ export async function mutateProject(store, input, options = {}) {
   return readProjectsMattersView(store, options);
 }
 
+function unmetDependency(state, matter) {
+  return matter.depIds.map(id => state.matters.find(item => item.id === id))
+    .find(dep => dep && dep.status !== 'done');
+}
+
 function assertDepsSatisfied(state, matter) {
-  const unmet = (matter.depIds || [])
-    .map(depId => state.matters.find(item => item.id === depId))
-    .filter(dep => dep && dep.status !== 'done');
-  if (unmet.length) {
-    throw new UserError(`需先完成前置「${unmet[0].title}」后才能标记完成`, 409);
+  const unmet = unmetDependency(state, matter);
+  if (unmet) {
+    throw new UserError(`需先完成前置「${unmet.title}」后才能标记完成`, 409);
   }
 }
 
@@ -1479,7 +1505,7 @@ function validateMilestone(value) {
 
 export async function mutateMatter(store, input, options = {}) {
   const allowedKeys = [
-    'revision', 'action', 'id', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
+    'revision', 'action', 'id', 'kind', 'projectId', 'title', 'scope', 'involvement', 'targetMilestone',
     'acceptanceCriteria', 'pinned', 'status', 'group', 'nextAction', 'note', 'depIds',
     'logText', 'ids', 'targetProjectId', 'targetGroup', 'targetStatus',
     'optionId', 'optionIndex', 'nextMilestone', 'reason',
@@ -1492,6 +1518,9 @@ export async function mutateMatter(store, input, options = {}) {
     'add_log', 'mark_done', 'restore_plan', 'batch_dispatch', 'assign',
   ];
   if (!actions.includes(action)) throw new UserError('不支持的事项操作', 400);
+  if (input.kind !== undefined && (!['create', 'update'].includes(action) || !MATTER_KINDS.includes(input.kind))) {
+    throw new UserError('事项类型不正确', 400);
+  }
 
   saveWithCas(store, revision, state => {
     const timestamp = nowIso();
@@ -1535,6 +1564,7 @@ export async function mutateMatter(store, input, options = {}) {
             : '创建事项并纳入项目跟进';
       const matter = normalizeStoredMatter({
         id,
+        kind: input.kind,
         projectId,
         title,
         group,
@@ -1582,10 +1612,11 @@ export async function mutateMatter(store, input, options = {}) {
           uniqueIds.push(rawId);
         }
       }
+      const selected = uniqueIds.map(mid => state.matters.find(item => item.id === mid));
+      if (selected.some(m => !m)) throw new UserError('包含不存在的事项，请刷新后重试', 404);
+      if (selected.some(m => m.kind === 'inquiry')) throw new UserError('只读询问事项不支持批量交办', 400);
       const targets = [];
-      for (const mid of uniqueIds) {
-        const m = state.matters.find(item => item.id === mid);
-        if (!m) throw new UserError('包含不存在的事项，请刷新后重试', 404);
+      for (const m of selected) {
         const proj = m.projectId ? state.projects.find(p => p.id === m.projectId) : null;
         if (!proj || proj.mode === 'external') {
           throw new UserError('只有接入 SuperJarvis 的项目事项才支持下发，请先归入对应项目', 400);
@@ -1676,6 +1707,14 @@ export async function mutateMatter(store, input, options = {}) {
 
     if (action === 'update') {
       const notes = [];
+      if (input.kind !== undefined && input.kind !== matter.kind) {
+        if (matter.activeWorkRef || matter.status === 'attention' || matter.actionType === 'accept') {
+          throw new UserError('关联进行中工单或待处理的事项不能切换类型', 409);
+        }
+        matter.kind = input.kind;
+        matter.targetMilestone = matter.kind === 'inquiry' ? '' : '方案设计';
+        notes.push(matter.kind === 'inquiry' ? '改为只读询问' : '改为正式任务');
+      }
       if (input.title !== undefined) {
         const title = cleanSingleLine(input.title, LIMITS.maxMatterTitleChars, '事项标题');
         if (title !== matter.title) { matter.title = title; notes.push('修改事项标题'); }
@@ -1697,7 +1736,7 @@ export async function mutateMatter(store, input, options = {}) {
       }
       if (input.targetMilestone !== undefined) {
         const ms = validateMilestone(input.targetMilestone);
-        if (ms !== matter.targetMilestone) {
+        if (matter.kind === 'task' && ms !== matter.targetMilestone) {
           matter.targetMilestone = ms;
           if (ms) notes.push(`目标完成阶段调整为「${ms}」`);
         }
@@ -1897,6 +1936,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'accept_done') {
+      if (matter.kind === 'inquiry') throw new UserError('只读询问不支持阶段验收', 409);
       if (!['attention', 'active'].includes(matter.status)) {
         throw new UserError('只有待处理或推进中的事项才能执行验收操作', 409);
       }
@@ -1919,6 +1959,7 @@ export async function mutateMatter(store, input, options = {}) {
     }
 
     if (action === 'accept_advance') {
+      if (matter.kind === 'inquiry') throw new UserError('只读询问没有下一验收阶段', 409);
       if (!['attention', 'active'].includes(matter.status)) {
         throw new UserError('只有待处理或推进中的事项才能执行验收操作', 409);
       }
@@ -1980,7 +2021,7 @@ export async function mutateMatter(store, input, options = {}) {
   }, saved => {
     const result = options[toolWriteResult];
     if (result && !['delete', 'add_log', 'batch_dispatch'].includes(action)) {
-      result.item = pickFields(saved.matters.find(m => m.id === input.id), ['id', 'projectId', 'title', 'status']);
+      result.item = pickFields(saved.matters.find(m => m.id === input.id), ['id', 'projectId', 'title', 'status', 'kind']);
     }
   });
 
@@ -2171,13 +2212,14 @@ export function formatProjectsMattersForPrompt(store, { kind = 'user', canReadPr
 
   const matterLines = openMatters.length
     ? openMatters.map(m => {
-      if (background) return JSON.stringify({ id: m.id, title: m.title, projectId: m.projectId, revision,
+      if (background) return JSON.stringify({ id: m.id, kind: m.kind, title: m.title, projectId: m.projectId, revision,
         status: m.status, actionType: m.actionType, involvement: m.involvement, scope: m.scope,
         targetMilestone: m.targetMilestone, acceptanceCriteria: m.acceptanceCriteria,
         workRefs: m.workRefs.filter(ref => batchRefs.has(ref)) });
       const pName = m.projectId ? (projectMap.get(m.projectId)?.name || m.projectId) : '未归类';
       const refs = m.workRefs.length ? `｜工单: ${m.workRefs.join(',')}` : '';
-      return `- [${m.id}] (${pName}) ${m.title}｜状态: ${m.status}${m.actionType ? '/' + m.actionType : ''}｜介入: ${m.involvement}｜阶段: ${m.targetMilestone || '未设定'}${refs}`;
+      const stage = m.kind === 'inquiry' ? '只读询问' : `阶段: ${m.targetMilestone || '未设定'}`;
+      return `- [${m.id}] (${pName}) ${m.title}｜状态: ${m.status}${m.actionType ? '/' + m.actionType : ''}｜介入: ${m.involvement}｜${stage}${refs}`;
     }).join('\n')
     : '（当前无进行中或待处理事项）';
 
@@ -2204,6 +2246,7 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
   const backgroundRules = background
     ? [
       '当前为后台反馈轮次约束：',
+      '- kind="inquiry" 是只读询问，直接转达答复即可，收到最终结果后系统自动结项，无需申请阶段验收。仍有问题或阻塞时请明确标为 attention 或 blocked。',
       '- 绝不可将 status 设为 done 或 cancelled；若团队已真正完成并验证了该事项设定的 targetMilestone（「更新生产」须分开记录已部署的版本、服务检查与功能实测），请将 status 设为 "attention"、actionType 设为 "accept"，并在 acceptanceChecks 列出 1–5 条实测交付要点供用户验收。',
       '- 界面功能需按真实用户路径核对。注明目标版本和环境、普通用户角色与数据前提，从正常起点找到可见入口，实际操作、刷新读回并检查下游展示，附可复核的截图或测试记录。接口调用、直接改状态、静态资源一致和健康检查均不能证明入口可用。缺证据时在授权范围内继续核验或明确报告阻塞，不得宣称全流程通过。禁止为验证擅自写入生产数据。',
       '- 仅当本批当前工单的最终结果有独立的「生产实测 」单行 JSON 记录，包含 version、role、entry、action、observed、evidence，且没有未答问题、失败或继续交办时，才可提交「更新生产」验收。只引用本单记录，缺失时先要求负责部门补测。',
@@ -2222,7 +2265,8 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
       '前台对话规则：',
       '- 进度询问与团队报告不能替用户确认验收。不要在事项指令中填写 done 或 cancelled。用户明确要求结束指定事项时使用项目管理工具，验收使用事项上的确认操作。',
       '- 交办界面功能时，把真实用户路径写进事项验收标准和交办要求，列明用户角色、数据前提、正常起点、可见入口、操作、刷新读回与下游结果，要求测试和审核部门记录同一版本的独立实测证据。',
-      '- 纯闲聊、普通咨询、仅查进度或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
+      '- 纯闲聊、普通咨询、无需交办的进度查询或只读调研时，不要输出 ```jarvis-matter``` 代码块，也不要新建事项。',
+      '- 调用 jarvis_work_submit 时，operation: "new" 的普通交办请在顶层填写 matterTitle（8–25 字，概括目标，避免照抄口语），明确归属时从项目列表填写 projectId。只读询问、查进度或核对现状填 workKind: "inquiry"，不设阶段；开发、修复或交付填 "task"。新建事项指令的 kind 与 workKind 一致。',
       '- 当且仅当你为用户立项交办真实工作、更新已有事项阶段，或抛出需要用户拍板/澄清的决策选项时，在回复正文最末尾输出一个 ```jarvis-matter``` JSON 块。',
       '- 用户明示少打扰/全权定夺/直接推进到底时，新建或更新事项可将 involvement 设为 "auto"（托管少打扰）；该策略会自动透传给后台团队，常规实现与通用交互细节由子部门（L1）与集团贾维斯（L2）分层自主决策并写入 decisions 供事后回溯。',
       ...(canReadProjects ? [`- 用户询问项目计划、待归类暂存、依赖关系、重大决策记录、项目进展或回收站内容时，先调用 ${projectReadToolName} 按需查询准确 ID 与详情。`] : []),
@@ -2243,7 +2287,7 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
     '',
     '如需同步事项状态，在回复正文最末尾附加唯一一个如下 JSON 代码块（仅填写需要建立或更新的字段，用户界面会自动剥离此代码块）：',
     '```jarvis-matter',
-    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|blocked|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"decisions":[{"tier":"L1|L2","actorRole":"department|management|root","actorName":"决策主体名称","title":"决策标题","situation":"当时背景","options":["方案A","方案B"],"chosen":"采用结论","rationale":"决策依据","evidence":"可选SHA或文件"}],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
+    '{"op":"upsert","matterId":"可选，更新已有事项时填写","projectId":"可选项目id或null","kind":"task|inquiry","title":"事项标题","scope":"目标与边界","targetMilestone":"方案设计|交互 Demo|提交待审 PR|合并 main|更新生产","acceptanceCriteria":"验收标准","status":"active|attention|blocked|paused","actionType":"decide|clarify|accept","needAction":"需要用户决定的1句话","shortSub":"右侧列表1行摘要","options":[{"title":"推荐方案","desc":"简要说明","recommended":true,"replyText":"按方案1推进：..."}],"acceptanceChecks":["已验证要点1"],"decisions":[{"tier":"L1|L2","actorRole":"department|management|root","actorName":"决策主体名称","title":"决策标题","situation":"当时背景","options":["方案A","方案B"],"chosen":"采用结论","rationale":"决策依据","evidence":"可选SHA或文件"}],"workRefs":["仅填真实workRef"],"timelineNote":"本轮进展一句话"}',
     '```',
   ].join('\n');
 }
@@ -2273,7 +2317,10 @@ function parseLastMatterDirective(assistantText) {
     if (!rawJson || rawJson.length > 16000) continue;
     try {
       const parsed = JSON.parse(rawJson);
-      if (isPlainObject(parsed)) lastValid = parsed;
+      if (isPlainObject(parsed)) {
+        if (!MATTER_KINDS.includes(parsed.kind)) delete parsed.kind;
+        lastValid = parsed;
+      }
     } catch { /* Ignore malformed directive JSON; deterministic fallback still reconciles real receipts/questions. */ }
   }
   return {
@@ -2291,8 +2338,113 @@ function firstMeaningfulLine(text, maxChars = LIMITS.maxNeedActionChars) {
   return line.slice(0, maxChars);
 }
 
+function stripSummaryMetadata(summary) {
+  // Consume URL parentheses first, but remember which enclosing groups contained a link.
+  const urlMarker = '\uFFFC';
+  const metadata = /仓库|生产|路径|分支|\b(?:repo(?:sitory)?|production|path|branch)\b|[\w.-]*\/[\w.-]+|[A-Z]:\\/i;
+  const isMetadata = group => group.includes(urlMarker) || metadata.test(group);
+  let text = '', group = '', depth = 0;
+  for (const char of stripSummaryUrls(summary, urlMarker)) {
+    if (char === '(' || char === '（') depth++;
+    if (!depth) {
+      text += char === urlMarker ? ' ' : char;
+      continue;
+    }
+    group += char;
+    if ((char === ')' || char === '）') && --depth === 0) {
+      text += isMetadata(group) ? ' ' : group;
+      group = '';
+    }
+  }
+  return text + (isMetadata(group) ? '' : group);
+}
+
+function stripSummaryUrls(text, replacement = ' ') {
+  const scheme = /https?:\/\//gi;
+  let output = '', cursor = 0, match;
+  while ((match = scheme.exec(text))) {
+    const quoted = text[match.index - 1] === "'";
+    output += text.slice(cursor, quoted ? match.index - 1 : match.index) + replacement;
+    let depth = 0;
+    for (cursor = scheme.lastIndex; cursor < text.length; cursor++) {
+      const char = text[cursor];
+      if (/[\s，。；：、！？）】》"<>]/u.test(char) || (char === '!' && text.charCodeAt(cursor + 1) > 127)) break;
+      if (char === "'" && (quoted || cursor + 1 === text.length || /\s/u.test(text[cursor + 1]))) break;
+      if (char === ')' && !depth) break;
+      if (char === '(') depth++;
+      if (char === ')') depth--;
+    }
+    if (quoted && text[cursor] === "'") cursor++;
+    scheme.lastIndex = cursor;
+  }
+  return output + text.slice(cursor);
+}
+
+function deriveTitleFromSummary(summary) {
+  if (typeof summary !== 'string') return '';
+  const cleaned = singleLineTitle(stripSummaryMetadata(summary))
+    .replace(/^[，。；：、！？,.!?;:\s]+/u, '')
+    .replace(/\s+([，。；：、！？!?)）】》])/gu, '$1')
+    .replace(/^1(?:[)）、]|\.(?!\d))\s*/u, '');
+  const [lead] = cleaned.split(/(?<![a-z0-9])1(?:[)）、]|\.(?!\d))|[：:；;。]/iu, 1);
+  const title = Array.from(lead.trim()).length >= 6 ? lead.trim() : cleaned;
+  return truncateTitle(title, 40).replace(/[\s，,、。.!！?？：:；;…\/（(—-]+$/u, '');
+}
+
+function inferProjectId(projects, summary) {
+  if (typeof summary !== 'string' || !summary) return null;
+  const text = stripSummaryUrls(summary).toLowerCase();
+  const word = value => {
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp('(?<![a-z0-9_/-])' + escaped + '(?![a-z0-9_/-])').test(text);
+  };
+  const matches = projects.filter(({ id, name }) => {
+    const label = name.toLowerCase();
+    return (/^[\x00-\x7f]+$/.test(name) ? word(label) : text.includes(label)) || (id.length >= 3 && word(id));
+  });
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+function initialMatterKind(directive, receipt, owner) {
+  if (MILESTONES.includes(directive?.targetMilestone) || receipt?.workKind === 'task') return 'task';
+  if (receipt?.targetMilestone && (owner?.kind === 'inquiry' || isWorkRef(receipt.predecessorWorkRef))) return 'task';
+  if (directive?.kind) return directive.kind;
+  if (MATTER_KINDS.includes(receipt?.workKind)) return receipt.workKind;
+  return inferKindFromSummary(receipt?.summary);
+}
+
+const INQUIRY_MARKER = /(?:只做)?只读(?:询问|查询)|只查不改|仅(?:询问|查询|核实|核对)/u;
+const INQUIRY_LABEL = new RegExp('(?:' + INQUIRY_MARKER.source + ')\\s*(?:权限|角色|策略|配置|模式|账号|开关)', 'u');
+
+function inferKindFromSummary(summary) {
+  const excludedPrefix = /(?:不是|不要|并非|不仅|不止|除了|撤销|取消|收回|移除|冻结|禁用|授予|分配|开通|关闭|开启|不|别|勿|非|无)\s*(?:只读|只做只读|仅询问|仅查询|仅核实|仅核对|只查不改)/u;
+  if (typeof summary !== 'string' || !INQUIRY_MARKER.test(summary)
+    || excludedPrefix.test(summary) || INQUIRY_LABEL.test(summary)) return 'task';
+  const mutation = /撤销|取消.{0,8}权限|收回|冻结|封禁|授予|授权变更|还要|关闭|停止|切换|禁用|写入|恢复写入|启用|开启|停服|发布\s*v?\d|删除|清空|清理|重置|回滚|重启|迁移|升级|修复|修\s*bug|缺陷|改码|改代码|修改|重构|开发|实现|合并|部署|上线|发布新|发布到|\bPR\b|新建|新增功能|编写|变更|改动/i;
+  // 发布情况 and 发布清单 describe existing releases. Only a release instruction implies delivery.
+  const release = /(?:执行|进行|立即|再|并)\s*发布|发布生产|(?:^|[，,。；;\s])发布(?=$|[，,。；;\s])/;
+  return mutation.test(summary) || release.test(summary) ? 'task' : 'inquiry';
+}
+
+function initialMatterDetails(projects, directive, projectTag, receipt, userText) {
+  let projectId = directive?.projectId;
+  if (projectId === undefined) {
+    projectId = projectTag ? projectTag.projectId : receipt?.projectId || inferProjectId(projects, receipt?.summary);
+  }
+  const directed = singleLineTitle(directive?.title);
+  const explicit = directed || singleLineTitle(receipt?.matterTitle);
+  const derived = explicit ? '' : deriveTitleFromSummary(receipt?.summary);
+  return {
+    projectId: projects.some(p => p.id === projectId) ? projectId : null,
+    title: explicit || derived || deriveTitleFromUser(userText),
+    // Never bind an existing matter by just a shared prefix or an extracted clause.
+    matchTitle: !directed && receipt?.matterTitleTruncated ? ''
+      : (explicit || singleLineTitle(derived ? receipt.summary : userText)).toLowerCase(),
+  };
+}
+
 function deriveTitleFromUser(userText) {
-  const cleaned = cleanSingleLine(userText || '新交办事项', 60, '事项标题', { required: false, truncate: true });
+  const cleaned = truncateTitle(singleLineTitle(userText), 60);
   return cleaned || '新交办事项';
 }
 
@@ -2307,12 +2459,66 @@ function isOpenMatter(matter) {
 function activateMatter(matter, shortSub) {
   matter.status = 'active';
   matter.doneAt = null;
+  clearMatterAction(matter);
+  matter.shortSub = shortSub;
+}
+
+function clearMatterAction(matter) {
   matter.actionType = null;
   matter.activeQuestionId = null;
   matter.needAction = '';
   matter.options = [];
   matter.acceptanceChecks = [];
-  matter.shortSub = shortSub;
+}
+
+// An inquiry may be about a past failure. Only structured signals describe this delivery's outcome.
+function adverseInquiryEvent(event) {
+  if (event.kind === 'failure') return true;
+  if (event.kind === 'receipt' && typeof event.semanticKey === 'string'
+    && (event.semanticKey.endsWith(':receipt:cancelled') || event.semanticKey.endsWith(':receipt:cancelling'))) return true;
+  if ((event.kind === 'result' || event.kind === 'message') && (event.passed === false
+    || ['failed', 'blocked', 'cancelled', 'stopped', 'error', 'untested', 'incomplete'].includes(event.outcome))) return true;
+  if (event.verification !== undefined && event.verification?.outcome !== 'passed') return true;
+  return event.verifications !== undefined && (!Array.isArray(event.verifications)
+    || event.verifications.some(check => check?.outcome !== 'passed'));
+}
+
+function reconcileInquiry(state, matter, prior, {
+  events, refs, activeQRef, answeredQuestionIds, directive, hold, cleanedText, timestamp,
+}) {
+  const { activeWorkRef: workRef } = prior;
+  if (!workRef || matter.activeWorkRef !== workRef) return false;
+  const current = events.filter(e => e?.workRef === workRef && inConversation(matter, e.conversationId));
+  const answered = id => answeredQuestionIds.has(id) || (id && refs.some(r =>
+    r.workRef === workRef && r.inactive && r.questionId === id));
+  const question = current.find(e => e.kind === 'question' && !answered(e.attentionId ?? e.questionId));
+  const pending = prior.activeQuestionId && !answered(prior.activeQuestionId);
+  if (question || activeQRef || pending) {
+    matter.status = 'attention';
+    matter.activeQuestionId = activeQRef?.questionId ?? question?.attentionId ?? question?.questionId ?? prior.activeQuestionId;
+    matter.actionType = directive?.actionType === 'decide' ? 'decide' : 'clarify';
+    const text = directive?.needAction || question?.text || (pending && prior.needAction) || cleanedText;
+    matter.needAction = firstMeaningfulLine(text) || '当前工单仍有问题待答复。';
+    matter.shortSub = `待你确认：${matter.needAction}`.slice(0, LIMITS.maxShortSubChars);
+    pushTimeline(matter, `收到待答问题（${workRef}）：${matter.needAction}`, { at: timestamp, wait: true, workRef });
+    return true;
+  }
+  const result = current.find(e => e.kind === 'result' && typeof e.text === 'string' && e.text.trim());
+  if (!result || !['active', 'blocked'].includes(prior.status) || hold || current.some(adverseInquiryEvent)) return false;
+  const unmet = unmetDependency(state, matter);
+  if (unmet) {
+    matter.status = 'blocked';
+    matter.shortSub = `后台已答复，等待前置「${unmet.title}」完成`;
+    pushTimeline(matter, matter.shortSub, { at: timestamp, workRef });
+    return true;
+  }
+  matter.status = 'done';
+  matter.doneAt = timestamp;
+  clearMatterAction(matter);
+  matter.shortSub = firstMeaningfulLine(directive?.shortSub || cleanedText || result.text, LIMITS.maxShortSubChars)
+    || '后台已答复，询问已自动结项';
+  pushTimeline(matter, '后台已答复，只读询问自动结项', { at: timestamp, workRef });
+  return true;
 }
 
 function logWorkControl(matter, receipt, at) {
@@ -2375,15 +2581,18 @@ export function extractAndApplyMatterUpdate(store, input = {}) {
 
 // A work order can include several matters. Select only the host verdict and labelled production
 // line for the current member. Never copy a sibling's evidence or the assistant's checklist.
-function memberEvent(event, matterId) {
+function memberEvent(event, member) {
   if (event?.kind !== 'result') return event;
-  const verdicts = Array.isArray(event.verifications) ? event.verifications.filter(v => v?.matterId === matterId) : [];
-  const verification = !event.verification && verdicts.length === 1 ? verdicts[0] : undefined;
+  const { id: matterId } = member;
   const text = typeof event.text === 'string' ? event.text.split(/\r?\n/u).filter(line => {
     if (!line.trim().startsWith('生产实测 ')) return true;
     try { return JSON.parse(line.trim().slice('生产实测 '.length))?.matterId === matterId; }
     catch { return true; } // Malformed records must still fail closed.
   }).join('\n') : event.text;
+  // An inquiry can veto closure on any failed verdict. Never copy another member's production text.
+  if (member.kind === 'inquiry') return { ...event, text };
+  const verdicts = Array.isArray(event.verifications) ? event.verifications.filter(v => v?.matterId === matterId) : [];
+  const verification = !event.verification && verdicts.length === 1 ? verdicts[0] : undefined;
   return { ...event, batchMember: true, verification, verifications: undefined, text };
 }
 
@@ -2396,7 +2605,7 @@ function projectMatterTurn(store, {
   workRefs = [],
   deliveryEvents = [],
   conversationId = null,
-}, member) {
+}, { member, inquiryHold } = {}) {
   const memberId = member?.id;
   const rawAssistant = turn?.assistant ?? '';
   const { cleanedText, directive: suggested } = parseLastMatterDirective(rawAssistant);
@@ -2404,6 +2613,10 @@ function projectMatterTurn(store, {
   // Explicit UI mutations and user-confirmed project tool actions own terminal transitions.
   const requestedEnd = kind === 'user' && ['done', 'cancelled'].includes(suggested?.status);
   let directive = requestedEnd ? null : suggested;
+  // A mixed delivery may discard the model's summary, but must retain an explicit request to wait.
+  if (kind === 'background' && (['attention', 'blocked', 'cancelled'].includes(directive?.status) || directive?.actionType)) {
+    inquiryHold = { matterId: directive.matterId };
+  }
 
   const normalizedReceipts = Array.isArray(gatewayReceipts)
     ? gatewayReceipts.filter(r => isWorkRef(r?.workRef) && (r.status === undefined || ['queued', 'replayed', 'resumed'].includes(r.status)))
@@ -2427,12 +2640,12 @@ function projectMatterTurn(store, {
     // one mixed summary or an earlier order's verdict to the other order.
     store.atomic(() => {
       for (const ref of authenticRefs) {
-        extractAndApplyMatterUpdate(store, {
+        projectMatterTurn(store, {
           kind, conversationId, turn: { assistant: '' },
           workRefs: normalizedEventRefs.filter(r => r.workRef === ref),
           gatewayReceipts: normalizedReceipts.filter(r => r.workRef === ref),
           deliveryEvents: deliveryEvents.filter(event => event?.workRef === ref),
-        });
+        }, { inquiryHold });
       }
     });
     return { assistantText: cleanedText, matterId: null, matterSummary: null };
@@ -2442,28 +2655,29 @@ function projectMatterTurn(store, {
     const ref = authenticRefs[0];
     deliveryEvents = deliveryEvents.filter(event => event?.workRef === ref);
     const owners = state.matters.filter(m => m.workRefs.includes(ref) && inConversation(m, conversationId));
-    if (owners.length > 1 || owners.length && deliveryEvents.some(event => Array.isArray(event.verifications))) {
+    const inquiry = owners.length === 1 && owners[0].kind === 'inquiry';
+    if (!inquiry && (owners.length > 1 || owners.length && deliveryEvents.some(event => Array.isArray(event.verifications)))) {
       store.atomic(() => {
         for (const owner of owners) {
           projectMatterTurn(store, {
             kind, conversationId, turn, workRefs, gatewayReceipts: normalizedReceipts.filter(receipt =>
               !receipt.matterId || receipt.matterId === owner.id),
-            deliveryEvents: deliveryEvents.map(event => memberEvent(event, owner.id)),
-          }, owner);
+            deliveryEvents: deliveryEvents.map(event => memberEvent(event, owner)),
+          }, { member: owner, inquiryHold });
         }
       });
       return { assistantText: cleanedText, matterId: null, matterSummary: null };
     }
-  }
-  if (!memberId && kind === 'background' && !directive && deliveryEvents.some(e =>
-      e?.kind === 'result' && e.materialMode === 'pull' && e.verification?.matterId)) {
-    directive = { op: 'update', status: 'attention', actionType: 'accept' };
+    if (!inquiry && !directive && deliveryEvents.some(e =>
+        e.kind === 'result' && e.materialMode === 'pull' && e.verification?.matterId)) {
+      directive = { op: 'update', status: 'attention', actionType: 'accept' };
+    }
   }
   if (memberId) {
     // Independently evaluate every submitted member even when the assistant only mentions one.
     const submitted = deliveryEvents.some(event => event.workRef === member.activeWorkRef
       && event.kind === 'result' && event.materialMode === 'pull');
-    if (submitted) directive = { op: 'update', matterId: memberId,
+    if (submitted && member.kind === 'task') directive = { op: 'update', matterId: memberId,
       status: suggested?.status === 'cancelled' ? 'cancelled' : 'attention', actionType: 'accept' };
     else if (directive?.matterId !== memberId) directive = null;
   }
@@ -2511,6 +2725,12 @@ function projectMatterTurn(store, {
           });
 
           let matter = idx !== -1 ? state.matters[idx] : null;
+          const initialKind = kind === 'user' ? initialMatterKind(directive, newReceipt, matter) : 'task';
+          // A tag, directive or predecessor cannot turn a new formal task into an auto-closing inquiry.
+          if (kind === 'user' && newReceipt && initialKind === 'task' && matter?.kind === 'inquiry'
+            && !matter.workRefs.includes(newReceipt.workRef)) {
+            matter = null;
+          }
           if (!matter && kind === 'background') {
             // Each delivery is now scoped to one unowned ref. Persist its link once so
             // later notifications need no predecessor metadata to stay in the trash.
@@ -2535,27 +2755,21 @@ function projectMatterTurn(store, {
             || (kind === 'background' && authenticRefs.length > 0),
           );
 
-          const requestedProjectId = directive?.projectId === undefined ? contextProjectTag?.projectId : directive.projectId;
-          const initialProjectId = kind === 'user' && projectIds.has(requestedProjectId) ? requestedProjectId : null;
-          const suppliedTitle = typeof directive?.title === 'string' && directive.title.trim() ? directive.title : '';
-          // Compare the complete title before truncating it for display. A shared prefix is not a match.
-          const rawTitle = suppliedTitle || userText;
-          if (!matter && canCreate && initialProjectId && rawTitle && !hintWorkRef && !isWorkRef(newReceipt?.predecessorWorkRef)) {
-            const title = cleanSingleLine(rawTitle, rawTitle.length, '事项标题', { required: false, truncate: true }).toLowerCase();
-            const matches = state.matters.filter(m => m.projectId === initialProjectId && isOpenMatter(m)
-              && inConversation(m, conversationId) && m.title.toLowerCase() === title);
-            if (matches.length === 1 && !matches[0].activeWorkRef) matter = matches[0];
+          const initial = !matter && canCreate && kind === 'user'
+            ? initialMatterDetails(state.projects, directive, contextProjectTag, newReceipt, userText) : null;
+          if (idx === -1 && initial?.projectId && initial.matchTitle && !hintWorkRef && !isWorkRef(newReceipt?.predecessorWorkRef)) {
+            const matches = state.matters.filter(m => m.projectId === initial.projectId && m.kind === initialKind && isOpenMatter(m)
+              && inConversation(m, conversationId) && m.title.toLowerCase() === initial.matchTitle);
+            if (matches.length === 1 && !matches[0].workRefs.length) matter = matches[0];
           }
           const reuseDispatch = kind === 'user' && hasNewReceipt && Boolean(matter);
           const matchedTitle = idx === -1 && Boolean(matter);
           if (!matter && canCreate && state.matters.length < LIMITS.maxMatters) {
-            const candidateTitle = kind === 'user' && suppliedTitle
-              ? cleanSingleLine(suppliedTitle, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true })
-              : (kind === 'background' ? `后台交办事项 ${authenticRefs[0] || ''}`.trim() : deriveTitleFromUser(userText));
             matter = normalizeStoredMatter({
               id: newMatterId(state),
-              projectId: initialProjectId,
-              title: candidateTitle || '新事项',
+              kind: initialKind,
+              projectId: initial?.projectId ?? null,
+              title: initial?.title ?? `后台交办事项 ${authenticRefs[0]}`,
               scope: kind === 'user' && typeof directive?.scope === 'string' ? directive.scope : '',
               involvement: 'deep',
               targetMilestone: kind === 'user' && typeof directive?.targetMilestone === 'string' && MILESTONES.includes(directive.targetMilestone) ? directive.targetMilestone : '方案设计',
@@ -2695,7 +2909,7 @@ function projectMatterTurn(store, {
             || (!authenticRefs.length && !contextMatterTag))) {
             if (kind === 'user' && !prior.autonomyGrant && !answer && !normalizedReceipts.some(r => r.requirementsRevision || r.requirementScopes)) {
               if (!reuseDispatch && !matchedTitle && typeof directive.title === 'string' && directive.title.trim()) {
-                const t = cleanSingleLine(directive.title, LIMITS.maxMatterTitleChars, '事项标题', { required: false, truncate: true });
+                const t = truncateTitle(singleLineTitle(directive.title), LIMITS.maxMatterTitleChars);
                 if (t) matter.title = t;
               }
               if (directive.projectId !== undefined) {
@@ -2708,7 +2922,7 @@ function projectMatterTurn(store, {
               if (typeof directive.acceptanceCriteria === 'string' && directive.acceptanceCriteria.trim()) {
                 matter.acceptanceCriteria = cleanMultiLine(directive.acceptanceCriteria, LIMITS.maxCriteriaChars, '验收标准', { required: false, truncate: true });
               }
-              if (typeof directive.targetMilestone === 'string' && MILESTONES.includes(directive.targetMilestone)) {
+              if (matter.kind === 'task' && MILESTONES.includes(directive.targetMilestone)) {
                 matter.targetMilestone = directive.targetMilestone;
               }
             }
@@ -2727,8 +2941,8 @@ function projectMatterTurn(store, {
             if (kind === 'background') {
               if (['done', 'cancelled'].includes(nextStatus)) {
                 // A terminal status only requests evaluation. It never supplies a verdict.
-                nextStatus = 'attention';
-                nextAction = 'accept';
+                nextStatus = matter.kind === 'inquiry' ? matter.status : 'attention';
+                if (matter.kind === 'task') nextAction = 'accept';
               } else if (nextStatus === 'paused') {
                 // Background reports must NEVER pause a matter on their own.
                 nextStatus = matter.status;
@@ -2737,6 +2951,7 @@ function projectMatterTurn(store, {
             if (nextStatus === 'attention') {
               matter.status = 'attention';
               matter.actionType = nextAction || (Array.isArray(directive.acceptanceChecks) && directive.acceptanceChecks.length ? 'accept' : 'decide');
+              if (matter.kind === 'inquiry' && matter.actionType === 'accept') matter.actionType = 'clarify';
               if (typeof directive.needAction === 'string' && directive.needAction.trim()) {
                 matter.needAction = cleanMultiLine(directive.needAction, LIMITS.maxNeedActionChars, '待处理说明', { required: false, truncate: true });
               } else if (!matter.needAction) {
@@ -2958,7 +3173,8 @@ function projectMatterTurn(store, {
                 }
               }
             }
-            const answeredQuestionIds = new Set(normalizedReceipts.filter(r => r.operation === 'answer' && r.questionId).map(r => r.questionId));
+            const answeredQuestionIds = new Set(normalizedReceipts.filter(r => r.workRef === matter.activeWorkRef
+              && r.operation === 'answer' && r.questionId).map(r => r.questionId));
             const activeQRef = normalizedEventRefs.find(r => r.workRef === matter.activeWorkRef && r.questionId && !r.inactive && !answeredQuestionIds.has(r.questionId));
             // A result cannot consume a human question or the continuation just sent for this work.
             if (guardedSubmission && (activeQRef || matter.activeQuestionId || normalizedReceipts.length)) {
@@ -2980,7 +3196,11 @@ function projectMatterTurn(store, {
                 matter.shortSub = '已续办，等待最新结果';
               }
             }
-            if (activeQRef) {
+            const handledInquiry = matter.kind === 'inquiry' && reconcileInquiry(state, matter, prior, {
+              events: deliveryEvents, refs: normalizedEventRefs, activeQRef, answeredQuestionIds, directive, cleanedText, timestamp,
+              hold: Boolean(inquiryHold && (directive || !inquiryHold.matterId || inquiryHold.matterId === matter.id)),
+            });
+            if (!handledInquiry && activeQRef) {
               matter.activeQuestionId = activeQRef.questionId;
               if (!hasDirectiveWork) {
                 matter.status = 'attention';
@@ -2990,7 +3210,7 @@ function projectMatterTurn(store, {
                 matter.shortSub = `待你确认：${matter.needAction}`.slice(0, LIMITS.maxShortSubChars);
                 pushTimeline(matter, `收到待答问题（${activeQRef.workRef}）：${matter.needAction}`, { at: timestamp, wait: true, workRef: activeQRef.workRef });
               }
-            } else if (!hasDirectiveWork && !normalizedReceipts.length && cleanedText) {
+            } else if (!handledInquiry && !hasDirectiveWork && !normalizedReceipts.length && cleanedText) {
               const line = firstMeaningfulLine(cleanedText, 160);
               if (line) {
                 if (matter.status === 'active') matter.shortSub = line.slice(0, LIMITS.maxShortSubChars);
@@ -3007,6 +3227,7 @@ function projectMatterTurn(store, {
               if (tag.matterId === matter.id) continue;
               const peer = state.matters.find(m => m.id === tag.matterId);
               if (!peer || !isOpenMatter(peer) || (peer.conversationId && peer.conversationId !== conversationId)) continue;
+              if (peer.kind === 'inquiry' && initialKind === 'task') continue;
               if (batch === contextMatterTags && predecessor && peer.activeWorkRef && peer.activeWorkRef !== predecessor) continue;
               peer.workRefs = normalizeWorkRefs([newReceipt.workRef, ...peer.workRefs]);
               peer.activeWorkRef = newReceipt.workRef;
@@ -3056,6 +3277,7 @@ function projectMatterTurn(store, {
         projectId: appliedMatter.projectId,
         status: appliedMatter.status,
         actionType: appliedMatter.actionType,
+        kind: appliedMatter.kind,
       }
       : null,
   };
@@ -3166,7 +3388,7 @@ const WRITE_OP_SET = new Set(PROJECT_WRITE_OPS);
 const WRITE_OP_ALLOWED_KEYS = [
   'op', 'id', 'projectId', 'matterId', 'trashId', 'targetProjectId',
   'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds',
-  'title', 'status', 'group', 'targetGroup', 'targetStatus', 'scope', 'nextAction', 'note',
+  'title', 'kind', 'status', 'group', 'targetGroup', 'targetStatus', 'scope', 'nextAction', 'note',
   'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned', 'logText', 'reason',
 ];
 
@@ -3186,6 +3408,7 @@ const writeOpSchemaProperties = {
   upstreamDeps: { type: 'array', items: { type: 'string' }, description: '项目前置依赖事项 ID 列表。' },
   defaultTagIds: { type: 'array', items: { type: 'string' }, description: '项目默认附带上下文标签 ID 列表。' },
   title: { type: 'string', description: '事项标题（最多 80 字）。' },
+  kind: { type: 'string', enum: [...MATTER_KINDS], description: '事项类型，正式任务 task 或只读询问 inquiry。' },
   status: { type: 'string', enum: [...MATTER_STATUSES], description: '事项状态（新建仅支持 active/blocked/plan/idea）。' },
   group: { type: 'string', description: '所属项目内分类模块名。' },
   targetGroup: { type: 'string', description: 'assign_matter 目标分类模块名。' },
@@ -3266,6 +3489,7 @@ function summarizeProjectBrief(project, matters) {
 function summarizeMatterBrief(matter) {
   return {
     id: matter.id,
+    kind: matter.kind,
     projectId: matter.projectId,
     group: matter.group,
     title: matter.title,
@@ -3551,7 +3775,7 @@ async function runSingleProjectWriteOp(store, opObj, options) {
 
   if (op === 'create_matter') {
     const id = opObj.id !== undefined ? opObj.id : (opObj.matterId !== undefined ? opObj.matterId : newMatterId(readNormalized(store).state));
-    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    const fields = pickFields(opObj, ['projectId', 'title', 'kind', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
     if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
     const view = await mutateMatter(store, { revision, action: 'create', id, ...fields }, toolOptions);
     return { view, receipt: { op, ...committed.item } };
@@ -3562,7 +3786,7 @@ async function runSingleProjectWriteOp(store, opObj, options) {
     const prevInvolvement = typeof id === 'string'
       ? readNormalized(store).state.matters.find(m => m.id === id)?.involvement
       : undefined;
-    const fields = pickFields(opObj, ['projectId', 'title', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
+    const fields = pickFields(opObj, ['projectId', 'title', 'kind', 'status', 'group', 'scope', 'nextAction', 'note', 'depIds', 'involvement', 'targetMilestone', 'acceptanceCriteria', 'pinned']);
     if (fields.projectId !== undefined) fields.projectId = normalizeOptionalRefArg(fields.projectId);
     const view = await mutateMatter(store, { revision, action: 'update', id, ...fields }, toolOptions);
     if (fields.involvement === 'auto' && prevInvolvement !== 'auto') {

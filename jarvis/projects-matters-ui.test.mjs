@@ -518,6 +518,83 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
   assert.ok(m1);
 });
 
+test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish inquiries from tasks and legacy matters', async t => {
+  const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
+    url: 'http://example.invalid/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => w.close());
+  const d = w.document;
+  const project = { id: 'project', name: '积分' };
+  const matters = [
+    { id: 'question', kind: 'inquiry', title: '核实上线时间', targetMilestone: '' },
+    { id: 'task', kind: 'task', title: '优化动效', targetMilestone: '交互 Demo' },
+    { id: 'legacy', title: '调整布局', targetMilestone: '合并 main' },
+  ].map(m => ({ ...m, status: 'active', projectId: project.id }));
+  const turns = matters.map(m => ({
+    id: 'turn-' + m.id, user: m.title, assistant: '已收到', status: 'complete', matterSummary: { ...m },
+  }));
+  const initialLoad = Promise.withResolvers();
+  let snapshot = { revision: 1, projects: [project], matters };
+  w.assistantIdentity = { name: '贾维斯' };
+  w.jarvis = {
+    state: { projectsMatters: true, turns },
+    api: async (path, method) => {
+      assert.equal(path, '/api/projects-matters');
+      assert.equal(method, 'GET');
+      await initialLoad.promise;
+      return snapshot;
+    },
+  };
+  d.getElementById('context-sidebar').hidden = false;
+  w.eval(readFileSync(new URL('projects-matters.js', root), 'utf8'));
+  await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  const pm = w.jarvisProjectsMatters;
+  const anchor = id => d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${id}"]`);
+  const row = id => d.querySelector(`.pm-matter-row[data-matter-id="${id}"]`);
+  const sheet = () => d.querySelector('.pm-matter-sheet');
+  const badge = '.pm-mini-badge.inquiry';
+
+  assert.equal(pm.getState().loaded, false);
+  assert.equal(anchor('question').querySelector(`.anchor-proj + ${badge}`).textContent, '询问');
+  for (const id of ['task', 'legacy']) assert.equal(anchor(id).querySelector(badge), null);
+  initialLoad.resolve();
+  await until(() => pm.getState().loaded, 'live matters loaded');
+  assert.equal(anchor('question').querySelector('.anchor-proj').textContent, project.name);
+  assert.equal(anchor('question').querySelectorAll(badge).length, 1);
+  assert.equal(row('question').querySelector(`.pm-row-top ${badge}`).textContent, '询问');
+  anchor('question').click();
+  assert.equal(sheet().querySelector(`.pm-status-chip + ${badge}`).textContent, '询问');
+  assert.equal(sheet().querySelector('.pm-status-hero-title').textContent, '团队正在后台核实并整理答复，收到后会同步给你并自动结项');
+  assert.match(sheet().querySelector('.pm-sheet-meta-col').textContent, /只读询问 · 收到后台答复后自动结项/);
+  assert.equal(sheet().querySelector('.pm-milestones-track, [data-milestone]'), null);
+  assert.doesNotMatch(sheet().textContent, /做到哪一步/);
+
+  snapshot = { ...snapshot, revision: 2, matters: matters.map(m => m.kind === 'inquiry' ? { ...m, status: 'done' } : m) };
+  await pm.refresh();
+  assert.equal(anchor('question').querySelector('.anchor-status').textContent, '已完成');
+  assert.equal(anchor('question').querySelectorAll(badge).length, 1);
+  assert.equal(row('question').querySelector(badge).textContent, '询问');
+  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '只读询问 · 已结项');
+  assert.doesNotMatch(sheet().textContent, /收到后台答复后|做到哪一步/);
+  assert.equal(sheet().querySelector('.pm-milestones-track'), null);
+
+  snapshot = { ...snapshot, revision: 3, matters: matters.map(m => m.kind === 'inquiry' ? { ...m, status: 'cancelled' } : m) };
+  await pm.refresh();
+  assert.equal(sheet().querySelector('.pm-inquiry-note').textContent, '只读询问 · 已取消');
+  assert.equal(sheet().querySelector('.pm-milestones-track'), null);
+
+  for (const id of ['task', 'legacy']) {
+    assert.equal(row(id).querySelector(badge), null);
+    assert.equal(anchor(id).querySelector(badge), null);
+    row(id).click();
+    assert.equal(sheet().querySelector(badge), null);
+    assert.doesNotMatch(sheet().textContent, /只读询问/);
+    assert.deepEqual([...sheet().querySelectorAll('.pm-milestones-track [data-milestone]')].map(el => el.textContent),
+      ['方案设计', '交互 Demo', '提交待审 PR', '合并 main', '更新生产']);
+    assert.equal(sheet().querySelector('.pm-ms-pill.is-target').textContent, pm.getMatter(id).targetMilestone);
+  }
+});
+
 async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = {}) {
   const store = new Store(':memory:');
   t.after(() => store.close());
@@ -555,6 +632,84 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = 
   const footerButton = label => [...d.querySelectorAll('.pm-status-hero .pm-action-footer button')].find(btn => btn.textContent === label);
   return { w, d, pm, store, byId, row, menuItem, footerButton, writes, notices };
 }
+
+test('Inquiry UI: external inquiries without work references stay on the workbench except plans and ideas', async t => {
+  const { store, pm, row, byId, d } = await openLifecyclePage(t, []);
+  store.save('projects-matters', pm.getState().revision, {
+    projects: [{ id: 'ext', mode: 'external', name: '原外部项目' }, { id: 'ext2', mode: 'external', name: '另一外部项目' }],
+    matters: ['active', 'attention', 'done', 'plan', 'idea'].map(status => ({
+      id: status, kind: 'inquiry', projectId: 'ext', status, title: status, workRefs: [],
+    })).concat({ id: 'task', kind: 'task', projectId: 'ext', status: 'active', title: '外部任务' }),
+    trash: [],
+  });
+  await pm.refresh();
+  for (const id of ['active', 'attention', 'done']) assert.ok(row(id)?.querySelector('.pm-mini-badge.inquiry'), id);
+  for (const id of ['plan', 'idea', 'task']) assert.equal(row(id), null, id);
+  row('active').click();
+  byId('pm-sheet-proj-btn').click();
+  assert.match(d.querySelector('.pm-inline-strip').textContent, /原外部项目/);
+  assert.doesNotMatch(d.querySelector('.pm-inline-strip').textContent, /另一外部项目/);
+});
+
+test('Inquiry UI: a stale sheet assignment button rejects a newly external project without a PUT', async t => {
+  const time = '2026-12-24T00:00:00.000Z';
+  const { w, d, pm, store, byId, row, writes } = await openLifecyclePage(t, [
+    { id: 'ask', kind: 'inquiry', title: '核实进度', status: 'active', createdAt: time, updatedAt: time },
+  ]);
+  await mutateProject(store, { action: 'create', revision: pm.getState().revision, id: 'dest', name: '目标项目' });
+  await pm.refresh();
+  const original = pm.getMatter('ask');
+  row('ask').click();
+  byId('pm-sheet-edit-btn').click();
+  byId('pm-sheet-proj-btn').click();
+  const strip = d.querySelector('.pm-inline-strip');
+  const target = [...strip.querySelectorAll('button')].find(btn => btn.textContent === '目标项目');
+  const title = byId('pm-edit-title');
+  title.focus(); // Defer the sheet redraw while the project snapshot updates.
+  title.value = '未保存的标题';
+  title.dispatchEvent(new w.Event('input'));
+  await mutateProject(store, { action: 'update', revision: pm.getState().revision, id: 'dest', mode: 'external' });
+  await pm.refresh();
+  assert.equal(pm.getProject('dest').mode, 'external');
+  assert.deepEqual(pm.getMatter('ask'), original);
+  assert.ok(target.isConnected);
+  target.click();
+  assert.deepEqual(writes, []);
+  assert.equal(byId('pm-toast').hidden, false);
+  assert.equal(byId('pm-toast').textContent, '目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+  assert.notEqual(d.querySelector('.pm-inline-strip'), strip);
+  assert.doesNotMatch(d.querySelector('.pm-inline-strip').textContent, /目标项目/);
+  assert.equal(byId('pm-edit-title').value, '未保存的标题');
+});
+
+test('Inquiry UI: workbench keeps inquiry attention separate from project navigation and caps long row badges', async t => {
+  const { w, d, pm, store, byId, row } = await openLifecyclePage(t, [
+    { id: 'ask', kind: 'inquiry', title: '等待确认', status: 'attention' },
+    { id: 'blocked', kind: 'inquiry', title: '等待资料', status: 'blocked' },
+  ]);
+  const radar = byId('context-toggle').querySelector('.pm-toggle-badge');
+  assert.equal(radar.hidden, false);
+  assert.equal(radar.textContent, '1');
+  assert.equal(byId('nav-projects-badge').hidden, true);
+  assert.ok([...d.querySelectorAll('[data-projects-nav-badge]')].every(badge => badge.hidden));
+
+  const current = store.setting('projects-matters');
+  const project = { id: 'p', name: '很长的项目名称'.repeat(4) };
+  store.save('projects-matters', current.revision, {
+    ...current.value, projects: [project],
+    matters: [...current.value.matters, { id: 'task', projectId: 'p', title: '正式事项', status: 'attention' }],
+  });
+  await pm.refresh();
+  assert.equal(radar.textContent, '2');
+  assert.equal(byId('nav-projects-badge').hidden, false);
+  assert.equal(byId('nav-projects-badge').textContent, '1');
+  const tag = row('task').querySelector('.pm-mini-badge');
+  assert.equal(tag.textContent, project.name);
+  const style = w.getComputedStyle(tag);
+  assert.equal(style.maxWidth, '120px');
+  assert.equal(style.overflow, 'hidden');
+  assert.equal(style.textOverflow, 'ellipsis');
+});
 
 test('Matter lifecycle: blocked, paused, planned and ended sheets only offer valid transitions', async t => {
   const statuses = ['blocked', 'paused', 'attention', 'active', 'plan', 'idea', 'done', 'cancelled'];

@@ -6,7 +6,11 @@ import { OrganizationGateway } from './organization-gateway.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
 import { foregroundQuestion, pendingReplyContexts } from './reply-context.mjs';
-import { hasAutonomyGrant, isWorkRef, reworkRequest, matterRequirements, requirementReceiptFor, recordWorkerDecisions, detectExplicitInvolvementIntent, extractAndApplyMatterUpdate, LIMITS as MATTER_LIMITS, recordBackgroundAutonomyReceipt, stripMatterDirectiveBlock } from '../projects-matters.mjs';
+import {
+  hasAutonomyGrant, isWorkRef, reworkRequest, matterRequirements, matterReceiptMetadata, MATTER_KINDS,
+  requirementReceiptFor, recordWorkerDecisions, detectExplicitInvolvementIntent, extractAndApplyMatterUpdate,
+  LIMITS as MATTER_LIMITS, recordBackgroundAutonomyReceipt, stripMatterDirectiveBlock,
+} from '../projects-matters.mjs';
 
 function workReceipt(result, origin, operation) {
   const batch = origin.userContext?.requirementsBatch;
@@ -17,6 +21,13 @@ function workReceipt(result, origin, operation) {
     operation, ...requirements, ...(origin.autonomy?.matterId && { matterId: origin.autonomy.matterId }),
     ...(operation === 'new' && isWorkRef(predecessor) && predecessor !== result.workRef
       ? { predecessorWorkRef: predecessor } : {}) };
+}
+
+// Hints are outside the command fingerprint. Replays must retain the first receipt's
+// classification, including the absence of a hint on a legacy command.
+function committedMatterMetadata(previous, metadata) {
+  if (!previous) return metadata;
+  return { ...matterReceiptMetadata(previous), ...(previous.matterTitleTruncated && { matterTitleTruncated: true }) };
 }
 
 const textHash = text => createHash('sha256').update(text).digest('hex');
@@ -63,6 +74,9 @@ const queryParameters = { type: 'object', additionalProperties: false, required:
 } };
 const submitParameters = { type: 'object', additionalProperties: false, required: ['operation', 'request'], properties: {
   operation: { type: 'string', enum: ['new', 'append', 'answer', 'stop'] }, request,
+  matterTitle: { type: 'string', minLength: 1, maxLength: 60, description: '新交办时的精炼短标题（8-25字，概括核心目标；不要照抄用户的“去问一下/好的/开始”等口语短句）' },
+  projectId: { type: 'string', minLength: 1, maxLength: 48, description: '所属项目 ID（对照系统提示词中的项目列表填写，如 ttjf；不属于任何项目时省略）' },
+  workKind: { type: 'string', enum: [...MATTER_KINDS], description: '仅做只读询问/查进展/核对现状（不新增需求也不改代码）时填 inquiry；正式开发、修复或交付任务填 task（默认）' },
   targetToken: { type: 'string', minLength: 1 }, questionToken: { type: 'string', minLength: 1 },
   references: { type: 'array', description: referenceContract, maxItems: 10, items: { type: 'string', format: 'uri', maxLength: 2000 } },
 } };
@@ -842,7 +856,7 @@ export class JarvisGateway {
   }
   // One durable reservation per matter, including unknown RPC outcomes. Recovery
   // only queries the owning ledger and fences a missing command, never resubmits.
-  async submitAutonomous(service, input, origin, active, lease) {
+  async submitAutonomous(service, input, origin, active, lease, metadata) {
     const proof = origin.autonomy, store = this.runtime.store;
     const verify = () => {
       try { this.runtime.assertLease(lease); } catch { return false; }
@@ -851,7 +865,7 @@ export class JarvisGateway {
         && now.matter.autonomyGrant.id === proof.grantId && now.matter.activeWorkRef === proof.workRef
         && now.matter.autoContinueCount + 1 === proof.ordinal && active.delivery.batchId === proof.batchId;
     };
-    const value = { origin, summary: input.request.summary };
+    const value = { origin, summary: input.request.summary, metadata };
     const reserved = store.atomic(() => verify() && store.db.prepare('INSERT OR IGNORE INTO autonomy_pending VALUES (?,?,?)')
       .run(proof.matterId, origin.userMessageId, JSON.stringify(value)).changes);
     if (!reserved) return { status: 'denied', reason: '托管额度已预留或事项授权已变化。' };
@@ -864,13 +878,14 @@ export class JarvisGateway {
       return result;
     } finally { this.pendingSubmissions.delete(origin.userMessageId); }
   }
-  settleAutonomy({ origin, summary }, result) {
+  settleAutonomy({ origin, summary, metadata }, result) {
     if (!result || result.status === 'unavailable') return;
     const store = this.runtime.store, proof = origin.autonomy;
     store.atomic(() => {
       if (!store.db.prepare('DELETE FROM autonomy_pending WHERE message_id=?').run(origin.userMessageId).changes) return;
       if (!['queued', 'replayed'].includes(result.status)) return;
-      const receipt = { ...workReceipt(result, origin, proof.operation), questionId: origin.selectedQuestionId, summary };
+      const receipt = { ...workReceipt(result, origin, proof.operation), questionId: origin.selectedQuestionId, summary,
+        ...(proof.operation === 'new' && metadata) };
       // The Jarvis transaction is retried via resolveAutonomy if the gateway
       // manifest cannot yet be updated. Neither side needs a second submission.
       const ledger = this.service()?.ledger;
@@ -913,7 +928,10 @@ export class JarvisGateway {
       catch (error) { return { status: 'needs_clarification', reason: error.message }; }
       if (turn.presentedQuestions?.some(context => context.text !== question)) return { status: 'conflict', reason: '此用户回合已登记另一项待决问题，重试不能更换问题。' };
     }
-    let input = question === undefined ? args : { ...args, request: Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question')) };
+    // Matter hints belong only to the Jarvis receipt, never to Core commands or their replay fingerprints.
+    const { matterTitle, projectId, workKind, ...command } = args;
+    let input = command;
+    if (question !== undefined) input.request = Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question'));
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
     // Never downgrade a multi-matter order to an unscoped task if a selected member changed.
     if (args.operation === 'new' && !origin.autonomy && !origin.userContext?.requirementsBatch &&
@@ -937,7 +955,7 @@ export class JarvisGateway {
         originTurn?.replyContext || originTurn?.contextTagIds?.length || originTurn?.contextTags?.length ||
         args?.operation !== 'new' || args.request?.quote !== origin.text || args.request.summary !== researchSummary ||
         Object.keys(args.request).some(key => !['quote', 'summary'].includes(key)) ||
-        Object.keys(args).some(key => !['operation', 'request'].includes(key))) return denied;
+        Object.keys(input).some(key => !['operation', 'request'].includes(key))) return denied;
       try {
         const withSource = origin.text.includes('[RSI-SOURCE/');
         const mode = draft ? 'draft' : autoRepair ? 'repair' : 'verify';
@@ -957,8 +975,9 @@ export class JarvisGateway {
       turn.gatewayReplyIntent = { replyContextId: bound.replyContextId, input: structuredClone(input) };
       this.runtime.store.updateTurn(turn);
     }
+    const metadata = !issue && input.operation === 'new' ? matterReceiptMetadata({ matterTitle, projectId, workKind }) : undefined;
     const result = origin.autonomy
-      ? await this.submitAutonomous(service, input, origin, active, lease)
+      ? await this.submitAutonomous(service, input, origin, active, lease, metadata)
       : await service.submit(input, origin, issue, snapshot);
     // A receipt for already committed work belongs to its original turn even if
     // stop revoked the lease during the RPC. Preserve that evidence, never resend.
@@ -969,7 +988,10 @@ export class JarvisGateway {
       const matching = resumedResearch ? [] : bound.replyContextId ? [bound.replyContextId] : this.replyContexts().filter(context => context.workRef === result.workRef
         && (context.kind === 'core' ? args.operation === 'answer' && context.questionId === args.questionToken : args.operation === 'append')).map(context => context.id);
       const replyContextId = matching.length === 1 ? matching[0] : undefined;
+      const previous = turn.gatewayReceipts?.find(row => row.commandId === result.commandId)
+        ?? active.delivery?.autonomyReceipts?.find(row => row.commandId === result.commandId);
       const receipt = { ...workReceipt(result, origin, args.operation),
+        ...(metadata && committedMatterMetadata(previous, metadata)),
         ...(typeof args.request?.summary === 'string' ? { summary: args.request.summary } : {}),
         ...(args.operation === 'answer' && args.questionToken ? { questionId: args.questionToken } : {}),
         ...(replyContextId ? { replyContextId } : {}) };
