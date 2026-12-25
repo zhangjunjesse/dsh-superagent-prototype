@@ -224,6 +224,18 @@
     return pm.getState();
   }
 
+  // Keep matters intact for ID lookups, including previously bound inquiry dependencies.
+  function roadmapSnapshot() {
+    const state = snapshot();
+    const roadmapMatters = state.matters.filter(m => m.kind !== 'inquiry');
+    return {
+      ...state,
+      roadmapMatters,
+      inboxItems: roadmapMatters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)),
+      attentionItems: roadmapMatters.filter(m => m.status === 'attention' || m.status === 'blocked'),
+    };
+  }
+
   function getProject(projectId, stateSnap = snapshot()) {
     return stateSnap.projects.find(p => p.id === projectId) || null;
   }
@@ -236,15 +248,44 @@
     return uiState.submitting || Boolean(pmBridge()?.isSaving?.());
   }
 
-  function getUnmetDeps(matter, stateSnap = snapshot()) {
-    if (!matter || !Array.isArray(matter.depIds) || !matter.depIds.length) return [];
-    return matter.depIds
+  function getUnmetDeps(ids, stateSnap) {
+    if (!Array.isArray(ids)) return [];
+    return ids
       .map(id => getMatter(id, stateSnap))
       .filter(dep => dep && dep.status !== 'done');
   }
 
-  function getProjectStats(project, stateSnap = snapshot()) {
-    const list = stateSnap.matters.filter(m => m.projectId === project.id);
+  // The limit applies to new choices. Always show saved dependencies so they can be removed.
+  function buildDependencyList(stateSnap, selectedIds, eligible, limit) {
+    const selected = new Set(selectedIds);
+    const bound = selectedIds.map(id => getMatter(id, stateSnap)).filter(Boolean);
+    const choices = stateSnap.matters.filter(m =>
+      !selected.has(m.id) && m.kind !== 'inquiry' && m.status !== 'cancelled' && eligible(m)
+    ).slice(0, limit);
+    if (!bound.length && !choices.length) return null;
+
+    const list = el('div', 'ph-dep-list');
+    for (const matter of [...bound, ...choices]) {
+      const label = el('label', 'ph-dep-opt');
+      const checkbox = document.createElement('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = selected.has(matter.id);
+      checkbox.addEventListener('change', () => {
+        const index = selectedIds.indexOf(matter.id);
+        if (checkbox.checked && index < 0) selectedIds.push(matter.id);
+        if (!checkbox.checked && index >= 0) selectedIds.splice(index, 1);
+      });
+      const project = getProject(matter.projectId, stateSnap);
+      label.append(checkbox, el('span', '', matter.title));
+      if (matter.kind === 'inquiry') label.append(el('span', 'pm-mini-badge inquiry', '询问'));
+      label.append(el('span', 'ph-dep-opt-proj', project?.name || '未归类'));
+      list.append(label);
+    }
+    return list;
+  }
+
+  function getProjectStats(project, stateSnap) {
+    const list = stateSnap.roadmapMatters.filter(m => m.projectId === project.id);
     const decisions = list.filter(m => m.status === 'attention');
     const active = list.filter(m => m.status === 'active');
     const blocked = list.filter(m => m.status === 'blocked');
@@ -252,9 +293,7 @@
     const plan = list.filter(m => m.status === 'plan');
     const idea = list.filter(m => m.status === 'idea');
     const done = list.filter(m => m.status === 'done' || m.status === 'cancelled');
-    const upstreamBlocked = (project.upstreamDeps || [])
-      .map(id => getMatter(id, stateSnap))
-      .filter(dep => dep && dep.status !== 'done');
+    const upstreamBlocked = getUnmetDeps(project.upstreamDeps, stateSnap);
     return {
       totalOpen: decisions.length + active.length + blocked.length + paused.length + plan.length + idea.length,
       decisions,
@@ -268,16 +307,9 @@
     };
   }
 
-  function countGlobalAttention(stateSnap = snapshot()) {
-    const matterAttn = stateSnap.matters.filter(m => m.status === 'attention' || m.status === 'blocked').length;
-    const upstreamProjects = stateSnap.projects.filter(p => (
-      Array.isArray(p.upstreamDeps)
-      && p.upstreamDeps.some(depId => {
-        const dep = getMatter(depId, stateSnap);
-        return dep && dep.status !== 'done';
-      })
-    )).length;
-    return matterAttn + upstreamProjects;
+  function countRoadmapAttention(stateSnap) {
+    const upstreamProjects = stateSnap.projects.filter(p => getUnmetDeps(p.upstreamDeps, stateSnap).length > 0);
+    return stateSnap.attentionItems.length + upstreamProjects.length;
   }
 
   function getPlanBuckets(project, stats) {
@@ -491,7 +523,7 @@
 
   /* ======================== RENDER SUBTAB HEADER ======================== */
   function renderSubtabHeader(stateSnap) {
-    const attnCount = countGlobalAttention(stateSnap);
+    const attnCount = countRoadmapAttention(stateSnap);
     const inner = el('div', 'ph-subtab-inner');
     const list = el('div', 'ph-subtab-list');
     list.setAttribute('role', 'tablist');
@@ -596,7 +628,7 @@
       inner.append(btn);
     }
 
-    const inboxCount = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+    const inboxCount = stateSnap.inboxItems.length;
     const inboxSelected = uiState.activeProjectId === '__inbox__';
     const inboxBtn = el('button', 'ph-proj-tab');
     inboxBtn.type = 'button';
@@ -621,7 +653,7 @@
 
   function buildFocusRow(item, project, stateSnap) {
     const isSj = Boolean(project && project.mode !== 'external');
-    const unmet = getUnmetDeps(item, stateSnap);
+    const unmet = getUnmetDeps(item.depIds, stateSnap);
     const isDecision = item.status === 'attention';
     const isBlocked = item.status === 'blocked';
     const isPaused = item.status === 'paused';
@@ -699,7 +731,7 @@
     const isSj = Boolean(project && project.mode !== 'external');
     const isPlan = item.status === 'plan';
     const isChecked = isSj && isPlan && uiState.selectedIds.includes(item.id);
-    const unmet = getUnmetDeps(item, stateSnap);
+    const unmet = getUnmetDeps(item.depIds, stateSnap);
 
     const row = el('div', `ph-plan-row${isChecked ? ' is-selected' : ''}`);
     row.setAttribute('data-ph-item-id', item.id);
@@ -1381,7 +1413,7 @@
   }
 
   function buildInboxSheet(stateSnap) {
-    const inboxItems = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status));
+    const { inboxItems } = stateSnap;
     const sheet = el('div', 'ph-project-sheet');
 
     const head = el('div', 'ph-sheet-head');
@@ -1744,8 +1776,7 @@
     body.id = 'ph-overview-body';
 
     const attentionRows = [];
-    for (const m of stateSnap.matters) {
-      if (m.status !== 'attention' && m.status !== 'blocked') continue;
+    for (const m of stateSnap.attentionItems) {
       const proj = getProject(m.projectId, stateSnap);
       const row = el('div', 'ph-ov-list-row is-warn');
       row.setAttribute('data-ph-ov-item', m.id);
@@ -1782,7 +1813,7 @@
         });
         row.append(actBtn);
       } else if (m.status === 'blocked') {
-        const unmet = getUnmetDeps(m, stateSnap);
+        const unmet = getUnmetDeps(m.depIds, stateSnap);
         const doneBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-green', '标为完成 ✓');
         doneBtn.type = 'button';
         doneBtn.disabled = isBusy() || unmet.length > 0;
@@ -1884,7 +1915,7 @@
       projList.append(row);
     }
 
-    const inboxCount = stateSnap.matters.filter(m => !m.projectId && !['done', 'cancelled'].includes(m.status)).length;
+    const inboxCount = stateSnap.inboxItems.length;
     const inboxRow = el('div', 'ph-ov-list-row ph-ov-foot-row');
     inboxRow.setAttribute('data-ph-ov-proj', '__inbox__');
     inboxRow.addEventListener('click', () => {
@@ -1908,7 +1939,7 @@
   function renderBatchBar(stateSnap) {
     uiState.selectedIds = uiState.selectedIds.filter(id => {
       const m = getMatter(id, stateSnap);
-      return m && m.projectId === uiState.activeProjectId && m.status === 'plan';
+      return m && m.kind !== 'inquiry' && m.projectId === uiState.activeProjectId && m.status === 'plan';
     });
 
     const count = uiState.selectedIds.length;
@@ -1972,6 +2003,10 @@
   }
 
   /* ======================== L3 RIGHT DETAIL DRAWER ======================== */
+  function drawerMilestone(item) {
+    return item.kind === 'inquiry' ? '' : item.targetMilestone || '方案设计';
+  }
+
   function openDrawer(itemId) {
     uiState.drawerItemId = itemId;
     uiState.drawerDraft = null;
@@ -1999,6 +2034,7 @@
       return;
     }
 
+    const isInquiry = item.kind === 'inquiry';
     if (!uiState.drawerDraft || uiState.drawerDraft.itemId !== item.id) {
       uiState.drawerDraft = {
         original: item, itemId: item.id,
@@ -2011,8 +2047,9 @@
         depIds: Array.isArray(item.depIds) ? [...item.depIds] : [],
         scope: item.scope || '',
         acceptanceCriteria: item.acceptanceCriteria || '',
-        targetMilestone: item.targetMilestone || '方案设计',
+        targetMilestone: drawerMilestone(item),
         involvement: item.involvement || 'deep',
+        reconfirmAutonomy: false,
         logInput: '',
       };
     }
@@ -2026,8 +2063,10 @@
       }
     }
     const proj = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
+    const involvementVisible = proj?.mode !== 'external';
+    const needsReconfirmation = item.involvement === 'auto' && item.autonomyGranted === false;
     const groups = proj && Array.isArray(proj.groups) ? proj.groups : [];
-    const unmet = getUnmetDeps(item, stateSnap);
+    const unmet = getUnmetDeps(item.depIds, stateSnap);
 
     drawerBackdropEl.hidden = false;
     const drawer = el('aside', 'ph-detail-drawer');
@@ -2037,6 +2076,7 @@
     const head = el('div', 'ph-drawer-head');
     const headTitle = el('h2', 'ph-drawer-head-title', `${proj ? proj.name : '待归类'} · 事项详情`);
     headTitle.id = 'ph-drawer-head-title';
+    if (isInquiry) headTitle.append(' ', el('span', 'pm-mini-badge inquiry', '询问'));
     const closeBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '关闭 Esc');
     closeBtn.type = 'button';
     closeBtn.id = 'ph-close-drawer';
@@ -2070,7 +2110,7 @@
         acts.append(passBtn);
         const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
         const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
-        if (nextMs) {
+        if (!isInquiry && nextMs) {
           const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `推到「${nextMs}」`);
           advBtn.type = 'button';
           advBtn.disabled = isBusy();
@@ -2230,11 +2270,16 @@
     projSel.className = 'ph-select';
     projSel.id = 'ph-dr-project';
     projSel.append(new Option('待归类 / 随手记', ''));
-    for (const p of stateSnap.projects) projSel.append(new Option(p.name, p.id));
+    for (const p of stateSnap.projects) {
+      if (isInquiry && p.mode === 'external' && p.id !== item.projectId) continue;
+      projSel.append(new Option(p.name, p.id));
+    }
     projSel.value = draft.projectId;
     projSel.addEventListener('change', () => {
       draft.projectId = projSel.value;
       const nextP = getProject(draft.projectId, stateSnap);
+      draft.reconfirmAutonomy = false;
+      if (nextP?.mode === 'external') draft.involvement = item.involvement || 'deep';
       if (!nextP || !(nextP.groups || []).includes(draft.group)) draft.group = '';
       renderDrawer();
     });
@@ -2244,6 +2289,7 @@
     statusSel.id = 'ph-dr-status';
     if (item.status === 'attention') statusSel.append(new Option('待我处理', 'attention'));
     for (const [val, label] of [['active', '推进中'], ['blocked', '卡点与待定'], ['plan', '计划与需求'], ['idea', '备忘与想法'], ['paused', '已搁置'], ['done', '已完成'], ['cancelled', '已取消']]) {
+      if (isInquiry && val !== item.status && (val === 'plan' || val === 'idea')) continue;
       statusSel.append(new Option(label, val));
     }
     statusSel.value = draft.status;
@@ -2266,23 +2312,40 @@
     groupSel.addEventListener('change', () => { draft.group = groupSel.value; });
     body.append(mkField('项目内分类模块', groupSel));
 
-    if (!proj || proj.mode !== 'external') {
+    if (involvementVisible) {
       const grid2 = el('div', 'ph-field-grid-2');
-      const msSel = document.createElement('select');
-      msSel.className = 'ph-select';
-      msSel.id = 'ph-dr-milestone';
-      for (const ms of MILESTONES) msSel.append(new Option(ms, ms));
-      msSel.value = draft.targetMilestone || '方案设计';
-      msSel.addEventListener('change', () => { draft.targetMilestone = msSel.value; });
+      if (!isInquiry) {
+        const msSel = document.createElement('select');
+        msSel.className = 'ph-select';
+        msSel.id = 'ph-dr-milestone';
+        for (const ms of MILESTONES) msSel.append(new Option(ms, ms));
+        msSel.value = draft.targetMilestone;
+        msSel.addEventListener('change', () => { draft.targetMilestone = msSel.value; });
+        grid2.append(mkField('目标阶段', msSel));
+      }
 
       const invSel = document.createElement('select');
       invSel.className = 'ph-select';
       invSel.id = 'ph-dr-involvement';
-      invSel.append(new Option('重点参与', 'deep'), new Option('托管少打扰', 'auto'));
+      invSel.append(new Option('重点参与', 'deep'), new Option(needsReconfirmation ? '托管待确认' : '托管少打扰', 'auto'));
       invSel.value = draft.involvement || 'deep';
-      invSel.addEventListener('change', () => { draft.involvement = invSel.value; });
-
-      grid2.append(mkField('目标阶段', msSel), mkField('介入程度', invSel));
+      invSel.addEventListener('change', () => {
+        draft.involvement = invSel.value;
+        draft.reconfirmAutonomy = false;
+        if (needsReconfirmation) renderDrawer();
+      });
+      const involvementField = mkField('介入程度', invSel);
+      if (needsReconfirmation && draft.involvement === 'auto') {
+        const label = el('label', 'ph-model-row ph-field-label');
+        const confirm = document.createElement('input');
+        confirm.type = 'checkbox';
+        confirm.id = 'ph-dr-reconfirm-autonomy';
+        confirm.checked = draft.reconfirmAutonomy;
+        confirm.addEventListener('change', () => { draft.reconfirmAutonomy = confirm.checked; });
+        label.append(confirm, '重新确认托管');
+        involvementField.append(label);
+      }
+      grid2.append(involvementField);
       body.append(grid2);
     }
 
@@ -2323,25 +2386,8 @@
     body.append(mkField('验收标准（可选）', criteriaInp));
 
     // Predecessor dependency selector
-    const otherMatters = stateSnap.matters.filter(m => m.id !== item.id && m.status !== 'cancelled');
-    if (otherMatters.length > 0) {
-      const depBox = el('div', 'ph-dep-list');
-      for (const om of otherMatters.slice(0, 40)) {
-        const lbl = el('label', 'ph-dep-opt');
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = draft.depIds.includes(om.id);
-        cb.addEventListener('change', () => {
-          if (cb.checked) {
-            if (!draft.depIds.includes(om.id)) draft.depIds.push(om.id);
-          } else {
-            draft.depIds = draft.depIds.filter(x => x !== om.id);
-          }
-        });
-        const omProj = getProject(om.projectId, stateSnap);
-        lbl.append(cb, el('span', '', om.title), el('span', 'ph-dep-opt-proj', omProj ? omProj.name : '未归类'));
-        depBox.append(lbl);
-      }
+    const depBox = buildDependencyList(stateSnap, draft.depIds, m => m.id !== item.id, 40);
+    if (depBox) {
       const depField = el('div', 'ph-field');
       depField.append(el('span', 'ph-field-label', '前置依赖（须先完成以下事项）'), depBox);
       body.append(depField);
@@ -2431,6 +2477,13 @@
         return;
       }
       const targetProj = getProject(draft.projectId);
+      if (isInquiry && draft.projectId && draft.projectId !== item.projectId && targetProj?.mode === 'external') {
+        showToast('目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+        return;
+      }
+      // Sending 'auto' grants autonomy. Recheck the destination in case its mode changed.
+      const saveInvolvement = involvementVisible && targetProj?.mode !== 'external'
+        && (draft.involvement !== item.involvement || (needsReconfirmation && draft.reconfirmAutonomy === true));
       const res = await runMutation('/api/projects-matters/matters', {
         action: 'update',
         id: item.id,
@@ -2443,8 +2496,8 @@
         depIds: draft.depIds,
         scope: draft.scope.trim(),
         acceptanceCriteria: draft.acceptanceCriteria.trim(),
-        targetMilestone: draft.targetMilestone,
-        involvement: draft.involvement,
+        ...(!isInquiry && { targetMilestone: draft.targetMilestone }),
+        ...(saveInvolvement && { involvement: draft.involvement }),
       }, andDispatch ? null : '已保存修改', draft.original);
       if (!res.ok) return;
       uiState.drawerDraft = null;
@@ -2500,7 +2553,7 @@
     rightActs.style.display = 'flex';
     rightActs.style.alignItems = 'center';
     rightActs.style.gap = '6px';
-    const canDispatch = Boolean(proj && proj.mode !== 'external' && !['done', 'cancelled', 'active', 'attention'].includes(draft.status));
+    const canDispatch = !isInquiry && Boolean(proj && proj.mode !== 'external' && !['done', 'cancelled', 'active', 'attention'].includes(draft.status));
     if (canDispatch) {
       const sdBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', '保存并下发');
       sdBtn.type = 'button';
@@ -2852,25 +2905,8 @@
     guardInp.addEventListener('input', () => { draft.guardrails = guardInp.value; });
     body.append(mkField('ph-pm-guardrail', '项目红线 / 长期护栏（可选）', guardInp));
 
-    const otherMatters = stateSnap.matters.filter(m => m.projectId !== draft.editingId && m.status !== 'cancelled');
-    if (otherMatters.length > 0) {
-      const upBox = el('div', 'ph-dep-list');
-      for (const om of otherMatters.slice(0, 30)) {
-        const lbl = el('label', 'ph-dep-opt');
-        const cb = document.createElement('input');
-        cb.type = 'checkbox';
-        cb.checked = draft.upstreamDeps.includes(om.id);
-        cb.addEventListener('change', () => {
-          if (cb.checked) {
-            if (!draft.upstreamDeps.includes(om.id)) draft.upstreamDeps.push(om.id);
-          } else {
-            draft.upstreamDeps = draft.upstreamDeps.filter(x => x !== om.id);
-          }
-        });
-        const omProj = getProject(om.projectId, stateSnap);
-        lbl.append(cb, el('span', '', om.title), el('span', 'ph-dep-opt-proj', omProj ? omProj.name : '未归类'));
-        upBox.append(lbl);
-      }
+    const upBox = buildDependencyList(stateSnap, draft.upstreamDeps, m => m.projectId !== draft.editingId, 30);
+    if (upBox) {
       body.append(mkField(null, '项目上游前置依赖（可选，须先完成的前置事项）', upBox));
     }
 
@@ -2968,7 +3004,7 @@
   function renderMain() {
     if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
     if (!uiState.active) return;
-    const stateSnap = snapshot();
+    const stateSnap = roadmapSnapshot();
     renderSubtabHeader(stateSnap);
     renderSyncStatus(stateSnap);
     if (!stateSnap.loaded && (stateSnap.loading || stateSnap.error)) {
@@ -3003,16 +3039,6 @@
     saveUiPrefs();
     renderMain();
     openDrawer(item.id);
-  }
-
-  function syncTopNavBadges() {
-    if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
-    const stateSnap = snapshot();
-    const hubAttn = countGlobalAttention(stateSnap);
-    for (const badge of document.querySelectorAll('#nav-projects-badge, [data-projects-nav-badge]')) {
-      badge.hidden = hubAttn <= 0;
-      if (hubAttn > 0) badge.textContent = String(hubAttn);
-    }
   }
 
   function isHubInlineInputFocused() {
@@ -3057,8 +3083,9 @@
         || d.note !== (it.note || '')
         || d.scope !== (it.scope || '')
         || d.acceptanceCriteria !== (it.acceptanceCriteria || '')
-        || d.targetMilestone !== (it.targetMilestone || '方案设计')
+        || d.targetMilestone !== drawerMilestone(it)
         || d.involvement !== (it.involvement || 'deep')
+        || d.reconfirmAutonomy
         || JSON.stringify(d.depIds) !== JSON.stringify(it.depIds || [])
       )) {
         return true;
@@ -3167,7 +3194,9 @@
 
         const info = el('div', 'ph-trash-info');
         const headRow = el('div', 'ph-trash-head');
-        const badge = el('span', `ph-pill ${isProj ? 'ph-pill-blue' : 'ph-pill-neutral'}`, isProj ? '项目' : '事项');
+        const badge = !isProj && entry.matter?.kind === 'inquiry'
+          ? el('span', 'pm-mini-badge inquiry', '询问')
+          : el('span', `ph-pill ${isProj ? 'ph-pill-blue' : 'ph-pill-neutral'}`, isProj ? '项目' : '事项');
         const nameEl = el('span', 'ph-trash-title', label || entry.id);
         headRow.append(badge, nameEl);
 
@@ -3244,7 +3273,6 @@
     if (uiState.active) renderSyncStatus(snapshot());
   });
   document.addEventListener('jarvis:matters-updated', () => {
-    syncTopNavBadges();
     uiState.auditCache.clear();
     if (!uiState.active) return;
     const stateSnap = snapshot();
@@ -3357,7 +3385,6 @@
       if (pm && !snap.loaded && !snap.loading) {
         pm.refresh();
       }
-      syncTopNavBadges();
       renderMain();
     },
     leave() {

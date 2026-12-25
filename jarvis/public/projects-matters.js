@@ -177,6 +177,7 @@
 
   function isRadarMatter(m) {
     if (!m || ['plan', 'idea'].includes(m.status)) return false;
+    if (m.kind === 'inquiry') return true;
     if (Array.isArray(m.workRefs) && m.workRefs.length > 0) return true;
     if (!m.projectId) return true;
     const proj = getProject(m.projectId);
@@ -236,6 +237,7 @@
   }
 
   function emitUpdated() {
+    renderTopbarBadge();
     document.dispatchEvent(new Event('jarvis:matters-updated'));
   }
 
@@ -793,6 +795,39 @@
     return drawer;
   }
 
+  function buildProgressBlock(m) {
+    if (m.kind === 'inquiry') {
+      const note = {
+        cancelled: '只读询问 · 已取消',
+        done: '只读询问 · 已结项',
+      }[m.status] || '只读询问 · 收到后台答复后自动结项';
+      return el('div', 'pm-meta-block pm-inquiry-note', note);
+    }
+
+    const msBlock = el('div', 'pm-meta-block');
+    msBlock.append(el('div', 'pm-meta-label', '做到哪一步'));
+    const msTrack = el('div', 'pm-milestones-track');
+    const targetIdx = MILESTONES.indexOf(m.targetMilestone || '');
+    MILESTONES.forEach((step, idx) => {
+      if (idx > 0) msTrack.append(el('span', 'pm-ms-sep', '→'));
+      const isTarget = step === m.targetMilestone;
+      const isPassed = targetIdx > idx;
+      const pill = el('button', `pm-ms-pill${isTarget ? ' is-target' : ''}${isPassed ? ' is-passed' : ''}`, step);
+      pill.type = 'button';
+      pill.setAttribute('data-milestone', step);
+      pill.disabled = state.saving;
+      pill.addEventListener('click', async () => {
+        if (step === m.targetMilestone) return;
+        const keepAuto = m.involvement === 'auto' && m.autonomyGranted !== false ? { involvement: 'auto' } : {};
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step, ...keepAuto }, m);
+        if (res.ok) showToast(`目标阶段已调至「${step}」`);
+      });
+      msTrack.append(pill);
+    });
+    msBlock.append(msTrack);
+    return msBlock;
+  }
+
   function renderSheet() {
     if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
     const m = state.activeMatterId ? getMatter(state.activeMatterId) : null;
@@ -814,6 +849,7 @@
     sheetOverlay.replaceChildren();
 
     const proj = getProject(m.projectId);
+    const isInquiry = m.kind === 'inquiry';
     const nextAttn = findNextAttentionMatter(m.id);
     const isMenuOpen = state.openMenuScope?.zone === 'stage' && state.openMenuScope.matterId === m.id;
     const statusLabels = { attention: '需要我', active: '推进中', blocked: '卡点与待定', plan: '计划中', idea: '备忘', paused: '已搁置', done: '已完成', cancelled: '已取消' };
@@ -844,6 +880,7 @@
     const chip = el('span', `pm-status-chip ${m.status}`);
     chip.append(svgIcon(m.status, 11), el('span', '', statusLabels[m.status] || m.status));
     hLeft.append(backBtn, titleEl, projBtn, chip);
+    if (isInquiry) hLeft.append(el('span', 'pm-mini-badge inquiry', '询问'));
 
     const hRight = el('div', 'pm-sheet-head-right');
     if (window.projectHubUI) {
@@ -1020,10 +1057,16 @@
       if (state.stageInlineMode === 'assign') {
         inner.append(el('span', 'pm-inline-label', '归入项目：'));
         for (const p of state.projects) {
+          if (isInquiry && p.mode === 'external' && p.id !== m.projectId) continue;
           const pBtn = el('button', p.id === m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', p.name);
           pBtn.type = 'button';
           pBtn.disabled = state.saving;
           pBtn.addEventListener('click', async () => {
+            if (isInquiry && p.id !== m.projectId && getProject(p.id)?.mode === 'external') {
+              showToast('目标项目已变更为外部人工推进，只读询问不能归入外部项目，请重新选择');
+              if (state.activeMatterId === m.id && state.stageInlineMode === 'assign') renderSheet();
+              return;
+            }
             const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, projectId: p.id }, m);
             if (res.ok) {
               state.stageInlineMode = null;
@@ -1121,7 +1164,7 @@
 
       const curIdx = MILESTONES.indexOf(m.targetMilestone || '方案设计');
       const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
-      if (nextMs) {
+      if (!isInquiry && nextMs) {
         const nextBtn = el('button', 'pm-btn-ghost primary-tint', `满意，推到「${nextMs}」`);
         nextBtn.type = 'button';
         nextBtn.id = 'pm-accept-next-btn';
@@ -1220,7 +1263,9 @@
     } else {
       const hero = el('div', 'pm-status-hero');
       const heroTitle = {
-        active: '团队正在推进中，有关键进展或结论时会同步给你',
+        active: isInquiry
+          ? '团队正在后台核实并整理答复，收到后会同步给你并自动结项'
+          : '团队正在推进中，有关键进展或结论时会同步给你',
         blocked: '该事项存在阻塞卡点，需先解除后推进',
         paused: '该事项已暂搁置',
         done: '该事项已完成并归档',
@@ -1292,29 +1337,7 @@
 
     // Right Column: Single-Source Metadata & Collapsed Audit
     const metaCol = el('div', 'pm-sheet-meta-col');
-
-    const msBlock = el('div', 'pm-meta-block');
-    msBlock.append(el('div', 'pm-meta-label', '做到哪一步'));
-    const msTrack = el('div', 'pm-milestones-track');
-    const targetIdx = MILESTONES.indexOf(m.targetMilestone || '');
-    MILESTONES.forEach((step, idx) => {
-      if (idx > 0) msTrack.append(el('span', 'pm-ms-sep', '→'));
-      const isTarget = step === m.targetMilestone;
-      const isPassed = targetIdx > idx;
-      const pill = el('button', `pm-ms-pill${isTarget ? ' is-target' : ''}${isPassed ? ' is-passed' : ''}`, step);
-      pill.type = 'button';
-      pill.setAttribute('data-milestone', step);
-      pill.disabled = state.saving;
-      pill.addEventListener('click', async () => {
-        if (step === m.targetMilestone) return;
-        const keepAuto = m.involvement === 'auto' && m.autonomyGranted !== false ? { involvement: 'auto' } : {};
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step, ...keepAuto }, m);
-        if (res.ok) showToast(`目标阶段已调至「${step}」`);
-      });
-      msTrack.append(pill);
-    });
-    msBlock.append(msTrack);
-    metaCol.append(msBlock);
+    metaCol.append(buildProgressBlock(m));
 
     const invBlock = el('div', 'pm-meta-block');
     const invRow = el('div', 'pm-meta-label-row');
@@ -1443,6 +1466,7 @@
       const proj = getProject(m.projectId);
       if (proj) top.append(el('span', 'pm-mini-badge', proj.name));
     }
+    if (m.kind === 'inquiry') top.append(el('span', 'pm-mini-badge inquiry', '询问'));
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
     if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '卡点'));
     main.append(top);
@@ -1485,6 +1509,7 @@
       toggleBadge.hidden = radarAttn <= 0;
       if (radarAttn > 0) toggleBadge.textContent = String(radarAttn);
     }
+    // Existing project dependencies may still point to an inquiry.
     const matterById = new Map(state.matters.map(m => [m.id, m]));
     const upstreamBlockedProjects = state.projects.filter(p => (
       Array.isArray(p.upstreamDeps)
@@ -1493,16 +1518,17 @@
         return dep && dep.status !== 'done';
       })
     )).length;
-    const hubAttn = state.matters.filter(m => m.status === 'attention' || m.status === 'blocked').length + upstreamBlockedProjects;
+    const hubAttn = state.matters.filter(m =>
+      m.kind !== 'inquiry' && (m.status === 'attention' || m.status === 'blocked')
+    ).length + upstreamBlockedProjects;
     for (const badge of document.querySelectorAll('#nav-projects-badge, [data-projects-nav-badge]')) {
       badge.hidden = hubAttn <= 0;
-      if (hubAttn > 0) badge.textContent = String(hubAttn);
+      badge.textContent = String(hubAttn);
     }
   }
 
   function renderSidebar() {
     if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
-    renderTopbarBadge();
     if (!jarvis.state?.projectsMatters) return;
 
     const restoreMenuFocus = captureMenuFocus(sidebar, 'row');

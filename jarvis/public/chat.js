@@ -843,7 +843,9 @@
     projSpan.textContent = proj ? proj.name : '未归类';
     const titleSpan = document.createElement('span'); titleSpan.className = 'anchor-title';
     titleSpan.textContent = matter.title || '事项';
-    main.append(icon, projSpan, titleSpan);
+    main.append(icon, projSpan);
+    if (matter.kind === 'inquiry') main.append(taskNode('span', 'pm-mini-badge inquiry', '询问'));
+    main.append(titleSpan);
 
     const right = document.createElement('span'); right.className = 'anchor-right';
     const st = document.createElement('span'); st.className = `anchor-status ${status}`;

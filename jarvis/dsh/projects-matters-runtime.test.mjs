@@ -221,6 +221,61 @@ test('DSH matter dispatch, continuation replay and replies preserve one binding 
   assert.equal((await view()).activeWorkCanSubmit, false);
 });
 
+test('DSH projects new dispatch metadata without changing Gateway replay and settles a read-only pull response', async t => {
+  const f = dshPmFixture(t);
+  const { runtime } = f;
+  await runtime.ready();
+  const identity = { deploymentId: 'root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(runtime.config.workspace, 'inquiries.sqlite'), identity);
+  t.after(() => ledger.close());
+  const service = new GatewayService(ledger, { available: () => true, ticket: () => undefined, related: () => [] }, identity);
+  runtime.gateway.service = () => service;
+  runtime.refreshGatewayTools();
+  await mutateProject(runtime.store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分 APP' });
+  const text = '去问一下';
+  const summary = '向 TTJF 研发管理部确认天天积分 APP（仓库 org/ttjf-app，生产 https://app.example.test）近期情况：1) 近期已合并/发布的代码清单...';
+  const results = [];
+  f.setResponder(async ({ tools, signal }) => {
+    const tool = tools.get('jarvis_work_submit');
+    const command = { operation: 'new', request: { quote: text, summary } };
+    results.push(await tool.execute({ ...command, workKind: 'inquiry' }, { signal }));
+    results.push(await tool.execute(command, { signal }));
+    return '已向研发管理部询问。';
+  });
+  await runtime.chat({ id: 'daily-inquiry', text }, () => {}, new AbortController().signal);
+  const turn = runtime.store.turn('daily-inquiry');
+  assert.equal(turn.status, 'complete', turn.error);
+  assert.deepEqual(results.map(r => r.status), ['queued', 'replayed']);
+  assert.equal(ledger.works().length, 1);
+  assert.equal(turn.gatewayReceipts.length, 1);
+  const [{ workRef, workKind }] = turn.gatewayReceipts;
+  assert.equal(workKind, 'inquiry');
+  assert.deepEqual(turn.matterSummary, { id: turn.matterId, title: '向 TTJF 研发管理部确认天天积分 APP 近期情况',
+    projectId: 'ttjf', status: 'active', actionType: null, kind: 'inquiry' });
+  const binding = runtime.store.sessionBinding();
+  const failed = runtime.gateway.project({
+    batchId: 'inquiry-failed', deliveryId: 'inquiry-failed:1', conversationId: binding.conversationId,
+    generation: binding.generation, sessionId: binding.dshSessionId,
+    events: [{ workRef, kind: 'result', materialMode: 'pull', text: '清单已交回',
+      verifications: [{ matterId: turn.matterId, outcome: 'passed' }, { outcome: 'failed' }] }],
+  }, '研发管理部已回复。');
+  assert.equal(failed.matterSummary.status, 'active');
+  assert.equal(getMatterById(runtime.store, turn.matterId).matter.doneAt, null);
+  const answer = runtime.gateway.project({
+    batchId: 'inquiry-result', deliveryId: 'inquiry-result:1', conversationId: binding.conversationId,
+    generation: binding.generation, sessionId: binding.dshSessionId,
+    events: [{ workRef, kind: 'result', materialMode: 'pull', verification: { matterId: turn.matterId, outcome: 'passed' },
+      text: '近期发布清单已核实。' }],
+  }, '研发管理部已回复近期发布清单。');
+  assert.deepEqual(answer.matterSummary, { ...turn.matterSummary, status: 'done' });
+  const [matter] = (await runtime.projectsMatters()).matters;
+  assert.equal(matter.kind, 'inquiry');
+  assert.equal(matter.targetMilestone, '');
+  assert.equal(matter.shortSub, answer.assistant);
+  assert.ok(matter.doneAt);
+  assert.equal(matter.timeline[0].text, '后台已答复，只读询问自动结项');
+});
+
 test('DSH matter receipts validate legacy predecessor hints and exclude denied submissions', async t => {
   const f = dshPmFixture(t);
   const { runtime } = f;
