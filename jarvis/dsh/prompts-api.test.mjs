@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { createJarvisHandler } from './index.mjs';
+import { JarvisPrompts } from './prompts.mjs';
+import { Store } from '../store.mjs';
 import { UserError } from '../config.mjs';
 
 async function host(t, runtime, connection = { requestRejection: req => req.headers['x-test-login'] === 'yes' ? undefined : 401 }) {
@@ -14,7 +16,9 @@ async function host(t, runtime, connection = { requestRejection: req => req.head
     const payload = input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input);
     return new Promise((resolve, reject) => {
       const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, { method,
-        headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes', ...headers },
+        // Node does not automatically frame a DELETE request body.
+        headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes',
+          ...(payload !== undefined && { 'content-length': Buffer.byteLength(payload) }), ...headers },
       }, res => {
         let data = ''; res.setEncoding('utf8'); res.on('data', chunk => { data += chunk; });
         res.on('end', () => { try { resolve({ status: res.statusCode, value: res.headers['content-type']?.includes('application/json') ? JSON.parse(data) : data, headers: res.headers }); } catch (error) { reject(error); } });
@@ -43,6 +47,36 @@ test('prompt management exposes saved text and draft preview without saving draf
   assert.equal((await request('/api/prompts', { method: 'PUT', input: { revision: 3, text: '过期覆盖' } })).status, 409);
   assert.equal((await request()).value.text, '新角色');
   for (const response of [await request(), preview, update]) assert.equal(response.headers['cache-control'], 'no-store');
+});
+
+test('prompt API keeps the briefing read-only in saved and draft views of a pre-existing custom role', async t => {
+  const store = new Store(':memory:'); t.after(() => store.close());
+  const custom = '  原有角色\n{{literal}}  ';
+  store.db.prepare('INSERT INTO settings VALUES (?,1,?)').run('dsh-prompts', JSON.stringify({ text: custom }));
+  const prompts = new JarvisPrompts({ store, gateway: { connected: () => false }, ensureAgent: async () => ({ ctx: { systemPrompt: {} } }) });
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } }, {
+    prompts: () => prompts.view(), previewPrompts: input => prompts.preview(input), savePrompts: input => prompts.save(input),
+  }, { csrf: 'fixture' });
+  const request = async (method, input) => {
+    const req = { method, url: method === 'POST' ? '/jarvis/api/prompts/preview' : '/jarvis/api/prompts',
+      headers: { host: '127.0.0.1:4200', 'content-type': 'application/json', 'x-jarvis-csrf': 'fixture' },
+      async *[Symbol.asyncIterator]() { if (input) yield Buffer.from(JSON.stringify(input)); } };
+    const res = { writeHead(status) { this.status = status; }, end(body) { this.value = JSON.parse(body); } };
+    await handler(req, res);
+    return res;
+  };
+  for (const [method, text] of [['GET', custom], ['POST', '草稿']]) {
+    const { status, value } = await request(method, method === 'POST' ? { text } : undefined);
+    assert.equal(status, 200);
+    assert.equal(value.revision, 1);
+    assert.equal(value.text, text);
+    const briefing = value.sections.find(section => section.name === '表达与汇报规范');
+    assert.equal(briefing.editable, false);
+    assert.ok(value.effectiveText.includes(briefing.text));
+  }
+  const sections = [{ name: '表达与汇报规范', editable: true, text: '覆盖系统规范' }];
+  assert.equal((await request('PUT', { revision: 1, text: '替换角色', sections })).status, 400);
+  assert.deepEqual(store.setting('dsh-prompts'), { revision: 1, value: { text: custom } });
 });
 
 test('prompt reads, previews and saves require login even when CSRF is known', async t => {

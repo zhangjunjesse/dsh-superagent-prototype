@@ -11,7 +11,8 @@ import { GlobalCredentials } from './credentials.mjs';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
 import { messageData, toolData, fixedFrames, protectedFeedback } from './credential-guard.mjs';
 import { fixedRoleInstructions } from '../../lib/process-runtime.js';
-import { defaultPromptText } from './prompts.mjs';
+import { defaultPromptText, fixedDailyInstructions, JarvisPrompts } from './prompts.mjs';
+import { notificationText } from './gateway.mjs';
 
 const key = () => randomBytes(32).toString('base64');
 const without = (record, ...secrets) => {
@@ -33,7 +34,7 @@ function fixture(t) {
     store = new Store(file);
     return new GlobalCredentials(store, () => provider);
   };
-  return { credentials: open(), open, provider, file, get db() { return store.db; } };
+  return { credentials: open(), open, provider, file, get db() { return store.db; }, get store() { return store; } };
 }
 
 function historySession(text, source = { kind: 'user', rpcId: 'original' }) {
@@ -185,6 +186,39 @@ test('short strings in a tool result are protected without matching protocol key
   assert.equal(await restarted.includesSecret(toolData(benign)),false);
   assert.equal(await restarted.includesSecret(toolData({content:[{type:'text',text:'mytextsecret'}]})),true);
   assert.equal(await restarted.includesSecret(messageData({ model:'model', messages: [{role:'user', content:[{type:'text',text:'你好'}]}]})), false);
+});
+
+for (const secret of ['Markdown', '表达与汇报规范', '修改代码', '只读核对完整证据']) test(`background briefing passes while active and retired "${secret}" in relay fields are blocked`, async t => {
+  const f = fixture(t);
+  await f.credentials.save(write(secret));
+  for (const retired of [false, true]) {
+    if (retired) await f.credentials.save({ action: 'remove', name: 'APP_PASSWORD', revision: 1 });
+    const credentials = retired ? f.open() : f.credentials;
+    const prompts = new JarvisPrompts({ store: f.store, gateway: { connected: () => true } });
+    const { effectiveText: system, sections } = prompts.snapshot('background');
+    const briefing = sections.find(section => section.name === '表达与汇报规范');
+    assert.ok(briefing.text.includes(secret));
+    assert.ok(fixedDailyInstructions().includes(briefing.text));
+    assert.ok(system.includes(secret));
+    const handlers = new Map();
+    credentials.install({ on: (name, handler) => handlers.set(name, handler) }, fixedRoleInstructions(), fixedDailyInstructions());
+    const stream = handlers.get('llm/stream');
+    let sent = 0;
+    const run = async event => Array.fromAsync(stream({ messages: [
+      { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: system }] },
+      { role: 'user', source: { kind: 'jarvis-gateway', form: 'relay', deliveryId: 'fixture' },
+        content: [{ type: 'text', text: notificationText({ events: [event] }) }] },
+    ] }, async function* () { sent++; yield { type: 'sent' }; }));
+    const event = { workRef: 'JW-fixture', kind: 'question', attentionId: 'q-1', text: '请确认' };
+    for (const sample of [event, { ...event, text: '长'.repeat(1501) }]) {
+      assert.deepEqual(await run(sample), [{ type: 'sent' }]);
+      for (const field of Object.keys(sample)) {
+        const [result] = await run({ ...sample, [field]: secret + sample[field] });
+        assert.equal(result.reason?.failure?.code, 'JARVIS_CREDENTIAL_PROTECTED', field);
+      }
+    }
+    assert.equal(sent, 2);
+  }
 });
 
 test('global credential HTTP uses the existing DSH session, current browser owner and CSRF, never a project grant', async t => {

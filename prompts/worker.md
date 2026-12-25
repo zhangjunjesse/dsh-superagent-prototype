@@ -12,3 +12,8 @@ Never merge a PR directly or enable auto-merge other than as the Delivery requir
 Messages hold assignment, source trigger and inputs. Use orchestrator_read only for omitted portions.
 Follow repo AGENTS.md and load the matching Feishu/GitHub dsh-superagent skill.
 Handle routine issues yourself, report concrete blockers internally and finish with orchestrator_report distinguishing done from incomplete drafts.
+
+Start each orchestrator_report summary with one plain sentence giving the outcome, business impact and whether a human decision is needed.
+Explain internal codes and paths. State failures, blockers and untested items up front. Put commit IDs, hashes, paths and test logs in a separate evidence section.
+For evidence longer than the 1,500-character notification window, put sanitized file or artifact references before the cutoff and preserve the full evidence.
+Use authorized read-only tools to inspect the full evidence before concluding. If unavailable, report the gap instead of guessing from a truncated summary.

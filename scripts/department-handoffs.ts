@@ -11,12 +11,15 @@ const roles = new Map<string, ('orchestrator' | 'worker')[]>([
   ['sj-independent-test', ['worker']],
 ])
 
-// Only replace exact, LF-normalized procedure bodies from 0ec09b9 and 470641a. Local edits require review.
-const previousBodies = new Map([
-  ['sj-rd-management.orchestrator', '624e0842682e9b41aa4885007576fc73b112b22ab105fda5e97f2c8c0efa9944'],
-  ['sj-requirements.worker', 'a2abcab27ad11b8c7132139d259d2e1a0fba5d21a2ef3515e3fd33880915fe4b'],
-  ['sj-requirements', 'c65409c3bc00bf70575aa7cf55ee4744674890156cb64611732ada83dd2926c0'],
-  ['sj-independent-test.worker', 'd40a27b771a0ce0a987235cfe1ca570aae515f03363ab1dc5160cf8198c3fd8f'],
+// Only replace exact, LF-normalized procedure bodies from 0ec09b9, 470641a and 7935b9f. Local edits require review.
+const previousBodies = new Map<string, readonly string[]>([
+  ['sj-rd-management.orchestrator', [
+    '624e0842682e9b41aa4885007576fc73b112b22ab105fda5e97f2c8c0efa9944',
+    '1ec0bb37efab3a28ae7115342fb0f4da1f6a5ee0d3e709c8043af60fe6c58e9b',
+  ]],
+  ['sj-requirements.worker', ['a2abcab27ad11b8c7132139d259d2e1a0fba5d21a2ef3515e3fd33880915fe4b']],
+  ['sj-requirements', ['c65409c3bc00bf70575aa7cf55ee4744674890156cb64611732ada83dd2926c0']],
+  ['sj-independent-test.worker', ['d40a27b771a0ce0a987235cfe1ca570aae515f03363ab1dc5160cf8198c3fd8f']],
 ])
 
 function append(text: string, instructions: string, key: string): string {
@@ -29,7 +32,8 @@ function append(text: string, instructions: string, key: string): string {
   if (start !== -1) {
     const current = normalized.slice(start).trimEnd()
     if (current === section) return text
-    if (!current.startsWith(prefix) || createHash('sha256').update(current.slice(prefix.length)).digest('hex') !== previousBodies.get(key)) {
+    const digest = createHash('sha256').update(current.slice(prefix.length)).digest('hex')
+    if (!current.startsWith(prefix) || !previousBodies.get(key)?.includes(digest)) {
       throw new Error('Review the existing handoff section before updating')
     }
     addition = section + '\n'
