@@ -207,14 +207,14 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   assert.equal(ui.byId('pm-sheet-overlay').hidden, true);
   assert.match(ui.byId('composer-context-strip').textContent, /孩子端 iPad 打字不便适配/);
 
-  // Quick confirm [data-quick-confirm-idx="0"] sends decision & flips main-chat anchor bar live to 推进中
+  // Quick confirmation updates the chat anchor independently of the sheet's status chip.
   responder = () => '已收到你在「孩子端 iPad 打字不便适配」的拍板，开始推送候选 6ba32e79。';
   ui.d.querySelector(`.pm-matter-row[data-matter-id="${matterId}"]`).click();
   await until(() => ui.d.querySelector('[data-quick-confirm-idx="0"]'), 'quick confirm ready');
   ui.d.querySelector('[data-quick-confirm-idx="0"]').click();
   await until(() => ui.d.querySelector('.pm-status-chip')?.textContent.includes('推进中'), 'matter flipped to 推进中');
   await until(() => ui.d.querySelector('#thread').textContent.includes('开始推送候选 6ba32e79'), 'quick confirm chat settled');
-  assert.match(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"]`).textContent, /推进中/);
+  assert.equal(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"] .anchor-status`).textContent, '进行中');
 
   // Seed an unassigned accept matter directly in Store to test 未归类 tab auto-hide + 验收 + 打回 + 提前结项 + CAS 409
   await mutateMatter(app.store, { revision: app.store.setting('projects-matters').revision, action: 'create', id: 'm-accept', projectId: null, title: '积分周报原型', targetMilestone: '交互 Demo' });
@@ -534,6 +534,9 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   const turns = matters.map(m => ({
     id: 'turn-' + m.id, user: m.title, assistant: '已收到', status: 'complete', matterSummary: { ...m },
   }));
+  delete turns[0].matterSummary.activeWorkRef;
+  turns[0].workRefs = [{ workRef: 'JW-earlier' }];
+  turns[1].workRefs = ['JW-first', 'JW-second'];
   const initialLoad = Promise.withResolvers();
   let snapshot = { revision: 1, projects: [project], matters };
   w.assistantIdentity = { name: '贾维斯' };
@@ -557,11 +560,18 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
 
   assert.equal(pm.getState().loaded, false);
   assert.equal(anchor('question').querySelector(`.anchor-proj + ${badge}`).textContent, '仅查询');
+  assert.equal(anchor('question').querySelector('.anchor-status').textContent, '查询中');
+  assert.equal(anchor('question').querySelector('.matter-anchor-ref').textContent, 'JW-earlier');
+  assert.equal(anchor('task').querySelector('.matter-anchor-ref').textContent, 'JW-first');
+  assert.equal(anchor('legacy').querySelector('.matter-anchor-ref'), null);
   for (const id of ['task', 'legacy']) assert.equal(anchor(id).querySelector(badge), null);
   initialLoad.resolve();
   await until(() => pm.getState().loaded, 'live matters loaded');
   assert.equal(anchor('question').querySelector('.anchor-proj').textContent, project.name);
   assert.equal(anchor('question').querySelectorAll(badge).length, 1);
+  assert.equal(anchor('question').querySelector('.matter-anchor-ref').textContent, 'JW-question');
+  assert.equal(anchor('task').querySelector('.matter-anchor-ref').textContent, 'JW-first');
+  assert.equal(anchor('task').querySelector('.anchor-status').textContent, '进行中');
   assert.equal(row('question').querySelector(`.pm-row-top ${badge}`).textContent, '仅查询');
   anchor('question').click();
   assert.equal(sheet().querySelector(`.pm-status-chip + ${badge}`).textContent, '仅查询');
@@ -976,6 +986,144 @@ async function openLivePage(t, matters, tasks, { hidden = false, chat = false } 
   const button = text => [...strip.querySelectorAll('button')].find(node => node.textContent === text);
   return { w, d, pm, strip, button, byId, server, requests, timers, advance, visibility, settle };
 }
+
+test('Chat anchor: copying the active inquiry number keeps the sheet closed and restores the number after 1.5 seconds', async t => {
+  const ref = 'JW-abc000000001';
+  const matter = { ...workMatter('ask', ref, 'active'), kind: 'inquiry' };
+  const { w, d, pm, advance, settle, server } = await openLivePage(t, [matter], [liveTask(ref)], { chat: true });
+  const writes = [];
+  Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async text => { writes.push(text); } } });
+  const bar = d.querySelector('#thread .matter-anchor-bar');
+  const button = bar.querySelector('button.matter-anchor-ref');
+  assert.ok(button);
+  assert.equal(button.type, 'button');
+  assert.equal(button.textContent, ref);
+  assert.equal(button.title, '点击复制编号');
+  assert.equal(button.nextElementSibling.textContent, '查询中');
+  assert.equal(bar.querySelector('button button'), null);
+  assert.ok(bar.querySelector('.matter-anchor-live'));
+  let clicks = 0;
+  bar.addEventListener('click', () => clicks++);
+  button.focus();
+  button.click();
+  await settle();
+  assert.deepEqual(writes, [ref]);
+  assert.equal(clicks, 0);
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(button.textContent, '已复制');
+  await pm.refresh();
+  assert.equal(d.activeElement, button);
+  await advance(1499);
+  assert.equal(button.textContent, '已复制');
+  await advance(1);
+  assert.equal(button.textContent, ref);
+  assert.equal(button.title, '点击复制编号');
+  server.matters = [{ ...matter, activeWorkRef: 'JW-next', workRefs: ['JW-next', ref] }];
+  await pm.refresh();
+  bar.querySelector('.matter-anchor-ref').click();
+  await settle();
+  assert.deepEqual(writes, [ref, 'JW-next']);
+  assert.equal(clicks, 0);
+  bar.querySelector('button.anchor-cta').click();
+  assert.equal(pm.isSheetOpen(), true);
+  assert.equal(clicks, 1);
+});
+
+test('Chat anchor: missing or denied clipboard lets the user copy the selected number manually', async t => {
+  const ref = 'JW-abc000000002';
+  const { w, d, pm, settle, advance } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
+  const button = d.querySelector('#thread .matter-anchor-ref');
+  assert.ok(button);
+  for (const clipboard of [undefined, { writeText: async () => { throw new Error('denied'); } }]) {
+    Object.defineProperty(w.navigator, 'clipboard', { value: clipboard, configurable: true });
+    w.getSelection().removeAllRanges();
+    button.click();
+    await settle();
+    assert.equal(pm.isSheetOpen(), false);
+    assert.equal(button.textContent, ref);
+    assert.match(button.title, /手动复制/);
+    assert.equal(w.getSelection().toString(), ref);
+    await advance(1500);
+    assert.equal(button.title, '点击复制编号');
+    assert.equal(w.getSelection().toString(), ref);
+  }
+});
+
+test('Chat anchor: an older copy failure cannot replace a newer success or restart its timer', async t => {
+  const ref = 'JW-abc000000003';
+  const { w, d, pm, settle, advance, timers, server } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
+  const button = d.querySelector('#thread .matter-anchor-ref');
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), third = Promise.withResolvers();
+  const pending = [first, second, third], writes = [];
+  const resets = () => [...timers.values()].filter(timer => timer.ms === 1500).length;
+  Object.defineProperty(w.navigator, 'clipboard', { value: { writeText(text) {
+    writes.push(text);
+    return pending.shift().promise;
+  } } });
+  button.click();
+  button.click();
+  second.resolve();
+  await settle();
+  assert.equal(button.textContent, '已复制');
+  await advance(500);
+  first.reject(new Error('older request denied'));
+  await settle();
+  assert.equal(button.textContent, '已复制');
+  assert.equal(button.title, '已复制');
+  assert.equal(w.getSelection().toString(), '');
+  assert.equal(resets(), 1);
+  button.click();
+  assert.equal(resets(), 0, 'starting another copy cancels the previous reset immediately');
+  third.resolve();
+  await settle();
+  assert.deepEqual(writes, [ref, ref, ref]);
+  await advance(1000);
+  assert.equal(button.textContent, '已复制');
+  assert.equal(resets(), 1);
+  server.matters = [workMatter('task', 'JW-next', 'active')];
+  await pm.refresh();
+  assert.equal(resets(), 0, 'a replaced number cannot keep a reset timer');
+  assert.equal(d.querySelector('#thread .matter-anchor-ref').textContent, 'JW-next');
+  assert.equal(pm.isSheetOpen(), false);
+});
+
+test('Chat anchor: failure to select text after a denied copy still leaves manual copy available', async t => {
+  const ref = 'JW-abc000000004';
+  const { w, d, pm, settle, advance } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
+  const button = d.querySelector('#thread .matter-anchor-ref');
+  Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async () => { throw new Error('denied'); } } });
+  let attempts = 0;
+  w.getSelection = () => { attempts++; throw new Error('selection unavailable'); };
+  button.click();
+  await settle();
+  assert.equal(attempts, 1);
+  assert.equal(button.textContent, ref);
+  assert.match(button.getAttribute('aria-label'), /手动复制/);
+  assert.equal(pm.isSheetOpen(), false);
+  await advance(1500);
+  assert.equal(button.title, '点击复制编号');
+});
+
+test('Chat anchor: compact styles shorten the visible number without hiding the copy button', async t => {
+  const ref = 'JW-abc000000005';
+  const { w, d, settle } = await openLivePage(t, [workMatter('task', ref, 'active')], [liveTask(ref)], { chat: true });
+  const button = d.querySelector('#thread .matter-anchor-ref');
+  const compact = [...d.styleSheets[0].cssRules].filter(rule => rule.containerName === 'matter-anchor');
+  const rules = compact.flatMap(group => [...group.cssRules].filter(rule => button.matches(rule.selectorText)));
+  assert.ok(rules.some(rule => rule.style.maxWidth === '72px'));
+  assert.ok(rules.every(rule => rule.style.display !== 'none' && rule.style.visibility !== 'hidden'));
+  const style = w.getComputedStyle(button);
+  assert.equal(style.flexShrink, '1');
+  assert.equal(w.getComputedStyle(button.parentElement.querySelector('.anchor-cta')).flexShrink, '0');
+  assert.equal(style.textOverflow, 'ellipsis');
+  assert.equal(style.whiteSpace, 'nowrap');
+  assert.equal(style.overflow, 'hidden');
+  let copied;
+  Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async text => { copied = text; } } });
+  button.click();
+  await settle();
+  assert.equal(copied, ref);
+});
 
 test('Live progress: idle, historical, paused, ended and other conversations do no polling', async t => {
   const ui = await openLivePage(t, [
