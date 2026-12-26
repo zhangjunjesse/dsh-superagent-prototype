@@ -464,7 +464,11 @@ test('snapshot indexing failures retain source pages and source gap coverage sur
   assert.equal((await ui.list({})).filter(item=>item.event==='core/ticket/snapshot').length,1);
   ui.logs.store.gap('synthetic-gap',{reason:'Synthetic retained gap'});const file=join(ui.directory,'logs.sqlite');await ui.logs.close();
   const reopened=new OperationLogs(ui.ctx,{dataFile:file,runtime:ui.runtime});await reopened.start();ui.cleanup.push(()=>reopened.close());
-  assert.match(reopened.coverage().sources.find(item=>item.id==='source-gaps').detail,/Synthetic retained gap/);
+  assert.equal(reopened.store.gaps().recent[0].reason,'Synthetic retained gap');
+  const gap=reopened.coverage().sources.find(item=>item.id==='source-gaps');
+  assert.equal(gap.status,'partial');
+  assert.match(gap.detail,/暂时无法读取/);
+  assert.doesNotMatch(gap.detail,/Synthetic retained gap/);
 });
 
 test('a single matter spans a completed work and a distinct continuation, never a re-execution from a late cleanup', async t => {
@@ -3809,4 +3813,953 @@ test('a delayed rewrite at 1601 supersedes the historical tail ingested before p
   assert.equal(current.model,'current');
   assert.equal(current.duplicateOf,null);
   assert.deepEqual(items.filter(row=>row.countable).map(row=>row.id),[current.id]);
+});
+
+const usageOwner = (name, { org='sample', role='worker', session=name, refs={} }={}) => ({
+  sessionId:session,historyId:hash(name),organizationId:org,organizationName:'Example '+org,role,refs,
+});
+const usageRoute = { provider:'fixture',model:'fixture-model' };
+const reportedUsage = { inputTokens:7,cacheReadTokens:3,cacheWriteTokens:2,outputTokens:8,reasoningTokens:5,totalTokens:20 };
+const reportedZero = { inputTokens:0,outputTokens:0,totalTokens:0 };
+function settlement(seq,usage,{turn=0,step=0,responseId,text}={}) {
+  return event(seq,'assistant/message',{turn,step,usage,message:{
+    source:{kind:'model',...usageRoute,...(responseId?{replayState:{response:{responseId}}}:{})},
+    ...(text?{content:[{type:'text',text}]}:{}),
+  }});
+}
+function recordUsage(logs,binding,...events) {
+  for (const row of events) assert.ok(logs.sessionEvent(binding,row,false)?.inserted,logs.storageFailure || row.type);
+}
+
+test('usage views reuse offline accounting for retries, separate session histories, compaction and shared works',async t=>{
+  const {logs}=await fixture(t);
+  const worker=usageOwner('first',{session:'again',refs:{ticketId:'case',workRef:'primary'}});
+  const retry={inputTokens:2,outputTokens:0,totalTokens:2};
+  const manual={turn:null,compactionId:'manual'};
+  recordUsage(logs,worker,event(0,'turn/start',{turn:0}),event(1,'request/context',usageRoute),
+    event(2,'step/start',{turn:0,step:0}),
+    event(3,'assistant/attempt',{turn:0,step:0,stream:[
+      {type:'chunk',time:1,chunk:{type:'usage',usage:retry}},
+      {type:'chunk',time:2,chunk:{type:'finish',reason:{kind:'error'}}},
+    ]}),event(4,'llm/retry',{turn:0,step:0,retry:1}),
+    settlement(5,reportedUsage,{responseId:'one'}),event(6,'step/end',{turn:0,step:0}),
+    settlement(7,reportedUsage,{responseId:'one'}),
+    event(8,'compaction/start',manual),
+    event(9,'compaction/summary',{...usageRoute,compactionId:'manual',llmStreamCall:true,usage:reportedUsage}));
+  const incomplete=await logs.usage({stage:'compaction',groupBy:'request'});
+  assert.equal(incomplete.items[0].usageStatus,'unverified');
+  recordUsage(logs,worker,event(10,'compaction/end',manual));
+  const next=usageOwner('second',{session:'again',refs:{ticketId:'case',workRef:'primary'}});
+  recordUsage(logs,next,settlement(0,reportedUsage));
+  recordUsage(logs,usageOwner('another',{org:'other',refs:{ticketId:'case',workRef:'primary'}}),settlement(0,reportedZero));
+  recordUsage(logs,usageOwner('chat',{role:'jarvis',refs:{relatedWorkRefs:['primary']}}),settlement(0,reportedUsage));
+  recordUsage(logs,usageOwner('batch',{role:'router',refs:{
+    relatedTriggerIds:['first','second'],relatedWorkRefs:['primary','secondary','third'],
+  }}),settlement(0,reportedUsage));
+  const offline=readModelUsage(logs.dataFile),verified=offline.items.filter(row=>row.countable);
+  const total=verified.reduce((sum,row)=>sum+row.usage.totalTokens,0);
+  assert.equal(total,102);
+  const before=logs.store.changes();
+  const views=Object.fromEntries(await Promise.all(['request','session','stage','work','ticket','step'].map(async groupBy=>
+    [groupBy,await logs.usage({groupBy})])));
+  assert.equal(logs.store.changes(),before,'reading an up-to-date index leaves SQLite unchanged');
+  for (const [kind,page] of Object.entries(views)) {
+    assert.equal(page.groupBy,kind);
+    assert.equal(page.sort,'tokens_desc');
+    assert.equal(page.total,page.items.length);
+    assert.equal(page.total,page.summary.totalGroups);
+    assert.equal(page.sourceGaps,offline.sourceGaps);
+    assert.equal(page.statsVersion,views.request.statsVersion);
+    assert.deepEqual(page.coverage,logs.coverage());
+    assert.equal(page.items.reduce((sum,row)=>sum+row.duplicateRequests,0),1);
+  }
+  const {request,session,stage,work,ticket,step}=views;
+  for (const page of [request,session,stage]) {
+    assert.equal(page.summary.countedRequests,verified.length);
+    assert.equal(page.summary.verifiedTotalTokens,total);
+    assert.equal(page.summary.sharedRequests,1);
+    assert.equal(page.summary.verifiedInputTokens,37);
+    assert.equal(page.summary.verifiedCacheReadTokens,15);
+    assert.equal(page.summary.verifiedOutputTokens,40);
+  }
+  assert.deepEqual(request.items.map(i=>i.latestId).sort((a,b)=>a-b),verified.map(row=>row.id));
+  assert.deepEqual(request.items.find(i=>i.duplicateRequests).usage,reportedUsage);
+  const compaction=request.items.find(i=>i.stage==='compaction');
+  assert.equal(compaction.usageStatus,'verified');
+  assert.equal(compaction.turn,null);
+  assert.equal(compaction.workRef,null);
+  assert.equal(compaction.ticketId,null);
+  assert.ok(request.statsVersion>incomplete.statsVersion);
+  assert.deepEqual(session.items.filter(i=>i.sessionId==='again').map(i=>i.usage.totalTokens),[42,20]);
+  assert.equal(session.items.find(i=>i.sessionId==='chat').usage.totalTokens,20);
+  assert.deepEqual(Object.fromEntries(stage.items.map(i=>[i.stage,i.usage.totalTokens])),
+    {jarvis:20,worker:42,router:20,compaction:20});
+  assert.deepEqual((await logs.usage({})),work);
+  assert.equal(work.summary.verifiedTotalTokens,verified.filter(r=>r.countableForWork).reduce((n,r)=>n+r.usage.totalTokens,0));
+  assert.equal(work.summary.countedRequests,4);
+  assert.equal(work.summary.sharedRequests,1);
+  assert.equal(work.total,4);
+  assert.deepEqual(work.items.map(i=>i.usage.totalTokens),[42,0,null,null]);
+  assert.deepEqual(work.items.map(i=>i.usageStatus),['verified','zero','shared_only','shared_only']);
+  assert.equal(work.items[0].sharedRequests,1);
+  assert.equal(work.items[0].workOrganizationId,'sample');
+  assert.equal(work.items[1].workOrganizationId,'other');
+  assert.deepEqual(work.items.slice(2).map(i=>i.workRef),['secondary','third'],'ties use key order');
+  assert.deepEqual(ticket.items.map(i=>[i.organizationId,i.ticketId,i.usage.totalTokens]),[['sample','case',42],['other','case',0]]);
+  assert.equal(step.summary.verifiedTotalTokens,82);
+  const first=step.items.find(i=>i.historyId===worker.historyId);
+  assert.equal(first.countedRequests,2);
+  assert.equal(first.usage.totalTokens,22);
+  assert.equal(first.durationMs,4);
+  assert.equal(first.usage.reasoningTokens,5);
+  const above=await logs.usage({groupBy:'step',minTokens:21});
+  assert.deepEqual(above.items,[first],'threshold applies after the two settlements are combined');
+});
+
+test('usage statuses separate missing, anomalous, partial and measured zero, including threshold zero and recent order',async t=>{
+  const {logs}=await fixture(t);
+  const binding=usageOwner('partial',{refs:{workRef:'unit',ticketId:'case'}});
+  recordUsage(logs,binding,settlement(0,reportedUsage),settlement(1,reportedZero),
+    settlement(2,{inputTokens:1,outputTokens:0,totalTokens:1}),settlement(3,undefined),
+    settlement(4,{inputTokens:7,cacheReadTokens:3,cacheWriteTokens:2,outputTokens:8}),
+    settlement(5,{...reportedUsage,totalTokens:19}),settlement(6,{...reportedUsage,totalTokens:-1}));
+  const byRequest=await logs.usage({groupBy:'request'});
+  assert.deepEqual(byRequest.items.map(i=>i.usageStatus),
+    ['verified','zero','unverified','unverified','missing','missing','unverified']);
+  assert.deepEqual(byRequest.items.map(i=>i.usage.totalTokens),[20,0,null,null,null,null,null]);
+  assert.equal(byRequest.items[1].usage.cacheReadTokens,null);
+  for (const item of byRequest.items.slice(2)) assert.ok(Object.values(item.usage).every(n=>n===null));
+  const recent=await logs.usage({groupBy:'request',sort:'recent'});
+  assert.deepEqual(recent.items.map(i=>i.latestId),[7,6,5,4,3,2,1]);
+  assert.deepEqual((await logs.usage({groupBy:'request',minTokens:0})).items,byRequest.items.slice(0,2));
+  assert.deepEqual((await logs.usage({groupBy:'request',minTokens:20})).items,[byRequest.items[0]]);
+  assert.equal((await logs.usage({groupBy:'request',minTokens:21})).total,0);
+  for (const groupBy of ['work','stage','session','step','ticket']) {
+    const page=await logs.usage({groupBy});
+    assert.equal(page.total,1);
+    assert.equal(page.items[0].usageStatus,'partial');
+    assert.equal(page.items[0].complete,false);
+    assert.equal(page.summary.verifiedTotalTokens,20);
+    assert.equal(page.summary.countedRequests,2);
+    assert.equal(page.summary.missingRequests,2);
+    assert.equal(page.summary.unverifiedRequests,3);
+  }
+  assert.deepEqual(readModelUsage(logs.dataFile).items.filter(i=>i.countable).map(i=>i.sessionSeq),[0,1]);
+});
+
+test('usage drill-down intersects log filters without charging shared work or reading manual compaction as prior work',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('detail',{refs:{workRef:'focus',ticketId:'case'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage,{text:'needle %_!'}),settlement(1,reportedZero,{step:1}),
+    settlement(2,reportedUsage,{turn:1,text:'needle other'}));
+  const query={groupBy:'request',organization:'sample',role:'worker',stage:'worker',level:'info',
+    trace:'work:sample:focus',sessionId:'detail',historyId:owner.historyId,workRef:'focus',ticketId:'case',turn:0,step:0,q:'%_!'};
+  const page=await logs.usage(query);
+  assert.equal(page.total,1);
+  assert.equal(page.items[0].latestId,1);
+  assert.deepEqual(page.items[0].usage,reportedUsage);
+  for (const [key,other] of Object.entries({organization:'other',role:'router',stage:'jarvis',level:'warn',
+    trace:'elsewhere',sessionId:'other',historyId:hash('other'),workRef:'other',ticketId:'other',turn:3,step:3,q:'none'}))
+    assert.equal((await logs.usage({...query,[key]:other})).total,0,key);
+  assert.equal((await logs.usage({groupBy:'session',trace:'ticket:sample:case'})).summary.verifiedTotalTokens,40);
+  const before=await logs.usage({});
+  logs.store.relateTurn('detail',0,{relatedWorkRefs:['focus','two']},owner.historyId);
+  const after=await logs.usage({});
+  assert.ok(after.statsVersion>before.statsVersion);
+  assert.equal(after.summary.sharedRequests,2);
+  assert.equal(after.summary.verifiedTotalTokens,20);
+  assert.equal((await logs.usage({workRef:'two'})).items[0].usageStatus,'shared_only');
+  assert.equal((await logs.usage({workRef:'two'})).total,1);
+  assert.equal((await logs.usage({trace:'work:sample:two'})).total,1);
+  assert.equal((await logs.usage({groupBy:'request',trace:'work:sample:two'})).total,2);
+  for (const params of [{},{role:'worker'}]) {
+    const selected=await logs.usage({...params,minTokens:0});
+    assert.equal(selected.total,1);
+    assert.equal(selected.summary.sharedRequests,2);
+    assert.equal(selected.summary.verifiedTotalTokens,20);
+    assert.equal((await logs.usage({...params,minTokens:21})).summary.sharedRequests,0);
+  }
+});
+
+test('usage timing requires a unique reliable native step bracket and never labels tools or status records',async t=>{
+  const {logs}=await fixture(t);
+  const owner=usageOwner('clock');
+  const pos=step=>({turn:1,step});
+  const start=(seq,step)=>event(seq,'step/start',pos(step));
+  const finish=(seq,step)=>event(seq,'step/end',pos(step));
+  const message=(seq,step)=>settlement(seq,reportedUsage,pos(step));
+  recordUsage(logs,owner,start(0,1),message(1,1),event(2,'tool/call',{...pos(1),callId:'call',name:'read'}),
+    event(3,'tool/result',{...pos(1),callId:'call'}),finish(4,1),
+    start(5,2),message(6,2),{...finish(7,2),time:event(4,'').time},
+    start(8,3),message(9,3),message(10,4),finish(11,4),
+    start(12,5),message(13,5),event(14,'step/end',{...pos(5),restored:true}),
+    start(15,6),message(16,6),event(17,'session/end-seed'),finish(18,6),
+    start(19,7),message(20,7),start(21,7),finish(22,7),
+    start(23,8),message(24,8),finish(25,8),event(26,'turn/end',{turn:1,reason:{kind:'interrupted'}}),
+    start(27,9),message(28,9),{...finish(29,9),time:undefined},
+    start(30,10),message(31,10),{...finish(32,10),time:event(30,'').time},
+    event(33,'llm/retry',{...pos(10),retry:1}),event(34,'request/context',usageRoute));
+  recordUsage(logs,usageOwner('another-clock'),finish(0,3));
+  for (const groupBy of ['step','request']) {
+    const rows=(await logs.usage({groupBy})).items.sort((a,b)=>a.step-b.step);
+    assert.deepEqual(rows.map(i=>i.durationMs),[4,null,null,null,null,null,null,null,null,0]);
+  }
+  const list=await logs.list({});
+  assert.equal(list.supportsTokenUsage,true);
+  for (const entry of list.items) {
+    const detail=await logs.detail(entry.id);
+    assert.deepEqual(detail.modelUsage,entry.modelUsage);
+    if (!['step/start','step/end','assistant/message'].includes(entry.event)) {
+      assert.equal(Object.hasOwn(entry,'modelUsage'),false,entry.event);
+      assert.equal(Object.hasOwn(detail,'modelUsage'),false,entry.event);
+    } else if (entry.refs.sessionSeq<=4 && entry.refs.historyId===owner.historyId) {
+      assert.deepEqual(entry.modelUsage,{usage:reportedUsage,usageStatus:'verified',...usageRoute,stage:'worker',durationMs:4});
+    }
+  }
+  const before=await logs.usage({groupBy:'step',step:3});
+  recordUsage(logs,owner,finish(35,3));
+  const late=await logs.usage({groupBy:'step',step:3});
+  assert.ok(late.statsVersion>before.statsVersion);
+  assert.equal(late.items[0].durationMs,null,'the late end crosses a restored boundary');
+  const receipt=logs.store.eventReceipt(owner.historyId,4);
+  const change=logs.store.db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=4');
+  change.run(hash('untrusted'),owner.historyId);
+  assert.equal((await logs.usage({groupBy:'step',step:1})).items[0].durationMs,null);
+  change.run(receipt,owner.historyId);
+  assert.equal((await logs.usage({groupBy:'step',step:1})).items[0].durationMs,4);
+});
+
+test('usage cursor follows null and tied groups, rejects stale snapshots, and survives a rolled-back update',async t=>{
+  const {logs}=await fixture(t);
+  const owner=usageOwner('pages',{refs:{ticketId:'case'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage),settlement(1,reportedZero),settlement(2,undefined),
+    settlement(3,reportedUsage),settlement(4,undefined));
+  recordUsage(logs,usageOwner('more',{role:'router',refs:{relatedWorkRefs:['one','two','three']}}),settlement(0,reportedUsage));
+  for (const groupBy of ['work','request']) for (const sort of ['tokens_desc','recent']) {
+    const full=await logs.usage({groupBy,sort});
+    const items=[];
+    let cursor;
+    do {
+      const page=await logs.usage({groupBy,sort,limit:1,...(cursor?{cursor}:{})});
+      assert.deepEqual(page.summary,full.summary);
+      assert.equal(page.statsVersion,full.statsVersion);
+      assert.equal(page.items.length,1);
+      items.push(page.items[0]);
+      cursor=page.nextCursor;
+      assert.ok(items.length<=full.total,'pages always advance');
+    } while (cursor);
+    assert.deepEqual(items,full.items);
+  }
+  const query={groupBy:'request',limit:2},first=await logs.usage(query),cursor=first.nextCursor;
+  const next=await logs.usage({...query,cursor});
+  assert.ok(cursor);
+  assert.deepEqual(await logs.usage({cursor,limit:2,sort:'tokens_desc',groupBy:'request'}),next);
+  const stale = error=>error.status===409 && error.statsVersion===first.statsVersion;
+  await assert.rejects(logs.usage({...query,cursor,role:'worker'}),stale);
+  await assert.rejects(logs.usage({...query,cursor,sort:'recent'}),stale);
+  await assert.rejects(logs.usage({...query,cursor,groupBy:'step'}),stale);
+  assert.throws(()=>logs.links.atomicPage(()=>{
+    logs.store.relink('ticketId','case','work:sample:assigned','sample');
+    throw new Error('rollback');
+  }),/rollback/);
+  assert.deepEqual(await logs.usage({...query,cursor}),next);
+  logs.store.relink('ticketId','case','work:sample:assigned','sample');
+  const updated=await logs.usage({});
+  assert.equal(updated.items[0].workRef,'assigned');
+  assert.equal(updated.summary.verifiedTotalTokens,40);
+  assert.ok(updated.statsVersion>first.statsVersion);
+  await assert.rejects(logs.usage({...query,cursor}),error=>error.status===409 && error.statsVersion===updated.statsVersion);
+});
+
+test('usage follows late proof, revoked review attribution and matching parent links without charging sibling tickets',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('approval',{role:'router'});
+  const snapshot=(event,refs,traceId='none')=>logs.store.append({event,refs,traceId,role:'router',level:'info',
+    organizationId:owner.organizationId,organizationName:owner.organizationName,title:'test',at:new Date().toISOString()},
+    'review-'+event+'-'+JSON.stringify(refs));
+  const relay=hash('relay'),proof=hash('proof'),ticketId='one';
+  snapshot('user/message',{sessionId:owner.sessionId,historyId:owner.historyId,nativeTurn:0,sessionSeq:0,reviewRelay:relay});
+  recordUsage(logs,owner,settlement(1,reportedUsage));
+  assert.equal((await logs.usage({})).total,0);
+  snapshot('core/ticket/snapshot',{ticketId,reviewKeys:[proof]},'ticket:sample:one');
+  snapshot('instance/native-delivery/snapshot',{reviewTicket:ticketId,reviewAdmission:relay,reviewKey:proof});
+  assert.equal((await logs.usage({})).total,0);
+  logs.store.relink('ticketId',ticketId,'work:parent:main','sample');
+  const linked=await logs.usage({});
+  assert.equal(linked.items[0].workOrganizationId,'parent');
+  assert.equal(linked.items[0].usage.totalTokens,20);
+  assert.equal((await logs.usage({groupBy:'ticket'})).items[0].ticketId,ticketId);
+  snapshot('user/message',{sessionId:'other',historyId:hash('new'),nativeTurn:0,sessionSeq:0,reviewRelay:relay});
+  assert.equal((await logs.usage({})).total,0,'a repeated relay prevents exclusive attribution');
+  assert.equal((await logs.usage({groupBy:'ticket'})).total,0);
+  logs.store.db.exec('DELETE FROM entries WHERE id=(SELECT max(id) FROM entries)');
+  assert.equal((await logs.usage({})).summary.verifiedTotalTokens,20);
+  snapshot('core/ticket/snapshot',{ticketId,reviewKeys:[]},'work:parent:main');
+  assert.equal((await logs.usage({})).total,0);
+  assert.equal((await logs.usage({groupBy:'session'})).summary.verifiedTotalTokens,20);
+});
+
+test('usage re-evaluates response reuse on corruption, pruning and history splits across external SQLite edits',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('rewrite',{refs:{ticketId:'one'}});
+  const event0=settlement(0,reportedUsage,{responseId:'same',text:'compressed'.repeat(500)});
+  recordUsage(logs,owner,event0,settlement(1,reportedUsage,{responseId:'same'}));
+  const external=new DatabaseSync(logs.dataFile);
+  t.after(()=>external.close());
+  const read=async()=>{
+    const rows=readModelUsage(logs.dataFile).items;
+    const page=await logs.usage({groupBy:'request'});
+    assert.deepEqual(page.items.filter(i=>i.countedRequests).map(i=>i.latestId).sort((a,b)=>a-b),
+      rows.filter(r=>r.countable).map(i=>i.id));
+    assert.equal(page.items.reduce((sum,i)=>sum+i.duplicateRequests,0),rows.filter(i=>i.duplicateOf).length);
+    return page;
+  };
+  const original=await read();
+  assert.equal(original.total,1);
+  assert.equal(original.items[0].duplicateRequests,1);
+  const bytes=external.prepare('SELECT detail FROM entries WHERE id=1').get().detail;
+  assert.equal(Buffer.from(bytes).subarray(0,4).toString(),'OLZ1');
+  const edit=external.prepare('UPDATE entries SET detail=? WHERE id=1');
+  edit.run(bytes.subarray(0,-1));
+  const repaired=await read();
+  assert.ok(repaired.statsVersion>original.statsVersion);
+  assert.equal(repaired.items[0].latestId,2);
+  assert.equal(repaired.summary.unverifiedRequests,1);
+  edit.run(bytes);
+  assert.deepEqual((await read()).items,original.items);
+  const branch=logs.store.branchHistory(owner.historyId,0);
+  assert.equal((await read()).summary.countedRequests,0);
+  recordUsage(logs,{...owner,historyId:branch},event0);
+  const split=await read();
+  assert.equal(split.items[0].historyId,branch);
+  assert.equal(split.items[0].duplicateRequests,1);
+  const update=external.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=0');
+  update.run(hash('changed'),branch);
+  assert.equal((await read()).items[0].duplicateRequests,0);
+  update.run(logs.store.eventReceipt(owner.historyId,0),branch);
+  assert.equal((await read()).items[0].duplicateRequests,1);
+  external.exec('DELETE FROM history_segments');
+  const restored=await read();
+  assert.equal(restored.items[0].latestId,1);
+  external.exec('DELETE FROM entries WHERE id=1');
+  assert.equal((await read()).items[0].latestId,2);
+  external.exec('DELETE FROM entries');
+  assert.equal((await read()).total,0);
+  for (const name of ['usage_groups','usage_members','usage_facts','usage_steps','usage_dirty'])
+    assert.equal(external.prepare(`SELECT count(*) AS n FROM ${name}`).get().n,0);
+});
+
+test('usage migrates in resumable batches from a pre-index mixed archive, preserving omitted and OLZ1 details byte for byte',async t=>{
+  const {logs,directory}=await fixture(t),owner=usageOwner('mixed',{refs:{workRef:'main',ticketId:'case'}});
+  const privateBody='body-only-not-an-index-key';
+  const oldFile=join(directory,'before.sqlite'),db=logs.store.db;
+  recordUsage(logs,owner,settlement(0,reportedUsage),settlement(1,reportedUsage,{text:privateBody.repeat(150)}),
+    settlement(2,reportedUsage,{text:'x'.repeat(4*1024*1024+1)}));
+  assert.equal((await logs.detail(3)).detail.omitted,true);
+  assert.equal((await logs.detail(3)).modelUsage.usage.totalTokens,20);
+  assert.equal((await logs.usage({q:privateBody,groupBy:'request'})).total,1);
+  logs.links.atomicPage(()=>{
+    for (let seq=3;seq<525;seq++) recordUsage(logs,owner,settlement(seq,reportedUsage,{step:seq}));
+  });
+  // Copy just the original schema, entry bytes and native event receipts. No
+  // usage table, new metadata, trigger or derived count goes into this file.
+  const copy=new DatabaseSync(oldFile);
+  try {
+    copy.prepare('ATTACH DATABASE ? AS original').run(logs.dataFile);
+    for (const name of ['entries','session_receipts']) {
+      copy.exec(db.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").get(name).sql);
+      copy.exec(`INSERT INTO ${name} SELECT * FROM original.${name}`);
+    }
+    assert.equal(copy.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name LIKE 'usage_%'").get().n,0);
+  } finally {copy.close();}
+  const archived=db.prepare('SELECT * FROM entries ORDER BY id').all();
+  assert.equal(typeof archived[0].detail,'string');
+  assert.equal(Buffer.from(archived[1].detail).subarray(0,4).toString(),'OLZ1');
+  assert.equal(JSON.parse(archived[2].detail).omitted,true);
+  const interrupted=new LogStore(oldFile);
+  const remaining=interrupted.db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n;
+  interrupted.close();
+  assert.ok(remaining>0 && remaining<525,'first migration commit is bounded');
+  const reopened=new OperationLogs({},{dataFile:oldFile});
+  await reopened.start();
+  t.after(()=>reopened.close());
+  const migrated=reopened.store.db;
+  assert.equal(migrated.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n,0);
+  assert.equal(migrated.prepare('SELECT COUNT(*) AS n FROM usage_facts').get().n,525);
+  assert.deepEqual(migrated.prepare('SELECT * FROM entries ORDER BY id').all(),archived);
+  const full=await reopened.usage({groupBy:'request'});
+  assert.equal(full.items.length,50);
+  assert.equal(full.total,525);
+  assert.equal(full.summary.countedRequests,525);
+  assert.equal(full.summary.verifiedTotalTokens,10500);
+  assert.equal((await reopened.usage({groupBy:'request',limit:200})).items.length,200);
+  assert.equal((await reopened.usage({})).items[0].usage.totalTokens,10500);
+  const original=await reopened.detail(3);
+  assert.ok(original.detail.omitted);
+  assert.deepEqual(original.modelUsage.usage,reportedUsage);
+  for (const table of ['usage_facts','usage_members','usage_steps','usage_groups']) {
+    const records=migrated.prepare(`SELECT * FROM ${table}`).all();
+    assert.ok(!JSON.stringify(records).includes(privateBody));
+    assert.doesNotMatch(migrated.prepare("SELECT sql FROM sqlite_schema WHERE type='table' AND name=?").get(table).sql,
+      /\b(?:detail|arguments|content|message|summary|refs|stream)\b/i);
+  }
+  assert.doesNotMatch(JSON.stringify(await reopened.usage({q:privateBody,groupBy:'request'})),/body-only/);
+  const again=new LogStore(oldFile);
+  try {
+    assert.equal(again.db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n,0);
+    assert.equal(again.usage({}).statsVersion,full.statsVersion);
+  } finally {again.close();}
+});
+
+test('usage EXPLAIN QUERY PLAN covers the production rankings, thresholds, filters and step lookups',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('index',{refs:{workRef:'main',ticketId:'case'}});
+  recordUsage(logs,owner,event(0,'step/start',{turn:0,step:0}),settlement(1,reportedUsage),event(2,'step/end',{turn:0,step:0}));
+  const {db}=logs.store,prepare=db.prepare.bind(db);
+  const plans=[];
+  db.prepare=sql=>{
+    const stmt=prepare(sql);
+    if (sql.includes('eligible AS') || sql.includes('SELECT event,seq,time_ms FROM usage_steps')) {
+      const all=stmt.all.bind(stmt);
+      stmt.all=(...args)=>{
+        plans.push({sql,plan:prepare('EXPLAIN QUERY PLAN '+sql).all(...args).map(row=>row.detail).join(' | ')});
+        return all(...args);
+      };
+    }
+    return stmt;
+  };
+  const check=async (query,index)=>{
+    plans.length=0;
+    assert.equal((await logs.usage(query)).total,1);
+    const {plan}=plans.find(({sql})=>sql.includes('eligible AS'));
+    assert.match(plan,index);
+    assert.doesNotMatch(plan,/\bSCAN (?:entries|f|usage_facts|e)\b/);
+    return plan;
+  };
+  for (const groupBy of ['request','session','work','ticket','stage','step']) {
+    const plan=await check({groupBy,minTokens:0},/usage_tokens \(kind=\? AND totalTokens>\?\)/);
+    assert.doesNotMatch(plan,/TEMP B-TREE FOR ORDER BY/);
+    if (groupBy==='request') {
+      assert.match(plans.find(({sql})=>sql.includes('usage_steps')).plan,/usage_step_times/);
+      t.diagnostic('PLAN tokens_desc '+plan);
+    }
+    const recent=await check({groupBy,sort:'recent'},/usage_recent \(kind=\?\)/);
+    assert.doesNotMatch(recent,/TEMP B-TREE FOR ORDER BY/);
+    if (groupBy==='work') t.diagnostic('PLAN recent '+recent);
+  }
+  for (const [name,value,index] of [
+    ['stage','worker','usage_stage'],['organization','sample','usage_sequence'],['role','worker','usage_role'],
+    ['trace','work:sample:main','usage_trace'],['level','info','usage_level'],['historyId',owner.historyId,'usage_(history|identity)'],
+    ['sessionId','index','usage_session'],['workRef','main','usage_work_ref'],['ticketId','case','usage_ticket'],
+    ['turn',0,'usage_turn'],['step',0,'usage_step'],
+  ]) {
+    const plan=await check({groupBy:'request',[name]:value},new RegExp('SEARCH .*'+index+' '));
+    t.diagnostic('PLAN '+name+' '+plan.split(' | ').filter(line=>line.includes('USING') && line.includes('usage_')).join(' | '));
+  }
+  await check({groupBy:'step',historyId:owner.historyId,turn:0,step:0},/usage_history \(history_id=\? AND turn=\? AND step=\?\)/);
+});
+
+test('usage resolves finish and source response IDs independently and never bills conflicting identities',async t=>{
+  const {logs,directory}=await fixture(t),owner=usageOwner('response-ids');
+  const pair=(seq,fromMessage,fromFinish)=>{
+    const row=settlement(seq,reportedUsage,{step:seq});
+    row.data.message.source.replayState={response:{responseModel:'fixture',responseId:fromMessage}};
+    row.data.stream=[{type:'chunk',time:row.time,chunk:{type:'finish',reason:{kind:'stop'},
+      replayState:{response:{responseId:fromFinish}}}}];
+    return row;
+  };
+  recordUsage(logs,owner,pair(0,undefined,'seen-once'),pair(1,'seen-once','seen-once'),
+    pair(2,'different','seen-once'),pair(3,'message-only',undefined),pair(4,' ','message-only'));
+  const check=async()=>{
+    const page=await logs.usage({groupBy:'request'});
+    assert.equal(page.summary.verifiedTotalTokens,40);
+    assert.equal(page.summary.countedRequests,2);
+    assert.equal(page.summary.unverifiedRequests,1);
+    assert.deepEqual(page.items.map(row=>[row.latestId,row.duplicateRequests]),[[4,1],[1,1],[3,0]]);
+    assert.equal(page.items.at(-1).usageStatus,'unverified');
+    assert.equal(page.items.at(-1).usage.totalTokens,null);
+    const {items}=readModelUsage(logs.dataFile);
+    assert.equal(items[0].responseIdHash,hash('seen-once'));
+    assert.equal(items[1].duplicateOf,1);
+    assert.ok(items[2].gaps.includes('conflicting-response-id'));
+    assert.equal(items[2].countable,false);
+    assert.equal(items[4].duplicateOf,4);
+    assert.doesNotMatch(JSON.stringify(items),/seen-once|message-only/);
+    assert.equal(readModelUsage(logs.dataFile,{after:1,limit:1}).items[0].duplicateOf,1);
+  };
+  await check();
+  // A previously archived message with just responseModel masked the finish ID.
+  logs.store.db.exec("UPDATE entries SET refs=json_set(refs,'$.modelUsage.responseIdHash',NULL) WHERE id=1");
+  // The standalone reader must also work before the first migration, even
+  // when the first occurrence is outside this audit page.
+  const file=join(directory,'pre-index.sqlite');
+  const copy=new DatabaseSync(file);
+  try {
+    copy.prepare('ATTACH DATABASE ? AS original').run(logs.dataFile);
+    for (const table of ['entries','gaps','session_receipts'])
+      copy.exec(`CREATE TABLE ${table} AS SELECT * FROM original.${table}`);
+    copy.prepare("UPDATE entries SET refs=json_set(refs,'$.modelUsage.responseIdHash',?,'$.modelUsage.gaps',json('[]')) WHERE id=3")
+      .run(hash('different'));
+  } finally {copy.close();}
+  const legacy=readModelUsage(file,{after:1,limit:2}).items;
+  assert.equal(legacy[0].duplicateOf,1);
+  assert.ok(legacy[1].gaps.includes('conflicting-response-id'));
+  assert.deepEqual(readModelUsage(file).items.filter(row=>row.countable).map(row=>row.id),[1,4]);
+  await check();
+});
+
+test('usage preserves a genuine final usage chunk when the message omitted optional usage',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('final-chunk');
+  const row=settlement(0,undefined);
+  row.data.stream=[
+    {type:'chunk',time:row.time,chunk:{type:'usage',usage:reportedUsage}},
+    {type:'chunk',time:row.time,chunk:{type:'finish',reason:{kind:'stop'}}},
+  ];
+  recordUsage(logs,owner,row);
+  assert.deepEqual((await logs.detail(1)).modelUsage.usage,reportedUsage);
+  assert.equal(readModelUsage(logs.dataFile).items[0].countable,true);
+  assert.equal((await logs.usage({groupBy:'request'})).summary.verifiedTotalTokens,20);
+});
+
+test('usage quarantines malformed and forged receipts without stranding valid rows in the same batch',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('damaged-projection',{refs:{workRef:'case'}});
+  const changes=[
+    ['usage',{...reportedUsage,inputTokens:107,totalTokens:120}],
+    ['gaps',0],['gaps',{}],['gaps',[{}]],['kind','compaction-marker'],['provider',{}],['model',[]],
+    ['usage','20'],['turn',{}],['step',[]],['usage.totalTokens','20'],['responseIdHash',{}],
+    ['usage.cacheWriteTokens',-1],['version',false],['outcome',[]],['compactionIdHash',{}],
+  ];
+  const db=logs.store.db;
+  const edit=db.prepare('UPDATE entries SET refs=json_set(refs,?,json(?)) WHERE id=?');
+  logs.links.atomicPage(()=>{
+    for (const [seq,[field,value]] of changes.entries()) {
+      recordUsage(logs,owner,settlement(seq,reportedUsage,{step:seq,text:seq===0?'payload'.repeat(500):undefined}));
+      edit.run('$.modelUsage.'+field,JSON.stringify(value),seq+1);
+    }
+    recordUsage(logs,owner,settlement(changes.length,reportedUsage));
+  });
+  const page=await logs.usage({groupBy:'request'});
+  assert.equal(page.summary.verifiedTotalTokens,20);
+  assert.equal(page.summary.unverifiedRequests,changes.length);
+  assert.equal(page.summary.countedRequests,1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n,0);
+  const list=await logs.list({});
+  for (const [i,[field]] of changes.entries()) {
+    const item=page.items.find(value=>value.latestId===i+1);
+    assert.equal(item.usageStatus,'unverified',field);
+    assert.equal(item.usage.totalTokens,null,field);
+    const entry=list.items.find(e=>e.id===item.latestId);
+    assert.equal(entry.modelUsage.usageStatus,'unverified',field);
+    assert.equal((await logs.detail(item.latestId)).modelUsage.usage.totalTokens,null,field);
+  }
+  const offline=readModelUsage(logs.dataFile);
+  assert.deepEqual(offline.items.filter(item=>item.countable).map(item=>item.id),[changes.length+1]);
+  assert.equal((await logs.usage({})).items[0].usageStatus,'partial');
+  recordUsage(logs,owner,settlement(changes.length+1,reportedUsage));
+  assert.equal((await logs.usage({})).summary.verifiedTotalTokens,40);
+});
+
+test('usage invalidates a warm list and detached compaction and step ends across a history branch',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('boundaries');
+  const pos={turn:1,step:1},marker={turn:1,compactionId:'compress'};
+  recordUsage(logs,owner,event(0,'step/start',pos),settlement(1,reportedUsage,pos),
+    event(2,'compaction/start',marker),event(3,'compaction/summary',{...usageRoute,
+      compactionId:marker.compactionId,llmStreamCall:true,usage:reportedUsage}),
+    event(4,'compaction/end',marker),event(5,'step/end',pos),settlement(6,reportedUsage,{turn:1,step:2}));
+  const list=async()=>new Map((await logs.list({})).items.map(row=>[row.id,row.modelUsage]));
+  const db=logs.store.db,read=db.prepare('SELECT detail FROM entries WHERE id=?');
+  const edit=db.prepare('UPDATE entries SET detail=? WHERE id=?');
+  for (const id of [5,6]) {
+    const original=read.get(id).detail;
+    edit.run('bad-json',id);
+    const broken=await list();
+    if (id===5) assert.equal(broken.get(4).usageStatus,'unverified');
+    else assert.equal(broken.get(2).durationMs,null);
+    edit.run(original,id);
+  }
+  const before=await list();
+  assert.equal(before.get(2).durationMs,5);
+  assert.equal(before.get(4).usageStatus,'verified');
+  assert.equal(before.get(7).usageStatus,'verified');
+  assert.deepEqual(await list(),before);
+  logs.store.branchHistory(owner.historyId,4);
+  const after=await list();
+  assert.equal(after.get(7).usageStatus,'unverified');
+  assert.equal(after.get(7).usage.totalTokens,null);
+  assert.equal(after.get(2).durationMs,null);
+  assert.equal(after.get(4).usageStatus,'unverified');
+  assert.equal((await logs.detail(2)).modelUsage.durationMs,null);
+  assert.equal((await logs.usage({groupBy:'request'})).summary.verifiedTotalTokens,20);
+  assert.deepEqual(readModelUsage(logs.dataFile).items.filter(row=>row.countable).map(row=>row.id),[2]);
+});
+
+test('usage repairs replacement by source, replacement by id and orphaned facts even with delete triggers disabled',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('replacement',{refs:{workRef:'main',ticketId:'case'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage),settlement(1,reportedUsage));
+  const start=await logs.usage({});
+  const external=new DatabaseSync(logs.dataFile);
+  t.after(()=>external.close());
+  external.exec('PRAGMA recursive_triggers=OFF');
+  const columns='source_key,at,organization_id,organization_name,role,level,event,title,summary,trace_id,refs,historical,detail';
+  const replace=external.prepare(`INSERT OR REPLACE INTO entries(${columns}) SELECT ${columns} FROM entries WHERE id=?`);
+  const id=Number(replace.run(1).lastInsertRowid);
+  assert.notEqual(id,1);
+  const moved=await logs.usage({});
+  assert.ok(moved.statsVersion>start.statsVersion);
+  assert.equal(moved.summary.verifiedTotalTokens,40);
+  assert.equal(moved.items[0].latestId,id);
+  assert.equal(external.prepare('SELECT 1 FROM usage_facts WHERE entry_id=1').get(),undefined);
+  assert.equal(external.prepare('SELECT COUNT(*) AS n FROM usage_facts').get().n,2);
+  const change=external.prepare(`INSERT OR REPLACE INTO entries(id,${columns})
+    SELECT id,?,at,organization_id,organization_name,role,level,'other',title,summary,trace_id,'{}',historical,'{}'
+    FROM entries WHERE id=?`);
+  change.run(hash('repaired'),id);
+  const reduced=await logs.usage({groupBy:'request'});
+  assert.equal(reduced.summary.verifiedTotalTokens,20);
+  assert.deepEqual(reduced.items.map(row=>row.latestId),[2]);
+  assert.equal(external.prepare('SELECT 1 FROM usage_members WHERE entry_id=?').get(id),undefined);
+  // Simulate a restored copy missing the dirty notification. Check that
+  // bounded reconciliation notices both an absent row and a changed key.
+  const latest=Number(replace.run(2).lastInsertRowid);
+  external.exec('DELETE FROM usage_dirty WHERE entry_id=2');
+  assert.equal((await logs.usage({})).summary.verifiedTotalTokens,20);
+  assert.equal(external.prepare('SELECT COUNT(*) AS n FROM usage_facts').get().n,1);
+  change.run(hash('restored'),latest);
+  external.exec('DELETE FROM usage_dirty');
+  assert.equal((await logs.usage({})).total,0);
+  for (const name of ['usage_facts','usage_groups','usage_members','usage_dirty'])
+    assert.equal(external.prepare(`SELECT COUNT(*) AS n FROM ${name}`).get().n,0);
+});
+
+test('usage rejects group and summary overflow, preserves exact single requests, and recovers after pruning',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('large',{refs:{workRef:'main',ticketId:'case'}});
+  const max=Number.MAX_SAFE_INTEGER,large={inputTokens:max,outputTokens:0,totalTokens:max};
+  recordUsage(logs,owner,event(0,'step/start',{turn:0,step:0}),settlement(1,large),
+    settlement(2,reportedUsage),event(3,'step/end',{turn:0,step:0}));
+  for (const filters of [{},{stage:'worker',role:'worker'}]) {
+    const request=await logs.usage({...filters,groupBy:'request'});
+    assert.deepEqual(request.items.map(row=>row.usage.totalTokens),[max,20]);
+    assert.equal(request.summary.verifiedTotalTokens,null);
+    assert.equal(request.summary.usageStatus,'unverified');
+    assert.equal((await logs.usage({...filters,groupBy:'request',minTokens:max})).summary.verifiedTotalTokens,max);
+    for (const groupBy of ['session','work','ticket','stage','step']) {
+      const page=await logs.usage({...filters,groupBy});
+      const item=page.items[0];
+      assert.equal(item.usageStatus,'unverified',groupBy);
+      assert.equal(item.complete,false);
+      assert.equal(item.usage.totalTokens,null);
+      assert.ok(Object.values(item.usage).every(value=>value===null));
+      assert.equal(page.summary.verifiedTotalTokens,null);
+      assert.equal(page.summary.usageStatus,'unverified');
+      assert.equal((await logs.usage({...filters,groupBy,minTokens:0})).total,0);
+    }
+  }
+  assert.equal((await logs.detail(4)).modelUsage.usageStatus,'unverified');
+  assert.equal((await logs.detail(2)).modelUsage.usage.totalTokens,max);
+  logs.store.db.exec('DELETE FROM entries WHERE id=3');
+  assert.equal((await logs.usage({})).summary.verifiedTotalTokens,max);
+  recordUsage(logs,owner,settlement(4,reportedUsage));
+  logs.store.db.exec('DELETE FROM entries WHERE id=2');
+  const exact=await logs.usage({});
+  assert.equal(exact.summary.verifiedTotalTokens,20);
+  assert.deepEqual(exact.items[0].usage,reportedUsage);
+  assert.equal(exact.items[0].usageStatus,'verified');
+});
+
+test('usage bounds reads with a 2876-row backlog, reports partial coverage and completes in collector batches',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('backlog',{refs:{ticketId:'case',workRef:'main'}});
+  clearTimeout(logs.timer);
+  logs.links.atomicPage(()=>{
+    for (let seq=0;seq<2876;seq++) recordUsage(logs,owner,settlement(seq,reportedUsage,{step:seq}));
+  });
+  const db=logs.store.db,backlog=()=>db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n;
+  assert.equal(backlog(),2876);
+  const start=performance.now();
+  const detail=await logs.detail(1);
+  const elapsed=performance.now()-start;
+  t.diagnostic(`detail(1) with 2876 pending rows: ${elapsed.toFixed(2)} ms`);
+  assert.ok(elapsed<50,`detail took ${elapsed} ms`);
+  assert.equal(detail.modelUsage.usage.totalTokens,20);
+  assert.equal(backlog(),2875);
+  const page=await logs.list({limit:10});
+  assert.equal(page.items.length,10);
+  assert.ok(page.coverage.sources.some(row=>row.id==='token-usage' && row.status==='partial'));
+  const remaining=backlog();
+  assert.ok(remaining>=2875-16);
+  const readStart=performance.now();
+  const partial=await logs.usage({groupBy:'request',limit:2});
+  t.diagnostic(`usage() with ${remaining} pending rows: ${(performance.now()-readStart).toFixed(2)} ms, processed ${remaining-backlog()}`);
+  assert.ok(backlog()>=remaining-128,'one GET handles at most one bounded batch');
+  assert.ok(partial.items.every(item=>item.complete===false));
+  assert.ok(partial.coverage.sources.some(row=>row.id==='token-usage' && row.status==='partial'));
+  assert.equal(partial.summary.verifiedTotalTokens,(2876-backlog())*20);
+  assert.ok(partial.nextCursor);
+  const before=backlog();
+  await logs.refresh();
+  assert.ok(backlog()>0 && backlog()>=before-1024 && backlog()<before);
+  await assert.rejects(logs.usage({groupBy:'request',limit:2,cursor:partial.nextCursor}),
+    error=>error.status===409 && error.statsVersion>partial.statsVersion);
+  for (let pass=0;pass<5 && backlog();pass++) await logs.refresh();
+  assert.equal(backlog(),0);
+  const final=await logs.usage({});
+  assert.equal(final.summary.countedRequests,2876);
+  assert.equal(final.summary.verifiedTotalTokens,57520);
+  assert.ok(!final.coverage.sources.some(row=>row.id==='token-usage'));
+  assert.ok((await logs.list({limit:10})).items.every(entry=>entry.modelUsage.usage.totalTokens===20));
+});
+
+test('usage checks the original compaction boundary after repairs and silent replacement by another event',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('replaced-marker');
+  const marker={turn:1,compactionId:'compact'};
+  recordUsage(logs,owner,event(0,'compaction/start',marker),
+    event(1,'compaction/summary',{...usageRoute,compactionId:marker.compactionId,llmStreamCall:true,usage:reportedUsage}),
+    event(2,'compaction/end',marker));
+  const check=async expected=>{
+    const page=await logs.usage({groupBy:'request'});
+    assert.equal(page.items[0].usageStatus,expected);
+    assert.equal(page.items[0].usage.totalTokens,expected==='verified'?20:null);
+    assert.equal(readModelUsage(logs.dataFile).items.find(row=>row.id===2).countable,expected==='verified');
+    assert.equal((await logs.detail(2)).modelUsage.usageStatus,expected);
+  };
+  await check('verified');
+  const db=new DatabaseSync(logs.dataFile);
+  t.after(()=>db.close());
+  db.exec('PRAGMA recursive_triggers=OFF');
+  const {detail}=db.prepare('SELECT detail FROM entries WHERE id=3').get();
+  const edit=db.prepare("UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=2");
+  const receipt=logs.store.eventReceipt(owner.historyId,2);
+  edit.run(hash('different'),owner.historyId);
+  await check('unverified');
+  edit.run(receipt,owner.historyId);
+  await check('verified');
+  db.exec("UPDATE entries SET detail=json_set(detail,'$.sessionEvent.data.restored',1) WHERE id=3");
+  await check('unverified');
+  db.prepare('UPDATE entries SET detail=? WHERE id=3').run(detail);
+  await check('verified');
+  db.exec(`INSERT OR REPLACE INTO entries(source_key,at,organization_id,organization_name,role,level,
+      event,title,summary,trace_id,refs,historical,detail)
+    SELECT source_key,at,organization_id,organization_name,role,level,
+      'other',title,summary,trace_id,'{}',historical,'{}' FROM entries WHERE id=3`);
+  await check('unverified');
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n,0);
+});
+
+test('usage keeps filtered overflow ranks, nulls and page cursors consistent for independent diagnostic counters',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('diagnostic');
+  recordUsage(logs,owner,settlement(0,{...reportedUsage,reasoningTokens:Number.MAX_SAFE_INTEGER}),
+    settlement(1,reportedUsage));
+  recordUsage(logs,usageOwner('separate'),settlement(0,reportedZero));
+  for (const filters of [{},{role:'worker'}]) {
+    const query={...filters,groupBy:'session',limit:1};
+    const first=await logs.usage(query);
+    assert.equal(first.items[0].usageStatus,'zero');
+    assert.equal(first.items[0].usage.totalTokens,0);
+    assert.ok(first.nextCursor);
+    const next=await logs.usage({...query,cursor:first.nextCursor});
+    assert.equal(next.items[0].usageStatus,'unverified');
+    assert.equal(next.items[0].usage.totalTokens,null);
+    assert.equal(next.nextCursor,null);
+    assert.equal((await logs.usage({...query,minTokens:0})).total,1);
+  }
+});
+
+test('usage rechecks linked review evidence silently replaced by source or id and repairs missed notifications',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('replaced-proof',{role:'router'});
+  const relay=hash('relay'),proof=hash('proof'),ticketId='case';
+  const snapshot=(event,refs,traceId='none')=>logs.store.append({event,refs,traceId,role:'router',level:'info',
+    organizationId:owner.organizationId,organizationName:owner.organizationName,title:'test',at:new Date().toISOString()},
+    'review-'+event);
+  snapshot('user/message',{sessionId:owner.sessionId,historyId:owner.historyId,nativeTurn:0,sessionSeq:0,reviewRelay:relay});
+  recordUsage(logs,owner,settlement(1,reportedUsage));
+  snapshot('core/ticket/snapshot',{ticketId,reviewKeys:[proof]},'work:sample:primary');
+  snapshot('instance/native-delivery/snapshot',{reviewTicket:ticketId,reviewAdmission:relay,reviewKey:proof});
+  const db=new DatabaseSync(logs.dataFile);
+  t.after(()=>db.close());
+  db.exec('PRAGMA recursive_triggers=OFF');
+  const check=async linked=>{
+    const page=await logs.usage({});
+    assert.equal(page.summary.verifiedTotalTokens,linked?20:0);
+    assert.equal(page.total,linked?1:0);
+    assert.equal((await logs.usage({groupBy:'ticket'})).total,linked?1:0);
+    assert.equal((await logs.usage({groupBy:'session'})).summary.verifiedTotalTokens,20);
+    assert.equal(readModelUsage(logs.dataFile).items[0].countableForWork,linked);
+    return page.statsVersion;
+  };
+  const columns='source_key,at,organization_id,organization_name,role,level,event,title,summary,trace_id,refs,historical,detail';
+  const write=db.prepare(`INSERT OR REPLACE INTO entries(id,${columns}) VALUES (${Array(14).fill('?')})`);
+  const put=row=>write.run(row.id,...columns.split(',').map(key=>row[key]));
+  for (const [event,byId,missed] of [['instance/native-delivery/snapshot',false,false],
+    ['core/ticket/snapshot',true,true],['user/message',false,true],['instance/native-delivery/snapshot',true,false]]) {
+    const version=await check(true);
+    const old=db.prepare('SELECT * FROM entries WHERE event=?').get(event);
+    const replacement=db.prepare(`INSERT OR REPLACE INTO entries(${byId?'id,':''}${columns})
+      SELECT ${byId?'id,?,':'source_key,'}at,organization_id,organization_name,role,level,
+        'other',title,summary,trace_id,'{}',historical,'{}' FROM entries WHERE id=?`);
+    replacement.run(...(byId?[hash('change-'+event)]:[]),old.id);
+    assert.ok(db.prepare('SELECT 1 FROM usage_dirty WHERE entry_id=2').get(),event);
+    if (missed) db.exec('DELETE FROM usage_dirty');
+    assert.ok(await check(false)>version);
+    put(old);
+    assert.ok(await check(true)>version);
+  }
+  // A repair can keep both unique keys and the event type but replace
+  // the relay or invalidate its proof. No raw correction can confer a link.
+  for (const [event,change] of [
+    ['instance/native-delivery/snapshot',{reviewAdmission:hash('another-relay')}],
+    ['core/ticket/snapshot',{reviewKeys:'malformed'}],
+  ]) {
+    const old=db.prepare('SELECT * FROM entries WHERE event=?').get(event);
+    put({...old,refs:JSON.stringify({...JSON.parse(old.refs),...change})});
+    await check(false);
+    put(old);
+    await check(true);
+  }
+  db.exec('DELETE FROM entries WHERE id=2');
+  assert.equal((await logs.usage({})).total,0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM usage_proofs').get().n,0);
+});
+
+test('usage never promotes a later duplicate across works while 520 older observations await indexing',async t=>{
+  const {logs}=await fixture(t),db=logs.store.db;
+  clearTimeout(logs.timer);
+  const first=usageOwner('primary',{refs:{workRef:'primary'}}),late=usageOwner('later',{refs:{workRef:'later'}});
+  const source=settlement(519,reportedUsage);
+  source.data.message.source.replayState={response:{responseModel:'fixture'}};
+  source.data.stream=[{type:'chunk',time:source.time,chunk:{type:'finish',reason:{kind:'stop'},
+    replayState:{response:{responseId:'same-response'}}}}];
+  logs.links.atomicPage(()=>{
+    for (let seq=0;seq<519;seq++) recordUsage(logs,first,settlement(seq,reportedUsage,{step:seq}));
+    recordUsage(logs,first,source);
+    db.exec("UPDATE entries SET refs=json_set(refs,'$.modelUsage.responseIdHash',NULL) WHERE id=520");
+    recordUsage(logs,late,settlement(0,reportedUsage,{responseId:'same-response'}));
+  });
+  const backlog=()=>db.prepare('SELECT COUNT(*) AS n FROM usage_dirty').get().n;
+  assert.equal(backlog(),521);
+  const before=logs.store.changes();
+  const detail=await logs.detail(521);
+  assert.equal(detail.modelUsage?.usageStatus,'unverified');
+  assert.equal(detail.modelUsage.usage.totalTokens,null);
+  assert.equal(logs.store.changes(),before);
+  assert.equal(backlog(),521);
+  assert.equal(db.prepare('SELECT 1 FROM usage_facts WHERE entry_id=521').get(),undefined);
+  assert.equal(readModelUsage(logs.dataFile,{after:520}).items[0].duplicateOf,520);
+  const partial=await logs.usage({});
+  assert.ok(partial.items.length);
+  assert.ok(partial.items.every(row=>row.workRef==='primary' && row.complete===false));
+  assert.ok(partial.coverage.sources.some(row=>row.id==='token-usage' && row.status==='partial'));
+  assert.equal(partial.summary.verifiedTotalTokens,(521-backlog())*20);
+  assert.equal((await logs.usage({workRef:'later'})).total,0);
+  await logs.refresh();
+  assert.equal(backlog(),0);
+  const final=await logs.usage({});
+  assert.equal(final.total,1);
+  assert.equal(final.items[0].workRef,'primary');
+  assert.equal(final.items[0].complete,true);
+  assert.equal(final.items[0].duplicateRequests,1);
+  assert.equal(final.summary.countedRequests,520);
+  assert.equal(final.summary.verifiedTotalTokens,520*20);
+  assert.equal((await logs.usage({workRef:'later'})).total,0);
+  assert.equal(db.prepare('SELECT duplicate_of FROM usage_facts WHERE entry_id=521').get().duplicate_of,520);
+});
+
+test('usage accepts absent optional counters serialized as null without inventing reported zeroes',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('optional');
+  const measured={inputTokens:7,outputTokens:13,totalTokens:20};
+  const optional={...measured,cacheReadTokens:undefined};
+  const streamed=settlement(2,{...optional,cacheWriteTokens:undefined,reasoningTokens:undefined});
+  streamed.data.stream=[{type:'chunk',time:streamed.time,chunk:{type:'usage',usage:measured}},
+    {type:'chunk',time:streamed.time,chunk:{type:'finish',reason:{kind:'stop'}}}];
+  recordUsage(logs,owner,settlement(0,optional),settlement(1,{...measured,cacheWriteTokens:undefined}),
+    streamed,settlement(3,{...measured,inputTokens:null}),settlement(4,{...measured,reasoningTokens:'5'}));
+  const expected={...measured,cacheReadTokens:null,cacheWriteTokens:null,reasoningTokens:null};
+  assert.equal((await logs.detail(1)).detail.sessionEvent.data.usage.cacheReadTokens,null);
+  for (const id of [1,2,3]) {
+    const row=await logs.detail(id);
+    assert.equal(row.modelUsage.usageStatus,'verified');
+    assert.deepEqual(row.modelUsage.usage,expected);
+  }
+  const page=await logs.usage({groupBy:'request'});
+  assert.equal(page.summary.verifiedTotalTokens,60);
+  assert.equal(page.summary.verifiedCacheReadTokens,null);
+  assert.equal(page.summary.unverifiedRequests,2);
+  assert.deepEqual(readModelUsage(logs.dataFile).items.filter(row=>row.countable).map(row=>row.id),[1,2,3]);
+});
+
+test('usage authenticates omitted counters independently of mutable refs and rejects unproven legacy totals',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('omitted-counters',{refs:{workRef:'main'}});
+  const text='x'.repeat(4*1024*1024+1);
+  recordUsage(logs,owner,settlement(0,reportedUsage,{text}));
+  const db=logs.store.db,original=db.prepare('SELECT refs,detail FROM entries WHERE id=1').get();
+  const envelope=JSON.parse(original.detail);
+  assert.equal(envelope.omitted,true);
+  assert.match(envelope.usageDigest,/^[a-f0-9]{64}$/);
+  assert.ok(Buffer.byteLength(original.detail)<512);
+  assert.equal((await logs.detail(1)).modelUsage.usageStatus,'verified');
+  const change=db.prepare("UPDATE entries SET refs=json_set(refs,'$.modelUsage.usage',json(?)) WHERE id=1");
+  for (const usage of [{...reportedUsage,inputTokens:107,totalTokens:120},{...reportedUsage,reasoningTokens:4}]) {
+    change.run(JSON.stringify(usage));
+    const page=await logs.usage({});
+    assert.equal(page.summary.countedRequests,0);
+    assert.equal(page.items[0].usageStatus,'unverified');
+    assert.equal(page.items[0].usage.totalTokens,null);
+    assert.equal((await logs.detail(1)).modelUsage.usageStatus,'unverified');
+    assert.equal((await logs.list({})).items[0].modelUsage.usage.totalTokens,null);
+    assert.equal(readModelUsage(logs.dataFile).items[0].countable,false);
+  }
+  const restore=db.prepare('UPDATE entries SET refs=?,detail=? WHERE id=1');
+  restore.run(original.refs,JSON.stringify({...envelope,usageDigest:null}));
+  assert.equal((await logs.usage({})).items[0].usageStatus,'unverified');
+  restore.run(original.refs,original.detail);
+  assert.equal((await logs.usage({})).summary.verifiedTotalTokens,20);
+  const {omitted,reason,originalBytes,sha256}=envelope;
+  restore.run(original.refs,JSON.stringify({omitted,reason,originalBytes,sha256}));
+  for (const counters of [reportedUsage,{...reportedUsage,inputTokens:107,totalTokens:120}]) {
+    change.run(JSON.stringify(counters));
+    const legacy=await logs.detail(1);
+    assert.equal(legacy.detail.omitted,true);
+    assert.equal(legacy.modelUsage.usageStatus,'unverified');
+    assert.equal(legacy.modelUsage.usage.totalTokens,null);
+    assert.deepEqual((await logs.list({})).items[0].modelUsage,legacy.modelUsage);
+    const page=await logs.usage({});
+    assert.equal(page.summary.countedRequests,0);
+    assert.equal(page.summary.unverifiedRequests,1);
+    assert.equal(page.summary.verifiedTotalTokens,0);
+    assert.equal(page.items[0].usageStatus,'unverified');
+    assert.equal(page.items[0].usage.totalTokens,null);
+    assert.equal((await logs.usage({minTokens:0})).total,0);
+    assert.equal(readModelUsage(logs.dataFile).items[0].countable,false);
+  }
+  restore.run(original.refs,original.detail);
+  assert.equal((await logs.detail(1)).modelUsage.usageStatus,'verified');
+  assert.deepEqual((await logs.usage({})).items[0].usage,reportedUsage);
+});
+
+test('usage upgrade revokes cached legacy omission totals and releases the first verifiable duplicate',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('old-omission');
+  const responseId='same-response';
+  recordUsage(logs,owner,settlement(0,reportedUsage,{responseId,text:'x'.repeat(4*1024*1024+1)}),
+    settlement(1,reportedUsage,{responseId}));
+  const query={groupBy:'request'},before=await logs.usage(query);
+  assert.deepEqual(before.items.map(row=>row.latestId),[1]);
+  const db=logs.store.db,file=logs.dataFile;
+  // Model a fully indexed version-four archive, with no queued edit to
+  // rescue it. Reopening must revoke the stale credit without a source read.
+  db.exec(`UPDATE entries SET detail=json_remove(detail,'$.usageDigest') WHERE id=1;
+    DELETE FROM usage_dirty;
+    UPDATE metadata SET value='4' WHERE key='usage-schema';`);
+  const old=db.prepare('SELECT detail FROM entries WHERE id=1').get().detail;
+  assert.equal(db.prepare('SELECT status FROM usage_facts WHERE entry_id=1').get().status,'counted');
+  await logs.close();
+  let version;
+  for (let pass=0;pass<2;pass++) {
+    const reopened=new LogStore(file);
+    try {
+      const result=reopened.usage(query);
+      assert.deepEqual(result.items.map(row=>[row.latestId,row.usageStatus,row.usage.totalTokens]),
+        [[2,'verified',20],[1,'unverified',null]]);
+      assert.equal(result.summary.verifiedTotalTokens,20);
+      assert.equal(result.summary.unverifiedRequests,1);
+      assert.ok(result.statsVersion>before.statsVersion);
+      if (pass) assert.equal(result.statsVersion,version);
+      version=result.statsVersion;
+      assert.equal(reopened.db.prepare('SELECT detail FROM entries WHERE id=1').get().detail,old);
+      assert.deepEqual(readModelUsage(file).items.filter(row=>row.countable).map(row=>row.id),[2]);
+    } finally {reopened.close();}
+  }
 });

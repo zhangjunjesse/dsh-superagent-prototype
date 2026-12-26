@@ -10,12 +10,19 @@
   const levels = new Map([['info', '信息'], ['warn', '警告'], ['error', '错误'], ['debug', '调试']]);
   const sourceLabels = { ready: '已接入', partial: '部分记录', unavailable: '暂不可用' };
   const filters = { organization: '', role: '', level: '', q: '', trace: '', mode: 'key' };
+  const usageMode = () => filters.mode === 'usage';
+  const usageForm = byId('logs-usage-filters');
+  const groupBy = byId('logs-usage-group-by'), sort = byId('logs-usage-sort');
+  const stage = byId('logs-usage-stage'), threshold = byId('logs-usage-min-tokens');
+  const stageLabels = new Map([...stage.options].filter(option => option.value).map(option => [option.value, option.textContent]));
+  let usageSummary = null, statsVersion = null, drill = null, minTokens = '', thresholdTimer;
   let ready = false, supported = false, active = false, automatic = true, timer, searchTimer;
   let items = [], nextCursor = null, total = 0, rawTotal = 0, foldedCount = 0;
-  let supportsModes = false, traces = [], pipeline = [];
+  let supportsModes = false, traces = [], pipeline = [], pipelineTrace = '';
   let traceFilterTab = 'all', sidebarCollapsed = false;
-  let loaded = false, historyLoaded = false, loading = false, listError = '';
+  let loaded = false, historyLoaded = false, loading = false, loadingMore = false, listError = '';
   let listRequest = 0, selectedId = null, selectedDetail = null, selectedPairedCall = null, detailRequest = 0, detailLoading = false, detailError = '';
+  let pendingUsageDetailRefresh = false;
   let renderedList = '', renderedCoverage = '', renderedTraces = '', renderedPipeline = '';
   let linkedTrace = '';
   const visible = () => active && !page.hidden && !frame?.hidden && document.visibilityState !== 'hidden';
@@ -44,6 +51,44 @@
     if (ms < 1000) return `${Math.round(ms)}ms`;
     return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
   };
+  const numberFormat = new Intl.NumberFormat('zh-CN');
+  const isCount = value => Number.isSafeInteger(value) && value >= 0;
+  const fmt = value => isCount(value) ? numberFormat.format(value) : '—';
+  function verifiedTokens({ usage, usageStatus }) {
+    if (!['verified', 'partial', 'zero'].includes(usageStatus) || !isCount(usage?.totalTokens)) return null;
+    if (usageStatus === 'zero' && usage.totalTokens !== 0) return null;
+    return usage.totalTokens;
+  }
+  function usageLabel(record) {
+    if (record.usageStatus === 'missing') return '未提供用量';
+    if (record.usageStatus === 'shared_only') return '多张工单共用，未计入单张工单';
+    const tokens = verifiedTokens(record);
+    if (tokens === null) return '用量待核实';
+    const label = `已核实 ${fmt(tokens)} Token`;
+    if (record.usageStatus !== 'partial') return label;
+    const missing = record.missingRequests > 0, unverified = record.unverifiedRequests > 0;
+    if (missing && !unverified) return label + ' · 部分请求未提供用量';
+    if (unverified && !missing) return label + ' · 部分请求用量待核实';
+    return label + ' · 部分请求缺失或待核实';
+  }
+  function sharedLabel(count, summary = false) {
+    const label = `含 ${fmt(count)} 次多单共用请求`;
+    if (groupBy.value === 'work') return label + '，未计入单张工单';
+    if (summary && drill?.groupBy === 'work') return label + '，请求合计可能高于工单汇总';
+    return label;
+  }
+  const breakdown = (input, cache, output) => `输入 ${fmt(input)} · 缓存命中 ${fmt(cache)} · 输出 ${fmt(output)}`;
+  function appendDuration(container, ms) {
+    const duration = durationLabel(ms);
+    if (duration) container.append(node('span', 'logs-dur', '耗时 ' + duration));
+  }
+  function appendModelUsage(container, record) {
+    if (!record) return;
+    const pill = node('span', 'logs-usage-pill', usageLabel(record));
+    pill.classList.toggle('is-verified', verifiedTokens(record) !== null);
+    container.append(pill);
+    appendDuration(container, record.durationMs);
+  }
   const deliveryResult = 'core/outbox/snapshot';
   const snapshotTitles = new Map([
     ['core/trigger/snapshot', '已收到新请求'], ['core/disposition/snapshot', '请求去向'],
@@ -152,10 +197,39 @@
     if (value && ![...select.options].some(option => option.value === value)) select.append(new Option(value, value));
     select.value = value;
   }
+  function readThreshold() {
+    const value = threshold.value;
+    const valid = !threshold.validity.badInput && (value === '' || /^\d+$/.test(value) && isCount(Number(value)));
+    byId('logs-usage-validation').hidden = valid;
+    threshold.setAttribute('aria-invalid', String(!valid));
+    const normalized = valid ? value.replace(/^0+(?=\d)/, '') : null;
+    for (const chip of usageForm.querySelectorAll('[data-min-tokens]')) {
+      chip.setAttribute('aria-pressed', String(chip.dataset.minTokens === normalized));
+    }
+    return normalized;
+  }
+  function setThreshold(value) {
+    clearTimeout(thresholdTimer);
+    threshold.value = value;
+    minTokens = readThreshold();
+  }
+  function leaveDrill() {
+    if (!drill) return;
+    groupBy.value = drill.groupBy;
+    stage.value = drill.stage;
+    setThreshold(drill.minTokens);
+    drill = null;
+    const label = byId('logs-usage-scope');
+    label.textContent = label.title = '';
+  }
   function syncQuickChips() {
+    usageForm.hidden = !usageMode();
+    byId('logs-usage-drill').hidden = !usageMode() || !drill;
+    stage.disabled = Boolean(drill?.scope.stage);
     const container = byId('logs-quick-filters');
     if (container) {
-      const activeAny = Boolean(filters.q || filters.organization || filters.role || filters.level || filters.trace);
+      const activeAny = Boolean(filters.q || filters.organization || filters.role || filters.level || filters.trace ||
+        usageMode() && (stage.value || minTokens || drill));
       for (const chip of container.querySelectorAll('[data-quick-filter]')) {
         const spec = chip.dataset.quickFilter;
         let pressed = false;
@@ -177,6 +251,11 @@
   }
   function clearAllFilters() {
     clearTimeout(searchTimer);
+    if (usageMode()) {
+      leaveDrill();
+      stage.value = '';
+      setThreshold('');
+    }
     if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');
     linkedTrace = '';
     filters.trace = '';
@@ -196,7 +275,7 @@
     byId('logs-refresh-status').textContent = !supported ? '' : historyLoaded ? '正在查看历史' : automatic ? '自动刷新中' : '已暂停更新';
     byId('logs-more').hidden = !supported || !loaded || nextCursor === null;
     byId('logs-more').disabled = loading;
-    byId('logs-more').textContent = loading ? '正在加载…' : '加载更多';
+    byId('logs-more').textContent = loading && loadingMore ? '正在加载…' : '加载更多';
     byId('logs-list').setAttribute('aria-busy', String(loading));
     byId('logs-error').hidden = !listError;
     byId('logs-error-message').textContent = listError;
@@ -233,12 +312,15 @@
       const activeTrace = traces.find(t => t.traceId === filters.trace);
       renderTraceContext(activeTrace);
       headingTitle.textContent = activeTrace ? (activeTrace.title ? `${activeTrace.title} (${activeTrace.workRef})` : activeTrace.workRef) : (filters.trace || '最新记录');
-      const modeNames = { key: visibleCount < items.length ? '关键步骤 · 已合并同类工具记录' : '关键步骤', milestones: '部门交接与结果', all: '全部明细' };
+      const modeNames = { key: visibleCount < items.length ? '关键步骤 · 已合并同类工具记录' : '关键步骤', milestones: '部门交接与结果', all: '全部明细',
+        usage: groupBy.selectedOptions[0].textContent + ' · ' + sort.selectedOptions[0].textContent };
+      if (usageMode() && !filters.trace) headingTitle.textContent = groupBy.value === 'request' ? '请求用量' : 'Token 用量汇总';
       headingSub.textContent = supportsModes ? (modeNames[filters.mode] || '按时间顺序') : '按时间顺序';
     }
 
-    byId('logs-empty').hidden = !supported || !loaded || loading || !!listError || items.length > 0;
-    byId('logs-empty').textContent = Object.entries(filters).some(([k, v]) => k !== 'mode' && Boolean(v)) ? '没有符合筛选条件的记录。' : '当前还没有运行记录。';
+    byId('logs-empty').hidden = !supported || !loaded || loading && !usageMode() || !!listError || items.length > 0;
+    byId('logs-empty').textContent = usageMode() ? '没有符合筛选条件的用量记录。' :
+      Object.entries(filters).some(([k, v]) => k !== 'mode' && Boolean(v)) ? '没有符合筛选条件的记录。' : '当前还没有运行记录。';
   }
   function renderTraces() {
     const sidebar = byId('logs-trace-sidebar'), list = byId('logs-trace-list');
@@ -355,9 +437,136 @@
     });
     rail.replaceChildren(...children);
   }
+  function validUsageId(id) {
+    return typeof id === 'string' && id.trim() !== '' && id.length <= 500 &&
+      !/[\u0000-\u001f\u007f]/.test(id) && !id.includes('[REDACTED');
+  }
+  function usageScope(item) {
+    const { organizationId: organization, workOrganizationId, workRef, sessionId, historyId, ticketId, turn, step } = item;
+    switch (groupBy.value) {
+      case 'work': {
+        if (!validUsageId(workRef) || !validUsageId(workOrganizationId) || workOrganizationId.includes(':')) return;
+        // The server intersects an active trace with workRef. Otherwise qualify the work by its owner.
+        if (filters.trace) return { workRef };
+        const trace = `work:${workOrganizationId}:${workRef}`;
+        if (validUsageId(trace)) return { workRef, trace };
+        return;
+      }
+      case 'session':
+      case 'step':
+        if (![organization, sessionId, historyId].every(validUsageId)) return;
+        if (groupBy.value === 'session') return { organization, sessionId, historyId };
+        if (isCount(turn) && isCount(step)) return { organization, sessionId, historyId, turn, step };
+        return;
+      case 'ticket':
+        if (validUsageId(organization) && validUsageId(ticketId)) return { organization, ticketId };
+        return;
+      case 'stage': return stageLabels.has(item.stage) && { stage: item.stage };
+    }
+  }
+  function usageScopeNotice(item) {
+    if (['session', 'step'].includes(groupBy.value) && !validUsageId(item.historyId)) {
+      return '缺少会话历史标识，无法单独展开请求';
+    }
+    const name = { work: '工单', ticket: '任务', session: '会话', step: '步骤', stage: '环节' }[groupBy.value];
+    return `${name}信息不完整，无法单独展开请求`;
+  }
+  function usageTitle(item) {
+    const step = [isCount(item.turn) && `第 ${item.turn} 轮`, isCount(item.step) && `第 ${item.step} 步`].filter(Boolean).join(' · ');
+    const labels = {
+      work: item.workRef && '工单 ' + item.workRef,
+      session: (item.sessionId || item.historyId) && '会话 ' + (item.sessionId || item.historyId),
+      ticket: item.ticketId && '任务 ' + item.ticketId,
+      step, stage: stageLabels.get(item.stage),
+    };
+    let title = item.title || labels[groupBy.value] || '模型请求';
+    if (groupBy.value === 'stage' && labels.stage) title = labels.stage;
+    if (groupBy.value === 'work' && title === '任务 ' + item.workRef) title = labels.work;
+    if (groupBy.value === 'ticket' && title === '工单 ' + item.ticketId) title = labels.ticket;
+    const context = [labels.work, labels.ticket, labels.session, step].filter(label => label && label !== title).join(' · ');
+    return { title, context };
+  }
+  function summaryRow(summary) {
+    const row = node('li', 'logs-usage-summary');
+    row.id = 'logs-usage-summary';
+    row.append(node('strong', '', `已核实 ${fmt(summary.verifiedTotalTokens)} Token`),
+      node('span', '', breakdown(summary.verifiedInputTokens, summary.verifiedCacheReadTokens, summary.verifiedOutputTokens)),
+      node('span', '', `已计入 ${fmt(summary.countedRequests)} 次请求`));
+    const notes = [];
+    if (summary.missingRequests > 0) notes.push(`${fmt(summary.missingRequests)} 次请求未提供用量`);
+    if (summary.unverifiedRequests > 0) notes.push(`${fmt(summary.unverifiedRequests)} 次请求用量待核实`);
+    if (summary.sharedRequests > 0) notes.push(sharedLabel(summary.sharedRequests, true));
+    if (notes.length) row.append(node('span', 'logs-usage-notice', notes.join(' · ')));
+    return row;
+  }
+  function usageRow(item, maximum) {
+    const row = node('li'), button = node('button', 'logs-event logs-usage-row');
+    button.type = 'button';
+    button.dataset.usageKey = item.key;
+    if (item.id != null) {
+      button.dataset.logId = item.id;
+      if (selectedId === item.id) button.setAttribute('aria-current', 'true');
+    } else if (!item.scope) button.disabled = true;
+
+    const { title, context } = usageTitle(item);
+    const heading = node('span', 'logs-usage-line');
+    const action = item.scope ? '查看请求' : button.disabled ? '暂无原始记录' : '查看原始记录';
+    heading.append(node('strong', 'logs-event-title', title), node('span', 'logs-usage-action', action));
+    const meta = node('span', 'logs-event-meta');
+    for (const label of [item.organizationName, stageLabels.get(item.stage), item.model]) {
+      if (label && label !== title) meta.append(node('span', '', label));
+    }
+    if (item.latestAt) {
+      const time = node('time', '', dateText(item.latestAt));
+      time.dateTime = item.latestAt;
+      meta.append(time);
+    }
+    appendDuration(meta, item.durationMs);
+    button.append(heading, meta);
+    if (context) button.append(node('span', 'logs-usage-context', context));
+    if (!item.scope && groupBy.value !== 'request') button.append(node('span', 'logs-usage-notice', usageScopeNotice(item)));
+
+    const tokens = verifiedTokens(item), amounts = node('span', 'logs-usage-line logs-usage-amounts');
+    amounts.append(node('strong', tokens === null ? 'logs-usage-notice' : '', usageLabel(item)));
+    if (tokens !== null) {
+      const { inputTokens, cacheReadTokens, outputTokens } = item.usage;
+      amounts.append(node('span', '', breakdown(inputTokens, cacheReadTokens, outputTokens)));
+    }
+    button.append(amounts);
+    if (item.sharedRequests > 0 && item.usageStatus !== 'shared_only') {
+      button.append(node('span', 'logs-usage-notice', sharedLabel(item.sharedRequests)));
+    }
+    if (tokens !== null) {
+      const bar = node('span', 'logs-usage-bar'), fill = node('span');
+      bar.setAttribute('aria-hidden', 'true');
+      fill.style.width = (maximum ? tokens / maximum * 100 : 0) + '%';
+      bar.append(fill);
+      button.append(bar);
+    }
+    row.append(button);
+    return row;
+  }
+  function renderUsageList() {
+    const surface = JSON.stringify(['usage', groupBy.value, selectedId, usageSummary, items]);
+    if (renderedList === surface) return;
+    renderedList = surface;
+    const list = byId('logs-list');
+    const focusKey = document.activeElement?.closest('[data-usage-key]')?.dataset.usageKey;
+    // Only scale the bars locally. The server owns all amounts, even on later pages.
+    let maximum = 0;
+    for (const item of items) {
+      const tokens = verifiedTokens(item);
+      if (tokens !== null) maximum = Math.max(maximum, tokens);
+    }
+    const rows = items.map(item => usageRow(item, maximum));
+    if (usageSummary) rows.unshift(summaryRow(usageSummary));
+    list.replaceChildren(...rows);
+    if (focusKey) [...list.querySelectorAll('[data-usage-key]')].find(button => button.dataset.usageKey === focusKey)?.focus({ preventScroll: true });
+  }
   function renderList() {
+    if (usageMode()) { renderUsageList(); renderControls(); return; }
     const visibleItems = computeVisibleItems();
-    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.event, item.title, item.summary, item.commandPreview, item.pairedCall?.id, item.pairedCall?.preview, item.pairedCall?.durationMs, historyLabel(item)])]);
+    const surface = JSON.stringify([selectedId, supportsModes, filters.mode, Boolean(filters.q), visibleItems.map(item => [item.id, item.at, item.organizationName, item.organizationId, item.role, item.level, item.event, item.title, item.summary, item.commandPreview, item.pairedCall?.id, item.pairedCall?.preview, item.pairedCall?.durationMs, item.modelUsage, historyLabel(item)])]);
     if (surface === renderedList) { renderControls(); return; }
     renderedList = surface;
     const focusedId = document.activeElement?.closest('[data-log-id]')?.dataset.logId;
@@ -375,6 +584,7 @@
         meta.append(node('span', 'logs-dur', durationLabel(item.pairedCall.durationMs)));
       }
       if (historyLabel(item)) meta.append(node('span', 'logs-history', historyLabel(item)));
+      appendModelUsage(meta, item.modelUsage);
 
       const mainLine = node('span', 'logs-event-main');
       const title = displayTitle(item);
@@ -428,15 +638,83 @@
     }
     return value;
   }
+  function usagePageData(value) {
+    const counts = ['verifiedTotalTokens', 'countedRequests', 'missingRequests', 'unverifiedRequests', 'sharedRequests'];
+    const breakdownFields = ['verifiedInputTokens', 'verifiedCacheReadTokens', 'verifiedOutputTokens'];
+    if (!value || value.groupBy !== groupBy.value || value.sort !== sort.value || !isCount(value.total) ||
+        !value.summary || !counts.every(key => isCount(value.summary[key])) ||
+        !breakdownFields.every(key => value.summary[key] === null || isCount(value.summary[key])) ||
+        !Array.isArray(value.items) || value.items.some(item => !item ||
+          !(typeof item.key === 'string' && item.key || isCount(item.key)) ||
+          !(isCount(item.latestId) && item.latestId > 0 || item.latestId == null && value.groupBy !== 'request' && !usageScope(item))) ||
+        !(value.nextCursor === null || typeof value.nextCursor === 'string' && value.nextCursor || isCount(value.nextCursor))) {
+      throw new Error('用量数据不完整，请重试。');
+    }
+    return value;
+  }
+  function usageQuery(cursor) {
+    const { organization, role, level, q, trace } = filters;
+    const query = new URLSearchParams({ groupBy: groupBy.value, sort: sort.value, limit: '50' });
+    const params = { organization, role, level, q, trace, minTokens, stage: stage.value, ...drill?.scope, cursor };
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== '' && value != null) query.set(key, String(value));
+    }
+    return query;
+  }
+  async function refreshUsageTrace(request) {
+    // The trace owns department order and status. It supplies no usage figures.
+    const query = new URLSearchParams({ trace: filters.trace, mode: 'key', limit: '1' });
+    const metadata = await client().api('/api/logs?' + query);
+    if (request !== listRequest || !visible()) return;
+    pipelineTrace = filters.trace;
+    pipeline = Array.isArray(metadata.pipeline) ? metadata.pipeline : [];
+    if (Array.isArray(metadata.traces)) traces = metadata.traces;
+    renderTraces(); renderHandoffRail();
+  }
+  async function loadUsage(request, cursor) {
+    const response = await client().api('/api/logs/usage?' + usageQuery(cursor));
+    if (request !== listRequest || !visible()) return;
+    const value = usagePageData(response);
+    if (cursor !== null && statsVersion !== value.statsVersion) {
+      nextCursor = null;
+      return loadList();
+    }
+    // Incomplete groups can open their latest event, never a broader request query.
+    const rows = value.items.map(item => {
+      const scope = usageScope(item);
+      return { ...item, scope, id: scope ? undefined : item.latestId ?? undefined };
+    });
+    const combined = cursor !== null ? [...items, ...rows] : rows;
+    items = [...new Map(combined.map(item => [item.key, item])).values()];
+    usageSummary = value.summary;
+    statsVersion = value.statsVersion;
+    nextCursor = value.nextCursor;
+    total = value.total;
+    const refreshTrace = filters.trace && (loaded || filters.trace !== pipelineTrace);
+    loaded = true;
+    historyLoaded = cursor !== null;
+    if (value.coverage) renderCoverage(value.coverage);
+    renderList();
+    if (selectedId !== null) syncDetailNavigation();
+    if (cursor === null) {
+      await Promise.all([refreshTrace && refreshUsageTrace(request), refreshUsageDetail(request)]);
+    }
+  }
   async function loadList({ older = false } = {}) {
     if (!ready || !supported || !visible() || older && (loading || nextCursor === null)) return;
     clearTimeout(timer);
-    const request = ++listRequest, before = older ? nextCursor : null;
-    loading = true; listError = ''; renderControls();
-    const query = new URLSearchParams({ limit: '50' });
-    if (before !== null) query.set('before', String(before));
-    for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
+    const before = older ? nextCursor : null;
+    // Appending a usage page keeps the current query and its in-flight detail refresh.
+    const request = usageMode() && before !== null ? listRequest : ++listRequest;
+    loading = true; loadingMore = older; listError = ''; renderControls();
     try {
+      if (usageMode()) {
+        await loadUsage(request, before);
+        return;
+      }
+      const query = new URLSearchParams({ limit: '50' });
+      if (before !== null) query.set('before', String(before));
+      for (const [key, value] of Object.entries(filters)) if (value) query.set(key, value);
       const value = pageData(await client().api('/api/logs?' + query));
       if (request !== listRequest || !visible()) return;
       items = [...new Map((older ? [...items, ...value.items] : value.items).map(item => [item.id, item])).values()];
@@ -446,6 +724,7 @@
       supportsModes = Boolean(value.supportsModes);
       if (Array.isArray(value.traces)) traces = value.traces;
       pipeline = Array.isArray(value.pipeline) ? value.pipeline : [];
+      pipelineTrace = filters.trace;
       loaded = true; historyLoaded = older;
       for (const item of value.items) {
         if (item.role && !roles.has(item.role)) roles.set(item.role, item.role);
@@ -457,6 +736,10 @@
       renderCoverage(value.coverage); renderTraces(); renderHandoffRail(); renderList();
     } catch (error) {
       if (request !== listRequest || !visible()) return;
+      if (usageMode() && before !== null && error.status === 409) {
+        nextCursor = null;
+        return loadList();
+      }
       listError = error.message || '暂时无法读取运行日志，请重试。';
     } finally {
       if (request === listRequest) { loading = false; renderControls(); schedule(); }
@@ -499,6 +782,14 @@
       if (!hasReadableValue(value)) return;
       const section = node('section', 'logs-readable-section'); section.append(node('h3', '', title), format(value)); sections.push(section);
     };
+    const usage = selectedDetail?.modelUsage;
+    if (usage) {
+      const meta = node('div', 'logs-event-meta');
+      appendModelUsage(meta, usage);
+      const source = [stageLabels.get(usage.stage), usage.model].filter(Boolean).join(' · ');
+      if (source) meta.append(node('span', '', source));
+      sections.push(meta);
+    }
     const callData = selectedPairedCall?.detail?.sessionEvent?.type === 'tool/call' ? selectedPairedCall.detail.sessionEvent.data : null;
     if (callData) {
       add('调用的工具', { 工具名称: callData.name, 调用标识: callData.callId });
@@ -512,8 +803,10 @@
     } else if (detail?.sessionEvent) {
       const { type } = detail.sessionEvent, data = detail.sessionEvent.data ?? {};
       if (type === 'user/message') add('输入', data.content, messageContent);
-      else if (type === 'assistant/message') { add('输出', data.message?.content, messageContent); add('用量', data.usage); }
-      else if (type === 'tool/call') {
+      else if (type === 'assistant/message') {
+        add('输出', data.message?.content, messageContent);
+        if (!usage || verifiedTokens(usage) !== null) add('用量', data.usage);
+      } else if (type === 'tool/call') {
         add('工具', { 工具名称: data.name, 调用标识: data.callId });
         let args = data.arguments; try { args = JSON.parse(args); } catch { /* Preserve invalid or non-JSON arguments verbatim. */ }
         add('输入', args);
@@ -538,12 +831,9 @@
       button.dataset.workRef = work; button.dataset.workTrace = trace; return button;
     })] : []));
   }
-  function renderDetail() {
-    const visibleItems = computeVisibleItems();
-    const selected = selectedDetail || items.find(item => item.id === selectedId);
-    byId('logs-body')?.classList.toggle('has-detail', selectedId !== null);
-    byId('logs-detail-title').textContent = displayTitle(selected) || '事件详情';
-    byId('logs-close-detail').hidden = selectedId === null;
+  const detailItems = () => usageMode() ? items.filter(item => item.id != null) : computeVisibleItems();
+  function syncDetailNavigation() {
+    const visibleItems = detailItems();
     const prevBtn = byId('logs-prev-detail'), nextBtn = byId('logs-next-detail');
     const idx = visibleItems.findIndex(item => item.id === selectedId);
     if (prevBtn && nextBtn) {
@@ -552,6 +842,13 @@
       prevBtn.disabled = idx <= 0;
       nextBtn.disabled = idx < 0 || idx >= visibleItems.length - 1;
     }
+  }
+  function renderDetail() {
+    const selected = selectedDetail || items.find(item => item.id === selectedId);
+    byId('logs-body')?.classList.toggle('has-detail', selectedId !== null);
+    byId('logs-detail-title').textContent = displayTitle(selected) || '事件详情';
+    byId('logs-close-detail').hidden = selectedId === null;
+    syncDetailNavigation();
     byId('logs-detail-status').hidden = !!selectedDetail && !selectedDetail.detail?.omitted && !detailLoading && !detailError;
     byId('logs-detail-status').textContent = detailLoading ? '正在读取记录详情…' : detailError || (selectedDetail?.detail?.omitted ? '这条记录的详情未完整保存，原因如下。' : '选择一条事件，查看记录详情。');
     byId('logs-detail-status').classList.toggle('error', !!detailError);
@@ -571,9 +868,36 @@
     byId('logs-record-note').hidden = !note; byId('logs-record-note').textContent = note;
     renderReadable();
   }
+  async function readDetail(id) {
+    const value = await client().api('/api/logs/' + id);
+    if (!value || value.id !== id || !Object.hasOwn(value, 'detail')) throw new Error('日志详情暂不可用，请重试。');
+    return value;
+  }
+  async function refreshUsageDetail(request) {
+    const id = selectedId;
+    if (id === null || !items.some(item => item.id === id)) return;
+    if (detailLoading) {
+      pendingUsageDetailRefresh = true;
+      return;
+    }
+    // A queued read and a newer list refresh can overlap for the same record.
+    const read = ++detailRequest;
+    const current = () => request === listRequest && read === detailRequest && visible();
+    try {
+      const value = await readDetail(id);
+      if (!current() || !detailError && JSON.stringify(value) === JSON.stringify(selectedDetail)) return;
+      selectedDetail = value;
+      detailError = '';
+    } catch (error) {
+      if (!current()) return;
+      detailError = selectedDetail ? '详情更新失败，当前显示上次读取的记录。' : error.message || '暂时无法读取事件详情，请重试。';
+    }
+    renderDetail();
+  }
   async function selectDetail(id, { focusDetail = true } = {}) {
     if (!supported || !visible()) return;
     const request = ++detailRequest;
+    pendingUsageDetailRefresh = false;
     const listItem = items.find(item => item.id === id);
     const pairedId = listItem?.pairedCall?.id;
     selectedId = id; selectedDetail = null; selectedPairedCall = null; detailLoading = true; detailError = '';
@@ -585,29 +909,41 @@
     }
     try {
       const [value, pairedValue] = await Promise.all([
-        client().api('/api/logs/' + id),
+        readDetail(id),
         pairedId ? client().api('/api/logs/' + pairedId).catch(() => null) : Promise.resolve(null),
       ]);
       if (request !== detailRequest) return;
-      if (!value || value.id !== id || !Object.hasOwn(value, 'detail')) throw new Error('日志详情暂不可用，请重试。');
       selectedDetail = value;
       selectedPairedCall = pairedValue && pairedValue.id === pairedId && Object.hasOwn(pairedValue, 'detail') ? pairedValue : null;
     } catch (error) {
       if (request === detailRequest) detailError = error.message || '暂时无法读取事件详情，请重试。';
     } finally {
-      if (request === detailRequest) { detailLoading = false; renderDetail(); }
+      if (request === detailRequest) {
+        detailLoading = false;
+        renderDetail();
+        if (pendingUsageDetailRefresh) {
+          pendingUsageDetailRefresh = false;
+          if (usageMode() && visible()) await refreshUsageDetail(listRequest);
+        }
+      }
     }
+  }
+  function clearDetail() {
+    detailRequest++; selectedId = null; selectedDetail = null; selectedPairedCall = null; detailLoading = false; detailError = '';
+    pendingUsageDetailRefresh = false;
+    renderDetail();
   }
   function closeDetailDrawer() {
     const previous = selectedId;
-    detailRequest++; selectedId = null; selectedDetail = null; selectedPairedCall = null; detailLoading = false; detailError = '';
-    renderDetail(); renderList();
+    clearDetail();
+    renderList();
     [...byId('logs-list').querySelectorAll('[data-log-id]')].find(button => button.dataset.logId === String(previous))?.focus();
   }
   function stepDetail(delta) {
-    const visibleItems = computeVisibleItems();
+    const visibleItems = detailItems();
     if (!visibleItems.length) return;
     const idx = visibleItems.findIndex(item => item.id === selectedId);
+    if (usageMode() && idx < 0) return;
     const targetIdx = idx < 0 ? 0 : Math.min(Math.max(idx + delta, 0), visibleItems.length - 1);
     const target = visibleItems[targetIdx];
     if (target && target.id !== selectedId) {
@@ -617,10 +953,29 @@
   }
   function resetFilterPage() {
     historyLoaded = false; items = []; total = 0; rawTotal = 0; foldedCount = 0; loaded = false; nextCursor = null;
+    usageSummary = null; statsVersion = null;
+    if (usageMode() && selectedId !== null) clearDetail();
+    if (filters.trace !== pipelineTrace) { pipeline = []; pipelineTrace = ''; }
     renderTraces(); renderHandoffRail(); renderList(); loadList();
+  }
+  function openRequests(item) {
+    const { scope } = item;
+    if (!scope) return;
+    const { title, context } = usageTitle(item);
+    drill = { scope, groupBy: groupBy.value, stage: stage.value, minTokens };
+    const scopeLabel = byId('logs-usage-scope');
+    scopeLabel.textContent = [title, context].filter(Boolean).join(' · ');
+    scopeLabel.title = scopeLabel.textContent;
+    groupBy.value = 'request';
+    if (scope.stage) stage.value = scope.stage;
+    // A group's threshold must not exclude its smaller individual requests.
+    setThreshold('');
+    resetFilterPage();
+    byId('logs-usage-back').focus();
   }
   function showTrace(trace) {
     clearTimeout(searchTimer);
+    leaveDrill();
     if (routeTrace(location.hash) && routeTrace(location.hash) !== trace) {
       history.replaceState(null, '', '#logs?trace=' + encodeURIComponent(trace));
       linkedTrace = trace;
@@ -638,8 +993,15 @@
   }
   function applyFilters() {
     clearTimeout(searchTimer);
+    const organization = byId('logs-organization-filter').value;
+    if (organization !== filters.organization) leaveDrill();
+    if (usageMode()) {
+      clearTimeout(thresholdTimer);
+      const value = readThreshold();
+      if (value !== null) minTokens = value;
+    }
     filters.q = byId('logs-query').value.trim();
-    filters.organization = byId('logs-organization-filter').value;
+    filters.organization = organization;
     filters.role = byId('logs-role').value; filters.level = byId('logs-level').value;
     syncQuickChips();
     resetFilterPage();
@@ -652,6 +1014,35 @@
   }
 
   byId('logs-filters').addEventListener('submit', event => { event.preventDefault(); applyFilters(); });
+  groupBy.addEventListener('change', () => {
+    const nextGroup = groupBy.value;
+    leaveDrill();
+    groupBy.value = nextGroup;
+    applyFilters();
+  });
+  for (const select of [sort, stage]) select.addEventListener('change', applyFilters);
+  function applyThreshold() {
+    clearTimeout(thresholdTimer);
+    const value = readThreshold();
+    if (value !== null && value !== minTokens && usageMode()) applyFilters();
+  }
+  threshold.addEventListener('input', () => {
+    clearTimeout(thresholdTimer);
+    if (readThreshold() !== null) thresholdTimer = setTimeout(applyThreshold, 250);
+  });
+  threshold.addEventListener('change', applyThreshold);
+  usageForm.addEventListener('submit', event => { event.preventDefault(); applyThreshold(); });
+  usageForm.addEventListener('click', event => {
+    const preset = event.target.closest('[data-min-tokens]');
+    if (!preset) return;
+    threshold.value = preset.dataset.minTokens;
+    applyThreshold();
+  });
+  byId('logs-usage-back').addEventListener('click', () => {
+    leaveDrill();
+    resetFilterPage();
+    groupBy.focus({ preventScroll: true });
+  });
   for (const id of ['logs-organization-filter', 'logs-role', 'logs-level']) byId(id).addEventListener('change', applyFilters);
   byId('logs-query').addEventListener('search', () => { clearTimeout(searchTimer); if (!byId('logs-query').value) applyFilters(); });
   byId('logs-query').addEventListener('input', () => {
@@ -676,6 +1067,11 @@
   });
   function changeMode(mode) {
     if (!mode || filters.mode === mode) return;
+    if (usageMode() || mode === 'usage') {
+      if (selectedId !== null) clearDetail();
+      clearTimeout(thresholdTimer);
+      leaveDrill();
+    }
     filters.mode = mode;
     if (selectedId !== null) renderDetail();
     syncQuickChips();
@@ -697,7 +1093,7 @@
     const nextTrace = card.dataset.pickTrace || '';
     if (nextTrace === filters.trace) return;
     if (selectedId !== null && selectedDetail?.traceId !== nextTrace) {
-      detailRequest++; selectedId = null; selectedDetail = null; selectedPairedCall = null; detailLoading = false; detailError = ''; renderDetail();
+      clearDetail();
     }
     if (!nextTrace) {
       if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');
@@ -710,6 +1106,7 @@
     if (!pill) return;
     const targetOrg = pill.dataset.pipelineOrg || '';
     const nextOrg = filters.organization === targetOrg ? '' : targetOrg;
+    if (!nextOrg) leaveDrill();
     setSelectValue('logs-organization-filter', nextOrg);
     applyFilters();
   });
@@ -723,7 +1120,12 @@
   byId('logs-toggle-refresh').addEventListener('click', () => { automatic = !automatic; renderControls(); schedule(); });
   byId('logs-list').addEventListener('click', event => {
     const button = event.target.closest('[data-log-id]');
-    if (button) selectDetail(Number(button.dataset.logId));
+    if (button) { selectDetail(Number(button.dataset.logId)); return; }
+    if (usageMode() && groupBy.value !== 'request') {
+      const key = event.target.closest('[data-usage-key]')?.dataset.usageKey;
+      const item = items.find(row => String(row.key) === key);
+      if (item) openRequests(item);
+    }
   });
   byId('logs-detail-retry').addEventListener('click', () => { if (selectedId !== null) selectDetail(selectedId); });
   byId('logs-close-detail').addEventListener('click', closeDetailDrawer);
@@ -739,6 +1141,7 @@
   });
   byId('logs-clear-trace').addEventListener('click', () => {
     if (routeTrace(location.hash)) history.replaceState(null, '', '#logs');
+    leaveDrill();
     linkedTrace = '';
     filters.trace = ''; resetFilterPage();
   });
@@ -788,12 +1191,12 @@
       const clearPreviousLink = !trace && linkedTrace && filters.trace === linkedTrace;
       linkedTrace = trace;
       if (clearPreviousLink || trace && trace !== filters.trace) {
-        detailRequest++; selectedId = null; selectedDetail = null; selectedPairedCall = null; detailLoading = false; detailError = ''; renderDetail();
+        clearDetail();
         showTrace(trace); return;
       }
       updateVisibility(); renderControls();
     },
-    leave() { active = false; clearTimeout(timer); clearTimeout(searchTimer); listRequest++; loading = false; },
+    leave() { active = false; clearTimeout(timer); clearTimeout(searchTimer); clearTimeout(thresholdTimer); listRequest++; loading = false; },
   };
   Promise.resolve(client()?.ready).then(() => {
     ready = true; supported = client()?.state?.runtime === 'dsh';

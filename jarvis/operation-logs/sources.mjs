@@ -5,7 +5,6 @@ import { totalmem } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { redactText } from './redact.mjs';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
 import { reviewAdmission, reviewKeys } from './correlation.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
@@ -21,6 +20,24 @@ const MIRROR_BYTES = Math.min(512 * 1024 * 1024, (process.constrainedMemory() ||
 const PAGE=200;
 const GATEWAY_TABLES=['commands','work_links','events','deliveries'];
 const CORE_TABLES=['ticket','trigger','disposition','decision','outbox','effect'];
+
+// Exceptions can contain SQL, identifiers, file names and stack traces.
+// Keep the existing diagnostic categories, never the thrown message.
+export function logReadFailure(error) {
+  const text=typeof error==='string'?error:error?.message;
+  if (typeof text==='string') {
+    if (text==='Bridge identity or format mismatch') return '无法确认组织身份或记录格式（identity）。';
+    if (text.includes('another instance')) return '记录属于其他组织（another instance）。';
+    if (text==='Invalid native descendant ownership') return '无法确认下级会话的归属（descendant ownership）。';
+    if (text==='Native Session conflicts with adopted ownership')
+      return '会话与已确认的归属不一致（conflicts with adopted ownership）。';
+    if (text.endsWith('could not be indexed; cursor retained')) return '已保留读取进度，稍后会重试（cursor retained）。';
+    const code=/\b(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EBUSY|ENOSPC|EROFS)\b/.exec(text)?.[0];
+    if (code) return '部分日志暂时无法读取，请稍后刷新。错误代码 '+code;
+  }
+  return '部分日志暂时无法读取，请稍后刷新。';
+}
+
 // A pass has a shared pre-read sample. Post-read checks deliberately use a
 // separate sample so that a writer racing the SQLite snapshot stays visible.
 function fileSample() {
@@ -311,7 +328,7 @@ export class Sources {
         this.snapshot('gateway',table,`${source}:${row.work_ref??row.id??row.batch_id}`,record,org,'gateway',refs,record.at??record.receivedAt,link.traceId);
       },'',stamp);
       this.status('gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。');
-    }catch(error){this.status('gateway','交办与反馈','partial','部分交办记录读取失败：'+redactText(error.message));}
+    }catch(error){this.status('gateway','交办与反馈','partial','部分交办记录读取失败。'+logReadFailure(error));}
   }
   coreDatabase(db,org,source,stamp=databaseStamp(db,org)) {
     if (!stamp || db.isTransaction !== false) {
@@ -321,10 +338,10 @@ export class Sources {
     this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
     for(const table of CORE_TABLES) {
       try{this.coreTable(db,source,table,org,row=>this.coreRow(table,row,org,source),stamp);}
-      catch(error){this.status('core','任务与派工','partial',`部分 ${table} 状态无法读取：${redactText(error.message)}`);}
+      catch(error){this.status('core','任务与派工','partial',`部分 ${table} 状态无法读取。${logReadFailure(error)}`);}
     }
     try{this.coreTable(db,source,'kv',org,row=>this.processRow(row,org),stamp);}
-    catch(error){this.status('instances','组织运行','partial','部分独立运行状态无法读取：'+redactText(error.message));}
+    catch(error){this.status('instances','组织运行','partial',logReadFailure(error));}
   }
   coreRow(table,row,org,source) {
     const value=parsed(row.value),record=table==='effect'?{...value,kind:row.kind,key:row.key,attempts:row.attempts,error:row.error,due:row.due,since:row.since}:value;
@@ -504,7 +521,7 @@ export class Sources {
           for(const request of Object.values(state?.requests??{}))this.snapshot('instance','request',`${id}:${request.sessionKey}:${request.requestId}`,request,org,request.role,{...this.links.sessionRefs(id,request.sessionKey,request.requestId),sessionKey:request.sessionKey,requestId:request.requestId,messageId:request.messageId},null);
           if(file)this.fileSigs.set(bridgeKey,sig); else this.fileSigs.delete(bridgeKey);
         }
-      }catch(error){complete=false;this.fileSigs.delete(bridgeKey);this.status('instances','组织运行','partial','部分桥接记录未读取：'+redactText(error.message));}
+      }catch(error){complete=false;this.fileSigs.delete(bridgeKey);this.status('instances','组织运行','partial',logReadFailure(error));}
       const nativeKey=`native:${id}`;
       try{
         const nativeFile=this.managedFile(root,id,'native-host.sqlite',sample),manifest=this.managedFile(root,id,'original-adoption.json',sample);
@@ -516,7 +533,7 @@ export class Sources {
           if(sig && (!nativeFile || this.samePage(`native:${id}:deliveries`,stamp,0)))this.fileSigs.set(nativeKey,sig);
           else { this.fileSigs.delete(nativeKey); if (sig) complete=false; }
         }
-      }catch(error){complete=false;this.fileSigs.delete(nativeKey);this.status('instances','组织运行','partial','部分原生会话关联未读取：'+redactText(error.message));}
+      }catch(error){complete=false;this.fileSigs.delete(nativeKey);this.status('instances','组织运行','partial',logReadFailure(error));}
       const lifecycleKey=`lifecycle:${id}`;
       try{
         const lifecycle=this.managedFile(root,id,'lifecycle.jsonl',sample);
@@ -530,7 +547,7 @@ export class Sources {
             else { this.fileSigs.delete(lifecycleKey); complete=false; }
           }
         }else this.fileSigs.delete(lifecycleKey);
-      }catch(error){complete=false;this.fileSigs.delete(lifecycleKey);this.status('instances','组织运行','partial','部分生命周期记录未读取：'+redactText(error.message));}
+      }catch(error){complete=false;this.fileSigs.delete(lifecycleKey);this.status('instances','组织运行','partial',logReadFailure(error));}
       for(const [name,kind] of [['jarvis-gateway.sqlite','gateway'],['orchestrator.sqlite','core']]) {
         const dbKey=`${kind}:${id}`;
         try{
@@ -567,7 +584,7 @@ export class Sources {
             this.fileSigs.set(dbKey,(postSig===sig||(after.part(path)===preMain&&(walSize===undefined||walSize===0n)))?postSig:sig);
             if (postSig!==sig) complete=false;
           } else { this.fileSigs.delete(dbKey); complete=false; }
-        }catch(error){complete=false;this.fileSigs.delete(dbKey);this.status('instances','组织运行','partial','部分组织数据库未读取：'+redactText(error.message));}
+        }catch(error){complete=false;this.fileSigs.delete(dbKey);this.status('instances','组织运行','partial',logReadFailure(error));}
       }
       if (coldKey && complete) this.#cold.set(item,{key:coldKey,remaining:3,statuses});
     }
