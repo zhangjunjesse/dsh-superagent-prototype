@@ -83,7 +83,7 @@
     } catch { return emptyDraft(); }
   }
   let state = load(), currentInstanceId = 'root', currentView = 'overview', search = '';
-  const collapsedInstances = new Set();
+  const expandedInstances = new Set();
   const expandedPools = new Set();
   const MIN_TOPOLOGY_ZOOM = 0.25, MAX_TOPOLOGY_ZOOM = 2;
   let topologyZoom = 1, topologyView = null;
@@ -181,6 +181,10 @@
     if (idleSleeping(runtime)) return sleepName + ' · ' + sleepHint;
     if (runtime?.phase === 'stopped' && runtime.explicitlyStopped) return '已手动停止';
     return phaseName(runtime?.phase);
+  }
+  function compactRuntimeLabel(id) {
+    if (runtimeStateAttr(id) === 'sleeping') return sleepName;
+    return runtimeLabel(id);
   }
   function runtimeStateAttr(id) {
     if (!connected() || service.error || !service.snapshot.configured) return 'stopped';
@@ -372,7 +376,17 @@
   const organizationChanges = (value, original) => Object.fromEntries(organizationFields
     .map(key=>[key,typeof value[key]==='string'?value[key].trim():value[key]])
     .filter(([key,next])=>!sameField(key,next,original[key])));
-  const pill = n => `<span class="status-pill ${connected()?'neutral':'pending'}" data-runtime-state="${runtimeStateAttr(n.id)}" data-runtime-label="${escape(n.id)}"><i aria-hidden="true"></i><span>${connected()?escape(runtimeLabel(n.id)):n.kind === 'root' ? '状态未同步' : '待连接'}</span></span>`;
+  const compactRuntimeHtml = id => {
+    if (runtimeStateAttr(id) === 'sleeping') {
+      return `${sleepName}<span class="sr-only"> · ${sleepHint}</span>`;
+    }
+    return escape(runtimeLabel(id));
+  };
+  const pill = (n, compact = false) => {
+    const full = connected() ? runtimeLabel(n.id) : n.kind === 'root' ? '状态未同步' : '待连接';
+    const inner = compact && connected() ? compactRuntimeHtml(n.id) : escape(full);
+    return `<span class="status-pill ${connected()?'neutral':'pending'}" data-runtime-state="${runtimeStateAttr(n.id)}" data-runtime-label="${escape(n.id)}"${compact?' data-compact-runtime="1"':''} title="${escape(full)}"><i aria-hidden="true"></i><span>${inner}</span></span>`;
+  };
   const button = (label, action, id = '', style = 'secondary', glyph = '') => `<button type="button" class="btn ${style}" data-action="${action}"${id ? ` data-id="${escape(id)}"` : ''}>${glyph ? icon(glyph) : ''}<span>${label}</span></button>`;
   function announce(message) {
     const toast = byId('composition-toast');
@@ -1103,19 +1117,53 @@
   }
   function renderOverviewList() {
     const hierarchy = flattenHierarchy(currentInstanceId, 0);
-    const rootModel = apiClient()?.state?.model?.value;
     if (!hierarchy.length) return '<div class="empty-state"><p>这里还没有下级组织。</p></div>';
-    return `<div class="org-list-workspace" id="org-list-view"><div class="org-list-cards">${hierarchy.map(({ node: item, depth }) => {
+    const headHtml = `<div class="org-list-head" aria-hidden="true"><span>组织与职责</span><span>状态</span><span>模型配置</span><span>并发容量</span><span class="org-list-head-ops">操作</span></div>`;
+    const rowsHtml = hierarchy.map(({ node: item, depth }) => {
       const brainModel = effectiveBrainModel(item);
       const brainHref = item.kind === 'root' ? '#settings/model' : editorRoute(item.id, 'brain');
       const workerHref = editorRoute(item.id, 'access');
-      const routerFact = organizationMode() ? `<div><dt>任务分派模型</dt><dd><span class="org-model-val" data-org-eval-model="${escape(item.id)}">${escape(routerModelSummary(item))}</span><a class="org-model-edit" href="${escape(routerModelRoute(item.id))}" aria-label="更换 ${escape(item.name)} 任务分派模型">更换</a></dd></div>` : '';
+      const descText = item.description || item.capabilities || '未填写职责';
+      const routerFact = organizationMode() ? `<div class="org-fact-row"><dt>分派</dt><dd><span class="org-model-val" data-org-eval-model="${escape(item.id)}" title="${escape(routerModelSummary(item))}">${escape(routerModelSummary(item))}</span><a class="org-model-edit" href="${escape(routerModelRoute(item.id))}" aria-label="更换 ${escape(item.name)} 任务分派模型">更换</a></dd></div>` : '';
       const stateAttr = runtimeStateAttr(item.id);
       const guide = blockedGuide(item.id, runtimeOf(item.id));
       const copySource = item.origin ? (item.origin.sourceName || (item.origin.sourceId ? node(item.origin.sourceId)?.name || item.origin.sourceId : '')) : '';
       const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
-      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" style="--org-depth:${Math.min(depth, 4)}"><div class="org-list-main"><div class="org-list-title"><span class="org-list-name-wrap">${tile(item)}<div><h3>${escape(item.name)}</h3><p>${escape(item.description || item.capabilities || '未填写职责')}</p>${originBadge}</div></span>${pill(item)}</div><dl class="org-list-facts"><div><dt>大脑模型</dt><dd><span class="org-model-val" data-brain-model="${escape(item.id)}">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div>${routerFact}<div><dt>任务执行模型</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}">${escape(workerModelSummary(item))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} 任务执行模型">更换</a></dd></div><div><dt>任务容量</dt><dd data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</dd></div></dl><div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div></div><div class="org-list-actions">${inlineActionButton(item.id)}<span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchControlButtonsHtml(item.id)}</span>${item.kind === 'instance' && connected() ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}` : ''}${button('配置', 'rail-config', item.id, 'secondary', 'settings')}<button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button></div></article>`;
-    }).join('')}</div></div>`;
+      const branchButtons = branchControlButtonsHtml(item.id);
+      const secondaryControls = item.kind === 'instance' && connected()
+        ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}`
+        : '';
+      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" data-depth="${Math.min(depth, 4)}" style="--org-depth:${Math.min(depth, 4)}">
+        <div class="org-list-col-org">
+          ${tile(item)}
+          <div class="org-list-name-copy">
+            <div class="org-list-name-line"><h3 title="${escape(item.name)}">${escape(item.name)}</h3>${originBadge}</div>
+            <p class="org-list-desc" title="${escape(descText)}">${escape(descText)}</p>
+          </div>
+        </div>
+        <div class="org-list-col-status">${pill(item, true)}</div>
+        <dl class="org-list-facts">
+          <div class="org-fact-row"><dt>大脑</dt><dd><span class="org-model-val" data-brain-model="${escape(item.id)}" title="${escape(modelSummaryText(brainModel))}">${escape(modelSummaryText(brainModel))}</span><a class="org-model-edit" href="${escape(brainHref)}" aria-label="更换 ${escape(item.name)} 大脑模型">更换</a></dd></div>
+          ${routerFact}
+          <div class="org-fact-row"><dt>执行</dt><dd><span class="org-model-val" data-worker-model="${escape(item.id)}" title="${escape(workerModelSummary(item))}">${escape(workerModelSummary(item))}</span><a class="org-model-edit" href="${escape(workerHref)}" aria-label="更换 ${escape(item.name)} 任务执行模型">更换</a></dd></div>
+        </dl>
+        <div class="org-list-col-cap" data-worker-capacity="${escape(item.id)}">${escape(workerCapacity(item))}</div>
+        <div class="org-list-actions">
+          ${inlineActionButton(item.id)}
+          ${button('配置', 'rail-config', item.id, 'secondary', 'settings')}
+          <details class="org-row-more">
+            <summary class="org-row-more-btn" aria-label="更多操作：${escape(item.name)}" title="更多操作">⋯</summary>
+            <div class="org-row-more-menu">
+              <button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button>
+              <span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchButtons}</span>
+              ${secondaryControls}
+            </div>
+          </details>
+        </div>
+        <div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div>
+      </article>`;
+    }).join('');
+    return `<div class="org-list-workspace" id="org-list-view"><div class="org-list-cards">${headHtml}${rowsHtml}</div></div>`;
   }
   function renderOverview() {
     const previous = topologyView?.id === currentInstanceId ? {
@@ -1312,11 +1360,19 @@
       try { await request; } finally { taskRequests.delete(key); }
     }));
   }
+  const proxyTooltip = (w, fullState) => [w.name, fullState, w.description || w.capabilities || '未填写职责'].filter(Boolean).join(' · ');
   // Child instances expose a virtual Worker in their parent. Derive this view from
   // the existing relation instead of duplicating persisted configuration records.
   function topologyWorker(w) {
-    const expanded = !collapsedInstances.has(w.id);
-    return `<div class="topology-worker proxy-worker" data-proxy-target="${escape(w.id)}" data-worker-type="superjarvis"><button type="button" class="topology-worker-main" data-action="topology-toggle" data-id="${escape(w.id)}" aria-label="${escape(`${expanded?'收起':'展开'} ${w.name}`)}" title="${escape(w.description || w.capabilities || '未填写职责')}" aria-expanded="${expanded}"><span class="topology-role-icon proxy" aria-hidden="true">${icon('portal')}</span><span class="worker-copy"><strong>${escape(w.name)}</strong><small><span class="execution-type superjarvis">下级组织入口</span></small></span><span class="worker-purpose sr-only">${escape(w.description || w.capabilities || '未填写职责')}</span><span class="proxy-disclosure"><span class="sr-only">${expanded?'收起':'展开'}</span>${icon('chevron')}</span></button><button type="button" class="topology-proxy-config" data-action="topology-config" data-id="${escape(w.id)}" aria-label="设置下级组织：${escape(w.name)}" title="设置下级组织">${icon('settings')}</button></div>`;
+    const expanded = expandedInstances.has(w.id);
+    const subCount = Math.max(0, flattenHierarchy(w.id, 0).length - 1);
+    const stateAttr = runtimeStateAttr(w.id);
+    const countBadge = subCount > 0 ? `<span class="proxy-child-count">+${subCount}</span>` : '';
+    const fullState = connected() ? runtimeLabel(w.id) : '';
+    const shortState = connected() ? compactRuntimeLabel(w.id) : '';
+    const stateText = connected() ? `<span class="proxy-runtime" data-proxy-runtime="${escape(w.id)}" title="${escape(fullState)}"> · ${escape(shortState)}</span>` : '';
+    const tooltip = proxyTooltip(w, fullState);
+    return `<div class="topology-worker proxy-worker" data-proxy-target="${escape(w.id)}" data-worker-type="superjarvis" data-runtime-state="${stateAttr}"><button type="button" class="topology-worker-main" data-action="topology-toggle" data-id="${escape(w.id)}" aria-label="${escape(`${expanded?'收起':'展开'} ${w.name}`)}" title="${escape(tooltip)}" aria-expanded="${expanded}"><span class="topology-role-icon proxy" aria-hidden="true">${icon('portal')}</span><span class="worker-copy"><strong><span class="proxy-name">${escape(w.name)}</span>${countBadge}</strong><small><span class="execution-type superjarvis">下级组织入口</span>${stateText}</small></span><span class="worker-purpose sr-only">${escape(w.description || w.capabilities || '未填写职责')}</span><span class="proxy-disclosure"><span class="sr-only">${expanded?'收起':'展开'}</span>${icon('chevron')}</span></button><button type="button" class="topology-proxy-config" data-action="topology-config" data-id="${escape(w.id)}" aria-label="设置下级组织：${escape(w.name)}" title="设置下级组织">${icon('settings')}</button></div>`;
   }
   // Ordinary Workers are allocated by task; old group records remain only for draft compatibility.
   function topologyWorkerPool(n) {
@@ -1328,7 +1384,7 @@
     const delegated = children(n.id).filter(item => item.kind === 'instance');
     const workerBranches = [topologyWorkerPool(n), ...delegated.map(topologyWorker)]
       .map(card => `<div class="topology-worker-branch">${card}</div>`).join('');
-    const descendants = delegated.filter(child => !collapsedInstances.has(child.id));
+    const descendants = delegated.filter(child => expandedInstances.has(child.id));
     const childRow = descendants.length
       ? `<div class="topology-descendants">${descendants.map(topologyBranch).join('')}</div>` : '';
     const brainName = brainNameOf(n);
@@ -1629,11 +1685,21 @@
     const view = topologyView;
     if (currentView !== 'overview' || !view) return;
     if (action === 'topology-toggle') {
-      if (collapsedInstances.has(id)) collapsedInstances.delete(id); else collapsedInstances.add(id);
+      if (expandedInstances.has(id)) expandedInstances.delete(id); else expandedInstances.add(id);
+      if (view) view.fit = true;
     } else if (action === 'topology-pool-toggle') {
       if (expandedPools.has(id)) expandedPools.delete(id); else expandedPools.add(id);
-    } else if (action === 'topology-expand' || action === 'topology-expand-all') collapsedInstances.clear();
-    else if (action === 'topology-collapse' || action === 'topology-collapse-all') directInstances().forEach(n => collapsedInstances.add(n.id));
+    } else if (action === 'topology-expand' || action === 'topology-expand-all') {
+      for (const { node: item } of flattenHierarchy(currentInstanceId, 0)) {
+        if (item.id !== currentInstanceId && item.kind === 'instance') expandedInstances.add(item.id);
+      }
+      if (view) view.fit = true;
+    } else if (action === 'topology-collapse' || action === 'topology-collapse-all') {
+      for (const { node: item } of flattenHierarchy(currentInstanceId, 0)) {
+        if (item.id !== currentInstanceId) expandedInstances.delete(item.id);
+      }
+      if (view) view.fit = true;
+    }
     else if (action === 'topology-fit') {
       cancelTopologyZoom(view);
       view.fit = true;
@@ -1831,6 +1897,7 @@
         if (id && owner !== id) continue;
         const value = read(node(owner));
         if (label.textContent !== value) label.textContent = value;
+        if (label.classList.contains('org-model-val') && label.title !== value) label.title = value;
       }
     }
   }
@@ -1848,6 +1915,7 @@
       else if (!issue) retry?.remove();
     }
     for (const brain of main.querySelectorAll('[data-brain-id]')) { const s = runtimeStateAttr(brain.dataset.brainId); if (brain.dataset.runtimeState !== s) brain.dataset.runtimeState = s; }
+    for (const proxy of main.querySelectorAll('[data-proxy-target]')) { const s = runtimeStateAttr(proxy.dataset.proxyTarget); if (proxy.dataset.runtimeState !== s) proxy.dataset.runtimeState = s; }
     for (const card of main.querySelectorAll('[data-list-org]')) { const s = runtimeStateAttr(card.dataset.listOrg); if (card.dataset.runtimeState !== s) card.dataset.runtimeState = s; }
     for (const ctrl of main.querySelectorAll('.org-inline-ctrl[data-id]')) syncInlineCtrl(ctrl);
     for (const el of main.querySelectorAll('[data-branch-actions]')) {
@@ -1855,9 +1923,21 @@
       if (el._rendered !== html) { el._rendered = html; el.innerHTML = html; }
     }
     for (const label of main.querySelectorAll('[data-brain-runtime]')) { const t = '大脑 · '+runtimeLabel(label.dataset.brainRuntime); if (label.textContent !== t) label.textContent = t; }
+    for (const label of main.querySelectorAll('[data-proxy-runtime]')) {
+      const pid = label.dataset.proxyRuntime;
+      const t = ' · ' + compactRuntimeLabel(pid);
+      const full = runtimeLabel(pid);
+      if (label.textContent !== t) label.textContent = t;
+      if (label.title !== full) label.title = full;
+      const toggle = label.closest('[data-action="topology-toggle"]'), target = node(pid);
+      if (toggle && target) {
+        const tooltip = proxyTooltip(target, full);
+        if (toggle.title !== tooltip) toggle.title = tooltip;
+      }
+    }
     for (const label of main.querySelectorAll('[data-worker-status]')) { const t = workerStatus(label.dataset.workerStatus); if (label.textContent !== t) label.textContent = t; }
     updateExecutionLabels();
-    for (const label of main.querySelectorAll('[data-brain-model]')) { const t = modelSummaryText(effectiveBrainModel(node(label.dataset.brainModel))); if (label.textContent !== t) label.textContent = t; }
+    for (const label of main.querySelectorAll('[data-brain-model]')) { const t = modelSummaryText(effectiveBrainModel(node(label.dataset.brainModel))); if (label.textContent !== t) label.textContent = t; if (label.classList.contains('org-model-val') && label.title !== t) label.title = t; }
     for (const label of main.querySelectorAll('[data-org-brain-model]')) { const t = modelSummaryText(effectiveBrainModel(node(label.dataset.orgBrainModel))); if (label.textContent !== t) label.textContent = t; }
     const rootBrainFact = main.querySelector('[data-config="root-brain-model"] p');
     if (rootBrainFact) {
@@ -1869,10 +1949,19 @@
     }
     for (const label of main.querySelectorAll('[data-worker-capacity-detail]')) { const t = workerCapacityDetail(node(label.dataset.workerCapacityDetail)); if (label.textContent !== t) label.textContent = t; }
     for (const label of main.querySelectorAll('[data-runtime-label]')) {
-      const text = runtimeLabel(label.dataset.runtimeLabel), s = runtimeStateAttr(label.dataset.runtimeLabel);
+      const lid = label.dataset.runtimeLabel;
+      const full = runtimeLabel(lid);
+      const s = runtimeStateAttr(lid);
       if (label.dataset.runtimeState !== s) label.dataset.runtimeState = s;
+      if (label.title !== full) label.title = full;
       const caption = label.querySelector('span');
-      if (caption.textContent !== text) caption.textContent = text;
+      if (!caption) continue;
+      if (label.dataset.compactRuntime === '1') {
+        const html = compactRuntimeHtml(lid);
+        if (caption._rendered !== html) { caption._rendered = html; caption.innerHTML = html; }
+      } else if (caption.textContent !== full) {
+        caption.textContent = full;
+      }
     }
     for (const el of main.querySelectorAll('[data-org-blocked-guide]')) {
       const guide = blockedGuide(el.dataset.orgBlockedGuide);
@@ -2671,12 +2760,38 @@
     'topology-fit', 'topology-center', 'topology-toggle', 'topology-pool-toggle',
     'topology-expand', 'topology-collapse', 'topology-expand-all', 'topology-collapse-all',
   ]);
+  function closeRowMenus(except = null) {
+    for (const menu of main.querySelectorAll('.org-row-more[open]')) {
+      if (menu !== except) menu.open = false;
+    }
+  }
+  page.addEventListener('toggle', event => {
+    const details = event.target;
+    if (details?.classList?.contains('org-row-more') && details.open) closeRowMenus(details);
+  }, true);
+  document.addEventListener('click', event => {
+    if (!visible()) return;
+    const inside = event.target?.closest?.('.org-row-more');
+    // Close earlier menus before their queued toggle events can close the new one.
+    closeRowMenus(inside);
+  });
+  document.addEventListener('keydown', event => {
+    if (!visible() || event.key !== 'Escape') return;
+    const openMenu = main.querySelector('.org-row-more[open]');
+    if (!openMenu) return;
+    openMenu.open = false;
+    openMenu.querySelector('summary')?.focus?.({ preventScroll: true });
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
   page.addEventListener('click', event => {
     if (routerModelMount && event.target.closest('a.org-model-edit')?.getAttribute('href')===routerModelRoute(routerModelMount.id)) {
       event.preventDefault(); focusRouterModel(); return;
     }
     const target=event.target.closest('[data-action], [data-view]'); if(!target) return;
     if (target.disabled) return;
+    const parentMenu = target.closest('.org-row-more-menu')?.closest('.org-row-more');
+    if (parentMenu) parentMenu.open = false;
     const {action,id}=target.dataset;
     // These controls only affect the current view. Editing and navigation away
     // from a pending form still go through the existing busy and dirty guards.
@@ -2893,6 +3008,6 @@
       render();
     },
     isDirty: () => !!editor?.dirty || engineDirty() || routerModelDirty(),
-    discard() { engineMount?.controller?.discard(); unmountEngine(); routerModelMount?.controller?.discard(); unmountRouterModel(); requestedEditorRoute=null; lastRequestedRoute=null; detachTopologyCanvas(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; pendingBatchAction=null; batchProgress=null; collapsedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
+    discard() { engineMount?.controller?.discard(); unmountEngine(); routerModelMount?.controller?.discard(); unmountRouterModel(); requestedEditorRoute=null; lastRequestedRoute=null; detachTopologyCanvas(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; pendingBatchAction=null; batchProgress=null; expandedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
   };
 })();

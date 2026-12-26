@@ -98,6 +98,7 @@ test('without a service or an old draft the UI exposes only an unconnected root'
 test('brain and ordinary Worker settings persist only the selected instance with supported model and tool configuration',async t=>{
   const initial=snapshot();initial.nodes.push(instance('child','root'),instance('sibling','root'));
   const ui=await open(t,{initial}),unchanged=structuredClone(initial.nodes.filter(n=>n.id!=='child'));
+  ui.action('topology-toggle','child').click();
   ui.action('topology-worker-config','child').click();
   assert.equal(ui.query('[data-current-instance]').dataset.currentInstance,'child');assert.equal(ui.field('concurrency').max,'16');
   assert.equal(ui.page.querySelector('[name="workerModelMode"]'),null,'Worker model is directly editable without inheritance controls');
@@ -127,6 +128,7 @@ test('creating a department from a connected child saves that child as its paren
   const initial = snapshot();
   initial.nodes.push(instance('management', 'root'));
   const ui = await open(t, { initial });
+  ui.action('topology-toggle', 'management').click();
   ui.action('enter-instance', 'management').click();
   ui.action('add-instance').click();
   ui.input('name', '研发部');
@@ -220,7 +222,8 @@ test('each role is named directly and editing a child brain preserves Router and
   assert.equal(ui.page.querySelector('[name="brainModelId"]'),null,'root Jarvis links to the real conversation settings');
   assert.equal(ui.field('routerModelId').closest('details'),null,'Router controls are visible without opening advanced settings');
   assert.doesNotMatch(ui.page.textContent,/实例默认模型|模型来源|跟随实例/);
-  ui.action('cancel-edit').click();ui.action('topology-worker-config','child').click();ui.tab('basic');
+  ui.action('cancel-edit').click();ui.action('topology-toggle','child').click();
+  ui.action('topology-worker-config','child').click();ui.tab('basic');
   ui.input('brainModelId','brain-only');ui.tab('access');
   assert.equal(ui.field('workerModelId').value,model.model,'editing the brain cannot change the Worker draft');
   ui.tab('basic');assert.equal(ui.field('routerModelId').value,model.model);
@@ -265,7 +268,8 @@ test('a running-instance save rejection keeps the draft and does not invent a re
 
 test('runtime actions use the selected instance and expose actual PID, generation, counts, lifecycle and errors',async t=>{
   const initial=snapshot();initial.nodes.push(instance('child','root'));initial.runtime.instances.push({instanceId:'root',pid:900,phase:'ready',generation:7});
-  const ui=await open(t,{initial});ui.action('enter-instance','child').click();ui.nav('runtime');
+  const ui=await open(t,{initial});ui.action('topology-toggle','child').click();
+  ui.action('enter-instance','child').click();ui.nav('runtime');
   assert.equal(ui.query('[data-runtime-pid]').textContent,'—');assert.equal(ui.action('runtime-start','child').disabled,false);
   ui.action('runtime-start','child').click();await until(()=>ui.query('[data-runtime-pid]').textContent==='201','child start');
   await until(()=>ui.action('runtime-stop','child').disabled===false,'control completion');
@@ -380,7 +384,15 @@ test('supported window drafts save only after explicit review and keep the sourc
   const draft={version:1,nodes:[{...instance(),name:'核对后的根名称'},instance('reviewed-child','root'),instance('reviewed-team','reviewed-child')]};
   const ui=await open(t,{draft}),before=ui.w.sessionStorage.getItem(storageKey);
   assert.equal(ui.requests.some(r=>r.method==='PUT'),false);ui.action('draft-review').click();assert.equal(ui.action('draft-save').disabled,false);
-  assert.match(ui.page.textContent,/保存将替换系统的组织设置/);ui.action('draft-save').click();await until(()=>ui.page.querySelector('[data-brain-id="reviewed-child"]'),'explicit draft import');
+  assert.match(ui.page.textContent,/保存将替换系统的组织设置/);
+  assert.equal(ui.requests.some(r=>r.method==='PUT'),false);
+  ui.action('draft-save').click();
+  await until(()=>ui.page.querySelector('[data-proxy-target="reviewed-child"]'),'imported child portal');
+  assert.deepEqual([...ui.page.querySelectorAll('[data-brain-id]')].map(el=>el.dataset.brainId),['root']);
+  assert.equal(ui.action('topology-toggle','reviewed-child').getAttribute('aria-expanded'),'false');
+  ui.action('topology-toggle','reviewed-child').click();
+  assert.ok(ui.query('[data-brain-id="reviewed-child"]'));
+  assert.ok(ui.query('[data-topology-instance="reviewed-child"] [data-proxy-target="reviewed-team"]'));
   assert.equal(ui.backend.snapshot.nodes[0].name,'核对后的根名称');assert.equal(ui.w.sessionStorage.getItem(storageKey),before);assert.equal(ui.requests.filter(r=>r.method==='PUT').length,1);
   assert.equal(ui.backend.snapshot.nodes.find(org => org.id === 'reviewed-team').parent, 'reviewed-child');
 });
