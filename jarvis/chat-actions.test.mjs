@@ -238,8 +238,8 @@ test('hostile labels, text, ids, matter names and diffs stay inert', async t => 
 
 // Load the production project client. Only the HTTP boundary is simulated,
 // so revision handling, whole-record checks and update events run as shipped.
-async function ledger(t, updates) {
-  const ui = await open(t, fence(sync(...updates)), { matterId: 'a' });
+async function ledger(t, updates, turn = { matterId: 'a' }) {
+  const ui = await open(t, updates.length ? fence(sync(...updates)) : '请核对结果。', turn);
   const { w, find } = ui;
   const store = {
     revision: 10, projects: [{ id: 'p', name: '春季发布', groups: [] }],
@@ -260,7 +260,7 @@ async function ledger(t, updates) {
     await ui.beforeWrite?.(payload);
     const { revision, id, action, ...changes } = payload;
     if (revision !== store.revision) throw Object.assign(new Error('conflict'), { status: 409, code: 'CAS_CONFLICT' });
-    Object.assign(store.matters.find(item => item.id === id), changes);
+    Object.assign(store.matters.find(item => item.id === id), action === 'accept_done' ? { status: 'done' } : changes);
     store.revision++;
     return structuredClone(store);
   };
@@ -281,6 +281,125 @@ async function ledger(t, updates) {
   };
   return Object.assign(ui, { store, pm, reads, writes, calls, refreshes, preview });
 }
+
+test('chat acceptance asks for a personal check when the system has no automatic test record', async t => {
+  const { d, find, store, pm, writes } = await ledger(t, []);
+  const matter = store.matters[0];
+  Object.assign(matter, { status: 'attention', actionType: 'accept', workRefs: ['JW-review'], activeWorkRef: 'JW-review' });
+  await pm.refresh({ force: true });
+  const bar = find('#thread .matter-anchor-bar'), button = bar.querySelector('.anchor-accept');
+  const checkNotice = () => {
+    assert.equal(button.textContent, '验收通过');
+    assert.match(bar.textContent, /待亲自核对/);
+    assert.match(button.title, /未生成自动实测记录.*亲自核对/);
+    assert.match(button.getAttribute('aria-label'), /亲自核对/);
+    assert.ok(button.getAttribute('aria-label').includes(matter.title));
+  };
+  checkNotice();
+  button.focus();
+  matter.verification = { matterId: matter.id, outcome: 'passed' };
+  await pm.refresh({ force: true });
+  assert.equal(d.activeElement, button);
+  assert.doesNotMatch(bar.textContent + button.title + button.getAttribute('aria-label'), /亲自核对|未生成自动实测记录/);
+
+  matter.actionType = null;
+  matter.verification = null;
+  matter.manualAcceptanceWorkRef = 'JW-review';
+  matter.shortSub = '已交付，待你验收';
+  await pm.refresh({ force: true });
+  assert.equal(pm.attentionKind(pm.getMatter('a')), 'manual_accept');
+  checkNotice();
+  matter.status = 'done';
+  await pm.refresh({ force: true });
+  assert.equal(bar.querySelector('.anchor-accept'), null);
+  assert.doesNotMatch(bar.textContent, /待亲自核对/);
+  assert.deepEqual(writes, []);
+});
+
+test('a shared work reference opens details without offering to accept the first matching matter', async t => {
+  const ref = 'JW-shared';
+  const { d, find, store, pm, writes } = await ledger(t, [], { workRefs: [{ workRef: ref }] });
+  const [a, b, c] = store.matters;
+  // Older clients return the first match even when several matters share a task.
+  pm.findMatterForTurn = () => pm.getMatter('a');
+  Object.assign(a, { status: 'attention', actionType: 'accept', workRefs: [ref] });
+  Object.assign(b, { status: 'paused', activeWorkRef: ref });
+  Object.assign(c, { status: 'cancelled', workRefs: [ref] });
+  await pm.refresh({ force: true });
+  const bar = find('#thread .matter-anchor-bar'), cta = bar.querySelector('.anchor-cta');
+  assert.equal(bar.querySelector('.anchor-accept'), null);
+  cta.click();
+  assert.ok(pm.isSheetOpen());
+  pm.closeSheet();
+
+  b.status = 'done';
+  await pm.refresh({ force: true });
+  const button = bar.querySelector('.anchor-accept');
+  assert.ok(button && !button.disabled);
+  button.focus();
+  Object.assign(b, { status: 'active', activeWorkRef: null, workRefs: [ref] });
+  await pm.refresh({ force: true });
+  assert.equal(bar.querySelector('.anchor-accept'), null);
+  assert.equal(d.activeElement, cta);
+  button.click();
+  assert.deepEqual(writes, []);
+
+  // A newer snapshot can arrive before the update event reaches chat.
+  b.workRefs = [];
+  await pm.refresh({ force: true });
+  const visible = bar.querySelector('.anchor-accept');
+  pm.getMatter('b').workRefs.push(ref);
+  visible.click();
+  assert.equal(bar.querySelector('.anchor-accept'), null);
+  assert.deepEqual(writes, []);
+});
+
+test('multiple requirement scopes prevent accepting a legacy batch through its inherited matter id', async t => {
+  const workRef = 'JW-batch';
+  const entry = { workRef, operation: 'new', requirementScopes: [{ matterId: 'a' }, { matterId: 'b' }] };
+  for (const source of [{ work: entry }, { work: [entry] }, { workRefs: [entry] },
+    { gatewayReceipts: [entry], workRefs: [{ workRef, requirementScopes: [] }] }]) {
+    const { find, store, pm, writes } = await ledger(t, [], { matterId: 'a', ...source });
+    Object.assign(store.matters[0], { status: 'attention', actionType: 'accept', workRefs: [workRef] });
+    await pm.refresh({ force: true });
+    assert.equal(find('#thread .anchor-accept'), null);
+    find('#thread .anchor-cta').click();
+    assert.ok(pm.isSheetOpen());
+    assert.deepEqual(writes, []);
+  }
+});
+
+test('only a matching explicit matter id disambiguates shared work in a chat reply', async t => {
+  const ref = 'JW-shared';
+  for (const turn of [
+    { workRef: ref },
+    { gatewayReceipts: [{ workRef: ref }] },
+    { workRefs: [ref], matterSummary: { id: 'a' } },
+    { workRefs: [ref], matterId: 'missing' },
+    { workRefs: [ref], matterId: 'b' },
+  ]) {
+    const { w, find, store, pm, writes } = await ledger(t, [], turn);
+    w.eval(read('layout.js'));
+    for (const m of store.matters.slice(0, 2)) Object.assign(m, {
+      status: 'attention', actionType: 'accept', workRefs: [ref], verification: { matterId: m.id, outcome: 'passed' },
+    });
+    await pm.refresh({ force: true });
+    const button = find('#thread .anchor-accept');
+    if (turn.matterId === 'b') {
+      assert.equal(button.closest('.matter-anchor-bar').dataset.openMatterId, 'b');
+      button.click();
+      await until(() => !pm.isSaving());
+      assert.deepEqual(writes.map(({ id, action }) => [id, action]), [['b', 'accept_done']]);
+      assert.equal(pm.getMatter('a').status, 'attention');
+      assert.equal(pm.getMatter('b').status, 'done');
+    } else {
+      assert.equal(button, null);
+      find('#thread .anchor-cta').click();
+      assert.ok(pm.isSheetOpen() || w.jarvisLayout.isOpen());
+      assert.deepEqual(writes, []);
+    }
+  }
+});
 
 test('fresh preview shows only changed fields, counts selected rows, skips missing and unchanged items, and cancels', async t => {
   const ui = await ledger(t, [
@@ -355,9 +474,66 @@ test('confirm serializes checked changes, protects against repeated clicks and r
   assert.ok(find('.chat-action-chip').disabled);
 });
 
+test('interleaved ledger updates share one review, original and PUT per matter', async t => {
+  const updates = [
+    { matterId: ' a ', status: 'done' }, { matterId: 'b', note: '' },
+    { matterId: 'a', note: ' 已  核对 ', revision: 0, action: 'delete' },
+    { matterId: 'a', nextAction: '提交', note: '已 核对' }, { matterId: 'b', status: 'active' },
+  ];
+  const { w, pm, preview, all, find, calls, writes } = await ledger(t, updates);
+  assert.deepEqual(plain(w.jarvis.parseChatActions(JSON.stringify([sync(...updates)]))), [sync(
+    { matterId: 'a', status: 'done', note: ' 已  核对 ', nextAction: '提交' },
+    { matterId: 'b', note: '', status: 'active' },
+  )]);
+  await preview();
+  const original = pm.getMatter('a');
+  assert.deepEqual(all('.chat-sync-row').map(row => row.querySelectorAll('.chat-sync-diff').length), [3, 2]);
+  assert.equal(find('.chat-sync-confirm').textContent, '确认同步 (2 项)');
+  find('.chat-sync-confirm').click();
+  await until(() => !find('.chat-sync-preview'));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].original, original);
+  assert.deepEqual(writes, [
+    { revision: 10, action: 'update', id: 'a', status: 'done', note: '已 核对', nextAction: '提交' },
+    { revision: 11, action: 'update', id: 'b', status: 'active', note: '' },
+  ]);
+});
+
+test('conflicting, invalid and oversized fragments disable only their own matter', async t => {
+  const { preview, all, find, writes } = await ledger(t, [
+    { matterId: 'a', status: 'done' }, { matterId: 'a', status: 'paused' }, { matterId: 'a', note: '不能单独写入' },
+    { matterId: 'b', note: '相同' }, { matterId: 'b', note: '相同\t', status: 'active' },
+    { matterId: 'c', nextAction: '长'.repeat(201) }, { matterId: 'c', status: 'done' },
+    { matterId: 'd', status: 'paused' },
+  ]);
+  await preview();
+  const rows = all('.chat-sync-row');
+  assert.deepEqual(rows.map(row => row.querySelector('input').disabled), [true, true, true, false]);
+  assert.match(rows[0].textContent, /状态有不同说法/);
+  assert.match(rows[1].textContent, /备注含换行/);
+  assert.match(rows[2].textContent, /下一步超过 200 字/);
+  find('.chat-sync-confirm').click();
+  await until(() => !find('.chat-sync-preview'));
+  assert.deepEqual(writes, [{ revision: 10, action: 'update', id: 'd', status: 'paused' }]);
+});
+
+test('syncing a cancelled matter to done requires a separate reopen', async t => {
+  const { store, preview, find, calls } = await ledger(t, [
+    { matterId: 'a', note: '已核对' }, { matterId: 'a', status: 'done' },
+  ]);
+  store.matters[0].status = 'cancelled';
+  await preview();
+  assert.match(find('.chat-sync-warning').textContent, /已取消.*先重新打开/);
+  assert.ok(find('.chat-sync-row input').disabled);
+  assert.ok(find('.chat-sync-confirm').disabled);
+  find('.chat-sync-confirm').click();
+  assert.deepEqual(calls, []);
+});
+
 test('409 after a successful write refreshes the diff and retries only failed checked items', async t => {
   const ui = await ledger(t, [
     { matterId: 'a', status: 'paused' }, { matterId: 'b', status: 'done' }, { matterId: 'c', status: 'plan' },
+    { matterId: 'b', note: '已核对' },
   ]);
   const { find, all, preview, store, writes, reads } = ui;
   ui.beforeWrite = ({ id }) => {
@@ -374,6 +550,7 @@ test('409 after a successful write refreshes the diff and retries only failed ch
   assert.match(find('.chat-sync-preview').textContent, /本次已同步 1 项，1 项未确认/);
   assert.equal(all('.chat-sync-row').length, 1);
   assert.equal(find('.chat-sync-diff').textContent, '状态：进行中 → 已完成');
+  assert.equal(all('.chat-sync-diff')[1].textContent, '备注：旧备注 → 已核对');
   assert.equal(find('.chat-sync-confirm').textContent, '确认同步 (1 项)');
   assert.ok(find('.chat-sync-row input').checked);
   assert.equal(find('.chat-action-chip').disabled, false);
@@ -382,6 +559,7 @@ test('409 after a successful write refreshes the diff and retries only failed ch
   find('.chat-sync-confirm').click();
   await until(() => !find('.chat-sync-preview'));
   assert.deepEqual(writes.map(({ id, revision }) => [id, revision]), [['a', 10], ['b', 11], ['b', 12]]);
+  assert.equal(writes[2].note, '已核对');
   assert.equal(find('#pm-toast').textContent, '已同步 1 项到项目管理');
 });
 
@@ -584,15 +762,17 @@ test('normalized note limits, invalid rows and no-op diffs match mutateMatter', 
   const ui = await ledger(t, [
     { matterId: 'a', note: tooLong, status: 'done' }, { matterId: 'b', note: 'a\nb' },
     { matterId: 'c', note: 'a b' }, { matterId: 'd', note: padded },
-    { matterId: 'a', note: 'a\t' }, { matterId: 'b', note: '\nb' },
+    { matterId: 'e', note: 'a\t' }, { matterId: 'f', note: '\nb' },
     { matterId: 'c', note: ' a   b ' },
   ]);
+  for (const id of ['e', 'f']) ui.store.matters.push({ ...ui.store.matters[0], id, title: '事项' + id });
   ui.store.matters[2].note = 'a  b';
   await ui.preview();
   const rows = ui.all('.chat-sync-row');
   assert.match(rows[0].textContent, /备注超过 64 字上限/);
   for (const i of [1, 4, 5]) assert.match(rows[i].textContent, /备注含换行/);
-  for (const i of [2, 6]) assert.match(rows[i].textContent, /已是最新，无需更新/);
+  assert.equal(rows.length, 6, 'the two equivalent proposals for c share one no-op row');
+  assert.match(rows[2].textContent, /已是最新，无需更新/);
   assert.equal(rows[3].querySelector('bdi:last-child').textContent, normalized.note);
   for (const [i, item] of rows.entries()) {
     assert.equal(item.querySelector('input').disabled, i !== 3);

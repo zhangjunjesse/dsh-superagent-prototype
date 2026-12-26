@@ -401,7 +401,7 @@ test('Module 3 (JarvisGateway L2 security boundaries): background jarvis_work_su
     sessionController: {
       createSession: async () => ({ id: agent.id }),
       resolveAgent: async id => { agent.id = id; ctx.agents.set(id, agent); return { agent }; },
-      modelCatalog: async () => ({ providers: [] }),
+      modelCatalog: async () => ({ providers: [], groups: [] }),
     },
     sessionPersistence: { flush: async () => {} },
     on: () => () => {},
@@ -626,6 +626,14 @@ test('Module 3 (JarvisGateway L2 security boundaries): background jarvis_work_su
   readOnly();
   assert.equal(current().autoContinueCount, 4);
   activate('b5');
+  assert.equal((await submit(next)).status, 'denied');
+  assert.equal(submitted.length, 4);
+  // A regular edit cannot restart a spent allowance or authorize a new scope.
+  const spentGrant = current().autonomyGrant.id;
+  await mutateMatter(runtime.store, { revision: setting().revision, action: 'update', id: 'm-auto', title: '核对页面布局' });
+  assert.equal(current().autoContinueCount, 4);
+  assert.equal(current().autonomyGrant.id, spentGrant);
+  assert.equal(runtime.gateway.canBackgroundAutonomy(), null);
   assert.equal((await submit(next)).status, 'denied');
   assert.equal(submitted.length, 4);
   extractAndApplyMatterUpdate(runtime.store, { kind: 'user', userText: '你直接定', turn: { assistant: '确认' },

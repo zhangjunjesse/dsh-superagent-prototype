@@ -8,7 +8,7 @@ import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
 import { symbols } from '@deepseek-ai/cordis';
@@ -1043,6 +1043,8 @@ export class JarvisRuntime {
   async chat(input, emit, signal) {
     const lease = this.captureLease();
     assertChatSubmission(input, this.store.sessionBinding());
+    // Even yielding an idle gateway can let a concurrent edit change the candidates.
+    const captureScope = prepareTurnEndScope(this.store);
     await this.yieldBackground();
     this.assertLease(lease);
     assertChatSubmission(input, this.store.sessionBinding());
@@ -1107,7 +1109,10 @@ export class JarvisRuntime {
       this.assertLease(lease);
       assertChatSubmission(input, this.store.sessionBinding());
       Object.assign(turn, { dshSessionId: agent.id, dshStartSeq: (agent.session.snapshotEvents().at(-1)?.seq ?? -1) + 1, requestId: `${turn.id}-${turn.attempt}` });
-      old ? this.store.updateTurn(turn) : this.store.addTurn(turn);
+      this.store.atomic(() => {
+        captureScope(turn);
+        old ? this.store.updateTurn(turn) : this.store.addTurn(turn);
+      });
       stored = true;
       emit({ type: 'start', turn });
       let lastSaved = 0;

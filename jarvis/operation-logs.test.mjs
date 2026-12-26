@@ -263,6 +263,7 @@ test('selected details render hostile content as text, retain exact JSON, follow
   ui.id('logs-export').click(); assert.deepEqual(ui.downloads, ['operation-event-3.json']);
   assert.deepEqual(JSON.parse(await ui.blobs[0].text()), selected);
   ui.id('logs-show-trace').click(); await until(() => ui.listRequests().at(-1).query.get('trace') === selected.traceId);
+  await until(() => !ui.id('logs-export').disabled);
   assert.equal(ui.id('logs-trace-filter').hidden, false); assert.equal(ui.id('logs-detail-title').textContent, malicious);
   ui.id('logs-clear-trace').click(); await until(() => !ui.listRequests().at(-1).query.has('trace'));
   assert.equal(ui.id('logs-trace-filter').hidden, true);
@@ -305,6 +306,336 @@ test('stale list and detail responses cannot replace newer queries or the select
   ui.input('logs-query', 'task-2'); ui.submit('logs-filters'); await until(() => ui.id('logs-list').children.length === 1);
   releaseList(Response.json({ items: [event(3)], nextCursor: null, total: 1, organizations: [], coverage })); await delay(20);
   assert.equal(ui.id('logs-list').querySelector('[data-log-id]').dataset.logId, '2');
+});
+
+function assertExportBlocked(ui) {
+  assert.equal(ui.id('logs-export').disabled, true);
+  const before = ui.blobs.length;
+  ui.id('logs-export').dispatchEvent(new ui.w.Event('click'));
+  assert.equal(ui.blobs.length, before);
+}
+
+function assertNoLogDetail(ui) {
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  assert.equal(ui.id('logs-readable').textContent, '');
+  assert.equal(ui.id('logs-related-work').childElementCount, 0);
+  assertExportBlocked(ui);
+}
+
+test('a pending search immediately blocks export and manual refresh applies it exactly once', async t => {
+  const ui = await open(t);
+  const list = ui.id('logs-list');
+  await until(() => list.querySelector('[data-log-id="3"]'));
+  list.querySelector('[data-log-id="3"]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  const before = ui.listRequests().length;
+  ui.input('logs-query', ' task-2 ');
+  assertExportBlocked(ui);
+  assert.equal(ui.listRequests().length, before);
+  ui.id('logs-refresh').click();
+  assert.equal(ui.listRequests().at(-1).query.get('q'), 'task-2');
+  await until(() => list.children.length === 1);
+  assert.equal(list.querySelector('[data-log-id]').dataset.logId, '2');
+  assertNoLogDetail(ui);
+  await delay(300);
+  assert.equal(ui.listRequests().length, before + 1);
+});
+
+test('refresh rereads changed event metadata and exports only the matching detail', async t => {
+  const row = event(3, { level: 'error' });
+  const ui = await open(t, { rows: [row] });
+  const reads = () => ui.requests.filter(request => request.path === '/api/logs/3').length;
+  await until(() => ui.id('logs-list').children.length);
+  ui.id('logs-list').querySelector('[data-log-id]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  await ui.tick();
+  assert.equal(reads(), 1, 'an unchanged list keeps the verified detail');
+  for (const change of [{ level: 'warn' }, { title: '已恢复' }, { summary: '重试成功' }, { traceId: 'work:root:B' }]) {
+    const before = reads(), pending = Promise.withResolvers();
+    ui.backend.hook = ({ path }) => path === '/api/logs/3' ? pending.promise : undefined;
+    Object.assign(row, change);
+    const fresh = Object.assign(ui.backend.details.get(3), change);
+    await ui.tick();
+    assert.equal(reads(), before + 1, Object.keys(change)[0]);
+    assertExportBlocked(ui);
+    assert.equal(ui.id('logs-detail-data').textContent, '');
+    pending.resolve(Response.json(fresh));
+    await until(() => !ui.id('logs-export').disabled);
+    assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), fresh);
+    assert.match(ui.id('logs-detail-meta').textContent, /警告/);
+    assert.equal(ui.id('logs-detail-title').textContent, row.title);
+    assert.equal(ui.id('logs-detail-summary').textContent, row.summary);
+    ui.id('logs-export').click();
+    assert.deepEqual(JSON.parse(await ui.blobs.at(-1).text()), fresh);
+  }
+});
+
+test('same-ID detail refresh follows relateTurn and ignores refs key order', async t => {
+  const { logs, ui, ready } = await openRecordedUsage(t);
+  ui.d.querySelector('[data-log-mode="all"]').click();
+  await until(ready);
+  const row = (await logs.list({ mode: 'all' })).items.find(item => item.event === 'assistant/message');
+  const path = '/api/logs/' + row.id, reads = () => ui.requests.filter(r => r.path === path).length;
+  ui.id('logs-list').querySelector(`[data-log-id="${row.id}"]`).click();
+  await until(() => !ui.id('logs-export').disabled);
+  const respond = ui.backend.hook;
+  ui.backend.hook = async request => {
+    if (request.path !== '/api/logs') return respond(request);
+    const page = await logs.list(request.query);
+    const item = page.items.find(entry => entry.id === row.id);
+    item.refs = Object.fromEntries(Object.entries(item.refs).reverse());
+    return Response.json(page);
+  };
+  await ui.tick();
+  assert.equal(reads(), 1);
+  const { sessionId, nativeTurn, historyId } = row.refs;
+  logs.store.relateTurn(sessionId, nativeTurn, { relatedWorkRefs: ['new-work'] }, historyId);
+  await ui.tick();
+  assert.equal(reads(), 2);
+  assert.match(ui.id('logs-related-work').textContent, /new-work/);
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), await logs.detail(row.id));
+});
+
+test('a changed or removed tool pairing invalidates even an in-flight read of the same event', async t => {
+  const row = event(3);
+  const ui = await open(t, { rows: [row] });
+  // The list supplies the pairing. The original event JSON contains no pairedCall.
+  const result = ui.backend.details.get(3);
+  const call = id => Response.json({ ...event(id), detail: { sessionEvent: {
+    type: 'tool/call', data: { name: 'read', arguments: JSON.stringify({ path: 'file-' + id }) },
+  } } });
+  const pending = Promise.withResolvers();
+  let reads = 0;
+  ui.backend.hook = ({ path }) => {
+    if (path === '/api/logs/3') return Response.json({ ...result, revision: ++reads });
+    if (path === '/api/logs/1') return call(1);
+    if (path === '/api/logs/2') return pending.promise;
+  };
+  row.pairedCall = { id: 1 };
+  await ui.tick();
+  ui.id('logs-list').querySelector('[data-log-id]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.match(ui.id('logs-readable').textContent, /file-1/);
+  await ui.tick();
+  assert.equal(reads, 1);
+  row.pairedCall = { id: 2 };
+  await ui.tick();
+  assert.equal(reads, 2);
+  assertExportBlocked(ui);
+  assert.doesNotMatch(ui.id('logs-readable').textContent, /file-1/);
+  delete row.pairedCall;
+  await ui.tick();
+  assert.equal(reads, 3);
+  await until(() => !ui.id('logs-export').disabled);
+  pending.resolve(call(2));
+  await delay(20);
+  assert.doesNotMatch(ui.id('logs-readable').textContent, /执行参数|file-/);
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), { ...result, revision: 3 });
+});
+
+test('a late tool call updates the displayed result title and arguments without rewriting the archived JSON', async t => {
+  const logs = new OperationLogs({}, { dataFile: ':memory:' });
+  await logs.start();
+  t.after(() => logs.close());
+  const binding = { organizationId: 'root', organizationName: '集团中枢', role: 'worker',
+    sessionId: 'sample', historyId: 'history-sample', refs: { ticketId: 'task' } };
+  const emit = (seq, type, data) => logs.sessionEvent(binding,
+    { seq, type, time: 1700000000000 + seq, data: { turn: 1, step: 1, ...data } }, false);
+  emit(3, 'tool/result', { message: { role: 'tool', callId: 'tool-1', content: [{ type: 'text', text: 'ok' }] } });
+  const ui = await open(t, { async hook({ path, query }) {
+    if (path === '/api/logs') return Response.json(await logs.list(query));
+    if (/^\/api\/logs\/\d+$/.test(path)) return Response.json(await logs.detail(Number(path.split('/').at(-1))));
+  } });
+  const list = ui.id('logs-list');
+  await until(() => list.querySelector('[data-log-id]'));
+  list.querySelector('[data-log-id]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  const original = JSON.parse(ui.id('logs-detail-data').textContent);
+  assert.equal(original.title, '工具返回');
+  emit(1, 'tool/call', { name: 'read', callId: 'tool-1', arguments: '{"path":"example.md"}' });
+  await ui.tick();
+  await until(() => ui.id('logs-readable').textContent.includes('example.md'));
+  assert.equal(ui.id('logs-detail-title').textContent, '工具返回 · read');
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), original);
+});
+
+test('log detail closes before a related task loads and a late read cannot follow a trace switch', async t => {
+  const first = event(3, { relatedTraces: [event(2).traceId] }), second = event(2);
+  const ui = await open(t, { rows: [first, second], hash: '#logs?trace=' + encodeURIComponent(first.traceId) });
+  const list = ui.id('logs-list');
+  await until(() => list.querySelector('[data-log-id="3"]'));
+  list.querySelector('[data-log-id="3"]').click();
+  await until(() => ui.id('logs-related-work').querySelector('button'));
+  const pending = Promise.withResolvers(), detail = Promise.withResolvers();
+  ui.backend.hook = ({ path, query }) => {
+    if (path === '/api/logs' && query.get('trace') === second.traceId) return pending.promise;
+    if (path === '/api/logs/2') return detail.promise;
+  };
+  ui.id('logs-related-work').querySelector('button').click();
+  assert.equal(ui.listRequests().at(-1).query.get('trace'), second.traceId);
+  assertNoLogDetail(ui);
+  pending.resolve(Response.json({ items: [second], total: 1, nextCursor: null }));
+  await until(() => list.querySelector('[data-log-id="2"]'));
+  assertNoLogDetail(ui);
+  list.querySelector('[data-log-id="2"]').click();
+  await until(() => ui.requests.at(-1).path === '/api/logs/2');
+  ui.id('logs-clear-trace').click();
+  detail.resolve(Response.json(ui.backend.details.get(2)));
+  await until(() => list.children.length === 2);
+  assertNoLogDetail(ui);
+});
+
+test('log detail follows only visible results after filters, polling and paired tool folding', async t => {
+  const ui = await open(t, { rows: [event(3), event(2, { organizationId: 'child', level: 'warn' })] });
+  const list = ui.id('logs-list');
+  const ready = () => list.getAttribute('aria-busy') === 'false';
+  const select = async () => {
+    await until(() => ready() && list.querySelector('[data-log-id="3"]'));
+    list.querySelector('[data-log-id="3"]').click();
+    await until(() => !ui.id('logs-export').disabled);
+  };
+  for (const [field, value] of [['logs-organization-filter', 'child'], ['logs-role', 'router'],
+    ['logs-level', 'warn'], ['logs-query', 'task-2']]) {
+    await select();
+    ui.input(field, value);
+    if (field === 'logs-query') ui.submit('logs-filters');
+    await until(() => ready() && list.children.length === 1);
+    assert.equal(list.querySelector('[data-log-id]').dataset.logId, '2');
+    assertNoLogDetail(ui);
+    ui.id('logs-reset-filters').click();
+  }
+  await select();
+  ui.input('logs-role', 'worker');
+  await until(() => ready() && !ui.id('logs-export').disabled);
+  assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, 3);
+  ui.backend.rows = [];
+  await ui.tick();
+  assertNoLogDetail(ui);
+  const call = event(3, { event: 'tool/call' }), rows = [call];
+  ui.backend.hook = ({ path }) => path === '/api/logs' ?
+    Response.json({ items: rows, total: rows.length, nextCursor: null, supportsModes: true }) : undefined;
+  await ui.tick();
+  await select();
+  rows.push(event(4, { event: 'tool/result', pairedCall: { id: 3 } }));
+  await ui.tick();
+  assert.equal(list.querySelector('[data-log-id="3"]'), null);
+  assertNoLogDetail(ui);
+});
+
+test('log detail ignores reads across page leave and applies pending search without a manual trace on return', async t => {
+  const ui = await open(t);
+  const select = () => ui.id('logs-list').querySelector('[data-log-id="3"]').click();
+  await until(() => ui.id('logs-list').children.length === 2);
+  select();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.id('logs-show-trace').click();
+  await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false' && !ui.id('logs-export').disabled);
+  assert.equal(ui.w.location.hash, '#logs');
+  assert.equal(ui.listRequests().at(-1).query.get('trace'), event(3).traceId);
+  ui.id('logs-toggle-refresh').click();
+  const pending = Promise.withResolvers();
+  ui.backend.hook = ({ path }) => path === '/api/logs/3' ? pending.promise : undefined;
+  select();
+  await until(() => ui.requests.at(-1).path === '/api/logs/3');
+  const count = ui.listRequests().length;
+  ui.input('logs-query', 'task-2');
+  await ui.go('');
+  assertNoLogDetail(ui);
+  assert.equal(ui.listRequests().length, count);
+  await ui.go('#logs');
+  pending.resolve(Response.json(ui.backend.details.get(3)));
+  await delay(20);
+  assertNoLogDetail(ui);
+  assert.equal(ui.id('logs-query').value, 'task-2');
+  assert.equal(ui.id('logs-trace-filter').hidden, true);
+  assert.equal(ui.listRequests().length, count + 1);
+  assert.deepEqual(Object.fromEntries(ui.listRequests().at(-1).query), { limit: '50', mode: 'key', q: 'task-2' });
+  assert.equal(ui.id('logs-list').querySelector('[data-log-id]').dataset.logId, '2');
+});
+
+test('log detail applies a pending search on bare re-entry without waiting for another keystroke', async t => {
+  const ui = await open(t);
+  await until(() => ui.id('logs-list').children.length === 2);
+  ui.id('logs-toggle-refresh').click();
+  ui.input('logs-query', 'task-2');
+  await ui.go('');
+  const count = ui.listRequests().length;
+  await ui.go('#logs');
+  await until(() => ui.id('logs-list').children.length === 1);
+  assert.equal(ui.listRequests().length, count + 1);
+  assert.equal(ui.listRequests().at(-1).query.get('q'), ui.id('logs-query').value);
+  assert.equal(ui.id('logs-list').querySelector('[data-log-id]').dataset.logId, '2');
+});
+
+test('log detail never reopens an old selection over a newer choice on return', async t => {
+  const ui = await open(t);
+  const row = id => ui.id('logs-list').querySelector('[data-log-id="' + id + '"]');
+  const pending = Promise.withResolvers();
+  await until(() => row(3));
+  ui.backend.hook = ({ path }) => path === '/api/logs/3' ? pending.promise : undefined;
+  row(3).click();
+  await until(() => ui.requests.at(-1).path === '/api/logs/3');
+  await ui.go('');
+  ui.backend.hook = undefined;
+  await ui.go('#logs');
+  row(3).click();
+  await until(() => !ui.id('logs-export').disabled);
+  pending.resolve(Response.json({ ...ui.backend.details.get(3), title: '离开之前的记录' }));
+  await delay(20);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(3));
+  await ui.go('');
+  assertNoLogDetail(ui);
+  const reload = Promise.withResolvers();
+  ui.backend.hook = ({ path }) => path === '/api/logs' ? reload.promise : undefined;
+  await ui.go('#logs');
+  assertNoLogDetail(ui);
+  row(2).click();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.id('logs-close-detail').click();
+  reload.resolve(Response.json({ items: ui.backend.rows, total: 3, nextCursor: null }));
+  await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  assertNoLogDetail(ui);
+});
+
+test('log detail ignores hidden responses and refuses mismatched or inactive exports even on a dispatched click', async t => {
+  const ui = await open(t, { hash: '#logs?trace=' + encodeURIComponent(event(3).traceId) });
+  const pending = Promise.withResolvers();
+  ui.backend.hook = ({ path }) => path === '/api/logs/3' ? pending.promise : undefined;
+  const row = () => ui.id('logs-list').querySelector('[data-log-id="3"]');
+  await until(row);
+  row().click();
+  await ui.setVisibility('hidden');
+  pending.resolve(Response.json(ui.backend.details.get(3)));
+  await delay(20);
+  assertNoLogDetail(ui);
+  await ui.setVisibility('visible');
+  ui.backend.hook = undefined;
+  const detail = ui.backend.details.get(3);
+  detail.traceId = event(2).traceId;
+  row().click();
+  await until(() => !ui.id('logs-detail-retry').hidden || !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  assert.equal(ui.id('logs-export').disabled, true);
+  detail.traceId = event(3).traceId;
+  // Keep the returned object accessible so a change after rendering exercises the click guard itself.
+  ui.backend.hook = ({ path }) => path === '/api/logs/3' ? { ok: true, json: async () => detail } : undefined;
+  ui.id('logs-detail-retry').click();
+  await until(() => !ui.id('logs-export').disabled);
+  const exportEvent = () => ui.id('logs-export').dispatchEvent(new ui.w.Event('click'));
+  detail.id = 2;
+  exportEvent();
+  detail.id = 3;
+  detail.traceId = event(2).traceId;
+  exportEvent();
+  detail.traceId = event(3).traceId;
+  await ui.go('');
+  exportEvent();
+  assert.deepEqual(ui.downloads, []);
+  assert.equal(ui.blobs.length, 0);
 });
 
 test('list and detail failures show retryable errors without inventing empty successful results', async t => {
@@ -412,7 +743,7 @@ test('archived system titles and statuses read naturally while original data and
     ['core/outbox/snapshot', '结果投递状态快照', 'failed', '结果发送失败', '处理失败'],
     ['core/outbox/snapshot', '结果投递状态快照', 'pending', '结果等待发送', '等待处理'],
   ];
-  const rows = cases.map(([kind, title, summary], index) => event(index + 1, { role: 'gateway', event: kind, title, summary }));
+  const rows = cases.map(([kind, title, summary], index) => event(index + 1, { role: 'gateway', event: kind, title, summary, traceId: 'work:root:JW-one' }));
   const traceId = rows[0].traceId;
   const traces = [{ traceId, workRef: 'JW-one', title: '任务记录', latestId: rows[0].id, latestTitle: rows[0].title, latestSummary: 'sent' }];
   const pipeline = [{ id: 'root', name: '集团', keyCount: 3, lastTitle: rows[2].title }];
@@ -538,7 +869,8 @@ test('explicit related work references open separate task flows without joining 
   const button = [...ui.id('logs-related-work').querySelectorAll('button')].find(element => element.textContent.includes('JW-second'));
   button.click(); await until(() => ui.listRequests().at(-1).query.get('trace') === 'work:root:JW-second');
   assert.equal(ui.listRequests().at(-1).query.has('role'), false, 'task flow starts with all roles so it can include Router and Worker');
-  assert.equal(ui.id('logs-role').value, ''); assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).traceId, 'turn:session:1');
+  assert.equal(ui.id('logs-role').value, '');
+  assertNoLogDetail(ui);
 });
 
 test('trace sidebar and header distinguish one matter, the completed original, its continuation and the owning Router failure', async t => {
@@ -570,6 +902,8 @@ test('trace sidebar and header distinguish one matter, the completed original, i
   assert.equal(ui.id('operation-logs-page').querySelector('img'),null);
   ui.id('logs-list').querySelector('[data-log-id="2"]').click();
   await until(() => ui.id('logs-related-work').querySelector('button'));
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), ui.backend.details.get(2));
   ui.id('logs-related-work').querySelector('button').click();
   assert.equal(ui.listRequests().at(-1).query.get('trace'),next.traceId);
 });
@@ -921,7 +1255,11 @@ function usageItem(id, changes = {}) {
     ...changes,
   };
 }
-async function openUsage(t, { rows = [event(3)], hash, reply = () => ({}), pipeline = [],
+// Requests opened from the first sample work group belong to the same work, regardless of event ID.
+const sampleWorkEvent = (id, changes) => event(id, {
+  traceId: 'work:sample-owner:sample-3', refs: { workRef: 'sample-3' }, ...changes,
+});
+async function openUsage(t, { rows = [sampleWorkEvent(3)], hash, reply = () => ({}), pipeline = [],
   organizations = [{ id: 'sample', name: '示例部门' }] } = {}) {
   const ui = await open(t, { rows, hash, async hook({ path, query }) {
     if (path === '/api/logs') return Response.json({
@@ -1120,7 +1458,7 @@ test('each Token group opens only its own requests and returns to its previous t
 
 test('Token request rows use latestId for the existing drawer, navigation, export and return', async t => {
   const modelUsage = usageItem(3, { durationMs: 810 });
-  const rows = [event(3, { event: 'assistant/message', modelUsage }), event(2, { event: 'step/end' })];
+  const rows = [sampleWorkEvent(3, { event: 'assistant/message', modelUsage }), sampleWorkEvent(2, { event: 'step/end' })];
   const ui = await openUsage(t, { rows, reply: () => ({ items: [usageItem(3, { key: 'not-an-event-id' }), usageItem(2)] }) });
   await ui.enterUsage();
   await ui.changeUsage(() => ui.usageRows()[0].click());
@@ -1131,6 +1469,7 @@ test('Token request rows use latestId for the existing drawer, navigation, expor
   assert.match(ui.id('logs-readable').textContent, /已核实 12,000 Token.*耗时 810ms/);
   assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(3));
   ui.id('logs-export').click();
+  await until(() => ui.blobs.length === 1);
   assert.deepEqual(JSON.parse(await ui.blobs[0].text()), ui.backend.details.get(3));
   ui.id('logs-next-detail').click();
   await until(() => !ui.id('logs-export').disabled && ui.id('logs-detail-title').textContent === rows[1].title);
@@ -1222,6 +1561,22 @@ test('Token background refresh preserves inputs, drilldown, selection and DOM wh
   const paused = ui.usageRequests().length;
   await ui.tick();
   assert.equal(ui.usageRequests().length, paused);
+});
+
+test('Token summary distinguishes safe-integer overflow from malformed data', async t => {
+  const overflow = { ...usageSummary, usageStatus: 'unverified', verifiedTotalTokens: null,
+    verifiedInputTokens: null, verifiedCacheReadTokens: null, verifiedOutputTokens: null };
+  let summary = overflow;
+  const ui = await openUsage(t, { reply: () => ({ summary }) });
+  await ui.enterUsage();
+  assert.equal(ui.id('logs-usage-summary').querySelector('strong').textContent, '用量超出上限');
+  assert.equal(ui.usageRows().length, 1);
+  for (const invalid of [{ usageStatus: undefined }, { verifiedInputTokens: 0 }, { countedRequests: -1 }]) {
+    summary = { ...overflow, ...invalid };
+    ui.id('logs-refresh').click();
+    await until(() => !ui.id('logs-error').hidden);
+    assert.match(ui.id('logs-error-message').textContent, /用量数据不完整/);
+  }
 });
 
 test('Token errors do not invent totals, repeat stale retries or replace newer log views', async t => {
@@ -1356,6 +1711,28 @@ test('Token work requests keep all executing departments or only the selected ch
   }
 });
 
+test('Token work drilldown rejects relinked requests on open and export', async t => {
+  for (const [hash, nextTrace] of [['#logs', 'work:other:sample-work'],
+    ['#logs?trace=ticket%3Asample-b%3Asample-task', 'work:sample-a:other-work']]) {
+    const { logs, ui, rows, ready } = await openRecordedUsage(t, 'sample-a', hash);
+    rows()[0].click();
+    await until(ready);
+    rows()[0].click();
+    await until(() => !ui.id('logs-export').disabled);
+    const detail = JSON.parse(ui.id('logs-detail-data').textContent);
+    logs.store.relink('ticketId', detail.refs.ticketId, nextTrace, detail.organizationId);
+    assert.equal((await logs.detail(detail.id)).traceId, nextTrace);
+    for (const button of [ui.id('logs-export'), rows()[0]]) {
+      button.click();
+      await until(() => !ui.id('logs-detail-retry').hidden || ui.blobs.length);
+      assert.equal(ui.blobs.length, 0);
+      assert.equal(ui.id('logs-detail-data').textContent, '');
+      assert.match(ui.id('logs-detail-status').textContent, /当前流程|当前工单/);
+      assertExportBlocked(ui);
+    }
+  }
+});
+
 test('Token work drilldown intersects the active ticket trace with the work in the real store', async t => {
   const trace = 'ticket:sample-b:sample-task';
   const { ui, rows, ready } = await openRecordedUsage(t, 'sample-a', '#logs?trace=' + encodeURIComponent(trace));
@@ -1378,6 +1755,13 @@ test('Token work drilldown intersects the active ticket trace with the work in t
   checkScope('request', 'sample-work');
   await ui.tick();
   checkScope('request', 'sample-work');
+  rows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.id('logs-export').click();
+  await until(() => ui.blobs.length === 1);
+  const exported = JSON.parse(await ui.blobs[0].text());
+  assert.equal(exported.traceId, 'work:sample-a:sample-work');
+  assert.equal(`ticket:${exported.organizationId}:${exported.refs.ticketId}`, trace);
   ui.id('logs-usage-back').click();
   await until(ready);
   checkScope('work', null);
@@ -1447,7 +1831,7 @@ test('Token filter and row styles wrap, with two columns and full-width presets 
 
 test('Token organization changes through either control leave the group and restore its filters in both directions', async t => {
   const organizations = [{ id: 'sample-a', name: '示例甲' }, { id: 'sample-b', name: '示例乙' }];
-  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow', organizations, pipeline: organizations,
+  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow', rows: [sampleWorkEvent(3, { traceId: 'sample-flow' })], organizations, pipeline: organizations,
     reply(query) {
       const group = query.get('groupBy');
       const items = organizations.filter(org => !query.has('organization') || query.get('organization') === org.id)
@@ -1588,7 +1972,8 @@ test('Token partial labels separate unavailable and unverified requests and disc
 test('Token manual and automatic refresh synchronize trace departments, open details and navigation without losing focus', async t => {
   const pipeline = [{ id: 'sample-a', name: '示例甲', state: 'running', keyCount: 1 }];
   let items = [usageItem(3)];
-  const ui = await openUsage(t, { rows: [event(4), event(3), event(2)], hash: '#logs?trace=sample-flow', pipeline, reply: () => ({ items }) });
+  const rows = [4, 3, 2].map(id => sampleWorkEvent(id, { traceId: 'sample-flow' }));
+  const ui = await openUsage(t, { rows, hash: '#logs?trace=sample-flow', pipeline, reply: () => ({ items }) });
   await ui.enterUsage();
   await ui.changeUsage(() => ui.usageRows()[0].click());
   ui.usageRows()[0].click();
@@ -1634,6 +2019,7 @@ test('Token manual and automatic refresh synchronize trace departments, open det
   await ui.tick();
   assert.ok(prev.disabled && next.disabled);
   assert.equal(ui.id('logs-list').querySelector('[aria-current]'), null);
+  assertNoLogDetail(ui);
 });
 
 test('Token refreshes during an initial detail read coalesce into one fresh read of the open request', async t => {
@@ -1664,7 +2050,7 @@ test('Token refreshes during an initial detail read coalesce into one fresh read
 });
 
 test('a queued Token detail refresh survives loading more requests with the same filters', async t => {
-  const ui = await openUsage(t, { rows: [event(3, { event: 'assistant/message' }), event(2)],
+  const ui = await openUsage(t, { rows: [sampleWorkEvent(3, { event: 'assistant/message' }), sampleWorkEvent(2)],
     reply: query => query.has('cursor') ? { items: [usageItem(2)] } : { nextCursor: 'page-2' },
   });
   await ui.enterUsage();
@@ -1744,7 +2130,7 @@ test('a pending Token detail refresh does not follow the user to a different rec
 });
 
 test('late Token detail refresh cannot replace a different selection or an organization change', async t => {
-  const ui = await openUsage(t, { rows: [event(3), event(2)], reply: () => ({ items: [usageItem(3), usageItem(2)] }) });
+  const ui = await openUsage(t, { rows: [sampleWorkEvent(3), sampleWorkEvent(2)], reply: () => ({ items: [usageItem(3), usageItem(2)] }) });
   await ui.enterUsage();
   await ui.changeUsage(() => ui.usageRows()[0].click());
   ui.usageRows()[0].click();
@@ -1773,6 +2159,21 @@ test('late Token detail refresh cannot replace a different selection or an organ
   assert.equal(ui.id('logs-usage-scope').textContent, '');
 });
 
+test('a trace-filtered Token refresh clears details that moved to another task', async t => {
+  const traceId = 'work:root:A';
+  const ui = await openUsage(t, { hash: '#logs?trace=' + encodeURIComponent(traceId), rows: [event(3, { traceId })] });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.backend.details.get(3).traceId = 'work:root:B';
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  assert.equal(ui.id('logs-readable').textContent, '');
+  assert.match(ui.id('logs-detail-status').textContent, /当前流程/);
+  assertExportBlocked(ui);
+});
+
 test('Token refresh marks a stale detail after a failed read and clears the warning on recovery', async t => {
   const ui = await openUsage(t);
   await ui.enterUsage();
@@ -1788,9 +2189,661 @@ test('Token refresh marks a stale detail after a failed read and clears the warn
   assert.match(ui.id('logs-detail-status').textContent, /详情更新失败.*上次读取/);
   assert.equal(ui.id('logs-detail-retry').hidden, false);
   assert.equal(ui.id('logs-error').hidden, true);
+  assertExportBlocked(ui);
   ui.backend.hook = respond;
   await ui.tick();
   assert.equal(ui.id('logs-detail-status').hidden, true);
   assert.equal(ui.id('logs-detail-retry').hidden, true);
   assert.equal(ui.id('logs-detail-data').textContent, original);
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), JSON.parse(original));
+});
+
+const timelineTime = seconds => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+const sampleTraces = [
+  { traceId: 'sample-late', latestAt: timelineTime(95), status: 'done', title: '已完成的任务' },
+  { traceId: 'sample-early', latestAt: timelineTime(10), status: 'running', title: '先开始的任务' },
+  { traceId: 'sample:测试+&/?', latestAt: timelineTime(90), status: 'running', title: '近期任务' },
+];
+function timelineFixture(traceId) {
+  const segment = (kind, label, start, end, fields = {}) => ({
+    id: kind, kind, label, role: 'router', startedAt: timelineTime(start), endedAt: timelineTime(end),
+    durationMs: (end - start) * 1000, stepCount: 2, toolCallCount: 1, modelMs: 320, toolMs: 80,
+    verifiedTotalTokens: 135, missingUsageRequests: 0, errorCount: 0, recoveredErrorCount: 0, active: false,
+    milestones: [], errors: [], ...fields,
+  });
+  const lane = { id: 'first', organizationId: 'sample-a', organizationName: '示例甲', depth: 0, parentLaneId: null,
+    status: 'waiting', startedAt: timelineTime(0), endedAt: null, durationMs: 83050, lastActivityAt: timelineTime(90),
+    currentAction: '正在等另一部门回复', errorCount: 2, recoveredErrorCount: 1, verifiedTotalTokens: 510, verifiedRequests: 3 };
+  return {
+    traceId, title: '示例执行过程', status: 'running', startedAt: timelineTime(0), updatedAt: timelineTime(98),
+    nowAt: timelineTime(100), totalDurationMs: 100000, coverage,
+    health: { code: 'active', label: '正常推进中', reason: '最近有新进展', lastActivityAt: timelineTime(98),
+      idleMs: 2000, activeLaneCount: 2, parallelPeak: 3, openCommand: null,
+      errorCount: 3, recoveredErrorCount: 2, unresolvedErrorCount: 1 },
+    breakdown: { modelMs: 12000, toolMs: 24000, handoffMs: 4000, verifiedTotalTokens: 1234567,
+      verifiedRequests: 11, missingUsageRequests: 1 },
+    lanes: [
+      { ...lane, segments: [
+        segment('intake', '接单理解', 0, 1), segment('route', '分派决策', 1, 20, {
+          summary: '委托另一部门核对', milestones: [{ id: 1, at: timelineTime(4), kind: 'handoff', label: '提交核对' }],
+          errorCount: 2, recoveredErrorCount: 1,
+          errors: [{ id: 2, at: timelineTime(5), summary: '第一次未成功', recovered: true },
+            { id: 3, at: timelineTime(16), summary: '仍需处理', recovered: false }],
+        }), segment('wait_children', '等待下级', 20, 95), segment('review', '结果审核', 95, 100),
+      ] },
+      { ...lane, id: 'second', organizationId: 'sample-b', organizationName: '示例乙', depth: 1, parentLaneId: 'first',
+        status: 'running', errorCount: 1, currentAction: '正在核对文件', segments: [
+          segment('work', '动手执行', 20, 100, { role: 'worker', active: true, endedAt: null,
+            durationMs: 71234, verifiedTotalTokens: 312, missingUsageRequests: 2 }),
+        ] },
+    ],
+    handoffs: [
+      { id: 'out', kind: 'dispatch', fromLaneId: 'first', toLaneId: 'second', at: timelineTime(20), label: '并行派发' },
+      { id: 'back', kind: 'return', fromLaneId: 'second', toLaneId: 'first', at: timelineTime(95), label: '交回结果' },
+    ],
+  };
+}
+async function openTimeline(t, { traces = sampleTraces, reply = timelineFixture, hash,
+  rows = [1, 2, 3].map(id => event(id, { traceId: sampleTraces[2].traceId })) } = {}) {
+  const ui = await open(t, { hash, rows, async hook({ path, query }) {
+    if (path === '/api/logs') return Response.json({
+      items: [rows[0]], total: 1, nextCursor: null, foldedCount: 2, supportsModes: true, traces, coverage,
+      pipeline: query.has('trace') ? [{ id: 'sample-a', name: '示例甲', keyCount: 1 }] : [],
+    });
+    if (path !== '/api/logs/timeline') return;
+    const value = await reply(query.get('trace'));
+    return value instanceof Response ? value : Response.json(value);
+  } });
+  const view = ui.id('logs-timeline'), tab = ui.d.querySelector('[data-mode="timeline"]');
+  const requests = () => ui.requests.filter(request => request.path === '/api/logs/timeline');
+  const ready = () => !view.hidden && view.getAttribute('aria-busy') === 'false';
+  await until(() => !ui.id('logs-mode-switch').hidden && ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  return { ...ui, view, tab, timelineRequests: requests, ready, enter: async () => {
+    tab.click();
+    await until(ready, 'timeline loaded');
+    assert.equal(ui.id('logs-error').hidden, true, ui.id('logs-error-message').textContent);
+  } };
+}
+
+test('执行图 stays in the dock, selects the newest running task and never mutates either header row', async t => {
+  const ui = await openTimeline(t);
+  const headers = ['.logs-topbar', '.logs-status-bar'].map(selector => ui.d.querySelector(selector));
+  const original = headers.map(element => element.outerHTML);
+  const changes = [], observer = new ui.w.MutationObserver(records => changes.push(...records));
+  for (const element of headers) observer.observe(element, { subtree: true, attributes: true, characterData: true, childList: true });
+  assert.ok(ui.tab.closest('.logs-controls-dock .logs-mode-group'));
+  assert.equal(ui.tab.textContent, '执行图');
+  assert.equal(ui.d.querySelector('[data-log-mode="key"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.id('logs-open-timeline').hidden, true);
+  assert.equal(ui.timelineRequests().length, 0);
+  await ui.enter();
+  assert.equal(ui.tab.getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.id('logs-list').hidden, true);
+  assert.equal(ui.id('logs-noise-fold').hidden, true);
+  assert.equal(ui.d.querySelector('[data-pick-trace][aria-current]').dataset.pickTrace, sampleTraces[2].traceId);
+  assert.equal(ui.timelineRequests()[0].method, 'GET');
+  assert.deepEqual(Object.fromEntries(ui.timelineRequests()[0].query), { trace: sampleTraces[2].traceId });
+  ui.view.querySelector('[data-zoom="in"]').click();
+  await ui.tick();
+  assert.deepEqual(headers.map(element => element.outerHTML), original);
+  observer.disconnect();
+  assert.equal(changes.length, 0);
+  ui.d.querySelector('[data-pick-trace=""]').click();
+  await until(() => ui.view.hidden && ui.listRequests().at(-1).query.get('mode') === 'key');
+  assert.equal(ui.listRequests().at(-1).query.has('trace'), false);
+});
+
+test('执行图 handles an empty picker, then uses the newest task even when no department is running', async t => {
+  const traces = [], ui = await openTimeline(t, { traces });
+  await ui.enter();
+  assert.equal(ui.timelineRequests().length, 0);
+  assert.match(ui.id('logs-tl-message').textContent, /选一条任务.*并行时间轴.*受阻/);
+  assert.equal(ui.id('logs-tl-scroll').hidden, true);
+  traces.push({ ...sampleTraces[1], status: 'done' }, sampleTraces[0]);
+  await ui.tick();
+  assert.equal(ui.timelineRequests()[0].query.get('trace'), 'sample-late');
+  assert.equal(ui.id('logs-tl-message').hidden, true);
+  ui.id('logs-clear-trace').click();
+  await until(() => ui.view.hidden);
+  await ui.enter();
+  assert.equal(ui.timelineRequests().at(-1).query.get('trace'), 'sample-late');
+});
+
+test('执行图 trace links match the store on decoded characters, parameter count and UTF-16 length', async t => {
+  const logs = new OperationLogs({}, { dataFile: ':memory:' });
+  await logs.start();
+  t.after(() => logs.close());
+  const { w } = await openTimeline(t);
+  const limit = '🚀'.repeat(250);
+  const valid = ['trace=x', 'trace=' + encodeURIComponent(sampleTraces[2].traceId), 'trace=' + limit];
+  const invalid = ['', 'trace', 'trace=', 'other=x', 'trace=x&trace=y', 'trace=x&limit=1', 'trace=a+b',
+    'trace=%20a', 'trace=a%20b', 'trace=a%20', 'trace=a%C2%A0b', 'trace=a%E3%80%80b',
+    'trace=a%00b', 'trace=a%09b', 'trace=a%0Ab', 'trace=a%1Fb', 'trace=a%7Fb', 'trace=a%EF%BF%BDb',
+    'trace=%ff', 'trace=' + limit + 'x'];
+  for (const query of [...valid, ...invalid]) {
+    const accepted = valid.includes(query);
+    // An empty archive returns 404 only after the trace passes validation.
+    await assert.rejects(logs.timeline(new URLSearchParams(query)), { status: accepted ? 404 : 400 }, query);
+    assert.equal(w.operationLogsUI.isRoute('#logs?' + query), accepted, query);
+  }
+});
+
+test('执行图 skips invalid trace IDs on entry, refresh and manual selection', async t => {
+  const traces = ['sample:测试 &/?', 'bad\u001f', 'bad\u007f', 'bad\ufffd', 'x'.repeat(501)]
+    .map(traceId => ({ ...sampleTraces[2], traceId }));
+  const ui = await openTimeline(t, { traces });
+  await ui.enter();
+  assert.equal(ui.timelineRequests().length, 0);
+  const traceId = 'x'.repeat(500);
+  traces.push({ ...sampleTraces[0], traceId });
+  await ui.tick();
+  assert.deepEqual(ui.timelineRequests().map(r => r.query.get('trace')), [traceId]);
+  const cards = ui.id('logs-trace-list').querySelectorAll('[data-pick-trace]');
+  for (const card of cards) {
+    if (card.dataset.pickTrace && card.dataset.pickTrace !== traceId) card.click();
+  }
+  await until(ui.ready);
+  assert.equal(ui.timelineRequests().length, 1);
+  assert.equal(ui.d.querySelector('[data-pick-trace][aria-current]').dataset.pickTrace, traceId);
+});
+
+test('看执行图 enters from either task header and keeps the selected task when switching back', async t => {
+  const ui = await openTimeline(t, { hash: '#logs?trace=sample-early' });
+  const button = ui.id('logs-open-timeline');
+  assert.ok(button.closest('.logs-list-heading'));
+  for (const mode of ['key', 'all']) {
+    ui.d.querySelector('[data-log-mode="' + mode + '"]').click();
+    await until(() => !button.hidden && !ui.id('logs-handoff-rail').hidden);
+    assert.equal(button.textContent, '看执行图');
+    button.click();
+    await until(ui.ready);
+    assert.equal(ui.timelineRequests().at(-1).query.get('trace'), 'sample-early');
+    assert.equal(ui.id('logs-handoff-rail').hidden, true);
+    assert.equal(button.hidden, true);
+  }
+  ui.d.querySelector('[data-log-mode="milestones"]').click();
+  await until(() => !ui.id('logs-handoff-rail').hidden);
+  assert.equal(button.hidden, true);
+  assert.equal(ui.listRequests().at(-1).query.get('trace'), 'sample-early');
+});
+
+test('执行图 diagnosis uses server labels, elapsed time, verified figures and only the measured breakdown', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const card = ui.id('logs-tl-health');
+  assert.match(card.textContent, /正常推进中.*最近有新进展.*1分40秒.*同时 3 个部门/);
+  assert.match(card.textContent, /模型思考 30% · 工具执行 60% · 交接等待 10%/);
+  assert.match(card.textContent, /已核实 1,234,567 Token.*1 次请求未提供用量.*2 处已恢复 · 1 处未恢复/);
+  for (const [code, label] of [['long_command', '慢命令执行中'], ['attention', '等待响应中'], ['stalled', '疑似停滞'],
+    ['completed', '已完成'], ['failed', '执行失败'], ['stopped', '已停止']]) {
+    data.health.code = code;
+    data.health.label = label;
+    data.health.openCommand = code === 'long_command' ? { organizationName: '示例甲', summary: '编译文件', elapsedMs: 65000 } : null;
+    await ui.tick();
+    assert.equal(card.querySelector('[data-health="' + code + '"]').textContent, label);
+    if (data.health.openCommand) assert.match(card.textContent, /正在执行：示例甲 · 编译文件（已持续 1 分 5 秒）/);
+    else assert.equal(card.querySelector('.logs-tl-command'), null);
+  }
+  data.breakdown = { modelMs: 0, toolMs: 0, handoffMs: 0, verifiedRequests: 0, verifiedTotalTokens: 888888 };
+  Object.assign(data.health, { errorCount: 0, recoveredErrorCount: 0, unresolvedErrorCount: 0 });
+  await ui.tick();
+  assert.doesNotMatch(card.textContent, /耗时构成|888,888|已核实/);
+  assert.match(card.textContent, /未提供用量.*0 报错/);
+  data.breakdown = { modelMs: 120, toolMs: null };
+  await ui.tick();
+  assert.doesNotMatch(card.textContent, /耗时构成|NaN/);
+});
+
+test('执行图 distinguishes overflow, missing usage and verified zero in the summary, lane and stage', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const lane = data.lanes[1], segment = lane.segments[0];
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  ui.view.querySelector('[data-kind="work"]').click();
+  for (const [verifiedRequests, verifiedTotalTokens, missingUsageRequests, label] of [
+    [2, null, 0, '用量超出上限'], [0, null, 0, '用量超出上限'], [0, null, 1, '用量超出上限'],
+    [0, 0, 1, '未提供用量'], [0, undefined, 0, '未提供用量'], [1, 0, 0, '已核实 0 Token'],
+    [1, Number.MAX_SAFE_INTEGER, 0, '已核实 9,007,199,254,740,991 Token'],
+  ]) {
+    for (const record of [data.breakdown, lane, segment]) {
+      Object.assign(record, { verifiedRequests, verifiedTotalTokens, missingUsageRequests });
+    }
+    await ui.tick();
+    const summary = [...ui.id('logs-tl-health').querySelectorAll('dt')].find(dt => dt.textContent === '核实 Token');
+    const note = missingUsageRequests ? ' · 1 次请求未提供用量' : '';
+    assert.equal(summary.nextElementSibling.textContent, label === '未提供用量' ? label : label + note);
+    assert.equal(ui.view.querySelector('[data-lane-id="second"] .logs-tl-tokens').textContent, label);
+    const facts = ui.id('logs-tl-inspector').querySelector('.logs-tl-facts').textContent.split(' · ');
+    assert.equal(facts.filter(text => /Token|用量/.test(text)).join(' · '), label + note);
+  }
+});
+
+test('执行图 plots actual offsets, parallel rows, directional SVG handoffs, wait bars and error times', async t => {
+  const ui = await openTimeline(t);
+  await ui.enter();
+  const board = ui.id('logs-tl-board');
+  assert.match(board.querySelector('.logs-tl-axis').textContent, /^0s.*现在$/);
+  assert.equal(board.querySelectorAll('.logs-tl-lane').length, 2);
+  assert.match(board.querySelector('[data-status="waiting"]').textContent, /示例甲.*1分23秒.*待关注.*510 Token/);
+  assert.match(board.querySelector('[data-status="running"]').textContent, /示例乙.*已恢复/);
+  const work = board.querySelector('[data-kind="work"]');
+  assert.ok(work.matches('button.is-active.is-selected'));
+  assert.equal(work.style.width, '71.234%');
+  assert.match(work.style.left, /20%/);
+  assert.equal(work.tabIndex, 0);
+  assert.match(work.getAttribute('aria-label'), /示例乙.*动手执行.*1分11秒/);
+  const arrows = board.querySelectorAll('svg.logs-tl-arrows path');
+  assert.deepEqual([...arrows].map(el => el.querySelector('title').textContent), ['并行派发', '交回结果']);
+  assert.deepEqual([...arrows].map(el => el.parentNode.getAttribute('x')), ['20%', '95%']);
+  assert.deepEqual([...arrows].map(el => el.getAttribute('marker-end')), ['url(#logs-tl-dispatch)', 'url(#logs-tl-return)']);
+  assert.deepEqual([...board.querySelectorAll('.logs-tl-error-dot')].map(dot => [dot.style.left, dot.dataset.recovered]),
+    [['5%', 'true'], ['16%', 'false']]);
+  const style = ui.d.createElement('style');
+  style.textContent = readFileSync(new URL('operation-logs.css', publicRoot), 'utf8');
+  ui.d.head.append(style);
+  const css = selector => ui.w.getComputedStyle(ui.view.querySelector(selector));
+  assert.equal(css('[data-kind="wait_children"]').borderStyle, 'dashed');
+  assert.equal(css('[data-kind="intake"]').minWidth, '10px');
+  assert.equal(css('.logs-tl-lane-header').position, 'sticky');
+  assert.equal(css('.logs-tl-scroll').overflowX, 'auto');
+  assert.equal(css('path[data-kind="return"]').strokeDasharray, '5 3');
+  const mobile = ui.d.createElement('style');
+  mobile.textContent = [...style.sheet.cssRules].filter(rule => rule.conditionText === '(max-width:720px)')
+    .flatMap(rule => [...rule.cssRules].map(child => child.cssText)).join('\n');
+  ui.d.head.append(mobile);
+  assert.equal(css('.logs-tl-metrics').flexDirection, 'column');
+  assert.equal(css('.logs-tl-lane-header').position, 'sticky');
+});
+
+test('执行图 stage selection, milestones and both kinds of errors use the existing event drawer', async t => {
+  const ui = await openTimeline(t);
+  await ui.enter();
+  const panel = ui.id('logs-tl-inspector');
+  assert.match(panel.textContent, /示例乙.*动手执行.*1分11秒.*进行中.*2 步.*调用工具 1 次.*已核实 312 Token.*2 次请求未提供用量.*正在核对文件/);
+  const route = ui.view.querySelector('[data-kind="route"]');
+  route.click();
+  assert.equal(route.getAttribute('aria-pressed'), 'true');
+  assert.match(panel.textContent, /分派决策.*委托另一部门核对.*提交核对.*第一次未成功.*已自动恢复.*仍需处理.*未恢复/);
+  for (const id of [1, 2, 3]) {
+    const eventButton = panel.querySelector('[data-log-id="' + id + '"]');
+    eventButton.click();
+    await until(() => !ui.id('logs-export').disabled);
+    assert.equal(ui.requests.at(-1).path, '/api/logs/' + id);
+    assert.equal(ui.id('logs-body').classList.contains('has-detail'), true);
+    assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, id);
+    ui.id('logs-close-detail').click();
+    assert.equal(ui.d.activeElement, eventButton);
+    assert.equal(route.classList.contains('is-selected'), true);
+  }
+  ui.view.querySelector('[data-status="running"]').click();
+  assert.match(panel.textContent, /示例乙.*动手执行/);
+  ui.view.querySelector('[data-status="waiting"]').click();
+  assert.match(panel.textContent, /示例甲.*等待下级/);
+});
+
+test('执行图 rechecks the active trace on export and rejects an old event button after relinking', async t => {
+  const traceId = 'work:root:A', rows = [event(1, { traceId, refs: { ticketId: 'same-ticket' } })];
+  const ui = await openTimeline(t, { hash: '#logs?trace=' + encodeURIComponent(traceId), rows });
+  await ui.enter();
+  ui.view.querySelector('[data-kind="route"]').click();
+  const button = ui.id('logs-tl-inspector').querySelector('[data-log-id="1"]');
+  button.click();
+  await until(() => !ui.id('logs-export').disabled);
+  ui.id('logs-export').click();
+  await until(() => ui.blobs.length === 1);
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), ui.backend.details.get(1));
+  ui.backend.details.get(1).traceId = 'work:root:B';
+  for (const action of [ui.id('logs-export'), button]) {
+    action.click();
+    await until(() => !ui.id('logs-detail-retry').hidden || ui.blobs.length > 1);
+    assert.equal(ui.blobs.length, 1);
+    assert.equal(ui.id('logs-detail-data').textContent, '');
+    assert.equal(ui.id('logs-readable').textContent, '');
+    assert.match(ui.id('logs-detail-status').textContent, /当前流程/);
+    assertExportBlocked(ui);
+  }
+});
+
+test('执行图 links to key steps with exactly the chosen organization, role and original trace', async t => {
+  const ui = await openTimeline(t);
+  ui.input('logs-level', 'error');
+  ui.input('logs-query', '无关条件');
+  await ui.enter();
+  ui.view.querySelector('[data-kind="work"]').click();
+  const jump = ui.id('logs-tl-inspector').querySelector('button');
+  assert.equal(jump.textContent, '查看该环节详细日志 →');
+  jump.click();
+  await until(() => ui.view.hidden && !ui.id('logs-handoff-rail').hidden);
+  assert.deepEqual(Object.fromEntries(ui.listRequests().at(-1).query), {
+    limit: '50', trace: sampleTraces[2].traceId, mode: 'key', organization: 'sample-b', role: 'worker',
+  });
+  assert.equal(ui.id('logs-organization-filter').value, 'sample-b');
+  assert.equal(ui.id('logs-role').value, 'worker');
+  assert.equal(ui.id('logs-level').value, '');
+  assert.equal(ui.id('logs-query').value, '');
+  assert.equal(ui.id('logs-filters').hidden, false);
+  assert.equal(ui.d.querySelector('[data-log-mode="key"]').getAttribute('aria-pressed'), 'true');
+});
+
+test('执行图 preserves focus, selection, scroll and bounded zoom through refresh, pause and visibility changes', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const scroll = ui.id('logs-tl-scroll'), board = ui.id('logs-tl-board');
+  const zoom = action => ui.view.querySelector('[data-zoom="' + action + '"]');
+  assert.equal(zoom('out').disabled, true);
+  for (let i = 0; i < 8; i++) zoom('in').click();
+  assert.equal(zoom('in').disabled, true);
+  assert.equal(ui.id('logs-tl-scale').textContent, '400%');
+  zoom('out').click();
+  const scale = board.style.getPropertyValue('--tl-zoom');
+  assert.ok(Number(scale) < 4 && Number(scale) > 1);
+  const select = () => board.querySelector('[data-kind="route"]');
+  select().focus();
+  select().click();
+  scroll.scrollLeft = 127;
+  data.lanes[0].segments[1].summary = '更新后的说明';
+  data.totalDurationMs = 104000;
+  await ui.tick();
+  assert.equal(ui.timelineRequests().length, 2);
+  assert.match(ui.id('logs-tl-inspector').textContent, /更新后的说明/);
+  assert.equal(select().classList.contains('is-selected'), true);
+  assert.equal(ui.d.activeElement, select());
+  assert.equal(board.style.getPropertyValue('--tl-zoom'), scale);
+  assert.equal(scroll.scrollLeft, 127);
+  ui.id('logs-toggle-refresh').click();
+  await ui.tick();
+  assert.equal(ui.timelineRequests().length, 2);
+  ui.id('logs-toggle-refresh').click();
+  await ui.setVisibility('hidden');
+  await ui.tick();
+  assert.equal(ui.timelineRequests().length, 2);
+  await ui.setVisibility('visible');
+  assert.equal(ui.timelineRequests().length, 3);
+  assert.equal(scroll.scrollLeft, 127);
+  zoom('fit').click();
+  assert.equal(ui.id('logs-tl-scale').textContent, '100%');
+  assert.equal(scroll.scrollLeft, 0);
+});
+
+test('执行图 rejects late responses across refreshes, task selection and mode changes', async t => {
+  let hold = false;
+  const pending = [];
+  const ui = await openTimeline(t, { reply: trace => hold ?
+    new Promise(resolve => pending.push(() => resolve({ ...timelineFixture(trace), title: '迟到的记录' }))) :
+    { ...timelineFixture(trace), title: '已更新 ' + trace } });
+  await ui.enter();
+  const title = ui.id('logs-list-heading-title');
+  for (const [index, action] of [
+    () => ui.id('logs-refresh').click(),
+    () => ui.d.querySelector('[data-pick-trace="sample-late"]').click(),
+    () => ui.d.querySelector('[data-log-mode="all"]').click(),
+  ].entries()) {
+    hold = true;
+    ui.id('logs-refresh').click();
+    await until(() => pending.length === 1);
+    hold = false;
+    action();
+    await until(() => index === 2 ? ui.view.hidden : ui.ready());
+    pending.shift()();
+    await delay(20);
+    assert.doesNotMatch(title.textContent, /迟到/);
+    if (index < 2) assert.equal(title.textContent, '已更新 ' + (index ? 'sample-late' : sampleTraces[2].traceId));
+    else assert.equal(ui.id('logs-list').hidden, false);
+  }
+});
+
+test('执行图 distinguishes a failed read, an empty result, the longest completed stage and stale data', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  let current = { ...data, traceId: 'wrong-task' };
+  const ui = await openTimeline(t, { reply: () => current });
+  ui.tab.click();
+  await until(() => !ui.id('logs-error').hidden);
+  assert.equal(ui.id('logs-tl-health').hidden, true);
+  assert.equal(ui.id('logs-tl-message').hidden, true);
+  current = { ...data, lanes: [], handoffs: [] };
+  ui.id('logs-retry').click();
+  await until(ui.ready);
+  assert.match(ui.id('logs-tl-message').textContent, /还没有部门执行记录/);
+  assert.equal(ui.id('logs-tl-scroll').hidden, true);
+  data.status = 'completed';
+  data.lanes[1].segments[0].active = false;
+  current = data;
+  await ui.tick();
+  assert.match(ui.view.querySelector('.logs-tl-axis').textContent, /1分40秒$/);
+  assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected').dataset.kind, 'wait_children');
+  current = Response.json({ error: '读取失败' }, { status: 500 });
+  await ui.tick();
+  assert.match(ui.id('logs-error-message').textContent, /显示上次读取的记录/);
+  assert.equal(ui.view.querySelectorAll('.logs-tl-lane').length, 2);
+  current = data;
+  ui.id('logs-retry').click();
+  await until(ui.ready);
+  assert.equal(ui.id('logs-error').hidden, true);
+});
+
+test('执行图 keeps hostile text inert in labels, SVG titles, actions, attributes and inspector records', async t => {
+  const payload = '"><img src=x onerror="window.xss=1"><script>window.xss=2</script></title><svg onload="window.xss=3">';
+  const data = timelineFixture(sampleTraces[2].traceId);
+  data.title = data.health.label = data.health.reason = payload;
+  data.health.openCommand = { organizationName: payload, summary: payload, elapsedMs: 1000 };
+  const lane = data.lanes[0], stage = lane.segments[1];
+  lane.id = data.handoffs[0].fromLaneId = data.handoffs[1].toLaneId = payload;
+  lane.organizationName = stage.label = stage.summary = stage.id = stage.errors[0].summary = stage.milestones[0].label = payload;
+  data.handoffs[0].label = payload;
+  stage.errors[1].id = '../../invalid';
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  ui.view.querySelector('[data-kind="route"]').click();
+  assert.equal(ui.id('logs-list-heading-title').textContent, payload);
+  assert.equal(ui.view.querySelector('path title').textContent, payload);
+  assert.equal(ui.view.querySelector('path').getAttribute('aria-label'), payload);
+  assert.ok(ui.id('logs-tl-inspector').textContent.includes(payload));
+  assert.equal(ui.id('operation-logs-page').querySelector('script,img,[onerror],[onload]'), null);
+  assert.equal(ui.view.querySelectorAll('.logs-tl-event:disabled').length, 1);
+  assert.equal(ui.w.xss, undefined);
+});
+
+test('执行图 regression: intake never inherits verified requests from another segment in its lane', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const lane = data.lanes[0], [intake, route] = lane.segments;
+  lane.segments = [intake, route];
+  lane.verifiedRequests = route.verifiedRequests = 1;
+  lane.verifiedTotalTokens = route.verifiedTotalTokens;
+  Object.assign(intake, { verifiedRequests: 0, verifiedTotalTokens: 0 });
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const facts = () => ui.view.querySelector('.logs-tl-facts').textContent.split(' · ');
+  ui.view.querySelector('[data-kind="route"]').click();
+  assert.ok(facts().includes('已核实 135 Token'));
+  ui.view.querySelector('[data-kind="intake"]').click();
+  assert.ok(facts().includes('未提供用量'));
+  assert.doesNotMatch(facts().join(' '), /已核实/);
+  for (const [requests, tokens, missing, label] of [
+    [2, 0, 1, '已核实 0 Token'], [undefined, 0, 0, '未提供用量'], [undefined, 0, 2, '未提供用量'],
+    [null, 0, 1, '未提供用量'], [undefined, 25, 0, '已核实 25 Token'], [null, 25, 1, '已核实 25 Token'],
+    [0, 25, 1, '未提供用量'], [3, 25, 1, '已核实 25 Token'],
+  ]) {
+    Object.assign(intake, { verifiedRequests: requests, verifiedTotalTokens: tokens, missingUsageRequests: missing });
+    await ui.tick();
+    assert.deepEqual(facts().filter(value => /Token|未提供用量/.test(value)),
+      missing ? [label, missing + ' 次请求未提供用量'] : [label], JSON.stringify(intake));
+  }
+});
+
+test('执行图 regression: waiting and runtime links include intake events and clear stale roles', async t => {
+  const trace = sampleTraces[2].traceId;
+  const data = timelineFixture(trace), lane = data.lanes[0];
+  const intake = event(1, { traceId: trace, organizationId: lane.organizationId, role: 'gateway', title: '收到任务' });
+  const ui = await open(t, { hook({ path, query }) {
+    if (path === '/api/logs/timeline') return Response.json(data);
+    if (path !== '/api/logs') return;
+    const items = query.has('role') && query.get('role') !== intake.role ? [] : [intake];
+    return Response.json({ items, total: items.length, nextCursor: null, traces: sampleTraces, supportsModes: true });
+  } });
+  const tab = ui.d.querySelector('[data-mode="timeline"]');
+  for (const [kind, role, expected] of [
+    ['intake', 'runtime'], ['wait_children', 'runtime'], ['wait_children', 'router'], ['intake', 'gateway'],
+    ['intake', 'wait_children'], ['intake', undefined], ['intake', 'jarvis', 'jarvis'], ['route', 'router', 'router'],
+  ]) {
+    lane.segments.find(segment => segment.kind === kind).role = role;
+    ui.input('logs-role', 'worker');
+    await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false');
+    tab.click();
+    await until(() => ui.id('logs-timeline').getAttribute('aria-busy') === 'false');
+    ui.id('logs-tl-board').querySelector('[data-kind="' + kind + '"]').click();
+    ui.id('logs-tl-inspector').querySelector('.logs-trace-link').click();
+    await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false');
+    assert.deepEqual(Object.fromEntries(ui.listRequests().at(-1).query), {
+      limit: '50', mode: 'key', trace, organization: lane.organizationId, ...(expected && { role: expected }),
+    }, kind + '/' + role);
+    assert.equal(ui.id('logs-role').value, expected || '');
+    if (!expected) assert.match(ui.id('logs-list').textContent, /收到任务/);
+  }
+});
+
+test('执行图 regression: timeline coverage updates on entry and refresh, ignoring a late response', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const source = { id: 'sample', label: '示例记录', status: 'partial', detail: '部分记录尚未保存' };
+  data.coverage = { since: timelineTime(1), sources: [source] };
+  let delayNext = false, release;
+  const ui = await openTimeline(t, { reply: () => {
+    if (!delayNext) return data;
+    delayNext = false;
+    const old = structuredClone(data);
+    return new Promise(resolve => { release = () => resolve(old); });
+  } });
+  assert.match(ui.id('logs-coverage-summary').textContent, /2 项来源/);
+  await ui.enter();
+  const disclosure = ui.id('logs-coverage');
+  assert.equal(disclosure.hidden, false);
+  assert.match(ui.id('logs-coverage-summary').textContent, /1 项来源.*1 项记录不完整/);
+  assert.match(ui.id('logs-coverage-sources').textContent, /示例记录.*部分记录尚未保存/);
+  disclosure.open = true;
+  delayNext = true;
+  await ui.tick();
+  await until(() => release);
+  source.status = 'ready';
+  source.detail = '已补齐';
+  ui.id('logs-refresh').click();
+  assert.equal(disclosure.open, false, 'clicking outside the disclosure closes it');
+  ui.id('logs-coverage-summary').click();
+  await until(ui.ready);
+  assert.match(ui.id('logs-coverage-sources').textContent, /已补齐/);
+  release();
+  await delay(20);
+  assert.equal(ui.id('logs-coverage-summary').textContent, '记录范围 · 1 项来源');
+  assert.match(ui.id('logs-coverage-sources').textContent, /已补齐/);
+  assert.equal(disclosure.open, true);
+  data.coverage = null;
+  await ui.tick();
+  assert.equal(disclosure.hidden, true);
+});
+
+test('执行图 regression: detail navigation visits each event once across milestones and errors', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId), route = data.lanes[0].segments[1];
+  route.milestones.push({ id: 2, at: timelineTime(5), kind: 'error', label: '重试' });
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  ui.view.querySelector('[data-kind="route"]').click();
+  const duplicates = ui.id('logs-tl-inspector').querySelectorAll('[data-log-id="2"]');
+  assert.equal(duplicates.length, 2, 'both lists retain the recorded event');
+  const prev = ui.id('logs-prev-detail'), next = ui.id('logs-next-detail');
+  for (const [button, expected] of [[duplicates[1], 2], [next, 3], [prev, 2], [prev, 1], [next, 2], [next, 3]]) {
+    button.click();
+    await until(() => !ui.id('logs-export').disabled);
+    assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, expected);
+    assert.equal(prev.disabled, expected === 1);
+    assert.equal(next.disabled, expected === 3);
+  }
+  assert.deepEqual(ui.requests.filter(r => /^\/api\/logs\/\d+$/.test(r.path)).map(r => Number(r.path.split('/').at(-1))),
+    [2, 3, 2, 1, 2, 3]);
+});
+
+test('执行图 regression: shared detail stays synchronized and unrelated detail closes even during a read', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const [intake, route] = data.lanes[0].segments;
+  intake.milestones = [route.milestones[0]];
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const choose = kind => ui.view.querySelector('[data-kind="' + kind + '"]').click();
+  const openDetail = () => ui.id('logs-tl-inspector').querySelector('[data-log-id="1"]').click();
+  const hasDetail = () => ui.id('logs-body').classList.contains('has-detail');
+  choose('route');
+  openDetail();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-next-detail').disabled, false);
+  choose('intake');
+  assert.equal(hasDetail(), true);
+  assert.equal(ui.id('logs-next-detail').disabled, true);
+  choose('work');
+  assert.equal(hasDetail(), false);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  choose('route');
+  let release;
+  const original = ui.backend.hook;
+  ui.backend.hook = request => request.path === '/api/logs/1' ? new Promise(resolve => {
+    release = () => resolve(Response.json(ui.backend.details.get(1)));
+  }) : original(request);
+  openDetail();
+  await until(() => release);
+  choose('work');
+  release();
+  await delay(20);
+  assert.equal(hasDetail(), false);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  ui.backend.hook = original;
+  choose('route');
+  openDetail();
+  await until(() => !ui.id('logs-export').disabled);
+  route.milestones = [];
+  await ui.tick();
+  assert.equal(hasDetail(), false);
+  ui.id('logs-tl-inspector').querySelector('[data-log-id="2"]').click();
+  await until(() => !ui.id('logs-export').disabled);
+  data.lanes = [];
+  data.handoffs = [];
+  await ui.tick();
+  assert.equal(hasDetail(), false);
+  assert.equal(ui.id('logs-tl-inspector').childElementCount, 0);
+});
+
+test('执行图 regression: a focused segment retains keyboard focus as its active styling ends', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const work = () => ui.view.querySelector('[data-lane-id="second"][data-segment-id="work"]');
+  const active = work();
+  active.focus();
+  assert.equal(active.classList.contains('is-active'), true);
+  Object.assign(data.lanes[1].segments[0], { active: false, endedAt: timelineTime(100) });
+  data.lanes[1].status = 'completed';
+  await ui.tick();
+  assert.notEqual(work(), active);
+  assert.equal(work().classList.contains('is-active'), false);
+  assert.equal(ui.d.activeElement, work());
+  assert.equal(work().getAttribute('aria-pressed'), 'true');
+});
+
+test('执行图 regression: an explicitly selected empty lane survives refresh and receives its first segment', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const lane = data.lanes[0], segments = lane.segments;
+  lane.segments = [];
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const header = () => ui.view.querySelector('.logs-tl-lane-header[data-lane-id="first"]');
+  header().focus();
+  header().click();
+  lane.currentAction = '还在等待资料';
+  await ui.tick();
+  assert.equal(header().getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.d.activeElement, header());
+  assert.match(ui.id('logs-tl-inspector').textContent, /示例甲.*还在等待资料/);
+  assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected'), null);
+  lane.segments = [segments[0]];
+  await ui.tick();
+  assert.equal(header().getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected').dataset.segmentId, 'intake');
 });

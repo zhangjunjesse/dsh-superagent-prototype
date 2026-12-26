@@ -951,16 +951,40 @@ test('candidate failures before admission stay visible in the owning work, depar
   emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
   assert.match((await view()).traces[0].statusLabel,/路由模型异常/);
   assert.equal((await ui.logs.list({trace,level:'error'})).total,2,'the attempt and turn summary both remain visible');
+  const timeline=await ui.logs.timeline({trace});
+  assert.equal(timeline.health.errorCount,2);
+  const archive=ui.logs.store.db;
+  archive.exec('BEGIN');
+  try {
+    archive.exec("UPDATE entries SET refs=json_remove(refs,'$.relatedWorkRefs') WHERE event='assistant/attempt'");
+    assert.equal((await ui.logs.timeline({trace})).health.errorCount,0);
+    assert.equal(ui.logs.store.traceEvidence().failures.get(trace)?.size ?? 0,0);
+  } finally { archive.exec('ROLLBACK'); }
+  assert.equal((await ui.logs.timeline({trace})).health.errorCount,2);
+  assert.equal(ui.logs.store.traceEvidence().failures.get(trace).size,2);
+  assert.equal(timeline.health.unresolvedErrorCount,2);
+  assert.equal(timeline.health.code,'failed');
   emit(4,'turn/start',{turn:2});
   emit(5,'user/message',{turn:2,id:'dsh-superagent:'+identity('router-retry:a:1').slice(0,32),role:'user',
     source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:JSON.stringify({kind:'resume_candidate',eval_id:'a',trigger_id:'t',retry_of_turn:1})}]});
   emit(6,'assistant/attempt',{turn:2,step:1,stream});
   emit(7,'assistant/message',{turn:2,step:1,message:{content:[]}});
+  assert.equal((await ui.logs.timeline({trace})).status,'running');
   assert.equal((await view()).traces[0].status,'waiting');
   assert.equal((await view()).traces[0].errorCount,3);
   assert.equal((await ui.logs.list({trace:'work:child:'+workRef,level:'error'})).total,0);
   command.consumption={commandId:'c',triggerId:'t',outcome:'applied',ticketId:'owner'};publish();
   ui.logs.links.command('root',command,{ticketId:'owner'});
+  ui.logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',updatedAt:timelineAt(9),
+    assignments:[{id:'current',state:'running'}]})},org,'core:root');
+  ui.logs.store.append({...org,role:'worker',traceId:trace,at:timelineAt(10),level:'info',event:'tool/call',
+    title:'执行命令',summary:'核对结果',refs:{ticketId:'owner',assignmentId:'current',callId:'active'}},'active-tool');
+  const resumed=await ui.logs.timeline({trace});
+  assert.equal(resumed.status,'running');
+  assert.notEqual(resumed.health.code,'failed');
+  assert.equal(resumed.health.openCommand.summary,'核对结果');
+  assert.equal(resumed.lanes[0].segments.at(-1).active,true);
+  assert.equal(resumed.health.errorCount,3);
   ui.logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',ended:{outcome:'completed'}})},org,'core:root');
   const done=await view();
   assert.equal(done.traces[0].statusLabel,'已完成');assert.equal(done.pipeline[0].state,'done');
@@ -1016,6 +1040,7 @@ test('pending child admission failures require the child trigger and both sides 
   emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
   saveIn(incoming);saveOut({request,snapshot});
   assert.equal((await view()).total,0,'no Core trigger');
+  assert.equal((await ui.logs.timeline({trace})).health.errorCount,0);
   sources.coreRow('trigger',{id,value:JSON.stringify(trigger)},child,'core:child');
   saveIn({...incoming,source:'other'});assert.equal((await view()).total,0);
   saveIn({...incoming,request:{...request,path:['child','root']}});assert.equal((await view()).total,0);
@@ -1024,6 +1049,11 @@ test('pending child admission failures require the child trigger and both sides 
   assert.equal(pending.total,1);assert.equal(pending.items[0].title,'模型认证或权限异常');
   assert.equal(pending.traces[0].status,'error');assert.equal(pending.traces[0].errorCount,1);
   assert.equal(pending.pipeline.find(row=>row.id==='child').state,'error');
+  const timeline=await ui.logs.timeline({trace});
+  assert.equal(timeline.health.errorCount,1);
+  assert.equal(timeline.health.unresolvedErrorCount,1);
+  assert.equal(timeline.lanes.find(lane=>lane.id===child.organizationId).errorCount,1);
+  assert.equal(timeline.lanes.find(lane=>lane.id===child.organizationId).status,'failed');
   assert.equal((await ui.logs.detail(pending.items[0].id)).traceId,'turn:'+binding.historyId+':1');
   const department=async()=> (await view()).pipeline.find(row=>row.id==='child');
   const rejected={...snapshot,status:'failed',receipts:{[commandId]:'unavailable'}};
@@ -1135,6 +1165,7 @@ test('a verified Router failure follows its original review and retry only, pres
   assert.equal((await card()).errorCount,1);
   assert.equal((await card()).status,'waiting','retryable attempt alone cannot establish a terminal failure');
   emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
+  assert.equal((await ui.logs.timeline({trace})).health.errorCount,1);
   const failed=await view(),entry=failed.items[0];
   assert.equal(entry.event,'assistant/attempt');assert.equal(entry.level,'error');assert.match(entry.title,/配额/);
   assert.equal((await card()).status,'error');assert.match((await card()).statusLabel,/待复核/);
@@ -4809,4 +4840,1189 @@ test('runtime coverage sanitizes each mark before merging and rechecks stored de
     assert.equal(row('severity').detail, fallback);
     assert.ok(row('source-gaps').detail.includes(fallback));
   }
+});
+
+const timelineBase=1700000000000;
+const timelineAt=offset=>new Date(timelineBase+offset).toISOString();
+function timelineFixture(t) {
+  const store=new LogStore(':memory:'),trace='work:sample:flow';
+  t.after(()=>store.close());
+  let sequence=0;
+  function add(ms,org,event,{summary=event,role='worker',level='info',refs={},detail={},traceId=trace}={}) {
+    assert.ok(store.append({at:timelineAt(ms),organizationId:org,organizationName:'部门 '+org,
+      event,level,role,title:'测试记录',summary,traceId,refs,detail},'record-'+ ++sequence).inserted);
+    return sequence;
+  }
+  const end=(ms,org,outcome='completed',refs={})=>add(ms,org,'core/ticket/snapshot',
+    {refs,detail:{record:{ended:{at:timelineAt(ms),outcome}}}});
+  const read=()=>store.timeline({trace});
+  return {store,trace,read,add,end};
+}
+
+test('timeline reconstructs serial and parallel departments, deduplicates snapshots and times real waits',t=>{
+  const {add,end,read}=timelineFixture(t);
+  const out='instance/process-delegation/out/snapshot',incoming='instance/process-delegation/in/snapshot';
+  const dispatch=(ms,parent,child,id)=>{
+    const request={operation:'submit',targetInstanceId:child,delegationId:id};
+    add(ms,parent,out,{role:'runtime',refs:{delegationId:id,timeBasis:'source'},detail:{record:{request}}});
+    add(ms+2,child,incoming,{role:'runtime',refs:{delegationId:id,timeBasis:'source'},detail:{record:{source:parent,request}}});
+  };
+  add(0,'sample','gateway/command/snapshot',{role:'gateway',summary:'核对结果 password=hidden-value'});
+  add(5,'sample','core/decision/snapshot',{role:'router'});
+  dispatch(10,'sample','middle','a');
+  add(13,'middle','core/decision/snapshot',{role:'router'});
+  dispatch(20,'middle','left','b');
+  add(23,'middle',out,{role:'runtime',refs:{delegationId:'b',targetOrganizationId:'left'}});
+  add(25,'middle',out,{role:'runtime',refs:{delegationId:'c',targetOrganizationId:'right',timeBasis:'source'}});
+  add(27,'right',incoming,{role:'runtime',refs:{delegationId:'c',fromOrganizationId:'middle',timeBasis:'source'}});
+  end(55,'right','completed',{delegationId:'c'});
+  end(40,'left','completed',{delegationId:'b'}); // A later archive insert with an earlier source timestamp.
+  add(56,'middle','assistant/message',{role:'router',summary:'已检查结果'});
+  end(60,'middle','completed',{delegationId:'a'});
+  dispatch(65,'sample','last','d');
+  end(75,'last','completed',{delegationId:'d'});
+  end(80,'sample');
+  const view=read();
+  assert.equal(view.title,'核对结果 password=[REDACTED]');
+  assert.equal(view.status,'completed');
+  assert.equal(view.totalDurationMs,80);
+  assert.equal(view.health.parallelPeak,2);
+  assert.equal(view.health.activeLaneCount,0);
+  assert.equal(view.breakdown.handoffMs,8);
+  assert.deepEqual(view.lanes.map(l=>[l.id,l.depth,l.parentLaneId]),[
+    ['sample',0,null],['middle',1,'sample'],['left',2,'middle'],['right',2,'middle'],['last',1,'sample']]);
+  assert.deepEqual(view.handoffs.map(h=>[h.fromLaneId,h.toLaneId,h.kind,h.label]),[
+    ['sample','middle','dispatch','派发任务'],['middle','left','dispatch','并行派发'],
+    ['middle','right','dispatch','并行派发'],['left','middle','return','交回结果'],
+    ['right','middle','return','交回结果'],['middle','sample','return','交回结果'],
+    ['sample','last','dispatch','派发任务'],['last','sample','return','交回结果']]);
+  assert.equal(new Set(view.handoffs.map(h=>h.id)).size,8);
+  const waits=i=>view.lanes[i].segments.filter(s=>s.kind==='wait_children').map(s=>[s.startedAt,s.endedAt,s.durationMs]);
+  assert.deepEqual(waits(0),[[timelineAt(10),timelineAt(60),50],[timelineAt(65),timelineAt(75),10]]);
+  assert.deepEqual(waits(1),[[timelineAt(20),timelineAt(55),35]]);
+  assert.ok(view.lanes[1].segments.some(s=>s.kind==='review'));
+  assert.deepEqual(view.lanes,read().lanes);
+  for (const lane of view.lanes) {
+    assert.equal(lane.status,'completed');
+    assert.equal(lane.segments.reduce((n,s)=>n+s.durationMs,0),lane.durationMs);
+    assert.ok(lane.segments.every(s=>!s.active && s.durationMs>=0));
+  }
+});
+
+test('timeline distinguishes idle thresholds, open jobs, history-scoped calls and turn closers',t=>{
+  const {add,read,end}=timelineFixture(t);
+  t.mock.timers.enable({apis:['Date'],now:timelineBase+90_000});
+  add(0,'sample','user/message',{summary:'测试处理'});
+  assert.equal(read().health.code,'active');
+  t.mock.timers.tick(1);
+  assert.equal(read().health.code,'attention');
+  t.mock.timers.tick(89_999);
+  assert.equal(read().health.code,'attention');
+  t.mock.timers.tick(1);
+  assert.equal(read().health.code,'stalled');
+  const refs={sessionId:'one',historyId:'first',nativeTurn:1,callId:'run'};
+  add(1,'sample','tool/call',{refs,summary:'运行测试 --token hidden-value'});
+  add(2,'sample','tool/result',{refs:{...refs,historyId:'second'}});
+  add(3,'sample','turn/end',{refs:{...refs,nativeTurn:2},summary:'stop'});
+  const running=read();
+  assert.equal(running.status,'running');
+  assert.equal(running.health.code,'long_command');
+  assert.equal(running.health.idleMs,179998);
+  assert.equal(running.health.openCommand.elapsedMs,180000);
+  assert.match(running.health.openCommand.summary,/运行测试/);
+  assert.doesNotMatch(JSON.stringify(running),/hidden-value/);
+  assert.equal(running.totalDurationMs,180001);
+  assert.equal(running.lanes[0].endedAt,null);
+  assert.equal(running.lanes[0].segments.at(-1).active,true);
+  add(4,'sample','turn/end',{refs,summary:'stop'});
+  assert.equal(read().health.openCommand,null);
+  assert.equal(read().breakdown.toolMs,0);
+  const job={sessionEvent:{data:{jobId:'background',label:'核对文件'}}};
+  add(5,'sample','job/registered',{detail:job});
+  add(6,'sample','turn/end',{summary:'stop'});
+  assert.equal(read().health.openCommand.summary,'核对文件');
+  add(7,'sample','job/settled',{detail:job});
+  assert.equal(read().health.openCommand,null);
+  add(8,'sample','tool/call',{refs});
+  end(10,'sample','stopped');
+  assert.equal(read().health.code,'stopped');
+  assert.equal(read().health.openCommand,null);
+  assert.equal(read().totalDurationMs,10);
+});
+
+test('timeline only recovers earlier errors after successful progress in the same lane or clean completion',t=>{
+  const {add,end,read}=timelineFixture(t);
+  const fail=(ms,org,summary)=>add(ms,org,'tool/result',{level:'error',summary,
+    refs:{ticketId:'case',callId:'bad',sessionId:'sample-session',toolName:'read'}});
+  fail(0,'sample','读取失败 /private-location/file.txt');
+  fail(1,'other','password=hidden-value');
+  add(2,'sample','assistant/message',{summary:'准备重试'});
+  add(2,'other','tool/call',{refs:{ticketId:'case',callId:'retried',sessionId:'sample-session',toolName:'read'}});
+  add(3,'other','tool/result',{refs:{ticketId:'case',callId:'retried',sessionId:'sample-session',toolName:'read'}});
+  fail(4,'other',String.raw`C:\private-location\sample.sqlite`);
+  add(5,'sample','tool/call',{refs:{callId:'retry'}});
+  const pending=read();
+  assert.equal(pending.health.recoveredErrorCount,1);
+  assert.equal(pending.health.unresolvedErrorCount,2);
+  assert.equal(pending.lanes[0].segments[0].errors[0].recovered,false);
+  assert.deepEqual(pending.lanes[1].segments[0].milestones.filter(m=>m.kind==='error').map(m=>m.recovered),[true,false]);
+  assert.doesNotMatch(JSON.stringify(pending),/private-location|hidden-value|sqlite/);
+  end(6,'other','completed',{ticketId:'case'});
+  end(7,'sample','failed');
+  const failed=read();
+  assert.equal(failed.health.code,'failed');
+  assert.equal(failed.health.openCommand,null);
+  assert.equal(failed.health.errorCount,4);
+  assert.equal(failed.health.recoveredErrorCount,2);
+  assert.equal(failed.health.unresolvedErrorCount,2);
+  assert.equal(failed.lanes[1].recoveredErrorCount,2);
+  assert.equal(failed.lanes[0].recoveredErrorCount,0);
+});
+
+test('timeline counts verified requests exactly once, clips concurrent tool and model intervals and protects overflow',async t=>{
+  const {logs}=await fixture(t);
+  const owner=usageOwner('account',{refs:{workRef:'flow'}});
+  const trace='work:sample:flow';
+  const call=(seq,type,callId)=>event(seq,'tool/'+type,{turn:0,step:0,callId,name:'shell'});
+  const response=settlement(30,reportedUsage,{responseId:'response'});
+  response.data.stream=[{type:'chunk',time:timelineBase+12,chunk:{type:'text'}},
+    {type:'chunk',time:timelineBase+26,chunk:{type:'finish',reason:{kind:'stop'}}}];
+  recordUsage(logs,owner,event(0,'step/start',{turn:0,step:0}),settlement(10,reportedZero),
+    call(15,'call','a'),call(20,'call','b'),response,call(35,'result','a'),call(45,'result','b'),
+    settlement(46,reportedUsage,{responseId:'response'}),settlement(47,undefined),
+    event(48,'step/end',{turn:0,step:0}));
+  const page=await logs.usage({trace}),view=await logs.timeline({trace});
+  const fact=logs.store.db.prepare("SELECT SUM(totalTokens) AS tokens FROM usage_facts WHERE status='counted'").get();
+  assert.equal(fact.tokens,20);
+  assert.equal(view.breakdown.verifiedTotalTokens,fact.tokens);
+  assert.equal(view.breakdown.verifiedTotalTokens,page.summary.verifiedTotalTokens);
+  assert.equal(view.breakdown.verifiedRequests,2);
+  assert.equal(view.breakdown.missingUsageRequests,1);
+  assert.equal(view.breakdown.toolMs,30);
+  assert.equal(view.breakdown.modelMs,13);
+  assert.equal(view.health.openCommand,null);
+  const lane=view.lanes[0],segment=lane.segments[0];
+  assert.equal(lane.verifiedTotalTokens,20);
+  assert.equal(segment.verifiedTotalTokens,20);
+  assert.equal(segment.stepCount,1);
+  assert.equal(segment.toolCallCount,2);
+  assert.equal(segment.modelMs,13);
+  assert.equal(segment.toolMs,30);
+  const max=Number.MAX_SAFE_INTEGER;
+  recordUsage(logs,owner,settlement(49,{inputTokens:max,outputTokens:0,totalTokens:max}));
+  const overflow=await logs.timeline({trace});
+  assert.equal(overflow.breakdown.verifiedTotalTokens,null);
+  assert.equal(overflow.lanes[0].verifiedTotalTokens,null);
+  assert.equal(overflow.lanes[0].segments[0].verifiedTotalTokens,null);
+  assert.equal(overflow.breakdown.verifiedRequests,3);
+});
+
+test('timeline uses entries_trace for 5000 rows and never loads unrelated detail blobs',t=>{
+  const {store,trace,read}=timelineFixture(t),{db}=store;
+  const insert=db.prepare(`INSERT INTO entries(source_key,at,organization_id,organization_name,role,level,event,
+    title,summary,trace_id,refs,historical,detail) VALUES (?,?,'sample','示例','worker','info',?,'记录',?,?,?,0,?)`);
+  const events=['step/start','request/context','assistant/message','tool/call','tool/result','step/end'];
+  db.exec('BEGIN');
+  for (let i=0;i<5000;i++) {
+    const type=events[i%events.length],step=Math.floor(i/events.length);
+    const refs={historyId:'history',sessionId:'sample',nativeTurn:0,sessionSeq:i};
+    if (type.startsWith('tool/')) refs.callId='call-'+step;
+    insert.run('item-'+i,timelineAt(i),type,type==='tool/call'?'核对文件':type,trace,JSON.stringify(refs),
+      i===1 ? Buffer.alloc(1024*1024) : '{}');
+  }
+  db.exec('COMMIT');
+  const prepare=db.prepare.bind(db);
+  let plan;
+  db.prepare=sql=>{
+    if (sql.includes('FROM entries e INDEXED BY entries_trace')) {
+      plan=prepare('EXPLAIN QUERY PLAN '+sql).all(trace,100001).map(row=>row.detail).join(' | ');
+      assert.doesNotMatch(sql,/\bdetail\b/);
+    }
+    assert.doesNotMatch(sql,/log_detail\(/);
+    assert.doesNotMatch(sql,/SELECT detail FROM entries WHERE id=\? AND/);
+    const stmt=prepare(sql);
+    if (sql.startsWith('SELECT detail FROM entries')) stmt.get=()=>assert.fail('unnecessary detail lookup');
+    return stmt;
+  };
+  const before=store.changes(),times=[];
+  for (let i=0;i<7;i++) {
+    const start=performance.now(),view=read();
+    times.push(performance.now()-start);
+    assert.equal(view.updatedAt,timelineAt(4999));
+    assert.equal(view.breakdown.toolMs,833);
+    assert.equal(view.lanes[0].segments[0].stepCount,834);
+    assert.equal(view.lanes[0].segments[0].toolCallCount,833);
+  }
+  assert.match(plan,/SEARCH e USING INDEX entries_trace \(trace_id=\?\)/);
+  assert.doesNotMatch(plan,/SCAN (?:e|entries)\b|TEMP B-TREE/);
+  assert.equal(store.changes(),before);
+  t.diagnostic('PLAN timeline '+plan);
+  t.diagnostic('5000 entries, first read and six refreshes (ms) '+times.map(n=>n.toFixed(2)).join(', '));
+  // A read inside an existing transaction always bypasses the polling cache.
+  const rebuild=[];
+  db.exec('BEGIN');
+  try {
+    for (let i=0;i<5;i++) {
+      const start=performance.now(),view=read();
+      rebuild.push(performance.now()-start);
+      assert.equal(view.breakdown.toolMs,833);
+      assert.equal(view.updatedAt,timelineAt(4999));
+    }
+  } finally { db.exec('ROLLBACK'); }
+  assert.equal(store.changes(),before);
+  t.diagnostic('5000 entries, uncached rebuilds (ms) '+rebuild.map(n=>n.toFixed(2)).join(', '));
+});
+
+test('timeline isolates corrupt compressed snapshots and pairs tools whose identifiers only survive in detail',t=>{
+  const {add,read,store}=timelineFixture(t);
+  add(0,'sample','gateway/command/snapshot',{summary:'核对数据'});
+  const id=add(1,'sample','instance/process-delegation/out/snapshot',
+    {detail:{record:{request:{targetInstanceId:'other'},text:'x'.repeat(100000)}}});
+  const {db}=store;
+  const blob=db.prepare('SELECT detail FROM entries WHERE id=?').get(id).detail;
+  assert.equal(Buffer.from(blob).subarray(0,4).toString(),'OLZ1');
+  db.prepare('UPDATE entries SET detail=? WHERE id=?').run(blob.slice(0,-1),id);
+  const data=(ms,type,fields)=>add(ms,'sample',type,{detail:{sessionEvent:{data:fields}}});
+  data(2,'tool/call',{callId:'one'});
+  data(4,'tool/call',{callId:'two'});
+  data(9,'tool/result',{message:{toolCallId:'two'}});
+  data(10,'tool/result',{callId:'one'});
+  const view=read();
+  assert.equal(view.title,'核对数据');
+  assert.equal(view.breakdown.toolMs,8);
+  assert.equal(view.health.openCommand,null);
+  assert.deepEqual(view.handoffs,[]);
+});
+
+test('timeline refreshes after external edits, rolls back speculative reads and excludes shared and pending charges',async t=>{
+  const {logs}=await fixture(t),{store}=logs;
+  const trace='work:sample:flow', read=()=>store.timeline({trace});
+  const owner=usageOwner('history',{refs:{workRef:'flow'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage));
+  const shared=usageOwner('shared',{refs:{workRef:'flow',relatedWorkRefs:['flow','another']}});
+  recordUsage(logs,shared,settlement(1,reportedUsage));
+  const first=read();
+  assert.equal(first.breakdown.verifiedTotalTokens,20);
+  assert.equal(first.breakdown.verifiedTotalTokens,(await logs.usage({trace})).summary.verifiedTotalTokens);
+  first.lanes[0].segments[0].verifiedTotalTokens=99;
+  assert.equal(read().lanes[0].segments[0].verifiedTotalTokens,20);
+  store.db.exec('BEGIN');
+  try {
+    store.db.prepare('INSERT OR IGNORE INTO usage_dirty VALUES (?)').run(1);
+    assert.equal(read().breakdown.verifiedTotalTokens,0);
+  } finally { store.db.exec('ROLLBACK'); }
+  assert.equal(read().breakdown.verifiedTotalTokens,20);
+  const other=new DatabaseSync(logs.dataFile);
+  try {
+    other.exec('INSERT OR IGNORE INTO usage_dirty VALUES (1)');
+    const pending=await logs.timeline({trace});
+    assert.equal(pending.breakdown.verifiedRequests,0);
+    assert.equal(pending.coverage.sources.find(s=>s.id==='token-usage').status,'partial');
+    assert.equal(store.usageIndex.pending.get().entry_id,1);
+    store.usageIndex.batch();
+    assert.equal(read().breakdown.verifiedTotalTokens,20);
+    other.exec('DELETE FROM entries');
+    assert.throws(read,{status:404});
+  } finally { other.close(); }
+});
+
+test('timeline matches concurrent reused call IDs by native sources and keeps live child waits visible',t=>{
+  const {add,read}=timelineFixture(t);
+  t.mock.timers.enable({apis:['Date'],now:timelineBase+100});
+  add(0,'sample','user/message');
+  add(2,'sample','instance/process-delegation/out/snapshot',{role:'runtime'});
+  add(4,'next','instance/process-delegation/in/snapshot',{role:'runtime'});
+  const refs={sessionId:'s',historyId:'h',nativeTurn:0,callId:'shared'};
+  const call=(ms,seq,summary)=>add(ms,'next','tool/call',{refs:{...refs,sessionSeq:seq},summary});
+  call(10,0,'第一条命令');
+  call(20,1,'第二条命令');
+  add(30,'next','tool/result',{refs:{...refs,sessionSeq:2},detail:{sessionEvent:{sourceEventSeqs:[1]}}});
+  const view=read();
+  assert.equal(view.lanes[0].status,'waiting');
+  assert.equal(view.lanes[0].segments.at(-1).kind,'wait_children');
+  assert.equal(view.lanes[0].segments.at(-1).durationMs,98);
+  assert.equal(view.lanes[1].parentLaneId,'sample');
+  assert.equal(view.health.openCommand.summary,'第一条命令');
+  assert.equal(view.health.activeLaneCount,1);
+  assert.equal(view.breakdown.toolMs,10);
+  t.mock.timers.tick(90001);
+  assert.equal(read().health.code,'long_command');
+  assert.equal(read().health.openCommand.elapsedMs,90091);
+  add(40,'next','tool/result',{refs:{...refs,sessionSeq:3,toolSources:[0]}});
+  assert.equal(read().health.openCommand,null);
+  assert.equal(read().breakdown.toolMs,30);
+});
+
+test('timeline does not count time executing a parent command as waiting or a rejected report as recovery',t=>{
+  const {add,read,end}=timelineFixture(t);
+  const refs={callId:'processing'};
+  add(0,'sample','tool/call',{refs});
+  add(5,'sample','instance/process-delegation/out/snapshot',{refs:{targetOrganizationId:'child'}});
+  add(6,'child','instance/process-delegation/in/snapshot',{refs:{parentOrganizationId:'sample'}});
+  add(8,'sample','tool/result',{refs});
+  add(10,'child','tool/result',{level:'error',summary:'执行失败',refs:{ticketId:'case'}});
+  add(12,'child','tool/result',{refs:{ticketId:'case',callId:'report',toolName:'orchestrator_report'},
+    detail:{sessionEvent:{data:{message:{content:[{type:'text',text:'{"reported":false}'}]}}}}});
+  const pending=read();
+  assert.equal(pending.health.unresolvedErrorCount,2);
+  assert.equal(pending.handoffs.length,1);
+  end(15,'child','completed',{ticketId:'case'});
+  end(20,'sample');
+  const view=read();
+  assert.equal(view.health.recoveredErrorCount,2);
+  assert.equal(view.handoffs.length,2);
+  const waits=view.lanes[0].segments.filter(s=>s.kind==='wait_children');
+  assert.deepEqual(waits.map(s=>[s.startedAt,s.durationMs,s.toolMs]),[[timelineAt(8),7,0]]);
+  assert.equal(view.breakdown.toolMs,8);
+});
+
+test('timeline only accepts same-scope retries and never recovers fatal failures',t=>{
+  const {add,read,end}=timelineFixture(t);
+  const refs={sessionId:'s',historyId:'h',assignmentId:'a',ticketId:'task',toolName:'read',callId:'original'};
+  const failed=(ms,event='tool/result')=>add(ms,'sample',event,{refs,level:'error'});
+  failed(0);
+  for (const [i,key] of ['sessionId','historyId','assignmentId','ticketId','toolName'].entries()) {
+    add(i+1,'sample','tool/call',{refs:{...refs,[key]:'other',callId:'other-'+i}});
+    add(i+1,'sample','tool/result',{refs:{...refs,[key]:'other',callId:'other-'+i}});
+  }
+  assert.equal(read().health.recoveredErrorCount,0);
+  add(5,'sample','tool/call',{refs:{...refs,callId:'retry'}});
+  add(6,'sample','tool/result',{refs:{...refs,callId:'retry'}});
+  assert.equal(read().health.recoveredErrorCount,1);
+  add(7,'sample','tool/result',{level:'error',refs:{...refs,fatal:true}});
+  failed(7,'job/settled');
+  failed(8,'instance/process-delegation/in/snapshot');
+  end(9,'sample','failed',refs);
+  add(10,'sample','tool/result',{refs});
+  end(11,'sample','completed',{ticketId:'replacement'});
+  assert.equal(read().health.unresolvedErrorCount,4);
+});
+
+test('timeline never treats a task title as a state or passive delivery as time spent working',t=>{
+  const {add,read,end}=timelineFixture(t);
+  for (const [i,summary] of ['done','error','failed'].entries()) {
+    add(i,'sample','core/ticket/snapshot',{summary,detail:{record:{title:summary}}});
+    assert.equal(read().status,'running');
+    assert.equal(read().health.errorCount,0);
+  }
+  add(3,'sample','instance/process-delegation/out/snapshot',{refs:{targetOrganizationId:'child'}});
+  add(4,'child','instance/process-delegation/in/snapshot',{refs:{parentOrganizationId:'sample'}});
+  add(6,'sample','gateway/deliveries/snapshot',{role:'gateway',detail:{record:{status:'completed'}}});
+  add(7,'sample','instance/native-delivery/snapshot');
+  end(10,'child');end(11,'sample');
+  const view=read();
+  assert.deepEqual(view.lanes[0].segments.filter(s=>s.kind==='wait_children').map(s=>s.durationMs),[7]);
+  assert.equal(view.health.parallelPeak,1);
+});
+
+test('timeline keeps late observation timestamps outside execution and transfer times',t=>{
+  const {add,read,end}=timelineFixture(t);
+  const refs={delegationId:'edge'};
+  add(0,'sample','user/message');
+  add(5,'sample','instance/process-delegation/out/snapshot',{refs:{...refs,targetOrganizationId:'child'}});
+  end(15,'child','completed',refs);
+  end(20,'sample');
+  add(86400000,'child','instance/process-delegation/in/snapshot',
+    {refs:{...refs,fromOrganizationId:'sample',timeBasis:'observed',observedAt:timelineAt(86400000)}});
+  add(86400001,'sample','instance/process-delegation/out/snapshot',
+    {refs:{...refs,timeBasis:'observed',targetOrganizationId:'child'},detail:{record:{finished:true}}});
+  const view=read();
+  assert.equal(view.totalDurationMs,20);
+  assert.equal(view.updatedAt,timelineAt(20));
+  assert.equal(view.breakdown.handoffMs,0);
+  assert.equal(view.lanes[1].endedAt,timelineAt(15));
+  assert.equal(view.handoffs.at(-1).at,timelineAt(15));
+});
+
+test('timeline preserves disconnected parentage and returns only the matching delegation',t=>{
+  const {add,read,end}=timelineFixture(t);
+  add(0,'sample','user/message');
+  add(1,'leaf','instance/process-delegation/in/snapshot',{refs:{delegationId:'first'}});
+  add(2,'parent','instance/process-delegation/out/snapshot',{refs:{delegationId:'first'}});
+  add(3,'parent','instance/process-delegation/out/snapshot',{refs:{delegationId:'second',targetOrganizationId:'leaf'}});
+  add(4,'leaf','instance/process-delegation/in/snapshot',{refs:{delegationId:'second',fromOrganizationId:'parent'}});
+  end(6,'leaf','completed',{delegationId:'first'});
+  const view=read();
+  assert.deepEqual(view.lanes.map(l=>l.id),['sample','parent','leaf']);
+  assert.equal(view.lanes[2].parentLaneId,'parent');
+  assert.equal(view.handoffs.filter(h=>h.kind==='dispatch').length,2);
+  assert.equal(view.handoffs.filter(h=>h.kind==='return').length,1);
+  assert.equal(view.lanes[1].status,'waiting');
+  assert.equal(view.lanes[1].segments.at(-1).kind,'wait_children');
+  assert.equal(view.lanes[2].status,'running');
+  end(8,'leaf','completed',{delegationId:'second'});
+  assert.deepEqual(read().handoffs.filter(h=>h.kind==='return').map(h=>h.at),[timelineAt(6),timelineAt(8)]);
+});
+
+test('timeline requires an affirmative report receipt before closing a delegation',t=>{
+  const {add,read}=timelineFixture(t);
+  const refs={toolName:'orchestrator_report',delegationId:'one',sessionId:'s',callId:'report'};
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId:'one',targetOrganizationId:'child'}});
+  add(1,'child','tool/result',{level:'error',refs});
+  for (const [i,text] of ['{}','{broken','{"irrelevant":true}','{"reported":true}'].entries()) {
+    const attempt={...refs,callId:'report-'+i};
+    add(i+2,'child','tool/call',{refs:attempt});
+    add(i+2,'child','tool/result',{refs:attempt,detail:{sessionEvent:{data:{message:{content:[{type:'text',text}]}}}}});
+    assert.equal(read().handoffs.filter(h=>h.kind==='return').length,i===3?1:0);
+    assert.equal(read().health.recoveredErrorCount,i===3?1:0);
+  }
+});
+
+test('timeline validates native steps, explicit sources and nested failures for plain and compressed tools',t=>{
+  for (const padding of ['','x'.repeat(100000)]) {
+    const {add,read}=timelineFixture(t);
+    const emit=(seq,type,step,sources,data={})=>add(seq,'sample','tool/'+type,{
+      refs:{sessionId:'s',historyId:'h',nativeTurn:1,sessionSeq:seq,callId:'call'},
+      detail:{padding,sessionEvent:{seq,sourceEventSeqs:sources,data:{step,turn:1,callId:'call',...data}}}});
+    emit(1,'call',1);
+    emit(2,'result',2,[1]);
+    emit(3,'result',1,[0]);
+    emit(4,'result',1,[1],{message:{role:'tool',toolCallId:'other'}});
+    assert.ok(read().health.openCommand);
+    assert.equal(read().breakdown.toolMs,0);
+    emit(5,'result',1,[1],{error:{message:'失败'}});
+    emit(6,'call',2);
+    emit(8,'result',2,[6],{result:{status:'failed'}});
+    assert.equal(read().health.openCommand,null);
+    assert.equal(read().breakdown.toolMs,6);
+    assert.equal(read().health.unresolvedErrorCount,2);
+  }
+});
+
+test('timeline reads linked tickets once and refuses unverified facts and unsafe integers',async t=>{
+  const {logs}=await fixture(t),{store}=logs;
+  const owner=usageOwner('ticket-history',{refs:{workRef:'flow',ticketId:'case'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage));
+  const trace='ticket:sample:case',work='work:sample:flow';
+  const page=await logs.usage({trace,groupBy:'request'});
+  assert.equal(page.summary.verifiedTotalTokens,20);
+  assert.equal(store.timeline({trace}).breakdown.verifiedTotalTokens,page.summary.verifiedTotalTokens);
+  store.db.exec("UPDATE usage_facts SET status='unverified'");
+  for (const key of [work,trace]) assert.equal(store.timeline({trace:key}).breakdown.verifiedRequests,0);
+  store.db.exec("UPDATE usage_facts SET status='counted',totalTokens=9007199254740993");
+  for (const key of [work,trace]) {
+    const view=store.timeline({trace:key});
+    assert.equal(view.breakdown.verifiedTotalTokens,null);
+    assert.equal(view.lanes[0].verifiedTotalTokens,null);
+    assert.equal(view.lanes[0].segments[0].verifiedTotalTokens,null);
+  }
+});
+
+function nativeTimelineTools(add,org='sample',toolName='read',extra={}) {
+  return (seq,type,callId,source,data={})=>{
+    const event='tool/'+type;
+    const refs={ticketId:'case',assignmentId:'assignment',sessionId:'s',historyId:'h',nativeTurn:1,sessionSeq:seq,
+      callId,toolName,...extra};
+    const sessionEvent={seq,type:event,time:timelineBase+seq,data:{turn:1,step:1,callId,...data}};
+    if (source!=null) sessionEvent.sourceEventSeqs=[source];
+    return add(seq,org,event,{refs,detail:{sessionEvent},summary:'核对记录'});
+  };
+}
+
+test('timeline requires a later retry start, excludes concurrent siblings and retains nested fatal failures',t=>{
+  for (const [failure,fatal] of [
+    [{result:{error:{fatal:true}}},true],[{error:{fatal:true}},true],[{fatal:true,error:{}},true],
+    [{message:{content:[{type:'text',text:'{"result":{"error":{"fatal":true}}}'}]}},true],
+    [{result:{error:{fatal:false}}},false],
+  ]) {
+    const {add,read}=timelineFixture(t),emit=nativeTimelineTools(add);
+    emit(0,'call','one');emit(1,'call','two');
+    emit(2,'result','one',0,failure);
+    emit(3,'result','two',1);
+    assert.equal(read().health.unresolvedErrorCount,1);
+    emit(4,'call','retry');emit(5,'result','retry',4);
+    assert.equal(read().health.recoveredErrorCount,fatal?0:1);
+  }
+});
+
+test('timeline ignores orphan, replayed and ambiguous results for timing, recovery and returns',t=>{
+  const {add,read}=timelineFixture(t),delegationId='edge';
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId,targetOrganizationId:'child'}});
+  const emit=nativeTimelineTools(add,'child','orchestrator_report',{delegationId});
+  emit(1,'call','one');
+  emit(2,'result','one',1,{result:{reported:false}});
+  emit(3,'result','other',1,{result:{reported:true}});
+  emit(4,'result','one',1,{result:{reported:true}});
+  assert.equal(read().health.unresolvedErrorCount,1);
+  assert.equal(read().handoffs.length,1);
+  emit(5,'call','one');
+  emit(6,'result','one',null,{result:{reported:true}});
+  assert.ok(read().health.openCommand);
+  assert.equal(read().breakdown.toolMs,1);
+  assert.equal(read().handoffs.length,1);
+  emit(7,'result','one',5,{result:{reported:true}});
+  assert.equal(read().health.openCommand,null);
+  assert.equal(read().health.recoveredErrorCount,1);
+  assert.equal(read().handoffs.length,2);
+});
+
+test('timeline never substitutes a normal turn end for a blocked or invalid department report',t=>{
+  for (const text of ['{}','{broken','{"reported":false}','{"reported":true,"result":{"state":"blocked"}}',
+    '{"reported":true,"department_wait":{}}','{"reported":true,"result":{"department_wait":{}}}']) {
+    const {add,read}=timelineFixture(t);
+    add(0,'sample','instance/process-delegation/out/snapshot',{refs:{targetOrganizationId:'child'}});
+    const emit=nativeTimelineTools(add,'child','orchestrator_report');
+    emit(1,'call','first');
+    emit(2,'result','first',1,{result:{reported:false}});
+    emit(3,'call','second');
+    emit(4,'result','second',3,{message:{content:[{type:'text',text}]}});
+    add(5,'child','turn/end',{refs:{nativeTurn:1,sessionId:'s',historyId:'h'},detail:{sessionEvent:{data:{reason:{kind:'stop'}}}}});
+    const view=read();
+    assert.equal(view.health.recoveredErrorCount,0,text);
+    assert.equal(view.handoffs.length,1,text);
+    assert.equal(view.lanes[0].status,'waiting',text);
+    assert.notEqual(view.lanes[1].status,'completed',text);
+  }
+});
+
+test('timeline hides SQLite view and primary key diagnostics and extensionless repository files',t=>{
+  for (const summary of ['PRIMARY KEY missing on table private_data','cannot modify private_data because it is a view',
+    'CODEOWNERS','CONTRIBUTING','CHANGELOG','LICENSE','README','AUTHORS','NOTICE','SECURITY']) {
+    const {add,read,store}=timelineFixture(t);
+    add(0,'sample','user/message',{summary});
+    add(1,'sample','tool/result',{level:'error',summary});
+    add(2,'sample','tool/call',{summary});
+    assert.equal(JSON.stringify(read()).includes(summary),false,summary);
+    assert.equal(store.recentTraces()[0].title,'任务执行记录',summary);
+  }
+});
+
+test('timeline and trace titles hide SQLite name conflicts, foreign keys and missing objects',t=>{
+  for (const summary of ['there is already another table or index with this name: private_data',
+    'foreign key on column x should reference only one column of table private_data',
+    'foreign key mismatch - private_data referencing parent','ambiguous column name: private_data',
+    ...['table','column','index','trigger','view','function','module'].map(kind=>'no such '+kind+': private_data')]) {
+    const {add,read,store}=timelineFixture(t);
+    add(0,'sample','user/message',{summary});
+    add(1,'sample','tool/result',{level:'error',summary});
+    add(2,'sample','tool/call',{summary});
+    assert.doesNotMatch(JSON.stringify(read()),/private_data/,summary);
+    assert.equal(store.recentTraces()[0].title,'任务执行记录',summary);
+  }
+});
+
+test('timeline rejects nested report blockers and mismatched call identities before return or recovery',t=>{
+  const {add,read}=timelineFixture(t),delegationId='edge';
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId,targetOrganizationId:'child'}});
+  const emit=nativeTimelineTools(add,'child','orchestrator_report',{delegationId,ticketId:undefined,assignmentId:undefined});
+  const args={state:'ready',ticket_id:'case',assignment_id:'assignment'};
+  emit(1,'call','first');
+  emit(2,'result','first',1,{result:{reported:false}});
+  let seq=3;
+  for (const payload of [{result:{result:{state:'blocked'}}},{blocked:true},{result:{result:{result:{blocked:true}}}},
+    {ticket_id:'other'},{result:{assignment_id:'other'}},{result:{result:{reported:false}}}]) {
+    const id='retry-'+seq, text=JSON.stringify({reported:true,...payload});
+    emit(seq,'call',id,null,{arguments:JSON.stringify(args)});
+    const receipt=payload.result?.result?.reported===false ? {reported:true,...payload} :
+      {message:{content:[{type:'text',text}]}};
+    emit(seq+1,'result',id,seq,{...receipt,padding:'x'.repeat(2048)});
+    const view=read();
+    assert.equal(view.health.recoveredErrorCount,0,text);
+    assert.equal(view.handoffs.length,1,text);
+    assert.equal(view.lanes[0].status,'waiting',text);
+    seq+=2;
+  }
+  emit(seq,'call','resolved',null,{arguments:args});
+  emit(seq+1,'result','resolved',seq,{result:{result:{result:{reported:true,...args}}}});
+  assert.equal(read().handoffs.length,2);
+  assert.ok(read().health.recoveredErrorCount>0);
+});
+
+test('timeline checks every report block, nested status and paired argument before returning or recovering',t=>{
+  const {add,read}=timelineFixture(t),delegationId='edge';
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId,targetOrganizationId:'child'}});
+  const emit=nativeTimelineTools(add,'child','orchestrator_report',{delegationId});
+  emit(1,'call','first');
+  emit(2,'result','first',1,{result:{reported:false}});
+  const ready={reported:true,state:'ready'};
+  const cases=[
+    [[ready,'{broken']], [[ready,{reported:false}]], [[ready,{status:'rejected'}]],
+    [[{outcome:'pending_help'},ready]], [[ready,{result:{state:'progress'}}]],
+    [[ready],{state:'progress'}], [[ready],{state:'ready',help_wait:true}],
+    [[ready],{state:'ready',status:'blocked'}], [[ready],{department_wait:{}}],
+    [[ready],{}, {result:{state:'ready',status:'blocked'}}],
+    ...[{state:'progress'},{state:'help_wait'},{outcome:'department_wait'},{status:'blocked'},
+      {status:'pending_help'},{outcome:'internal_only'},{result:{state:'ready',status:'blocked'}},
+      {result:{help_wait:true}},{help_wait:true},{result:{outcome:'pending'}},
+      {concludeSkippedReason:'pending_help'},{notification:'internal_only'},
+      {result:{notification:'internal_only'}},{result:{concludeSkippedReason:'review_required'}}]
+      .map(fields=>[[{...ready,...fields}]]),
+  ];
+  let seq=3;
+  for (const [blocks,args={state:'ready'},extra={}] of cases) {
+    const name='retry-'+seq,content=blocks.map(item=>({type:'text',text:typeof item==='string'?item:JSON.stringify(item)}));
+    emit(seq,'call',name,null,{arguments:JSON.stringify(args)});
+    emit(seq+1,'result',name,seq,{message:{content},...extra,padding:seq%4===1?'x'.repeat(4000):''});
+    const view=read(),hint=JSON.stringify([blocks,args,extra]);
+    assert.equal(view.handoffs.length,1,hint);
+    assert.equal(view.lanes[0].status,'waiting',hint);
+    assert.equal(view.health.recoveredErrorCount,0,hint);
+    seq+=2;
+  }
+  emit(seq,'call','done',null,{arguments:{state:'ready'}});
+  emit(seq+1,'result','done',seq,{message:{content:[{type:'text',text:'{"state":"ready"}'},
+    {type:'text',text:'{"reported":true,"notification":"orchestrator"}'}]}});
+  assert.equal(read().handoffs.length,2);
+  assert.ok(read().health.recoveredErrorCount>0);
+});
+
+test('timeline rejects contradictory ticket reports and structured results from other tools',t=>{
+  const {add,read}=timelineFixture(t),delegationId='edge';
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId,targetOrganizationId:'child'}});
+  const emit=nativeTimelineTools(add,'child','read',{delegationId});
+  emit(1,'call','failed');
+  emit(2,'result','failed',1,{isError:true});
+  let seq=3;
+  for (const fields of [{result:{status:'blocked'}},{result:{help_wait:true}},{reported:false}]) {
+    const report={state:'ready',...fields};
+    add(seq++,'child','core/ticket/snapshot',{refs:{delegationId,ticketId:'case'},
+      detail:{record:{id:'case',assignments:[{id:'assignment',state:'running',report}]}}});
+    assert.equal(read().handoffs.length,1);
+  }
+  for (const data of [{result:{state:'progress'}},{result:{reported:true,status:'blocked'}},
+    {message:{content:[{type:'text',text:'{"reported":true}'},{type:'text',text:'broken'}]}}]) {
+    emit(seq,'call','retry-'+seq);
+    emit(seq+1,'result','retry-'+seq,seq,data);
+    assert.equal(read().health.recoveredErrorCount,0);
+    seq+=2;
+  }
+  emit(seq,'call','done');
+  emit(seq+1,'result','done',seq,{message:{content:[{type:'text',text:'读取完成'}]}});
+  assert.equal(read().health.recoveredErrorCount,1);
+});
+
+test('timeline checks all earlier native call sequences for ambiguity before timestamp ordering',t=>{
+  for (const variant of ['fallback','late','other-trace','stale-source']) {
+    const {add,read,store}=timelineFixture(t),delegationId='edge';
+    add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId,targetOrganizationId:'child'}});
+    const emit=nativeTimelineTools(add,'child','orchestrator_report',{delegationId});
+    emit(1,'call','failed');
+    emit(2,'result','failed',1,{result:{reported:false}});
+    emit(3,'call','shared');
+    const id=emit(5,'result','shared',null,{result:{reported:true}});
+    const {refs,detail}=store.db.prepare('SELECT refs,detail FROM entries WHERE id=?').get(id);
+    const scope=JSON.parse(refs),native=JSON.parse(detail).sessionEvent;
+    assert.ok(store.pairedCall(scope,native,id));
+    if (variant==='stale-source')
+      store.db.prepare("UPDATE entries SET refs=json_set(refs,'$.toolSources',json('[3]')) WHERE id=?").run(id);
+    add(1000000,'child','tool/call',{refs:{...scope,sessionSeq:4,...(variant==='fallback'?{timeBasis:'observed-fallback'}:{})},
+      traceId:variant==='other-trace'?'turn:unlinked:1':undefined,
+      detail:{sessionEvent:{seq:4,data:{turn:1,step:1,callId:'shared',padding:'x'.repeat(4000)}}}});
+    assert.equal(store.pairedCall(scope,native,id),undefined);
+    const pending=read();
+    assert.equal(pending.breakdown.toolMs,1,variant);
+    assert.equal(pending.health.recoveredErrorCount,0,variant);
+    assert.equal(pending.handoffs.length,1,variant);
+    assert.equal(pending.lanes[0].status,'waiting',variant);
+    emit(6,'result','shared',3,{result:{reported:true}});
+    assert.equal(read().breakdown.toolMs,4);
+    assert.equal(read().handoffs.length,2);
+    assert.equal(read().health.recoveredErrorCount,1);
+  }
+});
+
+test('timeline excludes fallback timestamps of late native history from every execution boundary',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('late-event',{refs:{workRef:'flow'}});
+  const trace='work:sample:flow';
+  recordUsage(logs,owner,event(0,'turn/start',{turn:1}));
+  assert.ok(logs.sessionEvent(owner,{seq:1,type:'request/context',data:{turn:1}},true).inserted);
+  recordUsage(logs,owner,{...event(2,'turn/end',{turn:1,reason:{kind:'stop'}}),time:timelineBase+80});
+  const view=await logs.timeline({trace});
+  assert.equal(view.totalDurationMs,80);
+  assert.equal(view.updatedAt,timelineAt(80));
+  assert.equal(view.lanes[0].durationMs,80);
+  assert.equal(view.lanes[0].segments.at(-1).endedAt,timelineAt(80));
+});
+
+test('timeline retains untimed errors without creating late reviews or negative waits',t=>{
+  const {add,end,read}=timelineFixture(t);
+  const late={level:'error',refs:{timeBasis:'observed-fallback'}};
+  add(0,'sample','user/message');
+  add(1,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId:'one',targetOrganizationId:'child'}});
+  add(2,'child','turn/start');
+  add(4,'sample','tool/call',{refs:{callId:'working'}});
+  end(5,'sample');
+  add(1000000,'sample','tool/result',{...late,refs:{...late.refs,callId:'working',toolName:'orchestrator_report'}});
+  add(1000001,'sample','turn/end',late);
+  add(1000002,'child','step/end',late);
+  add(1000003,'untimed','tool/result',late);
+  add(1000004,'untimed','step/start',{refs:late.refs});
+  const view=read();
+  assert.equal(view.totalDurationMs,5);
+  assert.equal(view.health.errorCount,4);
+  assert.equal(view.health.recoveredErrorCount,0);
+  for (const lane of view.lanes) {
+    assert.equal(lane.segments.reduce((sum,s)=>sum+s.durationMs,0),lane.durationMs);
+    for (const part of [lane,...lane.segments]) {
+      assert.ok(part.durationMs>=0 && part.durationMs<=5);
+      if (lane.id==='untimed') {
+        assert.equal(part.durationMs,0);
+        assert.equal(part.startedAt,null);
+        assert.equal(part.endedAt,null);
+      } else {
+        assert.ok(Date.parse(part.startedAt)<=Date.parse(part.endedAt));
+        assert.ok(Date.parse(part.endedAt)<=timelineBase+5);
+      }
+    }
+  }
+  assert.equal(view.lanes.find(lane=>lane.id==='untimed').lastActivityAt,null);
+});
+
+test('timeline waits for blocked child tickets and unanswered questions despite prior ready reports',t=>{
+  const {add,read}=timelineFixture(t),refs={delegationId:'edge'};
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{...refs,targetOrganizationId:'child'}});
+  const ticket=(ms,fields)=>add(ms,'child','core/ticket/snapshot',{refs,detail:{record:{
+    id:'case',assignments:[{id:'a',state:'running',report:{state:'ready'}}],...fields}}});
+  ticket(1,{status:'running'});
+  ticket(2,{status:'blocked'});
+  assert.equal(read().handoffs.length,1);
+  ticket(3,{status:'running',attention:{id:'question'}});
+  assert.equal(read().lanes[0].status,'waiting');
+  assert.equal(read().handoffs.length,1);
+  ticket(4,{attention:{id:'question',answeredBy:'user'}});
+  assert.deepEqual(read().handoffs.map(h=>h.at),[timelineAt(0),timelineAt(4)]);
+});
+
+test('timeline never returns a cancelling child ticket with an ended assignment and a ready report',t=>{
+  const {add,read}=timelineFixture(t),refs={ticketId:'case'};
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId:'edge',targetOrganizationId:'child'},
+    detail:{record:{snapshot:{ticketId:'case'}}}});
+  const assignment={id:'a',state:'running',report:{state:'ready'}};
+  const ticket=(ms,fields)=>add(ms,'child','core/ticket/snapshot',{refs,detail:{record:{id:'case',...fields}}});
+  ticket(1,{assignments:[assignment]});
+  assert.deepEqual(read().handoffs.map(h=>h.kind),['dispatch','return']);
+  const cancelling={assignments:[{...assignment,state:'ended',endedAt:timelineAt(2)}],cancellation:{at:timelineAt(2),by:'user'}};
+  for (const [ms,status,ended] of [[2,'waiting'],[3,'stopped',{at:timelineAt(3),by:'user',outcome:'stopped'}]]) {
+    ticket(ms,{...cancelling,ended});
+    const view=read();
+    assert.deepEqual(view.handoffs.map(h=>h.kind),['dispatch']);
+    assert.deepEqual(view.lanes.map(lane=>lane.status),['waiting',status]);
+    assert.equal(view.lanes[0].segments.at(-1).kind,'wait_children');
+  }
+});
+
+test('timeline waits for outbound stops and retries even with an older completed snapshot',t=>{
+  const {add,read}=timelineFixture(t),refs={delegationId:'edge',targetOrganizationId:'child'};
+  const out=(ms,fields)=>add(ms,'sample','instance/process-delegation/out/snapshot',
+    {refs,detail:{record:{snapshot:{status:'completed'},...fields}}});
+  out(0,{snapshot:{status:'running'}});
+  add(1,'child','instance/process-delegation/in/snapshot',{refs:{delegationId:'edge',fromOrganizationId:'sample'}});
+  let ms=2;
+  for (const fields of [{handoff:{stopping:true}},{handoff:{error:'等待重试'}},
+    {handoff:{retryAt:Date.now()+60000}},{retryAt:Date.now()+60000},
+    {snapshot:{status:'blocked'},finished:true,handoff:{stopping:false}}]) {
+    out(ms++,fields);
+    const view=read();
+    assert.equal(view.handoffs.length,1,JSON.stringify(fields));
+    assert.equal(view.lanes[0].status,'waiting');
+  }
+  out(ms,{finished:true,handoff:{stopping:false,stopped:{executionStopped:true}}});
+  assert.deepEqual(read().handoffs.map(h=>h.at),[timelineAt(0),timelineAt(ms)]);
+});
+
+test('timeline uses production submit clocks and keeps preparation open after a normal turn stop',async t=>{
+  const {logs}=await fixture(t),{sources,store}=logs;
+  const root={organizationId:'root',organizationName:'集团'},child={organizationId:'child',organizationName:'研发部'};
+  const key=(...parts)=>identity(...parts).slice(0,32),delegationId=key('delegation','root','p','a');
+  const commandId=key(delegationId,'submit'),trace='work:root:flow';
+  const request={operation:'submit',targetInstanceId:'child',parentTicketId:'p',parentDecisionId:'d',parentAssignmentId:'a',
+    path:['root'],delegationId,commandId};
+  const command={request,hash:hash(JSON.stringify(request)),at:timelineAt(4)};
+  const parent={id:'p',decisionId:'d',assignments:[{id:'a',state:'running'}],createdAt:timelineAt(0)};
+  logs.links.command('root',{id:'cmd',workRef:'flow',origin:{}},{ticketId:'p'});
+  sources.coreRow('ticket',{id:'p',value:JSON.stringify(parent)},root,'core:root');
+  const outbound={request,submitAttempted:true,createdAt:timelineAt(2)};
+  const saveOut=record=>sources.processRow({key:'process-delegation:out:'+key('p','a'),value:JSON.stringify(record)},root);
+  saveOut(outbound);
+  sources.processRow({key:'process-delegation:in:'+delegationId,value:JSON.stringify({source:'root',request,
+    phase:'preparing',commands:{unrelated:{at:timelineAt(99)},[commandId]:command}})},child);
+  const binding={...child,sessionId:'prepare',historyId:hash('prepare'),role:'jarvis',refs:{delegationId}};
+  assert.ok(logs.sessionEvent(binding,event(5,'turn/end',{turn:1,reason:{kind:'stop'}}),false).inserted);
+  const read=()=>store.timeline({trace}),pending=read();
+  assert.equal(pending.lanes[1].status,'running');
+  assert.equal(pending.lanes[0].status,'waiting');
+  assert.deepEqual(pending.handoffs.map(h=>[h.kind,h.at]),[['dispatch',timelineAt(2)]]);
+  assert.equal(pending.breakdown.handoffMs,2);
+  const snapshot={delegationId,childInstanceId:'child',parentTicketId:'p',parentAssignmentId:'a',status:'completed',ticketId:'leaf'};
+  saveOut({...outbound,finished:true,finishedAt:timelineAt(10),updatedAt:timelineAt(12),snapshot});
+  const stored=store.db.prepare("SELECT at,json_extract(refs,'$.timeBasis') AS basis FROM entries WHERE event LIKE 'instance/process-delegation/%' ORDER BY id").all();
+  assert.deepEqual(stored.map(r=>[r.at,r.basis]),[2,4,10].map(ms=>[timelineAt(ms),'source']));
+  const done=read();
+  assert.deepEqual(done.handoffs.map(h=>[h.kind,h.at]),[['dispatch',timelineAt(2)],['return',timelineAt(10)]]);
+  assert.equal(done.lanes[1].status,'completed');
+  assert.equal(done.updatedAt,timelineAt(10));
+  assert.equal(done.lanes[0].segments.find(s=>s.kind==='wait_children').durationMs,8);
+});
+
+test('timeline reads old observed delegation snapshots without timing collection or losing relationships',t=>{
+  for (const clocks of [false,true]) {
+    const {add,read,end}=timelineFixture(t);
+    const request={operation:'submit',targetInstanceId:'child',delegationId:'edge',commandId:'submit'};
+    const refs={timeBasis:'observed',sourceAt:null};
+    const save=(ms,finished)=>add(ms,'sample','instance/process-delegation/out/snapshot',{refs,detail:{record:{
+      request,finished,...(clocks?{startedAt:timelineAt(2),updatedAt:timelineAt(finished?9:3)}:{}),
+      snapshot:{status:finished?'completed':'pending',ticketId:'leaf'}}}});
+    add(0,'sample','user/message');
+    if (!clocks) save(1000000,false);
+    add(1000001,'child','instance/process-delegation/in/snapshot',{refs,
+      detail:{record:{source:'sample',request,phase:'preparing',commands:{submit:clocks?{at:timelineAt(4)}:{}}}}});
+    add(5,'child','turn/end',{detail:{sessionEvent:{data:{reason:{kind:'stop'}}}}});
+    assert.equal(read().lanes[1].status,'running');
+    assert.equal(read().lanes[0].status,'waiting');
+    save(1000002,true);
+    end(12,'sample');
+    const view=read();
+    assert.equal(view.totalDurationMs,12);
+    assert.equal(view.lanes[1].status,'completed');
+    assert.deepEqual(view.handoffs.map(h=>h.kind),['dispatch','return']);
+    assert.deepEqual(view.handoffs.map(h=>h.at),clocks?[timelineAt(2),timelineAt(9)]:[null,null]);
+    assert.equal(view.breakdown.handoffMs,clocks?2:0);
+    for (const lane of view.lanes) assert.ok(lane.durationMs<=12);
+  }
+});
+
+test('timeline keeps both clocks from the first available completed delegation snapshot',t=>{
+  const {add,end,read}=timelineFixture(t);
+  const request={operation:'submit',targetInstanceId:'child',delegationId:'edge',commandId:'submit'};
+  const refs={timeBasis:'observed',sourceAt:null};
+  add(1000000,'sample','instance/process-delegation/out/snapshot',{refs,detail:{record:{
+    request,createdAt:timelineAt(2),finishedAt:timelineAt(10),finished:true,snapshot:{status:'failed'}}}});
+  add(1000001,'child','instance/process-delegation/in/snapshot',{refs,detail:{record:{
+    request,source:'sample',phase:'failed',commands:{submit:{at:timelineAt(4)}},finishedAt:timelineAt(8)}}});
+  end(10,'sample');
+  const view=read();
+  assert.equal(view.startedAt,timelineAt(2));
+  assert.equal(view.totalDurationMs,8);
+  assert.equal(view.breakdown.handoffMs,4);
+  assert.deepEqual(view.handoffs.map(h=>h.at),[timelineAt(2),timelineAt(8)]);
+});
+
+test('timeline binds dispatches by child ticket even when one snapshot lacks the delegation ID',t=>{
+  const out='instance/process-delegation/out/snapshot',incoming='instance/process-delegation/in/snapshot';
+  for (const variant of ['missing-id','conflicting-inbound','running-ticket','anonymous']) {
+    const {add,end,read}=timelineFixture(t);
+    const delegationId=variant==='anonymous'?undefined:'edge';
+    const ticketId=variant==='running-ticket'?undefined:'actual';
+    add(1,'child',incoming,{refs:{fromOrganizationId:'sample',delegationId:variant==='missing-id'?undefined:delegationId,
+      ticketId:variant==='conflicting-inbound'?'other':ticketId}});
+    add(2,'sample',out,{refs:{targetOrganizationId:'child',delegationId},detail:{record:{snapshot:{ticketId}}}});
+    if (variant==='running-ticket') add(3,'child','core/ticket/snapshot',{refs:{delegationId,ticketId:'actual'},
+      detail:{record:{id:'actual',status:'running'}}});
+    if (variant==='anonymous') add(3,'sample',out,{refs:{targetOrganizationId:'child'},
+      detail:{record:{snapshot:{ticketId:'second'}}}});
+    end(4,'child','completed',{delegationId,ticketId:'other'});
+    assert.equal(read().handoffs.filter(h=>h.kind==='return').length,0,variant);
+    end(5,'child','completed',{ticketId:'actual'});
+    const view=read();
+    assert.equal(view.handoffs.filter(h=>h.kind==='dispatch').length,variant==='anonymous'?2:1,variant);
+    assert.deepEqual(view.handoffs.filter(h=>h.kind==='return').map(h=>h.at),[timelineAt(5)],variant);
+    if (variant==='anonymous') assert.equal(view.lanes[0].status,'waiting');
+  }
+});
+
+test('timeline only returns a matching ticket, including when the delegation ID is omitted',t=>{
+  for (const key of [undefined,'edge']) {
+    const {add,end,read}=timelineFixture(t);
+    const refs={delegationId:key};
+    add(0,'sample','instance/process-delegation/out/snapshot',{refs:{...refs,targetOrganizationId:'child'},
+      detail:{record:{snapshot:{ticketId:'actual'}}}});
+    add(1,'child','instance/process-delegation/in/snapshot',{refs:{...refs,fromOrganizationId:'sample',ticketId:'actual'}});
+    end(2,'child','completed',{ticketId:'other'});
+    end(3,'child','completed',{...refs,ticketId:'other'});
+    add(4,'child','core/ticket/snapshot',{refs:{...refs,ticketId:'other',parentOrganizationId:'sample'},
+      detail:{record:{id:'other',ended:{outcome:'completed',at:timelineAt(4)}}}});
+    const pending=read();
+    assert.equal(pending.handoffs.length,1);
+    assert.equal(pending.lanes[0].status,'waiting');
+    assert.notEqual(pending.lanes[1].status,'completed');
+    end(5,'child','completed',{ticketId:'actual'});
+    assert.deepEqual(read().handoffs.map(h=>h.at),[timelineAt(0),timelineAt(5)]);
+  }
+  const {add,end,read}=timelineFixture(t);
+  add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId:'edge',targetOrganizationId:'child'}});
+  end(1,'child','completed',{ticketId:'unrelated'});
+  assert.equal(read().handoffs.length,1,'a single department is not proof of ticket identity');
+});
+
+test('timeline accepts terminal child tickets without a repeated delegation ID',t=>{
+  for (const outcome of ['completed','failed','stopped']) {
+    const {add,end,read}=timelineFixture(t);
+    add(0,'sample','instance/process-delegation/out/snapshot',{refs:{delegationId:'edge',targetOrganizationId:'child'}});
+    add(1,'child','instance/process-delegation/in/snapshot',{refs:{delegationId:'edge',ticketId:'case',fromOrganizationId:'sample'}});
+    end(2,'child',outcome,{ticketId:'case'});
+    const view=read();
+    assert.equal(view.lanes[1].status,outcome);
+    assert.equal(view.lanes[1].endedAt,timelineAt(2));
+    assert.equal(view.handoffs.filter(h=>h.kind==='return').length,1);
+  }
+});
+
+test('timeline keeps fatal native steps unresolved in new and older plain and OLZ1 archives',async t=>{
+  const {logs}=await fixture(t),trace='work:sample:flow';
+  const owner=usageOwner('fatal-steps',{refs:{workRef:'flow',ticketId:'case',assignmentId:'assignment'}});
+  const {db}=logs.store,position={turn:1,step:1};
+  let seq=0;
+  for (const type of ['step/start','step/end']) for (const padding of ['','x'.repeat(4096)])
+    for (const failure of [{error:{fatal:true}},{result:{error:{fatal:true}}}])
+      recordUsage(logs,owner,event(seq++,type,{...position,padding,...failure}));
+  const errors=db.prepare("SELECT level,detail FROM entries WHERE trace_id=? ORDER BY id").all(trace);
+  assert.equal(errors.length,8);
+  assert.equal(errors.filter(row=>typeof row.detail==='string').length,4);
+  assert.equal(errors.filter(row=>Buffer.from(row.detail).subarray(0,4).toString()==='OLZ1').length,4);
+  assert.ok(errors.every(row=>row.level==='error'));
+  // Older captures sometimes labelled a fatal step as informational.
+  db.prepare("UPDATE entries SET level='info' WHERE trace_id=?").run(trace);
+  recordUsage(logs,owner,event(seq++,'step/end',{...position,isError:true,error:{fatal:false}}),
+    event(seq++,'tool/call',{...position,callId:'retry',name:'read'}),
+    event(seq++,'tool/result',{...position,callId:'retry'}));
+  const view=logs.store.timeline({trace});
+  const recovered=view.lanes[0].segments.flatMap(segment=>segment.errors.map(error=>error.recovered));
+  assert.deepEqual(recovered,[false,false,false,false,false,false,false,false,true]);
+  assert.equal(view.health.unresolvedErrorCount,8);
+});
+
+test('timeline requires readable error details before retry or ticket recovery',t=>{
+  const {store,add,end,read}=timelineFixture(t),{db}=store;
+  const refs={ticketId:'case',assignmentId:'assignment',sessionId:'s',historyId:'h',nativeTurn:1,step:1};
+  const emit=nativeTimelineTools(add);
+  emit(0,'call','failed');
+  for (const [offset,type] of ['step/start','step/end','tool/result'].entries()) {
+    const seq=offset+1;
+    const id=add(seq,'sample',type,{level:'error',refs:{...refs,sessionSeq:seq,callId:'failed',toolName:'read'},
+      detail:{padding:'x'.repeat(4096),sessionEvent:event(seq,type,{turn:1,step:1,error:{fatal:true}})}});
+    const {detail}=db.prepare('SELECT detail FROM entries WHERE id=?').get(id);
+    assert.equal(Buffer.from(detail).subarray(0,4).toString(),'OLZ1');
+    db.prepare('UPDATE entries SET detail=? WHERE id=?').run(detail.slice(0,-1),id);
+  }
+  emit(4,'call','retry');
+  emit(5,'result','retry',4);
+  assert.equal(read().health.recoveredErrorCount,0);
+  end(6,'sample','completed',refs);
+  const view=read();
+  assert.equal(view.health.unresolvedErrorCount,3);
+  assert.deepEqual(view.lanes[0].segments.flatMap(s=>s.errors.map(e=>e.recovered)),[false,false,false]);
+});
+
+test('timeline ignores nonnumeric usage facts without reporting an overflow',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('bad-counter',{refs:{workRef:'flow',ticketId:'case'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage),settlement(1,reportedUsage),settlement(2,undefined));
+  await logs.usage({trace:'work:sample:flow'});
+  const {db}=logs.store;
+  db.exec("UPDATE usage_facts SET totalTokens='bogus' WHERE session_seq=2");
+  for (const edit of ["totalTokens='bogus'","totalTokens=x'ff'","totalTokens=1e100",
+    "totalTokens=9007199254740993,reasoningTokens='bogus'","totalTokens=20,reasoningTokens=5,inputTokens='bogus'"]) {
+    db.exec('UPDATE usage_facts SET '+edit+' WHERE session_seq=1');
+    for (const trace of ['work:sample:flow','ticket:sample:case']) {
+      const view=logs.store.timeline({trace});
+      for (const target of [view.breakdown,view.lanes[0],view.lanes[0].segments[0]]) {
+        assert.equal(target.verifiedRequests,1,edit);
+        assert.equal(target.verifiedTotalTokens,20,edit);
+        assert.equal(target.missingUsageRequests,0,edit);
+      }
+    }
+  }
+});
+
+test('timeline does not trust inconsistent individual token counters',async t=>{
+  const {logs}=await fixture(t),owner=usageOwner('counters',{refs:{workRef:'flow'}});
+  recordUsage(logs,owner,settlement(0,reportedUsage));
+  const read=()=>logs.store.timeline({trace:'work:sample:flow'});
+  assert.equal(read().breakdown.verifiedTotalTokens,20);
+  for (const edit of ['totalTokens=21','totalTokens=19','totalTokens=20,inputTokens=8',
+    'inputTokens=7,cacheReadTokens=-1','cacheReadTokens=9007199254740993']) {
+    logs.store.db.exec('UPDATE usage_facts SET '+edit);
+    const view=read();
+    for (const target of [view.breakdown,view.lanes[0],view.lanes[0].segments[0]]) {
+      assert.equal(target.verifiedRequests,0,edit);
+      assert.equal(target.verifiedTotalTokens,0,edit);
+    }
+  }
+});
+
+test('timeline scopes cold routing reads across 20000 unrelated messages and 1000 router failures',t=>{
+  const {add,read,store}=timelineFixture(t),{db}=store;
+  add(0,'sample','gateway/command/snapshot',{role:'gateway',detail:{record:{id:'command',operation:'new',
+    workRef:'flow',origin:{conversationId:'conversation'}}}});
+  const insert=db.prepare(`INSERT INTO entries(source_key,at,organization_id,organization_name,role,level,event,
+    title,summary,trace_id,refs,historical,detail) VALUES (?,?,'sample','示例','router',?,?,'记录','记录',?,?,0,'{}')`);
+  db.exec('BEGIN');
+  for (let i=0;i<21000;i++) {
+    const failure=i>=20000;
+    insert.run('unrelated-'+i,timelineAt(i),failure?'error':'info',failure?'assistant/attempt':'assistant/message',
+      'turn:other:'+i,JSON.stringify({sessionId:'s',historyId:'h',nativeTurn:i,sessionSeq:i,relatedWorkRefs:['other-'+i]}));
+  }
+  db.exec('COMMIT');
+  const prepare=db.prepare.bind(db),queries=[];
+  db.prepare=sql=>{queries.push(sql);return prepare(sql);};
+  const start=performance.now(),view=read(),elapsed=performance.now()-start;
+  t.diagnostic('Cold timeline with 20000 unrelated messages and 1000 failures (ms) '+elapsed.toFixed(2));
+  assert.equal(view.health.errorCount,0);
+  assert.ok(!queries.some(sql=>sql.includes('INDEXED BY entries_model_events')));
+  const lookup=queries.find(sql=>sql.includes('FROM routing_refs'));
+  assert.ok(lookup);
+  const plan=prepare('EXPLAIN QUERY PLAN '+lookup).all('sample','work','flow').map(r=>r.detail).join(' | ');
+  assert.match(plan,/SEARCH routing_refs/);
+  t.diagnostic('PLAN routing '+plan);
+  // The relevant attempt can be one item in a multi-candidate turn.
+  insert.run('related',timelineAt(21001),'error','assistant/attempt','turn:related',
+    JSON.stringify({sessionId:'s',historyId:'h',nativeTurn:21001,sessionSeq:21001,relatedWorkRefs:['other','flow']}));
+  const withProof=performance.now();
+  assert.equal(read().health.errorCount,1);
+  t.diagnostic('Cold timeline with one matching failure (ms) '+(performance.now()-withProof).toFixed(2));
+  assert.ok(!queries.some(sql=>sql.includes('INDEXED BY entries_model_events')));
+  db.exec("DELETE FROM entries WHERE source_key='related'");
+  assert.equal(read().health.errorCount,0);
+});
+
+test('timeline indexes pre-existing routing attempts and keeps the index consistent across rollbacks',async t=>{
+  const {logs}=await fixture(t),{db}=logs.store;
+  const row={at:timelineAt(0),event:'assistant/attempt',role:'router',organizationId:'sample',organizationName:'示例',
+    traceId:'turn:old',level:'error',title:'未能分派',summary:'未能分派',detail:{},
+    refs:{relatedWorkRefs:['one','two'],relatedTriggerIds:['trigger']}};
+  logs.store.append(row,'prior-attempt');
+  db.exec('DROP TRIGGER routing_insert; DROP TRIGGER routing_update; DROP TRIGGER routing_delete; DROP TABLE routing_refs');
+  logs.store.close();
+  logs.store=logs.links.store=logs.sources.store=new LogStore(logs.dataFile);
+  const archive=logs.store.db;
+  const refs=()=>archive.prepare('SELECT ref FROM routing_refs ORDER BY ref').all().map(r=>r.ref);
+  assert.deepEqual(refs(),['one','trigger','two']);
+  archive.exec('BEGIN');
+  try {
+    archive.exec("UPDATE entries SET level='info' WHERE event='assistant/attempt'");
+    assert.deepEqual(refs(),[]);
+  } finally { archive.exec('ROLLBACK'); }
+  assert.deepEqual(refs(),['one','trigger','two']);
+});
+
+async function failedRoutingTimeline(t,untimedEnd=false) {
+  const {logs}=await fixture(t),org={organizationId:'root',organizationName:'集团'};
+  const command={id:'c',operation:'new',workRef:'JW-retry',triggerId:'t',origin:{conversationId:'x'},receivedAt:timelineAt(0)};
+  const {refs,traceId:trace}=logs.links.command('root',command);
+  const publish=consumption=>logs.sources.snapshot('gateway','command','c',{...command,consumption},org,'gateway',refs,command.receivedAt,trace);
+  const binding={...org,sessionId:'router',historyId:hash('recovery-history'),role:'router',refs:{}};
+  const emit=(seq,type,data)=>logs.sessionEvent(binding,{...event(seq,type,data),
+    time:untimedEnd && type==='turn/end'?undefined:timelineBase+100-seq},false);
+  const relay=(seq,turn,id,card)=>emit(seq,'user/message',{turn,id:'dsh-superagent:'+identity(id).slice(0,32),role:'user',
+    source:{kind:'dsh-superagent',form:'relay'},content:[{type:'text',text:JSON.stringify(card)}]});
+  publish();
+  emit(0,'turn/start',{turn:1});
+  relay(1,1,'candidate:a',{kind:'candidate',trigger_id:'t'});
+  emit(2,'assistant/attempt',{turn:1,step:1,stream:[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure:{code:'QUOTA'}}}}]});
+  emit(3,'turn/end',{turn:1,reason:{kind:'error'}});
+  const read=()=>logs.store.timeline({trace});
+  assert.equal(read().health.code,'failed');
+  return {logs,org,command,publish,emit,relay,read,trace};
+}
+
+test('timeline follows a successful router retry by trigger and native sequence even when the clock runs backwards',async t=>{
+  const {logs,emit,relay,read,trace}=await failedRoutingTimeline(t);
+  const retry=(seq,turn,id,trigger_id)=>{
+    emit(seq,'turn/start',{turn});
+    relay(seq+1,turn,'router-retry:'+id+':1',{kind:'resume_candidate',eval_id:id,trigger_id,retry_of_turn:1});
+    emit(seq+2,'assistant/message',{turn,step:1,message:{content:[]}});
+  };
+  retry(4,2,'b','other');
+  emit(7,'turn/end',{turn:2,reason:{kind:'stop'}});
+  assert.equal(read().health.code,'failed');
+  retry(8,3,'a','t');
+  assert.equal(read().health.code,'failed','a retry without a successful end is still unconfirmed');
+  emit(11,'turn/end',{turn:3,reason:{kind:'stop'}});
+  const view=read();
+  assert.equal(view.status,'running');
+  assert.notEqual(view.health.code,'failed');
+  assert.equal(view.health.errorCount,2);
+  assert.equal((await logs.list({trace})).traces[0].status,'waiting');
+  // An older recovery cannot mask a later failure, even if its wall clock
+  // makes it appear last.
+  emit(12,'turn/start',{turn:4});
+  relay(13,4,'router-retry:a:3',{kind:'resume_candidate',eval_id:'a',trigger_id:'t',retry_of_turn:3});
+  emit(14,'assistant/attempt',{turn:4,step:1,stream:[{type:'chunk',chunk:{type:'finish',reason:{kind:'error',failure:{code:'QUOTA'}}}}]});
+  emit(15,'turn/end',{turn:4,reason:{kind:'error'}});
+  assert.equal(read().health.code,'failed');
+});
+
+test('timeline honors an applied command even though its receivedAt predates the router failure',async t=>{
+  const {publish,read}=await failedRoutingTimeline(t);
+  publish({commandId:'other',triggerId:'t',outcome:'applied',ticketId:'owner'});
+  assert.equal(read().health.code,'failed');
+  publish({commandId:'c',triggerId:'t',outcome:'applied',ticketId:'owner'});
+  assert.equal(read().status,'running');
+  assert.notEqual(read().health.code,'failed');
+  assert.equal(read().health.errorCount,2);
+});
+
+test('timeline recognizes pending assignment after failed admission before the gateway receipt arrives',async t=>{
+  const {logs,org,command,read}=await failedRoutingTimeline(t);
+  logs.links.command('root',command,{ticketId:'owner'});
+  logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',updatedAt:timelineAt(120),
+    assignments:[{id:'current',state:'pending'}]})},org,'core:root');
+  assert.equal(read().lanes[0].status,'waiting');
+  assert.notEqual(read().health.code,'failed');
+});
+
+test('timeline does not let a late untimed router error override an admitted pending ticket',async t=>{
+  const {logs,org,command,read}=await failedRoutingTimeline(t,true);
+  logs.links.command('root',command,{ticketId:'owner'});
+  logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',updatedAt:timelineAt(90),
+    assignments:[{id:'current',state:'pending'}]})},org,'core:root');
+  assert.equal(read().lanes[0].status,'waiting');
+  assert.equal(read().health.errorCount,2);
+});
+
+test('timeline recognizes an admitted running assignment before a late routing failure timestamp',async t=>{
+  const {logs,org,command,read}=await failedRoutingTimeline(t);
+  logs.links.command('root',command,{ticketId:'owner'});
+  logs.sources.coreRow('ticket',{id:'owner',value:JSON.stringify({id:'owner',updatedAt:timelineAt(90),
+    assignments:[{id:'current',state:'running'}]})},org,'core:root');
+  assert.equal(read().status,'running');
+  assert.equal(read().health.errorCount,2);
+});
+
+test('timeline ignores the collection time of a historical router attempt when a worker starts',async t=>{
+  const {logs,org,trace,read}=await failedRoutingTimeline(t);
+  logs.store.db.prepare(`UPDATE entries SET historical=1,at=?,refs=json_set(refs,'$.timeBasis','observed-fallback')
+    WHERE event='assistant/attempt'`).run(timelineAt(1000000));
+  assert.equal(read().health.code,'failed');
+  logs.store.append({...org,role:'worker',traceId:trace,at:timelineAt(120),level:'info',event:'tool/call',
+    title:'执行命令',summary:'核对结果',refs:{ticketId:'owner',callId:'active'}},'active-worker');
+  const view=read();
+  assert.equal(view.status,'running');
+  assert.equal(view.updatedAt,timelineAt(120));
+  assert.equal(view.health.openCommand.summary,'核对结果');
+  assert.equal(view.health.errorCount,2);
+});
+
+test('routing references survive ignored writes and follow replacement by source or id without recursive delete triggers',async t=>{
+  const {logs}=await fixture(t);
+  const row={at:timelineAt(0),event:'assistant/attempt',role:'router',organizationId:'sample',organizationName:'示例',
+    traceId:'turn:old',level:'error',title:'未能分派',summary:'未能分派',detail:{},
+    refs:{relatedWorkRefs:['first'],relatedTriggerIds:['trigger']}};
+  logs.store.append(row,'prior-attempt');
+  logs.store.db.exec(`DROP TABLE routing_refs;
+    CREATE TABLE routing_refs(organization_id TEXT,kind TEXT,ref TEXT,entry_id INTEGER,
+      PRIMARY KEY(organization_id,kind,ref,entry_id)) WITHOUT ROWID;
+    INSERT INTO routing_refs VALUES('sample','work','stale',789)`);
+  logs.store.close();
+  logs.store=logs.links.store=logs.sources.store=new LogStore(logs.dataFile);
+  const db=new DatabaseSync(logs.dataFile);
+  t.after(()=>db.close());
+  db.exec('PRAGMA recursive_triggers=OFF; PRAGMA foreign_keys=OFF');
+  const refs=()=>db.prepare('SELECT ref FROM routing_refs ORDER BY ref').all().map(r=>r.ref);
+  const columns='source_key,at,organization_id,organization_name,role,level,event,title,summary,trace_id,refs,historical,detail';
+  db.exec(`INSERT OR IGNORE INTO entries(${columns}) SELECT ${columns} FROM entries`);
+  assert.deepEqual(refs(),['first','trigger']);
+  const id=Number(db.prepare(`INSERT OR REPLACE INTO entries(${columns}) SELECT ${columns} FROM entries`).run().lastInsertRowid);
+  assert.deepEqual(refs(),['first','trigger']);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM routing_refs WHERE entry_id<>?').get(id).n,0);
+  db.prepare(`INSERT OR REPLACE INTO entries(id,${columns})
+    SELECT id,?,at,organization_id,organization_name,role,level,event,title,summary,trace_id,?,historical,detail FROM entries`)
+    .run(hash('replacement'),JSON.stringify({relatedWorkRefs:['second']}));
+  assert.deepEqual(refs(),['second']);
+  db.exec(`INSERT OR REPLACE INTO entries(id,${columns})
+    SELECT id,source_key,at,organization_id,organization_name,role,'info','other',title,summary,trace_id,'{}',historical,detail FROM entries`);
+  assert.deepEqual(refs(),[]);
+  logs.store.append(row,'fresh-attempt');
+  assert.deepEqual(refs(),['first','trigger']);
+  db.exec('DELETE FROM entries');
+  assert.deepEqual(refs(),[]);
 });

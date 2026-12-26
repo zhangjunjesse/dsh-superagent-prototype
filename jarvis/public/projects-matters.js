@@ -148,12 +148,14 @@
     return focusControl(sidebar.querySelector('.pm-side-scroll')) || focusControl(toggleBtn);
   }
 
-  // A row has separate controls for opening the sheet and opening its menu.
-  // Keep their identity even when a new snapshot changes the row's group or order.
+  // Keep the exact control even when a new snapshot changes the row's group or order.
   function sidebarTarget(node) {
     const row = node.closest('.pm-matter-row');
     if (row) {
       const id = row.dataset.matterId;
+      if (node.matches('.pm-row-accept')) {
+        return () => matterRow(id)?.querySelector('.pm-row-accept') || matterRow(id)?.querySelector('.pm-row-main');
+      }
       const selector = node.closest('.pm-row-right') ? '.pm-row-more-btn' : '.pm-row-main';
       return () => matterRow(id)?.querySelector(selector);
     }
@@ -289,6 +291,38 @@
     return list.filter(m => m.status === 'attention').length;
   }
 
+  // One classification for chat, the sidebar and the project hub. A dispatch
+  // reference alone is not evidence of delivery.
+  const manualCue = '系统暂未生成自动实测记录，请亲自核对实际效果后再确认验收。';
+  // Keep in sync with isManualAcceptance on the server.
+  const futureReview = /(?:等待|(?<!等)待|等(?!待))(?!(?:你|您|用户)?验收(?:[，,。；;！!\s]|$))[^。\n]{0,16}(?:完成|交付|上线|部署|修复|测试|开发|验收)|(?:计划|下周|明天|后天|稍后|后续)[^。\n]{0,16}(?:提交|交付|进行|完成|上线|部署|验收)|(?:完成|修复|部署|上线|测试)时[^。\n]{0,10}(?:提交|交付|再|才)?验收/u;
+  const adverseReview = /不要|请勿|暂不|暂停|未通过|不通过|不能|不可|无法|暂缓|尚未|未提交|未交付|(?:不|勿)验收|缺少|缺失|补齐|标准|条件|流程|要求|规则|修复后|是否|能否|可否|[？?吗呢]|先修复|失败|受阻|退回|返工|待(?:测试|修复)|明天|任务完成时|未达标|已接单|先[^再\n]*再[^\n]*验收|未(?:实测|验证|完成|测|能|修复|解决|就绪|实现|部署|上线)|(?:^|[，。；！,;!\s]|请|先|暂时|千万)别|无需|不必|暂时不|没有|还没|尚需|尚待|不得|不(?:应|建议|成功|确认|提交|可以)|禁止|未处理|(?:交付|完成)后(?:再|才|请|就|[，,])|计划在|预计|如果|假如|将(?:在|要)/u;
+  const reviewRequest = /(?:(?:等待|待|供)(?:你|您|用户)?验收|可以验收|请(?:你|您|用户)?(?:亲自)?验收|请(?:你|您)?核对[^。\n]*验收|请[^。\n]*确认验收|提交验收|交付验收)(?!报告|通知|说明|截图|记录|时间|结果|列表|名单|原因|材料|方案)/u;
+  function attentionKind(m) {
+    if (m?.status !== 'attention') return null;
+    const hasOptions = Array.isArray(m.options) && m.options.length > 0;
+    if (m.activeQuestionId) return hasOptions && m.actionType !== 'clarify' ? 'decide' : 'clarify';
+    const text = `${m.shortSub || ''}\n${m.needAction || ''}`;
+    const blocked = futureReview.test(text) || adverseReview.test(text) || m.pendingVerificationWorkRefs?.includes(m.activeWorkRef);
+    if (m.actionType === 'accept') return !m.verification && blocked ? 'clarify' : 'accept';
+    if (m.actionType === 'clarify') return 'clarify';
+    if (m.actionType === 'decide' || hasOptions) return 'decide';
+    if (blocked || m.kind === 'inquiry' || !m.activeWorkRef || !Array.isArray(m.workRefs) || !m.workRefs.includes(m.activeWorkRef)) return 'confirm';
+    return m.manualAcceptanceWorkRef === m.activeWorkRef || reviewRequest.test(text) ? 'manual_accept' : 'confirm';
+  }
+
+  function attentionPresentation(m) {
+    const kind = attentionKind(m);
+    if (!kind) return null;
+    if (kind === 'accept' || kind === 'manual_accept') {
+      return { acceptance: true, pill: '待验收', rowCta: '验收 ›', title: `团队报告「${m.targetMilestone || '当前阶段'}」· 待你验收`,
+        manualCue: kind === 'manual_accept' || !m.verification ? manualCue : undefined };
+    }
+    if (kind === 'clarify') return { pill: '待澄清', rowCta: '澄清 ›', title: '需要你澄清或回复' };
+    if (kind === 'decide') return { pill: '待你决定', rowCta: '去决定 ›', title: '需要你决定' };
+    return { pill: '待确认', rowCta: '去确认 ›', title: '待你确认' };
+  }
+
   function findNextAttentionMatter(excludeId) {
     const scopeList = sortedMatters(mattersForTab(state.activeProjectTab)).filter(m => m.status === 'attention' && m.id !== excludeId);
     if (scopeList.length) return scopeList[0];
@@ -331,6 +365,9 @@
   }
 
   function emitUpdated() {
+    // A concurrent GET can finish during a save. The mutation always notifies
+    // listeners again after releasing the controls.
+    if (state.saving) return;
     renderTopbarBadge();
     document.dispatchEvent(new Event('jarvis:matters-updated'));
     // Chat may have replaced the contents of the existing anchors.
@@ -412,7 +449,11 @@
     if (state.saving) return { ok: false };
     if (!Number.isSafeInteger(state.revision)) {
       await refresh({ force: true });
-      if (!Number.isSafeInteger(state.revision)) return { ok: false };
+      if (!Number.isSafeInteger(state.revision)) {
+        showToast('还没读到最新内容，无法保存。请刷新后重试', { warning: true });
+        return { ok: false };
+      }
+      if (state.saving) return { ok: false };
     }
     if (original && (original.id !== payload.id || !checkCurrentCard(original, endpoint.endsWith('/projects')))) {
       return { ok: false, conflict: true };
@@ -422,30 +463,36 @@
     const reqScope = liveBindingKey(jarvis.state?.binding);
     const reqEpoch = bindingEpoch;
     renderAll();
+    let conflict = false;
     try {
       const next = await jarvis.api(endpoint, 'PUT', { revision: state.revision, ...payload });
-      if (reqEpoch !== bindingEpoch || reqScope !== liveBindingKey(jarvis.state?.binding) || !applyServerSnapshot(next, order)) {
+      const scopeChanged = reqEpoch !== bindingEpoch || reqScope !== liveBindingKey(jarvis.state?.binding);
+      if (scopeChanged || !applyServerSnapshot(next, order)) {
         // A newer GET may already show this write. Keep ok=false for callers
         // that must not chain a decision or dispatch from a superseded snapshot.
         showToast('事项已有更新，请核对最新状态后再继续');
-        return { ok: false, committed: isServerSnapshot(next), stale: true, data: next };
+        return { ok: false, committed: isServerSnapshot(next), stale: true, scopeChanged, data: next };
       }
-      if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) emitUpdated();
       return { ok: true, committed: true, data: next };
     } catch (error) {
       if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return { ok: false, error };
-      const isCasConflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
-      if (isCasConflict) {
-        state.saving = false;
-        await refresh({ force: true });
-        showToast('状态已在别处更新，已同步最新版本，请再试一次');
-        return { ok: false, conflict: true, error };
-      }
+      conflict = error.status === 409 && (error.code === 'CAS_CONFLICT' || String(error.message || '').includes('其他窗口更新'));
+      if (conflict) return { ok: false, conflict: true, error };
       showToast(error.message || '保存失败，请重试');
       return { ok: false, error };
     } finally {
       state.saving = false;
-      if (typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) renderAll();
+      const refreshed = conflict && await refresh({ force: true });
+      if (conflict && sidebar?.isConnected) {
+        showToast(refreshed.ok ? '状态已在别处更新，已同步最新版本，请核对后再试'
+          : '状态已在别处更新，未能读取最新内容。请刷新后再试', { warning: true });
+      }
+      if (!refreshed?.ok && typeof document !== 'undefined' && document.defaultView && sidebar?.isConnected) {
+        renderAll();
+        // A view rebuilt during the request reads isSaving() and disables
+        // actions. Restore them even when the server rejected the change.
+        emitUpdated();
+      }
     }
   }
 
@@ -593,7 +640,8 @@
 
   async function confirmOptionOnMatter(m, idx) {
     const options = m.options || [];
-    const opt = options[idx] || options[0];
+    const opt = options[idx];
+    if (attentionPresentation(m)?.acceptance || (!opt && (options.length || m.activeQuestionId || m.actionType === 'clarify'))) return;
     const replyText = opt?.replyText || (opt ? `确认按方案「${opt.title}」推进` : '确认继续推进');
     const res = await sendMutation('/api/projects-matters/matters', {
       action: 'record_decision',
@@ -611,14 +659,19 @@
   }
 
   async function acceptDoneOnMatter(m) {
-    const milestone = m.targetMilestone || '当前阶段';
+    if (m.activeQuestionId) return { ok: false };
     const res = await sendMutation('/api/projects-matters/matters', { action: 'accept_done', id: m.id }, m);
-    if (!res.ok) return;
-    showToast(`已验收通过「${milestone}」，事项完成`);
+    if (!res.ok) return res;
+    if (getMatter(m.id)?.status !== 'done') {
+      showToast('还不能确认事项已完成，请刷新后核对验收结果', { warning: true });
+      return { ...res, ok: false };
+    }
+    showToast(`「${m.title}」验收通过，事项已完成`);
     return res;
   }
 
   async function acceptAdvanceOnMatter(m, nextMilestone) {
+    if (m.activeQuestionId) return { ok: false };
     const res = await sendMutation('/api/projects-matters/matters', {
       action: 'accept_advance',
       id: m.id,
@@ -945,8 +998,7 @@
       pill.disabled = state.saving;
       pill.addEventListener('click', async () => {
         if (step === m.targetMilestone) return;
-        const keepAuto = m.involvement === 'auto' && m.autonomyGranted !== false ? { involvement: 'auto' } : {};
-        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step, ...keepAuto }, m);
+        const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, targetMilestone: step }, m);
         if (res.ok) showToast(`目标阶段已调至「${step}」`);
       });
       msTrack.append(pill);
@@ -1014,7 +1066,7 @@
 
   function quickAction(m) {
     if (m?.status !== 'attention' || state.saving || state.stageEditing || state.stageInlineMode || state.openMenuScope) return;
-    if (m.actionType === 'accept') return 'accept';
+    if (attentionPresentation(m).acceptance) return 'accept';
     if (m.options?.length) return 'choose';
   }
 
@@ -1198,16 +1250,16 @@
       eTitle.placeholder = '事项标题';
       eTitle.addEventListener('input', () => { draft.title = eTitle.value; });
 
-      const eCrit = document.createElement('input');
+      const eCrit = document.createElement('textarea');
       eCrit.id = 'pm-edit-criteria';
-      eCrit.className = 'pm-input';
+      eCrit.className = 'pm-textarea';
       eCrit.value = draft.acceptanceCriteria;
       eCrit.placeholder = '验收标准（例如：提交待审 PR，不合并 main）';
       eCrit.addEventListener('input', () => { draft.acceptanceCriteria = eCrit.value; });
 
-      const eScope = document.createElement('input');
+      const eScope = document.createElement('textarea');
       eScope.id = 'pm-edit-scope';
-      eScope.className = 'pm-input full';
+      eScope.className = 'pm-textarea full';
       eScope.value = draft.scope;
       eScope.placeholder = '目标和范围说明';
       eScope.addEventListener('input', () => { draft.scope = eScope.value; });
@@ -1228,14 +1280,12 @@
       saveEditBtn.addEventListener('click', async () => {
         const nt = eTitle.value.trim();
         if (!nt) { showToast('事项标题不能为空'); eTitle.focus(); return; }
-        const keepAuto = m.involvement === 'auto' && m.autonomyGranted !== false ? { involvement: 'auto' } : {};
         const res = await sendMutation('/api/projects-matters/matters', {
           action: 'update',
           id: m.id,
           title: nt,
-          scope: eScope.value.trim(),
-          acceptanceCriteria: eCrit.value.trim(),
-          ...keepAuto,
+          ...(eScope.value !== (draft.original.scope || '').replace(/\r\n?/g, '\n') && { scope: eScope.value.trim() }),
+          ...(eCrit.value !== (draft.original.acceptanceCriteria || '').replace(/\r\n?/g, '\n') && { acceptanceCriteria: eCrit.value.trim() }),
         }, draft.original);
         if (res.ok) {
           state.stageEditing = false;
@@ -1346,11 +1396,12 @@
     const body = el('div', 'pm-sheet-body');
     const actionCol = el('div', 'pm-sheet-action-col');
     const shortcut = quickAction(m);
+    const attention = attentionPresentation(m);
 
-    if (m.status === 'attention' && m.actionType === 'accept') {
+    if (attention?.acceptance) {
       const hero = el('div', 'pm-accept-hero');
       const aLabel = el('div', 'pm-accept-label');
-      aLabel.append(svgIcon('attention', 14), el('span', '', `团队报告「${m.targetMilestone || '当前阶段'}」· 待你验收`));
+      aLabel.append(svgIcon('attention', 14), el('span', '', attention.title));
       hero.append(aLabel);
       if (m.needAction) hero.append(el('p', 'pm-decision-prompt', m.needAction));
 
@@ -1391,10 +1442,10 @@
       hero.append(foot);
       if (shortcut) hero.append(shortcutHint(shortcut));
       actionCol.append(hero);
-    } else if (m.status === 'attention') {
+    } else if (attention) {
       const hRow = el('div', 'pm-hero-head-row');
       const dLabel = el('div', 'pm-decision-label');
-      dLabel.append(svgIcon('attention', 14), el('span', '', m.actionType === 'clarify' ? '需要你澄清或回复' : '需要你决定'));
+      dLabel.append(svgIcon('attention', 14), el('span', '', attention.title));
       hRow.append(dLabel);
       if (shortcut) hRow.append(shortcutHint(shortcut));
       actionCol.append(hRow);
@@ -1440,8 +1491,8 @@
         discussBtn.addEventListener('click', () => openInMainChatWithTag(m));
         foot.append(discussBtn);
 
-        if (m.involvement === 'auto') {
-          const recIdx = Math.max(0, options.findIndex(opt => opt.recommended));
+        const recIdx = options.findIndex(opt => opt.recommended === true);
+        if (m.involvement === 'auto' && recIdx >= 0) {
           const autoBtn = el('button', 'pm-btn-ghost primary-tint', '采用推荐方案');
           autoBtn.type = 'button';
           autoBtn.id = 'pm-auto-resolve-btn';
@@ -1458,12 +1509,14 @@
         replyBtn.addEventListener('click', () => openInMainChatWithTag(m, '', { bindWork: true }));
         foot.append(replyBtn);
 
-        const resolvedBtn = el('button', 'pm-btn-ghost', '转入推进中');
-        resolvedBtn.type = 'button';
-        resolvedBtn.id = 'pm-mark-resolved-btn';
-        resolvedBtn.disabled = state.saving;
-        resolvedBtn.addEventListener('click', () => confirmOptionOnMatter(m, 0));
-        foot.append(resolvedBtn);
+        if (!m.activeQuestionId && m.actionType !== 'clarify') {
+          const resolvedBtn = el('button', 'pm-btn-ghost', '转入推进中');
+          resolvedBtn.type = 'button';
+          resolvedBtn.id = 'pm-mark-resolved-btn';
+          resolvedBtn.disabled = state.saving;
+          resolvedBtn.addEventListener('click', () => confirmOptionOnMatter(m, 0));
+          foot.append(resolvedBtn);
+        }
         actionCol.append(foot);
       }
     } else {
@@ -1682,9 +1735,31 @@
     if (m.shortSub) main.append(el('span', 'pm-row-sub', m.shortSub));
 
     const right = el('div', 'pm-row-right');
-    if (m.status === 'attention') {
-      const ctaText = m.actionType === 'accept' ? '验收 ›' : m.actionType === 'clarify' ? '澄清 ›' : '去决定 ›';
-      right.append(el('span', 'pm-row-cta', ctaText));
+    const attention = attentionPresentation(m);
+    if (attention) {
+      right.append(el('span', 'pm-row-cta', attention.rowCta));
+      if (attention.acceptance) {
+        const accept = el('button', 'pm-row-accept pm-btn-solid emerald', '验收通过');
+        accept.type = 'button';
+        if (attention.manualCue) {
+          top.append(el('span', 'pm-mini-badge warn', '核对后验收'));
+          accept.title = attention.manualCue;
+        }
+        accept.setAttribute('aria-label', `${attention.manualCue || ''}验收通过，完成「${m.title}」`);
+        accept.disabled = state.saving;
+        accept.addEventListener('click', async event => {
+          event.stopPropagation();
+          if (!accept.isConnected || state.saving) return;
+          const hadFocus = document.activeElement === accept;
+          const res = await acceptDoneOnMatter(m);
+          // Saving rebuilds the list with disabled controls. Restore the retry
+          // target only if focus stayed on that list, never over a new selection.
+          if (!res.ok && hadFocus && document.activeElement === sidebar.querySelector('.pm-side-scroll')) {
+            focusControl(matterRow(m.id)?.querySelector('.pm-row-accept'));
+          }
+        });
+        right.append(accept);
+      }
     } else if (m.updatedAt) {
       right.append(el('span', 'pm-row-time', formatClock(m.updatedAt)));
     }
@@ -2256,25 +2331,46 @@
     renderSheet();
   }
 
+  function mattersForWorkRefs(refs) {
+    if (!refs.size) return [];
+    return state.matters.filter(m => refs.has(m.activeWorkRef) || m.workRefs?.some(ref => refs.has(ref)));
+  }
+
+  function isSharedWorkRef(ref) {
+    return Boolean(ref) && mattersForWorkRefs(new Set([ref])).filter(m => !ENDED_STATUSES.includes(m.status)).length > 1;
+  }
+
+  function hasInheritedBatchLink(turn, work) {
+    if (!turn.matterId && !turn.matterSummary?.id) return false;
+    // Older continuations retained the per-matter scopes but not the selected tags.
+    if (work.some(r => Array.isArray(r?.requirementScopes) && r.requirementScopes.length > 1)) return true;
+    const receipts = work.filter(r => r?.operation === 'new' && r.workRef);
+    if (!receipts.length) return false;
+    const tagged = new Set((turn.contextTagIds || []).filter(id => typeof id === 'string' && id.startsWith('matter:'))
+      .map(id => id.slice('matter:'.length)));
+    for (const tag of turn.contextTags || []) if (tag?.kind === 'matter' && tag.matterId) tagged.add(tag.matterId);
+    return tagged.size > 1 && receipts.some(r =>
+      mattersForWorkRefs(new Set([r.workRef])).filter(m => tagged.has(m.id)).length > 1);
+  }
+
   function findMatterForTurn(turn) {
     if (!turn) return null;
-    if (typeof turn.matterId === 'string') {
-      const direct = getMatter(turn.matterId);
-      if (direct) return direct;
-    }
-    if (typeof turn.matterSummary?.id === 'string') {
-      const bySummary = getMatter(turn.matterSummary.id);
-      if (bySummary) return bySummary;
-    }
-    const refs = [
-      ...(turn.workRefs || []).map(r => (typeof r === 'string' ? r : r?.workRef)),
-      ...(turn.gatewayReceipts || []).map(r => r?.workRef),
-    ].filter(Boolean);
-    for (const ref of refs) {
-      const found = state.matters.find(m => Array.isArray(m.workRefs) && m.workRefs.includes(ref));
-      if (found) return found;
-    }
-    return null;
+    // Older batch turns inherited the first selected matter's ID and summary.
+    // Resolve those turns by their actual work references instead.
+    const work = [turn.work, turn.workRefs, turn.gatewayReceipts].flat().filter(Boolean);
+    const batch = hasInheritedBatchLink(turn, work);
+    if (!batch && typeof turn.matterId === 'string' && turn.matterId) return getMatter(turn.matterId);
+    const refs = new Set([
+      turn.workRef,
+      ...work.map(r => (typeof r === 'string' ? r : r?.workRef)),
+    ].filter(Boolean));
+    const matches = mattersForWorkRefs(refs);
+    const open = matches.filter(m => !ENDED_STATUSES.includes(m.status));
+    // Chat uses the returned record for one-click acceptance. A summary of
+    // the first item in a batch cannot resolve multiple open owners.
+    if (open.length > 1) return null;
+    const summary = !batch && turn.matterSummary?.id && getMatter(turn.matterSummary.id);
+    return summary || open[0] || matches[0] || null;
   }
 
   function anotherDialogOpen() {
@@ -2960,7 +3056,12 @@
   }
 
   function acceptanceReport(matter) {
-    const checks = matter.acceptanceChecks?.length ? matter.acceptanceChecks : ['团队未提供验证说明，请对照验收标准核对'];
+    const checks = [...(matter.acceptanceChecks || [])];
+    if (attentionKind(matter) === 'manual_accept' || !matter.verification) {
+      checks.unshift(manualCue);
+    } else if (!checks.length) {
+      checks.push('团队未提供验证说明，请对照验收标准核对');
+    }
     if (matter.targetMilestone !== '更新生产') return checks;
     const record = matter.productionCheck;
     if (!record || !record.workRef || record.workRef !== matter.activeWorkRef)
@@ -2975,6 +3076,8 @@
   }
 
   window.jarvisProjectsMatters = {
+    attentionKind,
+    attentionPresentation,
     acceptanceReport,
     refresh,
     openMatter,
@@ -2985,6 +3088,7 @@
     getProject,
     getLiveProgress: live.get,
     findMatterForTurn,
+    isSharedWorkRef,
     sendMutation,
     checkCurrentCard,
     confirmOptionOnMatter,
@@ -3006,6 +3110,8 @@
       organizationsAvailable: state.organizationsAvailable,
     }),
   };
+
+  window.projectsMattersUI = window.jarvisProjectsMatters;
 
   Promise.resolve(jarvis.ready).then(() => {
     if (jarvis.state?.projectsMatters) refresh();

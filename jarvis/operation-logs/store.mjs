@@ -269,9 +269,10 @@ function modelFailure(usage, data) {
 
 // Resolve late host acknowledgements and ticket links at read time. A new
 // review in an existing turn must not retroactively claim its earlier steps.
-function routerReviewReader(db) {
+function routerReviewReader(db, indexed=false) {
+  // The standalone usage reader also supports archives without store indexes.
   const relays=db.prepare(`SELECT id,
-      CASE WHEN json_type(refs,'$.reviewRelay')='text' THEN json_extract(refs,'$.reviewRelay') END AS digest FROM entries
+      CASE WHEN json_type(refs,'$.reviewRelay')='text' THEN json_extract(refs,'$.reviewRelay') END AS digest FROM entries ${indexed ? 'INDEXED BY entries_turn_inputs' : ''}
     WHERE event='user/message' AND role='router' AND organization_id=? AND json_extract(refs,'$.sessionId')=?
       AND json_extract(refs,'$.historyId') IS ? AND json_extract(refs,'$.nativeTurn')=?
       AND json_extract(refs,'$.sessionSeq')<? AND json_extract(refs,'$.reviewRelay') IS NOT NULL
@@ -358,10 +359,16 @@ function currentDepartment(tickets, org, owner) {
   return true;
 }
 
+function candidateCard(input) {
+  const data = parseDetail(input.detail).sessionEvent?.data;
+  try { return JSON.parse(data.content.filter(item => item.type === 'text').map(item => item.text).join('\n')); }
+  catch { return; }
+}
+
 // A Router turn can get more candidates after a failed call. Whole-turn
 // correlations are useful for browsing, but do not date those admissions.
 function candidateInputs(db) {
-  const inputs = db.prepare(`SELECT refs,detail FROM entries WHERE event='user/message' AND role='router'
+  const inputs = db.prepare(`SELECT refs,detail FROM entries INDEXED BY entries_turn_inputs WHERE event='user/message' AND role='router'
     AND organization_id=? AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.historyId')=?
     AND json_extract(refs,'$.nativeTurn')=? AND json_extract(refs,'$.sessionSeq')<?`);
   return (org, refs) => {
@@ -369,10 +376,7 @@ function candidateInputs(db) {
     for (const input of inputs.iterate(org, refs.sessionId, refs.historyId, refs.nativeTurn, refs.sessionSeq)) {
       const id = JSON.parse(input.refs).triggerId;
       if (!id) continue;
-      const data = parseDetail(input.detail).sessionEvent?.data;
-      let card;
-      try { card = JSON.parse(data.content.filter(item => item.type === 'text').map(item => item.text).join('\n')); }
-      catch { continue; }
+      const card = candidateCard(input);
       if (card?.kind !== 'candidate' && card?.kind !== 'resume_candidate') continue;
       if ((card.trigger_id ?? card.triggerId) !== id) continue;
       admitted.add(id);
@@ -380,6 +384,41 @@ function candidateInputs(db) {
         for (const peer of card.batch) if (typeof peer?.trigger_id === 'string') admitted.add(peer.trigger_id);
     }
     return admitted;
+  };
+}
+
+// Successful retries need not produce another assistant/attempt. Look up
+// only this trigger's relays, then verify a reply and clean end in the same
+// native history. Collection order and wall clocks can both be misleading.
+function candidateRetryReader(db) {
+  const inputs = db.prepare(`SELECT refs,detail FROM entries INDEXED BY entries_org_trigger
+    WHERE organization_id=? AND json_extract(refs,'$.triggerId')=? AND event='user/message' AND role='router'
+      AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.historyId')=?
+      AND json_extract(refs,'$.nativeTurn')>? AND json_extract(refs,'$.sessionSeq')>?`);
+  const outcomes = db.prepare(`SELECT event,level,json_extract(refs,'$.sessionSeq') AS seq,
+      CASE WHEN event='turn/end' THEN json_extract(log_detail(detail),'$.sessionEvent.data.reason.kind') END AS reason
+    FROM entries INDEXED BY entries_turn_outcomes WHERE event IN (${outcomeEvents})
+      AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+      AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq')>?
+      AND organization_id=? AND role='router' AND event IN ('assistant/message','turn/end')
+    ORDER BY json_extract(refs,'$.sessionSeq')`);
+  return (org,refs,endSeq,trigger) => {
+    if (!trigger || !Number.isSafeInteger(endSeq)) return false;
+    for (const input of inputs.iterate(org,trigger,refs.sessionId,refs.historyId,refs.nativeTurn,endSeq)) {
+      const {nativeTurn,sessionSeq} = JSON.parse(input.refs), card = candidateCard(input);
+      if (!Number.isSafeInteger(nativeTurn) || !Number.isSafeInteger(sessionSeq) ||
+          card?.kind!=='resume_candidate' || card.trigger_id!==trigger || card.retry_of_turn!==refs.nativeTurn) continue;
+      let reply;
+      for (const row of outcomes.iterate(refs.sessionId,nativeTurn,refs.historyId,sessionSeq,org)) {
+        if (!Number.isSafeInteger(row.seq)) break;
+        if (row.event==='turn/end') {
+          if (reply!==undefined && reply<row.seq && row.level==='info' && row.reason==='stop') return true;
+          break;
+        }
+        if (row.level==='info') reply=row.seq;
+      }
+    }
+    return false;
   };
 }
 
@@ -466,11 +505,106 @@ function pendingRouteLabel(store, org, trigger) {
   }
 }
 
-function commandLinks(db) {
+// SQLite cannot index each member of a JSON array. Keep the reverse
+// references in the same transaction as the source row, including relinks.
+function indexRoutingRefs(db) {
+  if (db.prepare("SELECT 1 FROM pragma_table_info('routing_refs') WHERE name='source_key'").get()) return;
+  const failure=alias=>`${alias}.event='assistant/attempt' AND ${alias}.role='router' AND ${alias}.level='error'`;
+  const insert=alias=>[['work','relatedWorkRefs'],['trigger','relatedTriggerIds']].map(([kind,field])=>
+    `INSERT OR IGNORE INTO routing_refs
+      SELECT ${alias}.organization_id,'${kind}',j.value,${alias}.id,${alias}.source_key
+      FROM ${alias==='e'?'entries e CROSS JOIN ':''}json_each(${alias}.refs,'$.${field}') j
+      WHERE ${failure(alias)} AND j.type='text';`).join('\n');
+  db.exec('SAVEPOINT log_routing');
+  try {
+    // Rebuild older indexes from the surviving entries. REPLACE can evict
+    // either unique identity without firing a DELETE trigger. Clean up only
+    // after an actual insert so INSERT OR IGNORE cannot erase a valid link.
+    db.exec(`DROP TRIGGER IF EXISTS routing_insert;
+      DROP TRIGGER IF EXISTS routing_update;
+      DROP TRIGGER IF EXISTS routing_delete;
+      DROP TABLE IF EXISTS routing_refs;
+      CREATE TABLE routing_refs(
+        organization_id TEXT,kind TEXT,ref TEXT,entry_id INTEGER,source_key TEXT NOT NULL,
+        PRIMARY KEY(organization_id,kind,ref,entry_id)) WITHOUT ROWID;
+      CREATE INDEX routing_entries ON routing_refs(entry_id);
+      CREATE INDEX routing_sources ON routing_refs(source_key);
+      CREATE TRIGGER routing_insert AFTER INSERT ON entries BEGIN
+        DELETE FROM routing_refs WHERE entry_id=NEW.id OR source_key=NEW.source_key;
+        ${insert('NEW')}
+      END;
+      CREATE TRIGGER routing_update AFTER UPDATE OF id,source_key,organization_id,event,role,level,refs ON entries
+        WHEN (${failure('OLD')}) OR (${failure('NEW')}) BEGIN
+        DELETE FROM routing_refs WHERE entry_id=OLD.id;
+        ${insert('NEW')}
+      END;
+      CREATE TRIGGER routing_delete AFTER DELETE ON entries WHEN ${failure('OLD')} BEGIN
+        DELETE FROM routing_refs WHERE entry_id=OLD.id;
+      END;
+      ${insert('e')}
+      RELEASE log_routing`);
+  } catch (error) {
+    db.exec('ROLLBACK TO log_routing; RELEASE log_routing');
+    throw error;
+  }
+}
+
+function routingEvidence(db,attempts,commands) {
+  const failures = new Map(), byEvent = new Map(), review = routerReviewReader(db,true);
+  const candidates = candidateInputs(db), delegated = delegatedCandidateReader(db), retried = candidateRetryReader(db);
+  const next = db.prepare(`SELECT id,event,level,trace_id,refs,json_extract(log_detail(detail),'$.sessionEvent.data.reason.kind') AS reason
+    FROM entries WHERE event IN (${outcomeEvents}) AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
+    AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq')>? AND organization_id=?
+    AND event IN ('turn/end','assistant/message','assistant/attempt') ORDER BY json_extract(refs,'$.sessionSeq') LIMIT 1`);
+  const scoped = new Set();
+  for (const row of attempts) {
+    const refs = JSON.parse(row.refs);
+    if (!refs.historyId || !refs.sessionId || !Number.isSafeInteger(refs.nativeTurn) || !Number.isSafeInteger(refs.sessionSeq)) continue;
+    const { verified } = review(row.organization_id, refs, refs.nativeTurn);
+    const end = next.get(refs.sessionId, refs.nativeTurn, refs.historyId, refs.sessionSeq, row.organization_id);
+    const terminal = end?.event === 'turn/end' && end.reason === 'error';
+    // Some hosts also store a failed turn/end against every local candidate.
+    // Keep both error rows, but scope that summary to the same actual call.
+    const endRefs = terminal && JSON.parse(end.refs);
+    const localEnd = terminal && end.level === 'error' && endRefs.relatedWorkRefs;
+    if (refs.relatedTriggerIds?.length) scoped.add(row.id);
+    if (localEnd?.length) scoped.add(end.id);
+    const attach = (trace, evidence, event = row) => {
+      if (trace === event.trace_id) return;
+      if (!failures.has(trace)) failures.set(trace, new Map());
+      failures.get(trace).set(event.id, { org: row.organization_id, ...evidence, terminal });
+      if (!byEvent.has(event.id)) byEvent.set(event.id, new Set());
+      byEvent.get(event.id).add(trace);
+    };
+    const admitted = candidates(row.organization_id, refs);
+    const resumed = trigger => end?.event === 'assistant/message' ||
+      terminal && retried(row.organization_id,refs,endRefs.sessionSeq,trigger);
+    for (const ref of refs.relatedWorkRefs ?? []) {
+      const trace = `work:${row.organization_id}:${ref}`, command = commands.get(trace);
+      if (!command || refs.relatedTriggerIds?.length &&
+          (!refs.relatedTriggerIds.includes(command.triggerId) || !admitted.has(command.triggerId))) continue;
+      // The command retains its original receivedAt even when admission
+      // succeeds later. The validated consumption is stronger than that date.
+      const recovered = command.applied || resumed(command.triggerId);
+      attach(trace, { candidate: true, recovered });
+      if (localEnd && localEnd.includes(ref)) attach(trace, { attempt: row.id, recovered }, end);
+    }
+    for (const id of admitted) {
+      if (!refs.relatedTriggerIds?.includes(id)) continue;
+      const edge = delegated(row.organization_id, id);
+      if (edge) attach(edge.trace, { edge, recovered: resumed(id) });
+    }
+    for (const { link, ticket, proof } of verified) attach(link[0], { ticket, proof });
+  }
+  return {failures,byEvent,scoped:JSON.stringify([...scoped])};
+}
+
+function commandLinks(db,trace) {
   const commands = new Map();
   const rows = db.prepare(`SELECT trace_id,organization_id,detail FROM entries INDEXED BY entries_work_summary WHERE event='gateway/command/snapshot'
-    AND trace_id LIKE 'work:%' AND json_extract(log_detail(detail),'$.record.operation')='new' ORDER BY id`);
-  for (const row of rows.iterate()) {
+    AND trace_id LIKE 'work:%' ${trace ? 'AND trace_id=?' : ''}
+    AND json_extract(log_detail(detail),'$.record.operation')='new' ORDER BY id`);
+  for (const row of rows.iterate(...(trace ? [trace] : []))) {
     const command = parseDetail(row.detail).record;
     if (!command) continue;
     const receipt = command.consumption;
@@ -479,7 +613,7 @@ function commandLinks(db) {
         row.trace_id !== `work:${row.organization_id}:${command.workRef}`) continue;
     commands.set(row.trace_id, { org: row.organization_id, conversationId: command.origin.conversationId,
       workRef: command.workRef, predecessor: command.predecessorWorkRef, triggerId: command.triggerId,
-      ticketId: receipt?.outcome === 'applied' ? receipt.ticketId : undefined,
+      applied: receipt?.outcome === 'applied', ticketId: receipt?.outcome === 'applied' ? receipt.ticketId : undefined,
       rejected: command.transport === 'rejected' || !!receipt && receipt.outcome !== 'applied' });
   }
   for (const command of commands.values()) {
@@ -603,10 +737,10 @@ function writesSettled(rows, report, reportResult, source, matches, store) {
   return pending.size === 0;
 }
 
-function confirmedClosures(store) {
+function confirmedClosures(store, traceId) {
   const ids = new Set();
   const rows = store.db.prepare(`SELECT id,at,organization_id,event,refs,detail FROM entries
-    WHERE level='error' AND ((event='turn/end' AND role='worker') OR ${targetEnded})`);
+    WHERE ${traceId ? 'trace_id=? AND' : ''} level='error' AND ((event='turn/end' AND role='worker') OR ${targetEnded})`);
   const ticket = store.db.prepare(`SELECT level,refs,detail FROM entries WHERE organization_id=?
     AND json_extract(refs,'$.ticketId')=? AND event='core/ticket/snapshot' ORDER BY id DESC LIMIT 1`);
   const preceding = store.db.prepare(`SELECT id,event,at,level,organization_id,role,refs,detail FROM entries
@@ -637,7 +771,7 @@ function confirmedClosures(store) {
     WHERE json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=? AND json_extract(refs,'$.historyId')=?
       AND event IN ('tool/call','tool/result') AND id NOT IN (?,?)
     ORDER BY json_extract(refs,'$.sessionSeq')`);
-  for (const row of rows.iterate()) {
+  for (const row of rows.iterate(...(traceId ? [traceId] : []))) {
     const { record, sessionEvent: end } = parseDetail(row.detail);
     if (row.event === 'core/disposition/snapshot') {
       if (record && !record.error && !record.failure && !record.consumption?.error && record.status !== 'failed') ids.add(row.id);
@@ -1840,6 +1974,1106 @@ function legacySnapshotKey(row, keys) {
   return scope.length === 1 ? scope[0] : undefined;
 }
 
+function validToolResult(callId,nativeTurn,seq,sources,data,omitted) {
+  const message=data.message;
+  if(typeof callId!=='string'||!callId||omitted)return false;
+  if(data.step!==undefined&&(!Number.isSafeInteger(data.step)||data.step<0))return false;
+  if(data.turn!==undefined&&data.turn!==nativeTurn)return false;
+  if([data.callId,message?.callId,message?.toolCallId].some(id=>id!==undefined&&id!==callId)||
+     (message?.role!==undefined&&message.role!=='tool')||
+     (message?.source!==undefined&&(message.source?.kind!=='tool'||message.source.callId!==callId)))return false;
+  // An explicit native link is authoritative. Never guess a replacement if it is malformed.
+  if(sources!==undefined&&(!Array.isArray(sources)||sources.length!==1||
+     !Number.isSafeInteger(sources[0])||sources[0]<0||!(sources[0]<seq)))return false;
+  if(seq!==undefined&&(!Number.isSafeInteger(seq)||seq<0))return false;
+  return true;
+}
+
+const timelineLabels = { intake:'接单理解', route:'分派决策', work:'动手执行', wait_children:'等待下级', review:'结果审核' };
+const healthLabels = { active:'正常推进中', long_command:'慢命令执行中', attention:'等待响应中',
+  stalled:'疑似停滞', completed:'已完成', failed:'执行失败', stopped:'已停止' };
+const timelineLimit = 100_000;
+const outgoingEvent = 'instance/process-delegation/out/snapshot';
+const incomingEvent = 'instance/process-delegation/in/snapshot';
+const ticketEvent = 'core/ticket/snapshot';
+const entryEvents = new Set(['gateway/command/snapshot',ticketEvent,'user/message']);
+const isoTime = ms => new Date(ms).toISOString();
+const chronological = (a,b) => a.ms-b.ms || a.id-b.id;
+const terminal = status => status==='completed' || status==='failed' || status==='stopped';
+
+function timelineText(value, fallback, limit=100) {
+  if (!nonempty(value)) return fallback;
+  // Check the whole line before clipping. A SQLite identifier may contain
+  // spaces, quotes or line breaks, so never assume it is a single token.
+  const line=value.replace(/\s+/g,' ');
+  const quotedIdentifier=/\b(?:table|column|index|trigger|view|database|function) ["'`\[]/i.test(line);
+  const schemaError=/\b(?:primary key missing on table |cannot modify .+ because it is a view\b)/i.test(line) ||
+    /\bthere is already another table or index with this name\b/i.test(line) ||
+    /\bforeign key on\b/i.test(line) && /\bshould reference\b/i.test(line) && /\bof table\b/i.test(line) ||
+    /\b(?:table|column|index|trigger|view|database) /i.test(line) &&
+    /\b(?:already exists|has (?:no column|\d+ columns?)|not found|does not exist|may not be)\b/i.test(line);
+  const diagnostic=/\b(?:ERR_\w+|SQLITE(?:_\w+)?|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|file:|database (?:disk image|is |schema|connection|table)|disk I\/O error|no such (?:table|column|function|index|database|trigger|view|collation sequence|module)|(?:duplicate|ambiguous) column name|syntax error|constraint failed|datatype mismatch|unrecognized token|cannot (?:start|commit|rollback|drop|rename|add column)|wrong number of arguments to function|transaction|malformed (?:database|schema)|unable to open database|unique constraint|misuse of|foreign key mismatch|(?:\w*Error|Exception)\s*:|at (?:async |new )?[\w.$<>]+(?:\s*\(|:\d+)|node:internal|stack trace|line \d+:\d+)/i;
+  const buildFile=/\b(?:(?:Make|GNUmake|Docker|Jenkins|Container|Rake|Vagrant|Gem|Pod|Proc|Just|Brew|Caddy|Pip|Fast|Guard|Cap)file|CODEOWNERS|CONTRIBUTING|CHANGELOG|LICENSE|README|AUTHORS|NOTICE|SECURITY)\b/i;
+  // Allow decimal numbers and versions such as v2.1.3. Both the basename
+  // and extension can otherwise use Unicode letters or numeric suffixes.
+  const filename=/[\/\\]|%(?:25)*(?:2f|5c|2e)|(?<![\p{L}\p{M}\p{N}_-])(?!v?\d+\.\d+(?![\p{L}\p{M}\p{N}_-]))[\p{L}\p{M}\p{N}_-]*\.[\p{L}\p{M}\p{N}_-]+/iu;
+  if (quotedIdentifier || schemaError || diagnostic.test(line) || buildFile.test(line) || filename.test(line)) return fallback;
+  return cleanLine(redactText(value),limit) || fallback;
+}
+
+// Use the same proof checks as the list, but start with only the attempts
+// reachable from this work, its child submissions and its review receipts.
+function timelineRouting(db,work,sources) {
+  const lookup=db.prepare('SELECT entry_id FROM routing_refs WHERE organization_id=? AND kind=? AND ref=?');
+  const ids=new Set();
+  const collect=rows=>{for (const row of rows) ids.add(row.entry_id);};
+  collect(lookup.iterate(work[1],'work',work[2]));
+  let reviews;
+  for (const row of sources) {
+    if (row.trigger) collect(lookup.iterate(row.link.child,'trigger',row.trigger));
+    if (!row.refs.reviewKeys?.length || !row.refs.ticketId) continue;
+    reviews ??= db.prepare(`SELECT a.id AS entry_id FROM entries d INDEXED BY entries_review_ticket
+      CROSS JOIN entries r INDEXED BY entries_review_relays
+      CROSS JOIN entries a INDEXED BY entries_turn_outcomes
+      WHERE d.event='instance/native-delivery/snapshot' AND d.organization_id=? AND json_extract(d.refs,'$.reviewTicket')=?
+        AND r.event='user/message' AND r.organization_id=d.organization_id AND json_extract(r.refs,'$.reviewRelay') IS NOT NULL
+        AND json_extract(r.refs,'$.reviewRelay')=json_extract(d.refs,'$.reviewAdmission')
+        AND a.event IN (${outcomeEvents}) AND a.event='assistant/attempt' AND a.role='router' AND a.level='error'
+        AND a.organization_id=r.organization_id AND json_extract(a.refs,'$.sessionId')=json_extract(r.refs,'$.sessionId')
+        AND json_extract(a.refs,'$.nativeTurn')=json_extract(r.refs,'$.nativeTurn')
+        AND json_extract(a.refs,'$.historyId')=json_extract(r.refs,'$.historyId')
+        AND json_extract(a.refs,'$.sessionSeq')>json_extract(r.refs,'$.sessionSeq')`);
+    collect(reviews.iterate(row.org,row.refs.ticketId));
+  }
+  if (!ids.size) return [];
+  const attempts=db.prepare(`SELECT id,organization_id,trace_id,refs FROM entries
+    WHERE id IN (SELECT value FROM json_each(?)) AND event='assistant/attempt' AND role='router' AND level='error'`);
+  return routingEvidence(db,attempts.iterate(JSON.stringify([...ids])),commandLinks(db,work[0])).failures.get(work[0]) ?? [];
+}
+
+// Read only the small archive columns. Native step times are trusted only
+// after receipt verification. Never advance the accounting queue on a GET.
+function timelineEntries(store, traceId, work) {
+  const {db} = store;
+  const ticket=/^ticket:([^:]+):(.+)$/.exec(traceId);
+  // Before step receipts have been indexed there is nothing to join.
+  const steps=db.prepare('SELECT 1 FROM usage_steps LIMIT 1').get();
+  const select = index => `SELECT e.id,e.at,e.organization_id,
+      NULLIF(e.role,'worker'),NULLIF(e.level,'info'),e.event,NULLIF(e.summary,e.event),e.refs,e.historical
+      ${steps ? ',s.time_ms,s.step' : ''}
+    FROM entries e INDEXED BY ${index}
+    ${steps ? `LEFT JOIN usage_steps s ON s.entry_id=e.id AND s.source_key=e.source_key AND s.event=e.event
+      AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=s.entry_id)` : ''}
+    WHERE `;
+  const query = db.prepare(select('entries_trace')+'e.trace_id=? ORDER BY e.id LIMIT ?');
+  query.setReturnArrays(true);
+  const readName=db.prepare('SELECT organization_name AS name FROM entries WHERE id=?');
+  const emptyRefs={}, rows=[], sources=[], requestsById=new Map(), byOrg=new Map(), nativeRows=new Map();
+  const read=db.prepare('SELECT detail FROM entries WHERE id=?');
+  let checkClosures = false, unordered=false;
+  function add(a) {
+    const id=a[0],at=a[1],org=a[2],role=a[3],level=a[4],event=a[5],
+      summary=a[6],json=a[7],historical=a[8],stepTime=a[9],step=a[10];
+    if (rows.length >= timelineLimit) throw new UserError('这条流程的记录太多，暂时无法完整显示时间线。',503);
+    const ms=Date.parse(at);
+    if (!Number.isFinite(ms)) throw new UserError('这条流程有记录缺少有效时间，暂时无法显示时间线。',503);
+    const tool=event==='tool/call' || event==='tool/result';
+    const stepEvent=event==='step/start' || event==='step/end';
+    const metadata=event.startsWith('job/') || event.endsWith('/snapshot') || event.startsWith('instance/') ||
+      event==='turn/end' || json.includes('OrganizationId');
+    const fallback=json.includes('observed-fallback');
+    const needsRefs = fallback || metadata || tool || stepEvent || level==='error' || stepTime!=null || event==='session/end-seed' ||
+      requests.has(event) && json.includes('modelUsage');
+    const refs = !needsRefs || json==='{}' ? emptyRefs : JSON.parse(json);
+    const row = {id,at,ms,org,role:role ?? 'worker',level:level ?? 'info',event,summary:summary ?? event,
+      refs,stepTime,step,historical,error:level==='error',call:refs.callId,tool:refs.toolName,sources:refs.toolSources,
+      unverified:false,closures:0,delegationId:refs.delegationId,reportState:undefined};
+    if (fallback && refs.timeBasis==='observed-fallback') row.observed=row.observation=true;
+    if (level==='error' && (event==='turn/end' || event==='core/disposition/snapshot')) checkClosures = true;
+    if (requests.has(event)) requestsById.set(id,row);
+    if (tool || stepEvent) {
+      nativeRows.set(id,row);
+      row.fatal=timelineFatal(refs);
+      row.error ||= row.fatal || !!refs.isError || failedStatus(refs);
+      row.invalid=!!refs.detailOmitted;
+      row.unverified=row.invalid || tool && !row.error && row.tool==='orchestrator_report';
+    } else if (metadata) {
+      timelineEvidence(row,read);
+      if (row.trigger || event===ticketEvent && refs.reviewKeys) sources.push(row);
+    }
+    let lane=byOrg.get(org);
+    if (!lane) {
+      lane={id:org,name:timelineText(readName.get(id).name,'未命名部门'),actions:[],rows:[],markers:[],children:[]};
+      byOrg.set(org,lane);
+    }
+    // A first observation can already be terminal. Keep its genuine start
+    // for this lane without counting the snapshot or the error twice.
+    if (row.dispatch && (!lane.firstDispatch || row.dispatch.ms<lane.firstDispatch.ms))
+      lane.firstDispatch=row.dispatch;
+    lane.rows.push(row);
+    if (needsRefs || event==='assistant/message' || event==='turn/start' || event==='user/message') lane.actions.push(row);
+    if (rows.length && chronological(rows[rows.length-1],row)>0) unordered=true;
+    rows.push(row);
+    return row;
+  }
+  // Bounded array reads avoid one SQLite iterator transition per entry.
+  for (const record of query.all(traceId,timelineLimit+1)) add(record);
+  if (ticket) {
+    const related=db.prepare(select('entries_org_ticket')+`e.organization_id=? AND json_extract(e.refs,'$.ticketId')=?
+      AND e.trace_id<>? ORDER BY e.id LIMIT ?`);
+    related.setReturnArrays(true);
+    for (const record of related.all(ticket[1],ticket[2],traceId,timelineLimit+1)) add(record);
+  }
+  // Older captures did not flag fatal steps. Check step and tool envelopes
+  // one at a time, with the same validation for plain and compressed rows.
+  if (nativeRows.size) {
+    const native=db.prepare(`SELECT id,detail FROM entries WHERE id IN (SELECT value FROM json_each(?))
+      AND (octet_length(detail)<>2 OR detail<>'{}')`);
+    for (const {id,detail} of native.iterate(JSON.stringify([...nativeRows.keys()])))
+      timelineEvidence(nativeRows.get(id),read,parseDetail(detail));
+    indexTimelineCalls(db,nativeRows,traceId);
+  }
+  const linked = db.prepare('SELECT id,at,organization_id,role,level,event,summary,refs FROM entries WHERE id=?');
+  linked.setReturnArrays(true);
+  // The router keeps its own turn trace. Use the list's confirmed links,
+  // never every candidate mentioned in the same turn. Keep older errors
+  // visible, but decide admission in native order before sorting by time.
+  const lastAdmission=new Map();
+  if (work) for (const [id,proof] of timelineRouting(db,work,sources)) {
+    const row=add(linked.get(id));
+    row.routing=proof;
+    row.delegationId=proof.edge?.request?.delegationId;
+    if (proof.attempt || proof.ticket || !proof.terminal && !proof.recovered) continue;
+    const key=keyOf(row.org,row.delegationId,row.refs.sessionId,row.refs.historyId);
+    const prior=lastAdmission.get(key);
+    if (prior && prior.refs.sessionSeq>row.refs.sessionSeq) proof.superseded=true;
+    else {
+      if (prior) prior.routing.superseded=true;
+      lastAdmission.set(key,row);
+    }
+  }
+  if (checkClosures) {
+    const {ids} = confirmedClosures(store,traceId);
+    for (const row of rows) if (ids.has(row.id)) {
+      row.level='warn';
+      row.error=false;
+      row.turnOutcome=undefined;
+    }
+  }
+
+  // A verified review can belong exclusively to this work while the
+  // original message remains in a different turn trace. Use precisely the
+  // materialized work membership, including its attribution and dedup rules.
+  // SQLite sorts TEXT and BLOB above numbers. Only an integer total can
+  // prove overflow, and no other counter may carry a malformed value.
+  const counters=tokenFields.filter(field=>field!=='totalTokens').map(field=>{
+    const valid=`typeof(f.${field})='integer' AND f.${field} BETWEEN 0 AND 9007199254740991`;
+    return optionalCounters.includes(field) ? `(f.${field} IS NULL OR (${valid}))` : valid;
+  });
+  const facts = db.prepare(`SELECT f.status,
+      CASE WHEN f.totalTokens<=9007199254740991 THEN f.totalTokens END,
+      e.id,f.totalTokens>9007199254740991
+    FROM ${work ? `usage_groups g CROSS JOIN usage_members m ON m.group_id=g.id
+      CROSS JOIN usage_facts f ON f.entry_id=m.entry_id` : 'usage_facts f'}
+    CROSS JOIN entries e ON e.id=f.entry_id AND e.source_key=f.source_key
+    WHERE ${work ? "g.kind='work' AND g.key=? AND m.status=f.status AND f.shared=0" :
+      ticket ? '(f.trace_id=? OR (f.organization_id=? AND f.ticket_id=?))' : 'f.trace_id=?'}
+      AND f.duplicate_of IS NULL AND e.event IN (${requestEvents})
+      AND ((f.status='missing' AND ${tokenFields.map(field=>'f.'+field+' IS NULL').join(' AND ')}) OR
+        (f.status='counted' AND typeof(f.totalTokens)='integer' AND f.totalTokens>=0
+        AND ${counters.join(' AND ')}
+        AND (f.totalTokens>9007199254740991 OR
+          f.totalTokens=f.inputTokens+f.outputTokens+coalesce(f.cacheReadTokens,0)+coalesce(f.cacheWriteTokens,0))))
+      AND f.entry_id < COALESCE((SELECT MIN(entry_id) FROM usage_dirty),9223372036854775807)
+    LIMIT ?`);
+  facts.setReturnArrays(true);
+  const values=work ? [keyOf(work[1],work[2])] : ticket ? [traceId,ticket[1],ticket[2]] : [traceId];
+  for (const [status,tokens,id,overflow] of facts.iterate(...values,timelineLimit+1)) {
+    const row = requestsById.get(id) ?? add(linked.get(id));
+    row.usageStatus=overflow ? 'overflow' : status;
+    row.tokens=tokens;
+  }
+  if (!rows.length) throw new UserError('未找到这条流程的日志',404);
+  if (!unordered) return {rows,byOrg};
+  rows.sort(chronological);
+  for (const lane of byOrg.values()) {
+    lane.rows.sort(chronological);
+    lane.actions.sort(chronological);
+  }
+  return {rows,byOrg:new Map([...byOrg].sort((a,b)=>chronological(a[1].rows[0],b[1].rows[0])))};
+}
+
+function timelineOutcome(value) {
+  switch (value) {
+    case 'completed': case 'merged': case 'closed': case 'done': case 'succeeded': return 'completed';
+    case 'stopped': case 'cancelled': case 'canceled': case 'aborted': return 'stopped';
+    case 'failed': case 'error': case 'rejected': return 'failed';
+    case 'waiting': case 'blocked': case 'pending': return 'waiting';
+    case 'running': return 'running';
+  }
+}
+
+// Process snapshots can preserve both ends of a submit. The receiving
+// command is keyed by the original submit, never by the last note or stop.
+// Use this for new captures and for archives that only indexed observedAt.
+export function delegationTimes(record,incoming=false,fallbackStatus) {
+  const time=(...values)=>{
+    for (const value of values) {
+      if (typeof value==='string' && Number.isFinite(Date.parse(value))) return value;
+      if (Number.isSafeInteger(value) && value>=0 && value<=8640000000000000) return isoTime(value);
+    }
+  };
+  const commandId=record?.request?.commandId ?? record?.commandId;
+  const command=commandId && record?.commands?.[commandId]?.at;
+  const start=incoming ? time(command,record?.createdAt,record?.startedAt) :
+    time(record?.createdAt,record?.startedAt,command);
+  const handoff=record?.handoff, status=record?.snapshot?.status ?? record?.status ?? fallbackStatus;
+  const held=!incoming && (status==='blocked' || handoff?.stopping===true || !!handoff?.error ||
+    handoff?.retryAt!=null || record?.retryAt!=null);
+  const response=!held && !!(time(record?.finishedAt) || (incoming ? terminal(timelineOutcome(record?.phase)) :
+    record?.finished || handoff?.stopped?.executionStopped || terminal(timelineOutcome(status))));
+  const at=response ? time(record?.finishedAt,record?.at,record?.updatedAt) :
+    time(start,record?.at,record?.updatedAt,record?.finishedAt);
+  return {start,at,response,held};
+}
+
+export function timelineFatal(value) {
+  return value?.fatal===true || value?.error?.fatal===true ||
+    value?.result?.fatal===true || value?.result?.error?.fatal===true;
+}
+
+// A receipt can acknowledge progress, a request for help or a rejected
+// submission. No affirmative field may mask a conflicting block or argument.
+const successfulReportStates=new Set(['ready','completed','done','succeeded','success','ok','accepted','applied','reported']);
+function* reportParts(...roots) {
+  for (let part of roots) {
+    while (part && typeof part==='object' && !Array.isArray(part)) {
+      yield part;
+      part=part.result;
+    }
+  }
+}
+// These identifiers can disprove a match, but never establish a ticket
+// binding in place of the archived session references.
+const reportIds=[['ticket_id','ticketId'],['assignment_id','assignmentId']];
+function conflictingReportIds(row,part) {
+  for (const [key,alias] of reportIds) {
+    for (const value of [part[key],part[alias],part.terminal_completion?.[key]]) {
+      if (value==null) continue; // Absent optional references are archived as null.
+      const ids=row.reportIds ??= {};
+      if (ids[key]!==undefined && ids[key]!==value) return true;
+      ids[key]=value;
+    }
+  }
+  return false;
+}
+function pendingReport(part) {
+  return part.blocked===true || waitsForDepartment(part) || !!part.help_wait || !!part.helpWait || !!part.concludeSkippedReason ||
+    part.reported!==undefined && part.reported!==true || !!part.rejected || !!part.refused || part.accepted===false ||
+    part.notification==='internal_only' || [part.state,part.status,part.outcome].some(
+      value=>value!==undefined && !successfulReportStates.has(value));
+}
+function timelineReport(row,data) {
+  const call=row.event==='tool/call', content=data?.message?.content;
+  const payloads=call ? [data?.arguments] : Array.isArray(content)
+    ? content.filter(part=>part?.type==='text').map(part=>typeof part.text==='string' ? part.text : null)
+    : [content ?? (data?.reported!==undefined ? data : data?.result)];
+  let invalid=false, affirmative=false, structured=false;
+  const parts=[...reportParts(row.refs,data,data?.message)];
+  for (let value of payloads) {
+    if (call && value===undefined) continue; // Older calls have no archived arguments.
+    if (typeof value==='string') {
+      try { value=/^\s*\{/.test(value) ? JSON.parse(value) : null; } catch { value=null; }
+    }
+    if (!value || typeof value!=='object' || Array.isArray(value)) { invalid=true; continue; }
+    structured=true;
+    for (const part of reportParts(value)) {
+      affirmative ||= part.reported===true;
+      parts.push(part);
+    }
+  }
+  const report=row.tool==='orchestrator_report';
+  // A plain-text tool can return ordinary prose. A structured result must
+  // be consistent across all its text blocks, even if its name is missing.
+  row.blocked=invalid && (report || structured || payloads.length>1);
+  for (const part of parts) {
+    row.fatal ||= timelineFatal(part);
+    row.blocked ||= pendingReport(part) || (report || !row.tool) && conflictingReportIds(row,part);
+    if (failedStatus(part)) row.reportState='failed';
+    const rejected=part.reported===false || failedStatus(part) || !!nativeFailure(part) ||
+      !!part.rejected || !!part.refused || part.accepted===false;
+    if (!call && (report || !row.tool)) row.badResult ||= rejected;
+    else row.blocked ||= rejected;
+  }
+  row.badResult ||= row.fatal;
+  if (!call) {
+    row.validReport=affirmative && !row.badResult && !row.blocked;
+    if (!row.error && !row.badResult) row.unverified ||= row.blocked || report && !row.validReport;
+  }
+}
+
+function timelineEvidence(row,read,envelope) {
+  const {refs,event,summary} = row;
+  const ticket = event===ticketEvent, out = event===outgoingEvent, incoming = event===incomingEvent;
+  const gateway = event.startsWith('gateway/');
+  const job = event==='job/registered' || event==='job/settled';
+  const tool = event==='tool/call' || event==='tool/result';
+  const end = event==='turn/end';
+  const detail = envelope ?? (ticket || out || incoming || gateway || job || end ? parseDetail(read.get(row.id).detail) : null);
+  const record = detail?.record, data = detail?.sessionEvent?.data;
+  const assignment = ticket && Array.isArray(record?.assignments) ? record.assignments.at(-1) : null;
+  const authority = ticket ? record?.mandate?.basis?.delegation : undefined;
+  const request = record?.request;
+  const parent = refs.parentOrganizationId ?? refs.fromOrganizationId ?? (incoming ?
+    record?.source ?? request?.parentInstanceId ?? request?.path?.at?.(-1) : authority?.parentInstanceId);
+  const child = refs.targetOrganizationId ?? request?.targetInstanceId ?? record?.snapshot?.childInstanceId;
+  row.delegationId=refs.delegationId ?? request?.delegationId ?? authority?.delegationId ??
+    record?.delegationId ?? record?.snapshot?.delegationId ?? data?.delegationId;
+  row.passive=event==='gateway/deliveries/snapshot' || event==='gateway/work_links/snapshot' ||
+    event==='instance/native-delivery/snapshot' || event==='instance/process-runtime/request/snapshot';
+  // Archive observation time is not evidence of execution. Keep the
+  // relationship, but only use a separately recorded source clock for timing.
+  if (detail?.timeBasis==='observed-fallback') row.observed=true;
+  const delegation=out || incoming ? delegationTimes(record,incoming,refs.status) : null;
+  if (event.endsWith('/snapshot')) {
+    const source=delegation?.at ?? record?.ended?.at ?? refs.sourceAt ?? record?.at ?? detail?.sourceAt;
+    const ms=typeof source==='string' ? Date.parse(source) : NaN;
+    if (Number.isFinite(ms)) {
+      row.ms=ms;
+      row.at=isoTime(ms);
+      if (delegation?.at) row.observation=row.observed=false;
+    }
+    else if (String(refs.timeBasis).startsWith('observed') || String(detail?.timeBasis).startsWith('observed') ||
+        refs.sourceAt===null || detail?.sourceAt===null ||
+        row.historical && refs.timeBasis!=='source' || refs.observedAt===row.at && !refs.sourceAt ||
+        detail?.observedAt===row.at && !detail?.sourceAt) row.observed=true;
+  }
+  if (out || incoming || parent || refs.targetOrganizationId) {
+    const sending=out || (!incoming && refs.targetOrganizationId);
+    if (delegation?.response && delegation.start) {
+      const ms=Date.parse(delegation.start);
+      if (row.observed || ms<=row.ms) row.dispatch={id:row.id,ms,at:isoTime(ms),event,role:row.role,refs,measured:true};
+    }
+    if (out) {
+      row.childTicket=record?.snapshot?.ticketId ?? record?.ticketId;
+      row.replyOutcome=timelineOutcome(record?.snapshot?.status ?? record?.status ?? refs.status);
+      if (child && request?.operation==='submit' && request.commandId && request.delegationId)
+        row.trigger=digest(JSON.stringify(['delegation',row.org,request.delegationId,request.commandId])).slice(0,32);
+    }
+    row.link = {parent:sending ? row.org : parent, child:sending ? child : row.org,
+      key:row.delegationId,
+      outbound:out, incoming, response:out && delegation.response,held:out && delegation.held,
+      submit:!request?.operation || request.operation==='submit'};
+  }
+  if (ticket || gateway && !row.passive) {
+    row.activeAssignment=assignment?.state==='pending' || assignment?.state==='running';
+    row.applied=record?.consumption?.outcome==='applied' &&
+      (!record.consumption.commandId || record.consumption.commandId===record.id) &&
+      (!record.consumption.triggerId || record.consumption.triggerId===record.triggerId);
+    row.taskTitle = record?.title ?? request?.summary ?? record?.summary ?? summary;
+    row.outcome = timelineOutcome(record?.ended?.outcome ?? record?.status ?? record?.state ?? record?.outcome ??
+      refs.outcome ?? refs.status ?? (gateway ? record?.kind : undefined));
+    if (ticket && !record?.ended && assignment && !row.outcome) {
+      const state=ticketState(record);
+      row.outcome = state?.status==='error' ? (assignment.report?.state==='failed' ? 'failed' : 'waiting') : state?.status;
+    }
+    if (record?.transport==='rejected' && record?.operation==='new') row.outcome='failed';
+    const report=assignment?.report;
+    // Cancellation ends the assignment before the ticket and survives stop confirmation.
+    row.hasCancellation=ticket && !!record?.cancellation;
+    row.held=ticket && (row.hasCancellation || record?.status==='blocked' || record?.state==='blocked' || refs.status==='blocked' ||
+      !!record?.attention && !record.attention.answeredBy);
+    if (row.held) row.outcome=row.hasCancellation && record.ended?.outcome==='stopped' ? 'stopped' : 'waiting';
+    row.report = !row.held && report?.state==='ready' &&
+      [...reportParts(report)].every(part=>!pendingReport(part) && !nativeFailure(part));
+    if (ticket) {
+      row.ticketId=record?.id ?? refs.ticketId;
+      row.assignmentId=assignment?.id ?? refs.assignmentId;
+    }
+    row.review = !!(record?.ended || assignment?.resultReviews?.length);
+  } else if (incoming) {
+    row.ticketId=record?.ticketId ?? record?.snapshot?.ticketId ?? refs.ticketId;
+    row.outcome=timelineOutcome(record?.phase ?? refs.status);
+  } else if (end) {
+    const reason = data?.reason?.kind ?? refs.reason?.kind ?? refs.reason;
+    row.turnOutcome = row.level==='error' ? 'failed' : reason==='stop' ? 'completed' : timelineOutcome(reason);
+  } else if (event==='instance/stop' || event==='instance/exit') row.outcome='stopped';
+  else if (event==='instance/initialization-failed') row.outcome='failed';
+  if (event==='step/start' || event==='step/end') {
+    row.nativeStep=data?.step;
+    row.nativeTurn=data?.turn;
+    row.fatal ||= timelineFatal(data);
+    row.unverified ||= !!detail?.omitted;
+  }
+  if (job || tool) {
+    if (data) {
+      row.nativeStep=data.step;
+      row.nativeTurn=data.turn;
+    }
+    row.call = job ? refs.jobId ?? data?.jobId : refs.callId ?? data?.callId ?? data?.message?.toolCallId ?? data?.message?.callId;
+    row.tool = refs.toolName ?? data?.name;
+    row.jobLabel = data?.label;
+    row.fatal=timelineFatal(data) || timelineFatal(refs);
+    if (tool) {
+      const native=detail?.sessionEvent;
+      row.nativeSeq=native?.seq;
+      row.sources=native ? native.sourceEventSeqs : refs.toolSources;
+      row.pairStep=native ? data?.step ?? null : refs.toolStep ?? refs.step;
+      row.invalid=!!detail?.omitted || !!refs.detailOmitted ||
+        refs.sessionSeq!=null && count(refs.sessionSeq)===null ||
+        native?.seq!==undefined && refs.sessionSeq!==undefined && native.seq!==refs.sessionSeq ||
+        data?.step!==undefined && count(data.step)===null ||
+        data?.turn!==undefined && refs.nativeTurn!=null && data.turn!==refs.nativeTurn ||
+        data?.callId!==undefined && data.callId!==row.call ||
+        event==='tool/result' && !validToolResult(row.call,refs.nativeTurn ?? data?.turn,native?.seq ?? refs.sessionSeq,
+          row.sources,data ?? {},refs.detailOmitted);
+      row.unverified=row.invalid;
+    }
+    row.badResult = !!(nativeFailure(data) || failedStatus(data) || failedStatus(data?.result) || data?.reported===false ||
+      data?.result?.reported===false || failedStatus(refs) || refs.isError);
+    if (event==='tool/result' || event==='tool/call' && (!row.tool || row.tool==='orchestrator_report'))
+      timelineReport(row,data);
+  }
+  row.error ||= row.fatal || row.badResult || row.outcome==='failed' || row.turnOutcome==='failed' ||
+    row.replyOutcome==='failed' || (incoming || out) && !!record?.error;
+  if (row.passive || row.observed) row.observation=true;
+  row.measured=!row.observation && (delegation?.at!=null || refs.timeBasis==='source' || refs.sourceAt!=null || detail?.sourceAt!=null ||
+    record?.at!=null || record?.ended?.at!=null || !event.endsWith('/snapshot'));
+}
+
+// Native sequence, not the time the collector saw the call, determines the
+// candidates. Even closed calls and calls with no clock can make a replay
+// ambiguous. Legacy events without a sequence use the archive ID instead.
+function indexTimelineCalls(db,rows,traceId) {
+  const groups=new Map(), lookups=new Map();
+  const seq=row=>row.refs.sessionSeq ?? row.nativeSeq;
+  const scope=row=>keyOf(row.refs.sessionId,row.refs.sessionId ? null : row.org,row.refs.historyId,
+    row.refs.nativeTurn ?? row.nativeTurn,row.pairStep===undefined ? row.refs.toolStep ?? row.refs.step : row.pairStep,
+    row.call,seq(row)!=null);
+  for (const row of rows.values()) {
+    if (row.event!=='tool/result' || !nonempty(row.call)) continue;
+    const key=scope(row);
+    if (!groups.has(key)) groups.set(key,{first:Infinity,second:Infinity,bySeq:new Map()});
+    const {sessionId,historyId,nativeTurn}=row.refs;
+    if (sessionId) {
+      const fields=[sessionId,row.call,historyId,nativeTurn ?? row.nativeTurn];
+      lookups.set(keyOf(...fields),fields);
+    }
+  }
+  function index(row) {
+    const group=groups.get(scope(row));
+    if (!group) return;
+    const n=seq(row) ?? row.id;
+    if (n<group.first) { group.second=group.first; group.first=n; }
+    else if (n<group.second) group.second=n;
+    group.bySeq.set(n,group.bySeq.has(n) ? null : row);
+  }
+  for (const row of rows.values()) if (row.event==='tool/call') index(row);
+  // A relink can leave a competing call on a different trace. Probe only
+  // the matching native identifiers, never attach or time another trace.
+  if (lookups.size) {
+    const other=db.prepare(`SELECT e.id,e.refs,e.detail FROM json_each(?) q
+      CROSS JOIN entries e INDEXED BY entries_tool_call
+      WHERE e.event='tool/call' AND json_extract(e.refs,'$.sessionId')=json_extract(q.value,'$[0]')
+        AND json_extract(e.refs,'$.callId')=json_extract(q.value,'$[1]')
+        AND json_extract(e.refs,'$.historyId') IS json_extract(q.value,'$[2]')
+        AND json_extract(e.refs,'$.nativeTurn') IS json_extract(q.value,'$[3]') AND e.trace_id<>?`);
+    for (const entry of other.iterate(JSON.stringify([...lookups.values()]),traceId)) {
+      if (rows.has(entry.id)) continue;
+      const refs=JSON.parse(entry.refs), native=parseDetail(entry.detail).sessionEvent;
+      index({id:entry.id,refs,call:refs.callId,pairStep:native ? native.data?.step ?? null : undefined,nativeSeq:native?.seq});
+    }
+  }
+  for (const row of rows.values()) {
+    if (row.event!=='tool/result' || row.invalid || !nonempty(row.call)) continue;
+    const group=groups.get(scope(row)), n=seq(row) ?? row.id, sources=row.sources;
+    if (sources!==undefined && (!Array.isArray(sources) || sources.length!==1 ||
+        count(sources[0])===null || seq(row)==null || sources[0]>=n)) { row.unverified=true; continue; }
+    if (sources===undefined && group.second<n) { row.unverified=true; continue; }
+    const source=sources?.[0] ?? group.first;
+    if (source<n) row.sourceCall=group.bySeq.get(source);
+  }
+}
+
+function timelinePair(open,row) {
+  const call=row.sourceCall, refs=row.refs;
+  if (!call || !open.has(call) || call.invalid ||
+      call.tool && row.tool && call.tool!==row.tool ||
+      call.refs.ticketId && refs.ticketId && call.refs.ticketId!==refs.ticketId ||
+      call.refs.assignmentId && refs.assignmentId && call.refs.assignmentId!==refs.assignmentId ||
+      call.delegationId && row.delegationId && call.delegationId!==row.delegationId) return;
+  return call;
+}
+
+// Match only within the recorded history and turn. Jobs can outlive their
+// starting turn. A turn closer cancels a pending call without timing it.
+function timelineActivity(lane) {
+  const calls = new Set(), jobs = new Map(), steps = new Map();
+  const spans = lane.spans = [];
+  let hasErrors=false;
+  const admitted=lane.actions.some(row=>row.activeAssignment && !row.error);
+  // A backfilled attempt without a source clock cannot postdate verified
+  // execution just because the collector encountered it later.
+  const executing=lane.actions.some(row=>!row.observation && !row.error &&
+    (row.event===ticketEvent && row.outcome==='running' || row.role==='worker' && row.event==='tool/call'));
+  for (const row of lane.actions) {
+    const {event,refs,ms} = row;
+    if (row.error) hasErrors=true;
+    // An attached router turn belongs to another history. Its end must
+    // never close a worker turn or override a successful later admission.
+    if (row.routing) {
+      const proof=row.routing;
+      if (proof.terminal && !proof.attempt && !proof.recovered && !proof.superseded &&
+          !(admitted && proof.candidate) && !(row.observed && executing && !proof.ticket))
+        lane.routingFailed=true;
+      continue;
+    }
+    if (row.observed && !event.endsWith('/snapshot')) continue;
+    if (lane.routingFailed && !row.error && (row.applied || row.activeAssignment || row.outcome==='running' ||
+        row.outcome==='completed' || !row.observation && (event==='tool/call' || event==='step/start' ||
+        event==='job/registered' || event==='assistant/message' || event==='turn/start' && row.role==='worker')))
+      lane.routingFailed=false;
+    if (event==='assistant/message' && !refs.modelUsage && row.stepTime==null) continue;
+    if (event==='step/start' && row.stepTime==null) { lane.turn=null; continue; }
+    if (event==='step/end' && row.stepTime==null || event==='request/context' || event==='request/header') continue;
+    const turn = refs.nativeTurn ?? row.nativeTurn ?? refs.modelUsage?.turn;
+    const step = row.step ?? refs.modelUsage?.step;
+    const position = step==null ? null : keyOf(refs.sessionId,refs.historyId,turn,step);
+    const reliable = refs.timeBasis!=='observed-fallback' && !refs.restored;
+    if (event==='step/start' && position && reliable && row.stepTime===ms) {
+      steps.set(position,steps.has(position) ? null : row);
+    } else if (requests.has(event) && reliable) {
+      const usage = refs.modelUsage, start = steps.get(position);
+      let from = count(usage?.firstChunkTime), to = count(usage?.finishTime);
+      if (from===null || to===null || from>to || to>ms) {
+        from = event==='assistant/message' && start && start.refs.sessionSeq<refs.sessionSeq ? start.ms : null;
+        to = ms;
+      }
+      if (from!==null && from<to) spans.push({from,to,kind:'modelMs'});
+      steps.delete(position);
+    } else if (event==='step/end') steps.delete(position);
+    else if (event==='tool/call') calls.add(row);
+    else if (event==='tool/result') {
+      const call=timelinePair(calls,row);
+      // A legacy error without its original call can still be resolved by
+      // independent completion evidence. Never accept an unpaired success.
+      if (!call) row.unverified ||= !row.error || refs.sessionSeq!=null || row.nativeSeq!=null;
+      else {
+        calls.delete(call);
+        row.pairedCall=call;
+        if (reliable && !call.refs.restored && call.ms<ms) spans.push({from:call.ms,to:ms,kind:'toolMs'});
+        row.tool ??= call.tool;
+        row.reportState ??= call.reportState;
+        if (row.tool==='orchestrator_report') {
+          row.blocked ||= call.blocked || call.error || !!call.reportIds && conflictingReportIds(row,call.reportIds);
+          if (row.reportState==='failed') row.error=hasErrors=true;
+          if (!row.error) row.unverified ||= !row.validReport || !!row.blocked;
+        }
+        row.ticketId ??= call.refs.ticketId;
+        row.assignmentId ??= call.refs.assignmentId;
+        row.delegationId ??= call.delegationId;
+        row.closures=1;
+      }
+    } else if (event==='turn/end' || event==='session/end-seed') {
+      for (const call of calls) {
+        if (call.refs.sessionId!==refs.sessionId || call.refs.historyId!==refs.historyId ||
+            turn!=null && (call.refs.nativeTurn ?? call.nativeTurn)!==turn) continue;
+        row.closures++;
+        calls.delete(call);
+      }
+      for (const [key,start] of steps) if (!start || start.refs.historyId===refs.historyId &&
+        start.refs.sessionId===refs.sessionId && (turn==null || start.refs.nativeTurn===turn)) steps.delete(key);
+    } else if (event==='job/registered') jobs.set(keyOf(refs.sessionId,refs.historyId,row.call ?? row.id),row);
+    else if (event==='job/settled' && row.call!=null && jobs.delete(keyOf(refs.sessionId,refs.historyId,row.call)))
+      row.closures=1;
+
+    if (row.outcome && (!terminal(lane.state) || terminal(row.outcome) || event===ticketEvent)) lane.state=row.outcome;
+    if (row.turnOutcome) lane.turn=row.turnOutcome;
+    else if (event==='turn/start' || event==='step/start' || event==='tool/call' || event==='user/message') lane.turn=null;
+  }
+  const open=[...jobs.values(),...calls];
+  lane.open=open.sort(chronological)[0];
+  lane.status = lane.open && !terminal(lane.state) ? 'running' : lane.state ?? lane.turn ?? 'running';
+  if (!terminal(lane.state) && lane.routingFailed) lane.status='failed';
+  if (hasErrors) timelineRecovery(lane);
+}
+
+// A department may execute several unrelated assignments at once. Only a
+// matching retry or the clean end of the same assignment proves recovery.
+function timelineRecovery(lane) {
+  const successes=new Map(), completions=new Set();
+  const remember=(key,start)=>{
+    if (key && (!successes.has(key) || chronological(start,successes.get(key))>0)) successes.set(key,start);
+  };
+  for (let i=lane.rows.length-1;i>=0;i--) {
+    const row=lane.rows[i], r=row.refs, tool=row.event==='tool/result';
+    if (row.unverified) {
+      if (row.error) row.recovered=false;
+      continue;
+    }
+    const ticket=row.ticketId ?? r.ticketId, assignment=row.assignmentId ?? r.assignmentId;
+    const delegation=row.delegationId ?? r.delegationId;
+    const scope=keyOf(ticket,assignment,delegation,r.sessionId,r.historyId,r.nativeTurn ?? row.nativeTurn);
+    const identity=r.retryOf ?? r.retryId ?? row.tool ?? row.call;
+    const retryKey=identity && keyOf(scope,identity);
+    const step=r.step ?? row.step ?? row.nativeStep ?? r.modelUsage?.step;
+    const stepKey=step!=null && keyOf(scope,'step',step);
+    const completion=ticket && keyOf(ticket,assignment,delegation);
+    const scopedCompletion=ticket && keyOf(ticket,assignment,delegation,r.sessionId,r.historyId);
+    if (row.error) {
+      const retry=successes.get(tool ? retryKey : stepKey);
+      const after=retry && chronological(retry,row)>0 &&
+        (r.sessionSeq==null || retry.refs.sessionSeq==null || retry.refs.sessionSeq>r.sessionSeq);
+      row.recovered=!!(!row.observed && !r.fatal && !row.fatal && (tool || row.event==='step/end' || row.event==='step/start') &&
+        (completion && (completions.has(completion) || completions.has(scopedCompletion)) ||
+          (ticket || assignment || r.sessionId || r.historyId || delegation) &&
+          after));
+      continue;
+    }
+    if (row.level!=='info' || row.observed) continue;
+    if (row.outcome==='completed' && row.event===ticketEvent && completion)
+      completions.add(r.sessionId || r.historyId ? scopedCompletion : completion);
+    if (tool && row.pairedCall) {
+      remember(retryKey,row.pairedCall);
+      remember(stepKey,row.pairedCall);
+    }
+  }
+}
+
+// Outbound and inbound snapshots describe one dispatch. Group by the real
+// delegation identity before considering observation order or child reports.
+function timelineFlow(rows, byOrg, root, transfers) {
+  // Preparation can have its own conversation and a normal turn stop, even
+  // before the parent's side of the submit has been linked into this trace.
+  for (const lane of byOrg.values()) if (lane.turn==='completed' && !lane.state && !lane.routingFailed &&
+      lane.rows.some(row=>row.link?.incoming && row.link.submit)) lane.status='running';
+  if (byOrg.size===1) {
+    const lane=byOrg.get(root);
+    lane.depth=0;
+    lane.parent=null;
+    return {ordered:[lane],handoffs:[]};
+  }
+  const links = new Map(), senders = new Map(), recipients = new Map();
+  // Bind the child ticket before inspecting any terminal rows. The parent's
+  // outbound binding takes precedence over a conflicting child observation.
+  const byTicket=new Map(), byDelegation=new Map();
+  for (const row of rows) {
+    const link=row.link;
+    const ticket=link?.outbound ? row.childTicket : row.ticketId;
+    if (row.delegationId && ticket && (link?.outbound || link?.incoming ||
+        row.event===ticketEvent && !terminal(row.outcome) && !row.report)) {
+      const child=link?.child ?? row.org, key=keyOf(child,row.delegationId), alias=keyOf(child,ticket);
+      const priority=link?.outbound ? 3 : link?.incoming ? 2 : 1;
+      const previous=byDelegation.get(key);
+      if (!previous || priority>previous.priority) byDelegation.set(key,{ticket,priority});
+      byTicket.set(alias,byTicket.has(alias) && byTicket.get(alias)!==row.delegationId ? null : row.delegationId);
+    }
+    if (!link) continue;
+    if (link.key && link.outbound) senders.set(link.key,row.org);
+    if (link.key && link.incoming) recipients.set(link.key,row.org);
+    if (link.child && link.parent && link.child!==root && link.child!==link.parent &&
+        byOrg.has(link.child) && byOrg.has(link.parent)) byOrg.get(link.child).parent ??= link.parent;
+  }
+  // Keep an untimed relationship when no source clock is available. A
+  // subsequent observation of the same submit may supply the missing clock.
+  const earliest=(prior,row)=>!prior || prior.observation && !row.observation ||
+    !prior.observation && !row.observation && chronological(row,prior)<0 ? row : prior;
+  let lastParent,unbound;
+  for (const row of rows) {
+    const link=row.link;
+    if (link?.outbound || row.event==='core/decision/snapshot') lastParent=row.org;
+    if (!link) continue;
+    const child = link.child ?? recipients.get(link.key);
+    if (!child && link.outbound && !link.key && !link.response) unbound=row;
+    const lane = byOrg.get(child);
+    const parent = link.parent ?? senders.get(link.key) ?? lane?.parent ??
+      (link.incoming && lastParent!==child ? lastParent : undefined) ?? root;
+    if (!lane || child===parent || child===root || !byOrg.has(parent)) continue;
+    lane.parent ??= parent;
+    if (parent!==lane.parent || !link.submit) continue;
+    const ticket=link.outbound ? row.childTicket : link.incoming ? row.ticketId : undefined;
+    const delegation=link.key ?? (ticket ? byTicket.get(keyOf(child,ticket)) : undefined);
+    const bound=delegation && byDelegation.get(keyOf(child,delegation))?.ticket;
+    if (ticket && bound && ticket!==bound) continue;
+    const key=keyOf(parent,child,delegation,delegation ? null : ticket);
+    let edge=links.get(key);
+    if (!edge) {
+      edge={parent,child,key:delegation,ticket:bound ?? ticket};
+      links.set(key,edge);
+    }
+    // The same submit clock can recur on later snapshots during cleanup.
+    // A stop or retry in progress takes precedence over a stale result.
+    if (link.outbound && (!edge.outbound || row.id>edge.outbound.id)) edge.outbound=row;
+    if (link.response) {
+      edge.reply=earliest(edge.reply,row);
+      if (row.dispatch) edge.out=earliest(edge.out,row.dispatch);
+    } else if (link.outbound || row.org===parent) edge.out=earliest(edge.out,row);
+    else if (link.incoming || !terminal(row.outcome) && !row.report) {
+      edge.in=earliest(edge.in,row.dispatch ?? row);
+      if (link.incoming && unbound?.org===parent) {
+        edge.out ??= unbound;
+        unbound=undefined;
+      }
+    }
+  }
+
+  const ordered=[], visited=new Set();
+  for (const lane of byOrg.values()) if (lane.parent) byOrg.get(lane.parent).children.push(lane);
+  // Break inconsistent historical cycles and keep disconnected lanes visible.
+  const roots=[...byOrg.values()].filter(lane=>!lane.parent);
+  for (const first of [byOrg.get(root),...roots,...byOrg.values()]) {
+    const stack=[[first,null,0]];
+    while (stack.length) {
+      const [lane,parent,depth]=stack.pop();
+      if (visited.has(lane.id)) continue;
+      visited.add(lane.id);
+      lane.parent=parent;
+      lane.depth=depth;
+      ordered.push(lane);
+      for (let i=lane.children.length-1;i>=0;i--) stack.push([lane.children[i],lane.id,depth+1]);
+    }
+  }
+  const handoffs=[], pendingChildren=new Set(), dispatches=new Map(), bindings=new Map();
+  for (const edge of links.values()) {
+    if (!edge.out && !edge.in) {
+      if (!edge.reply) continue;
+      edge.out={id:edge.reply.id,observation:true};
+    }
+    edge.sent=edge.out && !edge.out.observation ? edge.out : edge.in ?? edge.out;
+    if (edge.key || !edge.ticket) dispatches.set(keyOf(edge.child,edge.key),edge);
+    if (edge.ticket) {
+      const key=keyOf(edge.child,edge.ticket);
+      bindings.set(key,bindings.has(key) ? null : edge);
+    }
+  }
+  for (const row of rows) {
+    if (row.routing || row.event===outgoingEvent || row.observation && row.event!==ticketEvent && row.event!==incomingEvent) continue;
+    const ticket=row.ticketId ?? row.refs.ticketId;
+    if (row.refs.ticketId && row.refs.ticketId!==ticket) continue;
+    let edge=dispatches.get(keyOf(row.org,row.delegationId));
+    if (!row.delegationId && ticket) {
+      const key=keyOf(row.org,ticket);
+      if (bindings.has(key)) edge=bindings.get(key);
+      // For old records with neither ID on the dispatch, require independent
+      // child activity and a report for that same ticket within this work.
+      else if (edge && !edge.ticket && (edge.sent.observation || row.ms>=edge.sent.ms)) {
+        if (row.event!=='tool/call' && row.event!=='tool/result') continue;
+        if (row.tool!=='orchestrator_report') {
+          edge.activeTicket=edge.activeTicket===undefined || edge.activeTicket===ticket ? ticket : null;
+          continue;
+        }
+        if (edge.activeTicket!==ticket && !row.pairedCall) continue;
+        edge.ticket=ticket;
+        bindings.set(key,edge);
+      } else continue;
+    }
+    if (!edge || edge.ticket && (ticket && ticket!==edge.ticket || !ticket && !row.delegationId) ||
+        !edge.sent.observation && !row.observation && row.ms<edge.sent.ms) continue;
+    if (row.event===ticketEvent) {
+      if (row.hasCancellation) edge.cancellationStatus=row.outcome;
+      edge.ticketHeld=row.held || !!edge.cancellationStatus;
+      if (row.held) edge.result=undefined;
+    }
+    if (edge.ticketHeld) continue;
+    const finished=terminal(row.outcome) || row.report ||
+      row.event==='tool/result' && row.tool==='orchestrator_report' && row.pairedCall && row.validReport && !row.error &&
+        !row.unverified && !row.blocked && row.level==='info';
+    if (finished) edge.result=earliest(edge.result,row);
+  }
+  for (const edge of links.values()) {
+    const parent=byOrg.get(edge.parent), child=byOrg.get(edge.child);
+    if (child.parent!==parent.id) continue;
+    const {sent}=edge;
+    const held=edge.ticketHeld || edge.outbound?.link.held;
+    const result=held ? undefined : edge.result;
+    const start=sent && !sent.observation ? sent.ms : -Infinity;
+    // Never time a transfer to an arbitrary later activity or collection.
+    if (edge.out?.measured && edge.in?.measured && edge.in.event===incomingEvent && edge.in.ms>start)
+      transfers.push({from:start,to:edge.in.ms,kind:'handoffMs'});
+    if (!sent && !edge.reply) continue;
+    const returned = held ? undefined : result ? earliest(edge.reply,result) : edge.reply;
+    if (sent && !returned) {
+      parent.waiting=true;
+      if (edge.cancellationStatus) child.status=edge.cancellationStatus;
+      else if (!child.routingFailed) pendingChildren.add(child);
+    }
+    if (result?.measured && edge.reply?.measured && edge.reply.ms>result.ms)
+      transfers.push({from:result.ms,to:edge.reply.ms,kind:'handoffMs'});
+    const emit=(row,back)=>{
+      const handoff={id:'ho-'+(back?'return-':'dispatch-')+(sent?.id ?? row.id),kind:back?'return':'dispatch',
+        fromLaneId:back?child.id:parent.id,toLaneId:back?parent.id:child.id,at:row.observation?null:row.at,label:back?'交回结果':'派发任务'};
+      handoffs.push(handoff);
+      if (!row.observation && (back || !returned?.observation))
+        parent.markers.push({id:row.id,ms:row.ms,at:row.at,handoff,back,sent:!!sent && !sent.observation});
+      if (back && (!terminal(child.status) || !terminal(child.state)) &&
+          (row.observation || row.ms>=(child.rows.findLast(item=>!item.observation)?.ms ?? -Infinity))) {
+        const outcome=row.replyOutcome ?? row.outcome;
+        if (terminal(outcome)) child.status=outcome;
+      }
+    };
+    if (sent) emit(sent,false);
+    if (returned && (returned.observation || returned.ms>=start)) emit(returned,true);
+  }
+  for (const child of pendingChildren) child.status='running';
+  for (const lane of ordered) {
+    lane.markers.sort(chronological);
+    let pending=0, first;
+    for (const m of lane.markers) {
+      if (m.back) { if (m.sent) pending--; }
+      else {
+        if (pending>0) first.label=m.handoff.label='并行派发';
+        else first=m.handoff;
+        pending++;
+      }
+    }
+    if (lane.waiting && !terminal(lane.state) && !lane.routingFailed) lane.status=lane.open ? 'running' : 'waiting';
+  }
+  handoffs.sort((a,b)=>Date.parse(a.at)-Date.parse(b.at));
+  return {ordered,handoffs};
+}
+
+function timelineStage(row,review) {
+  const {event,role}=row;
+  if (row.review || event==='gateway/events/snapshot' || row.tool==='orchestrator_report' ||
+      review && role==='router') return 'review';
+  if (event===outgoingEvent || role==='router' || event==='core/decision/snapshot') return 'route';
+  if (event===incomingEvent || role==='jarvis' || role==='gateway' || event==='gateway/command/snapshot') return 'intake';
+  return 'work';
+}
+
+function timelineSummary(row) {
+  const {event,summary}=row;
+  if (row.error) return timelineText(summary!==event ? summary : null,'执行时出错，请查看相关日志');
+  if (event==='tool/result' && row.unverified) return row.blocked ? '正在等待处理' : '结果尚未确认';
+  if (event==='tool/result') return row.tool==='orchestrator_report' ? '已提交结果' : '工具已返回结果';
+  if (event==='job/settled') return '后台任务已结束';
+  if (event==='tool/call' || event==='job/registered') return timelineText(row.jobLabel ?? (summary!==event ? summary : null),'正在执行命令');
+  if (row.outcome && terminal(row.outcome)) return healthLabels[row.outcome];
+  if (event===outgoingEvent) return '已向下级交办任务';
+  if (event===incomingEvent) return '已收到上级交办的任务';
+  return timelineText(row.taskTitle ?? summary,'正在处理');
+}
+
+function addUsage(target,row) {
+  if (row.usageStatus==='overflow') target.verifiedTotalTokens=null;
+  if (row.usageStatus==='missing') target.missingUsageRequests++;
+  if (row.usageStatus!=='counted' || count(row.tokens)===null) return;
+  target.verifiedRequests++;
+  if (target.verifiedTotalTokens!==null) target.verifiedTotalTokens=count(target.verifiedTotalTokens+row.tokens);
+}
+const usageTotals=()=>({verifiedRequests:0,verifiedTotalTokens:0,missingUsageRequests:0});
+
+// Sweep interval boundaries once. Concurrent calls count as wall time once,
+// with measured tool time taking precedence over overlapping model streams.
+function timelineDurations(spans,from,to,segments) {
+  const points=[], active={toolMs:0,modelMs:0,handoffMs:0}, totals={...active};
+  if (segments?.length===1 && spans.every((span,i)=>!i || spans[i-1].to<=span.from)) {
+    for (const {from:start,to:end,kind} of spans)
+      totals[kind]+=Math.max(0,Math.min(to,end)-Math.max(from,start));
+    segments[0].modelMs=totals.modelMs;
+    segments[0].toolMs=totals.toolMs;
+    return totals;
+  }
+  for (const span of spans) {
+    const start=Math.max(from,span.from), end=Math.min(to,span.to);
+    if (start<end) points.push({ms:start,kind:span.kind,n:1},{ms:end,kind:span.kind,n:-1});
+  }
+  points.sort((a,b)=>a.ms-b.ms);
+  let cursor=from, index=0;
+  for (const point of points) {
+    const field=active.toolMs ? 'toolMs' : active.modelMs ? 'modelMs' : active.handoffMs ? 'handoffMs' : null;
+    if (field && point.ms>cursor) {
+      totals[field]+=point.ms-cursor;
+      while (segments && cursor<point.ms && index<segments.length) {
+        const s=segments[index], end=Math.min(point.ms,s.end);
+        if (end>cursor) s[field]+=end-cursor;
+        if (end===s.end) index++;
+        cursor=Math.max(cursor,end);
+      }
+    }
+    active[point.kind]+=point.n;
+    cursor=point.ms;
+  }
+  return totals;
+}
+
+function timelineLane(lane,until,breakdown,activity) {
+  const {rows,id,status}=lane;
+  const events=lane.markers.length ? [...rows,...lane.markers].sort(chronological) : rows;
+  const initial=events.find(row=>!row.observation);
+  const timed=lane.firstDispatch && (!initial || lane.firstDispatch.ms<initial.ms) ? lane.firstDispatch : initial;
+  // Untimed lanes still carry errors and usage, but have no execution bounds.
+  const first=timed ?? {id:events[0].id,at:null,ms:0},last=events.findLast(row=>!row.observation) ?? first;
+  const closed=!timed || terminal(status) || until.closed;
+  const end=closed ? last.ms : Math.max(until.ms,last.ms);
+  const segments=[], usage=usageTotals();
+  let segment, pending=0, busy=0, review=false, errorCount=0, recoveredErrorCount=0;
+  let previousCommand, previousLabel;
+  function enter(kind,role,row) {
+    if (segment?.kind===kind && segment.role===role) return;
+    if (segment) segment.end=Math.min(end,row.ms);
+    segment={id:'seg-'+id+'-'+row.id+'-'+kind,kind,label:timelineLabels[kind],role,startedAt:row.at,
+      end,active:false,stepCount:0,toolCallCount:0,modelMs:0,toolMs:0,...usageTotals(),errorCount:0,
+      recoveredErrorCount:0,summary:timelineLabels[kind],milestones:[],errors:[]};
+    segments.push(segment);
+  }
+  if (timed && timed!==initial) enter(timelineStage(timed,false),timed.role,timed);
+  for (const row of events) {
+    if (row.observation) {
+      if (!row.error && !row.usageStatus && (timed || segment)) continue;
+      if (!segment) enter('intake','runtime',first);
+    }
+    if (row.handoff) {
+      if (row.back) {
+        if (row.sent) pending--;
+        if (!pending || !segment) { review=true; enter('review','runtime',row); }
+      } else {
+        pending++;
+        if (!busy) enter('wait_children','runtime',row);
+      }
+      segment.milestones.push({id:row.id,at:row.at,kind:'handoff',label:row.handoff.label});
+      if (!busy) segment.summary=pending?'正在等待下级交回结果':'已收到下级的结果';
+      continue;
+    }
+    const {event,role}=row;
+    if (lane.markers.length && !row.observation) {
+      if (event==='tool/call' || event==='job/registered') busy++;
+      if (row.closures) busy=Math.max(0,busy-row.closures);
+    }
+    const silent=event==='request/header' || event==='request/context' || event==='system/message' ||
+      event==='developer/message' || event==='step/end' || event==='turn/end';
+    if (segment && silent && !row.error && !pending && !row.usageStatus) continue;
+    if (!row.observation && (!segment || row.error || !silent && !(busy && event===outgoingEvent) &&
+        !(pending && (event===outgoingEvent || row.outcome==='waiting'))))
+      enter(timelineStage(row,review),Object.hasOwn(stageNames,role)?role:'runtime',row);
+    if (event==='step/start') segment.stepCount++;
+    if (event==='tool/call') segment.toolCallCount++;
+    if (row.usageStatus) {
+      addUsage(segment,row);
+      addUsage(usage,row);
+      addUsage(breakdown,row);
+    }
+    if (row.observation && !row.error) continue;
+    if (row.error || !silent && (entryEvents.has(event) || event==='tool/call' || event==='tool/result' ||
+        event==='assistant/message' && row.summary!==event || event==='core/decision/snapshot' ||
+        event==='job/registered' || event==='job/settled' || event==='gateway/events/snapshot')) {
+      let label;
+      if (event==='tool/call' && !row.error) {
+        if (row.summary!==previousCommand) {
+          previousCommand=row.summary;
+          previousLabel=timelineSummary(row);
+        }
+        label=previousLabel;
+      } else label=timelineSummary(row);
+      segment.summary=label;
+      const kind=row.error?'error':row.outcome==='completed' || row.report || event==='tool/result' ||
+        event==='job/settled' ? 'result':'action';
+      const milestone={id:row.id,at:row.observed ? null : row.at,kind,label};
+      segment.milestones.push(milestone);
+      if (row.error) {
+        milestone.recovered=row.recovered;
+        segment.errors.push({id:row.id,at:milestone.at,summary:label,recovered:row.recovered});
+        segment.errorCount++;
+        errorCount++;
+        if (row.recovered) { segment.recoveredErrorCount++; recoveredErrorCount++; }
+      }
+    }
+    if (!row.observation && pending && !busy && (event==='turn/end' || event==='step/end' || event==='tool/result' || event==='job/settled'))
+      enter('wait_children','runtime',row);
+  }
+  segment.active=!closed;
+  const durations=timelineDurations(lane.spans,first.ms,end,segments);
+  if (until.single) Object.assign(breakdown,durations);
+  for (const s of segments) {
+    const start=timed ? Date.parse(s.startedAt) : 0;
+    s.end=Math.max(start,Math.min(end,s.end));
+    s.endedAt=timed ? isoTime(s.end) : null;
+    s.durationMs=s.end-start;
+    if (s.kind!=='wait_children' && s.durationMs>0)
+      activity.push([start,1],[s.end,-1]);
+    delete s.end;
+  }
+  return {id,organizationId:id,organizationName:lane.name,depth:lane.depth,parentLaneId:lane.parent,
+    status,startedAt:first.at,endedAt:closed?last.at:null,durationMs:end-first.ms,lastActivityAt:last.at,
+    currentAction:terminal(status)?healthLabels[status]:lane.open?timelineSummary(lane.open):segment.summary,
+    errorCount,recoveredErrorCount,...usage,segments};
+}
+
+// Cache one immutable set of observations for polling. Local writes and
+// other SQLite connections both invalidate it. Never publish a transaction's
+// speculative view, and always recompute the live clock and health.
+function timelineSnapshot(store,traceId,cacheable) {
+  const version=cacheable && store.db.prepare('SELECT total_changes() AS writes,data_version AS version FROM pragma_data_version').get();
+  const prior=store.timelineCache;
+  if (version && prior?.traceId===traceId && prior.writes===version.writes && prior.version===version.version)
+    return prior;
+  const work=/^work:([^:]+):(.+)$/.exec(traceId);
+  const {rows,byOrg}=timelineEntries(store,traceId,work);
+  const spans=[];
+  const owner=work?.[1] ?? /^ticket:([^:]+):/.exec(traceId)?.[1];
+  const root=byOrg.get(owner) ?? byOrg.get(rows.find(row=>row.link?.outbound)?.org) ?? byOrg.get(rows[0].org);
+  for (const lane of byOrg.values()) {
+    timelineActivity(lane);
+    if (byOrg.size>1) for (const span of lane.spans) spans.push(span);
+  }
+  const {ordered,handoffs}=timelineFlow(rows,byOrg,root.id,spans);
+  let first=rows.find(row=>!row.observation), last=rows.findLast(row=>!row.observation);
+  // A completed snapshot can be the first record we receive. Its original
+  // submit predates the row's own completion clock.
+  for (const row of rows) if (row.dispatch) {
+    if (!first || row.dispatch.ms<first.ms) first=row.dispatch;
+    if (!last || row.dispatch.ms>last.ms) last=row.dispatch;
+  }
+  const snapshot={traceId,...version,root,ordered,byOrg,spans,handoffs,first,last};
+  if (version) store.timelineCache=snapshot;
+  return snapshot;
+}
+
+function buildTimeline(snapshot,now) {
+  const {traceId,root,ordered,byOrg,spans,handoffs,first,last}=snapshot;
+  const status=terminal(root.status) ? root.status : root.state || root.open || root.markers.length ||
+    root.rows.some(row=>entryEvents.has(row.event) || /^(?:turn|step|tool|job|assistant|instance|core|gateway|request)\//.test(row.event))
+    ? 'running' : 'unknown';
+  const closed=terminal(status);
+  // With no execution clocks the chart has a zero-width axis at now. Leave
+  // the activity and lane timestamps unknown rather than using collection.
+  const start=first?.ms ?? now;
+  const end=!last ? now : closed || status==='unknown' ? last.ms : Math.max(now,last.ms);
+  const activity=[], breakdown=usageTotals();
+  const until={ms:end,closed:closed || status==='unknown',single:ordered.length===1};
+  const lanes=ordered.map(lane=>timelineLane(lane,until,breakdown,activity));
+  if (!until.single) Object.assign(breakdown,timelineDurations(spans,start,end));
+  let activeLaneCount=0,parallelPeak=0,concurrent=0,errorCount=0,recoveredErrorCount=0,open;
+  for (const lane of lanes) {
+    errorCount+=lane.errorCount;
+    recoveredErrorCount+=lane.recoveredErrorCount;
+    if (until.closed || terminal(lane.status) || lane.endedAt) continue;
+    if (lane.status==='running') activeLaneCount++;
+    const command=byOrg.get(lane.id).open;
+    if (command && (!open || command.ms<open.ms)) open=command;
+  }
+  activity.sort((a,b)=>a[0]-b[0] || a[1]-b[1]);
+  for (const [,change] of activity) parallelPeak=Math.max(parallelPeak,concurrent+=change);
+  parallelPeak=Math.max(parallelPeak,activeLaneCount);
+  const openCommand=open ? {organizationName:byOrg.get(open.org).name,summary:timelineSummary(open),
+    elapsedMs:Math.max(0,now-open.ms)} : null;
+  const idleMs=last ? Math.max(0,now-last.ms) : null;
+  const code=closed ? status : !last ? 'attention' : idleMs<=90_000 ? 'active' : openCommand ? 'long_command' :
+    idleMs<=180_000 ? 'attention' : 'stalled';
+  const action=openCommand ? openCommand.organizationName+'正在执行命令' :
+    code==='stalled' ? '暂时没有新进展，请查看最近的日志' :
+    code==='attention' ? '还在等待新的执行记录' : lanes[0].currentAction;
+  const reason=closed ? healthLabels[code] : !last ? '还没有可核实的执行时间' : Math.floor(idleMs/1000)+' 秒前有更新 · '+action+
+    (activeLaneCount>1 ? '，'+activeLaneCount+' 个部门并行推进中' : '');
+  const titleRow=root.rows.find(row=>entryEvents.has(row.event) && nonempty(row.taskTitle ?? row.summary) &&
+    !['queued','sent','accepted','delivered','pending','running','applied','command','ticket'].includes(row.taskTitle ?? row.summary));
+  return {traceId,title:timelineText(titleRow?.taskTitle ?? titleRow?.summary ?? first?.summary,'任务执行记录'),
+    status,startedAt:first?.at ?? isoTime(now),updatedAt:last?.at ?? null,nowAt:isoTime(now),totalDurationMs:end-start,
+    health:{code,label:healthLabels[code],reason,lastActivityAt:last?.at ?? null,idleMs,activeLaneCount,parallelPeak,
+      openCommand,errorCount,recoveredErrorCount,unresolvedErrorCount:errorCount-recoveredErrorCount},
+    breakdown,lanes,handoffs:handoffs.map(edge=>({...edge}))};
+}
+
 export class LogStore {
   constructor(file) {
     mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -1982,6 +3216,7 @@ export class LogStore {
     this.relinkStmts = new Map();
     this.linkLegacySnapshots();
     this.indexFailedAttempts();
+    indexRoutingRefs(this.db);
     this.usageIndex = new UsageIndex(this.db);
     this.usageIndex.batch();
     // Only histories already present at startup can predate tool receipts.
@@ -2224,17 +3459,8 @@ export class LogStore {
   pairedCall(refs,event,resultId) {
     const {sessionId,historyId=null,callId,nativeTurn=null,sessionSeq}=refs;
     const seq=event?.seq??sessionSeq, sources=event?.sourceEventSeqs;
-    const data=event?.data??{}, message=data.message;
-    if(typeof callId!=='string'||!callId||refs.detailOmitted)return;
-    if(data.step!==undefined&&(!Number.isSafeInteger(data.step)||data.step<0))return;
-    if(data.turn!==undefined&&data.turn!==nativeTurn)return;
-    if([data.callId,message?.callId,message?.toolCallId].some(id=>id!==undefined&&id!==callId)||
-       (message?.role!==undefined&&message.role!=='tool')||
-       (message?.source!==undefined&&(message.source?.kind!=='tool'||message.source.callId!==callId)))return;
-    // An explicit native link is authoritative. Never guess a replacement if it is malformed.
-    if(sources!==undefined&&(!Array.isArray(sources)||sources.length!==1||
-       !Number.isSafeInteger(sources[0])||sources[0]<0||!(sources[0]<seq)))return;
-    if(seq!==undefined&&(!Number.isSafeInteger(seq)||seq<0))return;
+    const data=event?.data??{};
+    if (!validToolResult(callId,nativeTurn,seq,sources,data,refs.detailOmitted)) return;
     const native=seq!==undefined;
     if(!native&&!resultId)return;
     const prior=native?"json_extract(refs,'$.sessionSeq')<?":"json_extract(refs,'$.sessionSeq') IS NULL AND id<?";
@@ -2352,7 +3578,7 @@ export class LogStore {
     const { maxId, version, receipts } = this.db.prepare(`SELECT COALESCE((SELECT MAX(id) FROM entries),0) AS maxId,
       (SELECT value FROM metadata WHERE key='receipt-revision') AS receipts,
       data_version AS version FROM pragma_data_version`).get();
-    const prior = this.traceCache, revision = this.archiveRevision();
+    const prior = this.db.isTransaction ? null : this.traceCache, revision = this.archiveRevision();
     if (prior?.version === version && prior.revision === revision && prior.receipts === receipts) {
       if (prior.maxId === maxId) return prior;
       // Lifecycle rows have their own trace, no work links and no Session evidence.
@@ -2364,50 +3590,13 @@ export class LogStore {
         return prior;
       }
     }
-    const failures = new Map(), byEvent = new Map(), review = routerReviewReader(this.db), commands = commandLinks(this.db);
-    const candidates = candidateInputs(this.db), delegated = delegatedCandidateReader(this.db);
     const attempts = this.db.prepare(`SELECT id,organization_id,trace_id,refs FROM entries INDEXED BY entries_model_events
       WHERE event IN (${modelEvents}) AND role='router' AND level='error' AND event='assistant/attempt' ORDER BY id`);
-    const next = this.db.prepare(`SELECT id,event,level,trace_id,refs,json_extract(log_detail(detail),'$.sessionEvent.data.reason.kind') AS reason
-      FROM entries WHERE event IN (${outcomeEvents}) AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.nativeTurn')=?
-      AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.sessionSeq')>? AND organization_id=?
-      AND event IN ('turn/end','assistant/message','assistant/attempt') ORDER BY json_extract(refs,'$.sessionSeq') LIMIT 1`);
-    const scoped = new Set();
-    for (const row of attempts.iterate()) {
-      const refs = JSON.parse(row.refs);
-      if (!refs.historyId || !refs.sessionId || !Number.isSafeInteger(refs.nativeTurn) || !Number.isSafeInteger(refs.sessionSeq)) continue;
-      const { verified } = review(row.organization_id, refs, refs.nativeTurn);
-      const end = next.get(refs.sessionId, refs.nativeTurn, refs.historyId, refs.sessionSeq, row.organization_id);
-      const terminal = end?.event === 'turn/end' && end.reason === 'error';
-      // Some hosts also store a failed turn/end against every local candidate.
-      // Keep both error rows, but scope that summary to the same actual call.
-      const localEnd = terminal && end.level === 'error' && JSON.parse(end.refs).relatedWorkRefs;
-      if (refs.relatedTriggerIds?.length) scoped.add(row.id);
-      if (localEnd?.length) scoped.add(end.id);
-      const attach = (trace, evidence, event = row) => {
-        if (trace === event.trace_id) return;
-        if (!failures.has(trace)) failures.set(trace, new Map());
-        failures.get(trace).set(event.id, { org: row.organization_id, ...evidence, terminal });
-        if (!byEvent.has(event.id)) byEvent.set(event.id, new Set());
-        byEvent.get(event.id).add(trace);
-      };
-      const admitted = candidates(row.organization_id, refs), recovered = end?.event === 'assistant/message';
-      for (const ref of refs.relatedWorkRefs ?? []) {
-        const trace = `work:${row.organization_id}:${ref}`, command = commands.get(trace);
-        if (!command || refs.relatedTriggerIds?.length &&
-            (!refs.relatedTriggerIds.includes(command.triggerId) || !admitted.has(command.triggerId))) continue;
-        attach(trace, { candidate: true, recovered });
-        if (localEnd && localEnd.includes(ref)) attach(trace, { attempt: row.id }, end);
-      }
-      for (const id of admitted) {
-        if (!refs.relatedTriggerIds?.includes(id)) continue;
-        const edge = delegated(row.organization_id, id);
-        if (edge) attach(edge.trace, { edge, recovered });
-      }
-      for (const { link, ticket, proof } of verified) attach(link[0], { ticket, proof });
-    }
-    return this.traceCache = { maxId, version, revision, receipts, failures, byEvent, scoped: JSON.stringify([...scoped]), commands,
-      closures: confirmedClosures(this), projections: new Map() };
+    const commands=commandLinks(this.db);
+    const evidence={maxId,version,revision,receipts,commands,...routingEvidence(this.db,attempts.iterate(),commands),
+      closures:confirmedClosures(this),projections:new Map()};
+    if (!this.db.isTransaction) this.traceCache=evidence;
+    return evidence;
   }
   traceParameters(trace) {
     return [trace, JSON.stringify([...(this.traceEvidence().failures.get(trace)?.keys() ?? [])])];
@@ -2517,15 +3706,15 @@ export class LogStore {
       AND event IN ('gateway/command/snapshot','core/ticket/snapshot','user/message') AND summary!='' ORDER BY id LIMIT 1`).get(trace);
     const projection = { departments, trace: {
       traceId: trace, workRef,
-      title: cleanLine(ticketTitle || firstInfo?.summary || workRef, 100),
+      title: timelineText(ticketTitle || firstInfo?.summary || workRef, '任务执行记录'),
       ...(command?.predecessorWorkRef ? { predecessorWorkRef: command.predecessorWorkRef } : {}),
       ...(command?.successorWorkRefs ? { successorWorkRefs: command.successorWorkRefs } : {}),
       rawCount: row.raw_count, keyCount: row.key_count, errorCount: row.error_count, warnCount: row.warn_count,
-      orgCount: orgRows.length, organizations: orgRows.map(o => ({ id: o.organization_id, name: o.name || o.organization_id })),
+      orgCount: orgRows.length, organizations: orgRows.map(o => ({ id: o.organization_id, name: timelineText(o.name || o.organization_id, '未命名部门') })),
       latestId: row.latest_id, latestAt: row.latest_at,
-      latestOrgName: latest?.organization_name || latest?.organization_id || '',
-      latestTitle: latest?.title || '',
-      latestSummary: cleanLine(latest?.summary || '', 80),
+      latestOrgName: timelineText(latest?.organization_name || latest?.organization_id, '未命名部门'),
+      latestTitle: timelineText(latest?.title, ''),
+      latestSummary: timelineText(latest?.summary, '', 80),
       status: state?.status ?? (latest?.level === 'error' ? 'error' : 'done'),
       statusLabel: state?.statusLabel ?? '暂无工单状态',
       ...(state?.endedAt ? { endedAt: state.endedAt } : {}),
@@ -2564,7 +3753,9 @@ export class LogStore {
     return rows.map(row => {
       const { trace } = this.traceProjection(row);
       const info = resolveTraceInfo?.(trace.workRef, trace.traceId, commands.get(trace.traceId)?.conversationId);
-      return { ...trace, ...(info?.matter ? { matter: info.matter } : {}), title: info?.title || trace.title };
+      const matter = info?.matter;
+      return { ...trace, ...(matter ? { matter: { ...matter, title: timelineText(matter.title, '关联事项', 500) } } : {}),
+        title: timelineText(info?.title, trace.title) };
     });
   }
   tracePipeline(traceId) {
@@ -2597,12 +3788,12 @@ export class LogStore {
       const state = department?.status ?? (lastKey?.level === 'error' ? 'error' : 'done');
       return {
         id: row.id,
-        name: row.name || row.id,
+        name: timelineText(row.name || row.id, '未命名部门'),
         rawCount: Number(row.raw_count || 0),
         keyCount: Number(row.key_count || 0),
         errorCount: errCount,
         lastAt: row.last_at,
-        lastTitle: cleanLine(lastKey?.title || '', 36),
+        lastTitle: timelineText(lastKey?.title, '', 36),
         ...(department?.historical ? { historical: true } : {}),
         ...(department?.railLabel ? { statusLabel: department.railLabel } : {}),
         state,
@@ -2622,6 +3813,17 @@ export class LogStore {
       : this.db.prepare('SELECT organization_id AS id,MAX(organization_name) AS name FROM entries GROUP BY organization_id ORDER BY organization_id').all();
     this.orgCache = { maxId, version, rows };
     return rows;
+  }
+  timeline(parameters) {
+    const input = parameters instanceof URLSearchParams ? parameters : new URLSearchParams(parameters);
+    const trace = input.get('trace');
+    if (input.size !== 1 || !trace || trace.length > 500 || /[\s\u0000-\u001f\u007f\ufffd]/u.test(trace))
+      throw new UserError('请提供一个有效的流程编号');
+    const cacheable = !this.db.isTransaction;
+    this.db.exec('SAVEPOINT timeline_read');
+    try {
+      return buildTimeline(timelineSnapshot(this,trace,cacheable),Date.now());
+    } finally { this.db.exec('RELEASE timeline_read'); }
   }
   usage(parameters) {
     return this.usageIndex.page(parseUsageQuery(parameters));

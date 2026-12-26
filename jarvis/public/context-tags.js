@@ -1687,6 +1687,7 @@
       render();
     },
     setBatchMatterContext: (matters, project) => {
+      jarvis.selectWork?.(null);
       selectedIds = selectedIds.filter(id => !id.startsWith('matter:'));
       const list = Array.isArray(matters) ? matters.filter(m => m && m.id) : [];
       if (!list.length) {
@@ -1699,14 +1700,9 @@
       applyProjectAutoTags(targetProj);
       activeMatterMeta = list.length === 1 ? { ...list[0], projectName: targetProj?.name || '' } : null;
       const limit = catalog.limits?.maxAttachedPerTurn || 10;
-      const toInsert = [];
-      for (const m of list) {
-        const id = `matter:${m.id}`;
-        if (!toInsert.includes(id) && (selectedIds.length + toInsert.length < limit)) {
-          toInsert.push(id);
-        }
-      }
-      selectedIds = [...toInsert, ...selectedIds].slice(0, limit);
+      const matterIds = new Set(list.map(m => `matter:${m.id}`));
+      selectedIds = [...matterIds, ...selectedIds].slice(0, limit);
+      autoProjectIds = autoProjectIds.filter(id => selectedIds.includes(id));
       notifyChange();
       render();
     },

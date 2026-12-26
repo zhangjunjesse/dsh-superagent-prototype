@@ -325,6 +325,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         if (req.method !== 'GET') throw new UserError('运行日志只支持读取', 405);
         if (path === '/api/logs') return json(res, 200, await logs.list(new URL(req.url, `http://${host}`).searchParams));
         if (path === '/api/logs/usage') return json(res, 200, await logs.usage(new URL(req.url, `http://${host}`).searchParams));
+        if (path === '/api/logs/timeline') return json(res, 200, await logs.timeline(new URL(req.url, `http://${host}`).searchParams));
         const match = /^\/api\/logs\/([1-9][0-9]*)$/.exec(path);
         if (match && Number.isSafeInteger(Number(match[1]))) return json(res, 200, await logs.detail(Number(match[1])));
         throw new UserError('未找到此日志记录', 404);

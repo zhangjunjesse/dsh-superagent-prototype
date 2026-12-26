@@ -292,10 +292,11 @@
 .pm-btn-solid:hover:not(:disabled) { background: var(--primary-hover); }
 .pm-btn-solid:disabled { opacity: 0.55; cursor: not-allowed; }
 .pm-btn-solid.emerald {
-  border-color: #059669;
-  background: #059669;
+  color: #fff;
+  border-color: #047857;
+  background: #047857;
 }
-.pm-btn-solid.emerald:hover:not(:disabled) { background: #047857; }
+.pm-btn-solid.emerald:hover:not(:disabled) { background: #065f46; }
 .pm-btn-solid.danger {
   border-color: var(--red);
   background: var(--red);
@@ -482,6 +483,25 @@
   align-items: center;
   gap: 4px;
   margin-top: 1px;
+}
+
+.pm-row-right:has(.pm-row-accept) {
+  display: grid;
+  grid-template-columns: auto 26px;
+  justify-items: end;
+}
+.pm-row-accept + .pm-row-more-btn {
+  grid-column: 2;
+  grid-row: 1;
+}
+.pm-row-accept {
+  grid-column: 1 / -1;
+}
+.pm-row-accept, .anchor-accept {
+  flex-shrink: 0;
+  min-height: 26px;
+  padding: 3px 8px;
+  white-space: nowrap;
 }
 
 .pm-row-cta {
@@ -1453,6 +1473,19 @@
 .matter-anchor-bar.is-attention:hover {
   background: #fef3c7;
   border-color: #fcd34d;
+}
+.matter-anchor-bar:has(.anchor-accept) {
+  height: auto;
+  flex-wrap: wrap;
+  padding-block: 4px;
+  row-gap: 4px;
+}
+.anchor-right:has(.anchor-accept) {
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+  gap: 4px 6px;
 }
 .anchor-main {
   flex: 1 1 auto;

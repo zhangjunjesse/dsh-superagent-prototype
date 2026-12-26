@@ -11,6 +11,7 @@ import { GlobalCredentials } from './credentials.mjs';
 import { createJarvisHandler, operationLogContext } from './index.mjs';
 import { JarvisRuntime, defaults, parseDshModel } from './runtime.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
+import { PROJECTS_MATTERS_SETTING_ID, getMatterById, mutateMatter, projectWriteToolName } from '../projects-matters.mjs';
 
 function harness(t) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-runtime-'));
@@ -307,6 +308,7 @@ test('recover UI projection from committed DSH events; ignore failed stream atte
 
 test('stop before request admission cancels without calling the model', async t => {
   const { runtime, model } = harness(t); await runtime.ready();
+  const original = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID);
   const gate = Promise.withResolvers(); model(() => gate.promise);
   const pending = runtime.chat({ id: 'early-stop', text: 'hello' }, () => {}, new AbortController().signal);
   await Promise.resolve();
@@ -314,6 +316,7 @@ test('stop before request admission cancels without calling the model', async t 
   await assert.rejects(pending, { name: 'AbortError' });
   assert.equal((await runtime.state()).active, null);
   assert.equal((await runtime.state()).turns.length, 0);
+  assert.deepEqual(runtime.store.setting(PROJECTS_MATTERS_SETTING_ID), original);
 });
 
 test('failed model validation on retry preserves the previous partial reply', async t => {
@@ -322,6 +325,46 @@ test('failed model validation on retry preserves the previous partial reply', as
   runtime.store.addTurn(old); model(async () => { throw new Error('unavailable'); });
   await assert.rejects(runtime.chat({ id: old.id, retry: true }, () => {}, new AbortController().signal), /配置可用模型/);
   assert.deepEqual((await runtime.state()).turns[0], old);
+});
+
+test('chat pins the original acceptance candidates before yielding, including on a failed turn retry', async t => {
+  const { runtime, ctx } = harness(t);
+  await runtime.ready();
+  const { store, agent } = runtime;
+  const { conversationId } = store.sessionBinding();
+  const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+  const matters = ['m-first', 'm-second'].map(id => ({
+    id, title: id, conversationId, status: 'attention', actionType: 'accept',
+  }));
+  store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], matters, trash: [] });
+  const outcomes = [];
+  ctx.sessionController.prompt = async ({ requestId }) => {
+    const events = agent.session.snapshotEvents(), turn = outcomes.length + 1;
+    events.push({ seq: events.length, type: 'turn/start', data: { turn } },
+      { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } });
+    const result = await runtime.executeProjectToolForAgent(agent, projectWriteToolName,
+      { op: 'mark_done', id: 'm-first' }, { agent }).then(() => 'done', error => error.status);
+    outcomes.push(result);
+    events.push({ seq: events.length, type: 'turn/end', data: { turn, reason: { kind: result === 'done' ? 'completed' : 'error' } } });
+  };
+  const chat = input => runtime.chat(input, () => {}, new AbortController().signal);
+  const id = 'sample-acceptance';
+  const pending = chat({ id, text: '验收通过' });
+  // Change the second matter before even the first await in chat resumes.
+  await mutateMatter(store, { revision: setting().revision, action: 'update', id: 'm-second', status: 'active' });
+  await pending;
+  assert.deepEqual(outcomes, [403]);
+  assert.equal(store.turn(id).status, 'failed');
+  const initial = setting().value.turnEndScopes;
+  assert.deepEqual(initial.map(scope => scope.turnId), [id]);
+  await chat({ id, retry: true });
+  assert.deepEqual(outcomes, [403, 403]);
+  assert.deepEqual(setting().value.turnEndScopes, initial);
+  assert.equal(getMatterById(store, 'm-first').matter.status, 'attention');
+  assert.equal(getMatterById(store, 'm-second').matter.status, 'active');
+  await chat({ id: 'sample-fresh-acceptance', text: '验收通过' });
+  assert.deepEqual(outcomes, [403, 403, 'done']);
+  assert.equal(getMatterById(store, 'm-first').matter.status, 'done');
 });
 
 test('daily chat pins its conversation and replays persisted sends or regeneration attempts without reentering DSH', async t => {

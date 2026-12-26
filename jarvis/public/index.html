@@ -178,11 +178,12 @@
    <div class="logs-controls-dock">
     <div class="logs-controls-row">
      <button class="action secondary logs-compact-btn" id="logs-toggle-sidebar" type="button" hidden aria-expanded="true" title="收起或展开左侧流程栏">☰ 流程</button>
-     <div class="logs-mode-switch" id="logs-mode-switch" role="group" aria-label="日志显示范围" hidden>
+     <div class="logs-mode-switch logs-mode-group" id="logs-mode-switch" role="group" aria-label="日志显示范围" hidden>
       <button class="logs-mode-btn" type="button" data-log-mode="key" aria-pressed="true">关键步骤</button>
       <button class="logs-mode-btn" type="button" data-log-mode="milestones" aria-pressed="false">部门交接与结果</button>
       <button class="logs-mode-btn" type="button" data-log-mode="all" aria-pressed="false">全部明细</button>
       <button class="logs-mode-btn" type="button" data-log-mode="usage" data-mode="usage" aria-pressed="false" aria-controls="logs-usage-filters logs-list">Token 用量</button>
+      <button class="logs-mode-btn" type="button" data-mode="timeline" aria-pressed="false" aria-controls="logs-timeline">执行图</button>
      </div>
      <form class="logs-filters" id="logs-filters" role="search" aria-label="筛选运行日志">
       <label class="logs-search"><span class="sr-only">关键词</span><input id="logs-query" name="q" type="search" placeholder="搜索命令、文件、输出或任务 (/)" maxlength="300" autocomplete="off"></label>
@@ -233,7 +234,24 @@
    <div class="logs-error" id="logs-error" role="alert" hidden><span id="logs-error-message"></span><button class="reset" id="logs-retry" type="button">重试</button></div>
    <div class="logs-body" id="logs-body">
     <section class="logs-list-panel" aria-label="运行事件">
-     <div class="logs-list-heading"><h2 id="logs-list-heading-title">最新记录</h2><span id="logs-list-heading-sub">按时间顺序</span></div>
+     <div class="logs-list-heading"><h2 id="logs-list-heading-title">最新记录</h2><button class="logs-chip" type="button" id="logs-open-timeline" aria-controls="logs-timeline" hidden>看执行图</button><span id="logs-list-heading-sub">按时间顺序</span></div>
+     <section id="logs-timeline" aria-label="任务执行图" hidden>
+      <p class="logs-empty" id="logs-tl-message" role="status" hidden></p>
+      <div class="logs-tl-health" id="logs-tl-health" hidden></div>
+      <div class="logs-tl-toolbar" id="logs-tl-toolbar" hidden>
+       <strong>部门时间轴</strong>
+       <div role="group" aria-label="调整时间轴">
+        <button type="button" data-zoom="fit">适应全宽</button>
+        <button type="button" data-zoom="out">缩小</button>
+        <output id="logs-tl-scale">100%</output>
+        <button type="button" data-zoom="in">放大</button>
+       </div>
+      </div>
+      <div class="logs-tl-scroll" id="logs-tl-scroll" role="region" aria-label="各部门执行时间轴" tabindex="0" hidden>
+       <div class="logs-tl-board" id="logs-tl-board"></div>
+      </div>
+      <section class="logs-tl-inspector" id="logs-tl-inspector" aria-label="阶段详情" hidden></section>
+     </section>
      <button class="logs-noise-fold" id="logs-noise-fold" type="button" hidden><span id="logs-noise-fold-text"></span><span class="logs-noise-fold-cta">查看全部明细 →</span></button>
      <ol class="logs-list" id="logs-list"></ol><p class="logs-empty" id="logs-empty" role="status" hidden></p><button class="action secondary logs-more" id="logs-more" type="button" hidden>加载更多</button>
     </section>

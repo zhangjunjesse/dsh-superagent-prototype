@@ -420,3 +420,131 @@ test('list and usage hide uncategorized runtime exceptions and retained diagnost
     assert.ok(detail('source-gaps').includes(fallback));
   }
 });
+
+test('timeline HTTP validates a single trace and keeps the existing read protections',async t=>{
+  const {logs,request}=await usageHost(t);
+  const endpoint='/api/logs/timeline', path=endpoint+'?trace=work%3Asample%3Atask';
+  const before=logs.store.changes();
+  for (const [options,status] of [
+    [{headers:{'x-test-login':''}},401],[{headers:{origin:'https://external.invalid'}},403],
+    [{headers:{host:'external.invalid'}},403],[{headers:{'sec-fetch-site':'cross-site'}},403],
+    ...['POST','PUT','DELETE','PATCH','HEAD'].map(method=>[{method},405]),
+  ]) {
+    const response=await request(path,options);
+    assert.equal(response.status,status);
+    assert.equal(response.headers['cache-control'],'no-store');
+  }
+  for (const params of ['','trace','trace=','trace=%20','trace=%00','trace=a%0Ab','trace=%7f','trace=%ff',
+    'trace='+'a'.repeat(501),'trace=a&trace=b','trace=one&limit=1','other=value']) {
+    const response=await request(endpoint+'?'+params);
+    assert.equal(response.status,400,params);
+    assert.equal(response.headers['cache-control'],'no-store');
+  }
+  for (const [client,url,status] of [[request,endpoint+'?trace=missing',404],[request,endpoint+'/1',404],
+    [await host(t),path,503],[await host(t,logs,{}),path,503]]) {
+    const response=await client(url);
+    assert.equal(response.status,status);
+    assert.equal(response.headers['cache-control'],'no-store');
+  }
+  const broken=await host(t,{timeline(){throw new Error('hidden /private-location/db.sqlite');}});
+  const failure=await broken(path);
+  assert.equal(failure.status,500);
+  assert.equal(failure.headers['cache-control'],'no-store');
+  assert.deepEqual(failure.value,{error:'服务暂时无法处理请求'});
+  assert.equal(logs.store.changes(),before);
+});
+
+test('timeline HTTP returns the verified usage and safe coverage of the same archive without writes',async t=>{
+  const {logs,request}=await usageHost(t);
+  logs.mark('fixture','测试记录','partial',"ENOENT: open '/private-location/archive.sqlite'");
+  logs.store.gap('missing',{reason:'file:///private-location/history.json'});
+  const before=logs.store.changes();
+  const page=await request('/api/logs/timeline?trace=work%3Asample%3Atask');
+  assert.equal(page.status,200);
+  assert.equal(page.headers['cache-control'],'no-store');
+  assert.doesNotMatch(page.text,/private-location|private-value|sqlite|history\.json|sessionEvent|arguments/);
+  assert.equal(page.value.traceId,'work:sample:task');
+  assert.equal(page.value.status,'completed');
+  assert.equal(page.value.totalDurationMs,6);
+  assert.equal(page.value.health.openCommand,null);
+  assert.equal(page.value.health.code,'completed');
+  assert.deepEqual(page.value.breakdown,{verifiedTotalTokens:14,verifiedRequests:2,missingUsageRequests:1,
+    toolMs:0,modelMs:1,handoffMs:0});
+  assert.deepEqual(page.value.coverage,(await request('/api/logs')).value.coverage);
+  assert.deepEqual(page.value.coverage,(await request('/api/logs/usage')).value.coverage);
+  assert.equal(logs.store.changes(),before);
+});
+
+test('timeline never publishes diagnostic codes, stack frames or relative filenames in public text',async t=>{
+  const {logs,request}=await usageHost(t);
+  const diagnostics=['ERR_SQLITE_ERROR: hidden-marker','database disk image is malformed','SQLITE_BUSY: hidden-marker',
+    'no such column: hidden-marker','no such table: hidden-marker','at Object.read (hidden-marker:3:9)',
+    'table a already exists','table r has no column named y','index hidden-marker not found',
+    'view hidden-marker already exists','trigger hidden-marker already exists','column hidden-marker not found',
+    'NOT NULL constraint failed','FOREIGN KEY constraint failed','CHECK constraint failed','constraint failed',
+    'near "hidden-marker": syntax error','syntax error near hidden-marker','fixture-relative.2026',
+    'Makefile','Dockerfile','package.json','file.part7','fixture-relative.csv','a/b.ext','ERR_OUT_OF_RANGE: hidden-marker','cannot start a transaction within a transaction'];
+  for (const [index,summary] of diagnostics.entries()) {
+    const traceId='trace-'+index;
+    for (const [seq,event] of ['user/message','tool/result','tool/call'].entries())
+      logs.store.append({at:new Date(Date.now()-100+seq).toISOString(),organizationId:'sample',organizationName:summary,
+        role:'worker',level:seq===1?'error':'info',event,title:summary,summary,traceId,refs:{callId:'test'},detail:{}},traceId+'-'+seq);
+    const page=await request('/api/logs/timeline?trace='+traceId);
+    assert.equal(page.status,200);
+    assert.ok(page.value.health.openCommand);
+    assert.equal(page.value.health.errorCount,1);
+    assert.ok(!page.text.includes(summary),summary);
+    assert.doesNotMatch(page.text,/hidden-marker|fixture-relative|ERR_|SQLITE_|malformed|Object\.read/);
+  }
+});
+
+test('timeline and trace titles hide SQLite identifiers, build files and Unicode filenames',async t=>{
+  const {logs,request}=await usageHost(t);
+  const diagnostics=['table "secret name" already exists',"index 'two words' already exists",
+    'view [private details] already exists','trigger `private details` already exists','column "private id" is not unique',
+    'table r has 1 columns but 2 values were supplied','cannot drop column "private field": PRIMARY KEY',
+    'no such collation sequence: "private field"','no such module: "private field"',
+    'wrong number of arguments to function "private function"()', '表格异常，table "a "" b" already exists',
+    'Jenkinsfile','Containerfile','Rakefile','Vagrantfile','Gemfile','Podfile','Procfile','Justfile',
+    'Brewfile','Caddyfile','资料.2026','name.2026','示例.备份','archive.資料','读入 résumé.2026'];
+  for (const [index,summary] of diagnostics.entries()) {
+    const traceId='work:sample:headline-'+index;
+    for (const [seq,event] of ['user/message','tool/result','tool/call'].entries())
+      logs.store.append({at:new Date(Date.now()-100+seq).toISOString(),organizationId:'sample',organizationName:summary,
+        role:'worker',level:seq===1?'error':'info',event,title:summary,summary,traceId,refs:{callId:'test'},detail:{}},traceId+'-'+seq);
+    const timeline=await request('/api/logs/timeline?trace='+traceId);
+    assert.equal(timeline.status,200);
+    assert.equal(timeline.value.title,'任务执行记录',summary);
+    assert.equal(timeline.value.health.openCommand.summary,'正在执行命令',summary);
+    assert.equal(timeline.value.health.errorCount,1);
+    const [lane]=timeline.value.lanes;
+    const labels=[timeline.value.health.reason,lane.organizationName,lane.currentAction,
+      ...lane.segments.flatMap(s=>[s.summary,...s.milestones.map(m=>m.label),...s.errors.map(e=>e.summary)])];
+    assert.ok(labels.every(label=>!label.includes(summary)),summary);
+    const list=await request('/api/logs?trace='+traceId);
+    assert.equal(list.status,200);
+    const trace=list.value.traces.find(item=>item.traceId===traceId);
+    assert.equal(trace.title,'任务执行记录',summary);
+    assert.ok([trace.latestTitle,trace.latestSummary,trace.latestOrgName,trace.organizations[0].name,
+      list.value.pipeline[0].lastTitle].every(label=>!label.includes(summary)),summary);
+    assert.equal(list.value.items[0].summary,summary);
+  }
+});
+
+test('trace title filtering covers ticket and matter overrides and preserves normal release numbers',async t=>{
+  const {logs,request}=await usageHost(t);
+  const traceId='work:sample:ticket-title', title='修复 table "private field" already exists';
+  logs.store.append({at:new Date().toISOString(),organizationId:'sample',organizationName:'示例',
+    role:'worker',level:'info',event:'core/ticket/snapshot',title:'收到任务',summary:'核对工单',
+    traceId,refs:{ticketId:'ticket'},detail:{record:{id:'ticket',title}}},traceId);
+  const read=async()=> (await request('/api/logs')).value.traces.find(item=>item.traceId===traceId);
+  assert.equal((await read()).title,'任务执行记录');
+  logs.matterLookup=()=>()=>({title:'资料.2026',matter:{id:'m',title:'运行 Jenkinsfile'}});
+  const hidden=await read();
+  assert.doesNotMatch(JSON.stringify(hidden),/private field|资料\.2026|Jenkinsfile/);
+  const safe='发布 v2.1.3 后核对 12.5 秒的等待时间';
+  logs.matterLookup=()=>()=>({title:safe,matter:{id:'m',title:safe}});
+  const visible=await read();
+  assert.equal(visible.title,safe);
+  assert.equal(visible.matter.title,safe);
+});

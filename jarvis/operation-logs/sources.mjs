@@ -7,6 +7,7 @@ import * as zlib from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { NativeJournal } from '../process-runtime/native-journal.mjs';
 import { reviewAdmission, reviewKeys } from './correlation.mjs';
+import { delegationTimes } from './store.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 
 // Only the private reader holds source bytes. Nothing from this cache is
@@ -425,7 +426,7 @@ export class Sources {
       return this.snapshot('instance', help ? 'process-delegation/help' : 'process-runtime/material-pull', key,
         { ...brief, status, error, summary }, org, help ? 'router' : 'worker', refs, at);
     }
-    const outbound=key.startsWith('process-delegation:out:');
+    const outbound=key.startsWith('process-delegation:out:'),incoming=key.startsWith('process-delegation:in:');
     const session=this.links.sessionRefs(org.organizationId,record.sessionKey,record.requestId);
     const refs={...session,...(outbound?{ticketId:record.request?.parentTicketId,assignmentId:record.request?.parentAssignmentId}:{}),delegationId:record.request?.delegationId??session.delegationId,
       requestId:record.requestId,sessionKey:record.sessionKey,userMessageId:key.startsWith('process-runtime:turn:')?record.id:undefined};
@@ -434,13 +435,14 @@ export class Sources {
       this.links.delegationOut(org.organizationId,record.request,record.snapshot,record.submitAttempted);
       this.links.remember(org.organizationId,refs,link.traceId);
     }
-    if(key.startsWith('process-delegation:in:')) {
+    if(incoming) {
       refs.delegationId=record.request?.delegationId;
       if(refs.delegationId&&key==='process-delegation:in:'+refs.delegationId)this.links.receivedSubmit(org.organizationId,record);
       link=this.links.find(org.organizationId,refs);
     }
     const role=key.includes('delegation')?'runtime':['jarvis','router','worker'].includes(record.role)?record.role:'jarvis';
-    const receipt=this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,role,refs,record.at,link.traceId);
+    const at=outbound || incoming ? delegationTimes(record,incoming).at : record.at;
+    const receipt=this.snapshot('instance',key.split(':').slice(0,2).join('/'),key,record,org,role,refs,at,link.traceId);
     return {...receipt,refs:outbound?refs:undefined,turn};
   }
   snapshot(source,kind,id,record,org,role,refs={},sourceAt,traceId) {

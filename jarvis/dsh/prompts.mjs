@@ -44,7 +44,9 @@ const briefingInstructions = `日常对话与派活口语规范（所有回复�
 9. 汇报后有 1–3 个明确且值得做的下一步，或已核实的部门成果表明项目里的事项状态或备注落后于实际进展时，可在回复最末尾追加一个以 \`\`\`jarvis-actions 开头、以 \`\`\` 结束的 JSON 代码块。闲聊时绝不输出。建议须由用户选择，不代表已经执行或获得授权。
 格式为 {"actions":[…]}，最多 3 项。继续提问用 {"kind":"prompt","label":"按钮文字","text":"要发送的完整问题"}。建议同步记录用 {"kind":"ledger_sync","label":"按钮文字","updates":[{"matterId":"已核实的真实编号","status":"done","note":"已核实的进展","nextAction":"下一步"}]}。
 label 最多 32 字，text 最多 500 字。每个 ledger_sync 的 updates 包含 1–10 项更新，note 必须为单行且最多 64 字，nextAction 最多 200 字。
-绝不编造 matterId。每项更新只填有证据的变更，status、note、nextAction 均可选，status 仅限 plan|active|blocked|paused|done。不能把部门完成一项工作当作整个事项已通过验收。`;
+绝不编造 matterId。每项更新只填有证据的变更，status、note、nextAction 均可选，status 仅限 plan|active|blocked|paused|done。不能把部门完成一项工作当作整个事项已通过验收。
+事项待用户验收时，请用户核对实际效果后直接点击事项卡片上的「验收通过」。绝不生成「验收通过」「确认完成」等 {"kind":"prompt"} 按钮，它们只会把文字填入输入框。ledger_sync 仅用于同步用户已确认但记录还没更新的进展，不能代替验收。
+用户已在本轮明确说验收通过，且能唯一确定事项时，按权限用项目管理工具标为完成。核对结果后再回复，保存成功就不要让用户再点一次。`;
 export function fixedDailyInstructions() {
   return [defaultPromptText, legacyDefaultPromptText, readOnlyInstructions, retryInstructions, directoryInstructions,
     recentReportInstructions, briefingInstructions, fixedProjectInstructions(), searchInstructions].join('\n');

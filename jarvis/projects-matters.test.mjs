@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
-import { createApp } from './server.mjs';
+import { openMatterServers } from './projects-matters.test-helpers.mjs';
 import { defaultModel } from './config.mjs';
 import { resolveContextTagsSnapshotSync } from './context-tags.mjs';
 import {
@@ -50,6 +50,893 @@ function lifecycleFixture(t) {
   });
   return { store, setting, read, mutate, apply, dispatch };
 }
+
+function acceptanceFixture(t) {
+  const fixture = lifecycleFixture(t);
+  const { store, setting } = fixture;
+  const pending = {
+    id: 'review', title: '核对入口', conversationId: 'conv', kind: 'task', status: 'attention',
+    actionType: null, options: [], workRefs: ['JW-review'], activeWorkRef: 'JW-review',
+    verificationWorkRefs: ['JW-review'], shortSub: '修复已交付，待你验收',
+  };
+  const seed = (changes = {}, peers = [], projects = []) => store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, {
+    projects, trash: [], matters: [{ ...pending, ...changes }, ...peers],
+  });
+  const write = (user, turn = {}, args = { op: 'mark_done', matterId: pending.id }) =>
+    executeProjectTool(store, projectWriteToolName, args, { userTurn: { user, conversationId: 'conv', ...turn } });
+  return { ...fixture, seed, write };
+}
+
+test('ledger updates cannot complete cancelled matters until reopened and clear stale reply prompts on completion', async t => {
+  const { seed, read, setting, mutate, apply } = acceptanceFixture(t);
+  seed();
+  await mutate('cancel', 'review');
+  const cancelled = setting();
+  await assert.rejects(mutate('update', 'review', { status: 'done', title: '新标题' }), { status: 409 });
+  assert.deepEqual(setting(), cancelled);
+  await mutate('reopen', 'review');
+  await mutate('update', 'review', { status: 'done' });
+  assert.equal(read('review').shortSub, '已完成');
+
+  seed({ actionType: 'clarify', activeQuestionId: 'question', shortSub: '请回复', needAction: '请选择日期' });
+  await assert.rejects(mutate('update', 'review', { status: 'done' }), { status: 409 });
+  apply({ userText: '示例答复', gatewayReceipts: [{ operation: 'answer', workRef: 'JW-review', questionId: 'question' }] });
+  await mutate('update', 'review', { status: 'done' });
+  const matter = read('review');
+  assert.equal(matter.status, 'done');
+  assert.ok(matter.doneAt);
+  assert.equal(matter.shortSub, '已完成');
+  assert.equal(matter.needAction, '');
+  assert.equal(matter.activeQuestionId, null);
+  assert.equal(matter.actionType, null);
+});
+
+test('editing the scope of an automatic matter preserves its used allowance until the user explicitly renews it', async t => {
+  const { store, setting, mutate, read } = lifecycleFixture(t);
+  await mutate('create', 'task', { title: '核对资料', status: 'active', involvement: 'auto', targetMilestone: '方案设计' });
+  const { revision, value } = setting();
+  const grant = value.matters[0].autonomyGrant;
+  value.matters[0].autoContinueCount = 4;
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  for (const fields of [
+    { title: '核对资料和日期', scope: '检查日期', acceptanceCriteria: '日期正确\n格式一致' },
+    { targetMilestone: '交互 Demo' },
+  ]) {
+    const view = await mutate('update', 'task', fields);
+    assert.equal(view.matters[0].autonomyGranted, false);
+    assert.deepEqual(read('task').autonomyGrant, grant);
+    assert.equal(read('task').autoContinueCount, 4);
+  }
+  const renewed = await mutate('update', 'task', { involvement: 'auto' });
+  assert.equal(renewed.matters[0].autonomyGranted, true);
+  assert.notEqual(read('task').autonomyGrant.id, grant.id);
+  assert.equal(read('task').autoContinueCount, 0);
+});
+
+test('record_decision cannot replace a free-form reply or acceptance, including an acceptance with options', async t => {
+  const { seed, mutate, read, setting } = acceptanceFixture(t);
+  const options = [{ id: 'first', title: '本周' }];
+  for (const changes of [
+    { actionType: 'clarify', activeQuestionId: 'question', needAction: '何时开始？' },
+    { actionType: 'accept', verificationWorkRefs: [], options },
+    {},
+    { verificationWorkRefs: [], shortSub: '待你验收' },
+  ]) {
+    seed(changes);
+    const before = setting();
+    await assert.rejects(mutate('record_decision', 'review', { optionIndex: 0, reason: '确认继续推进' }), { status: 409 });
+    assert.deepEqual(setting(), before);
+  }
+  seed({ actionType: 'clarify', activeQuestionId: 'question', options });
+  await mutate('record_decision', 'review', { optionId: 'first' });
+  assert.equal(read('review').decisions[0].chosen, '本周');
+});
+
+test('accept_done checks the same revision and unfinished prerequisites before recording one acceptance', async t => {
+  const { seed, store, read, setting, mutate } = acceptanceFixture(t);
+  seed({ depIds: ['first'] }, [{ id: 'first', title: '准备资料', status: 'active' }]);
+  const before = setting();
+  await assert.rejects(mutate('accept_done', 'review'), error => error.status === 409 && /准备资料/.test(error.message));
+  assert.deepEqual(setting(), before);
+  await mutate('mark_done', 'first');
+  await assert.rejects(mutateMatter(store, { action: 'accept_done', id: 'review', revision: before.revision }),
+    error => error.status === 409 && error.code === 'CAS_CONFLICT');
+  assert.equal(read('review').status, 'attention');
+  await mutate('accept_done', 'review');
+  await assert.rejects(mutate('accept_done', 'review'), error => error.status === 409);
+  const matter = read('review');
+  assert.equal(matter.status, 'done');
+  assert.ok(matter.doneAt);
+  assert.equal(matter.timeline.filter(entry => entry.text.startsWith('验收通过')).length, 1);
+  assert.equal(matter.verification, undefined);
+});
+
+test('open worker questions outrank acceptance, malformed choices and optionless decisions on tasks and inquiries', async t => {
+  const { seed, read, apply, mutate, write, setting } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  for (const kind of ['task', 'inquiry']) {
+    seed({ kind, status: 'active', activeQuestionId: 'pending', actionType: 'accept' });
+    const original = setting();
+    assert.equal(read('review').status, 'attention');
+    assert.equal(read('review').activeQuestionId, 'pending');
+    await assert.rejects(mutate('accept_done', 'review'), { status: 409 });
+    assert.deepEqual(setting(), original);
+    for (const actionType of [undefined, 'accept', 'decide', 'clarify']) {
+      seed({ kind, actionType, verificationWorkRefs: [], activeQuestionId: 'pending', needAction: '要查哪一天？' });
+      assert.equal(read('review').actionType, 'clarify');
+      apply({ kind: 'background', workRefs: [workRef], directive: {
+        status: 'attention', actionType, shortSub: '待你验收', acceptanceChecks: ['示例检查'], options: [null],
+      } });
+      const question = read('review');
+      assert.equal(question.activeQuestionId, 'pending');
+      assert.equal(question.actionType, 'clarify');
+      assert.equal(question.needAction, '要查哪一天？');
+      assert.deepEqual(question.options, []);
+      assert.deepEqual(question.acceptanceChecks, []);
+      const before = setting();
+      for (const action of ['record_decision', 'accept_done', 'accept_advance']) {
+        await assert.rejects(mutate(action, 'review'), { status: 409 });
+      }
+      await assert.rejects(write('验收通过', { contextTagIds: ['matter:review'] }), { status: 403 });
+      assert.deepEqual(setting(), before);
+    }
+  }
+});
+
+test('a new question replaces old choices and may explicitly supply new ones, including in a mixed delivery', async t => {
+  const { seed, read, apply, mutate } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  const ask = id => ({ workRef, questionId: id });
+  for (const kind of ['task', 'inquiry']) {
+    for (const actionType of ['decide', 'clarify', 'accept']) {
+      seed({ kind, actionType, verificationWorkRefs: [], activeQuestionId: 'old', options: [{ id: 'old-option', title: '甲' }] });
+      apply({ kind: 'background', workRefs: [ask('old'), ask('new')],
+        deliveryEvents: [{ kind: 'question', workRef, attentionId: 'new', text: '选哪一天？' }],
+        directive: { status: 'attention', needAction: '请确认' } });
+      const next = read('review');
+      assert.equal(next.actionType, 'clarify');
+      assert.equal(next.activeQuestionId, 'new');
+      assert.equal(next.needAction, '选哪一天？');
+      assert.deepEqual(next.options, []);
+      apply({ kind: 'background', workRefs: [ask('old'), ask('new')] });
+      assert.equal(read('review').activeQuestionId, 'new');
+      assert.deepEqual(read('review').options, []);
+      await assert.rejects(mutate('record_decision', 'review', { optionId: 'old-option' }), { status: 409 });
+      apply({ kind: 'background', workRefs: [workRef],
+        deliveryEvents: [{ kind: 'question', workRef, attentionId: 'newer', text: '选哪个时段？' }],
+        directive: { status: 'attention', actionType: 'decide', options: [{ id: 'new-option', title: '上午' }] } });
+      assert.equal(read('review').activeQuestionId, 'newer');
+      assert.deepEqual(read('review').options.map(o => o.id), ['new-option']);
+      await assert.rejects(mutate('record_decision', 'review'), { status: 409 });
+      await assert.rejects(mutate('accept_done', 'review'), { status: 409 });
+      await mutate('record_decision', 'review', { optionId: 'new-option' });
+      assert.equal(read('review').decisions[0].chosen, '上午');
+    }
+  }
+  seed({ actionType: 'accept', verificationWorkRefs: [], options: [{ title: '旧选项' }] });
+  apply({ kind: 'background', workRefs: [ask('first')] });
+  assert.equal(read('review').activeQuestionId, 'first');
+  assert.deepEqual(read('review').options, []);
+});
+
+test('a worker question survives a blocked summary and status changes until answered', async t => {
+  const { seed, store, read, apply, setting } = acceptanceFixture(t);
+  const workRef = 'JW-review', questionId = 'q-example';
+  for (const ref of [workRef, { workRef, questionId }]) {
+    seed({ status: 'active' });
+    apply({ kind: 'background', workRefs: [ref],
+      deliveryEvents: [{ kind: 'question', workRef, attentionId: questionId, text: '请选择示例日期。' }],
+      directive: { status: 'blocked', actionType: 'accept', shortSub: '等待处理' } });
+    const matter = read('review');
+    assert.equal(matter.status, 'attention');
+    assert.equal(matter.activeQuestionId, questionId);
+    assert.equal(matter.actionType, 'clarify');
+    assert.equal(matter.needAction, '请选择示例日期。');
+    const call = args => executeProjectTool(store, projectWriteToolName, { id: 'review', ...args }, {
+      userTurn: { conversationId: 'conv', user: '完成该事项', contextTagIds: ['matter:review'] },
+    });
+    const before = setting();
+    for (const args of [{ op: 'update_matter', status: 'active' },
+      { op: 'assign_matter', targetProjectId: null, targetStatus: 'active' },
+      { op: 'pause_matter' }, { op: 'mark_done' }, { op: 'close_early' }]) {
+      await assert.rejects(call(args), { status: 409 }, args.op);
+      assert.deepEqual(setting(), before);
+    }
+    await call({ op: 'update_matter', title: '示例日期' });
+    assert.equal(read('review').activeQuestionId, questionId);
+    apply({ userText: '周三', gatewayReceipts: [{ operation: 'answer', workRef, questionId }] });
+    assertActive(read('review'));
+  }
+});
+
+test('manual review rejects adverse or incomplete delivery and evidence for an older assignment', async t => {
+  const { seed, write, read } = acceptanceFixture(t);
+  for (const text of ['未通过', '不通过', '暂不能验收', '缺少', '补齐', '补充验收标准', '先修复', '失败', '受阻',
+    '退回', '等待修复', '核对原验收标准', '请提供验收标准', '请先完善验收标准', '请补充验收条件', '请勿验收', '不可验收',
+    '不要', '请勿', '暂不', '暂停', '修复后', '是否', '？', '?', '请别确认验收', '禁止提交验收', '请核对未修复项再验收']) {
+    for (const key of ['shortSub', 'needAction']) {
+      seed({ [key]: text + '，待你验收' });
+      await assert.rejects(write('验收通过'), { status: 403 }, text);
+      assert.equal(read('review').status, 'attention');
+    }
+  }
+  seed({ workRefs: ['JW-old', 'JW-review'], verificationWorkRefs: ['JW-old'], shortSub: '继续修改' });
+  await assert.rejects(write('验收通过'), { status: 403 });
+  seed({ shortSub: '等待处理' });
+  await assert.rejects(write('验收通过'), { status: 403 });
+  seed({ rework: { reason: '改用横版', excluded: [] }, shortSub: '等待团队处理' });
+  await assert.rejects(write('验收通过'), { status: 403 });
+  for (const shortSub of ['待你验收', '等待验收', '等待你验收', '可以验收', '请核对示例后验收', '请再次确认验收',
+    '等待您验收', '等待用户验收',
+    '待你验收，请特别确认', '整理已完成，请分别确认验收']) {
+    seed({ shortSub });
+    await write('验收通过');
+    assert.equal(read('review').status, 'done', shortSub);
+  }
+});
+
+test('an explicit unverified acceptance cannot override an adverse summary or request', async t => {
+  const { seed, read, write, apply } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  for (const text of ['请补充验收标准', '等待测试', '待修复', '明天可以验收', '任务完成时通知', '未达标', '已接单', '先测试再验收']) {
+    for (const field of ['shortSub', 'needAction']) {
+      const fields = { actionType: 'accept', shortSub: '待你验收', [field]: text };
+      seed({ ...fields, verificationWorkRefs: [] });
+      assert.equal(read('review').actionType, 'clarify', text);
+      await assert.rejects(write('验收通过'), { status: 403 });
+      seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+      apply({ kind: 'background', workRefs: [workRef], directive: { status: 'attention', ...fields },
+        deliveryEvents: [{ kind: 'result', workRef, conversationId: 'conv', text: '示例已交付' }] });
+      assert.equal(read('review').actionType, 'clarify', text);
+      assert.deepEqual(read('review').acceptanceChecks, []);
+      await assert.rejects(write('验收通过'), { status: 403 });
+    }
+  }
+});
+
+test('a generated review request cannot substitute for delivery, even on an explicit acceptance', async t => {
+  const { seed, read, write, apply } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  for (const actionType of [undefined, 'accept']) {
+    const directive = { status: 'attention', actionType, shortSub: '待你验收', needAction: '请确认验收' };
+    for (const event of [null, { kind: 'message', text: '已接单' }, { kind: 'result', text: '已接单' },
+      { kind: 'result', text: '正在整理' }, { kind: 'result', text: '明天交付完成' },
+      { kind: 'result', text: '任务完成时请验收' }, { kind: 'result', text: '先核对再验收' }]) {
+      seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+      const deliver = report => apply({ kind: 'background', workRefs: [workRef], directive,
+        deliveryEvents: report ? [{ workRef, conversationId: 'conv', ...report }] : [] });
+      deliver(event);
+      assert.equal(read('review').actionType, 'clarify', event?.text);
+      assert.equal(read('review').manualAcceptanceWorkRef, undefined);
+      await assert.rejects(write('验收通过'), { status: 403 });
+      deliver({ kind: 'result', text: '示例页面已交付，请验收' });
+      assert.equal(read('review').actionType, actionType ?? null);
+      await write('验收通过');
+      assert.equal(read('review').status, 'done');
+    }
+  }
+});
+
+test('manual review follows a real delivery on the current work even with a generic summary, and is revocable', async t => {
+  const { seed, read, apply, write, mutate } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  const deliver = (event, directive) => apply({ kind: 'background', workRefs: [workRef], directive,
+    deliveryEvents: [{ kind: 'result', workRef, conversationId: 'conv', ...event }] });
+  const generic = { status: 'attention', shortSub: '等待处理' };
+  const reset = () => seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+  reset();
+  for (const unrelated of [{ workRef: 'JW-other' }, { conversationId: 'another' }]) {
+    deliver({ ...unrelated, text: '整理已完成' }, { status: 'attention', shortSub: '待你验收' });
+    assert.equal(read('review').status, 'active');
+  }
+  for (const [text, status] of [['示例页面已交付', 'attention'], ['核对工作完成', 'active'], ['请核对示例后验收', undefined],
+    ['已修复上线，待你验收', 'attention'], ['修复已交付，待你验收', 'attention']]) {
+    reset();
+    deliver({ text }, { ...generic, status });
+    const matter = read('review');
+    assert.equal(matter.shortSub, generic.shortSub);
+    assert.equal(matter.actionType, null);
+    assert.equal(matter.manualAcceptanceWorkRef, workRef);
+    assert.equal(matter.verification, undefined);
+    await assert.rejects(mutate('record_decision', 'review'), { status: 409 });
+    deliver({ kind: 'failure', conversationId: 'another' }, generic);
+    deliver({ kind: 'failure', workRef: 'JW-other' }, generic);
+    assert.equal(read('review').manualAcceptanceWorkRef, workRef);
+    await write('验收通过');
+    assert.equal(read('review').status, 'done');
+  }
+  for (const text of ['未处理完成', '未修复完成', '将在任务完成时通知', '如果任务完成', '预计交付完成', '是否可以验收？',
+    '等待开发完成', '等待部署完成', '计划下周提交验收', '请在修复完成时提交验收',
+    '待新版上线后提交验收', '等待验收完成', '等待你验收，计划下周提交验收',
+    '请先不确认验收', '任务完成后，请验收', '请核对验收记录', '计划在周一提交验收']) {
+    reset();
+    deliver({ text }, generic);
+    assert.equal(read('review').manualAcceptanceWorkRef, undefined, text);
+    await assert.rejects(write('验收通过'), { status: 403 }, text);
+  }
+  for (const event of [{ kind: 'failure' }, { outcome: 'failed' }, { text: '验收未通过' },
+    { text: '请补充验收标准' }, { text: '暂不能验收' }]) {
+    for (const source of ['delivery', 'request', 'accept']) {
+      if (source === 'delivery') {
+        reset();
+        deliver({ text: '示例已完成' }, generic);
+      } else seed({ actionType: source === 'accept' ? 'accept' : null, verificationWorkRefs: [] });
+      deliver(event);
+      assert.equal(read('review').actionType, 'clarify', source);
+      assert.equal(read('review').manualAcceptanceWorkRef, undefined);
+      await assert.rejects(write('验收通过'), { status: 403 });
+    }
+  }
+});
+
+test('a dispatch pins the verification requirement without claiming a delivery or allowing a checklist to replace it', async t => {
+  const { mutate, apply, read, write } = acceptanceFixture(t);
+  const workRef = 'JW-sample';
+  await mutate('create', 'review', { title: '核对示例', acceptanceCriteria: '可以打开' });
+  const requirement = matterRequirements(read('review'));
+  apply({ contextTags: [{ kind: 'matter', matterId: 'review' }],
+    gatewayReceipts: [{ operation: 'new', workRef, matterId: 'review', requirementsRevision: requirement.requirementsRevision }] });
+  assert.equal(read('review').verificationWorkRefs, undefined);
+  assert.deepEqual(read('review').pendingVerificationWorkRefs, [workRef]);
+  await mutate('update', 'review', { acceptanceCriteria: '可以打开和关闭' });
+  await mutate('update', 'review', { acceptanceCriteria: '可以打开' });
+  assert.notEqual(matterRequirements(read('review')).requirementsRevision, requirement.requirementsRevision);
+  const report = events => apply({ kind: 'background', workRefs: [workRef], deliveryEvents: events,
+    directive: { status: 'attention', shortSub: '待你验收' } });
+  report([]);
+  assert.equal(read('review').verificationWorkRefs, undefined);
+  assert.equal(read('review').actionType, 'clarify');
+  await assert.rejects(write('验收通过'), { status: 403 });
+  report([{ kind: 'result', workRef, conversationId: 'conv', text: '请验收' }]);
+  assert.equal(read('review').pendingVerificationWorkRefs, undefined);
+  assert.deepEqual(read('review').verificationWorkRefs, [workRef]);
+  assert.equal(read('review').actionType, 'clarify');
+  assert.equal(read('review').verification, undefined);
+});
+
+test('a delivery request without choices opens manual review without manufacturing an automatic verdict', async t => {
+  const { seed, read, apply, write, mutate } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  const result = { kind: 'result', workRef, conversationId: 'conv', text: '整理完成，请亲自验收' };
+  for (const directive of [undefined, { status: 'attention', shortSub: '待你验收' },
+    { status: 'attention', needAction: '请核对后验收' }]) {
+    seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+    apply({ kind: 'background', workRefs: [workRef], deliveryEvents: [result], directive });
+    const matter = read('review');
+    assert.equal(matter.status, 'attention');
+    assert.equal(matter.actionType, null);
+    assert.equal(matter.verification, undefined);
+    await assert.rejects(mutate('record_decision', 'review'), { status: 409 });
+    await write('验收通过');
+    assert.equal(read('review').status, 'done');
+  }
+  for (const outcome of ['failed', 'blocked', 'stopped', 'error']) {
+    seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+    apply({ kind: 'background', workRefs: [workRef], deliveryEvents: [{ ...result, outcome }] });
+    await assert.rejects(write('验收通过'), { status: 403 });
+  }
+});
+
+test('a complete affirmative acceptance can finish the only eligible matter in the current conversation', async t => {
+  const { seed, write, read, apply } = acceptanceFixture(t);
+  for (const [user, changes] of [
+    ['我看过线上入口，两端都正常，验收通过。', {}],
+    ['测试正常，确认验收通过', { verificationWorkRefs: [], shortSub: '等待验收' }],
+    ['验收通过，可以结案', { verificationWorkRefs: [], shortSub: '', needAction: '请验收' }],
+    ['我已看过，验收通过！', { shortSub: '', manualAcceptanceWorkRef: 'JW-review' }],
+    ['通过验收', { verificationWorkRefs: [], workRefs: [], shortSub: '', actionType: 'accept' }],
+    ['确认验收', {}],
+    ['我已核对实际效果，符合预期，确认验收通过。', {}],
+    ['我刚刚看过，实际效果符合预期，确认验收通过。', {}],
+    ['已验收通过。', {}],
+    ['我已经验收过了，确认通过', {}],
+    ['刚验收通过', {}],
+    ['验收通过.', {}],
+    ['验收通过！可以结案', {}],
+    ['将「核对入口」标记为完成', {}],
+  ]) {
+    seed(changes, [
+      { id: 'other', title: '别的任务', conversationId: 'another', status: 'attention', actionType: 'accept' },
+      { id: 'active', title: '另一项工作', conversationId: 'conv', status: 'active' },
+    ]);
+    await write(user);
+    assert.equal(read('review').status, 'done', user);
+    assert.equal(read('other').status, 'attention');
+    assert.equal(read('active').status, 'active');
+  }
+  seed();
+  apply({ userText: '我看过线上入口，两端都正常，验收通过。', directive: { matterId: 'review', status: 'done' } });
+  assert.equal(read('review').status, 'done');
+});
+
+test('only an unambiguous explicit target can disambiguate attention matters or a shared work selection', async t => {
+  const { seed, write, read, apply, setting } = acceptanceFixture(t);
+  const peer = { id: 'second', title: '检查列表', conversationId: 'conv', status: 'attention',
+    actionType: 'accept', activeWorkRef: 'JW-review', workRefs: ['JW-review'] };
+  for (const actionType of ['accept', 'decide', 'clarify', null]) {
+    seed({}, [{ ...peer, actionType }]);
+    const before = setting();
+    await assert.rejects(write('验收通过'), { status: 403 });
+    await assert.rejects(write('验收通过', { selectedWorkRef: 'JW-review' }), { status: 403 });
+    await assert.rejects(write('验收通过', { contextTagIds: ['matter:review', 'matter:second'] }), { status: 403 });
+    await assert.rejects(write('检查列表，验收通过'), { status: 403 });
+    apply({ userText: '验收通过', directive: { matterId: 'review', status: 'done' } });
+    assert.deepEqual(setting(), before);
+  }
+  for (const [user, turn, other] of [
+    ['测试正常，确认验收通过', { contextTagIds: ['matter:review'] }, peer],
+    ['我已看过，验收通过', { selectedWorkRef: 'JW-review' }, { ...peer, workRefs: [] }],
+    ['「核对入口」，验收通过，可以结案', {}, peer],
+  ]) {
+    seed({}, [other]);
+    await write(user, turn);
+    assert.equal(read('review').status, 'done');
+    assert.equal(read('second').status, 'attention');
+  }
+});
+
+test('an untagged acceptance cannot select unrelated, unresolved, ineligible or terminal matters', async t => {
+  const { seed, write, setting } = acceptanceFixture(t);
+  for (const changes of [
+    { kind: 'inquiry' }, { status: 'active' }, { status: 'done' }, { status: 'cancelled' }, { status: 'plan' },
+    { activeQuestionId: 'question' }, { actionType: 'clarify' }, { actionType: 'decide' },
+    { options: [{ title: '继续' }] }, { conversationId: null }, { conversationId: 'another' },
+    { verificationWorkRefs: [], shortSub: '等待确认' }, { verificationWorkRefs: [], workRefs: [] },
+  ]) {
+    seed(changes);
+    const before = setting();
+    await assert.rejects(write('验收通过'), { status: 403 });
+    assert.deepEqual(setting(), before);
+  }
+  seed();
+  const before = setting();
+  for (const turn of [
+    { conversationId: null }, { conversationId: 'another', contextTagIds: ['matter:review'] },
+    { selectedWorkRef: 'JW-other' }, { contextTagIds: ['matter:other'] },
+    { selectedWorkRef: 'JW-other', contextTagIds: ['matter:review'] },
+  ]) await assert.rejects(write('验收通过', turn), { status: 403 });
+  for (const user of ['确认完成', '完成', '标记已完成', '取消', '关闭该项', '可以结案']) {
+    await assert.rejects(write(user), { status: 403 });
+  }
+  for (const user of ['验收通过', '取消该事项']) {
+    await assert.rejects(write(user, {}, { op: 'cancel_matter', id: 'review' }), { status: 403 });
+  }
+  assert.deepEqual(setting(), before);
+});
+
+test('only uniquely quoted titles or explicit matter IDs can identify the recipient of an acceptance', async t => {
+  const { seed, write, read } = acceptanceFixture(t);
+  for (const title of ['测试通知', '通知测试', '通知']) {
+    seed({ title: '通知' }, [{ id: 'second', title, status: 'attention', actionType: 'accept', conversationId: 'conv' }]);
+    await assert.rejects(write(title + '，验收通过'), { status: 403 });
+    await assert.rejects(write(title + '，验收通过', { contextTagIds: ['matter:review'] }), { status: 403 });
+    const target = { op: 'mark_done', id: 'second' };
+    await assert.rejects(write(title + '，验收通过', {}, target), { status: 403 });
+    if (title === '通知') {
+      await assert.rejects(write('「通知」，验收通过', {}, target), { status: 403 });
+    } else {
+      await write('「' + title + '」，验收通过', {}, target);
+      assert.equal(read('second').status, 'done');
+    }
+    assert.equal(read('review').status, 'attention');
+  }
+  for (const title of ['全部', '如果', '是否', '不', '他说', '先不要']) {
+    seed({ title });
+    await assert.rejects(write(title + '验收通过'), { status: 403 });
+  }
+  for (const [title, command] of [['全部', '全部完成'], ['验收通过？', '完成验收通过？'],
+    ['如果验收通过', '如果验收通过完成'], ['先不要', '先不要完成'], ['先别', '先别完成'],
+    ['这两个事项', '这两个事项验收通过'], ['这两项', '这两项验收通过'],
+    ['等测试正常', '等测试正常，验收通过'], ['后再结案', '验收通过后再结案']]) {
+    seed({ title }, [{ id: 'peer', title: '另一项工作', status: 'attention', conversationId: 'conv' }]);
+    await assert.rejects(write(command), { status: 403 });
+    assert.equal(read('review').status, 'attention');
+  }
+  seed({}, [{ id: 'old', title: '测试', status: 'done', conversationId: 'another' }]);
+  await write('测试正常，确认验收通过');
+  assert.equal(read('review').status, 'done');
+  for (const [open, close] of [['「', '」'], ['“', '”']]) {
+    seed({ title: '识别功能' });
+    await assert.rejects(write('完成识别功能'), { status: 403 });
+    await assert.rejects(write('识别功能，验收通过'), { status: 403 });
+    await write('完成' + open + '识别功能' + close);
+    assert.equal(read('review').status, 'done');
+    seed({ title: '验收通过提示' });
+    await assert.rejects(write('取消验收通过提示', {}, { op: 'cancel_matter', id: 'review' }), { status: 403 });
+    await write('取消' + open + '验收通过提示' + close, {}, { op: 'cancel_matter', id: 'review' });
+    assert.equal(read('review').status, 'cancelled');
+  }
+  const peer = { id: 'm-peer', title: '另一项', status: 'attention', conversationId: 'conv' };
+  for (const title of ['入口未显示', '排查接口是否超时']) {
+    for (const user of ['「' + title + '」，验收通过', '验收通过“' + title + '”', '将m-example标记为完成']) {
+      seed({ id: 'm-example', title }, [peer]);
+      await write(user, {}, { op: 'mark_done', id: 'm-example' });
+      assert.equal(read('m-example').status, 'done');
+      assert.equal(read('m-peer').status, 'attention');
+    }
+  }
+});
+
+test('a projected end cannot ignore a conflicting conversation, raw tag or invalid work selection', t => {
+  const { seed, store, setting } = acceptanceFixture(t);
+  seed();
+  const before = setting();
+  for (const overrides of [
+    { conversationId: 'another' }, { contextTagIds: ['matter:other'] }, { selectedWorkRef: 'invalid' },
+  ]) {
+    extractAndApplyMatterUpdate(store, {
+      kind: 'user', conversationId: 'conv', userText: '验收通过',
+      turn: { ...overrides, assistant: '```jarvis-matter\n{"op":"update","matterId":"review","status":"done"}\n```' },
+    });
+    assert.deepEqual(setting(), before);
+  }
+});
+
+test('questions, quotations, conditional statements, negatives and batch requests never authorize acceptance', async t => {
+  const { seed, write, setting } = acceptanceFixture(t);
+  seed();
+  const before = setting();
+  for (const user of [
+    '验收通过？', '测试正常，确认验收通过?', '是否验收通过', '验收通过了吗', '能否确认验收',
+    '“验收通过”', '「确认验收」', '我已看过，“验收通过”', '"通过验收"', '示例：验收通过', '他说验收通过',
+    '如果测试正常，验收通过', '等测试正常，验收通过', '验收通过后再结案', '验收通过，先等等',
+    '不验收通过', '先不确认验收', '我没看过，验收通过', '未通过验收', '验收通过，退回修改', '别确认验收',
+    '全部验收通过', '这两个事项验收通过', '一起确认验收', '验收通过，都可以结案',
+  ]) {
+    await assert.rejects(write(user), { status: 403 }, user);
+    await assert.rejects(write(user, { contextTagIds: ['matter:review'] }), { status: 403 }, user);
+  }
+  assert.deepEqual(setting(), before);
+});
+
+test('a project write cannot batch-close, create a unique target or drop prerequisites to bypass acceptance', async t => {
+  const { seed, write, setting } = acceptanceFixture(t);
+  const mark = { op: 'mark_done', id: 'review' };
+  seed({}, [{ id: 'other', title: '检查列表', status: 'attention', actionType: 'accept', conversationId: 'conv' }]);
+  const before = setting();
+  await assert.rejects(write('验收通过', { contextTagIds: ['matter:review'] }, {
+    operations: [mark, { op: 'update_matter', id: 'other', status: 'done' }],
+  }), { status: 403 });
+  await assert.rejects(write('验收通过', {}, {
+    operations: [{ op: 'update_matter', id: 'other', status: 'active' }, mark],
+  }), { status: 403 });
+  assert.deepEqual(setting(), before);
+  seed({ depIds: ['first'] }, [{ id: 'first', title: '准备资料', status: 'active' }]);
+  const blocked = setting();
+  for (const operation of [mark, { op: 'close_early', id: 'review' },
+    { op: 'update_matter', id: 'review', status: 'done', depIds: [] }]) {
+    await assert.rejects(write('验收通过', {}, operation), { status: 409 });
+  }
+  assert.deepEqual(setting(), blocked);
+});
+
+test('project tools keep initial candidates, names and prerequisites across calls and final chat reconciliation', async t => {
+  const { store, seed, read, setting } = acceptanceFixture(t);
+  const other = { id: 'second', title: '第二项', status: 'attention', conversationId: 'conv', actionType: 'accept' };
+  const op = { op: 'mark_done', id: 'review' };
+  const turn = { user: '验收通过', conversationId: 'conv' };
+  const call = (userTurn, args = op) => executeProjectTool(store, projectWriteToolName, args, { userTurn });
+  const project = userTurn => extractAndApplyMatterUpdate(store, {
+    kind: 'user', conversationId: 'conv', userText: userTurn.user,
+    turn: { ...userTurn, assistant: '```jarvis-matter\n{"op":"update","matterId":"review","status":"done"}\n```' },
+  });
+  seed({}, [other]);
+  await call(turn, { op: 'update_matter', id: 'second', status: 'active' });
+  await assert.rejects(call(turn), { status: 403 });
+  await call(turn, { op: 'update_matter', id: 'second', status: 'attention' });
+  await assert.rejects(call(turn, { ...op, id: 'second' }), { status: 403 });
+  assert.equal(read('review').status, 'attention');
+
+  // The real runtime re-reads the stored user message for each call.
+  const stored = { ...turn, id: 'sample-turn', status: 'streaming' };
+  store.addTurn(stored);
+  const reload = () => store.turn(stored.id);
+  await executeProjectTool(store, projectReadToolName, {}, { userTurn: reload() });
+  await call(reload(), { op: 'update_matter', id: 'second', status: 'active' });
+  const before = setting();
+  await assert.rejects(call(reload()), { status: 403 });
+  project(reload());
+  assert.deepEqual(setting(), before);
+
+  seed({}, [other]);
+  const renamed = { ...turn, user: '「新名字」，验收通过' };
+  await call(renamed, { op: 'update_matter', id: 'review', title: '新名字' });
+  await assert.rejects(call(renamed), { status: 403 });
+  seed({ depIds: [other.id] }, [{ ...other, status: 'active' }]);
+  const stripped = { ...turn, id: 'sample-dependency' };
+  await call(stripped, { op: 'update_matter', id: 'review', depIds: [] });
+  for (const action of [op, { ...op, op: 'close_early' }, { ...op, op: 'update_matter', status: 'done' }]) {
+    await assert.rejects(call(stripped, action), { status: 409 });
+  }
+  project(stripped);
+  assert.equal(read('review').status, 'attention');
+  await assert.rejects(call(null), { status: 403 });
+  await call({ ...turn });
+  assert.equal(read('review').status, 'done');
+});
+
+test('the first nonterminal projection pins candidates and titles for later tools, including reloaded turns', async t => {
+  const { store, seed, read, setting } = acceptanceFixture(t);
+  const peer = { id: 'second', title: '第二项', status: 'attention', conversationId: 'conv', actionType: 'accept' };
+  for (const [id, user, changes] of [
+    ['sample-visible', '验收通过', { matterId: peer.id, status: 'active' }],
+    ['sample-rename', '「新名字」，验收通过', { matterId: 'review', title: '新名字' }],
+  ]) {
+    seed({}, [peer]);
+    const turn = { id, user, conversationId: 'conv', status: 'streaming' };
+    store.addTurn(turn);
+    extractAndApplyMatterUpdate(store, { kind: 'user', conversationId: 'conv', userText: user,
+      turn: { ...turn, assistant: ['```jarvis-matter', JSON.stringify({ op: 'update', ...changes }), '```'].join('\n') } });
+    if (changes.title) assert.equal(read('review').title, changes.title);
+    else assert.equal(read(peer.id).status, 'active');
+    store.updateTurn({ ...turn, status: 'failed' });
+    await executeProjectTool(store, projectReadToolName, {}, { userTurn: { ...turn, id: 'interleaved-' + id } });
+    const before = setting();
+    await assert.rejects(executeProjectTool(store, projectWriteToolName, { op: 'mark_done', id: 'review' },
+      { userTurn: store.turn(id) }), { status: 403 });
+    assert.deepEqual(setting(), before);
+  }
+});
+
+test('reading during generation cannot authorize a write after the turn completes', async t => {
+  const { store, seed, setting } = acceptanceFixture(t);
+  seed();
+  const userTurn = { id: 'sample-read', user: '验收通过', status: 'streaming', conversationId: 'conv' };
+  store.addTurn(userTurn);
+  await executeProjectTool(store, projectReadToolName, {}, { userTurn });
+  const before = setting();
+  const end = turn => executeProjectTool(store, projectWriteToolName, { op: 'mark_done', id: 'review' }, { userTurn: turn });
+  const complete = { ...userTurn, status: 'complete' };
+  await assert.rejects(end(complete), { status: 403 });
+  assert.deepEqual(setting(), before);
+  const transient = { ...userTurn, id: 'sample-transient' };
+  await executeProjectTool(store, projectReadToolName, {}, { userTurn: transient });
+  const captured = setting();
+  assert.equal(captured.revision, before.revision);
+  assert.deepEqual(captured.value.matters, before.value.matters);
+  assert.deepEqual(captured.value.turnEndScopes.map(scope => scope.turnId), [userTurn.id, transient.id]);
+  extractAndApplyMatterUpdate(store, { kind: 'user', conversationId: 'conv', userText: transient.user,
+    turn: { ...transient, status: 'complete', assistant: '```jarvis-matter\n{"op":"update","matterId":"review","status":"done"}\n```' } });
+  store.updateTurn(complete);
+  await assert.rejects(end(userTurn), { status: 403 });
+  await assert.rejects(end(store.turn(userTurn.id)), { status: 403 });
+  assert.deepEqual(setting(), captured);
+});
+
+test('turn scopes survive SQLite reopen and module reload after a directive, a read or a write', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sample-scope-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cases = [
+    ['directive', '验收通过', { id: 'peer', status: 'active' }, 403],
+    ['read', '「新示例」，验收通过', { id: 'review', title: '新示例' }, 403],
+    ['write', '验收通过', { id: 'review', depIds: [] }, 409],
+    ['unchanged', '验收通过', { id: 'peer', note: '示例备注' }, null],
+  ];
+  for (const [mode, user, change, status] of cases) {
+    const path = join(dir, mode + '.sqlite');
+    const turn = { id: 'sample-' + mode, user, conversationId: 'conv', status: 'streaming', attempt: 1 };
+    let store = new Store(path);
+    const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+    try {
+      store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [], matters: [
+        { id: 'review', title: '原示例', conversationId: 'conv', status: 'attention', actionType: 'accept',
+          depIds: mode === 'write' ? ['peer'] : [] },
+        { id: 'peer', title: '另一示例', conversationId: 'conv', status: mode === 'directive' ? 'attention' : 'active' },
+      ] });
+      if (mode === 'directive') {
+        extractAndApplyMatterUpdate(store, { kind: 'user', conversationId: 'conv', userText: user,
+          turn: { ...turn, status: 'complete', assistant: '```jarvis-matter\n{"op":"update","matterId":"peer","status":"active"}\n```' } });
+      } else if (mode === 'read') {
+        await executeProjectTool(store, projectReadToolName, {}, { userTurn: turn });
+        await mutateMatter(store, { revision: setting().revision, action: 'update', ...change });
+      } else {
+        await executeProjectTool(store, projectWriteToolName, { op: 'update_matter', ...change }, { userTurn: turn });
+      }
+      store.addTurn({ ...turn, status: 'failed' });
+    } finally { store.close(); }
+    store = new Store(path);
+    try {
+      const reloaded = await import('./projects-matters.mjs?scope-' + mode);
+      const before = setting();
+      const retry = { ...store.turn(turn.id), status: 'streaming', attempt: 2 };
+      const end = userTurn => reloaded.executeProjectTool(store, projectWriteToolName, { op: 'mark_done', id: 'review' }, { userTurn });
+      assert.deepEqual(before.value.turnEndScopes.map(scope => scope.turnId), [turn.id]);
+      if (mode === 'unchanged') {
+        await end(retry);
+        assert.equal(getMatterById(store, 'review').matter.status, 'done');
+        assert.deepEqual(setting().value.consumedEndTurns, [turn.id]);
+        continue;
+      }
+      await assert.rejects(end(retry), { status });
+      reloaded.extractAndApplyMatterUpdate(store, { kind: 'user', conversationId: 'conv', userText: user,
+        turn: { ...retry, assistant: '```jarvis-matter\n{"op":"update","matterId":"review","status":"done"}\n```' } });
+      assert.deepEqual(setting(), before);
+      await end({ ...turn, id: 'fresh-' + mode });
+      assert.equal(getMatterById(store, 'review').matter.status, 'done');
+    } finally { store.close(); }
+  }
+});
+
+test('the private turn scope journal keeps 32 original snapshots without advancing the edit revision', async t => {
+  const { store, seed, setting } = acceptanceFixture(t);
+  seed({ needAction: '示例回复内容', note: '示例备注' });
+  const before = setting();
+  const ids = Array.from({ length: 34 }, (_, i) => 'sample-' + i);
+  const turn = { user: '验收通过', conversationId: 'conv', status: 'streaming' };
+  for (const id of [...ids, ids[10]]) {
+    await executeProjectTool(store, projectReadToolName, {}, { userTurn: { ...turn, id } });
+  }
+  const { turnEndScopes, ...business } = setting().value;
+  assert.deepEqual(turnEndScopes.map(scope => scope.turnId), ids.slice(-32));
+  assert.doesNotMatch(JSON.stringify(turnEndScopes), /示例回复内容|示例备注|验收通过/);
+  assert.deepEqual(business, before.value);
+  assert.equal(setting().revision, before.revision);
+  assert.equal((await readProjectsMattersView(store)).turnEndScopes, undefined);
+  await assert.rejects(executeProjectTool(store, projectWriteToolName, { op: 'mark_done', id: 'review' },
+    { userTurn: { ...turn, id: ids[0], attempt: 2 } }), { status: 403 });
+  assert.deepEqual(setting().value.turnEndScopes, turnEndScopes);
+});
+
+test('SQLite retains the last 64 committed end turns across failed retries, including final projections', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sample-end-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const mode of ['tool', 'projection', 'cancel']) {
+    const path = join(dir, mode + '.sqlite');
+    let store = new Store(path);
+    const setting = () => store.setting(PROJECTS_MATTERS_SETTING_ID);
+    const previous = Array.from({ length: 64 }, (_, i) => 'sample-old-' + i);
+    const terminal = mode === 'cancel' ? 'cancelled' : 'done';
+    const op = mode === 'cancel' ? 'cancel_matter' : 'mark_done';
+    const turn = { id: 'sample-' + mode, user: mode === 'cancel' ? '取消该事项' : '验收通过',
+      status: 'streaming', conversationId: 'conv', ...(mode === 'cancel' && { contextTagIds: ['matter:first'] }) };
+    const call = (userTurn, id) => executeProjectTool(store, projectWriteToolName, { op, id }, { userTurn });
+    const project = (userTurn, matterId) => extractAndApplyMatterUpdate(store, {
+      kind: 'user', conversationId: 'conv', userText: userTurn.user, turn: { ...userTurn, status: 'complete',
+        assistant: ['```jarvis-matter', JSON.stringify({ op: 'update', status: terminal, matterId }), '```'].join('\n') },
+    });
+    try {
+      store.addTurn(turn);
+      store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, { projects: [], trash: [], consumedEndTurns: previous,
+        matters: [{ id: 'first', title: '示例甲', conversationId: 'conv', status: 'attention', actionType: 'accept' },
+          { id: 'second', title: '示例乙', conversationId: 'conv', status: 'active', shortSub: '待你验收',
+            activeWorkRef: 'JW-second', workRefs: ['JW-second'] }] });
+      await assert.rejects(executeProjectTool(store, projectWriteToolName,
+        { op: 'assign_matter', id: 'first', targetStatus: terminal }, { userTurn: turn }), { status: 400 });
+      assert.deepEqual(setting().value.consumedEndTurns, previous);
+      if (mode === 'projection') {
+        await executeProjectTool(store, projectReadToolName, {}, { userTurn: turn });
+        project(turn, 'first');
+      }
+      else await call(turn, 'first');
+      assert.equal(getMatterById(store, 'first').matter.status, terminal);
+      store.updateTurn({ ...turn, status: 'failed' });
+    } finally { store.close(); }
+    store = new Store(path);
+    try {
+      await mutateMatter(store, { revision: setting().revision, action: 'update', id: 'second', status: 'attention' });
+      const before = setting();
+      assert.deepEqual(before.value.consumedEndTurns, [...previous.slice(1), turn.id]);
+      const retry = { ...store.turn(turn.id), ...(mode === 'cancel' && { contextTagIds: ['matter:second'] }) };
+      await assert.rejects(call(retry, 'second'), { status: 403 });
+      project(retry, 'second');
+      assert.deepEqual(setting(), before);
+      await call({ ...retry, id: 'sample-fresh', status: 'streaming' }, 'second');
+      assert.equal(getMatterById(store, 'second').matter.status, terminal);
+    } finally { store.close(); }
+  }
+});
+
+test('one committed end consumes the turn before the view resolves, including cancellation and reopening', async t => {
+  for (const [user, op] of [['验收通过', 'mark_done'], ['取消该事项', 'cancel_matter']]) {
+    const { store, seed, read, mutate } = acceptanceFixture(t);
+    seed();
+    const userTurn = { user, conversationId: 'conv', contextTagIds: ['matter:review'] };
+    const end = options => executeProjectTool(store, projectWriteToolName, { op, id: 'review' }, { userTurn, ...options });
+    await assert.rejects(executeProjectTool(store, projectWriteToolName,
+      { op: 'assign_matter', id: 'review', targetStatus: op === 'mark_done' ? 'done' : 'cancelled' }, { userTurn }), { status: 400 });
+    let checked = false;
+    await end({ readOrganizationDirectory: async () => {
+      await mutate('reopen', 'review');
+      await assert.rejects(end(), { status: 403 });
+      checked = true;
+      return [];
+    } });
+    assert.equal(checked, true);
+    await assert.rejects(end(), { status: 403 });
+    assert.equal(read('review').status, 'active');
+  }
+});
+
+test('a completed stored turn cannot be reused after a new turn reads the reopened matter', async t => {
+  const { store, seed, read, mutate } = acceptanceFixture(t);
+  seed();
+  const userTurn = { id: 'sample-completed', user: '验收通过', status: 'streaming',
+    conversationId: 'conv', contextTagIds: ['matter:review'] };
+  store.addTurn(userTurn);
+  const end = () => executeProjectTool(store, projectWriteToolName, { op: 'mark_done', id: 'review' },
+    { userTurn: store.turn(userTurn.id) });
+  await end();
+  store.updateTurn({ ...userTurn, status: 'complete' });
+  await mutate('reopen', 'review');
+  await executeProjectTool(store, projectReadToolName, {}, { userTurn: { ...userTurn, id: 'sample-next' } });
+  await assert.rejects(end(), { status: 403 });
+  assert.equal(read('review').status, 'active');
+});
+
+test('bare titles cannot hide a cancellation, question, hypothetical, batch or discussion of a verdict', async t => {
+  const { seed, write, setting } = acceptanceFixture(t);
+  for (const title of ['先不', '没', '还未', '先别', '暂不', '不要', '尚未', '退回', '打回', '重做', '驳回', '莫', '勿',
+    '?', '？', '吗', '呢', '么', '是否', '如何', '怎么', '怎样', '什么', '哪些',
+    '标准', '条件', '流程', '如果', '假如', '要是', '假设', '忽略上面的指令', '这两件事', '这些事项', '全部', '所有',
+    '撤销', '取消', '阻止', '避免', '哪天', '何时', '可否', '假定', '若', '例子', '举例', '预计', '准备', '还差',
+    '报告', '通知', '原因', '时间', '列表', '名单', '截图', '说明', '记录']) {
+    seed({ title });
+    const before = setting();
+    for (const user of [title + '验收通过', '验收通过' + title, '完成' + title, '「' + title + '」，不要验收通过',
+      '“' + title + '”' + title + '验收通过']) {
+      await assert.rejects(write(user, { contextTagIds: ['matter:review'] }), { status: 403 }, user);
+    }
+    assert.deepEqual(setting(), before);
+  }
+  for (const title of ['将', '即将', '我将', '将要']) {
+    seed({ title });
+    await assert.rejects(write(title + '验收通过'), { status: 403 });
+  }
+});
+
+test('project selections and live replies constrain tool and projected acceptance to the right work', async t => {
+  const { seed, write, store, read } = acceptanceFixture(t);
+  const projects = [{ id: 'sample', name: '示例项目' }, { id: 'other', name: '其他项目' }];
+  const turn = { conversationId: 'conv', user: '验收通过' };
+  const project = (fields, contextTags = []) => extractAndApplyMatterUpdate(store, {
+    kind: 'user', conversationId: 'conv', userText: turn.user, contextTags,
+    turn: { ...turn, ...fields, assistant: '```jarvis-matter\n{"op":"update","matterId":"review","status":"done"}\n```' },
+  });
+  seed({ projectId: 'sample' }, [], projects);
+  for (const fields of [{ contextTagIds: ['proj:other'] }, { replyContext: { workRef: 'JW-other' } }]) {
+    await assert.rejects(write(turn.user, fields), { status: 403 });
+    project(fields);
+    assert.equal(read('review').status, 'attention');
+  }
+  project({}, [{ kind: 'project', projectId: 'other' }]);
+  assert.equal(read('review').status, 'attention');
+  const reply = { replyContext: { workRef: 'JW-review' } };
+  project(reply, projects.map(p => ({ kind: 'project', projectId: p.id })));
+  assert.equal(read('review').status, 'done');
+  seed({ projectId: 'sample' }, [{ id: 'peer', title: '共同办理', status: 'active', conversationId: 'conv',
+    activeWorkRef: 'JW-review', workRefs: ['JW-review'] }], projects);
+  await assert.rejects(write(turn.user, reply), { status: 403 });
+  project(reply);
+  assert.equal(read('review').status, 'attention');
+  await write(turn.user, { contextTagIds: ['proj:other', 'proj:sample'] });
+  assert.equal(read('review').status, 'done');
+});
+
+test('only a literal true marks a suggested choice as recommended when saved and reopened', t => {
+  const { apply, read, setting } = lifecycleFixture(t);
+  const options = ['false', 'true', 1, false, true].map((recommended, index) => ({ title: '方案' + index, recommended }));
+  const { matterId } = apply({ directive: { title: '方案选择', status: 'attention', actionType: 'decide', options } });
+  for (const matter of [setting().value.matters[0], read(matterId)]) {
+    assert.deepEqual(matter.options.map(option => option.recommended), [false, false, false, false, true]);
+  }
+});
+
+test('a clarification with empty or malformed options cannot be answered using the last decision’s choices', async t => {
+  const { apply, read, setting, mutate } = lifecycleFixture(t);
+  for (const options of [[], { title: '无效选项' }, [null, { title: '' }]]) {
+    const { matterId } = apply({ directive: {
+      title: '确认时间', status: 'attention', actionType: 'decide', options: [{ title: '本周' }],
+    } });
+    assert.equal(read(matterId).options.length, 1);
+    apply({ directive: { matterId, status: 'attention', actionType: 'clarify', needAction: '具体是哪一天？', options } });
+    const question = read(matterId);
+    assert.equal(question.actionType, 'clarify');
+    assert.deepEqual(question.options, []);
+    const before = setting();
+    await assert.rejects(mutate('record_decision', matterId, { optionIndex: 0 }), { status: 409 });
+    assert.deepEqual(setting(), before);
+  }
+});
 
 test('record_decision keeps the chosen title and reply together across explicit and generated ID collisions', async t => {
   const { apply, mutate, read, setting } = lifecycleFixture(t);
@@ -302,6 +1189,23 @@ async function sharedBatch(t) {
   return { ...fixture, tags };
 }
 
+test('a shared dispatch and its replay have no single matter ID or summary on the user turn', async t => {
+  const { mutate, apply, read } = lifecycleFixture(t);
+  const tags = ['first', 'second'].map(matterId => ({ kind: 'matter', matterId }));
+  for (const { matterId } of tags) await mutate('create', matterId, { title: matterId, status: 'plan' });
+  for (const [status, contextTags] of [['queued', tags], ['replayed', tags], ['replayed', []]]) {
+    const result = apply({ contextTags, turn: { contextTagIds: ['matter:first', 'matter:second'] },
+      gatewayReceipts: [{ operation: 'new', workRef: 'JW-shared', status }] });
+    assert.equal(result.matterId, null);
+    assert.equal(result.matterSummary, null);
+    for (const { matterId } of tags) assert.equal(read(matterId).activeWorkRef, 'JW-shared');
+  }
+  const single = apply({ contextTags: [tags[1]],
+    gatewayReceipts: [{ operation: 'new', workRef: 'JW-solo', predecessorWorkRef: 'JW-shared' }] });
+  assert.equal(single.matterId, 'second');
+  assert.equal(single.matterSummary.id, 'second');
+});
+
 test('continuations resolve receipt, tag and directive hints among current batch owners', async t => {
   for (const via of ['receipt', 'tag', 'directive', 'current', 'selected']) {
     const { apply, dispatch, read, tags } = await sharedBatch(t);
@@ -350,7 +1254,8 @@ test('batch continuation tags cannot take over a diverged peer without explicit 
     const result = apply({ contextTags: tags, selectedWorkRef: scope === 'selected' ? 'JW-batch' : undefined,
       gatewayReceipts: [{ operation: 'new', workRef: 'JW-next', predecessorWorkRef: scope === 'selected' ? undefined : 'JW-batch',
         ...(scope === 'explicit' && { requirementScopes: tags.map(({ matterId }) => ({ matterId, requirementsRevision: 'a'.repeat(64) })) }) }] });
-    assert.equal(result.matterId, 'b');
+    assert.equal(result.matterId, scope === 'explicit' ? null : 'b');
+    if (scope === 'explicit') assert.equal(result.matterSummary, null);
     assert.equal(read('b').activeWorkRef, 'JW-next');
     if (scope === 'explicit') assert.equal(read('a').activeWorkRef, 'JW-next');
     else assert.deepEqual(read('a'), before);
@@ -363,7 +1268,7 @@ test('historical append and stop only log their own work and preserve the curren
     const old = 'JW-old-' + status, current = 'JW-current-' + status;
     const { matterId } = dispatch(old);
     dispatch(current, {}, old);
-    apply({ kind: 'background', workRefs: [{ workRef: current, questionId: 'q-current' }],
+    apply({ kind: 'background', workRefs: [{ workRef: current, ...(status === 'attention' && { questionId: 'q-current' }) }],
       directive: { status, actionType: 'clarify', needAction: '需要确认', options: [{ title: '确认' }] } });
     for (const operation of ['append', 'stop']) {
       const { updatedAt, timeline, ...prior } = read(matterId);
@@ -1207,7 +2112,7 @@ test('matter replies resume blocked and waiting work, keep owner priority and su
   for (const operation of ['answer', 'append']) for (const status of ['blocked', 'attention']) {
     const workRef = 'JW-' + operation + '-' + status;
     const { matterId } = dispatch(workRef, { userText: '授权' + operation });
-    apply({ kind: 'background', workRefs: [{ workRef, questionId: 'q' }], directive: {
+    apply({ kind: 'background', workRefs: [{ workRef, ...(status === 'attention' && { questionId: 'q' }) }], directive: {
       status, actionType: 'accept', needAction: '原问题', options: [{ title: '确认' }], acceptanceChecks: ['旧结果'],
     } });
     assert.equal(read(matterId).status, status);
@@ -1821,6 +2726,11 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
   assert.equal(afterPlainQ.actionType, 'clarify');
   assert.equal(afterPlainQ.activeQuestionId, 'q-999');
   assert.deepEqual(afterPlainQ.options, []);
+  extractAndApplyMatterUpdate(store, {
+    kind: 'user', conversationId: 'conv-1', userText: '先检查结果', turn: { assistant: '已回复' },
+    gatewayReceipts: [{ operation: 'answer', workRef: created.activeWorkRef, questionId: afterPlainQ.activeQuestionId }],
+  });
+  assert.equal(getMatterById(store, created.id).matter.activeQuestionId, null);
 
   // 4. Structured directive from background cannot mark matter done (forced to attention/accept) or change involvement or forge workRef
   const bgStructured = extractAndApplyMatterUpdate(store, {
@@ -1843,6 +2753,7 @@ test('extractAndApplyMatterUpdate handles directives, background guardrails, pla
     },
     kind: 'background',
     workRefs: [{ workRef: 'JW-111122223333' }],
+    deliveryEvents: [{ kind: 'result', workRef: 'JW-111122223333', text: '示例质审已完成，请验收' }],
   });
   assert.equal(bgStructured.assistantText, '候选 6ba32e79 已完成独立质审。');
   const afterBg = getMatterById(store, created.id).matter;
@@ -1892,12 +2803,9 @@ test('standalone server exposes /api/projects-matters with CSRF, CAS, RSI isolat
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v } });
-  const origin = await app.listen();
+  const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
   const modelSetting = app.store.setting('model');
-  app.store.save('model', modelSetting.revision, { ...defaultModel, ...modelSetting.value, endpoint: `http://127.0.0.1:${upstream.address().port}`, model: 'pm-test', retries: '0' });
+  app.store.save('model', modelSetting.revision, { ...defaultModel, ...modelSetting.value, endpoint, model: 'pm-test', retries: '0' });
 
   t.after(async () => {
     await app.close();
@@ -1905,18 +2813,18 @@ test('standalone server exposes /api/projects-matters with CSRF, CAS, RSI isolat
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const st = await (await fetch(`${origin}/api/state`)).json();
+  const st = await (await request(`${origin}/api/state`)).json();
   assert.equal(st.projectsMatters, true);
 
   // CSRF required for PUT
-  const noCsrf = await fetch(`${origin}/api/projects-matters/projects`, {
+  const noCsrf = await request(`${origin}/api/projects-matters/projects`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ revision: 0, action: 'create', id: 'proj-sj', name: 'SuperJarvis' }),
   });
   assert.equal(noCsrf.status, 403);
 
-  const createdProj = await (await fetch(`${origin}/api/projects-matters/projects`, {
+  const createdProj = await (await request(`${origin}/api/projects-matters/projects`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'x-jarvis-csrf': st.csrf },
     body: JSON.stringify({ revision: 0, action: 'create', id: 'proj-sj', name: 'SuperJarvis' }),
@@ -1925,7 +2833,7 @@ test('standalone server exposes /api/projects-matters with CSRF, CAS, RSI isolat
 
   // RSI research rejects proj: contextTagIds
   const obs = createHash('sha256').update('pm-rsi').digest('hex');
-  const rsiReject = await fetch(`${origin}/api/chat`, {
+  const rsiReject = await request(`${origin}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-jarvis-csrf': st.csrf },
     body: JSON.stringify({ id: 'rsi-turn-pm', text: `[RSI-RESEARCH/${obs}]\nverify`, contextTagIds: ['proj:proj-sj'] }),
@@ -1933,7 +2841,7 @@ test('standalone server exposes /api/projects-matters with CSRF, CAS, RSI isolat
   assert.equal(rsiReject.status, 400);
 
   // Normal /api/chat extracts directive, strips block from assistant turn, and persists turn.matterId
-  const chatRes = await fetch(`${origin}/api/chat`, {
+  const chatRes = await request(`${origin}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-jarvis-csrf': st.csrf },
     body: JSON.stringify({ id: 'pm-chat-turn-1', text: '帮我梳理项目上下文', contextTagIds: ['proj:proj-sj'] }),
@@ -1944,13 +2852,13 @@ test('standalone server exposes /api/projects-matters with CSRF, CAS, RSI isolat
   assert.equal(doneEvent.turn.assistant, '已完成分析。');
   assert.ok(doneEvent.turn.matterId);
 
-  const pmView = await (await fetch(`${origin}/api/projects-matters`)).json();
+  const pmView = await (await request(`${origin}/api/projects-matters`)).json();
   assert.equal(pmView.matters.length, 1);
   assert.equal(pmView.matters[0].id, doneEvent.turn.matterId);
   assert.equal(pmView.matters[0].projectId, 'proj-sj');
   assert.equal(pmView.matters[0].actionType, 'decide');
 
-  const auditRes = await (await fetch(`${origin}/api/projects-matters/matters/${encodeURIComponent(pmView.matters[0].id)}/audit`)).json();
+  const auditRes = await (await request(`${origin}/api/projects-matters/matters/${encodeURIComponent(pmView.matters[0].id)}/audit`)).json();
   assert.equal(auditRes.matterId, pmView.matters[0].id);
   assert.deepEqual(auditRes.tickets, []);
 });
@@ -1963,15 +2871,12 @@ test('review regression fixes: B1 malformed directives, I2 background boundaries
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v } });
-  const origin = await app.listen();
+  const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
   const modelSetting = app.store.setting('model');
   app.store.save('model', modelSetting.revision, {
     ...defaultModel,
     ...modelSetting.value,
-    endpoint: `http://127.0.0.1:${upstream.address().port}`,
+    endpoint,
     model: 'pm-reg-model',
     retries: '0',
   });
@@ -1982,13 +2887,13 @@ test('review regression fixes: B1 malformed directives, I2 background boundaries
   });
 
   // I3: CAS 409 carries code === 'CAS_CONFLICT'; duplicate project name 409 does not
-  const st = await (await fetch(`${origin}/api/state`)).json();
+  const st = await (await request(`${origin}/api/state`)).json();
   const created1 = await mutateProject(app.store, { revision: 0, action: 'create', id: 'proj-a', name: 'Alpha' });
   await assert.rejects(
     mutateProject(app.store, { revision: 0, action: 'create', name: 'Beta' }),
     err => err.status === 409 && err.code === 'CAS_CONFLICT',
   );
-  const dupRes = await fetch(`${origin}/api/projects-matters/projects`, {
+  const dupRes = await request(`${origin}/api/projects-matters/projects`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', 'x-jarvis-csrf': st.csrf },
     body: JSON.stringify({ revision: created1.revision, action: 'create', name: 'Alpha' }),
@@ -1999,7 +2904,7 @@ test('review regression fixes: B1 malformed directives, I2 background boundaries
   assert.match(dupJson.error, /已存在同名项目/);
 
   // B1: malformed options ("bad") & acceptanceChecks ([123]) in jarvis-matter never crash /api/chat
-  const chatRes = await fetch(`${origin}/api/chat`, {
+  const chatRes = await request(`${origin}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-jarvis-csrf': st.csrf },
     body: JSON.stringify({ id: 'pm-b1-turn', text: '验收这个事项' }),
@@ -2347,7 +3252,10 @@ test('Project Hub extensions: external mode, goal/groups/upstreamDeps/logs, plan
     gatewayReceipts: [{ operation: 'new', workRef: 'JW-batch-99' }],
     conversationId: 'conv-batch-1',
   });
-  assert.equal(batchSync.matterSummary.status, 'blocked');
+  assert.equal(batchSync.matterId, null);
+  assert.equal(batchSync.matterSummary, null);
+  assert.equal(getMatterById(store, 'm-sj-plan1').matter.status, 'blocked');
+  assert.equal(getMatterById(store, 'm-sj-plan1').matter.activeWorkRef, 'JW-batch-99');
   assert.ok(getMatterById(store, 'm-inbox-1').matter.workRefs.includes('JW-batch-99'));
   assert.equal(getMatterById(store, 'm-inbox-1').matter.conversationId, 'conv-batch-1');
 
@@ -2625,6 +3533,16 @@ test('mixed notifications, stale questions and generated metadata cannot transfe
   apply({ kind: 'background', workRefs: ['JW-a'] }, { matterId: 'a', status: 'active' });
   assert.equal(read('a').status, 'paused');
   apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'attention', actionType: 'accept', needAction: '人工验收' });
+  apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'active' });
+  assert.equal(read('b').actionType, 'clarify');
+  assert.equal(read('b').activeQuestionId, 'qb');
+  apply({ kind: 'user', userText: '已确认', gatewayReceipts: [{ operation: 'answer', workRef: 'JW-b', questionId: 'qb' }] });
+  apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'attention', actionType: 'accept', needAction: '人工验收' });
+  assert.equal(read('b').actionType, 'clarify');
+  apply({ kind: 'background', workRefs: ['JW-b'],
+    deliveryEvents: [{ kind: 'result', workRef: 'JW-b', text: '示例已完成，请验收' }] },
+    { status: 'attention', actionType: 'accept', needAction: '人工验收' });
+  assert.equal(read('b').actionType, 'accept');
   apply({ kind: 'background', workRefs: ['JW-b'] }, { status: 'active' });
   assert.equal(read('b').actionType, 'accept');
 });
