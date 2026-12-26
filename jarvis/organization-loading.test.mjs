@@ -75,6 +75,8 @@ test('organization topology appears while full native settings are still pending
   assert.match(ui.page.textContent, /正在读取执行设置/);
   assert.equal(ui.action('add-instance').disabled, true, 'configuration writes wait for the full snapshot');
   assert.equal(ui.action('topology-worker-config', 'root').disabled, true);
+  assert.equal(ui.page.querySelector('[data-brain-id="child"]'), null);
+  ui.action('topology-toggle', 'child').click();
   ui.action('enter-instance', 'child').click();
   held.resolve(snapshot);
   await until(() => ui.page.querySelector('[data-worker-capacity="child"]')?.textContent === '最多同时执行 8 个任务', 'execution summary hydration');
@@ -202,6 +204,7 @@ test('normal index scripts render the initial organization before workspace stat
   assert.ok(ui.requests.every(request => request.method === 'GET'));
   ui.action('add-instance').disabled = false; ui.action('add-instance').click();
   assert.equal(ui.page.querySelector('#unit-form'), null, 'the event handler also guards early editing');
+  ui.action('topology-toggle', 'child').click();
   ui.action('enter-instance', 'child').click();
   ui.ready();
   await until(() => ui.requests.some(request => request.path === '/api/system'), 'full settings start after workspace readiness');
@@ -220,6 +223,7 @@ test('normal startup hash navigation reads organizations even when workspace ini
   await until(() => !ui.page.hidden && ui.page.querySelector('[data-brain-id="root"]'), 'startup hash opens topology before state');
   ui.fail();
   await until(() => ui.action('system-retry'), 'workspace failure remains readable with read retry');
+  ui.action('topology-toggle', 'child').click();
   assert.ok(ui.page.querySelector('[data-brain-id="child"]'));
   assert.equal(ui.action('add-instance').disabled, true);
   const reads = ui.requests.filter(request => request.path === '/api/system?view=topology').length;
@@ -324,6 +328,7 @@ test('each department shows its own persisted models immediately, without seedin
     return held.promise;
   } });
   await until(() => ui.requests.some(r => r.path === '/api/system'), 'full settings read');
+  ui.action('topology-toggle', 'child').click();
   assert.equal(roleText(ui, 'child', 'worker'), '读取中…');
   assert.equal(typeof report, 'function');
   ui.action('overview-mode', 'list').click();
@@ -374,6 +379,7 @@ test('explicit empty models, unavailable execution settings and initial configur
   await until(() => !ui.action('add-instance').disabled, 'initial configuration snapshot');
   ui.action('overview-mode', 'topology').click();
   assert.equal(roleText(ui, 'root', 'worker'), '未配置');
+  ui.action('topology-toggle', 'child').click();
   assert.equal(roleText(ui, 'child', 'worker'), '初始配置 · controlled · model-a');
 });
 
@@ -413,6 +419,8 @@ for (const interrupted of [false, true]) test('normal organization page reads sp
   await until(() => roleText(ui, 'root', 'worker') === '读取中…', 'topology before workspace');
   ui.ready();
   await until(() => ui.requests.some(request => request.path === '/api/system'), 'streaming settings request');
+  ui.action('topology-toggle', 'child').click();
+  assert.equal(roleText(ui, 'child', 'worker'), '读取中…');
   const request = ui.requests.find(r => r.path === '/api/system');
   assert.equal(new Headers(request.headers).get('accept'), 'application/x-ndjson');
   assert.notEqual(new Headers(ui.requests.find(r => r.path === '/api/system?view=topology').headers).get('accept'), 'application/x-ndjson');

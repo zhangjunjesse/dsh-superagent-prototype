@@ -247,7 +247,8 @@ test('export acceptance uses the original group conversation and installed DSH t
     const http = { webServer: { port: 0 }, connection: { requestRejection: () => undefined } };
     logs = new OperationLogs(f.ctx, { dataFile: join(f.directory, 'operation-logs.sqlite'), runtime: daily, system }); await logs.start();
     server = createServer(createJarvisHandler(http, daily, { csrf: 'isolated-ticket-13', system, tasks, logs }));
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); http.webServer.port = server.address().port;
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    http.webServer.port = server.address().port;
     const origin = `http://127.0.0.1:${http.webServer.port}`, { chromium } = createRequire(import.meta.url)(driver);
     browser = await chromium.launch({ executablePath: chrome });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
@@ -306,6 +307,7 @@ test('export acceptance uses the original group conversation and installed DSH t
     const userRequests = [];
     page.on('request', request => { if (!['GET', 'HEAD'].includes(request.method())) userRequests.push({ method: request.method(), url: request.url(), body: request.postData() }); });
     await page.goto(`${origin}/jarvis/#settings/organization`);
+    await page.locator('[data-action="topology-toggle"][data-id="management"][aria-expanded="false"]').click();
     await page.locator('[data-action="enter-instance"][data-id="management"]').click();
     await page.locator('[data-action="add-instance"]').click();
     await page.locator('#field-name').fill('客户端组');
@@ -336,7 +338,7 @@ test('export acceptance uses the original group conversation and installed DSH t
     await page.goto(`${origin}/jarvis/#settings/organization/${clientId}/runtime`);
     await page.getByRole('button', { name: '查看运行状态', exact: true }).click();
     const [startResponse] = await Promise.all([page.waitForResponse(response => response.request().method() === 'POST' && response.url().endsWith(`/api/system/${clientId}/start`)),
-      page.getByRole('button', { name: '启动实例', exact: true }).click()]);
+      page.getByRole('button', { name: '启动组织', exact: true }).click()]);
     assert.equal(startResponse.status(), 200);
     if (configurationOnly) { await save('client-configured-through-normal-ui', { userRequests }); return; }
     await until(() => manager.state('root'), state => state.tickets[0]?.ended?.outcome === 'completed', 'The same original group ticket must finish only after client proof and management acceptance');

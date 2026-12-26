@@ -246,6 +246,9 @@ test('composition shows SuperJarvis ancestry in the topology and lists only dire
   const childIds = () => [...ui.query('#instance-list').querySelectorAll('[data-instance-id]')].map(item => item.dataset.instanceId);
   const breadcrumbIds = () => [...ui.query('[aria-label="组织层级"]').querySelectorAll('[data-action="enter-instance"]')].map(item => item.dataset.id);
   assert.equal(ui.document.querySelector('#instance-list'), null, 'the overview uses the topology instead of a flat child list');
+  assert.deepEqual(topologyIds(ui), ['root']);
+  assert.equal(ui.action('topology-toggle', 'development').getAttribute('aria-expanded'), 'false');
+  ui.action('topology-expand-all').click();
   assert.deepEqual(topologyIds(ui), ['root', 'development', 'quality']);
   assert.deepEqual(topologyPath(ui, 'root'), ['root']);
   assert.deepEqual(topologyPath(ui, 'development'), ['root', 'development']);
@@ -316,6 +319,7 @@ test('composition shows SuperJarvis ancestry in the topology and lists only dire
 
 test('each SuperJarvis nests its brain, peer Worker branches and complete proxy targets without inventing saved records', t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const expected = [
     { id: 'root', name: '集团中枢', agents: ['workers:root'], proxies: ['development'] },
     { id: 'development', name: '研发', agents: ['workers:development'], proxies: ['quality'] },
@@ -389,6 +393,7 @@ test('topology overview puts ancestry, views and current-instance actions in one
   assert.equal(actions.querySelector('[data-action="topology-add-worker"], [data-action="add-worker"]'), null);
   assert.ok(ui.action('add-instance', undefined, actions));
   assert.equal(ui.query('#topology-canvas').parentElement, workspace, 'the canvas is the primary workspace below the compact controls');
+  ui.action('topology-toggle', 'development').click();
   ui.enter('development');
   const developmentBar = ui.current('development');
   assert.ok(ui.action('edit', 'development', developmentBar));
@@ -402,6 +407,11 @@ test('topology links each brain to its own Workers and each virtual Worker to th
   const ui = open(t, { withLayout: true });
   const edges = () => new Set([...ui.query('.topology-links').querySelectorAll('path[data-edge-from]')]
     .map(path => [path.dataset.edgeFrom, path.dataset.edgeTo, path.getAttribute('class')]));
+  assert.deepEqual(edges(), new Set([
+    ['root', 'workers:root', 'brain-worker-link'],
+    ['root', 'proxy:development', 'brain-worker-link'],
+  ]));
+  ui.action('topology-expand-all').click();
   assert.deepEqual(edges(), new Set([
     ['root', 'workers:root', 'brain-worker-link'],
     ['root', 'proxy:development', 'brain-worker-link'],
@@ -431,6 +441,7 @@ test('sibling connectors use distinct horizontal turns inside the gap, including
   const siblings = Array.from({ length: 9 }, (_, i) => ({ ...draft.nodes[1], id: 'department-' + i, name: '部门' + i }));
   draft.nodes = [draft.nodes[0], ...siblings];
   const ui = open(t, { session: { [storageKey]: JSON.stringify(draft) } });
+  ui.action('topology-expand-all').click();
   const { rectangles, frame } = layoutTopologyGroups(ui);
   for (const [i, { id }] of siblings.entries()) {
     rectangles['proxy:' + id] = { x: 330 + i * 212, y: 180, w: 200, h: 80 };
@@ -460,6 +471,7 @@ test('sibling connectors use distinct horizontal turns inside the gap, including
 
 test('instance group frames include only their brain and direct Workers, with a distinct leaf-instance boundary and escaped name', t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const developmentName = '研发<img src=x onerror=alert(1)> & "平台"';
   ui.editDevelopment();
   ui.input('name', developmentName);
@@ -489,6 +501,7 @@ test('instance group frames include only their brain and direct Workers, with a 
 
 test('folding keeps the proxy in its owner group and zoom redraws fresh group geometry without persisting view state', async t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const saved = ui.sessionSnapshot();
   const { rectangles, frame } = layoutTopologyGroups(ui);
   const groupIds = () => [...ui.query('.topology-groups').querySelectorAll('[data-group-id]')].map(group => group.dataset.groupId);
@@ -518,6 +531,7 @@ test('folding keeps the proxy in its owner group and zoom redraws fresh group ge
 
 test('ordinary Workers disclose unknown runtime separately from instance capacity and never invent running instances', t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const before = ui.sessionSnapshot();
   const pool = () => ui.query('[data-worker-id="workers:root"]');
   const toggle = () => ui.action('topology-pool-toggle', 'root');
@@ -556,6 +570,7 @@ test('ordinary Workers disclose unknown runtime separately from instance capacit
 
 test('expanded ordinary Workers extend only their owner boundary and move child brains below the complete row', async t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const before = ui.sessionSnapshot();
   const { rectangles, frame, measured } = layoutTopologyGroups(ui);
   const originalRoot = frame('root');
@@ -588,6 +603,7 @@ test('expanded ordinary Workers extend only their owner boundary and move child 
 
 test('composition creates fixed-type children with ordinary Worker capability derived from their own instance capacity', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   ui.enter('development');
   ui.nav('children');
   ui.action('add-instance').click();
@@ -661,7 +677,10 @@ test('composition creates fixed-type children with ordinary Worker capability de
 test('instance editors give each setting one location without duplicate delegation controls', t => {
   for (const id of ['root', 'development']) {
     const ui = open(t);
-    if (id !== 'root') ui.enter(id);
+    if (id !== 'root') {
+      ui.action('topology-toggle', id).click();
+      ui.enter(id);
+    }
     ui.editCurrent();
     const tabs = [...ui.query('[aria-label="配置分区"]').querySelectorAll('button')]
       .map(button => [button.dataset.id, button.textContent.trim()]);
@@ -749,6 +768,7 @@ test('ordinary Worker configuration opens the instance task section with one tot
 
 test('deployment mode changes preserve unsaved values while showing only the applicable local or remote fields', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   ui.editDevelopment();
   ui.tab('部署与运行');
   ui.input('workspace', 'D:/SuperJarvis/preserved-local');
@@ -791,6 +811,7 @@ test('organization relationships survive removal of obsolete delegation draft se
   for (const id of ['root', 'development', 'quality']) {
     const ui = open(t);
     const originalDraft = legacyDraft();
+    if (id === 'quality') ui.action('topology-toggle', 'development').click();
     ui.action('topology-config', id).click();
     assert.equal(ui.query('[aria-label="配置分区"]').querySelector('[data-id="delegation"]'), null);
     for (const label of ['组织与大脑', '执行设置', '部署与运行']) {
@@ -815,6 +836,7 @@ test('organization relationships survive removal of obsolete delegation draft se
 test('capacity validation returns to the instance task section from brain and ordinary Worker entry points', t => {
   for (const [id, entry] of [['root', 'topology-config'], ['development', 'topology-worker-config'], ['quality', 'topology-worker-config']]) {
     const ui = open(t);
+    if (id !== 'root') ui.action('topology-expand-all').click();
     ui.action(entry, id).click();
     ui.tab('执行设置');
     for (const invalidConcurrency of ['0', '21', '1.5', '']) {
@@ -883,6 +905,9 @@ test('topology folding preserves hierarchy, sibling ownership and saved configur
     assert.equal(ui.query('[data-worker-id="workers:root"]').closest('[data-topology-instance]').dataset.topologyInstance, 'root');
     assert.deepEqual(topologyProxyIds(ui, 'root'), ['development', sibling.id], 'folding retains both virtual Workers at their original level');
   };
+  assert.deepEqual(topologyIds(ui), ['root']);
+  visibleWorker();
+  ui.action('topology-expand-all').click();
   assert.deepEqual(topologyPath(ui, sibling.id), ['root', sibling.id]);
   assert.deepEqual(topologyPath(ui, 'quality'), ['root', 'development', 'quality']);
   assert.equal(ui.action('topology-toggle', 'development').getAttribute('aria-expanded'), 'true');
@@ -926,6 +951,7 @@ test('topology ordinary Worker configuration edits only the selected instance to
   ui.save();
   const before = ui.savedDraft();
   const beforeStorage = ui.sessionSnapshot();
+  ui.action('topology-expand-all').click();
   assert.deepEqual(topologyWorkerIds(ui, 'quality'), ['workers:quality']);
   assert.equal(ui.document.querySelector('[data-action="add-worker"], [data-action="topology-add-worker"], .topology-empty'), null);
   const config = () => ui.action('topology-worker-config', 'quality');
@@ -984,6 +1010,7 @@ test('topology Worker configuration uses its owner context and preserves unsaved
   ui.save();
   const original = ui.savedDraft();
   const before = ui.sessionSnapshot();
+  ui.action('topology-toggle', 'development').click();
   ui.action('topology-worker-config', 'development').click();
   ui.current('development');
   assert.equal(ui.query('#composition-title').textContent, '组织设置');
@@ -1040,6 +1067,7 @@ test('brain and proxy configuration open the complete target instance and preser
   const original = ui.savedDraft();
   const before = ui.sessionSnapshot();
 
+  ui.action('topology-expand-all').click();
   ui.query('[data-brain-id="quality"]').click();
   ui.current('quality');
   assert.equal(ui.query('#composition-title').textContent, '组织设置');
@@ -1106,6 +1134,7 @@ test('organization and brain names configure independently without changing the 
   assert.equal(brain('root').getAttribute('aria-label'), '配置大脑：总管 · 总部组织');
   const before = ui.savedDraft();
 
+  ui.action('topology-expand-all').click();
   ui.editDevelopment();
   assert.equal(ui.field('brainName').value, '贾维斯');
   ui.input('name', '研发组织');
@@ -1134,7 +1163,8 @@ test('organization and brain names configure independently without changing the 
   assert.equal(ui.savedDraft().nodes.find(node => node.id === 'development').name, '研发事业部',
     'renaming the brain retains its organization name and may reuse another organization brain name');
   ui.enter('root');
-  assert.equal(ui.query('[data-proxy-target="development"] strong').textContent, '研发事业部');
+  assert.equal(ui.query('[data-proxy-target="development"] strong .proxy-name').textContent, '研发事业部');
+  assert.equal(ui.query('[data-proxy-target="development"] strong .proxy-child-count').textContent, '+1');
   assert.equal(ui.query('.topology-group-frame[data-group-id="development"] strong').textContent, '研发事业部');
   assert.equal(ui.query('.brain-copy strong', brain('development')).textContent, '总管');
   assert.equal(ui.query('.brain-copy strong', brain('quality')).textContent, '贾维斯');
@@ -1147,6 +1177,7 @@ test('organization and brain names configure independently without changing the 
   const restored = open(t, { session: ui.sessionSnapshot(), assistantName: '另一个真实助手' });
   assert.equal(restored.query('[data-brain-id="root"] .brain-copy strong').textContent, '总管',
     'a saved composition brain name takes precedence over a later real assistant name');
+  restored.action('topology-toggle', 'development').click();
   assert.equal(restored.query('[data-brain-id="development"] .brain-copy strong').textContent, '总管');
   assert.equal(restored.current('root').querySelector('h1').textContent, '总部组织');
   assert.equal(restored.document.getElementById('setting-assistantName').value, '另一个真实助手');
@@ -1173,6 +1204,7 @@ test('legacy version-one drafts keep their nodes, old concurrency and current-na
   const session = { [storageKey]: JSON.stringify(legacy) };
   const ui = open(t, { session, assistantName: '当前真实助手' });
   assert.equal(ui.query('[data-brain-id="root"] .brain-copy strong').textContent, '当前真实助手');
+  ui.action('topology-expand-all').click();
   for (const id of ['development', 'quality']) {
     assert.equal(ui.query('[data-brain-id="' + id + '"] .brain-copy strong').textContent, '贾维斯');
   }
@@ -1210,6 +1242,7 @@ test('legacy version-one drafts keep their nodes, old concurrency and current-na
   const saved = ui.sessionSnapshot();
   const restored = open(t, { session: saved, assistantName: '重新读取的真实助手' });
   assert.equal(restored.query('[data-brain-id="root"] .brain-copy strong').textContent, '重新读取的真实助手');
+  restored.action('topology-toggle', 'development').click();
   assert.equal(restored.query('[data-brain-id="development"] .brain-copy strong').textContent, '研发大脑');
   assert.equal(restored.action('topology-pool-toggle', 'root').getAttribute('aria-expanded'), 'false');
   assert.equal(restored.query('#topology-zoom').textContent, '100%');
@@ -1232,6 +1265,8 @@ test('legacy multiple Worker groups remain stored while ordinary capability and 
   const saved = { [storageKey]: JSON.stringify(draft) };
   const refreshed = open(t, { session: saved });
   refreshed.current('root');
+  assert.deepEqual(topologyIds(refreshed), ['root']);
+  refreshed.action('topology-expand-all').click();
   assert.deepEqual(topologyIds(refreshed), ['root', 'development', 'quality']);
   assert.deepEqual(topologyPath(refreshed, 'quality'), ['root', 'development', 'quality']);
   assert.deepEqual(topologyWorkerIds(refreshed, 'root'), ['workers:root']);
@@ -1258,9 +1293,14 @@ test('legacy multiple Worker groups remain stored while ordinary capability and 
   refreshed.nav('overview');
   assert.deepEqual(refreshed.sessionSnapshot(), saved, 'reading the topology does not migrate or rewrite an existing draft');
   refreshed.action('topology-collapse-all').click();
+  assert.deepEqual(topologyIds(refreshed), ['root']);
+  refreshed.action('topology-toggle', 'development').click();
+  assert.deepEqual(topologyIds(refreshed), ['root', 'development']);
   refreshed.action('topology-zoom-in').click();
   assert.deepEqual(refreshed.sessionSnapshot(), saved);
   const reopened = open(t, { session: refreshed.sessionSnapshot() });
+  assert.deepEqual(topologyIds(reopened), ['root'], 'reopening a draft resets the previous branch selection');
+  reopened.action('topology-expand-all').click();
   assert.deepEqual(topologyIds(reopened), ['root', 'development', 'quality'], 'folding is not persisted in configuration');
   assert.equal(reopened.query('#topology-zoom').textContent, '100%');
   assert.deepEqual(reopened.sessionSnapshot(), saved);
@@ -1370,6 +1410,7 @@ test('directory collapse and branch choices survive discard and reload independe
 
 test('desktop directory leaves room for complete names and all 13 organizations use compact sibling rows', async t => {
   const ui = await openDirectory(t);
+  ui.action('topology-expand-all').click();
   const stylesheet = ui.document.createElement('style');
   stylesheet.textContent = readFileSync(new URL('composition.css', publicRoot), 'utf8');
   ui.document.head.append(stylesheet);
@@ -1388,7 +1429,7 @@ test('desktop directory leaves room for complete names and all 13 organizations 
   assert.equal(style('.org-rail-collapse span').writingMode, 'vertical-rl');
   assert.equal(style('.topology-brain').width, '236px');
   assert.equal(style('.worker-pool').width, '236px');
-  assert.equal(style('.proxy-worker').width, '200px');
+  assert.equal(style('.proxy-worker').width, '228px');
   assert.equal(style('.topology-descendants').getPropertyValue('--topology-worker-gap'), '32px');
   const tree = ui.query('#topology-tree');
   assert.equal(tree.querySelectorAll('.topology-instance').length, 13);
@@ -1414,6 +1455,7 @@ test('malformed preferences and unavailable storage never prevent local director
 
 test('folding is confined to the directory, search reveals descendants, and clearing restores independent folds', async t => {
   const ui = await openDirectory(t);
+  ui.action('topology-expand-all').click();
   const list = ui.query('#org-rail-list');
   assert.deepEqual(ui.rows(), ui.ids);
   assert.deepEqual([...list.querySelectorAll('[data-action="toggle-rail-branch"]')].map(el => el.dataset.instanceId),
@@ -1775,6 +1817,7 @@ test('space and pointer gestures leave editable descendants and plaintext-only f
 
 test('plain pointer gestures on controls are untouched, middle and Space drags pan without activating cards', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   const { canvas, captured, pointer } = pointerDriver(ui);
   canvas.scrollLeft = 200;
   const button = ui.action('topology-toggle', 'development');
@@ -1815,6 +1858,7 @@ test('plain pointer gestures on controls are untouched, middle and Space drags p
 
 test('clicking an organization label and using 居中 both center that organization without opening settings', async t => {
   const ui = open(t);
+  ui.action('topology-expand-all').click();
   const { canvas } = measureCanvas(ui);
   await nextFrame(ui);
   const group = ui.query('[data-group-id="quality"]');
@@ -1871,6 +1915,7 @@ test('independent operation tokens cannot be unlocked by another release or the 
 
 test('service busy blocks changes while directory, pan, zoom, fit and topology disclosures remain usable', async t => {
   const ui = await openDirectory(t);
+  ui.action('topology-expand-all').click();
   ui.w.matchMedia = () => ({ matches: true });
   const { canvas } = measureCanvas(ui, { treeWidth: 2672, treeHeight: 1100 });
   await nextFrame(ui);
@@ -1955,6 +2000,7 @@ for (const [role, path, mount, selector] of [
 test('topology zoom stays within its visible range, resets and leaves folding and saved configuration intact', t => {
   const ui = open(t);
   const originalStorage = ui.sessionSnapshot();
+  ui.action('topology-expand-all').click();
   ui.action('topology-toggle', 'quality').click();
   const zoom = percent => assert.equal(ui.query('#topology-zoom').textContent, `${percent}%`);
   zoom(100);
@@ -1981,6 +2027,7 @@ test('composition scopes instance configuration to the active instance without c
   ui.save();
   const before = ui.savedDraft();
   const sibling = before.nodes.find(n => n.name === '运营');
+  ui.action('topology-expand-all').click();
   ui.enter('development');
   for (const view of ['overview', 'children', 'workers', 'runtime']) {
     ui.nav(view);
@@ -2040,6 +2087,7 @@ test('composition rejects empty, overlong and duplicate names and invalid parent
   assert.deepEqual(ui.sessionSnapshot(), ui.initialSession, 'rejected forms are never stored');
   ui.input('parent', 'root');
   ui.save();
+  ui.action('topology-toggle', 'development').click();
   ui.editDevelopment();
   const parentIds = [...ui.field('parent').options].map(option => option.value);
   assert.ok(parentIds.includes('root'));
@@ -2082,6 +2130,7 @@ test('brain names reject blank, overlong and control input while both names acce
 
 test('composition retains unsaved fields across tabs and guards returning and cross-instance navigation inline', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   ui.editDevelopment();
   ui.input('name', '研发草稿');
   ui.input('description', '尚未保存的职责');
@@ -2154,6 +2203,7 @@ test('composition saves explicit session drafts, restores a refreshed tab and le
   const instance = ui.savedDraft().nodes.find(n => n.name === '保存的实例');
   assert.equal(Object.keys(saved).length, 1);
   assert.equal(ui.w.localStorage.length, 0, 'no durable local-storage settings are written');
+  ui.action('topology-toggle', instance.id).click();
   ui.enter(instance.id);
   ui.editCurrent();
   ui.input('name', '未保存的修改');
@@ -2170,6 +2220,7 @@ test('composition saves explicit session drafts, restores a refreshed tab and le
 
 test('composition rejects connection URLs containing credentials, parameters or non-HTTP protocols', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   ui.editDevelopment();
   ui.tab('部署与运行');
   ui.button('连接已有组织').click();
@@ -2204,6 +2255,7 @@ test('composition rejects connection URLs containing credentials, parameters or 
 
 test('composition refuses known Token prefixes including pasted whitespace and never saves rejected secrets', t => {
   const ui = open(t);
+  ui.action('topology-toggle', 'development').click();
   ui.editDevelopment();
   ui.tab('部署与运行');
   ui.button('连接已有组织').click();
@@ -2247,6 +2299,7 @@ test('composition runtime shows only the current instance and keeps maintenance 
   };
   assert.doesNotMatch(runtime('root').textContent, /研发|质量保障|通用执行/);
   ui.nav('overview');
+  ui.action('topology-toggle', 'development').click();
   ui.enter('development');
   ui.nav('runtime');
   assert.doesNotMatch(runtime('development').textContent, /集团中枢|质量保障|通用执行/);
@@ -2264,6 +2317,7 @@ test('composition runtime shows only the current instance and keeps maintenance 
   assert.equal(ui.savedDraft().nodes.find(n => n.id === 'root').recovery, true);
   assert.match(ui.query('#composition-toast').textContent, /配置草稿已保存/);
   ui.nav('overview');
+  ui.action('topology-toggle', 'quality').click();
   ui.enter('quality');
   ui.nav('runtime');
   assert.doesNotMatch(runtime('quality').textContent, /集团中枢|研发|通用执行/);
@@ -2283,6 +2337,7 @@ test('composition renders names and descriptions as text in hierarchy, breadcrum
   ui.save();
   const instance = ui.savedDraft().nodes.find(n => n.name === name);
   assert.ok(ui.query('#topology-canvas').textContent.includes(name));
+  ui.action('topology-toggle', instance.id).click();
   const brain = ui.query('[data-brain-id="' + instance.id + '"]');
   assert.equal(ui.query('.brain-copy strong', brain).textContent, brainName);
   assert.equal(brain.title, name + ' · ' + brainName);
@@ -2346,6 +2401,7 @@ test('composition clears inactive remote fields when returning to a local deploy
   const savedText = Object.values(ui.sessionSnapshot()).join('\n');
   assert.ok(!savedText.includes(discardedEndpoint), 'an inactive remote URL is not stored');
   assert.ok(!savedText.includes(discardedCredential), 'an inactive credential cannot leak into saved drafts');
+  ui.action('topology-toggle', instance.id).click();
   ui.enter(instance.id);
   ui.editCurrent();
   ui.tab('部署与运行');
@@ -2408,6 +2464,7 @@ test('composition rolls back an existing-instance edit after a failed write and 
   ui.save();
   const saved = ui.sessionSnapshot();
   const original = ui.savedDraft();
+  ui.action('topology-toggle', 'development').click();
   ui.enter('development');
   ui.nav('children');
   ui.editCurrent();

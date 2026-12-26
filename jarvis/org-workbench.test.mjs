@@ -239,6 +239,184 @@ test('overview switches cleanly between topology canvas and scannable list view'
   assert.equal(ui.query('#org-list-view'), null);
 });
 
+test('topology opens only the selected branch, counts all descendants and resets to the focused brain', async t => {
+  const nodes = [
+    makeNode('root'), makeNode('branch', 'root'), makeNode('child', 'branch'),
+    makeNode('leaf', 'child'), makeNode('sibling', 'root'),
+  ];
+  const instances = nodes.map(({ id }) => ({ instanceId: id, phase: 'stopped' }));
+  const ui = await openWorkbench(t, { fixture: makeFixture({ nodes, instances }) });
+  const brains = () => ui.queryAll('#topology-tree [data-brain-id]').map(el => el.dataset.brainId);
+  const portals = () => ui.queryAll('[data-proxy-target]').map(el => el.dataset.proxyTarget);
+  const toggle = id => ui.action('topology-toggle', id);
+
+  assert.deepEqual(brains(), ['root']);
+  assert.deepEqual(portals(), ['branch', 'sibling']);
+  assert.equal(toggle('branch').getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle('sibling').getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle('branch').querySelector('.proxy-child-count').textContent, '+2');
+  assert.equal(toggle('sibling').querySelector('.proxy-child-count'), null);
+
+  toggle('branch').querySelector('.proxy-child-count').click();
+  assert.deepEqual(brains(), ['root', 'branch']);
+  assert.deepEqual(portals(), ['branch', 'sibling', 'child']);
+  assert.equal(toggle('branch').getAttribute('aria-expanded'), 'true');
+  assert.equal(toggle('sibling').getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle('child').getAttribute('aria-expanded'), 'false');
+  assert.equal(toggle('child').querySelector('.proxy-child-count').textContent, '+1');
+  toggle('branch').click();
+  assert.deepEqual(brains(), ['root']);
+  assert.deepEqual(portals(), ['branch', 'sibling']);
+
+  assert.equal(ui.action('topology-expand-all').textContent, '全部展开');
+  ui.action('topology-expand-all').click();
+  assert.deepEqual(brains(), nodes.map(node => node.id));
+  assert.ok(portals().every(id => toggle(id).getAttribute('aria-expanded') === 'true'));
+  assert.equal(ui.action('topology-collapse-all').textContent, '收起下级');
+  ui.action('topology-collapse-all').click();
+  assert.deepEqual(brains(), ['root']);
+  assert.deepEqual(portals(), ['branch', 'sibling']);
+  assert.ok(portals().every(id => toggle(id).getAttribute('aria-expanded') === 'false'));
+  toggle('branch').click();
+  ui.action('enter-instance', 'branch').click();
+  assert.deepEqual(brains(), ['branch']);
+  assert.deepEqual(portals(), ['child']);
+  assert.ok(ui.requests.every(r => r.method === 'GET'));
+});
+
+test('polling updates the collapsed portal status and its tooltips in place', async t => {
+  const ui = await openWorkbench(t);
+  const branch = ui.fixture.snapshot.nodes[1];
+  const runtime = ui.fixture.snapshot.runtime.instances[1];
+  const portal = ui.query('[data-proxy-target="dev"]');
+  const label = portal.querySelector('[data-proxy-runtime="dev"]');
+  const toggle = ui.action('topology-toggle', 'dev');
+  const check = (state, short, full = short) => {
+    assert.equal(ui.query('[data-proxy-target="dev"]'), portal);
+    assert.equal(portal.dataset.runtimeState, state);
+    assert.equal(label.textContent, ' · ' + short);
+    assert.equal(label.title, full);
+    assert.equal(toggle.title, [branch.name, full, branch.description].join(' · '));
+    assert.equal(toggle.querySelector('.proxy-child-count').textContent, '+1');
+    assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(ui.query('[data-brain-id="dev"]'), null);
+  };
+  check('stopped', '已停止');
+  for (const [change, state, short, full] of [
+    [{ sleepReason: 'idle' }, 'sleeping', '空闲休眠', '空闲休眠 · 可按需唤醒'],
+    [{ phase: 'running', pid: 202 }, 'running', '运行中'],
+    [{ phase: 'stopped', pid: null, explicitlyStopped: true }, 'stopped', '已手动停止'],
+  ]) {
+    Object.assign(runtime, change);
+    const before = ui.requests.length;
+    await ui.pollCallbacks.at(-1)();
+    assert.ok(ui.requests.slice(before).some(r => r.path === '/api/system?view=topology'));
+    check(state, short, full);
+  }
+  assert.ok(ui.requests.every(r => r.method === 'GET'));
+});
+
+for (const mode of ['topology', 'list']) test(`${mode} shows startup immediately when waking a sleeping organization`, async t => {
+  const fixture = makeFixture();
+  fixture.snapshot.runtime.instances[1].sleepReason = 'idle';
+  const ui = await openWorkbench(t, { fixture });
+  if (mode === 'list') ui.action('overview-mode', 'list').click();
+  const label = () => ui.query(mode === 'list' ? '[data-runtime-label="dev"]' : '[data-proxy-runtime="dev"]');
+  const prefix = mode === 'list' ? '' : ' · ';
+  assert.equal(label().textContent, prefix + (mode === 'list' ? '空闲休眠 · 可按需唤醒' : '空闲休眠'));
+  ui.query('[data-rail-org="dev"] [data-action="rail-start"]').click();
+  assert.equal(label().title, '启动中');
+  assert.equal(label().textContent, prefix + '启动中');
+  await until(() => label().textContent === prefix + '运行中', 'wake completed');
+  assert.equal(label().title, '运行中');
+});
+
+test('the list aligns five columns with hierarchy depth, one-line descriptions and three model rows', async t => {
+  const fixture = makeFixture();
+  const description = '整理“示例”与 <记录>，核对 "内容" & 结果。'.repeat(4);
+  fixture.snapshot.nodes[1].description = description;
+  const ui = await openWorkbench(t, { fixture });
+  const style = ui.d.createElement('style');
+  style.textContent = readFileSync(new URL('./public/composition.css', import.meta.url), 'utf8');
+  ui.d.head.append(style);
+  ui.action('overview-mode', 'list').click();
+  const head = ui.query('#org-list-view .org-list-head');
+  assert.deepEqual([...head.children].map(el => el.textContent), ['组织与职责', '状态', '模型配置', '并发容量', '操作']);
+  const grid = ui.w.getComputedStyle(head);
+  assert.equal(grid.display, 'grid');
+  assert.ok(grid.gridTemplateColumns);
+  const rows = ui.queryAll('#org-list-view .org-list-card');
+  assert.deepEqual(rows.map(row => [row.dataset.listOrg, row.dataset.depth]), [['root', '0'], ['dev', '1'], ['qa', '2']]);
+  for (const row of rows) {
+    const id = row.dataset.listOrg;
+    const rowStyle = ui.w.getComputedStyle(row);
+    assert.equal(rowStyle.display, 'grid');
+    assert.equal(rowStyle.gridTemplateColumns, grid.gridTemplateColumns);
+    assert.deepEqual([...row.children].slice(0, 5).map(el => el.className),
+      ['org-list-col-org', 'org-list-col-status', 'org-list-facts', 'org-list-col-cap', 'org-list-actions']);
+    assert.deepEqual([...row.querySelectorAll('.org-list-facts .org-fact-row dt')].map(el => el.textContent), ['大脑', '分派', '执行']);
+    assert.equal(row.querySelector('[data-worker-capacity="' + id + '"]').textContent, '最多同时执行 4 个任务');
+    const actions = row.querySelector('.org-list-actions');
+    assert.deepEqual([...actions.querySelectorAll(':scope > button')].map(el => el.textContent), [id === 'root' ? '停止' : '启动', '配置']);
+    assert.equal(actions.querySelector(':scope > details.org-row-more > summary').textContent, '⋯');
+  }
+  const desc = rows[1].querySelector('.org-list-desc');
+  assert.equal(desc.textContent, description);
+  assert.equal(desc.title, description);
+  const computed = ui.w.getComputedStyle(desc);
+  assert.equal(computed.whiteSpace, 'nowrap');
+  assert.equal(computed.overflow, 'hidden');
+  assert.equal(computed.textOverflow, 'ellipsis');
+});
+
+test('list menus close on another menu, outside click, Escape with focus return, and action selection', async t => {
+  const ui = await openWorkbench(t);
+  ui.action('overview-mode', 'list').click();
+  const [first, second] = ui.queryAll('.org-list-card details.org-row-more');
+  const summary = second.querySelector('summary');
+  const openMenus = () => ui.queryAll('.org-row-more[open]').map(menu => menu.closest('[data-list-org]').dataset.listOrg);
+  assert.deepEqual(openMenus(), []);
+  const opened = new Promise(resolve => first.addEventListener('toggle', resolve, { once: true }));
+  first.querySelector('summary').click();
+  await opened;
+  assert.deepEqual(openMenus(), ['root']);
+  summary.click();
+  await until(() => !first.open, 'other menu closes on toggle');
+  assert.deepEqual(openMenus(), ['dev']);
+  ui.query('.org-list-head').click();
+  assert.deepEqual(openMenus(), []);
+
+  summary.click();
+  const action = second.querySelector('.org-row-more-menu [data-action="branch-batch-request"][data-batch-action="start"]');
+  action.focus();
+  assert.equal(ui.d.activeElement, action);
+  const escape = new ui.w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+  action.dispatchEvent(escape);
+  assert.equal(escape.defaultPrevented, true);
+  assert.deepEqual(openMenus(), []);
+  assert.equal(ui.d.activeElement, summary);
+
+  summary.click();
+  assert.equal(second.open, true);
+  action.querySelector('span').click();
+  assert.equal(second.open, false);
+  assert.equal(ui.query('#org-batch-confirm').hidden, false);
+  assert.match(ui.query('#org-batch-confirm').textContent, /启动.*2 个未运行组织/);
+  assert.ok(ui.requests.every(r => r.method === 'GET'), 'opening the confirmation does not start a branch');
+});
+
+test('the last clicked list menu stays open even when both toggle events are queued', async t => {
+  const ui = await openWorkbench(t);
+  ui.action('overview-mode', 'list').click();
+  const [first, second] = ui.queryAll('.org-list-card details.org-row-more');
+  const toggled = new Promise(resolve => second.addEventListener('toggle', resolve, { once: true }));
+  first.querySelector('summary').click();
+  second.querySelector('summary').click();
+  await toggled;
+  assert.equal(first.open, false);
+  assert.equal(second.open, true);
+});
+
 test('the list renders unknown service node kinds only as ordinary organization tiles', async t => {
   const fixture = makeFixture();
   fixture.snapshot.nodes[1].kind = 'instance" data-untrusted-kind="unexpected';
@@ -612,7 +790,9 @@ test('topology, list view, readiness check, and editor shortcuts prefer effectiv
   const rootEditLinks = [...ui.query('[data-list-org="root"]').querySelectorAll('.org-model-edit')].map(el => el.getAttribute('href'));
   assert.deepEqual(rootEditLinks, ['#settings/model', '#settings/organization/root/organization?focus=router', '#settings/organization/root/engine/execution']);
 
+  devCard.querySelector('.org-row-more > summary').click();
   ui.query('[data-view="runtime"][data-instance-id="dev"]').click();
+  assert.equal(devCard.querySelector('.org-row-more').open, false);
   await until(() => ui.query('[data-runtime-instance="dev"]'), 'dev runtime view');
   assert.match(ui.query('[data-runtime-readiness]').textContent, /就绪检查通过/);
 
@@ -719,6 +899,7 @@ test('blocked GitHub startup surfaces actionable 等待设置 guidance across ra
   assert.match(listGuide.textContent, /GitHub 连接未完成/);
   assert.equal(listGuide.querySelector('a.org-blocked-cta').getAttribute('href'), '#settings/organization/root/engine/source?source=github');
 
+  ui.query('[data-list-org="root"] .org-row-more > summary').click();
   ui.query('[data-list-org="root"] [data-view="runtime"]').click();
   await until(() => ui.query('[data-runtime-instance="root"]'), 'root runtime open');
   const links = [...ui.queryAll('[data-runtime-readiness] .readiness-link')].map(el => el.getAttribute('href'));
@@ -877,6 +1058,7 @@ test('onSettingsChanged, refreshDetail, and model/catalog events immediately ref
   // refreshDetail merges detail.node.execution when entering Workers/Runtime view.
   devNode.execution.maxWorkers = 9;
   devNode.execution.workerModel = { ...validModel };
+  ui.query('[data-list-org="dev"] .org-row-more > summary').click();
   ui.query('[data-list-org="dev"] [data-view="runtime"]').click();
   await until(() => ui.query('[data-runtime-instance="dev"]'), 'runtime opened');
   await until(() => ui.w.jarvisCompositionHelpers.node('dev')?.execution?.maxWorkers === 9, 'refreshDetail merged node execution');
@@ -938,6 +1120,8 @@ test('idle sleep has its own marker, keeps stopped controls and follows runtime 
   Object.assign(qa, { explicitlyStopped: true, sleepReason: 'idle' });
   const ui = await openWorkbench(t, { fixture });
   const rail = id => ui.query(`[data-rail-org="${id}"]`);
+  assert.equal(ui.query('[data-proxy-target="dev"]').dataset.runtimeState, 'sleeping');
+  ui.action('topology-toggle', 'dev').click();
   assert.equal(ui.query('[data-brain-id="dev"]').dataset.runtimeState, 'sleeping');
   assert.match(ui.query('[data-rail-summary]').textContent, /2 停止/);
   ui.action('rail-filter', 'stopped').click();
@@ -951,6 +1135,7 @@ test('idle sleep has its own marker, keeps stopped controls and follows runtime 
   ui.action('rail-filter', 'all').click();
   ui.action('overview-mode', 'list').click();
   const pill = ui.query('[data-runtime-label="dev"]');
+  assert.ok(pill.matches('.org-list-col-status .status-pill[data-compact-runtime="1"]'));
   const marker = pill.querySelector('i');
   assert.ok(marker);
   const check = (state, text) => {
@@ -958,6 +1143,9 @@ test('idle sleep has its own marker, keeps stopped controls and follows runtime 
     assert.equal(ui.query('[data-list-org="dev"]').dataset.runtimeState, state);
     assert.equal(pill.dataset.runtimeState, state);
     assert.equal(pill.textContent, text);
+    assert.equal(pill.title, text);
+    assert.equal(pill.querySelector('span').firstChild.textContent, state === 'sleeping' ? '空闲休眠' : text);
+    assert.equal(pill.querySelector('.sr-only')?.textContent, state === 'sleeping' ? ' · 可按需唤醒' : undefined);
     assert.equal(ui.query('[data-rail-status="dev"]').textContent, text);
     assert.equal(pill.querySelector('i'), marker);
   };

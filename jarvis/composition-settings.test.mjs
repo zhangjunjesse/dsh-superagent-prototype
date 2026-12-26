@@ -95,6 +95,7 @@ async function open(t, { hash = '', legacy = false } = {}) {
     assert.equal(id('composition-page').querySelector('[aria-label="组织层级"] [aria-current="location"]').dataset.id, instanceId);
   };
   const editDevelopment = () => {
+    action('topology-toggle', 'development').click();
     action('enter-instance', 'development').click();
     current('development');
     action('edit', 'development').click();
@@ -128,6 +129,7 @@ test('integrated system settings share the Jarvis frame and preserve conversatio
     ui.current('root');
     assert.equal(ui.w.location.hash, '#settings/system', 'component views do not replace the outer route');
   }
+  ui.id('composition-main').querySelector('[data-action="topology-expand-all"]').click();
   ui.action('enter-instance', 'development').click();
   ui.action('enter-instance', 'quality').click();
   ui.current('quality');
@@ -370,6 +372,10 @@ test('organization chart distinguishes delegated tasks from local Workers, pages
   await ui.go(organizationRoute);
   const org=id=>ui.d.querySelector('[data-task-organization="'+id+'"]');
   await until(()=>org('root')?.textContent.includes('JW-example'),'task projections');
+  assert.equal(org('child'),null);
+  assert.ok(calls.some(c=>c.ids.join(',')==='root'));
+  ui.d.querySelector('[data-action="topology-toggle"][data-id="child"]').click();
+  await until(()=>org('child')?.textContent.includes('JW-example'),'expanded child tasks');
   assert.ok(calls.some(c=>c.ids.join(',')==='root,child'));
   assert.match(org('root').querySelector('summary').textContent,/受阻.*研发/);
   assert.doesNotMatch(org('root').textContent,/worker-abc/);
@@ -696,6 +702,8 @@ test('running organization adds a stopped child through the existing CAS save an
   assert.deepEqual(ui.backend.state,conversations);assert.equal(ui.id('thread').firstElementChild,message);assert.equal(ui.id('input').value,'尚未发送的消息');
   assert.equal(ui.w.sessionStorage.getItem('superjarvis.composition.draft.v1'),JSON.stringify(legacyDraft));
   assert.deepEqual(ui.requests.filter(request=>request.method!=='GET').map(({method,path})=>({method,path})),[{method:'PUT',path:'/api/system'}]);
+  assert.equal(page.querySelector('[data-brain-id="'+addedId+'"]'),null);
+  page.querySelector('[data-action="topology-toggle"][data-id="'+addedId+'"]').click();
   page.querySelector('[data-action="enter-instance"][data-id="'+addedId+'"]').click();page.querySelector('[data-view="runtime"]').click();
   const start=page.querySelector('[data-action="runtime-start"][data-id="'+addedId+'"]');
   assert.ok(start);assert.equal(start.disabled,false);assert.match(page.querySelector('[data-runtime-phase]').textContent,/已停止/);
