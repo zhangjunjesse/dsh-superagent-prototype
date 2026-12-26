@@ -239,8 +239,17 @@
       <p class="logs-empty" id="logs-tl-message" role="status" hidden></p>
       <div class="logs-tl-health" id="logs-tl-health" hidden></div>
       <div class="logs-tl-toolbar" id="logs-tl-toolbar" hidden>
-       <strong>部门时间轴</strong>
-       <div role="group" aria-label="调整时间轴">
+       <div class="logs-tl-toolbar-title">
+        <strong>部门时间轴</strong>
+        <ul class="logs-tl-legend" aria-label="阶段图例">
+         <li><i class="logs-tl-swatch" data-swatch="intake"></i>接单</li>
+         <li><i class="logs-tl-swatch" data-swatch="route"></i>分派/审核</li>
+         <li><i class="logs-tl-swatch" data-swatch="work"></i>动手执行</li>
+         <li><i class="logs-tl-swatch" data-swatch="wait_children"></i>等待下级</li>
+         <li><i class="logs-tl-swatch" data-swatch="error"></i>报错</li>
+        </ul>
+       </div>
+       <div class="logs-tl-zoom-controls" role="group" aria-label="调整时间轴">
         <button type="button" data-zoom="fit">适应全宽</button>
         <button type="button" data-zoom="out">缩小</button>
         <output id="logs-tl-scale">100%</output>
