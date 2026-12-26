@@ -2014,10 +2014,15 @@ function timelineText(value, fallback, limit=100) {
     /\b(?:already exists|has (?:no column|\d+ columns?)|not found|does not exist|may not be)\b/i.test(line);
   const diagnostic=/\b(?:ERR_\w+|SQLITE(?:_\w+)?|ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|file:|database (?:disk image|is |schema|connection|table)|disk I\/O error|no such (?:table|column|function|index|database|trigger|view|collation sequence|module)|(?:duplicate|ambiguous) column name|syntax error|constraint failed|datatype mismatch|unrecognized token|cannot (?:start|commit|rollback|drop|rename|add column)|wrong number of arguments to function|transaction|malformed (?:database|schema)|unable to open database|unique constraint|misuse of|foreign key mismatch|(?:\w*Error|Exception)\s*:|at (?:async |new )?[\w.$<>]+(?:\s*\(|:\d+)|node:internal|stack trace|line \d+:\d+)/i;
   const buildFile=/\b(?:(?:Make|GNUmake|Docker|Jenkins|Container|Rake|Vagrant|Gem|Pod|Proc|Just|Brew|Caddy|Pip|Fast|Guard|Cap)file|CODEOWNERS|CONTRIBUTING|CHANGELOG|LICENSE|README|AUTHORS|NOTICE|SECURITY)\b/i;
-  // Allow decimal numbers and versions such as v2.1.3. Both the basename
-  // and extension can otherwise use Unicode letters or numeric suffixes.
-  const filename=/[\/\\]|%(?:25)*(?:2f|5c|2e)|(?<![\p{L}\p{M}\p{N}_-])(?!v?\d+\.\d+(?![\p{L}\p{M}\p{N}_-]))[\p{L}\p{M}\p{N}_-]*\.[\p{L}\p{M}\p{N}_-]+/iu;
-  if (quotedIdentifier || schemaError || diagnostic.test(line) || buildFile.test(line) || filename.test(line)) return fallback;
+  const windowsPath=/\\/;
+  const unixPath=/(?:^|[\s"'`([<:：])(?:\/|~\/|\.\.?\/)[\p{L}\p{M}\p{N}_.-]+/u;
+  const relativePath=/(?<![\p{L}\p{M}\p{N}_-])(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+(?![\p{L}\p{M}\p{N}_-])/u;
+  const encodedPath=/%(?:25)*(?:2f|5c|2e)/i;
+  // Allow decimal numbers and versions such as v2.1.3 or V4.1 while catching filenames with extensions.
+  const dottedFile=/(?<![\p{L}\p{M}\p{N}_-])(?!(?:[A-Za-z]-?)?v?\d+(?:\.\d+)+(?![\p{L}\p{M}\p{N}_-]))[\p{L}\p{M}\p{N}_-]*\.(?:[A-Za-z][A-Za-z0-9_-]{0,11}|\d{4})(?![\p{L}\p{M}\p{N}_-])/iu;
+  if (quotedIdentifier || schemaError || diagnostic.test(line) || buildFile.test(line) ||
+      windowsPath.test(line) || unixPath.test(line) || relativePath.test(line) ||
+      encodedPath.test(line) || dottedFile.test(line)) return fallback;
   return cleanLine(redactText(value),limit) || fallback;
 }
 
@@ -2370,6 +2375,11 @@ function timelineEvidence(row,read,envelope) {
     row.applied=record?.consumption?.outcome==='applied' &&
       (!record.consumption.commandId || record.consumption.commandId===record.id) &&
       (!record.consumption.triggerId || record.consumption.triggerId===record.triggerId);
+    if (event==='gateway/command/snapshot' && record?.operation==='new' && record.origin?.conversationId &&
+        record.id && record.workRef && row.applied && record.consumption?.ticketId) {
+      row.commandTicketId=record.consumption.ticketId;
+      row.commandWorkRef=record.workRef;
+    }
     row.taskTitle = record?.title ?? request?.summary ?? record?.summary ?? summary;
     row.outcome = timelineOutcome(record?.ended?.outcome ?? record?.status ?? record?.state ?? record?.outcome ??
       refs.outcome ?? refs.status ?? (gateway ? record?.kind : undefined));
@@ -2388,6 +2398,8 @@ function timelineEvidence(row,read,envelope) {
       [...reportParts(report)].every(part=>!pendingReport(part) && !nativeFailure(part));
     if (ticket) {
       row.ticketId=record?.id ?? refs.ticketId;
+      row.ticketRecordId=record?.id;
+      row.explicitTicketTitle=typeof record?.title==='string' ? record.title : undefined;
       row.assignmentId=assignment?.id ?? refs.assignmentId;
     }
     row.review = !!(record?.ended || assignment?.resultReviews?.length);
@@ -2837,7 +2849,8 @@ function timelineStage(row,review) {
   if (row.review || event==='gateway/events/snapshot' || row.tool==='orchestrator_report' ||
       review && role==='router') return 'review';
   if (event===outgoingEvent || role==='router' || event==='core/decision/snapshot') return 'route';
-  if (event===incomingEvent || role==='jarvis' || role==='gateway' || event==='gateway/command/snapshot') return 'intake';
+  if (event===incomingEvent || role==='jarvis' || role==='gateway' || event==='gateway/command/snapshot' ||
+      event==='core/trigger/snapshot' || event==='core/disposition/snapshot') return 'intake';
   return 'work';
 }
 
@@ -2910,11 +2923,18 @@ function timelineLane(lane,until,breakdown,activity) {
   let segment, pending=0, busy=0, review=false, errorCount=0, recoveredErrorCount=0;
   let previousCommand, previousLabel;
   function enter(kind,role,row) {
-    if (segment?.kind===kind && segment.role===role) return;
+    if (segment?.kind===kind) {
+      if (role) {
+        segment._roles.add(role);
+        if (segment._roles.size>1) segment.role='runtime';
+      }
+      return;
+    }
     if (segment) segment.end=Math.min(end,row.ms);
     segment={id:'seg-'+id+'-'+row.id+'-'+kind,kind,label:timelineLabels[kind],role,startedAt:row.at,
       end,active:false,stepCount:0,toolCallCount:0,modelMs:0,toolMs:0,...usageTotals(),errorCount:0,
-      recoveredErrorCount:0,summary:timelineLabels[kind],milestones:[],errors:[]};
+      recoveredErrorCount:0,summary:timelineLabels[kind],milestones:[],errors:[],
+      _roles:new Set(role ? [role] : [])};
     segments.push(segment);
   }
   if (timed && timed!==initial) enter(timelineStage(timed,false),timed.role,timed);
@@ -2943,7 +2963,11 @@ function timelineLane(lane,until,breakdown,activity) {
     const silent=event==='request/header' || event==='request/context' || event==='system/message' ||
       event==='developer/message' || event==='step/end' || event==='turn/end';
     if (segment && silent && !row.error && !pending && !row.usageStatus) continue;
-    if (!row.observation && (!segment || row.error || !silent && !(busy && event===outgoingEvent) &&
+    const internalPromptNoise=!row.error && event==='user/message' && typeof row.summary==='string' &&
+      /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing |\{"(?:inlineCardComplete|ticket_id|kind)":)/i.test(row.summary.trim());
+    const stateSnapshotOnly=(event===ticketEvent && !row.review ||
+      event==='core/trigger/snapshot' || event==='core/disposition/snapshot') && !row.error;
+    if (!row.observation && (!segment || row.error || !silent && !stateSnapshotOnly && !internalPromptNoise && !(busy && event===outgoingEvent) &&
         !(pending && (event===outgoingEvent || row.outcome==='waiting'))))
       enter(timelineStage(row,review),Object.hasOwn(stageNames,role)?role:'runtime',row);
     if (event==='step/start') segment.stepCount++;
@@ -2954,7 +2978,11 @@ function timelineLane(lane,until,breakdown,activity) {
       addUsage(breakdown,row);
     }
     if (row.observation && !row.error) continue;
-    if (row.error || !silent && (entryEvents.has(event) || event==='tool/call' || event==='tool/result' ||
+    if (row.error) {
+      segment._roles.add(Object.hasOwn(stageNames,role)?role:'runtime');
+      if (segment._roles.size>1) segment.role='runtime';
+    }
+    if (row.error || !silent && !internalPromptNoise && (entryEvents.has(event) || event==='tool/call' || event==='tool/result' ||
         event==='assistant/message' && row.summary!==event || event==='core/decision/snapshot' ||
         event==='job/registered' || event==='job/settled' || event==='gateway/events/snapshot')) {
       let label;
@@ -2992,6 +3020,7 @@ function timelineLane(lane,until,breakdown,activity) {
     if (s.kind!=='wait_children' && s.durationMs>0)
       activity.push([start,1],[s.end,-1]);
     delete s.end;
+    delete s._roles;
   }
   return {id,organizationId:id,organizationName:lane.name,depth:lane.depth,parentLaneId:lane.parent,
     status,startedAt:first.at,endedAt:closed?last.at:null,durationMs:end-first.ms,lastActivityAt:last.at,
@@ -3009,6 +3038,13 @@ function timelineSnapshot(store,traceId,cacheable) {
     return prior;
   const work=/^work:([^:]+):(.+)$/.exec(traceId);
   const {rows,byOrg}=timelineEntries(store,traceId,work);
+  let commandTicketId;
+  if (work) {
+    for (const row of rows) {
+      if (row.org===work[1] && row.commandTicketId && row.commandWorkRef===work[2])
+        commandTicketId=row.commandTicketId;
+    }
+  }
   const spans=[];
   const owner=work?.[1] ?? /^ticket:([^:]+):/.exec(traceId)?.[1];
   const root=byOrg.get(owner) ?? byOrg.get(rows.find(row=>row.link?.outbound)?.org) ?? byOrg.get(rows[0].org);
@@ -3024,13 +3060,13 @@ function timelineSnapshot(store,traceId,cacheable) {
     if (!first || row.dispatch.ms<first.ms) first=row.dispatch;
     if (!last || row.dispatch.ms>last.ms) last=row.dispatch;
   }
-  const snapshot={traceId,...version,root,ordered,byOrg,spans,handoffs,first,last};
+  const snapshot={traceId,...version,commandTicketId,root,ordered,byOrg,spans,handoffs,first,last};
   if (version) store.timelineCache=snapshot;
   return snapshot;
 }
 
 function buildTimeline(snapshot,now) {
-  const {traceId,root,ordered,byOrg,spans,handoffs,first,last}=snapshot;
+  const {traceId,commandTicketId,root,ordered,byOrg,spans,handoffs,first,last}=snapshot;
   const status=terminal(root.status) ? root.status : root.state || root.open || root.markers.length ||
     root.rows.some(row=>entryEvents.has(row.event) || /^(?:turn|step|tool|job|assistant|instance|core|gateway|request)\//.test(row.event))
     ? 'running' : 'unknown';
@@ -3065,9 +3101,26 @@ function buildTimeline(snapshot,now) {
     code==='attention' ? '还在等待新的执行记录' : lanes[0].currentAction;
   const reason=closed ? healthLabels[code] : !last ? '还没有可核实的执行时间' : Math.floor(idleMs/1000)+' 秒前有更新 · '+action+
     (activeLaneCount>1 ? '，'+activeLaneCount+' 个部门并行推进中' : '');
-  const titleRow=root.rows.find(row=>entryEvents.has(row.event) && nonempty(row.taskTitle ?? row.summary) &&
-    !['queued','sent','accepted','delivered','pending','running','applied','command','ticket'].includes(row.taskTitle ?? row.summary));
-  return {traceId,title:timelineText(titleRow?.taskTitle ?? titleRow?.summary ?? first?.summary,'任务执行记录'),
+  const genericTitle=new Set(['queued','sent','accepted','delivered','pending','running','applied','command','ticket','completed','failed','stopped']);
+  const isInternalPrompt=text=>typeof text==='string' &&
+    /^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing |\{"(?:inlineCardComplete|ticket_id|kind)":)/i.test(text.trim());
+  const usableTitle=raw=>nonempty(raw) && !genericTitle.has(raw) && !isInternalPrompt(raw) ? timelineText(raw,'') : '';
+  let title='';
+  for (const row of root.rows) {
+    if (row.event!==ticketEvent || !row.ticketRecordId || row.refs.ticketId!==row.ticketRecordId ||
+        (commandTicketId && row.ticketRecordId!==commandTicketId)) continue;
+    const candidate=usableTitle(row.explicitTicketTitle);
+    if (candidate) title=candidate;
+  }
+  if (!title) {
+    for (const row of root.rows) {
+      if (!entryEvents.has(row.event) || row.event===ticketEvent) continue;
+      const candidate=usableTitle(row.taskTitle ?? row.summary);
+      if (candidate) { title=candidate; break; }
+    }
+  }
+  if (!title) title=(first && first.event!==ticketEvent ? usableTitle(first.summary) : '') || '任务执行记录';
+  return {traceId,title,
     status,startedAt:first?.at ?? isoTime(now),updatedAt:last?.at ?? null,nowAt:isoTime(now),totalDurationMs:end-start,
     health:{code,label:healthLabels[code],reason,lastActivityAt:last?.at ?? null,idleMs,activeLaneCount,parallelPeak,
       openCommand,errorCount,recoveredErrorCount,unresolvedErrorCount:errorCount-recoveredErrorCount},
@@ -3624,7 +3677,16 @@ export class LogStore {
       tickets.set(org, ticket);
       proofs.set(org, refs.reviewKeys?.at(-1));
     }
-    const ticketTitle = tickets.get(owner)?.title;
+    let ticketTitle = tickets.get(owner)?.title;
+    if (!ticketTitle && owner) {
+      const ownerSnapshots = this.db.prepare(`SELECT refs,detail FROM entries INDEXED BY entries_work_summary
+        WHERE trace_id LIKE 'work:%' AND trace_id=? AND organization_id=? AND event='core/ticket/snapshot' ORDER BY id DESC`).all(trace, owner);
+      for (const snap of ownerSnapshots) {
+        const rec = parseDetail(snap.detail).record, refs = JSON.parse(snap.refs);
+        if (!rec?.id || refs.ticketId !== rec.id || (command?.ticketId && command.ticketId !== rec.id)) continue;
+        if (typeof rec.title === 'string' && rec.title.trim()) { ticketTitle = rec.title; break; }
+      }
+    }
     let pending, working;
     for (const [org, ticket] of tickets) {
       const state = ticketState(ticket);
@@ -3702,11 +3764,22 @@ export class LogStore {
     }
     const own = departments.get(owner);
     const state = own?.priority || own?.status === 'done' || own?.status === 'error' ? own : pending ?? working ?? own;
-    const firstInfo = !ticketTitle && this.db.prepare(`SELECT summary FROM entries WHERE trace_id=?
-      AND event IN ('gateway/command/snapshot','core/ticket/snapshot','user/message') AND summary!='' ORDER BY id LIMIT 1`).get(trace);
+    const genericTraceTitle = new Set(['queued','sent','accepted','delivered','pending','running','applied','command','ticket','completed','failed','stopped']);
+    const validTraceTitle = raw => nonempty(raw) && !genericTraceTitle.has(raw) &&
+      !/^(?:<system-reminder>|Current runtime context\.|Time sampled while preparing |\{"(?:inlineCardComplete|ticket_id|kind)":)/i.test(String(raw).trim())
+      ? timelineText(raw, '') : '';
+    let resolvedTitle = validTraceTitle(ticketTitle);
+    if (!resolvedTitle) {
+      const infoRows = this.db.prepare(`SELECT summary FROM entries WHERE trace_id=?
+        AND event IN ('gateway/command/snapshot','user/message') AND summary!='' ORDER BY id LIMIT 10`).all(trace);
+      for (const item of infoRows) {
+        resolvedTitle = validTraceTitle(item.summary);
+        if (resolvedTitle) break;
+      }
+    }
     const projection = { departments, trace: {
       traceId: trace, workRef,
-      title: timelineText(ticketTitle || firstInfo?.summary || workRef, '任务执行记录'),
+      title: resolvedTitle || '任务执行记录',
       ...(command?.predecessorWorkRef ? { predecessorWorkRef: command.predecessorWorkRef } : {}),
       ...(command?.successorWorkRefs ? { successorWorkRefs: command.successorWorkRefs } : {}),
       rawCount: row.raw_count, keyCount: row.key_count, errorCount: row.error_count, warnCount: row.warn_count,
