@@ -426,7 +426,7 @@ test('organization owns the full root Jarvis model form and saves only the actua
   await until(()=>ui.id('organization-role-header').textContent.includes('集团中枢'),'root context');
   assert.equal(ui.w.location.hash,organizationRoute+'/root/jarvis/model');
   assert.equal(ui.d.querySelector('.settings-rail').hidden,true);
-  assert.equal(ui.id('organization-home').textContent,'组织架构管理');
+  assert.equal(ui.id('settings-open').getAttribute('aria-current'),'page');
   assert.equal(ui.id('settings-form').hidden,false);assert.equal(ui.id('composition-page').hidden,true);
   assert.equal(ui.id('settings-form').querySelector('.model-tabs').hidden,true,'no third navigation level inside model settings');
   assert.equal(ui.id('settings-generation').hidden,false);assert.equal(ui.id('settings-request').hidden,false,'all parameters belong to one model form');
@@ -514,7 +514,7 @@ test('organization home, brain nodes and direct links retain the intended instan
   assert.equal(ui.w.location.hash,organizationRoute+'/root/jarvis/model');
   await ui.go(organizationRoute+'/child/worker');await until(()=>ui.engine.current?.location.group==='execution','child Worker');
   assert.equal(ui.id('composition-page').querySelector('[data-current-instance]').dataset.currentInstance,'child');
-  ui.id('organization-home').click();await until(()=>ui.w.location.hash===organizationRoute&&ui.id('composition-page').querySelector('[data-brain-id="root"]'),'organization home');
+  ui.id('settings-open').click();await until(()=>ui.w.location.hash===organizationRoute&&ui.id('composition-page').querySelector('[data-brain-id="root"]'),'organization home');
   assert.ok(ui.id('composition-page').querySelector('[data-brain-id="root"]'));
   await ui.go(organizationRoute+'/missing/router');assert.match(ui.id('composition-page').textContent,/找不到此组织/);assert.equal(ui.id('unit-form'),null);
   await ui.go(organizationRoute);await until(()=>ui.id('composition-page').querySelector('[data-brain-id="root"]'),'recover overview');
