@@ -2839,3 +2839,37 @@ test('执行图 regression: an explicitly selected empty lane survives refresh a
   assert.equal(header().getAttribute('aria-pressed'), 'true');
   assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected').dataset.segmentId, 'intake');
 });
+
+test('执行图 regression: keeps each department on a single compact row and highlights active bottleneck', async t => {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  data.status = 'completed';
+  data.health.code = 'completed';
+  data.health.label = '已完成';
+  data.health.reason = '已完成';
+  // Simulate 6 rapid consecutive micro-segments at 0s..3s plus a long wait_children.
+  data.lanes[0].segments = [
+    { ...data.lanes[0].segments[0], id: 'm1', startedAt: timelineTime(0), endedAt: timelineTime(0.5), durationMs: 500 },
+    { ...data.lanes[0].segments[1], id: 'm2', startedAt: timelineTime(0.5), endedAt: timelineTime(1.0), durationMs: 500 },
+    { ...data.lanes[0].segments[0], id: 'm3', startedAt: timelineTime(1.0), endedAt: timelineTime(1.5), durationMs: 500 },
+    { ...data.lanes[0].segments[1], id: 'm4', startedAt: timelineTime(1.5), endedAt: timelineTime(2.0), durationMs: 500 },
+    data.lanes[0].segments[2],
+    data.lanes[0].segments[3],
+  ];
+  const ui = await openTimeline(t, { reply: () => data });
+  await ui.enter();
+  const lanes = [...ui.view.querySelectorAll('.logs-tl-lane')];
+  assert.equal(lanes.length, 2);
+  for (const lane of lanes) assert.equal(lane.style.height, '64px');
+  assert.match(ui.view.querySelector('.logs-tl-reason').textContent, /共 2 个部门参与/);
+  assert.match(ui.view.querySelector('.logs-tl-bottleneck').textContent, /耗时大头：示例乙/);
+  assert.doesNotMatch(ui.view.querySelector('.logs-tl-bottleneck').textContent, /示例甲 1分23秒/);
+  // Stage picker strip exposes every micro-segment with keyboard focus retention.
+  const firstHeader = ui.view.querySelector('.logs-tl-lane-header[data-lane-id="first"]');
+  firstHeader.click();
+  const pills = [...ui.id('logs-tl-inspector').querySelectorAll('[data-stage-pick]')];
+  assert.equal(pills.length, 6);
+  pills[1].focus();
+  pills[1].click();
+  assert.equal(ui.d.activeElement?.dataset.stagePick, 'm2');
+  assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected')?.dataset.segmentId, 'm2');
+});

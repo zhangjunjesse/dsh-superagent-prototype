@@ -5387,6 +5387,58 @@ test('timeline hides SQLite view and primary key diagnostics and extensionless r
   }
 });
 
+test('timeline and trace titles preserve Chinese slash phrases while redacting real paths and coalescing micro-stages',t=>{
+  const {add,end,read,store}=timelineFixture(t);
+  const title='恢复线上模块甲/模块乙入口并核对已合并/发布版本';
+  add(0,'sample','user/message',{role:'router',summary:'{"kind":"candidate","text":"contains runtime.js"}'});
+  add(1,'sample','user/message',{role:'worker',summary:'<system-reminder> internal skill header'});
+  add(2,'sample','core/ticket/snapshot',{role:'worker',detail:{record:{id:'t-1',title}},refs:{ticketId:'t-1'}});
+  add(3,'sample','core/trigger/snapshot',{role:'worker',summary:'trigger'});
+  add(4,'sample','core/disposition/snapshot',{role:'worker',summary:'disposition'});
+  add(10,'sample','core/decision/snapshot',{role:'router',summary:'decision'});
+  add(20,'sample','assistant/message',{role:'router',summary:'继续审核'});
+  add(25,'sample','gateway/events/snapshot',{role:'runtime',summary:'events'});
+  add(30,'sample','assistant/message',{role:'router',summary:'最终交付'});
+  add(40,'sample','core/ticket/snapshot',{role:'worker',refs:{ticketId:'t-1'},detail:{record:{id:'t-1',title,ended:{at:timelineAt(40),outcome:'completed'}}}});
+  assert.equal(store.recentTraces()[0].title,title);
+  const view=read();
+  assert.equal(view.title,title);
+  const kinds=view.lanes[0].segments.map(s=>s.kind);
+  assert.ok(!kinds.includes('work'),'pure ticket/trigger/disposition snapshots should not split into work segments');
+  assert.equal(kinds.filter((k,i)=>i>0 && k===kinds[i-1]).length,0,'adjacent same-kind segments should coalesce');
+  const allMilestones=view.lanes[0].segments.flatMap(s=>s.milestones.map(m=>m.label));
+  assert.equal(allMilestones.some(text=>text.includes('system-reminder')),false);
+  // Real paths and filenames (including Unicode paths, dotfiles, numeric suffixes and backslashes) must still be redacted.
+  for (const leaky of ['读取 /etc/passwd 失败','检查 /中文目录/secret 失败','检查 src/app.mjs 报错',String.raw`C:\secret\db.sqlite`,'查看 report.pdf','备份 backup.sqlite3','查看 .env 配置','日志 log.2026']) {
+    const fx=timelineFixture(t);
+    fx.add(0,'sample','user/message',{summary:leaky});
+    assert.equal(fx.store.recentTraces()[0].title,'任务执行记录',leaky);
+    assert.equal(fx.read().title,'任务执行记录',leaky);
+  }
+  // Genuine user message starting with name= must not be dropped as internal noise.
+  const fxUser=timelineFixture(t);
+  fxUser.add(0,'sample','user/message',{summary:'name=example 请检查这个字段'});
+  const userMilestones=fxUser.read().lanes[0].segments.flatMap(s=>s.milestones.map(m=>m.label));
+  assert.ok(userMilestones.some(text=>text.includes('name=example 请检查这个字段')));
+  // Incomplete ending snapshot preserves earlier ticket title in both recentTraces() and timeline().
+  const fxInc=timelineFixture(t);
+  fxInc.add(0,'sample','core/ticket/snapshot',{role:'worker',refs:{ticketId:'t-inc'},detail:{record:{id:'t-inc',title:'模块甲/模块乙联调'}}});
+  fxInc.end(10,'sample','completed',{ticketId:'t-inc'});
+  assert.equal(fxInc.store.recentTraces()[0].title,'模块甲/模块乙联调');
+  assert.equal(fxInc.read().title,'模块甲/模块乙联调');
+  // Command-linked ticket ID rejects unrelated ticket B in timeline() and trace list, even when ticket B arrives first.
+  const fxLink=timelineFixture(t);
+  fxLink.add(0,'sample','core/ticket/snapshot',{role:'worker',summary:'其他任务',refs:{ticketId:'t-B'},detail:{record:{id:'t-B',title:'其他任务'}}});
+  fxLink.add(1,'sample','gateway/command/snapshot',{role:'gateway',summary:'queued',detail:{record:{id:'cmd-1',workRef:'flow',operation:'new',origin:{conversationId:'c1'},triggerId:'tr-1',consumption:{outcome:'applied',commandId:'cmd-1',triggerId:'tr-1',ticketId:'t-A'}}}});
+  assert.equal(fxLink.store.recentTraces()[0].title,'任务执行记录');
+  assert.equal(fxLink.read().title,'任务执行记录');
+  const fxLink2=timelineFixture(t);
+  fxLink2.add(0,'sample','core/ticket/snapshot',{role:'worker',summary:'其他任务',refs:{ticketId:'t-B'},detail:{record:{id:'t-B',title:'其他任务'}}});
+  fxLink2.add(1,'sample','gateway/command/snapshot',{role:'gateway',summary:'用户安排',detail:{record:{id:'cmd-2',workRef:'flow',operation:'new',origin:{conversationId:'c1'},triggerId:'tr-2',consumption:{outcome:'applied',commandId:'cmd-2',triggerId:'tr-2',ticketId:'t-A'}}}});
+  assert.equal(fxLink2.store.recentTraces()[0].title,'用户安排');
+  assert.equal(fxLink2.read().title,'用户安排');
+});
+
 test('timeline and trace titles hide SQLite name conflicts, foreign keys and missing objects',t=>{
   for (const summary of ['there is already another table or index with this name: private_data',
     'foreign key on column x should reference only one column of table private_data',

@@ -227,6 +227,7 @@
     label.textContent = label.title = '';
   }
   function syncQuickChips() {
+    page.classList.toggle('is-timeline-mode', timelineMode());
     byId('logs-filters').hidden = timelineMode();
     byId('logs-quick-filters').hidden = timelineMode();
     usageForm.hidden = !usageMode();
@@ -737,12 +738,36 @@
     const verified = segment && requests == null ? tokens > 0 : isCount(requests) && requests > 0;
     return verified && isCount(tokens) ? `已核实 ${fmt(tokens)} Token` : '未提供用量';
   }
-  function renderDiagnosis({ health, breakdown: usage, totalDurationMs }) {
+  function laneActiveDuration(lane) {
+    let active = 0, waiting = 0;
+    for (const s of lane.segments || []) {
+      const ms = Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0;
+      if (s.kind === 'wait_children') waiting += ms;
+      else active += ms;
+    }
+    return { active, waiting };
+  }
+  function renderDiagnosis({ health, breakdown: usage, totalDurationMs, lanes }) {
     const card = byId('logs-tl-health');
     const diagnosis = node('div', 'logs-tl-diagnosis');
     const badge = node('strong', 'logs-tl-badge', health.label);
     badge.dataset.health = health.code;
-    diagnosis.append(badge, node('span', '', health.reason));
+    const rawReason = health.reason;
+    const displayReason = rawReason === health.label && ['已完成', '执行失败', '已停止'].includes(rawReason) && Array.isArray(lanes) && lanes.length
+      ? `共 ${fmt(lanes.length)} 个部门参与` : rawReason;
+    diagnosis.append(badge, node('span', 'logs-tl-reason', displayReason));
+    if (Array.isArray(lanes) && lanes.length > 1) {
+      const ranked = lanes
+        .map(lane => ({ name: lane.organizationName, ms: laneActiveDuration(lane).active }))
+        .filter(item => item.ms >= 1000)
+        .sort((a, b) => b.ms - a.ms)
+        .slice(0, 3);
+      if (ranked.length) {
+        const bottleneck = node('span', 'logs-tl-bottleneck',
+          '耗时大头：' + ranked.map(item => `${item.name} ${timelineDuration(item.ms)}`).join(' · '));
+        diagnosis.append(bottleneck);
+      }
+    }
     card.replaceChildren(diagnosis);
     const command = health.openCommand;
     if (command) {
@@ -777,6 +802,15 @@
     card.hidden = false;
   }
 
+  function syncSegmentLabelVisibility() {
+    for (const bar of board.querySelectorAll('.logs-tl-segment')) {
+      const pct = Number(bar.dataset.widthPct) || 0;
+      const effective = pct * zoom;
+      const isWait = bar.dataset.kind === 'wait_children';
+      bar.classList.toggle('is-narrow', effective < (isWait ? 10 : 5.8));
+      bar.classList.toggle('is-wide', !isWait && effective >= 12);
+    }
+  }
   function updateZoom(value) {
     zoom = Math.min(4, Math.max(1, value));
     board.style.setProperty('--tl-zoom', zoom);
@@ -784,6 +818,7 @@
     timeline.querySelector('[data-zoom="out"]').disabled = zoom === 1;
     timeline.querySelector('[data-zoom="in"]').disabled = zoom === 4;
     if (zoom === 1) byId('logs-tl-scroll').scrollLeft = 0;
+    syncSegmentLabelVisibility();
   }
   byId('logs-tl-toolbar').addEventListener('click', event => {
     const action = event.target.closest('[data-zoom]')?.dataset.zoom;
@@ -817,19 +852,19 @@
     const defs = svgElement('defs');
     svg.append(defs);
     for (const [kind, color] of [['dispatch', '#4f46e5'], ['return', '#059669']]) {
-      const marker = svgElement('marker', { id: 'logs-tl-' + kind, markerWidth: 8, markerHeight: 8,
-        refX: 7, refY: 4, orient: 'auto', markerUnits: 'userSpaceOnUse' });
-      marker.append(svgElement('polygon', { points: '0,0 8,4 0,8', fill: color }));
+      const marker = svgElement('marker', { id: 'logs-tl-' + kind, markerWidth: 7, markerHeight: 7,
+        refX: 6, refY: 3.5, orient: 'auto', markerUnits: 'userSpaceOnUse' });
+      marker.append(svgElement('polygon', { points: '0,0 7,3.5 0,7', fill: color }));
       defs.append(marker);
     }
     for (const handoff of handoffs) {
       const from = centers.get(handoff.fromLaneId), to = centers.get(handoff.toLaneId);
       const x = position(handoff.at);
       if (from == null || to == null || from === to || x == null || !['dispatch', 'return'].includes(handoff.kind)) continue;
-      const direction = Math.sign(to - from), distance = to - from - direction * 36;
+      const direction = Math.sign(to - from), offset = 15, distance = to - from - direction * (offset * 2);
       // Percentage anchor with a pixel-sized curve keeps the arrowhead sharp at every zoom.
-      const anchor = svgElement('svg', { x: x + '%', y: from + direction * 18, width: 1, height: 1, overflow: 'visible' });
-      const returning = handoff.kind === 'return', bend = (x > 94 || x > 6 && returning ? -1 : 1) * 16;
+      const anchor = svgElement('svg', { x: x + '%', y: from + direction * offset, width: 1, height: 1, overflow: 'visible' });
+      const returning = handoff.kind === 'return', bend = (x > 94 || x > 6 && returning ? -1 : 1) * 14;
       const label = handoff.label || (returning ? '交回结果' : '派发任务');
       const path = svgElement('path', { 'data-kind': handoff.kind, 'aria-label': label,
         d: `M0 0 C0 ${distance / 3} ${bend} ${distance / 3} ${bend} ${distance / 2} S0 ${distance * 2 / 3} 0 ${distance}`,
@@ -849,12 +884,19 @@
     header.type = 'button';
     header.dataset.laneId = lane.id;
     header.dataset.status = lane.status;
-    header.style.setProperty('--depth', isCount(lane.depth) ? Math.min(5, lane.depth) : 0);
+    const depth = isCount(lane.depth) ? Math.min(5, lane.depth) : 0;
+    header.style.setProperty('--depth', depth);
+    if (depth > 0) header.dataset.child = 'true';
     const title = node('strong', '', lane.organizationName);
     const status = laneStatuses.get(lane.status) || '状态未知';
-    header.title = lane.organizationName + ' · ' + status;
+    const { active, waiting } = laneActiveDuration(lane);
+    const activeNote = waiting > 0 && waiting > active && active > 0 ? ` · 实干 ${timelineDuration(active)}` : '';
+    header.title = lane.organizationName + ' · ' + status + ' · ' + timelineDuration(lane.durationMs) + activeNote;
     const stats = node('span', 'logs-tl-lane-stats');
-    stats.append(node('span', '', timelineDuration(lane.durationMs)));
+    stats.append(node('span', 'logs-tl-dur', timelineDuration(lane.durationMs)));
+    if (waiting > 0 && waiting > active && active > 0) {
+      stats.append(node('span', 'logs-tl-active-dur', '实干 ' + timelineDuration(active)));
+    }
     if (lane.errorCount > 0) {
       const recovered = lane.recoveredErrorCount === lane.errorCount;
       stats.append(node('span', recovered ? 'logs-tl-recovered' : 'logs-tl-unresolved',
@@ -864,33 +906,33 @@
     header.addEventListener('click', () => inspectStage(lane, preferredSegment(lane.segments)));
     return header;
   }
+  const LANE_HEIGHT = 64;
   function timelineLane(lane, position, totalMs) {
     const row = node('div', 'logs-tl-lane'), track = node('div', 'logs-tl-track');
     row.append(laneHeader(lane), track);
-    const ends = [];
+    // Keep every department on one compact horizontal row; never stack sequential micro-stages vertically.
+    const minimum = 10 / 320 * 100;
     for (const segment of lane.segments) {
       const start = position(segment.startedAt);
       if (start == null || !Number.isFinite(segment.durationMs) || segment.durationMs < 0) continue;
       const width = totalMs > 0 ? Math.min(100 - start, segment.durationMs / totalMs * 100) : 0;
-      // Reserve enough space for each 10px hit target even on the narrowest (320px) track.
-      const minimum = 10 / 320 * 100, left = Math.min(start, 100 - minimum);
-      let strip = ends.findIndex(end => end <= left);
-      if (strip < 0) strip = ends.length;
-      ends[strip] = left + Math.max(minimum, width);
       const bar = node('button', 'logs-tl-segment');
       bar.type = 'button';
       bar.dataset.segmentId = segment.id;
       bar.dataset.laneId = lane.id;
       bar.dataset.kind = segment.kind;
+      bar.dataset.widthPct = width.toFixed(3);
       bar.classList.toggle('is-active', segment.active === true);
       bar.style.left = start + '%';
       if (start > 100 - minimum) bar.style.setProperty('--remaining', 100 - start + '%');
       bar.style.width = width + '%';
-      bar.style.top = 28 + strip * 36 + 'px';
-      bar.title = [lane.organizationName, segment.label, timelineDuration(segment.durationMs), segment.active && '进行中'].filter(Boolean).join(' · ');
+      const durText = timelineDuration(segment.durationMs);
+      bar.title = [lane.organizationName, segment.label, durText, segment.active && '进行中'].filter(Boolean).join(' · ');
       bar.setAttribute('aria-label', bar.title);
       bar.setAttribute('aria-controls', inspector.id);
-      bar.append(node('span', '', segment.label));
+      const text = node('span', 'logs-tl-seg-label', segment.label);
+      const dur = node('span', 'logs-tl-seg-dur', durText);
+      bar.append(text, dur);
       bar.addEventListener('click', () => inspectStage(lane, segment));
       track.append(bar);
       for (const error of segment.errors || []) {
@@ -899,15 +941,13 @@
         const dot = node('span', 'logs-tl-error-dot');
         dot.dataset.recovered = String(error.recovered);
         dot.style.left = at + '%';
-        dot.style.top = bar.style.top;
         dot.title = [shortClock(error.at), error.summary, error.recovered ? '已自动恢复' : '未恢复'].join(' · ');
         dot.addEventListener('click', () => bar.click());
         track.append(dot);
       }
     }
-    const height = 86 + Math.max(0, ends.length - 1) * 36;
-    row.style.height = height + 'px';
-    return { row, height };
+    row.style.height = LANE_HEIGHT + 'px';
+    return { row, height: LANE_HEIGHT };
   }
 
   function preferredSegment(segments) {
@@ -950,6 +990,27 @@
       segment.endedAt ? '已结束' : '状态未知') : laneStatuses.get(lane.status);
     heading.append(node('span', '', timelineDuration((segment || lane).durationMs)), node('span', '', status));
     inspector.replaceChildren(heading);
+    if (lane.segments.length > 1) {
+      const strip = node('div', 'logs-tl-stage-strip');
+      strip.setAttribute('role', 'group');
+      strip.setAttribute('aria-label', '切换该部门阶段');
+      for (const item of lane.segments) {
+        const pill = node('button', 'logs-tl-stage-pill');
+        pill.type = 'button';
+        pill.dataset.stagePick = item.id;
+        pill.dataset.stageKind = item.kind;
+        const activePill = item.id === segment?.id;
+        pill.classList.toggle('is-selected', activePill);
+        pill.setAttribute('aria-pressed', String(activePill));
+        pill.textContent = `${item.label} ${timelineDuration(item.durationMs)}`;
+        pill.addEventListener('click', () => {
+          inspectStage(lane, item);
+          [...inspector.querySelectorAll('[data-stage-pick]')].find(btn => btn.dataset.stagePick === item.id)?.focus?.({ preventScroll: true });
+        });
+        strip.append(pill);
+      }
+      inspector.append(strip);
+    }
     if (segment) {
       const details = [];
       if (isCount(segment.stepCount)) details.push(fmt(segment.stepCount) + ' 步');
@@ -1013,6 +1074,7 @@
     rows.append(handoffArrows(handoffs, centers, position));
     renderDiagnosis(data);
     board.replaceChildren(timelineRuler(data), rows);
+    syncSegmentLabelVisibility();
     byId('logs-tl-toolbar').hidden = scroller.hidden = !lanes.length;
     const message = byId('logs-tl-message');
     message.hidden = Boolean(lanes.length);
@@ -1033,9 +1095,10 @@
       if (selectedId !== null) clearDetail();
     }
     if (focused && !focused.isConnected) {
-      const { laneId, segmentId, logId, eventList, stageLogs } = focused.dataset;
+      const { laneId, segmentId, logId, eventList, stageLogs, stagePick } = focused.dataset;
       const restored = [...timeline.querySelectorAll('button')].find(({ dataset }) => {
         if (laneId != null) return dataset.laneId === laneId && dataset.segmentId === segmentId;
+        if (stagePick != null) return dataset.stagePick === stagePick;
         if (logId != null) return dataset.logId === logId && dataset.eventList === eventList;
         return stageLogs != null && dataset.stageLogs === stageLogs;
       });
