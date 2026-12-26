@@ -79,6 +79,7 @@ it('retains full fields across pages and never counts separately pruned copies a
       expect('original_range_utf16' in result && result.original_range_utf16[0]).toBe(previous)
       previous = 'original_range_utf16' in result ? result.original_range_utf16[1]! : -1
       expect(JSON.stringify(result).length).toBeLessThan(budget)
+      if (role === 'router') expect(JSON.stringify(result).length).toBeLessThanOrEqual(3900)
       if (result.text.includes('"copy"')) expect(result.text).toContain(text)
       textBody += result.text
       offset = result.next_offset
@@ -152,6 +153,7 @@ it('projects only generated versioned URLs and binds distinct producers, paths a
     for (const summary of [base + '\n\n' + local, delegated]) {
       const review = { id: 'review', summary, contextRef: 'ctx', evidenceRef: 'verified', at: 'today' }
       const projected = reviewView(store, 'parent', 'a1', review, 'router', false)!
+      expect(JSON.stringify(projected.page).length).toBeLessThanOrEqual(3900)
       expect(projected.page.text).not.toContain('?download=1')
       const parsed = JSON.parse(projected.page.text)
       expect(parsed.summary).toBe(base)
@@ -204,6 +206,7 @@ it('indexes repeated attested file lists across pages without omitting evidence,
         while (offset !== null) {
           const result = view.read({ section, handle, limit, offset })
           expect(JSON.stringify(result).length).toBeLessThan(role === 'router' ? 4096 : role === 'worker' ? 8192 : 212992)
+          if (role === 'router') expect(JSON.stringify(result).length).toBeLessThanOrEqual(3900)
           text += result.text; offset = result.next_offset
         }
         return text

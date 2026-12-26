@@ -51,6 +51,30 @@ function lifecycleFixture(t) {
   return { store, setting, read, mutate, apply, dispatch };
 }
 
+test('record_decision keeps the chosen title and reply together across explicit and generated ID collisions', async t => {
+  const { apply, mutate, read, setting } = lifecycleFixture(t);
+  const long = 'x'.repeat(64);
+  for (const [ids, expected] of [
+    [['opt-2', undefined], ['opt-2', 'opt-1']],
+    [[undefined, 'opt-1', 'opt-1', 'opt-1-2', undefined], ['opt-2', 'opt-1', 'opt-1-3', 'opt-1-2', 'opt-3']],
+    [['same', 'same'], ['same', 'same-2']],
+    [[long, long], [long, long.slice(2) + '-2']],
+  ]) {
+    const options = ids.map((id, index) => ({ id, title: String.fromCharCode(65 + index), desc: '说明' + index, replyText: '按方案' + index + '推进' }));
+    for (const [index, option] of options.entries()) {
+      apply({ directive: { title: '方案选择', status: 'attention', actionType: 'decide', needAction: '请选择', options } });
+      const matter = setting().value.matters.find(item => item.status === 'attention');
+      assert.deepEqual(matter.options.map(item => item.id), expected);
+      const selected = read(matter.id).options[index];
+      assert.equal(selected.replyText, option.replyText);
+      await mutate('record_decision', matter.id, { optionId: selected.id });
+      const decision = read(matter.id).decisions.at(-1);
+      assert.equal(decision.chosen, option.title);
+      assert.equal(decision.rationale, option.desc);
+    }
+  }
+});
+
 function assertActive(matter) {
   assert.equal(matter.status, 'active');
   assert.equal(matter.actionType, null);

@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { z } from 'zod'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Runtime } from '../src/app/runtime.ts'
+import { executorTools } from '../src/app/tools/executor.ts'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { commandOf, type CommandSpec } from './fixtures/command.ts'
@@ -375,6 +377,17 @@ it('shows a message that carries JSON, with or without a label, as its label and
   expect(preview(text)).toBe('GitHub PR #7 CI head: abc1234 checks: e2e · completed · failure lint · in_progress statuses:')
   expect(readable('see {this} later')).toBe('see {this} later')
   expect(readable('label: {not json}')).toBe('label: {not json}')
+})
+
+it('marks a staged result as requiring review without granting terminal completion', async () => {
+  const request = vi.fn()
+  await (await restart({}, {}, { engine: { resultReview: { reviewLocal: () => true, request } } })).ready
+  runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+  const { sessionId } = await acceptedTicket()
+  const result = await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Review this result' })
+  expect(request).toHaveBeenCalledOnce()
+  expect(result).toMatchObject({ reported: true, notification: 'orchestrator', concludeSkippedReason: 'review_required' })
+  expect(result).not.toHaveProperty('terminal_completion')
 })
 
 it('ends a ticket on ready when no PR is bound', async () => {
@@ -1742,10 +1755,25 @@ it('publishes the actual Router and Worker tool parameters through the DSH schem
       // Exercise DSH's public lossless projection instead of merely comparing JSON.stringify output.
       const schemas = catalog.schemas()
       expect(schemas.map(schema => schema.name).sort()).toEqual(definitions.map(definition => definition.name).sort())
-      expect(schemas.find(schema => schema.name === 'orchestrator_read')!.parameters).toMatchObject({
-        type: 'object', additionalProperties: false, required: expect.arrayContaining(['resource']),
-        properties: { resource: { type: 'string' }, offset: { type: 'integer', minimum: 0, default: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } },
-      })
+      const read = schemas.find(schema => schema.name === 'orchestrator_read')!.parameters
+      const cached = runtime.sessions.nativePolicy(id, true).tools
+      expect(runtime.sessions.nativePolicy(id, true).tools).toBe(cached)
+      expect(cached.find(tool => tool.name === 'orchestrator_read')!.parameters).toEqual(read)
+      expect(read).toMatchObject({ type: 'object', additionalProperties: false,
+        properties: { resource: { type: 'string', minLength: 1 }, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 8000 } } })
+      // The single-resource contract and the batch contract have different required inputs.
+      const resource = `ticket/${ticket.id}`
+      await expect(runTool(id, 'orchestrator_read', {})).rejects.toThrow()
+      if (Object.hasOwn(read.properties as object, 'resources')) {
+        expect(read).toMatchObject({ properties: { resources: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string' } } } })
+        await expect(runTool(id, 'orchestrator_read', { resource, resources: [resource] })).rejects.toThrow()
+        const batch = { resources: [resource] }
+        const implicit = await runTool(id, 'orchestrator_read', batch)
+        expect(implicit).toMatchObject({ results: [{ resource, status: 'ok', value: { ticket_id: ticket.id } }] })
+        expect(await runTool(id, 'orchestrator_read', { ...batch, offset: 0 })).toEqual(implicit)
+      } else {
+        expect(read).toMatchObject({ required: expect.arrayContaining(['resource']), properties: { offset: { default: 0 } } })
+      }
       if (id === runtime.masterId) expect(schemas.find(schema => schema.name === 'orchestrator_route')!.parameters).toMatchObject({
         properties: { decisions: { type: 'array', items: { properties: { kind: { enum: ['accept', 'attach', 'ignore', 'stop'] } } } } },
       })
@@ -1881,6 +1909,114 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('isolates report validators across tickets and shares only frozen wire parameters', async () => {
+  const a = await acceptedTicket(), b = await acceptedTicket(feishu('20', '@bot 检查另一项'))
+  expect(a.ticket.id).not.toBe(b.ticket.id)
+  const validator = ({ ticket }: typeof a) => executorTools(runtime['toolHost'], ticket)
+    .find(tool => tool.name === 'orchestrator_report')!.schema as z.ZodObject
+  const wire = ({ sessionId }: typeof a) => runtime.sessions.nativePolicy(sessionId, true).tools
+    .find(tool => tool.name === 'orchestrator_report')!.parameters
+  const first = validator(a), original = wire(a)
+  const ready = { state: 'ready', summary: 'Checked' }
+  const invalid = { ...ready, state: 'unrecognized' }
+  const department = (schema: z.ZodObject) => (schema.shape.missing_department as z.ZodOptional<z.ZodObject>).unwrap()
+  department(first).shape.instructions = z.literal('only on A')
+  first.shape.state = z.literal('unrecognized')
+  expect(first.safeParse(invalid).success).toBe(true)
+  const second = validator(b)
+  expect(second.safeParse(ready).success).toBe(true)
+  expect(second.safeParse(invalid).success).toBe(false)
+  const requirement = { responsibility: 'Review', required_tools: ['read'], instructions: 'Check the output' }
+  expect(department(first).safeParse(requirement).success).toBe(false)
+  expect(department(second).safeParse(requirement).success).toBe(true)
+  expect(department(second).safeParse({ ...requirement, required_tools: ['read', 'read'] }).success).toBe(false)
+  expect(validator(a).safeParse(invalid).success).toBe(false)
+  expect(second).not.toBe(first)
+  expect(wire(b)).toBe(original)
+  expect(wire(a)).toBe(original)
+  expect(tools.get(b.sessionId)!.get('orchestrator_report')!.parameters).toBe(original)
+  const state = (original.properties as { state: { enum: string[] } }).state
+  expect(Object.isFrozen(state.enum)).toBe(true)
+  expect(state.enum).toContain('ready')
+  expect(state.enum).not.toContain('unrecognized')
+})
+
+it('reuses immutable Worker schemas across reordered steps but never the authorization decision', async () => {
+  const { ticket, sessionId } = await acceptedTicket()
+  const host = runtime.sessions['host'], factory = host.tools
+  let ceiling = ['read', 'grep'], selected = ['zeta', 'alpha'], minimum = 1, reverse = false
+  host.workerTools = () => ceiling
+  host.workerSkills = () => selected
+  host.tools = (agent, current) => {
+    const definitions = factory(agent, current)
+    const value = z.string().min(minimum), flag = z.boolean()
+    if (current) definitions.push({ name: 'check_input', description: 'Check input', workerInstructions: 'Use the current check.',
+      schema: z.object(reverse ? { value, flag } : { flag, value }), execute: async () => ({}) })
+    return reverse ? definitions.reverse() : definitions
+  }
+  const step = () => runtime.sessions.nativePolicy(sessionId, true)
+  const first = step()
+  expect(first.selectedSkills).toEqual(['alpha', 'zeta'])
+  expect(first.tools.map(tool => tool.name)).toEqual(first.tools.map(tool => tool.name).sort())
+  expect(Object.isFrozen(first.tools[0]!.parameters.properties)).toBe(true)
+  reverse = true
+  ceiling.reverse()
+  selected.reverse()
+  const second = step()
+  expect(second.tools).toBe(first.tools)
+  expect(second.skills).toBe(first.skills)
+  expect(JSON.stringify(second)).toBe(JSON.stringify(first))
+  const authorize = () => runtime.sessions['authorizeNative'](sessionId, 'tool', 'grep')
+  expect(authorize).not.toThrow()
+  ceiling = ['read']
+  expect(authorize).toThrow(/capability/)
+  const narrowed = step()
+  expect(narrowed.allowedTools).toEqual(['read'])
+  expect(narrowed.tools).not.toBe(first.tools)
+  selected = ['alpha']
+  const changed = step()
+  expect(changed.tools).not.toBe(narrowed.tools)
+  expect(changed.selectedSkills).toEqual(selected)
+  minimum = 4
+  const updated = step()
+  expect(updated.tools.find(tool => tool.name === 'check_input')?.parameters).toMatchObject({ properties: { value: { minLength: 4 } } })
+  const { config, revision } = runtime.prompts.current()
+  runtime.prompts.save({ ...config, scope: 'Updated scope', skills: { alpha: 'New instructions' } }, revision, 'panel')
+  const revised = step()
+  expect(revised.tools).not.toBe(updated.tools)
+  expect(revised.prompt).toContain('Updated scope')
+  expect(revised.skills.some(skill => skill.content === 'New instructions')).toBe(true)
+  expect(step().tools).toBe(revised.tools)
+  const guard = guards.get(sessionId)!
+  expect(guard()).toBeUndefined()
+  runtime.engine.stopTicket(ticket.id)
+  expect(guard()).toMatch(/Ticket ended/)
+  expect(step).toThrow(/Ticket ended/)
+})
+
+it('keeps Router prompt bytes stable and checks wait limits and reply visibility on cache hits', () => {
+  const host = runtime.sessions['host'], factory = host.tools
+  let visible = true, reverse = false
+  host.routerCanReply = () => visible
+  host.tools = (agent, ticket) => reverse ? factory(agent, ticket).reverse() : factory(agent, ticket)
+  const step = () => runtime.sessions.nativePolicy(runtime.masterId, true)
+  const first = step()
+  reverse = true
+  const second = step()
+  expect(second.tools).toBe(first.tools)
+  expect(JSON.stringify(second)).toBe(JSON.stringify(first))
+  const guard = guards.get(runtime.masterId)!
+  expect(guard({ name: 'job_output', arguments: { wait: true, timeout_ms: 5000 } })).toBeUndefined()
+  expect(guard({ name: 'job_output', arguments: { wait: true, timeout_ms: 5001 } })).toMatch(/^Reports/)
+  visible = false
+  const hidden = step()
+  expect(hidden.tools.some(tool => tool.name === 'orchestrator_reply')).toBe(false)
+  expect(step().tools).toBe(hidden.tools)
+  visible = true
+  expect(step().tools).toEqual(first.tools)
+  expect(first.tools.some(tool => tool.name === 'orchestrator_reply')).toBe(true)
 })
 
 it('keeps reply available for mixed tickets and current human candidates and checks the exact recipient at execution', async () => {

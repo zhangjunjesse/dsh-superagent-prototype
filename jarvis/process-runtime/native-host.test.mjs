@@ -5,6 +5,14 @@ import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { available, nativeFixture } from './native-host-fixture.mjs';
 
+// Create fixtures under the physical temp directory on macOS. A /var alias in the
+// child Session header correctly fails the production Worker workspace check.
+if (process.platform === 'darwin' && process.env.TMPDIR) {
+  const original = process.env.TMPDIR;
+  test.before(() => { process.env.TMPDIR = realpathSync.native(original); });
+  test.after(() => { process.env.TMPDIR = original; });
+}
+
 async function persistedInbox(f, id) {
   const inbox = { 'next-turn': [], 'next-step': [] };
   const { events } = await f.ctx.sessionController.inspect(id);
@@ -872,6 +880,49 @@ test('the original role preset is restored before first use and unknown presets 
   finally { f.ctx.agentPresets.presetForSession = originalPreset; }
 });
 
+test('native steps reuse only immutable presentation and resample skills, tools and permissions', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: ['todo_write'], local: [], allowedTools: ['todo_write'] });
+  const bodies = new Map([['zeta', 'Last skill'], ['alpha', 'First skill']]);
+  f.beforeClose(f.ctx.skills.registerProvider(() => ({ name: 'step-skills',
+    list: async () => [...bodies.keys()].map(name => ({ name, description: name, source: 'project-dsh', provider: 'step-skills',
+      invocation: { modelInvocable: true, userInvocable: true }, rank: 1, locator: name })),
+    get: async candidate => ({ ...candidate, content: bodies.get(candidate.name) }),
+  })));
+  const tools = ['z_tool', 'a_tool'].map(name => ({ name, description: name, parameters: { type: 'object', properties: {} } }));
+  f.setPolicy({ tools, selectedSkills: ['zeta', 'alpha'] });
+  await f.ensure();
+  const binding = f.host.bindings.get(f.policy().sessionId);
+  const step = async () => {
+    const assembly = await f.assemble(undefined, new AbortController().signal);
+    const names = assembly.tools.map(tool => tool.name);
+    assert.deepEqual(names, [...names].sort());
+    return JSON.stringify([f.promptModule.renderPrompt(assembly), assembly.tools]);
+  };
+  const first = await step(), cached = binding.surface;
+  assert.ok(first.indexOf('First skill') >= 0 && first.indexOf('First skill') < first.indexOf('Last skill'));
+  assert.ok(Object.isFrozen(cached.tools[0].parameters.properties));
+  assert.equal(cached.tools[0].execute, undefined);
+  f.setPolicy({ tools: [...tools].reverse(), selectedSkills: ['alpha', 'zeta'] });
+  assert.equal(await step(), first);
+  assert.equal(binding.surface, cached);
+  assert.equal((await f.execute('a_tool')).isError, false);
+  assert.equal((await f.execute('todo_write')).isError, false);
+  bodies.set('alpha', 'Revised text');
+  assert.match(await step(), /Revised text/);
+  assert.notEqual(binding.surface, cached);
+  const changed = binding.surface;
+  f.setPolicy({ promptRevision: 2, prompt: 'New policy' });
+  assert.match(await step(), /New policy/);
+  assert.notEqual(binding.surface, changed);
+  f.setPolicy({ allowedTools: [], tools: tools.slice(0, 1), selectedSkills: ['zeta'] });
+  assert.doesNotMatch(await step(), /a_tool|todo_write|Revised text/);
+  assert.equal((await f.execute('a_tool')).isError, true);
+  assert.equal((await f.execute('todo_write')).isError, true);
+  assert.equal((await f.execute('z_tool')).isError, false);
+  f.end();
+  assert.equal((await f.execute('z_tool')).isError, true);
+});
+
 test('recreating the actual skills service rebinds the same complete prompt-version skills without a revision change', { skip: !available, timeout: 12000 }, async t => {
   const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] });
   f.setPolicy({ skills: [{ name: 'original-role-skill', description: 'Original complete runtime skill', content: 'Complete original skill body without edits' }] });
@@ -884,6 +935,9 @@ test('recreating the actual skills service rebinds the same complete prompt-vers
   await f.restartSkills(); await f.assemble();
   assert.equal(f.host.bindings.get(f.policy().sessionId).policy.promptRevision, 1);
   assert.equal((await skill()).content, 'Complete original skill body without edits');
+  f.setPolicy({ skills: [{ ...f.policy().skills[0], content: 'Revised at the same revision' }] });
+  await f.assemble(undefined, new AbortController().signal);
+  assert.equal((await skill()).content, 'Revised at the same revision');
 });
 
 test('selected skills use the original current discovery root and preserve full text after that root changes', { skip: !available, timeout: 12000 }, async t => {
@@ -967,6 +1021,10 @@ test('a resumed Worker keeps the current instruction but drops stale updates eve
 
 test('only a verified terminal report concludes the native Worker turn', { skip: !available, timeout: 20000 }, async t => {
   let scenario, reports = 0;
+  const reasons = { review: 'review_required', thread: 'non_terminal', waiting: 'non_terminal', failed: 'non_terminal',
+    cancelled: 'cancelled', 'other ticket': 'assignment_mismatch', obsolete: 'assignment_mismatch', job: 'active_background_job',
+    'disposed child job': 'active_background_job', 'pending input': 'pending_messages', 'later call': 'pending_same_batch',
+    attention: 'attention_required', department: 'department_wait' };
   const f = await nativeFixture(t, { local: [], inherited: [], allowedTools: [], businessTool: async (_id, name) => {
     if (name !== 'orchestrator_report') return {};
     reports++;
@@ -976,7 +1034,10 @@ test('only a verified terminal report concludes the native Worker turn', { skip:
     if (scenario === 'obsolete') terminal.assignment_id = 'previous';
     if (scenario === 'cancelled') terminal.outcome = 'stopped';
     if (scenario === 'pending input') f.host.bindings.get(f.policy().sessionId).inFlightInputs.add('uncommitted');
-    if (['review', 'thread', 'waiting', 'failed'].includes(scenario)) return { reported: true, notification: 'orchestrator' };
+    if (scenario === 'review') return { reported: true, notification: 'orchestrator', concludeSkippedReason: 'review_required' };
+    if (scenario === 'attention') return { reported: true, attention: {} };
+    if (scenario === 'department') return { reported: true, department_wait: {} };
+    if (['thread', 'waiting', 'failed'].includes(scenario)) return { reported: true, notification: 'orchestrator' };
     return { reported: true, terminal_completion: terminal };
   } });
   f.setPolicy({ tools: ['orchestrator_report', 'inspect'].map(name => ({ name, description: name,
@@ -991,8 +1052,9 @@ test('only a verified terminal report concludes the native Worker turn', { skip:
     ? [{ owner, id: 'active', status: 'running' }] : [] };
   jobs.add(registry);
   f.beforeClose(() => jobs.delete(registry));
-  for (scenario of ['clean', 'review', 'thread', 'waiting', 'failed', 'cancelled', 'other ticket', 'obsolete', 'job', 'disposed child job', 'pending input', 'later call', 'last call']) {
+  for (scenario of ['clean', ...Object.keys(reasons), 'last call']) {
     const before = f.modelCalls.length, prior = reports;
+    let reportId;
     f.setResponder(async function* () {
       if (f.modelCalls.length > before + 1) {
         yield { type: 'block-start', index: 0, blockType: 'text' };
@@ -1006,6 +1068,7 @@ test('only a verified terminal report concludes the native Worker turn', { skip:
       if (scenario === 'last call') names.unshift('inspect');
       for (const [index, name] of names.entries()) {
         const id = crypto.randomUUID();
+        if (name === 'orchestrator_report') reportId = id;
         const raw = JSON.stringify({ state: scenario === 'failed' ? 'failed' : scenario === 'waiting' ? 'blocked' : 'ready' });
         yield { type: 'block-start', index, blockType: 'tool-call' };
         yield { type: 'tool-call-delta', index, id, name, argumentsDelta: raw };
@@ -1018,6 +1081,8 @@ test('only a verified terminal report concludes the native Worker turn', { skip:
     f.host.bindings.get(sessionId).inFlightInputs.delete('uncommitted');
     assert.deepEqual(f.errors, []);
     assert.equal(reports, prior + 1, scenario);
+    const message = agent.session.snapshotEvents().find(event => event.type === 'tool/result' && event.data.message.toolCallId === reportId).data.message;
+    assert.equal(JSON.parse(message.content[0].text).concludeSkippedReason, reasons[scenario], scenario);
     assert.equal(f.modelCalls.length - before, ['clean', 'last call'].includes(scenario) ? 1 : 2, scenario);
   }
 });

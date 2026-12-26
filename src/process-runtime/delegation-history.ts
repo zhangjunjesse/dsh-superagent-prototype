@@ -212,7 +212,10 @@ export async function receiveHistory(request: DelegationRequest, read: HistoryRe
 
 const signingKey = randomBytes(32)
 type Role = 'preparation' | 'router' | 'worker'
-const budgets = { preparation: 212992, router: 4096, worker: 8192 }
+// These ceilings include JSON escaping and the complete tool-result envelope. The native pruner
+// cuts Router text at 4096 characters without regard to JSON structure.
+export const readBudget = (worker: boolean) => worker ? 8191 : 3900
+const budgets = { preparation: 212992, router: readBudget(false) + 1, worker: readBudget(true) + 1 }
 type HistoryScope = { role: Role; session: string; authority: string; position: number; original: string }
 export type ViewInput = { section: 'view' | 'item'; handle: string; offset: number; limit: number }
 const sign = (scope: HistoryScope, value: string) =>
@@ -399,10 +402,10 @@ export function delegatedSummary(store: Store, ticket: string, assignment: strin
   return summary
 }
 
-/** The signed review resource is just a presentation of an already authorized ticket/review read. */
-export function reviewView(store: Pick<Store, 'get'>, ticket: string, assignment: string, review: ResultReview, session: string, worker: boolean) {
+/** Extract only the exact generated suffix recorded for this owner. Never infer a manifest from ordinary report text. */
+export function reviewEvidence(store: Pick<Store, 'get'>, ticket: string, assignment: string, review: ResultReview, localOnly = false) {
   const layout = store.get(layoutKey(ticket, assignment, review.summary))
-  if (!layout || !Number.isSafeInteger(layout.prefix) || layout.prefix < 0 || layout.prefix >= review.summary.length) return
+  if (!layout || localOnly && layout.kind !== 'local' || !Number.isSafeInteger(layout.prefix) || layout.prefix < 0 || layout.prefix >= review.summary.length) return
   const original = 'ticket/' + ticket + '/review/' + review.id, prefix = review.summary.slice(0, layout.prefix)
   let manifest: Manifest
   if (layout.kind === 'local') {
@@ -414,6 +417,7 @@ export function reviewView(store: Pick<Store, 'get'>, ticket: string, assignment
   }
   const artifacts = []
   for (const [index, artifact] of manifest.artifacts.entries()) {
+    if (!VerifiedArtifactSchema.safeParse(artifact).success) return
     const { version, assignmentId, instanceId, ticketId, url, downloadUrl, ...rest } = artifact
     if (!version || !assignmentId || !instanceId || !ticketId) return
     const root = '/jarvis/api/system/' + encodeURIComponent(instanceId) + '/artifacts/' + encodeURIComponent(ticketId) +
@@ -421,8 +425,55 @@ export function reviewView(store: Pick<Store, 'get'>, ticket: string, assignment
     if (url !== root + version.path.split('/').map(encodeURIComponent).join('/') || downloadUrl !== url + '?download=1') return
     artifacts.push({ ...rest, instanceId, ticketId, assignmentId, version, ref: 'A' + (index + 1) })
   }
+  return { kind: layout.kind, summary: prefix, generated: { ...manifest, artifacts, status: layout.status, original } }
+}
+
+/** Local Markdown links omit version fields such as size. Keep the entire original review and append
+ * the verified catalog to the same text stream. Delegated summaries already contain the full manifest. */
+function reviewText(ticket: string, assignment: string, review: ResultReview, evidence: ReturnType<typeof reviewEvidence>) {
+  return JSON.stringify({ ticket_id: ticket, assignment_id: assignment, ...review,
+    ...(evidence?.kind === 'local' && { generated: evidence.generated }) })
+}
+
+export function originalReviewText(store: Pick<Store, 'get'>, ticket: string, assignment: string, review: ResultReview) {
+  return reviewText(ticket, assignment, review, reviewEvidence(store, ticket, assignment, review, true))
+}
+
+/** Bind the exact serialized review, including its decision and verified versions, to the authorized reader. */
+export function reviewContinuation(original: string, body: string, session: string, worker: boolean, assignment?: string) {
+  return original + '/v/' + fingerprint([session, worker, assignment ?? '', original, body]).slice(0, 32)
+}
+
+/** Compare stored reviews in append order. Equal timestamps, repeated text and same-named files are not identities. */
+export function reviewHistory(store: Pick<Store, 'get'>, ticket: Ticket, assignment: Ticket['assignments'][number], review: ResultReview) {
+  const entries = ticket.assignments.flatMap(owner => (owner.resultReviews ?? []).map(item => ({ owner, item })))
+  const index = entries.findIndex(entry => entry.owner === assignment && entry.item === review)
+  if (index < 0) throw new Error('Unknown result review')
+  const evidence = reviewEvidence(store, ticket.id, assignment.id, review)
+  const previous = entries[index - 1]
+  const prior = previous && reviewEvidence(store, ticket.id, previous.owner.id, previous.item)
+  const versions = (value: NonNullable<typeof evidence>) => new Set(value.generated.artifacts.map(artifactIdentity))
+  const before = prior && versions(prior), after = evidence && versions(evidence)
+  const delta = previous ? {
+    previous_review_id: previous.item.id, previous_assignment_id: previous.owner.id,
+    read: `ticket/${ticket.id}/review/${previous.item.id}`,
+    previous_decision: previous.item.decision?.kind,
+    evidence_changed: previous.item.evidenceRef !== review.evidenceRef,
+    context_changed: previous.item.contextRef !== review.contextRef,
+    summary_changed: previous.item.summary !== review.summary,
+    ...(before && after && { versions_added: [...after].filter(id => !before.has(id)).length,
+      versions_removed: [...before].filter(id => !after.has(id)).length }),
+  } : null
+  return { evidence, delta, latest_review_id: entries.at(-1)!.item.id, body: reviewText(ticket.id, assignment.id, review, evidence) }
+}
+
+/** The signed review resource is just a presentation of an already authorized ticket/review read. */
+export function reviewView(store: Pick<Store, 'get'>, ticket: string, assignment: string, review: ResultReview, session: string, worker: boolean) {
+  const evidence = reviewEvidence(store, ticket, assignment, review)
+  if (!evidence) return
+  const { original } = evidence.generated
   const raw = { ticket_id: ticket, assignment_id: assignment, ...review }
-  const view = JSON.stringify({ ...raw, summary: prefix, generated: { ...manifest, artifacts, status: layout.status, original } })
+  const view = JSON.stringify({ ...raw, summary: evidence.summary, generated: evidence.generated })
   const version = sign({ session, role: worker ? 'worker' : 'router', position: 0, authority: fingerprint(raw), original }, view)
   const resource = original + '.' + version
   const budget = worker ? budgets.worker : budgets.router

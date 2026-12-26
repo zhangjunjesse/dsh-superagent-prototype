@@ -17,7 +17,7 @@ import { retryRelay, type RouterRecovery, type RouterRetry } from '../core/route
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { freezeSnapshot, SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -30,7 +30,7 @@ export interface SessionsHost {
   /** Omit for the original same-process DSH path. */
   readonly native?: SessionNativePort
   readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
-  readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
+  readonly prompts: Pick<Prompts, 'current' | 'runtimeVersion' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
   readonly health: HealthEntry
@@ -67,7 +67,44 @@ export interface SessionsHost {
  * What Sessions registered for an agent it decorated: the releases of its prompt section, tools and skill scope, the scope
  * its skills are registered in, and the skills of one prompt revision; for a worker's subagent, only its tool limits.
  */
-interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { revision: number; dispose: () => void }; subagent?: true }
+interface SessionBinding { disposers: (() => void)[]; scope?: Context; skills?: { entries: NativeSessionPolicy['skills']; dispose: () => void }; subagent?: true }
+
+const byName = (a: { name: string }, b: { name: string }) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+
+// Tool factories rebuild Zod objects even for unchanged inputs. Include nested checks and
+// metadata (notably the report's deployment-dependent descriptions), never the executor.
+const schemaKeys = new WeakMap<z.ZodType, string>()
+const dynamicInputs = new WeakMap<object, number>()
+let nextInput = 0
+function schemaSignature(schema: z.ZodType): string {
+  const cached = schemaKeys.get(schema)
+  if (cached) return cached
+  const signature = JSON.stringify(schema, (name, value) => {
+    if (value instanceof z.ZodType) return [value.def, value.meta()]
+    if (value instanceof z.core.$ZodCheck) return value._zod.def
+    if (value instanceof RegExp) return value.toString()
+    if (name === 'shape' && value && typeof value === 'object')
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    // Distinguish different catch/lazy providers without invoking them just to look up a schema.
+    if ((name === 'catchValue' || name === 'getter') && typeof value === 'function') {
+      if (!dynamicInputs.has(value)) dynamicInputs.set(value, ++nextInput)
+      return dynamicInputs.get(value)
+    }
+    return value
+  })
+  schemaKeys.set(schema, signature)
+  return signature
+}
+
+/** Strip Zod's hidden metadata. Only required names are unordered, never reorder tuple or union alternatives. */
+function parametersFor(schema: z.ZodType): Record<string, unknown> {
+  const json = JSON.stringify(z.toJSONSchema(schema), (name, value) => {
+    if (Array.isArray(value)) return name === 'required' && value.every(item => typeof item === 'string') ? [...value].sort() : value
+    if (value && typeof value === 'object') return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    return value
+  })
+  return freezeSnapshot(JSON.parse(json) as Record<string, unknown>)
+}
 
 /** The agent presets Executor Sessions and the main Session are created with, which the bundle's patch defines. */
 export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router'
@@ -181,6 +218,9 @@ export class Sessions {
   private interrupted?: { turn: number; previous?: number; messages: Set<string> }
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  private readonly skillSets = new WeakMap<[string, string][], NativeSessionPolicy['skills']>()
+  private readonly reportParameters = new Map<string, Record<string, unknown>>()
+  private readonly surfaces = new Map<string, { signature: string; skills: NativeSessionPolicy['skills']; tools: NativeSessionPolicy['tools']; instructions: string }>()
   private readonly retryHealth = new RetryHealth()
   private restoredInbox: 'clear' | 'passive' | 'pending' | RestoredRouterInbox = 'clear'
   // Scan persisted owners once on startup. Only this Session listener can add new Router failures.
@@ -460,11 +500,21 @@ export class Sessions {
   mayRead(sessionId: string, revision: number): boolean {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
+  /** Share only the frozen report projection. Its structural key includes the account description and help/artifact fields. */
+  private wireParameters(name: string, schema: z.ZodType): Record<string, unknown> {
+    if (name !== 'orchestrator_report') return parametersFor(schema)
+    const signature = schemaSignature(schema)
+    const cached = this.reportParameters.get(signature)
+    if (cached) return cached
+    const parameters = parametersFor(schema)
+    this.reportParameters.set(signature, parameters)
+    if (this.reportParameters.size > 16) this.reportParameters.delete(this.reportParameters.keys().next().value!)
+    return parameters
+  }
   /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
   private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
     return (name, description, schema, execute) => {
-      // Zod adds hidden runtime metadata; DSH's public schema directory requires plain JSON data.
-      const parameters = JSON.parse(JSON.stringify(z.toJSONSchema(schema))) as Record<string, unknown>
+      const parameters = this.wireParameters(name, schema)
       binding.disposers.push(agent.ctx.tools.register({ name, description, parameters,
         output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
           const text = { type: 'text' as const, text: JSON.stringify(value) }
@@ -577,18 +627,30 @@ export class Sessions {
     // Preview/recovery reads never admit work. Binding a real request still requires the current live owner.
     if (bind) this.authorizeNative(sessionId, 'request')
     const version = this.versionFor(sessionId, bind), settings = this.host.store.settings()
-    const prompt = this.host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', ticket ? this.host.environment(ticket) : undefined)
-    const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
+    const prompt = this.host.prompts.compose(version.config, authority.role, ticket ? this.host.environment(ticket) : undefined)
     const hideReply = master && this.host.routerCanReply?.() === false
-    const instructions = ticket ? tools.flatMap(tool => tool.workerInstructions ? [tool.workerInstructions] : []).join('\n') : ''
+    const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
+      .filter(tool => !hideReply || tool.name !== 'orchestrator_reply').sort(byName)
+    const skills = this.skillsFor(version)
+    const selectedSkills = ticket && this.host.workerSkills ? [...this.host.workerSkills(ticket)].sort() : undefined
+    const skillDirectory = this.host.skillDirectory?.() ?? this.host.masterDirectory ?? ''
+    const signature = JSON.stringify([authority.role, version.revision, authority.allowedTools, hideReply, selectedSkills, skillDirectory,
+      tools.map(tool => [tool.name, tool.description, tool.workerInstructions, tool.requiresAssignment, schemaSignature(tool.schema)])])
+    // Keep just the last presentation per recent Session. Authorization, handlers, paths and model settings stay live.
+    let surface = this.surfaces.get(sessionId)
+    if (surface?.signature !== signature || surface.skills !== skills) {
+      const instructions = ticket ? tools.flatMap(tool => tool.workerInstructions ? [tool.workerInstructions] : []).join('\n') : ''
+      surface = { signature, skills, instructions, tools: freezeSnapshot(tools.map(({ name, description, schema }) =>
+        ({ name, description, parameters: this.wireParameters(name, schema) }))) }
+      this.surfaces.set(sessionId, surface)
+      if (this.surfaces.size > 32) this.surfaces.delete(this.surfaces.keys().next().value!)
+    }
+    const { instructions } = surface
     return { ...authority,
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
       prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}${instructions ? '\n' + instructions : ''}`,
-      complete: master, skillDirectory: this.host.skillDirectory?.() ?? this.host.masterDirectory ?? '',
-      skills: this.skillsFor(version), environment: this.host.nativeEnvironment?.() ?? {},
-      ...(ticket && this.host.workerSkills ? { selectedSkills: [...this.host.workerSkills(ticket)] } : {}),
-      tools: tools.filter(tool => !hideReply || tool.name !== 'orchestrator_reply').map(tool => ({ name: tool.name, description: tool.description,
-        parameters: JSON.parse(JSON.stringify(z.toJSONSchema(tool.schema))) as Record<string, unknown> })),
+      complete: master, skillDirectory, skills, environment: this.host.nativeEnvironment?.() ?? {},
+      ...(selectedSkills && { selectedSkills }), tools: surface.tools,
       initialModel: master ? settings.eval.model : settings.executor.model }
   }
   /** Only the last interrupted turn can prove that a restored idle Router consumed a specific relay. */
@@ -714,21 +776,21 @@ export class Sessions {
     const skillScope = agent.ctx.inject(['skills'], scope => {
       binding.scope = scope
       binding.skills = undefined
-      this.bindSkills(binding, host.prompts.current())
+      this.bindSkills(binding, host.prompts.runtimeVersion())
     })
     binding.disposers.push(() => { skillScope.dispose().catch((error: unknown) => { this.ctx.logger.warn('dsh-superagent could not release a skill scope: %s', String(error)) }) })
     await skillScope
     // Bail out if the agent was disposed while awaiting the skill scope.
     if (this.bindings.get(agent) !== binding) return
     const register = this.registerTool(agent, binding)
-    for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
+    for (const tool of [...host.tools(agent, ticket)].sort(byName)) register(tool.name, tool.description, tool.schema, tool.execute)
+    // Include inherited tools in the ordering, and sample Router visibility on every assembly.
+    binding.disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+      const assembly = await next()
+      const hideReply = master && host.routerCanReply?.() === false
+      return { ...assembly, tools: assembly.tools.filter(tool => !hideReply || tool.name !== 'orchestrator_reply').sort(byName) }
+    }))
     if (master) {
-      // Re-evaluate for every request because the same Router can later receive external work.
-      binding.disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
-        const assembly = await next()
-        return host.routerCanReply?.() === false
-          ? { ...assembly, tools: assembly.tools.filter(tool => tool.name !== 'orchestrator_reply') } : assembly
-      }))
       // Windows presets inherit pwsh instead of bash; DSH rejects restrictions naming absent tools.
       const parent = scopeParentOf(agent)
       const allow = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'].filter(name => agent.ctx.tools.get(name, parent))
@@ -787,14 +849,16 @@ export class Sessions {
   /** Register the skills of a prompt version in the agent's skill scope, in place of an earlier version's. */
   private bindSkills(binding: SessionBinding, version: PromptVersion): void {
     const { scope, skills: previous } = binding
-    if (!scope || previous?.revision === version.revision) return
+    if (!scope) return
+    const entries = this.skillsFor(version)
+    if (previous?.entries === entries) return
     previous?.dispose()
     const disposers: (() => void)[] = []
-    for (const skill of this.skillsFor(version)) {
+    for (const skill of entries) {
       disposers.push(scope.skills.register({ name: skill.name, description: skill.description, content: skill.content, source: 'runtime',
         ...(skill.resourceDirectory ? { resourceBase: { kind: 'directory' as const, path: skill.resourceDirectory } } : {}) }))
     }
-    binding.skills = { revision: version.revision, dispose: () => { disposers.forEach(dispose => dispose()) } }
+    binding.skills = { entries, dispose: () => { disposers.forEach(dispose => dispose()) } }
   }
   /** Return the current prompt version, updating the agent's skills and recording the revision in Store when bound to a model request. */
   private promptFor(agent: Agent, bind: boolean): PromptVersion {
@@ -805,7 +869,7 @@ export class Sessions {
     return version
   }
   private versionFor(sessionId: string, bind: boolean): PromptVersion {
-    const version = this.host.prompts.current()
+    const version = this.host.prompts.runtimeVersion()
     if (!bind) return version
     const { store } = this.host
     const revisions = store.get(KV.sessions.prompts(sessionId)) ?? []
@@ -814,12 +878,17 @@ export class Sessions {
     return version
   }
   private skillsFor(version: PromptVersion) {
-    return this.host.prompts.skills(version.config).map(([name, content]) => {
+    const entries = this.host.prompts.skills(version.config)
+    const cached = this.skillSets.get(entries)
+    if (cached) return cached
+    const skills = freezeSnapshot(entries.map(([name, content]) => {
       const bundled = name === 'feishu' || name === 'github' ? bundledSkills[name] : undefined
       const body = version.config.skills[name] ?? ''
       return { name: `${SKILL_PREFIX}${name}`, description: bundled?.description ?? (body.replace(/\s+/g, ' ').slice(0, 120) || 'Custom dsh-superagent operational skill.'),
         content, ...(bundled ? { resourceDirectory: dirname(bundled.path) } : {}) }
-    })
+    }))
+    this.skillSets.set(entries, skills)
+    return skills
   }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {
@@ -834,6 +903,8 @@ export class Sessions {
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
     this.nativeDispose?.(); this.nativeDispose = undefined
+    this.surfaces.clear()
+    this.reportParameters.clear()
     for (const agent of [...this.bindings.keys()]) this.release(agent)
   }
 }

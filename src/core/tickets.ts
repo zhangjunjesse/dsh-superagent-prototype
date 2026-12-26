@@ -1,25 +1,93 @@
 /** Tickets: their lifecycle from an accept to their end, their Subscriptions and their Inputs. */
-import { transferWorkerHelp, workerHelpPending } from './worker-help.ts'
+import { transferWorkerHelp, workerHelpPending, workerHelpWaiting } from './worker-help.ts'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson, withdrawn } from './model.ts'
+import { latestAssignment, latestReport, liveTicket, readUntil, reportReference, runningAssignment, settled, threadKey, waitsForPerson, withdrawn } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
-import type { AssessmentOutcome } from './ports.ts'
+import type { AssessmentOutcome, Repositories } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
+const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+const statusInput = (input: TicketInput | undefined) =>
+  input?.kind === 'text' && input.id.startsWith('status:') && input.text === STATUS_REQUEST
 /** Whether an Input is ordinary automation without human or verified delegated authority. */
-export const automatic = (input: TicketInput | undefined): boolean => input?.kind === 'note' || (input?.kind === 'trigger' && !input.human && !input.delegated)
+export const automatic = (input: TicketInput | undefined): boolean => statusInput(input) || input?.kind === 'note'
+  || (input?.kind === 'trigger' && !input.human && !input.delegated)
 /**
  * Whether a ticket's worker read a Trigger Input before `until`, its latest report or turn end: its Session took the message
  * into a step before then. One delivered before reads were recorded counts as read once it reached the worker by then.
  */
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
-const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
+
+// Both receipts can have the same timestamp. The queue transition starts the requested turn.
+// Only an idle receipt written after that transition can settle it.
+type StatusAssignment = Assignment & { idleBeforeStatus?: string }
+type StatusReport = NonNullable<Assignment['report']> & { statusRequestId?: string; statusDelivered?: boolean }
+
+function recordStatusReceipt(ticket: Ticket) {
+  const assignment: StatusAssignment | undefined = runningAssignment(ticket)
+  if (!assignment || !liveTicket(ticket)) return
+  const report: StatusReport | undefined = assignment.report
+  if (!report?.statusRequestId) {
+    // A fresh report can end the request before the next idle receipt.
+    if (assignment.idleBeforeStatus) {
+      assignment.idleAt ??= assignment.idleBeforeStatus
+      delete assignment.idleBeforeStatus
+    }
+    return
+  }
+  if (ticket.undelivered.includes(report.statusRequestId)) return
+  if (!report.statusDelivered) {
+    report.statusDelivered = true
+    if (assignment.idleAt) {
+      assignment.idleBeforeStatus = assignment.idleAt
+      delete assignment.idleAt
+    }
+  } else if (assignment.idleAt) {
+    delete report.statusRequestId
+    delete report.statusDelivered
+    delete assignment.idleBeforeStatus
+  }
+}
+
+/** Assignment delivery and turn end both save through this engine's ticket port. Apply the transition
+ * in that same write and transaction, leaving the shared store and its other consumers untouched. */
+function withStatusReceipts(repo: Repositories): Repositories {
+  const { triggers, threads, decisions, tickets } = repo
+  return { triggers, threads, decisions, atomic: work => repo.atomic(work),
+    tickets: { get: id => tickets.get(id), list: () => tickets.list(), open: () => tickets.open(), active: () => tickets.active(),
+      save(ticket) { recordStatusReceipt(ticket); tickets.save(ticket) } } }
+}
+
+function workerReadUntil(ticket: Ticket, progress = true) {
+  return ticket.assignments.reduce((until, { idleBeforeStatus }: StatusAssignment) =>
+    idleBeforeStatus && idleBeforeStatus > until ? idleBeforeStatus : until, readUntil(ticket, progress))
+}
+
+/** A waiting report can also represent a held result or a question. Neither is an idle turn. */
+function idleAssignment(ticket: Ticket) {
+  const assignment = runningAssignment(ticket), report = assignment?.report
+  if (!liveTicket(ticket) || ticket.delivery || !assignment || report?.state !== 'waiting' || ticket.attention && !ticket.attention.answeredBy
+    || workerHelpWaiting(ticket)) return
+  const review = assignment.resultReviews?.at(-1)
+  if (review && !review.decision && review.summary === report.summary && report.at <= review.at) return
+  return assignment
+}
+
+/** The waiting report survives delivery. A new report replaces it, and a quiet turn can end without a report. */
+export function pendingStatusRequest(ticket: Ticket) {
+  const assignment = idleAssignment(ticket), report = assignment?.report
+  if (!assignment || !report) return
+  const pending = 'statusRequestId' in report && report.statusRequestId
+  return ticket.inputs.findLast(input => statusInput(input)
+    && (input.id.startsWith(`status:${ticket.id}:${assignment.id}:`) || input.id.startsWith(`status:${ticket.id}:${report.at}`))
+    && (ticket.undelivered.includes(input.id) || input.id === pending))?.id
+}
 
 /**
  * Manages each ticket's lifecycle: creates the ticket for an accept decision with its Mandate, Subscriptions, and first
@@ -28,7 +96,10 @@ const STATUS_REQUEST = 'Report the current ticket status with orchestrator_repor
  * Intake, Evals, Assignments, and Engine delegate ticket and subscription mutations here.
  */
 export class Tickets extends EnginePart {
-  constructor(options: EngineOptions, private readonly replies: Replies) { super(options) }
+  constructor(options: EngineOptions, private readonly replies: Replies) {
+    options.repo = withStatusReceipts(options.repo)
+    super(options)
+  }
 
   /**
    * Create the ticket an accept decided, under `mandate`, with the Channels and Threads of the Eval's Triggers, its first
@@ -154,9 +225,12 @@ export class Tickets extends EnginePart {
    * @throws UserError when the ticket is unknown.
    */
   requestStatus(ticketId: string): boolean {
-    const ticket = this.require(ticketId)
-    if (!liveTicket(ticket) || runningAssignment(ticket)?.report?.state !== 'waiting') return false
-    this.addInput(ticket, { id: `status:${ticketId}:${ticket.updatedAt}`, kind: 'text', text: STATUS_REQUEST, at: this.now() })
+    const ticket = this.require(ticketId), assignment = idleAssignment(ticket)
+    if (!assignment || pendingStatusRequest(ticket)) return false
+    const id = `status:${ticketId}:${assignment.id}:${key(reportReference(assignment)!, String(ticket.inputs.length))}`
+    const report: StatusReport = { ...assignment.report!, statusRequestId: id, statusDelivered: false }
+    assignment.report = report
+    this.addInput(ticket, { id, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
   }
   /**
@@ -395,7 +469,7 @@ export class Tickets extends EnginePart {
     if (current && (outcome === 'completed' || outcome === 'merged')) this.options.resultReview?.verifyCompletion?.(ticket, current)
     const stopping = ticket.assignments.filter(assignment => assignment.state !== 'ended')
     const why = reason && reason !== outcome ? { reason } : {}
-    const until = readUntil(ticket)
+    const until = workerReadUntil(ticket)
     const waiting = this.triggersOf(ticket, ticket.undelivered)
     const left = this.untaken(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger'
       && (!readBefore(input, until) || ticket.undelivered.includes(input.id)) ? [input.id] : []))
@@ -430,7 +504,7 @@ export class Tickets extends EnginePart {
     if (workerHelpPending(ticket)) return true
     const review = latestAssignment(ticket)?.resultReviews?.at(-1)
     if (review && !review.decision) return true
-    const until = readUntil(ticket, false)
+    const until = workerReadUntil(ticket, false)
     const taken = this.triggersOf(ticket, ticket.inputs.flatMap(input => input.kind === 'trigger' && !readBefore(input, until) ? [input.id] : []))
       .some(trigger => this.owners(trigger).includes(ticket.id) && this.takenUp(ticket, trigger))
     const latest = latestAssignment(ticket)
@@ -451,6 +525,8 @@ export class Tickets extends EnginePart {
     return assignment
   }
   private endAssignment(ticket: Ticket, assignment: Assignment, reason: string): void {
+    // Status pings target this worker alone. Preserve the original input and all unrelated queued deliveries.
+    ticket.undelivered = ticket.undelivered.filter(id => !id.startsWith('status:'))
     assignment.state = 'ended'; assignment.endedAt = this.now(); assignment.endedReason = reason
     this.emit('assignment.ended', { ticketId: ticket.id, assignmentId: assignment.id, reason })
   }

@@ -42,6 +42,15 @@ export interface PromptVersion { revision: number; previousRevision: number | nu
   legacy?: { config: unknown } }
 export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults, skills: {} })
 
+/** Only for private, plain JSON snapshots. Never freeze a live settings, tool or service object. */
+export function freezeSnapshot<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) freezeSnapshot(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
 const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:'
 const POLICY_HEAD = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
 type Role = 'orchestrator' | 'worker'
@@ -82,7 +91,8 @@ const fill = (template: string, values: Record<string, string>): string =>
   template.replace(/\{(\w+)\}/g, (match, name: string) => Object.hasOwn(values, name) ? values[name]! : match)
 /** The execution environment part: its template with the variables, or, while setup waits, that it waits. */
 export function environmentSection(config: PromptConfig, variables: Variable[] | undefined): string {
-  return variables ? fill(builtIn(config, 'runtime/environment'), { variables: environmentLines(variables) })
+  return variables ? fill(builtIn(config, 'runtime/environment'), { variables: environmentLines([...variables].sort((a, b) =>
+    a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) })
     : 'Execution environment: dsh-superagent is waiting for setup; the management panel names what is missing.'
 }
 /**
@@ -160,17 +170,38 @@ export function validatePromptConfig(
  */
 export class Prompts {
   private readonly versions: Versions<PromptVersion>
+  private snapshot?: { pointer: symbol; row: symbol; version: PromptVersion; prefixes: Partial<Record<Role, string>>
+    skills?: { feishu: boolean; entries: [string, string][] } }
   constructor(private readonly store: Store, private readonly maxChars: () => number, private readonly environment: () => Variable[] | undefined,
     private readonly feishu: () => boolean) {
     this.versions = new Versions(store, KV.prompts.revision, KV.prompts.version)
   }
-  /** A role's prompt; the main Session's Policy section follows the settings as they are now, at each model request. */
+  /** Cache only committed rows. A rollback or replacement of the same numbered revision must not leak into a request. */
+  runtimeVersion(): PromptVersion {
+    const versions = this.store.committedVersions()
+    if (!versions) return this.current()
+    const pointer = versions.row('kv', KV.prompts.revision)
+    const cached = this.snapshot
+    if (cached?.pointer === pointer && cached.row === versions.row('kv', KV.prompts.version(cached.version.revision))) return cached.version
+    const version = freezeSnapshot(this.current())
+    this.snapshot = { pointer, row: versions.row('kv', KV.prompts.version(version.revision)), version, prefixes: {} }
+    return version
+  }
+  /** The immutable sections precede the live environment and the current Policy, in preview order. */
   compose(config: PromptConfig, role: Role, variables = this.environment()): string {
-    return composePrompt(config, role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
+    const snapshot = this.snapshot
+    const prefix = snapshot?.version.config === config ? snapshot.prefixes[role] ??= composePrompt(config, role) : composePrompt(config, role)
+    return [prefix, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config).text : '']
+      .filter(Boolean).join('\n\n')
   }
   /** Returns skills to register in every Session: built-in Source skills (`feishu` only when a Feishu bot is configured) followed by team skills. */
   skills(config: PromptConfig): [string, string][] {
-    return [...this.feishu() ? ['feishu'] : [], 'github', ...Object.keys(config.skills)].map(name => [name, composeSkill(config, name)])
+    const feishu = this.feishu(), snapshot = this.snapshot
+    if (snapshot?.version.config === config && snapshot.skills?.feishu === feishu) return snapshot.skills.entries
+    const entries: [string, string][] = [...feishu ? ['feishu'] : [], 'github', ...Object.keys(config.skills).sort()]
+      .map(name => [name, composeSkill(config, name)])
+    if (snapshot?.version.config === config) snapshot.skills = { feishu, entries: freezeSnapshot(entries) }
+    return entries
   }
   current(): PromptVersion {
     const revision = this.versions.revision()

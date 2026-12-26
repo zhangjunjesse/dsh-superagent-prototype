@@ -54,24 +54,42 @@ function formatDecisionAudit(decisions: z.infer<typeof DecisionRecordSchema>[] |
   return `### 自主决策留痕\n${lines.join('\n')}`
 }
 
+// Zod's clone() alone retains the original shape and child validators. Rebuild the imported
+// report fields too, preserving their checks, transforms and descriptions.
+function freshField<S extends z.ZodType>(schema: S): S {
+  function copy(value: unknown): unknown {
+    if (value instanceof z.ZodType) return freshField(value)
+    if (value instanceof z.core.$ZodCheck) return Reflect.construct(value.constructor, [copy(value._zod.def)])
+    if (value instanceof RegExp) return new RegExp(value)
+    if (Array.isArray(value)) return value.map(copy)
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, copy(item)]))
+    return value
+  }
+  const field = schema.clone(copy(schema.def) as S['def'])
+  const meta = schema.meta()
+  return meta ? field.meta(meta) : field
+}
+
 function reportSchema(host: ExecutorToolsHost, supportsHelp: boolean) {
+  const login = host.github.configured() ? host.github.deployment.github?.login : undefined
+  const supportsArtifacts = !!host.reportArtifacts
   const schema = z.object({
     state: z.enum(['progress', 'ready', 'blocked', 'failed', 'dropped']),
     summary: z.string().min(1),
-    help: WorkerHelpSchema.optional().describe('With progress, ask the direct parent for a missing input. Only missing is required.'),
+    help: (supportsHelp ? freshField(WorkerHelpSchema) : WorkerHelpSchema).optional().describe('With progress, ask the direct parent for a missing input. Only missing is required.'),
     help_wait: z.boolean().optional().describe('Wait on existing requests when independent work runs out.'),
     help_resolved: z.array(z.string().min(1)).min(1).optional().describe('After reading and verifying answers, close those request ids with a progress report.'),
     human_action: z.string().trim().min(1).max(1000).nullish().describe('One concrete question for a person, also with state=progress; omit to keep the pending one, null to clear it.'),
     question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
-    pr_number: z.number().int().positive().nullish().describe(host.github.configured() && host.github.deployment.github
-      ? `The ticket's PR: its source PR, or one by ${host.github.deployment.github.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
+    pr_number: z.number().int().positive().nullish().describe(login !== undefined
+      ? `The ticket's PR: its source PR, or one by ${login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`
       : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
     reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
-    artifacts: z.array(ArtifactSchema).optional().describe('With ready or blocked: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
-    decisions: z.array(DecisionRecordSchema).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) for audit. Example: {"title":"验证版本","situation":"有两份构建","chosen":"核对交付版","rationale":"与验收范围一致","evidence":"版本清单"}. situation is required. Put business impact in summary, never an impact key.'),
-    missing_department: DepartmentRequirementSchema.optional().describe('ONLY when THIS organization itself requires a direct child sub-department subordinate to THIS organization that does not exist or is offline. NEVER use missing_department to hand off to a parent or sibling department (report state="ready" with artifacts to return completed stage work to your parent organization), and NEVER use it merely to attach draft artifacts to a blocked question (state="blocked" already accepts artifacts).'),
+    artifacts: z.array(supportsArtifacts ? freshField(ArtifactSchema) : ArtifactSchema).optional().describe('With ready or blocked: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
+    decisions: z.array(freshField(DecisionRecordSchema)).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) for audit. Example: {"title":"验证版本","situation":"有两份构建","chosen":"核对交付版","rationale":"与验收范围一致","evidence":"版本清单"}. situation is required. Put business impact in summary, never an impact key.'),
+    missing_department: freshField(DepartmentRequirementSchema).optional().describe('ONLY when THIS organization itself requires a direct child sub-department subordinate to THIS organization that does not exist or is offline. NEVER use missing_department to hand off to a parent or sibling department (report state="ready" with artifacts to return completed stage work to your parent organization), and NEVER use it merely to attach draft artifacts to a blocked question (state="blocked" already accepts artifacts).'),
   }).strict()
-  const available = host.reportArtifacts ? schema : schema.omit({ artifacts: true })
+  const available = supportsArtifacts ? schema : schema.omit({ artifacts: true })
   const supported: z.ZodType<z.infer<typeof schema>> = supportsHelp ? available
     : available.omit({ help: true, help_wait: true, help_resolved: true })
   return supported
@@ -207,16 +225,25 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const assignment = latestAssignment(updated)
           const review = assignment?.resultReviews?.at(-1)
           // Only the authoritative post-report state can end a native turn.
+          const reviewRequired = assignment?.resultReviews?.some(item => !item.decision)
           const completed = args.state === 'ready' && updated.id === ticketId && updated.ended?.outcome === 'completed'
             && assignment?.state === 'ended' && assignment.report?.state === 'ready'
             && assignment.id === latestAssignment(current)?.id && assignment.id === latestAssignment(ticket)?.id
             && (workerAssignment === undefined || workerAssignment === assignment.id)
             && !updated.cancellation && !updated.attention && !updated.delivery && !current.undelivered.length
             && !updated.undelivered.length && !updated.follows?.some(item => !item.closed) && !workerHelpPending(updated)
-            && !assignment.resultReviews?.some(item => !item.decision)
+            && !reviewRequired
             ? { ticket_id: ticketId, assignment_id: assignment.id, outcome: updated.ended.outcome } : undefined
           const notification = relay || review && !review.decision ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(completed && { terminal_completion: completed }), ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
+          // A relay alone does not imply review. Only this owner can distinguish these states.
+          const reason = updated.cancellation || updated.ended?.outcome === 'stopped' ? 'cancelled'
+            : reviewRequired ? 'review_required'
+            : current.undelivered.length || updated.undelivered.length ? 'pending_messages'
+            : updated.delivery ? 'pending_delivery'
+            : updated.follows?.some(item => !item.closed) ? 'pending_followup'
+            : workerHelpPending(updated) ? 'pending_help' : undefined
+          return { reported: true, notification, ...(completed ? { terminal_completion: completed } : reason && { concludeSkippedReason: reason }),
+            ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),
