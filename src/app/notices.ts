@@ -1,6 +1,6 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, latestAssignment, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, latestAssignment, liveTicket, reportReference, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
@@ -106,7 +106,13 @@ export function followupRelay(message: { trigger_id: string },
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
-  const id = key('worker-result', ticket.id, ticket.updatedAt, text)
+  // The status input and its delivery both touch the ticket. Neither is evidence for another Router turn.
+  const assignment = latestAssignment(ticket)
+  const id = state === 'waiting' && assignment?.report?.state === 'waiting'
+    ? key('worker-waiting', ticket.id, assignment.id, text, replyTo ?? '', ticket.attention?.id ?? '',
+      assignment.resultReviews?.at(-1)?.id ?? '', assignment.report.summary ? reportReference(assignment)! : '',
+      ticket.inputs.findLast(input => !input.id.startsWith('status:'))?.id ?? '')
+    : key('worker-result', ticket.id, ticket.updatedAt, text)
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
     ...summary, read: `ticket/${ticket.id}/result` }

@@ -1,12 +1,13 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { reportRelay } from '../src/app/notices.ts'
+import { reportRelay, resultRelay } from '../src/app/notices.ts'
 import { routerCanReply } from '../src/app/tools/main.ts'
 import { TICKET_STATES, withReplySources } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
+import { delegatedSummary, localLinks, reviewView } from '../src/process-runtime/delegation-history.ts'
 import { triggerMessage } from '../src/executor/dsh.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
@@ -18,6 +19,390 @@ afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
+
+type Batch = { results: { resource: string; status: string; value?: Record<string, unknown> }[]
+  next_offset: number | null; unread_resources: string[]; truncated: boolean }
+const batch = (resources: string[], options: { limit?: number; offset?: number } = {}, session = h.runtime.masterId) =>
+  h.runTool(session, 'orchestrator_read', { resources, ...options }) as Promise<Batch>
+
+it('validates exclusive, unique batch URIs including legacy aliases and keeps single reads unchanged', async () => {
+  for (const args of [{}, { resources: [] }, { resources: [' '] }, { resource: 'tickets', resources: ['triggers'] },
+    { resources: ['tickets', 'tickets'] }, { resources: ['task/t', 'ticket/t'] },
+    { resources: ['tickets', 'threads', 'triggers', 'decisions', 'prompts'] }]) {
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_read', args)).rejects.toThrow()
+  }
+  const names = ['tickets', 'threads', 'triggers', 'decisions']
+  for (const resources of [names.slice(0, 1), names]) {
+    const response = await batch(resources)
+    expect(response).toEqual({ results: await Promise.all(resources.map(async resource =>
+      ({ resource, status: 'ok', value: await read(resource) }))), truncated: false, unread_resources: [], next_offset: null })
+    expect(JSON.stringify(response).length).toBeLessThanOrEqual(3900)
+  }
+  await expect(batch(names, { limit: 1 })).rejects.toThrow('limit too small')
+})
+
+it('authorizes each batch URI independently and redacts unrelated tickets, triggers and provider errors', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对材料'))
+  const other = await h.acceptedTicket(feishu('2', '@bot unrelated-sensitive-marker'))
+  const own = 'ticket/' + ticket.id
+  const response = await batch([own, 'task/' + other.ticket.id, 'trigger/' + other.trigger.id, 'settings'], {}, sessionId)
+  expect(response.results.map(item => item.status)).toEqual(['ok', 'error', 'error', 'error'])
+  expect(response.results[0]!.value).toEqual(await h.runTool(sessionId, 'orchestrator_read', { resource: own }))
+  expect(response.results[0]!.value).not.toHaveProperty('decision_id')
+  expect(JSON.stringify(response)).not.toContain('unrelated-sensitive-marker')
+  expect(response.results.slice(1).every(item => !('value' in item))).toBe(true)
+  const missing = await batch([own + '/review/unknown', own])
+  expect(missing.results.map(item => item.status)).toEqual(['error', 'ok'])
+})
+
+it('packs escaped text up to the combined cap, with independent lossless text and batch cursors', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对材料'))
+  const raw = '😀"\\\n\u0001'.repeat(1400)
+  h.runtime.engine.report(ticket.id, { state: 'progress', summary: raw })
+  const names = [`ticket/${ticket.id}/result`, `ticket/${ticket.id}/inputs`]
+  for (const limit of [700, 3900, 8000]) {
+    const response = await batch(names, { limit })
+    expect(JSON.stringify(response).length).toBeLessThanOrEqual(Math.min(limit, 3900))
+    expect(response).toMatchObject({ truncated: true, next_offset: 1, unread_resources: names })
+    expect((await batch(names, { offset: response.next_offset! })).results[0]?.resource).toBe(names[1])
+    let page = response.results[0]!.value as { text: string; next_offset: number | null }
+    let restored = page.text
+    while (page.next_offset !== null) {
+      expect(page.next_offset).toBe(restored.length)
+      page = await read(names[0]!, { offset: page.next_offset, limit: 8000 }) as typeof page
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+      expect(page.text.isWellFormed()).toBe(true)
+      restored += page.text
+    }
+    expect(restored).toBe(raw)
+  }
+})
+
+it('keeps oversized ticket metadata and indivisible list rows readable, scoped and bound to one snapshot', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对文件'))
+  const root = 'ticket/' + ticket.id
+  const scope = 'long "scope" \n'.repeat(600)
+  ticket.mandate.scope = scope
+  ticket.assignments[0]!.resultReviews = Array.from({ length: 45 }, (_, i) =>
+    ({ id: 'r' + i, at: 'now', contextRef: 'ctx', evidenceRef: 'evidence-' + i, summary: 'version ' + i }))
+  h.runtime.store.tickets.save(ticket)
+  const details = await read(root)
+  expect(details).toMatchObject({ truncated: true, assignments_covered: 0, all_assignments_included: false,
+    assignments: { next_resource: root + '/assignments', next_offset: 0 } })
+  const list = await read(root + '/assignments')
+  const restore = async (uri: string) => {
+    let text = '', offset: number | null = 0
+    while (offset !== null) {
+      const page = await read(uri, { offset })
+      expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+      text += page.text
+      offset = page.next_offset as number | null
+    }
+    return JSON.parse(text)
+  }
+  expect((await restore(String(details.read))).scope).toBe(scope)
+  expect((await restore(String(list.read))).items[0].result_reviews).toHaveLength(45)
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: details.read })).rejects.toThrow(/changed/)
+  ticket.mandate.scope += ' changed'
+  h.runtime.store.tickets.save(ticket)
+  await expect(read(String(details.read))).rejects.toThrow(/changed/)
+})
+
+it('batches a small ticket and its complete review, preserves raw paging and suppresses private Worker inputs', async () => {
+  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对文件'))
+  const root = 'ticket/' + ticket.id, assignment = ticket.assignments[0]!
+  const review = { id: 'review', contextRef: 'context', evidenceRef: 'evidence', at: 'now', summary: 'Verified' }
+  assignment.resultReviews = [review]
+  ticket.inputs.push({ kind: 'text', id: 'first', text: 'Keep both files', at: 'today' },
+    { kind: 'worker-help', id: 'private', answer: { id: 'private', revision: 1, text: 'private-answer' }, at: 'today' })
+  h.runtime.store.tickets.save(ticket)
+  const uri = root + '/review/review', raw = JSON.stringify({ ticket_id: ticket.id, assignment_id: assignment.id, ...review })
+  for (const session of [h.runtime.masterId, sessionId]) {
+    const response = await batch([root, uri], {}, session)
+    expect(JSON.stringify(response).length).toBeLessThanOrEqual(3900)
+    expect(JSON.stringify(response)).not.toContain('private-answer')
+    const coverage = { assignments_covered: 1, assignments_total: 1, inputs_covered: 1, inputs_total: 1,
+      all_inputs_included: true, all_assignments_included: true }
+    expect(response).toMatchObject({ truncated: false, results: [
+      { resource: root, status: 'ok', value: coverage },
+      { resource: uri, status: 'ok', value: { next_offset: null, text: raw, dossier: { ...coverage,
+        goal: { text: trigger.text, scope: ticket.mandate.scope }, evidence_ref: 'evidence', summary: 'Verified', delta: null } } },
+    ] })
+  }
+  expect(await read(uri, { offset: 0 })).toEqual({ resource: uri, text: raw, total_chars: raw.length, offset: 0, next_offset: null })
+  expect(await read(uri, { limit: 5 })).toEqual({ resource: uri, text: raw.slice(0, 5), total_chars: raw.length, offset: 0, next_offset: 5,
+    next_resource: expect.stringMatching(new RegExp('^' + uri + '/v/[a-f0-9]{32}$')) })
+})
+
+it('lists only incomplete origin previews as unread until the batch also returns their full triggers', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  const short = { ...feishu('2', '@bot 完整消息'), text: 'a'.repeat(160) }
+  const long = { ...feishu('3', '@bot 长消息'), text: 'b'.repeat(160) + '这部分须读原文' }
+  for (const source of [short, long]) {
+    h.runtime.store.triggers.save(source)
+    ticket.origin.triggerIds.push(source.id)
+  }
+  h.runtime.store.tickets.save(ticket)
+  const root = 'ticket/' + ticket.id, uri = 'trigger/' + long.id
+  for (const session of [h.runtime.masterId, sessionId]) {
+    const card = await batch([root], {}, session)
+    expect(JSON.stringify(card).length).toBeLessThanOrEqual(3900)
+    expect(card).toMatchObject({ truncated: true, next_offset: null, unread_resources: [uri] })
+    expect(JSON.stringify(card)).not.toContain('这部分须读原文')
+    const complete = await batch([root, 'event/' + long.id], {}, session)
+    expect(JSON.stringify(complete).length).toBeLessThanOrEqual(3900)
+    expect(complete).toMatchObject({ truncated: false, unread_resources: [], results: [
+      { status: 'ok' }, { status: 'ok', value: { text: long.text, next_offset: null } },
+    ] })
+  }
+})
+
+it('clears a complete ticket card from the review batch even without a card next_offset', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  ticket.attention = { id: 'question', question: 'Which version?' }
+  ticket.assignments[0]!.resultReviews = [{ id: 'r', at: 'now', evidenceRef: 'e', contextRef: 'c', summary: 'done' }]
+  h.runtime.store.tickets.save(ticket)
+  const root = 'ticket/' + ticket.id, uri = root + '/review/r'
+  expect(await read(uri)).toMatchObject({ truncated: true, unread_resources: [root], next_offset: null })
+  for (const names of [[root, uri], [uri, root.replace('ticket/', 'task/')]]) {
+    const response = await batch(names)
+    expect(JSON.stringify(response).length).toBeLessThanOrEqual(3900)
+    expect(response).toMatchObject({ truncated: false, unread_resources: [], next_offset: null })
+    const card = response.results.find(item => item.resource !== uri)!.value
+    expect(card).toMatchObject({ all_assignments_included: true, all_inputs_included: true })
+    expect(card).not.toHaveProperty('next_offset')
+    expect(response.results.find(item => item.resource === uri)!.value)
+      .toMatchObject({ next_offset: null, truncated: false, unread_resources: [] })
+  }
+  ticket.inputs = Array.from({ length: 12 }, (_, i) => ({ kind: 'text', id: String(i), text: 'entry', at: 'now' }))
+  h.runtime.store.tickets.save(ticket)
+  const incomplete = await batch([uri, root])
+  expect(incomplete).toMatchObject({ truncated: true, unread_resources: expect.arrayContaining([root, root + '/inputs']) })
+})
+
+it('rejects a raw review offset without a matching first page in the current session', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  const review = { id: 'r', at: 'now', evidenceRef: 'e', contextRef: 'c', summary: 'verified' }
+  const owner = ticket.assignments[0]!, uri = 'ticket/' + ticket.id + '/review/r'
+  owner.resultReviews = [review]
+  h.runtime.store.tickets.save(ticket)
+  await expect(read(uri, { offset: 1 })).rejects.toThrow(/offset 0|next_resource/i)
+  const first = await read(uri, { offset: 0, limit: 12 })
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: uri, offset: 12 })).rejects.toThrow(/offset 0|next_resource/i)
+  const tail = await read(uri, { offset: 12 })
+  expect(String(first.text) + tail.text).toBe(JSON.stringify({ ticket_id: ticket.id, assignment_id: owner.id, ...review }))
+  expect((await read(String(first.next_resource), { offset: 12 })).text).toBe(tail.text)
+})
+
+it('keeps the previous raw review cursor when the batch budget drops the changed review', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  const root = 'ticket/' + ticket.id, uri = root + '/review/r'
+  const review = { id: 'r', at: 'now', evidenceRef: 'e', contextRef: 'c', summary: '' }
+  ticket.assignments[0]!.resultReviews = [review]
+  const save = (letter: string) => {
+    review.summary = letter.repeat(5000)
+    h.runtime.store.tickets.save(ticket)
+  }
+  save('a')
+  const droppedCold = await batch([root + '/inputs', uri], { limit: 500 })
+  expect(droppedCold.unread_resources).toEqual([uri])
+  await expect(read(uri, { offset: 300 })).rejects.toThrow(/offset 0|next_resource/i)
+  const first = await read(uri, { offset: 0, limit: 300 })
+  save('b')
+  const dropped = await batch([root + '/inputs', uri], { limit: 500 })
+  expect(JSON.stringify(dropped).length).toBeLessThanOrEqual(500)
+  expect(dropped).toMatchObject({ results: [{ resource: root + '/inputs', status: 'ok' }],
+    truncated: true, next_offset: 1, unread_resources: [uri] })
+  await expect(read(uri, { offset: 300 })).rejects.toThrow(/stale|changed/i)
+  await expect(batch([uri, root + '/review/missing'])).rejects.toThrow(/unavailable/)
+  await expect(read(uri, { offset: 300 })).rejects.toThrow(/stale|changed/i)
+  save('a')
+  expect((await read(uri, { offset: 300, limit: 10 })).text).toBe('a'.repeat(10))
+  save('b')
+  const returned = await batch([uri])
+  const page = returned.results[0]!.value!
+  expect(JSON.stringify(returned).length).toBeLessThanOrEqual(3900)
+  expect(page.next_resource).not.toBe(first.next_resource)
+  expect(page.next_offset).toBeGreaterThan(0)
+  const offset = Number(page.next_offset)
+  expect((await read(uri, { offset })).text).toBe((await read(String(page.next_resource), { offset })).text)
+})
+
+it('binds the continuation when only the batch envelope makes a complete review partial', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  const owner = ticket.assignments[0]!, uri = 'ticket/' + ticket.id + '/review/r'
+  const review = { id: 'r', at: 'now', evidenceRef: 'e', contextRef: 'c', summary: 'x'.repeat(850) }
+  owner.resultReviews = [review]
+  h.runtime.store.tickets.save(ticket)
+  const complete = await read(uri)
+  expect(complete.next_offset).toBeNull()
+  const limit = JSON.stringify(complete).length - 1
+  const packed = await batch([uri], { limit })
+  expect(JSON.stringify(packed).length).toBeLessThanOrEqual(Math.min(3900, limit))
+  const page = packed.results[0]!.value!
+  expect(page.next_resource).toMatch(new RegExp('^' + uri + '/v/[a-f0-9]{32}$'))
+  expect(page.next_offset).toBe(String(page.text).length)
+  const tail = await read(String(page.next_resource), { offset: Number(page.next_offset) })
+  expect(String(page.text) + tail.text).toBe(complete.text)
+  // Even a same-length change invalidates this cursor.
+  review.summary = 'y'.repeat(850)
+  h.runtime.store.tickets.save(ticket)
+  await expect(read(String(page.next_resource), { offset: Number(page.next_offset) })).rejects.toThrow(/stale/i)
+})
+
+it('removes complete sibling reviews from batch unread resources while retaining partial siblings', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对'))
+  const owner = ticket.assignments[0]!
+  owner.resultReviews = ['a', 'b'].map(id => ({ id, at: 'now', evidenceRef: id, contextRef: id, summary: id }))
+  h.runtime.store.tickets.save(ticket)
+  const uris = owner.resultReviews.map(review => 'ticket/' + ticket.id + '/review/' + review.id)
+  expect(await read(uris[0]!)).toMatchObject({ unread_resources: [uris[1]], truncated: true })
+  for (const names of [uris, [uris[1]!.replace('ticket/', 'task/'), uris[0]!]]) {
+    const complete = await batch(names)
+    expect(JSON.stringify(complete).length).toBeLessThanOrEqual(3900)
+    expect(complete.results.map(item => item.value?.next_offset)).toEqual([null, null])
+    expect(complete).toMatchObject({ unread_resources: [], truncated: false, next_offset: null })
+    for (const item of complete.results) expect(item.value).toMatchObject({ unread_resources: [], truncated: false })
+  }
+  owner.resultReviews[1]!.summary = 'x'.repeat(5000)
+  h.runtime.store.tickets.save(ticket)
+  const partial = await batch(uris)
+  expect(JSON.stringify(partial).length).toBeLessThanOrEqual(3900)
+  expect(partial).toMatchObject({ unread_resources: [uris[1]], truncated: true })
+})
+
+async function localArtifactReview() {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对本地文件'))
+  const store = h.runtime.store, owner = ticket.assignments[0]!, prefix = 'Original "report"\n原始证据'
+  const artifacts = Array.from({ length: 8 }, (_, n) => {
+    const path = 'files/' + 'a'.repeat(130) + '-' + n + '.txt', bundle = 'f'.repeat(64)
+    const version = { path, size: 100 + n, sha256: String(n).repeat(64), bundle }
+    const url = '/jarvis/api/system/local/artifacts/' + ticket.id + '/@version/' + owner.id + '/' + bundle + '/' + path
+    return { instanceId: 'local', ticketId: ticket.id, assignmentId: owner.id, title: 'File "' + n + '"', version,
+      url, downloadUrl: url + '?download=1' }
+  })
+  const summary = prefix + '\n\n' + localLinks(store, ticket.id, owner.id, prefix, 'ready', artifacts)
+  return { ticket, sessionId, store, owner, prefix, artifacts, summary }
+}
+
+it('rejects an eight-artifact review continuation after resolveResultReview changes its original JSON', async () => {
+  const { ticket, sessionId, owner, summary, artifacts } = await localArtifactReview()
+  const engine = h.runtime.engine
+  const review = engine.stageResultReview(ticket.id, owner.id, 'proof', summary)
+  const uri = 'ticket/' + ticket.id + '/review/' + review.id
+  const first = await read(uri, { offset: 0, limit: 8000 })
+  expect(first.next_resource).toMatch(new RegExp('^' + uri + '/v/[a-f0-9]{32}$'))
+  const cursor = String(first.next_resource)
+  const dossier = await read(uri)
+  expect(dossier.next_resource).toBe(cursor)
+  const next = await read(cursor, { offset: Number(first.next_offset), limit: 8000 })
+  expect(next.next_resource).toBe(cursor)
+  for (const page of [first, dossier, next]) expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+  expect(next.next_offset).toBeGreaterThan(Number(first.next_offset))
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: cursor, offset: first.next_offset })).rejects.toThrow(/stale|changed/i)
+  await expect(read(cursor + '/extra')).rejects.toThrow()
+  engine.resolveResultReview(ticket.id, owner.id, review.id, { kind: 'accept', summary: 'verified' })
+  await expect(read(cursor, { offset: Number(next.next_offset) })).rejects.toThrow(/stale|changed/i)
+  await expect(read(uri, { offset: Number(next.next_offset) })).rejects.toThrow(/stale|changed/i)
+  expect((await batch([cursor])).results[0]).toMatchObject({ status: 'error' })
+  let text = '', page = await read(uri, { offset: 0 })
+  expect(page.next_resource).not.toBe(cursor)
+  for (;;) {
+    expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+    expect(page.offset).toBe(text.length)
+    text += page.text
+    if (page.next_offset === null) break
+    expect(page.next_offset).toBe(text.length)
+    page = await read(String(page.next_resource), { offset: text.length })
+  }
+  const record = JSON.parse(text)
+  expect(record.decision).toMatchObject({ kind: 'accept', summary: 'verified' })
+  expect(record.generated.artifacts.map((item: { version: unknown }) => item.version)).toEqual(artifacts.map(item => item.version))
+})
+
+it('pages all eight structured local artifact versions when the signed review exceeds the Router budget', async () => {
+  const { ticket, store, owner, prefix, artifacts, summary } = await localArtifactReview()
+  const review = { id: 'local', at: 'now', evidenceRef: 'evidence', contextRef: 'context', summary }
+  owner.resultReviews = [review]
+  store.tickets.save(ticket)
+  const uri = 'ticket/' + ticket.id + '/review/local'
+  expect(reviewView(store, ticket.id, owner.id, review, h.runtime.masterId, false)).toBeUndefined()
+  const dossier = await read(uri)
+  expect(JSON.stringify(dossier).length).toBeLessThanOrEqual(3900)
+  expect(dossier).toMatchObject({ dossier: { artifacts_total: 8, has_verified_catalog: true },
+    truncated: true, unread_resources: expect.arrayContaining([uri]) })
+  let text = '', offset: number | null = 0
+  const sizes = []
+  while (offset !== null) {
+    const page = await read(uri, { offset, limit: 8000 })
+    sizes.push(JSON.stringify(page).length)
+    expect(page.offset).toBe(text.length)
+    expect(page).not.toHaveProperty('dossier')
+    expect(String(page.text).length).toBeGreaterThan(0)
+    text += page.text
+    offset = page.next_offset as number | null
+    if (offset !== null) expect(offset).toBe(text.length)
+    else expect(page.total_chars).toBe(text.length)
+  }
+  expect(sizes.length).toBeGreaterThan(1)
+  expect(Math.max(...sizes)).toBeLessThanOrEqual(3900)
+  expect(text.slice(0, Number(dossier.next_offset))).toBe(dossier.text)
+  const raw = JSON.parse(text)
+  expect(raw).toMatchObject({ ...review, ticket_id: ticket.id, assignment_id: owner.id })
+  expect(raw.generated?.artifacts).toHaveLength(8)
+  expect(raw.generated.artifacts.map((item: { version: unknown }) => item.version)).toEqual(artifacts.map(item => item.version))
+  expect(JSON.stringify({ ...raw, summary: prefix }).length).toBeGreaterThan(3900)
+  // A modified copy of the same links has no attested version metadata.
+  review.summary = 'changed ' + summary
+  store.tickets.save(ticket)
+  expect(await read(uri)).toMatchObject({ dossier: { has_verified_catalog: false, artifacts_total: 0 } })
+  expect((await read(uri, { offset: 0 })).total_chars).toBe(JSON.stringify({ ticket_id: ticket.id, assignment_id: owner.id, ...review }).length)
+})
+
+it('compares attested artifact versions across reviews and rejects stale, cross-role and incomplete signed reads', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 验证文件版本'))
+  const store = h.runtime.store, owner = ticket.assignments[0]!, root = 'ticket/' + ticket.id
+  const make = (id: string, sha: string, count: number, prose: string) => {
+    const artifacts = Array.from({ length: count }, (_, n) => {
+      const path = 'file-' + n + '.txt', sha256 = sha.repeat(64)
+      const url = '/jarvis/api/system/team/artifacts/example/@version/run/' + sha256 + '/' + path
+      return { instanceId: 'team', ticketId: 'example', assignmentId: 'run', title: path, version: { path, sha256, size: 7 },
+        url, downloadUrl: url + '?download=1' }
+    })
+    return { id, at: 'same-time', evidenceRef: 'proof-' + id, contextRef: 'ctx-' + id,
+      summary: delegatedSummary(store, ticket.id, owner.id, prose, 'completed', { artifacts }) }
+  }
+  const previous = make('previous', 'a', 4, 'First delivery')
+  const latest = make('latest', 'b', 15, '"\\\n😀'.repeat(2200))
+  owner.resultReviews = [previous, latest]
+  store.tickets.save(ticket)
+  const signed = reviewView(store, ticket.id, owner.id, previous, h.runtime.masterId, false)!.preferred
+  expect(await read(signed.read)).toMatchObject({ next_offset: null, original: root + '/review/previous' })
+  for (const args of [{ offset: 1 }, { limit: signed.chars - 1 }])
+    await expect(read(signed.read, args)).rejects.toThrow(/Incomplete or expired/)
+  expect((await batch([signed.read], {}, sessionId)).results[0]?.status).toBe('error')
+  const uri = root + '/review/latest', response = await read(uri)
+  expect(JSON.stringify(response).length).toBeLessThanOrEqual(3900)
+  expect(response).toMatchObject({ truncated: true, unread_resources: expect.arrayContaining([root + '/review/previous', uri]),
+    dossier: { review_id: 'latest', evidence_ref: 'proof-latest', artifacts_total: 15,
+      artifacts: expect.arrayContaining([expect.objectContaining({ version: { path: 'file-0.txt', size: 7, sha256: 'b'.repeat(64) } })]),
+      delta: { previous_review_id: 'previous', summary_changed: true, context_changed: true, evidence_changed: true,
+        versions_added: 15, versions_removed: 4 } } })
+  let restored = String(response.text), offset = response.next_offset as number | null
+  while (offset !== null) {
+    expect(offset).toBe(restored.length)
+    const page = await read(uri, { offset, limit: 8000 })
+    expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+    expect(page).not.toHaveProperty('dossier')
+    restored += page.text
+    offset = page.next_offset as number | null
+  }
+  expect(restored).toBe(JSON.stringify({ ticket_id: ticket.id, assignment_id: owner.id, ...latest }))
+  previous.contextRef = 'changed'
+  store.tickets.save(ticket)
+  await expect(read(signed.read)).rejects.toThrow(/expired/)
+  expect((await batch([signed.read, root + '/inputs'])).results.map(item => item.status)).toEqual(['error', 'ok'])
+})
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -56,7 +441,18 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   // A list page holds at most 50 items, the prompt history too.
   const config = h.runtime.prompts.current().config
   for (let revision = 0; revision < 51; revision++) h.runtime.prompts.save({ ...config, scope: `Scope ${revision}.` }, revision, 'panel')
-  expect(await read('prompts', { limit: 8000 })).toMatchObject({ items: expect.objectContaining({ length: 50 }), next_offset: 50 })
+  const revisions: number[] = []
+  let offset: number | null = 0
+  while (offset !== null) {
+    const page = await read('prompts', { offset, limit: 8000 }) as { items: { revision: number }[]; next_offset: number | null }
+    expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+    expect(page.items.length).toBeLessThanOrEqual(50)
+    expect(page.items.length).toBeGreaterThan(0)
+    revisions.push(...page.items.map(item => item.revision))
+    offset = page.next_offset
+    if (offset !== null) expect(offset).toBe(revisions.length)
+  }
+  expect(revisions).toEqual(Array.from({ length: 52 }, (_, i) => 51 - i))
 })
 
 it('lists in prompts the built-in parts whose text changed since the team overrode them, and the built-in parts in prompts/defaults', async () => {
@@ -105,6 +501,38 @@ it('keeps the main Session\'s resources from an Executor Session, which lists on
   const offered = registered.description + registered.parameters.properties.resource.description
   for (const { name, executor } of RESOURCES) expect(offered.includes(`${name}:`), name).toBe(!!executor)
   expect(offered).not.toMatch(/preview/i)
+})
+
+it('returns already_pending without another delivery or waiting notice and keeps new evidence visible', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对版本'))
+  const current = () => h.runtime.store.tickets.get(ticket.id)!
+  const ask = () => h.runTool(h.runtime.masterId, 'orchestrator_ticket_request_status', { ticket_id: ticket.id })
+  const waiting = h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'No result yet' })
+  const notice = resultRelay(waiting, 'waiting', 'No result yet')
+  const [first, duplicate] = await Promise.all([ask(), ask()])
+  expect(first).toMatchObject({ reason: 'Asked the worker for a status report' })
+  expect(duplicate).toMatchObject({ already_pending: true, ticket: { ticket_id: ticket.id } })
+  await h.runtime.idle()
+  expect(current().undelivered).toEqual([])
+  expect(await ask()).toMatchObject({ already_pending: true })
+  expect(current().inputs.filter(input => input.id.startsWith('status:'))).toHaveLength(1)
+  expect(resultRelay(current(), 'waiting', 'No result yet').id).toEqual(notice.id)
+  const next = h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'Checked a new revision' })
+  expect(resultRelay(next, 'waiting', 'Checked a new revision').id).not.toBe(notice.id)
+  expect(await ask()).toMatchObject({ reason: 'Asked the worker for a status report' })
+  expect(current().inputs.filter(input => input.id.startsWith('status:'))).toHaveLength(2)
+})
+
+it('reports failed delivery instead of telling the Router a status request is still pending', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 查看进度'))
+  const { engine } = h.runtime
+  engine.report(ticket.id, { state: 'waiting', summary: 'idle' })
+  expect(engine.requestStatus(ticket.id)).toBe(true)
+  engine.deliveryFailed(ticket.id, ticket.assignments[0]!.id, 'delivery unavailable')
+  const result = await h.runTool(h.runtime.masterId, 'orchestrator_ticket_request_status', { ticket_id: ticket.id })
+  expect(result).not.toHaveProperty('already_pending')
+  expect(result).toMatchObject({ ticket: { state: 'person/delivery' }, reason: expect.stringMatching(/delivery failed/i) })
+  expect(h.runtime.store.tickets.get(ticket.id)!.inputs.filter(item => item.id.startsWith('status:'))).toHaveLength(1)
 })
 
 it('answers every routing tool in one shape: the decision it recorded, why, and the ticket card', async () => {

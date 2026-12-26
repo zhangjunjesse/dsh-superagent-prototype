@@ -1184,6 +1184,150 @@ describe('ticket commands', () => {
     expect(h.repo.tickets.get(other)).toMatchObject({ ended: { outcome: 'closed' } })
   })
 
+  it('keeps one status request through delivery, then permits a new request after an identical report in the same tick', () => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const ask = () => h.engine.requestStatus(ticketId)
+    const report = { state: 'waiting', summary: 'idle' } as const
+    h.engine.report(ticketId, report)
+    expect(ask()).toBe(true)
+    const queued = h.repo.tickets.get(ticketId)!
+    h.tick(1)
+    expect(ask()).toBe(false)
+    expect(h.repo.tickets.get(ticketId)).toEqual(queued)
+    expect(h.executor.deliver).toHaveBeenCalledOnce()
+    h.settle()
+    expect(ask()).toBe(false)
+    h.engine.note(ticketId, 'Another input must not duplicate the request')
+    h.settle()
+    expect(ask()).toBe(false)
+    for (let i = 0; i < 2; i++) {
+      h.engine.report(ticketId, report)
+      expect(ask()).toBe(true)
+      h.settle()
+      expect(ask()).toBe(false)
+    }
+    const requests = h.delivered.filter(([, id]) => id.startsWith('status:'))
+    expect(requests).toHaveLength(3)
+    expect(new Set(requests.map(([, id]) => id)).size).toBe(3)
+    h.engine.stopTicket(ticketId)
+    expect(ask()).toBe(false)
+    expect(h.repo.tickets.get(ticketId)!.undelivered).toEqual([])
+  })
+
+  it('settles a delivered status request when the turn ends without another report', () => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const waiting = h.engine.report(ticketId, { state: 'waiting', summary: 'idle' })
+    const assignmentId = runningAssignment(waiting)!.id
+    for (let turn = 0; turn < 2; turn++) {
+      expect(h.engine.requestStatus(ticketId)).toBe(true)
+      expect(h.engine.requestStatus(ticketId)).toBe(false)
+      h.settle()
+      expect(h.engine.requestStatus(ticketId)).toBe(false)
+      h.engine.turnEnded(ticketId, assignmentId)
+      expect(ticketStage(h.repo.tickets.get(ticketId)!)).toEqual({ stage: 'idle' })
+    }
+    // A later, unrelated input cannot put the previous request back in flight.
+    h.tick(1)
+    h.engine.note(ticketId, 'New evidence')
+    h.settle()
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    expect(h.delivered.filter(([, id]) => id.startsWith('status:'))).toHaveLength(2)
+  })
+
+  it('keeps the delivered status request active when the preceding turn ended in the same millisecond', () => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const assignmentId = runningAssignment(h.engine.report(ticketId, { state: 'waiting', summary: 'idle' }))!.id
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    const status = h.repo.tickets.get(ticketId)!.undelivered[0]!
+    h.engine.turnEnded(ticketId, assignmentId)
+    h.engine.inputsDelivered(ticketId, assignmentId, [status])
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    expect(h.executor.deliver).toHaveBeenCalledOnce()
+    h.engine.turnEnded(ticketId, assignmentId)
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+  })
+
+  it('never revives a settled status request when a previously queued user message reaches the worker later', () => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const assignmentId = runningAssignment(h.engine.report(ticketId, { state: 'waiting', summary: 'idle' }))!.id
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    h.engine.receive(trigger('2'))
+    const [status, user] = h.repo.tickets.get(ticketId)!.undelivered
+    expect(status).toMatch(/^status:/)
+    expect(user).toBeDefined()
+    h.engine.inputsDelivered(ticketId, assignmentId, [status!])
+    h.tick(1)
+    h.engine.turnEnded(ticketId, assignmentId)
+    const settled = h.repo.tickets.get(ticketId)!
+    expect(settled.undelivered).toEqual([user])
+    expect(runningAssignment(settled)!.report).not.toHaveProperty('statusRequestId')
+    h.tick(1)
+    h.engine.inputsDelivered(ticketId, assignmentId, [user!])
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    expect(h.repo.tickets.get(ticketId)!.inputs.filter(item => item.id.startsWith('status:'))).toHaveLength(2)
+  })
+
+  it('keeps a status request pending if an earlier turn ended before its delivery', () => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const waiting = h.engine.report(ticketId, { state: 'waiting', summary: 'idle' })
+    const assignmentId = runningAssignment(waiting)!.id
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    h.tick(1)
+    h.engine.turnEnded(ticketId, assignmentId)
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    h.tick(1)
+    h.settle()
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    h.engine.turnEnded(ticketId, assignmentId)
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+  })
+
+  it.each(['failed', 'blocked', 'delivery'] as const)('expires an undelivered status request on %s before retry, keeping the user input', state => {
+    const h = harness(), ticketId = accepted(h).ticketId!
+    const waiting = h.engine.report(ticketId, { state: 'waiting', summary: 'idle' })
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    const status = h.repo.tickets.get(ticketId)!.inputs.at(-1)!
+    h.engine.receive(trigger('2'))
+    const message = h.repo.tickets.get(ticketId)!.inputs.at(-1)!
+    expect(message.kind).toBe('trigger')
+    if (state === 'delivery') h.engine.deliveryFailed(ticketId, runningAssignment(waiting)!.id, 'unavailable')
+    else expect(h.engine.report(ticketId, { state, summary: 'unable to continue' }).undelivered).toEqual([message.id])
+    const retried = h.engine.retryTicket(ticketId)
+    expect(retried.inputs).toContainEqual(status)
+    expect(retried.undelivered).toEqual([message.id])
+    h.settle()
+    expect(h.delivered).toEqual([[ticketId, message.id]])
+    h.engine.report(ticketId, { state: 'waiting', summary: 'idle' })
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    h.settle()
+    expect(h.delivered.at(-1)![1]).toMatch('status:' + ticketId + ':' + retried.assignments.at(-1)!.id + ':')
+  })
+
+  it('leaves questions and pending reviews intact and scopes a status request to its running assignment', () => {
+    const h = harness({}, { resultReview: { request: vi.fn() } }), ticketId = accepted(h).ticketId!
+    const ticket = () => h.repo.tickets.get(ticketId)!
+    const waiting = { state: 'waiting', summary: 'idle' } as const
+    const question = h.engine.report(ticketId, { ...waiting, question: 'Which version?' })
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    expect(ticket()).toEqual(question)
+    h.engine.report(ticketId, { ...waiting, question: null })
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    h.settle()
+    h.engine.report(ticketId, { state: 'failed', summary: 'Missing material' })
+    h.engine.retryTicket(ticketId); h.settle()
+    h.engine.report(ticketId, waiting)
+    expect(h.engine.requestStatus(ticketId)).toBe(true)
+    h.settle()
+    const current = runningAssignment(ticket())!
+    const review = h.engine.stageResultReview(ticketId, current.id, 'evidence', 'Checked')
+    const held = ticket()
+    expect(h.engine.requestStatus(ticketId)).toBe(false)
+    expect(ticket()).toEqual(held)
+    expect([...h.engine.router.reviewRelays()]).toEqual([review.id])
+    expect(h.engine.resolveResultReview(ticketId, current.id, review.id, { kind: 'accept', summary: 'Verified' }).ended?.outcome).toBe('completed')
+  })
+
   it('retries a ticket that reported failed with a new Assignment, and asks only a waiting worker for its status', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!

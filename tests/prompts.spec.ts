@@ -22,6 +22,13 @@ function withStore(body: (store: Store, dir: string) => void): void {
   try { body(store, dir) } finally { store.close(); rmSync(dir, { recursive: true, force: true }) }
 }
 
+it('uses covered ranges and batches for review while leaving hands-on investigation to authorized executors', () => {
+  const router = composePrompt(defaultPrompts(), 'orchestrator')
+  for (const phrase of ['orchestrator_read({ resources:', 'all_assignments_included', 'all_inputs_included', 'skip page 1',
+    'next_offset', 'unread_resources', 'local Worker or direct child department', 'SQLite and production',
+    'Never run multi-step bash or file investigations in this shared Router session']) expect(router).toContain(phrase)
+})
+
 describe('department handoffs', () => {
   const heading = '## 跨部门取证与版本交接'
   const installed = (name: string) => '---\r\nname: ' + name + '\r\ndescription: Role\r\n---\r\n\r\nLocal instructions'

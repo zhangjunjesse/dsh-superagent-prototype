@@ -16,6 +16,30 @@ const deliveries = new WeakMap();
 const nativeOwners = new WeakMap();
 const lifecycleGuards = new WeakMap();
 const preparedAssembly = Symbol('dsh-superagent-native-assembly');
+const byName = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+const ownerReasons = new Set(['review_required', 'cancelled', 'pending_messages', 'pending_delivery', 'pending_followup', 'pending_help']);
+const toolOutput = Object.freeze({
+  schema: Object.freeze({ type: 'object', additionalProperties: true }),
+  render: (_args, value) => {
+    const text = { type: 'text', text: JSON.stringify(value) };
+    return value?.image ? [text, { type: 'image', attachment: value.image }] : [text];
+  },
+});
+// Copy only wire data. No service, permission, execution callback or credential value is cached.
+function immutableDescriptor(value) {
+  if (Array.isArray(value)) return Object.freeze(value.map(immutableDescriptor));
+  if (!value || typeof value !== 'object') return value;
+  return Object.freeze(Object.fromEntries(Object.keys(value).sort().map(key => [key, immutableDescriptor(value[key])])));
+}
+function compiledSurface(binding, policy, externalSkills) {
+  const digest = nativeHash([policy.skills, policy.skillDirectory, externalSkills]);
+  const signature = nativeHash([policy.role, policy.promptRevision, digest, [...policy.allowedTools].sort(), policy.tools]);
+  if (binding.surface?.signature === signature) return binding.surface;
+  return Object.freeze({ signature,
+    skillText: externalSkills.map(skill => `## Skill: ${skill.name}\n${skill.content}`).join('\n\n'),
+    tools: Object.freeze(policy.tools.map(tool => Object.freeze({ ...immutableDescriptor(tool), output: toolOutput }))),
+  });
+}
 const fileTools = new Set(['read', 'read_image', 'glob', 'grep', 'write', 'edit']);
 const samePath = (a, b) => {
   const canonical = value => { const path = realpathSync.native(value); return process.platform === 'win32' ? path.toLowerCase() : path; };
@@ -363,7 +387,7 @@ export class NativeHost {
       if (tools.some(t => t.name === tool.name) || policy.allowedTools.includes(tool.name)) throw new Error('Reserved credential tool name');
       tools.push(tool);
     }
-    return { ...policy, tools, environment: decodeEnvironment(policy.environment) };
+    return { ...policy, tools: tools.sort(byName), skills: [...policy.skills].sort(byName), environment: decodeEnvironment(policy.environment) };
   }
   binding(id) {
     const binding = this.bindings.get(id);
@@ -548,37 +572,38 @@ export class NativeHost {
         text: context => (context[preparedAssembly]?.policy ?? binding.policy).prompt +
           (binding.role === 'worker' ? this.shell.notice(binding.id) : '') }));
       binding.disposers.push(scope.systemPrompt.section({ name: 'dsh-superagent-assigned-skills', order: 9998, interpolate: false,
-        text: context => (context[preparedAssembly]?.externalSkills ?? binding.externalSkills).map(skill => `## Skill: ${skill.name}\n${skill.content}`).join('\n\n') }));
+        text: context => (context[preparedAssembly]?.surface ?? binding.surface)?.skillText ?? '' }));
     }
     binding.disposers.push(scope.on('system-prompt/assemble', async (_assembly, context, next) => {
       if (context[preparedAssembly]?.binding === binding) return next();
       if (context.signal) await this.admitted(binding, context.signal);
       const policy = await this.policy(binding.parent ?? binding.id, !descendant && context.signal !== undefined);
       if (!samePath(policy.cwd, binding.cwd) && !descendant) throw new Error('Session workspace changed');
-      let externalSkills;
+      let surface;
       if (context.signal === undefined) {
-        externalSkills = !descendant && policy.role === 'worker' ? await this.loadSelectedSkills(binding.skillScope, policy) : binding.externalSkills;
+        const externalSkills = !descendant && policy.role === 'worker' ? await this.loadSelectedSkills(binding.skillScope, policy) : binding.externalSkills;
+        surface = compiledSurface(binding, policy, externalSkills);
       } else {
         const turn = agent.session.snapshotEvents().findLast(event => event.type === 'turn/start')?.data.turn;
         if (descendant && binding.assignmentId !== policy.assignmentId || !descendant && binding.requestTurn === turn && binding.assignmentId !== policy.assignmentId) throw new Error('Worker request belongs to an obsolete assignment');
         binding.requestTurn = turn; binding.assignmentId = policy.assignmentId;
         binding.policy = policy;
         await this.refresh(binding, descendant);
-        externalSkills = binding.externalSkills;
+        surface = binding.surface;
       }
       // DSH resolves synchronous section/tool providers before this waterfall.
       // Native policy is asynchronous: collect them again only after the real
       // owner snapshot and registrations are ready, using DSH's public assembly
       // path so native tool presentation and ordering are retained. The private
       // per-call snapshot prevents previews from changing a running request.
-      const assembly = await scope.systemPrompt.assemble({ ...context, [preparedAssembly]: { binding, policy, externalSkills } });
+      const assembly = await scope.systemPrompt.assemble({ ...context, [preparedAssembly]: { binding, policy, surface } });
       const allowed = context.signal === undefined ? new Set([...policy.allowedTools, ...(descendant ? [] : policy.tools).map(tool => tool.name)]) : binding.effective;
       if (context.signal === undefined && !binding.nativeFileAccess?.()) allowed.delete('research_propose_candidate');
       return { ...assembly,
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
         sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy', text: policy.prompt, interpolate: false }] : assembly.sections,
-        tools: assembly.tools.filter(tool => allowed.has(tool.name)).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
+        tools: assembly.tools.filter(tool => allowed.has(tool.name)).sort(byName).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
           ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
           : tool) };
     }, { prepend: true }));
@@ -592,7 +617,7 @@ export class NativeHost {
       return result;
     }, { prepend: true }));
     if (!descendant) {
-      const skills = scope.inject(['skills'], child => { binding.skillScope = child; binding.skillRevision = undefined; this.refreshSkills(binding); });
+      const skills = scope.inject(['skills'], child => { binding.skillScope = child; binding.skillSignature = undefined; this.refreshSkills(binding); });
       binding.disposers.push(() => skills.dispose()); await skills;
     }
     await this.refresh(binding, descendant);
@@ -710,16 +735,18 @@ export class NativeHost {
         toolName && !binding.effective.has(toolName))) throw new Error('Worker authorization changed during admission');
   }
   refreshSkills(binding) {
-    if (!binding.skillScope || binding.skillRevision === binding.policy.promptRevision) return;
+    const signature = nativeHash([binding.policy.promptRevision, binding.policy.skills]);
+    if (!binding.skillScope || binding.skillSignature === signature) return;
+    binding.skillSignature = undefined;
     for (const dispose of binding.skills.splice(0)) dispose();
     for (const skill of binding.policy.skills) binding.skills.push(binding.skillScope.skills.register({ name: skill.name,
       description: skill.description, content: skill.content, source: 'runtime',
       ...(skill.resourceDirectory ? { resourceBase: { kind: 'directory', path: skill.resourceDirectory } } : {}) }));
-    binding.skillRevision = binding.policy.promptRevision;
+    binding.skillSignature = signature;
   }
   async loadSelectedSkills(scope, policy) {
     const result = [];
-    for (const name of policy.selectedSkills ?? []) {
+    for (const name of [...(policy.selectedSkills ?? [])].sort()) {
       const skill = await scope.skills.get(name, { cwd: policy.skillDirectory, scope: scopeOf(scope), signal: this.lifetime.signal });
       if (!skill?.invocation.modelInvocable) throw new Error(`Worker skill ${name} is unavailable`);
       result.push({ name, content: skill.content, ...(skill.resourceBase?.kind === 'directory' ? { directory: realpathSync.native(skill.resourceBase.path) } : {}) });
@@ -729,41 +756,59 @@ export class NativeHost {
   // The loop schedules siblings lazily. An idle invocation registry alone cannot prove this is the last call.
   concludeReport(binding, assignmentId, execution, result) {
     const completed = result?.terminal_completion, { agent, policy, id } = binding;
-    if (!completed || completed.outcome !== 'completed' || result.reported !== true || result.attention || result.department_wait ||
-        execution.arguments.state !== 'ready' || execution.parent || execution.agent !== agent || execution.signal.aborted ||
-        binding.parent || binding.role !== 'worker' || !assignmentId || !policy.ticketId || completed.ticket_id !== policy.ticketId ||
-        assignmentId !== completed.assignment_id || assignmentId !== binding.assignmentId || policy.assignmentId !== assignmentId ||
-        this.bindings.get(id) !== binding || binding.toolInvocations?.get(execution.callId) !== 'orchestrator_report' ||
-        binding.toolInvocations.size !== 1 || this.lifecycleStopping || this.closed || this.closing || !this.isCurrent() ||
-        agent.inbox.nextTurn.length || agent.inbox.nextStep.length || typeof execution.concludeTurn !== 'function') return;
+    if (execution.signal.aborted || completed?.outcome === 'stopped') return 'cancelled';
+    if (result?.reported !== true) return 'not_reported';
+    if (!completed && ownerReasons.has(result.concludeSkippedReason)) return result.concludeSkippedReason;
+    if (result.department_wait) return 'department_wait';
+    if (result.attention) return 'attention_required';
+    if (!completed || completed.outcome !== 'completed' || execution.arguments.state !== 'ready') return 'non_terminal';
+    if (execution.parent || execution.agent !== agent || binding.parent || binding.role !== 'worker' ||
+        this.bindings.get(id) !== binding) return 'invalid_worker';
+    if (!assignmentId || !policy.ticketId || completed.ticket_id !== policy.ticketId || assignmentId !== completed.assignment_id ||
+        assignmentId !== binding.assignmentId || policy.assignmentId !== assignmentId) return 'assignment_mismatch';
+    if (binding.toolInvocations?.get(execution.callId) !== 'orchestrator_report') return 'invalid_invocation';
+    if (binding.toolInvocations.size !== 1) return 'pending_same_batch';
+    if (this.lifecycleStopping || this.closed || this.closing || !this.isCurrent()) return 'inactive_host';
+    if (agent.inbox.nextTurn.length || agent.inbox.nextStep.length) return 'pending_messages';
+    if (typeof execution.concludeTurn !== 'function') return 'conclude_unavailable';
     const events = agent.session.snapshotEvents();
     const index = events.findLastIndex(event => ['assistant/message', 'turn/end', 'step/end', 'step/start'].includes(event.type));
     const response = events[index];
-    if (response?.type !== 'assistant/message' || response.data.interrupted) return;
+    if (response?.type !== 'assistant/message') return 'missing_response';
+    if (response.data.interrupted) return 'cancelled';
     const calls = response.data.message.content.filter(block => block.type === 'tool-call');
     const last = calls.at(-1);
-    if (last?.id !== execution.callId || last.name !== 'orchestrator_report') return;
+    if (last?.id !== execution.callId || last.name !== 'orchestrator_report') return 'pending_same_batch';
     const settled = new Set(events.slice(index + 1).filter(event => event.type === 'tool/result').map(event => event.data.message.toolCallId));
-    if (calls.slice(0, -1).some(call => !settled.has(call.id))) return;
+    if (calls.slice(0, -1).some(call => !settled.has(call.id))) return 'pending_same_batch';
     // Claimed inputs remain in the deduplication set after their user messages have been committed.
     const claimed = new Set(binding.inFlightInputs);
     for (let i = index - 1; i >= 0 && claimed.size; i--) if (events[i].type === 'user/message') claimed.delete(events[i].data.id);
-    if (claimed.size || this.journal.deliveries(id).some(row => !['acknowledged', 'revoked'].includes(row.state))) return;
+    if (claimed.size || this.journal.deliveries(id).some(row => !['acknowledged', 'revoked'].includes(row.state))) return 'pending_messages';
     const owners = this.backgroundOwners(id);
     for (const child of this.bindings.values()) if (child.parent === id) {
-      if (child.agent.status !== 'idle' || child.agent.inbox.nextStep.length || child.agent.inbox.nextTurn.length) return;
+      if (child.agent.status !== 'idle' || child.agent.inbox.nextStep.length || child.agent.inbox.nextTurn.length) return 'active_child';
       owners.add(child.id);
     }
-    if (this.uncertainBackground(owners).length) return;
+    if (this.uncertainBackground(owners).length) return 'uncertain_background_job';
     for (const registry of new Set([...this.backgroundServices.get('jobs'), this.ctx.get('jobs')].filter(Boolean))) {
-      for (const owner of owners) if (registry.list(owner).some(job => job.owner === owner && ['running', 'stopping'].includes(job.status))) return;
+      for (const owner of owners) if (registry.list(owner).some(job => job.owner === owner && ['running', 'stopping'].includes(job.status))) return 'active_background_job';
     }
     execution.concludeTurn();
   }
   async refresh(binding, descendant = false) {
     const { scope, agent, policy } = binding;
-    binding.restriction?.(); binding.restriction = undefined;
     try {
+      if (!descendant) this.refreshSkills(binding);
+      // Keep the existing restriction during discovery. Resolve actual tool identities and
+      // replace their registrations synchronously only after the last asynchronous lookup.
+      const skillScope = binding.skillScope;
+      const externalSkills = binding.role === 'worker' && !descendant ? await this.loadSelectedSkills(skillScope, policy) : binding.externalSkills;
+      if (binding.policy !== policy || this.bindings.get(binding.id) !== binding || binding.skillScope !== skillScope)
+        throw new Error('Session changed while resolving skills');
+      binding.externalSkills = externalSkills;
+      const surface = binding.surface = compiledSurface(binding, policy, externalSkills);
+      binding.restriction?.(); binding.restriction = undefined;
       const inherited = new Map(policy.allowedTools.flatMap(name => {
         const definition = scope.tools.get(name, scopeParentOf(agent)); return definition ? [[name, definition]] : [];
       }));
@@ -779,11 +824,12 @@ export class NativeHost {
       const available = new Map([...inherited, ...local]);
       const nativeFiles = binding.role === 'worker' ? [...inherited].filter(([name]) => fileTools.has(name)) : [];
       const hasFilePair = ['read', 'write'].every(name => nativeFiles.some(([file]) => file === name));
-      const business = policy.tools.filter(tool => descendant ? tool.name === this.credentials?.tool.name : tool.name !== 'research_propose_candidate' || hasFilePair);
+      const business = surface.tools.filter(tool => descendant ? tool.name === this.credentials?.tool.name : tool.name !== 'research_propose_candidate' || hasFilePair);
       binding.effective = new Set([...available.keys(), ...business.map(tool => tool.name)]);
       const assignmentId = policy.assignmentId;
-      const signature = nativeHash([business, nativeFiles.map(([name]) => name), assignmentId]);
-      if (signature !== binding.toolSignature) {
+      const signature = nativeHash([surface.signature, [...available.keys()].sort(), nativeFiles.map(([name]) => name).sort(), assignmentId]);
+      if (signature !== binding.toolSignature || nativeFiles.some(([name, definition]) => binding.fileDefinitions?.get(name) !== definition)) {
+        binding.toolSignature = undefined;
         for (const dispose of [...binding.toolDisposers.splice(0), ...binding.fileDisposers.splice(0)]) dispose();
         binding.ownedToolNames = new Set([...business.map(tool => tool.name), ...nativeFiles.map(([name]) => name)]);
         const nativeFileAccess = () => !!assignmentId && assignmentId === binding.assignmentId
@@ -791,9 +837,7 @@ export class NativeHost {
             && scope.tools.get(name, scopeParentOf(agent)));
         binding.nativeFileAccess = nativeFileAccess;
         for (const definition of business) binding.toolDisposers.push(scope.tools.register({ ...definition,
-          output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => {
-            const text = { type: 'text', text: JSON.stringify(value) }; return value?.image ? [text, { type: 'image', attachment: value.image }] : [text];
-          } }, execute: async (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
+          execute: async (args, execution) => { this.capabilityAdmission(); execution.signal?.throwIfAborted();
             if (definition.name === this.credentials?.tool.name) {
               this.lifecycleAdmission();
               if (this.bindings.get(binding.id) !== binding || binding.assignmentId !== assignmentId || execution.agent !== agent ||
@@ -821,7 +865,10 @@ export class NativeHost {
             const draft = definition.name === 'research_propose_candidate';
             const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }),
               ...((draft || definition.name === 'orchestrator_report') && nativeFileAccess() && { nativeFileAccess: true }) }, execution.signal);
-            if (definition.name === 'orchestrator_report') this.concludeReport(binding, assignmentId, execution, result);
+            if (definition.name === 'orchestrator_report') {
+              const concludeSkippedReason = this.concludeReport(binding, assignmentId, execution, result);
+              if (concludeSkippedReason) return { ...result, concludeSkippedReason };
+            }
             if (draft) {
               this.capabilityAdmission(); execution.signal?.throwIfAborted();
               if (!nativeFileAccess()) throw new Error('Research draft Worker file access changed');
@@ -854,14 +901,18 @@ export class NativeHost {
                   throw new Error('Current assignment or native image permission changed');
               } });
           } }));
+        binding.fileDefinitions = new Map(nativeFiles);
         binding.toolSignature = signature;
       }
       binding.restriction = scope.tools.restrict({ allow: [...inherited.keys()].filter(name => !nativeFiles.some(([file]) => file === name)) });
-      if (!descendant) this.refreshSkills(binding);
-      if (binding.role === 'worker' && !descendant) {
-        binding.externalSkills = await this.loadSelectedSkills(binding.skillScope, policy);
+    } catch (error) {
+      if (binding.policy === policy && this.bindings.get(binding.id) === binding) {
+        binding.effective = new Set();
+        binding.restriction?.();
+        binding.restriction = scope.tools.restrict({ allow: [] });
       }
-    } catch (error) { binding.restriction = scope.tools.restrict({ allow: [] }); throw error; }
+      throw error;
+    }
   }
   async decorateDescendant(agent) {
     if (this.bindings.has(agent.id)) return;

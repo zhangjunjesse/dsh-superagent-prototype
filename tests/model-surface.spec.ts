@@ -397,6 +397,14 @@ it.each(['orchestrator', 'worker'] as const)('keeps the %s within its character 
   expect(prompt + tools, `${prompt} characters of prompt and ${tools} of tools`).toBeLessThanOrEqual(BUDGET[role])
 })
 
+it.each(['worker', 'orchestrator'] as const)('offers single and bounded batch reads to %s without requiring either key alone', role => {
+  const schema = toolsOf(role).get('orchestrator_read')!.parameters as { properties: Record<string, unknown>; required?: string[] }
+  expect(schema.properties.resource).toMatchObject({ type: 'string' })
+  expect(schema.properties.resources).toMatchObject({ type: 'array', minItems: 1, maxItems: 4, items: { type: 'string' } })
+  expect(schema.required ?? []).not.toContain('resource')
+  expect(schema.required ?? []).not.toContain('resources')
+})
+
 it('keeps the routing rules in dispatch, which says the main Session may accept the rest of a stop message as new work', () => {
   const route = toolsOf('orchestrator').get('orchestrator_route')!.description
   const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text

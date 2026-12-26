@@ -1,12 +1,13 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { UserError, key, latestReport, reached, runningAssignment, threadKey, type ResultReview, type Ticket, type Trigger } from '../core/index.ts'
-import { batchOf, gatewaySummaryFields, inputMessage, triggerMessage, USER_AUTHORIZATION_NOTE, userAuthorizationFields, userAuthorizationText, workerSessionId } from '../executor/dsh.ts'
+import { batchOf, gatewaySummaryFields, inputMessage, inputResource, triggerMessage, USER_AUTHORIZATION_NOTE, userAuthorizationFields, userAuthorizationText, workerSessionId } from '../executor/dsh.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
-import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
+import { ASSIGNMENTS, INPUTS, assignmentLine, coveredPages, decisionCard, decisionDetails, fitTextPage, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
 import { transcriptEntry } from './context.ts'
@@ -20,39 +21,36 @@ import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { SessionNativePort } from './runtime-ports.ts'
 import type { TextCache } from './cache.ts'
-import { reviewView } from '../process-runtime/delegation-history.ts'
+import { originalReviewText, readBudget, reviewContinuation, reviewHistory, reviewView } from '../process-runtime/delegation-history.ts'
 import { type DelegationViewProvider, delegationSourceInputCard, delegationSourceInputText, delegationSourceText, delegationTaskCard, delegationTaskConstraints, delegationTaskContext } from '../sources/delegation-context.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
-  { name: 'tickets', holds: 'ticket cards, newest first; a card\'s state is person/review after a ready report, person/blocked or person/failed after those reports, person/answer with a question, person/delivery when an input could not reach the worker, working or working/queued while it works, idle once the worker ended its turn without a report, else how the ticket ended' },
-  { name: 'triggers', holds: 'trigger cards with where each went, newest first' },
-  { name: 'threads', holds: 'subscribed threads, newest activity first, with their labels, tickets, current assessment and polling errors' },
-  { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
+  { name: 'tickets', holds: '工单按新到旧排列。报告 ready、blocked、failed 对应 person/review、person/blocked、person/failed。待答复为 person/answer，输入未送达为 person/delivery，执行中或排队为 working 或 working/queued，本轮未报告为 idle。已结束的显示结果' },
+  { name: 'triggers', holds: '触发消息与去向，最新在前' },
+  { name: 'threads', holds: '订阅的讨论、名称、工单、评估和轮询错误，最近活动在前' },
+  { name: 'thread/<key>', holds: '讨论名称、链接、工单、最近决策和消息，最新在前', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
-  { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
-    + 'report, and its inputs, newest first', executor: true },
+  { name: 'ticket/<id>', holds: '工单、触发消息、决策、讨论及最新指派、报告开头和输入，含已显示条数', executor: true },
   { name: 'ticket/<id>/assignment', holds: 'its assignment text', executor: true },
-  { name: 'ticket/<id>/assignments', holds: 'its assignments, newest first, with the start of each report', executor: true },
+  { name: 'ticket/<id>/assignments', holds: '历次指派和报告开头，最新在前', executor: true },
   { name: 'ticket/<id>/inputs', holds: 'its inputs, newest first', executor: true },
   { name: 'ticket/<id>/result', holds: 'its latest report', executor: true },
-  { name: 'ticket/<id>/report/<id>', holds: 'the report of one of its assignments', executor: true },
-  { name: 'ticket/<id>/review/<id>', holds: 'the complete saved result evidence and its owning main-Session judgement', executor: true },
-  { name: 'ticket/<id>/continuation/<id>', holds: 'the remaining work assigned after a result review, under the original mandate', executor: true },
-  { name: 'ticket/<id>/transcript', holds: 'its Executor Session\'s messages, newest first', executor: true },
-  { name: 'ticket/<id>/message/<n>', holds: 'one message of that transcript', executor: true },
-  { name: 'ticket/<id>/input/<id>', holds: 'one input it was delivered', executor: true },
-  { name: 'trigger/<id>', holds: 'a trigger\'s text, where it went, the message it replies to and the messages around it on its thread',
-    executor: true },
-  { name: 'settings', holds: 'settings by block, each with the revision a save names: the small blocks whole, the Policy and the Source '
-    + 'instances summarized' },
-  { name: 'settings/<block>', holds: 'one settings block whole, as orchestrator_settings_save takes it: policy, eval, executor, pause or '
-    + 'source:<id>' },
-  { name: 'prompts', holds: 'the prompt revision each Session reads, the skills, and the saved versions' },
-  { name: 'prompts/<revision>', holds: 'one prompt version by number, or current, the one the Session works under', executor: true },
-  { name: 'prompts/defaults', holds: 'the built-in prompt configuration, and the built-in parts by the key an override names' },
-  { name: 'prompt-preview/<id>', holds: 'a composed prompt that orchestrator_prompts_save previewed' },
+  { name: 'ticket/<id>/report/<id>', holds: '该次指派的报告', executor: true },
+  { name: 'ticket/<id>/review/<id>', holds: '复核材料。指定 offset 或 limit 可读完整原始证据和判断', executor: true },
+  { name: 'ticket/<id>/review/<id>/v/<digest>', holds: '用 next_resource 和 next_offset 续读同一版本', executor: true },
+  { name: 'ticket/<id>/continuation/<id>', holds: '原授权内复核后安排的余项', executor: true },
+  { name: 'ticket/<id>/transcript', holds: '执行记录，最新在前', executor: true },
+  { name: 'ticket/<id>/message/<n>', holds: '指定的一条执行记录', executor: true },
+  { name: 'ticket/<id>/input/<id>', holds: '工单收到的一条输入', executor: true },
+  { name: 'trigger/<id>', holds: '触发消息原文、去向、所回复的消息和同一讨论中的前后消息', executor: true },
+  { name: 'settings', holds: '各项设置及保存所需版本，策略和来源只列摘要，其余完整' },
+  { name: 'settings/<block>', holds: 'orchestrator_settings_save 所需完整配置，支持 policy、eval、executor、pause、source:<id>' },
+  { name: 'prompts', holds: '各会话使用的提示词版本、技能及版本历史' },
+  { name: 'prompts/<revision>', holds: '指定版本的提示词，current 表示当前会话使用的版本', executor: true },
+  { name: 'prompts/defaults', holds: '默认提示词配置及可按键名覆盖的原文' },
+  { name: 'prompt-preview/<id>', holds: 'orchestrator_prompts_save 生成的完整预览' },
   { name: 'models', holds: 'model providers, the DSH default and each role\'s model' },
   { name: 'models/<provider>', holds: 'one provider\'s models' },
   { name: 'feishu/<trigger-id>/…', holds: 'a Feishu original, as the dsh-superagent-feishu skill describes', executor: true },
@@ -61,6 +59,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'delegation/<trigger-id>/input/<index>', holds: 'a real user input already admitted to the fixed originating task, with its preserved source identity; evidence does not expand authority', executor: true },
   { name: 'delegation/<trigger-id>/assignment', holds: 'the fixed parent task\'s original execution assignment and its authorization constraints', executor: true },
   { name: 'delegation/<id>/history/<key>', holds: 'view', executor: true },
+  { name: 'page/…', holds: 'oversize JSON by returned URI', executor: true },
   { name: 'delegation/<trigger-id>/ancestor/<index>', holds: 'one verified ancestor assignment; its accepted scope continues to constrain every later delegation', executor: true },
 ]
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
@@ -86,9 +85,12 @@ export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block'>
 }
+type ReviewCursor = { uri: string; commit?: () => void }
 interface Read {
   host: ResourceHost; resource: string; rest: string; offset: number; limit?: number
+  explicitPage: boolean
   sessionId: string; ticketId?: string; signal?: AbortSignal; workerAssignment?: string
+  reviewCursor?: ReviewCursor
 }
 type Route = readonly [name: string, read: (read: Read) => unknown]
 
@@ -97,7 +99,25 @@ const main = ({ host, ticketId }: Read): MainResourceHost => {
   if (ticketId || !('settings' in host)) throw new Error('This resource belongs to the main Session')
   return host as MainResourceHost
 }
-const text = ({ resource, offset, limit }: Read, body: string) => textPage(resource, body, offset, limit ?? 4000)
+const text = ({ resource, offset, limit, ticketId }: Read, body: string, nextResource?: string) =>
+  textPage(resource, body, offset, limit ?? 4000, readBudget(!!ticketId), nextResource)
+
+// All items pass through the same authorized read. Stage cursors per batch until we know which pages fit.
+const batchReviewCursors = new AsyncLocalStorage<Map<string, ReviewCursor>>()
+function reviewCursor(read: Read, original: string, body: string) {
+  const uri = reviewContinuation(original, body, read.sessionId, !!read.ticketId, read.workerAssignment)
+  const cacheKey = key('review-cursor', read.sessionId, read.workerAssignment ?? '', original)
+  if (read.resource === original && read.offset === 0) {
+    const { pages } = read.host
+    read.reviewCursor = { uri, commit: () => pages.set(cacheKey, uri) }
+  } else {
+    const expected = read.resource === original ? read.host.pages.get(cacheKey) : read.resource
+    if (!expected) throw new Error('Missing review cursor. Read the original URI at offset 0 or use next_resource')
+    if (expected !== uri) throw new Error('Stale review version. The review changed. Restart from the original URI at offset 0')
+    read.reviewCursor = { uri }
+  }
+  return uri
+}
 function list<T>({ offset, limit }: Read, fetch: (offset: number, count: number) => T[]) {
   const size = Math.min(limit ?? 20, 50)
   const items = fetch(offset, size + 1)
@@ -127,6 +147,81 @@ const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trig
 async function transcript(host: ResourceHost, ticketId: string) {
   if (host.native) return host.native.inspect(workerSessionId(ticketId))
   return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+}
+
+/** Default review reads retain the original UTF-16 text cursor. Only the authorized, already filtered ticket
+ * contributes rows. Incomplete evidence always leads back to the original resource, never to a generated summary. */
+function reviewDossier(read: Read, ticket: Ticket, assignment: Ticket['assignments'][number], review: ResultReview) {
+  const worker = !!read.ticketId, root = `ticket/${ticket.id}`, budget = readBudget(worker)
+  const { evidence, delta, latest_review_id, body } = reviewHistory(read.host.store, ticket, assignment, review)
+  const origin = ticket.origin.triggerId
+  const source = read.host.store.triggers.get(origin) ? trigger(read.host, origin, read.ticketId) : undefined
+  const delegated = source && delegationTaskContext(source)
+  const original = delegated ? `delegation/${origin}/source` : `trigger/${origin}`
+  const goal = delegated ? delegationSourceText(delegated.source) : source?.text
+  const summary = evidence?.summary ?? review.summary
+  const versions = evidence?.generated.artifacts ?? []
+  const rows = ticket.assignments.slice(-ASSIGNMENTS).reverse().map(item => assignmentLine(ticket, item))
+  // A long review chain can outweigh the dossier by itself. Keep its index available on the original list.
+  const large = rows.findIndex(row => JSON.stringify(row).length > budget / 3)
+  if (large >= 0) rows.length = large
+  const inputs = ticket.inputs.slice(-INPUTS).reverse().map(input => {
+    const line = inputLine(ticket, input, worker)
+    if (input.kind === 'note' && input.text.length <= 160) return { ...line, text: input.text }
+    if (input.kind === 'trigger') return { ...line, read: inputResource(ticket.id, input.id) }
+    return line
+  })
+  const cursor = reviewCursor(read, read.resource, body)
+  const page = text(read, body, cursor)
+  const excerpt = (value: string, max: number) => value.slice(0, (value.codePointAt(max - 1) ?? 0) > 0xffff ? max - 1 : max)
+  const goalRead = assignment.continuation && `${root}/continuation/${assignment.id}`
+  const artifacts = versions.slice(0, 10)
+  let goalChars = 600, summaryChars = 600
+  for (;;) {
+    const coverage = coveredPages(ticket, rows, inputs)
+    const unread = new Set<string>()
+    if (goal === undefined || goal.length > goalChars || source && Object.keys(gatewaySummaryFields(source)).length) unread.add(original)
+    if (delegated) {
+      unread.add(`delegation/${origin}/assignment`)
+      if (delegated.sourceInputs?.length || delegationTaskConstraints(source!).length) unread.add(`trigger/${origin}`)
+    }
+    if (source && userAuthorizationText(source)) unread.add(`trigger/${origin}/authorization`)
+    if (ticket.origin.triggerIds.length > 1 || ticket.attention || ticket.delivery) unread.add(root)
+    if (goalRead && assignment.continuation!.instructions.length > goalChars) unread.add(goalRead)
+    if (delta) unread.add(delta.read)
+    if (latest_review_id !== review.id) unread.add(`${root}/review/${latest_review_id}`)
+    for (const section of [coverage.assignments, coverage.inputs]) if (section.next_resource) unread.add(section.next_resource)
+    for (const input of inputs) if ('read' in input && input.read && !('text' in input)) unread.add(input.read)
+    for (const row of rows) {
+      if (row.report && (row.id !== assignment.id || assignment.report?.summary !== review.summary)) unread.add(row.report.read)
+      if (row.continuation && row.id !== assignment.id) unread.add(row.continuation.read)
+      for (const prior of row.result_reviews ?? []) if (prior.id !== review.id) unread.add(prior.read)
+    }
+    const dossier = {
+      ticket_id: ticket.id, assignment_id: assignment.id, review_id: review.id, latest_review_id,
+      goal: { title: excerpt(ticket.title, goalChars), scope: excerpt(ticket.mandate.scope, goalChars), original_request: original,
+        text: goal === undefined ? undefined : excerpt(goal, goalChars), chars: goal?.length, assignment: root + '/assignment',
+        ...(assignment.continuation && { remaining_work: excerpt(assignment.continuation.instructions, goalChars), read: goalRead }) },
+      ...coverage, evidence_ref: review.evidenceRef, context_ref: review.contextRef, at: review.at,
+      summary: excerpt(summary, summaryChars), summary_chars: summary.length, producer_state: evidence?.generated.status,
+      artifacts, artifacts_total: versions.length, has_verified_catalog: !!evidence, delta, original: read.resource,
+    }
+    if (ticket.mandate.scope.length > goalChars || ticket.title.length > goalChars) unread.add(root)
+    const complete = { ...page, dossier, truncated: !!unread.size, unread_resources: [...unread] }
+    if (page.next_offset === null && JSON.stringify(complete).length <= budget) return complete
+    unread.add(read.resource)
+    const partial = fitTextPage({ ...page, dossier, truncated: true, unread_resources: [...unread] }, budget, cursor)
+    if (partial) return partial
+    // Keep whole rows and version identities, shrinking previews before giving up the last visible artifact.
+    if (rows.length > 1) rows.pop()
+    else if (inputs.length > 1) inputs.pop()
+    else if (artifacts.length > 1) artifacts.pop()
+    else if (summaryChars > 80) { summaryChars = Math.floor(summaryChars / 2); goalChars = summaryChars }
+    else if (rows.length) rows.pop()
+    else if (inputs.length) inputs.pop()
+    else if (artifacts.length) artifacts.pop()
+    else return { ...page, truncated: true, unread_resources: [...unread, root] }
+  }
 }
 
 const ROUTES: readonly Route[] = [
@@ -286,7 +381,8 @@ const ROUTES: readonly Route[] = [
   ['ticket/', async read => {
     const { host, resource, rest, ticketId, signal } = read
     const [id, section, part, ...more] = rest.split('/')
-    if (!id || more.length) throw new Error('Unknown context resource')
+    const versioned = section === 'review' && !!part && more.length === 2 && more[0] === 'v' && /^[a-f0-9]{32}$/.test(more[1]!)
+    if (!id || more.length && !versioned) throw new Error('Unknown context resource')
     if (ticketId && ticketId !== id) throw new Error('Ticket does not belong to this worker')
     const original = host.store.tickets.get(id)
     if (!original) throw new UserError('unknownTicket')
@@ -316,7 +412,8 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId, reviewCard), ...retry }
+      const budget = readBudget(!!ticketId) - Math.max(0, JSON.stringify(retry).length - 1)
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId, reviewCard, budget), ...retry }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')
@@ -352,7 +449,10 @@ const ROUTES: readonly Route[] = [
           throw new Error('Incomplete or expired review view. Read the original review from offset 0')
         return view.page
       }
-      body = JSON.stringify({ ticket_id: ticket.id, assignment_id: assignment!.id, ...review })
+      if (!versioned && !read.explicitPage) return reviewDossier(read, ticket, assignment!, review)
+      body = originalReviewText(host.store, ticket.id, assignment!.id, review)
+      const cursor = reviewCursor(read, `ticket/${id}/review/${reviewId}`, body)
+      return text(read, body, cursor)
     } else if (section === 'continuation' && part) {
       const continuation = ticket.assignments.find(item => item.id === part)?.continuation
       if (!continuation) throw new Error('Unknown remaining work')
@@ -376,17 +476,170 @@ const ROUTES: readonly Route[] = [
   }],
 ]
 
-/**
- * Read a paginated resource for the main Session or a ticket's worker Session.
- * Legacy prefixes (`event/`, `task/`, `observation/`) remain accepted so references in older Session history stay readable.
- */
-export async function readResource(host: ResourceHost, resource: string, offset: number, limit: number | undefined, ticketId?: string,
+/** Legacy pointers must remain readable and count as the same URI in a batch. */
+export const canonicalResource = (name: string) => name.replace(/^event\//, 'trigger/').replace(/^task\//, 'ticket/').replace(/^observation\//, 'decision/')
+
+type ObjectPage = Record<string, unknown>
+const record = (value: unknown): value is ObjectPage => !!value && typeof value === 'object'
+const plainTextPage = (value: unknown): value is ObjectPage & ReturnType<typeof textPage> =>
+  record(value) && typeof value.resource === 'string' && typeof value.text === 'string' && typeof value.offset === 'number'
+  && typeof value.total_chars === 'number' && !('version' in value) && !('end' in value)
+
+/** Page an indivisible card or list row as its exact JSON. Re-run the original authorized projection on every
+ * page and refuse a changed snapshot. The pointer itself grants no access and stores no private response. */
+function overflow(read: Read, value: unknown, cursor?: { resource: string; offset: number; limit?: number }) {
+  const { resource, sessionId, workerAssignment, offset, limit } = read
+  const serialized = JSON.stringify(value)
+  const identity = key(sessionId, workerAssignment ?? '', resource, serialized)
+  const uri = `page/${offset}/${limit ?? 0}/${identity}/${resource}`
+  if (cursor) {
+    if (uri !== cursor.resource) throw new Error('Resource changed. Restart from its original URI')
+    return textPage(uri, serialized, cursor.offset, cursor.limit ?? 4000, readBudget(!!read.ticketId))
+  }
+  return { truncated: true, read: uri, unread_resources: [uri] }
+}
+
+function bounded(read: Read, value: unknown, cursor?: Parameters<typeof overflow>[2]) {
+  const budget = readBudget(!!read.ticketId)
+  if (!record(value) || JSON.stringify(value).length <= budget) {
+    if (cursor) throw new Error('Resource changed. Restart from its original URI')
+    return value
+  }
+  if (plainTextPage(value)) {
+    const fitted = fitTextPage(value, budget)
+    if (fitted && !cursor) return fitted
+    const { resource, text, offset, next_offset, total_chars, ...metadata } = value
+    const extra = overflow(read, metadata, cursor)
+    if (cursor) return extra
+    // Keep the raw text cursor independent of very large trigger or delegation metadata.
+    const page = fitTextPage({ resource, text, offset, next_offset, total_chars, ...extra }, budget)
+    if (page) return page
+  } else {
+    if (Array.isArray(value.items) && !cursor) {
+      for (let count = value.items.length - 1; count > 0; count--) {
+        const page = { ...value, items: value.items.slice(0, count), next_offset: read.offset + count }
+        if (JSON.stringify(page).length <= budget) return page
+      }
+    }
+    const page = overflow(read, value, cursor)
+    if (!cursor && 'assignments_covered' in value && 'inputs_covered' in value) {
+      const { ticket_id, assignments, assignments_covered, assignments_total, all_assignments_included,
+        inputs, inputs_covered, inputs_total, all_inputs_included } = value
+      const card = { ...page, ticket_id, assignments, assignments_covered, assignments_total, all_assignments_included,
+        inputs, inputs_covered, inputs_total, all_inputs_included }
+      if (JSON.stringify(card).length <= budget) return card
+    }
+    if (JSON.stringify(page).length <= budget) return page
+  }
+  throw new Error('The resource name and page metadata exceed the read budget')
+}
+
+/** Read one resource, including all the original role, ticket, assignment and signed-view checks. */
+export async function readResource(host: ResourceHost, resource: string, offset: number | undefined, limit: number | undefined, ticketId?: string,
   signal?: AbortSignal, workerAssignment?: string) {
-  const name = resource.replace(/^event\//, 'trigger/').replace(/^task\//, 'ticket/').replace(/^observation\//, 'decision/')
+  const pointer = /^page\/(\d+)\/(\d+)\/[a-f0-9]{32}\/(.+)$/.exec(resource)
+  const cursor = pointer ? { resource, offset: offset ?? 0, limit } : undefined
+  if (pointer) {
+    offset = Number(pointer[1])
+    limit = Number(pointer[2]) || undefined
+    if (!Number.isSafeInteger(offset) || limit && limit > 8000) throw new Error('Invalid JSON page')
+  }
+  const name = canonicalResource(pointer?.[3] ?? resource)
   const route = ROUTES.find(([route]) => route.endsWith('/') ? name.startsWith(route) : name === route)
   if (!route) throw new Error('Unknown context resource')
   const sessionId = ticketId ? workerSessionId(ticketId) : host.masterId
   const rest = route[0].endsWith('/') ? name.slice(route[0].length) : ''
-  return route[1]({ host, workerAssignment, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
-    ...signal ? { signal } : {} })
+  const read: Read = { host, workerAssignment, resource: name, rest, offset: offset ?? 0, sessionId, limit, ticketId, signal,
+    explicitPage: offset !== undefined || limit !== undefined }
+  const value = bounded(read, await route[1](read), cursor)
+  if (read.reviewCursor && !cursor && plainTextPage(value)) {
+    const pending = batchReviewCursors.getStore()
+    if (pending) pending.set(name, read.reviewCursor)
+    else read.reviewCursor.commit?.()
+  }
+  return value
+}
+
+type BatchItem = { resource: string; status: 'ok'; value: unknown } | { resource: string; status: 'error'; error: string }
+
+/** A batch cursor counts URIs. A value's cursor still counts the original text characters or list items.
+ * Run every selected read before fitting the envelope so even a late, over-budget URI goes through its own checks. */
+export async function readBatch(resources: string[], offset: number, limit: number | undefined, worker: boolean,
+  read: (resource: string) => Promise<unknown>, signal: AbortSignal) {
+  if (offset >= resources.length) throw new Error('Batch offset must name a resource')
+  const budget = Math.min(limit ?? Infinity, readBudget(worker))
+  const page = (results: BatchItem[]) => {
+    const end = offset + results.length, unread = new Set<string>()
+    // Only count complete values that fit this candidate envelope. Two reviews may refer to each other.
+    const complete = new Set(results.flatMap(item => {
+      if (item.status !== 'ok' || !record(item.value)) return []
+      const uri = canonicalResource(item.resource), value = item.value
+      const fullCard = /^ticket\/[^/]+$/.test(uri) && value.all_assignments_included === true
+        && value.all_inputs_included === true && !value.truncated
+      return value.next_offset === null || fullCard ? [uri] : []
+    }))
+    const remaining = (uri: string) => !complete.has(canonicalResource(uri))
+    const included = results.map(item => {
+      if (item.status !== 'ok' || !record(item.value)) return item
+      const value = item.value
+      if (typeof value.next_offset === 'number') unread.add(item.resource)
+      if (/^ticket\/[^/]+$/.test(canonicalResource(item.resource)) && Array.isArray(value.batch)) {
+        for (const origin of value.batch) {
+          if (record(origin) && origin.truncated === true && typeof origin.read === 'string' && remaining(origin.read)) unread.add(origin.read)
+        }
+      }
+      for (const list of [value.assignments, value.inputs]) {
+        if (record(list) && typeof list.next_resource === 'string' && remaining(list.next_resource)) unread.add(list.next_resource)
+      }
+      if (!Array.isArray(value.unread_resources)) return item
+      const pending = value.unread_resources.filter(remaining)
+      for (const uri of pending) unread.add(uri)
+      if (pending.length === value.unread_resources.length) return item
+      return { ...item, value: { ...value, unread_resources: pending, truncated: pending.length > 0 || typeof value.next_offset === 'number' } }
+    })
+    for (const uri of resources.slice(end)) unread.add(uri)
+    return { results: included, truncated: unread.size > 0, next_offset: results.length && end < resources.length ? end : null, unread_resources: [...unread] }
+  }
+  const results: BatchItem[] = []
+  if (JSON.stringify(page(results)).length > budget) throw new Error('Batch limit too small for the unread URIs. Increase limit or read individually')
+  const cursors = new Map<string, ReviewCursor>()
+  const items = await Promise.all(resources.slice(offset).map(async (resource): Promise<BatchItem> => {
+    signal.throwIfAborted()
+    try { return { resource, status: 'ok', value: await batchReviewCursors.run(cursors, read, resource) } }
+    catch {
+      signal.throwIfAborted()
+      // An inaccessible URI must not disclose whether it exists or include any underlying provider error.
+      return { resource, status: 'error', error: 'Resource unavailable, expired or not authorized' }
+    }
+  }))
+  signal.throwIfAborted()
+  for (const item of items) {
+    const candidate = page([...results, item])
+    if (JSON.stringify(candidate).length <= budget) { results.push(item); continue }
+    if (item.status === 'ok' && record(item.value) && Array.isArray(item.value.items)) {
+      for (let count = item.value.items.length - 1; count > 0; count--) {
+        const value = { ...item.value, items: item.value.items.slice(0, count), next_offset: count }
+        if (JSON.stringify(page([...results, { ...item, value }])).length <= budget) {
+          results.push({ ...item, value })
+          break
+        }
+      }
+    } else if (item.status === 'ok' && plainTextPage(item.value)) {
+      const source = 'dossier' in item.value && Array.isArray(item.value.unread_resources)
+        ? { ...item.value, truncated: true, unread_resources: [...new Set([...item.value.unread_resources, item.value.resource])] }
+        : item.value
+      const partial = { ...source, next_offset: source.offset + 1 }
+      const overhead = JSON.stringify(page([...results, { ...item, value: partial }])).length - JSON.stringify(partial).length
+      const value = fitTextPage(source, budget - overhead, cursors.get(canonicalResource(item.resource))?.uri)
+      if (value && JSON.stringify(page([...results, { ...item, value }])).length <= budget) results.push({ ...item, value })
+    }
+    break
+  }
+  if (items.slice(results.length).some(item => item.status === 'error'))
+    throw new Error('Batch contains unavailable resources. Read them individually')
+  const response = page(results)
+  for (const item of response.results) {
+    if (item.status === 'ok') cursors.get(canonicalResource(item.resource))?.commit?.()
+  }
+  return response
 }

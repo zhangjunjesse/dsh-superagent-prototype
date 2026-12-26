@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
+import { pendingStatusRequest } from '../../core/tickets.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, ChildTargetSchema, ParallelTargetsSchema, type InitialTarget, type InspectedTools, EvalReadSchema, WorktreeNameSchema, worktreeNameCorrection, type MasterAssessor } from '../assessment.ts'
 import { replyCapability, ticketCard, withReplySources } from '../cards.ts'
@@ -239,7 +240,7 @@ export function routerCanReply(store: MainToolsHost['store']): boolean {
 export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
   return [
-    readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
+    readTool('Read one page or batch 1–4 small resources. Follow next_resource, next_offset and unread_resources. For raw review text set offset explicitly.',
       false, (resource, offset, limit, signal) => withReplySources(host.store.triggers, () => readResource(resources, resource, offset, limit, undefined, signal))),
     routeTool(host),
     ...host.resolveHelp ? [tool({
@@ -324,11 +325,17 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
     }),
     tool({
       name: 'orchestrator_ticket_request_status',
-      description: 'Ask the worker of an idle ticket, one whose turn ended without a report, for a status report; for other tickets it sends nothing and returns the card.',
+      description: 'Request a missing report on an idle ticket once. If already_pending, await the report without polling.',
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => {
-        const reason = host.engine.requestStatus(args.ticket_id) ? 'Asked the worker for a status report' : 'The worker is not waiting; nothing was sent'
-        return routed(host, { reason, ticketId: args.ticket_id })
+        const ticketId = args.ticket_id
+        if (host.engine.requestStatus(ticketId)) return routed(host, { reason: 'Asked the worker for a status report', ticketId })
+        const ticket = host.store.tickets.get(ticketId)!
+        const pending = pendingStatusRequest(ticket)
+        return { ...ticket.delivery ? { reason: 'Input delivery failed. Check the ticket before retrying.' }
+          : pending ? { already_pending: true, reason: 'A status report was already requested. Wait for the report.' }
+          : { reason: 'The worker is not waiting; nothing was sent' },
+          ticket: withReplySources(host.store.triggers, () => ticketCard(ticket)) }
       },
     }),
     tool({

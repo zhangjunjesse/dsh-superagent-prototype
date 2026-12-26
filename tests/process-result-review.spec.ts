@@ -122,6 +122,14 @@ it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission',
         expect(card.reply_channel).toBe(true)
         expect(card.instruction).toContain('remaining_work')
         expect(turn.policy.tools.some(tool => tool.name === 'orchestrator_reply')).toBe(true)
+        expect(card.dossier).toEqual({ resource: card.read })
+        const page = await turn.tool('orchestrator_read', card.dossier)
+        expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+        expect(page).toMatchObject({ dossier: { ticket_id: card.ticket_id, assignment_id: card.assignment_id,
+          review_id: card.review_id, evidence_ref: card.evidence_ref, goal: { original_request: card.original_request },
+          assignments_total: reviews.length + 1, delta: reviews.length ? expect.objectContaining({
+            previous_review_id: JSON.parse(reviews.at(-1)!.turn.text).review_id,
+          }) : null } })
         const saved = JSON.parse(await originalText(turn, card.read))
         expect(await originalText(turn, card.original_request)).toContain(source)
         expect(card.scope).toBe('Repair and validate marker')

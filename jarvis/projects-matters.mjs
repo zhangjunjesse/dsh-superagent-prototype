@@ -243,7 +243,6 @@ function normalizeOptions(raw, { truncate = false } = {}) {
   if (slice.length > LIMITS.maxOptions) {
     throw new UserError(`可选方案最多 ${LIMITS.maxOptions} 项`, 400);
   }
-  const seen = new Set();
   const options = [];
   for (const item of slice) {
     if (!isPlainObject(item)) {
@@ -253,10 +252,7 @@ function normalizeOptions(raw, { truncate = false } = {}) {
     if (truncate && typeof item.title !== 'string') continue;
     const title = cleanSingleLine(item.title ?? '', LIMITS.maxOptionTitleChars, '选项标题', { required: !truncate, truncate });
     if (truncate && !title) continue;
-    const id = typeof item.id === 'string' && MATTER_ID_PATTERN.test(item.id) && !seen.has(item.id)
-      ? item.id
-      : `opt-${options.length + 1}`;
-    seen.add(id);
+    const id = typeof item.id === 'string' && MATTER_ID_PATTERN.test(item.id) ? item.id : undefined;
     const desc = (truncate && typeof item.desc !== 'string') || item.desc === undefined
       ? ''
       : cleanSingleLine(item.desc, LIMITS.maxOptionDescChars, '选项说明', { required: false, truncate });
@@ -270,6 +266,29 @@ function normalizeOptions(raw, { truncate = false } = {}) {
       recommended: Boolean(item.recommended),
       ...(replyText ? { replyText } : {}),
     });
+  }
+  // Reserve later explicit IDs too, including any that already look like generated suffixes.
+  const usedIds = new Set(options.map(option => option.id).filter(Boolean));
+  const seen = new Set();
+  for (const option of options) {
+    const base = option.id;
+    if (!base || !seen.has(base)) {
+      if (base) seen.add(base);
+      continue;
+    }
+    let n = 2;
+    do {
+      const suffix = '-' + n++;
+      option.id = base.slice(0, 64 - suffix.length) + suffix;
+    } while (usedIds.has(option.id));
+    usedIds.add(option.id);
+  }
+  let next = 1;
+  for (const option of options) {
+    if (option.id) continue;
+    while (usedIds.has(`opt-${next}`)) next++;
+    option.id = `opt-${next++}`;
+    usedIds.add(option.id);
   }
   return options;
 }

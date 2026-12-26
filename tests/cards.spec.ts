@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { masterPrompt, workerPrompt } from '../src/app/context.ts'
 import { composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { bundledSkills, promptFile } from '../src/app/skill-files.ts'
-import { TICKET_STATES, decisionCard, decisionDetails, ticketCard, ticketDetails, triggerCard, threadCard } from '../src/app/cards.ts'
+import { TICKET_STATES, decisionCard, decisionDetails, textPage, ticketCard, ticketDetails, triggerCard, threadCard } from '../src/app/cards.ts'
 import { key, said, type Decision, type Thread, type Ticket, type Trigger } from '../src/core/index.ts'
 
 /**
@@ -14,7 +14,7 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['A message attaches to a ticket only on an explicit pointer', 'dispatch',
     ['Attach only when the message points at that ticket explicitly', 'A message on a similar subject is a new request: accept or ignore it, never attach it.']],
   ['An Executor drops an attached thread it finds unrelated, without replying there', 'work',
-    ['call orchestrator_thread_unrelated with the thread key and a one-sentence reason; do not acknowledge it or reply there.']],
+    ['确认无关后用讨论标识和一句理由调用 orchestrator_thread_unrelated，不确认也不在该处回复。']],
   ['A located element or a few CSS lines settle no design', 'team/scope',
     ['Locating a visual element or changing few CSS lines proves neither settled design direction nor small visual impact']],
   ['An Executor rechecks a proactive ticket itself, whatever the team sections say', 'work',
@@ -50,17 +50,17 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['A person\'s follow-up is its ticket\'s worker\'s to decide; the main Session only stops the work on request', 'dispatch',
     ['a human follow-up becomes new work only once its ticket\'s worker hands it back'], ['related human follow-ups can']],
   ['A question for a person is asked through the report, not left where nobody reads it', 'work',
-    ['Do not leave the question only in summary, GitHub or the Session and wait.']],
+    ['不能只把问题留在 summary、GitHub 或会话中等待。']],
   ['A person\'s follow-up is its ticket\'s worker\'s to decide; the main Session only stops the work on request', 'work',
-    ['Decide every person\'s message on this ticket\'s own threads yourself', 'back with orchestrator_trigger_handback',
-      'never drop a request silently', 'leave ordinary discussion unanswered']],
+    ['对本单自己的讨论，逐条判断人的消息。', '超出范围或属于别单时，用 orchestrator_trigger_handback 和一句理由交回，不发确认。',
+      '不可悄悄丢弃请求', '普通讨论无需答复。']],
   ['A person\'s message resumes an ended ticket without a decision', 'subscriptions', ['a human\'s message there resumes the ticket under the same mandate']],
   ['A thread can have several tickets, and its messages reach all of them', 'orchestrator',
     ['Messages on a subscribed thread go directly to the workers of its tickets.'], ['go directly to their worker']],
   ['The gate admits a candidate through the admission table in the Source\'s part of the Policy', 'subscriptions',
     ['(an allowed sender\'s mention, the admission table in the Source\'s part of the Policy, or a thread that already has tickets)']],
   ['A question goes back where the person who raised it wrote', 'replies',
-    ['The host replies where the person who raised the question wrote, else to the original ticket source.'],
+    ['系统优先回复提问人的原会话，否则回复工单来源。'],
     ['The host replies to the original ticket source', 'not the latest GitHub thread']],
   ['A question goes back where the person who raised it wrote', 'handoff',
     ['a question raised by a person\'s message is asked where that message was written, and any other question in the original ticket conversation'],
@@ -69,10 +69,10 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
     ['the host routes it to the conversation of the human message that raised it, else to the original ticket source']],
   ['A question goes back where the person who raised it wrote', 'handoff-orchestrator', ['purpose=attention with ticket_id'], ['The host selects the original ticket source']],
   ['A dropped message never arrives, and nobody resends it elsewhere', 'replies',
-    ['A dropped reply will never arrive, because its conversation can no longer receive it or its Source no longer listens to it; do not resend it elsewhere.',
-      'A dropped acknowledgement will never arrive either: do not resend it elsewhere, and if the person\'s missing confirmation matters, say so in your report\'s summary.']],
+    ['若回复已丢弃，说明原会话不能接收或来源已停止监听，不会再送达，也不要换地方重发。',
+      '不得用 CLI 或 orchestrator_reply 重发。已丢弃的确认不会送达，若有影响，在报告 summary 说明。']],
   ['The main Session has no tool that messages a worker', 'replies',
-    ['wait for the worker\'s report, or request one with orchestrator_ticket_request_status when the ticket is idle'], ['ask the worker']],
+    ['技术事实缺失时等 Worker 报告，工单空闲时可用 orchestrator_ticket_request_status 请求报告，不自行调查。'], ['ask the worker']],
   ['The main Session has no tool that messages a worker', 'shared', ['leave those activities to workers'], ['delegate']],
   ['The main Session has no tool that messages a worker', 'cli', ['leaves other context reads and local downloads to workers'], ['delegate']],
   ['The main Session has no tool that messages a worker', 'dispatch', [], ['Ask a worker']],
@@ -136,6 +136,8 @@ it('shows a trigger and a ticket as cards with a short preview and references to
   const threads = [{ thread: 'github:42', bound: true as const }]
   const batch = [{ ...trigger, id: 'request-2', text: 'Also the flaky one.' }]
   expect(ticketDetails(ticket, threads, batch)).toEqual({ ticket_id: 'ticket-1', title: 'Inspect failing check',
+    reply_channel: false, assignments_total: 1, assignments_covered: 1, all_assignments_included: true,
+    inputs_total: 0, inputs_covered: 0, all_inputs_included: true,
     state: 'person/review', strength: 'explicit', pr_number: 42, read: 'ticket/ticket-1', trigger_id: 'request-1', decision_id: 'd1',
     batch: [{ trigger_id: 'request-2', from: 'alice', at: trigger.at, preview: 'Also the flaky one.', read: 'trigger/request-2' }],
     threads, directory: '/worktrees/ticket-1', scope: mandate.scope, requested_by: 'alice', inputs: { items: [] },
@@ -154,6 +156,33 @@ it('shows a trigger and a ticket as cards with a short preview and references to
   expect([page.items.length, page.items[0], page.items[1], page.next_resource, page.next_offset]).toEqual([10, { kind: 'text', at: '12',
     preview: expect.stringMatching(/^Long note\./), chars: 110, read: `ticket/ticket-1/input/${key('text:long')}` },
     { kind: 'text', at: '11', text: 'Note 11', undelivered: true }, 'ticket/ticket-1/inputs', 10])
+})
+it('counts only whole newest rows that actually fit after JSON escaping', () => {
+  const text = '\u0001'.repeat(80)
+  const inputs = Array.from({ length: 14 }, (_, n) => ({ id: 'input-' + n, kind: 'text' as const, at: String(n), text }))
+  const many = { ...ticket, inputs, assignments: Array.from({ length: 5 }, (_, n) => ({ ...ticket.assignments[0]!, id: 'a' + n })) }
+  const page = ticketDetails(many, [], [])
+  expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+  expect(page.assignments_covered).toBe(page.assignments.items.length)
+  expect(page.inputs_covered).toBe(page.inputs.items.length)
+  expect(page.inputs_covered).toBeLessThan(10)
+  expect(page).toMatchObject({ assignments_total: 5, inputs_total: 14, all_inputs_included: false, all_assignments_included: false,
+    assignments: { next_offset: page.assignments_covered }, inputs: { next_offset: page.inputs_covered } })
+  expect(page.inputs.items[0]).toMatchObject({ at: '13', text })
+})
+
+it.each(['a', '\u0000', '😀"\n\\\t', '\ud800'])('round-trips escaped Router pages including the full envelope (%j)', unit => {
+  const raw = unit.repeat(8000)
+  let offset: number | null = 0, restored = ''
+  do {
+    const page = textPage('ticket/example/review/result', raw, offset, 8000)
+    expect(JSON.stringify(page).length).toBeLessThanOrEqual(3900)
+    expect(page.text.length).toBeGreaterThan(0)
+    if (raw.isWellFormed()) expect(page.text.isWellFormed()).toBe(true)
+    restored += page.text
+    offset = page.next_offset
+  } while (offset !== null)
+  expect(restored).toBe(raw)
 })
 it('shows a ticket card\'s state from a closed set: the open ticket\'s stage, the ended ticket\'s outcome', () => {
   const report = (state: string) => ({ ...ticket, assignments: [{ ...ticket.assignments[0]!, report: { state, summary: '', at: '' } }] }) as Ticket
