@@ -1,4 +1,4 @@
-import { LogStore, parseQuery, toolCallPreview, projectModelUsage } from './store.mjs';
+import { LogStore, parseQuery, toolCallPreview, projectModelUsage, timelineFatal } from './store.mjs';
 import { Correlations } from './correlation.mjs';
 import { Sources, logReadFailure, publicSourceDetail } from './sources.mjs';
 import { redactText } from './redact.mjs';
@@ -175,7 +175,8 @@ export class OperationLogs {
       const link=this.links.event(binding,event),reason=data.reason?.kind;
       const usage=projectModelUsage(event,()=>this.store.requestRoute(binding,event.seq));
       if(usage)link.refs.modelUsage=usage;
-      const failed=reason==='error'||data.isError||data.result?.isError||data.message?.isError;
+      const failed=reason==='error'||data.isError||data.result?.isError||data.message?.isError||
+        (event.type==='step/start'||event.type==='step/end')&&timelineFatal(data);
       const level=failed?'error':['aborted','blocked','interrupted','max-tokens'].includes(reason)?'warn':event.type==='request/header'||event.type==='system/message'?'debug':'info';
       const name=event.type==='tool/result'?link.refs.toolName:data.name??data.call?.name??data.toolCall?.name??link.refs.toolName;
       const callPreview=event.type==='tool/call'?toolCallPreview(name,data.arguments):'';
@@ -511,6 +512,11 @@ export class OperationLogs {
   }
   async usage(parameters) {
     const result = this.store.usage(parameters);
+    this.foreground();
+    return { ...result, coverage:this.coverage() };
+  }
+  async timeline(parameters) {
+    const result = this.store.timeline(parameters);
     this.foreground();
     return { ...result, coverage:this.coverage() };
   }

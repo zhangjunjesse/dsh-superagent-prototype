@@ -8,30 +8,56 @@ const read = name => readFileSync(new URL('./public/' + name, import.meta.url), 
 const html = read('index.html'), css = read('ui.css'), chat = read('chat.js');
 const reply = (id, assistant) => ({ id, user: '问题', assistant, status: 'complete' });
 
-async function page(t, turns) {
+async function page(t, turns, { observeResize = false } = {}) {
   const { window: w } = new JSDOM(html, {
     url: 'https://example.invalid/', runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const d = w.document, find = selector => d.querySelector(selector);
   const thread = find('#thread'), jump = find('#jump-to-latest'), input = find('#input');
-  const errors = [], frames = [], writes = [];
+  const errors = [], frames = new Map(), writes = [];
   w.addEventListener('error', event => errors.push(event.message));
   t.after(() => { w.close(); assert.deepEqual(errors, []); });
   const style = d.createElement('style');
   style.textContent = css; d.head.append(style);
-  w.requestAnimationFrame = callback => frames.push(callback);
-  const frame = () => frames.splice(0).forEach(callback => callback(0));
+  let nextFrameId = 0;
+  w.requestAnimationFrame = callback => {
+    const id = nextFrameId++;
+    frames.set(id, callback);
+    return id;
+  };
+  w.cancelAnimationFrame = id => frames.delete(id);
+  const frame = () => {
+    for (const [id, callback] of [...frames]) if (frames.delete(id)) callback(0);
+  };
   // JSDOM has no layout. Use the live article order and variable heights for
   // geometry, including after the application replaces the entire thread.
-  let position = 0;
+  let position = 0, resize;
+  if (observeResize) {
+    w.ResizeObserver = class {
+      constructor(callback) { this.callback = callback; }
+      observe(target) {
+        if (target === thread) resize = () => this.callback([{ target, contentRect: { height: target.clientHeight } }]);
+      }
+      disconnect() {}
+    };
+  }
   const heights = new Map();
   const height = article => heights.get(article.dataset.chatKey) ?? (article.matches('.user') ? 80 : 420);
   Object.defineProperties(thread, {
-    clientHeight: { value: 240 },
-    scrollHeight: { get: () => Array.from(thread.children).reduce((total, item) => total + height(item), 0) },
-    scrollTop: { get: () => position, set: value => { position = value; writes.push(value); } },
+    clientWidth: { value: 480 },
+    clientHeight: { value: 240, writable: true },
+    scrollHeight: { get: () => thread.clientHeight ? Array.from(thread.children).reduce((total, item) => total + height(item), 0) : 0 },
+    scrollTop: { get: () => position, set: value => {
+      position = Math.max(0, Math.min(value, thread.scrollHeight - thread.clientHeight));
+      writes.push(value);
+    } },
   });
-  thread.getBoundingClientRect = () => ({ top: 50, bottom: 290 });
+  thread.getBoundingClientRect = () => ({ top: 50, bottom: 50 + thread.clientHeight, left: 40, right: 530 });
+  const replaceChildren = thread.replaceChildren;
+  thread.replaceChildren = function (...nodes) {
+    replaceChildren.apply(this, nodes);
+    if (!this.children.length) position = 0;
+  };
   const measure = w.HTMLElement.prototype.getBoundingClientRect;
   w.HTMLElement.prototype.getBoundingClientRect = function () {
     if (this.parentNode !== thread) return measure.call(this);
@@ -43,6 +69,7 @@ async function page(t, turns) {
     return { top, bottom: top + height(this) };
   };
   const scroll = value => { position = value; thread.dispatchEvent(new w.Event('scroll')); };
+  const delayedScroll = async value => { await delay(0); scroll(value); };
   const state = { csrf: 'test', model: { value: { endpoint: 'configured' } }, turns,
     instance: { phase: 'running', canChat: true }, active: null };
   w.TextDecoder = TextDecoder;
@@ -53,16 +80,16 @@ async function page(t, turns) {
   };
   await w.eval(chat);
   frame();
-  const refresh = async () => {
+  const refreshBeforeFrame = async () => {
     d.dispatchEvent(new w.Event('jarvis:instance-updated'));
     await delay(0);
-    frame();
   };
-  return { w, d, find, thread, jump, input, heights, scroll, state, refresh, frame, frames, writes };
+  const refresh = async () => { await refreshBeforeFrame(); frame(); };
+  return { w, d, find, thread, jump, input, heights, scroll, delayedScroll, state, refresh, refreshBeforeFrame, resize, frame, frames, writes };
 }
 
 test('one long turn stays paused even a few pixels above the bottom; only new content changes the pill', async t => {
-  const { jump, thread, state, scroll, refresh, frame } = await page(t, [reply('one', '原文')]);
+  const { w, jump, thread, state, scroll, refresh, frame, frames } = await page(t, [reply('one', '原文')]);
   assert.ok(jump.closest('.conversation'));
   assert.equal(jump.closest('.conversation').querySelector('#thread + .chat-jump-slot button'), jump);
   assert.equal(jump.hidden, true);
@@ -78,7 +105,11 @@ test('one long turn stays paused even a few pixels above the bottom; only new co
   await refresh();
   assert.equal(thread.scrollTop, 254);
   assert.equal(jump.textContent.trim(), '有新消息');
-  jump.click(); frame();
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(frames.size, 1);
+  jump.click();
+  assert.equal(frames.size, 0);
+  frame();
   assert.equal(thread.scrollTop, 260);
   assert.equal(jump.hidden, true);
   scroll(180);
@@ -121,6 +152,439 @@ test('scroll clamping during article insertion cannot pause following or mask la
   assert.equal(thread.scrollTop, thread.scrollHeight - thread.clientHeight);
   scroll(100);
   assert.equal(jump.hidden, false);
+});
+
+test('a delayed scroll at zero after a full render cannot pause following before the next frame', async t => {
+  const { thread, jump, state, refreshBeforeFrame, delayedScroll, frame } = await page(t, [reply('a', '原文'), reply('b', '下文')]);
+  state.turns.push(reply('c', '新回复'));
+  await refreshBeforeFrame();
+  const restored = thread.scrollTop;
+  await delayedScroll(0);
+  assert.ok(jump.hidden, 'the queued scroll must not show the jump button');
+  assert.equal(restored, 1260, 'render restores the bottom synchronously');
+  frame();
+  assert.equal(thread.scrollTop, thread.scrollHeight - thread.clientHeight);
+  assert.ok(jump.hidden);
+});
+
+test('a delayed scroll after replacement cannot move a paused reader to the first turn', async t => {
+  const { thread, jump, state, heights, scroll, refreshBeforeFrame, delayedScroll, frame } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+  ]);
+  scroll(617);
+  heights.set('assistant:a', 495);
+  state.turns[0].status = 'streaming';
+  await refreshBeforeFrame();
+  assert.equal(thread.scrollTop, 692, 'render restores the offset synchronously');
+  await delayedScroll(0);
+  frame();
+  assert.equal(thread.scrollTop, 692);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '回到最新');
+});
+
+test('a late zero after the restore frame preserves following and the paused article, then protection expires', async t => {
+  const { w, thread, jump, state, heights, scroll, delayedScroll, refresh, frame, resize } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'),
+  ], { observeResize: true });
+  let now = 1000;
+  w.performance.now = () => now;
+  state.turns.push(reply('c', '新回复'));
+  await refresh();
+  assert.equal(thread.scrollTop, 1260);
+  now += 16;
+  await delayedScroll(0);
+  assert.ok(jump.hidden);
+  frame();
+  assert.equal(thread.scrollTop, 1260);
+
+  scroll(617);
+  heights.set('assistant:a', 495);
+  state.turns[0].status = 'streaming';
+  await refresh();
+  assert.equal(thread.scrollTop, 692);
+  resize();
+  frame();
+  now += 16;
+  await delayedScroll(0);
+  frame();
+  assert.equal(thread.scrollTop, 692);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '回到最新');
+
+  now += 500;
+  scroll(0);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 0, 'a later direct scroll can reach the first turn');
+});
+
+test('a real scroll gesture during the grace period can still reach the first turn', async t => {
+  const { w, find, thread, jump, scroll, frame, resize } = await page(t, [
+    reply('a', '上文'), reply('b', '下文'),
+  ], { observeResize: true });
+  for (const event of [new w.KeyboardEvent('keydown', { key: 'Home' }),
+    new w.WheelEvent('wheel', { deltaY: -300 }), new w.Event('touchmove', { bubbles: true })]) {
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    frame();
+    const target = event.type === 'touchmove' ? find('.copy-reply svg') : thread;
+    target.dispatchEvent(event);
+    scroll(0);
+    resize();
+    frame();
+    assert.equal(thread.scrollTop, 0, event.type);
+    assert.equal(jump.hidden, false, event.type);
+    jump.click();
+  }
+});
+
+for (const source of ['hashchange', 'ResizeObserver']) {
+  test(`${source} restores the bottom or the paused article when the conversation becomes visible`, async t => {
+    const { w, find, thread, jump, resize, scroll, delayedScroll, frame, heights } = await page(t, [
+      reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+    ], { observeResize: source === 'ResizeObserver' });
+    const show = height => {
+      find('#conversation-page').hidden = !height;
+      thread.clientHeight = height;
+      if (resize) resize();
+      else {
+        w.history.replaceState(null, '', height ? '#' : '#logs');
+        w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+      }
+    };
+    show(0);
+    frame();
+    show(500);
+    await delayedScroll(0);
+    assert.ok(jump.hidden);
+    frame();
+    assert.equal(thread.scrollTop, 1000);
+    assert.ok(jump.hidden);
+
+    scroll(617);
+    show(0);
+    await delayedScroll(0);
+    frame();
+    heights.set('assistant:a', 495);
+    show(500);
+    await delayedScroll(0);
+    frame();
+    assert.equal(thread.scrollTop, 692);
+    assert.equal(jump.hidden, false);
+    assert.equal(jump.textContent.trim(), '回到最新');
+  });
+}
+
+test('visibility changes protect both following and the paused article before any resize notification', async t => {
+  const { w, d, thread, jump, heights, scroll, delayedScroll, frame, resize } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+  ], { observeResize: true });
+  const visibility = value => {
+    Object.defineProperty(d, 'visibilityState', { configurable: true, value });
+    d.dispatchEvent(new w.Event('visibilitychange'));
+  };
+  // Background tabs can keep their layout and receive a final frame.
+  resize();
+  visibility('hidden');
+  frame();
+  await delayedScroll(0);
+  assert.ok(jump.hidden);
+  visibility('visible');
+  await delayedScroll(0);
+  assert.ok(jump.hidden);
+  frame();
+  assert.equal(thread.scrollTop, 1260);
+
+  scroll(617);
+  visibility('hidden');
+  heights.set('assistant:a', 495);
+  resize();
+  frame();
+  await delayedScroll(0);
+  visibility('visible');
+  await delayedScroll(0);
+  frame();
+  assert.equal(thread.scrollTop, 692);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '回到最新');
+
+  // A visible notification alone must arm protection and schedule a restore.
+  visibility('visible');
+  await delayedScroll(0);
+  frame();
+  assert.equal(thread.scrollTop, 692);
+});
+
+function threadControls(d, find) {
+  const bubble = find('.jarvis .bubble');
+  const controls = [find('.copy-reply svg')];
+  for (const tag of ['a', 'summary', 'input', 'textarea', 'span']) {
+    const el = d.createElement(tag);
+    if (tag === 'span') el.setAttribute('role', 'button');
+    bubble.append(el);
+    controls.push(el);
+  }
+  return controls;
+}
+
+test('clicks inside the thread and non-scroll keys leave the pending restore intact', async t => {
+  const { w, d, find, thread, jump, frames, delayedScroll, frame } = await page(t, [
+    reply('a', '回答\n```jarvis-actions\n{"actions":[{"kind":"prompt","label":"追问","text":"继续"}]}\n```'),
+  ]);
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+  const targets = [find('.chat-action-chip'), ...threadControls(d, find), find('.jarvis .bubble'), thread];
+  for (const target of targets) {
+    target.dispatchEvent(new w.MouseEvent('pointerdown', { bubbles: true, clientX: 100, clientY: 80 }));
+    if (target.matches('button, summary, [role="button"]')) {
+      target.dispatchEvent(new w.KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    }
+    if (target.matches('input, textarea')) {
+      target.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    }
+    assert.equal(frames.size, 1);
+  }
+  for (const key of ['Tab', 'Enter', 'a']) thread.dispatchEvent(new w.KeyboardEvent('keydown', { key }));
+  await delayedScroll(0);
+  assert.ok(jump.hidden);
+  frame();
+  assert.equal(thread.scrollTop, 260);
+});
+
+test('horizontal wheel motion and touches on controls leave the pending restore intact', async t => {
+  const { w, d, thread, find, jump, frames, delayedScroll, frame } = await page(t, [reply('a', '回答')]);
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaX: -120, deltaY: 0 }));
+  assert.equal(frames.size, 1);
+  for (const control of threadControls(d, find)) {
+    control.dispatchEvent(new w.Event('touchstart', { bubbles: true }));
+    assert.equal(frames.size, 1, control.tagName);
+  }
+  await delayedScroll(0);
+  assert.ok(jump.hidden);
+  frame();
+  assert.equal(thread.scrollTop, 260);
+});
+
+test('horizontal touch swipes on the thread and copy button preserve the pending restore', async t => {
+  const { w, thread, find, jump, frames, frame, delayedScroll } = await page(t, [reply('a', '回答')]);
+  const touch = (target, type, x, y) => {
+    const event = new w.Event(type, { bubbles: true });
+    const points = x === undefined ? [] : [{ clientX: x, clientY: y }];
+    target.dispatchEvent(Object.assign(event, type === 'touchstart' ? { touches: points } : { changedTouches: points }));
+  };
+  for (const target of [thread, find('.copy-reply svg')]) {
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    touch(target, 'touchstart', 100, 80);
+    touch(target, 'touchmove', 140, 80);
+    touch(target, 'touchmove', 140, 120);
+    touch(target, target === thread ? 'touchend' : 'touchcancel');
+    assert.equal(frames.size, 1);
+    await delayedScroll(0);
+    assert.ok(jump.hidden);
+    frame();
+    assert.equal(thread.scrollTop, 260);
+  }
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+  touch(thread, 'touchstart', 100, 80);
+  touch(thread, 'touchmove', 100, 120);
+  assert.equal(frames.size, 0, 'vertical movement still takes over');
+});
+
+test('downward scrolling survives resize, navigation and redraw before scroll and resumes following at the bottom', async t => {
+  const { w, thread, jump, state, scroll, resize, frame, refresh } = await page(t, [
+    reply('a', '上文'), reply('b', '中间'), reply('c', '下文'),
+  ], { observeResize: true });
+  for (const event of [new w.WheelEvent('wheel', { deltaY: 400 }),
+    ...['ArrowDown', 'PageDown', 'End'].map(key => new w.KeyboardEvent('keydown', { key }))]) {
+    scroll(700);
+    thread.dispatchEvent(event);
+    const end = event.key === 'End';
+    const top = end ? thread.scrollHeight - thread.clientHeight : 1100;
+    thread.scrollTop = top;
+    resize();
+    frame();
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    assert.equal(thread.scrollTop, top);
+    state.turns.push(reply(event.key || event.type, '新回复'));
+    await refresh();
+    thread.dispatchEvent(new w.Event('scroll'));
+    assert.equal(thread.scrollTop, end ? thread.scrollHeight - thread.clientHeight : 1100);
+    assert.equal(jump.hidden, end);
+  }
+});
+
+test('a compositor scroll before the passive wheel listener stays paused past the 250 ms timeout', async t => {
+  const { w, thread, jump, frame, state, refresh } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+  ]);
+  assert.equal(thread.scrollTop, 1260);
+  thread.scrollTop = 760;
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -250 }));
+  const pausedBeforeScroll = !jump.hidden;
+  thread.dispatchEvent(new w.Event('scroll'));
+  await delay(350);
+  frame();
+  assert.equal(thread.scrollTop, 760);
+  assert.ok(pausedBeforeScroll, 'the wheel listener already saw the new position');
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '回到最新');
+  state.turns.push(reply('d', '新回复'));
+  await refresh();
+  assert.equal(thread.scrollTop, 760);
+  assert.equal(jump.textContent.trim(), '有新消息');
+});
+
+test('a scroll matching the touch position still updates the paused article and releases layout', async t => {
+  const { w, thread, jump, heights, scroll, resize, frame } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+  ], { observeResize: true });
+  scroll(760);
+  // The movement is too small to infer from touchmove alone.
+  thread.scrollTop = 759.5;
+  thread.dispatchEvent(new w.Event('touchmove'));
+  thread.dispatchEvent(new w.Event('scroll'));
+  heights.set('assistant:a', 500);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 839.5);
+  assert.equal(jump.hidden, false);
+  thread.scrollTop = thread.scrollHeight - thread.clientHeight;
+  thread.dispatchEvent(new w.Event('touchmove'));
+  assert.ok(jump.hidden, 'touchmove already reached the bottom before scroll');
+});
+
+test('upward intent survives redraw, resize and navigation before the browser delivers scroll', async t => {
+  const { w, thread, jump, state, frame, resize, refreshBeforeFrame } = await page(t, [
+    reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
+  ], { observeResize: true });
+  for (const event of [new w.WheelEvent('wheel', { deltaY: -120 }),
+    ...['ArrowUp', 'PageUp', 'Home'].map(key => new w.KeyboardEvent('keydown', { key }))]) {
+    const label = event.key || event.type;
+    const top = event.key === 'Home' ? 0 : 617;
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    thread.dispatchEvent(event);
+    thread.scrollTop = top;
+    resize();
+    frame();
+    assert.equal(thread.scrollTop, top, label + ' before resize');
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    assert.equal(thread.scrollTop, top, label + ' before navigation');
+    state.turns.push(reply(label, '新回复'));
+    await refreshBeforeFrame();
+    assert.equal(thread.scrollTop, top, label + ' before redraw');
+    frame();
+    assert.equal(thread.scrollTop, top);
+    thread.dispatchEvent(new w.Event('scroll'));
+    assert.equal(jump.hidden, false);
+    jump.click();
+  }
+});
+
+test('upward intent also wins when the viewport moves only after a redraw', async t => {
+  const { w, thread, jump, scroll, state, refreshBeforeFrame, frame, resize } = await page(t, [
+    reply('a', '上文'), reply('b', '下文'),
+  ], { observeResize: true });
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -120 }));
+  thread.dispatchEvent(new w.Event('scroll')); // An earlier write reports the same position.
+  state.turns.push(reply('c', '新回复'));
+  await refreshBeforeFrame();
+  assert.equal(thread.scrollTop, 760, 'the new reply must not pull the viewport down');
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+  scroll(640);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 640);
+  assert.equal(jump.hidden, false);
+});
+
+test('upward intent without movement releases deferred layout and following resumes', async t => {
+  const { w, thread, jump, heights, state, refresh, resize, frame } = await page(t, [
+    reply('a', '上文'), reply('b', '下文'),
+  ], { observeResize: true });
+  // A nested scroll area may consume the wheel without moving the conversation.
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -120 }));
+  state.turns.push(reply('c', '新回复'));
+  await refresh();
+  assert.equal(thread.scrollTop, 760);
+  heights.set('assistant:c', 500);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 760);
+  await delay(350);
+  frame();
+  assert.equal(thread.scrollTop, 1340);
+  assert.ok(jump.hidden);
+});
+
+test('scroll gestures take over during restoration and direct scrolling works as soon as the frame settles', async t => {
+  const { w, thread, jump, state, refreshBeforeFrame, frames, frame } = await page(t, [reply('a', '原文')]);
+  for (const event of [
+    new w.WheelEvent('wheel', { deltaY: -120 }), new w.Event('touchstart'),
+    new w.MouseEvent('pointerdown', { clientX: 525, clientY: 80 }),
+    ...['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].map(key => new w.KeyboardEvent('keydown', { key })),
+  ]) {
+    state.turns.push(reply(event.key || event.type, '新回复'));
+    await refreshBeforeFrame();
+    assert.equal(frames.size, 1);
+    const pending = frames.values().next().value;
+    thread.dispatchEvent(event);
+    assert.equal(frames.size, 0, event.key || event.type);
+    // The browser can move the viewport before delivering the scroll event.
+    thread.scrollTop = 0;
+    pending(0);
+    assert.equal(thread.scrollTop, 0);
+    thread.dispatchEvent(new w.Event('scroll'));
+    assert.equal(jump.hidden, false, event.key || event.type);
+    assert.equal(jump.textContent.trim(), '回到最新');
+    frame();
+    assert.equal(thread.scrollTop, 0);
+    jump.click();
+    frame();
+    assert.ok(jump.hidden);
+  }
+  thread.scrollTop = 120;
+  thread.dispatchEvent(new w.Event('scroll'));
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '回到最新');
+});
+
+test('jump to latest works immediately after a lost frame and ignores its late callback', async t => {
+  const { thread, jump, scroll, state, refreshBeforeFrame, refresh, frames, writes } = await page(t, [reply('a', '上文')]);
+  scroll(120);
+  state.turns.push(reply('b', '新回复'));
+  await refreshBeforeFrame();
+  const pending = frames.values().next().value;
+  frames.clear();
+  assert.equal(jump.textContent.trim(), '有新消息');
+  jump.click();
+  assert.ok(jump.hidden);
+  assert.equal(jump.textContent.trim(), '回到最新');
+  assert.equal(thread.scrollTop, 760);
+  assert.equal(frames.size, 0);
+  thread.scrollTop = 120;
+  writes.length = 0;
+  pending(0);
+  assert.deepEqual(writes, []);
+  state.turns.push(reply('c', '继续'));
+  await refresh();
+  assert.equal(thread.scrollTop, 1260);
+  scroll(100);
+  assert.equal(jump.hidden, false);
+});
+
+test('a dropped layout frame recovers without a user gesture or another render', async t => {
+  const { w, thread, heights, frames, frame } = await page(t, [reply('a', '上文')]);
+  heights.set('assistant:a', 500);
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(frames.size, 1);
+  frames.clear();
+  await delay(350);
+  assert.equal(thread.scrollTop, 340);
+  heights.set('assistant:a', 580);
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(frames.size, 1);
+  frame();
+  assert.equal(thread.scrollTop, 420);
 });
 
 test('the visible assistant message keeps its offset through replacement, details and sidebar reflow', async t => {
@@ -168,7 +632,7 @@ test('sending resumes following, multiple stream deltas coalesce, and scrolling 
   for (const text of ['甲', '乙', '丙']) emit({ type: 'delta', text });
   await delay(0);
   assert.match(thread.textContent, /甲乙丙/);
-  assert.equal(frames.length, 1);
+  assert.equal(frames.size, 1);
   writes.length = 0;
   frame();
   assert.deepEqual(writes, [760]);

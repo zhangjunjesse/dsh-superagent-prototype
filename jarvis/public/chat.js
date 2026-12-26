@@ -32,9 +32,19 @@
   };
   const jump = byId('jump-to-latest');
   let isRendering = false;
-  const reading = { following: true, unread: false, anchor: null, framePending: false, writtenTop: null };
+  const pageHidden = () => document.hidden || document.visibilityState === 'hidden';
+  const reading = {
+    following: true, unread: false, anchor: null, suppressScroll: false, writtenTop: null,
+    protectZeroUntil: 0, pendingScroll: null,
+    framePending: false, frameId: null, frameTimer: null,
+  };
   const nextFrame = window.requestAnimationFrame?.bind(window) ?? (callback => setTimeout(callback, 0));
-  const messageSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleReading);
+  const cancelFrame = window.cancelAnimationFrame?.bind(window) ?? clearTimeout;
+  const messageSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+    // A scroll on reveal can arrive before the observer reports the new height.
+    if (!thread.clientHeight) reading.suppressScroll = true;
+    else scheduleReading();
+  });
   messageSizes?.observe(thread);
 
   function showReadingState() {
@@ -43,12 +53,17 @@
     const label = jump.querySelector('span'), text = reading.unread ? '有新消息' : '回到最新';
     if (label.textContent !== text) label.textContent = text;
   }
-  function followLatest() {
+  function followLatest({ immediate = false } = {}) {
+    clearScrollIntent();
     reading.following = true;
     reading.unread = false;
     reading.anchor = null;
     showReadingState();
-    scheduleReading();
+    if (!immediate) return scheduleReading();
+    cancelReadingFrame();
+    reading.suppressScroll = false;
+    thread.scrollTop = thread.scrollHeight;
+    reading.writtenTop = thread.scrollTop;
   }
   function markNewReply() {
     if (reading.following || reading.unread) return;
@@ -71,47 +86,177 @@
       offset: article ? article.getBoundingClientRect().top - top : 0,
     };
   }
-  function scheduleReading() {
-    if (reading.framePending) return;
-    reading.framePending = true;
-    nextFrame(() => {
-      reading.framePending = false;
-      const { anchor, following } = reading;
-      if (!thread.clientHeight) return;
-      const bottom = Math.max(0, thread.scrollHeight - thread.clientHeight);
-      let target = bottom;
-      if (!following && anchor) {
-        if (anchor.key && !anchor.article?.isConnected) {
-          anchor.article = Array.from(thread.children).find(article => article.dataset.chatKey === anchor.key);
-        }
-        target = anchor.article
-          ? thread.scrollTop + anchor.article.getBoundingClientRect().top - thread.getBoundingClientRect().top - anchor.offset
-          : anchor.scrollTop;
-        target = Math.max(0, Math.min(target, bottom));
+  function applyReading({ settle }) {
+    const height = thread.clientHeight;
+    if (!height || pageHidden()) {
+      reading.suppressScroll = true;
+      return;
+    }
+    const { anchor, following } = reading;
+    const bottom = Math.max(0, thread.scrollHeight - height);
+    let target = bottom;
+    if (anchor && (!following || reading.pendingScroll)) {
+      if (anchor.key && !anchor.article?.isConnected) {
+        anchor.article = Array.from(thread.children).find(article => article.dataset.chatKey === anchor.key);
       }
-      if (Math.abs(thread.scrollTop - target) > 0.5) {
-        thread.scrollTop = target;
-        reading.writtenTop = thread.scrollTop;
-      }
+      target = anchor.article
+        ? thread.scrollTop + anchor.article.getBoundingClientRect().top - thread.getBoundingClientRect().top - anchor.offset
+        : anchor.scrollTop;
+      target = Math.max(0, Math.min(target, bottom));
+    }
+    // Reassert the restored position once layout has settled, including rounded writes.
+    if ((settle && reading.suppressScroll) || Math.abs(thread.scrollTop - target) > 0.5) {
+      thread.scrollTop = target;
+      reading.writtenTop = thread.scrollTop;
+    }
+    if (settle) {
+      // A redraw can deliver its reset to zero just after the restoration frame.
+      if (reading.suppressScroll) reading.protectZeroUntil = performance.now() + 80;
+      reading.suppressScroll = false;
       if (!following && bottom - target <= 1) followLatest();
-    });
+    }
   }
-  thread.addEventListener('scroll', () => {
+  function restoreReading() {
+    // Replacing or revealing the thread can queue a scroll at zero after render returns.
+    if (pageHidden() || !thread.clientHeight) clearScrollIntent();
+    if (reading.pendingScroll) return;
+    reading.suppressScroll = true;
+    cancelReadingFrame();
+    if (pageHidden()) return;
+    applyReading({ settle: false });
+    scheduleReading();
+  }
+  function cancelReadingFrame() {
+    if (reading.frameId !== null) cancelFrame(reading.frameId);
+    clearTimeout(reading.frameTimer);
+    reading.frameId = reading.frameTimer = null;
+    reading.framePending = false;
+  }
+  function scheduleReading() {
+    if (reading.framePending || reading.pendingScroll || !thread.isConnected || pageHidden()) return;
+    reading.framePending = true;
+    const settle = () => {
+      if (reading.frameId !== id) return;
+      cancelReadingFrame();
+      applyReading({ settle: true });
+    };
+    const id = nextFrame(settle);
+    reading.frameId = id;
+    // A dropped frame must not block subsequent layout updates indefinitely.
+    reading.frameTimer = setTimeout(settle, 250);
+  }
+  function clearScrollIntent() {
+    if (!reading.pendingScroll) return;
+    clearTimeout(reading.pendingScroll.timer);
+    reading.pendingScroll = null;
+    if (reading.following) reading.anchor = null;
+  }
+  let touchStart = null;
+  function onThreadTouch(event) {
+    if (event.type === 'touchend' || event.type === 'touchcancel') {
+      touchStart = null;
+      return;
+    }
+    const touch = event.touches?.[0] ?? event.changedTouches?.[0];
+    const point = Number.isFinite(touch?.clientX) && Number.isFinite(touch?.clientY)
+      ? { x: touch.clientX, y: touch.clientY } : null;
+    if (!point) touchStart = null;
+    if (event.type === 'touchstart') {
+      // Wait for a direction even if the swipe starts on a button.
+      touchStart = point;
+      if (point || event.target.closest('button, a, summary, input, textarea, [role="button"]')) return;
+    } else if (touchStart && Math.abs(point.y - touchStart.y) <= Math.abs(point.x - touchStart.x)) return;
+    onScrollIntent(event);
+  }
+  // Allow only rounding of fractional scroll positions at the lower edge.
+  function atThreadBottom() {
+    return thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1;
+  }
+  function threadHasMoved() {
+    if (!reading.following && atThreadBottom()) return true;
+    // A layout adjustment can move the saved article since it was captured.
+    if (reading.writtenTop !== null) return thread.scrollTop !== reading.writtenTop;
+    if (reading.following) return !atThreadBottom();
+    return reading.anchor && Math.abs(thread.scrollTop - reading.anchor.scrollTop) > 1;
+  }
+  function onScrollIntent(event) {
+    if (event.type === 'wheel' && event.deltaY === 0) return;
+    if (event.type === 'pointerdown') {
+      // Only the scrollbar gutter belongs to the thread and lies outside its client area.
+      if (event.target !== thread || event.button !== 0) return;
+      const { left, right } = thread.getBoundingClientRect();
+      const start = left + thread.clientLeft;
+      if (event.clientX < left || event.clientX >= right ||
+          (event.clientX >= start && event.clientX < start + thread.clientWidth)) return;
+    }
+    if (event.type === 'keydown') {
+      if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
+      if (event.target.closest('input, textarea') ||
+          (event.key === ' ' && event.target.closest('button, summary, [role="button"]'))) return;
+    }
+    cancelReadingFrame();
+    reading.suppressScroll = false;
+    reading.protectZeroUntil = 0;
+    if (event.type === 'wheel' || event.type === 'touchmove') {
+      // The compositor can move the viewport before a passive listener runs.
+      // Keep an unchanged write marked until its own scroll event arrives.
+      if (threadHasMoved()) {
+        reading.writtenTop = null;
+        onThreadScroll();
+        return;
+      }
+    } else reading.writtenTop = null;
+    // Defer layout writes until the browser reports the movement. A nested
+    // scroller can consume the gesture, so don't wait indefinitely.
+    if (event.type === 'wheel' || event.type === 'keydown' || event.type === 'touchmove') {
+      reading.pendingScroll ??= { top: thread.scrollTop };
+      const pending = reading.pendingScroll;
+      clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => {
+        clearScrollIntent();
+        if (thread.scrollTop !== pending.top) onThreadScroll();
+        else scheduleReading();
+      }, 250);
+    }
+  }
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    thread.addEventListener(type, onThreadTouch, { capture: true, passive: true });
+  }
+  for (const type of ['wheel', 'pointerdown', 'keydown']) {
+    thread.addEventListener(type, onScrollIntent, { capture: true, passive: true });
+  }
+  function onThreadScroll() {
     if (isRendering) return;
+    if (!thread.clientHeight || pageHidden()) {
+      reading.suppressScroll = true;
+      return;
+    }
+    if (reading.suppressScroll) {
+      scheduleReading();
+      return;
+    }
     // Our last write can fire after the next delta has already increased scrollHeight.
-    const writtenTop = reading.writtenTop;
+    if (thread.scrollTop === reading.writtenTop) return;
+    if (thread.scrollTop === 0 && reading.writtenTop > 0 && performance.now() < reading.protectZeroUntil) {
+      applyReading({ settle: false });
+      return;
+    }
+    clearScrollIntent();
+    reading.protectZeroUntil = 0;
     reading.writtenTop = null;
-    if (thread.scrollTop === writtenTop) return;
-    // Allow only rounding of fractional scroll positions at the lower edge.
-    if (thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1) {
-      if (!reading.following) followLatest();
+    recordScrollPosition();
+  }
+  function recordScrollPosition() {
+    if (atThreadBottom()) {
+      if (!reading.following || reading.pendingScroll) followLatest();
       return;
     }
     reading.following = false;
     rememberPosition();
     showReadingState();
-  }, { passive: true });
-  jump.addEventListener('click', followLatest);
+  }
+  thread.addEventListener('scroll', onThreadScroll, { passive: true });
+  jump.addEventListener('click', () => followLatest({ immediate: true }));
   thread.addEventListener('click', event => {
     if (reading.following && event.target.closest('summary')) {
       rememberPosition();
@@ -1517,6 +1662,31 @@
     return Object.keys(update).length > 1 ? update : null;
   }
 
+  // Each reviewed matter should have one original record and one write.
+  // A conflicting or invalid fragment blocks that matter, including retries.
+  function mergeSyncUpdates(updates) {
+    const byId = new Map();
+    for (const update of updates) {
+      const { matterId } = update;
+      const merged = byId.get(matterId) ?? { matterId };
+      let warning = merged.warning || update.warning;
+      for (const [key, name] of Object.entries(syncFields)) {
+        if (warning || !Object.hasOwn(update, key)) continue;
+        if (!Object.hasOwn(merged, key)) {
+          merged[key] = update[key];
+          continue;
+        }
+        const first = normalizeSyncField(key, merged[key]);
+        const next = normalizeSyncField(key, update[key]);
+        // Normalization can otherwise hide an invalid tab or line break.
+        warning = syncFieldError(key, merged[key], first) || syncFieldError(key, update[key], next);
+        if (!warning && first !== next) warning = `这项的${name}有不同说法，请核对后再同步`;
+      }
+      byId.set(matterId, warning ? { matterId, warning } : merged);
+    }
+    return [...byId.values()];
+  }
+
   // An explicit empty list supersedes earlier actions. A malformed fence
   // does not. Only the structural scanner supplies closed fences to chat.
   function parseActionPayload(raw, { preview = false } = {}) {
@@ -1536,8 +1706,11 @@
         if (text && text.length <= 500) valid.push({ kind, label: misleading ? '填入输入框' : label, text });
       } else if (kind === 'ledger_sync' && Array.isArray(action.updates)
         && action.updates.length >= 1 && action.updates.length <= 10) {
-        const updates = action.updates.map(item => parseSyncUpdate(item, preview));
-        if (updates.every(Boolean)) valid.push({ kind, label: misleading ? '同步到项目管理' : label, updates });
+        const parsed = action.updates.map(item => parseSyncUpdate(item, preview));
+        if (!parsed.every(Boolean)) continue;
+        const updates = mergeSyncUpdates(parsed);
+        if (!preview && updates.some(update => update.warning)) continue;
+        valid.push({ kind, label: misleading ? '同步到项目管理' : label, updates });
       }
     }
     return valid.length || !actions.length ? valid : null;
@@ -1649,6 +1822,10 @@
       if (project?.name) title.append(taskNode('small', '', ' · ' + project.name));
       body.append(title);
       if (update.warning) body.append(taskNode('span', 'chat-sync-warning', update.warning));
+      if (matter.status === 'cancelled' && update.status === 'done') {
+        invalid = true;
+        body.append(taskNode('span', 'chat-sync-warning', '事项已取消，请先重新打开，再标为已完成'));
+      }
       for (const [key, name] of Object.entries(syncFields)) {
         if (!Object.hasOwn(update, key)) continue;
         const before = normalizeSyncField(key, matter[key] ?? '');
@@ -1930,11 +2107,12 @@
     else svg.append(c('circle', { cx: '12', cy: '12', r: '9', opacity: '0.28' }), c('path', { d: 'M12 3a9 9 0 0 1 9 9' }), c('circle', { cx: '12', cy: '12', r: '2.5', fill: 'currentColor', stroke: 'none' }));
     return svg;
   }
-  function matterStatusPresentation(matter) {
+  function matterStatusPresentation(matter, kind = window.jarvisProjectsMatters?.attentionKind?.(matter)) {
     if (matter.status === 'attention') {
-      if (matter.actionType === 'accept') return { text: '待你验收', cta: '去验收 →' };
-      if (matter.actionType === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
-      return { text: '待你决定', cta: '去决定 →' };
+      if (kind === 'accept' || kind === 'manual_accept') return { text: '待你验收', cta: '去验收 →' };
+      if (kind === 'clarify') return { text: '待你澄清', cta: '去澄清 →' };
+      if (kind === 'decide') return { text: '待你决定', cta: '去决定 →' };
+      return { text: '待你确认', cta: '去确认 →' };
     }
     if (matter.status === 'blocked') return { text: '受阻', cta: '查看事项 →' };
     if (matter.status === 'paused') return { text: '已暂停', cta: '查看事项 →' };
@@ -1988,11 +2166,64 @@
     });
     return button;
   }
-  function updateMatterAnchorBarNode(anchor, matter) {
+  // Legacy batch turns can inherit the first matter's ID even without tags.
+  // Check the original entries before taskReferences merges duplicate work refs.
+  function hasBatchScopes(turn) {
+    const multiple = entry => Array.isArray(entry?.requirementScopes) && entry.requirementScopes.length > 1;
+    return [turn.work, turn.workRefs, turn.gatewayReceipts].some(source =>
+      Array.isArray(source) ? source.some(multiple) : multiple(source));
+  }
+  function sharesTurnWork(turn, matter, matters) {
+    if (hasBatchScopes(turn)) return true;
+    if (turn.matterId && turn.matterId === matter?.id) return false;
+    const refs = new Set(taskReferences(turn).map(ref => ref.workRef));
+    if (turn.workRef) refs.add(turn.workRef);
+    if (!refs.size) return false;
+    let first;
+    for (const item of matters || []) {
+      if (item.status === 'done' || item.status === 'cancelled') continue;
+      if (!refs.has(item.activeWorkRef) && !item.workRefs?.some(ref => refs.has(ref))) continue;
+      if (first && first.id !== item.id) return true;
+      first = item;
+    }
+    return false;
+  }
+  function matterLinkForTurn(turn, pm, state) {
+    const matter = pm?.findMatterForTurn?.(turn) ||
+      (!state?.loaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
+    return { matter, shared: sharesTurnWork(turn, matter, state?.matters) };
+  }
+  // Reuse the focused button, but submit the exact record last rendered on it.
+  const anchorAcceptTargets = new WeakMap();
+  async function acceptFromAnchor(event) {
+    event.stopPropagation();
+    const accept = event.currentTarget;
+    if (!accept.isConnected || accept.disabled || window.projectsMattersUI?.isSaving?.()) return;
+    const { matter, turn } = anchorAcceptTargets.get(accept);
+    if (sharesTurnWork(turn, matter, window.jarvisProjectsMatters?.getState?.()?.matters)) {
+      syncAnchorBarsInPlace();
+      return;
+    }
+    const cta = accept.parentElement.querySelector('.anchor-cta');
+    const hadFocus = document.activeElement === accept;
+    accept.disabled = true;
+    accept.setAttribute('aria-busy', 'true');
+    try {
+      await window.projectsMattersUI?.acceptDoneOnMatter?.(matter);
+    } finally {
+      accept.removeAttribute('aria-busy');
+      accept.disabled = false;
+      if (hadFocus && cta.isConnected && document.activeElement === document.body) {
+        (accept.isConnected ? accept : cta).focus({ preventScroll: true });
+      }
+    }
+  }
+  function updateMatterAnchorBarNode(anchor, turn, { matter, shared }) {
     const pm = window.jarvisProjectsMatters;
     const proj = matter.projectId ? pm?.getProject?.(matter.projectId) : null;
     const status = matter.status || 'active';
-    const pres = matterStatusPresentation(matter);
+    const kind = pm?.attentionKind?.(matter);
+    const pres = matterStatusPresentation(matter, kind);
     anchor.className = `matter-anchor-bar is-${status}`;
     anchor.setAttribute('data-open-matter-id', matter.id);
 
@@ -2024,8 +2255,30 @@
     const cta = right.querySelector('.anchor-cta');
     cta.textContent = pres.cta;
     cta.setAttribute('aria-label', pres.cta.replace(' →', '') + '，' + titleSpan.textContent);
+    let accept = right.querySelector('.anchor-accept');
+    right.querySelector('.anchor-manual-check')?.remove();
+    if (shared || (kind !== 'accept' && kind !== 'manual_accept')) {
+      if (accept && document.activeElement === accept) cta.focus({ preventScroll: true });
+      accept?.remove();
+      return;
+    }
+    if (!accept) {
+      accept = taskNode('button', 'anchor-accept pm-btn-solid emerald', '验收通过');
+      accept.type = 'button';
+      accept.addEventListener('click', acceptFromAnchor);
+      right.append(accept);
+    }
+    anchorAcceptTargets.set(accept, { matter, turn });
+    if (kind === 'manual_accept' || !matter.verification) {
+      accept.before(taskNode('span', 'anchor-manual-check pm-mini-badge warn', '待亲自核对'));
+      accept.title = pm.attentionPresentation?.(matter)?.manualCue ||
+        '系统暂未生成自动实测记录，请亲自核对实际效果后再确认验收。';
+    } else accept.removeAttribute('title');
+    accept.setAttribute('aria-label', `${accept.title}验收通过，完成「${titleSpan.textContent}」`);
+    // A turn summary alone is not the full record needed for the revision check.
+    accept.disabled = !pm.getMatter?.(matter.id) || accept.hasAttribute('aria-busy');
   }
-  function createMatterAnchorBar(matter, turn) {
+  function createMatterAnchorBar(turn, link) {
     const anchor = document.createElement('div');
     const first = turn.workRefs?.[0];
     const fallback = typeof first === 'string' ? first : first?.workRef;
@@ -2035,32 +2288,26 @@
     cta.type = 'button';
     right.append(taskNode('span', 'anchor-status'), cta);
     anchor.append(taskNode('span', 'anchor-main'), right);
-    updateMatterAnchorBarNode(anchor, matter);
+    updateMatterAnchorBarNode(anchor, turn, link);
     anchor.addEventListener('click', () => window.jarvisProjectsMatters?.openMatter?.(anchor.getAttribute('data-open-matter-id')));
     return anchor;
   }
   function syncAnchorBarsInPlace() {
     const pm = window.jarvisProjectsMatters;
     if (!pm || !jarvis.state?.projectsMatters) return;
-    const pmLoaded = Boolean(pm.getState?.()?.loaded);
-    let needsRender = false;
-    for (const anchor of thread.querySelectorAll('.matter-anchor-bar[data-open-matter-id]')) {
-      const m = pm.getMatter?.(anchor.getAttribute('data-open-matter-id'));
-      if (m) updateMatterAnchorBarNode(anchor, m);
-      else if (pmLoaded) needsRender = true;
-    }
-    if (!needsRender) {
-      for (const turn of turns) {
-        const linked = pm.findMatterForTurn?.(turn) || (!pmLoaded && turn.matterSummary ? turn.matterSummary : null);
-        const turnEl = nodes.get(turn.id)?.body;
-        if (linked && turnEl && !turnEl.querySelector('.matter-anchor-bar')) {
-          needsRender = true;
-          break;
-        }
+    const state = pm.getState?.();
+    for (const turn of turns) {
+      const body = nodes.get(turn.id)?.body;
+      if (!body) continue;
+      const link = matterLinkForTurn(turn, pm, state);
+      const anchor = body.querySelector('.matter-anchor-bar');
+      if (anchor?.dataset.openMatterId !== link.matter?.id ||
+          Boolean(body.querySelector('.shared-matters')) !== (!link.matter && link.shared)) {
+        return render();
       }
+      if (anchor) updateMatterAnchorBarNode(anchor, turn, link);
     }
-    if (needsRender) render();
-    else scheduleReading();
+    scheduleReading();
   }
   function appendArtifactsDrawer(turn, turnArtifacts, container, drawerFocus) {
     if (!turnArtifacts.length) return;
@@ -2109,8 +2356,17 @@
     for (const button of anchorCopyTimers.keys()) clearAnchorCopyTimer(button);
     messageSizes?.disconnect();
     messageSizes?.observe(thread);
+    // Capture any movement before replaceChildren resets scrollTop, even if
+    // the scroll event has not arrived yet.
+    const pending = reading.pendingScroll;
+    if (pending && thread.clientHeight && !pageHidden()) {
+      if (thread.scrollTop !== pending.top) recordScrollPosition();
+      else rememberPosition();
+    }
     thread.replaceChildren(); nodes.clear(); taskCards.clear();
     const projection = projectedTurns();
+    const pm = jarvis.state?.projectsMatters && window.jarvisProjectsMatters;
+    const pmState = pm?.getState?.();
     const lastArtifactTurn = new Map();
     for (const turn of projection) {
       if (turn.local) continue;
@@ -2189,11 +2445,9 @@
       }
       const turnArtifacts = validTurnArtifacts(turn.artifacts).filter(artifact => lastArtifactTurn.get(artifact.url) === turn.id);
       if (jarvis.state?.projectsMatters) {
-        const pm = window.jarvisProjectsMatters;
-        const pmLoaded = Boolean(pm?.getState?.()?.loaded);
-        const linkedMatter = pm?.findMatterForTurn?.(turn) || (!pmLoaded && turn.matterSummary ? { ...turn.matterSummary, workRefs: [] } : null);
-        if (linkedMatter) {
-          node.body.append(createMatterAnchorBar(linkedMatter, turn));
+        const link = matterLinkForTurn(turn, pm, pmState);
+        if (link.matter) {
+          node.body.append(createMatterAnchorBar(turn, link));
           // A delivery may combine ordinary matter updates and research.
           // Keep only independently registered research downloads in chat.
           if (Array.isArray(turn.researchArtifactUrls)) {
@@ -2201,6 +2455,12 @@
             appendArtifactsDrawer(turn, turnArtifacts.filter(item => research.has(item.url)), node.body, drawerFocus);
           }
         } else {
+          if (link.shared) {
+            const show = taskNode('button', 'anchor-cta shared-matters', '关联了多个事项，查看项目与事项 →');
+            show.type = 'button';
+            show.addEventListener('click', () => window.jarvisLayout?.setOverview?.(true));
+            node.body.append(show);
+          }
           for (const ref of taskReferences(turn)) {
             const row = document.createElement('div'); row.className = 'pm-legacy-ref-row';
             row.append(document.createTextNode(`历史任务 ${ref.workRef}`));
@@ -2237,7 +2497,10 @@
     if (pendingPrompt && !pendingPrompt.panel.isConnected) closePrompt();
     if (actionFocus?.isConnected) actionFocus.focus({ preventScroll: true });
     if (messageSizes) for (const article of thread.children) messageSizes.observe(article);
-    scheduleReading();
+    if (reading.pendingScroll && thread.clientHeight && !pageHidden()) {
+      applyReading({ settle: false });
+      reading.pendingScroll.top = thread.scrollTop;
+    } else restoreReading();
     queueTasks();
   }
   function canChat() { return !startingInstance && (!instance || (instance.phase === 'running' && instance.canChat === true && !stateSyncError &&
@@ -2613,7 +2876,6 @@
     const index = turns.findIndex(item => item.id === turn.id);
     if (index < 0) turns.push(turn); else turns[index] = turn;
   }
-  const pageHidden = () => document.hidden || document.visibilityState === 'hidden';
   function scheduleStatePoll() {
     clearTimeout(pollTimer);
     if (!pageHidden() && (instance || busy || visiblePending().some(entry => entry.phase === 'uncertain'))) pollTimer = setTimeout(followActive, busy ? 1200 : 5000);
@@ -3010,10 +3272,15 @@
   }
   window.addEventListener('online', reconnect);
   document.addEventListener('visibilitychange', () => {
+    restoreReading();
     clearTimeout(pollTimer); clearTimeout(taskTimer); clearTimeout(notificationTimer);
     pollTimer = null; taskTimer = null; notificationTimer = null;
     if (pageHidden()) { abortRoutinePoll(); return; }
     syncNotifications(); reconnect(); refreshTasks(); readSuggestions();
   });
-  window.addEventListener('hashchange', () => { clearTimeout(taskTimer); taskTimer = null; if (tasksVisible()) refreshTasks(); });
+  window.addEventListener('hashchange', () => {
+    restoreReading();
+    clearTimeout(taskTimer); taskTimer = null;
+    if (tasksVisible()) refreshTasks();
+  });
 })();

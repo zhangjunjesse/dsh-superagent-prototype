@@ -3,12 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer, request as httpRequest } from 'node:http';
-import { duplexPair, Readable } from 'node:stream';
+import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
-import { createApp } from './server.mjs';
+import { openMatterServers } from './projects-matters.test-helpers.mjs';
 import { Store } from './store.mjs';
 import { extractAndApplyMatterUpdate, mutateProject, mutateMatter, mutateTrash, readProjectsMattersView } from './projects-matters.mjs';
 import { readContextTagsView, resolveContextTagsSnapshotSync } from './context-tags.mjs';
@@ -21,46 +20,6 @@ async function until(check, label) {
     if (Date.now() > deadline) throw new Error('Timed out: ' + label);
     await delay(15);
   }
-}
-
-// Keep both HTTP parsers, streaming bodies and the same application handlers
-// when a test runner cannot listen on loopback. No application routes are mocked.
-function pairedFetch(server) {
-  return (url, { method, headers, body, signal } = {}) => new Promise((resolve, reject) => {
-    const req = httpRequest(url, {
-      method, headers, signal,
-      createConnection() {
-        const [client, peer] = duplexPair();
-        server.emit('connection', peer);
-        return client;
-      },
-    }, res => resolve(new Response(Readable.toWeb(res), { status: res.statusCode, headers: res.headers })));
-    req.on('error', reject);
-    req.end(body);
-  });
-}
-
-async function openUiServers(t, dir, upstream) {
-  let paired = false;
-  try {
-    await new Promise((resolve, reject) => upstream.once('error', reject).listen(0, '127.0.0.1', resolve));
-  } catch (error) {
-    if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
-    t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
-    paired = true;
-  }
-  const app = createApp({
-    dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v },
-    fetcher: paired ? pairedFetch(upstream) : fetch,
-  });
-  if (paired) {
-    // listen() initializes the origin used for the application's host and CSRF checks.
-    t.mock.method(app.server, 'listen', (_port, _host, ready) => ready());
-    t.mock.method(app.server, 'address', () => ({ port: 4200 }));
-  }
-  const origin = await app.listen();
-  const endpoint = `http://127.0.0.1:${paired ? 4201 : upstream.address().port}`;
-  return { app, origin, endpoint, request: paired ? pairedFetch(app.server) : fetch };
 }
 
 test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar, masked sheet flows, lazy audit, XSS & CAS 409', async t => {
@@ -78,7 +37,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  const { app, origin, endpoint, request } = await openUiServers(t, dir, upstream);
+  const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
@@ -323,7 +282,7 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '完成对话处理。' } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  const { app, origin, endpoint, request } = await openUiServers(t, dir, upstream);
+  const { app, origin, endpoint, request } = await openMatterServers(t, dir, upstream);
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
@@ -642,10 +601,10 @@ test('Inquiry UI: chat summaries, live anchors, sidebar and sheet distinguish in
   }
 });
 
-async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = {}) {
+async function openLifecyclePage(t, matters, { initiallyTrashed, projects = [], ...options } = {}) {
   const store = new Store(':memory:');
   t.after(() => store.close());
-  const { revision } = store.save('projects-matters', 0, { projects: [], matters, trash: [] });
+  const { revision } = store.save('projects-matters', 0, { projects, matters, trash: [] });
   if (initiallyTrashed) await mutateMatter(store, { revision, action: 'delete', id: initiallyTrashed }, options);
   const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
     url: 'http://example.invalid/', runScripts: 'outside-only', pretendToBeVisual: true,
@@ -686,6 +645,583 @@ function pressKey(w, key, modifiers = {}) {
   w.document.activeElement.dispatchEvent(event);
   return event.defaultPrevented;
 }
+
+test('sheet edits keep multiline requirements and never renew the automatic work allowance', async t => {
+  const scope = '核对入口\n核对结果';
+  const acceptanceCriteria = '标题正确\r\n结果可见';
+  const { w, d, byId, pm, store, writes } = await openLifecyclePage(t, [
+    { id: 'edit', title: '检查页面', status: 'active', targetMilestone: '方案设计', scope, acceptanceCriteria },
+  ]);
+  pm.openMatter('edit');
+  const auto = () => d.querySelector('[data-involvement="auto"]');
+  for (const change of ['title', 'requirements', 'milestone']) {
+    auto().click();
+    await until(() => !pm.isSaving() && pm.getMatter('edit').autonomyGranted, 'explicit grant');
+    assert.equal(writes.at(-1).involvement, 'auto');
+    assert.equal(pm.getMatter('edit').autoContinueCount, 0);
+    const { revision, value } = store.setting('projects-matters');
+    const grant = value.matters[0].autonomyGrant.id;
+    value.matters[0].autoContinueCount = 3;
+    store.save('projects-matters', revision, value);
+    await pm.refresh();
+    if (change === 'milestone') {
+      d.querySelector('[data-milestone="交互 Demo"]').click();
+    } else {
+      byId('pm-sheet-edit-btn').click();
+      assert.equal(byId('pm-edit-criteria').tagName, 'TEXTAREA');
+      assert.equal(byId('pm-edit-criteria').value, '标题正确\n结果可见');
+      const edit = (name, text) => {
+        const field = byId('pm-edit-' + name);
+        field.value = text;
+        field.dispatchEvent(new w.Event('input', { bubbles: true }));
+      };
+      if (change === 'title') edit('title', '检查页面入口');
+      else {
+        edit('scope', '检查导航\n核对结果');
+        edit('criteria', '导航正确\n结果可见');
+      }
+      byId('pm-save-edit-btn').click();
+    }
+    await until(() => !pm.isSaving(), 'sheet edit saved');
+    const saved = pm.getMatter('edit');
+    assert.equal(writes.at(-1).action, 'update');
+    assert.equal(Object.hasOwn(writes.at(-1), 'involvement'), false);
+    assert.equal(saved.autonomyGrant.id, grant);
+    assert.equal(saved.autoContinueCount, 3);
+    assert.equal(saved.autonomyGranted, false);
+    assert.equal(auto().textContent, '确认自动推进');
+    assert.equal(saved.title, '检查页面入口');
+    assert.equal(saved.scope, change === 'title' ? scope : '检查导航\n核对结果');
+    assert.equal(saved.acceptanceCriteria, change === 'title' ? acceptanceCriteria : '导航正确\n结果可见');
+    assert.equal(saved.targetMilestone, change === 'milestone' ? '交互 Demo' : '方案设计');
+  }
+});
+
+test('a clarification without choices opens the actual question and cannot submit a canned answer', async t => {
+  const workRef = 'JW-sample-question', questionId = 'sample-question';
+  const { w, d, byId, pm, notices, writes } = await openLifecyclePage(t, [{
+    id: 'question', title: '核对时间', status: 'attention', actionType: 'clarify', options: [],
+    needAction: '哪天开始？', activeQuestionId: questionId, activeWorkRef: workRef, workRefs: [workRef],
+  }], { inspectWork: () => ({ workRef, status: 'waiting', canSubmit: true }) });
+  let selected;
+  w.jarvis.selectWork = value => { selected = { ...value }; };
+  pm.openMatter('question');
+  assert.equal(byId('pm-mark-resolved-btn'), null);
+  assert.equal(byId('pm-auto-resolve-btn'), null);
+  assert.equal(byId('pm-reply-in-chat-btn').textContent, '去对话回复 →');
+  pressKey(w, 'Enter', { ctrlKey: true });
+  await pm.confirmOptionOnMatter(pm.getMatter('question'), 0);
+  byId('pm-reply-in-chat-btn').click();
+  assert.deepEqual(selected, { workRef, questionId });
+  assert.equal(d.activeElement, byId('input'));
+  assert.equal(byId('input').value, '');
+  assert.equal(pm.getMatter('question').activeQuestionId, questionId);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notices, []);
+});
+
+test('the sheet offers a recommendation only for an explicitly recommended choice', async t => {
+  const options = [{ id: 'one', title: '周一' }, { id: 'two', title: '周二' }];
+  const { byId, pm, store, writes } = await openLifecyclePage(t, [{
+    id: 'choose', title: '选择时间', status: 'attention', actionType: 'decide', involvement: 'auto', options,
+  }]);
+  pm.openMatter('choose');
+  assert.equal(byId('pm-auto-resolve-btn'), null);
+  const { revision, value } = store.setting('projects-matters');
+  value.matters[0].options[1].recommended = true;
+  store.save('projects-matters', revision, value);
+  await pm.refresh();
+  byId('pm-auto-resolve-btn').click();
+  await until(() => pm.getMatter('choose').status === 'active', 'recommendation selected');
+  assert.deepEqual(writes.map(write => write.optionId), ['two']);
+});
+
+function manualReview(id, changes = {}) {
+  const ref = 'JW-sample-' + id;
+  return {
+    id, title: '核对入口 ' + id, kind: 'task', status: 'attention', actionType: null, options: [],
+    workRefs: [ref], verificationWorkRefs: [ref], activeWorkRef: ref, shortSub: '修复已完成，待你验收',
+    targetMilestone: '方案设计', ...changes,
+  };
+}
+
+test('a pending question takes priority over legacy action types, acceptance wording and unverified delivery', async t => {
+  const pending = manualReview('reply', { activeQuestionId: 'sample-question', actionType: 'accept' });
+  const { w, byId, pm, row, writes, notices } = await openLifecyclePage(t, [pending]);
+  for (const actionType of ['accept', 'decide', null, undefined]) {
+    const legacy = { ...pending, actionType };
+    assert.equal(pm.attentionKind(legacy), 'clarify');
+    assert.equal(pm.attentionKind({ ...legacy, options: [{ id: 'one', title: '周一' }] }), 'decide');
+  }
+  assert.equal(row(pending.id).querySelector('.pm-row-accept'), null);
+  pm.openMatter(pending.id);
+  assert.equal(byId('pm-mark-resolved-btn'), null);
+  assert.equal(byId('pm-accept-done-btn'), null);
+  assert.ok(byId('pm-reply-in-chat-btn'));
+  pressKey(w, 'Enter', { ctrlKey: true });
+  const matter = pm.getMatter(pending.id);
+  await pm.confirmOptionOnMatter(matter, 0);
+  await pm.acceptDoneOnMatter(matter);
+  await pm.acceptAdvanceOnMatter(matter, '交互 Demo');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(notices, []);
+});
+
+test('manual review needs a current report or delivery request and never masks a blocker', async t => {
+  const review = manualReview('delivery');
+  const { pm, row } = await openLifecyclePage(t, [
+    review, manualReview('blocked', { needAction: '请先修复，再验收' }),
+    manualReview('unverified', { actionType: 'accept', verificationWorkRefs: [] }),
+  ]);
+  for (const text of ['未通过', '不通过', '暂不能验收', '缺少', '补齐', '补充验收标准', '先修复', '失败', '受阻',
+    '退回', '等待修复', '核对原验收标准', '无法验收', '等待返工', '未实测', '暂缓验收',
+    '请提供验收标准', '请先完善验收标准', '请补充验收条件', '请勿验收', '不可验收',
+    '不要提交验收', '请勿确认验收', '暂不提交验收', '暂停', '标准', '条件', '修复后可以验收',
+    '请别确认验收', '请先别确认验收', '暂时别确认验收', '无需确认验收', '尚待修复', '未上线', '不得确认验收',
+    '不应该提交验收', '不建议提交验收', '禁止提交验收', '请核对未修复项再验收', '验收不成功，请核对验收',
+    '尚有未处理项', '预计可以验收', '如果可以验收', '假如可以验收', '将在周一提交验收', '将要提交验收',
+    '请先不确认验收', '任务完成后，请验收', '计划在周一提交验收',
+    '等待测试', '待修复', '明天可以验收', '任务完成时请验收', '未达标', '已接单', '先核对再提交验收',
+    '等待开发完成', '等待部署完成', '计划下周提交验收', '请在修复完成时提交验收',
+    '待新版上线后提交验收', '等待验收完成', '等待你验收，计划下周提交验收',
+    '是否可以验收', '可以验收？', '可以验收?', '不能提交验收', '尚未提交验收', '请核对验收流程', '请核对能否验收']) {
+    for (const field of ['shortSub', 'needAction']) {
+      assert.equal(pm.attentionKind({ ...review, [field]: text + '，待你验收' }), 'confirm', field + text);
+      assert.equal(pm.attentionKind({ ...review, manualAcceptanceWorkRef: review.activeWorkRef, [field]: text }), 'confirm', field + text);
+      assert.equal(pm.attentionKind({ ...review, actionType: 'accept', [field]: text }), 'clarify', field + text);
+    }
+  }
+  assert.equal(row('blocked').querySelector('.pm-row-accept'), null);
+  const old = { ...review, workRefs: [...review.workRefs, 'JW-older'], verificationWorkRefs: ['JW-older'], shortSub: '' };
+  assert.equal(pm.attentionKind(old), 'confirm');
+  assert.equal(pm.attentionKind({ ...old, activeWorkRef: null }), 'confirm');
+  assert.equal(pm.attentionKind({ ...old, shortSub: '正在整理验收要求' }), 'confirm');
+  assert.equal(pm.attentionKind({ ...old, needAction: '请亲自验收' }), 'manual_accept');
+  const dispatched = { ...review, shortSub: '等待处理' };
+  assert.equal(pm.attentionKind(dispatched), 'confirm');
+  assert.equal(pm.attentionKind({ ...dispatched, manualAcceptanceWorkRef: 'JW-older' }), 'confirm');
+  assert.equal(pm.attentionKind({ ...dispatched, manualAcceptanceWorkRef: review.activeWorkRef }), 'manual_accept');
+  assert.equal(pm.attentionKind({ ...dispatched, needAction: '请核对验收记录' }), 'confirm');
+  for (const needAction of ['待你验收', '等待验收', '等待你验收', '可以验收', '请核对结果后验收', '请查看后确认验收',
+    '等待您验收', '等待用户验收', '已修复上线，待你验收', '修复已交付，待你验收',
+    '待你验收，请特别确认', '整理已完成，请分别确认验收']) {
+    assert.equal(pm.attentionKind({ ...dispatched, needAction }), 'manual_accept', needAction);
+    assert.equal(pm.attentionKind({ ...dispatched, needAction, activeWorkRef: null }), 'confirm', needAction);
+    assert.equal(pm.attentionKind({ ...dispatched, needAction, activeWorkRef: 'JW-other' }), 'confirm', needAction);
+  }
+  const unreported = { ...review, verificationWorkRefs: [], pendingVerificationWorkRefs: review.workRefs };
+  assert.equal(pm.attentionKind(unreported), 'confirm');
+  assert.equal(pm.attentionKind({ ...unreported, actionType: 'accept' }), 'clarify');
+  assert.equal(pm.attentionKind({ ...review, shortSub: '等待团队处理', rework: { reason: '改用横版', excluded: [] } }), 'confirm');
+  for (const id of ['delivery', 'unverified']) {
+    const button = row(id).querySelector('.pm-row-accept');
+    assert.match(row(id).textContent, /核对后验收/);
+    assert.match(button.title, /暂未生成自动实测记录.*亲自核对/);
+    assert.ok(button.getAttribute('aria-label').includes(button.title));
+    assert.ok(button.getAttribute('aria-label').includes(pm.getMatter(id).title));
+  }
+  const verified = { ...review, actionType: 'accept', verification: { workRef: review.activeWorkRef } };
+  assert.equal(pm.attentionKind({ ...verified, needAction: '请核对本次交付与实测记录，确认是否符合原验收标准。' }), 'accept');
+  assert.equal(pm.attentionPresentation(verified).manualCue, undefined);
+});
+
+test('tagless batch continuations ignore the inherited first matter ID even without a gateway receipt', async t => {
+  const workRef = 'JW-sample-continuation';
+  const ids = ['m-example-one', 'm-example-two'];
+  const { w, d, pm, store, writes } = await openLifecyclePage(t, ids.map(id =>
+    manualReview(id, { activeWorkRef: workRef, workRefs: [workRef], verificationWorkRefs: [] })));
+  const requirementScopes = ids.map(matterId => ({ matterId }));
+  const turns = ['work', 'workRefs', 'gatewayReceipts'].map(field => ({
+    id: 'sample-' + field, user: '继续处理', assistant: '已提交', status: 'complete',
+    matterId: ids[0], matterSummary: { id: ids[0] }, [field]: [{ workRef, operation: 'new', requirementScopes }],
+  }));
+  for (const turn of turns) assert.equal(pm.findMatterForTurn(turn), null, turn.id);
+  assert.equal(pm.findMatterForTurn({ matterId: ids[0], work: { workRef, requirementScopes } }), null);
+  assert.equal(pm.findMatterForTurn({ matterSummary: { id: ids[0] }, workRefs: [{ workRef, requirementScopes }] }), null);
+  assert.equal(pm.findMatterForTurn({ matterId: ids[0], workRefs: [{ workRef, requirementScopes: requirementScopes.slice(0, 1) }] }),
+    pm.getMatter(ids[0]));
+  w.assistantIdentity = { name: '助手' };
+  w.jarvis.state.turns = turns;
+  await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  assert.equal(d.querySelector('#thread .anchor-accept'), null);
+  const { revision, value } = store.setting('projects-matters');
+  value.matters[0].status = 'done';
+  store.save('projects-matters', revision, value);
+  await pm.refresh();
+  for (const turn of turns) assert.equal(pm.findMatterForTurn(turn), pm.getMatter(ids[1]), turn.id);
+  assert.deepEqual(writes, []);
+});
+
+test('a shared dispatch with multiple selected matters cannot use a legacy first-item link for chat acceptance', async t => {
+  const workRef = 'JW-sample-group';
+  const ids = ['m-sample-one', 'm-sample-two'];
+  const { w, d, pm, store, writes } = await openLifecyclePage(t, ids.map(id =>
+    manualReview(id, { activeWorkRef: workRef, workRefs: [workRef], verificationWorkRefs: [] })));
+  const turn = {
+    id: 'sample-group-turn', user: '一起办理', assistant: '已提交', status: 'complete',
+    contextTagIds: ids.map(id => 'matter:' + id), gatewayReceipts: [{ operation: 'new', workRef }],
+    matterId: ids[0], matterSummary: { id: ids[0] },
+  };
+  assert.equal(pm.findMatterForTurn(turn), null);
+  assert.equal(pm.findMatterForTurn({ ...turn, contextTagIds: undefined,
+    contextTags: ids.map(matterId => ({ kind: 'matter', matterId })) }), null);
+  assert.equal(pm.findMatterForTurn({ ...turn, contextTagIds: ['matter:' + ids[0]] }), pm.getMatter(ids[0]));
+  assert.equal(pm.findMatterForTurn({ ...turn, contextTagIds: ['matter:' + ids[0], 'matter:unrelated'] }), pm.getMatter(ids[0]));
+  w.assistantIdentity = { name: '助手' };
+  w.jarvis.state.turns = [turn];
+  await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  assert.equal(d.querySelector('#thread .anchor-accept'), null);
+  assert.ok(d.querySelector('#thread .shared-matters'));
+  const { revision, value } = store.setting('projects-matters');
+  value.matters[0].status = 'done';
+  store.save('projects-matters', revision, value);
+  await pm.refresh();
+  assert.equal(pm.findMatterForTurn(turn), pm.getMatter(ids[1]));
+  assert.ok(d.querySelector(`[data-open-matter-id="${ids[1]}"] .anchor-accept`));
+  assert.deepEqual(writes, []);
+});
+
+test('a shared task cannot pick one matter for chat acceptance without an explicit matter ID', async t => {
+  const ref = 'JW-shared-sample';
+  const shared = { activeWorkRef: ref, workRefs: [ref], verificationWorkRefs: [ref] };
+  const { w, d, pm, store, writes } = await openLifecyclePage(t, [
+    manualReview('first', shared), manualReview('second', shared),
+  ]);
+  const turn = { id: 'sample-turn', user: '请核对', assistant: '请验收', status: 'complete', workRefs: [ref] };
+  assert.equal(pm.isSharedWorkRef(ref), true);
+  assert.equal(pm.findMatterForTurn(turn), null);
+  assert.equal(pm.findMatterForTurn({ workRefs: [{ workRef: ref }] }), null);
+  assert.equal(pm.findMatterForTurn({ gatewayReceipts: [{ workRef: ref }], matterSummary: { id: 'first' } }), null);
+  assert.equal(pm.findMatterForTurn({ ...turn, matterId: 'second' }), pm.getMatter('second'));
+  w.assistantIdentity = { name: '助手' };
+  w.jarvis.state.turns = [turn];
+  await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  assert.equal(d.querySelector('#thread .anchor-accept'), null);
+  const { revision, value } = store.setting('projects-matters');
+  value.matters[0].status = 'done';
+  store.save('projects-matters', revision, value);
+  await pm.refresh();
+  assert.equal(pm.isSharedWorkRef(ref), false);
+  assert.equal(pm.findMatterForTurn(turn), pm.getMatter('second'));
+  assert.ok(d.querySelector('[data-open-matter-id="second"] .anchor-accept'));
+  assert.deepEqual(writes, []);
+});
+
+test('a conflicting save unlocks before refresh and notifies once even when the refresh fails', async t => {
+  const { w, d, pm, store, row } = await openLifecyclePage(t, [manualReview('retry')]);
+  const events = [], reads = [];
+  d.addEventListener('jarvis:matters-updated', () => events.push(pm.isSaving()));
+  const api = w.jarvis.api;
+  for (const fail of [false, true]) {
+    w.jarvis.api = async (...args) => {
+      if (args[1] === 'GET') {
+        reads.push(pm.isSaving());
+        if (fail) throw new Error('示例读取失败');
+      }
+      return api(...args);
+    };
+    const { revision, value } = store.setting('projects-matters');
+    store.save('projects-matters', revision, value);
+    const result = await pm.acceptDoneOnMatter(pm.getMatter('retry'));
+    assert.equal(result.conflict, true);
+    assert.deepEqual(events.splice(0), [false]);
+    assert.deepEqual(reads.splice(0), [false]);
+    assert.equal(pm.getMatter('retry').status, 'attention');
+    assert.equal(row('retry').querySelector('.pm-row-accept').disabled, false);
+  }
+});
+
+test('a committed stale acceptance distinguishes a concurrent refresh from a previous visit to the conversation', async t => {
+  for (const switchAway of [false, true]) {
+    const { w, d, pm } = await openLifecyclePage(t, [manualReview('sample')]);
+    const pending = holdCommittedReply(w);
+    const saved = pm.acceptDoneOnMatter(pm.getMatter('sample'));
+    await pending.committed;
+    if (switchAway) {
+      w.jarvis.state.binding = { conversationId: 'different-session' };
+      d.dispatchEvent(new w.Event('jarvis:business-updated'));
+      w.jarvis.state.binding = undefined;
+    }
+    await pm.refresh({ force: true });
+    pending.release();
+    const result = await saved;
+    assert.equal(result.ok, false);
+    assert.equal(result.committed, true);
+    assert.equal(result.stale, true);
+    assert.equal(result.scopeChanged, switchAway);
+    assert.equal(pm.getMatter('sample').status, 'done');
+  }
+});
+
+async function openReviewPage(t, matters) {
+  const page = await openLifecyclePage(t, matters.map(m => ({ projectId: 'sample', ...m })), {
+    projects: [{ id: 'sample', name: '示例项目' }],
+  });
+  const { w, d } = page;
+  w.assistantIdentity = { name: '助手' };
+  w.jarvis.state.turns = matters.map(m => ({
+    id: 'turn-' + m.id, matterId: m.id, user: m.title, assistant: '请核对结果。', status: 'complete',
+  }));
+  w.eval(readFileSync(new URL('project-hub.js', root), 'utf8'));
+  await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
+  const anchor = id => d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${id}"]`);
+  const hubRow = id => d.querySelector(`[data-ph-item-id="${id}"]`);
+  return { ...page, anchor, hubRow };
+}
+
+test('attention labels and actions agree in chat, the sidebar, matter details and the project drawer', async t => {
+  const options = [{ title: '按原计划继续' }];
+  const cases = [
+    ['report', 'accept', { actionType: 'accept', options, verificationWorkRefs: [] }],
+    ['manual', 'manual_accept', { shortSub: '等待处理', manualAcceptanceWorkRef: 'JW-sample-manual' }],
+    ['dispatched', 'confirm', { shortSub: '等待处理' }],
+    ['subtitle', 'manual_accept', { verificationWorkRefs: [] }],
+    ['request', 'manual_accept', { verificationWorkRefs: [], shortSub: '', needAction: '请验收' }],
+    ['clarify', 'clarify', { actionType: 'clarify', options }],
+    ['decision', 'decide', { actionType: 'decide' }],
+    ['options', 'decide', { options }],
+    ['generic', 'confirm', { shortSub: '', verificationWorkRefs: [] }],
+    ['question', 'clarify', { activeQuestionId: 'question' }],
+    ['text-only', 'confirm', { workRefs: [], verificationWorkRefs: [] }],
+    ['inquiry', 'confirm', { kind: 'inquiry' }],
+  ];
+  const labels = {
+    accept: ['待你验收', '去验收 →', '验收 ›', '待验收', '团队报告「方案设计」· 待你验收'],
+    clarify: ['待你澄清', '去澄清 →', '澄清 ›', '待澄清', '需要你澄清或回复'],
+    decide: ['待你决定', '去决定 →', '去决定 ›', '待你决定', '需要你决定'],
+    confirm: ['待你确认', '去确认 →', '去确认 ›', '待确认', '待你确认'],
+  };
+  const { w, d, pm, byId, row, anchor, hubRow, writes } = await openReviewPage(t,
+    cases.map(([id, , fields]) => manualReview(id, fields)));
+  for (const [id, kind] of cases) {
+    const [status, cta, action, , title] = labels[kind === 'manual_accept' ? 'accept' : kind];
+    const accept = kind === 'accept' || kind === 'manual_accept';
+    assert.equal(pm.attentionKind(pm.getMatter(id)), kind, id);
+    assert.equal(anchor(id).querySelector('.anchor-status').textContent, status, id);
+    assert.equal(anchor(id).querySelector('.anchor-cta').textContent, cta, id);
+    assert.equal(row(id).querySelector('.pm-row-cta').textContent, action, id);
+    assert.equal(Boolean(anchor(id).querySelector('button.anchor-accept')), accept, id);
+    assert.equal(Boolean(row(id).querySelector('button.pm-row-accept')), accept, id);
+    row(id).querySelector('.pm-row-cta').click();
+    assert.equal(d.querySelector('.pm-accept-label, .pm-decision-label').textContent, title, id);
+    assert.equal(Boolean(byId('pm-accept-done-btn')), accept, id);
+    if (accept) {
+      assert.equal(byId('pm-accept-done-btn').textContent, '验收通过，事项完成');
+      assert.equal(byId('pm-accept-next-btn').textContent, '通过，进入「交互 Demo」');
+      assert.equal(byId('pm-reject-btn').textContent, '退回修改');
+      assert.match(d.querySelector('.pm-accept-checks').textContent, /暂未生成自动实测记录.*亲自核对实际效果/);
+    }
+    pm.closeSheet();
+  }
+  w.projectHubUI.enter('#projects/p/sample');
+  for (const [id, kind] of cases) {
+    if (id === 'inquiry') continue; // Inquiries are excluded from the project roadmap.
+    const [, , action, pill, title] = labels[kind === 'manual_accept' ? 'accept' : kind];
+    assert.equal(hubRow(id).querySelector('.ph-pill').textContent, pill, id);
+    const open = hubRow(id).querySelector('button');
+    assert.equal(open.textContent, action, id);
+    open.click();
+    assert.equal(d.querySelector('.ph-decision-title').textContent, title, id);
+    const accept = kind === 'accept' || kind === 'manual_accept';
+    assert.equal(Boolean(byId('pm-accept-done-btn')), accept, id);
+    if (accept) {
+      assert.ok(byId('pm-accept-done-btn').matches('.ph-decision-actions .emerald'));
+      assert.deepEqual([...d.querySelectorAll('.ph-decision-actions button')].map(b => b.textContent),
+        ['验收通过，事项完成', '通过，进入「交互 Demo」', '退回修改']);
+      assert.match(d.querySelector('.ph-accept-checks').textContent, /暂未生成自动实测记录.*亲自核对实际效果/);
+    }
+    byId('ph-close-drawer').click();
+  }
+  assert.deepEqual(writes, []);
+});
+
+test('one click in chat, sidebar or project drawer commits exactly one acceptance and leaves the draft alone', async t => {
+  const ids = ['chat', 'sidebar', 'drawer', 'reported'];
+  const { w, d, pm, byId, row, anchor, hubRow, store, writes, notices } = await openReviewPage(t,
+    ids.map(id => manualReview(id, id === 'reported' ? { actionType: 'accept', verificationWorkRefs: [] } : {})));
+  const api = w.jarvis.api;
+  let pending;
+  w.jarvis.api = async (...args) => {
+    if (args[1] === 'PUT') await pending.promise;
+    return api(...args);
+  };
+  byId('input').value = '另一件事的草稿';
+  for (const id of ids) {
+    const inHub = id === 'drawer';
+    if (inHub) {
+      w.history.replaceState(null, '', '#projects/p/sample');
+      w.projectHubUI.enter(w.location.hash);
+      hubRow(id).click();
+    }
+    const button = inHub ? byId('pm-accept-done-btn') : id === 'sidebar'
+      ? row(id).querySelector('.pm-row-accept') : anchor(id).querySelector('.anchor-accept');
+    if (!inHub) {
+      assert.equal(button.textContent, '验收通过');
+      assert.ok(button.getAttribute('aria-label').includes(pm.getMatter(id).title));
+    }
+    const revision = pm.getState().revision;
+    pending = Promise.withResolvers();
+    button.focus();
+    button.click();
+    button.click();
+    anchor(id).querySelector('.anchor-accept').click();
+    assert.ok(pm.isSaving());
+    assert.equal(pm.isSheetOpen(), false);
+    assert.ok(row(id).querySelector('.pm-row-accept').disabled);
+    if (id !== 'sidebar') assert.ok(button.disabled);
+    pending.resolve();
+    await until(() => !pm.isSaving(), 'one acceptance saved');
+    assert.equal(writes.length, ids.indexOf(id) + 1);
+    assert.deepEqual(writes.at(-1), { method: 'PUT', path: '/api/projects-matters/matters', action: 'accept_done', id, revision });
+    assert.equal((await readProjectsMattersView(store)).matters.find(m => m.id === id).status, 'done');
+    assert.equal(anchor(id).querySelector('.anchor-status').textContent, '已完成');
+    assert.equal(anchor(id).querySelector('.anchor-accept'), null);
+    assert.equal(row(id).querySelector('.pm-row-accept'), null);
+    assert.match(byId(inHub ? 'ph-toast-host' : 'pm-toast').textContent, /验收通过.*已完成/);
+    assert.equal(byId('input').value, '另一件事的草稿');
+    assert.equal(pm.isSheetOpen(), false);
+    if (inHub) {
+      assert.equal(byId('ph-dr-status').value, 'done');
+      w.projectHubUI.leave();
+      w.history.replaceState(null, '', '/');
+    }
+  }
+  assert.deepEqual(notices, []);
+});
+
+test('manual acceptance keeps focus on refresh, reports unmet dependencies and conflicts, and supports keyboard retry', async t => {
+  const { w, d, pm, byId, row, anchor, store, writes } = await openReviewPage(t, [
+    manualReview('check', { depIds: ['before'] }), { id: 'before', title: '先完成的步骤', status: 'active' },
+  ]);
+  const accept = () => row('check').querySelector('.pm-row-accept');
+  const cta = anchor('check').querySelector('.anchor-cta');
+  accept().focus();
+  await pm.refresh();
+  assert.equal(d.activeElement, accept());
+  accept().click();
+  await until(() => !pm.isSaving(), 'dependency rejection');
+  assert.match(byId('pm-toast').textContent, /需先完成前置.*先完成的步骤/);
+  assert.equal(d.activeElement, accept());
+  assert.equal(pm.getMatter('check').status, 'attention');
+  await mutateMatter(store, { revision: pm.getState().revision, id: 'before', action: 'mark_done' });
+  anchor('check').querySelector('.anchor-accept').click();
+  await until(() => byId('pm-toast').textContent.includes('已同步最新版本'), 'stale acceptance rejected');
+  assert.equal(pm.getMatter('check').status, 'attention');
+  assert.equal(anchor('check').querySelector('.anchor-accept').disabled, false);
+  cta.click();
+  assert.ok(pm.isSheetOpen());
+  pm.closeSheet();
+  assert.equal(d.activeElement, cta);
+  row('check').querySelector('.pm-row-main').click();
+  assert.match(d.querySelector('.pm-kbd-guide').textContent, /验收通过/);
+  assert.ok(pressKey(w, 'Enter', { metaKey: true }));
+  await until(() => !pm.isSaving(), 'manual acceptance via keyboard');
+  assert.equal(pm.getMatter('check').status, 'done');
+  assert.deepEqual(writes.map(write => write.action), ['accept_done', 'accept_done', 'accept_done']);
+});
+
+test('a dispatch acknowledgement cannot enable chat or sidebar acceptance through an assistant summary', async t => {
+  const conversationId = 'sample-session';
+  const cases = [['message', {}], ['result', { actionType: 'accept' }]];
+  const { store, pm, anchor, row, writes } = await openReviewPage(t, cases.map(([kind]) => ({
+    id: 'sample-' + kind, title: '核对目录', status: 'active', activeWorkRef: 'JW-' + kind, workRefs: ['JW-' + kind], conversationId,
+  })));
+  for (const [kind, fields] of cases) {
+    const id = 'sample-' + kind, workRef = 'JW-' + kind;
+    const directive = { op: 'upsert', matterId: id, status: 'attention', shortSub: '待你验收', ...fields };
+    extractAndApplyMatterUpdate(store, {
+      kind: 'background', conversationId, workRefs: [workRef],
+      turn: { assistant: ['```jarvis-matter', JSON.stringify(directive), '```'].join('\n') },
+      deliveryEvents: [{ kind, workRef, conversationId, text: '已接单' }],
+    });
+    await pm.refresh();
+    assert.equal(anchor(id).querySelector('.anchor-accept'), null, kind);
+    assert.equal(row(id).querySelector('.pm-row-accept'), null, kind);
+  }
+  assert.deepEqual(writes, []);
+});
+
+test('a delivery with a generic summary enables manual review until the same assignment reports a failure', async t => {
+  const id = 'sample-delivery', workRef = 'JW-sample-delivery', conversationId = 'sample-session';
+  const { store, pm, anchor, row, writes } = await openReviewPage(t, [
+    { id, title: '核对日期', status: 'active', activeWorkRef: workRef, workRefs: [workRef], conversationId },
+  ]);
+  const deliver = async (kind, text, assistant = '') => {
+    extractAndApplyMatterUpdate(store, {
+      kind: 'background', conversationId, workRefs: [workRef], turn: { assistant },
+      deliveryEvents: [{ kind, workRef, conversationId, text }],
+    });
+    await pm.refresh();
+  };
+  await deliver('result', '结果已交付，请核对日期后验收', [
+    '```jarvis-matter', JSON.stringify({ op: 'upsert', matterId: id, status: 'attention',
+      shortSub: '等待处理', needAction: '等待处理' }), '```',
+  ].join('\n'));
+  assert.equal(pm.attentionKind(pm.getMatter(id)), 'manual_accept');
+  const chat = anchor(id).querySelector('.anchor-accept');
+  const sidebar = row(id).querySelector('.pm-row-accept');
+  assert.ok(chat && sidebar);
+  await deliver('failure', '核对失败，等待修复');
+  assert.equal(pm.attentionKind(pm.getMatter(id)), 'clarify');
+  assert.equal(anchor(id).querySelector('.anchor-accept'), null);
+  assert.equal(row(id).querySelector('.pm-row-accept'), null);
+  chat.click();
+  sidebar.click();
+  assert.deepEqual(writes, []);
+});
+
+test('a review refresh updates the focused chat button, then removes it if a question replaces acceptance', async t => {
+  const { w, d, pm, anchor, row, store, writes } = await openReviewPage(t, [manualReview('change')]);
+  const bar = anchor('change');
+  const accept = bar.querySelector('.anchor-accept');
+  const rowButton = row('change').querySelector('.pm-row-accept');
+  assert.equal(w.getComputedStyle(rowButton.parentElement).display, 'grid');
+  assert.equal(w.getComputedStyle(accept.parentElement).flexWrap, 'wrap');
+  assert.equal(w.getComputedStyle(bar).height, 'auto');
+  accept.focus();
+  await mutateMatter(store, { revision: pm.getState().revision, action: 'update', id: 'change', title: '更新后的入口' });
+  await pm.refresh();
+  assert.equal(d.activeElement, accept);
+  assert.match(accept.getAttribute('aria-label'), /更新后的入口/);
+  const snapshot = store.setting('projects-matters');
+  snapshot.value.matters[0].activeQuestionId = 'follow-up';
+  store.save('projects-matters', snapshot.revision, snapshot.value);
+  await pm.refresh();
+  assert.equal(d.activeElement, bar.querySelector('.anchor-cta'));
+  assert.equal(bar.querySelector('.anchor-status').textContent, '待你澄清');
+  assert.equal(bar.querySelector('.anchor-accept'), null);
+  assert.equal(row('change').querySelector('.pm-row-accept'), null);
+  accept.click();
+  rowButton.click();
+  assert.deepEqual(writes, []);
+});
+
+test('project acceptance reloads the changed record after a conflict and protects local edits', async t => {
+  const { w, byId, pm, hubRow, store, writes } = await openReviewPage(t, [manualReview('clean'), manualReview('edited')]);
+  w.history.replaceState(null, '', '#projects/p/sample');
+  w.projectHubUI.enter(w.location.hash);
+  for (const id of ['clean', 'edited']) {
+    hubRow(id).click();
+    if (id === 'edited') {
+      byId('ph-dr-title').value = '本地草稿';
+      byId('ph-dr-title').dispatchEvent(new w.Event('input'));
+    }
+    await mutateMatter(store, { revision: pm.getState().revision, action: 'update', id, title: '新版入口' });
+    const previousWrites = writes.length;
+    const revision = store.setting('projects-matters').revision;
+    byId('pm-accept-done-btn').click();
+    await until(() => pm.getState().revision === revision && !pm.isSaving(), 'new snapshot shown after conflict');
+    assert.equal(pm.getMatter(id).status, 'attention');
+    assert.equal(byId('ph-dr-title').value, id === 'edited' ? '本地草稿' : '新版入口');
+    assert.equal(writes.length, previousWrites + 1);
+    byId('pm-accept-done-btn').click();
+    await until(() => !pm.isSaving(), 'review after conflict');
+    assert.equal(pm.getMatter(id).status, id === 'edited' ? 'attention' : 'done');
+    assert.equal(writes.length, previousWrites + (id === 'edited' ? 1 : 2));
+    if (id === 'edited') assert.equal(byId('ph-dr-title').value, '本地草稿');
+    byId('ph-close-drawer').click();
+  }
+});
 
 test('UX03: a background insert or deletion keeps the visible matter, horizontal position and exact row control', async t => {
   const matters = Array.from({ length: 8 }, (_, i) => ({

@@ -383,6 +383,7 @@
     } finally {
       uiState.submitting = false;
       renderMain();
+      refreshDrawer();
     }
   }
 
@@ -661,15 +662,15 @@
   function buildFocusRow(item, project, stateSnap) {
     const isSj = Boolean(project && project.mode !== 'external');
     const unmet = getUnmetDeps(item.depIds, stateSnap);
-    const isDecision = item.status === 'attention';
+    const attention = pmBridge().attentionPresentation(item);
     const isBlocked = item.status === 'blocked';
     const isPaused = item.status === 'paused';
 
-    const row = el('div', `ph-focus-row${isDecision ? ' is-decision' : ''}`);
+    const row = el('div', `ph-focus-row${attention ? ' is-decision' : ''}`);
     row.setAttribute('data-ph-item-id', item.id);
     row.addEventListener('click', () => openDrawer(item.id));
 
-    const dotClass = (isDecision || isBlocked)
+    const dotClass = (attention || isBlocked)
       ? 'ph-dot-amber'
       : isPaused
         ? 'ph-dot-muted'
@@ -686,9 +687,9 @@
 
     let pillClass = isSj ? 'ph-pill-blue' : 'ph-pill-green';
     let pillText = '进行中';
-    if (isDecision) {
+    if (attention) {
       pillClass = 'ph-pill-amber';
-      pillText = item.actionType === 'accept' ? '待验收' : (item.actionType === 'clarify' ? '待澄清' : '待你决定');
+      pillText = attention.pill;
     } else if (isBlocked) {
       pillClass = 'ph-pill-amber';
       pillText = '受阻';
@@ -701,8 +702,8 @@
     }
     meta.append(el('span', `ph-pill ${pillClass}`, pillText));
 
-    if (isDecision) {
-      const btn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', item.actionType === 'accept' ? '验收 ›' : '去决定 ›');
+    if (attention) {
+      const btn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', attention.rowCta);
       btn.type = 'button';
       btn.addEventListener('click', ev => {
         ev.stopPropagation();
@@ -1506,6 +1507,14 @@
         main.addEventListener('click', () => openDrawer(it.id));
 
         const acts = el('div', 'ph-inbox-actions');
+        const attention = pmBridge().attentionPresentation(it);
+        if (attention) {
+          main.append(el('span', 'ph-pill ph-pill-amber', attention.pill));
+          const review = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', attention.rowCta);
+          review.type = 'button';
+          review.addEventListener('click', () => openDrawer(it.id));
+          acts.append(review);
+        }
         if (stateSnap.projects.length > 0) {
           const defaultTargetId = (uiState.inboxTargets[it.id] && getProject(uiState.inboxTargets[it.id], stateSnap))
             ? uiState.inboxTargets[it.id]
@@ -1537,18 +1546,18 @@
             ev.stopPropagation();
             if (!targetProj || !pmBridge().checkCurrentCard(targetProj, true)) return;
             const grp = Array.isArray(targetProj.groups) && targetProj.groups.length > 0 ? targetProj.groups[0] : '';
-            if (grp) setGroupExpanded(targetProj.id, grp, true);
+            if (it.status === 'idea') setGroupExpanded(targetProj.id, '__ideas__', true);
+            else if (it.status === 'plan') setGroupExpanded(targetProj.id, grp || '常规计划', true);
             await runMutation('/api/projects-matters/matters', {
               action: 'assign',
               id: it.id,
               targetProjectId: targetProj.id,
               targetGroup: grp,
-              targetStatus: it.status === 'idea' ? 'plan' : it.status,
             }, `已移入「${targetProj.name}」`, it);
           });
 
           acts.append(sel, assignBtn);
-          if (isTargetSj) {
+          if (isTargetSj && it.status !== 'attention') {
             const dispBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-blue', '移入并交给贾维斯');
             dispBtn.type = 'button';
             dispBtn.disabled = isBusy();
@@ -1785,6 +1794,7 @@
     const attentionRows = [];
     for (const m of stateSnap.attentionItems) {
       const proj = getProject(m.projectId, stateSnap);
+      const attention = pmBridge().attentionPresentation(m);
       const row = el('div', 'ph-ov-list-row is-warn');
       row.setAttribute('data-ph-ov-item', m.id);
       row.addEventListener('click', () => {
@@ -1802,13 +1812,30 @@
       const pCol = el('div', 'ph-ov-proj-col');
       pCol.append(
         el('span', 'ph-ov-proj-name', proj ? proj.name : '待归类'),
-        el('span', `ph-ov-type-tag ${m.status === 'attention' ? 'is-sj' : 'is-warn'}`, m.status === 'attention' ? '等你处理' : '阻塞中'),
+        el('span', `ph-ov-type-tag ${attention ? 'is-sj' : 'is-warn'}`, attention?.manualCue ? '核对后验收' : attention?.pill || '阻塞中'),
       );
       const stCol = el('span', 'ph-ov-status-col is-strong', m.title);
       main.append(pCol, stCol);
       row.append(dot, main);
 
-      if (m.status === 'attention' && Array.isArray(m.options) && m.options.length > 0) {
+      if (attention?.acceptance) {
+        const accept = el('button', 'ph-btn ph-btn-xs pm-btn-solid emerald', '验收通过');
+        accept.type = 'button';
+        if (attention.manualCue) accept.title = attention.manualCue;
+        accept.setAttribute('aria-label', `${attention.manualCue || ''}验收通过并完成「${m.title}」`);
+        accept.disabled = isBusy();
+        accept.addEventListener('click', async ev => {
+          ev.stopPropagation();
+          if (accept.disabled || isBusy()) return;
+          accept.disabled = true;
+          try {
+            await pmBridge().acceptDoneOnMatter(m);
+          } finally {
+            accept.disabled = isBusy();
+          }
+        });
+        row.append(accept);
+      } else if (attention && Array.isArray(m.options) && m.options.length > 0) {
         const recIdx = Math.max(0, m.options.findIndex(o => o.recommended));
         const opt = m.options[recIdx];
         const actBtn = el('button', 'ph-btn ph-btn-xs ph-btn-primary', opt.title);
@@ -1819,6 +1846,10 @@
           pmBridge()?.confirmOptionOnMatter?.(m, recIdx);
         });
         row.append(actBtn);
+      } else if (attention) {
+        const review = el('button', 'ph-btn ph-btn-xs ph-btn-soft-amber', attention.rowCta);
+        review.type = 'button';
+        row.append(review);
       } else if (m.status === 'blocked') {
         const unmet = getUnmetDeps(m.depIds, stateSnap);
         const doneBtn = el('button', 'ph-btn ph-btn-xs ph-btn-soft-green', '标为完成 ✓');
@@ -1831,7 +1862,7 @@
         });
         row.append(doneBtn);
       }
-      row.append(el('span', 'ph-chevron-hint', '›'));
+      if (!attention || attention.acceptance || m.options?.length) row.append(el('span', 'ph-chevron-hint', '›'));
       attentionRows.push(row);
     }
 
@@ -1867,7 +1898,7 @@
     attnCard.append(attnHead);
     const attnList = el('div');
     if (attentionRows.length === 0) {
-      const emp = el('div', 'ph-empty-state', '目前没有受阻或待你决定的事项 ✓');
+      const emp = el('div', 'ph-empty-state', '目前没有受阻或需要你处理的事项 ✓');
       emp.style.padding = '20px';
       attnList.append(emp);
     } else {
@@ -2010,8 +2041,31 @@
   }
 
   /* ======================== L3 RIGHT DETAIL DRAWER ======================== */
-  function drawerMilestone(item) {
-    return item.kind === 'inquiry' ? '' : item.targetMilestone || '方案设计';
+  function drawerFields(item) {
+    return {
+      title: item.title || '',
+      projectId: item.projectId || '',
+      status: item.status || 'plan',
+      group: item.group || '',
+      nextAction: item.nextAction || '',
+      note: item.note || '',
+      depIds: Array.isArray(item.depIds) ? [...item.depIds] : [],
+      scope: item.scope || '',
+      acceptanceCriteria: item.acceptanceCriteria || '',
+      targetMilestone: item.kind === 'inquiry' ? '' : item.targetMilestone || '方案设计',
+      involvement: item.involvement || 'deep',
+    };
+  }
+
+  function changedDrawerFields(draft) {
+    const base = drawerFields(draft.original);
+    return Object.keys(base).filter(key => key === 'depIds'
+      ? JSON.stringify(draft.depIds) !== JSON.stringify(base.depIds)
+      : draft[key] !== base[key]);
+  }
+
+  function drawerHasEdits(d) {
+    return Boolean(d?.original && (d.logInput.trim() || d.reconfirmAutonomy || changedDrawerFields(d).length));
   }
 
   function openDrawer(itemId) {
@@ -2025,6 +2079,22 @@
     uiState.drawerDraft = null;
     drawerBackdropEl.hidden = true;
     drawerBackdropEl.replaceChildren();
+  }
+
+  function refreshDrawer() {
+    if (!uiState.drawerItemId || uiState.submitting) return;
+    const field = document.activeElement;
+    const editing = drawerBackdropEl.contains(field) && field.matches('input, textarea, select');
+    // Keep an active editor intact unless a render during saving left
+    // its controls disabled. Preserve the draft and restore focus below.
+    if (editing && drawerHasEdits(uiState.drawerDraft) &&
+        !drawerBackdropEl.querySelector('.ph-detail-drawer[aria-busy="true"]')) return;
+    renderDrawer();
+    if (editing && field.id) {
+      const next = document.getElementById(field.id);
+      next?.focus({ preventScroll: true });
+      if (field.selectionStart != null) next?.setSelectionRange(field.selectionStart, field.selectionEnd);
+    }
   }
 
   function renderDrawer() {
@@ -2041,33 +2111,41 @@
       return;
     }
 
+    const previousBody = drawerBackdropEl.querySelector('.ph-drawer-body');
+    const scrollTop = previousBody?.dataset.matterId === item.id ? previousBody.scrollTop : 0;
     const isInquiry = item.kind === 'inquiry';
-    if (!uiState.drawerDraft || uiState.drawerDraft.itemId !== item.id) {
+    // Refresh the displayed record and its comparison base together after a
+    // conflict. A draft with local edits must keep its original comparison base.
+    const previous = uiState.drawerDraft;
+    if (!previous || previous.itemId !== item.id ||
+        (previous.original !== item && !drawerHasEdits(previous))) {
       uiState.drawerDraft = {
         original: item, itemId: item.id,
-        title: item.title || '',
-        projectId: item.projectId || '',
-        status: item.status || 'plan',
-        group: item.group || '',
-        nextAction: item.nextAction || '',
-        note: item.note || '',
-        depIds: Array.isArray(item.depIds) ? [...item.depIds] : [],
-        scope: item.scope || '',
-        acceptanceCriteria: item.acceptanceCriteria || '',
-        targetMilestone: drawerMilestone(item),
-        involvement: item.involvement || 'deep',
+        ...drawerFields(item),
         reconfirmAutonomy: false,
         logInput: '',
       };
     }
     const draft = uiState.drawerDraft;
     async function commitDrawerAction(action) {
-      if (!pmBridge().checkCurrentCard(draft.original)) return;
-      const result = await action();
-      if (result?.ok && uiState.drawerDraft === draft) {
-        uiState.drawerDraft = null;
-        renderDrawer();
+      if (!pmBridge().checkCurrentCard(draft.original)) {
+        refreshDrawer();
+        return;
       }
+      const result = await action();
+      if (uiState.drawerDraft !== draft || result?.scopeChanged || (!result?.ok && !result?.committed)) return;
+      const latest = getMatter(item.id);
+      if (latest && drawerHasEdits(draft)) {
+        // A GET can apply the committed change before its PUT reply arrives.
+        // Keep only edits made locally, including those made during the request.
+        const fields = drawerFields(latest);
+        for (const key of changedDrawerFields(draft)) fields[key] = draft[key];
+        Object.assign(draft, fields, { original: latest });
+        showToast(`${toastHostEl.textContent || '事项已更新'}。未保存的修改已保留，请核对后再保存。`);
+      } else {
+        uiState.drawerDraft = null;
+      }
+      renderDrawer();
     }
     const proj = draft.projectId ? getProject(draft.projectId, stateSnap) : null;
     const involvementVisible = proj?.mode !== 'external';
@@ -2078,6 +2156,7 @@
     drawerBackdropEl.hidden = false;
     const drawer = el('aside', 'ph-detail-drawer');
     drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('aria-busy', String(isBusy()));
     drawer.setAttribute('aria-label', '事项详情');
 
     const head = el('div', 'ph-drawer-head');
@@ -2092,33 +2171,41 @@
 
     const body = el('div', 'ph-drawer-body');
     body.id = 'ph-drawer-body';
+    body.dataset.matterId = item.id;
     if (hasProjectVerification(proj?.id) && proj && proj.mode !== 'external' && item.modelTestRequired === true) {
       const callout = el('div', 'ph-model-row ph-model-warning');
       callout.append(el('span', '', '真实模型验证需要配置测试环境。'), modelTestButton(proj.id, '去配置'));
       body.append(callout);
     }
 
-    if (item.status === 'attention') {
+    const attention = pmBridge().attentionPresentation(item);
+    if (attention) {
       const box = el('div', 'ph-decision-box');
-      if (item.actionType === 'accept') {
-        box.append(el('div', 'ph-decision-title', `团队报告「${item.targetMilestone || '当前阶段'}」· 待你验收`));
-        if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
+      box.append(el('div', 'ph-decision-title', attention.title));
+      if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
+      if (attention.acceptance) {
         const checks = pmBridge().acceptanceReport(item);
         const ul = el('ul', 'ph-accept-checks');
         for (const c of checks) ul.append(el('li', '', c));
         box.append(ul);
         const acts = el('div', 'ph-decision-actions');
-        const passBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-green', '验收通过 ✓');
+        const passBtn = el('button', 'ph-btn ph-btn-sm pm-btn-solid emerald', '验收通过，事项完成');
+        passBtn.id = 'pm-accept-done-btn';
         passBtn.type = 'button';
         passBtn.disabled = isBusy();
         passBtn.addEventListener('click', async () => {
-          await commitDrawerAction(() => pmBridge()?.acceptDoneOnMatter?.(item));
+          passBtn.disabled = true;
+          try {
+            await commitDrawerAction(() => pmBridge().acceptDoneOnMatter(item));
+          } finally {
+            passBtn.disabled = isBusy();
+          }
         });
         acts.append(passBtn);
         const curIdx = MILESTONES.indexOf(item.targetMilestone || '方案设计');
         const nextMs = curIdx >= 0 && curIdx < MILESTONES.length - 1 ? MILESTONES[curIdx + 1] : null;
         if (!isInquiry && nextMs) {
-          const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `进入「${nextMs}」`);
+          const advBtn = el('button', 'ph-btn ph-btn-sm ph-btn-soft-blue', `通过，进入「${nextMs}」`);
           advBtn.type = 'button';
           advBtn.disabled = isBusy();
           advBtn.addEventListener('click', async () => {
@@ -2126,7 +2213,7 @@
           });
           acts.append(advBtn);
         }
-        const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '去对话提修改意见');
+        const rejBtn = el('button', 'ph-btn ph-btn-sm ph-btn-ghost', '退回修改');
         rejBtn.type = 'button';
         rejBtn.addEventListener('click', () => {
           closeDrawer();
@@ -2137,8 +2224,6 @@
         acts.append(rejBtn);
         box.append(acts);
       } else {
-        box.append(el('div', 'ph-decision-title', item.actionType === 'clarify' ? '需要你澄清或回复' : '需要你决定'));
-        if (item.needAction) box.append(el('div', 'ph-decision-prompt', item.needAction));
         const acts = el('div', 'ph-decision-actions');
         const options = Array.isArray(item.options) ? item.options : [];
         options.forEach((opt, idx) => {
@@ -2185,8 +2270,14 @@
       auditDet.id = 'ph-dr-audit-details';
       const auditSum = el('summary', '', `关联任务与文件 · ${item.ticketCount ?? item.workRefs.length} 个任务 · ${item.fileCount ?? 0} 个文件`);
       const auditBody = el('div', 'ph-audit-body');
-      const renderAuditContent = () => {
-        const cached = uiState.auditCache.get(item.id);
+      const readAudit = async entry => {
+        try {
+          entry.data = await client().api(`/api/projects-matters/matters/${encodeURIComponent(item.id)}/audit`);
+        } catch (err) {
+          entry.error = err?.message || '读取明细失败';
+        }
+      };
+      const renderAuditContent = (cached = uiState.auditCache.get(item.id)) => {
         if (!cached || cached.loading) {
           auditBody.replaceChildren(el('div', 'ph-section-sub', '正在读取关联任务与文件…'));
         } else if (cached.error) {
@@ -2231,17 +2322,22 @@
       renderAuditContent();
       auditDet.addEventListener('toggle', async () => {
         if (!auditDet.open) return;
-        const c = uiState.auditCache.get(item.id);
-        if (c && (c.loading || c.data)) return;
-        uiState.auditCache.set(item.id, { loading: true, error: '', data: null });
-        renderAuditContent();
-        try {
-          const data = await client()?.api?.(`/api/projects-matters/matters/${encodeURIComponent(item.id)}/audit`);
-          uiState.auditCache.set(item.id, { loading: false, error: '', data });
-        } catch (err) {
-          uiState.auditCache.set(item.id, { loading: false, error: err?.message || '读取明细失败', data: null });
+        // A rebuilt drawer must render the cached result or join the same
+        // request. A late response cannot repopulate a cleared cache.
+        let cached = uiState.auditCache.get(item.id);
+        if (!cached?.data && !cached?.loading) {
+          cached = { data: null, error: '', binding: client()?.state?.binding };
+          uiState.auditCache.set(item.id, cached);
+          cached.loading = readAudit(cached).finally(() => { cached.loading = null; });
         }
-        if (uiState.drawerItemId === item.id) renderAuditContent();
+        renderAuditContent(cached);
+        if (cached.loading) {
+          await cached.loading;
+          if (!auditDet.isConnected) return;
+          const current = uiState.auditCache.get(item.id);
+          if (current) renderAuditContent(current);
+          else auditBody.replaceChildren(el('div', 'ph-section-sub', '事项已更新，请收起后重新展开查看。'));
+        }
       });
       auditDet.append(auditSum, auditBody);
       body.append(auditDet);
@@ -2579,6 +2675,7 @@
     foot.append(leftActs, rightActs);
     drawer.append(head, body, foot);
     drawerBackdropEl.replaceChildren(drawer);
+    body.scrollTop = scrollTop;
   }
 
   /* ======================== MODALS: CAPTURE & PROJECT ======================== */
@@ -3077,27 +3174,7 @@
         return true;
       }
     }
-    if (uiState.drawerDraft && uiState.drawerItemId) {
-      const d = uiState.drawerDraft;
-      const it = getMatter(uiState.drawerItemId);
-      if (it && (
-        d.logInput.trim()
-        || d.title !== (it.title || '')
-        || d.projectId !== (it.projectId || '')
-        || d.status !== (it.status || 'plan')
-        || d.group !== (it.group || '')
-        || d.nextAction !== (it.nextAction || '')
-        || d.note !== (it.note || '')
-        || d.scope !== (it.scope || '')
-        || d.acceptanceCriteria !== (it.acceptanceCriteria || '')
-        || d.targetMilestone !== drawerMilestone(it)
-        || d.involvement !== (it.involvement || 'deep')
-        || d.reconfirmAutonomy
-        || JSON.stringify(d.depIds) !== JSON.stringify(it.depIds || [])
-      )) {
-        return true;
-      }
-    }
+    if (drawerHasEdits(uiState.drawerDraft)) return true;
     if (uiState.inlineCaptureOpen && (uiState.inlineDraft.title.trim() || uiState.inboxDraft.title.trim())) return true;
     if (uiState.projLogDraft.trim()) return true;
     return false;
@@ -3280,18 +3357,20 @@
     if (uiState.active) renderSyncStatus(snapshot());
   });
   document.addEventListener('jarvis:matters-updated', () => {
+    const pending = uiState.auditCache.get(uiState.drawerItemId);
     uiState.auditCache.clear();
     if (!uiState.active) return;
     const stateSnap = snapshot();
+    // Keep a pending request only for the same open, unchanged matter.
+    if (pending?.loading && pending.binding === client()?.state?.binding &&
+        JSON.stringify(uiState.drawerDraft?.original) === JSON.stringify(getMatter(uiState.drawerItemId, stateSnap))) {
+      uiState.auditCache.set(uiState.drawerItemId, pending);
+    }
     if (uiState.pendingRouteItemId) applyPendingItemRoute(stateSnap);
     else if (!uiState.submitting && isHubInlineInputFocused()) uiState.deferredRender = true;
     else renderMain();
 
-    if (uiState.drawerItemId) {
-      const activeInDrawer = document.activeElement && drawerBackdropEl.contains(document.activeElement)
-        && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-      if (!activeInDrawer) renderDrawer();
-    }
+    refreshDrawer();
     if (uiState.trashModalOpen) renderTrashModal();
   });
 

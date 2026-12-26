@@ -110,7 +110,22 @@ test('fixed briefing puts short spoken handoffs first and keeps task numbers and
   }
 });
 
-test('user and background turns retain one fixed briefing across default and custom roles without exempting custom text', async t => {
+test('acceptance goes to the matter card, never a prompt action or an unconfirmed ledger update', async t => {
+  const { runtime } = fixture(t); await runtime.ready();
+  const { text } = runtime.promptSettings.snapshot().sections.find(section => section.name === '表达与汇报规范');
+  const rule = text.split('\n9. ')[1];
+  assert.match(rule, /待用户验收.*核对实际效果.*直接点击事项卡片上的「验收通过」.*绝不生成.*「验收通过」「确认完成」.*"kind":"prompt".*输入框/);
+  assert.match(rule, /ledger_sync 仅用于同步用户已确认.*记录还没更新.*不能代替验收/);
+  assert.match(rule, /本轮明确说验收通过.*唯一确定事项.*按权限用项目管理工具.*保存成功.*不要让用户再点一次/);
+  const frames = fixedFrames(fixedRoleInstructions(), fixedDailyInstructions());
+  const priorLine = '绝不编造 matterId。每项更新只填有证据的变更，status、note、nextAction 均可选，status 仅限 plan|active|blocked|paused|done。不能把部门完成一项工作当作整个事项已通过验收。';
+  for (const line of [priorLine, ...rule.trim().split('\n').slice(-2)]) {
+    assert.equal(frames.system(line), '');
+    assert.equal(frames.system(line + '自定义补充'), line + '自定义补充');
+  }
+});
+
+test('user, retry and background turns retain one fixed briefing across default and custom roles without exempting custom text', async t => {
   const { runtime } = fixture(t); await runtime.ready();
   const prompts = runtime.promptSettings, custom = '  自定义角色\n{{literal}}\t原样保留  ';
   const briefing = prompts.snapshot().sections.find(section => section.name === '表达与汇报规范');
@@ -138,7 +153,7 @@ test('user and background turns retain one fixed briefing across default and cus
 
   for (const [revision, role] of [[0, defaultPromptText], [1, custom]]) {
     if (revision) await runtime.savePrompts({ revision: 0, text: role });
-    for (const kind of ['user', 'background']) {
+    for (const kind of ['user', 'retry', 'background']) {
       const snapshot = prompts.snapshot(kind);
       const turn = { source: kind === 'background' ? 'gateway' : 'user' };
       const prepared = await prompts.prepare(snapshot, runtime.agent, { turn, kind });

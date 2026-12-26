@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createApp } from './server.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { JSDOM } from 'jsdom';
+import { openMatterServers } from './projects-matters.test-helpers.mjs';
 import { defaultModel } from './config.mjs';
 import { Store, replaysChatTurn } from './store.mjs';
 import { mutateMatter, mutateProject } from './projects-matters.mjs';
@@ -125,6 +127,84 @@ test('direct child organizations synthesize live org: tags while preserving orgN
   assert.ok(degraded.tags.every(tag => tag.kind === 'custom'));
 });
 
+async function batchDiscussion(t) {
+  const root = new URL('./public/', import.meta.url);
+  const { window: w } = new JSDOM(readFileSync(new URL('index.html', root), 'utf8'), {
+    url: 'http://example.invalid/jarvis/', runScripts: 'outside-only', pretendToBeVisual: true,
+  });
+  t.after(() => w.close());
+  w.matchMedia = () => ({ matches: false });
+  w.TextDecoder = TextDecoder;
+  w.assistantIdentity = { name: '贾维斯' };
+  const project = { id: 'p-sample', name: '示例项目', defaultOrgId: 'team', defaultTagIds: ['tag-default'] };
+  const matters = Array.from({ length: 8 }, (_, i) => ({
+    id: `m-test-${i}`, title: `示例事项 ${i}`, projectId: project.id, status: 'plan',
+  }));
+  const catalog = { revision: 1, limits: LIMITS, categories: [],
+    tags: ['tag-manual', 'org:team', 'tag-default'].map(id => ({ id, name: id, contextText: '示例说明' })) };
+  const prior = { id: 'reply-old', workRef: 'JW-prior', questionId: 'question-prior' };
+  w.jarvis = {
+    ready: Promise.resolve(), url: path => path,
+    state: { contextTags: true, projectsMatters: true, runtime: 'dsh', csrf: 'fixture', turns: [], active: null,
+      model: { value: { endpoint: 'fixture' } }, replyContext: prior,
+      binding: { conversationId: 'sample', generation: 1, status: 'ready' } },
+    api: async path => {
+      if (path === '/api/context-tags') return catalog;
+      if (path === '/api/projects-matters') return { revision: 1, projects: [project], matters };
+      return {};
+    },
+  };
+  const sent = [];
+  w.fetch = async (_url, options) => {
+    const payload = JSON.parse(options.body);
+    sent.push(payload);
+    const turn = { ...payload, user: payload.text, assistant: '收到', status: 'complete' };
+    return new Response(JSON.stringify({ type: 'start', turn }) + '\n' + JSON.stringify({ type: 'done', turn }) + '\n');
+  };
+  for (const name of ['projects-matters', 'context-tags', 'chat']) {
+    await w.eval(readFileSync(new URL(name + '.js', root), 'utf8'));
+  }
+  const tags = w.jarvis.contextTags;
+  tags.restoreSelection(['tag-manual']);
+  tags.setMatterContext({ id: 'm-old', title: '原事项' }, project);
+  assert.deepEqual([...tags.getSelectedIds()], ['matter:m-old', 'tag-manual', 'proj:' + project.id, 'org:team', 'tag-default']);
+  w.jarvis.selectWork(prior);
+  const reply = w.document.querySelector('.reply-context');
+  assert.match(reply.textContent, /JW-prior/);
+  const send = async (message, expected) => {
+    w.document.getElementById('input').value = message;
+    w.document.getElementById('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await delay(0);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(sent[0].contextTagIds, expected);
+    assert.equal(sent[0].selectedWorkRef, undefined);
+    assert.equal(sent[0].selectedQuestionId, undefined);
+    assert.equal(sent[0].cancelReplyContext, true);
+  };
+  return { w, tags, matters, project, reply, send };
+}
+
+test('an empty batch clears the previous matter and question before sending the next message', async t => {
+  const { tags, project, reply, send } = await batchDiscussion(t);
+  tags.setBatchMatterContext([], project);
+  assert.equal(reply.hidden, true);
+  const expected = ['tag-manual', 'proj:' + project.id, 'org:team', 'tag-default'];
+  assert.deepEqual([...tags.getSelectedIds()], expected);
+  await send('继续讨论项目', expected);
+});
+
+test('batch discussion sends all selected matters before project defaults and dismisses an unrelated question', async t => {
+  const { w, tags, project, matters, reply, send } = await batchDiscussion(t);
+  tags.setBatchMatterContext([matters[0], ...matters], project);
+  const expected = [...matters.map(m => 'matter:' + m.id), 'tag-manual', 'proj:' + project.id];
+  assert.equal(reply.hidden, true);
+  assert.deepEqual([...tags.getSelectedIds()], expected);
+  assert.equal((await tags.refresh()).ok, true);
+  assert.equal((await w.jarvisProjectsMatters.refresh()).ok, true);
+  assert.deepEqual(Array.from(tags.getSelectedSnapshot(), tag => tag.id), expected);
+  await send('一起讨论这些事项', expected);
+});
+
 test('standalone server persists context tags with CAS, augments model turn content cleanly, and enforces replay match', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-ct-server-'));
   const upstreamRequests = [];
@@ -136,16 +216,13 @@ test('standalone server persists context tags with CAS, augments model turn cont
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: '收到上下文并回复' }, finish_reason: 'stop' }] }));
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  let app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: fakeVault });
-  let url = await app.listen();
+  let { app, origin: url, request, endpoint, reopen } = await openMatterServers(t, dir, upstream, fakeVault);
   t.after(async () => { await app.close(); await new Promise(resolve => upstream.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
 
-  let state = await (await fetch(url + '/api/state')).json();
+  let state = await (await request(url + '/api/state')).json();
   assert.equal(state.contextTags, true);
 
-  const api = (path, method = 'GET', body, extra = {}) => fetch(url + path, {
+  const api = (path, method = 'GET', body, extra = {}) => request(url + path, {
     method,
     headers: { 'Content-Type': 'application/json', 'X-Jarvis-CSRF': state.csrf, ...extra },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -159,7 +236,7 @@ test('standalone server persists context tags with CAS, augments model turn cont
 
   await api('/api/model', 'PUT', {
     revision: state.model.revision,
-    value: { ...defaultModel, endpoint: `http://127.0.0.1:${upstream.address().port}`, model: 'test-m', stream: false, retries: '0' },
+    value: { ...defaultModel, endpoint, model: 'test-m', stream: false, retries: '0' },
     apiKey: 'k',
   });
 
@@ -219,10 +296,9 @@ test('standalone server persists context tags with CAS, augments model turn cont
 
   // Reload from disk preserves categories, tags, and frozen turn snapshot even if tag is later edited
   await app.close();
-  app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: fakeVault });
-  url = await app.listen();
-  state = await (await fetch(url + '/api/state')).json();
-  const reloadedTags = await (await fetch(url + '/api/context-tags')).json();
+  ({ app, origin: url, request } = await reopen());
+  state = await (await request(url + '/api/state')).json();
+  const reloadedTags = await (await request(url + '/api/context-tags')).json();
   assert.equal(reloadedTags.revision, 1);
   assert.ok(reloadedTags.categories.some(c => c.id === 'cat_report'));
   assert.equal(state.turns[0].contextTags[1].name, '先给结论');
@@ -242,14 +318,11 @@ test('standalone server enforces single-flight concurrency, 2 MiB context-tag pa
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: '完成' }, finish_reason: 'stop' }] }));
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: fakeVault });
-  const url = await app.listen();
+  const { app, origin: url, request, endpoint } = await openMatterServers(t, dir, upstream, fakeVault);
   t.after(async () => { releaseUpstream?.(); await app.close(); await new Promise(resolve => upstream.close(resolve)); rmSync(dir, { recursive: true, force: true }); });
 
-  const state = await (await fetch(url + '/api/state')).json();
-  const api = (path, method = 'GET', body) => fetch(url + path, {
+  const state = await (await request(url + '/api/state')).json();
+  const api = (path, method = 'GET', body) => request(url + path, {
     method,
     headers: { 'Content-Type': 'application/json', 'X-Jarvis-CSRF': state.csrf },
     ...(body ? { body: JSON.stringify(body) } : {}),
@@ -257,7 +330,7 @@ test('standalone server enforces single-flight concurrency, 2 MiB context-tag pa
 
   await api('/api/model', 'PUT', {
     revision: state.model.revision,
-    value: { ...defaultModel, endpoint: `http://127.0.0.1:${upstream.address().port}`, model: 'test-m', stream: false, retries: '0' },
+    value: { ...defaultModel, endpoint, model: 'test-m', stream: false, retries: '0' },
     apiKey: 'k',
   });
 
