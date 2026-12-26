@@ -31,7 +31,7 @@
     toggle.setAttribute('aria-expanded', String(open));
     if (moveFocus) {
       const target = open ? (byId('context-close') || sidebar) : toggle;
-      target?.focus?.();
+      target?.focus?.({ preventScroll: true });
     }
     document.dispatchEvent(new CustomEvent('jarvis:sidebar-toggled', { detail: { open: Boolean(open) } }));
   }
@@ -55,11 +55,13 @@
   });
 
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape') return;
-    if (window.projectHubUI?.isActive?.()) return;
+    if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (window.projectHubUI?.isActive?.() || document.querySelector('#context-tags-modal:not([hidden]), dialog[open]')) return;
     if (menu?.open) {
+      event.preventDefault();
       menu.open = false;
-      menu.querySelector('summary')?.focus();
+      const target = window.jarvisProjectsMatters?.isSheetOpen?.() ? byId('pm-sheet-back-btn') : menu.querySelector('summary');
+      target?.focus({ preventScroll: true });
       return;
     }
     if (window.jarvisProjectsMatters?.isSheetOpen?.()) {

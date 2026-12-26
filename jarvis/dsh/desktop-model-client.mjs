@@ -97,6 +97,7 @@ export class DesktopModels {
     this.now = now;
     this.groups = new Map();
     this.snapshot = this.unavailable();
+    this.catalogRevision = 0;
     this.lifetime = new AbortController();
   }
 
@@ -121,6 +122,13 @@ export class DesktopModels {
     if (!force && this.updatedAt !== undefined && this.now() - this.updatedAt < (this.snapshot.available ? 5000 : 1000)) return;
     if (!this.refreshing && !this.lifetime.signal.aborted) this.refreshing = this.update().finally(() => { this.refreshing = undefined; });
     await this.refreshing;
+  }
+
+  stateVersion() {
+    // A conditional poll must still let catalog() trigger its normal refresh.
+    if (this.lifetime.signal.aborted || this.refreshing || !this.snapshot.available || this.snapshot.failures?.length ||
+      this.updatedAt === undefined || !(this.now() - this.updatedAt < 5000)) return null;
+    return this.catalogRevision;
   }
 
   async catalog() {
@@ -151,7 +159,9 @@ export class DesktopModels {
         if (this.registration) this.registration.replace(routes);
         else if (routes.length) this.registration = this.ctx.llm.registerAdapter(routes, this);
       }
-      this.snapshot = next;
+      // Keep the published view independent of descriptors handed to adapters.
+      this.snapshot = structuredClone(next);
+      this.catalogRevision++;
     } catch {
       if (this.lifetime.signal.aborted) return;
       this.groups.clear();

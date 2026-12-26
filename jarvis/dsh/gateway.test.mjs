@@ -10,6 +10,7 @@ import { extractAndApplyMatterUpdate, getMatterById, mutateMatter, mutateProject
 import { prepareResearch } from './rsi-intake.mjs';
 import { observationInputs } from './rsi-evidence.mjs';
 import { JarvisRuntime } from './runtime.mjs';
+import { createJarvisHandler } from './index.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
 import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
@@ -1364,4 +1365,101 @@ test('a production acceptance quotes only the original Gateway result, even when
   assert.equal(result.actionType, 'accept');
   assert.equal(result.status, 'attention');
   assert.deepEqual(result.productionCheck, { ...path, workRef, reportRef: 'b'.repeat(32) });
+});
+
+test('gateway state validators cover deliveries, retries, live questions and files across separate databases', async t => {
+  const { runtime, directory } = harness(t), { store, gateway } = runtime;
+  const file = join(directory, 'projection.sqlite');
+  gateway.connectOrganization(undefined, file);
+  await runtime.ready();
+  gateway.pause();
+  const service = gateway.organization, ledger = service.feedbackLedger;
+  const { conversationId, generation, dshSessionId } = store.sessionBinding();
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } },
+    runtime, { csrf: 'fixture' });
+  let previous;
+  const poll = async () => {
+    const res = { writeHead(status, headers) { this.status = status; this.tag = headers.ETag; }, end(body) { this.body = body; } };
+    await handler({ method: 'GET', url: '/jarvis/api/state', headers: { host: 'localhost:4200', 'if-none-match': previous } }, res);
+    return res;
+  };
+  const changed = async () => {
+    const response = await poll();
+    assert.equal(response.status, 200);
+    assert.ok(response.tag);
+    assert.notEqual(response.tag, previous);
+    previous = response.tag;
+    assert.equal((await poll()).status, 304);
+    return JSON.parse(response.body);
+  };
+  assert.equal((await changed()).pendingNotifications, 0);
+  const event = { id: 'event', semanticKey: 'key', workRef: 'JW-fixture', conversationId, kind: 'question',
+    attentionId: 'first', text: 'Continue?', at: new Date().toISOString(), actionable: true };
+  const initial = store.stateVersion();
+  ledger.receiveEvent(event.id, event, event);
+  assert.equal((await changed()).pendingNotifications, 1);
+  const delivery = ledger.reserve(conversationId, generation, dshSessionId);
+  ledger.saveDelivery({ ...delivery, state: 'parked', lastFailure: 'retry' });
+  assert.equal((await changed()).notificationRetryable, true);
+  gateway.lastError = 'temporarily unavailable';
+  assert.equal((await changed()).gatewayError, gateway.lastError);
+  gateway.delivery.inspect = async () => missing();
+  assert.equal((await runtime.retryNotifications({ batchId: delivery.batchId })).retried, true);
+  assert.equal((await changed()).notificationRetryable, false);
+  assert.equal(store.stateVersion(), initial);
+  service.rememberWork(event.workRef, 'fixture', conversationId);
+  service.rememberQuestion(event.workRef, event.attentionId);
+  gateway.project(ledger.deliveries(conversationId)[0], event.text);
+  const projected = await changed();
+  assert.equal(projected.pendingNotifications, 0);
+  assert.equal(projected.turns[0].workRefs[0].inactive, false);
+  const cursor = store.stateVersion();
+  const other = new DatabaseSync(file);
+  try { other.prepare('UPDATE questions SET question_id=? WHERE work_ref=?').run('second', event.workRef); }
+  finally { other.close(); }
+  assert.equal((await changed()).turns[0].workRefs[0].inactive, true);
+  service.rememberQuestion(event.workRef, event.attentionId);
+  assert.equal((await changed()).turns[0].workRefs[0].inactive, false);
+  const url = '/jarvis/api/system/fixture/artifacts/item.txt';
+  service.rememberArtifacts(event.workRef, 'fixture', [{ title: 'item', url, downloadUrl: url + '?download=1' }], 0);
+  assert.equal((await changed()).turns[0].artifacts[0].url, url);
+  assert.equal(store.stateVersion(), cursor);
+  const files = t.mock.method(service, 'artifactsFor'), questions = t.mock.method(service, 'currentQuestion');
+  assert.equal((await poll()).status, 304);
+  assert.equal(files.mock.callCount(), 0);
+  assert.equal(questions.mock.callCount(), 0);
+  service.db.exec('BEGIN');
+  try {
+    const uncertain = await poll();
+    assert.equal(uncertain.status, 200);
+    assert.equal(uncertain.tag, undefined);
+  } finally { service.db.exec('ROLLBACK'); }
+  gateway.lastError = 'changed';
+  questions.mock.mockImplementationOnce(() => { throw new Error('unreadable'); });
+  const transient = await poll();
+  assert.equal(transient.status, 200);
+  assert.equal(transient.tag, undefined);
+  assert.equal((await changed()).turns[0].workRefs[0].inactive, false);
+});
+
+test('gateway state covers adopted delivery commits and declines unknown live question sources', async t => {
+  const { runtime, directory } = harness(t);
+  const adoptedRoot = { stateDir: join(directory, 'adopted'), identity: { deploymentId: 'test', principalId: 'reader' } };
+  runtime.gateway.connectOrganization(undefined, join(directory, 'projection.sqlite'), { adoptedRoot });
+  await runtime.ready();
+  runtime.gateway.pause();
+  const baseline = runtime.stateVersion();
+  assert.ok(baseline);
+  const event = { id: 'notice', semanticKey: 'result', workRef: 'JW-fixture', kind: 'result', text: 'done',
+    conversationId: runtime.store.sessionBinding().conversationId, at: new Date().toISOString(), actionable: true };
+  const writer = new GatewayLedger(join(adoptedRoot.stateDir, 'jarvis-gateway.sqlite'), adoptedRoot.identity);
+  try { writer.receiveEvent(event.id, event, event); } finally { writer.close(); }
+  assert.notEqual(runtime.stateVersion(), baseline);
+  assert.equal((await runtime.state()).pendingNotifications, 1);
+  const legacy = await notificationHarness(t);
+  legacy.service.currentQuestion = () => 'live';
+  assert.equal(legacy.runtime.stateVersion(), null);
+  legacy.runtime.gateway.connectOrganization(undefined, join(legacy.directory, 'projection.sqlite'));
+  legacy.runtime.gateway.pause();
+  assert.equal(legacy.runtime.stateVersion(), null);
 });

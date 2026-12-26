@@ -1,6 +1,6 @@
 import { LogStore, parseQuery, toolCallPreview, projectModelUsage } from './store.mjs';
 import { Correlations } from './correlation.mjs';
-import { Sources, logReadFailure } from './sources.mjs';
+import { Sources, logReadFailure, publicSourceDetail } from './sources.mjs';
 import { redactText } from './redact.mjs';
 import { workMatterLookup } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
@@ -26,6 +26,14 @@ function historyBinding(binding,session) {
   return {...binding,historyId,inherited};
 }
 
+const coverageMessages = {
+  coreMissing: '底座尚未连接；会在后续发现时自动接入。',
+  gatewayMissing: '交办账本尚未连接。',
+  processOutput: '底层进程标准输出未纳入；这里记录会话、任务与实例事件。',
+  sessionsMissing: '会话持久记录读取接口不可用；仅能接收已知会话的新事件。',
+  usagePending: '正在核对历史用量，目前只显示已核对的请求。请稍后刷新。',
+  limited: '有单条明细超过 4 MiB；对应记录明确注明未保存正文。',
+};
 const legacyReason='旧日志没有持久历史身份，禁止把两代统计直接相加。';
 const collisionReason='同一会话历史序号的内容不一致，计量不完整。';
 const rewindReason='会话历史倒退或游标内容变化，计量不完整。';
@@ -33,6 +41,8 @@ const missingReason='会话历史缺少用于核对的事件记录，计量不�
 const changedReason='会话历史倒退或内容变化，旧记录仍可查看。';
 const publicGapReasons=new Set([legacyReason,collisionReason,rewindReason,missingReason,changedReason,
   '生命周期单行超过 64 KiB，停留在此处等待人工检查。']);
+const publicStatuses = new Set([...Object.values(coverageMessages), ...publicGapReasons]);
+const sessionProgress = (total, caught) => `只归档已关联的 ${total} 个会话；${caught} 个已完成当前历史页回补。按事件序号继续分页，不读取其他 DSH 会话。`;
 const receiptOwner=binding=>binding.historyId??'legacy:'+binding.sessionId;
 const segmentAt=(segments,seq)=>segments.findLast(segment=>segment.first<=seq)?.history;
 function segmentOwner(owner,segments,seq) {
@@ -69,24 +79,32 @@ const titles={'turn/start':'开始处理','turn/end':'处理结束','user/messag
 // complete message before joining them, so even a trusted prefix cannot
 // carry an untrusted suffix into the public coverage report.
 function publicGapReason(gap) {
-  if (publicGapReasons.has(gap?.reason)) return gap.reason;
+  const reason=gap?.reason;
+  if (publicGapReasons.has(reason)) return reason;
   const offset=gap?.byteOffset;
   if (gap?.provenance==='gap' && gap.source==='lifecycle.jsonl' && Number.isSafeInteger(offset) && offset>=0 &&
-      gap.reason===`生命周期记录在字节 ${offset} 无法解析或身份不符，已跳过该行。`) return gap.reason;
+      reason===`生命周期记录在字节 ${offset} 无法解析或身份不符，已跳过该行。`) return reason;
   return logReadFailure();
+}
+
+function publicStatusDetail(value) {
+  if (publicStatuses.has(value)) return value;
+  const counts = typeof value === 'string' && /^只归档已关联的 (\d{1,16}) 个会话；(\d{1,16}) /.exec(value);
+  if (counts) {
+    const total = Number(counts[1]), caught = Number(counts[2]);
+    if (Number.isSafeInteger(total) && caught <= total && value === sessionProgress(total, caught)) return value;
+  }
+  return publicSourceDetail(value);
 }
 
 function coverageDetail(value,source) {
   if (source==='source-gaps') {
-    if (!Number.isSafeInteger(value?.count) || !Array.isArray(value.recent)) return logReadFailure();
+    if (!Number.isSafeInteger(value?.count) || value.count < 0 || !Array.isArray(value.recent)) return logReadFailure();
     const reasons=new Set(value.recent.map(publicGapReason));
     return `有 ${value.count} 处原始记录未能保存。其他日志会继续读取。`+[...reasons].join(' ');
   }
-  const text=redactText(value);
-  if (/[\\/]|%(?:25)*(?:2f|5c)|file:|\b\S+\.(?:sqlite3?|db)(?:-wal|-shm)?\b/i.test(text) ||
-      /\b(?:sqlite\w*|err_\w+|\w*(?:error|exception)|no such (?:table|column|function|index)|constraint failed|database is (?:locked|busy)|malformed database)\b/i.test(text) ||
-      /\b(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EBUSY|ENOSPC|EROFS)\b/.test(text)) return logReadFailure(text);
-  return text;
+  const parts = value instanceof Set ? [...value] : [value];
+  return parts.length ? redactText([...new Set(parts.map(publicStatusDetail))].join(' ')) : logReadFailure();
 }
 
 /** Independent, sanitized evidence index. No operation on this service drives business work. */
@@ -114,9 +132,14 @@ export class OperationLogs {
     }catch(error){this.unsubscribe?.();this.sources.close();this.store.close();this.store=null;throw error;}
   }
   mark(id,label,status,detail) {
-    const statuses=this.pendingStatuses??this.statuses,prior=statuses.get(id),next={id,label,status,detail:redactText(detail)};
+    const statuses=this.pendingStatuses??this.statuses,prior=statuses.get(id),next={id,label,status,detail:redactText(publicStatusDetail(detail))};
     if(!prior||statusRank[status]>statusRank[prior.status])statuses.set(id,next);
-    else if(statusRank[status]===statusRank[prior.status]&&prior.detail!==next.detail)statuses.set(id,{...next,detail:prior.detail+' '+next.detail});
+    else if(statusRank[status]===statusRank[prior.status]&&prior.detail!==next.detail) {
+      // Keep complete messages separate until publication. A safe prefix
+      // never authorizes arbitrary diagnostics from another collector.
+      const parts = prior.detail instanceof Set ? prior.detail : new Set([publicStatusDetail(prior.detail)]);
+      statuses.set(id,{...next,detail:parts.add(next.detail)});
+    }
   }
   capture(record,key,snapshot=false) {
     if(this.closed||!this.store)return;
@@ -195,8 +218,8 @@ export class OperationLogs {
       for(const [name,run] of [['jarvis',()=>this.sources.daily()],['core',()=>this.sources.core()],['instances',()=>this.sources.instances()]]) {
         try{run();}catch(error){this.mark(name,{jarvis:'贾维斯对话',core:'任务与派工',instances:'组织运行'}[name],'partial',logReadFailure(error));}
       }
-      if(!statuses.has('core'))this.mark('core','任务与派工','unavailable','底座尚未连接；会在后续发现时自动接入。');
-      if(!statuses.has('gateway'))this.mark('gateway','交办与反馈','unavailable','交办账本尚未连接。');
+      if(!statuses.has('core'))this.mark('core','任务与派工','unavailable',coverageMessages.coreMissing);
+      if(!statuses.has('gateway'))this.mark('gateway','交办与反馈','unavailable',coverageMessages.gatewayMissing);
       await this.backfill();
       // Each bounded projection batch commits before yielding. A restart can
       // resume from the durable queue without re-reading the source sessions.
@@ -205,7 +228,7 @@ export class OperationLogs {
         if (!this.store.usageIndex.batch()) break;
         await yieldToIO();
       }
-      this.mark('process-output','底层进程输出','unavailable','底层进程标准输出未纳入；这里记录会话、任务与实例事件。');
+      this.mark('process-output','底层进程输出','unavailable',coverageMessages.processOutput);
       // API readers keep the previous complete coverage until every source has finished this pass.
       this.statuses=statuses;
     }finally{this.pendingStatuses=null;}
@@ -218,7 +241,7 @@ export class OperationLogs {
       this.verified.clear();
       this.historyProvider = persistence;
     }
-    if(!persistence?.open){this.mark('sessions','模型与工具会话','unavailable','会话持久记录读取接口不可用；仅能接收已知会话的新事件。');return;}
+    if(!persistence?.open){this.mark('sessions','模型与工具会话','unavailable',coverageMessages.sessionsMissing);return;}
     const exhausted = new Set();
     for(let count=0;count<Math.min(known.length,4);count++) {
       const binding=known[this.sessionIndex++%known.length],legacy='history:'+binding.sessionId;let handle;
@@ -451,16 +474,16 @@ export class OperationLogs {
     }
     const caught=known.filter(binding=>this.completed.has(binding.sessionId)||exhausted.has(binding.sessionId)).length;
     this.backfillPending = caught < known.length;
-    this.mark('sessions','模型与工具会话',caught===known.length?'ready':'partial',`只归档已关联的 ${known.length} 个会话；${caught} 个已完成当前历史页回补。按事件序号继续分页，不读取其他 DSH 会话。`);
+    this.mark('sessions','模型与工具会话',caught===known.length?'ready':'partial',sessionProgress(known.length,caught));
   }
   coverage() {
     const sources=[...this.statuses.values()];
     if (this.store.usageIndex.pending.get()) sources.push({id:'token-usage',label:'Token 用量',status:'partial',
-      detail:'正在核对历史用量，目前只显示已核对的请求。请稍后刷新。'});
+      detail:coverageMessages.usagePending});
     const gaps=this.store.gaps();
     if(gaps.count)sources.push({id:'source-gaps',label:'已知来源缺口',status:'partial',detail:gaps});
     if(this.storageFailure)sources.push({id:'index',label:'日志索引',status:'partial',detail:logReadFailure(this.storageFailure)});
-    if(this.detailLimited)sources.push({id:'detail-limit',label:'超大明细',status:'partial',detail:'有单条明细超过 4 MiB；对应记录明确注明未保存正文。'});
+    if(this.detailLimited)sources.push({id:'detail-limit',label:'超大明细',status:'partial',detail:coverageMessages.limited});
     return {since:this.store.since,sources:sources.map(source=>({...source,detail:coverageDetail(source.detail,source.id)}))};
   }
   matterLookup() {

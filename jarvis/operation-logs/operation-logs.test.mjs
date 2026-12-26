@@ -4763,3 +4763,50 @@ test('usage upgrade revokes cached legacy omission totals and releases the first
     } finally {reopened.close();}
   }
 });
+
+test('runtime coverage sanitizes each mark before merging and rechecks stored details for list and usage', async t => {
+  const { logs } = await fixture(t);
+  const { createJarvisHandler } = await import('../dsh/index.mjs');
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } },
+    {}, { csrf: 'fixture', logs });
+  const fallback = '部分日志暂时无法读取，请稍后刷新。';
+  const raw = ['cannot start a transaction within a transaction', 'database disk image is malformed',
+    'unrecognized internal diagnostic with private fields'];
+  const safe = '会话历史倒退或内容变化，旧记录仍可查看。';
+  for (const [index, text] of raw.entries()) {
+    logs.mark('live-' + index, '示例', 'partial', text);
+    assert.equal(logs.statuses.get('live-' + index).detail, fallback);
+    logs.mark('mixed', '示例', 'partial', safe);
+    logs.mark('mixed', '示例', 'partial', text);
+    logs.store.gap('history-' + index, { reason: text });
+    // A status left by an older collector must also be safe at publication.
+    logs.statuses.set('prior-' + index, { id: 'prior-' + index, label: '示例', status: 'partial', detail: text });
+  }
+  assert.equal(logs.statuses.get('mixed').status, 'partial');
+  assert.deepEqual([...logs.statuses.get('mixed').detail], [safe, fallback]);
+  logs.statuses.set('prior-mixed', { id: 'prior-mixed', label: '示例', status: 'partial', detail: new Set([safe, ...raw]) });
+  logs.mark('suffix', '示例', 'partial', safe + '内部提示');
+  logs.mark('severity', '示例', 'ready', safe);
+  logs.mark('severity', '示例', 'unavailable', raw[0]);
+  logs.mark('severity', '示例', 'partial', safe);
+  for (const [path, method] of [['/api/logs', 'list'], ['/api/logs/usage', 'usage']]) {
+    const { coverage } = await logs[method](new URLSearchParams());
+    const response = { writeHead(status) { this.status = status; }, end(body) { this.body = body; } };
+    await handler({ method: 'GET', url: '/jarvis' + path, headers: { host: '127.0.0.1:4200' } }, response);
+    assert.equal(response.status, 200);
+    assert.deepEqual(JSON.parse(response.body).coverage, coverage);
+    const row = id => coverage.sources.find(source => source.id === id);
+    for (const [index, text] of raw.entries()) {
+      assert.equal(row('live-' + index).detail, fallback);
+      assert.equal(row('prior-' + index).detail, fallback);
+      assert.ok(!JSON.stringify(coverage).includes(text));
+      assert.ok(!response.body.includes(text));
+    }
+    assert.equal(row('mixed').detail, safe + ' ' + fallback);
+    assert.equal(row('prior-mixed').detail, safe + ' ' + fallback);
+    assert.equal(row('suffix').detail, fallback);
+    assert.equal(row('severity').status, 'unavailable');
+    assert.equal(row('severity').detail, fallback);
+    assert.ok(row('source-gaps').detail.includes(fallback));
+  }
+});

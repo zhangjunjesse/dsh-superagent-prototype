@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair, Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
@@ -22,6 +23,46 @@ async function until(check, label) {
   }
 }
 
+// Keep both HTTP parsers, streaming bodies and the same application handlers
+// when a test runner cannot listen on loopback. No application routes are mocked.
+function pairedFetch(server) {
+  return (url, { method, headers, body, signal } = {}) => new Promise((resolve, reject) => {
+    const req = httpRequest(url, {
+      method, headers, signal,
+      createConnection() {
+        const [client, peer] = duplexPair();
+        server.emit('connection', peer);
+        return client;
+      },
+    }, res => resolve(new Response(Readable.toWeb(res), { status: res.statusCode, headers: res.headers })));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function openUiServers(t, dir, upstream) {
+  let paired = false;
+  try {
+    await new Promise((resolve, reject) => upstream.once('error', reject).listen(0, '127.0.0.1', resolve));
+  } catch (error) {
+    if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+    t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+    paired = true;
+  }
+  const app = createApp({
+    dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v },
+    fetcher: paired ? pairedFetch(upstream) : fetch,
+  });
+  if (paired) {
+    // listen() initializes the origin used for the application's host and CSRF checks.
+    t.mock.method(app.server, 'listen', (_port, _host, ready) => ready());
+    t.mock.method(app.server, 'address', () => ({ port: 4200 }));
+  }
+  const origin = await app.listen();
+  const endpoint = `http://127.0.0.1:${paired ? 4201 : upstream.address().port}`;
+  return { app, origin, endpoint, request: paired ? pairedFetch(app.server) : fetch };
+}
+
 test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar, masked sheet flows, lazy audit, XSS & CAS 409', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-pm-ui-'));
   const chatBodies = [];
@@ -37,14 +78,11 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: reply } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v } });
-  const origin = await app.listen();
+  const { app, origin, endpoint, request } = await openUiServers(t, dir, upstream);
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
-    endpoint: `http://127.0.0.1:${upstream.address().port}`,
+    endpoint,
     model: 'pm-ui-model',
     retries: '0',
   });
@@ -66,7 +104,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
           headers: { 'Content-Type': 'application/json' },
         }));
       }
-      return fetch(new URL(url, origin), options);
+      return request(new URL(url, origin), options);
     };
     w.TextDecoder = TextDecoder;
     w.AbortController = AbortController;
@@ -105,32 +143,32 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
 
   ui.byId('pm-add-project-btn').click();
   await until(() => ui.byId('pm-new-proj-name'), 'create project form open');
-  ui.byId('pm-new-proj-name').value = 'TTJF';
+  ui.byId('pm-new-proj-name').value = '示例项目';
   ui.byId('pm-new-proj-guard').value = '不合并 main，不发布';
   ui.byId('pm-create-project-form').dispatchEvent(new ui.w.Event('submit', { bubbles: true, cancelable: true }));
 
-  await until(() => ui.d.querySelector('[data-project-tab].active')?.textContent.includes('TTJF'), 'TTJF tab active');
+  await until(() => ui.d.querySelector('[data-project-tab].active')?.textContent.includes('示例项目'), '示例项目 tab active');
   // Auto-attached project pill appears inside #composer-context-strip
   assert.equal(ui.byId('composer-context-strip').hidden, false);
-  assert.match(ui.byId('composer-context-strip').textContent, /TTJF/);
+  assert.match(ui.byId('composer-context-strip').textContent, /示例项目/);
   assert.ok(ui.getJarvis().contextTags.getSelectedIds().some(id => id.startsWith('proj:')));
 
-  // Dismiss project context pill via × and re-select TTJF tab to restore it
+  // Dismiss project context pill via × and re-select 示例项目 tab to restore it
   ui.byId('pm-clear-project-tag-btn').click();
   assert.equal(ui.byId('composer-context-strip').hidden, true);
   ui.d.querySelector('[data-project-tab]').click(); // 'all' clears
-  ui.d.querySelectorAll('[data-project-tab]')[1].click(); // re-click TTJF
+  ui.d.querySelectorAll('[data-project-tab]')[1].click(); // re-click 示例项目
   assert.equal(ui.byId('composer-context-strip').hidden, false);
 
   // Send a message whose upstream reply creates a decide matter with XSS-guarded strings
   const projId = ui.w.jarvisProjectsMatters.getState().projects[0].id;
   responder = () => [
-    '已收口候选 6ba32e79。<img src=x onerror=unsafe()> [bad](javascript:alert(1))',
+    '已整理好候选版本 abcd1234。<img src=x onerror=unsafe()> [bad](javascript:alert(1))',
     '```jarvis-matter',
     JSON.stringify({
       op: 'upsert',
       projectId: projId,
-      title: 'iPad 输入适配<img src=x onerror=alert(1)>',
+      title: '平板输入适配<img src=x onerror=alert(1)>',
       scope: '解决键盘遮挡',
       targetMilestone: '提交待审 PR',
       acceptanceCriteria: '独立回归通过',
@@ -138,14 +176,14 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
       actionType: 'decide',
       needAction: '请选择下一步推进方式',
       options: [
-        { title: '推送候选 6ba32e79 提待审 PR', desc: '不合并 main', recommended: true, replyText: '按选项 1 推送候选' },
+        { title: '推送候选 abcd1234 提待审 PR', desc: '不合并 main', recommended: true, replyText: '按选项 1 推送候选' },
         { title: '先补真机测试', desc: '暂缓提审', recommended: false, replyText: '按选项 2 先补测' },
       ],
     }),
     '```',
   ].join('\n');
 
-  ui.byId('input').value = '推进 TTJF iPad 输入适配';
+  ui.byId('input').value = '完善示例项目的平板输入体验';
   ui.byId('input').dispatchEvent(new ui.w.Event('input', { bubbles: true }));
   ui.byId('composer').dispatchEvent(new ui.w.Event('submit', { bubbles: true, cancelable: true }));
 
@@ -156,7 +194,7 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   assert.doesNotMatch(ui.byId('thread').textContent, /jarvis-matter/);
 
   const anchor = ui.d.querySelector('#thread .matter-anchor-bar');
-  assert.match(anchor.textContent, /TTJF/);
+  assert.match(anchor.textContent, /示例项目/);
   assert.match(anchor.textContent, /待你决定/);
   assert.match(anchor.textContent, /去决定 →/);
 
@@ -188,9 +226,9 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
 
   // Inline edit title
   ui.byId('pm-sheet-edit-btn').click();
-  ui.byId('pm-edit-title').value = '孩子端 iPad 打字不便适配';
+  ui.byId('pm-edit-title').value = '解决平板打字时键盘遮挡的问题';
   ui.byId('pm-save-edit-btn').click();
-  await until(() => ui.d.querySelector('.pm-sheet-title')?.textContent === '孩子端 iPad 打字不便适配', 'inline edit persisted');
+  await until(() => ui.d.querySelector('.pm-sheet-title')?.textContent === '解决平板打字时键盘遮挡的问题', 'inline edit persisted');
 
   // Involvement switch to auto
   ui.d.querySelector('[data-involvement="auto"]').click();
@@ -205,18 +243,18 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   // 在对话中聊 mounts matter tag while keeping attention status
   ui.byId('pm-discuss-btn').click();
   assert.equal(ui.byId('pm-sheet-overlay').hidden, true);
-  assert.match(ui.byId('composer-context-strip').textContent, /孩子端 iPad 打字不便适配/);
+  assert.match(ui.byId('composer-context-strip').textContent, /解决平板打字时键盘遮挡的问题/);
 
   // Quick confirmation updates the chat anchor independently of the sheet's status chip.
-  responder = () => '已收到你在「孩子端 iPad 打字不便适配」的拍板，开始推送候选 6ba32e79。';
+  responder = () => '已收到你在「解决平板打字时键盘遮挡的问题」的决定，开始推送候选 abcd1234。';
   ui.d.querySelector(`.pm-matter-row[data-matter-id="${matterId}"]`).click();
   await until(() => ui.d.querySelector('[data-quick-confirm-idx="0"]'), 'quick confirm ready');
   ui.d.querySelector('[data-quick-confirm-idx="0"]').click();
   await until(() => ui.d.querySelector('.pm-status-chip')?.textContent.includes('推进中'), 'matter flipped to 推进中');
-  await until(() => ui.d.querySelector('#thread').textContent.includes('开始推送候选 6ba32e79'), 'quick confirm chat settled');
+  await until(() => ui.d.querySelector('#thread').textContent.includes('开始推送候选 abcd1234'), 'quick confirm chat settled');
   assert.equal(ui.d.querySelector(`#thread .matter-anchor-bar[data-open-matter-id="${matterId}"] .anchor-status`).textContent, '进行中');
 
-  // Seed an unassigned accept matter directly in Store to test 未归类 tab auto-hide + 验收 + 打回 + 提前结项 + CAS 409
+  // Seed an unassigned accept matter directly in Store to test 未归类 tab auto-hide + 验收 + 退回修改 + 提前完成 + CAS 409
   await mutateMatter(app.store, { revision: app.store.setting('projects-matters').revision, action: 'create', id: 'm-accept', projectId: null, title: '积分周报原型', targetMilestone: '交互 Demo' });
   const rawSetting = app.store.setting('projects-matters');
   const nextAccept = rawSetting.value.matters.map(m => m.id === 'm-accept'
@@ -259,10 +297,10 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
   ui.byId('pm-accept-done-btn').click();
   await until(() => ui.d.querySelector('.pm-status-chip')?.textContent.includes('已完成'), 'accept done persisted');
 
-  // Reassign m-accept to TTJF -> 未归类 tab auto-hides
+  // Reassign m-accept to 示例项目 -> 未归类 tab auto-hides
   ui.byId('pm-sheet-proj-btn').click();
-  const assignTtjf = [...ui.d.querySelectorAll('.pm-inline-btns button')].find(b => b.textContent === 'TTJF');
-  assignTtjf.click();
+  const assignProject = [...ui.d.querySelectorAll('.pm-inline-btns button')].find(b => b.textContent === '示例项目');
+  assignProject.click();
   await until(() => !ui.d.querySelector('[data-project-tab="unassigned"]'), 'unassigned tab auto-hidden after assigning last unassigned matter');
 
   // Close sheet & reopen in fresh window to confirm SQLite persistence across reload
@@ -285,21 +323,18 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
     res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: '完成对话处理。' } }] }) + '\n\n');
     res.end('data: ' + JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
   });
-  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve));
-
-  const app = createApp({ dataFile: join(dir, 'state.sqlite'), vault: { seal: v => v, open: v => v } });
-  const origin = await app.listen();
+  const { app, origin, endpoint, request } = await openUiServers(t, dir, upstream);
   const modelState = app.store.setting('model');
   app.store.save('model', modelState.revision, {
     ...modelState.value,
-    endpoint: `http://127.0.0.1:${upstream.address().port}`,
+    endpoint,
     model: 'pm-ui-reg-model',
     retries: '0',
   });
 
   // Seed two projects, a linked decide matter with workRef, an RSI research turn with artifacts, and custom context tag category
-  const p1 = await mutateProject(app.store, { revision: 0, action: 'create', id: 'proj-alpha', name: 'Alpha', guardrails: 'Alpha 护栏' });
-  const p2 = await mutateProject(app.store, { revision: p1.revision, action: 'create', id: 'proj-beta', name: 'Beta', guardrails: 'Beta 护栏' });
+  const p1 = await mutateProject(app.store, { revision: 0, action: 'create', id: 'proj-alpha', name: 'Alpha', guardrails: 'Alpha 注意事项' });
+  const p2 = await mutateProject(app.store, { revision: p1.revision, action: 'create', id: 'proj-beta', name: 'Beta', guardrails: 'Beta 注意事项' });
   const m1 = await mutateMatter(app.store, { revision: p2.revision, action: 'create', id: 'm-beta-1', projectId: 'proj-beta', title: 'Beta 事项' });
   const rawSet = app.store.setting('projects-matters');
   app.store.save('projects-matters', rawSet.revision, {
@@ -327,7 +362,7 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
     generation: binding.generation,
     user: `[RSI-RESEARCH/${rsiHash}]\nverify`,
     assistant: '调研完成，附报告。',
-    artifacts: [{ title: 'RSI 调查报告', url: '/jarvis/api/system/dept-ttjf/artifacts/rsi1/report.md', downloadUrl: '/jarvis/api/system/dept-ttjf/artifacts/rsi1/report.md?download=1' }],
+    artifacts: [{ title: 'RSI 调查报告', url: '/jarvis/api/system/sample-team/artifacts/rsi1/report.md', downloadUrl: '/jarvis/api/system/sample-team/artifacts/rsi1/report.md?download=1' }],
     status: 'complete',
     error: '',
     createdAt: new Date().toISOString(),
@@ -340,7 +375,7 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
     conversationId: binding.conversationId,
     generation: binding.generation,
     user: '推进 Beta 事项',
-    assistant: '待你拍板。',
+    assistant: '待你决定。',
     matterId: 'm-beta-1',
     matterSummary: { id: 'm-beta-1', title: 'Beta 事项', projectId: 'proj-beta', status: 'attention', actionType: 'decide' },
     status: 'complete',
@@ -371,10 +406,10 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
         return Promise.resolve(new Response(JSON.stringify({
           matterId: 'm-beta-1',
           tickets: [{ workRef: 'JW-beta-1', traceId: 'work:root:JW-beta-1', organizationName: '研发部', status: '推进中' }],
-          files: [{ title: '合法成果', url: '/jarvis/api/system/dept-ttjf/artifacts/tk1/ok.md', downloadUrl: 'javascript:alert(1)' }],
+          files: [{ title: '合法成果', url: '/jarvis/api/system/sample-team/artifacts/tk1/ok.md', downloadUrl: 'javascript:alert(1)' }],
         }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
       }
-      return fetch(new URL(url, origin), options);
+      return request(new URL(url, origin), options);
     };
     w.TextDecoder = TextDecoder;
     w.AbortController = AbortController;
@@ -443,7 +478,7 @@ test('UI review regressions: I1 audit retry, I3 duplicate 409 & draft retention,
   // M1: client download link rejects poisoned downloadUrl and uses valid url + '?download=1'
   const dlLink = [...ui.d.querySelector('.pm-audit-drawer').querySelectorAll('a')].find(a => a.textContent === '下载');
   assert.ok(dlLink);
-  assert.equal(dlLink.getAttribute('href'), '/jarvis/api/system/dept-ttjf/artifacts/tk1/ok.md?download=1');
+  assert.equal(dlLink.getAttribute('href'), '/jarvis/api/system/sample-team/artifacts/tk1/ok.md?download=1');
 
   // I4: Cross-project setMatterContext clears prior proj: tag; chip click does not open custom-tag modal; saveCatalogPayload keeps matter:/proj:; deleting project clears stale proj:
   ui.byId('pm-sheet-back-btn').click();
@@ -624,6 +659,7 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = 
     api: async (path, method, body) => {
       if (method === 'GET' && path === '/api/projects-matters') return readProjectsMattersView(store, options);
       writes.push({ path, method, ...body });
+      if (path === '/api/projects-matters/projects') return mutateProject(store, structuredClone(body), options);
       return mutateMatter(store, structuredClone(body), options);
     },
     submitFromMatter: async payload => {
@@ -644,6 +680,498 @@ async function openLifecyclePage(t, matters, { initiallyTrashed, ...options } = 
   const footerButton = label => [...d.querySelectorAll('.pm-status-hero .pm-action-footer button')].find(btn => btn.textContent === label);
   return { w, d, pm, store, byId, row, menuItem, footerButton, writes, notices };
 }
+
+function pressKey(w, key, modifiers = {}) {
+  const event = new w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...modifiers });
+  w.document.activeElement.dispatchEvent(event);
+  return event.defaultPrevented;
+}
+
+test('UX03: a background insert or deletion keeps the visible matter, horizontal position and exact row control', async t => {
+  const matters = Array.from({ length: 8 }, (_, i) => ({
+    id: 'item-' + i, title: '事项 ' + i, status: 'active', priority: 8 - i,
+  }));
+  const { w, d, row, store, pm, byId } = await openLifecyclePage(t, matters);
+  const list = () => d.querySelector('.pm-side-scroll');
+  const strip = () => d.querySelector('.pm-project-tabs-scroll');
+  // JSDOM has no layout. Derive row positions from the rendered order and actual scroll offset.
+  const proto = w.HTMLElement.prototype, measure = proto.getBoundingClientRect;
+  proto.getBoundingClientRect = function () {
+    if (this.matches('.pm-side-scroll')) return { top: 100, bottom: 250 };
+    if (!this.matches('.pm-matter-row')) return measure.call(this);
+    const top = 100 + [...list().querySelectorAll('.pm-matter-row')].indexOf(this) * 50 - list().scrollTop;
+    return { top, bottom: top + 46 };
+  };
+  const update = async items => {
+    const current = store.setting('projects-matters');
+    const saved = store.save('projects-matters', current.revision, { ...current.value, matters: items });
+    d.dispatchEvent(new w.Event('jarvis:turn-completed'));
+    await until(() => !pm.getState().loading && pm.getState().revision === saved.revision, 'background update');
+    assert.equal(strip().scrollLeft, 63);
+  };
+  strip().scrollLeft = 63;
+  list().scrollTop = 65;
+  const main = row('item-2').querySelector('.pm-row-main');
+  main.focus();
+  const before = row('item-2').getBoundingClientRect().top;
+  const added = { id: 'added', title: '新增事项', status: 'attention' };
+  await update([added, ...matters]);
+  assert.equal(main.isConnected, false);
+  assert.equal(d.activeElement, row('item-2').querySelector('.pm-row-main'));
+  assert.equal(row('item-2').getBoundingClientRect().top, before);
+  assert.equal(list().scrollTop, 115);
+  row('item-2').querySelector('.pm-row-more-btn').focus();
+  await update(matters);
+  assert.equal(list().scrollTop, 65);
+  assert.equal(d.activeElement, row('item-2').querySelector('.pm-row-more-btn'));
+  const neighbour = row('item-3').getBoundingClientRect().top;
+  await update(matters.filter(m => m.id !== 'item-2'));
+  assert.equal(d.activeElement, list());
+  assert.equal(row('item-3').getBoundingClientRect().top, neighbour);
+  byId('input').focus();
+  await update([added, ...matters]);
+  assert.equal(d.activeElement, byId('input'), 'a background read must not take focus from chat');
+});
+
+test('UX03: a focused menu follows its matter across groups and returns to the list if the matter disappears', async t => {
+  const { d, store, pm, row, writes } = await openLifecyclePage(t, [
+    { id: 'moving', title: '核对计划', status: 'active' }, { id: 'stay', title: '准备资料', status: 'active' },
+  ]);
+  row('moving').querySelector('.pm-row-more-btn').click();
+  d.querySelector('[data-menu-action="assign"]').focus();
+  await mutateMatter(store, { action: 'pause', id: 'moving', revision: pm.getState().revision });
+  await pm.refresh();
+  assert.equal(row('moving').closest('details').open, true);
+  assert.equal(d.activeElement, row('moving').querySelector('[data-menu-action="assign"]'));
+  await mutateMatter(store, { action: 'delete', id: 'moving', revision: pm.getState().revision });
+  await pm.refresh();
+  assert.equal(row('moving'), null);
+  assert.equal(d.querySelector('.pm-menu'), null);
+  assert.equal(d.activeElement, d.querySelector('.pm-side-scroll'));
+  assert.deepEqual(writes, []);
+});
+
+test('UX03: tab keys move only as far as needed, arrows scroll without selecting and resize removes overflow', async t => {
+  const { w, d, store, pm, byId } = await openLifecyclePage(t, []);
+  const projects = ['a', 'b', 'c', 'd'].map(id => ({ id, name: '项目 ' + id }));
+  store.save('projects-matters', pm.getState().revision, { projects, matters: [], trash: [] });
+  const strip = () => d.querySelector('.pm-project-tabs-scroll');
+  const tab = key => d.querySelector(`[data-project-tab="${key}"]`);
+  const prev = () => d.querySelector('[aria-label="查看前面的项目"]');
+  const next = () => d.querySelector('[aria-label="查看后面的项目"]');
+  let width = 160;
+  const proto = w.HTMLElement.prototype, measure = proto.getBoundingClientRect;
+  Object.defineProperties(proto, {
+    clientWidth: { get() { return this.matches('.pm-project-tabs-scroll') ? width : 0; } },
+    scrollWidth: { get() { return this.matches('.pm-project-tabs-scroll') ? 80 * this.children.length : 0; } },
+  });
+  proto.getBoundingClientRect = function () {
+    if (this === strip()) return { left: 20, right: 20 + width };
+    if (!this.hasAttribute('data-project-tab')) return measure.call(this);
+    const left = 20 + 80 * [...strip().children].indexOf(this) - strip().scrollLeft;
+    return { left, right: left + 80 };
+  };
+  const contexts = [];
+  w.jarvis.contextTags = { setProjectContext: project => contexts.push(project?.id || 'all') };
+  await pm.refresh();
+  assert.equal(strip().getAttribute('role'), 'tablist');
+  assert.equal(prev().hidden || next().hidden, false);
+  assert.equal(prev().getAttribute('aria-disabled'), 'true');
+  assert.equal(tab('all').getAttribute('aria-selected'), 'true');
+  tab('all').focus();
+  for (const [key, selected, offset] of [
+    ['ArrowRight', 'a', 0], ['ArrowRight', 'b', 80], ['ArrowLeft', 'a', 80],
+    ['Home', 'all', 0], ['End', 'd', 240], ['ArrowRight', 'all', 0], ['ArrowLeft', 'd', 240],
+  ]) {
+    assert.ok(pressKey(w, key));
+    assert.equal(d.activeElement, tab(selected));
+    assert.equal(contexts.at(-1), selected);
+    assert.equal(strip().scrollLeft, offset);
+    for (const item of strip().children) {
+      assert.equal(item.getAttribute('role'), 'tab');
+      assert.equal(item.getAttribute('aria-selected'), String(item === tab(selected)));
+      assert.equal(item.tabIndex, item === tab(selected) ? 0 : -1);
+    }
+  }
+  assert.equal(next().getAttribute('aria-disabled'), 'true');
+  prev().click();
+  const left = strip().scrollLeft;
+  assert.ok(left > 0 && left < 240);
+  await pm.refresh({ force: true });
+  assert.equal(strip().scrollLeft, left, 'refresh must not auto-centre a manually scrolled strip');
+  assert.equal(d.activeElement, tab('d'));
+  next().focus();
+  next().click();
+  assert.ok(strip().scrollLeft > left);
+  assert.equal(tab('d').getAttribute('aria-selected'), 'true');
+  width = 500;
+  w.dispatchEvent(new w.Event('resize'));
+  assert.ok(prev().hidden && next().hidden);
+  assert.equal(d.activeElement, tab('d'));
+  const filter = () => byId('pm-only-attention-btn');
+  assert.equal(filter().getAttribute('aria-pressed'), 'false');
+  filter().focus();
+  filter().click();
+  await pm.refresh();
+  assert.equal(d.activeElement, filter());
+  assert.equal(filter().getAttribute('aria-pressed'), 'true');
+  filter().click();
+  assert.equal(filter().getAttribute('aria-pressed'), 'false');
+  byId('pm-refresh-btn').focus();
+  await pm.refresh();
+  assert.equal(d.activeElement, byId('pm-refresh-btn'));
+});
+
+test('UX03: project navigation leaves composition keys to the input method', async t => {
+  const { w, d, byId } = await openLifecyclePage(t, [{ id: 'plan', title: '核对安排', status: 'active' }]);
+  const all = byId('pm-project-tab-all');
+  all.focus();
+  for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+    for (const key of ['ArrowRight', 'ArrowLeft', 'Home', 'End']) {
+      assert.equal(pressKey(w, key, composing), false, key);
+      assert.equal(d.activeElement, all);
+      assert.equal(all.getAttribute('aria-selected'), 'true');
+    }
+  }
+  assert.ok(pressKey(w, 'End'));
+  assert.equal(d.activeElement, byId('pm-project-tab-unassigned'));
+});
+
+test('UX03: a delayed project creation selects the project without interrupting chat input', async t => {
+  const { w, d, pm, byId } = await openLifecyclePage(t, []);
+  const held = holdCommittedReply(w);
+  byId('pm-add-project-btn').click();
+  const name = byId('pm-new-proj-name');
+  name.focus();
+  name.value = '春季计划';
+  name.dispatchEvent(new w.Event('input', { bubbles: true }));
+  byId('pm-create-project-form').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  const saved = await held.committed;
+  const input = byId('input');
+  input.focus();
+  input.value = '还在写的消息';
+  input.setSelectionRange(1, 4);
+  held.release();
+  await until(() => !pm.isSaving() && !byId('pm-create-project-form'), 'project created');
+  assert.equal(d.querySelector('[data-project-tab][aria-selected="true"]').dataset.projectTab, saved.projects[0].id);
+  assert.equal(d.activeElement, input);
+  assert.equal(input.value, '还在写的消息');
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [1, 4]);
+
+  byId('pm-add-project-btn').click();
+  byId('pm-new-proj-name').focus();
+  byId('pm-new-proj-name').value = '夏季计划';
+  byId('pm-create-project-form').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => !pm.isSaving() && !byId('pm-create-project-form'), 'second project created');
+  assert.equal(d.activeElement, d.querySelector('[data-project-tab][aria-selected="true"]'));
+  assert.equal(d.activeElement.textContent, '夏季计划');
+});
+
+test('UX04: a deleted matter closes silently without moving focus out of another control', async t => {
+  const { d, pm, row, store, byId } = await openLifecyclePage(t, [
+    { id: 'first', title: '核对计划', status: 'active' },
+    { id: 'second', title: '整理记录', status: 'active' },
+  ]);
+  for (const id of ['first', 'second']) {
+    row(id).querySelector('.pm-row-main').click();
+    assert.ok(byId('pm-sheet-overlay').contains(d.activeElement));
+    await mutateMatter(store, { action: 'delete', id, revision: pm.getState().revision });
+    if (id === 'first') byId('settings-open').focus();
+    await pm.refresh({ force: true });
+    assert.equal(pm.isSheetOpen(), false);
+    assert.equal(row(id), null);
+    assert.equal(d.activeElement, id === 'first' ? byId('settings-open') : d.querySelector('.pm-side-scroll'));
+  }
+});
+
+test('UX04: row and menu openers survive refresh, next matter and layered Escape through the sidebar', async t => {
+  const { w, d, pm, byId, row, menuItem, writes } = await openLifecyclePage(t, [
+    { id: 'first', title: '核对需求', status: 'attention' },
+    { id: 'next', title: '核对进度', status: 'attention' },
+  ]);
+  const main = () => row('first').querySelector('button.pm-row-main');
+  const trigger = main();
+  trigger.click();
+  byId('pm-sheet-close-btn').click();
+  assert.equal(d.activeElement, trigger);
+  row('first').querySelector('.pm-row-more-btn').click();
+  menuItem('查看详情').click();
+  byId('pm-sheet-back-btn').click();
+  assert.equal(d.activeElement, row('first').querySelector('.pm-row-more-btn'));
+  main().click();
+  byId('pm-sheet-next-btn').click();
+  assert.equal(d.querySelector('.pm-sheet-title').textContent, '核对进度');
+  await pm.refresh();
+  byId('pm-sheet-edit-btn').click();
+  byId('pm-edit-title').focus();
+  byId('pm-sheet-more-btn').click();
+  assert.equal(d.activeElement, d.querySelector('.pm-menu-item'));
+  const escape = () => assert.ok(pressKey(w, 'Escape'));
+  escape();
+  assert.equal(d.querySelector('.pm-menu'), null);
+  assert.ok(byId('pm-edit-title'));
+  assert.equal(d.activeElement, byId('pm-sheet-more-btn'));
+  escape();
+  assert.equal(byId('pm-edit-title'), null);
+  assert.equal(d.activeElement, byId('pm-sheet-edit-btn'));
+  assert.ok(pm.isSheetOpen());
+  escape();
+  assert.equal(pm.isSheetOpen(), false);
+  assert.equal(d.activeElement, main());
+  assert.ok(w.jarvisLayout.isOpen());
+  escape();
+  assert.equal(w.jarvisLayout.isOpen(), false);
+  assert.equal(d.activeElement, byId('context-toggle'));
+  assert.deepEqual(writes, []);
+});
+
+test('UX04: Tab loops through available sheet controls in both directions and excludes collapsed or hidden controls', async t => {
+  const { w, d, pm, row, byId } = await openLifecyclePage(t, [{ id: 'item', title: '整理计划', status: 'active' }]);
+  row('item').click();
+  const first = byId('pm-sheet-back-btn');
+  const last = d.querySelector('.pm-audit-summary');
+  const sheet = d.querySelector('.pm-matter-sheet');
+  assert.equal(d.activeElement, first);
+  const tab = (shiftKey = false) => {
+    assert.ok(pressKey(w, 'Tab', { shiftKey }));
+    assert.ok(sheet.contains(d.activeElement));
+  };
+  const closedLink = d.createElement('a');
+  closedLink.href = '#file';
+  d.querySelector('.pm-audit-body').append(closedLink);
+  for (const field of ['hidden', 'disabled', 'tabIndex']) {
+    const skip = d.createElement('button');
+    skip[field] = field === 'tabIndex' ? -1 : true;
+    sheet.append(skip);
+  }
+  const hiddenGroup = d.createElement('div');
+  hiddenGroup.style.display = 'none';
+  hiddenGroup.append(d.createElement('button'));
+  sheet.append(hiddenGroup);
+  tab(true);
+  assert.equal(d.activeElement, last);
+  tab();
+  assert.equal(d.activeElement, first);
+  tab();
+  assert.equal(d.activeElement, byId('pm-sheet-proj-btn'));
+  byId('input').focus();
+  assert.equal(d.activeElement, byId('pm-sheet-proj-btn'), 'finishing a chat cannot take focus');
+  tab(true);
+  assert.equal(d.activeElement, first);
+  d.querySelector('.pm-audit-drawer').open = true;
+  tab(true);
+  assert.equal(d.activeElement, closedLink);
+  tab();
+  assert.equal(d.activeElement, first);
+  byId('pm-sheet-edit-btn').focus();
+  await pm.refresh();
+  assert.equal(d.activeElement, byId('pm-sheet-edit-btn'));
+  byId('pm-sheet-edit-btn').click();
+  byId('pm-edit-title').focus();
+  assert.ok(pressKey(w, 'Tab'));
+  assert.equal(d.activeElement, byId('pm-edit-criteria'));
+  assert.ok(pressKey(w, 'Tab', { shiftKey: true }));
+  assert.equal(d.activeElement, byId('pm-edit-title'));
+});
+
+test('UX04: digit selection moves focus so plain Enter submits only the newly selected option', async t => {
+  const { w, d, row, pm, writes } = await openLifecyclePage(t, [
+    { id: 'decide', title: '选择计划', status: 'attention', actionType: 'decide',
+      options: [{ id: 'one', title: '今天' }, { id: 'two', title: '明天' }] },
+  ]);
+  row('decide').click();
+  d.querySelector('[data-option-id="one"]').focus();
+  assert.ok(pressKey(w, '2'));
+  const focused = d.activeElement;
+  assert.equal(d.querySelector('.pm-option-row.is-selected button').dataset.optionId, 'two');
+  // JSDOM leaves the browser's default Enter activation to the test.
+  if (!pressKey(w, 'Enter')) focused.click();
+  await until(() => !pm.isSaving(), 'selected option saved');
+  assert.deepEqual(writes.map(write => write.optionId), ['two']);
+  assert.equal(focused.dataset.optionId, 'two');
+});
+
+async function openDecisionPage(t, initialOptions) {
+  const one = { id: 'one', title: '今天' }, two = { id: 'two', title: '明天' };
+  const three = { id: 'three', title: '后天', recommended: true };
+  const matter = { id: 'decide', title: '选择日期', status: 'attention', actionType: 'decide', options: initialOptions ?? [one, two] };
+  const ui = await openLifecyclePage(t, [matter]);
+  const { w, d, pm, store, row } = ui;
+  row(matter.id).click();
+  const update = async options => {
+    const saved = store.save('projects-matters', pm.getState().revision,
+      { projects: [], matters: [{ ...matter, options }], trash: [] });
+    d.dispatchEvent(new w.Event('jarvis:turn-completed'));
+    await until(() => !pm.getState().loading && pm.getState().revision === saved.revision, 'updated choices');
+  };
+  const checkSelection = id => {
+    const selected = d.querySelectorAll('.pm-option-row.is-selected .pm-opt-confirm-btn');
+    assert.equal(selected.length, 1);
+    assert.equal(selected[0].dataset.optionId, id);
+    assert.equal(d.activeElement, selected[0]);
+  };
+  return { ...ui, one, two, three, update, checkSelection };
+}
+
+for (const ctrlKey of [false, true]) {
+  test(`UX04: refreshed options keep the selected ID and ${ctrlKey ? 'Ctrl+Enter' : 'Enter'} submits that choice`, async t => {
+    const { w, d, pm, writes, one, two, three, update, checkSelection } = await openDecisionPage(t);
+    assert.ok(pressKey(w, '2'));
+    checkSelection('two');
+    await update([one, two, three]);
+    checkSelection('two');
+    await update([three, one, { ...two, desc: '下午' }]);
+    checkSelection('two');
+    const focused = d.activeElement;
+    const handled = pressKey(w, 'Enter', { ctrlKey });
+    if (ctrlKey) assert.ok(handled);
+    else if (!handled) focused.click();
+    await until(() => !pm.isSaving(), 'refreshed choice saved');
+    assert.deepEqual(writes.map(write => write.optionId), ['two']);
+  });
+
+  test(`UX04: ${ctrlKey ? 'Ctrl+Enter' : 'Enter'} follows B when inserting C shifts generated option IDs`, async t => {
+    const a = { title: '今天' };
+    const b = { title: '明天', replyText: '请安排在明天', desc: '下午' };
+    const c = { title: '后天', replyText: '请安排在后天', desc: '上午', recommended: true };
+    const { w, d, pm, writes, notices, update, checkSelection } = await openDecisionPage(t, [a, b]);
+    assert.ok(pressKey(w, '2'));
+    checkSelection('opt-2');
+    await update([a, c, b]);
+    checkSelection('opt-3');
+    assert.equal(d.querySelector('.pm-option-row.is-selected .pm-opt-title').textContent, b.title);
+    const focused = d.activeElement;
+    const handled = pressKey(w, 'Enter', { ctrlKey });
+    if (ctrlKey) assert.ok(handled);
+    else if (!handled) focused.click();
+    await until(() => !pm.isSaving() && notices.length, 'moved choice submitted');
+    assert.deepEqual(writes.map(write => write.optionId), ['opt-3']);
+    assert.deepEqual(notices.map(notice => notice.text), [b.replyText]);
+  });
+}
+
+test('UX04: reused IDs and duplicate titles follow the original reply and description, then fall back safely', async t => {
+  const first = { id: 'first', title: '今天' };
+  const choice = { id: 'second', title: '明天', replyText: '请安排在明天', desc: '下午' };
+  const { w, update, checkSelection, writes } = await openDecisionPage(t, [first, choice]);
+  pressKey(w, '2');
+  const moved = { ...choice, id: 'third' };
+  await update([first, { ...choice, replyText: '请改到后天' }, moved]);
+  checkSelection('third');
+  await update([first, { ...moved, desc: '上午' }, { ...choice, id: 'fourth' }]);
+  checkSelection('fourth');
+  await update([first, { ...choice, id: 'fourth', replyText: '请改到后天' }, { ...moved, title: '下周', recommended: true }]);
+  checkSelection('third');
+  await update([{ title: '今天' }, { title: '明天' }]);
+  checkSelection('opt-1');
+  pressKey(w, '2');
+  await update([{ title: '今天' }, { title: '后天' }]);
+  checkSelection('opt-1');
+  assert.deepEqual(writes, []);
+});
+
+test('UX04: refreshed options move focus to the recommended or first choice only when the selection disappears', async t => {
+  const { w, d, byId, writes, one, two, three, update, checkSelection } = await openDecisionPage(t);
+  pressKey(w, '2');
+  await update([one, three]);
+  checkSelection('three');
+  await update([two, one]);
+  checkSelection('two');
+  byId('pm-sheet-more-btn').focus();
+  await update([one]);
+  assert.equal(d.activeElement, byId('pm-sheet-more-btn'));
+  d.querySelector('[data-option-id="one"]').focus();
+  await update([]);
+  assert.equal(d.activeElement, byId('pm-sheet-back-btn'));
+  assert.equal(d.querySelector('.pm-option-row.is-selected'), null);
+  assert.equal(pressKey(w, 'Enter', { ctrlKey: true }), false);
+  assert.deepEqual(writes, []);
+});
+
+test('UX04: disabled or missing option controls cannot change selection or submit a decision', async t => {
+  const { w, d, writes, checkSelection } = await openDecisionPage(t);
+  const errors = [];
+  w.addEventListener('error', event => { errors.push(event.message); event.preventDefault(); });
+  const first = d.querySelector('[data-option-id="one"]');
+  const second = d.querySelector('[data-option-id="two"]');
+  const row = second.closest('.pm-option-row');
+  first.focus();
+  second.disabled = true;
+  pressKey(w, '2');
+  row.click();
+  checkSelection('one');
+  second.remove();
+  pressKey(w, '2');
+  row.click();
+  checkSelection('one');
+  first.disabled = true;
+  d.getElementById('pm-sheet-back-btn').focus();
+  pressKey(w, 'Enter', { ctrlKey: true });
+  first.remove();
+  pressKey(w, 'Enter', { ctrlKey: true });
+  assert.deepEqual(errors, []);
+  assert.deepEqual(writes, []);
+});
+
+test('UX04: hints match the platform and action, while composition, text editing and menus block quick decisions', async t => {
+  const { w, d, byId, row, pm, writes } = await openLifecyclePage(t, [
+    { id: 'decide', title: '选择计划', status: 'attention', actionType: 'decide',
+      options: [{ id: 'one', title: '今天' }, { id: 'two', title: '明天' }] },
+    { id: 'accept', title: '核对结果', status: 'attention', actionType: 'accept' },
+    { id: 'ask', title: '补充需求', status: 'attention', actionType: 'clarify' },
+  ]);
+  const hint = () => d.querySelector('.pm-kbd-guide')?.textContent || '';
+  const selected = () => d.querySelector('.pm-option-row.is-selected')?.dataset.optionIdx;
+  Object.defineProperty(w.navigator, 'platform', { value: 'MacIntel', configurable: true });
+  row('decide').click();
+  assert.match(hint(), /按数字键选择.*⌘\+Enter/);
+  const blocked = (extra = {}) => {
+    pressKey(w, '2', extra);
+    pressKey(w, 'Enter', { ctrlKey: true, ...extra });
+    pressKey(w, 'Enter', { metaKey: true, ...extra });
+    assert.equal(selected(), '0');
+    assert.deepEqual(writes, []);
+  };
+  blocked({ isComposing: true });
+  blocked({ keyCode: 229 });
+  pressKey(w, 'Escape', { isComposing: true });
+  assert.ok(pm.isSheetOpen());
+  const editor = d.createElement('textarea');
+  d.querySelector('.pm-sheet-body').append(editor);
+  editor.focus();
+  blocked();
+  byId('pm-sheet-edit-btn').click();
+  byId('pm-edit-title').focus();
+  blocked();
+  pressKey(w, 'Escape');
+  byId('pm-sheet-more-btn').click();
+  blocked();
+  pressKey(w, 'Escape');
+  byId('conversation-menu').open = true;
+  blocked();
+  pressKey(w, 'Escape');
+  assert.ok(pm.isSheetOpen());
+  assert.ok(pressKey(w, '2'));
+  assert.equal(selected(), '1');
+  await pm.refresh();
+  assert.equal(d.activeElement, d.querySelector('.pm-option-row.is-selected [data-option-id="two"]'));
+  assert.ok(pressKey(w, 'Enter', { metaKey: true }));
+  await until(() => !pm.isSaving(), 'choice saved');
+  assert.equal(writes[0].optionId, 'two');
+  pm.closeSheet();
+  Object.defineProperty(w.navigator, 'platform', { value: 'Linux' });
+  row('ask').click();
+  assert.equal(hint(), '');
+  pressKey(w, 'Enter', { ctrlKey: true });
+  assert.equal(writes.length, 1);
+  pm.closeSheet();
+  row('accept').click();
+  assert.match(hint(), /Ctrl\+Enter/);
+  assert.doesNotMatch(hint(), /按数字键选择/);
+  assert.ok(pressKey(w, 'Enter', { ctrlKey: true }));
+  await until(() => !pm.isSaving(), 'acceptance saved');
+  assert.deepEqual(writes.map(write => write.action), ['record_decision', 'accept_done']);
+});
 
 test('rework is sent and displayed verbatim after typing, editing the colon or clearing the work selection', async t => {
   const prefixes = ['退回修改：', '退回修改:', '打回修改：', '打回修改:'];
@@ -829,12 +1357,12 @@ test('Matter lifecycle: blocked, paused, planned and ended sheets only offer val
 
 test('Matter lifecycle: sidebar trash requires confirmation, removes only that card and allows restoration', async t => {
   const { w, d, pm, byId, row, menuItem, writes, notices, store } = await openLifecyclePage(t, [
-    { id: 'duplicate', title: '重复卡点', status: 'blocked' },
+    { id: 'duplicate', title: '重复问题', status: 'blocked' },
     { id: 'keep', title: '继续推进', status: 'active' },
   ]);
   const more = row('duplicate').querySelector('.pm-row-more-btn');
   assert.ok(Number(w.getComputedStyle(more).opacity) > 0, 'menu is discoverable before hover');
-  assert.equal(more.getAttribute('aria-label'), '更多操作：重复卡点');
+  assert.equal(more.getAttribute('aria-label'), '更多操作：重复问题');
   assert.equal(w.getComputedStyle(more).width, '26px');
   assert.equal(w.getComputedStyle(more).height, '26px');
   d.querySelector('.pm-side-scroll').scrollTop = 240;
@@ -898,7 +1426,7 @@ const liveNow = Date.parse('2026-12-25T08:00:00Z');
 const liveTime = seconds => new Date(liveNow - seconds * 1000).toISOString();
 const liveTask = (workRef, fields = {}) => ({
   workRef, status: 'running', statusLabel: '执行中', availability: 'live',
-  execution: { name: 'TTJF-研发管理部', assignment: { startedAt: liveTime(14) } },
+  execution: { name: '示例项目研发小组', assignment: { startedAt: liveTime(14) } },
   progress: { summary: '正在核对输入框的位置' },
   receivedAt: liveTime(128), updatedAt: liveTime(2), logs: { url: '#logs?trace=work%3Aroot%3A' + workRef },
   ...fields,
@@ -974,6 +1502,7 @@ async function openLivePage(t, matters, tasks, { hidden = false, chat = false } 
   };
   w.jarvis = w.eval(readFileSync(new URL('identity.js', root), 'utf8') + '\njarvis;');
   w.assistantIdentity = { name: '贾维斯' };
+  w.eval(readFileSync(new URL('layout.js', root), 'utf8'));
   w.eval(readFileSync(new URL('projects-matters.js', root), 'utf8'));
   if (chat) await w.eval(readFileSync(new URL('chat.js', root), 'utf8'));
   await settle();
@@ -987,8 +1516,37 @@ async function openLivePage(t, matters, tasks, { hidden = false, chat = false } 
   return { w, d, pm, strip, button, byId, server, requests, timers, advance, visibility, settle };
 }
 
+test('UX04: exact chat and live buttons regain focus after backdrop, back or Escape, even without pointer focus', async t => {
+  const matter = workMatter('review', 'test-review', 'active');
+  const { w, d, pm, strip, byId } = await openLivePage(t, [matter], [liveTask(matter.activeWorkRef)], { chat: true });
+  const cta = d.querySelector('.matter-anchor-bar .anchor-cta');
+  const details = strip.querySelector('.pm-live-action');
+  byId('input').focus();
+  cta.click();
+  assert.ok(pm.isSheetOpen());
+  byId('pm-sheet-overlay').click();
+  assert.equal(d.activeElement, cta);
+  details.click();
+  assert.equal(d.activeElement, byId('pm-sheet-back-btn'));
+  byId('pm-sheet-back-btn').click();
+  assert.equal(d.activeElement, details);
+  cta.click();
+  await pm.refresh();
+  assert.ok(pressKey(w, 'Escape'));
+  assert.equal(d.activeElement, cta);
+  cta.click();
+  cta.remove();
+  byId('pm-sheet-close-btn').click();
+  assert.equal(d.activeElement, byId('context-toggle'));
+  byId('context-sidebar').hidden = false;
+  details.click();
+  details.remove();
+  byId('pm-sheet-back-btn').click();
+  assert.equal(d.activeElement, d.querySelector('.pm-side-scroll'));
+});
+
 test('Chat anchor: copying the active inquiry number keeps the sheet closed and restores the number after 1.5 seconds', async t => {
-  const ref = 'JW-abc000000001';
+  const ref = 'test-copy-00001';
   const matter = { ...workMatter('ask', ref, 'active'), kind: 'inquiry' };
   const { w, d, pm, advance, settle, server } = await openLivePage(t, [matter], [liveTask(ref)], { chat: true });
   const writes = [];
@@ -1030,7 +1588,7 @@ test('Chat anchor: copying the active inquiry number keeps the sheet closed and 
 });
 
 test('Chat anchor: missing or denied clipboard lets the user copy the selected number manually', async t => {
-  const ref = 'JW-abc000000002';
+  const ref = 'test-copy-00002';
   const { w, d, pm, settle, advance } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
   const button = d.querySelector('#thread .matter-anchor-ref');
   assert.ok(button);
@@ -1050,7 +1608,7 @@ test('Chat anchor: missing or denied clipboard lets the user copy the selected n
 });
 
 test('Chat anchor: an older copy failure cannot replace a newer success or restart its timer', async t => {
-  const ref = 'JW-abc000000003';
+  const ref = 'test-copy-00003';
   const { w, d, pm, settle, advance, timers, server } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
   const button = d.querySelector('#thread .matter-anchor-ref');
   const first = Promise.withResolvers(), second = Promise.withResolvers(), third = Promise.withResolvers();
@@ -1088,7 +1646,7 @@ test('Chat anchor: an older copy failure cannot replace a newer success or resta
 });
 
 test('Chat anchor: failure to select text after a denied copy still leaves manual copy available', async t => {
-  const ref = 'JW-abc000000004';
+  const ref = 'test-copy-00004';
   const { w, d, pm, settle, advance } = await openLivePage(t, [workMatter('task', ref, 'active')], [], { chat: true });
   const button = d.querySelector('#thread .matter-anchor-ref');
   Object.defineProperty(w.navigator, 'clipboard', { value: { writeText: async () => { throw new Error('denied'); } } });
@@ -1105,7 +1663,7 @@ test('Chat anchor: failure to select text after a denied copy still leaves manua
 });
 
 test('Chat anchor: compact styles shorten the visible number without hiding the copy button', async t => {
-  const ref = 'JW-abc000000005';
+  const ref = 'test-copy-00005';
   const { w, d, settle } = await openLivePage(t, [workMatter('task', ref, 'active')], [liveTask(ref)], { chat: true });
   const button = d.querySelector('#thread .matter-anchor-ref');
   const compact = [...d.styleSheets[0].cssRules].filter(rule => rule.containerName === 'matter-anchor');
@@ -1123,6 +1681,285 @@ test('Chat anchor: compact styles shorten the visible number without hiding the 
   button.click();
   await settle();
   assert.equal(copied, ref);
+});
+
+test('UX06: hidden progress directives never reach the visible step, tooltip or accessible description', async t => {
+  const ref = 'test-progress';
+  const task = summary => liveTask(ref, { progress: { summary } });
+  const visible = '正在核对计划';
+  const cases = [
+    ['\n```jarvis-actions\n{"note":"hidden-value"}\n```', ''],
+    ['\n```jarvis-matter\nhidden-value', ''],
+    ['\r\n~~~JARVIS-ACTIONS\r\nhidden-value\r\n~~~\r\n继续检查', ' 继续检查'],
+    ['\u2028> - ````jarvis-matter\u2028> ```\u2028> hidden-value\u2028> ````\u2028检查完毕', ' 检查完毕'],
+    ['\u2029\u30001.\u2003* \uFEFF~~~ jarvis-actions\u2029hidden-value\u2029~~~~\u2029完成核对', ' 完成核对'],
+    ['\n```jarvis-matter\nhidden-value\n```\n```jarvis-actions\nhidden-value', ''],
+    ['\n```jarvis-act', ''],
+  ];
+  for (const chat of [false, true]) {
+    const { pm, strip, byId, server, advance } = await openLivePage(t, [workMatter('plan', ref, 'active')],
+      [task(visible + cases[0][0])], { chat });
+    for (const [index, [source, tail]] of cases.entries()) {
+      if (index) {
+        server.tasks = [task(visible + source)];
+        await advance(4000);
+      }
+      const step = strip.querySelector('.pm-live-step');
+      const expected = '执行中 · ' + visible + tail;
+      assert.equal(step.title, expected);
+      assert.equal(step.textContent, expected);
+      assert.equal(pm.getLiveProgress(ref).stepText, visible + tail);
+      const description = byId('pm-live-description').textContent;
+      assert.ok(description.includes(expected));
+      assert.doesNotMatch(description, /hidden-value|jarvis-|```|~~~/i);
+    }
+    for (const prefix of ['<details><summary>说明</summary>> - ', '说明</details>~~~\n']) {
+      server.tasks = [task(visible + '\n' + prefix + '```jarvis-actions\nhidden-value\n```\n继续核对')];
+      await advance(4000);
+      for (const text of [strip.querySelector('.pm-live-step').title, byId('pm-live-description').textContent,
+        pm.getLiveProgress(ref).stepText]) {
+        assert.match(text, /继续核对/);
+        assert.doesNotMatch(text, /hidden-value|jarvis-/i);
+      }
+    }
+    server.tasks = [task('```jarvis-actions\nhidden-value')];
+    await advance(4000);
+    assert.equal(strip.querySelector('.pm-live-step').title, '执行中');
+    assert.equal(pm.getLiveProgress(ref).stepText, '');
+    assert.doesNotMatch(byId('pm-live-description').textContent, /hidden-value|jarvis-/i);
+  }
+});
+
+test('UX06: before chat loads a details code fence cannot expose the next private block', async t => {
+  const ref = 'test-details';
+  const task = summary => liveTask(ref, { progress: { summary } });
+  const { w, pm, strip, byId, server, advance } = await openLivePage(t,
+    [workMatter('plan', ref, 'active')], [task('正在核对')]);
+  assert.equal(w.jarvis.taskReportView, undefined);
+  for (const start of ['<details>```', '说明<details>```', '<details open><summary>说明</summary>```',
+    '<details>说明<details>```', '<details>说明</details>```']) {
+    for (const fence of ['```', '~~~']) {
+      for (const name of ['jarvis-actions', 'jarvis-matter']) {
+        for (const closed of [true, false]) {
+          const lines = ['正在核对', start, '示例内容', '```', fence + name, 'hidden-value'];
+          if (closed) lines.push(fence, '核对完毕');
+          server.tasks = [task(lines.join('\n'))];
+          await advance(4000);
+          const step = strip.querySelector('.pm-live-step');
+          const description = byId('pm-live-description').textContent;
+          for (const text of [step.textContent, step.title, description, pm.getLiveProgress(ref).stepText]) {
+            assert.match(text, /正在核对/);
+            assert.doesNotMatch(text, /jarvis-|hidden-value/i);
+          }
+          assert.match(step.title, /正在核对.*示例内容/);
+          assert.ok(description.includes(step.title));
+          if (closed) assert.match(step.title, /核对完毕$/);
+        }
+      }
+    }
+  }
+});
+
+test('UX06: before chat loads inline code cannot change details nesting and expose a private fence', async t => {
+  const ref = 'test-inline';
+  const task = summary => liveTask(ref, { progress: { summary } });
+  const summary = '<details>`<details>`</details>\n说明<details>~~~\n```jarvis-matter\nZZ\n```\n完成';
+  const { w, pm, strip, byId, server, advance } = await openLivePage(t,
+    [workMatter('plan', ref, 'active')], [task(summary)]);
+  assert.equal(w.jarvis.taskReportView, undefined);
+  function check() {
+    const step = strip.querySelector('.pm-live-step');
+    for (const text of [step.textContent, step.title, byId('pm-live-description').textContent, pm.getLiveProgress(ref).stepText]) {
+      assert.doesNotMatch(text, /ZZ|jarvis-(?:matter|actions)/i);
+    }
+    assert.match(step.title, /说明.*完成$/);
+    assert.ok(byId('pm-live-description').textContent.includes(step.title));
+  }
+  check();
+  for (const sample of ['````示例 `<details>` 内容````', '``示例 ` <details>``',
+    '[示例`](#a) `<details>`', '[示例](#`) `<details>`', '**示例`** `<details>`', '**示例 `<details>`**',
+    '`示例\n<details>\n结束`', '```示例\n<details>\n结束```']) {
+    server.tasks = [task([`<details>${sample}</details>`, '说明<details>```', '~~~jarvis-actions', 'ZZ', '~~~', '完成'].join('\n'))];
+    await advance(4000);
+    check();
+    assert.match(strip.querySelector('.pm-live-step').title, /示例/);
+  }
+});
+
+test('UX06: details fences preserve literal examples while hiding subsequent directives with or without chat', async t => {
+  const ref = 'test-example';
+  const task = summary => liveTask(ref, { progress: { summary } });
+  for (const chat of [false, true]) {
+    const { strip, server, advance, byId } = await openLivePage(t, [workMatter('plan', ref, 'active')],
+      [task('正在核对')], { chat });
+    for (const lines of [
+      ['说明<details>```', '示例内容', '```', '~~~jarvis-actions', 'hidden-value'],
+      ['说明<details>```', '示例内容', '~~~jarvis-matter', 'hidden-value'],
+      ['<details>> ```md', '> 示例内容', '```jarvis-actions', 'hidden-value'],
+      ['<details><summary>说明</summary>> ~~~md', '> 示例内容', '```jarvis-matter', 'hidden-value'],
+      ['<details>````md', '示例内容', '```jarvis-matter', 'hidden-value', '```', '`````', '~~~jarvis-actions', 'hidden-value'],
+      ['> <details open>~~~~', '> ~~~jarvis-actions', '> hidden-value', '> ~~~', '> 示例内容', '> ~~~~', '```jarvis-matter', 'hidden-value'],
+    ]) {
+      server.tasks = [task(lines.join('\n'))];
+      await advance(4000);
+      const step = strip.querySelector('.pm-live-step');
+      assert.match(step.title, /示例内容/);
+      assert.doesNotMatch(step.title, /hidden-value|jarvis-(?:actions|matter)/i);
+      assert.doesNotMatch(byId('pm-live-description').textContent, /hidden-value|jarvis-(?:actions|matter)/i);
+    }
+  }
+});
+
+async function checkLiveFences(t, chat, cases) {
+  const ref = 'test-fences';
+  const { w, pm, strip, byId, server, advance } = await openLivePage(t, [workMatter('plan', ref, 'active')],
+    [liveTask(ref)], { chat });
+  assert.equal(typeof w.jarvis.taskReportView, chat ? 'function' : 'undefined');
+  for (const [lines, visible] of cases) {
+    server.tasks = [liveTask(ref, { progress: { summary: lines.join('\n') } })];
+    await advance(4000);
+    const step = strip.querySelector('.pm-live-step');
+    const description = byId('pm-live-description').textContent;
+    for (const text of [step.title, step.textContent, description, pm.getLiveProgress(ref).stepText]) {
+      assert.doesNotMatch(text, /jarvis-(?:actions|matter)|hidden-value/i);
+    }
+    assert.match(step.title, visible);
+    assert.ok(description.includes(step.title));
+  }
+}
+
+for (const chat of [false, true]) {
+  const phase = chat ? 'after chat loads' : 'before chat loads';
+  test(`UX06: multiline list continuations keep private fences out of live progress ${phase}`, async t => {
+    await checkLiveFences(t, chat, [
+      [['- 开始 `示例', '  ```jarvis-actions', '  hidden-value', '  ```', '  结束`', '完成'], /开始.*示例.*结束.*完成$/],
+      [['1. 核对 ``清单', '  ~~~jarvis-matter', '  hidden-value', '  ~~~~', '  记录``', '完成'], /核对.*清单.*记录.*完成$/],
+      [['检查', '## ```jarvis-actions', 'hidden-value', '## ```', '完成'], /检查.*完成$/],
+    ]);
+  });
+
+  test(`UX06: mixed nested fences hide only private progress blocks ${phase}`, async t => {
+    await checkLiveFences(t, chat, [
+      [['说明<details>````md', '```js', '普通代码', '```jarvis-actions', 'hidden-value', '```',
+        '保留正文', '```', '````', '完成'], /普通代码.*保留正文.*完成$/],
+      [['说明<details>````md', '```js', '检查', ' > > ~~~~ JARVIS-MATTER 记录', 'hidden-value',
+        '> ~~~', 'hidden-value', '> `````', 'hidden-value', '> ~~~~js', 'hidden-value', '> ~~~~~', '继续', '```', '````', '完成'],
+        /检查.*继续.*完成$/],
+      [['````md', '保留正文', '````jarvis-actions', 'hidden-value', '~~~', 'hidden-value', '```', 'hidden-value'], /保留正文$/],
+      [['```js', '普通代码', '```', '```md', '位置说明', '```', '完成'], /普通代码.*位置说明.*完成$/],
+    ]);
+  });
+}
+
+test('UX06: full task and step remain available to assistive technology and cycling announces the item number', async t => {
+  const title = '整理本周所有待确认的计划和跟进时间'.repeat(4);
+  const summary = '正在核对各项安排'.repeat(9) + '，最后核对截止日期';
+  const tasks = [liveTask('test-a', { progress: { summary: summary + '\n```jarvis-actions\nhidden-value\n```' } }),
+    liveTask('test-b', { updatedAt: liveTime(9) })];
+  const { d, pm, strip, byId } = await openLivePage(t, [
+    { ...workMatter('a', 'test-a', 'active'), title }, workMatter('b', 'test-b', 'active'),
+  ], tasks);
+  const more = strip.querySelector('.pm-live-more');
+  const description = node => byId(node.getAttribute('aria-describedby'));
+  assert.equal(description(strip).getAttribute('aria-live'), 'polite');
+  for (const control of strip.querySelectorAll('button')) {
+    control.focus();
+    assert.equal(d.activeElement, control);
+    assert.ok(description(control).textContent.includes(title));
+    assert.ok(description(control).textContent.includes(summary));
+  }
+  assert.match(more.getAttribute('aria-label'), /当前第 1 项，共 2 项/);
+  assert.match(strip.querySelector('.pm-live-step').textContent, /…$/);
+  assert.equal(strip.querySelector('.pm-live-step').title, '执行中 · ' + summary);
+  assert.doesNotMatch(description(more).textContent, /hidden-value|jarvis-/i);
+  assert.equal(Array.from(pm.getLiveProgress('test-a').stepText).length, 48);
+  more.focus();
+  more.click();
+  assert.equal(d.activeElement, more);
+  assert.match(more.getAttribute('aria-label'), /当前第 2 项，共 2 项/);
+  assert.match(description(more).textContent, /当前第 2 项，共 2 项.*事项-b/);
+  assert.ok(!description(more).textContent.includes(title));
+  more.click();
+  assert.equal(d.activeElement, more);
+  assert.match(description(more).textContent, /当前第 1 项，共 2 项/);
+});
+
+test('UX06: rotation and completion migrate focus from removed controls and clear descriptions when the strip hides', async t => {
+  const a = workMatter('a', 'test-a', 'active'), b = workMatter('b', 'test-b', 'active');
+  const earlier = liveTask('test-b', { logs: null, updatedAt: liveTime(9) });
+  const { d, server, strip, byId, button, advance } = await openLivePage(t, [a, b], [liveTask('test-a'), earlier]);
+  const details = button('查看事项');
+  button('查看日志').focus();
+  server.tasks = [liveTask('test-a'), { ...earlier, updatedAt: liveTime(0) }];
+  await advance(4000);
+  assert.equal(strip.dataset.matterId, 'b');
+  assert.equal(button('查看日志'), undefined);
+  assert.equal(d.activeElement, details);
+  strip.querySelector('.pm-live-more').focus();
+  server.tasks = [liveTask('test-a', { status: 'completed' }), earlier];
+  await advance(4000);
+  assert.equal(strip.querySelector('.pm-live-more'), null);
+  assert.equal(d.activeElement, details);
+  assert.doesNotMatch(strip.textContent, /当前第/);
+  server.tasks = [{ ...earlier, status: 'completed' }];
+  await advance(4000);
+  assert.ok(strip.hidden);
+  assert.equal(d.activeElement, byId('context-toggle'));
+  assert.equal(byId('pm-live-description').textContent, '');
+});
+
+test('UX06: changing the live set keeps the surviving action focused without taking focus from chat', async t => {
+  const a = workMatter('a', 'test-a', 'active'), b = workMatter('b', 'test-b', 'active');
+  const { d, server, strip, byId, pm, settle } = await openLivePage(t, [a, b], [liveTask('test-a'), liveTask('test-b')]);
+  const details = strip.querySelector('.pm-live-action');
+  strip.querySelector('.pm-live-more').focus();
+  server.matters = [b];
+  await pm.refresh();
+  await settle();
+  assert.equal(d.activeElement, details);
+  assert.equal(strip.dataset.matterId, 'b');
+  byId('input').focus();
+  server.matters = [];
+  await pm.refresh();
+  assert.ok(strip.hidden);
+  assert.equal(d.activeElement, byId('input'));
+});
+
+test('UX06: 34px single row stays next to the composer and gives task and step space at all narrow widths', async t => {
+  const { w, d, strip, byId } = await openLivePage(t,
+    [workMatter('a', 'test-a', 'active'), workMatter('b', 'test-b', 'active')], [liveTask('test-a'), liveTask('test-b')]);
+  assert.equal(byId('composer').previousElementSibling, strip);
+  const style = w.getComputedStyle(strip);
+  assert.equal(style.height, '34px');
+  assert.equal(style.flexShrink, '0');
+  assert.equal(style.flexWrap, 'nowrap');
+  assert.equal(style.whiteSpace, 'nowrap');
+  for (const part of ['dot', 'department', 'title', 'step', 'elapsed', 'more', 'action']) {
+    assert.ok(strip.querySelector('.pm-live-' + part));
+  }
+  for (const part of ['department', 'title', 'step']) {
+    const text = w.getComputedStyle(strip.querySelector('.pm-live-' + part));
+    assert.equal(text.textOverflow, 'ellipsis');
+    assert.equal(text.whiteSpace, 'nowrap');
+  }
+  const rules = [...d.styleSheets[0].cssRules];
+  let previous = 26;
+  for (const width of [520, 375, 320]) {
+    const condition = `(max-width: ${width}px)`;
+    const media = rules.find(rule => rule.conditionText === condition);
+    assert.ok([...media.cssRules].some(rule => rule.selectorText === '.pm-live-strip' && rule.style.gap));
+    const container = rules.find(rule => rule.containerName === 'pm-live' && rule.conditionText.endsWith(condition));
+    const child = selector => [...container.cssRules].find(rule => rule.selectorText === selector)?.style;
+    const max = child('.pm-live-department').maxWidth;
+    assert.match(max, /%$/);
+    assert.ok(parseFloat(max) > 0 && parseFloat(max) < previous);
+    previous = parseFloat(max);
+    if (width === 520) {
+      assert.ok(Number(child('.pm-live-title').flexGrow) > 0);
+      assert.ok(Number(child('.pm-live-step').flexGrow) > 0);
+      assert.ok(Number(child('.pm-live-department').flexShrink) > Number(child('.pm-live-title').flexShrink));
+    }
+  }
 });
 
 test('Live progress: idle, historical, paused, ended and other conversations do no polling', async t => {
@@ -1167,13 +2004,13 @@ test('Live progress: real chat anchors, newest task, parallel departments, cycli
   assert.equal(w.getComputedStyle(strip).height, '34px');
   assert.equal(w.getComputedStyle(strip.querySelector('.pm-live-title')).textOverflow, 'ellipsis');
   assert.deepEqual({ ...pm.getLiveProgress('JW-build') }, {
-    workRef: 'JW-build', status: 'running', statusLabel: '执行中', department: 'TTJF-研发管理部',
+    workRef: 'JW-build', status: 'running', statusLabel: '执行中', department: '示例项目研发小组',
     stepText: '正在核对 输入框 的 位置', startedAt: liveTime(14), updatedAt: liveTime(2), active: true,
     logsUrl: '#logs?trace=work%3Aroot%3AJW-build',
   });
   const pill = id => d.querySelector(`#thread [data-open-matter-id="${id}"] .matter-anchor-live`);
   assert.match(pill('ask').textContent, /测试部 · 质审部 · 正在分派 · 已用 2分08秒/);
-  assert.match(pill('build').textContent, /TTJF-研发管理部 · 执行中 · 已用 14秒/);
+  assert.match(pill('build').textContent, /示例项目研发小组 · 执行中 · 已用 14秒/);
   assert.equal(pill('shared').textContent, pill('build').textContent);
   await advance(1000);
   assert.match(strip.textContent, /已用 15秒/);
@@ -1745,7 +2582,7 @@ test('Matter lifecycle: purging the trash entry before verification prevents a s
 
 test('Matter lifecycle: failed delete keeps the card and sheet, with no stop request before a successful retry', async t => {
   const { w, pm, byId, row, footerButton, store, notices } = await openLifecyclePage(t, [
-    { id: 'stuck', title: '卡点', status: 'paused', workRefs: ['JW-stuck'], activeWorkRef: 'JW-stuck' },
+    { id: 'stuck', title: '待解决的问题', status: 'paused', workRefs: ['JW-stuck'], activeWorkRef: 'JW-stuck' },
   ], liveOrders);
   w.jarvis.submitFromMatter = async payload => { notices.push(payload); return { submitted: false }; };
   pm.openMatter('stuck');
@@ -1819,7 +2656,7 @@ test('Matter lifecycle: deleting rechecks the chat terminal flag even when the s
 test('Matter lifecycle: menu, edit and confirmation layers block quick decisions and Escape dismisses one layer at a time', async t => {
   const { w, d, pm, byId, row, menuItem, writes, notices } = await openLifecyclePage(t, [
     { id: 'accept', title: '验收事项', status: 'attention', actionType: 'accept' },
-    { id: 'decide', title: '拍板事项', status: 'attention', actionType: 'decide', options: [{ id: 'go', title: '选用' }] },
+    { id: 'decide', title: '待决定事项', status: 'attention', actionType: 'decide', options: [{ id: 'go', title: '选用' }] },
   ]);
   const press = (key, modifiers) => d.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', {
     key, bubbles: true, cancelable: true, ...modifiers,

@@ -103,18 +103,29 @@ export class JarvisGateway {
       });
     });
   }
-  legacyService() {
+  legacyService(strict = false) {
     if (this.managed) return this.boundService;
-    try { return this.runtime.ctx.get?.('jarvisGateway'); } catch { return undefined; }
+    try { return this.runtime.ctx.get?.('jarvisGateway'); }
+    catch (error) { if (strict) throw error; return undefined; }
   }
-  service() { return this.organization ?? this.legacyService(); }
+  service(strict = false) { return this.organization ?? this.legacyService(strict); }
+  stateVersion() {
+    try {
+      const service = this.service(true);
+      // A third-party service can also read live tickets outside our ledgers.
+      if (service && !(service instanceof OrganizationGateway)) return null;
+      const version = service ? service.stateVersion() : 'disconnected';
+      if (service && (!Array.isArray(version) || version.length < 2 || !version.every(v => typeof v === 'string' && v))) return null;
+      return JSON.stringify([version, this.connected(), this.lastError]);
+    } catch { return null; }
+  }
   connectOrganization(manager, dataFile, { adoptedRoot } = {}) {
     if (this.organization instanceof OrganizationGateway) {
       this.organization.connectManager(manager);
       this.wake();
       return;
     }
-    const legacy = () => this.legacyService();
+    const legacy = strict => this.legacyService(strict);
     try {
       this.organization = new OrganizationGateway({ manager, dataFile, legacy, adoptedRoot,
         onActivity: () => this.wake(),
@@ -1047,13 +1058,13 @@ export class JarvisGateway {
     }
     return [...refs];
   }
-  currentQuestions(turns) { return this.resolveQuestions(this.questionReferences(turns)); }
-  resolveQuestions(references) {
+  currentQuestions(turns, onUnavailable) { return this.resolveQuestions(this.questionReferences(turns), onUnavailable); }
+  resolveQuestions(references, onUnavailable) {
     const questions = new Map(), service = this.service();
     for (const workRef of references) {
       try { questions.set(workRef, typeof service?.currentQuestion === 'function'
         ? service.currentQuestion(workRef) : service?.query?.({ operation: 'get', workRef })?.question?.id); }
-      catch { questions.set(workRef, undefined); }
+      catch { onUnavailable?.(); questions.set(workRef, undefined); }
     }
     return questions;
   }

@@ -724,3 +724,92 @@ test('backend validation and dependency failures retain the exact reason without
     ui.find('.chat-sync-cancel').click();
   }
 });
+
+test('prompt confirmation protects the exact draft and selection and never submits', async t => {
+  const { w, d, find, all } = await open(t, fence(prompt));
+  const input = find('#input'), chip = find('.chat-action-chip');
+  const draft = '  请先核对\n我的草稿  ';
+  let inputs = 0, sends = 0;
+  input.addEventListener('input', () => inputs++);
+  find('#composer').addEventListener('submit', () => sends++);
+  w.fetch = () => { sends++; };
+  input.value = draft;
+  input.focus();
+  input.setSelectionRange(2, 5, 'backward');
+  for (const exit of ['escape', 'cancel']) {
+    chip.click();
+    const panel = find('.chat-action-chips + .chat-prompt-confirm');
+    assert.equal(panel.firstChild.textContent, '输入框里还有未发送的内容。');
+    const buttons = all('.chat-prompt-confirm button');
+    assert.deepEqual(buttons.map(button => button.textContent), ['追加到末尾', '替换原文', '取消']);
+    assert.equal(d.activeElement, buttons[0]);
+    assert.equal(input.value, draft);
+    if (exit === 'escape') {
+      d.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      assert.equal(d.activeElement, input);
+    } else buttons[2].click();
+    assert.equal(panel.isConnected, false);
+    assert.deepEqual([input.value, input.selectionStart, input.selectionEnd, input.selectionDirection], [draft, 2, 5, 'backward']);
+    assert.equal(inputs, 0);
+  }
+  chip.click();
+  find('.chat-prompt-confirm button').click();
+  assert.equal(input.value, draft + '\n' + prompt.text);
+  assert.equal(d.activeElement, input);
+  assert.equal(inputs, 1);
+  chip.click();
+  all('.chat-prompt-confirm button')[1].click();
+  assert.equal(input.value, prompt.text);
+  assert.equal(inputs, 2);
+  assert.equal(sends, 0);
+});
+
+test('Escape respects composition and closes just the prompt before sidebar handlers', async t => {
+  const { w, d, find } = await open(t, fence(prompt));
+  const input = find('#input');
+  input.value = '我的草稿';
+  input.setSelectionRange(2, 2);
+  find('.chat-action-chip').click();
+  const panel = find('.chat-prompt-confirm');
+  function escape(options) {
+    const event = new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...options });
+    d.activeElement.dispatchEvent(event);
+    return event.defaultPrevented;
+  }
+  for (const options of [{ isComposing: true }, { keyCode: 229 }]) {
+    assert.equal(escape(options), false);
+    assert.ok(panel.isConnected);
+  }
+  const calls = [];
+  w.addEventListener('keydown', () => calls.push('same target'), true);
+  d.addEventListener('keydown', () => calls.push('sidebar'), true);
+  assert.equal(escape(), true);
+  assert.deepEqual(calls, []);
+  assert.equal(panel.isConnected, false);
+  assert.equal(d.activeElement, input);
+  assert.deepEqual([input.value, input.selectionStart, input.selectionEnd], ['我的草稿', 2, 2]);
+  assert.equal(escape(), false);
+  assert.deepEqual(calls, ['same target', 'sidebar']);
+});
+
+test('a stale prompt choice cannot replace a later edit or the choice for another chip', async t => {
+  const next = { ...prompt, label: '列出计划', text: '明天有什么安排？' };
+  const { w, find, all } = await open(t, fence(prompt, next));
+  const input = find('#input'), chips = all('.chat-action-chip');
+  input.value = '  ';
+  chips[0].click();
+  const stale = all('.chat-prompt-confirm button')[1];
+  chips[1].click();
+  stale.click();
+  assert.equal(input.value, '  ');
+  assert.equal(all('.chat-prompt-confirm').length, 1);
+  find('.chat-prompt-confirm button').click();
+  assert.equal(input.value, '  \n' + next.text);
+  chips[1].click();
+  const replace = all('.chat-prompt-confirm button')[1];
+  input.value = '后来改的内容';
+  input.dispatchEvent(new w.Event('input'));
+  replace.click();
+  assert.equal(input.value, '后来改的内容');
+  assert.equal(find('.chat-prompt-confirm'), null);
+});

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair } from 'node:stream';
 import { createJarvisHandler, apply, inject } from './index.mjs';
 import { SystemControl, SystemControlError } from '../process-runtime/control.mjs';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -8,18 +9,46 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+async function listen(t, server) {
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    return { port: server.address().port, fetch: globalThis.fetch };
+  } catch (error) {
+    if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+    // As in the log API suite, keep both HTTP parsers and the real handler.
+    t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+    const createConnection = () => {
+      const [client, peer] = duplexPair();
+      server.emit('connection', peer);
+      return client;
+    };
+    const fetch = (url, { method, headers, body } = {}) => new Promise((resolve, reject) => {
+      const req = httpRequest(url, { method, headers, createConnection }, res => {
+        const chunks = [];
+        res.on('data', chunk => chunks.push(chunk));
+        res.on('end', () => resolve(new Response(chunks.length ? Buffer.concat(chunks) : null,
+          { status: res.statusCode, headers: res.headers })));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    return { port: 4200, createConnection, fetch };
+  }
+}
+
 async function host(t, system) {
   const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'signed-session' ? undefined : 401 } };
   const runtime = { state: async () => ({ runtime: 'dsh', turns: [], active: null }) };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'test-csrf', system }));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  ctx.webServer.port = server.address().port;
+  const { port, createConnection } = await listen(t, server);
+  ctx.webServer.port = port;
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   return async (path = '/api/system', { method = 'GET', input, headers = {} } = {}) => {
     const payload = input === undefined ? undefined : typeof input === 'string' ? input : JSON.stringify(input);
     return new Promise((resolve, reject) => {
       const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
-      method, headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-session': 'signed-session', ...headers },
+      method, createConnection, headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-session': 'signed-session', ...headers },
       }, response => {
         let data = '';
         response.setEncoding('utf8'); response.on('data', chunk => { data += chunk; });
@@ -283,7 +312,7 @@ test('invalid instance configuration keeps history/settings readable but rejects
   const noop = () => () => {};
   let registered, flushed = false;
   const server = createServer((req, res) => registered.handler(req, res));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port, fetch } = await listen(t, server);
   t.after(async () => {
     for (const dispose of effects.reverse()) await dispose();
     assert.equal(flushed, true);
@@ -297,7 +326,7 @@ test('invalid instance configuration keeps history/settings readable but rejects
     llm: { resolveCallConfig: async () => ({}) }, logger: { info: () => {}, warn: value => warnings.push(value) },
     effect: callback => effects.push(callback()), sessionPersistence: { flush: async () => { assert.equal(registered, undefined); flushed = true; } },
     connection: { requestRejection: () => undefined },
-    webServer: { host: '127.0.0.1', port: server.address().port, register: route => {
+    webServer: { host: '127.0.0.1', port, register: route => {
       assert.equal(registered, undefined); registered = route; return () => { registered = undefined; };
     } },
     sessionController: {
@@ -362,8 +391,8 @@ test('PUT /jarvis/api/model syncs root.model into system-config.json and PUT /ja
     saveModel: async input => ({ revision: 1, value: input.value }),
   };
   const server = createServer(createJarvisHandler(ctx, fakeRuntime, { csrf: 'test-csrf', system: control }));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  ctx.webServer.port = server.address().port;
+  const { port, fetch } = await listen(t, server);
+  ctx.webServer.port = port;
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const callApi = async (path, method, input) => {
     const res = await fetch(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
@@ -454,4 +483,163 @@ test('only authenticated same-origin system reads can opt into progressive setti
   ]);
   assert.deepEqual((await request()).value, snapshot);
   assert.deepEqual(calls, [true, false]);
+});
+
+async function stateRequests(t, runtime, options = {}) {
+  const connection = {
+    requestRejection: req => req.headers.cookie === 'session=valid' ? undefined : 401,
+    admit: () => ({ peer: { id: 'reader', principal: { kind: 'owner' } } }),
+  };
+  const ctx = { webServer: { port: 0 }, connection };
+  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'page-token', ...options }));
+  const { port, createConnection } = await listen(t, server);
+  ctx.webServer.port = port;
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const get = (tag, { query = '', headers = {} } = {}) => new Promise((resolve, reject) => {
+    const request = httpRequest('http://127.0.0.1:' + port + '/jarvis/api/state' + query, {
+      createConnection, headers: { cookie: 'session=valid', ...(tag ? { 'if-none-match': tag } : {}), ...headers },
+    }, response => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', chunk => { body += chunk; });
+      response.on('end', () => resolve({ status: response.statusCode, tag: response.headers.etag ?? null,
+        cache: response.headers['cache-control'], body }));
+      response.on('error', reject);
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  return { get, connection };
+}
+
+test('state accepts explicit weak and strong validators before rebuilding, with an empty private 304', async t => {
+  const state = t.mock.fn(async () => ({ turns: [], active: null }));
+  const { get } = await stateRequests(t, { state, stateVersion: () => 'first' });
+  const first = await get();
+  assert.equal(first.status, 200);
+  assert.match(first.tag, /^W\/"[0-9a-f]{64}"$/);
+  assert.equal(first.cache, 'private, no-store');
+  assert.deepEqual(JSON.parse(first.body), { turns: [], active: null, csrf: 'page-token' });
+  for (const condition of [first.tag, first.tag.slice(2), '"unrelated,tag",  ' + first.tag + ', W/"other"',
+    '*', '"other", , ' + first.tag, ',,\t,' + first.tag.slice(2) + ', ,']) {
+    assert.deepEqual(await get(condition), { status: 304, cache: first.cache, tag: first.tag, body: '' });
+  }
+  assert.equal(state.mock.callCount(), 1);
+  for (const condition of ['*, ' + first.tag, '"unknown"', first.tag + 'junk', '"unterminated, ' + first.tag, undefined]) {
+    assert.deepEqual(await get(condition), first);
+  }
+  assert.equal(state.mock.callCount(), 6);
+});
+
+test('state validators stay behind login and same-origin checks and follow the caller, view and verification projects', async t => {
+  const stateVersion = t.mock.fn(() => 'unchanged');
+  const runtime = { credentials: {}, stateVersion, state: async () => ({ turns: [] }) };
+  const projects = ['example'];
+  const { get, connection } = await stateRequests(t, runtime, { tasks: {}, modelTests: { verificationProjects: () => projects } });
+  const first = await get();
+  assert.deepEqual(JSON.parse(first.body), { turns: [], csrf: 'page-token', tasksAvailable: true,
+    globalCredentials: true, verificationProjects: ['example'] });
+  const count = stateVersion.mock.callCount();
+  for (const [headers, status] of [[{ cookie: 'expired' }, 401], [{ origin: 'https://other.example' }, 403],
+    [{ host: 'other.example' }, 403], [{ 'sec-fetch-site': 'cross-site' }, 403]]) {
+    for (const condition of [first.tag, '*']) {
+      const denied = await get(condition, { headers });
+      assert.equal(denied.status, status);
+      assert.equal(denied.tag, null);
+    }
+  }
+  assert.equal(stateVersion.mock.callCount(), count);
+  for (const change of [{ query: '?conversationId=another' }, { headers: { authorization: 'Bearer example' } },
+    { headers: { 'x-jarvis-csrf': 'another-page' } }]) {
+    const next = await get(first.tag, change);
+    assert.equal(next.status, 200);
+    assert.notEqual(next.tag, first.tag);
+    assert.equal((await get(next.tag, change)).status, 304);
+  }
+  connection.admit = () => ({ peer: { id: 'second-reader', principal: { kind: 'owner' } } });
+  const second = await get(first.tag);
+  assert.equal(second.status, 200);
+  assert.notEqual(second.tag, first.tag);
+  projects.push('second');
+  const changed = await get(second.tag);
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.tag, second.tag);
+  assert.deepEqual(JSON.parse(changed.body).verificationProjects, projects);
+  const renewed = await (await stateRequests(t, runtime, { csrf: 'renewed' })).get(changed.tag);
+  assert.equal(renewed.status, 200);
+  assert.equal(JSON.parse(renewed.body).csrf, 'renewed');
+});
+
+test('state falls back to an untagged private 200 for missing, failed or unstable versions', async t => {
+  let revision = 'one';
+  const runtime = { stateVersion: () => revision, state: t.mock.fn(async () => ({ revision })) };
+  const { get } = await stateRequests(t, runtime);
+  const first = await get();
+  assert.ok(first.tag);
+  for (const source of [undefined, () => null, () => { throw new Error('unreadable'); }, async () => 'one']) {
+    runtime.stateVersion = source;
+    assert.deepEqual(await get(first.tag), { ...first, tag: null });
+    assert.deepEqual(await get('*'), { ...first, tag: null });
+  }
+  assert.equal(runtime.state.mock.callCount(), 9);
+  runtime.stateVersion = () => revision;
+  runtime.state = async () => {
+    const result = { revision };
+    await Promise.resolve();
+    revision = 'two';
+    return result;
+  };
+  const raced = await get('"stale"');
+  assert.equal(raced.status, 200);
+  assert.equal(raced.tag, null);
+  const next = await get(first.tag);
+  assert.equal(next.status, 200);
+  assert.notEqual(next.tag, first.tag);
+  assert.equal(JSON.parse(next.body).revision, 'two');
+  assert.equal((await get(next.tag)).status, 304);
+});
+
+test('state rechecks wildcard and explicit validators after a catalog refresh supplies a reliable version', async t => {
+  let cached = 'initial', current = cached;
+  const state = t.mock.fn(async ({ onVersion }) => {
+    cached = current;
+    onVersion(cached);
+    return { models: { version: cached } };
+  });
+  const { get } = await stateRequests(t, { state, stateVersion: () => cached });
+  const first = await get();
+  current = 'renewed';
+  cached = null;
+  const fresh = await get('*');
+  assert.equal(fresh.status, 304);
+  assert.equal(fresh.cache, 'private, no-store');
+  assert.equal(fresh.body, '');
+  assert.match(fresh.tag, /^W\/"[0-9a-f]{64}"$/);
+  assert.notEqual(fresh.tag, first.tag);
+  cached = null;
+  assert.deepEqual(await get('"other", , ' + fresh.tag.slice(2)), fresh);
+  assert.equal(state.mock.callCount(), 3);
+  assert.deepEqual(await get(fresh.tag), fresh);
+  assert.equal(state.mock.callCount(), 3);
+  cached = null;
+  current = 'changed';
+  const changed = await get(fresh.tag);
+  assert.equal(changed.status, 200);
+  assert.notEqual(changed.tag, fresh.tag);
+  assert.equal(JSON.parse(changed.body).models.version, current);
+});
+
+test('state never reuses a known empty project list when that source becomes uncertain', async t => {
+  const modelTests = { verificationProjects: () => [] };
+  const runtime = { stateVersion: () => 'ready', state: async () => ({}), credentials: {} };
+  const { get } = await stateRequests(t, runtime, { modelTests });
+  const previous = await get();
+  assert.ok(previous.tag);
+  for (const source of [() => null, undefined, () => { throw new Error('unavailable'); }, () => ({})]) {
+    modelTests.verificationProjects = source;
+    const uncertain = await get(previous.tag);
+    assert.equal(uncertain.status, 200);
+    assert.equal(uncertain.tag, null);
+    assert.deepEqual(JSON.parse(uncertain.body).verificationProjects, []);
+  }
 });

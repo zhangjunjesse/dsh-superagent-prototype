@@ -128,6 +128,20 @@
 }
 .pm-project-tabs-scroll::-webkit-scrollbar { display: none; }
 
+.pm-tabs-scroll-btn {
+  flex: none;
+  width: 24px;
+  color: var(--text-secondary);
+}
+.pm-tabs-scroll-btn[hidden] { display: none; }
+.pm-tabs-scroll-btn[aria-disabled="true"] {
+  opacity: 0.4;
+  background: transparent;
+  cursor: default;
+}
+#pm-project-prev-btn svg { transform: rotate(180deg); }
+.pm-proj-tab:focus-visible { outline-offset: -2px; }
+
 .pm-proj-tab {
   position: relative;
   height: 34px;
@@ -395,6 +409,13 @@
 .pm-row-main {
   flex: 1 1 auto;
   min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
 }
 
 .pm-row-top {
@@ -744,6 +765,8 @@
   max-height: calc(100dvh - var(--topbar-height) - 160px);
   overflow-y: auto;
 }
+.pm-sheet-close-btn { font-size: 19px; }
+.pm-matter-sheet :focus-visible { outline-offset: 1px; }
 
 .pm-tool-btn {
   height: 28px;
@@ -858,6 +881,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .pm-decision-label {
@@ -1281,12 +1305,13 @@
   align-items: center;
   gap: 8px;
   box-sizing: border-box;
-  flex: 0 1 34px;
+  flex: 0 0 34px;
+  flex-wrap: nowrap;
   height: 34px;
   width: calc(100% - 48px);
   max-width: 772px;
   min-width: 0;
-  min-height: 0;
+  min-height: 34px;
   margin: 0 auto;
   padding: 0 8px 0 11px;
   overflow: hidden;
@@ -1299,6 +1324,13 @@
   white-space: nowrap;
 }
 .pm-live-strip[hidden], .pm-live-strip [hidden] { display: none; }
+.pm-live-description {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
 .pm-live-dot {
   flex: none;
   width: 7px;
@@ -1351,11 +1383,22 @@
 }
 .pm-live-more { background: var(--panel); font-variant-numeric: tabular-nums; }
 .pm-live-action:hover, .pm-live-more:hover { background: #dbeafe; }
+.pm-live-strip button:focus-visible { outline-offset: 0; }
 @media (max-width: 640px) {
   .pm-live-strip { width: calc(100% - 28px); gap: 5px; padding: 0 4px 0 8px; }
 }
+@media (max-width: 520px) {
+  .pm-live-strip { gap: 4px; }
+}
+@media (max-width: 375px) {
+  .pm-live-strip { gap: 3px; padding-inline: 6px 3px; }
+}
+@media (max-width: 320px) {
+  .pm-live-strip { gap: 2px; padding-inline: 5px 2px; }
+}
+/* The chat column can be narrow even with a wide viewport. Split the space
+   left after the controls between the title and the current step. */
 @container pm-live (max-width: 520px) {
-  /* Keep full button names available to screen readers on small screens. */
   .pm-live-long {
     position: absolute;
     width: 1px;
@@ -1364,7 +1407,18 @@
     clip-path: inset(50%);
   }
   .pm-live-action, .pm-live-more { padding: 0 3px; }
-  .pm-live-step { flex: 1 1 7em; }
+  .pm-live-department { flex: 0 5 auto; max-width: 14%; }
+  .pm-live-title { flex: 1 1 0px; max-width: 34%; }
+  .pm-live-step { flex: 1.15 1 0px; }
+}
+@container pm-live (max-width: 375px) {
+  .pm-live-department { max-width: 10%; }
+  .pm-live-action, .pm-live-more { padding-inline: 2px; }
+  .pm-live-elapsed { max-width: 6em; overflow: hidden; text-overflow: ellipsis; }
+}
+@container pm-live (max-width: 320px) {
+  .pm-live-department { max-width: 8%; }
+  .pm-live-elapsed { max-width: 5em; }
 }
 
 /* Single-Row Live Matter Anchor Bar inside Assistant Chat Bubbles */

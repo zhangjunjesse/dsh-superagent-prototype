@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -482,9 +482,29 @@ test('force retains the original native admission manifest when its visible work
   } finally { await manager.close(); }
 });
 
+// Keep the original management path necessary for a live source, while using
+// real migration, prompt and gateway records for the cache integrity checks.
+async function initializeOwnerSettings(options) {
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const { Store } = await import('../../lib/process-runtime.js');
+  const { stateDir, instanceId } = options.instances[0];
+  const owner = new ProcessManager({}, options, { bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory });
+  try {
+    const response = await owner.management(instanceId, { method: 'GET', path: 'settings' }, { inspection: false });
+    assert.equal(response.status, 200);
+  } finally { await owner.close(); }
+  const store = new Store(join(stateDir, 'orchestrator.sqlite'));
+  try {
+    const settings = store.settings();
+    store.saveSettings({ ...settings, sources: { ...settings.sources, github: { enabled: true, config: {} } } });
+  } finally { store.close(); }
+}
+
 test('manageStopped caches GET settings across management close and invalidates on writes, disk mutations, start, and reconfigure', { timeout: 10000 }, async () => {
   const options = config();
-  let version = 1, openCount = 0;
+  await initializeOwnerSettings(options);
+  let version = 1, openCount = 0, editor;
   const manager = new ProcessManager({}, options, {
     entry,
     bridgeFactory: idleBridge,
@@ -505,8 +525,6 @@ test('manageStopped caches GET settings across management close and invalidates 
   manager.openManagement = async item => { openCount++; return origOpen(item); };
   try {
     const dbFile = join(options.instances[0].stateDir, 'orchestrator.sqlite');
-    mkdirSync(options.instances[0].stateDir, { recursive: true });
-    writeFileSync(dbFile, 'sqlite-v1');
 
     const first = await manager.management('alpha', { method: 'GET', path: 'settings' });
     assert.equal(first.body.blocks.executor.value.maxWorkers, 3);
@@ -527,7 +545,9 @@ test('manageStopped caches GET settings across management close and invalidates 
 
     // Direct WAL / SQLite file change on disk invalidates cache even without closing via manager.
     await manager.closeManagement(manager.instance('alpha'));
-    writeFileSync(dbFile + '-wal', 'wal-mutation');
+    editor = new DatabaseSync(dbFile);
+    editor.exec("INSERT INTO kv VALUES ('cache-test', '1')");
+    assert.ok(existsSync(dbFile + '-wal'));
     version = 9;
     const fourth = await manager.management('alpha', { method: 'GET', path: 'settings' });
     assert.equal(fourth.body.blocks.executor.value.maxWorkers, 11);
@@ -552,7 +572,7 @@ test('manageStopped caches GET settings across management close and invalidates 
     const sixth = await manager.management('alpha', { method: 'GET', path: 'settings' });
     assert.equal(sixth.body.blocks.executor.value.maxWorkers, 13);
     assert.equal(openCount, beforeSixth + 1);
-  } finally { await manager.close(); }
+  } finally { editor?.close(); await manager.close(); }
 });
 
 test('configureCapabilities replaces a dead offline owner before holding and configuring it', { timeout: 20000 }, async t => {
@@ -580,4 +600,269 @@ test('configureCapabilities replaces a dead offline owner before holding and con
   assert.equal(opens.length, 2);
   assert.notEqual(opens[1].managementPid, previous.child.pid);
   assert.equal(events.filter(event => event.event === 'management-close').length, 2);
+});
+
+test('offline settings reuse the full original view only for a verified stop and still open owners for maintenance', { timeout: 30000 }, async t => {
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const options = config(), id = options.instances[0].instanceId;
+  const manager = new ProcessManager({}, options, { bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory });
+  t.after(() => manager.close());
+  await manager.initialization;
+  const item = manager.instance(id);
+  const get = options => manager.management(id, { method: 'GET', path: 'settings' }, options);
+  const original = await get();
+  assert.equal(original.status, 200);
+  assert.ok(original.body.sources.length && original.body.policyVersion);
+  await manager.stop(id);
+  const opened = [];
+  manager.observeProcesses((item, child, role) => opened.push(role));
+  const [first, second] = await Promise.all([get(), get()]);
+  assert.deepEqual(first, original);
+  first.body.sources.length = 0;
+  assert.deepEqual(second, original);
+  assert.deepEqual(await get(), original);
+  assert.deepEqual(opened, []);
+  assert.equal(item.explicitlyStopped, true);
+  assert.equal(item.management, undefined);
+
+  const ownerRead = async request => {
+    opened.length = 0;
+    const result = await request();
+    assert.equal(result.status, 200);
+    assert.deepEqual(opened, ['management']);
+    await manager.releaseManagement(id);
+    assert.equal(item.explicitlyStopped, true);
+  };
+  await ownerRead(() => get({ inspection: false }));
+  for (const path of ['configuration-migrations', 'copy-source']) {
+    await ownerRead(() => manager.management(id, { method: 'GET', path }));
+  }
+  manager.saveCleanupIntent(item, true);
+  await ownerRead(() => get());
+  assert.equal(manager.cleanupIntent(item).pending, true);
+  await manager.stop(id);
+  opened.length = 0;
+  await manager.start(id, { manual: true });
+  assert.deepEqual(opened, ['business']);
+});
+
+test('same-signature settings cache cannot attach an old response to a concurrent file edit', async t => {
+  const options = config(), id = options.instances[0].instanceId;
+  await initializeOwnerSettings(options);
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  let calls = 0;
+  const manager = new ProcessManager({}, options, { entry, bridgeFactory: idleBridge, nativeFactory: () => ({
+    close: async () => {},
+    wire: { async call(method, request) {
+      assert.equal(method, 'management');
+      assert.equal(request.path, 'settings');
+      const revision = ++calls;
+      if (revision === 1) { started.resolve(); await finish.promise; }
+      return { status: 200, body: { revision } };
+    } },
+  }) });
+  t.after(async () => { finish.resolve(); await manager.close(); });
+  const item = manager.instance(id), file = join(item.config.stateDir, 'orchestrator.sqlite');
+  const { Store } = await import('../../lib/process-runtime.js');
+  const save = maxWorkers => {
+    const store = new Store(file);
+    try {
+      const settings = store.settings();
+      store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers } });
+    } finally { store.close(); }
+  };
+  save(2);
+  const read = () => manager.management(id, { method: 'GET', path: 'settings' });
+  const previous = read();
+  await started.promise;
+  save(3);
+  finish.resolve();
+  assert.equal((await previous).body.revision, 1);
+  assert.equal(manager.stoppedSettingsCache.has(id), false);
+  assert.equal((await read()).body.revision, 2);
+  assert.equal((await read()).body.revision, 2);
+  const review = () => manager.management(id, { method: 'GET', path: 'settings' }, { purpose: 'review' });
+  assert.equal((await review()).body.revision, 3);
+  assert.equal((await review()).body.revision, 3);
+  assert.equal((await read()).body.revision, 2);
+});
+
+test('management reads cannot cross a purpose, revision or intervening write', async t => {
+  const options = config(), id = options.instances[0].instanceId;
+  const calls = [];
+  const manager = new ProcessManager({}, options, { entry, bridgeFactory: idleBridge, nativeFactory: () => ({
+    close: async () => {},
+    wire: { async call(method, request) {
+      calls.push(request.method);
+      return { status: 200, body: { n: calls.length } };
+    } },
+  }) });
+  t.after(() => manager.close());
+  const get = (revision, purpose) => manager.management(id, { method: 'GET', path: 'settings' }, { revision, purpose });
+  const responses = await Promise.all([get(1, 'display'), get(1, 'display'), get(2, 'display'), get(2, 'validation'),
+    manager.management(id, { method: 'PUT', path: 'settings/executor', body: {} }), get(2, 'validation')]);
+  assert.deepEqual(responses.map(row => row.body.n), [1, 1, 2, 3, 4, 5]);
+  assert.notEqual(responses[0].body, responses[1].body);
+  assert.deepEqual(calls, ['GET', 'GET', 'GET', 'PUT', 'GET']);
+});
+
+test('unclean native work invalidates a cold inspection and a warmed full settings cache', { timeout: 30000 }, async t => {
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const { NativeJournal } = await import('./native-journal.mjs');
+  const { nativeShellJournal } = await import('./shell-recovery.mjs');
+  const options = config(), id = options.instances[0].instanceId;
+  const ctx = {}, manager = new ProcessManager(ctx, options, { bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory });
+  t.after(() => manager.close());
+  const read = () => manager.management(id, { method: 'GET', path: 'settings' });
+  const original = await read();
+  await manager.stop(id);
+  const item = manager.instance(id), { instanceId, workspace, stateDir } = item.config;
+  const sessionId = 'worker-example', jobId = 'sample-job';
+  const edit = work => {
+    const journal = new NativeJournal(join(stateDir, 'native-host.sqlite'), { instanceId, stateDir, workspace });
+    try { work(journal); } finally { journal.close(); }
+  };
+  edit(journal => {
+    nativeShellJournal(journal.db);
+    journal.bind({ id: sessionId, role: 'worker', cwd: workspace });
+  });
+  const opened = [];
+  manager.observeProcesses((instance, child, role) => opened.push(role));
+  const clean = async () => {
+    opened.length = 0;
+    assert.ok(manager.inspectStopped(item));
+    assert.deepEqual(await read(), original);
+    assert.deepEqual(opened, []);
+  };
+  const dirty = async () => {
+    opened.length = 0;
+    assert.equal(manager.inspectStopped(item), undefined);
+    assert.deepEqual(await read(), original);
+    assert.deepEqual(opened, ['management']);
+    assert.equal(manager.stoppedSettingsCache.has(id), false);
+    await manager.releaseManagement(id);
+  };
+  await clean();
+  let active = true;
+  ctx.get = name => name === 'jobs' ? { list: () => active ? [{ id: jobId, owner: sessionId, status: 'running' }] : [] } : undefined;
+  await dirty();
+  active = false;
+  await clean();
+  edit(journal => journal.stage('example', { sessionId, requestId: 'request' }));
+  await dirty();
+  edit(journal => journal.saveDelivery({ ...journal.delivery('example'), state: 'acknowledged' }));
+  await clean();
+  const settle = producerReported => edit(journal => journal.append({ sessionId, kind: 'event', event: {
+    type: 'job/settled', data: { jobId, producerReported, cause: producerReported ? 'producer' : 'teardown' } } }));
+  settle(false);
+  await dirty();
+  settle(true);
+  await clean();
+  edit(journal => nativeShellJournal(journal.db).save({ schemaVersion: 1, id: 'shell', sessionId, scope: 'test',
+    revision: 1, name: 'bash', directory: { path: '1'.repeat(64) }, command: '2'.repeat(64),
+    startedAt: 1, updatedAt: 2, outcome: 'unknown' }));
+  await dirty();
+});
+
+async function stoppedFixture(t, ctx = {}) {
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const options = config(), id = options.instances[0].instanceId;
+  const manager = new ProcessManager(ctx, options, { bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory });
+  t.after(() => manager.close());
+  const read = (purpose = 'settings', revision = 1) => manager.management(id, { method: 'GET', path: 'settings' }, { purpose, revision });
+  const original = await read();
+  assert.equal(original.status, 200);
+  await manager.stop(id);
+  const item = manager.instance(id), opened = [];
+  manager.observeProcesses((instance, child, role) => opened.push(role));
+  const warm = async () => {
+    opened.length = 0;
+    assert.ok(manager.inspectStopped(item));
+    assert.deepEqual(await read(), original);
+    assert.equal(manager.stoppedSettingsCache.has(id), true);
+    assert.deepEqual(opened, []);
+  };
+  const requireOwner = async () => {
+    assert.equal(manager.inspectStopped(item), undefined);
+    assert.deepEqual(await read(), original);
+    assert.deepEqual(opened, ['management']);
+    assert.equal(manager.stoppedSettingsCache.has(id), false);
+    await manager.releaseManagement(id);
+  };
+  return { manager, item, read, original, opened, warm, requireOwner };
+}
+
+test('orphaned native journal sidecars always require management even after caching a clean stop', { timeout: 30000 }, async t => {
+  const { item, warm, requireOwner } = await stoppedFixture(t);
+  const file = join(item.config.stateDir, 'native-host.sqlite');
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    await warm();
+    assert.equal(existsSync(file), false);
+    writeFileSync(file + suffix, 'unfinished');
+    await requireOwner();
+    assert.equal(readFileSync(file + suffix, 'utf8'), 'unfinished');
+    rmSync(file + suffix);
+  }
+});
+
+test('native session primary keys and payload identities must agree even without active jobs', { timeout: 30000 }, async t => {
+  const { NativeJournal } = await import('./native-journal.mjs');
+  const { nativeShellJournal } = await import('./shell-recovery.mjs');
+  const seen = new Set();
+  let active;
+  const { item, warm, requireOwner, manager } = await stoppedFixture(t, { get: name => name === 'jobs' ? {
+    list(id) { seen.add(id); return id === active ? [{ id: 'example', status: 'running' }] : []; },
+  } : undefined });
+  const { instanceId, workspace, stateDir } = item.config;
+  const file = join(stateDir, 'native-host.sqlite'), key = 'worker-key', other = 'worker-payload';
+  const journal = new NativeJournal(file, { instanceId, stateDir, workspace });
+  try {
+    nativeShellJournal(journal.db);
+    journal.bind({ id: key, role: 'worker', cwd: workspace });
+  } finally { journal.close(); }
+  await warm();
+  const db = new DatabaseSync(file);
+  try { db.prepare("UPDATE sessions SET value = json_set(value, '$.id', ?) WHERE id=?").run(other, key); }
+  finally { db.close(); }
+  for (active of [key, other, undefined]) {
+    seen.clear();
+    assert.equal(manager.inspectStopped(item), undefined);
+    assert.deepEqual(seen, new Set([key, other]));
+  }
+  await requireOwner();
+});
+
+test('a stopped settings cache entry is scoped to the read purpose and configuration revision', { timeout: 15000 }, async t => {
+  const { manager, read, original, opened } = await stoppedFixture(t);
+  const inspect = t.mock.method(manager, 'inspectStopped');
+  for (const [purpose, revision, count] of [['display', 1, 1], ['display', 1, 1], ['review', 1, 2],
+    ['review', 1, 2], ['display', 1, 2], ['display', 2, 3]]) {
+    const value = await read(purpose, revision);
+    assert.deepEqual(value, original);
+    value.body.sources.length = 0;
+    assert.equal(inspect.mock.callCount(), count);
+  }
+  assert.deepEqual(opened, []);
+});
+
+test('a successful management read cannot certify a missing migration pointer for subsequent inspections', { timeout: 15000 }, async t => {
+  const { manager, item, read, original, opened, warm } = await stoppedFixture(t);
+  await warm();
+  const db = new DatabaseSync(join(item.config.stateDir, 'orchestrator.sqlite'));
+  try {
+    assert.equal(db.prepare("DELETE FROM kv WHERE key LIKE 'process-original-config:current:%'").run().changes, 1);
+  } finally { db.close(); }
+  assert.equal(manager.inspectStopped(item), undefined);
+  assert.deepEqual(await read(), original);
+  assert.deepEqual(opened, ['management']);
+  const rpc = t.mock.method(item.management.native.wire, 'call');
+  for (let n = 0; n < 2; ++n) {
+    assert.equal(manager.inspectStopped(item), undefined);
+    assert.deepEqual(await read(), original);
+    assert.equal(manager.stoppedSettingsCache.has(item.config.instanceId), false);
+  }
+  assert.equal(rpc.mock.callCount(), 2);
 });

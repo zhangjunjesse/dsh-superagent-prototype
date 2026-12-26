@@ -2,20 +2,21 @@ import { OperationPermits } from './operation-permits.mjs';
 import { LaunchLock, StopFences } from './operation-changes.mjs';
 import { ensureWorkspaceBoundary } from './workspace-boundary.mjs';
 import { fork } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { hasRecoverableWork } from './delegation-activity.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { DelegatedGithubDrafts } from './github-draft.mjs';
 import { DshBridge, installBridgeLifecycleGuard } from './dsh-bridge.mjs';
 import { NativeHost, installNativeLifecycleGuard } from './native-host.mjs';
-import { nativeHash } from './native-journal.mjs';
+import { NativeJournal, nativeHash } from './native-journal.mjs';
+import { bridgeShellJournal } from './shell-recovery.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
-import { inspectParentSelection, inspectGithubSource, GithubSourceFact } from '../../lib/process-runtime.js';
+import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary } from '../../lib/process-runtime.js';
 import { lockSync } from 'proper-lockfile';
 import { ArtifactBatches } from './artifact-batch.mjs';
 import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, HistoryQuerySchema, HistoryPageSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
@@ -24,8 +25,75 @@ import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, History
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
 function statToken(file) {
-  const st = statSync(file, { bigint: true, throwIfNoEntry: false });
-  return st ? `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}` : 'missing';
+  const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!st) return 'missing';
+  if (!st.isFile() || st.nlink !== 1n) throw new Error('Unverified inspection file');
+  // SQLite updates reader marks in shared memory during a read-only SELECT.
+  // Track replacement and resizing there, and all writes in the database and WAL.
+  if (file.endsWith('-shm')) return [st.dev, st.ino, st.size].join(':');
+  return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':');
+}
+
+// A stopped process alone cannot prove that its host-side work has drained.
+// Consult the same admission and shell records used for recovery, without
+// constructing a bridge, assuming ownership or replaying any input.
+function stoppedSessions({ instanceId, stateDir, workspace }) {
+  const sessions = new Set(), bridge = join(stateDir, 'dsh-bridge-state.json');
+  let identitiesMatch = true;
+  if (existsSync(bridge)) {
+    const state = JSON.parse(readFileSync(bridge, 'utf8'));
+    const normalized = path => process.platform === 'win32' ? path.toLowerCase() : path;
+    const namespace = nativeHash([instanceId, normalized(stateDir), normalized(workspace)]);
+    const hash = text => createHash('sha256').update(text).digest('hex');
+    if (state.version !== 1 || state.instanceId !== instanceId || state.workspace !== workspace || state.namespace !== namespace ||
+        ![state.sessions, state.requests].every(rows => rows && typeof rows === 'object' && !Array.isArray(rows))) return false;
+    const shell = bridgeShellJournal(state, () => { throw new Error('Read-only inspection'); });
+    for (const [key, row] of Object.entries(state.sessions)) {
+      if (key !== hash(row.sessionKey) || !roles.has(row.role) || row.sessionId !== `sjp-${namespace.slice(0, 24)}-${key.slice(0, 32)}` ||
+          shell.bySession(row.sessionId).length) return false;
+      sessions.add(row.sessionId);
+    }
+    for (const [key, row] of Object.entries(state.requests)) {
+      if (row.state !== 'settled' || key !== nativeHash([row.sessionKey, row.requestId]) ||
+          row.messageId !== 'sjp:' + nativeHash([namespace, row.sessionKey, row.requestId]) ||
+          state.sessions[hash(row.sessionKey)]?.role !== row.role || !/^[a-f0-9]{64}$/.test(row.fingerprint) ||
+          !['complete', 'cancelled', 'failed'].includes(row.result?.status) || typeof row.result.text !== 'string') return false;
+    }
+  }
+  const file = join(stateDir, 'native-host.sqlite');
+  // Never open an active native journal as immutable or create its WAL files.
+  // Orphaned sidecars can also contain work whose main file is no longer here.
+  if (['-wal', '-shm', '-journal'].some(suffix => statToken(file + suffix) !== 'missing')) return false;
+  if (statToken(file) !== 'missing') {
+    const journal = new NativeJournal(pathToFileURL(file).href + '?mode=ro&immutable=1', { instanceId, stateDir, workspace }, { readOnly: true });
+    try {
+      journal.db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
+      if (journal.db.prepare(`SELECT 1 FROM deliveries WHERE state NOT IN ('acknowledged','revoked')
+          OR json_extract(value,'$.state') IS NOT state OR json_extract(value,'$.id') IS NOT id
+          OR json_extract(value,'$.hash') IS NOT hash OR json_extract(value,'$.input.sessionId') IS NULL
+          OR json_extract(value,'$.input.sessionId') NOT IN (SELECT id FROM sessions)
+          LIMIT 1`).get() || journal.db.prepare('SELECT 1 FROM shell_attempts_v1 WHERE pending IS NOT 0 LIMIT 1').get()) return false;
+      if (NativeHost.prototype.uncertainBackground.call({ journal }).length) return false;
+      const bindings = new Map();
+      for (const { id, value } of journal.db.prepare('SELECT id, value FROM sessions').all()) {
+        const row = JSON.parse(value);
+        if (typeof id !== 'string' || !id || typeof row?.id !== 'string' || !row.id) return false;
+        // Check live work under both identities, but never certify a mismatch.
+        if (id !== row.id) identitiesMatch = false;
+        sessions.add(id);
+        sessions.add(row.id);
+        bindings.set(id, row);
+      }
+      for (const row of bindings.values()) {
+        if (!isAbsolute(row.cwd) || !['orchestrator', 'worker'].includes(row.role)) return false;
+        if (row.parent !== undefined) {
+          const parent = bindings.get(row.parent);
+          if (row.role !== 'worker' || parent?.role !== 'worker' || parent.parent !== undefined || relative(parent.cwd, row.cwd)) return false;
+        } else if (row.role === 'worker' && !/^worker-.+/.test(row.id)) return false;
+      }
+    } finally { journal.close(); }
+  }
+  return { sessions, identitiesMatch };
 }
 const renameWait = new Int32Array(new SharedArrayBuffer(4));
 function replaceAtomic(source, destination) {
@@ -279,6 +347,9 @@ export class ProcessManager {
     this.businessIdleMs = Number.isInteger(businessIdleMs) && businessIdleMs > 0 ? businessIdleMs : 15 * 60000;
     this.instances = configuration(config.instances ?? [], this.rootDir); this.closing = false; this.reconfiguring = false;
     this.stoppedSettingsCache = new Map();
+    this.stoppedSessionEvidence = new WeakMap();
+    this.settingsReads = new WeakMap();
+    this.configurationRevision = 0;
     this.canRecoverInstance = canRecoverInstance;
     this.onInstanceStarted = onInstanceStarted;
     this.capabilityHolds = new Map(); this.foregroundRequests = new Map(); this.capabilitySnapshots = new Map(); this.capabilityOwnerId = randomUUID(); this.capabilityStopsStarted = new Set();
@@ -442,7 +513,7 @@ export class ProcessManager {
     }
     // No asynchronous owner calls in this turn: failed recording/commit rolls both in-memory configuration and status back.
     for (const update of updates) update.item.config = update.config;
-    try { this.record(); persist(); this.stoppedSettingsCache.clear(); }
+    try { this.record(); persist(); this.stoppedSettingsCache.clear(); this.configurationRevision++; }
     catch (error) {
       for (const update of updates) update.item.config = update.previous;
       try { this.record(); } catch { /* Retain the original save failure. */ }
@@ -492,6 +563,7 @@ export class ProcessManager {
       // The caller atomically commits its durable configuration in this same synchronous turn.
       persist();
       this.stoppedSettingsCache.clear();
+      this.configurationRevision++;
     } catch (error) {
       this.instances = previous;
       try { this.record(); } catch { /* The previous in-memory configuration remains authoritative until restart. */ }
@@ -608,7 +680,7 @@ export class ProcessManager {
       for (const owner of owners) { applied.push(owner); await configure(owner, next); }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
       for (const item of items) item.config = next.get(item.config.instanceId).config;
-      try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); }
+      try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); this.configurationRevision++; }
       catch (error) { for (const [item, config] of originals) item.config = config; this.record(); throw error; }
       for (const owner of owners) if (owner.metadata) owner.metadata.delegationTargets = ownerTargets(owner.item.config, owner.metadata)
         .map(({ instanceId, organizationName, description }) => ({ instanceId, organizationName, description }));
@@ -1550,45 +1622,120 @@ export class ProcessManager {
     if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance generation changed');
     return result;
   }
-  management(id, request) {
+  management(id, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings' } = {}) {
     if (this.closing || this.reconfiguring) return Promise.reject(new Error('Runtime configuration is changing or closing'));
     const item = this.instance(id);
-    return this.exclusive(item, async () => {
-      if (item.phase !== 'running') return this.manageStopped(item, request);
+    const read = request?.method === 'GET' && request.path === 'settings' && request.body === undefined;
+    const inspect = read && inspection && request.inspection !== false &&
+      (item.phase !== 'stopped' || this.participantAllowsInspection(item));
+    const pending = read && this.settingsReads.get(item);
+    // Joining only the current queue tail prevents a later read from crossing a
+    // write or lifecycle operation, even when the configuration has not changed.
+    if (pending && pending.operation === item.operation && pending.revision === revision && pending.config === item.config &&
+        pending.purpose === purpose && pending.inspect === inspect) return pending.result.then(value => structuredClone(value));
+    const result = this.exclusive(item, async () => {
+      if (item.phase !== 'running') return this.manageStopped(item, request, { inspection: inspect, revision, purpose });
       const peer = item.peer, native = item.native, generation = item.generation;
       const value = await (native ? native.wire.call('management', request) : peer.call('management', request));
       if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance changed while managing configuration');
       return value;
     }, { kind: 'management', queue: true });
+    if (!read) return result;
+    const current = { operation: item.operation, result, config: item.config, revision, purpose, inspect };
+    this.settingsReads.set(item, current);
+    return result.finally(() => { if (this.settingsReads.get(item) === current) this.settingsReads.delete(item); });
+  }
+  participantAllowsInspection(item) {
+    const id = item.config.instanceId, participant = this.lifecycleParticipants.get(id);
+    if (!participant) return true;
+    try {
+      let reliable = true;
+      const state = participant.instanceState(() => { reliable = false; });
+      if (reliable && state?.instanceId === id && state.runtimeId === this.lifecycleOwnerId &&
+          state.generation === item.generation && state.phase === 'stopped' && state.cleanupPending === false) return true;
+    } catch { /* An unverified daily participant cannot certify a clean stop. */ }
+    this.stoppedSettingsCache.delete(id);
+    return false;
   }
   stoppedSettingsSignature(item) {
-    const stateDir = item.config.stateDir;
-    if (!existsSync(join(stateDir, 'orchestrator.sqlite'))) return null;
-    return [
-      item.config.workspace ?? '',
-      item.config.organizationName ?? '',
-      item.config.brainName ?? '',
-      String(item.config.maxWorkers),
-      JSON.stringify(item.config.model ?? null),
-      JSON.stringify(item.config.roleModels ?? null),
-      statToken(join(stateDir, 'orchestrator.sqlite')),
-      statToken(join(stateDir, 'orchestrator.sqlite-wal')),
-      statToken(join(stateDir, 'orchestrator.sqlite-journal')),
-      statToken(join(stateDir, COPY_SEED_FILE)),
-      statToken(join(stateDir, COPY_SEED_FAILED_FILE)),
-    ].join('|');
+    const { instanceId: id, stateDir, workspace } = item.config;
+    if (this.closing || this.reconfiguring || this.instances.get(id) !== item || item.phase !== 'stopped' || item.error ||
+        item.child || item.peer || item.bridge || item.native || item.cleanupPending || item.management?.connectionPending ||
+        item.management && (item.management.ended || item.management.phase !== 'ready') ||
+        this.capabilityHolds.has(id) || this.capabilityTransitions.has(id) || this.topologyTransitions.has(id) ||
+        !this.participantAllowsInspection(item)) return null;
+    try {
+      if (relative(stateDir, realpathSync.native(stateDir)) || relative(workspace, realpathSync.native(workspace))) return null;
+      const stamp = name => statToken(join(stateDir, name));
+      if (stamp('orchestrator.sqlite') === 'missing' || [COPY_SEED_FILE, COPY_SEED_FAILED_FILE, 'original-adoption.json']
+        .some(name => stamp(name) !== 'missing')) return null;
+      const files = ['process-instance.json', 'child-runtime-intent.json', 'lifecycle-cleanup.json', 'restart-intent.json',
+        'dsh-bridge-state.json', ...['orchestrator.sqlite', 'jarvis-gateway.sqlite', 'native-host.sqlite']
+          .flatMap(file => [file, file + '-wal', file + '-shm', file + '-journal'])];
+      const stamps = files.map(stamp);
+      if (this.cleanupIntent(item)?.pending || ['requested', 'restarting', 'failed'].includes(this.restartIntent(item)?.phase)) return null;
+      if (existsSync(join(stateDir, 'child-runtime-intent.json'))) {
+        const intent = JSON.parse(readFileSync(join(stateDir, 'child-runtime-intent.json'), 'utf8'));
+        if (intent?.version !== 1 || intent.instanceId !== id || intent.explicitlyStopped !== Boolean(item.explicitlyStopped)) return null;
+      }
+      const sig = JSON.stringify([this.configurationRevision, item.config, item.generation, item.stopEpoch, item.explicitlyStopped, stamps]);
+      let evidence = this.stoppedSessionEvidence.get(item);
+      if (evidence?.sig !== sig) {
+        const saved = stoppedSessions(item.config);
+        if (!saved || files.some((file, index) => stamp(file) !== stamps[index])) return null;
+        evidence = { sig, ...saved };
+        if (saved.identitiesMatch) this.stoppedSessionEvidence.set(item, evidence);
+      }
+      // Only durable evidence can be reused. A live job or inbox can change
+      // without touching a single settings file.
+      let idle = evidence.identitiesMatch;
+      for (const session of evidence.sessions) {
+        const agent = this.ctx.agents?.get(session);
+        if (agent && (agent.status !== 'idle' || agent.inbox?.nextTurn?.length || agent.inbox?.nextStep?.length)) idle = false;
+        if (this.ctx.get?.('jobs')?.list(session).some(job => ['running', 'stopping'].includes(job.status))) idle = false;
+      }
+      return idle ? sig : null;
+    } catch { return null; }
   }
-  async manageStopped(item, request) {
+  inspectStopped(item, { fullSettings = false, signature } = {}) {
+    if (item.operation && !signature) return;
+    try {
+      const before = signature ?? this.stoppedSettingsSignature(item);
+      if (!before) return;
+      const { stateDir, instanceId, workspace, engine } = item.config;
+      const view = readExecutionSummary(stateDir, { deploymentId: instanceId, principalId: 'local-user' },
+        { workspace, engine, fullSettings });
+      if (view && before === this.stoppedSettingsSignature(item)) return view;
+    } catch { /* The management owner handles incomplete or unreadable state. */ }
+  }
+  async manageStopped(item, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings' } = {}) {
     if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
     const id = item.config.instanceId;
     const method = String(request?.method ?? 'GET').toUpperCase();
-    const isSettingsRead = method === 'GET' && request?.path === 'settings';
+    const isSettingsRead = inspection && request?.inspection !== false && request?.method === 'GET' && request.path === 'settings' && request.body === undefined;
     const isMutating = method !== 'GET' && method !== 'HEAD';
     if (isMutating) this.stoppedSettingsCache.delete(id);
-    if (isSettingsRead) {
-      const sig = this.stoppedSettingsSignature(item);
-      const cached = sig ? this.stoppedSettingsCache.get(id) : null;
-      if (cached && cached.sig === sig) return structuredClone(cached.response);
+    const before = isSettingsRead && this.stoppedSettingsSignature(item);
+    if (isSettingsRead && !before) this.stoppedSettingsCache.delete(id);
+    let cache;
+    const remember = response => {
+      cache.responses.set(purpose, structuredClone(response));
+      this.stoppedSettingsCache.set(id, cache);
+    };
+    if (before) {
+      cache = this.stoppedSettingsCache.get(id);
+      if (cache?.revision !== revision || cache?.sig !== before) {
+        this.stoppedSettingsCache.delete(id);
+        cache = { sig: before, revision, responses: new Map() };
+      }
+      if (cache.responses.has(purpose)) return structuredClone(cache.responses.get(purpose));
+      const summary = !item.management && this.inspectStopped(item, { fullSettings: true, signature: before });
+      if (summary?.settings) {
+        // Match the JSON transport of the original management service.
+        const response = { status: 200, body: JSON.parse(JSON.stringify(summary.settings)) };
+        remember(response);
+        return response;
+      }
     }
     const owner = await this.#managementOwner(item);
     clearTimeout(owner.idleTimer);
@@ -1597,9 +1744,11 @@ export class ProcessManager {
     try {
       const result = await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000));
       if (connection && result?.status === 200) owner.connectionPending = ['checking', 'saving'].includes(result.body?.job?.status);
-      if (isSettingsRead && result?.status === 200) {
-        const afterSig = this.stoppedSettingsSignature(item);
-        if (afterSig) this.stoppedSettingsCache.set(id, { sig: afterSig, response: structuredClone(result) });
+      if (before && result?.status === 200) {
+        // A successful owner response does not prove that damaged pointers or
+        // metadata were repaired. Recheck them and the pre-read file signature.
+        if (this.inspectStopped(item, { signature: before })) remember(result);
+        else this.stoppedSettingsCache.delete(id);
       }
       return result;
     } catch (error) {
