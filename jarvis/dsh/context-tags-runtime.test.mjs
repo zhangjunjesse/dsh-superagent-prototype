@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,7 @@ import { createJarvisHandler } from './index.mjs';
 function dshFixture(t, { directoryData, workspace } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-dsh-ct-'));
   const callbacks = new Map(), agents = new Map(), sections = new Map();
+  let createConnection;
   let responder = async () => 'synthetic ok';
   const subscribe = (name, listener) => {
     const set = callbacks.get(name) ?? new Set();
@@ -78,14 +80,25 @@ function dshFixture(t, { directoryData, workspace } = {}) {
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text(),
     async listen() {
       await runtime.ready();
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      ctx.webServer.port = server.address().port;
+      try {
+        await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+        ctx.webServer.port = server.address().port;
+      } catch (error) {
+        if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+        t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+        ctx.webServer.port = 4200;
+        createConnection = () => {
+          const [client, peer] = duplexPair();
+          server.emit('connection', peer);
+          return client;
+        };
+      }
     },
     async api(path, { method = 'GET', input, headers = {} } = {}) {
       const payload = input === undefined ? undefined : JSON.stringify(input);
       return new Promise((resolve, reject) => {
         const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
-          method,
+          method, createConnection,
           headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes', ...headers },
         }, res => {
           let data = '';
@@ -110,7 +123,7 @@ test('DSH /api/context-tags enforces login + CSRF, syncs live orgs, and serves s
       rootId: 'root',
       organizations: [
         { id: 'root', parentId: null, name: '集团', phase: 'running', routing: { candidate: false, available: false, status: 'self' } },
-        { id: 'ttjf', parentId: 'root', name: 'TTJF-研发管理部', brainName: 'TTJF 大脑', description: '孩子端产品团队', capabilities: ['研发'], phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
+        { id: 'unit-a', parentId: 'root', name: '示例部门', brainName: '示例助手', description: '应用产品团队', capabilities: ['研发'], phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
       ],
     },
   });
@@ -128,13 +141,13 @@ test('DSH /api/context-tags enforces login + CSRF, syncs live orgs, and serves s
 
   const tagsRes = await f.api('/api/context-tags');
   assert.equal(tagsRes.status, 200);
-  assert.ok(tagsRes.value.tags.some(tag => tag.id === 'org:ttjf'));
+  assert.ok(tagsRes.value.tags.some(tag => tag.id === 'org:unit-a'));
 
   // Saving custom tag works even when a background/active reply is in flight (non-blocking)
   const customCat = tagsRes.value.categories.filter(c => !c.system).map(({ id, name, color, desc }) => ({ id, name, color, ...(desc ? { desc } : {}) }));
   const customTags = [
     ...tagsRes.value.tags.filter(tag => tag.kind !== 'org').map(({ id, categoryId, name, contextText, pinned }) => ({ id, categoryId, name, contextText, pinned })),
-    { id: 'tag_kid', categoryId: 'cat-domain', name: 'TTJF 孩子端', contextText: '面向三年级学生 iPad 设备。', pinned: true },
+    { id: 'tag_sample', categoryId: 'cat-domain', name: '示例应用', contextText: '用于说明应用的使用场景。', pinned: true },
   ];
   const saved = await f.api('/api/context-tags', { method: 'PUT', input: { revision: 0, categories: customCat, tags: customTags, orgNotes: {} } });
   assert.equal(saved.status, 200);
@@ -150,7 +163,7 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
       rootId: 'root',
       organizations: [
         { id: 'root', parentId: null, name: '集团', phase: 'running', routing: { candidate: false, available: false, status: 'self' } },
-        { id: 'ttjf', parentId: 'root', name: 'TTJF-研发管理部', brainName: 'TTJF 大脑', description: '负责孩子端研发。', capabilities: [], phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
+        { id: 'unit-a', parentId: 'root', name: '示例部门', brainName: '示例助手', description: '负责应用研发。', capabilities: [], phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
       ],
     },
   });
@@ -167,7 +180,7 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
     categories: initial.categories.filter(c => !c.system).map(({ id, name, color }) => ({ id, name, color })),
     tags: [
       ...initial.tags.filter(tag => tag.kind !== 'org').map(({ id, categoryId, name, contextText, pinned }) => ({ id, categoryId, name, contextText, pinned })),
-      { id: 'tag_kid', categoryId: 'cat-domain', name: '孩子端', contextText: '初始孩子端背景描述', pinned: true },
+      { id: 'tag_sample', categoryId: 'cat-domain', name: '应用', contextText: '初始应用背景描述', pinned: true },
     ],
     orgNotes: {},
   });
@@ -179,36 +192,36 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
     return '已结合标签回复';
   });
 
-  await f.runtime.chat({ id: 'dsh-ct-001', text: '孩子端打字问题怎么办', contextTagIds: ['org:ttjf', 'tag_kid'] }, () => {}, new AbortController().signal);
+  await f.runtime.chat({ id: 'dsh-ct-001', text: '应用打字问题怎么办', contextTagIds: ['org:unit-a', 'tag_sample'] }, () => {}, new AbortController().signal);
   assert.equal(observed[0].inputContent.length, 2);
-  assert.equal(observed[0].inputContent[0].text, '孩子端打字问题怎么办', 'content[0] stays raw user message text');
+  assert.equal(observed[0].inputContent[0].text, '应用打字问题怎么办', 'content[0] stays raw user message text');
   assert.match(observed[0].inputContent[1].text, /\[用户附带上下文标签\]/);
   assert.match(observed[0].promptText, /用户在本条对话中主动附带了以下上下文标签/);
-  assert.match(observed[0].promptText, /TTJF-研发管理部/);
-  assert.match(observed[0].promptText, /初始孩子端背景描述/);
+  assert.match(observed[0].promptText, /示例部门/);
+  assert.match(observed[0].promptText, /初始应用背景描述/);
 
   const originalTags = f.runtime.store.turn('dsh-ct-001').contextTags;
   assert.equal(originalTags.length, 2);
-  assert.equal(originalTags[1].contextText, '初始孩子端背景描述');
+  assert.equal(originalTags[1].contextText, '初始应用背景描述');
 
   // Edit the custom tag BEFORE retrying the interrupted turn — retry MUST use the frozen snapshot!
   const beforeEdit = await f.runtime.contextTags();
   await f.runtime.saveContextTags({
     revision: beforeEdit.revision,
     categories: beforeEdit.categories.filter(c => !c.system).map(({ id, name, color }) => ({ id, name, color })),
-    tags: beforeEdit.tags.filter(tag => tag.kind !== 'org').map(tag => tag.id === 'tag_kid'
+    tags: beforeEdit.tags.filter(tag => tag.kind !== 'org').map(tag => tag.id === 'tag_sample'
       ? { id: tag.id, categoryId: tag.categoryId, name: '改名后', contextText: '修改后的正文', pinned: tag.pinned }
       : { id: tag.id, categoryId: tag.categoryId, name: tag.name, contextText: tag.contextText, pinned: tag.pinned }),
     orgNotes: {},
   });
 
   await f.runtime.chat({ id: 'dsh-ct-001', retry: true }, () => {}, new AbortController().signal);
-  assert.match(observed[1].promptText, /初始孩子端背景描述/);
+  assert.match(observed[1].promptText, /初始应用背景描述/);
   assert.doesNotMatch(observed[1].promptText, /修改后的正文/);
 
   assert.deepEqual(f.runtime.store.turn('dsh-ct-001').contextTags, originalTags);
   for (const { inputContent, promptText } of observed) {
-    assert.equal(inputContent[0].text, '孩子端打字问题怎么办');
+    assert.equal(inputContent[0].text, '应用打字问题怎么办');
     for (const tag of originalTags) {
       assert.ok(inputContent[1].text.includes(`[${tag.categoryName} · ${tag.name}]`));
       assert.equal(promptText.split(tag.contextText).length - 1, 1);
@@ -217,7 +230,7 @@ test('DSH active-turn prompt includes attached context tags cleanly, keeps conte
   }
 
   await f.runtime.chat({ id: 'dsh-ct-002', text: '新话题' }, () => {}, new AbortController().signal);
-  assert.doesNotMatch(observed[2].promptText, /初始孩子端背景描述|修改后的正文/);
+  assert.doesNotMatch(observed[2].promptText, /初始应用背景描述|修改后的正文/);
   assert.deepEqual(f.runtime.store.turn('dsh-ct-001').contextTags, originalTags);
 
   // Reject RSI research authorization messages carrying contextTagIds
