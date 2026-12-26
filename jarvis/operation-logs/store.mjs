@@ -172,6 +172,70 @@ export function parseQuery(parameters) {
   return result;
 }
 
+const usageGroups = ['request','session','work','ticket','stage','step'];
+const stageNames = { jarvis:'日常对话', router:'任务分派', worker:'任务执行', compaction:'上下文压缩' };
+const usageFilters = ['organization','role','level','q','trace','sessionId','historyId','workRef','ticketId'];
+const usageParameters = new Set([...usageFilters,'groupBy','sort','stage','minTokens','turn','step','limit','cursor']);
+
+function validCursorKey(value,kind) {
+  if (typeof value!=='string') return false;
+  const parts=JSON.parse(value);
+  if (!Array.isArray(parts) || JSON.stringify(parts)!==value) return false;
+  const [a,b,c]=parts;
+  const key=v=>nonempty(v) && !/[\u0000-\u001f\u007f]/.test(v);
+  const shapes = {
+    request:parts.length===2 && (a===null || key(a)) && count(b)!==null,
+    session:parts.length===3 && key(a) && key(b) && (c===null || key(c)),
+    ticket:parts.length===2 && key(a) && key(b),
+    work:parts.length===2 && key(a) && key(b),
+    step:parts.length===3 && key(a) && count(b)!==null && count(c)!==null,
+    stage:parts.length===1 && typeof a==='string' && Object.hasOwn(stageNames,a),
+  };
+  // A well-formed cursor for another view is a conflict, not a parse error.
+  return kind ? shapes[kind] : Object.values(shapes).some(Boolean);
+}
+
+export function parseUsageQuery(parameters) {
+  const input = parameters instanceof URLSearchParams ? parameters : new URLSearchParams(parameters ?? {});
+  const seen = new Set();
+  for (const [name,value] of input) {
+    if (!usageParameters.has(name) || seen.has(name) || !value.trim() ||
+        value.length > (name === 'cursor' ? 16384 : name === 'q' ? 1000 : 500) ||
+        /[\u0000-\u001f\u007f]/.test(value)) throw new UserError('用量筛选条件有误，请检查后重试');
+    seen.add(name);
+  }
+  const integer = (name, fallback = null) => {
+    const raw = input.get(name);
+    if (raw === null) return fallback;
+    if (!/^(0|[1-9]\d*)$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new UserError('请输入有效的非负整数');
+    return Number(raw);
+  };
+  const query = { groupBy: input.get('groupBy') ?? 'work', sort: input.get('sort') ?? 'tokens_desc',
+    stage: input.get('stage'), minTokens: integer('minTokens'), turn: integer('turn'), step: integer('step'),
+    limit: integer('limit',50) };
+  for (const name of usageFilters) query[name] = input.get(name);
+  if (!usageGroups.includes(query.groupBy) || !['tokens_desc','recent'].includes(query.sort) ||
+      query.stage && !Object.hasOwn(stageNames,query.stage) ||
+      query.level && !['debug','info','warn','error'].includes(query.level))
+    throw new UserError('用量筛选条件有误，请检查后重试');
+  if (query.limit < 1 || query.limit > 200) throw new UserError('每页可查看 1 到 200 条记录');
+  // Normalize defaults and field order. No search text goes into the cursor.
+  query.fingerprint = digest(JSON.stringify(query));
+  if (input.has('cursor')) {
+    const cursor = input.get('cursor');
+    try {
+      const parsed = JSON.parse(Buffer.from(cursor,'base64url').toString('utf8'));
+      const [version, fingerprint, tokens, id, key] = parsed;
+      if (!Array.isArray(parsed) || parsed.length!==5 || count(version)===null || !isDigest(fingerprint) ||
+          tokens!==null && count(tokens)===null || !count(id) ||
+          !validCursorKey(key,fingerprint===query.fingerprint?query.groupBy:null) ||
+          Buffer.from(JSON.stringify(parsed)).toString('base64url') !== cursor) throw new Error();
+      query.cursor = { version, fingerprint, tokens, id, key };
+    } catch { throw new UserError('分页信息有误，请刷新后重试'); }
+  }
+  return query;
+}
+
 const RELINK_SQL = {
   ticketId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.ticketId')=? AND trace_id!=?",
   triggerId: "UPDATE entries SET trace_id=? WHERE organization_id=? AND json_extract(refs,'$.triggerId')=? AND trace_id!=?",
@@ -181,6 +245,8 @@ const RELINK_SQL = {
 };
 
 const modelEvents="'assistant/message','assistant/attempt','compaction/start','compaction/summary','compaction/end','llm/retry','llm/retry-started'";
+const requestEvents="'assistant/message','assistant/attempt','compaction/summary'";
+const timingEvents="'step/start','step/end','session/end-seed','turn/end'";
 const compactionEvents="'compaction/start','compaction/summary','compaction/end'";
 const routeEvents="'request/header','request/context'";
 const outcomeEvents="'turn/end','assistant/message','assistant/attempt','tool/result','step/end'";
@@ -204,32 +270,41 @@ function modelFailure(usage, data) {
 // Resolve late host acknowledgements and ticket links at read time. A new
 // review in an existing turn must not retroactively claim its earlier steps.
 function routerReviewReader(db) {
-  const relays=db.prepare(`SELECT id,json_extract(refs,'$.reviewRelay') AS digest FROM entries
+  const relays=db.prepare(`SELECT id,
+      CASE WHEN json_type(refs,'$.reviewRelay')='text' THEN json_extract(refs,'$.reviewRelay') END AS digest FROM entries
     WHERE event='user/message' AND role='router' AND organization_id=? AND json_extract(refs,'$.sessionId')=?
       AND json_extract(refs,'$.historyId') IS ? AND json_extract(refs,'$.nativeTurn')=?
       AND json_extract(refs,'$.sessionSeq')<? AND json_extract(refs,'$.reviewRelay') IS NOT NULL
     ORDER BY json_extract(refs,'$.sessionSeq')`);
-  const reused=db.prepare(`SELECT 1 FROM entries WHERE event='user/message' AND organization_id=?
+  const reused=db.prepare(`SELECT id FROM entries WHERE event='user/message' AND organization_id=?
     AND json_extract(refs,'$.reviewRelay')=? AND id<>? LIMIT 1`);
-  const admission=db.prepare(`SELECT json_extract(refs,'$.reviewTicket') AS ticket,
-    json_extract(refs,'$.reviewKey') AS proof FROM entries WHERE event='instance/native-delivery/snapshot'
+  const admission=db.prepare(`SELECT id,
+    CASE WHEN json_type(refs,'$.reviewTicket')='text' THEN json_extract(refs,'$.reviewTicket') END AS ticket,
+    CASE WHEN json_type(refs,'$.reviewKey')='text' THEN json_extract(refs,'$.reviewKey') END AS proof
+    FROM entries WHERE event='instance/native-delivery/snapshot'
       AND organization_id=? AND json_extract(refs,'$.reviewAdmission')=? LIMIT 1`);
-  const ticket=db.prepare(`SELECT trace_id,json_extract(refs,'$.reviewKeys') AS proofs FROM entries
+  const ticket=db.prepare(`SELECT id,trace_id,
+    CASE WHEN json_type(refs,'$.reviewKeys')='array' THEN json_extract(refs,'$.reviewKeys') END AS proofs FROM entries
     WHERE event='core/ticket/snapshot' AND organization_id=? AND json_extract(refs,'$.ticketId')=? ORDER BY id DESC LIMIT 1`);
   const cache=new Map();
   return (org,refs,turn)=>{
-    const links=[],verified=[],gaps=new Set();
+    const links=[],verified=[],gaps=new Set(),dependencies=new Set();
     for(const {id,digest} of relays.all(org,refs.sessionId,refs.historyId??null,turn,refs.sessionSeq)){
       if(!cache.has(id)){
-        const receipt=digest!=='unverified'&&!reused.get(org,digest,id)&&admission.get(org,digest);
-        const current=receipt&&ticket.get(org,receipt.ticket);
+        const other=nonempty(digest)&&reused.get(org,digest,id);
+        const receipt=nonempty(digest)&&digest!=='unverified'&&!other&&admission.get(org,digest);
+        const current=nonempty(receipt?.ticket)&&nonempty(receipt?.proof)&&ticket.get(org,receipt.ticket);
         const link=current?.proofs&&JSON.parse(current.proofs).includes(receipt.proof)&&/^work:([^:]+):(.+)$/.exec(current.trace_id);
-        cache.set(id,link&&{link,...receipt});
+        // Retain the identities of both positive and negative evidence. A
+        // replaced duplicate relay can restore a previously rejected link.
+        cache.set(id,{match:link&&{link,ticket:receipt.ticket,proof:receipt.proof},
+          ids:[id,other?.id,receipt?.id,current?.id].filter(Boolean)});
       }
-      const link=cache.get(id);
-      if(link){links.push(link.link);verified.push(link);}else gaps.add('unverified-review');
+      const {match,ids}=cache.get(id);
+      for (const proof of ids) dependencies.add(proof);
+      if(match){links.push(match.link);verified.push(match);}else gaps.add('unverified-review');
     }
-    return {links,verified,gaps:[...gaps]};
+    return {links,verified,gaps:[...gaps],dependencies};
   };
 }
 
@@ -677,8 +752,364 @@ function confirmedClosures(store) {
 }
 
 function displayedEntry(row, closures) {
-  if (closures.ids.has(row?.id)) return { ...row, level: 'warn', title: row.ignored ? alreadyEnded : guardedTitle };
+  if (closures?.ids.has(row?.id)) return { ...row, level: 'warn', title: row.ignored ? alreadyEnded : guardedTitle };
   return row?.ignored ? { ...row, title: alreadyEnded } : row;
+}
+
+const tokenFields=['inputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','totalTokens','reasoningTokens'];
+const optionalCounters = ['cacheReadTokens','cacheWriteTokens','reasoningTokens'];
+const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
+// The archive's sanitizer serializes explicit undefined as null. Only
+// optional counters can use either representation for an unreported value.
+const rawCounter=(usage,key)=>usage?.[key]===null && optionalCounters.includes(key)?undefined:usage?.[key];
+
+// DSH TokenUsage is already disjoint: input excludes cache reads and writes. Reasoning
+// is diagnostic and is never added a second time to the model's output.
+function usageCounters(usage,gaps) {
+  if(usage===undefined){gaps.push('usage-missing');return null;}
+  const fields=Object.fromEntries(tokenFields.map(key=>[key,count(usage?.[key])]));
+  if(tokenFields.some(key=>rawCounter(usage,key)!==undefined&&fields[key]===null))gaps.push('invalid-counter');
+  const {inputTokens:input,outputTokens:output,cacheReadTokens:read,cacheWriteTokens:write,totalTokens:total}=fields;
+  if(input===null||output===null)gaps.push('incomplete-usage');
+  else {
+    const known=input+output+(read??0)+(write??0);
+    if(!Number.isSafeInteger(known)||total!==null&&(known>total||read!==null&&write!==null&&known!==total))
+      gaps.push('inconsistent-total');
+    if((read===null||write===null)&&total!==known)gaps.push('cache-unreported');
+    if((total??known)===1)gaps.push('single-token');
+  }
+  return fields;
+}
+
+const identifierHash=value=>typeof value==='string'&&value.trim()?digest(value):null;
+const routeName=value=>typeof value==='string'&&/^[a-z0-9][a-z0-9._:+-]*(?:\/[a-z0-9][a-z0-9._:+-]*)?$/i.test(value)&&
+  value.length<=160&&redactText(value)===value?value:null;
+
+// Project just the final native accounting record. The stream is never copied to refs.
+export function projectModelUsage(event,lookupRoute) {
+  const {type}=event,data=event.data??{};
+  const base={version:1,turn:count(data.turn),step:count(data.step)};
+  if(type==='llm/retry'||type==='llm/retry-started')return {...base,kind:'retry-marker',
+    retry:count(data.retry),retryIdHash:identifierHash(data.retryId),provider:routeName(data.provider)};
+  const summary=type==='compaction/summary';
+  if(type==='compaction/start'||type==='compaction/end')return {...base,kind:'compaction-marker',
+    compactionIdHash:identifierHash(data.compactionId),gaps:data.error===undefined?[]:['compaction-failed']};
+  if(!summary&&type!=='assistant/message'&&type!=='assistant/attempt')return;
+  const gaps=[];
+  const stream=!summary&&Array.isArray(data.stream)?data.stream:[];
+  const terminal=stream.at(-1);
+  const finish=terminal?.type==='chunk'&&terminal.chunk?.type==='finish'?terminal.chunk:undefined;
+  const finalChunk=stream.findLast(record=>record?.type==='chunk'&&record.chunk?.type==='usage')?.chunk.usage;
+  const source=type==='assistant/message'?data.message?.source:undefined;
+  const route=summary?data:source?.kind==='model'?source:lookupRoute();
+  const provider=routeName(route?.provider),model=routeName(route?.model);
+  if(!provider||!model)gaps.push('route-unreported');
+  if(summary&&data.llmStreamCall!==true)gaps.push('unverified-compaction-call');
+  if(data.interrupted===true||!summary&&!finish&&(type==='assistant/attempt'||data.usage===undefined&&finalChunk!==undefined))
+    gaps.push('unsettled-stream');
+  if(!summary&&data.usage!==undefined&&finalChunk!==undefined&&
+     tokenFields.some(key=>rawCounter(data.usage,key)!==rawCounter(finalChunk,key)))gaps.push('conflicting-usage');
+  const usage=usageCounters(type==='assistant/attempt'||data.usage===undefined?finalChunk:data.usage,gaps);
+  const first=stream[0],firstChunkTime=count(first?.type==='chunk'?first.time:first?.time0);
+  const finishTime=finish?count(terminal.time):null;
+  if(firstChunkTime!==null&&firstChunkTime>(finishTime??event.time)||finishTime!==null&&finishTime>event.time)
+    gaps.push('clock-inconsistent');
+  // A response model in the message must not hide the finish chunk's ID.
+  const messageResponse=source?.replayState?.response, finishResponse=finish?.replayState?.response;
+  const messageId=identifierHash(messageResponse?.responseId), finishId=identifierHash(finishResponse?.responseId);
+  const conflict=messageId && finishId && messageId!==finishId;
+  if (conflict) gaps.push('conflicting-response-id');
+  const reason=finish?.reason?.kind;
+  const outcome=data.interrupted===true?'interrupted':
+    ['stop','max-tokens','tool-calls','error','aborted'].includes(reason)?reason:null;
+  return {...base,kind:'request',provider,model,usage,gaps,firstChunkTime,finishTime,outcome,
+    ...(summary?{compactionIdHash:identifierHash(data.compactionId)}:{}),
+    responseIdHash:conflict?null:messageId??finishId,
+    responseModel:routeName(messageResponse?.responseModel)??routeName(finishResponse?.responseModel)};
+}
+
+const recordObject = value=>!!value && typeof value==='object' && !Array.isArray(value);
+const isDigest = value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value);
+const safePosition = value=>value===null || count(value)!==null;
+
+// Bind the omission envelope to the native settlement while the raw event
+// is still available. Fixed field order makes this independent of JSON key
+// order and late work attribution. No message or stream goes into the proof.
+function usageDigest(sha256,type,receipt) {
+  return digest(JSON.stringify(['usage-v1',sha256,type,receipt.version,receipt.kind,receipt.turn,receipt.step,
+    receipt.provider,receipt.model,receipt.responseModel,receipt.responseIdHash,receipt.compactionIdHash,
+    receipt.firstChunkTime,receipt.finishTime,receipt.outcome,receipt.gaps,
+    receipt.usage===null?null:tokenFields.map(field=>receipt.usage?.[field]??null)]));
+}
+
+function omittedDetail(record,detail,originalBytes) {
+  const sha256=digest(detail);
+  const envelope={omitted:true,reason:'明细超过日志单条 4 MiB 上限，未保存正文。',originalBytes,sha256};
+  if (requests.has(record.event)) {
+    const event=record.detail?.sessionEvent;
+    const receipt=event?.type===record.event && event.seq===record.refs?.sessionSeq &&
+      projectModelUsage(event,()=>record.refs?.modelUsage);
+    envelope.usageDigest=receipt?usageDigest(sha256,record.event,receipt):null;
+  }
+  return JSON.stringify(envelope);
+}
+
+// Never spread a stored object into a measured identity or bind arbitrary
+// values from it to SQLite. A damaged projection affects just its own row.
+function checkedReceipt(row,refs,nativeFingerprint) {
+  const stored = refs.modelUsage, detail = parseDetail(row.detail);
+  row.corrupt = detail===corruptDetail;
+  if (stored===undefined) return;
+  const kind = requests.has(row.event) ? 'request' : row.event.startsWith('compaction/') ? 'compaction-marker' : 'retry-marker';
+  const receipt = {version:1,kind,turn:count(stored?.turn),step:count(stored?.step)};
+  const invalid = () => ({...receipt,usage:null,gaps:['invalid-receipt']});
+  if (!recordObject(stored) || stored.kind!==kind || stored.version!==1 ||
+      !safePosition(stored.turn) || !safePosition(stored.step)) return invalid();
+  if (kind==='retry-marker') return {...receipt,retry:count(stored.retry),
+    retryIdHash:isDigest(stored.retryIdHash)?stored.retryIdHash:null,provider:routeName(stored.provider)};
+  if (!Array.isArray(stored.gaps) || !stored.gaps.every(gap=>typeof gap==='string' && /^[a-z-]{1,64}$/.test(gap))) return invalid();
+  const gaps = receipt.gaps = [...stored.gaps];
+  if (row.event.startsWith('compaction/')) {
+    if (stored.compactionIdHash!==null && !isDigest(stored.compactionIdHash)) return invalid();
+    receipt.compactionIdHash=stored.compactionIdHash;
+  } else if (stored.compactionIdHash!==undefined) return invalid();
+  if (kind==='request') {
+    for (const name of ['provider','model','responseModel']) {
+      if (stored[name]!=null && !routeName(stored[name])) return invalid();
+      receipt[name]=stored[name]??null;
+    }
+    if (!receipt.provider || !receipt.model) {
+      if (!gaps.includes('route-unreported')) gaps.push('route-unreported');
+    }
+    if (stored.responseIdHash!=null && !isDigest(stored.responseIdHash) ||
+        !safePosition(stored.firstChunkTime??null) || !safePosition(stored.finishTime??null) ||
+        stored.outcome!=null && !['stop','max-tokens','tool-calls','error','aborted','interrupted'].includes(stored.outcome))
+      return invalid();
+    receipt.responseIdHash=stored.responseIdHash??null;
+    receipt.firstChunkTime=stored.firstChunkTime??null;
+    receipt.finishTime=stored.finishTime??null;
+    receipt.outcome=stored.outcome??null;
+    if (stored.usage!==null && (!recordObject(stored.usage) ||
+        tokenFields.some(field=>stored.usage[field]!==undefined && !safePosition(stored.usage[field])))) return invalid();
+    const reported = stored.usage && Object.fromEntries(tokenFields.filter(field=>stored.usage[field]!=null)
+      .map(field=>[field,stored.usage[field]]));
+    const counterGaps=[];
+    receipt.usage=usageCounters(reported??undefined,counterGaps);
+    for (const gap of counterGaps) if (!gaps.includes(gap)) gaps.push(gap);
+    if (receipt.usage?.totalTokens==null && !gaps.length) gaps.push('usage-missing');
+  }
+  if (row.corrupt) return receipt;
+  // Only the archive's explicit size-limit envelope can stand in for a
+  // readable settlement. An unreadable frame or an arbitrary {} cannot.
+  if (detail.omitted===true && refs.detailOmitted===true && count(detail.originalBytes)>MAX_DETAIL_BYTES &&
+      isDigest(detail.sha256) && !detail.sessionEvent && kind==='request') {
+    // The legacy body hash alone cannot verify counters in mutable refs.
+    if (!isDigest(detail.usageDigest) ||
+        detail.usageDigest!==usageDigest(detail.sha256,row.event,stored)) return invalid();
+    return receipt;
+  }
+  const event=detail.sessionEvent;
+  if (event?.type!==row.event || event.seq!==refs.sessionSeq || !recordObject(event.data)) return invalid();
+  if (kind==='compaction-marker' && (restored(event) ||
+      nativeFingerprint!==undefined && eventFingerprint(event)!==nativeFingerprint)) return invalid();
+  // Redaction serializes explicit undefined as null. If the top-level
+  // usage was absent, recheck the actual final stream counters.
+  if (event.data.usage===null && (stored.usage!==null || gaps.includes('usage-missing'))) delete event.data.usage;
+  const original=projectModelUsage(event,()=>receipt);
+  if (original.turn!==receipt.turn || original.step!==receipt.step ||
+      original.compactionIdHash!==receipt.compactionIdHash) return invalid();
+  if (kind==='request') {
+    // Version-one archives can lack the finish ID when a message supplied
+    // just responseModel. Recover the ID only from the original settlement.
+    if (original.gaps.includes('conflicting-response-id')) {
+      receipt.responseIdHash=null;
+    } else if (original.responseIdHash && !receipt.responseIdHash) {
+      receipt.responseIdHash=original.responseIdHash;
+    } else if (original.responseIdHash!==receipt.responseIdHash) {
+      return invalid();
+    }
+    if (original.provider!==receipt.provider || original.model!==receipt.model ||
+        tokenFields.some(field=>(original.usage?.[field]??null)!==(receipt.usage?.[field]??null))) return invalid();
+  }
+  for (const gap of original.gaps) if (!gaps.includes(gap)) gaps.push(gap);
+  return receipt;
+}
+
+function historyReader(db) {
+  const roots=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_roots','history_segments') ORDER BY name LIMIT 1").get();
+  const active=roots && db.prepare(`WITH lineage(base) AS (
+    SELECT IFNULL((SELECT base FROM ${roots.name} WHERE history=?),?))
+    SELECT IFNULL((SELECT history FROM history_segments WHERE base=lineage.base AND first<=?
+      ORDER BY first DESC LIMIT 1),lineage.base) AS history FROM lineage`);
+  return {roots,owner:(history,seq)=>active?.get(history,history,seq)?.history??history};
+}
+
+// Both the offline audit and the materialized index must evaluate the very
+// same snapshot, including forward replacement links and late review proofs.
+// Keep the memoized decisions local to one page / indexing transaction.
+function modelUsageReader(db) {
+  const reviewReader=routerReviewReader(db);
+  const usageRows=`SELECT id,source_key,at,organization_id,role,level,event,refs,trace_id,historical,detail FROM entries
+    WHERE event IN (${modelEvents})`;
+
+  const byId=db.prepare(usageRows+' AND id=?');
+  const hasFacts=!!db.prepare("SELECT 1 FROM pragma_table_info('usage_facts') WHERE name='response_hash'").get();
+  const prior=db.prepare(`SELECT id FROM entries WHERE json_extract(refs,'$.modelUsage.responseIdHash')=?
+    AND json_extract(refs,'$.modelUsage.provider') IS ? AND id<? AND id>? ORDER BY id LIMIT 1`);
+  const recovered=hasFacts && db.prepare(`SELECT entry_id AS id FROM usage_facts
+    WHERE response_hash=? AND provider IS ? AND entry_id<? AND entry_id>? ORDER BY entry_id LIMIT 1`);
+  const sameRequest=db.prepare(`SELECT id FROM entries WHERE event IN (${modelEvents}) AND organization_id=?
+    AND json_extract(refs,'$.sessionId')=? AND json_extract(refs,'$.sessionSeq')=?
+    AND json_extract(refs,'$.historyId')=? AND id<? AND id>? ORDER BY id LIMIT 1`);
+  // A live event can precede discovery of a new segment. Compare native
+  // fingerprints, never redacted content, including across usage pages.
+  const {roots,owner}=historyReader(db);
+  const matchingEvent=roots && db.prepare(`SELECT e.id FROM entries e
+    JOIN session_receipts old ON old.history=json_extract(e.refs,'$.historyId') AND old.seq=json_extract(e.refs,'$.sessionSeq')
+    JOIN session_receipts current ON current.history=? AND current.seq=old.seq AND current.fingerprint=old.fingerprint
+    LEFT JOIN ${roots.name} a ON a.history=old.history
+    LEFT JOIN ${roots.name} b ON b.history=current.history
+    WHERE e.organization_id=? AND json_extract(e.refs,'$.sessionId')=? AND json_extract(e.refs,'$.sessionSeq')=?
+      AND e.event IN (${modelEvents}) AND (e.id<? OR old.history=?) AND e.id>? AND old.history<>current.history
+      AND IFNULL(a.base,old.history)=IFNULL(b.base,current.history)
+    ORDER BY e.id LIMIT 1`);
+  const native = db.prepare("SELECT 1 FROM sqlite_schema WHERE name='session_receipts'").get() &&
+    db.prepare('SELECT fingerprint FROM session_receipts WHERE history=? AND seq=?');
+  const compaction=db.prepare(`SELECT id,event,refs,detail,organization_id,role FROM entries WHERE event IN (${compactionEvents})
+    AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.modelUsage.compactionIdHash')=?
+    ORDER BY json_extract(refs,'$.sessionSeq') LIMIT 4`);
+  // Only a previously counted request can suppress a later observation.
+  // Apply the same rules on both sides of a page boundary, including
+  // corruption, incomplete compactions and prior duplicate decisions.
+  const measured=new Map();
+  // A read-only audit may precede migration or run while a legacy row is
+  // still queued. Examine only earlier unindexed messages whose stored ID
+  // was absent. Keep only the recovered hashes and IDs for this audit page.
+  const legacyIDs=new Map();
+  let legacyRows,checkedThrough=0;
+  function earlierResponse(hash,provider,id) {
+    if (legacyRows && checkedThrough<id-1) {
+      for (const candidate of legacyRows.iterate(checkedThrough,id)) {
+        const row=byId.get(candidate.id);
+        const receipt=checkedReceipt(row,JSON.parse(row.refs));
+        if (!receipt?.responseIdHash) continue;
+        const key=receipt.responseIdHash;
+        if (!legacyIDs.has(key)) legacyIDs.set(key,[]);
+        legacyIDs.get(key).push(row.id);
+      }
+      checkedThrough=id-1;
+    }
+    for (const candidate of legacyIDs.get(hash)??[]) {
+      if (candidate>=id) break;
+      const result=measured.get(candidate)??measure(byId.get(candidate));
+      if (result.countable && result.receipt.provider===provider) return {id:candidate};
+    }
+    return firstCounted(prior,hash,provider,id) || firstCounted(recovered,hash,provider,id);
+  }
+  function firstCounted(query,...args) {
+    if (!query) return;
+    let cursor=0;
+    for (;;) {
+      const candidate=query.get(...args,cursor);
+      if (!candidate) return;
+      cursor=candidate.id;
+      const result=measured.get(cursor) ?? measure(byId.get(cursor));
+      if (result?.countable && (query!==recovered && query!==prior ||
+          result.receipt.responseIdHash===args[0] && result.receipt.provider===args[1])) return candidate;
+    }
+  }
+  function measure(row) {
+    if (!row) return;
+    const refs=JSON.parse(row.refs),receipt=checkedReceipt(row,refs);
+    const gaps=receipt?[...(receipt.gaps??[])]:['unindexed-receipt'];
+    if(row.corrupt)gaps.push('corrupt-detail');
+    if(!refs.historyId)gaps.push('unverified-history');
+    const indexed=nonempty(refs.historyId) && nonempty(refs.sessionId) && count(refs.sessionSeq)!==null;
+    if (receipt?.kind==='request' && !indexed && refs.historyId) gaps.push('invalid-sequence');
+    const active=indexed && owner(refs.historyId,refs.sessionSeq);
+    const supersededBy=active && active!==refs.historyId ? active : null;
+    if (supersededBy) gaps.push('superseded-live-event');
+    const comparable=!supersededBy && !gaps.includes('invalid-receipt') && !gaps.includes('conflicting-response-id');
+    const reused=comparable && receipt?.responseIdHash && earlierResponse(receipt.responseIdHash,receipt.provider,row.id);
+    const duplicate=reused || (comparable && receipt?.kind==='request' && indexed &&
+      (firstCounted(sameRequest,row.organization_id,refs.sessionId,refs.sessionSeq,refs.historyId,row.id) ||
+       firstCounted(matchingEvent,refs.historyId,row.organization_id,refs.sessionId,refs.sessionSeq,row.id,null)));
+    if(duplicate)gaps.push(reused?'response-reused':'event-reused');
+    // A manual compaction runs outside any turn. Never assign it to the previous turn.
+    if(receipt&&row.event.startsWith('compaction/')){
+      const chain=indexed && receipt.compactionIdHash ? compaction.all(refs.historyId,receipt.compactionIdHash) : [];
+      const start=chain[0],end=chain.at(-1);
+      const boundaries=[start,end].map(boundary=>{
+        if (!boundary) return;
+        const metadata=JSON.parse(boundary.refs),seq=metadata.sessionSeq;
+        if (count(seq)===null || metadata.sessionId!==refs.sessionId || owner(refs.historyId,seq)!==refs.historyId ||
+            boundary.organization_id!==row.organization_id || boundary.role!==row.role) return;
+        const fingerprint=native ? native.get(refs.historyId,seq)?.fingerprint??null : undefined;
+        const projection=checkedReceipt(boundary,metadata,fingerprint);
+        if (projection?.compactionIdHash!==receipt.compactionIdHash ||
+            boundary.corrupt || projection?.kind!=='compaction-marker' || projection.gaps.length) return;
+        return projection;
+      });
+      if(start?.event!=='compaction/start'||end?.event!=='compaction/end'||chain.length>3||
+         chain.length===3&&chain[1].event!=='compaction/summary'||!boundaries[0]||!boundaries[1]||
+         boundaries[0].turn!==boundaries[1].turn){
+        gaps.push('compaction-incomplete');
+        receipt.turn=null;
+      }else{
+        receipt.turn=boundaries[0].turn;
+      }
+      if(chain.length===2&&row.event==='compaction/end')gaps.push('compaction-unmeasured');
+    }
+    const result={refs,receipt,gaps,duplicate,supersededBy,countable:receipt?.kind==='request'&&gaps.length===0};
+    measured.set(row.id,result);
+    return result;
+  }
+  function inspect(row) {
+    const {refs,receipt,gaps,duplicate,supersededBy,countable}=measure(row);
+    // Resolve a forward link only after excluding the superseded row from
+    // both response and fingerprint deduplication. Different payloads never link.
+    const replacement=supersededBy && receipt?.kind==='request' &&
+      firstCounted(matchingEvent,refs.historyId,row.organization_id,refs.sessionId,refs.sessionSeq,0,supersededBy);
+    if (replacement) gaps.push('event-reused');
+    const attributed=receipt?.turn!=null;
+    // A verified delegation chain can be established after the event. Relinking
+    // updates trace_id without rewriting the original department's refs.
+    const linked=attributed&&/^work:([^:]+):(.+)$/.exec(row.trace_id);
+    const reviews=attributed&&row.role==='router'?reviewReader(row.organization_id,refs,receipt.turn):{links:[],gaps:[]};
+    const workRefs=attributed?[...new Set([refs.workRef,...(refs.relatedWorkRefs??[]),linked?.[2],...reviews.links.map(match=>match[2])].filter(Boolean))]:[];
+    const owners=new Set([linked?.[1],...reviews.links.map(match=>match[1])].filter(Boolean));
+    const triggerIds=attributed?[...new Set([refs.triggerId,...(refs.relatedTriggerIds??[])].filter(Boolean))]:[];
+    const shared=workRefs.length>1||owners.size>1||triggerIds.length>1;
+    // One billable request may serve several tickets. Never allocate its full usage
+    // to a single work item without a unique, complete ownership chain.
+    const countableForWork=countable&&!shared&&owners.size===1&&workRefs.length===1&&reviews.gaps.length===0;
+    const item={id:row.id,sourceKey:row.source_key,at:row.at,organizationId:row.organization_id,role:row.role,event:row.event,
+      historyId:refs.historyId??null,sessionSeq:refs.sessionSeq,workRefs,triggerIds,shared,
+      workOrganizationId:owners.size===1?[...owners][0]:null,attributionGaps:reviews.gaps,
+      workAttribution:reviews.gaps.length?'incomplete':!workRefs.length?'unassigned':shared?'shared':'linked',
+      ...receipt,...(row.corrupt?{detailCorrupt:true}:{}),gaps,duplicateOf:replacement?.id??duplicate?.id??null,
+      countable,countableForWork};
+    return {item,refs,reviews,linked,level:row.level,trace:row.trace_id};
+  }
+  return {
+    get(id) {
+      const row=byId.get(id);
+      return row && inspect(row);
+    },
+    page(after,limit) {
+      const queued=hasFacts && db.prepare("SELECT 1 FROM sqlite_schema WHERE name='usage_dirty'").get();
+      if (!queued || db.prepare('SELECT 1 FROM usage_dirty LIMIT 1').get()) {
+        legacyRows=db.prepare(`SELECT id FROM entries WHERE event IN (${modelEvents}) AND event='assistant/message'
+          AND id>? AND id<? AND json_extract(refs,'$.modelUsage.responseIdHash') IS NULL
+          ${queued?'AND id IN (SELECT entry_id FROM usage_dirty)':''} ORDER BY id`);
+      }
+      // Keep at most one decoded detail live even for a full audit page.
+      const rows=db.prepare(`SELECT id FROM entries WHERE event IN (${modelEvents}) AND id>? ORDER BY id LIMIT ?`).all(after,limit+1);
+      const items=rows.slice(0,limit).map(({id})=>inspect(byId.get(id)).item);
+      return {items,nextAfter:rows.length>limit?items.at(-1).id:null,
+        sourceGaps:db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n};
+    },
+  };
 }
 
 /**
@@ -693,110 +1124,670 @@ export function readModelUsage(dataFile,{after=0,limit=200}={}) {
   try {
     registerDetails(db);
     db.exec('BEGIN');
-    const reviewReader=routerReviewReader(db);
-    const usageRows=`SELECT id,source_key,at,organization_id,role,event,refs,trace_id,historical,${detailHealth} FROM entries
-      WHERE event IN (${modelEvents})`;
-    const rows=db.prepare(usageRows+' AND id>? ORDER BY id LIMIT ?').all(after,limit+1);
-    const byId=db.prepare(usageRows+' AND id=?');
-    const prior=db.prepare(`SELECT id FROM entries WHERE json_extract(refs,'$.modelUsage.responseIdHash')=?
-      AND json_extract(refs,'$.modelUsage.provider') IS ? AND id<? AND id>? ORDER BY id LIMIT 1`);
-    // A live event can precede discovery of a new segment. Compare native
-    // fingerprints, never redacted content, including across usage pages.
-    const roots=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('history_roots','history_segments') ORDER BY name LIMIT 1").get();
-    // Resolve the active owner by sequence, including branches that have
-    // since disappeared from history_segments but still have a durable root.
-    const activeSegment=roots && db.prepare(`WITH lineage(base) AS (
-      SELECT IFNULL((SELECT base FROM ${roots.name} WHERE history=?),?))
-      SELECT IFNULL((SELECT history FROM history_segments WHERE base=lineage.base AND first<=?
-        ORDER BY first DESC LIMIT 1),lineage.base) AS history FROM lineage`);
-    const matchingEvent=roots && db.prepare(`SELECT e.id FROM entries e
-      JOIN session_receipts old ON old.history=json_extract(e.refs,'$.historyId') AND old.seq=json_extract(e.refs,'$.sessionSeq')
-      JOIN session_receipts current ON current.history=? AND current.seq=old.seq AND current.fingerprint=old.fingerprint
-      LEFT JOIN ${roots.name} a ON a.history=old.history
-      LEFT JOIN ${roots.name} b ON b.history=current.history
-      WHERE e.organization_id=? AND json_extract(e.refs,'$.sessionId')=? AND json_extract(e.refs,'$.sessionSeq')=?
-        AND e.event IN (${modelEvents}) AND (e.id<? OR old.history=?) AND e.id>? AND old.history<>current.history
-        AND IFNULL(a.base,old.history)=IFNULL(b.base,current.history)
-      ORDER BY e.id LIMIT 1`);
-    const compaction=db.prepare(`SELECT event,json_extract(refs,'$.sessionSeq') AS seq,
-      json_extract(refs,'$.modelUsage.turn') AS turn FROM entries WHERE event IN (${compactionEvents})
-      AND json_extract(refs,'$.historyId')=? AND json_extract(refs,'$.modelUsage.compactionIdHash')=?
-      ORDER BY json_extract(refs,'$.sessionSeq') LIMIT 4`);
-    // Only a previously counted request can suppress a later observation.
-    // Apply the same rules on both sides of a page boundary, including
-    // corruption, incomplete compactions and prior duplicate decisions.
-    const measured=new Map();
-    function firstCounted(query,...args) {
-      if (!query) return;
-      let cursor=0;
-      for (;;) {
-        const candidate=query.get(...args,cursor);
-        if (!candidate) return;
-        cursor=candidate.id;
-        const result=measured.get(cursor) ?? measure(byId.get(cursor));
-        if (result?.countable) return candidate;
-      }
-    }
-    function measure(row) {
-      if (!row) return;
-      const refs=JSON.parse(row.refs),receipt=refs.modelUsage;
-      const gaps=receipt?[...(receipt.gaps??[])]:['unindexed-receipt'];
-      if(row.corrupt)gaps.push('corrupt-detail');
-      if(!refs.historyId)gaps.push('unverified-history');
-      const indexed=refs.historyId && refs.sessionId && Number.isSafeInteger(refs.sessionSeq);
-      const active=indexed && activeSegment?.get(refs.historyId,refs.historyId,refs.sessionSeq)?.history;
-      const supersededBy=active && active!==refs.historyId ? active : null;
-      if (supersededBy) gaps.push('superseded-live-event');
-      const reused=!supersededBy && receipt?.responseIdHash && firstCounted(prior,receipt.responseIdHash,receipt.provider,row.id);
-      const duplicate=reused || (!supersededBy && receipt?.kind==='request' && indexed
-        && firstCounted(matchingEvent,refs.historyId,row.organization_id,refs.sessionId,refs.sessionSeq,row.id,null));
-      if(duplicate)gaps.push(reused?'response-reused':'event-reused');
-      // A manual compaction runs outside any turn. Never assign it to the previous turn.
-      if(receipt&&row.event.startsWith('compaction/')){
-        const chain=compaction.all(refs.historyId??null,receipt.compactionIdHash);
-        const start=chain[0],end=chain.at(-1);
-        if(start?.event!=='compaction/start'||end?.event!=='compaction/end'||chain.length>3||
-           chain.length===3&&chain[1].event!=='compaction/summary'||start.turn!==end.turn){
-          gaps.push('compaction-incomplete');
-          receipt.turn=null;
-        }else{
-          receipt.turn=start.turn;
-          if(chain.length===2&&row.event==='compaction/end')gaps.push('compaction-unmeasured');
-        }
-      }
-      const result={refs,receipt,gaps,duplicate,supersededBy,countable:receipt?.kind==='request'&&gaps.length===0};
-      measured.set(row.id,result);
-      return result;
-    }
-    const items=rows.slice(0,limit).map(row=>{
-      const {refs,receipt,gaps,duplicate,supersededBy,countable}=measure(row);
-      // Resolve a forward link only after excluding the superseded row from
-      // both response and fingerprint deduplication. Different payloads never link.
-      const replacement=supersededBy && receipt?.kind==='request' &&
-        firstCounted(matchingEvent,refs.historyId,row.organization_id,refs.sessionId,refs.sessionSeq,0,supersededBy);
-      if (replacement) gaps.push('event-reused');
-      const attributed=receipt?.turn!=null;
-      // A verified delegation chain can be established after the event. Relinking
-      // updates trace_id without rewriting the original department's refs.
-      const linked=attributed&&/^work:([^:]+):(.+)$/.exec(row.trace_id);
-      const reviews=attributed&&row.role==='router'?reviewReader(row.organization_id,refs,receipt.turn):{links:[],gaps:[]};
-      const workRefs=attributed?[...new Set([refs.workRef,...(refs.relatedWorkRefs??[]),linked?.[2],...reviews.links.map(match=>match[2])].filter(Boolean))]:[];
-      const owners=new Set([linked?.[1],...reviews.links.map(match=>match[1])].filter(Boolean));
-      const triggerIds=attributed?[...new Set([refs.triggerId,...(refs.relatedTriggerIds??[])].filter(Boolean))]:[];
-      const shared=workRefs.length>1||owners.size>1||triggerIds.length>1;
-      // One billable request may serve several tickets. Never allocate its full usage
-      // to a single work item without a unique, complete ownership chain.
-      const countableForWork=countable&&!shared&&owners.size===1&&workRefs.length===1&&reviews.gaps.length===0;
-      return {id:row.id,sourceKey:row.source_key,at:row.at,organizationId:row.organization_id,role:row.role,event:row.event,
-        historyId:refs.historyId??null,sessionSeq:refs.sessionSeq,workRefs,triggerIds,shared,
-        workOrganizationId:owners.size===1?[...owners][0]:null,attributionGaps:reviews.gaps,
-        workAttribution:reviews.gaps.length?'incomplete':!workRefs.length?'unassigned':shared?'shared':'linked',
-        ...receipt,...(row.corrupt?{detailCorrupt:true}:{}),gaps,duplicateOf:replacement?.id??duplicate?.id??null,
-        countable,countableForWork};
-    });
-    return {items,nextAfter:rows.length>limit?items.at(-1).id:null,
-      sourceGaps:db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n};
+    return modelUsageReader(db).page(after,limit);
   } finally {db.close();}
+}
+
+// A membership is one request in one independent view. Only the work
+// membership can be shared or lack the proof needed to bill that work.
+// Use the same contributions for incremental totals and filtered GROUP BYs.
+function contributions(member) {
+  const counted = `(${member}.status='counted')`;
+  return {
+    countedRequests: counted,
+    missingRequests: `(${member}.status='missing')`,
+    unverifiedRequests: `(${member}.status='unverified')`,
+    sharedRequests: 'f.shared',
+    duplicateRequests: 'f.duplicates',
+    ...Object.fromEntries(tokenFields.map(field=>[field,`CASE WHEN ${counted} THEN f.${field} END`])),
+    ...Object.fromEntries(optionalCounters.map(field=>[field+'Known',`(${counted} AND f.${field} IS NOT NULL)`])),
+  };
+}
+const usageCounts = Object.keys(contributions('m')).filter(name=>!tokenFields.includes(name));
+// Maintain exact high and low words. Even a long run of individually safe
+// receipts can exceed both JS safe integers and SQLite's signed 64-bit SUM.
+// The low-word delta always fits in int64, including a negative borrow on
+// removal. Removing an offending member restores the exact prior value.
+const wordColumns = tokenFields.flatMap(name=>[name+'Lo',name+'Hi']);
+const rollupColumns = [...usageCounts,...wordColumns];
+const storedCounters = [
+  ...usageCounts.map(name=>name+' INTEGER NOT NULL DEFAULT 0'),
+  ...wordColumns.map(name=>name+' INTEGER NOT NULL DEFAULT 0'),
+  `overflow INTEGER AS (${tokenFields.map(name=>name+'Hi>2097151').join(' OR ')})`,
+  ...tokenFields.map(name=>{
+    const known = optionalCounters.includes(name) ? name+'Known' : 'countedRequests';
+    return `${name} INTEGER AS (CASE WHEN NOT overflow AND ${known}>0 THEN (${name}Hi << 32)+${name}Lo END)`;
+  }),
+];
+
+// Removal needs the old fact. Delete memberships before the fact, inside
+// the same savepoint. Known counts keep an unreported component NULL even
+// after its last measured request is pruned.
+function aggregateTrigger(add) {
+  const member = add ? 'NEW' : 'OLD', sign = add ? '+' : '-', values = contributions(member);
+  const updates = usageCounts.map(name=>`usage_groups.${name} ${sign} (${values[name]})`);
+  for (const name of tokenFields) {
+    const low = `(usage_groups.${name}Lo ${sign} COALESCE(${values[name]},0))`;
+    updates.push(`(${low} & 4294967295)`,`usage_groups.${name}Hi + (${low} >> 32)`);
+  }
+  const latest = add ? 'MAX(COALESCE(latest_id,0),NEW.entry_id)' :
+    '(SELECT MAX(entry_id) FROM usage_members WHERE group_id=OLD.group_id)';
+  return `CREATE TRIGGER IF NOT EXISTS usage_member_${add?'added':'removed'}
+    AFTER ${add?'INSERT':'DELETE'} ON usage_members BEGIN
+      UPDATE usage_groups SET (latest_id,${rollupColumns}) = (
+        SELECT ${latest},${updates} FROM usage_facts f WHERE f.entry_id=${member}.entry_id)
+        WHERE id=${member}.group_id;
+      ${add?'':'DELETE FROM usage_groups WHERE id=OLD.group_id AND latest_id IS NULL;'}
+    END;`;
+}
+
+const usageSources = requestEvents+','+timingEvents;
+const usageRevision = "UPDATE metadata SET value=value+1 WHERE key='usage-revision';";
+// Compaction markers have no billable fact of their own. Invalidate the
+// linked summary before a marker can disappear through a uniqueness conflict.
+function summariesForBoundary(condition) {
+  return `SELECT s.id FROM entries b CROSS JOIN entries s
+    WHERE b.event IN ('compaction/start','compaction/end') AND (${condition})
+      AND s.event IN (${compactionEvents}) AND s.event='compaction/summary'
+      AND json_extract(s.refs,'$.historyId')=json_extract(b.refs,'$.historyId')
+      AND json_extract(s.refs,'$.modelUsage.compactionIdHash')=json_extract(b.refs,'$.modelUsage.compactionIdHash')`;
+}
+
+// Queue only identities. Triggers cover both in-process relinks and edits
+// committed through another SQLite connection. No trigger needs a JS UDF.
+function usageTriggers(action, row) {
+  const name = action.toLowerCase()+'_'+row.toLowerCase();
+  const ref = key=>`json_extract(${row}.refs,'$.${key}')`;
+  const enqueue = sql=>`INSERT OR IGNORE INTO usage_dirty(entry_id) ${sql};`;
+  const affected = `SELECT id FROM entries WHERE event IN (${requestEvents}) AND json_extract(refs,'$.historyId')`;
+  const review = `${row}.event='user/message' AND ${ref('reviewRelay')} IS NOT NULL`;
+  const admission = `${row}.event='instance/native-delivery/snapshot' AND ${ref('reviewAdmission')} IS NOT NULL`;
+  return `
+    CREATE TRIGGER IF NOT EXISTS usage_source_${name} AFTER ${action} ON entries
+      WHEN ${row}.event IN (${usageSources},'compaction/start','compaction/end') BEGIN
+        ${action==='INSERT'?usageRevision:''}
+        ${enqueue(`VALUES (${row}.id)`)}
+      END;
+    CREATE TRIGGER IF NOT EXISTS usage_compaction_${name} AFTER ${action} ON entries
+      WHEN ${row}.event IN (${compactionEvents}) BEGIN
+        ${enqueue(`SELECT id FROM entries WHERE event IN (${compactionEvents}) AND event='compaction/summary'
+          AND json_extract(refs,'$.historyId')=${ref('historyId')}
+          AND json_extract(refs,'$.modelUsage.compactionIdHash')=${ref('modelUsage.compactionIdHash')}`)}
+      END;
+    CREATE TRIGGER IF NOT EXISTS usage_review_${name} AFTER ${action} ON entries
+      WHEN (${review}) OR (${admission}) OR (${row}.event='core/ticket/snapshot' AND EXISTS(
+        SELECT 1 FROM entries WHERE event='instance/native-delivery/snapshot' AND organization_id=${row}.organization_id
+          AND json_extract(refs,'$.reviewTicket')=${ref('ticketId')})) BEGIN
+        ${action==='INSERT'?usageRevision:''}
+        ${enqueue(`SELECT f.entry_id FROM entries r JOIN usage_facts f
+          ON f.history_id=json_extract(r.refs,'$.historyId') AND f.turn=json_extract(r.refs,'$.nativeTurn')
+          AND f.session_seq>json_extract(r.refs,'$.sessionSeq')
+          WHERE r.organization_id=${row}.organization_id AND r.event='user/message'
+          AND json_extract(r.refs,'$.reviewRelay') IS NOT NULL AND f.role='router'
+          AND (${row}.event='core/ticket/snapshot' OR json_extract(r.refs,'$.reviewRelay')=
+            COALESCE(${ref('reviewRelay')},${ref('reviewAdmission')}))`)}
+        ${enqueue(`SELECT entry_id FROM usage_facts WHERE ${review} AND role='router'
+          AND history_id=${ref('historyId')} AND turn=${ref('nativeTurn')} AND session_seq>${ref('sessionSeq')}`)}
+      END;
+    CREATE TRIGGER IF NOT EXISTS usage_receipt_${name} AFTER ${action} ON session_receipts BEGIN
+      ${enqueue(`${affected}=${row}.history AND json_extract(refs,'$.sessionSeq')=${row}.seq`)}
+      ${enqueue(summariesForBoundary(`json_extract(b.refs,'$.historyId')=${row}.history
+        AND json_extract(b.refs,'$.sessionSeq')=${row}.seq`))}
+      ${enqueue(`SELECT entry_id FROM usage_steps WHERE history_id=${row}.history AND seq=${row}.seq`)}
+      ${enqueue(`SELECT sibling.entry_id FROM usage_facts source JOIN usage_facts sibling
+        ON sibling.organization_id=source.organization_id AND sibling.session_id=source.session_id
+        AND sibling.session_seq=source.session_seq WHERE source.history_id=${row}.history
+        AND source.session_seq=${row}.seq`)}
+    END;
+    CREATE TRIGGER IF NOT EXISTS usage_segment_${name} AFTER ${action} ON history_segments BEGIN
+      ${usageRevision}
+      ${enqueue(`${affected} IN (SELECT ${row}.base UNION ALL SELECT ${row}.history UNION ALL
+        SELECT history FROM history_roots WHERE base=${row}.base) AND json_extract(refs,'$.sessionSeq')>=${row}.first`)}
+      -- A retained summary before the cut may have lost its closing marker.
+      ${enqueue(`SELECT id FROM entries WHERE event IN (${compactionEvents}) AND event='compaction/summary'
+        AND json_extract(refs,'$.historyId') IN (SELECT ${row}.base UNION ALL SELECT ${row}.history UNION ALL
+          SELECT history FROM history_roots WHERE base=${row}.base)`)}
+    END;
+    CREATE TRIGGER IF NOT EXISTS usage_root_${name} AFTER ${action} ON history_roots BEGIN
+      ${usageRevision}
+      ${enqueue(`${affected}=${row}.history`)}
+    END;`;
+}
+
+function initializeUsage(db) {
+  const tables = ['usage_facts','usage_groups','usage_members','usage_dirty','usage_steps','usage_proofs'];
+  const existing = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type='table' AND name LIKE 'usage_%'").all().map(r=>r.name));
+  const schema = '5';
+  const previous = db.prepare("SELECT value FROM metadata WHERE key='usage-schema'").get()?.value;
+  const rebuild = tables.some(name=>!existing.has(name)) || (previous!==schema && previous!=='4');
+  db.exec('SAVEPOINT usage_schema');
+  try {
+    if (rebuild) {
+      // Triggers attached to archive tables survive dropping derived tables.
+      for (const {name} of db.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'usage_*'").all()) {
+        if (/^usage_(?:source|compaction|review|receipt|segment|root)_(?:insert_new|update_new|update_old|delete_old)$/.test(name)
+            || name==='usage_replaced' || name==='usage_replaced_boundary') db.exec('DROP TRIGGER '+name);
+      }
+      for (const table of tables) db.exec(`DROP TABLE IF EXISTS ${table}`);
+      db.prepare("INSERT OR REPLACE INTO metadata VALUES ('usage-schema',?)").run(schema);
+    }
+    db.exec(`
+      INSERT OR IGNORE INTO metadata VALUES ('usage-revision','0');
+      CREATE TABLE IF NOT EXISTS usage_dirty(entry_id INTEGER PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS usage_facts(
+        entry_id INTEGER PRIMARY KEY, source_key TEXT NOT NULL, organization_id TEXT NOT NULL, role TEXT NOT NULL, level TEXT NOT NULL,
+        trace_id TEXT, session_id TEXT, history_id TEXT, session_seq INTEGER, turn INTEGER, step INTEGER,
+        stage TEXT, provider TEXT, model TEXT, ticket_id TEXT, work_organization_id TEXT, work_ref TEXT,
+        response_hash TEXT, duplicate_of INTEGER, duplicates INTEGER NOT NULL, shared INTEGER NOT NULL, status TEXT NOT NULL,
+        ${tokenFields.map(field=>field+' INTEGER')});
+      CREATE TABLE IF NOT EXISTS usage_steps(
+        entry_id INTEGER PRIMARY KEY, history_id TEXT NOT NULL, seq INTEGER NOT NULL, turn INTEGER, step INTEGER,
+        event TEXT NOT NULL, time_ms INTEGER, source_key TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS usage_proofs(
+        entry_id INTEGER NOT NULL, proof_id INTEGER NOT NULL, source_key TEXT NOT NULL, PRIMARY KEY(entry_id,proof_id));
+      CREATE INDEX IF NOT EXISTS usage_proof_id ON usage_proofs(proof_id,entry_id);
+      CREATE INDEX IF NOT EXISTS usage_proof_source ON usage_proofs(source_key,entry_id);
+      CREATE TABLE IF NOT EXISTS usage_groups(
+        id INTEGER PRIMARY KEY, kind TEXT NOT NULL, key TEXT NOT NULL, latest_id INTEGER,
+        ${storedCounters}, UNIQUE(kind,key));
+      CREATE TABLE IF NOT EXISTS usage_members(
+        group_id INTEGER NOT NULL, entry_id INTEGER NOT NULL, status TEXT NOT NULL,
+        PRIMARY KEY(group_id,entry_id)) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS usage_members_entry ON usage_members(entry_id,group_id);
+      CREATE INDEX IF NOT EXISTS usage_shared ON usage_members(entry_id,group_id) WHERE status='shared';
+      CREATE INDEX IF NOT EXISTS usage_tokens ON usage_groups(kind,totalTokens DESC,latest_id DESC,key);
+      CREATE INDEX IF NOT EXISTS usage_recent ON usage_groups(kind,latest_id DESC,key);
+      CREATE INDEX IF NOT EXISTS usage_work_ref ON usage_groups(json_extract(key,'$[1]')) WHERE kind='work';
+      CREATE INDEX IF NOT EXISTS usage_step_times ON usage_steps(history_id,turn,step,seq);
+      CREATE INDEX IF NOT EXISTS usage_boundary ON usage_steps(history_id,seq);
+      CREATE INDEX IF NOT EXISTS usage_step_source ON usage_steps(source_key);
+      CREATE INDEX IF NOT EXISTS usage_fact_source ON usage_facts(source_key);
+      CREATE INDEX IF NOT EXISTS usage_response ON usage_facts(response_hash,provider,entry_id) WHERE response_hash IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS usage_history ON usage_facts(history_id,turn,step,session_seq);
+      CREATE INDEX IF NOT EXISTS usage_identity ON usage_facts(history_id,session_seq);
+      CREATE INDEX IF NOT EXISTS usage_session ON usage_facts(session_id,organization_id,history_id);
+      CREATE INDEX IF NOT EXISTS usage_sequence ON usage_facts(organization_id,session_id,session_seq);
+      CREATE INDEX IF NOT EXISTS usage_ticket ON usage_facts(ticket_id,organization_id) WHERE ticket_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS usage_trace ON usage_facts(trace_id);
+      CREATE INDEX IF NOT EXISTS usage_stage ON usage_facts(stage,totalTokens DESC,entry_id DESC);
+      CREATE INDEX IF NOT EXISTS usage_role ON usage_facts(role);
+      CREATE INDEX IF NOT EXISTS usage_level ON usage_facts(level);
+      CREATE INDEX IF NOT EXISTS usage_turn ON usage_facts(turn,step);
+      CREATE INDEX IF NOT EXISTS usage_step ON usage_facts(step);
+      CREATE INDEX IF NOT EXISTS usage_duplicate ON usage_facts(duplicate_of) WHERE duplicate_of IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS entries_usage_sources ON entries(id) WHERE event IN (${usageSources});
+      CREATE INDEX IF NOT EXISTS entries_usage_history ON entries(json_extract(refs,'$.historyId'),
+        json_extract(refs,'$.sessionSeq')) WHERE event IN (${requestEvents});
+      CREATE INDEX IF NOT EXISTS entries_usage_boundary ON entries(json_extract(refs,'$.historyId'),
+        json_extract(refs,'$.sessionSeq')) WHERE event IN ('compaction/start','compaction/end');
+      CREATE INDEX IF NOT EXISTS entries_review_ticket ON entries(organization_id,json_extract(refs,'$.reviewTicket'))
+        WHERE event='instance/native-delivery/snapshot';
+      CREATE INDEX IF NOT EXISTS usage_roots ON history_roots(base,history);
+      ${aggregateTrigger(true)}
+      ${aggregateTrigger(false)}
+      ${usageTriggers('INSERT','NEW')}
+      ${usageTriggers('UPDATE','NEW')}
+      ${usageTriggers('UPDATE','OLD')}
+      ${usageTriggers('DELETE','OLD')}
+      -- REPLACE can silently delete an old row without firing its DELETE
+      -- triggers, including when a tool or status row takes the old identity.
+      CREATE TRIGGER IF NOT EXISTS usage_replaced_boundary BEFORE INSERT ON entries BEGIN
+        INSERT OR IGNORE INTO usage_dirty ${summariesForBoundary('b.id=NEW.id OR b.source_key=NEW.source_key')};
+      END;
+      CREATE TRIGGER IF NOT EXISTS usage_replaced AFTER INSERT ON entries
+        WHEN EXISTS (SELECT 1 FROM usage_facts WHERE entry_id=NEW.id OR source_key=NEW.source_key)
+          OR EXISTS (SELECT 1 FROM usage_steps WHERE entry_id=NEW.id OR source_key=NEW.source_key)
+          OR EXISTS (SELECT 1 FROM usage_proofs WHERE proof_id=NEW.id OR source_key=NEW.source_key) BEGIN
+        INSERT OR IGNORE INTO usage_dirty SELECT entry_id FROM usage_facts
+          WHERE entry_id=NEW.id OR source_key=NEW.source_key;
+        INSERT OR IGNORE INTO usage_dirty SELECT entry_id FROM usage_steps
+          WHERE entry_id=NEW.id OR source_key=NEW.source_key;
+        INSERT OR IGNORE INTO usage_dirty SELECT entry_id FROM usage_proofs
+          WHERE proof_id=NEW.id OR source_key=NEW.source_key;
+        ${usageRevision}
+      END;
+    `);
+    if (rebuild) db.exec(`${usageRevision}
+      INSERT INTO usage_dirty SELECT id FROM entries INDEXED BY entries_usage_sources WHERE event IN (${usageSources});`);
+    else if (previous==='4') {
+      // Version four could bill a legacy omission without proof. Recheck
+      // just the omitted requests through the normal ordered queue, which
+      // also revisits any later responses they previously suppressed.
+      db.exec(`INSERT OR IGNORE INTO usage_dirty SELECT id FROM entries INDEXED BY entries_usage_sources
+        WHERE event IN (${usageSources}) AND event IN (${requestEvents}) AND json_extract(refs,'$.detailOmitted')=1;
+        ${usageRevision}`);
+      db.prepare("UPDATE metadata SET value=? WHERE key='usage-schema'").run(schema);
+    }
+    db.exec('RELEASE usage_schema');
+  } catch (error) {
+    db.exec('ROLLBACK TO usage_schema; RELEASE usage_schema');
+    throw error;
+  }
+}
+
+const usageBatch = 256;
+const keyOf = (...values)=>JSON.stringify(values);
+const requests = new Set(['assistant/message','assistant/attempt','compaction/summary']);
+const timings = new Set(['step/start','step/end','session/end-seed','turn/end']);
+const validKey = value => nonempty(value) && !value.includes('[REDACTED') ? value : null;
+const factFields = ['entry_id','source_key','organization_id','role','level','trace_id','session_id','history_id','session_seq',
+  'turn','step','stage','provider','model','ticket_id','work_organization_id','work_ref','response_hash',
+  'duplicate_of','duplicates','shared','status',...tokenFields];
+
+function requestStatus(item) {
+  if (item.duplicateOf !== null) return 'duplicate';
+  if (item.countable) return 'counted';
+  if (item.usage?.totalTokens == null && !item.gaps.some(gap=>[
+    'invalid-counter','invalid-receipt','inconsistent-total','corrupt-detail','conflicting-usage',
+    'conflicting-response-id','superseded-live-event',
+  ].includes(gap))) return 'missing';
+  return 'unverified';
+}
+
+const usageStage=(event,role)=>event==='compaction/summary'?'compaction':Object.hasOwn(stageNames,role)?role:null;
+
+function usageProjection({item,refs,reviews,linked,level,trace}, duplicates) {
+  const {id,organizationId:org,role,historyId,sessionSeq,shared} = item;
+  const turn = count(item.turn), step = count(item.step), session = validKey(refs.sessionId);
+  const stage = usageStage(item.event,role);
+  const status = requestStatus(item);
+  // Only explicit owner/ref pairs are billable. Related candidates without an
+  // owner can still show shared activity in their own department.
+  const works = new Map();
+  for (const match of [linked,...reviews.links]) if (validKey(match?.[1]) && validKey(match[2]))
+    works.set(keyOf(match[1],match[2]),match[2]);
+  if (shared) for (const ref of item.workRefs) if (validKey(ref) && ![...works.values()].includes(ref))
+    works.set(keyOf(item.workOrganizationId ?? org,ref),ref);
+  const exclusive = !shared && works.size===1 && !item.attributionGaps.length;
+  const ticketTrace = /^ticket:([^:]+):(.+)$/.exec(trace);
+  const tickets = new Set([refs.ticketId,ticketTrace?.[1]===org && ticketTrace[2],
+    ...(reviews.verified??[]).map(review=>review.ticket)].filter(validKey));
+  const ticket = turn!==null && !shared && !item.attributionGaps.length && tickets.size===1 ? [...tickets][0] : null;
+  const fact = {
+    entry_id:id,source_key:item.sourceKey,organization_id:org,role,level,trace_id:turn===null && /^(?:ticket|work):/.test(trace)?null:trace,
+    session_id:session,history_id:historyId,session_seq:count(sessionSeq),turn,step,stage,
+    provider:validKey(item.provider),model:validKey(item.model),ticket_id:ticket,
+    work_organization_id:exclusive?item.workOrganizationId:null, work_ref:exclusive?item.workRefs[0]:null,
+    response_hash:item.responseIdHash??null,duplicate_of:item.duplicateOf,duplicates,shared:Number(shared),status,
+  };
+  for (const field of tokenFields) fact[field] = item.countable ? item.usage[field]??null : null;
+  // Duplicate observations remain addressable in the raw log. Charge their
+  // primary once and report the number of duplicates on that primary.
+  const groups = [];
+  if (status!=='duplicate') {
+    const add = (kind,key,contribution=status)=>groups.push([kind,key,contribution]);
+    add('request',historyId && count(sessionSeq)!==null ? keyOf(historyId,sessionSeq) : keyOf(null,id));
+    if (session) add('session',keyOf(org,session,historyId));
+    if (ticket) add('ticket',keyOf(org,ticket));
+    if (stage) add('stage',keyOf(stage));
+    if (historyId && turn!==null && step!==null) add('step',keyOf(historyId,turn,step));
+    for (const key of works.keys()) add('work',key,shared?'shared':
+      item.countableForWork?'counted':status==='missing'?'missing':'unverified');
+  }
+  return {fact,groups,dependencies:reviews.dependencies};
+}
+
+// The end of an interrupted or forked turn may be a synthetic closer with
+// the last event's timestamp. Do not time across it or a restore boundary.
+function restored(event) {
+  return event?.restored || event?.data?.restored || event?.synthetic || event?.data?.synthetic ||
+    ['restored','interrupted','forked'].includes(event?.data?.reason?.kind);
+}
+
+function usageState(row,kind) {
+  if (row.overflow) return 'unverified';
+  if (row.countedRequests) {
+    if (row.missingRequests || row.unverifiedRequests) return 'partial';
+    return row.totalTokens===0 ? 'zero' : 'verified';
+  }
+  if (kind==='work' && row.sharedRequests) return 'shared_only';
+  return row.unverifiedRequests ? 'unverified' : 'missing';
+}
+
+function usageFields(row) {
+  return Object.fromEntries(tokenFields.map(field=>[field,row.overflow?null:row[field]]));
+}
+
+// Narrow the request set *before* grouping. A work filter chooses memberships,
+// never a share of a request. Applying minTokens before SUM would lose retries.
+function usageSelection(query, values, pending) {
+  const where = [];
+  // An earlier legacy receipt can supply a previously hidden response ID.
+  // Only the settled prefix can be billed until these identities are known.
+  if (pending) where.push('f.entry_id < (SELECT MIN(entry_id) FROM usage_dirty)');
+  const add = (condition,...args)=>{where.push(condition);values.push(...args);};
+  for (const [name,column] of Object.entries({ organization:'organization_id', role:'role', level:'level',
+    sessionId:'session_id', historyId:'history_id', ticketId:'ticket_id', turn:'turn', step:'step', stage:'stage' })) {
+    if (query[name]!==null) add(`f.${column}=?`,query[name]);
+  }
+  const workEntries = (condition,index='')=>`SELECT w.entry_id FROM usage_groups a ${index} CROSS JOIN usage_members w ON w.group_id=a.id
+    WHERE a.kind='work' AND ${condition}`;
+  if (query.workRef) {
+    add(`f.entry_id IN (${workEntries("json_extract(a.key,'$[1]')=?",'INDEXED BY usage_work_ref')})`,query.workRef);
+    if (query.groupBy==='work') add("json_extract(g.key,'$[1]')=?",query.workRef);
+  }
+  if (query.trace) {
+    const work = /^work:([^:]+):(.+)$/.exec(query.trace), ticket = /^ticket:([^:]+):(.+)$/.exec(query.trace);
+    if (work) {
+      const key = keyOf(work[1],work[2]);
+      add(`(f.trace_id=? OR f.entry_id IN (${workEntries('a.key=?')}))`,query.trace,key);
+      if (query.groupBy==='work') add('g.key=?',key);
+    } else if (ticket) {
+      add('(f.trace_id=? OR (f.organization_id=? AND f.ticket_id=?))',query.trace,ticket[1],ticket[2]);
+    } else add('f.trace_id=?',query.trace);
+  }
+  if (query.q) {
+    const pattern = '%'+query.q.replace(/[!%_]/g,'!$&')+'%';
+    // Only matching request candidates ever reach the sanitized detail reader.
+    add(`EXISTS (SELECT 1 FROM entries e WHERE e.id=f.entry_id AND
+      (e.title LIKE ? ESCAPE '!' OR e.summary LIKE ? ESCAPE '!' OR e.trace_id LIKE ? ESCAPE '!'
+       OR log_detail(e.detail) LIKE ? ESCAPE '!'))`,pattern,pattern,pattern,pattern);
+  }
+  if (!where.length) return '';
+  add('g.kind=?',query.groupBy);
+  return `matches AS MATERIALIZED (
+    SELECT m.entry_id,m.group_id,m.status FROM usage_facts f
+    CROSS JOIN usage_members m ON m.entry_id=f.entry_id
+    CROSS JOIN usage_groups g ON g.id=m.group_id WHERE ${where.join(' AND ')}
+  ),`;
+}
+
+// TOTAL never throws int64 overflow. Every term is a nonnegative safe
+// integer, so a sum inside the accepted range is exact. Do not convert
+// anything outside that range into a JS number or a threshold match.
+function safeSum(expr,emptyZero=false) {
+  return `CASE WHEN ${emptyZero?'':'COUNT('+expr+')>0 AND '}TOTAL(${expr})<=${Number.MAX_SAFE_INTEGER}
+    THEN CAST(TOTAL(${expr}) AS INTEGER) END`;
+}
+
+function usageQuery(query, pending) {
+  const values = [], matches = usageSelection(query,values,pending);
+  const index = query.sort==='tokens_desc' ? 'usage_tokens' : 'usage_recent';
+  let eligible;
+  if (matches) {
+    const fields = contributions('m');
+    const overflow = tokenFields.map(name=>`TOTAL(${fields[name]})>${Number.MAX_SAFE_INTEGER}`).join(' OR ');
+    // If any component overflowed, the SQL rank must match the null total
+    // sent to the client. The cursor and threshold use that same rank.
+    const rank = `CASE WHEN NOT (${overflow}) THEN ${safeSum(fields.totalTokens)} END`;
+    const metrics = Object.entries(fields).map(([name,expr])=>
+      `${name==='totalTokens'?rank:tokenFields.includes(name)?safeSum(expr):'SUM('+expr+')'} AS ${name}`);
+    const threshold = query.minTokens===null ? '' : ' HAVING '+rank+'>=?';
+    eligible = `MATERIALIZED (SELECT g.id,g.key,MAX(m.entry_id) AS latest_id,${metrics},(${overflow}) AS overflow
+      FROM matches m JOIN usage_facts f ON f.entry_id=m.entry_id JOIN usage_groups g ON g.id=m.group_id
+      GROUP BY m.group_id${threshold})`;
+  } else {
+    // Reuse the covering order for both high-consumption and recent pages.
+    eligible = `NOT MATERIALIZED (SELECT * FROM usage_groups INDEXED BY ${index}
+      WHERE kind=?${query.minTokens===null?'':' AND totalTokens>=?'})`;
+    values.push(query.groupBy);
+  }
+  if (query.minTokens!==null) values.push(query.minTokens);
+  let shared = 'COALESCE(SUM(sharedRequests),0)';
+  if (query.groupBy==='work') {
+    // A shared call can be visible under several qualifying works. The
+    // summary counts its identity exactly once, including after a threshold.
+    shared = matches ? `(SELECT COUNT(DISTINCT s.entry_id) FROM matches s
+      JOIN eligible e ON e.id=s.group_id WHERE s.status='shared')` :
+      `(SELECT COUNT(DISTINCT s.entry_id) FROM usage_members s INDEXED BY usage_shared
+        ${query.minTokens===null?'':'JOIN usage_groups w ON w.id=s.group_id'}
+        WHERE s.status='shared'${query.minTokens===null?'':' AND w.totalTokens>=?'})`;
+    if (!matches && query.minTokens!==null) values.push(query.minTokens);
+  }
+  const byTokens = query.sort==='tokens_desc', cursor = query.cursor;
+  let after = '';
+  let anchor = '';
+  if (cursor) {
+    // Validate the complete rank against the same filtered snapshot used by
+    // the page. A canonical encoding alone cannot prove a key or total exists.
+    anchor = ',EXISTS(SELECT 1 FROM eligible WHERE key=? AND latest_id=? AND totalTokens IS ?) AS validAnchor';
+    values.push(cursor.key,cursor.id,cursor.tokens);
+    const tie = '(latest_id<? OR (latest_id=? AND key>?))';
+    if (!byTokens) after = 'WHERE '+tie;
+    else if (cursor.tokens===null) after = 'WHERE totalTokens IS NULL AND '+tie;
+    else {
+      after = `WHERE (totalTokens IS NULL OR totalTokens<? OR (totalTokens=? AND ${tie}))`;
+      values.push(cursor.tokens,cursor.tokens);
+    }
+    values.push(cursor.id,cursor.id,cursor.key);
+  }
+  values.push(query.limit+1);
+  const sql = `WITH ${matches} eligible AS ${eligible},
+    summary AS (
+      SELECT COUNT(*) AS totalGroups,${safeSum('totalTokens',true)} AS verifiedTotalTokens,
+        (MAX(overflow) OR TOTAL(totalTokens)>${Number.MAX_SAFE_INTEGER}) AS sumOverflow,
+        ${safeSum('inputTokens')} AS verifiedInputTokens,${safeSum('cacheReadTokens')} AS verifiedCacheReadTokens,
+        ${safeSum('outputTokens')} AS verifiedOutputTokens,COALESCE(SUM(countedRequests) FILTER (WHERE NOT overflow),0) AS numCounted,
+        COALESCE(SUM(missingRequests),0) AS numMissing,
+        COALESCE(SUM(unverifiedRequests + CASE WHEN overflow THEN countedRequests ELSE 0 END),0) AS numUnverified,
+        ${shared} AS numShared${anchor} FROM eligible
+    ), page AS (
+      SELECT * FROM eligible ${after}
+      ORDER BY ${byTokens?'totalTokens DESC,':''}latest_id DESC,key ASC LIMIT ?
+    )
+    SELECT page.*,summary.*,e.at,e.title,e.organization_name,f.organization_id,f.session_id,f.history_id,
+      f.role,f.stage,f.turn,f.step,f.provider,f.model,f.ticket_id,f.work_ref,f.work_organization_id
+    FROM summary LEFT JOIN page ON true LEFT JOIN usage_facts f ON f.entry_id=page.latest_id
+    LEFT JOIN entries e ON e.id=page.latest_id`;
+  return {sql,values};
+}
+
+function usageItem(row,query,index,pending) {
+  const kind = query.groupBy, usageStatus = usageState(row,kind);
+  // A mixed group must not point at just the most recent request's session,
+  // model or department. Keep drill-down keys that apply to the whole group.
+  const single = row.countedRequests+row.missingRequests+row.unverifiedRequests+(kind==='work'?row.sharedRequests:0)===1;
+  const inStep = single || kind==='step';
+  const inSession = inStep || kind==='session' || !!query.historyId;
+  const inOrg = inSession || kind==='ticket' || !!query.organization;
+  const stage = single || kind==='stage' || query.stage ? row.stage : null;
+  const [owner,work] = kind==='work' ? JSON.parse(row.key) : [row.work_organization_id,row.work_ref];
+  const titles = { request:row.title, session:'会话 '+row.session_id, ticket:'工单 '+row.ticket_id,
+    work:'任务 '+work, stage:stageNames[stage], step:`第 ${row.turn} 轮 · 第 ${row.step} 步` };
+  return {
+    key:row.key,latestId:row.latest_id,latestAt:row.at,
+    organizationId:inOrg?row.organization_id:null, organizationName:inOrg?row.organization_name:null,
+    sessionId:inSession?row.session_id:query.sessionId, historyId:inSession?row.history_id:null,
+    workRef:single || kind==='work'?work:null, workOrganizationId:single || kind==='work'?owner:null,
+    ticketId:single || kind==='ticket'?row.ticket_id:query.ticketId,
+    role:inSession || query.role || stage && stage!=='compaction'?row.role:null,
+    stage,turn:inStep?row.turn:query.turn,step:inStep?row.step:query.step,
+    title:redactText(titles[kind]),model:single?row.model:null,provider:single?row.provider:null,
+    durationMs:kind==='step' || kind==='request'?index.duration(row.history_id,row.turn,row.step):null,
+    usage:usageFields(row),usageStatus,
+    countedRequests:row.overflow?0:row.countedRequests,missingRequests:row.missingRequests,
+    unverifiedRequests:row.unverifiedRequests+(row.overflow?row.countedRequests:0),
+    sharedRequests:row.sharedRequests,duplicateRequests:row.duplicateRequests,
+    complete:!pending && (usageStatus==='verified' || usageStatus==='zero') && !(kind==='work' && row.sharedRequests),
+  };
+}
+
+class UsageIndex {
+  constructor(db) {
+    this.db = db;
+    initializeUsage(db);
+    this.history = historyReader(db);
+    this.pending = db.prepare('SELECT entry_id FROM usage_dirty ORDER BY entry_id LIMIT 1');
+    this.batchIds = db.prepare('SELECT entry_id FROM usage_dirty ORDER BY entry_id LIMIT ?');
+    this.dequeue = db.prepare('DELETE FROM usage_dirty WHERE entry_id=?');
+    this.enqueue = db.prepare('INSERT OR IGNORE INTO usage_dirty VALUES (?)');
+    this.entry = db.prepare('SELECT event FROM entries WHERE id=?');
+    this.previous = db.prepare('SELECT * FROM usage_facts WHERE entry_id=?');
+    this.dropMembers = db.prepare('DELETE FROM usage_members WHERE entry_id=?');
+    this.dropProofs = db.prepare('DELETE FROM usage_proofs WHERE entry_id=?');
+    this.linkProof = db.prepare('INSERT INTO usage_proofs SELECT ?,id,source_key FROM entries WHERE id=?');
+    this.dropFact = db.prepare('DELETE FROM usage_facts WHERE entry_id=?');
+    this.writeFact = db.prepare(`INSERT INTO usage_facts(${factFields}) VALUES (${factFields.map(()=>'?')})`);
+    this.addGroup = db.prepare('INSERT OR IGNORE INTO usage_groups(kind,key) VALUES (?,?)');
+    this.addMember = db.prepare('INSERT INTO usage_members SELECT id,?,? FROM usage_groups WHERE kind=? AND key=?');
+    this.duplicates = db.prepare('SELECT count(*) AS n FROM usage_facts WHERE duplicate_of=?');
+    this.responses = db.prepare(`INSERT OR IGNORE INTO usage_dirty SELECT id FROM entries
+      WHERE json_extract(refs,'$.modelUsage.responseIdHash')=? AND id>?
+      UNION ALL SELECT entry_id FROM usage_facts WHERE response_hash=? AND entry_id>?`);
+    this.siblings = db.prepare(`INSERT OR IGNORE INTO usage_dirty SELECT id FROM entries
+      WHERE event IN (${modelEvents}) AND organization_id=? AND json_extract(refs,'$.sessionId')=?
+        AND json_extract(refs,'$.sessionSeq')=? AND id<>?`);
+    this.dropTime = db.prepare('DELETE FROM usage_steps WHERE entry_id=?');
+    this.timeRow = db.prepare('SELECT source_key,at,refs,detail FROM entries WHERE id=?');
+    this.receipt = db.prepare('SELECT fingerprint FROM session_receipts WHERE history=? AND seq=?');
+    this.writeTime = db.prepare('INSERT OR REPLACE INTO usage_steps VALUES (?,?,?,?,?,?,?,?)');
+    this.version = db.prepare(`SELECT SUM(CAST(value AS INTEGER)) AS v FROM metadata
+      WHERE key IN ('usage-revision','archive-revision','receipt-revision')`);
+    this.checks = ['usage_facts','usage_steps','usage_proofs'].map(table=>({after:0,read:db.prepare(`
+      SELECT f.rowid AS position,f.entry_id,e.source_key IS NOT f.source_key AS stale FROM ${table} f
+      LEFT JOIN entries e ON e.id=f.${table==='usage_proofs'?'proof_id':'entry_id'}
+      WHERE f.rowid>? ORDER BY f.rowid LIMIT ?`)}));
+  }
+  // The insert trigger handles both uniqueness conflicts immediately. Also
+  // walk bounded key ranges to repair older or externally restored archives.
+  reconcile() {
+    for (const check of this.checks) {
+      const rows = check.read.all(check.after,usageBatch);
+      for (const row of rows) if (row.stale) this.enqueue.run(row.entry_id);
+      check.after = rows.length===usageBatch ? rows.at(-1).position : 0;
+    }
+  }
+  indexTime(id,type) {
+    const row = this.timeRow.get(id), refs = JSON.parse(row.refs), event = parseDetail(row.detail).sessionEvent;
+    const {historyId:history,sessionSeq:seq} = refs;
+    if (!history || count(seq)===null || type==='turn/end' && event && !restored(event)) return;
+    const turn = count(event?.data?.turn), step = count(event?.data?.step);
+    const reliable = event?.type===type && event.seq===seq && event.time===Date.parse(row.at) &&
+      turn===refs.nativeTurn && !refs.restored && !restored(event) &&
+      (!refs.timeBasis || refs.timeBasis==='source') &&
+      this.receipt.get(history,seq)?.fingerprint===eventFingerprint(event);
+    this.writeTime.run(id,history,seq,turn,step,type,reliable?count(event.time):null,row.source_key);
+  }
+  replace(id, event, reader) {
+    const prior = this.previous.get(id);
+    this.dropTime.run(id);
+    if (timings.has(event)) this.indexTime(id,event);
+    if (!prior && !requests.has(event)) return;
+    const current = requests.has(event) ? usageProjection(reader.get(id),this.duplicates.get(id).n) : null;
+    if (prior) {
+      this.dropProofs.run(id);
+      this.dropMembers.run(id);
+      this.dropFact.run(id);
+    }
+    const next = current?.fact;
+    if (next) {
+      this.writeFact.run(...factFields.map(field=>next[field]));
+      for (const proof of current.dependencies??[]) this.linkProof.run(id,proof);
+      for (const [kind,key,status] of current.groups) {
+        this.addGroup.run(kind,key);
+        this.addMember.run(id,status,kind,key);
+      }
+    }
+    // A formerly counted row may have been pruned, corrupted, or superseded.
+    // Re-evaluate its dependants from the original receipts, never from sums.
+    if (prior?.duplicate_of !== next?.duplicate_of) {
+      for (const primary of [prior?.duplicate_of,next?.duplicate_of]) if (primary) this.enqueue.run(primary);
+    }
+    if (['status','response_hash','provider','history_id','session_seq','session_id','organization_id']
+        .some(key=>prior?.[key]!==next?.[key])) {
+      for (const fact of [prior,next]) if (fact?.status==='counted') {
+        if (fact.response_hash) this.responses.run(fact.response_hash,id,fact.response_hash,id);
+        this.siblings.run(fact.organization_id,fact.session_id,fact.session_seq,id);
+      }
+    }
+  }
+  batch(limit=usageBatch,deadline) {
+    if (!this.pending.get()) return false;
+    this.db.exec('SAVEPOINT usage_batch');
+    try {
+      let processed=0;
+      // Always start from the oldest outstanding entry, including when a
+      // detail is opened. On a usage GET, newly queued dependants may use
+      // the remainder of this same batch's count and time budgets.
+      do {
+        let reader;
+        const rows=this.batchIds.all(limit-processed);
+        if (!rows.length) break;
+        for (const {entry_id:id} of rows) {
+          this.dequeue.run(id);
+          const event = this.entry.get(id)?.event;
+          if (requests.has(event)) reader ??= modelUsageReader(this.db);
+          this.replace(id,event,reader);
+          processed++;
+          if (deadline!==undefined && performance.now()>=deadline) break;
+        }
+      } while (deadline!==undefined && processed<limit && performance.now()<deadline && this.pending.get());
+      // Partial backfill pages must never reuse an earlier page's cursor.
+      if (processed) this.db.exec(usageRevision);
+      this.db.exec('RELEASE usage_batch');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO usage_batch; RELEASE usage_batch');
+      throw error;
+    }
+    return !!this.pending.get();
+  }
+  duration(history,turn,step) {
+    if (!history || turn===null || step===null) return null;
+    this.bracket ??= this.db.prepare(`SELECT event,seq,time_ms FROM usage_steps
+      WHERE history_id=? AND turn=? AND step=? AND event IN ('step/start','step/end')
+        AND NOT EXISTS (SELECT 1 FROM usage_dirty d WHERE d.entry_id=usage_steps.entry_id) ORDER BY seq LIMIT 3`);
+    this.boundary ??= this.db.prepare(`SELECT 1 FROM usage_steps WHERE history_id=? AND seq BETWEEN ? AND ?
+      AND event IN ('session/end-seed','turn/end') LIMIT 1`);
+    const [start,end,extra] = this.bracket.all(history,turn,step);
+    if (extra || start?.event!=='step/start' || end?.event!=='step/end' || start.seq>=end.seq ||
+        start.time_ms===null || end.time_ms===null || end.time_ms<start.time_ms ||
+        this.history.owner(history,start.seq)!==history || this.history.owner(history,end.seq)!==history ||
+        this.boundary.get(history,start.seq,end.seq+1)) return null;
+    return end.time_ms-start.time_ms;
+  }
+  summary(entry) {
+    let row;
+    if (requests.has(entry.event)) {
+      if (this.pending.get()?.entry_id<=entry.id) {
+        entry.modelUsage={usage:Object.fromEntries(tokenFields.map(field=>[field,null])),
+          usageStatus:'unverified',provider:null,model:null,stage:usageStage(entry.event,entry.role),durationMs:null};
+        return entry;
+      }
+      this.requestSummary ??= this.db.prepare(`SELECT f.*,g.countedRequests,g.unverifiedRequests,g.missingRequests
+        FROM usage_facts f JOIN usage_members m ON m.entry_id=f.entry_id JOIN usage_groups g ON g.id=m.group_id
+        WHERE f.entry_id=? AND g.kind='request'`);
+      row = this.requestSummary.get(entry.id);
+    } else if (entry.event==='step/start' || entry.event==='step/end') {
+      if (this.pending.get()) return entry;
+      this.stepSummary ??= this.db.prepare(`SELECT g.*,f.provider,f.model,f.stage,f.history_id,f.turn,f.step
+        FROM usage_steps s JOIN usage_groups g ON g.kind='step' AND g.key=json_array(s.history_id,s.turn,s.step)
+        JOIN usage_facts f ON f.entry_id=g.latest_id WHERE s.entry_id=?`);
+      row = this.stepSummary.get(entry.id);
+    }
+    if (row) entry.modelUsage = {
+      usage:usageFields(row),usageStatus:usageState(row),provider:row.provider,model:row.model,stage:row.stage,
+      durationMs:this.duration(row.history_id,row.turn,row.step),
+    };
+    return entry;
+  }
+  page(query) {
+    this.db.exec('SAVEPOINT usage_read');
+    try {
+      this.reconcile();
+      // Stop between records, even if the next one is in the same batch.
+      // The collector resumes the durable queue on its next tick.
+      const pending=this.batch(usageBatch/2,performance.now()+25);
+      const statsVersion = this.version.get().v;
+      if (query.cursor && (query.cursor.version!==statsVersion || query.cursor.fingerprint!==query.fingerprint))
+        throw Object.assign(new UserError('用量或筛选条件已更新，请从第一页重新查看',409),{statsVersion});
+      const {sql,values} = usageQuery(query,pending);
+      const rows = this.db.prepare(sql).all(...values);
+      if (query.cursor && !rows[0].validAnchor) throw new UserError('分页信息有误，请刷新后重试');
+      const {totalGroups,verifiedTotalTokens,verifiedInputTokens,verifiedCacheReadTokens,verifiedOutputTokens,sumOverflow,
+        numCounted,numMissing,numUnverified,numShared} = rows[0];
+      const summary = {totalGroups,verifiedTotalTokens,verifiedInputTokens,verifiedCacheReadTokens,verifiedOutputTokens,
+        countedRequests:numCounted,missingRequests:numMissing,unverifiedRequests:numUnverified,sharedRequests:numShared};
+      if (sumOverflow) Object.assign(summary,{usageStatus:'unverified',verifiedTotalTokens:null,
+        verifiedInputTokens:null,verifiedCacheReadTokens:null,verifiedOutputTokens:null});
+      const items = rows.filter(row=>row.latest_id!==null).slice(0,query.limit).map(row=>usageItem(row,query,this,pending));
+      const last = items.at(-1);
+      const nextCursor = rows.length>query.limit ? Buffer.from(JSON.stringify([
+        statsVersion,query.fingerprint,last.usage.totalTokens,last.latestId,last.key,
+      ])).toString('base64url') : null;
+      const sourceGaps = this.db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n;
+      return {groupBy:query.groupBy,sort:query.sort,items,summary,total:totalGroups,nextCursor,statsVersion,sourceGaps};
+    } finally { this.db.exec('RELEASE usage_read'); }
+  }
 }
 
 // The normal snapshot envelope ends with the already sanitized JSON value.
@@ -991,6 +1982,8 @@ export class LogStore {
     this.relinkStmts = new Map();
     this.linkLegacySnapshots();
     this.indexFailedAttempts();
+    this.usageIndex = new UsageIndex(this.db);
+    this.usageIndex.batch();
     // Only histories already present at startup can predate tool receipts.
     this.legacyTurns = new Map();
     for (const row of this.db.prepare(`SELECT refs FROM entries WHERE level='error'
@@ -1201,7 +2194,8 @@ export class LogStore {
   }
   gaps() {
     const count=Number(this.db.prepare('SELECT COUNT(*) AS n FROM gaps').get().n);
-    return {count,recent:this.db.prepare('SELECT detail FROM gaps ORDER BY rowid DESC LIMIT 3').all().map(row=>JSON.parse(row.detail))};
+    // A legacy plain-text error must not prevent the rest of the log from loading.
+    return {count,recent:this.db.prepare('SELECT detail FROM gaps ORDER BY rowid DESC LIMIT 3').all().map(row=>parseDetail(row.detail))};
   }
   requestRoute(binding,seq) {
     this.readRoute ??= this.db.prepare(`SELECT
@@ -1267,7 +2261,7 @@ export class LogStore {
     }
     const clean = redact(record), detail = JSON.stringify(clean.detail ?? {}), bytes = Buffer.byteLength(detail);
     const limited = bytes > MAX_DETAIL_BYTES;
-    const storedDetail = limited ? JSON.stringify({ omitted: true, reason: '明细超过日志单条 4 MiB 上限，未保存正文。', originalBytes: bytes, sha256: digest(detail) }) : encodeDetail(detail,bytes);
+    const storedDetail = limited ? omittedDetail(record,detail,bytes) : encodeDetail(detail,bytes);
     const indexed = storedDetail instanceof Uint8Array && ['tool/call','tool/result'].includes(clean.event)
       ? { toolStep: clean.detail.sessionEvent?.data?.step, toolSources: clean.detail.sessionEvent?.sourceEventSeqs } : {};
     const result = this.db.prepare(`INSERT OR IGNORE INTO entries(source_key,at,organization_id,organization_name,role,level,event,title,summary,trace_id,refs,historical,detail)
@@ -1280,6 +2274,7 @@ export class LogStore {
       this.db.prepare('UPDATE entries SET refs=?,trace_id=?,title=? WHERE id=?').run(JSON.stringify(refs),prior.trace_id.startsWith('work:')&&!clean.traceId.startsWith('work:')?prior.trace_id:clean.traceId,clean.title,prior.id);
       this.traceCache = null;
     }
+    if (!this.db.isTransaction) this.usageIndex.batch(8);
     return { inserted: Number(result.changes) > 0, limited };
   }
   snapshotHash(key) {
@@ -1628,13 +2623,18 @@ export class LogStore {
     this.orgCache = { maxId, version, rows };
     return rows;
   }
+  usage(parameters) {
+    return this.usageIndex.page(parseUsageQuery(parameters));
+  }
   list(query, { resolveTraceInfo } = {}) {
+    this.usageIndex.batch(16);
     const cache = this.traceEvidence(), key = JSON.stringify(query);
     // Keep just one page. Matter titles, ownership and source coverage are
     // request-local and can change independently of the operation log.
-    const previous = cache.page?.key === key ? cache.page : null;
+    const usageVersion = this.usageIndex.version.get().v;
+    const previous = cache.page?.key === key && cache.page.usageVersion === usageVersion ? cache.page : null;
     if (!previous || (previous.maxId !== cache.maxId && !query.trace?.startsWith('work:'))) {
-      cache.page = { key, maxId: cache.maxId, result: this.readPage(query, cache, previous) };
+      cache.page = { key, usageVersion, maxId: cache.maxId, result: this.readPage(query, cache, previous) };
     }
     return {
       ...structuredClone(cache.page.result),
@@ -1693,7 +2693,7 @@ export class LogStore {
     const resultEvent = this.db.prepare(`SELECT json_remove(json_extract(log_detail(detail),'$.sessionEvent'),
       '$.data.message.content','$.data.error','$.data.meta') AS event FROM entries WHERE id=?`);
     const items = rows.slice(0, query.limit).map(row => {
-      const entry = item(displayedEntry(row, cache.closures));
+      const entry = this.usageIndex.summary(item(displayedEntry(row, cache.closures)));
       if (row.corrupt) return entry;
       if (row.event === 'tool/call') {
         const preview = toolCallPreview(entry.refs?.toolName || row.title?.replace(/^调用工具 · /, ''), row.call_args);
@@ -1729,18 +2729,24 @@ export class LogStore {
       foldedCount,
       mode,
       supportsModes: true,
+      supportsTokenUsage: true,
       pipeline: query.trace ? this.tracePipeline(query.trace) : [],
     };
   }
   detail(id) {
     if (!Number.isSafeInteger(id) || id < 1) throw new UserError('日志标识无效');
+    if (this.usageIndex.pending.get()?.entry_id===id) this.usageIndex.batch(1);
     const row = this.db.prepare('SELECT * FROM entries WHERE id=?').get(id);
     if (!row) throw new UserError('未找到此日志记录',404);
     const detail = parseDetail(row.detail), receipt = detail.record?.consumption;
-    const { byEvent, closures } = this.traceEvidence(), related = byEvent.get(row.id);
+    // Normal requests and tools never participate in projected error
+    // closures. Avoid rebuilding the complete work rail to open one detail.
+    const evidence = row.level==='error' && ['assistant/attempt','turn/end','core/disposition/snapshot'].includes(row.event)
+      ? this.traceEvidence() : null;
+    const related = evidence?.byEvent.get(row.id);
     row.corrupt = detail === corruptDetail;
     row.ignored = row.event === 'core/disposition/snapshot' && receipt?.outcome === 'ignored' && receipt.reason === 'targetEnded';
-    return { ...item(displayedEntry(row, closures)), detail,
+    return { ...this.usageIndex.summary(item(displayedEntry(row, evidence?.closures))), detail,
       ...(related ? { relatedTraces: [...related] } : {}) };
   }
   close() { this.db.close(); }

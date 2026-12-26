@@ -176,6 +176,7 @@
       <button class="logs-mode-btn" type="button" data-log-mode="key" aria-pressed="true">关键步骤</button>
       <button class="logs-mode-btn" type="button" data-log-mode="milestones" aria-pressed="false">部门交接与结果</button>
       <button class="logs-mode-btn" type="button" data-log-mode="all" aria-pressed="false">全部明细</button>
+      <button class="logs-mode-btn" type="button" data-log-mode="usage" data-mode="usage" aria-pressed="false" aria-controls="logs-usage-filters logs-list">Token 用量</button>
      </div>
      <form class="logs-filters" id="logs-filters" role="search" aria-label="筛选运行日志">
       <label class="logs-search"><span class="sr-only">关键词</span><input id="logs-query" name="q" type="search" placeholder="搜索命令、文件、输出或任务 (/)" maxlength="300" autocomplete="off"></label>
@@ -195,6 +196,31 @@
       <button class="logs-chip logs-chip-reset" id="logs-reset-filters" type="button" hidden>重置筛选</button>
      </div>
      <div class="logs-trace-filter" id="logs-trace-filter" hidden><span id="logs-trace-label"></span><button class="reset" id="logs-clear-trace" type="button">清除流程筛选</button></div>
+    </div>
+    <form class="logs-usage-filters" id="logs-usage-filters" aria-label="筛选 Token 用量" hidden novalidate>
+     <label>分组方式<select id="logs-usage-group-by" name="groupBy">
+      <option value="work">按工单</option><option value="session">按会话</option><option value="stage">按环节</option>
+      <option value="step">按步骤</option><option value="ticket">按工单内任务</option><option value="request">按请求</option>
+     </select></label>
+     <label>排序<select id="logs-usage-sort" name="sort">
+      <option value="tokens_desc">用量从高到低</option><option value="recent">最新在前</option>
+     </select></label>
+     <label>环节<select id="logs-usage-stage" name="stage">
+      <option value="">全部环节</option><option value="jarvis">贾维斯</option><option value="router">任务分派</option>
+      <option value="worker">任务执行</option><option value="compaction">整理上下文</option>
+     </select></label>
+     <label class="logs-usage-threshold">高耗阈值<input id="logs-usage-min-tokens" name="minTokens" type="number" inputmode="numeric" min="0" step="1" placeholder="至少使用多少 Token" autocomplete="off" aria-describedby="logs-usage-validation"></label>
+     <div class="logs-usage-presets" role="group" aria-label="常用用量筛选">
+      <button class="logs-chip" type="button" data-min-tokens="" aria-pressed="true">全部</button>
+      <button class="logs-chip" type="button" data-min-tokens="10000" aria-pressed="false">≥ 1万</button>
+      <button class="logs-chip" type="button" data-min-tokens="50000" aria-pressed="false">≥ 5万</button>
+      <button class="logs-chip" type="button" data-min-tokens="100000" aria-pressed="false">≥ 10万</button>
+     </div>
+     <span id="logs-usage-validation" role="alert" hidden>请填写 0 或更大的整数。</span>
+    </form>
+    <div class="logs-usage-drill" id="logs-usage-drill" hidden>
+     <button type="button" id="logs-usage-back">← 返回汇总</button>
+     <span id="logs-usage-scope"></span>
     </div>
    </div>
    <div class="logs-handoff-rail" id="logs-handoff-rail" hidden aria-label="部门流转"></div>

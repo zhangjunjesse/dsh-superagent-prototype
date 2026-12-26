@@ -278,6 +278,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         if (!logs) throw new UserError('运行日志暂不可用，请稍后重试', 503);
         if (req.method !== 'GET') throw new UserError('运行日志只支持读取', 405);
         if (path === '/api/logs') return json(res, 200, await logs.list(new URL(req.url, `http://${host}`).searchParams));
+        if (path === '/api/logs/usage') return json(res, 200, await logs.usage(new URL(req.url, `http://${host}`).searchParams));
         const match = /^\/api\/logs\/([1-9][0-9]*)$/.exec(path);
         if (match && Number.isSafeInteger(Number(match[1]))) return json(res, 200, await logs.detail(Number(match[1])));
         throw new UserError('未找到此日志记录', 404);
@@ -460,6 +461,8 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
       const known = error instanceof UserError || error instanceof SystemControlError;
       json(res, known ? error.status : 500, {
         error: known ? error.message : '服务暂时无法处理请求',
+        ...(error instanceof UserError && error.status === 409 && Number.isSafeInteger(error.statsVersion)
+          ? { statsVersion: error.statsVersion } : {}),
         ...(known && typeof error.code === 'string' ? { code: error.code } : {}),
         ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
       });

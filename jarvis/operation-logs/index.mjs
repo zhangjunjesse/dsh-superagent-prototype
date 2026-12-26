@@ -1,10 +1,11 @@
-import { LogStore, parseQuery, toolCallPreview } from './store.mjs';
+import { LogStore, parseQuery, toolCallPreview, projectModelUsage } from './store.mjs';
 import { Correlations } from './correlation.mjs';
-import { Sources } from './sources.mjs';
+import { Sources, logReadFailure } from './sources.mjs';
 import { redactText } from './redact.mjs';
 import { workMatterLookup } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 
 // A profile owns one log store. Forked logs include a copied prefix that never executed here.
 function historyBinding(binding,session) {
@@ -26,6 +27,12 @@ function historyBinding(binding,session) {
 }
 
 const legacyReason='旧日志没有持久历史身份，禁止把两代统计直接相加。';
+const collisionReason='同一会话历史序号的内容不一致，计量不完整。';
+const rewindReason='会话历史倒退或游标内容变化，计量不完整。';
+const missingReason='会话历史缺少用于核对的事件记录，计量不完整。';
+const changedReason='会话历史倒退或内容变化，旧记录仍可查看。';
+const publicGapReasons=new Set([legacyReason,collisionReason,rewindReason,missingReason,changedReason,
+  '生命周期单行超过 64 KiB，停留在此处等待人工检查。']);
 const receiptOwner=binding=>binding.historyId??'legacy:'+binding.sessionId;
 const segmentAt=(segments,seq)=>segments.findLast(segment=>segment.first<=seq)?.history;
 function segmentOwner(owner,segments,seq) {
@@ -58,67 +65,28 @@ const textOf=value=>Array.isArray(value)?value.filter(block=>block?.type==='text
 const titles={'turn/start':'开始处理','turn/end':'处理结束','user/message':'收到输入','assistant/message':'模型回复','assistant/attempt':'模型请求尝试',
   'tool/call':'调用工具','tool/result':'工具返回','request/header':'模型与工具配置','system/message':'本轮指令','developer/message':'执行约束',
   'step/start':'执行步骤开始','step/end':'执行步骤结束','request/context':'模型请求信息','job/registered':'登记后台执行','job/settled':'后台执行结束'};
-
-const tokenFields=['inputTokens','cacheReadTokens','cacheWriteTokens','outputTokens','totalTokens','reasoningTokens'];
-const count=value=>Number.isSafeInteger(value)&&value>=0?value:null;
-const identifierHash=value=>typeof value==='string'&&value.length?createHash('sha256').update(value).digest('hex'):null;
-const routeName=value=>typeof value==='string'&&/^[a-z0-9][a-z0-9._:+-]*(?:\/[a-z0-9][a-z0-9._:+-]*)?$/i.test(value)&&
-  value.length<=160&&redactText(value)===value?value:null;
-
-// DSH TokenUsage is already disjoint: input excludes cache reads and writes. Reasoning
-// is diagnostic and is never added a second time to the model's output.
-function usageCounters(usage,gaps) {
-  if(usage===undefined){gaps.push('usage-missing');return null;}
-  const fields=Object.fromEntries(tokenFields.map(key=>[key,count(usage?.[key])]));
-  if(tokenFields.some(key=>usage?.[key]!==undefined&&fields[key]===null))gaps.push('invalid-counter');
-  const {inputTokens:input,outputTokens:output,cacheReadTokens:read,cacheWriteTokens:write,totalTokens:total}=fields;
-  if(input===null||output===null)gaps.push('incomplete-usage');
-  else {
-    const known=input+output+(read??0)+(write??0);
-    if(!Number.isSafeInteger(known)||total!==null&&(known>total||read!==null&&write!==null&&known!==total))
-      gaps.push('inconsistent-total');
-    if((read===null||write===null)&&total!==known)gaps.push('cache-unreported');
-    if((total??known)===1)gaps.push('single-token');
-  }
-  return fields;
+// Historical gap reasons can contain arbitrary exceptions. Match each
+// complete message before joining them, so even a trusted prefix cannot
+// carry an untrusted suffix into the public coverage report.
+function publicGapReason(gap) {
+  if (publicGapReasons.has(gap?.reason)) return gap.reason;
+  const offset=gap?.byteOffset;
+  if (gap?.provenance==='gap' && gap.source==='lifecycle.jsonl' && Number.isSafeInteger(offset) && offset>=0 &&
+      gap.reason===`生命周期记录在字节 ${offset} 无法解析或身份不符，已跳过该行。`) return gap.reason;
+  return logReadFailure();
 }
 
-// Project just the final native accounting record. The stream is never copied to refs.
-function modelUsage(store,binding,event) {
-  const {type}=event,data=event.data??{};
-  const base={version:1,turn:count(data.turn),step:count(data.step)};
-  if(type==='llm/retry'||type==='llm/retry-started')return {...base,kind:'retry-marker',
-    retry:count(data.retry),retryIdHash:identifierHash(data.retryId),provider:routeName(data.provider)};
-  const summary=type==='compaction/summary';
-  if(type==='compaction/start'||type==='compaction/end')return {...base,kind:'compaction-marker',
-    compactionIdHash:identifierHash(data.compactionId),gaps:data.error===undefined?[]:['compaction-failed']};
-  if(!summary&&type!=='assistant/message'&&type!=='assistant/attempt')return;
-  const gaps=[];
-  const stream=!summary&&Array.isArray(data.stream)?data.stream:[];
-  const terminal=stream.at(-1);
-  const finish=terminal?.type==='chunk'&&terminal.chunk?.type==='finish'?terminal.chunk:undefined;
-  const finalChunk=stream.findLast(record=>record?.type==='chunk'&&record.chunk?.type==='usage')?.chunk.usage;
-  const source=type==='assistant/message'?data.message?.source:undefined;
-  const route=summary?data:source?.kind==='model'?source:store.requestRoute(binding,event.seq);
-  const provider=routeName(route?.provider),model=routeName(route?.model);
-  if(!provider||!model)gaps.push('route-unreported');
-  if(summary&&data.llmStreamCall!==true)gaps.push('unverified-compaction-call');
-  if(data.interrupted===true||!summary&&!finish&&(type==='assistant/attempt'||data.usage===undefined&&finalChunk!==undefined))
-    gaps.push('unsettled-stream');
-  if(!summary&&data.usage!==undefined&&finalChunk!==undefined&&
-     tokenFields.some(key=>data.usage?.[key]!==finalChunk?.[key]))gaps.push('conflicting-usage');
-  const usage=usageCounters(type==='assistant/attempt'||data.usage===undefined?finalChunk:data.usage,gaps);
-  const first=stream[0],firstChunkTime=count(first?.type==='chunk'?first.time:first?.time0);
-  const finishTime=finish?count(terminal.time):null;
-  if(firstChunkTime!==null&&firstChunkTime>(finishTime??event.time)||finishTime!==null&&finishTime>event.time)
-    gaps.push('clock-inconsistent');
-  const response=source?.replayState?.response??finish?.replayState?.response;
-  const reason=finish?.reason?.kind;
-  const outcome=data.interrupted===true?'interrupted':
-    ['stop','max-tokens','tool-calls','error','aborted'].includes(reason)?reason:null;
-  return {...base,kind:'request',provider,model,usage,gaps,firstChunkTime,finishTime,outcome,
-    ...(summary?{compactionIdHash:identifierHash(data.compactionId)}:{}),
-    responseIdHash:identifierHash(response?.responseId),responseModel:routeName(response?.responseModel)};
+function coverageDetail(value,source) {
+  if (source==='source-gaps') {
+    if (!Number.isSafeInteger(value?.count) || !Array.isArray(value.recent)) return logReadFailure();
+    const reasons=new Set(value.recent.map(publicGapReason));
+    return `有 ${value.count} 处原始记录未能保存。其他日志会继续读取。`+[...reasons].join(' ');
+  }
+  const text=redactText(value);
+  if (/[\\/]|%(?:25)*(?:2f|5c)|file:|\b\S+\.(?:sqlite3?|db)(?:-wal|-shm)?\b/i.test(text) ||
+      /\b(?:sqlite\w*|err_\w+|\w*(?:error|exception)|no such (?:table|column|function|index)|constraint failed|database is (?:locked|busy)|malformed database)\b/i.test(text) ||
+      /\b(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EBUSY|ENOSPC|EROFS)\b/.test(text)) return logReadFailure(text);
+  return text;
 }
 
 /** Independent, sanitized evidence index. No operation on this service drives business work. */
@@ -164,7 +132,7 @@ export class OperationLogs {
       if(event.seq<(binding.inherited??0))return;
       const owner=receiptOwner(binding);
       if(!this.store.eventMatches(owner,event,true)){
-        const collision = ['collision:'+owner+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'}];
+        const collision = ['collision:'+owner+':'+event.seq,{reason:collisionReason}];
         this.store.gap(...collision);
         return {failed:true,collision};
       }
@@ -182,7 +150,7 @@ export class OperationLogs {
           detail:{provenance:'event',observedAt,sourceEventSeqs:event.sourceEventSeqs}},`dsh:${binding.historyId?'history:'+binding.historyId:binding.sessionId}:${event.seq}`);
       }
       const link=this.links.event(binding,event),reason=data.reason?.kind;
-      const usage=modelUsage(this.store,binding,event);
+      const usage=projectModelUsage(event,()=>this.store.requestRoute(binding,event.seq));
       if(usage)link.refs.modelUsage=usage;
       const failed=reason==='error'||data.isError||data.result?.isError||data.message?.isError;
       const level=failed?'error':['aborted','blocked','interrupted','max-tokens'].includes(reason)?'warn':event.type==='request/header'||event.type==='system/message'?'debug':'info';
@@ -225,11 +193,18 @@ export class OperationLogs {
     const statuses=new Map();this.pendingStatuses=statuses;this.sources.visited=new WeakSet();
     try{
       for(const [name,run] of [['jarvis',()=>this.sources.daily()],['core',()=>this.sources.core()],['instances',()=>this.sources.instances()]]) {
-        try{run();}catch(error){this.mark(name,{jarvis:'贾维斯对话',core:'任务与派工',instances:'组织运行'}[name],'partial','读取失败，将重试：'+redactText(error.message));}
+        try{run();}catch(error){this.mark(name,{jarvis:'贾维斯对话',core:'任务与派工',instances:'组织运行'}[name],'partial',logReadFailure(error));}
       }
       if(!statuses.has('core'))this.mark('core','任务与派工','unavailable','底座尚未连接；会在后续发现时自动接入。');
       if(!statuses.has('gateway'))this.mark('gateway','交办与反馈','unavailable','交办账本尚未连接。');
       await this.backfill();
+      // Each bounded projection batch commits before yielding. A restart can
+      // resume from the durable queue without re-reading the source sessions.
+      if (!this.store.db.isTransaction) this.store.usageIndex.reconcile();
+      for (let pass=0;pass<4 && !this.closing && !this.store.db.isTransaction;pass++) {
+        if (!this.store.usageIndex.batch()) break;
+        await yieldToIO();
+      }
       this.mark('process-output','底层进程输出','unavailable','底层进程标准输出未纳入；这里记录会话、任务与实例事件。');
       // API readers keep the previous complete coverage until every source has finished this pass.
       this.statuses=statuses;
@@ -273,7 +248,7 @@ export class OperationLogs {
         const segments = this.store.historySegments(owner), archive = this.store.archiveRevision();
         const stable = async () => (!stamp || isDeepStrictEqual(stamp,await historyStamp(persistence,binding.sessionId,controller.signal)))
           && this.store.cursor(key) === cursor && this.store.archiveRevision() === archive;
-        const rewind = () => this.store.gap('rewind:'+key,{reason:'会话历史倒退或游标内容变化，计量不完整。'});
+        const rewind = () => this.store.gap('rewind:'+key,{reason:rewindReason});
         const withoutCount = stamp && stamp.eventCount === undefined;
         if (handle.id != null && handle.id !== binding.sessionId ||
             stamp && (!isDeepStrictEqual(handle.header,stamp.header) ||
@@ -348,7 +323,7 @@ export class OperationLogs {
           if (conflict!==undefined || changed) {
             const first = conflict ?? boundary, history = segmentAt(segments,first);
             if (!this.store.eventReceipt(history,first)) {
-              if (await stable()) this.store.gap('missing:'+history+':'+first,{reason:'会话历史缺少用于核对的事件记录，计量不完整。'});
+              if (await stable()) this.store.gap('missing:'+history+':'+first,{reason:missingReason});
               throw new Error('Session history receipt missing');
             }
             // An edited local receipt alone is not evidence of a source rewrite.
@@ -433,9 +408,9 @@ export class OperationLogs {
                 const branch = this.store.branchHistory(owner.historyId,event.seq);
                 segments.splice(segments.filter(segment=>segment.first<event.seq).length);
                 segments.push({first:event.seq,history:branch});
-                collision=['collision:'+history+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'}];
+                collision=['collision:'+history+':'+event.seq,{reason:collisionReason}];
                 this.store.gap(...collision);
-                this.store.gap('rewind:history-v2:'+history,{reason:'会话历史倒退或内容变化，旧记录仍可查看。'});
+                this.store.gap('rewind:history-v2:'+history,{reason:changedReason});
               }
               const result = this.sessionEvent(segmentOwner(owner,segments,event.seq),event,true);
               if (result?.failed) {
@@ -471,8 +446,8 @@ export class OperationLogs {
         } else if (!stamp && !unfinishedEnd && !pending.length && coveredSegments(this.store,owner,segments,next)) {
           exhausted.add(binding.sessionId);
         }
-      }catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','部分已知会话历史暂不可读，将继续回补：'+redactText(error.message));}
-      finally{clearTimeout(timer);try{if(handle?.close)await handle.close();else await handle?.[Symbol.asyncDispose]?.();}catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','会话读取句柄未正常关闭：'+redactText(error.message));}}
+      }catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial',logReadFailure(error));}
+      finally{clearTimeout(timer);try{if(handle?.close)await handle.close();else await handle?.[Symbol.asyncDispose]?.();}catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial',logReadFailure(error));}}
     }
     const caught=known.filter(binding=>this.completed.has(binding.sessionId)||exhausted.has(binding.sessionId)).length;
     this.backfillPending = caught < known.length;
@@ -480,10 +455,13 @@ export class OperationLogs {
   }
   coverage() {
     const sources=[...this.statuses.values()];
-    const gaps=this.store.gaps();if(gaps.count)sources.push({id:'source-gaps',label:'已知来源缺口',status:'partial',detail:`有 ${gaps.count} 处原始记录无法归档；缺口记录已保存，后续有效记录继续读取。`+gaps.recent.map(gap=>gap.reason).join(' ')});
-    if(this.storageFailure)sources.push({id:'index',label:'日志索引',status:'partial',detail:'日志归档曾失败；可读取历史将继续回补：'+this.storageFailure});
+    if (this.store.usageIndex.pending.get()) sources.push({id:'token-usage',label:'Token 用量',status:'partial',
+      detail:'正在核对历史用量，目前只显示已核对的请求。请稍后刷新。'});
+    const gaps=this.store.gaps();
+    if(gaps.count)sources.push({id:'source-gaps',label:'已知来源缺口',status:'partial',detail:gaps});
+    if(this.storageFailure)sources.push({id:'index',label:'日志索引',status:'partial',detail:logReadFailure(this.storageFailure)});
     if(this.detailLimited)sources.push({id:'detail-limit',label:'超大明细',status:'partial',detail:'有单条明细超过 4 MiB；对应记录明确注明未保存正文。'});
-    return {since:this.store.since,sources};
+    return {since:this.store.since,sources:sources.map(source=>({...source,detail:coverageDetail(source.detail,source.id)}))};
   }
   matterLookup() {
     // One settings read per page. Only root Gateway work in the same
@@ -496,14 +474,22 @@ export class OperationLogs {
         active: matter.activeWorkRef === workRef } };
     };
   }
-  async list(parameters) {
-    const query = parseQuery(parameters);
+  foreground() {
     // Visible list polling renews the short cadence. Never run a source scan
     // synchronously on the API path or postpone an already earlier timer.
     this.foregroundUntil = Date.now() + 10000;
     if (this.timer && this.due > Date.now() + 2000) this.schedule(0);
+  }
+  async list(parameters) {
+    const query = parseQuery(parameters);
+    this.foreground();
     const result = this.store.list(query, { resolveTraceInfo: query.before === null ? this.matterLookup() : undefined });
     return { ...result, coverage: this.coverage() };
+  }
+  async usage(parameters) {
+    const result = this.store.usage(parameters);
+    this.foreground();
+    return { ...result, coverage:this.coverage() };
   }
   async detail(id) { return this.store.detail(id); }
   close() {

@@ -842,7 +842,7 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   assert.equal(ui.id('logs-noise-fold').hidden, false);
   assert.equal(ui.id('logs-noise-fold-text').textContent, '已隐藏 7 条系统内部过程记录');
   assert.equal(ui.id('logs-mode-switch').getAttribute('aria-label'), '日志显示范围');
-  assert.deepEqual([...ui.d.querySelectorAll('[data-log-mode]')].map(b => b.textContent), ['关键步骤', '部门交接与结果', '全部明细']);
+  assert.deepEqual([...ui.d.querySelectorAll('[data-log-mode]')].map(b => b.textContent), ['关键步骤', '部门交接与结果', '全部明细', 'Token 用量']);
   assert.equal(ui.id('logs-list-heading-sub').textContent, '关键步骤 · 已合并同类工具记录');
   assert.match(ui.id('logs-trace-list').textContent, /全部动态包含所有部门和系统记录/);
   assert.match(ui.id('logs-trace-list').textContent, /3 条关键（共 10 条）/);
@@ -901,4 +901,896 @@ test('redesigned mode=key trace sidebar, handoff rail, paired tool call detail a
   ui.id('logs-noise-fold').click();
   await until(() => ui.listRequests().at(-1)?.query.get('mode') === 'all' && ui.id('logs-list').getAttribute('aria-busy') === 'false');
   assert.equal(ui.id('logs-noise-fold').hidden, true);
+});
+
+// The totals deliberately cover more than one page and cannot be reconstructed
+// from any of the rows in the fixture.
+const usageSummary = {
+  totalGroups: 37, verifiedTotalTokens: 987654, verifiedInputTokens: 654321, verifiedCacheReadTokens: 222222,
+  verifiedOutputTokens: 111111, countedRequests: 101, missingRequests: 7, unverifiedRequests: 4, sharedRequests: 2,
+};
+function usageItem(id, changes = {}) {
+  return {
+    key: 'group-' + id, latestId: id, latestAt: '2026-11-16T08:21:02Z', organizationName: '示例部门',
+    organizationId: 'sample', workOrganizationId: 'sample-owner',
+    role: 'worker', stage: 'worker', sessionId: 'sample session', historyId: 'sample/history', workRef: 'sample-' + id,
+    ticketId: 'sample-task-' + id, turn: 0, step: 2, title: '示例请求 ' + id, model: 'model-test', provider: 'fixture',
+    durationMs: 1450, usageStatus: 'verified', countedRequests: 1, missingRequests: 0, unverifiedRequests: 0,
+    sharedRequests: 0, duplicateRequests: 0, complete: true,
+    usage: { totalTokens: 12000, inputTokens: 9000, cacheReadTokens: 2000, cacheWriteTokens: 0, outputTokens: 1000, reasoningTokens: 500 },
+    ...changes,
+  };
+}
+async function openUsage(t, { rows = [event(3)], hash, reply = () => ({}), pipeline = [],
+  organizations = [{ id: 'sample', name: '示例部门' }] } = {}) {
+  const ui = await open(t, { rows, hash, async hook({ path, query }) {
+    if (path === '/api/logs') return Response.json({
+      items: rows, nextCursor: null, total: rows.length, supportsModes: true, foldedCount: 3, coverage, traces: [], pipeline,
+      organizations,
+    });
+    if (path !== '/api/logs/usage') return;
+    const page = await reply(query);
+    if (page instanceof Response) return page;
+    return Response.json({
+      groupBy: query.get('groupBy'), sort: query.get('sort'), items: [usageItem(3)], summary: usageSummary,
+      total: usageSummary.totalGroups, nextCursor: null, statsVersion: 'version A', sourceGaps: 0, coverage, ...page,
+    });
+  } });
+  await until(() => !ui.id('logs-mode-switch').hidden && ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  const usageRequests = () => ui.requests.filter(r => r.path === '/api/logs/usage');
+  const usageRows = () => [...ui.id('logs-list').querySelectorAll('.logs-usage-row')];
+  const usageButton = ui.id('logs-mode-switch').querySelector('[data-mode="usage"]');
+  const changeUsage = async action => {
+    const before = usageRequests().length;
+    action();
+    await until(() => usageRequests().length > before && ui.id('logs-list').getAttribute('aria-busy') === 'false', 'usage response');
+    assert.equal(ui.id('logs-error').hidden, true, ui.id('logs-error-message').textContent);
+    return Object.fromEntries(usageRequests().at(-1).query);
+  };
+  return { ...ui, usageRequests, usageRows, usageButton, changeUsage, enterUsage: () => changeUsage(() => usageButton.click()) };
+}
+
+test('Token controls stay in the dock and preserve both header rows, department order and ordinary log modes', async t => {
+  const pipeline = [{ id: 'second', name: '示例乙', keyCount: 3 }, { id: 'first', name: '示例甲', keyCount: 5 }];
+  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow', pipeline,
+    reply: () => ({ total: 1, summary: { ...usageSummary, totalGroups: 1 } }) });
+  const page = ui.id('operation-logs-page');
+  const topbar = page.querySelector(':scope > .logs-topbar'), status = page.querySelector(':scope > .logs-status-bar');
+  const dock = page.querySelector(':scope > .logs-workspace > .logs-main-stage > .logs-controls-dock');
+  const protectedElements = [topbar, status, ...topbar.querySelectorAll('*'), ...status.querySelectorAll('*')];
+  const original = [topbar.outerHTML, status.outerHTML];
+  const departments = () => [...ui.id('logs-handoff-rail').querySelectorAll('[data-pipeline-org]')].map(el => el.dataset.pipelineOrg);
+  const checkLayout = () => {
+    assert.deepEqual([topbar.outerHTML, status.outerHTML], original);
+    assert.ok(protectedElements.every(element => page.contains(element)));
+    assert.deepEqual(departments(), ['', 'second', 'first']);
+    for (const control of [ui.usageButton, ui.id('logs-usage-filters'), ui.id('logs-usage-back'),
+      ...page.querySelectorAll('[data-min-tokens], [name="groupBy"], [name="sort"], [name="minTokens"], [name="stage"]')]) {
+      assert.ok(dock.contains(control), control.outerHTML);
+    }
+  };
+  checkLayout();
+  assert.equal(ui.id('logs-usage-filters').hidden, true);
+  assert.equal(ui.id('logs-noise-fold').hidden, false);
+  assert.deepEqual(await ui.enterUsage(), { groupBy: 'work', sort: 'tokens_desc', limit: '50', trace: 'sample-flow' });
+  assert.equal(ui.usageButton.getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.id('logs-usage-filters').hidden, false);
+  assert.equal(ui.id('logs-noise-fold').hidden, true);
+  checkLayout();
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  checkLayout();
+  ui.d.querySelector('[data-log-mode="milestones"]').click();
+  await until(() => ui.id('logs-list').querySelector('[data-log-id]') && ui.listRequests().at(-1).query.get('mode') === 'milestones');
+  assert.equal(ui.usageButton.getAttribute('aria-pressed'), 'false');
+  assert.equal(ui.id('logs-usage-filters').hidden, true);
+  assert.equal(ui.id('logs-usage-drill').hidden, true);
+  assert.equal(ui.id('logs-usage-summary'), null);
+  assert.deepEqual(Object.fromEntries(ui.listRequests().at(-1).query), { limit: '50', trace: 'sample-flow', mode: 'milestones' });
+  checkLayout();
+});
+
+test('all Token groupings, ordering, stage, thresholds and existing filters are sent to the usage endpoint', async t => {
+  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow' });
+  const group = ui.id('logs-usage-group-by'), sort = ui.id('logs-usage-sort'), stage = ui.id('logs-usage-stage');
+  const options = select => Object.fromEntries([...select.options].map(option => [option.value, option.textContent]));
+  assert.deepEqual(options(group), { work: '按工单', session: '按会话', stage: '按环节', step: '按步骤', ticket: '按工单内任务', request: '按请求' });
+  assert.deepEqual(options(sort), { tokens_desc: '用量从高到低', recent: '最新在前' });
+  assert.deepEqual(options(stage), { '': '全部环节', jarvis: '贾维斯', router: '任务分派', worker: '任务执行', compaction: '整理上下文' });
+  await ui.enterUsage();
+  const change = (id, value) => ui.changeUsage(() => ui.input(id, value));
+  for (const groupBy of ['session', 'stage', 'step', 'ticket', 'request', 'work']) {
+    assert.deepEqual(await change(group.id, groupBy), { groupBy, sort: 'tokens_desc', trace: 'sample-flow', limit: '50' });
+  }
+  assert.equal((await change(sort.id, 'recent')).sort, 'recent');
+  for (const value of ['jarvis', 'router', 'worker', 'compaction', '']) {
+    assert.equal((await change(stage.id, value)).stage, value || undefined);
+  }
+  const threshold = ui.id('logs-usage-min-tokens');
+  assert.equal(threshold.type, 'number');
+  assert.equal(threshold.placeholder, '至少使用多少 Token');
+  const presets = [...ui.id('logs-usage-filters').querySelectorAll('[data-min-tokens]')];
+  assert.deepEqual(presets.map(chip => chip.textContent), ['全部', '≥ 1万', '≥ 5万', '≥ 10万']);
+  for (const index of [1, 2, 3, 0]) {
+    const value = ['', '10000', '50000', '100000'][index];
+    assert.equal((await ui.changeUsage(() => presets[index].click())).minTokens, value || undefined);
+    assert.equal(threshold.value, value);
+    assert.deepEqual(presets.filter(chip => chip.getAttribute('aria-pressed') === 'true'), [presets[index]]);
+  }
+  const before = ui.usageRequests().length;
+  for (const invalid of ['-1', '1.2', '1e3']) {
+    ui.input(threshold.id, invalid); ui.submit('logs-usage-filters');
+    assert.equal(threshold.getAttribute('aria-invalid'), 'true');
+    assert.equal(ui.id('logs-usage-validation').hidden, false);
+  }
+  assert.equal(ui.usageRequests().length, before);
+  assert.equal((await change(threshold.id, '0')).minTokens, '0');
+  assert.equal(ui.id('logs-usage-validation').hidden, true);
+  assert.equal((await change(threshold.id, '34567')).minTokens, '34567');
+  assert.equal(presets.some(chip => chip.getAttribute('aria-pressed') === 'true'), false);
+  await change('logs-organization-filter', 'sample');
+  await change('logs-role', 'worker');
+  await change('logs-level', 'warn');
+  await change('logs-usage-stage', 'worker');
+  const filtered = await ui.changeUsage(() => { ui.input('logs-query', ' 数量 & + / ? '); ui.submit('logs-filters'); });
+  assert.deepEqual(filtered, { groupBy: 'work', sort: 'recent', minTokens: '34567', stage: 'worker', trace: 'sample-flow',
+    q: '数量 & + / ?', role: 'worker', organization: 'sample', level: 'warn', limit: '50' });
+  assert.deepEqual(await ui.changeUsage(() => ui.id('logs-reset-filters').click()), { groupBy: 'work', sort: 'recent', limit: '50' });
+  assert.equal(threshold.value, '');
+  assert.equal(stage.value, '');
+  assert.equal((await change(sort.id, 'tokens_desc')).sort, 'tokens_desc');
+  assert.ok(ui.usageRequests().every(r => r.method === 'GET' && !r.query.has('mode') && !r.query.has('before')));
+});
+
+test('Token totals and breakdowns come only from the server, with six explicit statuses and proportional bars', async t => {
+  const hostile = '<img src=x onerror="window.unsafe=true">';
+  const unknown = { totalTokens: 999999, inputTokens: 999999 };
+  const items = [
+    usageItem(6, { title: hostile, stage: 'compaction' }),
+    usageItem(5, { usageStatus: 'partial', complete: false, missingRequests: 1, stage: 'router',
+      usage: { totalTokens: 3000, inputTokens: 2500, cacheReadTokens: 300, outputTokens: 200 } }),
+    usageItem(4, { usageStatus: 'zero', durationMs: 0, stage: 'jarvis',
+      usage: { totalTokens: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0 } }),
+    usageItem(3, { usageStatus: 'missing', usage: null }),
+    usageItem(2, { usageStatus: 'unverified', usage: unknown }),
+    usageItem(1, { usageStatus: 'shared_only', usage: unknown }),
+  ];
+  const ui = await openUsage(t, { reply: query => ({ items: query.get('sort') === 'recent' ? [...items].reverse() : items }) });
+  await ui.enterUsage();
+  const summary = ui.id('logs-usage-summary');
+  assert.equal(ui.id('logs-list').firstElementChild, summary);
+  assert.deepEqual([...summary.children].map(el => el.textContent), [
+    '已核实 987,654 Token', '输入 654,321 · 缓存命中 222,222 · 输出 111,111', '已计入 101 次请求',
+    '7 次请求未提供用量 · 4 次请求用量待核实 · 含 2 次多单共用请求，未计入单张工单',
+  ]);
+  const rows = ui.usageRows();
+  assert.deepEqual(rows.map(row => row.querySelector('.logs-usage-amounts strong').textContent), [
+    '已核实 12,000 Token', '已核实 3,000 Token · 部分请求未提供用量', '已核实 0 Token',
+    '未提供用量', '用量待核实', '多张工单共用，未计入单张工单',
+  ]);
+  assert.deepEqual(rows.map(row => row.querySelector('.logs-usage-bar > span')?.style.width),
+    ['100%', '25%', '0%', undefined, undefined, undefined]);
+  assert.match(rows[0].textContent, /输入 9,000 · 缓存命中 2,000 · 输出 1,000/);
+  assert.match(rows[0].textContent, /示例部门.*整理上下文.*model-test.*耗时 1\.4s/);
+  assert.match(rows[0].textContent, /工单 sample-6.*任务 sample-task-6.*会话 sample session.*第 0 轮.*第 2 步/);
+  assert.equal(rows[0].querySelector('time').dateTime, items[0].latestAt);
+  assert.match(rows[1].textContent, /任务分派/);
+  assert.match(rows[2].textContent, /贾维斯.*耗时 0ms/);
+  assert.match(rows[3].textContent, /任务执行/);
+  assert.ok(rows[0].textContent.includes(hostile));
+  assert.equal(ui.id('logs-list').querySelector('img'), null);
+  assert.doesNotMatch(ui.id('logs-list').textContent, /999,999|999999/);
+  await ui.changeUsage(() => ui.input('logs-usage-sort', 'recent'));
+  assert.deepEqual(ui.usageRows().map(row => row.dataset.usageKey), [...items].reverse().map(item => item.key));
+  assert.equal(ui.usageRows()[4].querySelector('.logs-usage-bar > span').style.width, '25%');
+});
+
+test('each Token group opens only its own requests and returns to its previous threshold and grouping', async t => {
+  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow' });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.d.querySelector('[data-min-tokens="10000"]').click());
+  await ui.changeUsage(() => ui.input('logs-usage-sort', 'recent'));
+  const scopes = {
+    work: { workRef: 'sample-3' },
+    session: { organization: 'sample', historyId: 'sample/history', sessionId: 'sample session' },
+    stage: { stage: 'worker' },
+    step: { organization: 'sample', historyId: 'sample/history', sessionId: 'sample session', turn: '0', step: '2' },
+    ticket: { organization: 'sample', ticketId: 'sample-task-3' },
+  };
+  const group = ui.id('logs-usage-group-by'), back = ui.id('logs-usage-back');
+  assert.equal(back.textContent, '← 返回汇总');
+  for (const [name, scope] of Object.entries(scopes)) {
+    if (group.value !== name) await ui.changeUsage(() => ui.input(group.id, name));
+    assert.equal(ui.usageRows()[0].querySelector('.logs-usage-action').textContent, '查看请求');
+    const query = await ui.changeUsage(() => ui.usageRows()[0].querySelector('.logs-usage-action').click());
+    assert.deepEqual(query, { groupBy: 'request', sort: 'recent', limit: '50', trace: 'sample-flow', ...scope }, name);
+    assert.equal(group.value, 'request');
+    assert.equal(ui.id('logs-usage-drill').hidden, false);
+    assert.match(ui.id('logs-usage-scope').textContent, /sample-3/);
+    assert.equal(ui.id('logs-usage-min-tokens').value, '');
+    assert.equal(ui.id('logs-usage-stage').disabled, name === 'stage');
+    assert.equal(ui.usageRows()[0].querySelector('.logs-usage-action').textContent, '查看原始记录');
+    const restored = await ui.changeUsage(() => back.click());
+    assert.deepEqual(restored, { groupBy: name, sort: 'recent', minTokens: '10000', limit: '50', trace: 'sample-flow' });
+    assert.equal(ui.id('logs-usage-drill').hidden, true);
+    assert.equal(ui.id('logs-usage-stage').disabled, false);
+    assert.equal(ui.id('logs-usage-min-tokens').value, '10000');
+    assert.equal(group.value, name);
+  }
+});
+
+test('Token request rows use latestId for the existing drawer, navigation, export and return', async t => {
+  const modelUsage = usageItem(3, { durationMs: 810 });
+  const rows = [event(3, { event: 'assistant/message', modelUsage }), event(2, { event: 'step/end' })];
+  const ui = await openUsage(t, { rows, reply: () => ({ items: [usageItem(3, { key: 'not-an-event-id' }), usageItem(2)] }) });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  ui.usageRows()[0].querySelector('.logs-usage-action').click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), true);
+  assert.equal(ui.requests.filter(r => r.path === '/api/logs/3' && r.method === 'GET').length, 1);
+  assert.match(ui.id('logs-readable').textContent, /已核实 12,000 Token.*耗时 810ms/);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(3));
+  ui.id('logs-export').click();
+  assert.deepEqual(JSON.parse(await ui.blobs[0].text()), ui.backend.details.get(3));
+  ui.id('logs-next-detail').click();
+  await until(() => !ui.id('logs-export').disabled && ui.id('logs-detail-title').textContent === rows[1].title);
+  assert.equal(ui.id('logs-readable').querySelector('.logs-usage-pill'), null);
+  await ui.changeUsage(() => ui.id('logs-usage-back').click());
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  assert.equal(ui.id('logs-usage-drill').hidden, true);
+  ui.usageRows()[1].click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, 2);
+});
+
+test('Token pagination appends by group key and a stale cursor reloads page one with the same scope exactly once', async t => {
+  const cursor = 'page / + ? =', stale = 'page-3';
+  let changed = false;
+  const ui = await openUsage(t, { reply(query) {
+    if (query.get('groupBy') !== 'request') return {};
+    if (query.get('cursor') === stale) {
+      changed = true;
+      return Response.json({ error: '统计已更新' }, { status: 409 });
+    }
+    if (changed) return { statsVersion: 'version B', items: [usageItem(8)], nextCursor: 'new-page',
+      summary: { ...usageSummary, verifiedTotalTokens: 567890 } };
+    if (query.get('cursor') === cursor) return { items: [usageItem(3), usageItem(2)], nextCursor: stale };
+    return { nextCursor: cursor };
+  } });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-stage', 'worker'));
+  const original = await ui.changeUsage(() => ui.usageRows()[0].click());
+  const more = ui.id('logs-more');
+  assert.equal(more.hidden, false);
+  assert.equal(more.textContent, '加载更多');
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(ui.id('logs-next-detail').disabled, true);
+  assert.deepEqual(await ui.changeUsage(() => more.click()), { ...original, cursor });
+  assert.equal(ui.id('logs-next-detail').disabled, false);
+  assert.deepEqual(ui.usageRows().map(row => row.dataset.logId), ['3', '2']);
+  assert.equal(ui.id('logs-list').querySelectorAll('#logs-usage-summary').length, 1);
+  assert.match(ui.id('logs-usage-summary').textContent, /^已核实 987,654 Token/);
+  const before = ui.usageRequests().length;
+  assert.deepEqual(await ui.changeUsage(() => more.click()), original);
+  assert.deepEqual(ui.usageRequests().slice(before).map(r => r.query.get('cursor')), [stale, null]);
+  assert.deepEqual(ui.usageRows().map(row => row.dataset.logId), ['8']);
+  assert.ok(ui.id('logs-prev-detail').disabled && ui.id('logs-next-detail').disabled);
+  assert.match(ui.id('logs-usage-summary').textContent, /^已核实 567,890 Token/);
+  assert.equal(ui.id('logs-usage-drill').hidden, false);
+  assert.equal(ui.id('logs-usage-stage').value, 'worker');
+  assert.equal(ui.id('logs-refresh-status').textContent, '自动刷新中');
+  assert.equal(ui.id('logs-error').hidden, true);
+});
+
+test('Token background refresh preserves inputs, drilldown, selection and DOM when unchanged', async t => {
+  let current = usageItem(3);
+  const ui = await openUsage(t, { reply: () => ({ items: [current] }) });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-sort', 'recent'));
+  await ui.changeUsage(() => ui.input('logs-usage-stage', 'worker'));
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  const input = ui.id('logs-usage-min-tokens');
+  const applied = await ui.changeUsage(() => { ui.input(input.id, '00300'); ui.submit('logs-usage-filters'); });
+  assert.deepEqual(applied, { groupBy: 'request', sort: 'recent', limit: '50', workRef: 'sample-3',
+    trace: 'work:sample-owner:sample-3', stage: 'worker', minTokens: '300' });
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  const first = ui.usageRows()[0], summary = ui.id('logs-usage-summary');
+  const original = ui.id('logs-detail-data').textContent;
+  input.focus();
+  const before = ui.usageRequests().length;
+  await ui.tick();
+  assert.equal(ui.usageRequests().length, before + 1);
+  assert.deepEqual(Object.fromEntries(ui.usageRequests().at(-1).query), applied);
+  assert.equal(ui.usageRows()[0], first);
+  assert.equal(ui.id('logs-usage-summary'), summary);
+  assert.equal(ui.usageButton.getAttribute('aria-pressed'), 'true');
+  assert.equal(ui.id('logs-usage-drill').hidden, false);
+  assert.equal(ui.id('logs-detail-data').textContent, original);
+  assert.equal(input.value, '00300');
+  assert.equal(ui.d.activeElement, input);
+  current = { ...current, durationMs: 2500 };
+  await ui.tick();
+  assert.match(ui.usageRows()[0].textContent, /耗时 2\.5s/);
+  assert.equal(ui.usageRows()[0].getAttribute('aria-current'), 'true');
+  assert.equal(ui.d.activeElement, input);
+  assert.equal(input.value, '00300');
+  ui.id('logs-toggle-refresh').click();
+  const paused = ui.usageRequests().length;
+  await ui.tick();
+  assert.equal(ui.usageRequests().length, paused);
+});
+
+test('Token errors do not invent totals, repeat stale retries or replace newer log views', async t => {
+  let release;
+  const ui = await openUsage(t, { reply: query => {
+    if (query.get('stage') === 'worker') return new Promise(resolve => { release = resolve; });
+    if (query.get('stage') === 'router') return { items: [], total: 0, summary: {
+      totalGroups: 0, verifiedTotalTokens: 0, verifiedInputTokens: 0, verifiedCacheReadTokens: 0, verifiedOutputTokens: 0,
+      countedRequests: 0, missingRequests: 0, unverifiedRequests: 0, sharedRequests: 0,
+    } };
+    if (query.get('stage') === 'compaction') return Response.json({ error: '无法读取用量' }, { status: 409 });
+    return { summary: null };
+  } });
+  ui.usageButton.click();
+  await until(() => !ui.id('logs-error').hidden);
+  assert.equal(ui.id('logs-usage-summary'), null);
+  assert.equal(ui.id('logs-list').children.length, 0);
+  assert.equal(ui.id('logs-empty').hidden, true);
+  ui.input('logs-usage-stage', 'compaction');
+  await until(() => ui.id('logs-error-message').textContent === '无法读取用量');
+  assert.equal(ui.usageRequests().length, 2);
+  await ui.changeUsage(() => ui.input('logs-usage-stage', 'router'));
+  assert.match(ui.id('logs-usage-summary').textContent, /已核实 0 Token/);
+  assert.equal(ui.id('logs-usage-summary').querySelector('.logs-usage-notice'), null);
+  assert.equal(ui.id('logs-empty').hidden, false);
+  assert.equal(ui.id('logs-more').hidden, true);
+  ui.input('logs-usage-stage', 'worker');
+  await until(() => release);
+  ui.d.querySelector('[data-log-mode="all"]').click();
+  await until(() => ui.id('logs-list').querySelector('[data-log-id]'));
+  release({ items: [usageItem(9)] });
+  await delay(20);
+  assert.equal(ui.id('logs-list').querySelector('[data-log-id]').dataset.logId, '3');
+  assert.equal(ui.id('logs-usage-summary'), null);
+  assert.equal(ui.id('logs-error').hidden, true);
+});
+
+test('only top-level modelUsage supplies Token pills and duration in all three ordinary modes and the readable drawer', async t => {
+  const usage = usageItem(1).usage;
+  const rows = [
+    event(6, { event: 'assistant/message', modelUsage: { usage, usageStatus: 'verified', durationMs: 2300 } }),
+    event(5, { event: 'step/end', modelUsage: { usage: null, usageStatus: 'missing', durationMs: 162 } }),
+    event(4, { event: 'assistant/attempt', modelUsage: { usage, usageStatus: 'unverified', durationMs: 0 } }),
+    event(3, { event: 'tool/result', refs: { modelUsage: { usage, usageStatus: 'verified' } } }),
+    event(2, { event: 'task.snapshot', durationMs: 1234, usage }),
+    event(1, { event: 'tool/call' }),
+  ];
+  const ui = await openUsage(t, { rows });
+  const expected = ['已核实 12,000 Token耗时 2.3s', '未提供用量耗时 162ms', '用量待核实耗时 0ms'];
+  const badges = root => [...root.querySelectorAll('.logs-usage-pill, .logs-dur')].map(el => el.textContent).join('');
+  for (const mode of ['key', 'milestones', 'all']) {
+    ui.d.querySelector('[data-log-mode="' + mode + '"]').click();
+    await until(() => ui.listRequests().at(-1).query.get('mode') === mode && ui.id('logs-list').children.length === rows.length);
+    for (const [index, entry] of rows.entries()) {
+      const button = ui.id('logs-list').querySelector('[data-log-id="' + entry.id + '"]');
+      assert.equal(badges(button), expected[index] ?? '', mode + ' ' + entry.event);
+      button.click();
+      await until(() => !ui.id('logs-export').disabled);
+      assert.equal(badges(ui.id('logs-readable')), expected[index] ?? '');
+      if (index >= 3) {
+        assert.doesNotMatch(button.textContent, /Token|耗时/);
+        assert.doesNotMatch(ui.id('logs-readable').textContent, /Token|耗时/);
+      }
+    }
+  }
+  rows[0].modelUsage = { usage: null, usageStatus: 'missing', durationMs: 544 };
+  await ui.tick();
+  assert.equal(badges(ui.id('logs-list').querySelector('[data-log-id="6"]')), '未提供用量耗时 544ms');
+  assert.equal(ui.usageRequests().length, 0);
+});
+
+async function openRecordedUsage(t, workOwner, hash) {
+  const logs = new OperationLogs({}, { dataFile: ':memory:' });
+  await logs.start();
+  t.after(() => logs.close());
+  const emitStep = (suffix, inputTokens) => {
+    const binding = { organizationId: 'sample-' + suffix, organizationName: '示例部门 ' + suffix, role: 'worker',
+      sessionId: 'sample-session', historyId: 'sample-history-' + suffix, refs: { ticketId: 'sample-task' } };
+    logs.links.remember(binding.organizationId, binding.refs, 'work:' + (workOwner ?? binding.organizationId) + ':sample-work');
+    const emit = (seq, type, elapsed, data = {}) => logs.sessionEvent(binding,
+      { seq, type, time: 1700000000000 + elapsed, data: { turn: 1, step: 2, ...data } }, false);
+    emit(0, 'step/start', 0);
+    emit(1, 'assistant/message', 1000, {
+      usage: { inputTokens, outputTokens: 200, cacheReadTokens: 300, cacheWriteTokens: 0, totalTokens: inputTokens + 500 },
+      message: { role: 'assistant', source: { kind: 'model', provider: 'fixture', model: 'model-test' },
+        content: [{ type: 'text', text: '示例内容 ' + suffix }] },
+    });
+    emit(2, 'step/end', 1500);
+  };
+  emitStep('a', 2500);
+  emitStep('b', 1200);
+  const ui = await open(t, { hash, async hook({ path, query }) {
+    if (path === '/api/logs') return Response.json(await logs.list(query));
+    if (path === '/api/logs/usage') return Response.json(await logs.usage(query));
+    if (/^\/api\/logs\/\d+$/.test(path)) return Response.json(await logs.detail(Number(path.split('/').at(-1))));
+  } });
+  const rows = () => [...ui.id('logs-list').querySelectorAll('.logs-usage-row')];
+  const ready = () => ui.id('logs-list').getAttribute('aria-busy') === 'false';
+  await until(() => !ui.id('logs-mode-switch').hidden);
+  ui.d.querySelector('[data-mode="usage"]').click();
+  await until(() => ready() && rows().length > 0, 'real work groups');
+  return { logs, ui, rows, ready };
+}
+
+test('Token work requests keep all executing departments or only the selected child, regardless of work ownership', async t => {
+  const { ui, rows, ready } = await openRecordedUsage(t, 'sample-a');
+  const query = () => ui.requests.filter(r => r.path === '/api/logs/usage').at(-1).query;
+  for (const [department, tokens, names] of [['', '4,700', ['a', 'b']], ['sample-b', '1,700', ['b']]]) {
+    if (department) {
+      ui.input('logs-organization-filter', department);
+      await until(ready);
+    }
+    assert.equal(rows().length, 1);
+    const expected = '已核实 ' + tokens + ' Token';
+    assert.ok(rows()[0].textContent.includes(expected));
+    assert.equal(ui.id('logs-usage-summary').querySelector('strong').textContent, expected);
+    rows()[0].click();
+    await until(ready);
+    assert.equal(query().get('groupBy'), 'request');
+    assert.equal(query().get('organization'), department || null);
+    assert.equal(query().get('workRef'), 'sample-work');
+    assert.equal(query().get('trace'), 'work:sample-a:sample-work');
+    assert.equal(ui.id('logs-usage-summary').querySelector('strong').textContent, expected);
+    assert.deepEqual(rows().map(row => row.querySelector('.logs-event-meta span').textContent),
+      names.map(name => '示例部门 ' + name));
+    ui.id('logs-usage-back').click();
+    await until(ready);
+    assert.equal(query().get('groupBy'), 'work');
+    assert.equal(query().get('organization'), department || null);
+    assert.ok(!query().has('trace') && !query().has('workRef'));
+    assert.equal(ui.id('logs-organization-filter').value, department);
+  }
+});
+
+test('Token work drilldown intersects the active ticket trace with the work in the real store', async t => {
+  const trace = 'ticket:sample-b:sample-task';
+  const { ui, rows, ready } = await openRecordedUsage(t, 'sample-a', '#logs?trace=' + encodeURIComponent(trace));
+  const checkScope = (group, workRef) => {
+    const query = ui.requests.filter(r => r.path === '/api/logs/usage').at(-1).query;
+    assert.equal(ui.id('logs-error').hidden, true);
+    assert.equal(ui.id('logs-trace-filter').hidden, false);
+    assert.ok(ui.id('logs-trace-label').textContent.includes(trace));
+    assert.equal(ui.id('logs-usage-summary').querySelector('strong').textContent, '已核实 1,700 Token');
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0].textContent, /示例部门 b.*已核实 1,700 Token/);
+    assert.equal(query.get('groupBy'), group);
+    assert.deepEqual(query.getAll('trace'), [trace]);
+    assert.equal(query.get('workRef'), workRef);
+    assert.equal(query.has('organization'), false);
+  };
+  checkScope('work', null);
+  rows()[0].click();
+  await until(ready);
+  checkScope('request', 'sample-work');
+  await ui.tick();
+  checkScope('request', 'sample-work');
+  ui.id('logs-usage-back').click();
+  await until(ready);
+  checkScope('work', null);
+});
+
+test('Token controls read real in-memory log groups, isolate same-named tickets and handle empty SQL breakdowns', async t => {
+  const { logs, ui, rows, ready } = await openRecordedUsage(t);
+  assert.equal(rows().length, 2);
+  assert.match(ui.id('logs-usage-summary').textContent, /已核实 4,700 Token/);
+  for (const name of ['work', 'ticket', 'session', 'step']) {
+    if (name !== 'work') ui.input('logs-usage-group-by', name);
+    await until(() => ready() && rows().length === 2, name + ' groups');
+    assert.match(rows()[0].textContent, /已核实 3,000 Token/);
+    rows()[0].click();
+    await until(() => ready() && rows().length === 1, name + ' request');
+    assert.match(ui.id('logs-usage-summary').textContent, /已核实 3,000 Token/);
+    assert.match(rows()[0].textContent, /示例部门 a.*耗时 1\.5s/);
+    rows()[0].click();
+    await until(() => !ui.id('logs-export').disabled);
+    assert.match(ui.id('logs-readable').textContent, /已核实 3,000 Token.*耗时 1\.5s.*示例内容 a/);
+    assert.match(ui.id('logs-readable').textContent, /用量.*inputTokens2500.*outputTokens200/);
+    ui.id('logs-usage-back').click();
+    await until(() => ready() && rows().length === 2);
+  }
+  ui.d.querySelector('[data-min-tokens="10000"]').click();
+  await until(() => ready() && !ui.id('logs-empty').hidden, 'no matching requests');
+  assert.equal(ui.id('logs-error').hidden, true);
+  assert.equal(rows().length, 0);
+  assert.match(ui.id('logs-usage-summary').textContent, /已核实 0 Token/);
+  const empty = (await logs.usage({ groupBy: 'step', minTokens: '10000' })).summary;
+  if (empty.verifiedInputTokens === null) assert.match(ui.id('logs-usage-summary').textContent, /输入 —/);
+});
+
+test('Token filter and row styles wrap, with two columns and full-width presets on mobile', t => {
+  const { window } = new JSDOM(html);
+  t.after(() => window.close());
+  const d = window.document;
+  const style = d.createElement('style');
+  style.textContent = readFileSync(new URL('operation-logs.css', publicRoot), 'utf8');
+  d.head.append(style);
+  const get = selector => window.getComputedStyle(d.querySelector(selector));
+  d.getElementById('operation-logs-page').hidden = false;
+  d.getElementById('logs-mode-switch').hidden = false;
+  d.getElementById('logs-usage-filters').hidden = false;
+  // Some engines use flex-start for buttons, collapsing an empty bar to zero width.
+  const button = d.createElement('button'), bar = d.createElement('span');
+  button.className = 'logs-event logs-usage-row';
+  bar.className = 'logs-usage-bar';
+  button.append(bar);
+  d.getElementById('logs-list').append(button);
+  assert.equal(get('.logs-usage-row').alignItems, 'stretch');
+  assert.equal(get('.logs-usage-bar').width, '100%');
+  for (const selector of ['.logs-controls-row', '.logs-mode-switch', '.logs-usage-filters', '.logs-usage-presets']) {
+    assert.equal(get(selector).flexWrap, 'wrap', selector);
+  }
+  const mobile = d.createElement('style');
+  mobile.textContent = [...style.sheet.cssRules].filter(rule => /^\(max-width:\s*(720|380)px\)$/.test(rule.conditionText))
+    .flatMap(rule => [...rule.cssRules].map(child => child.cssText)).join('\n');
+  d.head.append(mobile);
+  for (const selector of ['.logs-mode-switch', '.logs-usage-filters']) {
+    assert.equal(get(selector).display, 'grid');
+    assert.equal(get(selector).gridTemplateColumns.replaceAll(' ', ''), 'repeat(2,minmax(0,1fr))');
+  }
+  assert.equal(get('.logs-usage-presets').gridColumn.replaceAll(' ', ''), '1/-1');
+  assert.equal(get('#logs-usage-min-tokens').width, '100%');
+});
+
+test('Token organization changes through either control leave the group and restore its filters in both directions', async t => {
+  const organizations = [{ id: 'sample-a', name: '示例甲' }, { id: 'sample-b', name: '示例乙' }];
+  const ui = await openUsage(t, { hash: '#logs?trace=sample-flow', organizations, pipeline: organizations,
+    reply(query) {
+      const group = query.get('groupBy');
+      const items = organizations.filter(org => !query.has('organization') || query.get('organization') === org.id)
+        .map(org => usageItem(3, { key: org.id, organizationName: org.name,
+          organizationId: group === 'work' ? 'sample-executor' : org.id, workOrganizationId: org.id }));
+      return { items };
+    },
+  });
+  await ui.enterUsage();
+  const select = id => ui.input('logs-organization-filter', id);
+  const rail = id => ui.id('logs-handoff-rail').querySelector('[data-pipeline-org="' + id + '"]').click();
+  const groupControl = ui.id('logs-usage-group-by');
+  const summary = { trace: 'sample-flow', limit: '50', sort: 'tokens_desc', minTokens: '10000' };
+  await ui.changeUsage(() => ui.d.querySelector('[data-min-tokens="10000"]').click());
+  for (const [group, change] of [['session', select], ['ticket', rail], ['step', select], ['work', rail]]) {
+    if (groupControl.value !== group) await ui.changeUsage(() => ui.input(groupControl.id, group));
+    const first = await ui.changeUsage(() => ui.usageRows()[0].click());
+    assert.equal(first.organization, group === 'work' ? undefined : 'sample-a', group);
+    assert.equal(first.trace, summary.trace);
+    assert.equal(first.groupBy, 'request');
+    assert.equal(ui.id('logs-usage-drill').hidden, false);
+    ui.usageRows()[0].click();
+    await until(() => !ui.id('logs-export').disabled);
+    const second = await ui.changeUsage(() => change('sample-b'));
+    assert.deepEqual(second, { ...summary, groupBy: group, organization: 'sample-b' }, group);
+    assert.equal(ui.id('logs-usage-drill').hidden, true);
+    assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+    assert.equal(ui.id('logs-organization-filter').value, 'sample-b');
+    assert.deepEqual(ui.usageRows().map(row => row.dataset.usageKey), ['sample-b']);
+    const scoped = await ui.changeUsage(() => ui.usageRows()[0].click());
+    assert.equal(scoped.organization, 'sample-b');
+    assert.equal(scoped.trace, summary.trace);
+    assert.equal(scoped.groupBy, 'request');
+    const all = await ui.changeUsage(() => change(''));
+    assert.deepEqual(all, { ...summary, groupBy: group }, group);
+    assert.equal(ui.id('logs-usage-drill').hidden, true);
+    assert.equal(ui.id('logs-organization-filter').value, '');
+    assert.deepEqual(ui.usageRows().map(row => row.dataset.usageKey), ['sample-a', 'sample-b']);
+  }
+  // The global selector still says "all" while the group narrows its own requests.
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  assert.equal(ui.id('logs-organization-filter').value, '');
+  assert.deepEqual(await ui.changeUsage(() => rail('')), { ...summary, groupBy: 'work' });
+  assert.equal(ui.id('logs-usage-drill').hidden, true);
+});
+
+test('Token groups with incomplete keys only offer their original record, even with a department selected', async t => {
+  const incomplete = {
+    work: [{ workRef: null }, { workOrganizationId: null }, { workRef: '   ' }, { workOrganizationId: 'a:b' },
+      { workRef: 'x'.repeat(500) }],
+    ticket: [{ organizationId: null }, { ticketId: null }, { ticketId: '[REDACTED]' }],
+    session: [{ organizationId: null }, { sessionId: null }, { historyId: null }],
+    step: [{ organizationId: null }, { sessionId: null }, { historyId: null }, { turn: null }, { step: null },
+      { turn: -1 }, { step: 1.5 }],
+  };
+  const ui = await openUsage(t, { rows: Array.from({ length: 7 }, (_, index) => event(index + 1)),
+    reply(query) {
+      const cases = incomplete[query.get('groupBy')];
+      if (!cases) return {};
+      return { items: [...cases.map((changes, i) => usageItem(i + 1, changes)), usageItem(8, { ...cases[0], latestId: null })] };
+    },
+  });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-organization-filter', 'sample'));
+  for (const [group, cases] of Object.entries(incomplete)) {
+    if (group !== 'work') await ui.changeUsage(() => ui.input('logs-usage-group-by', group));
+    const before = ui.usageRequests().length;
+    assert.equal(ui.usageRows().length, cases.length + 1);
+    for (let i = 0; i <= cases.length; i++) {
+      const button = ui.usageRows()[i];
+      assert.match(button.textContent, /无法单独展开请求/, group + ' ' + i);
+      assert.doesNotMatch(button.textContent, /查看请求/);
+      assert.equal(button.disabled, i === cases.length);
+      assert.equal(button.querySelector('.logs-usage-action').textContent, button.disabled ? '暂无原始记录' : '查看原始记录');
+      button.click();
+      if (!button.disabled) {
+        await until(() => !ui.id('logs-export').disabled);
+        assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, i + 1);
+        ui.id('logs-close-detail').click();
+      }
+      assert.equal(ui.usageRequests().length, before);
+      assert.equal(ui.id('logs-usage-drill').hidden, true);
+    }
+  }
+});
+
+test('Token groups missing history never query all histories, but their recorded event remains accessible', async t => {
+  const items = [
+    usageItem(3, { historyId: null }), usageItem(2, { historyId: '   ' }), usageItem(1),
+  ];
+  const ui = await openUsage(t, { rows: [event(3), event(2), event(1)], reply: () => ({ items }) });
+  await ui.enterUsage();
+  for (const group of ['session', 'step']) {
+    await ui.changeUsage(() => ui.input('logs-usage-group-by', group));
+    const before = ui.usageRequests().length;
+    for (const [index, id] of [[0, '3'], [1, '2']]) {
+      const button = ui.usageRows()[index];
+      assert.match(button.textContent, /缺少会话历史标识，无法单独展开请求/);
+      assert.doesNotMatch(button.textContent, /查看请求/);
+      assert.equal(button.querySelector('.logs-usage-action').textContent, '查看原始记录');
+      button.click();
+      await until(() => !ui.id('logs-export').disabled);
+      assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, Number(id));
+      assert.equal(ui.id('logs-next-detail').disabled, index === 1);
+      assert.equal(ui.usageRequests().length, before);
+      assert.equal(ui.id('logs-usage-drill').hidden, true);
+      ui.id('logs-close-detail').click();
+    }
+    const request = await ui.changeUsage(() => ui.usageRows()[2].click());
+    assert.equal(request.historyId, 'sample/history');
+    await ui.changeUsage(() => ui.id('logs-usage-back').click());
+  }
+  items[0] = usageItem(3, { historyId: null, latestId: null });
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  assert.equal(ui.usageRows()[0].disabled, true);
+  assert.match(ui.usageRows()[0].textContent, /缺少会话历史标识/);
+});
+
+test('Token partial labels separate unavailable and unverified requests and disclose shared usage on both levels', async t => {
+  const partial = (id, missingRequests, unverifiedRequests) => usageItem(id, {
+    usageStatus: 'partial', complete: false, missingRequests, unverifiedRequests,
+  });
+  const items = [partial(4, 1, 0), partial(3, 0, 1), partial(2, 1, 1), usageItem(1, { sharedRequests: 3 })];
+  const ui = await openUsage(t, { reply: () => ({ items }) });
+  await ui.enterUsage();
+  assert.deepEqual(ui.usageRows().slice(0, 3).map(row => row.querySelector('.logs-usage-amounts strong').textContent), [
+    '已核实 12,000 Token · 部分请求未提供用量', '已核实 12,000 Token · 部分请求用量待核实',
+    '已核实 12,000 Token · 部分请求缺失或待核实',
+  ]);
+  assert.match(ui.usageRows()[3].textContent, /含 3 次多单共用请求/);
+  assert.doesNotMatch(ui.usageRows()[0].textContent, /多单共用/);
+  assert.match(ui.id('logs-usage-summary').textContent, /含 2 次多单共用请求/);
+  await ui.changeUsage(() => ui.usageRows()[3].click());
+  assert.match(ui.id('logs-usage-summary').textContent, /含 2 次多单共用请求.*工单汇总/);
+  assert.match(ui.usageRows()[3].textContent, /含 3 次多单共用请求/);
+});
+
+test('Token manual and automatic refresh synchronize trace departments, open details and navigation without losing focus', async t => {
+  const pipeline = [{ id: 'sample-a', name: '示例甲', state: 'running', keyCount: 1 }];
+  let items = [usageItem(3)];
+  const ui = await openUsage(t, { rows: [event(4), event(3), event(2)], hash: '#logs?trace=sample-flow', pipeline, reply: () => ({ items }) });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  const prev = ui.id('logs-prev-detail'), next = ui.id('logs-next-detail'), raw = ui.id('logs-detail-raw');
+  const rail = () => [...ui.id('logs-handoff-rail').querySelectorAll('[data-pipeline-org]')].map(button => button.dataset.pipelineOrg);
+  assert.ok(prev.disabled && next.disabled);
+  raw.open = true;
+  pipeline.unshift({ id: 'sample-b', name: '示例乙', keyCount: 2 });
+  items = [usageItem(4), usageItem(3)];
+  ui.backend.details.get(3).modelUsage = { usageStatus: 'missing', durationMs: 250 };
+  const before = ui.listRequests().length;
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  assert.equal(ui.listRequests().length, before + 1);
+  assert.deepEqual(rail(), ['', 'sample-b', 'sample-a']);
+  assert.equal(prev.disabled, false);
+  assert.equal(next.disabled, true);
+  assert.match(ui.id('logs-readable').textContent, /未提供用量耗时 250ms/);
+  assert.equal(raw.open, true);
+  const input = ui.id('logs-usage-min-tokens');
+  input.focus();
+  items = [usageItem(3), usageItem(2)];
+  pipeline.shift();
+  pipeline[0].state = 'done';
+  ui.backend.details.get(3).modelUsage = { usageStatus: 'verified', usage: usageItem(3).usage, durationMs: 1100 };
+  await ui.tick();
+  assert.deepEqual(rail(), ['', 'sample-a']);
+  assert.ok(ui.id('logs-handoff-rail').querySelector('.logs-dp-icon.done'));
+  assert.equal(prev.disabled, true);
+  assert.equal(next.disabled, false);
+  assert.equal(ui.d.activeElement, input);
+  assert.equal(raw.open, true);
+  assert.match(ui.id('logs-readable').textContent, /已核实 12,000 Token耗时 1\.1s/);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(3));
+  assert.equal(ui.id('logs-usage-drill').hidden, false);
+  const unchanged = ui.id('logs-readable').firstElementChild;
+  await ui.tick();
+  assert.equal(ui.id('logs-readable').firstElementChild, unchanged);
+  next.click();
+  await until(() => !ui.id('logs-export').disabled);
+  assert.equal(JSON.parse(ui.id('logs-detail-data').textContent).id, 2);
+  items = [usageItem(4)];
+  await ui.tick();
+  assert.ok(prev.disabled && next.disabled);
+  assert.equal(ui.id('logs-list').querySelector('[aria-current]'), null);
+});
+
+test('Token refreshes during an initial detail read coalesce into one fresh read of the open request', async t => {
+  const ui = await openUsage(t, { rows: [event(3, { event: 'assistant/message' })] });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  const respond = ui.backend.hook;
+  const initial = Promise.withResolvers();
+  const reads = () => ui.requests.filter(r => r.path === '/api/logs/3').length;
+  ui.backend.hook = request => request.path === '/api/logs/3' && reads() === 1 ? initial.promise : respond(request);
+  ui.usageRows()[0].click();
+  await until(() => reads() === 1);
+  const first = Response.json(ui.backend.details.get(3));
+  ui.backend.details.get(3).modelUsage = { usageStatus: 'verified', usage: usageItem(3).usage, durationMs: 860 };
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  const before = ui.usageRequests().length;
+  await ui.tick();
+  assert.equal(ui.usageRequests().length, before + 1);
+  assert.equal(reads(), 1);
+  assert.equal(ui.id('logs-export').disabled, true);
+  initial.resolve(first);
+  await until(() => ui.id('logs-readable').textContent.includes('耗时 860ms'), 'queued detail refresh');
+  assert.equal(ui.id('logs-export').disabled, false);
+  assert.equal(reads(), 2);
+  assert.match(ui.id('logs-readable').textContent, /已核实 12,000 Token耗时 860ms/);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(3));
+  assert.equal(ui.usageRows()[0].getAttribute('aria-current'), 'true');
+});
+
+test('a queued Token detail refresh survives loading more requests with the same filters', async t => {
+  const ui = await openUsage(t, { rows: [event(3, { event: 'assistant/message' }), event(2)],
+    reply: query => query.has('cursor') ? { items: [usageItem(2)] } : { nextCursor: 'page-2' },
+  });
+  await ui.enterUsage();
+  const scope = await ui.changeUsage(() => ui.usageRows()[0].click());
+  const respond = ui.backend.hook;
+  const initial = Promise.withResolvers(), queued = Promise.withResolvers();
+  let reads = 0;
+  ui.backend.hook = request => request.path === '/api/logs/3'
+    ? (++reads === 1 ? initial.promise : queued.promise) : respond(request);
+  ui.usageRows()[0].click();
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  assert.equal(reads, 1);
+  const old = ui.backend.details.get(3);
+  initial.resolve(Response.json(old));
+  await until(() => reads === 2, 'queued detail read started');
+  assert.deepEqual(await ui.changeUsage(() => ui.id('logs-more').click()), { ...scope, cursor: 'page-2' });
+  assert.deepEqual(ui.usageRows().map(row => row.dataset.logId), ['3', '2']);
+  const current = { ...old, modelUsage: { usageStatus: 'verified', usage: usageItem(3).usage, durationMs: 620 } };
+  queued.resolve(Response.json(current));
+  await until(() => ui.id('logs-readable').textContent.includes('耗时 620ms'), 'detail updated after pagination');
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), current);
+  assert.equal(reads, 2);
+  assert.equal(ui.usageRows()[0].getAttribute('aria-current'), 'true');
+  assert.equal(ui.id('logs-next-detail').disabled, false);
+});
+
+test('a queued Token detail read finishing last cannot undo a newer refresh of the same record', async t => {
+  const ui = await openUsage(t, { rows: [event(3, { event: 'assistant/message' })] });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  const respond = ui.backend.hook;
+  const initial = Promise.withResolvers(), queued = Promise.withResolvers(), nextPage = Promise.withResolvers();
+  let reads = 0, holdPage = false;
+  ui.backend.hook = async request => {
+    if (request.path === '/api/logs/3') {
+      reads++;
+      if (reads === 1) return initial.promise;
+      if (reads === 2) return queued.promise;
+    }
+    if (holdPage && request.path === '/api/logs/usage') await nextPage.promise;
+    return respond(request);
+  };
+  ui.usageRows()[0].click();
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  holdPage = true;
+  ui.id('logs-refresh').click();
+  assert.equal(ui.id('logs-list').getAttribute('aria-busy'), 'true');
+  const old = ui.backend.details.get(3);
+  initial.resolve(Response.json(old));
+  await until(() => reads === 2);
+  const current = { ...old, modelUsage: { usageStatus: 'missing', durationMs: 560 } };
+  ui.backend.details.set(3, current);
+  nextPage.resolve();
+  await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  assert.equal(reads, 3);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), current);
+  queued.resolve(Response.json(old));
+  await delay(20);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), current);
+});
+
+test('a pending Token detail refresh does not follow the user to a different record', async t => {
+  const ui = await openUsage(t, { rows: [event(3), event(2)], reply: () => ({ items: [usageItem(3), usageItem(2)] }) });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  const respond = ui.backend.hook;
+  const initial = Promise.withResolvers();
+  ui.backend.hook = request => request.path === '/api/logs/3' ? initial.promise : respond(request);
+  ui.usageRows()[0].click();
+  await ui.changeUsage(() => ui.id('logs-refresh').click());
+  ui.usageRows()[1].click();
+  await until(() => !ui.id('logs-export').disabled);
+  initial.resolve(Response.json(ui.backend.details.get(3)));
+  await delay(20);
+  assert.deepEqual(ui.requests.map(r => r.path).filter(path => /^\/api\/logs\/\d+$/.test(path)), ['/api/logs/3', '/api/logs/2']);
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(2));
+});
+
+test('late Token detail refresh cannot replace a different selection or an organization change', async t => {
+  const ui = await openUsage(t, { rows: [event(3), event(2)], reply: () => ({ items: [usageItem(3), usageItem(2)] }) });
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.usageRows()[0].click());
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  const respond = ui.backend.hook;
+  let release;
+  ui.backend.hook = request => request.path === '/api/logs/3' ? new Promise(resolve => { release = resolve; }) : respond(request);
+  ui.id('logs-refresh').click();
+  await until(() => release);
+  ui.usageRows()[1].click();
+  await until(() => !ui.id('logs-export').disabled);
+  release(Response.json({ ...ui.backend.details.get(3), title: '旧记录' }));
+  await until(() => ui.id('logs-list').getAttribute('aria-busy') === 'false');
+  assert.deepEqual(JSON.parse(ui.id('logs-detail-data').textContent), ui.backend.details.get(2));
+  assert.equal(ui.usageRows()[1].getAttribute('aria-current'), 'true');
+  release = undefined;
+  ui.backend.hook = request => request.path === '/api/logs/2' ? new Promise(resolve => { release = resolve; }) : respond(request);
+  ui.id('logs-refresh').click();
+  await until(() => release);
+  const query = await ui.changeUsage(() => ui.input('logs-organization-filter', 'sample'));
+  assert.equal(query.groupBy, 'work');
+  release(Response.json(ui.backend.details.get(2)));
+  await delay(20);
+  assert.equal(ui.id('logs-body').classList.contains('has-detail'), false);
+  assert.equal(ui.id('logs-detail-data').textContent, '');
+  assert.equal(ui.id('logs-usage-scope').textContent, '');
+});
+
+test('Token refresh marks a stale detail after a failed read and clears the warning on recovery', async t => {
+  const ui = await openUsage(t);
+  await ui.enterUsage();
+  await ui.changeUsage(() => ui.input('logs-usage-group-by', 'request'));
+  ui.usageRows()[0].click();
+  await until(() => !ui.id('logs-export').disabled);
+  const respond = ui.backend.hook;
+  const original = ui.id('logs-detail-data').textContent;
+  ui.backend.hook = request => request.path === '/api/logs/3' ?
+    Response.json({ error: '无法读取详情' }, { status: 503 }) : respond(request);
+  await ui.tick();
+  assert.equal(ui.id('logs-detail-data').textContent, original);
+  assert.match(ui.id('logs-detail-status').textContent, /详情更新失败.*上次读取/);
+  assert.equal(ui.id('logs-detail-retry').hidden, false);
+  assert.equal(ui.id('logs-error').hidden, true);
+  ui.backend.hook = respond;
+  await ui.tick();
+  assert.equal(ui.id('logs-detail-status').hidden, true);
+  assert.equal(ui.id('logs-detail-retry').hidden, true);
+  assert.equal(ui.id('logs-detail-data').textContent, original);
 });
