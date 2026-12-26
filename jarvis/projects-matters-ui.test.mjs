@@ -88,14 +88,14 @@ test('Projects & Matters UI: radar tabs, context-tag link, single-row anchor bar
 
   let ui = await openPage();
 
-  // Topbar trigger replaced 经营概览 with 项目与事项
+  // Unified right-rail sidebar toggle starts expanded on desktop and switches 跟进 / 运营
   const toggleBtn = ui.byId('context-toggle');
-  assert.match(toggleBtn.textContent, /项目与事项/);
+  assert.match(toggleBtn.textContent, /收起/);
   assert.doesNotMatch(toggleBtn.textContent, /经营概览/);
+  assert.equal(ui.byId('context-sidebar').hidden, false, 'right sidebar starts expanded on refresh');
 
-  // Open sidebar & verify Layer 1 (项目 / 运营) + Layer 2 + create project
-  toggleBtn.click();
   await until(() => !ui.byId('context-sidebar').hidden && ui.byId('pm-tab-ops'), 'sidebar opened');
+  assert.equal(ui.byId('pm-tab-projects').textContent, '跟进');
   ui.byId('pm-tab-ops').click();
   assert.match(ui.byId('context-sidebar').textContent, /运营板块暂未开放/);
   ui.byId('pm-tab-projects').click();
@@ -2070,6 +2070,7 @@ test('UX04: exact chat and live buttons regain focus after backdrop, back or Esc
   await pm.refresh();
   assert.ok(pressKey(w, 'Escape'));
   assert.equal(d.activeElement, cta);
+  byId('context-sidebar').hidden = true;
   cta.click();
   cta.remove();
   byId('pm-sheet-close-btn').click();

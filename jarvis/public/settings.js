@@ -24,6 +24,31 @@
   // The authenticated DSH page can read its organization graph independently
   // of the workspace's slower model and conversation initialization.
   const organizationStartup = compositionUI && location.pathname.startsWith('/jarvis/');
+  function syncRightRail(activeView) {
+    const map = [
+      ['chat', byId('settings-back')],
+      ['projects', byId('topbar-projects-link')],
+      ['org', byId('settings-open')],
+      ['logs', byId('topbar-logs-link')],
+    ];
+    for (const [key, node] of map) {
+      if (!node) continue;
+      if (key === activeView) node.setAttribute('aria-current', 'page');
+      else node.removeAttribute('aria-current');
+    }
+    const isChat = activeView === 'chat';
+    const ctxToggle = byId('context-toggle');
+    if (ctxToggle) ctxToggle.hidden = !isChat;
+    const resetBtn = byId('reset');
+    if (resetBtn) resetBtn.hidden = !isChat;
+    const convMenu = byId('conversation-menu');
+    if (convMenu) {
+      const hasVisibleItem = [...convMenu.querySelectorAll('.menu-surface > a, .menu-surface > button')].some(item => !item.hidden);
+      convMenu.hidden = !hasVisibleItem;
+      if (!hasVisibleItem) convMenu.open = false;
+    }
+  }
+
   function renderStartupRoute() {
     if (!organizationStartup) return;
     let requested=location.hash;
@@ -37,6 +62,7 @@
     if (logsPage) logsPage.hidden=true;
     if (projectsPage) projectsPage.hidden=true;
     if (promptsPage) promptsPage.hidden=true;
+    syncRightRail(open ? 'org' : 'chat');
     if (open) {
       page.classList.add('organization-settings'); page.querySelector('.settings-rail').hidden=true;
       page.setAttribute('aria-labelledby','composition-title');
@@ -77,7 +103,9 @@
   if (!organization) {
     const openSettings = byId('settings-open');
     if (openSettings) {
-      openSettings.textContent = '设置';
+      const label = byId('settings-open-label');
+      if (label) label.textContent = '设置';
+      else openSettings.textContent = '设置';
       openSettings.setAttribute('aria-label', '设置');
       openSettings.title = '设置';
     }
@@ -114,7 +142,8 @@
     const home=document.createElement('a'); home.href=organizationBase; home.textContent='组织架构管理'; home.id='organization-home';
     home.addEventListener('click', handleOrgHomeClick);
     byId('settings-nav-org-pill')?.addEventListener('click', handleOrgHomeClick);
-    page.querySelector('.settings-breadcrumb > span:last-child').replaceWith(home);
+    byId('settings-open')?.addEventListener('click', handleOrgHomeClick);
+    page.querySelector('.settings-breadcrumb > span:last-child')?.replaceWith(home);
     byId('basic-title').textContent='身份'; byId('settings-title').textContent='模型';
     basicForm.querySelector('.settings-eyebrow').textContent='贾维斯';
     form.querySelector('.settings-eyebrow').textContent='贾维斯';
@@ -131,7 +160,10 @@
     roleHeader.innerHTML='<div class="organization-context"><a href="'+organizationBase+'">'+htmlText(context.name)+'</a><span> / </span><strong>'+htmlText(context.brainName)+'</strong></div><p class="organization-purpose">贾维斯会与你对话，了解目标并告诉你进展。这里的设置只对当前组织的贾维斯生效。</p><nav class="organization-sections" aria-label="组织设置分区">'+sections.map(([path,label])=>'<a href="'+organizationBase+'/root/'+path+'"'+(path.startsWith('jarvis')?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav><nav class="organization-role-tabs" aria-label="贾维斯设置">'+tabs.map(([id,label])=>'<a href="'+rootRoleBase+id+'"'+(id===category?' aria-current="page"':'')+'>'+label+'</a>').join('')+'</nav>';
   }
   document.addEventListener('jarvis:organization-updated',renderRoleHeader);
-  document.addEventListener('jarvis:organization-navigation',()=>{ currentRoute=location.hash; });
+  document.addEventListener('jarvis:organization-navigation',()=>{
+    currentRoute=location.hash;
+    if (organization && currentRoute.startsWith('#settings')) organizationReturnRoute=currentRoute;
+  });
   let saving = false;
   let keyRemoved = false;
   const names = dsh ? ['endpoint', 'model', 'temperature', 'maxTokens', 'reasoning', 'timeout', 'stream'] : [ 'protocol', 'endpoint', 'model', 'sampling', 'temperature', 'topP', 'maxTokens', 'reasoning', 'timeout', 'retries', 'stream'];
@@ -208,6 +240,21 @@
     setFeedback('无未保存的修改');
     syncInputs();
   }
+  const hasOpenOrgModal = () => !!compositionPage && !compositionPage.hidden &&
+    !!compositionPage.querySelector('.org-modal-host:not([hidden]) .org-modal-backdrop');
+  function syncModalRailLock() {
+    const modalOpen = hasOpenOrgModal();
+    const rail = byId('app-right-rail');
+    if (rail) rail.inert = modalOpen;
+    if (compositionPage) {
+      for (const child of compositionPage.children) {
+        if (!child.classList.contains('org-modal-host')) child.inert = modalOpen;
+      }
+    }
+  }
+  if (compositionPage && typeof MutationObserver === 'function') {
+    new MutationObserver(syncModalRailLock).observe(compositionPage, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden'] });
+  }
   function renderRoute() {
     const wasOpen = !page.hidden, wasCompositionOpen = !!compositionPage && !compositionPage.hidden;
     const requested = canonicalRoute(location.hash);
@@ -219,10 +266,11 @@
     const capabilityPage=['tools','skills'].includes(role)||capabilitiesUI.isRoute(requested);
     const promptPage=!!promptsUI?.isRoute(requested);
     const systemPage=compositionUI?.isRoute(requested)&&!role&&!promptPage;
-    if (wasOpen && requested!==currentRoute && (saving || compositionUI?.isBusy() || capabilitiesUI.isBusy?.() || promptsUI?.isBusy())) {
+    if (wasOpen && requested!==currentRoute && (saving || hasOpenOrgModal() || compositionUI?.isBusy() || capabilitiesUI.isBusy?.() || promptsUI?.isBusy())) {
       history.replaceState(null,'',currentRoute); return;
     }
-    const leavingProjects = !!projectsPage && !projectsPage.hidden && !projectsOpen && !!projectHubUI?.isDirty?.();
+    if (!!projectsPage && !projectsPage.hidden && requested === currentRoute && !!projectHubUI?.isDirty?.()) return;
+    const leavingProjects = !!projectsPage && !projectsPage.hidden && requested !== currentRoute && !!projectHubUI?.isDirty?.();
     if (leavingProjects) {
       pendingRoute = requested;
       history.replaceState(null, '', currentRoute);
@@ -246,6 +294,8 @@
     page.hidden=!open; conversation.hidden=open||logsOpen||projectsOpen;
     if(logsPage)logsPage.hidden=!logsOpen;
     if(projectsPage)projectsPage.hidden=!projectsOpen;
+    syncRightRail(projectsOpen ? 'projects' : logsOpen ? 'logs' : open ? 'org' : 'chat');
+    syncModalRailLock();
     basicForm.hidden=organization ? role!=='basic' : modelPage||capabilityPage||systemPage||promptPage;
     form.hidden=!modelPage; capabilitiesPage.hidden=!capabilityPage;
     if(compositionPage)compositionPage.hidden=!systemPage;
@@ -345,10 +395,26 @@
     } catch (error) { basicFeedback(error.message, true); }
     finally { basicForm.inert = false; saving=false; }
   });
-  byId('settings-open').addEventListener('click', () => { location.hash = organization?organizationBase:'settings'; });
+  byId('topbar-projects-link')?.addEventListener('click', event => {
+    if (projectHubUI?.isActive?.() && location.hash.startsWith('#projects')) {
+      event.preventDefault();
+    }
+  });
+  byId('settings-open').addEventListener('click', () => {
+    if (!organization) {
+      if (location.hash !== '#settings') location.hash = '#settings';
+      return;
+    }
+    const onLogsOrProjects = logsUI?.isRoute(location.hash) || projectHubUI?.isRoute(location.hash);
+    const target = onLogsOrProjects && organizationReturnRoute?.startsWith('#settings')
+      ? organizationReturnRoute
+      : organizationBase;
+    if (location.hash === target) return;
+    location.hash = target;
+  });
   byId('settings-back').addEventListener('click', () => {
     if(promptsUI?.isBusy())return;
-    if (isDirty()) { pendingRoute = ''; byId('settings-discard').textContent = '放弃修改并返回'; byId('settings-unsaved').hidden = false; byId('settings-stay').focus(); }
+    if (!page.hidden && isDirty()) { pendingRoute = ''; byId('settings-discard').textContent = '放弃修改并返回'; byId('settings-unsaved').hidden = false; byId('settings-stay').focus(); }
     else location.hash = '';
   });
   byId('settings-stay').addEventListener('click', () => { byId('settings-unsaved').hidden = true; byId(page.getAttribute('aria-labelledby')).focus(); });

@@ -1921,7 +1921,7 @@
     // Layer 1 Bar
     const l1 = el('div', 'pm-layer1');
     const l1Tabs = el('div', 'pm-layer1-tabs');
-    for (const [key, label] of [['projects', '项目'], ['ops', '运营']]) {
+    for (const [key, label] of [['projects', '跟进'], ['ops', '运营']]) {
       const btn = el('button', `pm-layer1-btn${state.layer1 === key ? ' active' : ''}`, label);
       btn.type = 'button';
       btn.id = `pm-tab-${key}`;
@@ -1952,15 +1952,15 @@
     const refBtn = el('button', 'pm-icon-btn');
     refBtn.type = 'button';
     refBtn.id = 'pm-refresh-btn';
-    refBtn.title = '刷新项目与事项';
-    refBtn.setAttribute('aria-label', '刷新项目与事项');
+    refBtn.title = '刷新跟进与事项';
+    refBtn.setAttribute('aria-label', '刷新跟进与事项');
     refBtn.append(svgIcon('refresh', 13));
     refBtn.addEventListener('click', () => refresh({ force: true }));
 
     const closeBtn = el('button', 'pm-icon-btn');
     closeBtn.type = 'button';
     closeBtn.id = 'context-close';
-    closeBtn.setAttribute('aria-label', '收起项目与事项');
+    closeBtn.setAttribute('aria-label', '收起右侧跟进栏');
     closeBtn.textContent = '×';
     closeBtn.style.fontSize = '19px';
     closeBtn.addEventListener('click', () => window.jarvisLayout?.setOverview?.(false));
@@ -1974,11 +1974,12 @@
       scroller.tabIndex = -1;
       const box = el('div', 'pm-empty-box');
       box.append(el('div', 'pm-empty-title', '运营板块暂未开放'));
-      box.append(el('div', 'pm-empty-desc', '请先到「项目」查看事项进度和需要你决定的事。'));
+      box.append(el('div', 'pm-empty-desc', '请先到「跟进」查看事项进度和需要你决定的事。'));
       scroller.append(box);
       root.append(scroller);
       sidebar.replaceChildren(root);
-      sidebar.setAttribute('aria-label', '项目与事项');
+      sidebar.removeAttribute('aria-labelledby');
+      sidebar.setAttribute('aria-label', '跟进与事项');
       restoreFocus?.();
       return;
     }
@@ -2322,7 +2323,8 @@
         state.openMenuScope = null;
       }
     }
-    sidebar.setAttribute('aria-label', '项目与事项');
+    sidebar.removeAttribute('aria-labelledby');
+    sidebar.setAttribute('aria-label', '跟进与事项');
     restoreFocus?.();
   }
 

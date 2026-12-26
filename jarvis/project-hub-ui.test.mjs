@@ -897,9 +897,9 @@ test('Project Hub UI: topbar switching, SJ/external isolation, quick capture inb
     el.dispatchEvent(new w.Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
   };
 
-  // 1. Existing UI invariants + Topbar navigation & rename
-  assert.equal(d.querySelector('.topbar [data-operation-logs-link]'), null, 'must preserve standalone topbar invariant');
-  assert.ok(d.querySelector('.topbar .app-nav [aria-current="page"]')?.textContent.includes('工作台'));
+  // 1. Existing UI invariants + Unified right-rail navigation
+  assert.equal(d.querySelector('.topbar'), null, 'topbar removed in favor of unified right rail');
+  assert.ok(d.querySelector('.right-rail .app-nav [aria-current="page"]')?.textContent.includes('工作台'));
   assert.ok(byId('topbar-projects-link'));
   assert.equal(byId('projects-page').hidden, true);
   assert.equal(byId('conversation-page').hidden, false);

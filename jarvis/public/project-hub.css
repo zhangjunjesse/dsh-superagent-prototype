@@ -1,5 +1,9 @@
 .projects-page {
-  height: 100dvh;
+  position: relative;
+  isolation: isolate;
+  flex: 1;
+  height: 100%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -440,11 +444,11 @@
 .ph-inbox-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .ph-batch-bar {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: 20px;
   transform: translateX(-50%);
-  z-index: 25;
+  z-index: 30;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -488,8 +492,8 @@
 
 /* Slide-over L3 Detail Drawer */
 .ph-drawer-backdrop {
-  position: fixed;
-  inset: var(--topbar-height) 0 0 0;
+  position: absolute;
+  inset: 0;
   background: rgba(15, 23, 42, 0.18);
   z-index: 40;
   display: flex;

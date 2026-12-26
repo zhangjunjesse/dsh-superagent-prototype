@@ -86,7 +86,7 @@ async function open(t, { hash = '#logs', runtime = 'dsh', rows = [event(3), even
   return { w, d, id, go, input, submit, backend, requests, listRequests, tick, timers, setVisibility, downloads, blobs };
 }
 
-test('all four topbars reserve a centered navigation slot and log controls occupy a separate wrapping row', t => {
+test('unified right rail hosts navigation and tools while log controls occupy a separate wrapping status row', t => {
   const { window } = new JSDOM(html);
   t.after(() => window.close());
   const d = window.document;
@@ -98,33 +98,26 @@ test('all four topbars reserve a centered navigation slot and log controls occup
   const css = element => window.getComputedStyle(element);
   assert.equal(d.querySelector('#rsi-suggestions small').textContent, '请核对授权内容。填入输入框后，仍需你手动发送才会发起请求。');
   for (const id of ['conversation-page', 'projects-page', 'settings-page', 'operation-logs-page']) {
-    const header = d.querySelector('#' + id + ' > header');
-    assert.equal(header.children.length, 3, id);
-    const [brand, nav, actions] = header.children;
-    assert.ok(brand.querySelector('[data-assistant-initial]'));
-    assert.ok(brand.querySelector('[data-assistant-name]'));
-    assert.ok(nav.matches('.app-nav'));
-    assert.deepEqual([...nav.children].map(tab => tab.firstChild.textContent), ['工作台', '项目管理', '组织架构', '运行日志']);
-    const link = header.querySelector('[data-dsh-host-link]');
-    assert.ok(actions.contains(link));
-    assert.equal(link.textContent, '原生工作区');
-    assert.equal(link.title, '打开原生工作区');
-    assert.equal(css(header).display, 'grid', id);
-    assert.equal(css(header).gridTemplateColumns.replaceAll(' ', ''), 'minmax(0,1fr)max-contentminmax(max-content,1fr)', id);
-    assert.equal(css(nav).justifySelf, 'center', id);
-    assert.equal(css(brand).minWidth, '0px', id);
+    assert.equal(d.querySelector('#' + id + ' > header'), null, id + ' has no topbar');
   }
-  const header = d.querySelector('#operation-logs-page > .logs-topbar');
-  assert.ok(header.firstElementChild.matches('.logs-topbar-brand'));
-  assert.ok(header.lastElementChild.matches('[data-dsh-host-link]'));
-  assert.equal(header.querySelectorAll('button, details, [role="status"]').length, 0);
-  const bar = header.nextElementSibling;
-  assert.ok(bar.matches('.logs-status-bar'));
+  const rail = d.getElementById('app-right-rail');
+  assert.ok(rail?.matches('.right-rail'));
+  const nav = rail.querySelector('.rail-nav.app-nav');
+  assert.deepEqual([...nav.children].map(tab => tab.querySelector('span')?.textContent), ['工作台', '项目', '组织', '日志']);
+  const link = rail.querySelector('[data-dsh-host-link]');
+  assert.ok(link);
+  assert.equal(link.textContent, '打开原生工作区');
+  assert.equal(link.title, '打开原生工作区');
+  assert.equal(css(rail).display, 'flex');
+  assert.equal(css(rail).width, '60px');
+
+  const logsPage = d.getElementById('operation-logs-page');
+  const bar = logsPage.querySelector(':scope > .logs-status-bar');
+  assert.ok(bar);
   assert.ok(bar.nextElementSibling.matches('.logs-workspace'));
   for (const id of ['logs-count', 'logs-refresh-status', 'logs-refresh', 'logs-toggle-refresh', 'logs-coverage',
     'logs-coverage-summary', 'logs-coverage-since', 'logs-coverage-sources']) {
     assert.equal(d.querySelectorAll('#' + id).length, 1, id);
-    assert.equal(header.querySelector('#' + id), null, id);
     assert.ok(bar.contains(d.getElementById(id)), id);
   }
   assert.equal(css(bar).display, 'flex');
@@ -134,7 +127,7 @@ test('all four topbars reserve a centered navigation slot and log controls occup
   assert.equal(css(popover).position, 'absolute');
   assert.equal(css(popover).overflow, 'auto');
   assert.ok(Number(css(bar).zIndex) > 0);
-  for (let parent = popover.parentElement; parent !== header.parentElement; parent = parent.parentElement) {
+  for (let parent = popover.parentElement; parent !== logsPage; parent = parent.parentElement) {
     assert.doesNotMatch(css(parent).overflow, /hidden|clip|auto|scroll/);
   }
 });
@@ -188,14 +181,13 @@ test('logs are an independent DSH page and preserve conversation DOM, input and 
   const ui = await open(t, { hash: '' });
   const messages = [...ui.id('thread').children]; ui.input('input', '尚未发送的内容');
   assert.ok([...ui.d.querySelectorAll('[data-operation-logs-link]')].every(link => !link.hidden));
-  assert.equal(ui.d.querySelector('.topbar [data-operation-logs-link]'), null);
   ui.id('settings-open').click();
   await until(() => !ui.id('settings-page').hidden, 'settings page');
-  ui.d.querySelector('.settings-topbar [data-operation-logs-link]').click();
+  ui.d.querySelector('.right-rail [data-operation-logs-link]').click();
   await until(() => !ui.id('operation-logs-page').hidden && ui.id('logs-list').children.length === 2, 'logs page');
   assert.equal(ui.id('settings-page').hidden, true); assert.equal(ui.id('conversation-page').hidden, true);
   assert.match(ui.d.title, /^运行日志/); assert.equal(ui.d.activeElement, ui.id('operation-logs-title'));
-  assert.equal(ui.id('operation-logs-page').parentElement, ui.d.body);
+  assert.equal(ui.id('operation-logs-page').parentElement, ui.d.querySelector('.app-pages'));
   assert.equal(ui.id('logs-count').textContent, '匹配 3 条 · 已显示 2 条');
   assert.deepEqual([...ui.id('logs-list').querySelectorAll('[data-log-id]')].map(button => button.dataset.logId), ['3', '2']);
   assert.match(ui.id('logs-coverage-since').textContent, /^记录开始时间：.*每个流程只显示已保存的记录/);
@@ -209,8 +201,8 @@ test('logs are an independent DSH page and preserve conversation DOM, input and 
   await ui.go('#settings/organization/child/worker');
   await until(() => ui.id('superagent-engine-host')?.dataset.section === 'execution', 'child Worker execution settings');
   assert.equal(ui.id('superagent-engine-host').dataset.instance, 'child');
-  await ui.go('#logs'); assert.equal(ui.id('logs-organization').getAttribute('href'), '#settings/organization/child/worker');
-  ui.id('logs-organization').click(); await until(() => ui.w.location.hash.endsWith('/child/worker') && !ui.id('composition-page').hidden, 'original organization');
+  await ui.go('#logs');
+  ui.id('settings-open').click(); await until(() => ui.w.location.hash.endsWith('/child/worker') && !ui.id('composition-page').hidden, 'original organization');
   assert.equal(ui.id('composition-page').querySelector('[data-current-instance]').dataset.currentInstance, 'child');
   assert.equal(ui.requests.filter(request => request.method !== 'GET').length, 0);
 });
@@ -658,7 +650,7 @@ test('logs navigation uses the existing draft and in-flight save guards', async 
   ui.id('settings-stay').click(); assert.equal(ui.id('setting-model').value, 'unsaved-value');
   await ui.go('#logs'); ui.id('settings-discard').click(); await until(() => !ui.id('operation-logs-page').hidden);
   assert.equal(ui.id('setting-model').value, 'fixture');
-  ui.id('logs-organization').click(); await until(() => !ui.id('settings-form').hidden);
+  ui.id('settings-open').click(); await until(() => !ui.id('settings-form').hidden);
   ui.input('setting-model', 'saved-value'); let finish;
   ui.backend.hook = request => request.method === 'PUT' ? new Promise(resolve => { finish = () => resolve(Response.json({ revision: 2, hasKey: false, value: request.body.value })); }) : undefined;
   ui.submit('settings-form'); await until(() => finish); await ui.go('#logs');
@@ -933,7 +925,7 @@ test('desktop scrolls the log pane while mobile lets the page grow through the l
   page.hidden = false;
   const css = element => window.getComputedStyle(element);
   const panel = page.querySelector('.logs-list-panel');
-  assert.equal(css(page).height, '100dvh');
+  assert.equal(css(page).height, '100%');
   assert.equal(css(page).overflow, 'hidden');
   assert.equal(css(panel).overflow, 'auto');
   // jsdom does not evaluate viewport widths. Apply the matching rules in source order.
@@ -944,7 +936,7 @@ test('desktop scrolls the log pane while mobile lets the page grow through the l
   addCSS(mobileRules.flatMap(rule => [...rule.cssRules].map(child => child.cssText)).join('\n'));
   assert.equal(css(page).minHeight, '100dvh');
   for (const id of ['logs-list', 'logs-more']) {
-    for (let element = d.getElementById(id).parentElement; element !== d.body; element = element.parentElement) {
+    for (let element = d.getElementById(id).parentElement; element !== page.parentElement; element = element.parentElement) {
       const style = css(element);
       assert.equal(style.height, 'auto', element.className);
       assert.equal(style.maxHeight, 'none', element.className);
@@ -1293,13 +1285,13 @@ test('Token controls stay in the dock and preserve both header rows, department 
   const ui = await openUsage(t, { hash: '#logs?trace=sample-flow', pipeline,
     reply: () => ({ total: 1, summary: { ...usageSummary, totalGroups: 1 } }) });
   const page = ui.id('operation-logs-page');
-  const topbar = page.querySelector(':scope > .logs-topbar'), status = page.querySelector(':scope > .logs-status-bar');
+  const rail = ui.id('app-right-rail'), status = page.querySelector(':scope > .logs-status-bar');
   const dock = page.querySelector(':scope > .logs-workspace > .logs-main-stage > .logs-controls-dock');
-  const protectedElements = [topbar, status, ...topbar.querySelectorAll('*'), ...status.querySelectorAll('*')];
-  const original = [topbar.outerHTML, status.outerHTML];
+  const protectedElements = [status, ...status.querySelectorAll('*')];
+  const original = [rail.outerHTML, status.outerHTML];
   const departments = () => [...ui.id('logs-handoff-rail').querySelectorAll('[data-pipeline-org]')].map(el => el.dataset.pipelineOrg);
   const checkLayout = () => {
-    assert.deepEqual([topbar.outerHTML, status.outerHTML], original);
+    assert.deepEqual([rail.outerHTML, status.outerHTML], original);
     assert.ok(protectedElements.every(element => page.contains(element)));
     assert.deepEqual(departments(), ['', 'second', 'first']);
     for (const control of [ui.usageButton, ui.id('logs-usage-filters'), ui.id('logs-usage-back'),
@@ -2266,9 +2258,9 @@ async function openTimeline(t, { traces = sampleTraces, reply = timelineFixture,
   } };
 }
 
-test('执行图 stays in the dock, selects the newest running task and never mutates either header row', async t => {
+test('执行图 stays in the dock, selects the newest running task and never mutates the status row or right rail', async t => {
   const ui = await openTimeline(t);
-  const headers = ['.logs-topbar', '.logs-status-bar'].map(selector => ui.d.querySelector(selector));
+  const headers = ['#app-right-rail', '.logs-status-bar'].map(selector => ui.d.querySelector(selector));
   const original = headers.map(element => element.outerHTML);
   const changes = [], observer = new ui.w.MutationObserver(records => changes.push(...records));
   for (const element of headers) observer.observe(element, { subtree: true, attributes: true, characterData: true, childList: true });

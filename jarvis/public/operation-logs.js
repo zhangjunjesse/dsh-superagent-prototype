@@ -1814,7 +1814,8 @@
       active = true;
       const restoreId = resumeDetailId;
       resumeDetailId = null;
-      byId('logs-organization').href = typeof returnRoute === 'string' && returnRoute.startsWith('#settings') ? returnRoute : '#settings/organization';
+      const logsOrg = byId('logs-organization');
+      if (logsOrg) logsOrg.href = typeof returnRoute === 'string' && returnRoute.startsWith('#settings') ? returnRoute : '#settings/organization';
       const trace = routeTrace(location.hash);
       if (trace !== filters.trace) {
         if (trace) showTrace(trace);

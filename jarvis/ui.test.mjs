@@ -47,7 +47,11 @@ test('live DOM: separate settings, persistence, real message events, context, st
   }
   t.after(async () => { for (const w of windows) w.close(); await app.close(); await new Promise(resolve => upstream.close(resolve)); rmSync(directory, { recursive: true, force: true }); });
   let ui = await openPage();
-  assert.equal(ui.byId('context-sidebar').hidden, true, 'conversation starts without the overview competing for attention');
+  assert.equal(ui.byId('context-sidebar').hidden, false, 'workspace starts with the right sidebar expanded by default');
+  assert.equal(ui.byId('context-toggle').getAttribute('aria-expanded'), 'true');
+  ui.byId('context-toggle').click();
+  assert.equal(ui.byId('context-sidebar').hidden, true);
+  assert.equal(ui.byId('context-toggle').getAttribute('aria-expanded'), 'false');
   ui.byId('context-toggle').click();
   assert.equal(ui.byId('context-sidebar').hidden, false);
   assert.equal(ui.byId('context-toggle').getAttribute('aria-expanded'), 'true');
@@ -85,7 +89,8 @@ test('live DOM: separate settings, persistence, real message events, context, st
   assert.equal(ui.byId('mission-modal'), null, 'the former sample-task modal is removed');
   ui.byId('input').value = '保留聊天草稿';
   ui.byId('input').dispatchEvent(new ui.w.Event('input', { bubbles: true }));
-  ui.byId('context-toggle').click(); ui.byId('context-close').click();
+  if (ui.byId('context-sidebar').hidden) ui.byId('context-toggle').click();
+  ui.byId('context-close').click();
   assert.equal(ui.byId('input').value, '保留聊天草稿');
   assert.equal(ui.byId('send-message').disabled, false, 'the overview preserves the composer state');
   ui.byId('input').value = '你好';
