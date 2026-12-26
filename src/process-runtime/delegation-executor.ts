@@ -32,7 +32,9 @@ export interface DelegationBinding {
   /** An accepted ordinary retry fences inputs to the old producer until its scoped cleanup has settled. */
   replacement?: { operationId: string; stopped?: DelegationSnapshot; followupInputId?: string; needsDecision?: true; explicitReason?: true };
 }
-const selections = family<string | { target: string; materialRequirements?: TaskMaterialRequirement[] }, [string]>('process-delegation:route:')
+type InspectedTools = ReadonlyMap<string, readonly string[]>
+type Selection = { target: string; targets?: string[]; inspected?: { id: string; tools: string[] }[]; materialRequirements?: TaskMaterialRequirement[] }
+const selections = family<string | Selection, [string]>('process-delegation:route:')
 type Binding = DelegationBinding
 const outgoing = family<Binding, [string]>('process-delegation:out:')
 type BindingKey = ReturnType<typeof outgoing>
@@ -79,8 +81,12 @@ type IdleBinding =
 const taskMaterialBindings = family<TaskMaterialBundle, [string]>('process-delegation:task-materials:')
 // Keep this exact legacy projection recognizable after restart, including rows whose error/hash were already cleared.
 const TRANSPORT_UNAVAILABLE = 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.'
+const TOOLS_UNAVAILABLE = '部门执行权限已变更，缺少任务所需的工具，尚未提交该部门的任务。'
 const NO_CHILD_TICKET = 'The failed child has no receiving ticket. Its pending input could not be delivered.'
-type Config = { instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean }
+type Config = {
+  instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
+  inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
+}
 
 function admissionRejected(snapshot: DelegationSnapshot, commandId: string): boolean {
   if (snapshot.admissionFence?.submitId === commandId && snapshot.status === 'stopped'
@@ -173,7 +179,7 @@ export class DelegationExecutor {
   }
 
   /** Stored selection outlives catalog readiness; retries cannot move an existing task. */
-  private selection(triggerId: string): { target: string; materialRequirements?: TaskMaterialRequirement[] } | undefined {
+  private selection(triggerId: string): Selection | undefined {
     const raw = this.store.get(selections(triggerId))
     if (typeof raw === 'string') return { target: raw }
     return raw && typeof raw.target === 'string' ? raw : undefined
@@ -183,19 +189,40 @@ export class DelegationExecutor {
     return this.selection(triggerId)?.materialRequirements?.map(item => TaskMaterialRequirementSchema.parse(item))
   }
 
-  select(triggerId: string, target?: string, rawRequirements?: readonly TaskMaterialRequirement[]): void {
-    const prior = this.selection(triggerId), selection = target ?? 'local'
-    if (prior && prior.target !== selection) throw new Error('Task execution target is already fixed')
-    if (target && (!this.send || !this.config.delegationTargets?.some(item => item.instanceId === target))) throw new Error('Unknown or unavailable delegation target')
-    if (target && !prior && !this.ready(target)) throw new Error('The selected child is not ready for new tasks')
+  select(triggerId: string, target?: string | readonly string[], rawRequirements?: readonly TaskMaterialRequirement[], inspected?: InspectedTools): void {
+    const prior = this.selection(triggerId)
+    const ids = target === undefined ? [] : typeof target === 'string' ? [target] : [...target]
+    if (typeof target !== 'string' && target !== undefined && (ids.length < 2 || ids.length > 8 || new Set(ids).size !== ids.length))
+      throw new Error('Choose 2–8 distinct direct children')
+    if (prior && fingerprint(prior.targets ?? [prior.target]) !== fingerprint(ids.length ? ids : ['local']))
+      throw new Error('Task execution target is already fixed')
     const trigger = this.store.triggers.get(triggerId)
     const ceiling = trigger && this.incoming?.toolsForTrigger(trigger)
-    if (target && ceiling && !this.config.delegationTargets?.find(item => item.instanceId === target)?.tools.some(tool => ceiling.includes(tool)))
-      throw new Error('The selected child has no capability within the original task grant')
+    for (const id of ids) {
+      const child = this.config.delegationTargets?.find(item => item.instanceId === id)
+      if (!id || id === 'local' || id === this.config.instanceId || !this.send || !child)
+        throw new Error('Unknown or unavailable delegation target')
+      if (!prior && !this.ready(id)) throw new Error('The selected child is not ready for new tasks')
+      if (!child.tools.some(tool => this.config.workerTools.includes(tool) && (!ceiling || ceiling.includes(tool))
+        && (!inspected || inspected.get(id)?.includes(tool))))
+        throw new Error('The selected child has no capability within the original task grant')
+    }
     const requirements = rawRequirements === undefined ? undefined : rawRequirements.map(item => TaskMaterialRequirementSchema.parse(item))
     if (prior?.materialRequirements && JSON.stringify(prior.materialRequirements) !== JSON.stringify(requirements ?? []))
       throw new Error('Task material contract is already fixed')
-    this.store.set(selections(triggerId), { target: selection, ...(requirements !== undefined ? { materialRequirements: requirements } : {}) })
+    if (prior) return
+    this.store.set(selections(triggerId), { target: ids[0] ?? 'local', ...(ids.length > 1 && { targets: ids }),
+      ...(inspected && { inspected: ids.map(id => ({ id, tools: [...inspected.get(id)!] })) }),
+      ...(requirements !== undefined ? { materialRequirements: requirements } : {}) })
+  }
+  bindInitialTargets(ticket: Ticket): void {
+    const selection = this.selection(ticket.origin.triggerId)
+    if (!selection?.targets) return
+    const assignment = latestAssignment(ticket)
+    if (!assignment || ticket.assignments.length !== 1 || assignment.state !== 'pending')
+      throw new Error('Parallel routing requires a new assignment')
+    assignment.executionTargets = [...selection.targets]
+    assignment.executionTarget = selection.target
   }
   private targets(ticket: Ticket, assignment = latestAssignment(ticket)): string[] {
     if (assignment?.executionTargets && assignment.executionTargets.length > 1) return [...assignment.executionTargets]
@@ -264,17 +291,51 @@ export class DelegationExecutor {
       this.stoppedSnapshot(row, proof)
     }
   }
-  start(ticket: Ticket, assignment: Assignment, signal?: AbortSignal): Promise<void> {
+  start(ticket: Ticket, assignment: Assignment, signal?: AbortSignal, inspected?: InspectedTools): Promise<void> {
     // Core starts the replacement inside a synchronous SQLite transaction.
     // An unverified stop must roll it back before any host IPC can begin.
     this.assertReplacement(ticket, assignment)
-    return this.admit(ticket, assignment, signal)
+    return this.admit(ticket, assignment, signal, inspected)
   }
-  private async admit(ticket: Ticket, assignment: Assignment, signal?: AbortSignal): Promise<void> {
+  /** Narrow before the first attempt or after a verified missing query. Never rewrite an accepted binding. */
+  private narrowPending(name: BindingKey, row: Binding, ticket: Ticket, inspected?: InspectedTools): boolean {
+    const request = row.request, id = request.targetInstanceId
+    if ((row.parallelTarget !== undefined && row.parallelTarget !== id) || request.parentDecisionId !== ticket.decisionId
+      || row.accepted || row.snapshot?.ticketId || row.stopped || this.pollSuperseded(row)) return false
+    const target = this.config.delegationTargets?.find(item => item.instanceId === id)
+    if (!target || !this.ready(id)) throw new Later('Delegation target is no longer ready')
+    const allowed = this.targetTools(ticket, target)
+    const tools = request.tools.filter(tool => allowed.includes(tool) && (!inspected || inspected.get(id)?.includes(tool)))
+    if (tools.length === request.tools.length && tools.length) return true
+    this.store.setIfChanged(targetGrants(key(ticket.id, id)), { ticketId: ticket.id, target: id, tools })
+    const context = request.taskContext
+    if (!tools.length || context?.materialRequirements?.some(item => item.required && item.tool && !hasOperationGrant(item.tool, tools))
+      || context?.materialMode === 'pull' && context.handoff?.length && !tools.includes('read')) return false
+    const narrowed = DelegationRequestSchema.parse({ ...request, tools })
+    const history = outboundHistory(request.delegationId), index = this.store.get(history)
+    if (index) {
+      if (index.binding !== fingerprint(request)) throw new Error('Delegation history binding mismatch')
+      this.store.set(history, { ...index, binding: fingerprint(narrowed) })
+    }
+    row.request = narrowed
+    this.store.setIfChanged(name, row)
+    return true
+  }
+  private async admit(ticket: Ticket, assignment: Assignment, signal?: AbortSignal, inspected?: InspectedTools): Promise<void> {
     if (signal?.aborted) throw new Later('Delegation admission is suspended')
     const targetIds = this.targets(ticket, assignment)
     // An effect can survive a crash between the atomic binding and queue cleanup.
-    if (targetIds.length && targetIds.every(id => this.store.get(this.name(ticket.id, assignment.id, targetIds.length > 1 ? id : undefined)))) return
+    if (targetIds.length && targetIds.every(id => this.store.get(this.name(ticket.id, assignment.id, targetIds.length > 1 ? id : undefined)))) {
+      if (targetIds.length > 1 && inspected) this.store.atomic(() => {
+        for (const { name, row } of this.entriesFor(ticket.id, assignment.id)) {
+          const owner = this.current(row)
+          // Attempted and legacy requests must wait for a query confirming the child is missing.
+          if (row.submitAttempted === false && owner && owner.decisionId === ticket.decisionId)
+            this.narrowPending(name, row, owner, inspected)
+        }
+      })
+      return
+    }
     const inherited = this.incoming?.forward(ticket, assignment)
     // A descendant may only inherit the original host-issued contract. A new
     // provider is consulted for a root outbound binding, never for a child
@@ -311,16 +372,21 @@ export class DelegationExecutor {
       if (!current || !liveTicket(current) || current.decisionId !== ticket.decisionId || !active || active.id !== assignment.id || active.state === 'ended') return
       this.assertReplacement(current, active)
       if (fingerprint(this.targets(current, active)) !== fingerprint(targetIds)) throw new Error('The delegation targets changed during host admission')
-      this.bind(current, active, targetIds, declaredRequirements, produced, providerFailed)
+      this.bind(current, active, targetIds, declaredRequirements, produced, providerFailed, inspected)
     })
   }
   private bind(ticket: Ticket, assignment: Assignment, targetIds: string[], declaredRequirements: TaskMaterialRequirement[] | undefined,
-    produced: TaskMaterialBundle | undefined, providerFailed: boolean): void {
+    produced: TaskMaterialBundle | undefined, providerFailed: boolean, inspected?: InspectedTools): void {
+    const selected = ticket.assignments[0]?.id === assignment.id ? this.selection(ticket.origin.triggerId)?.inspected : undefined
     const isParallel = targetIds.length > 1
     const resolved = targetIds.map(targetId => {
       const capability = this.config.delegationTargets?.find(item => item.instanceId === targetId)
       if (!capability) throw new Error('The fixed child target is no longer configured')
-      const tools = this.targetTools(ticket, capability)
+      if (isParallel && !this.ready(targetId)) throw new Later('A parallel child is no longer ready for admission')
+      // Both the original selection and the current admission bound this request, even after recovery.
+      const original = selected?.find(item => item.id === targetId)
+      const tools = this.targetTools(ticket, capability).filter(tool =>
+        (!selected || original?.tools.includes(tool)) && (!inspected || inspected.get(targetId)?.includes(tool)))
       if (!tools.length) throw new Error('Parent and child have no common execution capability')
       return { capability, tools }
     })
@@ -791,15 +857,25 @@ export class DelegationExecutor {
     })
   }
   verifyResearchCompletion(ticket: Ticket, assignment: Assignment, trigger: Trigger | undefined): void {
-    const row = this.store.get(this.name(ticket.id, assignment.id))
-    const text = trigger?.text ?? row?.request.taskContext?.source.text ?? ''
-    if (!text.startsWith('[RSI-RESEARCH/') || !text.includes('[RSI-SOURCE/')) return
-    if (!trigger || !row?.snapshot || row.stopped || row.error || row.request.parentDecisionId !== ticket.decisionId ||
-      row.request.taskContext?.source.text !== text || row.request.taskContext.source.triggerId !== trigger.id ||
-      row.request.parentAssignmentId !== assignment.id || row.request.parentTicketId !== ticket.id)
+    const research = (text: string | undefined) => text?.startsWith('[RSI-RESEARCH/') && text.includes('[RSI-SOURCE/')
+    if (trigger && !research(trigger.text)) return
+    const entries = this.entriesFor(ticket.id, assignment.id)
+    if (!trigger && !entries.some(({ row }) => research(row.request.taskContext?.source.text))) return
+    const targets = this.targets(ticket, assignment)
+    if (!trigger || trigger.id !== ticket.origin.triggerId || !entries.length || entries.length !== targets.length)
       throw new Error('Missing current research assignment')
-    this.verify(row, row.snapshot)
-    verifyResearchReceipt(text, row.snapshot)
+    for (const [index, { row }] of entries.entries()) {
+      const { request, snapshot } = row
+      if (!snapshot || row.stopped || row.error || snapshot.status !== 'completed' || snapshot.question ||
+        request.parentDecisionId !== ticket.decisionId || request.targetInstanceId !== targets[index] ||
+        request.taskContext?.source.text !== trigger.text || request.taskContext.source.triggerId !== trigger.id ||
+        request.parentAssignmentId !== assignment.id || request.parentTicketId !== ticket.id)
+        throw new Error('Missing current research assignment')
+      this.verify(row, snapshot)
+    }
+    // Only the authorized producer can supply the receipt, regardless of sibling order.
+    const producer = entries.find(({ row }) => row.request.targetInstanceId === 'development')
+    verifyResearchReceipt(trigger.text, producer?.row.snapshot)
   }
   authorizeReview(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void {
     const ceiling = this.toolsFor?.(ticket) ?? this.config.workerTools
@@ -1478,15 +1554,36 @@ export class DelegationExecutor {
         return
       }
       if (snapshot.status === 'missing' && !row.stopped) {
-        if (this.frozen()) return
-        if (row.supply) {
-          const active = this.current(row), target = this.config.delegationTargets?.find(t => t.instanceId === row.request.targetInstanceId)
-          if (!active || !target || !this.ready(target.instanceId) || !this.engine.router.authorizeHelp(active, row.request.parentAssignmentId)
+        if (!owner || this.frozen()) return
+        const pending = row, targetId = pending.request.targetInstanceId
+        const checkSupply = (active: Ticket) => {
+          if (!row.supply) return
+          const target = this.config.delegationTargets?.find(t => t.instanceId === targetId)
+          if (!target || !this.ready(targetId) || !this.coordination?.needed(row)
+            || !this.engine.router.authorizeHelp(active, row.request.parentAssignmentId)
             || !row.request.tools.every(tool => this.targetTools(active, target).includes(tool)))
             throw new Later('Supplemental producer is no longer ready or authorized')
         }
-        row.submitAttempted = true
-        this.store.setIfChanged(name, row)
+        checkSupply(owner)
+        // A crash can leave the attempt marker set before transport. Inspect every missing child,
+        // then recheck ownership and cancellation without holding a transaction across host IPC.
+        const inspect = this.config.inspectSubmission
+        const inspected = inspect ? await inspect(owner, targetId) : undefined
+        const allowed = this.store.atomic(() => {
+          row = reload()
+          if (this.pollSuperseded(row) || row.stopped || this.frozen() || row.submitAttempted !== pending.submitAttempted
+            || row.parallelTarget !== pending.parallelTarget || fingerprint(row.request) !== fingerprint(pending.request)) return
+          const active = this.current(row)
+          if (!active || active.decisionId !== owner.decisionId) return
+          checkSupply(active)
+          if (inspect && !inspected?.has(targetId)) return false
+          if (!this.narrowPending(name, row, active, inspected)) return false
+          row.submitAttempted = true
+          this.store.setIfChanged(name, row)
+          return true
+        })
+        if (allowed === false) throw new Later(TOOLS_UNAVAILABLE)
+        if (!allowed) return
         snapshot = await this.send(row.request)
         row = reload()
         if (this.pollSuperseded(row)) return
@@ -1566,7 +1663,8 @@ export class DelegationExecutor {
       const assignment = ticket && latestAssignment(ticket), report = assignment?.report
       const preserve = assignment?.resultReviews?.at(-1)?.decision?.kind === 'accept'
         || report && ['blocked', 'failed'].includes(report.state) && report.summary !== TRANSPORT_UNAVAILABLE
-      if (ticket && !latest.supply && !preserve && latest.error !== message) this.report(ticket, { state: 'blocked', summary: TRANSPORT_UNAVAILABLE })
+      if (ticket && !latest.supply && !preserve && latest.error !== message)
+        this.report(ticket, { state: 'blocked', summary: error instanceof Later && error.message === TOOLS_UNAVAILABLE ? TOOLS_UNAVAILABLE : TRANSPORT_UNAVAILABLE })
       delete latest.reportHash
       const failures = (latest.failures ?? 0) + 1
       this.store.setIfChanged(name, { ...latest, error: message, failures, retryAt: Date.now() + Math.min(30000, 1000 * 2 ** Math.min(failures - 1, 5)) })

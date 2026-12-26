@@ -6,7 +6,7 @@ import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.m
 import { JarvisPrompts } from './prompts.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
-import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
+import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
@@ -571,6 +571,7 @@ export class JarvisRuntime {
           ? `工具 ${call.name} 已被用户关闭` : `贾维斯仅可直接读取、查询和计算；${call.name} 应通过任务交办由 Worker 执行`;
     }));
     this.bindExecutionLifecycle(agent);
+    this.bindings.push(...bindDailyGlob(agent, this.config.workspace));
     // Native restrictions apply to inherited tools; this also filters own/local tools
     // and later registrations at the actual model-schema assembly boundary.
     this.bindings.push(agent.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -598,7 +599,11 @@ export class JarvisRuntime {
       const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
       this.assertLease(lease); execution.signal?.throwIfAborted();
       const result = await next();
-      this.assertLease(lease); execution.signal?.throwIfAborted(); return result;
+      this.assertLease(lease);
+      if (execution.name === 'glob' && execution.signal?.aborted && result?.isError === true &&
+          result.error?.info?.code === 'ABORTED') return result;
+      execution.signal?.throwIfAborted();
+      return result;
     }, { prepend: true }));
     this.bindings.push(agent.ctx.on('tools/result', execution => {
       const work = this.nativeWork.get(execution);

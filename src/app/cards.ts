@@ -1,4 +1,5 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type ResultReview, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { safeEnd } from '../sources/delegation-context.ts'
@@ -27,10 +28,35 @@ function cardState(ticket: Ticket): TicketCardState {
   if (stage.stage === 'person') return `person/${stage.action}`
   return stage.stage === 'idle' ? 'idle' : stage.stage === 'working' && stage.action ? 'working/queued' : 'working'
 }
+type ReplySources = { get(id: string): Trigger | undefined }
+// Resource and notice formatters receive plain tickets. Scope their lookup to the calling
+// runtime so concurrent organizations never share a trigger directory or mutate ticket channels.
+const replySources = new AsyncLocalStorage<ReplySources>()
+export function withReplySources<T>(sources: ReplySources, project: () => T): T {
+  return replySources.run(sources, project)
+}
+/** Only a current question has already passed Core's mandatory human channel check. */
+export function hasExternalAsker(ticket: Ticket, id: string | undefined, sources = replySources.getStore()) {
+  if (!id) return false
+  if (!sources) return ticket.attention?.triggerId === id
+  const trigger = sources.get(id)
+  return !!trigger?.human && !!trigger.channel
+}
+/** Reveal availability without exposing channel identifiers or treating an asker as a result destination. */
+export function replyCapability(ticket: Ticket, sources = replySources.getStore()) {
+  if (ticket.channels.length || sources?.get(ticket.origin.triggerId)?.channel) return { reply_channel: true }
+  if (hasExternalAsker(ticket, ticket.attention?.triggerId, sources) || ticket.answers?.some(id => hasExternalAsker(ticket, id, sources)))
+    return { reply_channel: true, ...(ticket.mandate.basis.via === 'delegation' && {
+      result_delivery: 'Results return automatically to the parent through delegation. Reply only to the linked human question.',
+    }) }
+  return { reply_channel: false, ...(ticket.mandate.basis.via === 'delegation' && {
+    result_delivery: 'Results return automatically to the parent through delegation. Do not call orchestrator_reply.',
+  }) }
+}
 export function ticketCard(ticket: Ticket) {
   const ended = ticket.ended && { at: ticket.ended.at, by: ticket.ended.by, reason: ticket.ended.reason ?? ticket.ended.outcome }
   const { attention } = ticket
-  return { ticket_id: ticket.id, title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
+  return { ticket_id: ticket.id, ...replyCapability(ticket), title: ticket.title, state: cardState(ticket), strength: ticket.mandate.strength,
     ...(pullOf(ticket) ? { pr_number: pullOf(ticket) } : {}), ...(ended ? { ended } : {}),
     ...(attention ? { attention: { question: attention.question, ...attention.triggerId ? { trigger_id: attention.triggerId } : {} } } : {}),
     preview: preview(latestReport(ticket)?.summary ?? ''), read: `ticket/${ticket.id}` }

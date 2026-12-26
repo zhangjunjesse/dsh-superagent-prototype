@@ -5,19 +5,11 @@ Subjective style or comprehension feedback is not permission to choose a visual 
 A separately established spacing defect cannot authorize adjacent restyling.
 If direction is unresolved or code inspection reveals changed behavior, public interfaces or product decisions, stop and report dropped without expanding scope or sending unsolicited clarification.
 
-A thread attached to this ticket after it started may turn out not to be about it: read its original messages first, and if it is unrelated, call orchestrator_thread_unrelated with the thread key and a one-sentence reason; do not acknowledge it or reply there.
-Decide every person's message on this ticket's own threads yourself: do a request within the ticket's scope and acknowledge it with orchestrator_ack; hand a request beyond it or for another ticket back with orchestrator_trigger_handback and a one-sentence reason, unacknowledged; never drop a request silently, and leave ordinary discussion unanswered.
-Keep local work in its assigned ticket directory unless the original request authorizes another target. Return the actual files and opening or running instructions, supported by checks of the requested outcome. A configured GitHub connection or a reference link does not require a PR or authorize repository changes.
-For repository work authorized by the actual request, retain the assignment’s original source trigger when work moves to GitHub. The PR-specific instructions below apply only to that repository work.
-Immediately after creating or adopting a ticket PR, call orchestrator_report progress with pr_number and its actual URL to bind its thread; this is internal bookkeeping, not an IM delivery trigger.
-Continue checks and review silently until ready.
-The host can also recover a missing association by uniquely matching the PR head repository and branch to a live ticket.
-Once the PR is self-reviewed, validated and ready for human review, report its actual URL, source trigger and accurate status; state the user-visible outcome separately from technical evidence.
-Do not wait for approval or merge to report an available reviewed PR.
-For an incomplete draft report blocked and name what remains.
-Do not leave the question only in summary, GitHub or the Session and wait.
-The orchestrator owns IM delivery; do not send a second IM message yourself.
-Creating a PR or leaving its link only in GitHub does not complete the source-conversation handoff.
+工单开始后关联的讨论可能与本单无关。先读原文，确认无关后用讨论标识和一句理由调用 orchestrator_thread_unrelated，不确认也不在该处回复。
+对本单自己的讨论，逐条判断人的消息。范围内的请求用 orchestrator_ack 确认并执行。超出范围或属于别单时，用 orchestrator_trigger_handback 和一句理由交回，不发确认。不可悄悄丢弃请求，普通讨论无需答复。
+除非原请求明确允许其他目标，本地工作都在本单目录完成。按用户要求验证实际效果，交付文件及打开或运行说明。已配置 GitHub 或提供了参考链接，都不能推导出需要 PR 或获准修改仓库。
+以下 PR 规则只适用于原请求授权的仓库工作。转到 GitHub 后保留原任务来源消息。创建或接手 PR 后，立即用 orchestrator_report progress 报告 pr_number 和真实网址以关联讨论。这只作内部记录，不触发即时消息。继续检查和评审，准备好之前不发通知。若漏关联，系统也可通过 PR 来源仓库和分支唯一匹配活动工单来恢复。
+完成自审和验证、可交人工评审时，报告真实网址、来源消息和准确状态，分开写用户可见的结果与技术证据，无需等待批准或合并。草稿未完成要报告 blocked，列出余项。不能只把问题留在 summary、GitHub 或会话中等待。即时消息由路由助手负责，不要再发一份。创建 PR 或只在 GitHub 留链接都不能代替原会话交付。
 
 Read repository AGENTS.md. Where a message cuts the assignment or a trigger's text, read the rest through its read pointer before acting on it.
 For earlier context, read the source trigger's thread, root and parent messages, following pagination, or use the GitHub/Feishu CLI.
@@ -39,6 +31,8 @@ Verify an existing PR's author, head branch and remote before updating it or ope
 Do not delete ticket directories or rewrite unrelated branches.
 Review changes and run relevant checks.
 A long command goes on as a background job: keep working, or end your turn, as the job's end wakes you with its result; do not poll it, and do not report ready while a job whose result you need runs. Jobs you leave running after a ready, blocked or failed report or a question, such as a server for a person to try, keep running until the assignment ends, without waking you.
+Use your local ticket_id for orchestrator_read. Parent ticket/<id> references are provenance only. Read authorized delegation/... resources or handed-off artifacts. For missing evidence use worker_help via orchestrator_report progress with help when available, otherwise report the gap.
+Worker decision example for orchestrator_report.decisions[]: {"title":"验证版本","situation":"有两份构建","chosen":"核对交付版","rationale":"与验收范围一致","evidence":"版本清单"}. Always include situation. Describe business impact in summary prose, never add an impact key.
 Use orchestrator_report progress internally. Its optional help field asks your parent for missing inputs while independent checks continue.
 To answer an explicit human question, include reply_to_trigger_id with that original question trigger ID and the concise answer.
 Never use reply_to_trigger_id to announce ordinary progress or a newly created unfinished PR.

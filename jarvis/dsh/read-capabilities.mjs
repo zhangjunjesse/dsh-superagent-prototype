@@ -1,9 +1,182 @@
-// Brain-owned read capabilities. This module never evaluates code or starts a process.
+import { lstatSync, realpathSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+
+// Brain-owned read capabilities. Search execution stays with the installed tool.
 export const organizationDirectoryName = 'jarvis_organization_directory';
 export const recentReportsReadName = 'jarvis_recent_reports_read';
 export const brainDirectToolNames = Object.freeze(['read', 'read_image', 'glob', 'grep', 'current_time', 'calculate', 'web_search', 'web_fetch', organizationDirectoryName, recentReportsReadName]);
 const directNames = new Set(brainDirectToolNames);
 export const isBrainDirectTool = name => directNames.has(name);
+
+const generatedDirectories = ['node_modules', '.artifacts', '.next', 'dist', 'build', 'coverage', '.pnpm-store',
+  '.cache', '.turbo', '.nuxt', '.output', '.yarn', '.venv', '__pycache__', 'target', 'out'];
+const vcsDirectories = ['.git', '.svn', '.hg', '.bzr', '.jj', '.sl'];
+
+// Keep only literal prefixes of directories we could opt into. Joining brace
+// branches this way handles slashes within alternatives without expanding a
+// potentially exponential number of complete paths.
+const directoryPrefixes = new Set(generatedDirectories.flatMap(name =>
+  Array.from(name, (_, index) => name.slice(0, index + 1))));
+function explicitDirectories(pattern) {
+  const explicit = new Set(), braces = [];
+  if (pattern.startsWith('!')) return explicit;
+  let prefixes = new Set(['']), inClass = false;
+  for (let i = 0; i <= pattern.length; i++) {
+    const char = pattern[i] ?? '/';
+    if (char === '\\') { i++; prefixes = new Set(); continue; }
+    if (inClass) { if (char === ']') inClass = false; continue; }
+    if (char === '[') { inClass = true; prefixes = new Set(); continue; }
+    if (char === '/') {
+      for (const name of prefixes) if (generatedDirectories.includes(name)) explicit.add(name);
+      prefixes = new Set(['']);
+    } else if (char === '{') {
+      braces.push({ start: prefixes, alternatives: new Set() });
+    } else if (braces.length && (char === ',' || char === '}')) {
+      const group = braces.at(-1);
+      for (const prefix of prefixes) group.alternatives.add(prefix);
+      prefixes = char === ',' ? group.start : braces.pop().alternatives;
+    } else {
+      prefixes = new Set([...prefixes].map(prefix => prefix + char).filter(prefix => directoryPrefixes.has(prefix)));
+    }
+  }
+  return explicit;
+}
+
+const changedDirectory = '搜索目录已变化，请重新查找。';
+const notDirectory = '指定路径不是目录。';
+
+function directoryIdentity(path) {
+  const info = lstatSync(path, { bigint: true });
+  if (info.isSymbolicLink() || realpathSync.native(path) !== path) throw new Error(changedDirectory);
+  if (!info.isDirectory()) throw new Error(notDirectory);
+  return [info.dev, info.ino];
+}
+
+function inside(root, path) {
+  const part = relative(root, path);
+  return part !== '..' && !part.startsWith('..' + sep) && !isAbsolute(part);
+}
+
+async function searchScope(workspace, cwd, args, signal) {
+  signal.throwIfAborted();
+  const path = args?.path === undefined ? '.' : args.path;
+  if (typeof args?.pattern !== 'string' || !args.pattern.trim() || typeof path !== 'string' || !path.trim() || path === '-' ||
+      path.split(/[\\/]/).includes('..')) throw new Error('请指定工作区内的搜索目录和文件名规则。');
+  const base = await realpath(workspace), directory = await realpath(cwd);
+  const requested = resolve(directory, path);
+  if (!inside(base, directory) || !inside(base, requested)) throw new Error('只能在当前工作区内查找文件。');
+  const root = await realpath(requested);
+  signal.throwIfAborted();
+  if (!inside(base, root)) throw new Error('只能在当前工作区内查找文件。');
+  const parts = relative(base, root).split(sep);
+  if ([...parts, ...relative(base, requested).split(sep)].some(part => vcsDirectories.includes(part.toLowerCase())))
+    throw new Error('glob 不读取 .git 等版本管理目录中的文件。');
+  const explicit = explicitDirectories(args.pattern);
+  const directories = [...new Set([base, directory, root])].map(path => [path, ...directoryIdentity(path)]);
+  return { root, directory, excluded: generatedDirectories.filter(name => !parts.includes(name) && !explicit.has(name)),
+    verify() {
+      for (const [path, device, inode] of directories) {
+        let current;
+        try { current = directoryIdentity(path); } catch { throw new Error(changedDirectory); }
+        if (current[0] !== device || current[1] !== inode) throw new Error(changedDirectory);
+      }
+    } };
+}
+
+// DSH accepts one positive pattern. Use its installed search plugin with the
+// same resolved caps and a call-local adapter for its managed search provider.
+// Only add fixed negative globs, before the path separator. Never mutate a
+// shared tool, provider, signal, environment or another session's command.
+async function executeDailyGlob(agent, workspace, execution) {
+  const { ctx } = agent, { signal, arguments: args } = execution;
+  const visible = ctx.tools.get('glob', agent);
+  const plugins = [...ctx.registry.values()].filter(plugin => plugin.name === 'tool-fs-search');
+  const owners = plugins.flatMap(plugin => [...plugin.fibers].filter(fiber =>
+    fiber.ctx.tools.get('glob') === visible && fiber.config.timeoutMs === visible?.timeoutMs));
+  if (!visible || owners.length !== 1) throw new Error('无法确认文件搜索范围，请检查搜索工具是否可用。');
+  const [owner] = owners, services = owner.ctx;
+  const workingDirectory = await services.workingDirectory.ensure(agent, signal);
+  const { root, directory: cwd, excluded, verify } = await searchScope(workspace, workingDirectory, args, signal);
+  let glob, format;
+  await owner.runtime.callback({
+    tools: {
+      register(tool) { if (tool.name === 'glob') glob = tool; },
+      get(name, caller) { if (caller === agent && ctx.tools.get(name, caller) === visible) return glob; },
+    },
+    systemPrompt: { section() {}, getSectionOrder: key => services.systemPrompt.getSectionOrder(key) },
+    // Keep the native full-list spill before adding the scope note. The original
+    // post hook defers to a supplied content decision, so the list is saved once.
+    on(event, listener) { if (event === 'tools/post-execute' && glob && !format) format = listener; },
+    get: key => services.get(key),
+    get logger() { return services.logger; },
+    workingDirectory: { ensure: () => cwd },
+    subprocess: { spawn(spec) {
+      signal.throwIfAborted();
+      const { argv } = spec, separator = argv.indexOf('--');
+      if (spec.signal !== signal || spec.cwd !== cwd || argv[1] !== '--no-config' || argv[2] !== '--files' ||
+          separator !== argv.length - 2 || argv.at(-1) !== root || ctx.tools.get('glob', agent) !== visible)
+        throw new Error('文件搜索设置已变化，请重新查找。');
+      const exclusions = [...vcsDirectories, ...excluded].flatMap(name => ['--glob=!**/' + name, '--glob=!**/' + name + '/**'])
+        .filter(rule => !argv.includes(rule));
+      const search = { ...spec, argv: [...argv.slice(0, separator), ...exclusions, ...argv.slice(separator)] };
+      // DSH accepts path strings, not directory handles. Recheck both canonical
+      // paths and directory identities after async setup, immediately before spawn.
+      verify();
+      return services.subprocess.spawn(search);
+    } },
+  }, owner.config);
+  if (!glob || !format || glob.description !== visible.description || glob.timeoutMs !== visible.timeoutMs)
+    throw new Error('文件搜索设置已变化，请重新查找。');
+  let value;
+  try {
+    value = await glob.execute({ ...args, path: root }, execution);
+  } finally {
+    // Discard results (including native diagnostics) if the directory changed
+    // while the provider was running, before formatting or saving any paths.
+    signal.throwIfAborted();
+    verify();
+  }
+  return { value, format, scope: '搜索目录 ' + JSON.stringify(value.root) + '。已排除 ' + [...vcsDirectories, ...excluded].join('、') + '。' };
+}
+
+export function bindDailyGlob(agent, workspace) {
+  const bindings = [];
+  // Keep the inherited definition visible to DSH's guards, timeout policy,
+  // output validator, result caps and spill handler. Only adapt daily searches.
+  const searches = new WeakMap();
+  bindings.push(agent.ctx.on('tools/execute', async (execution, next) => {
+    if (execution.name !== 'glob' || execution.agent !== agent) return next();
+    try {
+      const { value, scope, format } = await executeDailyGlob(agent, workspace, execution);
+      searches.set(execution, { scope, format });
+      return { isError: false, value };
+    } catch (error) {
+      if (!execution.signal.aborted) {
+        let message;
+        if (error?.code === 'ENOENT') message = '搜索目录不存在。';
+        else if (error?.code === 'ENOTDIR' || error?.message === notDirectory) message = notDirectory;
+        else if (error?.message === changedDirectory) message = changedDirectory;
+        else if (error?.path !== undefined) message = '无法访问搜索目录，请检查路径和权限。';
+        else throw error;
+        return { isError: true, error: { message }, content: [{ type: 'text', text: message }] };
+      }
+      // The outer timeout policy distinguishes its deadline from caller cancellation
+      // when the cooperative operation returns a settled failure.
+      const message = '文件搜索已取消。';
+      return { isError: true, error: { message, info: { name: 'AbortError', code: 'ABORTED' } },
+        content: [{ type: 'text', text: message }] };
+    }
+  }));
+  bindings.push(agent.ctx.on('tools/post-execute', async (execution, result, next) => {
+    const search = searches.get(execution);
+    if (!search || result.isError) return next();
+    const decision = await search.format(execution, result, next);
+    if (decision.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision;
+    return { ...decision, content: [{ type: 'text', text: search.scope }, ...(decision.content ?? result.content)] };
+  }));
+  return bindings;
+}
 
 export const readCapabilityDefinitions = Object.freeze([
   { name: organizationDirectoryName, description: '查询集团已保存的组织层级、部门名称、大脑名称、职责与能力标签，以及当前能否作为集团 Router 的委派候选。查询分工时使用，停止的部门仍可负责相应工作。',

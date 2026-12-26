@@ -5,7 +5,7 @@ import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
 import type { Store } from './store.ts'
-import { ticketCard } from './cards.ts'
+import { hasExternalAsker, ticketCard } from './cards.ts'
 
 /**
  * A background notice tuple for the main Session: `[name, value, summary]`, where `name` is the coalescing key in
@@ -123,7 +123,10 @@ export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' |
   const review = latestAssignment(ticket)?.resultReviews?.at(-1)
   if (['ready', 'dropped', 'blocked', 'failed'].includes(report.state) && review && !review.decision && review.summary === report.summary) return undefined
   const asked = report.question ? ticket.attention : undefined
-  if (ticket.mandate.basis?.via === 'delegation' && !ticket.channels.length && (asked || ticket.ended)) return undefined
+  if (ticket.mandate.basis?.via === 'delegation' && !ticket.channels.length && (asked || ticket.ended)) {
+    const answer = report.answers && ticket.answers?.includes(report.answers) ? report.answers : undefined
+    if (!hasExternalAsker(ticket, asked ? asked.triggerId : answer)) return undefined
+  }
   if (asked) {
     return { id: `attention:${ticket.id}:${asked.id}`,
       text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result` }) }

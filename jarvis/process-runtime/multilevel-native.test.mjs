@@ -72,6 +72,9 @@ test('installed DSH runs two actual organization IPC delegations, real file tool
     try { input = JSON.parse(text); } catch { return yield* reply('Original native notice retained.'); }
     if (tools.includes('orchestrator_route')) {
       if (input.kind === 'result_review') {
+        assert.equal(input.reply_channel, instanceId === 'group');
+        assert.equal(tools.includes('orchestrator_reply'), input.reply_channel);
+        if (!input.reply_channel) assert.match(input.result_delivery, /parent through delegation/);
         stages.set(stepKey, step + 1);
         const resources = [input.read, input.original_request, input.original_assignment, input.inputs, input.history];
         if (step < resources.length) return yield* invoke('orchestrator_read', { resource: resources[step], offset: 0, limit: 8000 });
@@ -157,12 +160,8 @@ test('installed DSH runs two actual organization IPC delegations, real file tool
     const command = completed[1].delegations.outgoing[0].request;
     await manager.instance('development').peer.call('delegation', { sourceInstanceId: 'management', request: command });
     await Promise.all([...f.ctx.agents.list()].map(agent => agent.whenIdle()));
-    assert.equal(f.errors.length, nativeErrors.length);
-    for (const observed of nativeErrors) {
-      assert.equal(observed.sessionId, `worker-${completed[2].tickets[0].id}`);
-      assert.equal(observed.error.message, 'Ticket ended; new work needs a new authorized ticket');
-      assert.equal(completed[2].tickets[0].ended.outcome, 'completed', 'the original native guard rejects a model request after the exact ticket completed');
-    }
+    assert.deepEqual(nativeErrors, []);
+    assert.deepEqual(f.errors, []);
     note('two-real-hops-and-native-file-result-completed');
     const count = f.modelCalls.length;
     for (const id of ids) await manager.restart(id);

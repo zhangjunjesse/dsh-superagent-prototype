@@ -40,6 +40,8 @@ export interface SessionsHost {
   closing(): boolean
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
+  /** Live presentation only. The reply owner always checks the exact channel. */
+  routerCanReply?(): boolean
   /** Tools to register on the main Session (`ticket === undefined`) or on `ticket`'s worker Session. */
   tools(agent: Pick<Agent, 'id'>, ticket?: Ticket): Tool[]
   /** Organization and delegated-mandate ceiling, intersected with the original role tools. */
@@ -85,7 +87,7 @@ export const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep'
   'web_fetch', 'skill', 'todo_write', 'subagent', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent']
 /** What the main Session is told when it would wait: what it waits for comes to it, and a waiting step holds back the next. */
 const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end with its output arrive by themselves as messages; '
-  + 'end the turn instead of waiting for them.'
+  + 'end the turn instead of waiting for them. Inspect job_output with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Do not poll.'
 /** What a main Session under `standard` is told when its command would wait the shell's default. */
 const DEFAULT_WAIT = 'This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000, or run_in_background, '
   + 'as a waiting step holds back new candidates.'
@@ -577,6 +579,7 @@ export class Sessions {
     const version = this.versionFor(sessionId, bind), settings = this.host.store.settings()
     const prompt = this.host.prompts.compose(version.config, master ? 'orchestrator' : 'worker', ticket ? this.host.environment(ticket) : undefined)
     const tools = this.host.tools({ id: sessionId as SessionId }, ticket)
+    const hideReply = master && this.host.routerCanReply?.() === false
     const instructions = ticket ? tools.flatMap(tool => tool.workerInstructions ? [tool.workerInstructions] : []).join('\n') : ''
     return { ...authority,
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
@@ -584,7 +587,7 @@ export class Sessions {
       complete: master, skillDirectory: this.host.skillDirectory?.() ?? this.host.masterDirectory ?? '',
       skills: this.skillsFor(version), environment: this.host.nativeEnvironment?.() ?? {},
       ...(ticket && this.host.workerSkills ? { selectedSkills: [...this.host.workerSkills(ticket)] } : {}),
-      tools: tools.map(tool => ({ name: tool.name, description: tool.description,
+      tools: tools.filter(tool => !hideReply || tool.name !== 'orchestrator_reply').map(tool => ({ name: tool.name, description: tool.description,
         parameters: JSON.parse(JSON.stringify(z.toJSONSchema(tool.schema))) as Record<string, unknown> })),
       initialModel: master ? settings.eval.model : settings.executor.model }
   }
@@ -720,6 +723,12 @@ export class Sessions {
     const register = this.registerTool(agent, binding)
     for (const tool of host.tools(agent, ticket)) register(tool.name, tool.description, tool.schema, tool.execute)
     if (master) {
+      // Re-evaluate for every request because the same Router can later receive external work.
+      binding.disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+        const assembly = await next()
+        return host.routerCanReply?.() === false
+          ? { ...assembly, tools: assembly.tools.filter(tool => tool.name !== 'orchestrator_reply') } : assembly
+      }))
       // Windows presets inherit pwsh instead of bash; DSH rejects restrictions naming absent tools.
       const parent = scopeParentOf(agent)
       const allow = ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'].filter(name => agent.ctx.tools.get(name, parent))

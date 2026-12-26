@@ -26,33 +26,38 @@ const childSnapshot = (request: DelegationRequest, patch: Partial<DelegationSnap
 })
 
 type Reply = Partial<DelegationSnapshot>
-async function parallelFixture(child: (request: DelegationRequest) => Reply | Promise<Reply>) {
+async function parallelFixture(child: (request: DelegationRequest) => Reply | Promise<Reply>, initial?: 'parallel' | 'missing' | 'single' | 'inspected' | 'recovery', research?: string) {
   const directory = mkdtempSync(join(tmpdir(), 'process-delegation-race-')), store = new Store(join(directory, 'core.sqlite'))
   opened.push({ directory, store })
   let clock = 0, proxy: DelegationExecutor
   const held = false
   const localStarts: string[] = [], reviews: string[] = []
-  const config = { instanceId: 'parent', workerTools: ['read'], delegationTargets: [
-    { instanceId: 'child', organizationName: 'Child', description: 'Bounded reader', tools: ['read' as const] },
+  const tools: ('read' | 'write')[] = initial === 'inspected' || initial === 'recovery' || (initial === 'single' && !research) ? ['read', 'write'] : ['read']
+  const selection = initial === 'inspected' ? new Map([['qa', ['read']], ['review', tools]]) : undefined
+  const admission = initial === 'inspected' ? new Map([['qa', tools], ['review', ['read']]]) : undefined
+  const config = { instanceId: 'parent', workerTools: tools, delegationTargets: [
+    { instanceId: 'child', organizationName: 'Child', description: 'Bounded reader', tools },
   ] }
   const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000,
     gate: () => ({ admissible: true, strength: 'explicit', basis: { via: 'listed' } }),
     revalidate: () => true, admitsInferred: () => false }
-  const engine = new Engine({ repo: store, policy: () => policy, scope: { scope: () => ({ listened: true, observed: false }) },
+  const engine = new Engine({ repo: store, prepareTicket: ticket => { proxy.bindInitialTargets(ticket); return ticket }, policy: () => policy, scope: { scope: () => ({ listened: true, observed: false }) },
     assessor: { request: vi.fn(), release: vi.fn() }, outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined },
-    executor: { start: (ticket, assignment) => proxy.remote(ticket, assignment) ? proxy.start(ticket, assignment) : void localStarts.push(assignment.id),
+    executor: { start: (ticket, assignment) => proxy.remote(ticket, assignment) ? proxy.start(ticket, assignment, undefined, admission) : void localStarts.push(assignment.id),
       deliver: vi.fn(), stop: (ticket, assignment) => proxy.stop(ticket, assignment) },
     resultReview: { request: (_ticket, _assignment, review) => { reviews.push(review.id) },
       context: (ticket, assignment) => proxy.reviewContext(ticket, assignment),
       authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) },
     admission: { evaluate: () => !held, resume: () => !held, frozen: () => held },
     now: () => new Date(Date.UTC(2026, 10, 15, 0, 0, clock++)).toISOString() })
-  config.delegationTargets.push(...['qa', 'review'].map(instanceId => ({ instanceId, organizationName: instanceId,
-    description: instanceId, tools: ['read' as const] })))
+  const targets = research ? ['review', 'development'] : ['qa', 'review']
+  config.delegationTargets.push(...targets.map(instanceId => ({ instanceId, organizationName: instanceId,
+    description: instanceId, tools })))
   const send = async (request: DelegationRequest) => childSnapshot(request, request.targetInstanceId === 'child'
     ? { status: 'completed', executionStopped: request.operation === 'stop' } : await child(request))
-  const bind = (prepare?: () => Promise<void>) => delegationWithHostMaterials(config, store, engine, send, () => held,
-    id => ['child', 'qa', 'review'].includes(id), undefined, undefined, undefined, prepare)
+  type Inspect = (ticket: Ticket, target: string) => Promise<ReadonlyMap<string, readonly string[]> | undefined>
+  const bind = (prepare?: () => Promise<void>, inspectSubmission?: Inspect) => delegationWithHostMaterials({ ...config, inspectSubmission }, store, engine, send, () => held,
+    id => id === 'child' || targets.includes(id), undefined, undefined, undefined, prepare)
   proxy = bind()
   const message = (id: string, operation: 'new' | 'append' | 'answer' = 'new', target?: Ticket): Trigger => ({
     id, source: 'jarvis', threads: [{ source: 'jarvis', id }], actor: { source: 'jarvis', id: 'user' },
@@ -62,7 +67,11 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
       ...(target ? { targetTicketId: target.id, controlPrecondition: { mandateDecisionId: target.decisionId } } : {}) },
   })
   const original = message('original')
-  engine.receive(original); proxy.select(original.id, 'child')
+  if (research) original.text = research
+  engine.receive(original)
+  proxy.select(original.id, initial === 'single' ? targets[1]! : initial ? targets : 'child', initial === 'missing' ? [{
+    id: 'check-input', kind: 'environment', resource: 'input', operation: 'read', required: true, description: 'Verified input', targetInstanceId: 'review',
+  }] : undefined, selection)
   const decision = engine.decide(original.id, { kind: 'accept', title: 'Inspect', scope: original.text, reason: 'explicit user request' })
   const ticketId = decision.ticketId!
   const current = () => store.tickets.get(ticketId)!
@@ -75,14 +84,16 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
     const assignment = latestAssignment(current())!, review = assignment.resultReviews!.at(-1)!
     return engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary: 'Original goal and current evidence verified.' })
   }
-  await proxy.tick()
-  const first = latestAssignment(current())!, review = first.resultReviews!.at(-1)!
-  await proxy.prepareReview(ticketId, first.id, review.id)
-  engine.resolveResultReview(ticketId, first.id, review.id, { kind: 'continue', targetInstanceIds: ['qa', 'review'],
-    summary: 'Verify independently', instructions: 'Inspect the result.' })
+  if (!initial) {
+    await proxy.tick()
+    const first = latestAssignment(current())!, review = first.resultReviews!.at(-1)!
+    await proxy.prepareReview(ticketId, first.id, review.id)
+    engine.resolveResultReview(ticketId, first.id, review.id, { kind: 'continue', targetInstanceIds: ['qa', 'review'],
+      summary: 'Verify independently', instructions: 'Inspect the result.' })
+  }
   const assignment = () => latestAssignment(current())!
   const row = (id: string) => proxy.list().find(binding => binding.parallelTarget === id)!
-  return { store, engine, get proxy() { return proxy }, restart: (prepare?: () => Promise<void>) => { proxy = bind(prepare) }, current, assignment, row, input, accept, reviews }
+  return { store, engine, localStarts, get proxy() { return proxy }, restart: (prepare?: () => Promise<void>, inspect?: Inspect) => { proxy = bind(prepare, inspect) }, current, assignment, row, input, accept, reviews }
 }
 
 it('recovers a stopped parallel group with one refresh, one generation and one durable review per owner', async () => {
@@ -293,4 +304,184 @@ it('records a durable non-admission fence on the stopped child, without imperson
   await h.proxy.tick()
   expect(h.assignment().resultReviews).toHaveLength(1)
   expect(() => h.accept()).toThrow()
+})
+
+it('binds the initial group once across owner replacement and rejects a changed sibling', async () => {
+  const seen: string[] = []
+  const h = await parallelFixture(request => {
+    seen.push(request.targetInstanceId)
+    return { status: 'completed', summary: request.targetInstanceId }
+  }, 'parallel')
+  expect(h.current().assignments).toMatchObject([{ executionTargets: ['qa', 'review'], executionTarget: 'qa' }])
+  h.restart()
+  expect(() => h.proxy.select('original', ['qa', 'child'])).toThrow(/fixed/)
+  await h.proxy.start(h.current(), h.assignment())
+  await h.proxy.tick()
+  expect(h.localStarts).toEqual([])
+  expect(seen.sort()).toEqual(['qa', 'review'])
+  expect(h.assignment().resultReviews).toHaveLength(1)
+  expect(h.proxy.list()).toHaveLength(2)
+})
+
+it('withholds the entire initial group when only the second child lacks required evidence', async () => {
+  const send = vi.fn(() => ({}))
+  const h = await parallelFixture(send, 'missing')
+  await h.proxy.tick()
+  expect(h.current().assignments).toMatchObject([{ executionTargets: ['qa', 'review'], report: { state: 'blocked' } }])
+  expect(h.proxy.list()).toEqual([])
+  expect(send).not.toHaveBeenCalled()
+  expect(h.localStarts).toEqual([])
+})
+
+it('persists only the common tools when grants change between target selection and dispatch', async () => {
+  const h = await parallelFixture(() => ({ status: 'completed' }), 'inspected')
+  h.restart()
+  const grant = family<{ target: string; tools: string[] }, [string]>('process-delegation:target-grant:')
+  for (const target of ['qa', 'review']) {
+    expect(h.store.get(grant(key(h.current().id, target)))).toMatchObject({ target, tools: ['read'] })
+    expect(h.row(target).request.tools).toEqual(['read'])
+  }
+})
+
+it.each(['single', 'parallel'] as const)('verifies the %s research producer and rejects stale or incomplete evidence', async mode => {
+  const sourceDigest = 'a'.repeat(64), testDigest = 'b'.repeat(64), candidateDigest = 'c'.repeat(64)
+  const text = ['[RSI-RESEARCH/' + 'd'.repeat(64) + ']', '[RSI-VERIFY/metrics-v1]', '[RSI-SOURCE/' + sourceDigest + ']',
+    'scripts/rsi-metrics.test.mjs SHA-256 ' + testDigest].join('\n')
+  const ticketId = 'child-ticket', assignmentId = 'child-assignment', path = 'rsi-metrics.mjs'
+  const url = `/jarvis/api/system/development/artifacts/${ticketId}/@version/${assignmentId}/${candidateDigest}/${path}`
+  const h = await parallelFixture(request => request.targetInstanceId === 'development' ? {
+    status: 'completed', researchVerification: { ticketId, assignmentId, status: 'passed', sourceDigest, testDigest, candidateDigest,
+      tests: 10, started: '2026-11-15T00:00:00.000Z', finished: '2026-11-15T00:01:00.000Z' },
+    artifacts: [{ instanceId: 'development', ticketId, assignmentId, title: 'Candidate', url, downloadUrl: url + '?download=1',
+      version: { path, sha256: candidateDigest, size: 12 } }],
+  } : { status: 'completed' }, mode, text)
+  await h.proxy.tick()
+  h.restart()
+  const ticket = h.current(), assignment = h.assignment(), trigger = h.store.triggers.get(ticket.origin.triggerId)!
+  const verify = () => h.proxy.verifyResearchCompletion(ticket, assignment, trigger)
+  expect(verify).not.toThrow()
+  expect(() => h.proxy.verifyResearchCompletion(ticket, assignment, undefined)).toThrow()
+  const producer = h.proxy.list().find(row => row.request.targetInstanceId === 'development')!
+  const binding = family<typeof producer, [string]>('process-delegation:out:')
+  const name = (id: string) => binding(mode === 'parallel' ? key(ticket.id, assignment.id, id) : key(ticket.id, assignment.id))
+  h.store.set(name('development'), { ...producer, snapshot: { ...producer.snapshot!, researchVerification: {
+    ...producer.snapshot!.researchVerification!, assignmentId: 'obsolete' } } })
+  expect(verify).toThrow(/verification/)
+  if (mode === 'single') return
+  h.store.set(name('development'), producer)
+  h.store.set(name('review'), { ...h.row('review'), snapshot: undefined })
+  expect(verify).toThrow()
+})
+
+it.each(['admission', 'poll'])('narrows unsubmitted parallel requests on restart through %s', async path => {
+  const submits: DelegationRequest[] = []
+  const h = await parallelFixture(request => {
+    if (request.operation === 'query') return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    submits.push(request)
+    return { status: 'completed' }
+  }, 'recovery')
+  const original = h.row('qa').request
+  expect(h.proxy.list()).toHaveLength(2)
+  for (const row of h.proxy.list()) expect(row).toMatchObject({ submitAttempted: false, request: { tools: ['read', 'write'] } })
+  const grants = new Map([['qa', ['read']], ['review', ['read', 'write']]])
+  h.restart(undefined, path === 'poll' ? async () => grants : undefined)
+  if (path === 'admission') {
+    await h.proxy.start(h.current(), h.assignment(), undefined, grants)
+    expect(h.row('qa').request.tools).toEqual(['read'])
+    h.restart()
+  }
+  await h.proxy.tick()
+  expect(submits).toHaveLength(2)
+  expect(submits.find(r => r.targetInstanceId === 'qa')).toEqual({ ...original, tools: ['read'] })
+  expect(submits.find(r => r.targetInstanceId === 'review')?.tools).toEqual(['read', 'write'])
+  const grant = family<{ tools: string[] }, [string]>('process-delegation:target-grant:')
+  expect(h.store.get(grant(key(h.current().id, 'qa')))?.tools).toEqual(['read'])
+  expect(h.row('qa')).toMatchObject({ submitAttempted: true, request: { tools: ['read'] } })
+  expect(h.localStarts).toEqual([])
+})
+
+it('does not submit a revoked parallel request or rewrite a sibling whose submission was attempted', async () => {
+  const submitted: string[] = []
+  const h = await parallelFixture(request => {
+    if (request.operation === 'query') return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    submitted.push(request.targetInstanceId)
+    return { status: 'running' }
+  }, 'recovery')
+  h.restart(undefined, async () => new Map([['qa', []], ['review', ['read', 'write']]]))
+  await h.proxy.tick()
+  expect(submitted).toEqual(['review'])
+  expect(h.row('qa').submitAttempted).toBe(false)
+  expect(h.row('qa').error).toContain('缺少任务所需的工具')
+  const sent = h.row('review').request
+  expect(h.row('review').submitAttempted).toBe(true)
+  h.restart()
+  await h.proxy.start(h.current(), h.assignment(), undefined, new Map([['qa', ['read']], ['review', ['read']]]))
+  expect(h.row('review').request).toEqual(sent)
+  expect(h.localStarts).toEqual([])
+})
+
+it('rechecks the persisted stop after a parallel submission inspection awaits the host', async () => {
+  const submitted: string[] = []
+  const h = await parallelFixture(request => {
+    if (request.operation === 'query') return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    submitted.push(request.targetInstanceId)
+    return { status: 'running' }
+  }, 'recovery')
+  const inspecting = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>()
+  h.restart(undefined, async (_, id) => {
+    inspecting.resolve()
+    await resume.promise
+    return new Map([[id, ['read']]])
+  })
+  const polling = h.proxy.tick()
+  await inspecting.promise
+  h.proxy.stop(h.current(), h.assignment())
+  resume.resolve()
+  await polling
+  expect(submitted).toEqual([])
+  for (const row of h.proxy.list()) expect(row).toMatchObject({ stopped: true, submitAttempted: false })
+})
+
+it.each(['single', 'parallel'] as const)('rechecks a missing %s child after a crash persisted the attempt before submission', async mode => {
+  const submitted: DelegationRequest[] = []
+  const h = await parallelFixture(request => {
+    if (request.operation === 'query') return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    submitted.push(request)
+    return { status: 'running' }
+  }, mode === 'single' ? 'single' : 'recovery')
+  const rows = h.proxy.list()
+  expect(rows).toHaveLength(mode === 'single' ? 1 : 2)
+  const binding = family<typeof rows[number], [string]>('process-delegation:out:')
+  for (const row of rows) {
+    expect(row.request.tools).toEqual(['read', 'write'])
+    const id = row.parallelTarget ? key(h.current().id, h.assignment().id, row.parallelTarget) : key(h.current().id, h.assignment().id)
+    h.store.set(binding(id), { ...row, submitAttempted: true })
+  }
+  const inspect = vi.fn(async (_ticket: Ticket, target: string) => new Map([[target, ['read']]]))
+  h.restart(undefined, inspect)
+  await h.proxy.tick()
+  expect(inspect).toHaveBeenCalledTimes(rows.length)
+  expect(submitted).toHaveLength(rows.length)
+  for (const { request } of rows) expect(submitted).toContainEqual({ ...request, tools: ['read'] })
+  h.restart()
+  for (const row of h.proxy.list()) expect(row.request.tools).toEqual(['read'])
+})
+
+it.each(['single', 'parallel'] as const)('blocks a missing %s child when the configured inspector returns no evidence', async mode => {
+  const submitted: DelegationRequest[] = []
+  const h = await parallelFixture(request => {
+    if (request.operation === 'query') return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    submitted.push(request)
+    return { status: 'running' }
+  }, mode === 'single' ? 'single' : 'recovery')
+  const inspect = vi.fn(async () => undefined)
+  h.restart(undefined, inspect)
+  await h.proxy.tick()
+  expect(inspect).toHaveBeenCalledTimes(mode === 'single' ? 1 : 2)
+  expect(submitted).toEqual([])
+  expect(h.localStarts).toEqual([])
+  for (const row of h.proxy.list()) {
+    expect(row.submitAttempted).toBe(false)
+    expect(row.error).toContain('缺少任务所需的工具')
+  }
 })

@@ -581,11 +581,12 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     owners.splice(owners.indexOf(nodes.management), 1)
   }, 25000)
 
-  it('keeps parallel ResultReview strictly idempotent across repeated ticks when 1 sibling succeeds and 1 sibling fails, allowing clean continuation', async () => {
+  it.each([false, true])('keeps one parallel review across repeated ticks and retries only the failed sibling (initial routing: %s)', async initial => {
     type Id = 'management' | 'dev' | 'qa' | 'review'
     const nodes = {} as Record<Id, ProcessRuntime>
     const configs = {} as Record<Id, ProcessRuntimeConfig>
     let failReviewOnce = true
+    const submitted: Record<string, string[]> = {}
     let holdManagementReview = true
     const parallelFailedReviewDelivered = Promise.withResolvers<{ turn: any; card: any }>()
     const releaseManagementReview = Promise.withResolvers<void>()
@@ -609,7 +610,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
           ? {
             delegationTargets: [
               { instanceId: 'dev', organizationName: 'Dev', description: 'Dev', tools: ['read', 'write'] },
-              { instanceId: 'qa', organizationName: 'QA', description: 'QA', tools: ['read'] },
+              { instanceId: 'qa', organizationName: 'QA', description: 'QA', tools: ['read', 'write'] },
               { instanceId: 'review', organizationName: 'Review', description: 'Review', tools: ['read'] },
             ],
           }
@@ -639,7 +640,12 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
           targets: configs[id].delegationTargets ?? [],
           readyInstanceIds: id === 'management' ? ['dev', 'qa', 'review'] : [],
         }),
+        ...(initial && id === 'management' && { inspectDelegation: async () => ['dev', 'qa', 'review'].map(instanceId => ({
+          instanceId, tools: ['read'] as const, lifecycle: 'running' as const, parent_repository: { state: 'unknown' as const },
+          dual_checkout: 'unverified' as const, ci_logs: 'unverified' as const,
+        })) }),
         delegate: async request => {
+          if (request.operation === 'submit') submitted[request.targetInstanceId] = [...request.tools]
           const target = nodes[request.targetInstanceId as Id]
           return ['query', 'stop'].includes(request.operation)
             ? target.lifecycleDelegation({ sourceInstanceId: id, request })
@@ -652,7 +658,14 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
         const card = JSON.parse(turn.text)
         if (turn.policy.role === 'orchestrator') {
           if (card.kind === 'candidate') {
-            await routeOriginal(turn, 'Parallel partial failure test', id === 'management' ? 'dev' : undefined)
+            if (initial && id === 'management') {
+              const item = { kind: 'accept', trigger_id: card.trigger_id, title: 'Independent checks', worktree_name: 'check-files',
+                acknowledgement: '收到，分别核验。', target_instance_ids: ['qa', 'review'] }
+              const { results } = await turn.tool('orchestrator_route', { decisions: [
+                { ...item, target_instance_ids: ['qa', 'unknown'] }, item, { ...item, target_instance_ids: ['qa', 'dev'] },
+              ] }) as { results: Record<string, unknown>[] }
+              expect(results).toMatchObject([{ refused: expect.any(String) }, { decision: 'accept' }, { refused: expect.stringContaining('fixed') }])
+            } else await routeOriginal(turn, 'Parallel partial failure test', id === 'management' ? 'dev' : undefined)
             return
           }
           if (card.kind !== 'result_review') return
@@ -729,7 +742,12 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     // Let multiple 250ms ticks / state() polls fire while the 1-ready + 1-failed parallel review is pending!
     await new Promise(resolve => setTimeout(resolve, 1600))
     const midState = await nodes.management.state()
-    const parallelAsg = midState.tickets[0]!.assignments[1]!
+    const parallelAsg = midState.tickets[0]!.assignments[initial ? 0 : 1]!
+    expect(parallelAsg).toMatchObject({ executionTarget: 'qa', executionTargets: ['qa', 'review'] })
+    if (initial) {
+      expect((await nodes.dev.state()).tickets).toHaveLength(0)
+      expect(submitted).toEqual({ qa: ['read'], review: ['read'] })
+    }
     expect(parallelAsg.resultReviews).toHaveLength(1)
     expect(parallelAsg.resultReviews![0]!.evidenceRef).not.toContain('local-result')
 

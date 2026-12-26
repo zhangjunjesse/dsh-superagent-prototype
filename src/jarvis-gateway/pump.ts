@@ -10,6 +10,29 @@ type StopFence = { notice: WorkerStopNotice; pendingAck?: boolean; sending?: Pro
 /** Runs one bounded page at a time; the host lifecycle owns its timer and shutdown. */
 export class GatewayPump {
   private running = false
+  private storeVersion?: () => string | undefined
+  private sweep?: { revision: string; next: number }
+  private idle?: { revision: string; command: number; draft: number }
+  /** Only a backend whose complete projection is covered by this store may opt in.
+   * Unversioned adapters retain the original unconditional reconciliation. */
+  observeStore(version: () => string | undefined): void {
+    this.storeVersion = version
+    this.idle = this.sweep = undefined
+  }
+  private revision(): string | undefined {
+    const core = this.storeVersion?.()
+    if (core === undefined) return
+    const ledger = this.ledger.committedRevision()
+    if (ledger !== undefined) return core + '/' + ledger
+  }
+  /** A completed sweep stays valid only until the first independent deadline. */
+  idleRevision(includeDrafts = false): string | undefined {
+    const idle = this.idle
+    if (!idle || this.stops.size || this.running) return
+    const now = this.clock()
+    if (now >= idle.command || includeDrafts && now >= idle.draft) return
+    if (idle.revision === this.revision()) return idle.revision
+  }
   private readonly stops = new Map<string, StopFence>()
   constructor(private readonly ledger: GatewayLedger, private readonly backend: SuperagentBackend,
     private readonly clock: () => number = Date.now, private readonly project?: VerificationProjection,
@@ -57,7 +80,8 @@ export class GatewayPump {
     catch { fence.retryAt = this.clock() + 2000 }
   }
   async tick(): Promise<void> {
-    if (this.running || !this.backend.available()) return
+    if (this.running || this.idleRevision() !== undefined || !this.backend.available()) return
+    this.idle = undefined
     this.running = true
     try {
       for (const [id, fence] of this.stops) {
@@ -105,12 +129,28 @@ export class GatewayPump {
           if (current?.consumption || current?.transport === 'rejected') await this.finishStop(command.id, fence)
         }
       }
-      for (const work of this.ledger.reconcilePage()) {
+      // Start after command IPC. A mutation during a page or between pages
+      // requires another complete sweep, including any prefix before restart.
+      const revision = this.revision()
+      const { page, offset, next } = this.ledger.reconcileWindow()
+      const contiguous = offset === 0 || this.sweep?.next === offset && this.sweep.revision === revision
+      this.sweep = undefined
+      for (const work of page) {
         if (!work.ticketId) continue
         const ticket = this.backend.ticket(work.ticketId)
         if (!ticket) continue
-        this.ledger.currentQuestion(work.workRef,ticket.ended || ticket.attention?.answeredBy ? undefined : ticket.attention?.id)
-        for (const event of snapshotEvents(work,ticket,this.project)) this.ledger.receiveEvent(`snapshot:${event.semanticKey}`,event.semanticKey,event)
+        const events = snapshotEvents(work,ticket,this.project)
+        this.ledger.atomic(() => {
+          this.ledger.currentQuestion(work.workRef,events.find(event => event.kind === 'question')?.attentionId)
+          for (const event of events) this.ledger.receiveSnapshot(event)
+        })
+      }
+      if (revision !== undefined && contiguous) {
+        if (next) this.sweep = { revision, next }
+        else {
+          const deadlines = this.ledger.nextDeadlines()
+          if (revision === this.revision()) this.idle = { revision, ...deadlines }
+        }
       }
     } finally { this.running = false }
   }

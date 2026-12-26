@@ -47,8 +47,11 @@ export class Tickets extends EnginePart {
       const channel = this.repo.triggers.get(triggerId)?.channel
       if (channel && !ticket.channels.some(item => sameChannel(item, channel))) ticket.channels.push(channel)
     }
+    // The owner fixes the initial assignment's destinations before persistence and launch.
+    this.newAssignment(ticket)
     ticket = this.options.prepareTicket?.(ticket, outcome) ?? ticket
-    const assignment = this.newAssignment(ticket)
+    const assignment = latestAssignment(ticket)
+    if (!assignment || ticket.assignments.length !== 1 || assignment.state !== 'pending') throw new Error('Missing initial assignment')
     this.repo.tickets.save(ticket)
     for (const triggerId of triggerIds) for (const ref of this.repo.triggers.get(triggerId)?.threads ?? []) this.subscribe(id, ref)
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
@@ -298,6 +301,12 @@ export class Tickets extends EnginePart {
     const at = this.now()
     delete ticket.ended; ticket.updatedAt = at
     const assignment = this.newAssignment(ticket)
+    // A resumed ticket uses its original route. Never silently collapse a group to its first child.
+    const original = ticket.assignments[0]!
+    if (original.executionTargets?.length) {
+      assignment.executionTargets = [...original.executionTargets]
+      assignment.executionTarget = original.executionTargets[0]!
+    }
     // Prepend the resumed marker so it is delivered ahead of the waiting messages.
     const resumed: TicketInput = { id: key('input', ticket.id, 'resumed', first.triggerId), kind: 'resumed', triggerId: first.triggerId, at }
     ticket.inputs.push(resumed); ticket.undelivered.unshift(resumed.id)

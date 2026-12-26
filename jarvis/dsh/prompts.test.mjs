@@ -77,6 +77,20 @@ test('role defaults initialize once; previews do not persist; saving and restori
   assert.equal((await f.runtime.state()).promptManagement, true);
 });
 
+test('daily search instructions use the exact fixed line for available foreground searches only', async t => {
+  const { runtime } = fixture(t); await runtime.ready();
+  runtime.catalog = [...runtime.catalog, { name: 'glob' }];
+  const frames = fixedFrames(fixedRoleInstructions(), fixedDailyInstructions());
+  for (const kind of ['user', 'retry']) {
+    const section = runtime.promptSettings.snapshot(kind, '自定义说明').sections.find(s => s.name === '查找文件');
+    assert.equal(section.editable, false);
+    assert.match(section.text, /先查已保存的汇报、项目和任务记录.*已知的项目目录.*超时.*不要重复.*不读取 \.git/);
+    assert.equal(frames.system(section.text), '');
+    assert.equal(frames.system(section.text + '修改'), section.text + '修改');
+  }
+  assert.doesNotMatch(runtime.promptSettings.snapshot('background').effectiveText, /glob 超时/);
+});
+
 test('fixed briefing puts short spoken handoffs first and keeps task numbers and internal checklists out of replies', async t => {
   const { runtime } = fixture(t); await runtime.ready();
   const { text } = runtime.promptSettings.snapshot().sections.find(section => section.name === '表达与汇报规范');

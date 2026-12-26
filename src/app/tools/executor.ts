@@ -8,6 +8,7 @@ import { claimPull, readPull } from '../../sources/github-pull.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
+import { withReplySources } from '../cards.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
@@ -67,7 +68,7 @@ function reportSchema(host: ExecutorToolsHost, supportsHelp: boolean) {
       : 'A pull request in this organization\'s verified GitHub repository; unavailable until the GitHub source and account are configured. Omit for local deliverables.'),
     reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
     artifacts: z.array(ArtifactSchema).optional().describe('With ready or blocked: actual files relative to this ticket\'s execution directory. The owner verifies them and generates open/download links.'),
-    decisions: z.array(DecisionRecordSchema).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) so parent organizations and the user can audit who decided what and why.'),
+    decisions: z.array(DecisionRecordSchema).max(8).optional().describe('Record major technical, interaction, or scope decisions resolved autonomously (especially under auto/managed mode) for audit. Example: {"title":"验证版本","situation":"有两份构建","chosen":"核对交付版","rationale":"与验收范围一致","evidence":"版本清单"}. situation is required. Put business impact in summary, never an impact key.'),
     missing_department: DepartmentRequirementSchema.optional().describe('ONLY when THIS organization itself requires a direct child sub-department subordinate to THIS organization that does not exist or is offline. NEVER use missing_department to hand off to a parent or sibling department (report state="ready" with artifacts to return completed stage work to your parent organization), and NEVER use it merely to attach draft artifacts to a blocked question (state="blocked" already accepts artifacts).'),
   }).strict()
   const available = host.reportArtifacts ? schema : schema.omit({ artifacts: true })
@@ -85,8 +86,9 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
     ...(host.modelVerificationTools?.(ticket) ?? []),
     ...(host.researchTools?.(ticket) ?? []),
     ...(host.materialTools?.(ticket) ?? []),
-    readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
-      true, (resource, offset, limit, signal, assignmentId?: string) => readResource(host.resources, resource, offset, limit, ticketId, signal, assignmentId)),
+    readTool(`Your local ticket_id is ${ticketId}. Read only your own ticket/${ticketId} and authorized resources. Parent ticket/<id> references are provenance only. Use supplied delegation/... or artifacts and request missing evidence via worker_help when available. Follow next_offset and next_resource.`,
+      true, (resource, offset, limit, signal, assignmentId?: string) => withReplySources(host.resources.store.triggers, () =>
+        readResource(host.resources, resource, offset, limit, ticketId, signal, assignmentId))),
     tool({
       name: 'orchestrator_ack',
       description: 'Acknowledge one original human request before substantial work, as the replies section says; it posts as a reply to that message.',
@@ -200,11 +202,21 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report)
-          const relay = reportRelay(updated, report)
+          const relay = withReplySources(host.resources.store.triggers, () => reportRelay(updated, report))
           if (relay) host.sessions.relay(relay.id, relay.text)
-          const review = latestAssignment(updated)?.resultReviews?.at(-1)
+          const assignment = latestAssignment(updated)
+          const review = assignment?.resultReviews?.at(-1)
+          // Only the authoritative post-report state can end a native turn.
+          const completed = args.state === 'ready' && updated.id === ticketId && updated.ended?.outcome === 'completed'
+            && assignment?.state === 'ended' && assignment.report?.state === 'ready'
+            && assignment.id === latestAssignment(current)?.id && assignment.id === latestAssignment(ticket)?.id
+            && (workerAssignment === undefined || workerAssignment === assignment.id)
+            && !updated.cancellation && !updated.attention && !updated.delivery && !current.undelivered.length
+            && !updated.undelivered.length && !updated.follows?.some(item => !item.closed) && !workerHelpPending(updated)
+            && !assignment.resultReviews?.some(item => !item.decision)
+            ? { ticket_id: ticketId, assignment_id: assignment.id, outcome: updated.ended.outcome } : undefined
           const notification = relay || review && !review.decision ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
+          return { reported: true, notification, ...(completed && { terminal_completion: completed }), ...(workerHelp ? { worker_help: workerHelpSnapshot(updated) } : {}), ...(researchVerification ? { researchVerification } : {}), ...(updated.attention ? { attention: updated.attention } : {}) }
         })
       },
     }),

@@ -635,10 +635,19 @@ export class InboundDelegations {
   preparationCard(id: string, invocation: PreparationInvocation) {
     const active = this.activePreparation(id, invocation)
     if (!active) throw new Error('Delegation preparation is no longer authorized')
+    const { request } = active.row, context = request.taskContext
     const index = this.history(active.row)
-    return preparationText(active.row.request, index
+    // This check only decides whether to include text. Invalid evidence must
+    // still reach the authoritative post-preparation check with the same error.
+    let inline: PreparationInvocation | undefined
+    try {
+      if (context && !this.blockedMaterials(request)) inline = invocation
+    } catch {
+      // Keep the original paged preparation. admitPrepared revalidates unconditionally.
+    }
+    return preparationText(request, index
       ? (position, limit) => index.entries[position] ? this.preparationView(id, invocation, position, limit) : undefined : undefined,
-      active.attempt.continuation?.previousId)
+      active.attempt.continuation?.previousId, inline)
   }
   private history(row: Incoming) {
     if (row.request.taskContext?.researchSource) return
@@ -672,6 +681,11 @@ export class InboundDelegations {
   private fail(id: string, row: Incoming, error: string) {
     this.store.set(incoming(id), { ...row, phase: 'failed', error })
   }
+  private blockedMaterials(request: DelegationRequest) {
+    const context = request.taskContext
+    const admission = evaluateTaskMaterialAdmission(context?.materialRequirements ?? [], context?.materialFacts ?? [], Date.now(), request.targetInstanceId)
+    if (context?.materialMode !== 'pull' && admission.status === 'blocked') return admission
+  }
   private admitPrepared(id: string) {
     if (this.closing) return
     this.store.atomic(() => {
@@ -681,8 +695,8 @@ export class InboundDelegations {
       if (!command || command.trigger || !row.summary?.trim()
         || row.preparation && row.preparation.saved?.summaryHash !== fingerprint(row.summary))
         return this.fail(id, row, 'The original preparation, parent binding or task permission is no longer valid')
-      const materialAdmission = evaluateTaskMaterialAdmission(row.request.taskContext?.materialRequirements ?? [], row.request.taskContext?.materialFacts ?? [], Date.now(), row.request.targetInstanceId)
-      if (row.request.taskContext?.materialMode !== 'pull' && materialAdmission.status === 'blocked') return this.fail(id, row, formatTaskMaterialBlock(materialAdmission))
+      const blocked = this.blockedMaterials(row.request)
+      if (blocked) return this.fail(id, row, formatTaskMaterialBlock(blocked))
       if (this.callbacks.admitted?.(id) !== false) this.submit(row, command)
     })
   }

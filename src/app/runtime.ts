@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, latestAssignment, reasonText, type Assignment, type EngineForSettings, type EngineOptions, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, latestAssignment, threadKey, reasonText, type Assignment, type EngineForSettings, type EngineOptions, type Executor, type ReceiveResult, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -21,7 +21,7 @@ import { environmentOf, executionRoot, ticketEnvironment, type Variable } from '
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, sourceTrigger, triggerMessage, workerSessionId } from '../executor/dsh.ts'
 import { ticketCard } from './cards.ts'
-import { MasterAssessor } from './assessment.ts'
+import { MasterAssessor, type InitialTarget, type InspectedTools } from './assessment.ts'
 import { KV } from '../kv.ts'
 import { Store } from './store.ts'
 import { evalsHealth } from './views/overview.ts'
@@ -45,7 +45,7 @@ import { Settings } from './settings.ts'
 import { GithubConnection } from './github-connection.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
-import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { mainTools, routerCanReply, type MainToolsHost } from './tools/main.ts'
 import { recordWorkerDecisions } from './worker-decisions.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import type { RuntimeNativePorts } from './runtime-ports.ts'
@@ -94,8 +94,8 @@ export interface RuntimeOptions {
     prepareReviewCard?(ticketId: string, requestId: string, text: string): Promise<string>
     targets(trigger: Trigger): readonly unknown[] | Promise<readonly unknown[]>
     /** Refresh trusted availability before the synchronous target selection transaction. */
-    prepare?(triggerId: string, target?: string): Promise<void>
-    select(triggerId: string, target?: string, materialRequirements?: readonly TaskMaterialRequirement[]): void
+    prepare?(triggerId: string, target?: InitialTarget): Promise<void | InspectedTools>
+    select(triggerId: string, target?: InitialTarget, materialRequirements?: readonly TaskMaterialRequirement[], inspected?: InspectedTools): void
     prepareAcceptance?: MainToolsHost['prepareAcceptance']
     prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void>
   }
@@ -210,6 +210,7 @@ export class Runtime extends Service implements SourceHost {
         },
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
+        routerCanReply: () => routerCanReply(store),
         tools: (agent, ticket) => ticket ? executorTools(this.toolHost, ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -224,6 +225,46 @@ export class Runtime extends Service implements SourceHost {
           directory: ticket.execution?.directory ?? '', ...(sourceTrigger({ store }, ticket)?.source === 'github' ? { repository: setup.deployment.repository } : {}) }) : undefined,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused() || options.executionHeld?.() === true, environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      // A decision on any member of a batch creates a ticket owned by its primary trigger.
+      const primary = (id: string) => {
+        const trigger = store.triggers.get(id)
+        const evaluation = trigger && store.threads.get(threadKey(trigger.threads[0]!))?.evaluating
+        return evaluation?.triggerIds.includes(id) ? evaluation.primary ?? evaluation.triggerIds.at(-1)! : id
+      }
+      const routing = options.routing
+      const prepareTarget = routing?.prepare && (async (id: string, target?: InitialTarget) => {
+        const checked = primary(id)
+        const inspected = await routing.prepare!(checked, target)
+        if (primary(id) !== checked) throw new Error('Candidate ownership changed during target preparation')
+        return inspected
+      })
+      // Engine.decide and prepareTicket run synchronously in the same transaction. A policy
+      // reassessment must commit its requeue without committing a destination for a future ticket.
+      let onAccepted: ((ticket: Ticket) => void) | undefined
+      const selectTarget = routing && ((id: string, target: InitialTarget | undefined, run: () => ReturnType<Engine['decide']>,
+        materialRequirements?: readonly TaskMaterialRequirement[], inspected?: InspectedTools) => store.atomic(() => {
+        const owner = primary(id)
+        if (onAccepted) throw new Error('Nested target selection')
+        let created = false
+        onAccepted = ticket => {
+          if (ticket.origin.triggerId !== owner) throw new Error('Candidate ownership changed during ticket creation')
+          routing.select(owner, target, materialRequirements, inspected)
+          created = true
+        }
+        let decision
+        try { decision = run() } finally { onAccepted = undefined }
+        if (decision.kind !== 'accept' || !decision.ticketId) return decision
+        const ticket = store.tickets.get(decision.ticketId)
+        if (!ticket) throw new Error('Accepted ticket is missing')
+        // Replays still have to match the fixed target of the original batch owner.
+        if (!created) routing.select(ticket.origin.triggerId, target, materialRequirements, inspected)
+        if (Array.isArray(target)) {
+          const saved = ticket.assignments[0]?.executionTargets
+          if (!saved || saved.length !== target.length || saved.some((id, index) => id !== target[index]))
+            throw new Error('The accepted assignment has different fixed parallel targets')
+        }
+        return decision
+      }))
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         image: options.native ? (sessionId, trigger, message, imageKey, signal) => options.native!.sessions.readSourceImage(sessionId,
           { trigger, message, imageKey, stateDir: machine.stateDir }, signal) : undefined,
@@ -254,11 +295,7 @@ export class Runtime extends Service implements SourceHost {
         },
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: async candidate => ({ ...await candidateCard(links, candidate),
           ...(options.routing ? { execution_targets: await options.routing.targets(candidate.triggers[0]!) } : {}) }),
-        prepareTarget: options.routing?.prepare,
-        selectTarget: options.routing ? (id, target, run, materialRequirements) => store.atomic(() => {
-          options.routing!.select(id, target, materialRequirements)
-          return run ? run() : undefined as never
-        }) : undefined })
+        prepareTarget, selectTarget })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor } = this, executor = options.executor?.(this.executor) ?? this.executor
       const policy = () => settingsPolicy(store.settings(), sources)
@@ -266,6 +303,7 @@ export class Runtime extends Service implements SourceHost {
         ...options.engine,
         managedCommand: trigger => trigger.source === 'jarvis' ? sources.kind(trigger.source)?.managedCommand?.(trigger) : undefined,
         outbox, prepareTicket: (ticket, outcome) => {
+          onAccepted?.(ticket)
           const prepared = this.executor.prepare(ticket, outcome)
           return options.prepareTicket ? options.prepareTicket(prepared, outcome) : prepared
         }, emit: event => {
@@ -295,11 +333,7 @@ export class Runtime extends Service implements SourceHost {
       this.toolHost = { materialTools: (ticket: Ticket) => options.materialFetch?.tools(ticket) ?? [], context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources,
         parentRepository: options.parentRepository, githubDraft: options.githubDraft, researchTools: options.researchTools,
         modelVerificationTools: options.modelVerificationTools,
-        prepareTarget: options.routing?.prepare,
-        selectTarget: options.routing ? (id, target, run, materialRequirements) => store.atomic(() => {
-          options.routing!.select(id, target, materialRequirements)
-          return run ? run() : undefined as never
-        }) : undefined,
+        prepareTarget, selectTarget,
         prepareReview: options.routing?.prepareReview,
         prepareAcceptance: options.routing?.prepareAcceptance,
         confirmHelp: options.confirmHelp, prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,

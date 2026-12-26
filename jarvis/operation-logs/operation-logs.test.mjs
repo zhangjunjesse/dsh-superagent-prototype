@@ -66,7 +66,7 @@ async function fixture(t,{events=[],core=false,system,rows=[]}={}) {
     sessionPersistence:{async open(id,access){opened.push(id);assert.equal(access,'read');return {async read(offset,length){return {events:(history.get(id)??[]).slice(offset,offset+length)};},async close(){}};}}};
   const logs=new OperationLogs(ctx,{dataFile:join(directory,'logs.sqlite'),runtime,system}),cleanup=[];await logs.start();
   t.after(async()=>{await logs.close();for(const close of cleanup)await close();try{db.close();}catch{}rmSync(directory,{recursive:true,force:true});});
-  return {logs,db,directory,ctx,services,opened,history,cleanup,emit:(id,value)=>{for(const listener of listeners)listener({id},value);},runtime,list:async query=>(await logs.list(new URLSearchParams(query))).items};
+  return {logs,db,directory,ctx,services,opened,history,cleanup,emit:(id,value,session={})=>{for(const listener of listeners)listener({id,...session},value);},runtime,list:async query=>(await logs.list(new URLSearchParams(query))).items};
 }
 
 test('redacts common authentication headers, env secrets, tokens, embedded JSON/YAML and numeric secrets before persistence',async t=>{
@@ -79,7 +79,7 @@ test('redacts common authentication headers, env secrets, tokens, embedded JSON/
   for(const name of ['secret','pwd','credentials','connectionString','X-Auth-Token','JARVIS_DSH_MODEL_KEY'])assert.equal(redactText('tool stdout: '+name+'=prefixed-canary').includes('prefixed-canary'),false,name);
   const ui=await fixture(t);ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'call-a',name:'pwsh',arguments:JSON.stringify(values)}));
   const [entry]=await ui.list({});assert.equal(JSON.stringify(await ui.logs.detail(entry.id)).includes('env-canary'),false);
-  const stored=ui.logs.store.db.prepare('SELECT detail FROM entries').all().map(row=>row.detail).join();assert.equal(stored.includes('env-canary'),false);
+  const stored=ui.logs.store.db.prepare('SELECT log_detail(detail) AS detail FROM entries').all().map(row=>row.detail).join();assert.equal(stored.includes('env-canary'),false);
 });
 
 test('Keychain command passwords and environment suffixes are masked in the full archived tool event', async t => {
@@ -113,7 +113,7 @@ test('Keychain command passwords and environment suffixes are masked in the full
   const ui = await fixture(t);
   ui.emit('known-session', event(0,'tool/call',{ turn: 1, step: 1, callId: 'secret-command', name: 'bash',
     arguments: JSON.stringify({ command: commands[0], ...input }) }));
-  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  const row = ui.logs.store.db.prepare("SELECT summary,log_detail(detail) AS detail FROM entries WHERE event='tool/call'").get();
   assert.doesNotMatch(row.summary + row.detail, /canary|extra|escaped|words/);
   const saved = JSON.parse(JSON.parse(row.detail).sessionEvent.data.arguments);
   assert.deepEqual(saved.ordinary, ordinary);
@@ -132,7 +132,7 @@ test('quoted shell assignments mask nested command passwords without changing or
   assert.equal(redactText(ordinary),ordinary);
   const ui = await fixture(t);
   ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'assigned',name:'bash',arguments:JSON.stringify({commands})}));
-  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  const row = ui.logs.store.db.prepare("SELECT summary,log_detail(detail) AS detail FROM entries WHERE event='tool/call'").get();
   assert.doesNotMatch(row.summary+row.detail,/canary/);
 });
 
@@ -154,7 +154,7 @@ test('shell option fragments are masked within each command without consuming a 
   assert.deepEqual(redact(args),args.with(3,'[REDACTED]'));
   const ui = await fixture(t);
   ui.emit('known-session',event(0,'tool/call',{turn:1,step:1,callId:'mixed',name:'bash',arguments:JSON.stringify({commands,args})}));
-  const row = ui.logs.store.db.prepare("SELECT summary,detail FROM entries WHERE event='tool/call'").get();
+  const row = ui.logs.store.db.prepare("SELECT summary,log_detail(detail) AS detail FROM entries WHERE event='tool/call'").get();
   assert.doesNotMatch(row.summary+row.detail,/canary|private/);
   assert.match(row.detail,/curl -w response-time/);
 });
@@ -1349,7 +1349,7 @@ test('short history reads keep advancing until stat eventCount is covered, even 
   count = 6;
   await logs.refresh();
   assert.equal(logs.completed.has(id),false,'overlap alone cannot certify a longer history');
-  assert.deepEqual(offsets.slice(-2),[4,5],'one boundary event is followed by a direct read');
+  assert.deepEqual(offsets.slice(-4),[4,0,2,5],'recheck the boundary and prefix before reading at the cursor');
   events.push(event(5,'turn/end',{ turn:4,reason:{kind:'completed'} }));
   await logs.refresh();
   assert.equal((await logs.list({})).total,6);
@@ -1357,8 +1357,8 @@ test('short history reads keep advancing until stat eventCount is covered, even 
   count = undefined;
   await logs.refresh();
   await logs.refresh();
-  assert.equal(logs.completed.has(id),false,'no proof without a count');
-  assert.deepEqual(offsets.slice(-5),[4,5,6,5,6]);
+  assert.equal(logs.completed.has(id),true,'the direct empty read proves EOF without a count');
+  assert.deepEqual(offsets.slice(-5),[5,0,2,4,6]);
 });
 
 test('one-event providers advance past the overlap and never certify missing, untyped or unreceipted middle events', async t => {
@@ -2042,7 +2042,7 @@ test('WAL churn skips unchanged large Core and KV snapshots, including across a 
   assert.deepEqual(await refresh(), []);
   const key = 'snapshot:instance:ops:process-runtime/request:process-runtime:request:307';
   assert.equal(logs.store.snapshotHash(key), hash(JSON.stringify(redact(JSON.parse(payload('revision-307'))))));
-  const details = logs.store.db.prepare("SELECT detail FROM entries WHERE organization_id='ops'").all();
+  const details = logs.store.db.prepare("SELECT log_detail(detail) AS detail FROM entries WHERE organization_id='ops'").all();
   assert.doesNotMatch(JSON.stringify(details), /raw-canary|new-canary/);
   assert.match(JSON.stringify(details), /REDACTED/);
   writer.exec("UPDATE effect SET attempts=2,error='IPC timeout' WHERE key='e'");
@@ -2718,7 +2718,7 @@ test('managed byte comparisons detect a single interior byte with stable rowid a
     assert.equal(count(),before+added);
     assert.deepEqual(await refresh(false),[]);
   }
-  const rows = logs.store.db.prepare("SELECT detail FROM entries WHERE summary='byte' ORDER BY id").all();
+  const rows = logs.store.db.prepare("SELECT log_detail(detail) AS detail FROM entries WHERE summary='byte' ORDER BY id").all();
   assert.deepEqual(rows.map(row => JSON.parse(row.detail).record.material[180001]), ['A','B','A']);
   assert.doesNotMatch(JSON.stringify(rows),/hidden-byte/);
   for (const suffix of ['', '-wal']) assert.equal(readFileSync(logs.dataFile+suffix).includes('hidden-byte-'),false);
@@ -2853,4 +2853,960 @@ test('a UTF-16 managed source keeps exact byte checks when SQLite cannot attach 
   assert.equal(read.mock.callCount(),2);
   assert.deepEqual(logs.store.db.prepare("SELECT summary FROM entries WHERE organization_id='old' ORDER BY id").all()
     .map(row=>row.summary),['old-A','old-B']);
+});
+
+test('revision-only history requires exact EOF, backs off and wakes on every metadata change', async t => {
+  const ui = await fixture(t), { logs, ctx, history } = ui, id = 'known-session';
+  clearTimeout(logs.timer);
+  const header = { id, createdAt: 11, parentSession: 'sample-parent', isSeeded: true };
+  const stamp = { header, revision: 'initial', formatStatus: 'ok', sizeBytes: 400 };
+  const events = [event(0,'turn/start'),event(1,'turn/start',{turn:1}),event(2,'step/start',{turn:1,step:1})];
+  history.set(id,events);
+  const offsets = [];
+  let race = false;
+  ctx.sessionPersistence.stat = async () => stamp;
+  ctx.sessionPersistence.open = async () => ({ header, inheritedEventCount: 1, async read(offset) {
+    offsets.push(offset);
+    const page = events.slice(offset,offset+1);
+    if (!page.length && race) { stamp.revision += '-race'; race = false; }
+    return { events: page };
+  } });
+  await logs.refresh();
+  assert.deepEqual(offsets,[1,2]);
+  assert.equal(logs.backfillPending,true);
+  await logs.refresh();
+  assert.deepEqual(offsets,[1,2,1,2,3]);
+  assert.equal(logs.backfillPending,false);
+  assert.equal(logs.pollDelay(),2000);
+  for (const delay of [4000,4000,8000,8000]) {
+    await logs.refresh();
+    assert.equal(logs.pollDelay(),delay);
+  }
+  assert.equal(offsets.length,5);
+  for (const [update,reads] of [[()=>stamp.revision='next',[2,3,1]],[()=>stamp.sizeBytes++,[2,1,3]],[()=>header.label='changed',[2,1,3]]]) {
+    update();
+    const before = offsets.length;
+    await logs.refresh();
+    assert.deepEqual(offsets.slice(before),reads);
+    assert.equal(logs.backfillPending,false);
+  }
+  events.push(event(3,'turn/end',{turn:1,reason:{kind:'completed'}}));
+  stamp.sizeBytes++;
+  race = true;
+  await logs.refresh();
+  assert.equal(logs.backfillPending,true);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,4);
+  assert.equal(logs.store.eventReceipt(logs.completed.get(id).historyId,0),undefined);
+  const prior = logs.completed.get(id).historyId;
+  header.parentSession = 'other-parent';
+  await logs.refresh();
+  await logs.refresh();
+  await logs.refresh();
+  assert.notEqual(logs.completed.get(id).historyId,prior);
+  events.pop();
+  stamp.sizeBytes--;
+  await logs.refresh();
+  assert.equal(logs.backfillPending,true);
+  assert.match(logs.store.gaps().recent[0].reason,/历史倒退/);
+});
+
+test('revision-only history refuses missing prefixes and receipts, then branches on a replacement at the cursor', async t => {
+  const {logs,ctx,history} = await fixture(t), id='known-session';
+  clearTimeout(logs.timer);
+  const header={id,createdAt:5,isSeeded:true};
+  const open=ctx.sessionPersistence.open;
+  let revision='0';
+  ctx.sessionPersistence.stat=async()=>({header,revision,sizeBytes:100});
+  ctx.sessionPersistence.open=async(...args)=>({...await open(...args),header,inheritedEventCount:1});
+  await logs.refresh();
+  assert.equal(logs.backfillPending,true);
+  const events=[event(0,'turn/start'),event(1,'turn/start'),event(2,'turn/end')];
+  history.set(id,events);
+  await logs.refresh();
+  const {historyId}=logs.completed.get(id);
+  logs.store.db.prepare('DELETE FROM session_receipts WHERE history=? AND seq=1').run(historyId);
+  await logs.refresh();
+  assert.equal(logs.backfillPending,true);
+  logs.store.eventMatches(historyId,events[1],true);
+  await logs.refresh();
+  assert.equal(logs.backfillPending,false);
+  const original=logs.store.eventReceipt(historyId,2);
+  events[2]=event(2,'turn/start');
+  revision='1';
+  await logs.refresh();
+  assert.equal(logs.backfillPending,false);
+  assert.equal(logs.completed.get(id).next,3);
+  assert.notEqual(logs.completed.get(id).lastHistory,historyId);
+  assert.equal(logs.store.eventReceipt(historyId,2),original);
+  assert.ok(logs.store.eventMatches(logs.completed.get(id).lastHistory,events[2]));
+  assert.match(logs.store.gaps().recent[0].reason,/历史倒退/);
+});
+
+test('Zstd frames preserve sanitized system, stream, model usage and paired tool data alongside plain JSON', async t => {
+  const {logs}=await fixture(t);
+  clearTimeout(logs.timer);
+  const binding={organizationId:'sample',organizationName:'Sample',role:'worker',sessionId:'storage',historyId:hash('storage'),refs:{}};
+  const text=Array.from({length:96},(_,i)=>hash('sample-'+i)+' 第 '+i+' 条记录').join('\n');
+  const stream=Array.from({length:96},(_,i)=>({type:'chunk',time:1700000000000+i,chunk:{type:'text',text:hash('chunk-'+i)}}));
+  const events=[
+    event(0,'system/message',{turn:1,content:[{type:'text',text:text+'-inside-system'}],password:'never-stored'}),
+    event(1,'request/header',{turn:1,header:{config:{provider:'sample',model:'demo'},instruction:text}}),
+    event(2,'assistant/message',{turn:1,step:1,stream,message:{content:[{type:'text',text:'done'}]},usage:{inputTokens:7,outputTokens:4,totalTokens:11}}),
+    event(3,'tool/call',{turn:1,step:1,name:'bash',callId:'c',arguments:JSON.stringify({command:'echo example',description:text})}),
+    {...event(4,'tool/result',{turn:1,step:1,message:{callId:'c',content:[{type:'text',text:text+'-inside-result'}]}}),sourceEventSeqs:[3]},
+    event(5,'turn/end',{turn:1}),
+  ];
+  for (const e of events) assert.equal(logs.sessionEvent(binding,e,true).inserted,true);
+  const rows=logs.store.db.prepare('SELECT id,detail,refs FROM entries ORDER BY id').all();
+  let raw=0,stored=0;
+  for (const [i,row] of rows.entries()) {
+    const {detail}=await logs.detail(row.id);
+    assert.deepEqual(detail.sessionEvent,redact(events[i]));
+    assert.doesNotMatch(JSON.stringify(detail),/never-stored/);
+    const bytes=Buffer.byteLength(JSON.stringify(detail));
+    assert.equal(row.detail instanceof Uint8Array,bytes>1024);
+    if (bytes>1024) { raw+=bytes; stored+=row.detail.byteLength; }
+  }
+  assert.equal(typeof rows.at(-1).detail,'string');
+  t.diagnostic(`Zstd detail bytes ${raw} -> ${stored}, saved ${((1-stored/raw)*100).toFixed(2)}%`);
+  assert.ok(stored<raw);
+  // Recreate a pre-upgrade large TEXT entry and reopen a mixed archive.
+  logs.store.db.prepare('UPDATE entries SET detail=log_detail(detail) WHERE id=?').run(rows[0].id);
+  logs.store.close();
+  logs.store=logs.sources.store=logs.links.store=new LogStore(logs.dataFile);
+  assert.deepEqual((await logs.detail(rows[0].id)).detail.sessionEvent,redact(events[0]));
+  for(const q of ['inside-system','inside-result']) assert.equal((await logs.list({q})).total,1);
+  const paired=(await logs.list({q:'inside-result'})).items[0].pairedCall;
+  assert.equal(paired.id,rows[3].id);
+  const usage=readModelUsage(logs.dataFile).items[0];
+  assert.equal(usage.provider,'sample');
+  assert.deepEqual(usage.usage,JSON.parse(rows[2].refs).modelUsage.usage);
+  assert.deepEqual((await logs.detail(rows[2].id)).detail.sessionEvent.data.stream,stream);
+  assert.equal(logs.store.db.prepare('PRAGMA integrity_check').get().integrity_check,'ok');
+});
+
+test('verified earlier skill and redacted bash pairs allow only the final guard, never a failed or edited tool',async t=>{
+  const {logs}=await fixture(t);
+  clearTimeout(logs.timer);
+  for (const name of ['skill','bash']) for (const failed of [false,true]) {
+    const id=name+Number(failed), trace='work:sample:'+id;
+    const binding={organizationId:'sample',organizationName:'Sample',role:'worker',sessionId:id,historyId:hash(id),refs:{ticketId:id}};
+    logs.links.remember('sample',binding.refs,trace);
+    readyTicket(logs,binding,{title:'x'.repeat(1800)});
+    const args=name==='skill'?' { "name": "sample" } ':'{ "command": "client --password hidden-value" }';
+    const call=event(0,'tool/call',{turn:1,step:8,name,callId:'before',arguments:args});
+    const result={...event(1,'tool/result',{turn:1,step:8,message:{callId:'before',isError:failed,
+      content:[{type:'text',text:'output '.repeat(200)+'password=hidden-value'}]}}),sourceEventSeqs:[0]};
+    call.time-=2; result.time-=2;
+    const final=readyEvents();
+    for(const e of final)e.seq+=2;
+    final[1].sourceEventSeqs=[2];
+    for(const e of [call,result,...final])logs.sessionEvent(binding,e,false);
+    const errors=async()=> (await logs.list({trace,level:'error'})).items.map(row=>row.event);
+    assert.deepEqual(await errors(),failed?['turn/end','tool/result']:[]);
+    assert.equal((await logs.list({trace,level:'warn'})).total,failed?0:1);
+    assert.equal((await logs.list({trace,q:'hidden-value'})).total,0);
+    if (!failed) {
+      logs.store.db.prepare("UPDATE entries SET detail=json_set(detail,'$.sessionEvent.data.arguments','{}') WHERE source_key=?")
+        .run(hash('dsh:history:'+binding.historyId+':0'));
+      assert.deepEqual(await errors(),['turn/end']);
+    }
+  }
+});
+
+test('cold stopped instances reconcile in-place edits periodically and wake on state or directory changes',async t=>{
+  const {logs,directory,cleanup}=await fixture(t);
+  clearTimeout(logs.timer);
+  const state=join(directory,'instances','sample','state');
+  mkdirSync(state,{recursive:true});
+  const file=join(state,'lifecycle.jsonl'), item={phase:'stopped',config:{workspace:directory}};
+  logs.system={rootDir:directory,manager:{instances:new Map([['sample',item]])}};
+  const writer=syntheticStore(join(state,'orchestrator.sqlite'));
+  cleanup.push(()=>writer.close());
+  writer.exec("PRAGMA journal_mode=WAL; INSERT INTO ticket VALUES ('t','{\"id\":\"t\",\"title\":\"old\"}')");
+  const scan=t.mock.method(logs.sources,'managedFile');
+  await logs.refresh();
+  const calls=scan.mock.callCount();
+  assert.ok(calls>0);
+  await logs.refresh();
+  assert.equal(scan.mock.callCount(),calls);
+  writer.exec(`UPDATE ticket SET value='{"id":"t","title":"new"}'`);
+  for(let n=0;n<4;n++)await logs.refresh();
+  assert.equal((await logs.list({q:'new',organization:'sample'})).total,1);
+  scan.mock.resetCalls();
+  writeFileSync(file,'');
+  await logs.refresh();
+  assert.ok(scan.mock.callCount()>0);
+  scan.mock.resetCalls();
+  item.phase='running';
+  await logs.refresh();
+  assert.ok(scan.mock.callCount()>0);
+});
+
+test('installed JSONL persistence backs off after verified EOF and rediscovers a real append', {skip:!available}, async t=>{
+  const f=await nativeFixture(t,{role:'orchestrator',inherited:[],local:[],allowedTools:[]});
+  await f.ensure();
+  const sessionId=f.policy().sessionId, agent=f.ctx.agents.get(sessionId), persistence=f.ctx.sessionPersistence;
+  const deliver=async requestId=>{
+    await f.transport.sessions.deliver({sessionId,requestId,text:'sample',mode:'steer'});
+    await agent.whenIdle();
+    await persistence.flush();
+  };
+  await deliver('first');
+  let opens=0;
+  const logs=new OperationLogs({sessionPersistence:{
+    stat:(...args)=>persistence.stat(...args),
+    open:(...args)=>{ opens++; return persistence.open(...args); },
+  }},{dataFile:':memory:'});
+  await logs.start();
+  clearTimeout(logs.timer);
+  t.after(()=>logs.close());
+  logs.sources.bind(sessionId,{organizationId:'sample',organizationName:'Sample'},'router');
+  await logs.refresh();
+  assert.equal(logs.backfillPending,false,JSON.stringify(logs.coverage()));
+  const next=logs.completed.get(sessionId).next;
+  assert.ok(next>0);
+  for(let i=0;i<3;i++)await logs.refresh();
+  assert.equal(logs.pollDelay(),8000);
+  assert.equal(opens,1);
+  await deliver('second');
+  await logs.refresh();
+  assert.equal(opens,2);
+  assert.ok(logs.completed.get(sessionId).next>next);
+  assert.equal(logs.store.gaps().count,0);
+});
+
+test('a legacy cursor already at EOF recovers redacted tool proof only from matching source events', async t=>{
+  const {logs,ctx,history}=await fixture(t);
+  clearTimeout(logs.timer);
+  const id='sample-worker', header={id,createdAt:10}, historyId=identity(id,10,null,0);
+  logs.sessions.clear();
+  logs.sources.bind(id,{organizationId:'sample',organizationName:'Sample'},'worker',{ticketId:'sample'});
+  readyTicket(logs,logs.sessions.get(id));
+  const call=event(0,'tool/call',{turn:1,step:8,name:'bash',callId:'earlier',arguments:'{"command":"cmd --password masked-value"}'});
+  const result={...event(1,'tool/result',{turn:1,step:8,message:{callId:'earlier',content:[]}}),sourceEventSeqs:[0]};
+  call.time-=2; result.time-=2;
+  const final=readyEvents();
+  for(const e of final)e.seq+=2;
+  final[1].sourceEventSeqs=[2];
+  history.set(id,[call,result,...final]);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  persistence.stat=async()=>({header,revision:'stable'});
+  const reads=[];
+  persistence.open=async(...args)=>{
+    const handle=await open(...args);
+    return {...handle,header,read(offset,length){reads.push(offset);return handle.read(offset,length);}};
+  };
+  await logs.backfill();
+  assert.equal(logs.store.cursor('history-v2:'+historyId),6);
+  logs.store.db.exec('DROP TABLE tool_receipts');
+  logs.store.close();
+  logs.store=logs.sources.store=logs.links.store=new LogStore(logs.dataFile);
+  logs.completed.clear();
+  assert.equal((await logs.list({level:'error'})).total,1);
+  reads.length=0;
+  await logs.backfill();
+  assert.deepEqual(reads,[5,6,0]);
+  assert.equal(logs.backfillPending,false);
+  assert.equal((await logs.list({level:'error'})).total,0);
+  await logs.backfill();
+  assert.deepEqual(reads,[5,6,0]);
+});
+
+test('a revision race publishes neither the page nor its cursor, including a non-final page', async t=>{
+  for (const count of [2,205]) {
+    const {logs,history,ctx}=await fixture(t), id='known-session', header={id,createdAt:count};
+    clearTimeout(logs.timer);
+    const historyId=identity(id,count,null,0), key='history-v2:'+historyId;
+    let revision='old';
+    const persistence=ctx.sessionPersistence, open=persistence.open;
+    history.set(id,Array.from({length:count},(_,seq)=>event(seq,'turn/start',{turn:seq})));
+    persistence.stat=async()=>({header,revision,sizeBytes:200});
+    persistence.open=async(...args)=>{
+      const handle=await open(...args);
+      return {...handle,header,async read(offset,length){
+        const page=await handle.read(offset,length);
+        if (revision==='old' && (offset===count || count>200)) {
+          revision='next';
+          history.set(id,[event(0,'turn/start',{turn:91})]);
+        }
+        return page;
+      }};
+    };
+    await logs.refresh();
+    assert.equal(logs.backfillPending,true);
+    assert.equal(logs.store.cursor(key),0);
+    assert.equal(logs.store.eventReceipt(historyId,0),undefined);
+    assert.equal((await logs.list({})).total,0);
+    await logs.refresh();
+    assert.equal(logs.store.cursor(key),1);
+    assert.equal(logs.backfillPending,false);
+    assert.equal((await logs.list({})).items[0].refs.nativeTurn,91);
+    assert.equal(logs.store.gaps().count,0);
+  }
+});
+
+test('a new revision with identical header, length and final event cannot hide a middle rewrite',async t=>{
+  const {logs,history,ctx}=await fixture(t), id='known-session', header={id,createdAt:101};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  let revision='before';
+  persistence.stat=async()=>({header,revision,sizeBytes:800});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  const events=Array.from({length:5},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+  history.set(id,events);
+  await logs.refresh();
+  const {historyId}=logs.completed.get(id), original=logs.store.eventReceipt(historyId,2);
+  const originalFirst=logs.store.eventReceipt(historyId,1);
+  const edit=logs.store.db.prepare('UPDATE session_receipts SET fingerprint=? WHERE history=? AND seq=1');
+  edit.run(hash('changed'),historyId);
+  await logs.refresh();
+  assert.equal(logs.backfillPending,true);
+  edit.run(originalFirst,historyId);
+  await logs.refresh();
+  assert.equal(logs.backfillPending,false);
+  const gaps=logs.store.gaps().count;
+  events[2]=event(2,'turn/start',{turn:7});
+  revision='after';
+  await logs.refresh();
+  const {lastHistory,next}=logs.completed.get(id);
+  assert.equal(next,5);
+  assert.equal(logs.backfillPending,false);
+  assert.equal(logs.store.eventReceipt(historyId,2),original);
+  assert.notEqual(lastHistory,historyId);
+  assert.ok(logs.store.eventMatches(lastHistory,events[2]));
+  assert.equal(logs.store.historySegments({historyId}).at(-1).first,2);
+  assert.ok(gaps>0);
+  assert.equal(logs.store.gaps().count,gaps+1);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).lastHistory,lastHistory);
+  assert.equal((await logs.list({})).total,8);
+});
+
+test('stable truncation recovers at a shorter prefix, keeps prior events and accepts reused sequence numbers across restart',async t=>{
+  for (const withCount of [false,true]) {
+    const ui=await fixture(t), {logs,history,ctx}=ui, id='known-session', header={id,createdAt:201};
+    clearTimeout(logs.timer);
+    const persistence=ctx.sessionPersistence, open=persistence.open;
+    const events=[event(0,'turn/start',{turn:1}),event(1,'step/start',{turn:1}),event(2,'turn/end',{turn:1})];
+    let revision='initial';
+    persistence.stat=async()=>({header,revision,...(withCount?{eventCount:events.length}:{})});
+    persistence.open=async(...args)=>({...await open(...args),header});
+    history.set(id,events);
+    await logs.refresh();
+    const {historyId,key}=logs.completed.get(id), prior=logs.store.eventReceipt(historyId,1);
+    events.length=1;
+    revision='shorter';
+    await logs.refresh();
+    assert.equal(logs.backfillPending,true);
+    assert.ok(logs.store.cursor(key)<=1);
+    assert.match(logs.store.gaps().recent[0].reason,/历史倒退/);
+    await logs.refresh();
+    assert.equal(logs.completed.get(id).next,1);
+    events.push(event(1,'turn/start',{turn:2}),event(2,'turn/end',{turn:2}),event(3,'turn/start',{turn:3}));
+    revision='regrown';
+    await logs.refresh();
+    assert.equal(logs.store.cursor(key),4);
+    assert.equal(logs.backfillPending,false);
+    assert.equal(logs.store.eventReceipt(historyId,1),prior);
+    assert.equal((await logs.list({})).total,6);
+    await logs.close();
+    const restarted=new OperationLogs(ctx,{dataFile:logs.dataFile,runtime:ui.runtime});
+    await restarted.start();
+    ui.cleanup.push(()=>restarted.close());
+    clearTimeout(restarted.timer);
+    assert.equal(restarted.backfillPending,false);
+    events.push(event(4,'turn/end',{turn:3}));
+    revision='again';
+    await restarted.refresh();
+    assert.equal(restarted.completed.get(id).next,5);
+    assert.equal((await restarted.list({})).total,7);
+    assert.ok(restarted.store.gaps().count>0);
+  }
+});
+
+test('corrupt and truncated Zstd rows stay isolated from search, closures, usage and intact details',async t=>{
+  const {logs}=await fixture(t);
+  clearTimeout(logs.timer);
+  const binding={organizationId:'sample',organizationName:'Sample',role:'worker',sessionId:'damaged',
+    historyId:hash('damaged'),refs:{ticketId:'sample'}};
+  const fill='detail '.repeat(400);
+  readyTicket(logs,binding,{title:fill});
+  const final=readyEvents();
+  final[1].data.message.extra=fill;
+  for(const e of final)logs.sessionEvent(binding,e,true);
+  const assistant=seq=>event(seq,'assistant/message',{turn:2,step:seq,usage:{inputTokens:4,outputTokens:2,totalTokens:6},
+    message:{source:{kind:'model',model:'sample',provider:'sample'},content:[{type:'text',text:fill+'needle-'+seq}]}});
+  for(const seq of [4,5,6])logs.sessionEvent(binding,assistant(seq),true);
+  const db=logs.store.db;
+  const rows=db.prepare('SELECT id,event,detail FROM entries ORDER BY id').all();
+  const [ticket,,result,,guard,intact,cut,broken]=rows;
+  assert.ok(logs.store.traceEvidence().closures.ids.has(guard.id));
+  const change=db.prepare('UPDATE entries SET detail=? WHERE id=?');
+  for (const row of [ticket,result,cut,broken]) assert.ok(row.detail instanceof Uint8Array);
+  // The original raw checksummed frame must still decode, but losing even
+  // one trailer byte must be detectable independently of decoder behavior.
+  const wrapped=Buffer.from(cut.detail);
+  assert.equal(wrapped.subarray(0,4).toString(),'OLZ1');
+  const legacy=wrapped.subarray(20);
+  for (const blob of [legacy,wrapped]) {
+    change.run(blob,cut.id);
+    assert.deepEqual((await logs.detail(cut.id)).detail.sessionEvent,assistant(5));
+    for(let bytes=1;bytes<=4;bytes++) {
+      change.run(blob.subarray(0,-bytes),cut.id);
+      assert.equal((await logs.detail(cut.id)).detail.corrupt,true);
+    }
+  }
+  for(const field of [4,8,12]) {
+    const tampered=Buffer.from(wrapped);
+    tampered[field]^=1;
+    change.run(tampered,cut.id);
+    assert.equal((await logs.detail(cut.id)).detail.corrupt,true);
+  }
+  change.run(cut.detail.subarray(0,-1),cut.id);
+  const altered=Buffer.from(broken.detail);
+  altered[altered.length-1]^=1;
+  change.run(altered,broken.id);
+  change.run(Buffer.from([1,2,3,4]),result.id);
+  change.run(ticket.detail.subarray(0,9),ticket.id);
+  assert.equal(logs.store.traceEvidence().closures.ids.has(guard.id),false);
+  const list=await logs.list({});
+  assert.equal(list.total,rows.length);
+  assert.deepEqual(list.items.filter(row=>row.detailCorrupt).map(row=>row.id),[broken.id,cut.id,result.id,ticket.id]);
+  for (const row of [ticket,result,cut,broken]) {
+    const entry=await logs.detail(row.id);
+    assert.equal(entry.detail.corrupt,true);
+    assert.match(entry.detail.reason,/损坏/);
+  }
+  assert.equal((await logs.detail(guard.id)).level,'error');
+  assert.deepEqual((await logs.detail(intact.id)).detail.sessionEvent,assistant(4));
+  assert.deepEqual((await logs.list({q:'needle-4'})).items.map(row=>row.id),[intact.id]);
+  assert.equal((await logs.list({q:'needle-5'})).total,0);
+  const usage=readModelUsage(logs.dataFile).items;
+  assert.equal(usage.length,3);
+  assert.equal(usage[0].countable,true);
+  for(const bad of usage.slice(1)) {
+    assert.equal(bad.detailCorrupt,true);
+    assert.ok(bad.gaps.includes('corrupt-detail'));
+    assert.equal(bad.countable,false);
+  }
+  change.run(ticket.detail,ticket.id);
+  assert.equal(logs.store.traceEvidence().closures.ids.has(guard.id),false);
+  change.run(result.detail,result.id);
+  assert.ok(logs.store.traceEvidence().closures.ids.has(guard.id));
+});
+
+test('failed prior reports, failed jobs and contradictory final result fields keep the end error visible',async t=>{
+  const {logs}=await fixture(t);
+  clearTimeout(logs.timer);
+  for(const scenario of ['prior-report','prior-job','middle-job','ticket','assignment','status','envelope','blocked','nested-false','valid']) {
+    const trace='work:sample:'+scenario;
+    const binding={organizationId:'sample',organizationName:'Sample',role:'worker',sessionId:scenario,
+      historyId:hash(scenario),refs:{ticketId:scenario}};
+    logs.links.remember('sample',binding.refs,trace);
+    readyTicket(logs,binding);
+    const earlier=[], final=readyEvents(), receipt={reported:true,ticketId:scenario,assignmentId:'a-'+scenario};
+    if (scenario==='prior-report') {
+      earlier.push(event(0,'tool/call',{turn:1,step:8,callId:'previous',name:'orchestrator_report',arguments:'{"state":"failed"}'}),
+        {...event(1,'tool/result',{turn:1,step:8,message:{callId:'previous',content:[{type:'text',text:'{"reported":true}'}]}}),sourceEventSeqs:[0]});
+    }
+    if (scenario==='prior-job') earlier.push(event(0,'job/settled',{turn:1,step:8,status:'failed'}));
+    if (scenario==='middle-job') {
+      for(const e of final.slice(1))e.seq++;
+      final.splice(1,0,event(1,'job/settled',{turn:1,step:9,status:'failed'}));
+    }
+    if (scenario==='ticket') receipt.ticketId='other';
+    if (scenario==='assignment') receipt.assignmentId='other';
+    if (scenario==='status') receipt.status='failed';
+    if (scenario==='blocked') receipt.state='blocked';
+    if (scenario==='nested-false') receipt.result={reported:false};
+    for(const e of earlier)e.time-=earlier.length;
+    for(const e of final)e.seq+=earlier.length;
+    const result=final.find(e=>e.type==='tool/result');
+    if (scenario==='envelope') result.data.status='failed';
+    result.data.message.content[0].text=JSON.stringify(receipt);
+    result.sourceEventSeqs=[final[0].seq];
+    for(const e of [...earlier,...final])logs.sessionEvent(binding,e,true);
+    const guard=(await logs.list({trace,q:endedMessage})).items[0];
+    assert.equal(guard.level,scenario==='valid'?'warn':'error',scenario);
+    assert.equal((await logs.detail(guard.id)).level,guard.level);
+  }
+});
+
+test('a truncate and regrowth between refreshes archives the first divergence and progresses past the old tail',async t=>{
+  for(const withCount of [false,true]) {
+    const {logs,history,ctx}=await fixture(t), id='known-session', header={id,createdAt:301};
+    clearTimeout(logs.timer);
+    const persistence=ctx.sessionPersistence, open=persistence.open;
+    const events=Array.from({length:6},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+    history.set(id,events);
+    persistence.stat=async()=>({header,revision:String(events.length),...(withCount?{eventCount:events.length}:{})});
+    persistence.open=async(...args)=>({...await open(...args),header});
+    await logs.refresh();
+    const {key,historyId}=logs.completed.get(id);
+    const old=events.slice();
+    events.length=2;
+    for(let seq=2;seq<9;seq++)events.push(event(seq,'turn/start',{turn:seq+20}));
+    await logs.refresh();
+    const {lastHistory}=logs.completed.get(id);
+    assert.notEqual(lastHistory,historyId);
+    assert.equal(logs.store.cursor(key),9);
+    assert.equal(logs.backfillPending,false);
+    assert.ok(logs.store.gaps().count>0);
+    assert.deepEqual(logs.store.historySegments({historyId}).map(row=>({...row})),[{first:0,history:historyId},{first:2,history:lastHistory}]);
+    for(const e of old)assert.ok(logs.store.eventMatches(historyId,e));
+    for(const e of events.slice(2))assert.ok(logs.store.eventMatches(lastHistory,e));
+    events.push(event(9,'turn/end',{turn:28}));
+    await logs.refresh();
+    assert.equal(logs.store.cursor(key),10);
+    assert.equal(logs.completed.get(id).lastHistory,lastHistory);
+    assert.equal((await logs.list({})).total,14);
+  }
+});
+
+test('long histories ingest each append while bounded prefix checks advance independently',async t=>{
+  const {logs,ctx}=await fixture(t), id='known-session', header={id,createdAt:302};
+  clearTimeout(logs.timer);
+  const events=Array.from({length:1621},(_,seq)=>event(seq,'step/start',{turn:1,step:seq}));
+  const reads=[];
+  let cap=201;
+  ctx.sessionPersistence.stat=async()=>({header,revision:String(events.length),sizeBytes:events.length*100});
+  ctx.sessionPersistence.open=async()=>({header,async read(offset,length){
+    reads.push(offset);
+    return {events:events.slice(offset,offset+Math.min(cap,length))};
+  }});
+  for(let i=0;i<9;i++)await logs.refresh();
+  const {key,historyId,next}=logs.completed.get(id);
+  assert.equal(next,1621);
+  const append=async limit=>{
+    cap=limit;
+    const before=events.length;
+    events.push(event(before,'step/end',{turn:1,step:before}));
+    reads.length=0;
+    await logs.refresh();
+    assert.equal(reads[0],before-1);
+    assert.equal(logs.store.cursor(key),before+1);
+    assert.ok(logs.store.eventMatches(historyId,events.at(-1)));
+    assert.equal(logs.completed.has(id),false);
+    assert.equal(logs.backfillPending,true);
+  };
+  await append(201);
+  assert.deepEqual(reads,[1620,0,200,400,600,800,1000,1200,1400,1622]);
+  reads.length=0;
+  await logs.refresh();
+  assert.ok(reads.includes(1600));
+  assert.ok(!reads.includes(0));
+  assert.equal(logs.completed.get(id).next,1622);
+  // A second revision partway through the scan must not starve the far end
+  // or certify a prefix read under the previous revision.
+  await append(201);
+  await append(1);
+  assert.ok(reads.includes(1600));
+  assert.ok(!reads.includes(0));
+  cap=201;
+  reads.length=0;
+  for(let i=0;i<3 && logs.backfillPending;i++)await logs.refresh();
+  assert.ok(reads.includes(1608));
+  assert.ok(reads.includes(0));
+  assert.equal(logs.completed.get(id).next,1624);
+  assert.equal(logs.backfillPending,false);
+  reads.length=0;
+  await logs.refresh();
+  assert.deepEqual(reads,[]);
+  assert.equal(logs.store.gaps().count,0);
+});
+
+test('a live model event without responseId counts once across a later backfill split and usage pages',async t=>{
+  const {logs,ctx,history,emit}=await fixture(t), id='known-session', header={id,createdAt:303};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const events=[event(0,'turn/start',{turn:1}),event(1,'step/start',{turn:1}),event(2,'turn/end',{turn:1})];
+  history.set(id,events);
+  persistence.stat=async()=>({header,revision:String(events.length)});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  await logs.refresh();
+  const {historyId}=logs.completed.get(id);
+  events.length=1;
+  events.push(event(1,'turn/start',{turn:2}),event(2,'step/start',{turn:2}),
+    event(3,'assistant/message',{turn:2,step:1,usage:{inputTokens:4,outputTokens:2,totalTokens:6},
+      message:{source:{kind:'model',provider:'sample',model:'sample'},content:[]}}));
+  emit(id,events[3],{header});
+  const live=readModelUsage(logs.dataFile).items[0];
+  assert.equal(live.historyId,historyId);
+  assert.equal(live.responseIdHash,null);
+  assert.equal(live.countable,true);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,4);
+  const {items}=readModelUsage(logs.dataFile);
+  assert.equal(items.length,2);
+  assert.equal(items.filter(row=>row.countable).length,1);
+  assert.equal(items[0].id,live.id);
+  assert.equal(items[0].countable,false);
+  assert.equal(items[0].countableForWork,false);
+  assert.ok(items[0].gaps.includes('superseded-live-event'));
+  assert.ok(items[0].gaps.includes('event-reused'));
+  assert.equal(items[0].duplicateOf,items[1].id);
+  assert.equal(items[1].duplicateOf,null);
+  assert.equal(items[1].countable,true);
+  assert.equal(readModelUsage(logs.dataFile,{limit:1}).items[0].duplicateOf,items[1].id);
+  assert.equal(readModelUsage(logs.dataFile,{after:live.id}).items[0].countable,true);
+});
+
+test('an empty read at the old tail cannot certify a shorter page after a middle rewrite',async t=>{
+  const {logs,ctx}=await fixture(t), id='known-session', header={id,createdAt:304};
+  clearTimeout(logs.timer);
+  const events=Array.from({length:5},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+  let revision='original';
+  ctx.sessionPersistence.stat=async()=>({header,revision});
+  ctx.sessionPersistence.open=async()=>({header,async read(offset,length){
+    return {events:events.slice(offset,offset+(revision==='original'?length:1))};
+  }});
+  await logs.refresh();
+  const {key}=logs.completed.get(id);
+  events[1]=event(1,'turn/start',{turn:9});
+  revision='replaced';
+  for(const next of [2,3,4,5]) {
+    await logs.refresh();
+    assert.equal(logs.store.cursor(key),next);
+    assert.equal(logs.backfillPending,next!==5);
+  }
+  assert.equal(logs.completed.get(id).next,5);
+  assert.ok(logs.store.gaps().count>0);
+});
+
+test('a middle rewrite and simultaneous append cannot pass verification on an unchanged tail anchor',async t=>{
+  for(const withCount of [false,true]) {
+    const {logs,ctx,history}=await fixture(t), id='known-session', header={id,createdAt:305};
+    clearTimeout(logs.timer);
+    const persistence=ctx.sessionPersistence, open=persistence.open;
+    const events=Array.from({length:6},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+    history.set(id,events);
+    persistence.stat=async()=>({header,revision:String(events.length),sizeBytes:events.length*100,
+      ...(withCount?{eventCount:events.length}:{})});
+    persistence.open=async(...args)=>({...await open(...args),header});
+    await logs.refresh();
+    const {key,historyId}=logs.completed.get(id), old=events[2];
+    events[2]=event(2,'turn/start',{turn:20});
+    events.push(event(6,'turn/end',{turn:5}));
+    await logs.refresh();
+    const {lastHistory,next}=logs.completed.get(id);
+    assert.notEqual(lastHistory,historyId);
+    assert.equal(logs.store.historySegments({historyId}).at(-1).first,2);
+    assert.ok(logs.store.eventMatches(historyId,old));
+    for(const e of events.slice(2))assert.ok(logs.store.eventMatches(lastHistory,e));
+    assert.equal(next,7);
+    assert.equal(logs.store.cursor(key),7);
+    assert.ok(logs.store.gaps().count>0);
+    assert.equal(logs.backfillPending,false);
+  }
+});
+
+test('an uncountable live attempt with route-unreported cannot suppress a complete backfill across usage pages',async t=>{
+  const {logs,ctx,history,emit}=await fixture(t), id='known-session', header={id,createdAt:306};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const events=[event(0,'turn/start',{turn:1}),event(1,'step/start',{turn:1}),event(2,'turn/end',{turn:1})];
+  history.set(id,events);
+  persistence.stat=async()=>({header,revision:String(events.length)});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  await logs.refresh();
+  const usage={inputTokens:4,outputTokens:2,totalTokens:6};
+  const attempt=event(3,'assistant/attempt',{turn:2,step:1,stream:[
+    {type:'chunk',time:1700000000001,chunk:{type:'usage',usage}},
+    {type:'chunk',time:1700000000002,chunk:{type:'finish',reason:{kind:'stop'}}}
+  ]});
+  events.splice(1,2,event(1,'turn/start',{turn:2}),event(2,'request/context',{provider:'sample',model:'sample'}),attempt);
+  emit(id,attempt,{header});
+  const file=logs.dataFile, live=readModelUsage(file).items[0];
+  assert.deepEqual(live.gaps,['route-unreported']);
+  assert.equal(live.countable,false);
+  await logs.refresh();
+  const complete=readModelUsage(file,{after:live.id}).items[0];
+  assert.notEqual(complete.historyId,live.historyId);
+  assert.equal(complete.provider,'sample');
+  assert.equal(complete.model,'sample');
+  assert.equal(complete.countable,true);
+  assert.equal(complete.duplicateOf,null);
+  assert.deepEqual(complete.gaps,[]);
+  assert.equal(complete.usage.totalTokens,6);
+  // A second split retires both earlier copies, including the complete
+  // backfill before the page boundary.
+  events[1]=event(1,'turn/start',{turn:2,label:'updated'});
+  events.push(event(4,'turn/end',{turn:2}));
+  await logs.refresh();
+  const current=readModelUsage(file,{after:complete.id}).items[0];
+  assert.equal(current.duplicateOf,null);
+  assert.equal(current.countable,true);
+  const {items}=readModelUsage(file);
+  assert.deepEqual(items.slice(0,2).map(row=>row.duplicateOf),[current.id,current.id]);
+  assert.deepEqual(items.filter(row=>row.countable).map(row=>row.id),[current.id]);
+});
+
+test('a distant middle rewrite preserves the newly observed tail before the replacement segment is contiguous',async t=>{
+  const {logs,ctx,history}=await fixture(t), id='known-session', header={id,createdAt:307};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const events=Array.from({length:405},(_,seq)=>event(seq,'step/start',{turn:1,step:seq}));
+  history.set(id,events);
+  persistence.stat=async()=>({header,revision:String(events.length)});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  for(let i=0;i<3;i++)await logs.refresh();
+  const {key,historyId}=logs.completed.get(id);
+  events[5]=event(5,'step/start',{turn:2,step:5});
+  events.push(event(405,'turn/end',{turn:2}));
+  await logs.refresh();
+  const branch=logs.store.historySegments({historyId}).at(-1);
+  assert.equal(branch.first,5);
+  assert.equal(logs.store.cursor(key),205);
+  assert.ok(logs.store.eventMatches(branch.history,events[405]));
+  assert.equal(logs.backfillPending,true);
+  await logs.refresh();
+  assert.equal(logs.store.cursor(key),405);
+  assert.equal(logs.completed.has(id),false);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,406);
+  assert.equal(logs.backfillPending,false);
+  assert.equal((await logs.list({})).total,806);
+});
+
+test('a transient empty probe below a segmented history end cannot complete backfill, even across restart',async t=>{
+  for (const restart of [false,true]) {
+    const ui=await fixture(t), {ctx,runtime,cleanup}=ui, id='known-session', header={id,createdAt:308};
+    let {logs}=ui;
+    clearTimeout(logs.timer);
+    const events=Array.from({length:605},(_,seq)=>event(seq,'step/start',{turn:1,step:seq}));
+    let revision='original', miss=false;
+    ctx.sessionPersistence.stat=async()=>({header,revision});
+    ctx.sessionPersistence.open=async()=>({header,async read(offset,length){
+      if(miss && offset===405) { miss=false; return {events:[]}; }
+      return {events:events.slice(offset,offset+length)};
+    }});
+    for(let i=0;i<4;i++)await logs.refresh();
+    const {key,historyId,next}=logs.completed.get(id);
+    assert.equal(next,605);
+    events[5]=event(5,'step/start',{turn:2,step:5});
+    revision='rewritten';
+    await logs.refresh();
+    const branch=logs.store.historySegments({historyId}).at(-1);
+    assert.equal(branch.first,5);
+    assert.equal(logs.store.cursor(key),205);
+    miss=true;
+    if(restart) {
+      await logs.close();
+      logs=new OperationLogs(ctx,{dataFile:logs.dataFile,runtime});
+      cleanup.push(()=>logs.close());
+      await logs.start();
+      clearTimeout(logs.timer);
+    } else await logs.refresh();
+    assert.equal(miss,false);
+    assert.equal(logs.store.cursor(key),405);
+    assert.equal(logs.completed.has(id),false);
+    assert.equal(logs.backfillPending,true);
+    await logs.refresh();
+    assert.equal(logs.completed.get(id).next,605);
+    assert.equal(logs.backfillPending,false);
+    for(const e of events.slice(5))assert.ok(logs.store.eventMatches(branch.history,e));
+
+    // A real shortening while the replacement is incomplete must still recover.
+    events[5]=event(5,'step/start',{turn:3,step:5});
+    revision='another-rewrite';
+    await logs.refresh();
+    assert.equal(logs.store.cursor(key),205);
+    events.length=305;
+    revision='shorter';
+    await logs.refresh();
+    assert.equal(logs.completed.get(id).next,305);
+    assert.equal(logs.backfillPending,false);
+    events.push(event(305,'turn/end',{turn:3}));
+    revision='resumed';
+    await logs.refresh();
+    assert.equal(logs.completed.get(id).next,306);
+  }
+});
+
+test('a segmented attempt inherits the unchanged request header but never the discarded suffix route',async t=>{
+  const {logs,ctx,history,emit}=await fixture(t), id='known-session', header={id,createdAt:309};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const config={provider:'sample',model:'first'};
+  const events=[event(0,'turn/start',{turn:1}),event(1,'request/header',{header:{config}}),
+    event(2,'step/start',{turn:1,step:1}),event(3,'request/context',{provider:'obsolete',model:'obsolete'}),
+    event(4,'step/end',{turn:1,step:1})];
+  history.set(id,events);
+  let revision='original';
+  persistence.stat=async()=>({header,revision});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  await logs.refresh();
+  const {historyId}=logs.completed.get(id);
+  const attempt=seq=>event(seq,'assistant/attempt',{turn:1,step:seq,stream:[
+    {type:'chunk',time:1700000000001,chunk:{type:'usage',usage:{inputTokens:4,outputTokens:2,totalTokens:6}}},
+    {type:'chunk',time:1700000000002,chunk:{type:'finish',reason:{kind:'stop'}}}
+  ]});
+  events.splice(2,3,event(2,'step/start',{turn:1,step:2}),event(3,'step/end',{turn:1,step:2}),attempt(4));
+  revision='rewritten';
+  await logs.refresh();
+  const branch=logs.store.historySegments({historyId}).at(-1);
+  assert.equal(branch.first,2);
+  const [usage]=readModelUsage(logs.dataFile).items;
+  assert.equal(usage.historyId,branch.history);
+  assert.equal(usage.sessionSeq,4);
+  assert.equal(usage.provider,config.provider);
+  assert.equal(usage.model,config.model);
+  assert.deepEqual(usage.gaps,[]);
+  assert.equal(usage.countable,true);
+
+  events[3]=event(3,'step/start',{turn:1,step:3});
+  events.push(attempt(5));
+  revision='second-split';
+  await logs.refresh();
+  const latest=()=>readModelUsage(logs.dataFile).items.at(-1);
+  assert.equal(latest().sessionSeq,5);
+  assert.equal(latest().model,config.model);
+  assert.equal(latest().countable,true);
+  emit(id,event(6,'request/context',{provider:'sample',model:'second'}),{header});
+  emit(id,attempt(7),{header});
+  assert.equal(latest().model,'second');
+  assert.equal(latest().countable,true);
+});
+
+test('lookahead extends the unfinished end past each page and a transient empty read cannot erase it',async t=>{
+  const ui=await fixture(t), {ctx}=ui, id='known-session', header={id,createdAt:310};
+  let {logs}=ui;
+  clearTimeout(logs.timer);
+  const events=Array.from({length:4},(_,seq)=>event(seq,'turn/start',{turn:seq}));
+  let transient=false;
+  ctx.sessionPersistence.stat=async()=>({header,revision:'stable'});
+  ctx.sessionPersistence.open=async()=>({header,async read(offset){
+    return {events:transient && offset===2 ? [] : events.slice(offset,offset+1)};
+  }});
+  const history=identity(id,310,null,0);
+  const end=()=>logs.store.cursor('history-end:'+history);
+  await logs.refresh();
+  assert.equal(end(),2);
+  await logs.refresh();
+  assert.equal(logs.store.cursor('history-v2:'+history),2);
+  assert.equal(end(),3);
+  transient=true;
+  await logs.refresh();
+  assert.equal(logs.completed.has(id),false);
+  assert.equal(logs.backfillPending,true);
+  assert.equal(end(),3);
+  // Reopening during the same temporary outage must honor the stored bound.
+  await logs.close();
+  logs=new OperationLogs(ctx,{dataFile:logs.dataFile,runtime:ui.runtime});
+  ui.cleanup.push(()=>logs.close());
+  await logs.start();
+  clearTimeout(logs.timer);
+  assert.equal(logs.completed.has(id),false);
+  assert.equal(logs.backfillPending,true);
+  assert.equal(end(),3);
+  transient=false;
+  await logs.refresh();
+  assert.equal(end(),4);
+  await logs.refresh();
+  assert.equal(logs.completed.get(id).next,4);
+  assert.equal(end(),0);
+  assert.equal(logs.store.gaps().count,0);
+});
+
+test('a rewritten route owns usage even when a live attempt in a retired segment has the same response ID',async t=>{
+  const {logs,ctx,history,emit}=await fixture(t), id='known-session', header={id,createdAt:311};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const route=model=>event(2,'request/context',{provider:'sample',model});
+  const events=[event(0,'turn/start',{turn:1}),event(1,'step/start',{turn:1,step:1}),route('initial')];
+  history.set(id,events);
+  let revision='initial';
+  persistence.stat=async()=>({header,revision});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  await logs.refresh();
+  events[2]=route('retired');
+  revision='first-split';
+  await logs.refresh();
+  const attempt=event(3,'assistant/attempt',{turn:1,step:1,stream:[
+    {type:'chunk',time:1700000000001,chunk:{type:'usage',usage:{inputTokens:4,outputTokens:2,totalTokens:6}}},
+    {type:'chunk',time:1700000000002,chunk:{type:'finish',reason:{kind:'stop'},replayState:{response:{responseId:'sample'}}}}
+  ]});
+  emit(id,attempt,{header});
+  const [live]=readModelUsage(logs.dataFile).items;
+  assert.equal(live.countable,true);
+  assert.equal(live.model,'retired');
+  assert.ok(live.responseIdHash);
+  events[2]=route('current');
+  events.push(attempt);
+  revision='second-split';
+  await logs.refresh();
+  const [old,current]=readModelUsage(logs.dataFile).items;
+  assert.equal(old.id,live.id);
+  assert.equal(old.countable,false);
+  assert.equal(old.countableForWork,false);
+  assert.ok(old.gaps.includes('superseded-live-event'));
+  assert.equal(current.historyId,logs.completed.get(id).lastHistory);
+  assert.equal(current.model,'current');
+  assert.equal(current.countable,true);
+  assert.equal(current.duplicateOf,null);
+  assert.deepEqual(current.gaps,[]);
+  assert.equal(readModelUsage(logs.dataFile,{after:live.id}).items[0].countable,true);
+});
+
+test('a split retains live usage before the boundary and excludes a different payload at the boundary',async t=>{
+  const {logs,ctx,history,emit}=await fixture(t), id='known-session', header={id,createdAt:312};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const message=(seq,tokens)=>event(seq,'assistant/message',{turn:1,step:seq,
+    message:{source:{kind:'model',provider:'sample',model:'sample'},content:[]},
+    usage:{inputTokens:tokens,outputTokens:2,totalTokens:tokens+2}});
+  const events=[event(0,'turn/start',{turn:1}),message(1,3),message(2,5)];
+  history.set(id,events);
+  let revision='before';
+  persistence.stat=async()=>({header,revision});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  for(const e of events)emit(id,e,{header});
+  await logs.refresh();
+  events[2]=message(2,7);
+  revision='after';
+  await logs.refresh();
+  const {items}=readModelUsage(logs.dataFile);
+  assert.deepEqual(items.map(row=>row.countable),[true,false,true]);
+  assert.deepEqual(items.filter(row=>row.countable).map(row=>row.usage.totalTokens),[5,9]);
+  assert.equal(items[1].duplicateOf,null);
+  assert.ok(items[1].gaps.includes('superseded-live-event'));
+  assert.equal(items[2].duplicateOf,null);
+});
+
+test('a delayed rewrite at 1601 supersedes the historical tail ingested before prefix verification',async t=>{
+  const {logs,ctx,history}=await fixture(t), id='known-session', header={id,createdAt:313};
+  clearTimeout(logs.timer);
+  const persistence=ctx.sessionPersistence, open=persistence.open;
+  const events=Array.from({length:1603},(_,seq)=>event(seq,'step/start',{turn:1,step:seq}));
+  const route=model=>event(1601,'request/context',{provider:'sample',model});
+  events[1601]=route('previous');
+  history.set(id,events);
+  persistence.stat=async()=>({header,revision:String(events.length)});
+  persistence.open=async(...args)=>({...await open(...args),header});
+  for(let i=0;i<9;i++)await logs.refresh();
+  const {historyId}=logs.completed.get(id);
+  events[1601]=route('current');
+  events.push(event(1603,'assistant/attempt',{turn:1,step:1602,stream:[
+    {type:'chunk',time:1700000001601,chunk:{type:'usage',usage:{inputTokens:4,outputTokens:2,totalTokens:6}}},
+    {type:'chunk',time:1700000001602,chunk:{type:'finish',reason:{kind:'stop'}}}
+  ]}));
+  await logs.refresh();
+  const [early]=readModelUsage(logs.dataFile).items;
+  assert.equal(logs.backfillPending,true);
+  assert.equal(early.historyId,historyId);
+  assert.equal(early.model,'previous');
+  assert.equal((await logs.detail(early.id)).historical,true);
+  await logs.refresh();
+  const {items}=readModelUsage(logs.dataFile);
+  const [old,current]=items;
+  assert.equal(logs.store.historySegments({historyId}).at(-1).first,1601);
+  assert.equal(old.id,early.id);
+  assert.equal(old.countable,false);
+  assert.equal(old.duplicateOf,current.id);
+  assert.equal(current.historyId,logs.completed.get(id).lastHistory);
+  assert.equal(current.model,'current');
+  assert.equal(current.duplicateOf,null);
+  assert.deepEqual(items.filter(row=>row.countable).map(row=>row.id),[current.id]);
 });

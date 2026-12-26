@@ -112,7 +112,7 @@ export class BusinessVerification {
     const ids = [...new Set([ticket.origin.triggerId, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])])]
     const scopes = new Map<string, MatterRequirements>()
     for (const id of ids) {
-      const trigger = this.store.triggers.get(id)
+      const trigger = id === ticket.origin.triggerId ? origin : this.store.triggers.get(id)
       if (trigger?.source !== 'jarvis') continue
       const meta = trigger.meta as Record<string, unknown> | undefined
       if (!meta?.userContext) continue
@@ -200,7 +200,7 @@ export class BusinessVerification {
       const reportRef = reportReference(assignment)
       for (const { key, record } of verified) {
         if (record.reportRef && record.reportRef !== reportRef) throw new Error('验收报告已变更')
-        this.store.set(key, { ...record, reportRef })
+        this.store.setIfChanged(key, { ...record, reportRef })
       }
     }
   }

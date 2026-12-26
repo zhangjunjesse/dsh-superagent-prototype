@@ -10,6 +10,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { ToolRuntime, type ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { Runtime } from '../src/app/runtime.ts'
+import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { jobRegistry } from './fixtures/host.ts'
 import { commandOf, type CommandSpec } from './fixtures/command.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
@@ -339,7 +340,7 @@ it('records worker reports, binds the task PR, ends the ticket on ready without 
   expect(pullOf(bound)).toBe(42)
   expect(bound.attention).toBeUndefined()
   expect(runtime.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed' })
+  expect(await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed' })).not.toHaveProperty('terminal_completion')
   expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
   expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'ready' })
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '已提交 PR #42，待 review。' })).toEqual({ status: 'sent' })
@@ -378,7 +379,9 @@ it('shows a message that carries JSON, with or without a label, as its label and
 
 it('ends a ticket on ready when no PR is bound', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done locally' })
+  expect(await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done locally' })).toMatchObject({
+    terminal_completion: { ticket_id: ticket.id, assignment_id: ticket.assignments[0]!.id, outcome: 'completed' },
+  })
   expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ outcome: 'completed' }) })
   await expect(runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'late' })).rejects.toThrow('Ticket ended')
 })
@@ -1878,4 +1881,112 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('keeps reply available for mixed tickets and current human candidates and checks the exact recipient at execution', async () => {
+  const visible = () => runtime.sessions.nativePolicy(runtime.masterId, false).tools.some(tool => tool.name === 'orchestrator_reply')
+  expect(visible()).toBe(true)
+  const first = feishu('81', '@bot 检查材料')
+  delete first.channel
+  const { ticket, sessionId } = await acceptedTicket(first)
+  expect(visible()).toBe(false)
+  expect(await runTool(sessionId, 'orchestrator_read', { resource: 'ticket/' + ticket.id })).toMatchObject({ reply_channel: false })
+  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Checked' })
+  expect(visible()).toBe(false)
+  const second = feishu('82', '@bot 继续检查')
+  await receive(second)
+  expect(visible()).toBe(true)
+  const accepted = await route({ kind: 'accept', trigger_id: second.id, title: 'Inspect', worktree_name: 'inspect', acknowledgement: '收到。' })
+  expect(accepted.ticket).toMatchObject({ reply_channel: true })
+  expect(visible()).toBe(true)
+  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Done' })).rejects.toThrow(/channel/i)
+})
+
+it('fixes all initial assessed targets in the acceptance transaction and rejects invalid or unavailable siblings', async () => {
+  const targets = ['one', 'two', 'offline', 'incompatible'].map(instanceId => ({
+    instanceId, organizationName: instanceId, description: 'Check files', tools: [instanceId === 'incompatible' ? 'write' as const : 'read' as const],
+  }))
+  let proxy: ReturnType<typeof delegationWithHostMaterials>
+  const starts: string[] = [], prepare = vi.fn(async () => {})
+  await restart({}, {}, { routing: { targets: () => targets, prepare, select: (id, target) => proxy.select(id, target) },
+    prepareTicket: ticket => { proxy.bindInitialTargets(ticket); return ticket },
+    executor: () => ({ start: (_ticket, assignment) => { starts.push(...assignment.executionTargets ?? ['local']) }, deliver: vi.fn(), stop: vi.fn() }) })
+  await runtime.ready
+  runtime.sources.register(feishuKind)
+  proxy = delegationWithHostMaterials({ instanceId: 'parent', workerTools: ['read'], delegationTargets: targets }, runtime.store, runtime.engine,
+    async () => { throw new Error('No transport during selection') }, () => false, id => id !== 'offline')
+  const trigger = feishu('83', '请把标题改为“设置”', { mentions: [] })
+  await receive(trigger)
+  await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
+  const decide = (ids: string[], single?: string) => runTool(runtime.masterId, 'orchestrator_eval_decide', {
+    trigger_id: trigger.id, decision: 'accept', title: '标题', worktree_name: 'update-title', scope: '标题', reason: 'copy', intent_evidence: '设置',
+    acknowledgement: '收到，检查标题。', target_instance_ids: ids, ...(single && { target_instance_id: single }),
+    rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy' }, { rule_id: 'visual', matched: false, reason: 'copy' }],
+    direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'replacement supplied' } })
+  await expect(decide(['one', 'two'], 'one')).rejects.toThrow(/either/)
+  for (const ids of [['one'], ['one', 'one'], ['one', 'offline'], ['one', 'unknown'], ['one', 'incompatible']]) {
+    await expect(decide(ids)).rejects.toThrow()
+    expect(proxy.selected(trigger.id)).toBeUndefined()
+    expect(runtime.store.tickets.list()).toHaveLength(0)
+  }
+  const ids = ['one', 'two']
+  await expect(decide(ids)).resolves.toMatchObject({ decision: 'accept' })
+  expect(prepare).toHaveBeenCalledWith(trigger.id, ids)
+  expect(starts).toEqual(ids)
+  expect(runtime.store.tickets.list()[0]!.assignments).toMatchObject([{ executionTarget: 'one', executionTargets: ids }])
+  expect(() => proxy.select(trigger.id, 'one')).toThrow(/fixed/)
+})
+
+it('keeps the ignored external question answerable alongside a channel-free ticket', async () => {
+  const first = feishu('84', '@bot 检查材料')
+  delete first.channel
+  await acceptedTicket(first)
+  const question = feishu('85', '@bot 什么时候检查？')
+  await receive(question)
+  await route({ kind: 'ignore', trigger_id: question.id, reason: 'Only a question' })
+  expect(runtime.store.threads.active()).toHaveLength(0)
+  expect(runtime.sessions.nativePolicy(runtime.masterId, false).tools.map(tool => tool.name)).toContain('orchestrator_reply')
+  await expect(runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: question.id, text: '今天检查。' }))
+    .resolves.toMatchObject({ status: 'sent' })
+})
+
+it('shows the attached human question channel only while that channel can receive a reply', async () => {
+  const first = feishu('86', '@bot 检查材料')
+  delete first.channel
+  const { ticket, sessionId } = await acceptedTicket(first)
+  const asker = feishu('87', '@bot 需要哪份材料？')
+  await receive(asker)
+  await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: asker.id })
+  const read = () => runTool(runtime.masterId, 'orchestrator_read', { resource: 'ticket/' + ticket.id })
+  const question = '请确认版本。'
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Checking', human_action: question, question_for_trigger_id: asker.id })
+  expect(runtime.store.tickets.get(ticket.id)!.channels).toEqual([])
+  expect(await read()).toMatchObject({ reply_channel: true, attention: { trigger_id: asker.id } })
+  expect(relays(runtime.masterId)).toContainEqual(expect.objectContaining({ kind: 'worker_attention', ticket: expect.objectContaining({ reply_channel: true }) }))
+  await expect(runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'attention', ticket_id: ticket.id, text: question, human_action: question }))
+    .resolves.toMatchObject({ status: 'sent' })
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Checked', human_action: null, reply_to_trigger_id: asker.id })
+  expect(await read()).toMatchObject({ reply_channel: true })
+  await runTool(runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: asker.id, text: '已核对版本。' })
+  expect(await read()).toMatchObject({ reply_channel: false })
+  expect(runtime.sessions.nativePolicy(runtime.masterId, false).tools.map(tool => tool.name)).not.toContain('orchestrator_reply')
+})
+
+it('keeps policy reassessment but does not lock the rejected initial target group', async () => {
+  const select = vi.fn()
+  await restart({}, {}, { routing: { targets: () => [], select } })
+  await runtime.ready
+  runtime.sources.register(feishuKind)
+  const trigger = feishu('88', '@bot 核对材料')
+  await receive(trigger)
+  const thread = runtime.store.threads.active().find(item => item.evaluating?.triggerIds.includes(trigger.id))!
+  thread.evaluating!.policyVersion = 'older'
+  runtime.store.threads.save(thread)
+  const item = { kind: 'accept', trigger_id: trigger.id, title: 'Check', worktree_name: 'check', acknowledgement: '收到。' }
+  await expect(route({ ...item, target_instance_ids: ['one', 'two'] })).rejects.toThrow(/Ticket was not created/)
+  expect(runtime.store.decisions.byThread(thread.key)).toContainEqual(expect.objectContaining({ kind: 'unavailable' }))
+  expect(runtime.store.tickets.list()).toHaveLength(0)
+  expect(select).not.toHaveBeenCalled()
+  await expect(route(item)).resolves.toMatchObject({ decision: 'accept' })
+  expect(select).toHaveBeenCalledOnce()
 })

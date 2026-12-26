@@ -1,6 +1,151 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability } from './read-capabilities.mjs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { bindDailyGlob, brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, executeReadCapability } from './read-capabilities.mjs';
+import { JarvisRuntime } from './runtime.mjs';
+
+const host = process.env.JARVIS_DSH_PACKAGE ?? join(homedir(), 'AppData/Roaming/npm/node_modules/@deepseek-ai/dsh');
+test('daily glob prunes before native caps, honors explicit targets and retains workspace, cancellation and timeout checks',
+  { skip: !existsSync(join(host, 'package.json')) }, async t => {
+    const load = createRequire(join(host, 'package.json'));
+    const { Context, Service } = load('@deepseek-ai/cordis'), { createScope } = load('@deepseek-ai/dsh-scope');
+    const { ToolRuntime } = load('@deepseek-ai/dsh-tools'), { SystemPrompt } = load('@deepseek-ai/dsh-system-prompt');
+    const { LocalSubprocessRuntime } = load('@deepseek-ai/dsh-subprocess-local');
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'daily-search-'))), workspace = join(dir, 'workspace');
+    const root = new Context();
+    t.after(async () => { await root.fiber.dispose(); rmSync(dir, { recursive: true, force: true }); });
+    new SystemPrompt(root, {});
+    new ToolRuntime(root, { mode: 'native' });
+    new LocalSubprocessRuntime(root);
+    let hold = false;
+    class Directory extends Service {
+      constructor() { super(root, 'workingDirectory'); }
+      async ensure(_agent, signal) {
+        if (hold) await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+        return workspace;
+      }
+    }
+    new Directory();
+    const spills = [];
+    class Spills extends Service {
+      constructor() { super(root, 'spillStore'); }
+      async saveText(request) { spills.push(request); return { locator: 'saved-list', retrievalHint: 'Read the list.' }; }
+    }
+    new Spills();
+    await root.plugin(load('@deepseek-ai/dsh-tool-fs-search'), { globMaxResults: 1,
+      rawOutputMaxBytes: 1024, sampleOverCapGlobResults: false, timeoutMs: 500 });
+    await root.plugin(load('@deepseek-ai/dsh-tool-call-timeout-policy'));
+    const agent = { id: 'daily', session: { header: { id: 'daily', cwd: workspace } } }, scope = createScope(root, agent);
+    agent.ctx = scope.ctx;
+    const lease = { generation: 1, runtimeId: 'fixture', isCurrent: () => true, controller: new AbortController() };
+    const runtime = Object.assign(Object.create(JarvisRuntime.prototype), {
+      lifecycleManaged: true, bindings: [], lease, active: { lease }, nativeSequence: 0,
+      nativeTurns: new WeakMap(), nativeUnknownJobs: new Map(), nativeWork: new Map(),
+      lifecycle: { runtimeId: lease.runtimeId, state: () => ({ phase: 'running', generation: lease.generation }) },
+    });
+    runtime.bindExecutionLifecycle(agent);
+    const release = bindDailyGlob(agent, workspace);
+    let id = 0;
+    const run = (pattern, path, signal = new AbortController().signal) => root.tools.execute({
+      agent, callId: 'search-' + ++id, name: 'glob', arguments: { pattern, ...(path !== undefined && { path }) }, signal });
+    const search = async (...args) => {
+      const result = await run(...args);
+      assert.equal(result.isError, false, result.error?.message);
+      return result;
+    };
+    for (const folder of ['src', 'other', 'node_modules', 'build', '.artifacts', '.git', '.next', 'dist', '.pnpm-store',
+      'coverage', 'nested/node_modules', 'node_modules/dist', 'dist-test']) {
+      mkdirSync(join(workspace, folder), { recursive: true });
+      writeFileSync(join(workspace, folder, 'file.ts'), '');
+    }
+    for (let i = 0; i < 80; i++) writeFileSync(join(workspace, 'build', 'generated-' + i + '.ts'), '');
+    const broad = await search('**/*.ts');
+    assert.deepEqual([...broad.value.paths].sort(), ['dist-test/file.ts', 'other/file.ts', 'src/file.ts']);
+    assert.match(broad.content[0].text, /搜索目录.*已排除.*\.git.*node_modules.*\.artifacts/);
+    assert.equal(broad.meta.truncated, true);
+    assert.equal(spills.length, 1);
+    assert.equal(spills[0].content, broad.value.paths.join('\n'));
+    assert.match(broad.content[1].text, /Showing 1 of 3 paths.*saved-list/);
+    assert.deepEqual((await search('src/**/*.ts')).value.paths, ['src/file.ts']);
+    assert.deepEqual((await search('*.ts', 'src')).value.paths, ['src/file.ts']);
+    assert.deepEqual((await search('**/node_modules/*.ts')).value.paths.slice().sort(), ['nested/node_modules/file.ts', 'node_modules/file.ts']);
+    assert.deepEqual((await search('**/{dist,.artifacts}/*.ts')).value.paths.slice().sort(), ['.artifacts/file.ts', 'dist/file.ts']);
+    mkdirSync(join(workspace, 'node_modules', '@example', 'package'), { recursive: true });
+    writeFileSync(join(workspace, 'node_modules', '@example', 'package', 'package.json'), '{}');
+    const targeted = await search('**/{node_modules/@example,src}/**/package.json');
+    assert.deepEqual(targeted.value.paths, ['node_modules/@example/package/package.json']);
+    assert.doesNotMatch(targeted.content[0].text, /node_modules/);
+    assert.match(targeted.content[0].text, /\.artifacts/);
+    assert.deepEqual((await search('**/package.json')).value.paths, []);
+    const artifacts = await search('*.ts', '.artifacts');
+    assert.deepEqual(artifacts.value.paths, ['.artifacts/file.ts']);
+    assert.doesNotMatch(artifacts.content[0].text.split('已排除')[1], /\.artifacts/);
+    assert.deepEqual((await search('**/*.ts', 'node_modules')).value.paths, ['node_modules/file.ts']);
+    assert.deepEqual((await search('**/.git/**')).value.paths, []);
+    assert.equal((await run('*.ts', 'build')).isError, true);
+    const directoryFailure = async (path, message) => {
+      const count = spills.length;
+      const result = await run('*.ts', path);
+      assert.equal(result.isError, true);
+      assert.equal(result.error.message, message);
+      assert.equal(result.content[0].text, message);
+      assert.equal(result.value, undefined);
+      assert.equal(JSON.stringify(result).includes(JSON.stringify(dir).slice(1, -1)), false);
+      assert.equal(spills.length, count);
+    };
+    await directoryFailure('missing', '搜索目录不存在。');
+    await directoryFailure('src/file.ts', '指定路径不是目录。');
+    await directoryFailure('src/file.ts/child', '指定路径不是目录。');
+    symlinkSync(dir, join(workspace, 'outside'), 'junction');
+    for (const path of ['..', dir, 'outside', '.git']) assert.equal((await run('*', path)).isError, true, path);
+    symlinkSync(join(workspace, 'src'), join(workspace, 'alias'), 'junction');
+    assert.deepEqual((await search('*.ts', 'alias')).value.paths, ['src/file.ts']);
+    // Replace the directory with a different inode at the same canonical
+    // path after the native search collected its list, before it returns.
+    writeFileSync(join(workspace, 'other', 'second.ts'), '');
+    const spawn = LocalSubprocessRuntime.prototype.spawn;
+    const replaceOnExit = t.mock.method(LocalSubprocessRuntime.prototype, 'spawn', function (...args) {
+      const handle = spawn.apply(this, args);
+      return { collected: handle.collected, done: handle.done.then(outcome => {
+        renameSync(join(workspace, 'other'), join(workspace, 'previous'));
+        mkdirSync(join(workspace, 'other'));
+        return outcome;
+      }) };
+    }, { times: 1 });
+    await directoryFailure('other', '搜索目录已变化，请重新查找。');
+    assert.equal(replaceOnExit.mock.callCount(), 1);
+    replaceOnExit.mock.restore();
+    // Swap the canonical directory after scope validation, during native tool setup.
+    const originalOrder = SystemPrompt.prototype.getSectionOrder;
+    const swap = t.mock.method(SystemPrompt.prototype, 'getSectionOrder', function (...args) {
+      renameSync(join(workspace, 'src'), join(workspace, 'moved'));
+      symlinkSync(dir, join(workspace, 'src'), 'junction');
+      return originalOrder.apply(this, args);
+    }, { times: 1 });
+    await directoryFailure('alias', '搜索目录已变化，请重新查找。');
+    assert.equal(swap.mock.callCount() > 0, true);
+    swap.mock.restore();
+    assert.equal((await run('*', '.', AbortSignal.abort())).isError, true);
+    assert.equal((await run('*', null)).isError, true);
+    hold = true;
+    const cancel = new AbortController(), pending = run('*', '.', cancel.signal);
+    setTimeout(() => cancel.abort(), 10);
+    const aborted = await pending;
+    assert.equal(aborted.error?.info?.code, 'ABORTED');
+    assert.equal(aborted.error.message, '文件搜索已取消。');
+    assert.equal(aborted.content[0].text, aborted.error.message);
+    assert.equal(runtime.nativeWork.size, 0);
+    const timeout = await run('*');
+    assert.equal(timeout.error?.info?.code, 'TOOL_TIMEOUT', timeout.error?.message);
+    hold = false;
+    for (const dispose of runtime.bindings) dispose();
+    for (const dispose of release) dispose();
+    assert.equal((await run('**/*.ts')).isError, true, 'unscoped native search exceeds the raw byte cap');
+    await scope.dispose();
+  });
 
 const calculate = args => executeReadCapability('calculate', args);
 const arithmetic = expression => calculate({ operation: 'arithmetic', expression }).result;
