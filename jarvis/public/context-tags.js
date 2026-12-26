@@ -77,10 +77,16 @@
   const iconChevron = () => svgEl([['polyline', { points: '6 9 12 15 18 9' }]], { strokeWidth: 2 });
   const iconWarn = () => svgEl([['circle', { cx: 12, cy: 12, r: 10 }], ['line', { x1: 12, y1: 8, x2: 12, y2: 12 }], ['line', { x1: 12, y1: 16, x2: 12.01, y2: 16 }]]);
   const iconPlay = () => svgEl([['polygon', { points: '6 4 20 12 6 20 6 4' }]], { fill: 'currentColor', stroke: 'none' });
+  const iconEdit = () => svgEl([
+    ['path', { d: 'M12 20h9' }],
+    ['path', { d: 'M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z' }],
+  ], { width: 13, height: 13, strokeWidth: 1.8 });
 
   const safeColor = color => (ALLOWED_COLORS.includes(color) ? color : 'blue');
   const phaseLabel = phase => (Object.hasOwn(PHASE_LABELS, phase) ? PHASE_LABELS[phase] : '未知');
   const catalogReady = () => catalogLoaded && Number.isSafeInteger(catalog.revision);
+  const isCustomCategory = cat => !cat.system && cat.id !== 'cat-org';
+  const isOrgTag = tag => tag.kind === 'org' || tag.id.startsWith('org:');
 
   let catalog = {
     revision: null,
@@ -103,6 +109,10 @@
   let selectedIds = [];
   let togglePulse = false;
   let startingOrgId = null;
+  let confirmDeleteTagId = null;
+  let deletingTagId = null;
+  let libraryActionError = '';
+  let libraryReloading = false;
   let modalState = null;
   let hoverTimer = null;
   let suppressHashInput = false;
@@ -254,6 +264,18 @@
     for (const listener of listeners) {
       try { listener(selectedIds.slice()); } catch { /* Listener errors must not break UI updates. */ }
     }
+  }
+
+  // Both reads and writes return a full catalog. An older response must never undo a later one.
+  function acceptCatalog(next) {
+    if (catalogReady() && next.revision < catalog.revision) return false;
+    catalog = next;
+    catalogLoaded = true;
+    loadError = '';
+    selectedIds = selectedIds.filter(isValidSelectedId);
+    autoProjectIds = autoProjectIds.filter(id => selectedIds.includes(id));
+    if (!selectedIds.length) previewOpen = false;
+    return true;
   }
 
   function hideHover() {
@@ -611,13 +633,48 @@
     }
   }
 
+  function cancelQuickDelete() {
+    const id = confirmDeleteTagId;
+    renderLibrary();
+    libraryPopover.querySelector(`[data-delete-tag="${id}"]`)?.focus();
+  }
+
+  async function quickDeleteTag(tag) {
+    if (modalState || deletingTagId || libraryReloading || !libraryOpen || !catalogReady() ||
+        confirmDeleteTagId !== tag.id || isOrgTag(tag) || tagById(tag.id) !== tag) return;
+    deletingTagId = tag.id;
+    libraryActionError = '';
+    renderLibrary();
+    try {
+      const payload = persistedFromCatalog();
+      payload.tags = payload.tags.filter(t => t.id !== tag.id);
+      const updated = await jarvis.api('/api/context-tags', 'PUT', payload);
+      acceptCatalog(updated);
+      notifyChange();
+    } catch (error) {
+      if (libraryOpen) {
+        libraryActionError = error.status === 409
+          ? '标签列表已在其他窗口更新，请刷新后再删除'
+          : (error.message || '删除失败，请重试');
+      }
+    } finally {
+      deletingTagId = null;
+      render();
+    }
+  }
+
   function renderLibrary() {
+    // Only an in-flight deletion can outlive the list that showed its confirmation.
+    confirmDeleteTagId = libraryOpen ? deletingTagId : null;
     libraryPopover.hidden = !libraryOpen;
     if (!libraryOpen) {
+      libraryActionError = '';
       libraryPopover.replaceChildren();
       return;
     }
 
+    const busy = Boolean(deletingTagId) || libraryReloading;
+    const hadFocus = libraryPopover.contains(document.activeElement);
     const activeSearch = document.activeElement?.id === 'ct-lib-search';
     const selStart = activeSearch ? document.activeElement.selectionStart : null;
     libraryPopover.replaceChildren();
@@ -629,8 +686,14 @@
     searchInput.type = 'search';
     searchInput.placeholder = '搜索标签名、分类或上下文正文…';
     searchInput.value = librarySearch;
+    searchInput.addEventListener('keydown', event => {
+      // The library is inside the chat form. Searching must not send the draft.
+      if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) event.preventDefault();
+    });
     searchInput.addEventListener('input', () => {
       librarySearch = searchInput.value;
+      confirmDeleteTagId = null;
+      libraryActionError = '';
       renderLibraryBody();
     });
     searchWrap.append(iconSearch(), searchInput);
@@ -638,6 +701,7 @@
     const newTagBtn = el('button', 'ct-lib-new');
     newTagBtn.type = 'button';
     newTagBtn.id = 'ct-lib-new-tag-btn';
+    newTagBtn.disabled = busy;
     newTagBtn.append(iconPlus(), el('span', '', '新建标签'));
     newTagBtn.addEventListener('click', () => openModal({
       mode: 'tag',
@@ -661,6 +725,15 @@
     const tagsCol = el('div', 'ct-lib-tags');
     tagsCol.id = 'ct-lib-tags';
 
+    function selectCategory(id) {
+      libraryCategory = id;
+      confirmDeleteTagId = null;
+      libraryActionError = '';
+      renderCats();
+      renderLibraryBody();
+      catsCol.querySelector('[aria-selected="true"]')?.focus();
+    }
+
     function renderCats() {
       catsCol.replaceChildren();
       if (libraryCategory !== 'all' && !catalog.categories.some(cat => cat.id === libraryCategory)) {
@@ -673,27 +746,48 @@
       const allLeft = el('span', 'ct-lib-cat-left');
       allLeft.append(el('span', '', '全部标签'));
       allBtn.append(allLeft, el('span', 'ct-lib-cat-count', String(catalog.tags.length)));
-      allBtn.addEventListener('click', () => { libraryCategory = 'all'; renderCats(); renderLibraryBody(); });
+      allBtn.addEventListener('click', () => selectCategory('all'));
       catsCol.append(allBtn);
 
       for (const cat of catalog.categories) {
         const color = safeColor(cat.color);
         const count = catalog.tags.filter(tag => tag.categoryId === cat.id).length;
-        const btn = el('button', `ct-lib-cat ${libraryCategory === cat.id ? 'active' : ''}`);
+        const active = libraryCategory === cat.id;
+        const btn = el('button', `ct-lib-cat ${active ? 'active' : ''}`);
         btn.type = 'button';
         btn.setAttribute('role', 'tab');
-        btn.setAttribute('aria-selected', String(libraryCategory === cat.id));
+        btn.setAttribute('aria-selected', String(active));
         btn.dataset.ctColor = color;
         const left = el('span', 'ct-lib-cat-left');
         left.append(el('span', 'ct-dot'), el('span', '', cat.name));
         btn.append(left, el('span', 'ct-lib-cat-count', String(count)));
-        btn.addEventListener('click', () => { libraryCategory = cat.id; renderCats(); renderLibraryBody(); });
-        catsCol.append(btn);
+        btn.addEventListener('click', () => selectCategory(cat.id));
+
+        if (isCustomCategory(cat)) {
+          const row = el('div', `ct-lib-cat-row ${active ? 'active' : ''}`);
+          row.dataset.ctCatRow = cat.id;
+          const editCatBtn = el('button', 'ct-lib-cat-edit');
+          editCatBtn.type = 'button';
+          editCatBtn.dataset.editCat = cat.id;
+          editCatBtn.disabled = busy;
+          editCatBtn.setAttribute('aria-label', `编辑分类 ${cat.name}`);
+          editCatBtn.title = '编辑或删除分类';
+          editCatBtn.append(iconEdit());
+          editCatBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            openModal({ mode: 'category', editingCategoryId: cat.id });
+          });
+          row.append(btn, editCatBtn);
+          catsCol.append(row);
+        } else {
+          catsCol.append(btn);
+        }
       }
 
       const addCatBtn = el('button', 'ct-lib-add-cat');
       addCatBtn.type = 'button';
       addCatBtn.id = 'ct-lib-new-cat-btn';
+      addCatBtn.disabled = busy;
       addCatBtn.append(iconPlus(), el('span', '', '新建分类'));
       addCatBtn.addEventListener('click', () => openModal({ mode: 'category' }));
       catsCol.append(addCatBtn);
@@ -701,6 +795,59 @@
 
     function renderLibraryBody() {
       tagsCol.replaceChildren();
+      const activeCat = libraryCategory !== 'all'
+        ? catalog.categories.find(cat => cat.id === libraryCategory) || null
+        : null;
+
+      if (activeCat && isCustomCategory(activeCat)) {
+        const catBar = el('div', 'ct-lib-cat-bar');
+        catBar.id = 'ct-lib-cat-bar';
+        catBar.dataset.ctColor = safeColor(activeCat.color);
+        const catInfo = el('div', 'ct-lib-cat-bar-info');
+        const catTitle = el('div', 'ct-lib-cat-bar-title');
+        catTitle.append(el('span', 'ct-dot'), el('strong', '', activeCat.name));
+        catInfo.append(catTitle);
+        if (activeCat.desc) catInfo.append(el('span', 'ct-lib-cat-bar-desc', activeCat.desc));
+
+        const catBtns = el('div', 'ct-lib-cat-bar-actions');
+        const editCatBtn = el('button', 'ct-lib-edit', '编辑分类');
+        editCatBtn.type = 'button';
+        editCatBtn.id = 'ct-lib-edit-cat-btn';
+        editCatBtn.disabled = busy;
+        editCatBtn.addEventListener('click', () => openModal({ mode: 'category', editingCategoryId: activeCat.id }));
+
+        const delCatBtn = el('button', 'ct-lib-del', '删除分类');
+        delCatBtn.type = 'button';
+        delCatBtn.id = 'ct-lib-del-cat-btn';
+        delCatBtn.disabled = busy;
+        delCatBtn.addEventListener('click', () => openModal({ mode: 'category', editingCategoryId: activeCat.id, confirmDelete: true }));
+
+        catBtns.append(editCatBtn, delCatBtn);
+        catBar.append(catInfo, catBtns);
+        tagsCol.append(catBar);
+      }
+
+      if (libraryActionError) {
+        const errBar = el('div', 'ct-modal-error');
+        errBar.setAttribute('role', 'alert');
+        errBar.append(el('span', '', libraryActionError));
+        const reloadLink = el('button', 'ct-link-btn', libraryReloading ? '正在刷新…' : '刷新列表');
+        reloadLink.type = 'button';
+        reloadLink.disabled = libraryReloading;
+        reloadLink.addEventListener('click', async () => {
+          if (libraryReloading) return;
+          libraryReloading = true;
+          confirmDeleteTagId = null;
+          renderLibrary();
+          const result = await refresh({ force: true });
+          libraryReloading = false;
+          if (libraryActionError) libraryActionError = result.ok ? '' : result.error || '刷新失败，请重试';
+          render();
+        });
+        errBar.append(reloadLink);
+        tagsCol.append(errBar);
+      }
+
       const query = librarySearch.trim().toLowerCase();
       const visible = catalog.tags.filter(tag => {
         if (libraryCategory !== 'all' && tag.categoryId !== libraryCategory) return false;
@@ -727,6 +874,7 @@
         const selected = selectedIds.includes(tag.id);
         const card = el('div', `ct-lib-card ${selected ? 'selected' : ''}`);
         card.dataset.ctColor = color;
+        card.dataset.ctCardId = tag.id;
         card.tabIndex = 0;
         card.setAttribute('role', 'button');
         card.setAttribute('aria-pressed', String(selected));
@@ -764,13 +912,50 @@
           });
           tools.append(startBtn);
         }
-        const editBtn = el('button', 'ct-lib-edit', '编辑');
-        editBtn.type = 'button';
-        editBtn.addEventListener('click', event => {
-          event.stopPropagation();
-          openModal({ mode: 'tag', editingTagId: tag.id });
-        });
-        tools.append(editBtn);
+        if (!isOrgTag(tag) && confirmDeleteTagId === tag.id) {
+          const confirmBtn = el('button', 'ct-lib-del-confirm', deletingTagId === tag.id ? '删除中…' : '确认删除');
+          confirmBtn.type = 'button';
+          confirmBtn.dataset.confirmDeleteTag = tag.id;
+          confirmBtn.disabled = busy;
+          confirmBtn.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && event.repeat) event.preventDefault();
+          });
+          confirmBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            if (confirmBtn.isConnected) quickDeleteTag(tag);
+          });
+          const cancelDelBtn = el('button', 'ct-lib-edit', '取消');
+          cancelDelBtn.type = 'button';
+          cancelDelBtn.disabled = busy;
+          cancelDelBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            cancelQuickDelete();
+          });
+          tools.append(confirmBtn, cancelDelBtn);
+        } else {
+          const editBtn = el('button', 'ct-lib-edit', '编辑');
+          editBtn.type = 'button';
+          editBtn.disabled = busy;
+          editBtn.addEventListener('click', event => {
+            event.stopPropagation();
+            openModal({ mode: 'tag', editingTagId: tag.id });
+          });
+          tools.append(editBtn);
+          if (!isOrgTag(tag)) {
+            const delBtn = el('button', 'ct-lib-del', '删除');
+            delBtn.type = 'button';
+            delBtn.dataset.deleteTag = tag.id;
+            delBtn.disabled = busy;
+            delBtn.addEventListener('click', event => {
+              event.stopPropagation();
+              confirmDeleteTagId = tag.id;
+              libraryActionError = '';
+              renderLibraryBody();
+              tagsCol.querySelector('[data-confirm-delete-tag]')?.focus();
+            });
+            tools.append(delBtn);
+          }
+        }
 
         top.append(titleWrap, tools);
         main.append(top, el('p', 'ct-lib-snippet', tag.contextText));
@@ -805,6 +990,8 @@
     if (activeSearch && selStart !== null) {
       searchInput.focus();
       try { searchInput.setSelectionRange(selStart, selStart); } catch { /* ignore */ }
+    } else if (hadFocus) {
+      searchInput.focus();
     }
   }
 
@@ -960,13 +1147,26 @@
   });
 
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape') return;
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (modalState && event.key === 'Tab') {
+      const controls = modalRoot.querySelectorAll(':is(button, input, textarea, select):enabled');
+      const first = controls[0], last = controls[controls.length - 1];
+      if (!first || !modalRoot.contains(document.activeElement) ||
+          document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+      return;
+    }
+    if (event.key !== 'Escape' || (!modalState && !libraryOpen && !previewOpen && !tagsOpen)) return;
+    event.preventDefault();
     hideHover();
     if (modalState) {
       if (!modalState.saving && !modalState.reloading) closeModal();
       return;
     }
-    if (libraryOpen) { libraryOpen = false; render(); return; }
+    if (libraryOpen && confirmDeleteTagId && !deletingTagId) { cancelQuickDelete(); return; }
+    if (libraryOpen) { libraryOpen = false; render(); (byId('ct-open-library-btn') || input).focus(); return; }
     if (previewOpen) { previewOpen = false; render(); return; }
     if (tagsOpen) { tagsOpen = false; render(); }
   });
@@ -989,65 +1189,82 @@
   });
 
   // Modal: Create & Edit Tags / Categories with real CAS persistence
-  function persistedFromCatalog() {
-    const customCategories = catalog.categories
-      .filter(cat => !cat.system)
+  function persistedFromCatalog(source = catalog) {
+    const customCategories = source.categories
+      .filter(isCustomCategory)
       .map(cat => ({ id: cat.id, name: cat.name, color: safeColor(cat.color), ...(cat.desc ? { desc: cat.desc } : {}) }));
-    const customTags = catalog.tags
-      .filter(tag => tag.kind !== 'org')
+    const customTags = source.tags
+      .filter(tag => !isOrgTag(tag))
       .map(tag => ({ id: tag.id, categoryId: tag.categoryId, name: tag.name, contextText: tag.contextText, pinned: Boolean(tag.pinned) }));
     const orgNotes = {};
-    for (const [orgId, note] of Object.entries(catalog.orgNotes || {})) {
+    for (const [orgId, note] of Object.entries(source.orgNotes || {})) {
       orgNotes[orgId] = { ...(note.extraNote ? { extraNote: note.extraNote } : {}), ...(note.pinned !== undefined ? { pinned: note.pinned } : {}) };
     }
-    return { categories: customCategories, tags: customTags, orgNotes };
+    return { revision: source.revision, categories: customCategories, tags: customTags, orgNotes };
   }
 
   function closeModal() {
+    const opener = modalState?.opener;
     modalState = null;
     modalRoot.hidden = true;
     modalRoot.replaceChildren();
+    if (opener?.isConnected) opener.focus();
+    else if (libraryOpen) libraryPopover.querySelector('#ct-lib-search')?.focus();
   }
 
   function openModal(options = {}) {
+    if (modalState || deletingTagId || libraryReloading) return;
     hideHover();
+    const opener = document.activeElement;
+    if (confirmDeleteTagId || libraryActionError) {
+      libraryActionError = '';
+      renderLibrary();
+    }
     if (!catalogReady() && !loadPending) refresh({ force: true });
     const editingTag = options.editingTagId ? tagById(options.editingTagId) : null;
-    if (editingTag && (editingTag.kind === 'project' || editingTag.kind === 'matter')) return;
-    const mode = options.mode === 'category' && !editingTag ? 'category' : 'tag';
-    const userCats = catalog.categories.filter(cat => !cat.system);
+    if (options.editingTagId && (!editingTag || editingTag.kind === 'project' || editingTag.kind === 'matter')) return;
+    const userCats = catalog.categories.filter(isCustomCategory);
+    const editingCat = !editingTag && options.editingCategoryId
+      ? userCats.find(cat => cat.id === options.editingCategoryId) || null
+      : null;
+    if (options.editingCategoryId && !editingCat) return;
+    const mode = (editingCat || options.mode === 'category') && !editingTag ? 'category' : 'tag';
+    const otherCats = editingCat ? userCats.filter(cat => cat.id !== editingCat.id) : [];
     modalState = {
       mode,
+      opener,
+      // A background GET must not advance the revision of an unreviewed draft or deletion.
+      base: catalog,
       editingTagId: editingTag ? editingTag.id : null,
-      originalTagSnapshot: editingTag ? {
-        name: editingTag.name,
-        categoryId: editingTag.categoryId,
-        contextText: editingTag.contextText,
-        extraNote: editingTag.extraNote || '',
-        pinned: Boolean(editingTag.pinned),
-      } : null,
+      editingCategoryId: editingCat ? editingCat.id : null,
+      originalTagSnapshot: editingTag,
+      originalCategorySnapshot: editingCat,
       tagName: editingTag ? editingTag.name : '',
       tagCategoryId: editingTag ? editingTag.categoryId : (options.preselectCategoryId && userCats.some(c => c.id === options.preselectCategoryId) ? options.preselectCategoryId : (userCats[0]?.id || '')),
       tagContext: editingTag ? editingTag.contextText : '',
       tagExtraNote: editingTag?.kind === 'org' ? (editingTag.extraNote || '') : '',
       tagPinned: editingTag ? Boolean(editingTag.pinned) : true,
       attachAfterSave: !editingTag,
-      catName: '',
-      catColor: 'amber',
-      catDesc: '',
+      catName: editingCat ? editingCat.name : '',
+      catColor: editingCat ? safeColor(editingCat.color) : 'amber',
+      catDesc: editingCat ? (editingCat.desc || '') : '',
+      deleteCatConfirm: Boolean(editingCat && options.confirmDelete),
+      deleteCatAction: otherCats.length ? 'move' : 'drop',
+      deleteCatTargetId: otherCats[0]?.id || '',
       saving: false,
       reloading: false,
       error: '',
       conflict: false,
       remoteNotice: '',
       remoteTag: null,
+      remoteCategory: null,
     };
     renderModal();
   }
 
   async function saveCatalogPayload(nextPayload, { afterSuccess } = {}) {
     const current = modalState;
-    if (!current || current.saving || current.reloading) return;
+    if (!current || current.saving || current.reloading || current.conflict || deletingTagId) return;
     if (!catalogReady()) {
       current.error = loadError || '标签还没加载完，请获取最新列表后再保存';
       current.conflict = true;
@@ -1059,19 +1276,12 @@
     current.conflict = false;
     renderModal();
     try {
-      const updated = await jarvis.api('/api/context-tags', 'PUT', {
-        revision: catalog.revision,
-        ...nextPayload,
-      });
-      catalog = updated;
-      catalogLoaded = true;
-      loadError = '';
-      selectedIds = selectedIds.filter(isValidSelectedId);
-      if (!selectedIds.length) previewOpen = false;
-      notifyChange();
-      if (modalState !== current) { render(); return; }
+      const updated = await jarvis.api('/api/context-tags', 'PUT', nextPayload);
+      acceptCatalog(updated);
+      current.base = updated;
       current.saving = false;
-      afterSuccess?.(updated);
+      if (modalState === current) afterSuccess?.(updated);
+      notifyChange();
       render();
     } catch (error) {
       if (modalState !== current) return;
@@ -1089,13 +1299,18 @@
       modalRoot.replaceChildren();
       return;
     }
+    const active = modalRoot.contains(document.activeElement) ? document.activeElement : null;
     modalRoot.hidden = false;
     modalRoot.replaceChildren();
 
-    const editingTag = modalState.editingTagId ? tagById(modalState.editingTagId) : null;
-    const isSystemTag = editingTag?.kind === 'org';
+    const { base, saving, reloading } = modalState;
+    const busy = saving || reloading;
+    const cannotSave = busy || modalState.conflict || !catalogReady();
+    const userCats = base.categories.filter(isCustomCategory);
+    const editingTag = base.tags.find(tag => tag.id === modalState.editingTagId);
+    const editingCat = userCats.find(cat => cat.id === modalState.editingCategoryId);
+    const isSystemTag = editingTag && isOrgTag(editingTag);
     const isTagMode = modalState.mode === 'tag';
-    const userCats = catalog.categories.filter(cat => !cat.system);
 
     const card = el('div', 'ct-modal-card');
     card.setAttribute('role', 'dialog');
@@ -1103,27 +1318,31 @@
     card.setAttribute('aria-labelledby', 'ct-modal-title');
 
     const head = el('div', 'ct-modal-head');
-    const title = el('h3', '', editingTag ? `编辑标签 · ${editingTag.name}` : (isTagMode ? '新建上下文标签' : '新建标签分类'));
+    const title = el('h3', '', editingTag
+      ? `编辑标签 · ${editingTag.name}`
+      : editingCat
+        ? `编辑分类 · ${editingCat.name}`
+        : (isTagMode ? '新建上下文标签' : '新建标签分类'));
     title.id = 'ct-modal-title';
     head.append(title);
 
-    if (!editingTag) {
+    if (!editingTag && !editingCat) {
       const tabs = el('div', 'ct-modal-tabs');
       const tabTag = el('button', `ct-modal-tab ${isTagMode ? 'active' : ''}`, '上下文标签');
       tabTag.type = 'button';
-      tabTag.disabled = modalState.saving || modalState.reloading;
-      tabTag.addEventListener('click', () => { modalState.mode = 'tag'; modalState.error = ''; modalState.conflict = false; renderModal(); });
+      tabTag.disabled = busy;
+      tabTag.addEventListener('click', () => { modalState.mode = 'tag'; if (!modalState.conflict) modalState.error = ''; renderModal(); });
 
       const tabCat = el('button', `ct-modal-tab ${!isTagMode ? 'active' : ''}`, '标签分类');
       tabCat.type = 'button';
-      tabCat.disabled = modalState.saving || modalState.reloading;
-      tabCat.addEventListener('click', () => { modalState.mode = 'category'; modalState.error = ''; modalState.conflict = false; renderModal(); });
+      tabCat.disabled = busy;
+      tabCat.addEventListener('click', () => { modalState.mode = 'category'; if (!modalState.conflict) modalState.error = ''; renderModal(); });
       tabs.append(tabTag, tabCat);
       head.append(tabs);
     } else {
       const x = el('button', 'ct-icon-close');
       x.type = 'button';
-      x.disabled = modalState.saving || modalState.reloading;
+      x.disabled = busy;
       x.setAttribute('aria-label', '关闭弹窗');
       x.append(iconClose());
       x.addEventListener('click', () => { if (!modalState?.saving && !modalState?.reloading) closeModal(); });
@@ -1140,7 +1359,7 @@
       if (canReload) {
         const reloadBtn = el('button', 'ct-link-btn', modalState.reloading ? '正在读取…' : '读取最新列表');
         reloadBtn.type = 'button';
-        reloadBtn.disabled = modalState.reloading || modalState.saving;
+        reloadBtn.disabled = busy;
         reloadBtn.addEventListener('click', async () => {
           const current = modalState;
           if (!current || current.reloading || current.saving) return;
@@ -1159,36 +1378,47 @@
           current.error = '';
           current.remoteNotice = '';
           current.remoteTag = null;
-          const latestUserCats = catalog.categories.filter(cat => !cat.system);
-          if (current.editingTagId) {
-            const latest = tagById(current.editingTagId);
-            if (!latest) {
-              current.editingTagId = null;
-              current.originalTagSnapshot = null;
-              current.tagCategoryId = latestUserCats[0]?.id || '';
-              current.error = '这个标签已在其他窗口被删除，或对应的部门暂时不可用。草稿已保留，可以另存为新标签，也可以取消。';
+          current.remoteCategory = null;
+          const latestUserCats = catalog.categories.filter(isCustomCategory);
+          if (current.editingCategoryId) {
+            // The number of tags and the available destinations may both have changed.
+            const wasDeleting = current.deleteCatConfirm;
+            current.deleteCatConfirm = false;
+            const latestCat = latestUserCats.find(cat => cat.id === current.editingCategoryId);
+            if (!latestCat) {
+              current.editingCategoryId = null;
+              current.originalCategorySnapshot = null;
+              current.error = '这个分类已在其他窗口被删除。草稿已保留，可以重新创建，也可以取消。';
             } else {
-              const prev = current.originalTagSnapshot;
-              const latestExtra = latest.extraNote || '';
-              const latestPinned = Boolean(latest.pinned);
-              if (prev && (prev.name !== latest.name || prev.categoryId !== latest.categoryId ||
-                prev.contextText !== latest.contextText || prev.extraNote !== latestExtra || prev.pinned !== latestPinned)) {
-                current.remoteTag = latest;
-                current.remoteNotice = '这个标签已在其他窗口更新。下方是最新内容，继续保存会用当前草稿覆盖它。点击「采用最新内容」可更新草稿。';
+              const prev = current.originalCategorySnapshot;
+              if (prev.name !== latestCat.name || prev.color !== latestCat.color || prev.desc !== latestCat.desc) {
+                current.remoteCategory = latestCat;
+                current.remoteNotice = '这个分类已在其他窗口更新。下方是最新内容，继续保存会用当前草稿覆盖它。';
               }
-              current.originalTagSnapshot = {
-                name: latest.name,
-                categoryId: latest.categoryId,
-                contextText: latest.contextText,
-                extraNote: latestExtra,
-                pinned: latestPinned,
-              };
+              if (wasDeleting) current.error = '分类还没删除。请核对最新列表，再决定是否删除。';
+              const other = latestUserCats.filter(c => c.id !== latestCat.id);
+              current.deleteCatAction = other.length ? 'move' : 'drop';
+              current.deleteCatTargetId = other[0]?.id || '';
             }
           }
-          if (current.mode === 'tag' && !tagById(current.editingTagId || '')?.orgId &&
-            !latestUserCats.some(c => c.id === current.tagCategoryId)) {
-            current.tagCategoryId = latestUserCats[0]?.id || '';
+          if (current.editingTagId) {
+            const latest = tagById(current.editingTagId);
+            const prev = current.originalTagSnapshot;
+            if (!latest && isOrgTag(prev)) {
+              // Never turn a missing department's system text into an editable custom tag.
+              current.conflict = true;
+              current.error = '这个部门暂时不可用。补充说明已保留，请稍后重新读取列表。';
+            } else if (!latest) {
+              current.editingTagId = null;
+              current.originalTagSnapshot = null;
+              current.error = '这个标签已在其他窗口被删除。草稿已保留，可以另存为新标签，也可以取消。';
+            } else if (prev.name !== latest.name || prev.categoryId !== latest.categoryId ||
+              prev.contextText !== latest.contextText || prev.extraNote !== latest.extraNote || prev.pinned !== latest.pinned) {
+              current.remoteTag = latest;
+              current.remoteNotice = '这个标签已在其他窗口更新。下方是最新内容，继续保存会用当前草稿覆盖它。点击「采用最新内容」可更新草稿。';
+            }
           }
+          if (!current.conflict) current.base = catalog;
           renderModal();
         });
         errBox.append(reloadBtn);
@@ -1196,7 +1426,7 @@
       body.append(errBox);
     }
 
-    if (modalState.remoteNotice && modalState.remoteTag) {
+    if (!modalState.conflict && modalState.remoteNotice && modalState.remoteTag) {
       const remote = modalState.remoteTag;
       const remoteBox = el('div', 'ct-field');
       const remoteTop = el('div', 'ct-field-row');
@@ -1206,6 +1436,7 @@
       adoptBtn.id = 'ct-m-adopt-remote';
       adoptBtn.addEventListener('click', () => {
         if (!modalState) return;
+        modalState.originalTagSnapshot = remote;
         modalState.tagName = remote.name;
         modalState.tagCategoryId = remote.categoryId;
         modalState.tagContext = remote.contextText;
@@ -1221,6 +1452,27 @@
         : `${remote.name}\n${remote.contextText}`;
       remoteBox.append(remoteTop, el('div', 'ct-readonly-box', previewText));
       body.append(remoteBox);
+    } else if (!modalState.conflict && modalState.remoteNotice && modalState.remoteCategory) {
+      const remote = modalState.remoteCategory;
+      const remoteBox = el('div', 'ct-field');
+      const remoteTop = el('div', 'ct-field-row');
+      remoteTop.append(el('label', '', modalState.remoteNotice));
+      const adoptBtn = el('button', 'ct-link-btn', '采用最新内容');
+      adoptBtn.type = 'button';
+      adoptBtn.id = 'ct-m-adopt-remote-cat';
+      adoptBtn.addEventListener('click', () => {
+        if (!modalState) return;
+        modalState.originalCategorySnapshot = remote;
+        modalState.catName = remote.name;
+        modalState.catColor = safeColor(remote.color);
+        modalState.catDesc = remote.desc || '';
+        modalState.remoteNotice = '';
+        modalState.remoteCategory = null;
+        renderModal();
+      });
+      remoteTop.append(adoptBtn);
+      remoteBox.append(remoteTop, el('div', 'ct-readonly-box', `${remote.name}（${COLOR_LABELS[safeColor(remote.color)]}）${remote.desc ? `\n${remote.desc}` : ''}`));
+      body.append(remoteBox);
     }
 
     const foot = el('div', 'ct-modal-foot');
@@ -1230,7 +1482,7 @@
     const cancelBtn = el('button', 'action secondary', '取消');
     cancelBtn.type = 'button';
     cancelBtn.id = 'ct-modal-cancel';
-    cancelBtn.disabled = modalState.saving || modalState.reloading;
+    cancelBtn.disabled = busy;
     cancelBtn.addEventListener('click', () => { if (!modalState?.saving && !modalState?.reloading) closeModal(); });
 
     if (isTagMode) {
@@ -1241,7 +1493,7 @@
       nameInput.id = 'ct-m-tag-name';
       nameInput.type = 'text';
       nameInput.maxLength = catalog.limits?.maxNameChars || 48;
-      nameInput.placeholder = '例如：先给结论再展开、孩子端二期';
+      nameInput.placeholder = '例如：先给结论再展开、项目背景';
       nameInput.value = modalState.tagName;
       nameInput.readOnly = Boolean(isSystemTag);
       nameInput.addEventListener('input', () => { modalState.tagName = nameInput.value; });
@@ -1257,14 +1509,14 @@
         const addCatLink = el('button', 'ct-link-btn', '+ 新建分类');
         addCatLink.type = 'button';
         addCatLink.id = 'ct-m-jump-cat';
-        addCatLink.disabled = modalState.saving || modalState.reloading;
-        addCatLink.addEventListener('click', () => { modalState.mode = 'category'; modalState.error = ''; modalState.conflict = false; renderModal(); });
+        addCatLink.disabled = busy;
+        addCatLink.addEventListener('click', () => { modalState.mode = 'category'; if (!modalState.conflict) modalState.error = ''; renderModal(); });
         catRow.append(addCatLink);
       }
       const catSelect = el('select', 'ct-select');
       catSelect.id = 'ct-m-tag-cat';
-      catSelect.disabled = Boolean(isSystemTag) || !userCats.length || modalState.saving || modalState.reloading;
-      const catOptions = isSystemTag ? [categoryById(editingTag.categoryId)] : userCats;
+      catSelect.disabled = Boolean(isSystemTag) || !userCats.length || busy;
+      const catOptions = isSystemTag ? base.categories.filter(c => c.id === editingTag.categoryId) : userCats;
       if (!isSystemTag && !catOptions.length) {
         const emptyOpt = el('option', '', '请先新建分类');
         emptyOpt.value = '';
@@ -1348,9 +1600,10 @@
         const delBtn = el('button', 'ct-danger-btn', '删除标签');
         delBtn.type = 'button';
         delBtn.id = 'ct-m-delete-tag';
-        delBtn.disabled = modalState.saving || modalState.reloading || !catalogReady();
+        delBtn.disabled = cannotSave;
         delBtn.addEventListener('click', () => {
-          const payload = persistedFromCatalog();
+          if (!card.isConnected) return;
+          const payload = persistedFromCatalog(base);
           payload.tags = payload.tags.filter(t => t.id !== editingTag.id);
           saveCatalogPayload(payload, {
             afterSuccess: () => {
@@ -1366,9 +1619,10 @@
       const saveBtn = el('button', 'action', modalState.saving ? '正在保存…' : '保存标签');
       saveBtn.type = 'button';
       saveBtn.id = 'ct-m-save-tag';
-      saveBtn.disabled = modalState.saving || modalState.reloading || !catalogReady();
+      saveBtn.disabled = cannotSave;
       saveBtn.addEventListener('click', () => {
-        const payload = persistedFromCatalog();
+        if (!card.isConnected) return;
+        const payload = persistedFromCatalog(base);
         if (isSystemTag) {
           const extraNote = modalState.tagExtraNote.trim();
           if (extraNote || modalState.tagPinned === false) {
@@ -1400,7 +1654,7 @@
         }
         saveCatalogPayload(payload, {
           afterSuccess: () => {
-            if (createdId && modalState?.attachAfterSave && selectedIds.length < (catalog.limits?.maxAttachedPerTurn || 10)) {
+            if (createdId && tagById(createdId) && modalState?.attachAfterSave && selectedIds.length < (catalog.limits?.maxAttachedPerTurn || 10)) {
               if (!selectedIds.includes(createdId)) selectedIds.push(createdId);
               if (!tagsOpen && !libraryOpen) togglePulse = true;
             }
@@ -1433,6 +1687,7 @@
         sw.type = 'button';
         sw.dataset.ctColor = color;
         sw.dataset.ctSwatch = color;
+        sw.setAttribute('aria-pressed', String(modalState.catColor === color));
         sw.append(el('span', 'ct-dot'), el('span', '', COLOR_LABELS[color]));
         sw.addEventListener('click', () => { modalState.catColor = color; renderModal(); });
         swatches.append(sw);
@@ -1453,16 +1708,131 @@
       descField.append(descLabel, descInput);
       body.append(descField);
 
-      const saveCatBtn = el('button', 'action', modalState.saving ? '正在创建…' : '创建分类');
+      if (editingCat) {
+        const taggedCount = base.tags.filter(t => t.categoryId === editingCat.id).length;
+        const otherCats = userCats.filter(c => c.id !== editingCat.id);
+        if (otherCats.length && !otherCats.some(c => c.id === modalState.deleteCatTargetId)) {
+          modalState.deleteCatTargetId = otherCats[0].id;
+        }
+        if (!otherCats.length) modalState.deleteCatAction = 'drop';
+
+        if (modalState.deleteCatConfirm) {
+          const delBox = el('div', 'ct-cat-delete-box');
+          delBox.id = 'ct-cat-delete-box';
+          delBox.setAttribute('role', 'region');
+          delBox.setAttribute('aria-label', '删除分类确认');
+
+          if (taggedCount === 0) {
+            delBox.append(el('p', 'ct-cat-delete-title', `确定删除分类「${editingCat.name}」吗？此分类下目前没有标签。`));
+          } else if (otherCats.length > 0) {
+            delBox.append(el('p', 'ct-cat-delete-title', `分类「${editingCat.name}」下还有 ${taggedCount} 个标签，删除前请选择处理方式：`));
+            const moveOpt = el('label', 'ct-check-row');
+            const moveRadio = el('input');
+            moveRadio.type = 'radio';
+            moveRadio.name = 'ct-del-cat-mode';
+            moveRadio.value = 'move';
+            moveRadio.id = 'ct-m-del-cat-move';
+            moveRadio.checked = modalState.deleteCatAction !== 'drop';
+            moveRadio.addEventListener('change', () => { modalState.deleteCatAction = 'move'; renderModal(); });
+            moveOpt.append(moveRadio, el('span', '', `把这 ${taggedCount} 个标签移到其他分类后再删除`));
+            delBox.append(moveOpt);
+
+            if (modalState.deleteCatAction !== 'drop') {
+              const targetSel = el('select', 'ct-select');
+              targetSel.id = 'ct-m-delete-cat-target';
+              targetSel.setAttribute('aria-label', '迁移目标分类');
+              for (const oc of otherCats) {
+                const opt = el('option', '', oc.name);
+                opt.value = oc.id;
+                opt.selected = oc.id === modalState.deleteCatTargetId;
+                targetSel.append(opt);
+              }
+              targetSel.addEventListener('change', () => { modalState.deleteCatTargetId = targetSel.value; });
+              delBox.append(targetSel);
+            }
+
+            const dropOpt = el('label', 'ct-check-row ct-danger-text');
+            const dropRadio = el('input');
+            dropRadio.type = 'radio';
+            dropRadio.name = 'ct-del-cat-mode';
+            dropRadio.value = 'drop';
+            dropRadio.id = 'ct-m-del-cat-drop';
+            dropRadio.checked = modalState.deleteCatAction === 'drop';
+            dropRadio.addEventListener('change', () => { modalState.deleteCatAction = 'drop'; renderModal(); });
+            dropOpt.append(dropRadio, el('span', '', `同时删除这 ${taggedCount} 个标签`));
+            delBox.append(dropOpt);
+          } else {
+            delBox.append(el('p', 'ct-cat-delete-title', `分类「${editingCat.name}」下还有 ${taggedCount} 个标签，且没有其他可迁移的分类；确认删除后，这 ${taggedCount} 个标签也会一并删除。`));
+          }
+
+          const delBtns = el('div', 'ct-cat-delete-actions');
+          const cancelDel = el('button', 'action secondary', '暂不删除');
+          cancelDel.type = 'button';
+          cancelDel.id = 'ct-m-cancel-delete-cat';
+          cancelDel.disabled = busy;
+          cancelDel.addEventListener('click', () => { modalState.deleteCatConfirm = false; renderModal(); });
+
+          const confirmDel = el('button', 'ct-danger-btn is-solid', modalState.saving ? '正在删除…' : '确认删除分类');
+          confirmDel.type = 'button';
+          confirmDel.id = 'ct-m-confirm-delete-cat';
+          confirmDel.disabled = cannotSave;
+          confirmDel.addEventListener('click', () => {
+            if (!card.isConnected) return;
+            const payload = persistedFromCatalog(base);
+            payload.categories = payload.categories.filter(c => c.id !== editingCat.id);
+            const shouldMove = taggedCount > 0 && otherCats.length > 0 && modalState.deleteCatAction !== 'drop';
+            const moveTargetId = shouldMove ? modalState.deleteCatTargetId : '';
+            if (shouldMove && !payload.categories.some(c => c.id === moveTargetId)) {
+              modalState.error = '请选择有效的迁移目标分类';
+              renderModal();
+              return;
+            }
+            if (shouldMove) {
+              payload.tags = payload.tags.map(t => (t.categoryId === editingCat.id ? { ...t, categoryId: moveTargetId } : t));
+            } else {
+              payload.tags = payload.tags.filter(t => t.categoryId !== editingCat.id);
+            }
+            saveCatalogPayload(payload, {
+              afterSuccess: () => {
+                if (libraryCategory === editingCat.id) libraryCategory = shouldMove ? moveTargetId : 'all';
+                if (dockCategory === editingCat.id) dockCategory = 'pinned';
+                closeModal();
+              },
+            });
+          });
+
+          delBtns.append(cancelDel, confirmDel);
+          delBox.append(delBtns);
+          body.append(delBox);
+        } else {
+          const delCatBtn = el('button', 'ct-danger-btn', '删除分类');
+          delCatBtn.type = 'button';
+          delCatBtn.id = 'ct-m-delete-cat';
+          delCatBtn.disabled = cannotSave;
+          delCatBtn.addEventListener('click', () => { modalState.deleteCatConfirm = true; modalState.error = ''; renderModal(); });
+          footLeft.append(delCatBtn);
+        }
+      }
+
+      const saveCatBtn = el('button', 'action', modalState.saving ? '正在保存…' : (editingCat ? '保存分类' : '创建分类'));
       saveCatBtn.type = 'button';
       saveCatBtn.id = 'ct-m-save-cat';
-      saveCatBtn.disabled = modalState.saving || modalState.reloading || !catalogReady();
+      saveCatBtn.disabled = cannotSave;
       saveCatBtn.addEventListener('click', () => {
+        if (!card.isConnected) return;
         const name = modalState.catName.trim();
         if (!name) { modalState.error = '请填写分类名称'; renderModal(); return; }
-        const id = `cat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         const desc = modalState.catDesc.trim();
-        const payload = persistedFromCatalog();
+        const payload = persistedFromCatalog(base);
+        if (editingCat) {
+          const idx = payload.categories.findIndex(c => c.id === editingCat.id);
+          if (idx >= 0) {
+            payload.categories[idx] = { id: editingCat.id, name, color: modalState.catColor, ...(desc ? { desc } : {}) };
+          }
+          saveCatalogPayload(payload, { afterSuccess: closeModal });
+          return;
+        }
+        const id = `cat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         payload.categories.push({ id, name, color: modalState.catColor, ...(desc ? { desc } : {}) });
         saveCatalogPayload(payload, {
           afterSuccess: () => {
@@ -1482,7 +1852,21 @@
 
     foot.append(footLeft, footRight);
     card.append(head, body, foot);
+    if (busy) {
+      for (const control of card.querySelectorAll('button, input, select, textarea')) control.disabled = true;
+    }
     modalRoot.append(card);
+    if (busy) {
+      card.tabIndex = -1;
+      card.focus();
+    } else {
+      const previous = active?.id ? byId(active.id) : active?.dataset.ctSwatch
+        ? card.querySelector('.ct-swatch.selected') : null;
+      const target = previous && !previous.disabled ? previous :
+        card.querySelector('.ct-modal-error button') || byId('ct-m-cancel-delete-cat') ||
+        byId(isTagMode ? (isSystemTag ? 'ct-m-tag-extra' : 'ct-m-tag-name') : 'ct-m-cat-name');
+      target?.focus();
+    }
     modalRoot.onclick = event => { if (event.target === modalRoot && !modalState?.saving && !modalState?.reloading) closeModal(); };
   }
 
@@ -1540,39 +1924,44 @@
   }
 
   async function refresh({ force = false } = {}) {
-    if (force && loadPending) {
-      try { await loadPending; } catch { /* Start a clean reload after the older request finishes. */ }
-    }
-    if (loadPending) return loadPending;
+    if (loadPending && !force) return loadPending;
+    // A conflict reload supersedes a slow background read, even for the same catalog revision.
+    const revision = catalog.revision;
     const promise = (async () => {
       try {
         const next = await jarvis.api('/api/context-tags');
+        if (loadPending !== promise) return loadPending || { ok: !loadError, error: loadError };
         if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) {
           return { ok: false, error: '' };
         }
         if (next && Number.isSafeInteger(next.revision) && Array.isArray(next.categories) && Array.isArray(next.tags)) {
-          catalog = next;
-          catalogLoaded = true;
-          loadError = '';
           const beforeLen = selectedIds.length;
-          selectedIds = selectedIds.filter(isValidSelectedId);
-          if (!selectedIds.length) previewOpen = false;
+          if (!acceptCatalog(next)) return { ok: true };
           if (selectedIds.length !== beforeLen) notifyChange();
           render();
-          if (modalState && !modalState.saving && !modalState.reloading && !modalRoot.contains(document.activeElement)) {
-            renderModal();
+          if (modalState && !modalState.saving && !modalState.reloading) {
+            if (modalState.base.revision === null) {
+              modalState.base = catalog;
+              renderModal();
+            } else if (!modalState.conflict && (modalState.base.revision !== catalog.revision ||
+                (modalState.editingTagId && !tagById(modalState.editingTagId)))) {
+              modalState.conflict = true;
+              modalState.error = '标签列表已在其他窗口更新。请读取最新列表，核对后再继续。';
+              renderModal();
+            }
           }
           return { ok: true };
         }
-        loadError = '标签数据有误，请重新加载';
-        render();
-        return { ok: false, error: loadError };
+        throw new Error('标签数据有误，请重新加载');
       } catch (error) {
+        if (loadPending !== promise) return loadPending || { ok: !loadError, error: loadError };
         if (typeof document === 'undefined' || !document.defaultView || !composer?.isConnected) {
           return { ok: false, error: '' };
         }
+        if (catalog.revision !== revision) return { ok: true };
         loadError = error.message || '读取上下文标签失败';
         render();
+        if (modalState && !catalogReady() && !modalState.reloading) renderModal();
         return { ok: false, error: loadError };
       } finally {
         if (loadPending === promise) loadPending = null;
