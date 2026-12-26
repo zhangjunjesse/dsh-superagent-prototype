@@ -6,6 +6,24 @@ import { defaultModel, UserError } from './config.mjs';
 import { ensureContextTagsSetting, sameContextTagIds } from './context-tags.mjs';
 import { ensureProjectsMattersSetting } from './projects-matters.mjs';
 
+// The change counters are local to one open connection. A replacement can start
+// with the very same counts, and a rollback does not undo total_changes().
+const stateReaders = new WeakMap();
+export function sqliteStateVersion(db) {
+  try {
+    if (db?.isTransaction !== false) return null;
+    let reader = stateReaders.get(db);
+    if (!reader) {
+      reader = { id: randomUUID(), statement: db.prepare(`SELECT total_changes() AS changes, data_version, schema_version
+        FROM pragma_data_version, pragma_schema_version`) };
+      stateReaders.set(db, reader);
+    }
+    const { changes, data_version, schema_version } = reader.statement.get();
+    if (![changes, data_version, schema_version].every(value => Number.isSafeInteger(value) && value >= 0)) return null;
+    return `${reader.id}:${changes}:${data_version}:${schema_version}`;
+  } catch { return null; }
+}
+
 // Optional for older clients; new clients pin a submission to its conversation and attempt.
 export function assertChatSubmission(input, binding) {
   if (input.submissionId !== undefined && (typeof input.submissionId !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(input.submissionId))) throw new UserError('发送标识不正确');
@@ -40,6 +58,7 @@ export class Store {
     ensureProjectsMattersSetting(this);
     for (const turn of this.turns()) if (turn.status === 'streaming') this.updateTurn({ ...turn, status: 'interrupted', error: '服务已重启，此次回复未完成' });
   }
+  stateVersion() { return sqliteStateVersion(this.db); }
   setting(id) {
     const row = this.db.prepare('SELECT * FROM settings WHERE id = ?').get(id);
     return { revision: row.revision, value: JSON.parse(row.value) };

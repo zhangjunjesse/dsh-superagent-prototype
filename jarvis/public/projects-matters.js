@@ -97,7 +97,8 @@
     showCreateProject: false,
     showProjectSettings: false,
     activeMatterId: null,
-    selectedOptionIdx: 0,
+    selectedOptionId: null,
+    selectedOptionSignature: null,
     stageEditing: false,
     stageInlineMode: null, // 'pause' | 'cancel' | 'closeEarly' | 'delete' | 'assign' | null
     pausedExpanded: false,
@@ -126,6 +127,67 @@
   const conversationEl = document.querySelector('section.conversation');
   if (!sidebar || !conversationEl) return;
 
+  function available(node) {
+    if (!node?.isConnected || node.matches(':disabled, input[type="hidden"]') ||
+        node.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const closed = node.closest('details:not([open])');
+    return !closed || node === closed.querySelector('summary');
+  }
+
+  function focusControl(node) {
+    if (!available(node)) return false;
+    node.focus({ preventScroll: true });
+    return document.activeElement === node;
+  }
+
+  function matterRow(id) {
+    return [...sidebar.querySelectorAll('.pm-matter-row')].find(row => row.dataset.matterId === id);
+  }
+
+  function focusMatterList() {
+    return focusControl(sidebar.querySelector('.pm-side-scroll')) || focusControl(toggleBtn);
+  }
+
+  // A row has separate controls for opening the sheet and opening its menu.
+  // Keep their identity even when a new snapshot changes the row's group or order.
+  function sidebarTarget(node) {
+    const row = node.closest('.pm-matter-row');
+    if (row) {
+      const id = row.dataset.matterId;
+      const selector = node.closest('.pm-row-right') ? '.pm-row-more-btn' : '.pm-row-main';
+      return () => matterRow(id)?.querySelector(selector);
+    }
+    if (node.hasAttribute('data-project-tab')) {
+      const key = node.dataset.projectTab;
+      return () => [...sidebar.querySelectorAll('[data-project-tab]')].find(tab => tab.dataset.projectTab === key);
+    }
+    if (node.matches('.pm-collapsed-summary')) {
+      const section = node.parentElement.dataset.section;
+      return () => sidebar.querySelector(`[data-section="${section}"] > .pm-collapsed-summary`);
+    }
+    const id = node.id;
+    return () => id ? byId(id) : null;
+  }
+
+  function captureSidebarFocus() {
+    const menuFocus = captureMenuFocus(sidebar, 'row');
+    if (menuFocus) return () => {
+      if (state.openMenuScope?.zone === 'row') menuFocus();
+      else focusMatterList();
+    };
+    const active = document.activeElement;
+    if (!sidebar.contains(active)) return;
+    const resolve = sidebarTarget(active);
+    return () => {
+      const target = resolve();
+      const group = target?.closest('details:not([open])');
+      if (group && target.matches('.pm-row-main, .pm-row-more-btn')) group.open = true;
+      if (focusControl(target)) return;
+      if (active.closest('.pm-project-tabs-bar') && focusControl(sidebar.querySelector('.pm-proj-tab.active'))) return;
+      focusMatterList();
+    };
+  }
+
   const live = setupLiveProgress();
 
   const toastNode = el('div', 'pm-toast');
@@ -141,6 +203,31 @@
     if (event.target === sheetOverlay) closeSheet();
   });
   conversationEl.append(sheetOverlay);
+
+  // Chat opens a matter from the whole bar. Pointer activation need not focus
+  // a button, and more than one message may link to the same matter.
+  conversationEl.addEventListener('click', event => {
+    const bar = event.target.closest?.('.matter-anchor-bar');
+    if (!bar || event.target.closest('.matter-anchor-ref')) return;
+    focusControl(event.target.closest('button') || bar.querySelector('.anchor-cta'));
+  }, { capture: true });
+
+  let sheetOrigin = null;
+
+  function syncSidebarSelection() {
+    if (sidebar.querySelector('.pm-menu')) return renderSidebar();
+    for (const row of sidebar.querySelectorAll('.pm-matter-row')) {
+      row.classList.toggle('selected', row.dataset.matterId === state.activeMatterId);
+    }
+  }
+
+  function rememberSheetOrigin(trigger, matterId) {
+    const resolve = sidebar.contains(trigger) ? sidebarTarget(trigger) : null;
+    return () => {
+      if (trigger !== document.body && getMatter(matterId) && (focusControl(trigger) || focusControl(resolve?.()))) return;
+      focusMatterList();
+    };
+  }
 
   let toggleBadge = toggleBtn?.querySelector('.pm-toggle-badge');
   if (toggleBtn && !toggleBadge) {
@@ -262,9 +349,10 @@
     clearTimeout(refreshTimer);
     deferredRefresh = refreshAfterLoad = false;
     const seq = ++refreshSeq, order = ++requestOrder;
+    const showLoading = !state.loaded || Boolean(state.error);
     state.loading = true;
     state.error = '';
-    if (!isInlineFormFocused()) renderSidebar();
+    if (showLoading && !isInlineFormFocused()) renderSidebar();
     document.dispatchEvent(new Event('jarvis:matters-sync'));
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), 30000);
@@ -382,7 +470,10 @@
   function closeSheet({ silent = false } = {}) {
     openMatterSeq++;
     if (!state.activeMatterId) return;
+    const restore = (!silent || sheetOverlay.contains(document.activeElement)) ? sheetOrigin : null;
+    sheetOrigin = null;
     state.activeMatterId = null;
+    rememberOption(null);
     renderedMatter = null;
     state.stageEditing = false;
     state.editDraft = null;
@@ -392,19 +483,23 @@
     conversationEl.classList.remove('pm-in-matter');
     sheetOverlay.hidden = true;
     sheetOverlay.replaceChildren();
-    if (!silent) renderAll();
+    if (!silent) syncSidebarSelection();
+    restore?.();
   }
 
-  function openMatter(matterId, initialInlineMode = null) {
+  function openMatter(matterId, initialInlineMode = null, trigger = document.activeElement) {
     const seq = ++openMatterSeq;
     const m = getMatter(matterId);
     if (!m) {
       refresh({ force: true }).then(() => {
         if (seq !== openMatterSeq) return;
         if (window.projectHubUI?.isActive?.() || !conversationEl?.isConnected || conversationEl.hidden) return;
-        if (getMatter(matterId)) openMatter(matterId, initialInlineMode);
+        if (getMatter(matterId)) openMatter(matterId, initialInlineMode, trigger);
       });
       return;
+    }
+    if (!sheetOrigin || (trigger !== document.body && !sheetOverlay.contains(trigger))) {
+      sheetOrigin = rememberSheetOrigin(trigger, m.id);
     }
     state.activeMatterId = m.id;
     state.stageEditing = false;
@@ -412,14 +507,10 @@
     state.stageInlineMode = initialInlineMode;
     state.openMenuScope = null;
     state.auditOpen = false;
-    const recIdx = (m.options || []).findIndex(opt => opt.recommended);
-    state.selectedOptionIdx = recIdx >= 0 ? recIdx : 0;
     conversationEl.classList.add('pm-in-matter');
-    renderAll();
-    const activeEl = document.activeElement;
-    if (!activeEl || !sheetOverlay.contains(activeEl)) {
-      (byId('pm-inline-close-btn') || byId('pm-sheet-back-btn'))?.focus({ preventScroll: true });
-    }
+    syncSidebarSelection();
+    renderSheet();
+    focusControl(byId('pm-inline-close-btn') || byId('pm-sheet-back-btn'));
   }
 
   function liveWorkRef(matter) {
@@ -467,7 +558,7 @@
     renderSidebar();
   }
 
-  function selectProjectTab(tabKey) {
+  function selectProjectTab(tabKey, { moveFocus = true } = {}) {
     state.activeProjectTab = tabKey;
     state.showProjectSettings = false;
     state.editProjDraft = null;
@@ -475,6 +566,9 @@
     const proj = tabKey === 'all' || tabKey === 'unassigned' ? null : getProject(tabKey);
     jarvis.contextTags?.setProjectContext?.(proj);
     renderAll();
+    const tab = sidebar.querySelector('.pm-proj-tab.active');
+    if (moveFocus) focusControl(tab);
+    if (tab) revealProjectTab(tab);
   }
 
   async function submitMatterChatNotice(payload, baseToast, { stopWork = false } = {}) {
@@ -613,6 +707,13 @@
     byId('pm-sheet-more-btn')?.focus({ preventScroll: true });
   }
 
+  function closeEditStrip() {
+    state.stageEditing = false;
+    state.editDraft = null;
+    renderSheet();
+    focusControl(byId('pm-sheet-edit-btn'));
+  }
+
   function setMatterMenu(scope) {
     state.openMenuScope = scope;
     renderAll();
@@ -621,11 +722,11 @@
   function dismissMatterMenu(scope) {
     setMatterMenu(null);
     if (scope.zone === 'stage') return byId('pm-sheet-more-btn')?.focus({ preventScroll: true });
-    const row = [...sidebar.querySelectorAll('.pm-matter-row')].find(item => item.dataset.matterId === scope.matterId);
+    const row = matterRow(scope.matterId);
     // A changed status can move the trigger into a collapsed group.
     const group = row?.closest('details:not([open])');
     if (group) group.open = true;
-    row?.querySelector('.pm-row-more-btn')?.focus({ preventScroll: true });
+    if (!focusControl(row?.querySelector('.pm-row-more-btn'))) focusMatterList();
   }
 
   document.addEventListener('click', event => {
@@ -647,8 +748,13 @@
       const replacement = container.querySelector('.pm-menu');
       const target = replacement?.querySelector(`[data-menu-action="${action}"]`);
       if (!target) return dismissMatterMenu(scope);
+      const group = replacement.closest('details:not([open])');
+      if (group) {
+        group.open = true;
+        positionRowMenu();
+      }
       replacement.scrollTop = scrollTop;
-      target.focus({ preventScroll: true });
+      focusControl(target);
     };
   }
 
@@ -741,6 +847,7 @@
 
     const sum = document.createElement('summary');
     sum.className = 'pm-audit-summary';
+    sum.id = 'pm-audit-summary';
     sum.append(
       el('span', '', '关联任务与文件'),
       el('span', 'pm-audit-counts', `${m.ticketCount ?? (m.workRefs?.length || 0)} 个任务 · ${m.fileCount ?? 0} 个文件`),
@@ -848,12 +955,79 @@
     return msBlock;
   }
 
+  function rememberOption(option) {
+    state.selectedOptionId = option?.id ?? null;
+    state.selectedOptionSignature = option ? {
+      title: option.title, replyText: option.replyText ?? '', desc: option.desc ?? '',
+    } : null;
+  }
+
+  function matchingOption(options) {
+    const { selectedOptionId: id, selectedOptionSignature: previous } = state;
+    if (!previous) return;
+    const sameDecision = opt => opt.title === previous.title && (opt.replyText ?? '') === previous.replyText;
+    const sameContent = opt => sameDecision(opt) && (opt.desc ?? '') === previous.desc;
+    const byId = options.find(opt => opt.id === id);
+    if (byId && sameContent(byId)) return byId;
+    // Generated IDs follow list positions. Even an explicit ID can be reused
+    // for another decision, so look for the original content first.
+    const moved = options.find(sameContent);
+    if (moved) return moved;
+    // A stable ID may keep the same decision with an edited description.
+    if (byId && !/^opt-\d+$/.test(id) && sameDecision(byId)) return byId;
+  }
+
+  function selectedOptionButton() {
+    const button = sheetOverlay.querySelector('.pm-option-row.is-selected .pm-opt-confirm-btn');
+    return available(button) && button.dataset.optionId === state.selectedOptionId ? button : null;
+  }
+
+  function captureSheetFocus() {
+    const menuFocus = captureMenuFocus(sheetOverlay, 'stage');
+    if (menuFocus) return menuFocus;
+    const active = document.activeElement;
+    if (!sheetOverlay.contains(active)) return;
+    const selectedId = state.selectedOptionId;
+    const key = ['id', 'data-milestone', 'data-involvement', 'data-option-id', 'data-assign-project', 'href']
+      .find(attr => active.hasAttribute(attr));
+    return function restoreSheetFocus() {
+      const target = key && [...sheetOverlay.querySelectorAll(`[${key}]`)]
+        .find(node => node.getAttribute(key) === active.getAttribute(key));
+      if (key === 'data-option-id' && (!target || selectedId !== state.selectedOptionId) &&
+          focusControl(selectedOptionButton())) return;
+      if (focusControl(target)) return;
+      if (active.closest('.pm-menu')) return focusControl(byId('pm-sheet-more-btn'));
+      focusControl(byId('pm-inline-close-btn') || byId('pm-sheet-back-btn'));
+    };
+  }
+
+  function selectMatterOption(m, idx) {
+    const row = sheetOverlay.querySelector(`.pm-option-row[data-option-idx="${idx}"]`);
+    const button = row?.querySelector('.pm-opt-confirm-btn');
+    if (!available(button) || button.dataset.optionId !== m.options[idx]?.id || !checkCurrentCard(m)) return;
+    rememberOption(m.options[idx]);
+    sheetOverlay.querySelector('.pm-option-row.is-selected')?.classList.remove('is-selected');
+    row.classList.add('is-selected');
+    // Plain Enter activates the focused button, including after a digit shortcut.
+    button.focus();
+  }
+
+  function quickAction(m) {
+    if (m?.status !== 'attention' || state.saving || state.stageEditing || state.stageInlineMode || state.openMenuScope) return;
+    if (m.actionType === 'accept') return 'accept';
+    if (m.options?.length) return 'choose';
+  }
+
+  function shortcutHint(action) {
+    const mac = /Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent);
+    const key = mac ? '⌘+Enter' : 'Ctrl+Enter';
+    return el('span', 'pm-kbd-guide', action === 'choose' ? `按数字键选择，按 ${key} 确认` : `按 ${key} 验收通过并完成事项`);
+  }
+
   function renderSheet() {
     if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
     const m = state.activeMatterId ? getMatter(state.activeMatterId) : null;
-    if (m && renderedMatter?.id === m.id && JSON.stringify(renderedMatter.options) !== JSON.stringify(m.options)) {
-      state.selectedOptionIdx = Math.max(0, (m.options || []).findIndex(opt => opt.recommended));
-    }
+    const sameMatter = m && renderedMatter?.id === m.id;
     renderedMatter = m;
     if (!m) {
       sheetOverlay.hidden = true;
@@ -862,8 +1036,11 @@
       return;
     }
 
-    const restoreMenuFocus = captureMenuFocus(sheetOverlay, 'stage');
-    const refocusDismiss = document.activeElement?.id === 'pm-inline-close-btn';
+    const restoreFocus = sameMatter ? captureSheetFocus() : null;
+    const options = m.options || [];
+    const selectedOption = sameMatter && matchingOption(options);
+    rememberOption(selectedOption || options.find(opt => opt.recommended) || options[0]);
+    const scrollTop = sameMatter ? sheetOverlay.querySelector('.pm-sheet-body')?.scrollTop || 0 : 0;
     sheetOverlay.hidden = false;
     conversationEl.classList.add('pm-in-matter');
     sheetOverlay.replaceChildren();
@@ -875,6 +1052,7 @@
     const statusLabels = { attention: '需要我', active: '推进中', blocked: '阻塞与待处理', plan: '计划中', idea: '备忘', paused: '已暂停', done: '已完成', cancelled: '已取消' };
 
     const sheet = el('div', 'pm-matter-sheet');
+    sheet.tabIndex = -1;
     sheet.setAttribute('role', 'dialog');
     sheet.setAttribute('aria-modal', 'true');
     sheet.setAttribute('aria-label', m.title);
@@ -992,6 +1170,13 @@
       nextBtn.addEventListener('click', () => openMatter(nextAttn.id));
       hRight.append(nextBtn);
     }
+    const closeBtn = el('button', 'pm-icon-btn pm-sheet-close-btn', '×');
+    closeBtn.type = 'button';
+    closeBtn.id = 'pm-sheet-close-btn';
+    closeBtn.setAttribute('aria-label', '关闭事项详情');
+    closeBtn.title = '关闭事项详情';
+    closeBtn.addEventListener('click', () => closeSheet());
+    hRight.append(closeBtn);
     if (isMenuOpen) hRight.append(buildMatterMenu(m, 'stage'));
 
     head.append(hLeft, hRight);
@@ -1033,7 +1218,8 @@
       const eActs = el('div', 'pm-form-actions');
       const cancelEditBtn = el('button', 'pm-btn-ghost', '取消');
       cancelEditBtn.type = 'button';
-      cancelEditBtn.addEventListener('click', () => { state.stageEditing = false; state.editDraft = null; renderSheet(); });
+      cancelEditBtn.id = 'pm-cancel-edit-btn';
+      cancelEditBtn.addEventListener('click', closeEditStrip);
 
       const saveEditBtn = el('button', 'pm-btn-solid', '保存修改');
       saveEditBtn.type = 'button';
@@ -1080,6 +1266,7 @@
           if (isInquiry && p.mode === 'external' && p.id !== m.projectId) continue;
           const pBtn = el('button', p.id === m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', p.name);
           pBtn.type = 'button';
+          pBtn.dataset.assignProject = p.id;
           pBtn.disabled = state.saving;
           pBtn.addEventListener('click', async () => {
             if (isInquiry && p.id !== m.projectId && getProject(p.id)?.mode === 'external') {
@@ -1097,6 +1284,7 @@
         }
         const unBtn = el('button', !m.projectId ? 'pm-btn-solid' : 'pm-btn-ghost', '待归类');
         unBtn.type = 'button';
+        unBtn.dataset.assignProject = '';
         unBtn.disabled = state.saving;
         unBtn.addEventListener('click', async () => {
           const res = await sendMutation('/api/projects-matters/matters', { action: 'update', id: m.id, projectId: null }, m);
@@ -1157,6 +1345,7 @@
     // Two-column Body
     const body = el('div', 'pm-sheet-body');
     const actionCol = el('div', 'pm-sheet-action-col');
+    const shortcut = quickAction(m);
 
     if (m.status === 'attention' && m.actionType === 'accept') {
       const hero = el('div', 'pm-accept-hero');
@@ -1200,14 +1389,14 @@
       foot.append(rejectBtn);
 
       hero.append(foot);
+      if (shortcut) hero.append(shortcutHint(shortcut));
       actionCol.append(hero);
     } else if (m.status === 'attention') {
-      const options = m.options || [];
       const hRow = el('div', 'pm-hero-head-row');
       const dLabel = el('div', 'pm-decision-label');
       dLabel.append(svgIcon('attention', 14), el('span', '', m.actionType === 'clarify' ? '需要你澄清或回复' : '需要你决定'));
       hRow.append(dLabel);
-      if (options.length > 0) hRow.append(el('span', 'pm-kbd-guide', '快捷键 1/2/3 选 · ⌘↵ 确认'));
+      if (shortcut) hRow.append(shortcutHint(shortcut));
       actionCol.append(hRow);
 
       if (m.needAction) actionCol.append(el('p', 'pm-decision-prompt', m.needAction));
@@ -1215,14 +1404,10 @@
       if (options.length > 0) {
         const list = el('div', 'pm-options-list');
         options.forEach((opt, idx) => {
-          const selected = state.selectedOptionIdx === idx;
+          const selected = state.selectedOptionId === opt.id;
           const row = el('div', `pm-option-row${selected ? ' is-selected' : ''}`);
           row.setAttribute('data-option-idx', String(idx));
-          row.addEventListener('click', () => {
-            if (!checkCurrentCard(m)) return;
-            state.selectedOptionIdx = idx;
-            renderSheet();
-          });
+          row.addEventListener('click', () => selectMatterOption(m, idx));
 
           const left = el('div', 'pm-opt-left');
           left.append(el('span', 'pm-opt-num', String(idx + 1)));
@@ -1236,6 +1421,7 @@
           const quickBtn = el('button', 'pm-opt-confirm-btn', '选这个方案');
           quickBtn.type = 'button';
           quickBtn.disabled = state.saving;
+          quickBtn.dataset.optionId = opt.id;
           quickBtn.setAttribute('data-quick-confirm-idx', String(idx));
           quickBtn.addEventListener('click', ev => {
             ev.stopPropagation();
@@ -1448,8 +1634,8 @@
     body.append(actionCol, metaCol);
     sheet.append(body);
     sheetOverlay.append(sheet);
-    if (refocusDismiss) byId('pm-inline-close-btn')?.focus({ preventScroll: true });
-    restoreMenuFocus?.();
+    body.scrollTop = scrollTop;
+    restoreFocus?.();
   }
 
   function positionRowMenu() {
@@ -1475,13 +1661,15 @@
     const isMenuOpen = state.openMenuScope?.zone === 'row' && state.openMenuScope.matterId === m.id;
     const row = el('div', `pm-matter-row status-${m.status}${isSelected ? ' selected' : ''}${isMenuOpen ? ' menu-open' : ''}`);
     row.setAttribute('data-matter-id', m.id);
-    row.addEventListener('click', () => openMatter(m.id));
 
     const iconWrap = el('div', `pm-row-icon tone-${m.status}`);
     iconWrap.append(svgIcon(m.status, 14));
 
-    const main = el('div', 'pm-row-main');
-    const top = el('div', 'pm-row-top');
+    const main = el('button', 'pm-row-main');
+    main.type = 'button';
+    main.setAttribute('aria-haspopup', 'dialog');
+    row.addEventListener('click', () => openMatter(m.id, null, main));
+    const top = el('span', 'pm-row-top');
     top.append(el('span', 'pm-row-title', m.title));
     if (showProjTag) {
       const proj = getProject(m.projectId);
@@ -1491,7 +1679,7 @@
     if (m.pinned) top.append(el('span', 'pm-mini-badge pin', '置顶'));
     if (m.status === 'blocked') top.append(el('span', 'pm-mini-badge warn', '受阻'));
     main.append(top);
-    if (m.shortSub) main.append(el('div', 'pm-row-sub', m.shortSub));
+    if (m.shortSub) main.append(el('span', 'pm-row-sub', m.shortSub));
 
     const right = el('div', 'pm-row-right');
     if (m.status === 'attention') {
@@ -1548,11 +1736,111 @@
     }
   }
 
+  function captureListPosition() {
+    const list = sidebar.querySelector('.pm-side-scroll');
+    if (!list || sidebar.querySelector('.pm-proj-tab.active')?.dataset.projectTab !== state.activeProjectTab ||
+        sidebar.querySelector('.pm-only-attn-btn')?.classList.contains('active') !== state.onlyAttention) return;
+
+    const top = list.scrollTop;
+    const bounds = list.getBoundingClientRect();
+    const visible = [];
+    const active = document.activeElement;
+    const inSheet = sheetOverlay.contains(active);
+    let focusedIndex = 0;
+    if (bounds.bottom > bounds.top) {
+      for (const row of list.querySelectorAll('.pm-matter-row')) {
+        if (row.closest('details:not([open])')) continue;
+        const rect = row.getBoundingClientRect();
+        if (rect.top >= bounds.bottom) break;
+        if (rect.bottom <= bounds.top || rect.bottom <= rect.top) continue;
+        if (row.contains(active) || (inSheet && row.classList.contains('selected'))) focusedIndex = visible.length;
+        visible.push({ id: row.dataset.matterId, offset: rect.top - bounds.top });
+      }
+    }
+    // Prefer the focused row, then those following it, then the closest preceding row.
+    const anchors = visible.slice(focusedIndex).concat(visible.slice(0, focusedIndex).reverse());
+    return next => {
+      next.scrollTop = top;
+      if (!anchors.length) return;
+      const rows = new Map([...next.querySelectorAll('.pm-matter-row')].map(row => [row.dataset.matterId, row]));
+      for (const { id, offset } of anchors) {
+        const row = rows.get(id);
+        if (!row || row.closest('details:not([open])')) continue;
+        const delta = row.getBoundingClientRect().top - next.getBoundingClientRect().top - offset;
+        if (delta) next.scrollTop = Math.max(0, next.scrollTop + delta);
+        break;
+      }
+    };
+  }
+
+  function updateProjectArrows(strip) {
+    const prev = strip.previousElementSibling, next = strip.nextElementSibling;
+    prev.setAttribute('aria-disabled', String(strip.scrollLeft <= 0));
+    next.setAttribute('aria-disabled', String(strip.scrollLeft + strip.clientWidth >= strip.scrollWidth - 0.5));
+  }
+
+  function measureProjectTabs() {
+    const strip = sidebar.querySelector('.pm-project-tabs-scroll');
+    if (!strip) return;
+    const prev = strip.previousElementSibling, next = strip.nextElementSibling;
+    // Measure against the space without arrows, so they can disappear on resize.
+    const arrows = prev.hidden ? 0 : prev.offsetWidth + next.offsetWidth + 2 * (parseFloat(getComputedStyle(strip.parentElement).columnGap) || 0);
+    const overflow = strip.clientWidth > 0 && strip.scrollWidth > strip.clientWidth + arrows;
+    if (!overflow && [prev, next].includes(document.activeElement)) focusControl(strip.querySelector('.active'));
+    prev.hidden = next.hidden = !overflow;
+    updateProjectArrows(strip);
+  }
+
+  const tabsObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(measureProjectTabs) : null;
+  window.addEventListener('resize', measureProjectTabs);
+
+  function revealProjectTab(tab) {
+    const strip = tab.parentElement;
+    const bounds = strip.getBoundingClientRect(), rect = tab.getBoundingClientRect();
+    const left = rect.left - bounds.left, right = rect.right - bounds.right;
+    if (left < 0 && right < 0) strip.scrollLeft += Math.max(left, right);
+    if (left > 0 && right > 0) strip.scrollLeft += Math.min(left, right);
+    updateProjectArrows(strip);
+  }
+
+  function projectArrow(strip, direction, label) {
+    const button = el('button', 'pm-icon-btn pm-tabs-scroll-btn');
+    button.type = 'button';
+    button.hidden = true;
+    button.id = direction < 0 ? 'pm-project-prev-btn' : 'pm-project-next-btn';
+    button.title = label;
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-controls', strip.id);
+    button.append(svgIcon('chevron'));
+    button.addEventListener('click', () => {
+      const target = strip.scrollLeft + direction * strip.clientWidth * 0.8;
+      strip.scrollLeft = Math.max(0, Math.min(strip.scrollWidth - strip.clientWidth, target));
+      updateProjectArrows(strip);
+    });
+    return button;
+  }
+
+  function navigateProjectTabs(event) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || event.keyCode === 229 ||
+        !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const tabs = [...event.currentTarget.querySelectorAll('[data-project-tab]')];
+    const index = tabs.indexOf(event.target.closest('[data-project-tab]'));
+    if (index < 0) return;
+    event.preventDefault();
+    const step = event.key === 'ArrowLeft' ? -1 : 1;
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+      (index + step + tabs.length) % tabs.length;
+    selectProjectTab(tabs[next].dataset.projectTab);
+  }
+
   function renderSidebar() {
     if (typeof document === 'undefined' || !document.defaultView || !sidebar?.isConnected) return;
     if (!jarvis.state?.projectsMatters) return;
 
-    const restoreMenuFocus = captureMenuFocus(sidebar, 'row');
+    const restoreFocus = captureSidebarFocus();
+    const restoreList = captureListPosition();
+    const scrollLeft = sidebar.querySelector('.pm-project-tabs-scroll')?.scrollLeft || 0;
+    tabsObserver?.disconnect();
     const root = el('div', 'pm-sidebar-root');
 
     // Layer 1 Bar
@@ -1576,6 +1864,7 @@
       const onlyBtn = el('button', `pm-only-attn-btn${state.onlyAttention ? ' active' : ''}`);
       onlyBtn.type = 'button';
       onlyBtn.id = 'pm-only-attention-btn';
+      onlyBtn.setAttribute('aria-pressed', String(state.onlyAttention));
       if (attnTotal > 0) onlyBtn.append(el('span', 'pm-attn-dot'));
       onlyBtn.append(el('span', '', state.onlyAttention ? '只看需要我 ✓' : (attnTotal > 0 ? `待我处理 ${attnTotal}` : '待我处理')));
       onlyBtn.addEventListener('click', () => {
@@ -1607,6 +1896,7 @@
 
     if (state.layer1 === 'ops') {
       const scroller = el('div', 'pm-side-scroll');
+      scroller.tabIndex = -1;
       const box = el('div', 'pm-empty-box');
       box.append(el('div', 'pm-empty-title', '运营板块暂未开放'));
       box.append(el('div', 'pm-empty-desc', '请先到「项目」查看事项进度和需要你决定的事。'));
@@ -1614,12 +1904,18 @@
       root.append(scroller);
       sidebar.replaceChildren(root);
       sidebar.setAttribute('aria-label', '项目与事项');
+      restoreFocus?.();
       return;
     }
 
     // Layer 2: Project Tabs (SJ / dispatched projects only; external/plan items live in 项目管理)
     const tabsBar = el('div', 'pm-project-tabs-bar');
     const tabsScroll = el('div', 'pm-project-tabs-scroll');
+    tabsScroll.id = 'pm-project-tabs-scroll';
+    tabsScroll.setAttribute('role', 'tablist');
+    tabsScroll.setAttribute('aria-label', '切换项目');
+    tabsScroll.addEventListener('keydown', navigateProjectTabs);
+    tabsScroll.addEventListener('scroll', () => updateProjectArrows(tabsScroll), { passive: true });
     const radarProjects = state.projects.filter(isRadarProject);
     const unassignedCount = mattersForTab('unassigned').length;
     const tabItems = [
@@ -1631,6 +1927,11 @@
       const tBtn = el('button', `pm-proj-tab${state.activeProjectTab === tab.key ? ' active' : ''}`);
       tBtn.type = 'button';
       tBtn.setAttribute('data-project-tab', tab.key);
+      tBtn.id = `pm-project-tab-${tab.key}`;
+      tBtn.setAttribute('role', 'tab');
+      tBtn.setAttribute('aria-controls', 'pm-project-matters-list');
+      tBtn.setAttribute('aria-selected', String(state.activeProjectTab === tab.key));
+      tBtn.tabIndex = state.activeProjectTab === tab.key ? 0 : -1;
       tBtn.append(el('span', '', tab.name));
       if (tab.attn > 0) tBtn.append(el('span', 'pm-tab-badge has-attention', String(tab.attn)));
       tBtn.addEventListener('click', () => selectProjectTab(tab.key));
@@ -1650,7 +1951,8 @@
       state.newProjDraft = state.showCreateProject ? { name: '', defaultOrgId: '', guardrails: '' } : null;
       renderSidebar();
     });
-    tabsBar.append(tabsScroll, addBtn);
+    tabsBar.append(projectArrow(tabsScroll, -1, '查看前面的项目'), tabsScroll,
+      projectArrow(tabsScroll, 1, '查看后面的项目'), addBtn);
     root.append(tabsBar);
 
     // Inline Create Project Drawer
@@ -1664,7 +1966,7 @@
       const nameInput = document.createElement('input');
       nameInput.id = 'pm-new-proj-name';
       nameInput.className = 'pm-input';
-      nameInput.placeholder = '项目名称（如：TTJF、SuperJarvis）';
+      nameInput.placeholder = '项目名称（例如春季计划）';
       nameInput.maxLength = 32;
       nameInput.value = npDraft.name;
       nameInput.addEventListener('input', () => { npDraft.name = nameInput.value; });
@@ -1692,6 +1994,7 @@
       const acts = el('div', 'pm-form-actions');
       const cancelBtn = el('button', 'pm-btn-ghost', '取消');
       cancelBtn.type = 'button';
+      cancelBtn.id = 'pm-cancel-new-proj-btn';
       cancelBtn.addEventListener('click', () => { state.showCreateProject = false; state.newProjDraft = null; renderSidebar(); });
       const submitBtn = el('button', 'pm-btn-solid', '创建项目');
       submitBtn.type = 'submit';
@@ -1716,7 +2019,7 @@
           const created = res.data?.projects?.find(p => p.id === clientId);
           state.showCreateProject = false;
           state.newProjDraft = null;
-          if (created) selectProjectTab(created.id);
+          if (created) selectProjectTab(created.id, { moveFocus: sidebar.contains(document.activeElement) });
           showToast(`已创建项目「${name}」`);
         }
       });
@@ -1838,6 +2141,10 @@
     }
 
     const scroller = el('div', 'pm-side-scroll');
+    scroller.id = 'pm-project-matters-list';
+    scroller.tabIndex = -1;
+    scroller.setAttribute('role', 'tabpanel');
+    scroller.setAttribute('aria-labelledby', `pm-project-tab-${state.activeProjectTab}`);
     const filtered = sortedMatters(mattersForTab(state.activeProjectTab));
     const attnMatters = filtered.filter(m => m.status === 'attention');
     const activeMatters = filtered.filter(m => m.status === 'active' || m.status === 'blocked');
@@ -1925,23 +2232,23 @@
       }
     }
 
-    // Replacing the list to open a menu must not send a scrolled card back off screen.
-    const sameList = sidebar.querySelector('.pm-proj-tab.active')?.dataset.projectTab === state.activeProjectTab
-      && sidebar.querySelector('.pm-only-attn-btn')?.classList.contains('active') === state.onlyAttention;
-    const scrollTop = sameList ? sidebar.querySelector('.pm-side-scroll')?.scrollTop : 0;
     root.append(scroller);
     sidebar.replaceChildren(root);
-    if (scrollTop) scroller.scrollTop = scrollTop;
+    measureProjectTabs();
+    tabsScroll.scrollLeft = scrollLeft;
+    updateProjectArrows(tabsScroll);
+    tabsObserver?.observe(tabsScroll);
+    restoreList?.(scroller);
     if (state.openMenuScope?.zone === 'row') {
       if (scroller.querySelector('.pm-menu')) {
         positionRowMenu();
         scroller.addEventListener('scroll', positionRowMenu, { passive: true });
       } else {
-        return setMatterMenu(null);
+        state.openMenuScope = null;
       }
     }
     sidebar.setAttribute('aria-label', '项目与事项');
-    restoreMenuFocus?.();
+    restoreFocus?.();
   }
 
   function renderAll() {
@@ -1970,48 +2277,81 @@
     return null;
   }
 
-  // layout.js handles Escape on the document during bubbling. Dismiss just
-  // the topmost matter layer before that handler can close the whole sheet.
+  function anotherDialogOpen() {
+    return window.projectHubUI?.isActive?.() || document.querySelector('#context-tags-modal:not([hidden]), dialog[open]');
+  }
+
+  function tabInSheet(event) {
+    const sheet = sheetOverlay.querySelector('.pm-matter-sheet');
+    if (!sheet) return;
+    event.preventDefault();
+    const controls = [...sheet.querySelectorAll('button, a[href], summary, input, select, textarea, [tabindex], [contenteditable]')]
+      .filter(node => {
+        if (!available(node) || (node.tabIndex < 0 && !(node.isContentEditable && !node.hasAttribute('tabindex')))) return false;
+        if (node.checkVisibility) return node.checkVisibility({ visibilityProperty: true });
+        if (getComputedStyle(node).visibility === 'hidden') return false;
+        for (let parent = node; parent !== sheet; parent = parent.parentElement) {
+          if (getComputedStyle(parent).display === 'none') return false;
+        }
+        return true;
+      });
+    const index = controls.indexOf(document.activeElement);
+    const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1)
+      : (index + 1) % controls.length;
+    (controls[next] || sheet).focus();
+  }
+
+  // The chat can finish a reply and try to focus its input while details are open.
+  conversationEl.addEventListener('focusin', event => {
+    if (sheetOverlay.hidden || sheetOverlay.contains(event.target) || anotherDialogOpen()) return;
+    if (sheetOverlay.contains(event.relatedTarget) && focusControl(event.relatedTarget)) return;
+    focusControl(byId('pm-inline-close-btn') || byId('pm-sheet-back-btn'));
+  });
+
+  // layout.js handles the sheet and sidebar on bubbling. Consume only the
+  // uppermost open layer here, including when the user is editing a title.
   document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || (!state.openMenuScope && !state.stageInlineMode)) return;
-    const tagModal = byId('context-tags-modal');
-    if ((tagModal && !tagModal.hidden) || window.projectHubUI?.isActive?.()) return;
+    if (event.defaultPrevented || !['Tab', 'Escape'].includes(event.key) || anotherDialogOpen()) return;
+    if (event.key === 'Tab') {
+      if (!sheetOverlay.hidden && !event.altKey && !event.ctrlKey && !event.metaKey) tabInSheet(event);
+      return;
+    }
+    if (event.isComposing || event.keyCode === 229 || byId('conversation-menu')?.open ||
+        (!state.openMenuScope && !state.stageInlineMode && !state.stageEditing)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    const menu = state.openMenuScope;
-    if (!menu) return closeInlineAction();
-    dismissMatterMenu(menu);
+    if (state.openMenuScope) dismissMatterMenu(state.openMenuScope);
+    else if (state.stageInlineMode) closeInlineAction();
+    else closeEditStrip();
   }, { capture: true });
 
-  // Keyboard 1/2/3 option choice & Cmd/Ctrl+Enter quick confirm inside open floating sheet
+  function editingText(node) {
+    return node?.isContentEditable || node?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"])');
+  }
+
   document.addEventListener('keydown', event => {
-    const tagModal = byId('context-tags-modal');
-    if (tagModal && !tagModal.hidden) return;
-    if (state.openMenuScope || state.stageInlineMode || state.stageEditing ||
+    const confirm = event.key === 'Enter' && (event.metaKey || event.ctrlKey);
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey ||
+        (!confirm && !/^[1-5]$/.test(event.key)) || anotherDialogOpen()) return;
+    if (state.openMenuScope || state.stageInlineMode || state.stageEditing || byId('conversation-menu')?.open ||
         sheetOverlay.querySelector('.pm-menu') || sidebar.querySelector('.pm-menu')) {
-      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) event.preventDefault();
+      if (confirm) event.preventDefault();
       return;
     }
     const m = renderedMatter;
-    if (!m || m.status !== 'attention') return;
-    const activeEl = document.activeElement;
-    if (activeEl && (['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) || activeEl.isContentEditable)) return;
-
-    const options = m.options || [];
-    if (['1', '2', '3', '4', '5'].includes(event.key) && options.length > 0 && !event.metaKey && !event.ctrlKey && !event.altKey) {
-      const idx = Number(event.key) - 1;
-      if (idx < options.length) {
-        event.preventDefault();
-        if (!checkCurrentCard(m)) return;
-        state.selectedOptionIdx = idx;
-        renderSheet();
-      }
-      return;
-    }
-    if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+    const action = quickAction(m);
+    if (!action || !sheetOverlay.contains(document.activeElement) || editingText(document.activeElement) || editingText(event.target)) return;
+    if (confirm) {
       event.preventDefault();
-      if (m.actionType === 'accept') acceptDoneOnMatter(m);
-      else if (options.length > 0) confirmOptionOnMatter(m, state.selectedOptionIdx);
+      if (event.repeat) return;
+      if (action === 'accept') acceptDoneOnMatter(m);
+      else selectedOptionButton()?.click();
+    } else if (action === 'choose' && !event.metaKey && !event.ctrlKey) {
+      const idx = Number(event.key) - 1;
+      if (idx < m.options.length) {
+        event.preventDefault();
+        selectMatterOption(m, idx);
+      }
     }
   });
 
@@ -2029,13 +2369,164 @@
     return chars.length > 48 ? chars.slice(0, 47).join('').trimEnd() + '…' : text;
   }
 
+  // Match the next backtick run of exactly the same length, as chat does.
+  // Preserve offsets and line breaks in the copy used for structural checks.
+  function maskLiveInlineCode(source) {
+    if (!source.includes('`') || !source.includes('<')) return source;
+    const runs = [...source.matchAll(/`+/g)];
+    const next = new Map(), closes = new Map();
+    for (let i = runs.length - 1; i >= 0; i--) {
+      const { index, 0: run } = runs[i];
+      if (next.has(run.length)) closes.set(index, next.get(run.length));
+      next.set(run.length, index + run.length);
+    }
+    // A tick in a link or bold text cannot open a span in the text after it.
+    const inline = /`+|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\([^\s)]+\)/g;
+    let syntax = '', offset = 0, match;
+    while ((match = inline.exec(source))) {
+      const end = closes.get(match.index);
+      if (!end && !match[0].startsWith('**')) continue;
+      syntax += source.slice(offset, match.index);
+      if (end) {
+        syntax += source.slice(match.index, end).replace(/[^\n]/g, 'x');
+        inline.lastIndex = end;
+      } else {
+        syntax += '**' + maskLiveInlineCode(match[0].slice(2, -2)) + '**';
+      }
+      offset = inline.lastIndex;
+    }
+    return syntax + source.slice(offset);
+  }
+
+  function visibleLiveSummary(summary) {
+    const possibleDirective = /(?:`{3}|~{3})[^\S\r\n\u2028\u2029]*j/i;
+    if (!possibleDirective.test(summary)) return summary;
+    // Use the chat parser for nested Markdown, including literal examples.
+    if (jarvis.taskReportView) {
+      const { preview, body } = jarvis.taskReportView(summary);
+      const text = [preview, ...Array.from(body.children, node => node.textContent)].join('\n');
+      // A details opener following prose can be literal in a report. Recheck
+      // the original boundaries if it left a directive in the progress text.
+      if (!possibleDirective.test(text) || !/<\/?(?:details(?:\s+open)?|summary)>/i.test(text)) return text;
+    }
+
+    // Progress can arrive before chat loads. Match fence lengths and quote
+    // depth before flattening lines, and withhold unfinished private blocks.
+    const lines = summary.split(/\r\n?|[\n\u2028\u2029]/), visible = [];
+    const prefix = /[\p{Zs}\t\uFEFF]*(?:(>)|(?:[-*+]|\d+[.)])[\p{Zs}\t\uFEFF]+)/uy;
+    const names = ['jarvis-actions', 'jarvis-matter'];
+    function skipPrefix(line, start, quotesOnly = false) {
+      let depth = 0, offset = start, part;
+      prefix.lastIndex = start;
+      while ((part = prefix.exec(line))) {
+        if (part[1]) depth++;
+        else if (quotesOnly) break;
+        offset = prefix.lastIndex;
+      }
+      return { depth, offset };
+    }
+    function fenceMarker(line, start, opening = true) {
+      const nested = opening ? skipPrefix(line, start) : { offset: start, depth: 0 };
+      const match = /^[\p{Zs}\t\uFEFF]*(`{3,}|~{3,})(.*)$/u.exec(line.slice(nested.offset));
+      if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
+      return { run: match[1], info: match[2].trim().toLowerCase(), nestedQuotes: nested.depth };
+    }
+    // Inline code may span lines in a paragraph. A new block or quote depth
+    // must not pair unrelated runs on either side of a real fence.
+    const tagLines = lines.slice();
+    if (summary.includes('<') && summary.includes('`')) {
+      let start = 0, depth = 0;
+      function finishParagraph(end) {
+        if (start === end) return;
+        const paragraph = lines.slice(start, end).join('\n');
+        const syntax = maskLiveInlineCode(paragraph);
+        if (syntax !== paragraph) {
+          syntax.split('\n').forEach((line, index) => { tagLines[start + index] = line; });
+        }
+        start = end;
+      }
+      for (const [index, line] of lines.entries()) {
+        const quote = skipPrefix(line, 0, true);
+        const body = line.slice(quote.offset);
+        const isolated = /^\s*(?:$|#{1,6}\s|[-*+]\s|\d+[.)]\s|:::|(?:-{3,}|\*{3,})\s*$)/.test(body) ||
+          fenceMarker(line, quote.offset);
+        if (isolated || quote.depth !== depth) finishParagraph(index);
+        if (isolated) finishParagraph(index + 1);
+        depth = quote.depth;
+      }
+      finishParagraph(lines.length);
+    }
+    const details = [];
+    let block = null, inlineRun = '';
+    for (const [index, line] of lines.entries()) {
+      const quote = skipPrefix(line, 0, true);
+      if (block && !block.hidden && quote.depth < block.outerDepth) block = null;
+      if (block) {
+        if (!block.hidden) visible.push(line);
+        const end = fenceMarker(line, quote.offset, false);
+        if (quote.depth <= block.depth && end?.run.startsWith(block.run) && !end.info) block = null;
+        continue;
+      }
+      while (details.at(-1) > quote.depth) details.pop();
+      let marker = fenceMarker(line, quote.offset);
+      let keep = 0, boundary = false, outerDepth = quote.depth;
+      if (!marker && line.includes('<')) {
+        // A details body can start with a code block or a quote on the same line.
+        const first = line.length - line.slice(quote.offset).trimStart().length;
+        for (const tag of tagLines[index].matchAll(/<details(?:\s+open)?>|<\/details>|<\/?summary>/gi)) {
+          const token = tag[0].toLowerCase();
+          if (token.startsWith('<details')) {
+            boundary = tag.index === first || details.at(-1) === quote.depth || (boundary && tag.index === keep);
+            if (boundary) details.push(quote.depth);
+          } else {
+            boundary = token !== '<summary>' && details.at(-1) === quote.depth;
+            if (boundary && token === '</details>') details.pop();
+          }
+          keep = tag.index + tag[0].length;
+        }
+        if (keep) {
+          const body = skipPrefix(line, keep, true);
+          outerDepth += body.depth;
+          marker = fenceMarker(line, body.offset);
+        }
+      }
+      if (marker) {
+        const { info, run, nestedQuotes } = marker;
+        const hidden = names.some(name => name === info || (index === lines.length - 1 && info && name.startsWith(info)));
+        // A paired inline span after a tag can itself start with three ticks.
+        // Always check private markers against the original text first.
+        if (!hidden && keep && tagLines[index] !== line && !fenceMarker(tagLines[index], keep)) {
+          visible.push(line);
+          continue;
+        }
+        // A tag in prose does not start a literal block. Pair its bare closer
+        // without allowing the intervening lines to conceal private records.
+        const inlineEnd = inlineRun && !info && run.startsWith(inlineRun);
+        inlineRun = '';
+        if (keep && !boundary && !hidden) inlineRun = run;
+        else if (!inlineEnd) block = { run, outerDepth, depth: outerDepth + nestedQuotes, hidden };
+        if (hidden && keep) visible.push(line.slice(0, keep));
+      }
+      if (!block?.hidden) visible.push(line);
+    }
+    return visible.join('\n');
+  }
+
   function liveStep(summary) {
     if (typeof summary !== 'string') return '';
-    return liveExcerpt(liveLine(summary
+    function stripDirectives(text) {
+      let fence;
+      return text.split(/\r\n?|[\n\u2028\u2029]/).filter(line => {
+        if (!fence) fence = /^\s*(?:>\s*)*(`{3,}|~{3,})\s*(?:jarvis-actions|jarvis-matter)\b/i.exec(line)?.[1];
+        else if (/^\s*(?:>\s*)*(`{3,}|~{3,})\s*$/.exec(line)?.[1].startsWith(fence)) { fence = null; return false; }
+        return !fence;
+      }).join('\n');
+    }
+    return liveLine(stripDirectives(visibleLiveSummary(stripDirectives(summary))
       .replace(/^\s*(?:#{1,6}|>|[-*+]|\d+\.)\s+/gm, '')
-      .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1')
+      .replace(/!?\[([^\]\n]*)\]\([^)\n]*\)/g, '$1'))
       .replace(/[\x60*]|~~|__/g, '')
-      .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2')));
+      .replace(/(^|\s)_([^_\n]+)_(?=\s|$)/g, '$1$2'));
   }
 
   function safeLogsUrl(url) {
@@ -2050,7 +2541,7 @@
     return url.slice(url.indexOf('#'));
   }
 
-  function normalizeLiveTask(task) {
+  function normalizeLiveTask(task, summary) {
     const { workRef, status, execution } = task;
     const names = new Set();
     for (const admission of Array.isArray(task.admissions) ? task.admissions : []) {
@@ -2062,17 +2553,17 @@
     const validTime = value => typeof value === 'string' && Number.isFinite(Date.parse(value));
     const startedAt = [execution?.assignment?.startedAt, task.receivedAt, task.updatedAt].find(validTime) || null;
     return Object.freeze({
-      workRef, status, statusLabel: liveLine(task.statusLabel), department, stepText: liveStep(task.progress?.summary),
+      workRef, status, statusLabel: liveLine(task.statusLabel), department, stepText: liveExcerpt(summary),
       startedAt, updatedAt: validTime(task.updatedAt) ? task.updatedAt : null,
       active: LIVE_TASK_STATUSES.has(status), logsUrl: safeLogsUrl(task.logs?.url),
     });
   }
 
-  function liveElapsed(startedAt) {
+  function liveElapsed(startedAt, prefix = '已用 ') {
     if (!startedAt) return '';
     const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(startedAt)) / 1000));
     const minutes = Math.floor(seconds / 60);
-    return '已用 ' + (minutes ? minutes + '分' + String(seconds % 60).padStart(2, '0') : seconds) + '秒';
+    return prefix + (minutes ? minutes + '分' + String(seconds % 60).padStart(2, '0') : seconds) + '秒';
   }
 
   function setupLiveProgress() {
@@ -2088,17 +2579,25 @@
     const title = el('span', 'pm-live-title');
     const step = el('span', 'pm-live-step');
     const elapsed = el('span', 'pm-live-elapsed');
+    const elapsedPrefix = el('span', 'pm-live-long', '已用 ');
+    const elapsedValue = document.createTextNode('');
     const more = el('button', 'pm-live-more');
     const count = el('span');
     more.append(count, el('span', 'pm-live-long', ' 项也在进行'));
     const details = el('button', 'pm-live-action');
     const logs = el('button', 'pm-live-action');
+    const description = el('span', 'sr-only pm-live-description');
+    description.id = 'pm-live-description';
+    description.setAttribute('aria-live', 'polite');
+    description.setAttribute('aria-atomic', 'true');
+    for (const node of [strip, more, details, logs]) node.setAttribute('aria-describedby', description.id);
     for (const [button, label] of [[details, '事项'], [logs, '日志']]) {
       button.append(el('span', 'pm-live-long', '查看'), document.createTextNode(label));
     }
     more.type = details.type = logs.type = 'button';
     more.title = '切换到下一项';
-    strip.append(dot, department, title, step, elapsed, details);
+    details.setAttribute('aria-haspopup', 'dialog');
+    strip.append(dot, department, title, step, elapsed, description, details);
     if (composer?.parentElement === conversationEl) composer.parentElement.insertBefore(strip, composer);
 
     const progress = new Map(), livePollFailures = new Map();
@@ -2109,7 +2608,7 @@
     const currentSnapshot = () => scope && scope === bindingKey() && mattersConversationId === jarvis.state?.binding?.conversationId;
     const canShow = () => strip.isConnected && sidebar.isConnected && document.visibilityState !== 'hidden'
       && !conversationEl.closest('[hidden]') && currentSnapshot();
-    const confirmed = ref => livePollFailures.get(ref) >= 2 ? null : progress.get(ref);
+    const confirmed = ref => livePollFailures.get(ref) >= 2 ? null : progress.get(ref)?.item;
     const get = ref => currentSnapshot() ? confirmed(ref) || null : null;
 
     more.addEventListener('click', () => {
@@ -2118,7 +2617,7 @@
       render();
     });
     details.addEventListener('click', () => {
-      if (canShow() && !strip.hidden) openMatter(strip.dataset.matterId);
+      if (canShow() && !strip.hidden) openMatter(strip.dataset.matterId, null, details);
     });
     logs.addEventListener('click', () => {
       const url = get(strip.dataset.workRef)?.logsUrl;
@@ -2155,10 +2654,18 @@
       }
     });
 
+    function showElapsed(startedAt) {
+      elapsedValue.data = liveElapsed(startedAt, '');
+      elapsed.hidden = !startedAt;
+      if (startedAt && !elapsed.firstChild) elapsed.append(elapsedPrefix, elapsedValue);
+      if (!startedAt) elapsed.replaceChildren();
+      elapsed.title = elapsed.textContent;
+    }
+
     function tick() {
       if (!currentSnapshot()) return reset();
       if (!canShow() || strip.hidden) return pause();
-      elapsed.textContent = liveElapsed(progress.get(strip.dataset.workRef)?.startedAt);
+      showElapsed(confirmed(strip.dataset.workRef)?.startedAt);
       thread?.querySelectorAll('.matter-anchor-live').forEach(pill => updateAnchor(pill.parentElement));
     }
 
@@ -2167,14 +2674,17 @@
       elapsedTimer = null;
       anchors.disconnect();
       if (strip.hidden) return;
+      const hadFocus = strip.contains(document.activeElement);
       strip.hidden = true;
       delete strip.dataset.workRef;
       delete strip.dataset.matterId;
-      department.textContent = title.textContent = step.textContent = elapsed.textContent = '';
+      department.textContent = title.textContent = step.textContent = description.textContent = '';
       department.title = title.title = step.title = '';
+      showElapsed(null);
       more.remove();
       logs.remove();
       thread?.querySelectorAll('.matter-anchor-live').forEach(pill => pill.remove());
+      if (hadFocus && !focusControl(toggleBtn)) focusControl(byId('input'));
     }
 
     function render() {
@@ -2189,22 +2699,33 @@
       visible = [...latest.values()].sort((a, b) => time(b) - time(a));
       if (!visible.some(entry => entry.ref === selectedRef)) selectedRef = null;
       if (!visible.length || !canShow()) return hide();
-      const { ref, matter, item } = visible.find(entry => entry.ref === selectedRef) || visible[0];
+      const focused = document.activeElement;
+      const index = Math.max(0, visible.findIndex(entry => entry.ref === selectedRef));
+      const { ref, matter, item } = visible[index];
       strip.dataset.workRef = ref;
       strip.dataset.matterId = matter.id;
       department.textContent = department.title = item.department;
       title.textContent = title.title = liveLine(matter.title);
-      step.title = [item.statusLabel, item.stepText].filter(Boolean).join(' · ');
-      step.textContent = liveExcerpt(step.title);
-      elapsed.textContent = liveElapsed(item.startedAt);
-      elapsed.hidden = !item.startedAt;
+      step.title = [item.statusLabel, progress.get(ref).summary].filter(Boolean).join(' · ');
+      const excerpt = liveExcerpt(step.title);
+      const prefix = item.statusLabel + ' · ';
+      if (item.stepText && item.statusLabel && excerpt.startsWith(prefix)) {
+        step.replaceChildren(el('span', 'pm-live-long', prefix), excerpt.slice(prefix.length));
+      } else step.textContent = excerpt;
+      showElapsed(item.startedAt);
+      const position = visible.length > 1 ? `当前第 ${index + 1} 项，共 ${visible.length} 项` : '';
+      const text = [position, title.title, step.title, item.department].filter(Boolean).join('，');
+      if (description.textContent !== text) description.textContent = text;
       if (visible.length > 1) {
         count.textContent = '+' + (visible.length - 1);
+        more.title = `切换到下一项，${position}`;
+        more.setAttribute('aria-label', more.title);
         if (!more.isConnected) strip.insertBefore(more, details);
       } else more.remove();
       if (!item.logsUrl) logs.remove();
       else if (!logs.isConnected) strip.append(logs);
       strip.hidden = false;
+      if ((focused === more || focused === logs) && !focused.isConnected) focusControl(details);
       thread?.querySelectorAll(anchorSelector).forEach(updateAnchor);
       if (thread) anchors.observe(thread, { childList: true, subtree: true });
       if (!visible.some(entry => entry.item.startedAt)) {
@@ -2213,12 +2734,16 @@
       } else if (elapsedTimer === null) elapsedTimer = setInterval(tick, 1000);
     }
 
-    function pause() {
+    function stopPolling() {
       livePollSeq++;
       clearTimeout(livePollTimer);
       livePollTimer = null;
       livePollInFlight?.abort();
       livePollInFlight = null;
+    }
+
+    function pause() {
+      stopPolling();
       hide();
     }
 
@@ -2275,7 +2800,7 @@
       if (livePollInFlight) return;
       if (!currentSnapshot()) return reset();
       if (!canShow()) return pause();
-      const pending = [...refs].filter(ref => !TERMINAL_TASK_STATUSES.has(progress.get(ref)?.status));
+      const pending = [...refs].filter(ref => !TERMINAL_TASK_STATUSES.has(progress.get(ref)?.item.status));
       if (!pending.length) return;
       const seq = ++livePollSeq;
       const cycleController = new AbortController();
@@ -2309,9 +2834,11 @@
             progress.delete(ref);
             continue;
           }
-          const item = normalizeLiveTask(task);
-          if (progress.get(ref)?.active && TERMINAL_TASK_STATUSES.has(item.status)) finished = true;
-          progress.set(ref, item);
+          // Keep the full step for assistive technology without changing the public excerpt.
+          const summary = liveStep(task.progress?.summary);
+          const item = normalizeLiveTask(task, summary);
+          if (progress.get(ref)?.item.active && TERMINAL_TASK_STATUSES.has(item.status)) finished = true;
+          progress.set(ref, { item, summary });
         }
         render();
         if (finished && !refreshRequested) {
@@ -2347,7 +2874,7 @@
       for (const ref of progress.keys()) if (!refs.has(ref)) progress.delete(ref);
       for (const ref of livePollFailures.keys()) if (!refs.has(ref)) livePollFailures.delete(ref);
       if (!canShow()) return pause();
-      if (changed) pause();
+      if (changed) stopPolling();
       render();
       if (!livePollInFlight && livePollTimer === null) poll();
     }

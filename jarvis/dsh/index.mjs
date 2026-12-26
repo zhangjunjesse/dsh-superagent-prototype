@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,27 @@ const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', im
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
 const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
+
+// A wildcard is valid only on its own. Ignore empty list members, keeping
+// commas inside quoted entity tags and rejecting malformed nonempty members.
+function matchesStateTag(header, tag) {
+  if (!tag || typeof header !== 'string') return false;
+  if (/^[ \t]*\*[ \t]*$/.test(header)) return true;
+  const entity = /[ \t]*(?:(?:W\/)?("[!\x23-\x7e\x80-\xff]*")[ \t]*)?(?:,|$)/y;
+  let found = false;
+  while (entity.lastIndex < header.length) {
+    const match = entity.exec(header);
+    if (!match) return false;
+    if (match[1] === tag.slice(2)) found = true;
+  }
+  return found;
+}
+
+function readStateVersion(runtime, onUnavailable) {
+  try { return runtime.stateVersion?.({ onUnavailable }) ?? null; }
+  catch { onUnavailable?.(); return null; }
+}
+
 async function readJsonBody(req, limit = 100000) {
   if (!req.headers['content-type']?.startsWith('application/json')) throw new UserError('请求格式不正确', 415);
   const chunks = []; let size = 0;
@@ -136,6 +157,7 @@ export async function apply(ctx, config) {
         modelVerification,
         businessEvidence: modelVerification ? modelTests.evidence : config.systemManagement?.businessEvidence &&
           (query => query.requirements?.plan?.modelChecks ? undefined : config.systemManagement.businessEvidence(query)),
+        // Stopped reads also consult the bound daily session for late cleanup evidence.
         lifecycleParticipants: { root: runtime } },
       defaultModel: () => {
         const value = runtime.model().value;
@@ -208,6 +230,30 @@ export async function apply(ctx, config) {
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
 export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, isStopping }) {
+  const stateKey = randomBytes(32);
+  const stateFields = () => {
+    const fields = { csrf, ...(tasks ? { tasksAvailable: true } : {}) };
+    if (!runtime.credentials) return { fields, reliable: true };
+    let projects;
+    try { projects = modelTests ? modelTests.verificationProjects?.() : []; }
+    catch { /* An unreadable list must not validate a previously empty list. */ }
+    const reliable = Array.isArray(projects) && projects.every(id => typeof id === 'string');
+    return { fields: { ...fields, globalCredentials: true, verificationProjects: Array.isArray(projects) ? projects : [] }, reliable };
+  };
+  const stateTag = (req, version, { fields, reliable }) => {
+    if (!reliable || !csrf || !version || typeof version !== 'string') return null;
+    try {
+      const connection = ctx.connection, peer = connection.admit?.(req)?.peer;
+      if (connection.admit && !peer) return null;
+      // Scope the opaque validator to this handler, authenticated caller and
+      // requested view. Neither credentials nor internal revisions go on the wire.
+      const headers = Object.keys(req.headers).filter(key => ['host', 'cookie', 'authorization'].includes(key) || key.startsWith('x-'))
+        .sort().map(key => [key, req.headers[key]]);
+      const data = [version, fields, req.url, headers, peer?.id, peer?.principal];
+      const digest = createHmac('sha256', stateKey).update(JSON.stringify(data)).digest('hex');
+      return 'W/"' + digest + '"';
+    } catch { return null; }
+  };
   const ensureServing = () => {
     if (isStopping?.()) throw new UserError('服务正在停止，请稍后重试', 503);
   };
@@ -333,9 +379,32 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         }
         throw new UserError('未找到此实例操作', 404);
       }
-      if (req.method === 'GET' && path === '/api/state') return json(res, 200, { ...await runtime.state(), csrf,
-        ...(runtime.credentials ? { globalCredentials: true, verificationProjects: modelTests?.verificationProjects?.() ?? [] } : {}),
-        ...(tasks ? { tasksAvailable: true } : {}) });
+      if (req.method === 'GET' && path === '/api/state') {
+        const headers = { 'Cache-Control': 'private, no-store' };
+        const condition = req.headers['if-none-match'];
+        const notModified = tag => {
+          res.writeHead(304, { ...headers, ETag: tag });
+          res.end();
+        };
+        let reliable = true;
+        const unavailable = () => { reliable = false; };
+        let version = readStateVersion(runtime, unavailable);
+        if (condition && version) {
+          const tag = stateTag(req, version, stateFields());
+          if (!tag) unavailable();
+          if (matchesStateTag(condition, tag) && version === readStateVersion(runtime, unavailable) && reliable) return notModified(tag);
+        }
+        // The model read can suspend. Recheck the version covering the actual
+        // snapshot so a concurrent commit cannot lend its tag to an older body.
+        const state = await runtime.state({ onVersion: value => { version = value; } });
+        const view = stateFields();
+        const tag = reliable && version && version === readStateVersion(runtime) ? stateTag(req, version, view) : null;
+        // A due catalog refresh may have supplied the first usable validator.
+        if (matchesStateTag(condition, tag)) return notModified(tag);
+        res.writeHead(200, { ...headers, ...(tag ? { ETag: tag } : {}), 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ ...state, ...view.fields }));
+        return;
+      }
       if (path === '/api/context-tags') {
         if (req.method === 'GET') return json(res, 200, await runtime.contextTags());
         if (req.method === 'PUT') return json(res, 200, await runtime.saveContextTags(await body(req, 2_097_152)));

@@ -83,6 +83,20 @@ async function setup(control, extras = [child()]) {
   const initial = await control.get();
   return control.save({ revision: initial.revision, nodes: [...initial.nodes, ...extras] });
 }
+// The lifecycle fixture does not own the original settings. Initialize the
+// migration history and paired gateway with the real management runtime.
+async function initializeSavedSettings(config) {
+  const { createProcessRuntime } = await import('../../lib/process-runtime.js');
+  const { NativeTransport } = await import('./native-transport.mjs');
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const peer = { handlers: {}, async call(name, value) { return this.handlers[name](value); } };
+  const host = controlledNativeFactory(() => assert.fail('Unexpected model request')).factory(config, peer, { managementOnly: true });
+  const native = new NativeTransport(peer, config, { managementOnly: true });
+  try {
+    const owner = createProcessRuntime(config, {}, { native, managementOnly: true });
+    try { await owner.ready; } finally { await owner.close(); }
+  } finally { native.close(); await host.close(); }
+}
 const status = (snapshot, id) => snapshot.runtime.instances.find(instance => instance.instanceId === id);
 const rejectsStatus = (work, expected) => assert.rejects(work, error => error instanceof SystemControlError && error.status === expected);
 
@@ -792,6 +806,7 @@ test('idle sleep keeps inspection offline, shares terminal query owners and stil
   for (let i = 0; i < 200 && item.sleepReason !== 'idle'; i++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.ok(events().includes('idle-sleep'));
   writeFileSync(join(dir, 'process-instance.json'), JSON.stringify({ instanceId: node.id, workspace: node.workspace }));
+  await initializeSavedSettings(item.config);
   const save = maxWorkers => {
     const store = new Store(join(dir, 'orchestrator.sqlite'));
     try {
@@ -854,6 +869,7 @@ test('progressive settings read committed models before slow catalogs without st
     mkdirSync(dir, { recursive: true });
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(dir, 'process-instance.json'), JSON.stringify({ instanceId: id, workspace }));
+    await initializeSavedSettings(control.manager.instance(id).config);
     const store = new Store(join(dir, 'orchestrator.sqlite'));
     try {
       store.saveSettings({ executor: { directory: workspace, model: { ...defaultModel, model: 'model-b' }, maxWorkers: 5 },
@@ -884,4 +900,136 @@ test('progressive settings read committed models before slow catalogs without st
   assert.deepEqual(owners, ['research']);
   assert.equal(next.nodes[1].execution, null);
   assert.ok(next.nodes[1].executionError);
+});
+
+test('explicitly stopped organizations inspect saved settings offline and still validate saves and starts on real owners', { timeout: 30000 }, async t => {
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const config = options({ managerOptions: { bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory } });
+  const control = new SystemControl({}, config), manager = control.manager;
+  t.after(() => control.close());
+  const saved = await setup(control), node = saved.nodes[1], id = node.id;
+  const settings = () => control.management(id, { method: 'GET', path: 'settings' });
+  const initialized = await settings();
+  assert.equal(initialized.status, 200);
+  await manager.stop(id);
+  assert.equal(manager.instance(id).explicitlyStopped, true);
+  const opens = [];
+  manager.observeProcesses((item, child, role) => opens.push([item.config.instanceId, role]));
+  const [normal, detail, full] = await Promise.all([control.get(), control.detail(id), settings()]);
+  const expected = initialized.body.blocks.executor;
+  assert.deepEqual(full, initialized);
+  assert.equal(normal.nodes[1].execution.maxWorkers, expected.value.maxWorkers);
+  assert.deepEqual(detail.node.execution, normal.nodes[1].execution);
+  assert.equal(detail.stateAvailable, false);
+  const progress = [];
+  const progressive = await control.get({ onExecution: row => progress.push(row) });
+  assert.deepEqual(progressive.nodes[1].execution, normal.nodes[1].execution);
+  assert.deepEqual(progress.find(row => row.instanceId === id).execution, normal.nodes[1].execution);
+  assert.deepEqual(opens, []);
+  assert.equal(manager.instance(id).management, undefined);
+  assert.equal(manager.instance(id).explicitlyStopped, true);
+
+  await control.executionView(node, { inspection: false });
+  assert.deepEqual(opens, [[id, 'management']]);
+  await manager.releaseManagement(id);
+  opens.length = 0;
+  const nodes = structuredClone(saved.nodes);
+  nodes[1].concurrency++;
+  const updated = await control.save({ revision: saved.revision, nodes });
+  assert.ok(opens.some(([org, role]) => org === id && role === 'management'));
+  await manager.releaseManagement(id);
+  opens.length = 0;
+  const started = await control.action(id, 'start', updated.revision, { view: 'topology' });
+  assert.equal(status(started, id).phase, 'running');
+  assert.deepEqual(opens, [[id, 'management'], [id, 'business']]);
+});
+
+test('in-flight execution requests share only one organization, configuration revision and purpose', async t => {
+  const control = new SystemControl({}, options());
+  const gate = Promise.withResolvers();
+  t.after(async () => { gate.resolve(); await control.close(); });
+  const saved = await setup(control), node = saved.nodes[1];
+  writeFileSync(join(control.stateDirectory(node.id), 'orchestrator.sqlite'), 'unknown format');
+  let calls = 0;
+  control.manager.management = async () => {
+    const revision = ++calls;
+    await gate.promise;
+    return { status: 200, body: { blocks: { eval: { revision, value: { model: null } },
+      executor: { revision, value: { model: null, maxWorkers: revision } } }, environment: { root: node.workspace } } };
+  };
+  const first = control.executionView(node), second = control.executionView(node);
+  const validation = control.executionView(node, { inspection: false });
+  control.commitConfiguration({ revision: control.revision + 1, nodes: control.nodes, identities: control.identities });
+  const current = control.executionView(node);
+  gate.resolve();
+  const results = await Promise.all([first, second, validation, current]);
+  assert.deepEqual(results.map(row => row.execution.maxWorkers), [1, 1, 2, 3]);
+  assert.notEqual(results[0].execution, results[1].execution);
+  assert.equal(control.executionViewRequests.size, 0);
+});
+
+test('a daily cleanup failure or rediscovered job bypasses both stopped execution reads and cached settings', { timeout: 30000 }, async t => {
+  const { JarvisRuntime } = await import('../dsh/runtime.mjs');
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  let failFlush = false;
+  const ctx = { on: () => () => {}, sessionPersistence: { async flush() { if (failFlush) throw new Error('flush failed'); } },
+    sessionController: { async inspect(id) { return { events: [{ type: 'job/settled', data: {
+      owner: id, jobId: 'example', startedAt: 10, producerReported: false, cause: 'teardown' } }] }; } } };
+  const config = options();
+  const daily = new JarvisRuntime(ctx, { dataFile: join(config.rootDir, 'daily.sqlite'), workspace: config.rootDir });
+  config.managerOptions = { lifecycleParticipants: { root: daily }, bridgeFactory: idleBridge,
+    nativeFactory: controlledNativeFactory(() => assert.fail('Unexpected model request')).factory };
+  const control = new SystemControl(ctx, config), manager = control.manager;
+  t.after(async () => {
+    failFlush = false;
+    daily.nativeUnknownJobs.clear();
+    try { await control.close(); } finally { await daily.close(); }
+  });
+  const saved = await setup(control), node = saved.nodes[0], id = node.id;
+  const item = manager.instance(id), settings = () => control.management(id, { method: 'GET', path: 'settings' });
+  const initialized = await settings();
+  assert.equal(initialized.status, 200);
+  await manager.releaseManagement(id);
+  const opened = [];
+  manager.observeProcesses((instance, child, role) => opened.push([instance.config.instanceId, role]));
+  const warm = async () => {
+    opened.length = 0;
+    assert.ok(control.savedExecution(node));
+    assert.deepEqual(await settings(), initialized);
+    assert.equal(manager.stoppedSettingsCache.has(id), true);
+    assert.deepEqual(opened, []);
+  };
+  const requireOwner = async () => {
+    assert.equal(manager.lifecycleState(id).cleanupPending, false);
+    assert.equal(daily.instanceState().cleanupPending, true);
+    assert.deepEqual(await settings(), initialized);
+    assert.deepEqual(opened, [[id, 'management']]);
+    assert.equal(manager.stoppedSettingsCache.has(id), false);
+    await manager.releaseManagement(id);
+    assert.equal(control.savedExecution(node), undefined);
+    assert.ok((await control.executionView(node)).execution);
+    assert.deepEqual(opened, [[id, 'management'], [id, 'management']]);
+    assert.equal(item.phase, 'stopped');
+    await manager.releaseManagement(id);
+  };
+  await warm();
+  const prior = control.executionView(node);
+  const stopping = daily.suspendInstance();
+  const during = control.executionView(node);
+  const [previous, next] = await Promise.all([prior, during, stopping]);
+  assert.deepEqual(previous.execution, next.execution);
+  assert.deepEqual(opened, [[id, 'management']]);
+  await manager.releaseManagement(id);
+  await warm();
+  failFlush = true;
+  await assert.rejects(daily.suspendInstance());
+  assert.equal(daily.suspendFailed, true);
+  await requireOwner();
+  failFlush = false;
+  await daily.suspendInstance();
+  await warm();
+  await daily.nativeJobUncertainty({ ids: [daily.sessionId()] });
+  assert.equal(daily.nativeUnknownJobs.size, 1);
+  await requireOwner();
 });

@@ -36,6 +36,12 @@
         <section class="conversation" aria-labelledby="conversation-title">
           <div class="conversation-head sr-only"><span class="conversation-title" id="conversation-title">与 <span data-assistant-name>贾维斯</span> 对话</span></div>
           <div class="thread" id="thread" aria-label="对话记录"></div>
+          <div class="chat-jump-slot">
+            <button type="button" id="jump-to-latest" class="chat-jump" aria-controls="thread" hidden>
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3v13m-5-5 5 5 5-5"/></svg>
+              <span aria-live="polite">回到最新</span>
+            </button>
+          </div>
           <div class="chat-confirm instance-status" id="instance-status" role="status" hidden><span id="instance-status-label"></span><button class="action secondary" id="instance-start" type="button" hidden>启动集团</button></div>
           <div class="chat-feedback" id="instance-start-error" role="alert" hidden></div>
           <div class="chat-feedback" id="chat-feedback" role="status"></div>

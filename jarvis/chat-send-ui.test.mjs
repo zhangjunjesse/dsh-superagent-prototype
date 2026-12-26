@@ -80,6 +80,17 @@ async function open(t, { entryPoint = 'organization', backend = { state: stateFo
     return backend.respond(payload, options);
   };
   w.addEventListener('error', event => { errors.push(String(event.error || event.message)); event.preventDefault(); });
+  if (backend.httpState) {
+    const postChat = w.fetch, otherApi = w.jarvis.api;
+    w.fetch = async (url, options) => {
+      if (url === '/jarvis/api/state') return backend.httpState(options);
+      if (url === '/jarvis/api/chat') return postChat(url, options);
+      return Response.json(await otherApi(url.slice('/jarvis'.length), options.method));
+    };
+    const identity = d.createElement('script');
+    identity.textContent = readFileSync(new URL('identity.js', root), 'utf8') + '\nwindow.jarvis = jarvis;';
+    d.body.append(identity);
+  }
   const style = d.createElement('style'); style.textContent = css; d.head.append(style);
   const script = d.createElement('script'); script.textContent = source; d.body.append(script);
   const byId = id => d.getElementById(id);
@@ -1004,3 +1015,132 @@ for (const entryPoint of ['root', 'organization']) for (const readFails of [fals
     }
   });
 }
+
+function conditionalBackend() {
+  const requests = [];
+  const backend = {
+    state: stateFor(), tag: 'W/"initial"', requests,
+    httpState(options) {
+      requests.push(options);
+      return backend.next?.(options) ?? Response.json(backend.state, { headers: backend.tag ? { ETag: backend.tag } : {} });
+    },
+    sentTags: () => requests.map(request => request.headers['If-None-Match']),
+  };
+  return backend;
+}
+
+test('conditional state polls reuse the applied weak ETag, skip JSON and all chat updates for 304', async t => {
+  const backend = conditionalBackend();
+  backend.state.turns = [{ id: 'first', user: '问题', assistant: '答复', status: 'complete' }];
+  const ui = await open(t, { backend });
+  const first = ui.d.querySelector('.message'), initial = backend.tag;
+  let activity = 0, parsed = 0;
+  ui.d.addEventListener('jarvis:activity', () => activity++);
+  backend.next = () => {
+    const response = new Response(null, { status: 304, headers: { ETag: 'W/"ignored"' } });
+    response.json = () => { parsed++; throw new Error('empty body'); };
+    return response;
+  };
+  await ui.poll();
+  assert.equal(activity, 0);
+  assert.equal(parsed, 0);
+  assert.equal(ui.d.querySelector('.message'), first);
+  assert.deepEqual(backend.sentTags(), [undefined, initial]);
+  const result = await ui.w.jarvis.api('/api/state', 'GET', undefined, undefined, undefined, { etag: initial });
+  assert.deepEqual({ ...result }, { notModified: true, etag: 'W/"ignored"' });
+  assert.equal(parsed, 0);
+  backend.next = null;
+  backend.tag = 'W/"next"';
+  backend.state.turns[0].assistant = '新答复';
+  await ui.poll();
+  assert.match(ui.byId('thread').textContent, /新答复/);
+  assert.equal(activity, 1);
+  backend.tag = null;
+  await ui.poll();
+  await ui.poll();
+  assert.deepEqual(backend.sentTags(), [undefined, initial, initial, initial, 'W/"next"', undefined]);
+  assert.ok(backend.requests.every(request => request.method === 'GET' && request.cache === 'no-store'));
+});
+
+test('hiding aborts a routine poll and a late 200 cannot replace the reconnect snapshot or its ETag', async t => {
+  const backend = conditionalBackend(), late = deferred();
+  const ui = await open(t, { backend });
+  backend.next = () => late.promise;
+  const pending = ui.poll();
+  const signal = backend.requests.at(-1).signal;
+  const visibility = hidden => {
+    Object.defineProperty(ui.d, 'hidden', { configurable: true, value: hidden });
+    ui.d.dispatchEvent(new ui.w.Event('visibilitychange'));
+  };
+  assert.equal(signal.aborted, false);
+  visibility(true);
+  assert.equal(signal.aborted, true);
+  backend.next = null;
+  backend.tag = 'W/"visible"';
+  backend.state.turns = [{ id: 'visible', user: '问题', assistant: '恢复连接', status: 'complete' }];
+  visibility(false);
+  await until(() => ui.byId('thread').textContent.includes('恢复连接'), 'visible snapshot');
+  late.resolve(Response.json(stateFor(), { headers: { ETag: 'W/"late"' } }));
+  await pending;
+  assert.match(ui.byId('thread').textContent, /恢复连接/);
+  await ui.poll();
+  assert.deepEqual(backend.sentTags(), [undefined, 'W/"initial"', undefined, 'W/"visible"']);
+});
+
+test('an intervening stream delta rejects the pending poll and its ETag even without an abort', async t => {
+  const backend = conditionalBackend(), snapshot = deferred(), stream = responseStream();
+  const ui = await open(t, { backend });
+  backend.respond = () => stream.response;
+  ui.input('继续'); ui.enter();
+  const turn = persisted(ui.calls[0]);
+  backend.state.turns = [turn]; backend.state.active = turn.id;
+  stream.emit({ type: 'start', turn });
+  await until(() => ui.status()[0]?.textContent === '已发送，等待回复', 'stream started');
+  backend.next = () => snapshot.promise;
+  const pending = ui.poll();
+  stream.emit({ type: 'delta', text: '实时回复' });
+  await until(() => ui.byId('thread').textContent.includes('实时回复'), 'delta');
+  snapshot.resolve(Response.json(stateFor(), { headers: { ETag: 'W/"obsolete"' } }));
+  await pending;
+  backend.next = null;
+  await ui.poll();
+  assert.equal(backend.sentTags().at(-1), 'W/"initial"');
+  assert.match(ui.byId('thread').textContent, /实时回复/);
+  const final = { ...turn, assistant: '完成', status: 'complete' };
+  backend.state.turns = [final]; backend.state.active = null;
+  stream.emit({ type: 'done', turn: final }); stream.end();
+  await until(() => ui.byId('conversation-page').dataset.busy === 'false', 'done');
+  assert.equal(backend.sentTags().at(-1), undefined);
+});
+
+test('a send failure, explicit refresh, recovery from a failed poll and reset require full state', async t => {
+  const backend = conditionalBackend();
+  const ui = await open(t, { backend });
+  backend.respond = () => Response.json({ error: '发送失败' }, { status: 400 });
+  ui.input('保留草稿'); ui.enter();
+  await until(() => ui.button('重试发送'), 'send rejected');
+  assert.equal(ui.byId('input').value, '保留草稿');
+  assert.deepEqual(backend.sentTags(), [undefined, undefined]);
+  ui.d.dispatchEvent(new ui.w.Event('jarvis:instance-updated'));
+  await delay(0);
+  backend.next = () => { throw new Error('offline'); };
+  await ui.poll();
+  backend.next = null;
+  await ui.poll();
+  ui.w.dispatchEvent(new ui.w.Event('online'));
+  await delay(0);
+  ui.byId('reset').click(); ui.byId('clear-confirm').click();
+  await until(() => backend.requests.length === 7, 'reset snapshot');
+  assert.deepEqual(backend.sentTags().slice(2), [undefined, backend.tag, undefined, undefined, undefined]);
+});
+
+test('a changed conversation binding forces a new full snapshot before conditional polling resumes', async t => {
+  const backend = conditionalBackend();
+  const ui = await open(t, { backend });
+  backend.state.binding.generation++;
+  backend.tag = 'W/"switched"';
+  await ui.poll();
+  await ui.poll();
+  await ui.poll();
+  assert.deepEqual(backend.sentTags(), [undefined, 'W/"initial"', undefined, backend.tag]);
+});

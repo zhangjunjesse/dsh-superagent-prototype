@@ -563,18 +563,13 @@ export class SystemControl {
   savedExecution(node) {
     const dir = this.stateDirectory(node.id);
     try {
+      const item = this.manager.instances.get(node.id);
+      if (!item || !samePath(item.config.stateDir, dir) || !samePath(item.config.workspace, node.workspace)) return;
+      if (item.phase === 'stopped') return this.manager.inspectStopped(item);
+      if (item.phase !== 'running' || item.cleanupPending || this.manager.closing || this.manager.reconfiguring) return;
       // Adopted stores require the owner's original Gateway and Session checks.
-      if (lstatSync(join(dir, 'original-adoption.json'), { throwIfNoEntry: false })) return;
-      const marker = join(dir, 'process-instance.json');
-      const before = lstatSync(marker, { bigint: true });
-      if (!before.isFile() || before.nlink !== 1n || before.size > 65536n) return;
-      const owner = JSON.parse(readFileSync(marker, 'utf8'));
-      if (owner.instanceId !== node.id || !isAbsolute(owner.workspace)
-          || !samePath(owner.workspace, realpathSync.native(node.workspace))) return;
       const identity = { deploymentId: node.id, principalId: 'local-user' };
-      const execution = readExecutionSummary(dir, identity);
-      const after = lstatSync(marker, { bigint: true });
-      if (before.dev === after.dev && before.ino === after.ino && before.ctimeNs === after.ctimeNs) return execution;
+      return readExecutionSummary(dir, identity, { workspace: item.config.workspace, engine: item.config.engine });
     } catch { return undefined; }
   }
   async get({ view, onExecution } = {}) {
@@ -612,7 +607,7 @@ export class SystemControl {
     const settings = await mapNodes(async node => {
       const execution = confirmed.get(node.id);
       if (execution) return { execution };
-      const view = await this.executionView(node);
+      const view = await this.executionView(node, { revision: snapshot.revision });
       onExecution?.({ revision: snapshot.revision, instanceId: node.id, ...view });
       return view;
     });
@@ -636,26 +631,29 @@ export class SystemControl {
       this.executionViewRequests.clear();
       return;
     }
-    this.executionViewRequests.delete(id);
+    for (const key of this.executionViewRequests.keys()) if (key.startsWith(id + ':')) this.executionViewRequests.delete(key);
   }
-  async executionView(node, { inspection = true } = {}) {
+  async executionView(node, { inspection = true, revision = this.revision, purpose = inspection ? 'inspection' : 'validation' } = {}) {
     if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) {
       return { execution: null };
     }
     // A sleeping owner's committed Store is sufficient for display. Keep writes,
     // validation, adoption, pending migrations and uncertain snapshots on the owner path.
-    const item = inspection && this.manager.instances.get(node.id);
-    if (item && item.phase === 'stopped' && item.sleepReason === 'idle' && !item.explicitlyStopped
-        && !item.child && !item.bridge && !item.native && !item.operation && !item.cleanupPending
-        && !item.management?.connectionPending && !this.manager.reconfiguring && !this.manager.closing) {
-      const execution = this.savedExecution(node);
-      if (execution) return { execution };
-    }
-    let pending = this.executionViewRequests.get(node.id);
+    // A concurrent inspection may already have read the store before the daily
+    // session discovered an unfinished job. Do not join that earlier request.
+    const item = this.manager.instances.get(node.id);
+    if (inspection && item?.phase === 'stopped' && !this.manager.participantAllowsInspection(item)) inspection = false;
+    const key = [node.id, revision, inspection, purpose].join(':');
+    let pending = this.executionViewRequests.get(key);
     if (!pending) {
       pending = (async () => {
         try {
-          const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' });
+          if (inspection && revision === this.revision && this.manager.instances.get(node.id)?.phase === 'stopped') {
+            const execution = this.savedExecution(node);
+            if (execution) return { execution };
+          }
+          const response = await this.manager.management(node.id, { method: 'GET', path: 'settings' },
+            { inspection: false, revision, purpose });
           const value = response.body, executor = value?.blocks?.executor, evaluation = value?.blocks?.eval;
           if (response.status !== 200 || !Number.isSafeInteger(executor?.value?.maxWorkers) || executor.value.maxWorkers < 1 || !evaluation || typeof value.environment?.root !== 'string') throw new Error('Incomplete original settings');
           return { execution: { evalModel: clone(evaluation.value.model), workerModel: clone(executor.value.model), maxWorkers: executor.value.maxWorkers,
@@ -664,9 +662,9 @@ export class SystemControl {
           return { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' };
         }
       })();
-      this.executionViewRequests.set(node.id, pending);
+      this.executionViewRequests.set(key, pending);
       try { return clone(await pending); }
-      finally { if (this.executionViewRequests.get(node.id) === pending) this.executionViewRequests.delete(node.id); }
+      finally { if (this.executionViewRequests.get(key) === pending) this.executionViewRequests.delete(key); }
     }
     return clone(await pending);
   }
@@ -681,7 +679,7 @@ export class SystemControl {
   async workerCapabilitiesSnapshot(id) {
     const node = this.nodes?.find(item => item.id === id);
     if (!node) throw new SystemControlError(404, '请先保存当前组织');
-    const view = await this.executionView(node, { inspection: false });
+    const view = await this.executionView(node, { inspection: false, purpose: 'capabilities' });
     if (view.executionError && !this.capabilities.affected(id)) throw new SystemControlError(503, view.executionError);
     const catalog = view.executionError ? { tools: [], skills: [], complete: false, error: view.executionError }
       : this.capabilityCatalog ? await this.catalog(view.execution?.directory ?? node.workspace)
@@ -741,7 +739,7 @@ export class SystemControl {
     const mutating = Boolean(request?.method && !['GET', 'HEAD'].includes(String(request.method).toUpperCase()));
     if (mutating) this.invalidateExecutionView(id);
     try {
-      return await this.manager.management(id, request);
+      return await this.manager.management(id, request, { revision: this.revision });
     } catch (error) {
       if (error instanceof SystemControlError) throw error;
       if (error?.message === 'Instance must be fully stopped for offline management') {
@@ -911,8 +909,8 @@ export class SystemControl {
       if (this.catalogRequests.get(workspace) === request) this.catalogRequests.delete(workspace);
     }
   }
-  async checkExecution(node) {
-    const view = await this.executionView(node, { inspection: false });
+  async checkExecution(node, purpose = 'validation') {
+    const view = await this.executionView(node, { inspection: false, purpose });
     if (view.executionError) throw new SystemControlError(503, view.executionError);
     const roleModels = view.execution ? [view.execution.evalModel, view.execution.workerModel] : Object.values(node.roleModels ?? {});
     for (const model of [node.model, ...roleModels].filter(Boolean)) await this.checkModel(model);
@@ -1146,7 +1144,7 @@ export class SystemControl {
       }
       // Select validation from the normalized difference, never a caller's claimed scope or read-only execution projection.
       if (scoped || moving.length) await this.checkChangedModels(changes);
-      else for (const change of changes) if (change.keys.length) await this.checkExecution(change.node);
+      else for (const change of changes) if (change.keys.length) await this.checkExecution(change.node, 'save');
       this.assertRevision(input.revision);
       const runtime = this.runtimeConfig(nodes);
       this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
@@ -1226,7 +1224,7 @@ export class SystemControl {
           this.invalidateExecutionView(id);
           if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         }
-        await this.checkExecution(this.nodes.find(node => node.id === id));
+        await this.checkExecution(this.nodes.find(node => node.id === id), action);
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);
       }

@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { commandId, isTerminalWork, repeatsFeedback, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
 import { UserError } from '../config.mjs';
+import { sqliteStateVersion } from '../store.mjs';
 
 const unavailable = () => ({ status: 'unavailable', reason: '当前组织的任务引擎未运行，请先在组织架构管理中配置并启动。' });
 const invalidProjection = () => ({ status: 'unavailable', reason: '任务状态数据校验未通过，暂无法安全读取当前工单。' });
@@ -106,6 +107,15 @@ export class OrganizationGateway {
     this.submitting = new Set();
   }
   get ledger() { return this.deliveryLedgers; }
+  stateVersion() {
+    // The projection database owns work, questions and files. Each delivery
+    // ledger independently owns pending events, parked attempts and retries.
+    // A legacy query can also read a live ticket outside all these databases.
+    if (this.closing || this.closed || this.legacy(true) || (this.legacySeen && !this.directLedger)) return null;
+    const versions = [sqliteStateVersion(this.db), sqliteStateVersion(this.feedbackLedger?.db)];
+    if (this.directLedger) versions.push(sqliteStateVersion(this.directLedger.db));
+    return versions.includes(null) ? null : versions;
+  }
   connectManager(manager) {
     this.removeResearchReader?.();
     this.removeResearchReader = undefined;

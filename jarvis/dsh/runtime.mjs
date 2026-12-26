@@ -10,12 +10,29 @@ import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bin
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
+import { serialize } from 'node:v8';
 import { symbols } from '@deepseek-ai/cordis';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
 const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
 const activityHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fingerprint = work => activityHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+
+// Check a new discovery result against the current inputs synchronously.
+// Only descriptors that receive a default need a copy. A change in discovery's
+// output format will disable validation until this check agrees with it.
+function currentCatalogDigest(raw, { route, defaults, status }) {
+  const groups = raw.groups.map(group => {
+    if (group.id !== route?.provider) return group;
+    const models = group.models.map(model => {
+      const level = defaults[model.id];
+      if (!level || !model.reasoning?.efforts.some(item => item.id === level)) return model;
+      return { ...model, reasoning: { ...model.reasoning, defaultEffort: level } };
+    });
+    return { ...group, models };
+  });
+  return activityHash({ ...raw, groups, refreshable: Boolean(route), status });
+}
 
 export function callConfig(value) {
   return { provider: value.endpoint, model: value.model,
@@ -81,10 +98,13 @@ export class JarvisRuntime {
     this.nativeUnknownJobs = new Map();
     if (this.lifecycleManaged) this.installNativeServices();
     this.catalogEpoch = 0;
+    this.catalogSequence = 0;
+    this.catalogViews = new WeakMap();
+    this.toolCatalogRevision = 0;
     this.desktopModels = config.desktopModels === true ? new DesktopModels(ctx) : undefined;
     this.modelDiscovery = this.desktopModels ?? new ModelDiscovery({
       get: name => ctx.get(name),
-      sessionController: { modelCatalog: () => this.modelCatalog() },
+      sessionController: { modelCatalog: () => this.modelCatalog(false, true) },
     }, config.modelDiscovery);
     this.store = new Store(config.dataFile);
     const insert = this.store.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)');
@@ -139,25 +159,30 @@ export class JarvisRuntime {
     this.installNativeServices();
     this.refreshRetiredSessions();
   }
-  instanceState() {
+  instanceState(onUnavailable) {
     if (!this.lifecycleManaged) return { canChat: !this.closing, reason: this.closing ? '服务正在关闭' : undefined, phase: this.closing ? 'stopping' : 'running' };
     let state;
     try { state = this.lifecycle?.state(); } catch { /* An unreadable owner must keep admission closed. */ }
+    if (!state?.phase || !Number.isSafeInteger(state.generation)) onUnavailable?.();
     const lease = this.lease, hold = this.capabilityHold ?? state?.capabilityHold;
+    // The daily session can rediscover unfinished work after the business
+    // process has stopped, without changing the manager's files or generation.
+    const cleanupPending = Boolean(state?.cleanupPending || this.suspendFailed || this.nativeUnknownJobs.size ||
+      state?.phase === 'stopped' && (this.suspending || this.suspensionDrain || this.nativeCleanup || this.nativeWork.size));
     let current = false;
-    try { current = lease?.isCurrent() === true; } catch { /* A failed generation witness grants no admission. */ }
+    try { current = lease?.isCurrent() === true; } catch { /* A failed generation witness grants no admission. */ onUnavailable?.(); }
     // Waiting Worker settings fence task dispatch; only their switching window closes daily input.
-    const canChat = !this.closing && !this.changing && !this.preempting && !this.suspending && !this.suspendFailed && !this.nativeUnknownJobs.size && state?.configured !== false && state?.phase === 'running' && !state.cleanupPending &&
+    const canChat = !this.closing && !this.changing && !this.preempting && !this.suspending && !cleanupPending && state?.configured !== false && state?.phase === 'running' &&
       lease?.runtimeId === this.lifecycle?.runtimeId && state.generation === lease?.generation && current && !hold?.frozen && state.capabilityTransitioning !== true;
     const canRetryRecovery = state?.canRetryRecovery === true && typeof state.recoveryId === 'string' && !!state.recoveryId;
     const reason = canChat ? undefined : this.closing ? '服务正在关闭' :
       this.nativeUnknownJobs.size ? '原生后台任务缺少真实结束确认，实例清理尚未完成' : canRetryRecovery ? '旧会话清理未完成，请重试恢复' :
-      state?.cleanupPending || this.suspendFailed ? '实例停止尚未完成，请重试停止' : state?.phase === 'starting' ? '实例正在启动' :
+      cleanupPending ? '实例停止尚未完成，请重试停止' : state?.phase === 'starting' ? '实例正在启动' :
       state?.phase === 'stopping' || this.suspending ? '实例正在停止' : this.changing || this.preempting ? '日常会话正在切换，请稍后重试' :
       state?.phase === 'failed' ? '实例运行失败，请先恢复运行' : state?.phase === 'running' && (hold?.frozen || state.capabilityTransitioning === true)
         ? 'Worker 设置正在切换，暂不接收新消息' : '实例已停止，请先启动实例';
     return { instanceId: state?.instanceId, phase: state?.phase ?? 'stopped', generation: state?.generation ?? 0,
-      runtimeId: this.lifecycle?.runtimeId, cleanupPending: Boolean(state?.cleanupPending || this.suspendFailed || this.nativeUnknownJobs.size),
+      runtimeId: this.lifecycle?.runtimeId, cleanupPending,
       ...(canRetryRecovery ? { canRetryRecovery, recoveryId: state.recoveryId } : {}), ...(hold ? { capabilityHold: hold } : {}), ...(state?.capabilityTransitioning === true ? { capabilityTransitioning: true } : {}), canChat, reason };
   }
   captureLease() {
@@ -494,7 +519,10 @@ export class JarvisRuntime {
     held(); return this.capabilityActivity();
   }
   async ready() {
-    const catalog = this.desktopModels ? await this.desktopModels.start() : await this.modelCatalog();
+    // Publish the same normalized view used by state() on the initial provider
+    // read, so version probes are valid even before the first state request.
+    const catalog = this.desktopModels ? await this.desktopModels.start() : await this.modelDiscovery.catalog();
+    this.stateModelVersion(catalog);
     const setting = this.model();
     if (!setting.value.endpoint && this.config.initialModel) {
       this.store.save('dsh-model', setting.revision, parseDshModel(this.config.initialModel));
@@ -677,6 +705,7 @@ export class JarvisRuntime {
     this.liftRestriction?.(); this.liftRestriction = null;
     try {
       this.catalog = this.agent.ctx.tools.schemas(this.agent).filter(tool => this.providesBrainTool(tool.name));
+      this.toolCatalogRevision++;
     } finally {
       // Restore policy synchronously, including when catalog discovery fails.
       this.restrict();
@@ -785,7 +814,7 @@ export class JarvisRuntime {
   // One raw catalog per live provider for both the daily UI and native
   // instances. ModelDiscovery overlays reasoning defaults on its own copy.
   // Selection and execution still resolve the current call config every time.
-  async modelCatalog(retried = false) {
+  async modelCatalog(retried = false, forDiscovery = false) {
     if (this.desktopModels) return this.desktopModels.catalog();
     const controller = this.ctx.sessionController;
     const owner = controller[symbols.original] ?? controller;
@@ -794,7 +823,7 @@ export class JarvisRuntime {
     let entry = this.catalogEntry;
     // Limit how long new callers join a pending read, independently of the successful result's TTL.
     if (!entry || entry.owner !== owner || now >= (entry.settled ? entry.expires : entry.pendingExpires)) {
-      entry = this.catalogEntry = { owner, pendingExpires: now + 10_000,
+      entry = this.catalogEntry = { owner, revision: ++this.catalogSequence, pendingExpires: now + 10_000,
         promise: Promise.resolve().then(() => controller.modelCatalog()) };
     }
     let value;
@@ -809,11 +838,25 @@ export class JarvisRuntime {
       if (!stale && value && typeof value === 'object' && Array.isArray(value.groups) &&
           value.available !== false && !value.failures?.length) {
         entry.settled = true;
+        entry.value = value;
         entry.expires = performance.now() + 15_000;
       } else this.catalogEntry = undefined;
     }
-    if (stale && !retried) return this.modelCatalog(true);
-    return structuredClone(value);
+    if (stale && !retried) return this.modelCatalog(true, forDiscovery);
+    const source = forDiscovery && !retried && entry === this.catalogEntry ? this.modelDiscoverySource() : null;
+    const view = structuredClone(value);
+    if (forDiscovery && Array.isArray(view?.groups)) {
+      // structuredClone preserves aliases. Discovery writes defaultEffort, so
+      // each model needs its own descriptor even when providers share one.
+      view.groups = view.groups.map(group => !Array.isArray(group?.models) ? group : {
+        ...group, models: group.models.map(model => model?.reasoning && typeof model.reasoning === 'object'
+          ? { ...model, reasoning: { ...model.reasoning } } : model),
+      });
+      // Discovery retains this groups array while applying reasoning defaults.
+      // Pin the exact raw copy before that overlay, even across concurrent reads.
+      if (source) this.catalogViews.set(view.groups, source);
+    }
+    return view;
   }
   async refreshModels(force = false) {
     if (!this.desktopModels) this.idle();
@@ -882,14 +925,79 @@ export class JarvisRuntime {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     return mutateTrash(this.store, input, this.projectViewOptions());
   }
-  async state() {
+  modelDiscoverySource() {
+    try {
+      const entry = this.catalogEntry, controller = this.ctx.sessionController, discovery = this.modelDiscovery;
+      const raw = entry?.value;
+      if (!(discovery instanceof ModelDiscovery) || !entry?.settled || !Number.isSafeInteger(entry.revision) ||
+        entry.owner !== (controller[symbols.original] ?? controller) ||
+        !(performance.now() < entry.expires) || !Array.isArray(raw?.groups) || raw.available === false || raw.failures?.length) return null;
+      // Providers can edit a descriptor in place without publishing an event.
+      // Preserve shared references and undefined values that JSON cannot distinguish.
+      return createHash('sha256').update(serialize([this.catalogEpoch, entry.revision, raw, Boolean(discovery.route),
+        discovery.route?.provider, discovery.defaults, discovery.status])).digest('hex');
+    } catch { return null; }
+  }
+  stateModelVersion(view) {
+    try {
+      if (!Number.isSafeInteger(this.catalogEpoch)) return null;
+      if (this.desktopModels) {
+        const revision = this.desktopModels.stateVersion();
+        return this.modelDiscovery === this.desktopModels && Number.isSafeInteger(revision)
+          ? activityHash(['desktop', this.catalogEpoch, revision, view ?? this.desktopModels.snapshot]) : null;
+      }
+      const entry = this.catalogEntry, source = this.modelDiscoverySource();
+      if (!source || entry !== this.catalogEntry) return null;
+      const published = entry.published?.source === source ? entry.published : null;
+      if (view === undefined) return published?.version ?? null;
+      // Only the actual result of catalog() can certify the transformed view.
+      if (this.catalogViews.get(view.groups) !== source) return null;
+      // Discovery can observe B between two identical probes of A. Never
+      // associate B's digest with A, even on the first read of a new source.
+      const digest = activityHash(view);
+      if (published) return published.digest === digest ? published.version : null;
+      if (digest !== currentCatalogDigest(entry.value, this.modelDiscovery)) return null;
+      entry.published = { source, digest, version: activityHash([source, digest]) };
+      return entry.published.version;
+    } catch { return null; }
+  }
+  stateVersion({ models, instance, onUnavailable } = {}) {
+    const unavailable = () => { onUnavailable?.(); return null; };
+    try {
+      const store = this.store.stateVersion(), gateway = this.gateway.stateVersion(), binding = this.store.sessionBinding();
+      let reliable = true;
+      if (models === undefined) models = this.stateModelVersion();
+      if (instance === undefined) instance = this.instanceState(() => { reliable = false; });
+      if (!reliable || !instance || ![store, gateway].every(version => typeof version === 'string' && version) ||
+        !binding?.conversationId || !binding.dshSessionId || !Number.isSafeInteger(binding.generation) ||
+        !Array.isArray(this.catalog) || !Number.isSafeInteger(this.toolCatalogRevision) || !Number.isSafeInteger(this.policy.revision)) return unavailable();
+      // An expired catalog can be refreshed by state() in this same request.
+      if (typeof models !== 'string' || !models) return null;
+      const active = this.active;
+      // The active reply can advance or be replaced between SQLite writes.
+      return activityHash({ store, binding, instance, models, gateway, tools: [this.toolCatalogRevision, this.policy.revision],
+        active: active && { kind: active.kind, turn: active.turn, cancelReason: active.cancelReason, stopped: active.lifecycleStopped } });
+    } catch { return unavailable(); }
+  }
+  async state({ onVersion } = {}) {
     const models = await this.modelDiscovery.catalog();
+    let reliable = true;
+    const unavailable = () => { reliable = false; };
+    const instance = this.instanceState(unavailable);
+    let version = null;
+    try {
+      const modelVersion = this.stateModelVersion(models);
+      if (onVersion && reliable) version = this.stateVersion({ instance, models: modelVersion });
+    } catch { /* A failed validator must not prevent a complete state read. */ }
     const { turns, notificationCursor } = this.store.turnSnapshot();
-    return { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
-      models, turns: this.gateway.viewTurns(turns), notificationCursor, active: this.active?.turn?.id || null,
+    const questions = this.gateway.currentQuestions(turns, unavailable);
+    const state = { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
+      models, turns: this.gateway.viewTurns(turns, questions), notificationCursor, active: this.active?.turn?.id || null,
       activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(turns),
-      instance: this.instanceState(),
+      instance,
       binding: this.store.sessionBinding(), gateway: this.gateway.connected(), pendingNotifications: this.gateway.pending(), ...this.gateway.notificationStatus() };
+    onVersion?.(reliable ? version : null);
+    return state;
   }
   notifications(cursor = 0, limit = 20) { return this.gateway.notifications(cursor, limit); }
   async retryNotifications(input = {}) {

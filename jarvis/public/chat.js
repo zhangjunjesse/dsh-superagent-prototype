@@ -10,7 +10,7 @@
   const instanceStartError = byId('instance-start-error');
   let turns = [], activeId = null, busy = false, pollTimer, notificationTimer, notificationCursor = 0, selection = null, viewRevision = 0;
   let instance = null, startingInstance = false, startError = '', stateSyncError = false, stateRequest = null, activeStream = null;
-  let chatRevision = 0;
+  let chatRevision = 0, appliedEtag;
   let draftRevision = 0, selectionRevision = 0, restoredDraftId = null;
   let automaticReplyContext = null, cancelReplyContext = false;
   const dismissedReplyContexts = new Set();
@@ -30,6 +30,123 @@
     if (text !== undefined) element.textContent = text;
     return element;
   };
+  const jump = byId('jump-to-latest');
+  let isRendering = false;
+  const reading = { following: true, unread: false, anchor: null, framePending: false, writtenTop: null };
+  const nextFrame = window.requestAnimationFrame?.bind(window) ?? (callback => setTimeout(callback, 0));
+  const messageSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleReading);
+  messageSizes?.observe(thread);
+
+  function showReadingState() {
+    jump.hidden = reading.following;
+    jump.classList.toggle('has-new', reading.unread);
+    const label = jump.querySelector('span'), text = reading.unread ? '有新消息' : '回到最新';
+    if (label.textContent !== text) label.textContent = text;
+  }
+  function followLatest() {
+    reading.following = true;
+    reading.unread = false;
+    reading.anchor = null;
+    showReadingState();
+    scheduleReading();
+  }
+  function markNewReply() {
+    if (reading.following || reading.unread) return;
+    reading.unread = true;
+    showReadingState();
+  }
+  function rememberPosition() {
+    const top = thread.getBoundingClientRect().top;
+    // The user and assistant can share a turn. Remember which article is visible.
+    const articles = thread.children;
+    let low = 0, high = articles.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (articles[mid].getBoundingClientRect().bottom <= top) low = mid + 1;
+      else high = mid;
+    }
+    const article = articles[low];
+    reading.anchor = {
+      article, key: article?.dataset.chatKey, scrollTop: thread.scrollTop,
+      offset: article ? article.getBoundingClientRect().top - top : 0,
+    };
+  }
+  function scheduleReading() {
+    if (reading.framePending) return;
+    reading.framePending = true;
+    nextFrame(() => {
+      reading.framePending = false;
+      const { anchor, following } = reading;
+      if (!thread.clientHeight) return;
+      const bottom = Math.max(0, thread.scrollHeight - thread.clientHeight);
+      let target = bottom;
+      if (!following && anchor) {
+        if (anchor.key && !anchor.article?.isConnected) {
+          anchor.article = Array.from(thread.children).find(article => article.dataset.chatKey === anchor.key);
+        }
+        target = anchor.article
+          ? thread.scrollTop + anchor.article.getBoundingClientRect().top - thread.getBoundingClientRect().top - anchor.offset
+          : anchor.scrollTop;
+        target = Math.max(0, Math.min(target, bottom));
+      }
+      if (Math.abs(thread.scrollTop - target) > 0.5) {
+        thread.scrollTop = target;
+        reading.writtenTop = thread.scrollTop;
+      }
+      if (!following && bottom - target <= 1) followLatest();
+    });
+  }
+  thread.addEventListener('scroll', () => {
+    if (isRendering) return;
+    // Our last write can fire after the next delta has already increased scrollHeight.
+    const writtenTop = reading.writtenTop;
+    reading.writtenTop = null;
+    if (thread.scrollTop === writtenTop) return;
+    // Allow only rounding of fractional scroll positions at the lower edge.
+    if (thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1) {
+      if (!reading.following) followLatest();
+      return;
+    }
+    reading.following = false;
+    rememberPosition();
+    showReadingState();
+  }, { passive: true });
+  jump.addEventListener('click', followLatest);
+  thread.addEventListener('click', event => {
+    if (reading.following && event.target.closest('summary')) {
+      rememberPosition();
+      reading.following = false;
+      scheduleReading();
+      showReadingState();
+    }
+  }, true);
+  thread.addEventListener('toggle', event => {
+    scheduleReading();
+    if (!tableSizes) for (const wrap of event.target.querySelectorAll('.chat-table-wrap')) updateTableEdges(wrap);
+  }, true);
+
+  function updateTableEdges(wrap) {
+    const remaining = wrap.scrollWidth - wrap.clientWidth;
+    if (remaining > 0 && !wrap.hasAttribute('tabindex')) {
+      wrap.tabIndex = 0;
+      wrap.setAttribute('aria-label', '左右滚动查看完整表格');
+    } else if (remaining <= 0) {
+      wrap.removeAttribute('tabindex');
+      wrap.removeAttribute('aria-label');
+    }
+    wrap.classList.toggle('can-scroll-left', remaining > 0 && wrap.scrollLeft > 0);
+    wrap.classList.toggle('can-scroll-right', remaining > 0 && wrap.scrollLeft < remaining);
+  }
+  const tableSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(entries => {
+    for (const { target } of entries) updateTableEdges(target);
+  });
+  function layoutChanged() {
+    scheduleReading();
+    for (const wrap of document.querySelectorAll('.chat-table-wrap')) updateTableEdges(wrap);
+  }
+  window.addEventListener('resize', layoutChanged);
+  window.addEventListener('jarvis:sidebar-toggled', layoutChanged, true);
+
   const taskDate = value => {
     if (!value) return '时间未提供';
     const date = new Date(value);
@@ -121,6 +238,8 @@
   }
   const currentTaskRefs = () => [...new Set(turns.flatMap(turn => taskReferences(turn).map(ref => ref.workRef)))];
   function resetTaskContext(binding = null) {
+    appliedEtag = undefined;
+    followLatest();
     if (taskBinding) {
       discardSuggestion();
       requests.replaceChildren();
@@ -468,9 +587,8 @@
     if (traceId) logs.href = '#logs?trace=' + encodeURIComponent(traceId);
   }
   function renderTaskCards() {
-    const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 100;
     for (const cards of taskCards.values()) for (const card of cards) updateTaskCard(card);
-    if (bottom && !document.activeElement?.closest('.chat-task-card')) thread.scrollTop = thread.scrollHeight;
+    scheduleReading();
   }
   function createTaskCard(turn, ref) {
     const key = JSON.stringify([turn.id, ref.workRef]), epoch = taskEpoch;
@@ -916,6 +1034,9 @@
     }
     budget.remaining -= cost;
     const wrap = taskNode('div', 'chat-table-wrap');
+    wrap.addEventListener('scroll', () => updateTableEdges(wrap), { passive: true });
+    if (tableSizes) tableSizes.observe(wrap);
+    else nextFrame(() => { if (wrap.isConnected) updateTableEdges(wrap); });
     const table = taskNode('table', 'chat-table');
     const head = document.createElement('thead'), body = document.createElement('tbody');
     const addRow = (section, tag, cells) => {
@@ -1160,7 +1281,7 @@
   function replyView(content) {
     const scroll = tableGroups(content), focused = document.activeElement;
     for (const [key, nodes] of scroll) scroll.set(key, nodes.map(node => node.scrollLeft));
-    return { scroll, focused: content.contains(focused) && focused.matches('.chat-details-summary') ? focused : null };
+    return { scroll, focused: content.contains(focused) && focused.matches('.chat-details-summary, .chat-table-wrap') ? focused : null };
   }
 
   function restoreReplyView(content, view) {
@@ -1276,6 +1397,14 @@
     if (reusable) renderedReplies.set(content, { text });
     else renderedReplies.delete(content);
     if (view) restoreReplyView(content, view);
+  }
+
+  function renderChatReply(content, source, onActions) {
+    // Compare the same filtered text used for rendering, including partial fences.
+    const previous = renderedReplies.get(content)?.text;
+    renderReply(content, source, undefined, onActions);
+    const visible = renderedReplies.get(content).text;
+    if (visible && visible !== previous) markNewReply();
   }
 
   function taskReportArtifactUrl(value, context) {
@@ -1418,7 +1547,56 @@
     return parseActionPayload(raw) ?? [];
   }
 
-  let promptHintTimer;
+  let promptHintTimer, pendingPrompt;
+  function closePrompt() {
+    if (!pendingPrompt) return;
+    const { panel, chip, state } = pendingPrompt;
+    panel.remove();
+    chip.setAttribute('aria-expanded', 'false');
+    state.prompt = null;
+    pendingPrompt = null;
+    scheduleReading();
+  }
+  function choosePrompt(state, chip, text) {
+    if (!chip.isConnected) return;
+    closePrompt();
+    if (!input.value) return fillActionPrompt(text);
+    const original = input.value;
+    const panel = taskNode('div', 'chat-prompt-confirm');
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', '选择如何填入内容');
+    const append = taskNode('button', '', '追加到末尾');
+    const replace = taskNode('button', '', '替换原文');
+    const cancel = taskNode('button', '', '取消');
+    for (const button of [append, replace, cancel]) button.type = 'button';
+    panel.append(taskNode('span', '', '输入框里还有未发送的内容。'), append, replace, cancel);
+    state.bar.after(panel);
+    state.prompt = panel;
+    pendingPrompt = { panel, chip, state };
+    chip.setAttribute('aria-expanded', 'true');
+    panel.addEventListener('click', event => {
+      if (!panel.isConnected || pendingPrompt?.panel !== panel) return;
+      if (event.target === cancel) { closePrompt(); chip.focus({ preventScroll: true }); return; }
+      if (event.target !== append && event.target !== replace) return;
+      closePrompt();
+      if (input.value !== original) return;
+      const separator = original.endsWith('\n') ? '' : '\n';
+      fillActionPrompt(event.target === append ? original + separator + text : text);
+    });
+    append.focus();
+    scheduleReading();
+  }
+  window.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !pendingPrompt || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    const { selectionStart, selectionEnd, selectionDirection } = input;
+    closePrompt();
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(selectionStart, selectionEnd, selectionDirection);
+  }, true);
+
   function fillActionPrompt(text) {
     input.value = text;
     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1541,6 +1719,7 @@
     panel.append(header, content, footer);
     state.panel = panel;
     state.close = close;
+    closePrompt();
     state.bar.after(panel);
     chip.setAttribute('aria-expanded', 'true');
 
@@ -1599,7 +1778,7 @@
       const failed = new Map();
       const controls = panel.querySelectorAll('button, input');
       for (const control of controls) control.disabled = true;
-      for (const button of state.bar.querySelectorAll('[aria-expanded]')) button.disabled = true;
+      for (const button of state.bar.querySelectorAll('.chat-sync-chip')) button.disabled = true;
       try {
         for (const { matter, changes, update } of checked) {
           if (!current()) return;
@@ -1623,7 +1802,7 @@
         savingSync = false;
         if (conversationEpoch === taskEpoch && state.bar.isConnected) {
           for (const button of panel.querySelectorAll('.chat-sync-cancel')) button.disabled = false;
-          for (const button of state.bar.querySelectorAll('[aria-expanded]')) button.disabled = button.classList.contains('is-synced');
+          for (const button of state.bar.querySelectorAll('.chat-sync-chip')) button.disabled = button.classList.contains('is-synced');
         }
       }
     });
@@ -1641,9 +1820,10 @@
       for (const action of actions) {
         const chip = taskNode('button', 'chat-action-chip', action.label);
         chip.type = 'button';
-        if (action.kind === 'prompt') chip.addEventListener('click', () => fillActionPrompt(action.text));
+        chip.setAttribute('aria-expanded', 'false');
+        if (action.kind === 'prompt') chip.addEventListener('click', () => choosePrompt(state, chip, action.text));
         else {
-          chip.setAttribute('aria-expanded', 'false');
+          chip.classList.add('chat-sync-chip');
           chip.addEventListener('click', () => openSyncPreview(state, chip, action.updates));
         }
         state.bar.append(chip);
@@ -1651,6 +1831,7 @@
       chatActionBars.set(node.content, state);
     }
     node.body.append(state.bar);
+    if (state.prompt) node.body.append(state.prompt);
     if (state.panel) node.body.append(state.panel);
   }
 
@@ -1664,7 +1845,7 @@
     const body = document.createElement('div');
     const bubble = document.createElement('div'); bubble.className = 'bubble';
     const content = previousContent ?? document.createElement(role === 'jarvis' ? 'div' : 'p');
-    if (role === 'jarvis') renderReply(content, text, undefined, onActions); else content.textContent = text;
+    if (role === 'jarvis') renderChatReply(content, text, onActions); else content.textContent = text;
     bubble.append(content);
     const meta = document.createElement('div'); meta.className = 'message-meta';
     const author = document.createElement('span');
@@ -1879,6 +2060,7 @@
       }
     }
     if (needsRender) render();
+    else scheduleReading();
   }
   function appendArtifactsDrawer(turn, turnArtifacts, container, drawerFocus) {
     if (!turnArtifacts.length) return;
@@ -1899,10 +2081,13 @@
       ? '已发给贾维斯，等待确认安排' : '已发送，等待回复';
   }
   function render() {
-    const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 100;
+    isRendering = true;
+    try { rebuildThread(); }
+    finally { isRendering = false; }
+  }
+  function rebuildThread() {
     const views = new Map();
-    const cardFocused = !!document.activeElement?.closest('.chat-task-card');
-    const actionFocus = document.activeElement?.closest('.chat-action-chips, .chat-sync-preview') && document.activeElement;
+    const actionFocus = document.activeElement?.closest('.chat-action-chips, .chat-sync-preview, .chat-prompt-confirm') && document.activeElement;
     const drawerFocus = (() => {
       const active = document.activeElement, drawer = active?.closest?.('.task-artifacts-drawer');
       if (!drawer || !drawer.dataset.turnId) return null;
@@ -1918,10 +2103,12 @@
     }
     const replyViews = new Map(), previousReplies = new Map();
     for (const [id, node] of nodes) {
-      if (renderedReplies.has(node.content)) previousReplies.set(id, node.content);
+      if (renderedReplies.has(node.content)) previousReplies.set(id, node);
       if (node.content.querySelector('.chat-details, .chat-table-wrap')) replyViews.set(id, replyView(node.content));
     }
     for (const button of anchorCopyTimers.keys()) clearAnchorCopyTimer(button);
+    messageSizes?.disconnect();
+    messageSizes?.observe(thread);
     thread.replaceChildren(); nodes.clear(); taskCards.clear();
     const projection = projectedTurns();
     const lastArtifactTurn = new Map();
@@ -1945,6 +2132,8 @@
       if (turn.role !== 'assistant' && turn.source !== 'gateway') {
         const user = message('user', turn.user);
         user.article.dataset.turnId = turn.id;
+        user.article.dataset.chatKey = 'user:' + turn.id;
+        if (previousReplies.has(turn.id)) user.article.classList.add('is-restored');
         if (turn.contextTags?.length) jarvis.contextTags?.renderMessageTags?.(user.body, turn);
         delivery = document.createElement('span'); delivery.className = 'send-status'; delivery.setAttribute('role', 'status');
         delivery.textContent = turn.pending ? turn.pending.cancelled ? '已取消，发送状态待确认' : ({ sending: '发送中…', uncertain: '发送状态待确认', failed: '发送失败', cancelled: '已取消，发送状态待确认' })[turn.pending.phase]
@@ -1974,8 +2163,11 @@
       if (turn.local) continue;
       const complete = turn.status === 'complete' && turn.assistant;
       let chatActions;
-      const node = message('jarvis', turn.assistant || '', previousReplies.get(turn.id),
+      const previous = previousReplies.get(turn.id);
+      const node = message('jarvis', turn.assistant || '', previous?.content,
         complete ? actions => { chatActions = actions; } : undefined);
+      node.article.dataset.chatKey = 'assistant:' + turn.id;
+      if (previous) node.article.classList.add('is-restored');
       previousReplies.delete(turn.id);
       if (replyViews.has(turn.id)) restoreReplyView(node.content, replyViews.get(turn.id));
       node.delivery = delivery;
@@ -2042,8 +2234,10 @@
       }
       nodes.set(turn.id, node);
     }
+    if (pendingPrompt && !pendingPrompt.panel.isConnected) closePrompt();
     if (actionFocus?.isConnected) actionFocus.focus({ preventScroll: true });
-    else if (!cardFocused && !drawerFocus && (bottom || turns.length <= 1)) thread.scrollTop = thread.scrollHeight;
+    if (messageSizes) for (const article of thread.children) messageSizes.observe(article);
+    scheduleReading();
     queueTasks();
   }
   function canChat() { return !startingInstance && (!instance || (instance.phase === 'running' && instance.canChat === true && !stateSyncError &&
@@ -2261,7 +2455,7 @@
     if (!canChat()) return;
     notificationRetry.disabled = true;
     try { syncNotificationStatus(await jarvis.api('/api/notifications/retry', 'POST', {})); await syncNotifications(); }
-    catch (error) { notificationLabel.textContent = '重试失败，请稍后再试。'; if (error.status === 503 && instance) await followActive(); }
+    catch (error) { notificationLabel.textContent = '重试失败，请稍后再试。'; if (error.status === 503 && instance) await followActive({ fresh: true }); }
     finally { notificationRetry.disabled = !canChat(); }
   });
   notificationStatus.append(notificationLabel, notificationRetry); feedback.after(notificationStatus);
@@ -2419,9 +2613,10 @@
     const index = turns.findIndex(item => item.id === turn.id);
     if (index < 0) turns.push(turn); else turns[index] = turn;
   }
+  const pageHidden = () => document.hidden || document.visibilityState === 'hidden';
   function scheduleStatePoll() {
     clearTimeout(pollTimer);
-    if (document.visibilityState !== 'hidden' && (instance || busy || visiblePending().some(entry => entry.phase === 'uncertain'))) pollTimer = setTimeout(followActive, busy ? 1200 : 5000);
+    if (!pageHidden() && (instance || busy || visiblePending().some(entry => entry.phase === 'uncertain'))) pollTimer = setTimeout(followActive, busy ? 1200 : 5000);
   }
   function syncState(state) {
     chatRevision++;
@@ -2434,6 +2629,7 @@
       suggestionRead++;
     }
     if (typeof state.gateway === 'boolean') gatewayConnected = state.gateway;
+    if (typeof state.csrf === 'string' && state.csrf) jarvis.state.csrf = state.csrf;
     instance = state.instance || null;
     jarvis.state.instance = instance;
     stateSyncError = false;
@@ -2468,28 +2664,49 @@
     if (changed || busyBefore !== busy || availableBefore !== canChat()) render();
     if (changed) document.dispatchEvent(new Event('jarvis:turn-completed'));
   }
+  function abortRoutinePoll() {
+    if (!stateRequest?.controller) return;
+    const { controller } = stateRequest;
+    stateRequest = null;
+    controller.abort();
+  }
   async function refreshChatState({ fresh = false } = {}) {
     if (!fresh && stateRequest?.revision === viewRevision && stateRequest.chatRevision === chatRevision) return stateRequest.promise;
-    const request = { revision: viewRevision, chatRevision };
+    abortRoutinePoll();
+    const request = { revision: viewRevision, chatRevision, controller: fresh ? null : new AbortController() };
     stateRequest = request;
-    const current = () => stateRequest === request && request.revision === viewRevision && request.chatRevision === chatRevision;
+    const scope = taskBindingKey(jarvis.state.binding);
+    const current = () => stateRequest === request && request.revision === viewRevision &&
+      request.chatRevision === chatRevision && scope === taskBindingKey(jarvis.state.binding);
     request.promise = (async () => {
+      const binding = taskBindingKey(taskBinding);
+      const etag = !fresh && !stateSyncError && binding === scope ? appliedEtag : undefined;
       let state;
-      try { state = await jarvis.api('/api/state'); }
+      try { state = await jarvis.api('/api/state', 'GET', undefined, request.controller?.signal, undefined, { etag }); }
       catch (error) { if (!current()) return false; throw error; }
       // A stream receipt, newer text or another applied snapshot supersedes this read.
       if (!current()) return false;
-      syncState(state); return true;
+      if (state.notModified) return false;
+      syncState(state);
+      // A live stream can own the turns even after other state fields were read.
+      // A new conversation also needs an unconditional read in its own scope.
+      if (request.revision === viewRevision && stateRequest === request) {
+        appliedEtag = binding === taskBindingKey(taskBinding) && (!activeStream || activeStream.interrupted)
+          ? jarvis.stateEtag?.(state) : undefined;
+      }
+      return true;
     })();
     try { return await request.promise; }
     finally { if (stateRequest === request) stateRequest = null; }
   }
-  async function followActive() {
+  async function followActive({ fresh = false } = {}) {
     clearTimeout(pollTimer);
+    if (!fresh && pageHidden()) return;
     const revision = viewRevision;
-    try { await refreshChatState(); }
+    try { await refreshChatState({ fresh }); }
     catch {
       if (revision !== viewRevision) return;
+      appliedEtag = undefined;
       stateSyncError = !!instance;
       if (!instance) feedback.textContent = '无法同步对话，请刷新重试';
       controls(); render();
@@ -2522,13 +2739,12 @@
           if (!stream.accepted) throw new Error('尚未确认消息已发送，请核对当前对话');
           const turn = turns.find(item => item.id === activeId);
           if (!turn) continue;
-          const bottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 100;
           chatRevision++;
           turn.assistant = event.type === 'replace' ? event.text : turn.assistant + event.text;
           const node = nodes.get(turn.id);
-          renderReply(node.content, turn.assistant);
+          renderChatReply(node.content, turn.assistant);
           if (node.delivery) { node.delivery.hidden = Boolean(turn.assistant); node.delivery.textContent = turn.assistant ? '' : waitingForReply(turn); }
-          if (bottom) thread.scrollTop = thread.scrollHeight;
+          scheduleReading();
         }
         if (event.type === 'done') {
           stream.finalTurn = event.turn;
@@ -2599,6 +2815,8 @@
     viewRevision++;
     const stream = { revision: viewRevision, scope: entry.scope, entry, projectDispatch, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
     activeStream = stream;
+    closePrompt();
+    followLatest();
     busy = true; activeId = null; feedback.textContent = ''; controls(); render();
     scheduleStatePoll();
     let gotDone = false, synchronized = false;
@@ -2658,7 +2876,7 @@
           if (payload.text.startsWith('[RSI-RESEARCH/') && stream.finalTurn?.gatewayReceipts?.some(row =>
             row.operation === 'new' && ['queued', 'replayed', 'resumed'].includes(row.status))) readSuggestions();
           scheduleStatePoll();
-          if (!busy && !byId('conversation-page').hidden && !document.activeElement?.matches('.chat-details-summary')) input.focus();
+          if (!busy && !byId('conversation-page').hidden && !document.activeElement?.closest('.chat-details-summary, .chat-prompt-confirm, .chat-table-wrap')) input.focus();
         }
       } else if (activeStream === stream) activeStream = null;
     }
@@ -2719,6 +2937,7 @@
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); byId('composer').requestSubmit(); }
   });
   input.addEventListener('input', () => {
+    closePrompt();
     draftRevision++; restoredDraftId = null;
     if (input.value !== suggestedDraft?.text) suggestedDraft = null;
     syncSuggestions();
@@ -2741,7 +2960,7 @@
     stop.disabled = true;
     try { await jarvis.api('/api/stop', 'POST', { id: activeId }); }
     catch (error) { feedback.textContent = error.message; stop.disabled = !canStopReply(); }
-    finally { if (instance) await followActive(); }
+    finally { if (instance) await followActive({ fresh: true }); }
   });
   instanceStart.addEventListener('click', async () => {
     if (!instance || startingInstance || instanceStart.disabled || !['stopped', 'failed'].includes(instance.phase)) return;
@@ -2753,10 +2972,10 @@
       const system = await jarvis.api('/api/system?view=topology');
       if (!Number.isInteger(system.revision)) throw new Error('无法读取组织设置的版本，请重试。');
       await jarvis.api('/api/system/root/start', 'POST', { revision: system.revision, view: 'topology', ...recovery });
-      await refreshChatState();
+      await refreshChatState({ fresh: true });
     } catch (error) {
       startError = error.message || '服务启动失败，请重试。';
-      try { await refreshChatState(); } catch { stateSyncError = true; }
+      try { await refreshChatState({ fresh: true }); } catch { stateSyncError = true; }
     } finally { startingInstance = false; controls(); render(); scheduleStatePoll(); }
   });
   byId('reset').addEventListener('click', () => { if (!busy) byId('chat-confirm').hidden = false; });
@@ -2767,7 +2986,7 @@
       for (const entry of visiblePending()) outbox.delete(entry.payload.id);
       saveOutbox(); restoredDraftId = null; turns = []; notificationCursor = 0; clearSelection(); jarvis.contextTags?.clearSelection?.(); resetTaskContext();
       feedback.textContent = ''; byId('chat-confirm').hidden = true; render();
-      if (jarvis.state.binding || tasksAvailable) await refreshChatState();
+      if (jarvis.state.binding || tasksAvailable) await refreshChatState({ fresh: true });
     }
     catch (error) { feedback.textContent = error.message; }
   });
@@ -2781,14 +3000,20 @@
   syncReplyContext(jarvis.state.replyContext);
   jarvis.contextTags?.onChange?.(() => { draftRevision++; restoredDraftId = null; syncSuggestions(); });
   controls(); render();
+  appliedEtag = jarvis.stateEtag?.(jarvis.state);
   readSuggestions();
   if (busy || visiblePending().length) followActive(); else scheduleStatePoll();
   syncNotifications();
-  document.addEventListener('jarvis:instance-updated', () => { if (instance) followActive(); });
+  document.addEventListener('jarvis:instance-updated', () => { if (instance) followActive({ fresh: true }); });
+  function reconnect() {
+    if (!pageHidden() && (instance || busy || visiblePending().length)) followActive({ fresh: true });
+  }
+  window.addEventListener('online', reconnect);
   document.addEventListener('visibilitychange', () => {
     clearTimeout(pollTimer); clearTimeout(taskTimer); clearTimeout(notificationTimer);
     pollTimer = null; taskTimer = null; notificationTimer = null;
-    if (document.visibilityState !== 'hidden') { syncNotifications(); if (instance || busy) followActive(); refreshTasks(); readSuggestions(); }
+    if (pageHidden()) { abortRoutinePoll(); return; }
+    syncNotifications(); reconnect(); refreshTasks(); readSuggestions();
   });
   window.addEventListener('hashchange', () => { clearTimeout(taskTimer); taskTimer = null; if (tasksVisible()) refreshTasks(); });
 })();

@@ -1021,3 +1021,35 @@ test('exact duplicate blocks are reserved before matching edited titles or growi
   await finish();
   check();
 });
+
+test('overflow hints follow the same keyboard-accessible table through streaming and completion', async t => {
+  const { w, d, bubble, delta, finish } = await streamingChat(t);
+  delta('项目 | 状态\n--- | ---\n甲 | 完成\n\n后文');
+  await until(() => bubble()?.querySelector('table'), 'wide table');
+  const wrap = bubble().querySelector('.chat-table-wrap');
+  let width = 220;
+  Object.defineProperties(wrap, { clientWidth: { get: () => width }, scrollWidth: { value: 420 } });
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(wrap.tabIndex, 0);
+  assert.equal(wrap.getAttribute('aria-label'), '左右滚动查看完整表格');
+  assert.equal(wrap.classList.contains('can-scroll-left'), false);
+  assert.ok(wrap.classList.contains('can-scroll-right'));
+  wrap.focus();
+  wrap.scrollLeft = 91;
+  wrap.dispatchEvent(new w.Event('scroll'));
+  assert.ok(wrap.matches('.can-scroll-left.can-scroll-right'));
+  delta('继续');
+  await until(() => bubble().textContent.includes('后文继续'), 'tail appended');
+  await finish();
+  assert.equal(bubble().querySelector('.chat-table-wrap'), wrap);
+  assert.equal(wrap.scrollLeft, 91);
+  assert.equal(d.activeElement, wrap);
+  wrap.scrollLeft = 200;
+  wrap.dispatchEvent(new w.Event('scroll'));
+  assert.ok(wrap.matches('.can-scroll-left:not(.can-scroll-right)'));
+  width = 420;
+  w.dispatchEvent(new w.Event('resize'));
+  assert.equal(wrap.hasAttribute('tabindex'), false);
+  assert.equal(wrap.hasAttribute('aria-label'), false);
+  assert.equal(wrap.matches('.can-scroll-left,.can-scroll-right'), false);
+});

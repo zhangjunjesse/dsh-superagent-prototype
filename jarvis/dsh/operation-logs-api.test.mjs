@@ -148,6 +148,8 @@ test('an unwritable log database does not take the existing conversation or sett
 async function usageHost(t) {
   const logs=new OperationLogs({},{dataFile:':memory:'});
   await logs.start();
+  clearTimeout(logs.timer);
+  logs.timer=undefined;
   t.after(()=>logs.close());
   const binding={sessionId:'session',historyId:'history',organizationId:'sample',organizationName:'示例',
     role:'worker',refs:{workRef:'task',ticketId:'case'}};
@@ -388,4 +390,33 @@ test('usage and list coverage allow only known historical gap reasons, without a
   await check(lifecycle);
   logs.store.db.prepare('INSERT INTO gaps VALUES (?,?)').run('legacy-text','database disk image is malformed');
   await check('有 7 处');
+});
+
+test('list and usage hide uncategorized runtime exceptions and retained diagnostics, even after equal-rank merges', async t => {
+  const { logs, request } = await usageHost(t);
+  const messages = ['cannot start a transaction within a transaction', 'database disk image is malformed',
+    'unexpected reader detail with hidden marker'];
+  const fallback = '部分日志暂时无法读取，请稍后刷新。';
+  for (const [index, text] of messages.entries()) {
+    logs.mark('live-' + index, '示例', 'partial', text);
+    logs.store.gap('history-' + index, { reason: text });
+    logs.mark('mixed', '示例', 'partial', text);
+  }
+  const safe = '会话历史倒退或内容变化，旧记录仍可查看。';
+  logs.mark('mixed', '示例', 'partial', safe);
+  logs.mark('suffix', '示例', 'partial', safe + '额外的内部信息');
+  for (const url of ['/api/logs', '/api/logs/usage']) {
+    const page = await request(url);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers['cache-control'], 'no-store');
+    const sources = page.value.coverage.sources;
+    const detail = id => sources.find(item => item.id === id).detail;
+    for (const [index, text] of messages.entries()) {
+      assert.equal(detail('live-' + index), fallback);
+      assert.ok(!page.text.includes(text));
+    }
+    assert.equal(detail('mixed'), fallback + ' ' + safe);
+    assert.equal(detail('suffix'), fallback);
+    assert.ok(detail('source-gaps').includes(fallback));
+  }
 });

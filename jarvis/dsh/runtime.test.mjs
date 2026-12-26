@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Context, Service, symbols } from '@deepseek-ai/cordis';
 import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
 import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { GlobalCredentials } from './credentials.mjs';
 import { createJarvisHandler, operationLogContext } from './index.mjs';
 import { JarvisRuntime, defaults, parseDshModel } from './runtime.mjs';
+import { DesktopModels } from './desktop-model-client.mjs';
 
 function harness(t) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-runtime-'));
@@ -430,5 +432,421 @@ test('show a specific, safe foreground provider failure during send and reconcil
     runtime.store.updateTurn({ ...saved, status: 'interrupted', error: '服务已重启，此次回复未完成' });
     runtime.reconcile();
     assert.equal(runtime.store.turn(id).error, saved.error);
+  }
+});
+
+function statePoll(runtime) {
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } },
+    runtime, { csrf: 'fixture' });
+  return async previous => {
+    const req = { method: 'GET', url: '/jarvis/api/state', headers: { host: '127.0.0.1:4200', 'if-none-match': previous } };
+    const res = { writeHead(status, headers) { this.status = status; this.headers = headers; }, end(body) { this.body = body; } };
+    await handler(req, res);
+    assert.equal(res.headers['Cache-Control'], 'private, no-store');
+    if (res.status === 304) {
+      assert.equal(res.body, undefined);
+      if (previous === '*') assert.match(res.headers.ETag, /^W\/"[0-9a-f]{64}"$/);
+      else assert.equal(res.headers.ETag, previous);
+    } else assert.equal(res.status, 200);
+    return { status: res.status, tag: res.headers.ETag, state: res.body && JSON.parse(res.body) };
+  };
+}
+
+async function changedState(poll, previous) {
+  const next = await poll(previous);
+  assert.equal(next.status, 200);
+  assert.match(next.tag, /^W\/"[0-9a-f]{64}"$/);
+  assert.notEqual(next.tag, previous);
+  assert.equal((await poll(next.tag)).status, 304);
+  return next;
+}
+
+test('conditional state skips the complete turn, model, question and delivery reads and detects same-cursor edits', async t => {
+  const { runtime } = harness(t);
+  await runtime.ready();
+  const { store, gateway } = runtime, poll = statePoll(runtime);
+  const turn = { id: 'edited-turn', assistant: 'first', status: 'streaming' };
+  store.addTurn(turn);
+  const reads = [[runtime, 'state'], [store, 'turnSnapshot'], [runtime.modelDiscovery, 'catalog'], [gateway, 'viewTurns'],
+    [gateway, 'currentQuestions'], [gateway, 'pending'], [gateway, 'notificationStatus']].map(([target, name]) => t.mock.method(target, name));
+  const first = await changedState(poll);
+  for (let i = 0; i < 5; i++) assert.equal((await poll(first.tag)).status, 304);
+  assert.deepEqual(reads.map(read => read.mock.callCount()), reads.map(() => 1));
+  store.updateTurn({ ...turn, assistant: 'other' });
+  const second = await changedState(poll, first.tag);
+  assert.equal(second.state.notificationCursor, first.state.notificationCursor);
+  assert.equal(second.state.turns[0].assistant, 'other');
+  const writer = new DatabaseSync(runtime.config.dataFile);
+  try {
+    writer.prepare('UPDATE turns SET value=? WHERE id=?').run(JSON.stringify({ ...turn, assistant: 'external' }), turn.id);
+  } finally { writer.close(); }
+  const third = await changedState(poll, second.tag);
+  assert.equal(third.state.notificationCursor, first.state.notificationCursor);
+  assert.equal(third.state.turns[0].assistant, 'external');
+  store.db.exec('BEGIN');
+  try {
+    const pending = await poll(third.tag);
+    assert.equal(pending.status, 200);
+    assert.equal(pending.tag, undefined);
+    store.updateTurn({ ...turn, assistant: 'uncommitted' });
+    assert.equal((await poll(third.tag)).tag, undefined);
+  } finally { store.db.exec('ROLLBACK'); }
+  const committed = await changedState(poll, third.tag);
+  assert.equal(committed.state.turns[0].assistant, 'external');
+  await runtime.clear();
+  const cleared = await changedState(poll, committed.tag);
+  assert.equal(cleared.state.binding.generation, first.state.binding.generation + 1);
+  assert.deepEqual(cleared.state.turns, []);
+});
+
+test('conditional state never lends a later database revision to a previous turn snapshot', async t => {
+  const { runtime } = harness(t);
+  await runtime.ready();
+  const poll = statePoll(runtime), { store } = runtime;
+  const turn = { id: 'racing-edit', assistant: 'before' };
+  store.addTurn(turn);
+  const snapshot = store.turnSnapshot.bind(store);
+  t.mock.method(store, 'turnSnapshot', () => {
+    const value = snapshot();
+    store.updateTurn({ ...turn, assistant: 'after' });
+    return value;
+  }, { times: 1 });
+  const stale = await poll();
+  assert.equal(stale.state.turns[0].assistant, 'before');
+  assert.equal(stale.tag, undefined);
+  const fresh = await changedState(poll);
+  assert.equal(fresh.state.turns[0].assistant, 'after');
+  t.mock.method(store, 'stateVersion', () => null);
+  const uncertain = await poll(fresh.tag);
+  assert.equal(uncertain.status, 200);
+  assert.equal(uncertain.tag, undefined);
+});
+
+test('conditional state tracks active replies, unflushed stream chunks and same-length replacements', async t => {
+  const { runtime, ctx } = harness(t);
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  const agent = runtime.agent, subscribe = agent.ctx.on;
+  let stream;
+  t.mock.method(agent.ctx, 'on', (name, listener) => {
+    if (name === 'agent/assistant-stream') stream = frame => listener({ agent, frame });
+    return subscribe(name, listener);
+  });
+  ctx.sessionController.prompt = async ({ requestId }) => {
+    agent.session.snapshotEvents().push({ seq: 0, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } });
+    entered.resolve();
+    await finish.promise;
+  };
+  const chat = runtime.chat({ id: 'active-stream', text: 'hello' }, () => {}, new AbortController().signal);
+  let replaced;
+  try {
+    await Promise.race([entered.promise, chat]);
+    const running = await changedState(poll, first.tag);
+    assert.equal(running.state.activeSource, 'user');
+    assert.equal(running.state.active, 'active-stream');
+    t.mock.method(Date, 'now', () => 10_000);
+    const chunk = text => stream({ type: 'chunk', chunk: { type: 'text-delta', text } });
+    chunk('a');
+    const saved = await changedState(poll, running.tag);
+    assert.equal(saved.state.turns[0].assistant, 'a');
+    const version = runtime.store.stateVersion();
+    chunk('b');
+    const unsaved = await changedState(poll, saved.tag);
+    agent.session.snapshotEvents().push({ seq: 2, type: 'assistant/message', data: { turn: 1,
+      message: { content: [{ type: 'text', text: 'cd' }] } } });
+    stream({ type: 'end' });
+    replaced = await changedState(poll, unsaved.tag);
+    assert.equal(runtime.store.stateVersion(), version);
+    assert.equal(runtime.active.turn.assistant, 'cd');
+    agent.session.snapshotEvents().push({ seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  } finally { finish.resolve(); await chat; }
+  const completed = await changedState(poll, replaced.tag);
+  assert.equal(completed.state.active, null);
+  assert.equal(completed.state.turns[0].assistant, 'cd');
+});
+
+test('conditional state follows model invalidation, expiry, overlays, provider identity and tool refresh', async t => {
+  const { runtime, ctx, emit } = harness(t);
+  let now = 0, calls = 0;
+  t.mock.method(performance, 'now', () => now);
+  ctx.sessionController.modelCatalog = () => ({ groups: [{ id: 'fixture', models: [{ id: 'one',
+    reasoning: { efforts: [{ id: 'high' }], defaultEffort: 'low' } }] }], version: ++calls });
+  await runtime.ready();
+  const poll = statePoll(runtime);
+  const first = await changedState(poll);
+  assert.equal(first.state.models.version, 1);
+  runtime.modelDiscovery.route = { provider: 'fixture' };
+  runtime.modelDiscovery.defaults.one = 'high';
+  const overlay = await changedState(poll, first.tag);
+  assert.equal(overlay.state.models.groups[0].models[0].reasoning.defaultEffort, 'high');
+  runtime.refreshToolCatalog();
+  const tools = await changedState(poll, overlay.tag);
+  assert.equal(calls, 1);
+  emit('llm/models-updated');
+  const updated = await changedState(poll, tools.tag);
+  assert.equal(updated.state.models.version, 2);
+  now = 15_000;
+  const expired = await changedState(poll, updated.tag);
+  assert.equal(expired.state.models.version, 3);
+  ctx.sessionController = { ...ctx.sessionController };
+  const replaced = await changedState(poll, expired.tag);
+  assert.equal(replaced.state.models.version, 4);
+  ctx.sessionController = { ...ctx.sessionController, modelCatalog: () => ({ groups: [], failures: ['unavailable'] }) };
+  for (let i = 0; i < 2; i++) {
+    const partial = await poll(replaced.tag);
+    assert.equal(partial.status, 200);
+    assert.equal(partial.tag, undefined);
+    assert.deepEqual(partial.state.models.failures, ['unavailable']);
+  }
+});
+
+test('conditional state cannot tag a late model response with a newer catalog', async t => {
+  const { runtime, ctx, emit } = harness(t);
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  const delayed = Promise.withResolvers(), started = Promise.withResolvers();
+  ctx.sessionController.modelCatalog = () => { started.resolve(); return delayed.promise; };
+  emit('llm/models-updated');
+  const pending = poll(first.tag);
+  await started.promise;
+  ctx.sessionController.modelCatalog = () => ({ groups: [], version: 'new' });
+  emit('llm/models-updated');
+  const current = await changedState(poll, first.tag);
+  delayed.resolve({ groups: [], version: 'old' });
+  const late = await pending;
+  assert.equal(late.status, 200);
+  assert.equal(late.tag, undefined);
+  assert.equal(late.state.models.version, 'new');
+  assert.equal((await poll(current.tag)).status, 304);
+});
+
+test('a wildcard validates the freshly published catalog after expiry and still skips a warm rebuild', async t => {
+  const { runtime, ctx } = harness(t);
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const provider = t.mock.method(ctx.sessionController, 'modelCatalog');
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  const build = t.mock.method(runtime, 'state');
+  now = 15_000;
+  const renewed = await poll('*');
+  assert.equal(renewed.status, 304);
+  assert.notEqual(renewed.tag, first.tag);
+  assert.equal((await poll(renewed.tag)).status, 304);
+  assert.equal(build.mock.callCount(), 1);
+  assert.equal(provider.mock.callCount(), 2);
+  t.mock.method(runtime.store, 'stateVersion', () => null, { times: 1 });
+  const uncertain = await poll('*');
+  assert.equal(uncertain.status, 200);
+  assert.equal(uncertain.tag, undefined);
+});
+
+test('desktop state versions include default-only changes and never suppress a due refresh', async t => {
+  const { runtime, ctx } = harness(t);
+  let now = 0, selection = 'first';
+  const desktop = new DesktopModels(ctx, { now: () => now, locate: async () => ({ origin: 'http://127.0.0.1', generation: 'test' }) });
+  runtime.modelDiscovery = runtime.desktopModels = desktop;
+  const fetchCatalog = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    catalog: { groups: [], default: { provider: 'test', model: selection } },
+  }));
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  assert.equal(first.state.models.default.model, 'first');
+  assert.equal(fetchCatalog.mock.callCount(), 1);
+  selection = 'second';
+  await desktop.refresh(true);
+  const next = await changedState(poll, first.tag);
+  assert.equal(next.state.models.default.model, 'second');
+  const gate = Promise.withResolvers();
+  desktop.locate = () => gate.promise;
+  now += 5000;
+  const waiting = await poll(next.tag);
+  assert.equal(waiting.status, 200);
+  assert.equal(waiting.tag, undefined);
+  assert.ok(desktop.refreshing);
+  gate.reject(new Error('unavailable'));
+  await desktop.refreshing;
+  const offline = await poll(next.tag);
+  assert.equal(offline.status, 200);
+  assert.equal(offline.state.models.available, false);
+  assert.equal(offline.tag, undefined);
+});
+
+test('conditional state follows the managed lifecycle, capability holds, recovery and uncertain owner reads', async t => {
+  const { runtime } = harness(t);
+  await runtime.ready();
+  let instance = { phase: 'stopped', generation: 0 };
+  runtime.bindLifecycle({ runtimeId: 'fixture', state: () => {
+    if (!instance) throw new Error('unavailable');
+    return instance;
+  } });
+  const poll = statePoll(runtime), stopped = await changedState(poll);
+  instance = { phase: 'starting', generation: 1 };
+  const starting = await changedState(poll, stopped.tag);
+  assert.equal(starting.state.instance.generation, 1);
+  instance.phase = 'running';
+  runtime.resumeInstance({ runtimeId: 'fixture', generation: 1, isCurrent: () => true });
+  const running = await changedState(poll, starting.tag);
+  assert.equal(running.state.instance.canChat, true);
+  runtime.setCapabilityHold({ frozen: true });
+  const held = await changedState(poll, running.tag);
+  assert.equal(held.state.instance.canChat, false);
+  instance = { phase: 'failed', generation: 1, cleanupPending: true, canRetryRecovery: true, recoveryId: 'retry' };
+  const failed = await changedState(poll, held.tag);
+  assert.equal(failed.state.instance.recoveryId, 'retry');
+  instance = null;
+  const unknown = await poll(failed.tag);
+  assert.equal(unknown.status, 200);
+  assert.equal(unknown.state.instance.canChat, false);
+  assert.equal(unknown.tag, undefined);
+});
+
+test('conditional state detects in-place provider updates without a model event or a new SQLite row', async t => {
+  const { runtime, ctx } = harness(t);
+  const catalog = { groups: [{ id: 'sample', models: [{ id: 'one', name: 'First' }] }] };
+  ctx.sessionController.modelCatalog = () => catalog;
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  catalog.groups[0].models[0].name = 'Other';
+  const second = await changedState(poll, first.tag);
+  assert.equal(second.state.models.groups[0].models[0].name, 'Other');
+});
+
+test('conditional state isolates shared reasoning defaults and validates the transformed catalog', async t => {
+  const { runtime, ctx } = harness(t);
+  const reasoning = { efforts: [{ id: 'high' }, { id: 'low' }], defaultEffort: 'low' };
+  const models = [{ id: 'one', reasoning }, { id: 'two', reasoning: structuredClone(reasoning) }];
+  const catalog = { groups: [{ id: 'sample', models }] };
+  const provider = t.mock.method(ctx.sessionController, 'modelCatalog', () => catalog);
+  runtime.modelDiscovery.route = { provider: 'sample' };
+  runtime.modelDiscovery.defaults.one = 'high';
+  await runtime.ready();
+  const poll = statePoll(runtime);
+  const efforts = view => view.groups[0].models.map(model => model.reasoning.defaultEffort);
+  const published = runtime.stateModelVersion();
+  assert.match(published, /^[0-9a-f]{64}$/);
+  assert.ok(runtime.stateVersion());
+  assert.deepEqual(efforts((await runtime.state()).models), ['high', 'low']);
+  assert.equal(runtime.stateModelVersion(), published);
+  const distinct = await changedState(poll);
+  assert.deepEqual(efforts(distinct.state.models), ['high', 'low']);
+
+  // Same serialized input, different references. Applying one model's default
+  // to the shared object used to silently change the other model to high.
+  const before = JSON.stringify(catalog);
+  models[1].reasoning = reasoning;
+  assert.equal(JSON.stringify(catalog), before);
+  assert.equal(runtime.stateModelVersion(), null);
+  const shared = await changedState(poll, distinct.tag);
+  assert.notEqual(runtime.stateModelVersion(), published);
+  assert.deepEqual(efforts(shared.state.models), ['high', 'low']);
+  assert.deepEqual(efforts((await runtime.state()).models), ['high', 'low']);
+  assert.deepEqual(efforts(await runtime.modelCatalog()), ['low', 'low']);
+  runtime.modelDiscovery.defaults.two = 'high';
+  const changed = await changedState(poll, shared.tag);
+  assert.deepEqual(efforts(changed.state.models), ['high', 'high']);
+  assert.deepEqual(changed.state.models, (await runtime.state()).models);
+  assert.equal(reasoning.defaultEffort, 'low');
+  assert.equal(provider.mock.callCount(), 1);
+});
+
+test('a default change between discovery and publication cannot sign the previous normalized catalog', async t => {
+  const { runtime, ctx } = harness(t);
+  ctx.sessionController.modelCatalog = () => ({ groups: [{ id: 'sample', models: [
+    { id: 'one', reasoning: { efforts: [{ id: 'high' }], defaultEffort: 'low' } },
+  ] }] });
+  await runtime.ready();
+  const discovery = runtime.modelDiscovery, poll = statePoll(runtime);
+  discovery.route = { provider: 'sample' };
+  const first = await changedState(poll);
+  const catalog = discovery.catalog.bind(discovery);
+  t.mock.method(discovery, 'catalog', async () => {
+    const view = await catalog();
+    discovery.defaults.one = 'high';
+    return view;
+  }, { times: 1 });
+  const previous = await poll();
+  assert.equal(previous.state.models.groups[0].models[0].reasoning.defaultEffort, 'low');
+  assert.equal(previous.tag, undefined);
+  const current = await changedState(poll, first.tag);
+  assert.equal(current.state.models.groups[0].models[0].reasoning.defaultEffort, 'high');
+});
+
+for (const warm of [true, false]) {
+  test(`an A -> B -> A change cannot publish B as the current ${warm ? 'known' : 'new'} catalog`, async t => {
+    const { runtime, ctx } = harness(t);
+    const model = { id: 'one', reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'low' } };
+    const provider = t.mock.method(ctx.sessionController, 'modelCatalog', () => ({ groups: [{ id: 'sample', models: [model] }] }));
+    const discovery = runtime.modelDiscovery;
+    discovery.route = { provider: 'sample' };
+    discovery.defaults.one = 'low';
+    await runtime.ready();
+    const poll = statePoll(runtime), first = await changedState(poll);
+    if (!warm) model.name = 'Updated';
+    // Change only the default while discovery transforms its private copy.
+    // Both source probes see low, but the completed snapshot contains high.
+    const source = discovery.ctx.sessionController, load = source.modelCatalog.bind(source);
+    t.mock.method(source, 'modelCatalog', async () => {
+      const raw = await load();
+      discovery.defaults.one = 'high';
+      return raw;
+    }, { times: 1 });
+    const catalog = discovery.catalog.bind(discovery);
+    t.mock.method(discovery, 'catalog', async () => {
+      const view = await catalog();
+      discovery.defaults.one = 'low';
+      return view;
+    }, { times: 1 });
+    const transient = await poll();
+    assert.equal(transient.state.models.groups[0].models[0].reasoning.defaultEffort, 'high');
+    const restored = await changedState(poll, transient.tag);
+    assert.equal(restored.state.models.groups[0].models[0].reasoning.defaultEffort, 'low');
+    assert.equal(transient.tag, undefined);
+    assert.equal(restored.tag === first.tag, warm);
+    assert.equal(provider.mock.callCount(), 1);
+  });
+}
+
+test('conditional state cannot tag a transient lifecycle fallback as a running instance', async t => {
+  const { runtime } = harness(t);
+  await runtime.ready();
+  let unreadable = false;
+  runtime.bindLifecycle({ runtimeId: 'fixture', state: () => {
+    if (unreadable) { unreadable = false; throw new Error('temporary'); }
+    return { phase: 'running', generation: 1 };
+  } });
+  runtime.resumeInstance({ runtimeId: 'fixture', generation: 1, isCurrent: () => true });
+  const poll = statePoll(runtime), first = await changedState(poll);
+  unreadable = true;
+  assert.equal((await poll(first.tag)).status, 200);
+  const catalog = runtime.modelDiscovery.catalog.bind(runtime.modelDiscovery);
+  t.mock.method(runtime.modelDiscovery, 'catalog', async () => {
+    const models = await catalog();
+    unreadable = true;
+    return models;
+  }, { times: 1 });
+  const snapshot = await poll();
+  assert.equal(snapshot.state.instance.canChat, false);
+  assert.equal(snapshot.tag, undefined);
+  assert.equal((await poll(first.tag)).status, 304);
+});
+
+test('conditional state serves a full response when a revision probe fails during the snapshot', async t => {
+  const { runtime } = harness(t);
+  await runtime.ready();
+  const poll = statePoll(runtime), first = await changedState(poll);
+  const probe = t.mock.method(runtime, 'stateVersion', () => { throw new Error('unavailable'); });
+  const uncertain = await poll(first.tag);
+  assert.equal(uncertain.status, 200);
+  assert.deepEqual(uncertain.state, first.state);
+  assert.equal(uncertain.tag, undefined);
+  probe.mock.restore();
+  assert.equal((await poll(first.tag)).status, 304);
+  for (const [owner, key] of [[runtime.store, 'stateVersion'], [runtime.gateway, 'stateVersion']]) {
+    const invalid = t.mock.method(owner, key, () => Promise.resolve('unknown'));
+    assert.equal((await poll(first.tag)).tag, undefined);
+    invalid.mock.restore();
   }
 });

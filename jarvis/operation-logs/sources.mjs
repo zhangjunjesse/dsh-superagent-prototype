@@ -21,21 +21,60 @@ const PAGE=200;
 const GATEWAY_TABLES=['commands','work_links','events','deliveries'];
 const CORE_TABLES=['ticket','trigger','disposition','decision','outbox','effect'];
 
+const readFailure = '部分日志暂时无法读取，请稍后刷新。';
+const cursorRetained = '已保留读取进度，稍后会重试（cursor retained）。';
+const readFailures = new Map([
+  ['Bridge identity or format mismatch', '无法确认组织身份或记录格式（identity）。'],
+  ['Native journal belongs to another instance', '记录属于其他组织（another instance）。'],
+  ['Invalid native descendant ownership', '无法确认下级会话的归属（descendant ownership）。'],
+  ['Native Session conflicts with adopted ownership', '会话与已确认的归属不一致（conflicts with adopted ownership）。'],
+  ['State snapshot could not be indexed; cursor retained', cursorRetained],
+  ['Lifecycle event could not be indexed; cursor retained', cursorRetained],
+  ['Lifecycle gap could not be indexed; cursor retained', cursorRetained],
+]);
+const fileFailures = new Map(['EACCES','EPERM','ENOENT','ENOTDIR','EISDIR','EBUSY','ENOSPC','EROFS']
+  .map(code => [code, readFailure + '错误代码 ' + code]));
+
 // Exceptions can contain SQL, identifiers, file names and stack traces.
 // Keep the existing diagnostic categories, never the thrown message.
 export function logReadFailure(error) {
   const text=typeof error==='string'?error:error?.message;
-  if (typeof text==='string') {
-    if (text==='Bridge identity or format mismatch') return '无法确认组织身份或记录格式（identity）。';
-    if (text.includes('another instance')) return '记录属于其他组织（another instance）。';
-    if (text==='Invalid native descendant ownership') return '无法确认下级会话的归属（descendant ownership）。';
-    if (text==='Native Session conflicts with adopted ownership')
-      return '会话与已确认的归属不一致（conflicts with adopted ownership）。';
-    if (text.endsWith('could not be indexed; cursor retained')) return '已保留读取进度，稍后会重试（cursor retained）。';
-    const code=/\b(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EBUSY|ENOSPC|EROFS)\b/.exec(text)?.[0];
-    if (code) return '部分日志暂时无法读取，请稍后刷新。错误代码 '+code;
+  const code = typeof text === 'string' && /^([A-Z]+)(?:\s*:|$)/.exec(text)?.[1];
+  return readFailures.get(text) ?? fileFailures.get(error?.code) ?? fileFailures.get(code) ?? readFailure;
+}
+
+const sourceMessages = {
+  dailyMissing: '日常对话数据源尚未连接。',
+  dailyPending: '等待当前对话数据库事务结束后再采集。',
+  daily: '对话正文与工具过程来自授权会话事件；对话清空前的会话按现有持久关联回补。',
+  core: '读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。',
+  gatewayPending: '等待当前交办数据库事务结束后再采集。',
+  gateway: '读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。',
+  corePending: '等待当前任务数据库事务结束后再采集。',
+  logsPending: '等待日志库事务结束后再采集。',
+  instancesMissing: '独立组织运行服务尚未连接。',
+  instances: '按既有绑定读取组织会话、桥接状态与生命周期；未启动或无持久记录的组织没有历史。',
+  longLine: '生命周期单行超过 64 KiB，停留在此处等待人工检查。',
+};
+const gatewayFailure = '部分交办记录读取失败。';
+const tableFailure = table => `部分 ${table} 状态无法读取。`;
+const lifecycleFailure = offset => `生命周期记录在字节 ${offset} 无法解析或身份不符，已跳过该行。`;
+
+// Only complete messages emitted by the collector can cross the coverage boundary.
+const publicDetails = new Set(Object.values(sourceMessages));
+for (const failure of [readFailure, ...readFailures.values(), ...fileFailures.values()]) {
+  publicDetails.add(failure);
+  publicDetails.add(gatewayFailure + failure);
+  for (const table of CORE_TABLES) publicDetails.add(tableFailure(table) + failure);
+}
+
+export function publicSourceDetail(value) {
+  if (publicDetails.has(value)) return value;
+  if (typeof value === 'string') {
+    const offset = Number(/^生命周期记录在字节 (\d{1,16}) /.exec(value)?.[1]);
+    if (Number.isSafeInteger(offset) && value === lifecycleFailure(offset)) return value;
   }
-  return '部分日志暂时无法读取，请稍后刷新。';
+  return logReadFailure(value);
 }
 
 // A pass has a shared pre-read sample. Post-read checks deliberately use a
@@ -177,9 +216,9 @@ export class Sources {
   service(name) { try{return this.owner.ctx.get?.(name)??this.owner.ctx[name];}catch{return undefined;} }
   daily() {
     const runtime=this.owner.runtime;
-    if(!runtime?.store){this.status('jarvis','贾维斯对话','unavailable','日常对话数据源尚未连接。');return;}
+    if(!runtime?.store){this.status('jarvis','贾维斯对话','unavailable',sourceMessages.dailyMissing);return;}
     if (runtime.store.db?.isTransaction) {
-      this.status('jarvis','贾维斯对话','partial','等待当前对话数据库事务结束后再采集。');
+      this.status('jarvis','贾维斯对话','partial',sourceMessages.dailyPending);
       return;
     }
     const org=metadata('root',this.owner.system?.nodes?.find(node=>node.id==='root')?.name||'集团中枢');
@@ -200,7 +239,7 @@ export class Sources {
     }
     let gateway;try{gateway=runtime.gateway?.service?.();}catch{/* Optional late service. */}
     if(gateway?.ledger?.db)this.gateway(gateway.ledger.db,org,'gateway:daily');
-    this.status('jarvis','贾维斯对话','partial','对话正文与工具过程来自授权会话事件；对话清空前的会话按现有持久关联回补。');
+    this.status('jarvis','贾维斯对话','partial',sourceMessages.daily);
   }
   core() {
     const service=this.service('orchestrator'),org=metadata('root',this.owner.system?.nodes?.find(node=>node.id==='root')?.name||'集团中枢');
@@ -208,7 +247,7 @@ export class Sources {
     if (!service.store.db.isTransaction) this.bind(service.masterId,org,'router',{});
     this.coreDatabase(service.store.db,org,'core:main');
     const gateway=this.service('jarvisGateway');if(gateway?.ledger?.db)this.gateway(gateway.ledger.db,org,'gateway:core');
-    this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
+    this.status('core','任务与派工','partial',sourceMessages.core);
   }
   page(db,key,sql,visit,stamp,check) {
     if (db.isTransaction !== false) return 0;
@@ -312,7 +351,7 @@ export class Sources {
   }
   gateway(db,org,source,stamp=databaseStamp(db,org)) {
     if (!stamp || db.isTransaction !== false) {
-      this.status('gateway','交办与反馈','partial','等待当前交办数据库事务结束后再采集。');
+      this.status('gateway','交办与反馈','partial',sourceMessages.gatewayPending);
       return;
     }
     if(this.visited?.has(db))return;this.visited??=new WeakSet();this.visited.add(db);
@@ -327,18 +366,18 @@ export class Sources {
         const link=this.links.find(org.organizationId,refs);this.links.remember(org.organizationId,refs,link.traceId);
         this.snapshot('gateway',table,`${source}:${row.work_ref??row.id??row.batch_id}`,record,org,'gateway',refs,record.at??record.receivedAt,link.traceId);
       },'',stamp);
-      this.status('gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。');
-    }catch(error){this.status('gateway','交办与反馈','partial','部分交办记录读取失败。'+logReadFailure(error));}
+      this.status('gateway','交办与反馈','partial',sourceMessages.gateway);
+    }catch(error){this.status('gateway','交办与反馈','partial',gatewayFailure+logReadFailure(error));}
   }
   coreDatabase(db,org,source,stamp=databaseStamp(db,org)) {
     if (!stamp || db.isTransaction !== false) {
-      this.status('core','任务与派工','partial','等待当前任务数据库事务结束后再采集。');
+      this.status('core','任务与派工','partial',sourceMessages.corePending);
       return;
     }
-    this.status('core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。');
+    this.status('core','任务与派工','partial',sourceMessages.core);
     for(const table of CORE_TABLES) {
       try{this.coreTable(db,source,table,org,row=>this.coreRow(table,row,org,source),stamp);}
-      catch(error){this.status('core','任务与派工','partial',`部分 ${table} 状态无法读取。${logReadFailure(error)}`);}
+      catch(error){this.status('core','任务与派工','partial',tableFailure(table)+logReadFailure(error));}
     }
     try{this.coreTable(db,source,'kv',org,row=>this.processRow(row,org),stamp);}
     catch(error){this.status('instances','组织运行','partial',logReadFailure(error));}
@@ -473,7 +512,7 @@ export class Sources {
   }
   instances() {
     if (this.store.db.isTransaction !== false) {
-      this.status('instances','组织运行','partial','等待日志库事务结束后再采集。');
+      this.status('instances','组织运行','partial',sourceMessages.logsPending);
       return;
     }
     this.checkArchive();
@@ -481,7 +520,7 @@ export class Sources {
     for (const source of this.#readers.keys()) {
       if (!manager?.instances?.has(source.slice('core:'.length))) this.releaseReader(source);
     }
-    if(!manager?.instances){this.status('instances','组织运行','unavailable','独立组织运行服务尚未连接。');return;}
+    if(!manager?.instances){this.status('instances','组织运行','unavailable',sourceMessages.instancesMissing);return;}
     const sample = fileSample();
     for(const [id,item] of manager.instances) {
       const org=metadata(id,item.config?.organizationName),root=system.rootDir;
@@ -558,8 +597,8 @@ export class Sources {
             continue;
           }
           const status = kind==='gateway'
-            ? ['gateway','交办与反馈','partial','读取已登记命令、回执、任务映射与通知批次；这些记录有当前状态更新，不代表每次投递尝试的历史。']
-            : ['core','任务与派工','partial','读取已有任务、决策、派工、收件与副作用状态；采样间的瞬时状态不是完整历史事件。'];
+            ? ['gateway','交办与反馈','partial',sourceMessages.gateway]
+            : ['core','任务与派工','partial',sourceMessages.core];
           statuses.push(status);
           const prefix=`${kind}:${id}`;
           const cursorKeys=kind==='gateway'
@@ -588,18 +627,18 @@ export class Sources {
       }
       if (coldKey && complete) this.#cold.set(item,{key:coldKey,remaining:3,statuses});
     }
-    this.status('instances','组织运行','partial','按既有绑定读取组织会话、桥接状态与生命周期；未启动或无持久记录的组织没有历史。');
+    this.status('instances','组织运行','partial',sourceMessages.instances);
   }
   lifecycle(file,org) {
     const key='lifecycle:'+file,offset=this.store.cursor(key),fd=openSync(file,'r'),buffer=Buffer.alloc(65536);
     let size;try{size=readSync(fd,buffer,0,buffer.length,offset);}finally{closeSync(fd);}
-    const end=buffer.subarray(0,size).lastIndexOf(10);if(end<0){if(size===buffer.length)this.lifecycleGap(file,offset,org,'生命周期单行超过 64 KiB，停留在此处等待人工检查。');return;}
+    const end=buffer.subarray(0,size).lastIndexOf(10);if(end<0){if(size===buffer.length)this.lifecycleGap(file,offset,org,sourceMessages.longLine);return;}
     let position=offset;this.store.db.exec('SAVEPOINT log_lifecycle');
     try{
       for(const line of buffer.subarray(0,end+1).toString('utf8').split('\n').slice(0,-1)) {
         if(!line){position++;continue;}let record;
         try{record=JSON.parse(line);if(!record||typeof record!=='object'||record.instanceId!==org.organizationId||typeof record.event!=='string')throw new Error('Invalid lifecycle identity');}
-        catch{this.lifecycleGap(file,position,org,`生命周期记录在字节 ${position} 无法解析或身份不符，已跳过该行。`);position+=Buffer.byteLength(line)+1;continue;}
+        catch{this.lifecycleGap(file,position,org,lifecycleFailure(position));position+=Buffer.byteLength(line)+1;continue;}
         const observedAt=new Date().toISOString(),at=iso(record.at);
         const result=this.owner.capture({at:at??observedAt,...org,role:'runtime',level:record.event==='initialization-failed'||record.event==='exit'&&record.code?'error':'info',
           event:'instance/'+record.event,title:'实例'+(lifecycleNames[record.event]??'运行事件'),summary:`PID ${record.pid??'—'} · 代次 ${record.generation??'—'}`,
