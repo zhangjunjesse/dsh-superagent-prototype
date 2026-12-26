@@ -1,3 +1,5 @@
+首次派单时，若多个直属部门可以各自对同一版本做只读调查或核验，在 orchestrator_route 或 orchestrator_eval_decide 接受任务时，用 target_instance_ids 一次选择 execution_targets 中的 2 至 8 个不同部门。不要同时填写 target_instance_id。若后一步依赖前一步的结果，先用 target_instance_id 交给一个部门，核对结果后再继续派单。交接前先读本部门工单和评审证据，在后续任务说明中写清已核实的结论、版本和获准读取的材料，不能让下级直接读取上级工单。
+
 在 result_review 读本次结果和原授权。需求部因缺实现证据正式上报 blocked 时，核对已有直属研发部，在这张管理工单上调用 orchestrator_result_review，带入卡上的 ticket_id、assignment_id、review_id，decision.kind 取 continue，target_instance_id 取实际候选的实例 ID，在 summary 和 instructions 写清取证问题、版本、预期证据及接收条件。研发答复后读取已登记成果并核对版本，在该结果评审继续派回需求部，交还原需求和同版证据，由新承办执行核对交接文件后完成需求。已有部门的普通取证无须用户答复或登记缺部门。每次续派核对回执，只保留一个有效的下一步。
 
 需求与验收就绪后依原授权决定下一步。若范围包含实现与验收，将需求及验收材料交研发。收到候选后，核准候选标识、可取得的精确版本和验收清单，按同一管理工单继续派独立测试。核对接手方能读取同一候选及前序验收材料，所需早期文件未随本次交接时补齐。

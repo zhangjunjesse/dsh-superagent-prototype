@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path'
 import { z } from 'zod'
 import { workerDecisionHistory } from '../app/worker-decisions.ts'
 import { Runtime } from '../app/runtime.ts'
+import { replyCapability } from '../app/cards.ts'
 import { tool } from '../app/tools/tool.ts'
 import { retryRelay } from '../core/router-recovery.ts'
 import { key, latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
@@ -35,7 +36,7 @@ import { verifyResearchCandidate, type ResearchRepair } from './research-verific
 import { ResearchDraftSearches } from './research-draft-worker.ts'
 import { handoffTicket, receiveHandoff } from './handoff.ts'
 import { GithubSourceFact } from './github-source-inspection.ts'
-import { TaskMaterialBundleSchema, TaskMaterialRequirementSchema, type TaskMaterialBindingInput, type TaskMaterialBundle } from './task-materials.ts'
+import { TaskMaterialBundleSchema, TaskMaterialRequirementSchema, taskRequirementsForTarget, type TaskMaterialBindingInput, type TaskMaterialBundle } from './task-materials.ts'
 import { TaskFiles, type ArtifactInput } from './task-files.ts'
 import { ArtifactReferenceSchema, artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { effectiveWorkerTools, WorkerSkillsSchema, WorkerToolSchema } from './worker-capabilities.ts'
@@ -273,6 +274,7 @@ export class OriginalProcess {
         modelVerificationTools: ticket => this.modelVerificationTools(ticket),
         researchTools: ticket => this.researchDraftTools(ticket),
         prepareTicket: ticket => {
+          this.delegated.bindInitialTargets(ticket)
           runtime!.store.set(workerCapabilities(ticket.id), WorkerCapabilityBindingSchema.parse({ version: 2, ...this.workerCapabilities(ticket) }))
           parentRepository.bind(ticket, pinPull(runtime!.store, ticket, !!host.authorizePull))
           return ticket
@@ -356,7 +358,7 @@ export class OriginalProcess {
               const producerState = this.delegated.result(ticket.id)?.status ?? assignment.report?.state
               const failedAdmissions = producerState === 'failed' || assignment.report?.state === 'failed'
                 ? this.delegated.failedAdmissions(ticket, assignment) : []
-              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn) : review.id, JSON.stringify({ kind: 'result_review',
+              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn) : review.id, JSON.stringify({ kind: 'result_review', ...replyCapability(ticket, runtime!.store.triggers),
               ...(retry && { retry_of_turn: retry.turn }),
               ticket_id: ticket.id, assignment_id: assignment.id, review_id: review.id, evidence_ref: review.evidenceRef,
               scope: ticket.mandate.scope, original_request: ticket.mandate.basis.via === 'delegation'
@@ -373,7 +375,7 @@ export class OriginalProcess {
                 tools: target.tools.filter(tool => this.workerCapabilities(ticket).tools.includes(tool)) }))
                 .filter(target => target.tools.length && this.readyTargets.has(target.instanceId)),
               user_path_evidence: 'For user-facing changes, send independent testers and reviewers the original acceptance criteria and exact build. Require the normal user role and starting screen, visible entry, actions actually performed, result after reload, downstream effects and trace or screenshot references for that build. API-only tests, direct state injection and deployment health cannot prove a visible flow. For production claims check the deployed version within existing authority. When verified, include a single separate line starting with "生产实测 " followed by one JSON object in the final acceptance summary. Use keys version (deployed build), role (user or caller), entry (actual starting point), action (performed operation), observed (read-back and downstream results), evidence (trace or screenshot location). For a batch, emit one such line for each production matter and include its matterId. Each value must be an actual observation of at most 240 characters. For non-UI releases use the actual caller and functional operation. Omit the record if evidence is missing. If unavailable, record the gap and continue verification or report the blocker.',
-              instruction: 'Read the original request, complete review, all later inputs and prior results. Judge every original goal and completion condition against actual evidence for the delivered version. A child completion is only a result to review. Use orchestrator_result_review: accept only with sufficient evidence, otherwise continue the remaining work under the same mandate. If the producer cannot execute, choose a direct department with suitable responsibility and tools and retain the reason. When 2+ independent direct child departments can verify the same immutable version simultaneously (for example independent testing and quality review on the same commit/artifacts), pass their instance IDs together in target_instance_ids to execute them in parallel and receive one combined result review. Continue from the registered version and remaining work; the business owner queries and confirms the old execution stopped before handoff. Connection loss or an unknown result is not evidence of no changes. If a necessary direct department is missing, use orchestrator_department_wait with the responsibility, all required tools and the remaining instructions. The original review resumes when a suitable department is ready. Ask the user through the original group conversation if the task needs a different goal or more authority. Do not report completion to the user before acceptance.' }), host.inspectDelegation ? ticket.id : undefined, retry)
+              instruction: 'Read the original request, complete review, all later inputs and prior results. Before handing off, read your own ticket and review. Put verified findings, version and authorized delegation/... or artifact references in the instructions for remaining_work. Never direct a child to read your ticket/... resources. Judge every original goal and completion condition against actual evidence for the delivered version. A child completion is only a result to review. Use orchestrator_result_review: accept only with sufficient evidence, otherwise continue the remaining work under the same mandate. If the producer cannot execute, choose a direct department with suitable responsibility and tools and retain the reason. When 2+ independent direct child departments can verify the same immutable version simultaneously (for example independent testing and quality review on the same commit/artifacts), pass their instance IDs together in target_instance_ids to execute them in parallel and receive one combined result review. Continue from the registered version and remaining work; the business owner queries and confirms the old execution stopped before handoff. Connection loss or an unknown result is not evidence of no changes. If a necessary direct department is missing, use orchestrator_department_wait with the responsibility, all required tools and the remaining instructions. The original review resumes when a suitable department is ready. Ask the user through the original group conversation if the task needs a different goal or more authority. Do not report completion to the user before acceptance.' }), host.inspectDelegation ? ticket.id : undefined, retry)
             },
           } },
         scope: { scope: input => input.source === 'delegation'
@@ -394,9 +396,9 @@ export class OriginalProcess {
             if (!target || this.delegated.selected(id)) return
             await this.refreshDelegationCatalog()
             const trigger = runtime!.store.triggers.get(id)
-            this.requireInspection([target], await this.inspectReadiness(trigger && this.inbound.toolsForTrigger(trigger)))
+            return this.inspectGrants(typeof target === 'string' ? [target] : target, trigger && this.inbound.toolsForTrigger(trigger))
           },
-          select: (id, target, materialRequirements) => this.delegated.select(id, target, materialRequirements),
+          select: (id, target, materialRequirements, inspected) => this.delegated.select(id, target, materialRequirements, inspected),
           prepareAcceptance: async (ticketId, assignmentId, reviewId) => {
             await this.priorDrafts.refresh({ ticketId, assignmentId, reviewId }, this.host.refreshPriorDraft)
             const ticket = this.runtime.store.tickets.get(ticketId)
@@ -554,6 +556,14 @@ export class OriginalProcess {
       // Keep the executor on the current verified catalog, including revocations.
       this.delegated = new DelegationExecutor({
         instanceId: config.instanceId, materialContractRequired: !host.taskMaterials,
+        inspectSubmission: async (ticket, target) => {
+          await this.refreshDelegationCatalog()
+          const ceiling = this.workerCapabilities(ticket).tools
+          if (host.inspectDelegation) return this.inspectGrants([target], ceiling)
+          // Catalog-only hosts still need an explicit, currently ready target and a nonempty grant.
+          const ready = this.inspectTargets(ceiling, []).find(item => item.instanceId === target)
+          return ready && new Map([[target, ready.tools]])
+        },
         get workerTools() { return config.workerTools },
         get delegationTargets() { return config.delegationTargets },
       }, runtime.store, runtime.engine, host.delegate?.bind(host),
@@ -565,7 +575,13 @@ export class OriginalProcess {
         const ticket = this.runtime.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
         if (!ticket || !liveTicket(ticket) || ticket.decisionId !== decisionId || !assignment || assignment.id !== assignmentId
           || assignment.state === 'ended' || !this.delegated.remote(ticket, assignment)) return
-        await this.delegated.start(ticket, assignment, this.runtime.lifetime)
+        let inspected
+        if (assignment.executionTargets?.length) {
+          // Recovery may start with an empty catalog. Refresh the whole group before material admission.
+          await this.refreshDelegationCatalog()
+          inspected = await this.inspectGrants(assignment.executionTargets, this.workerCapabilities(ticket).tools)
+        }
+        await this.delegated.start(ticket, assignment, this.runtime.lifetime, inspected)
       }, { limit: () => this.draining || this.capabilityDrain.frozen ? 0 : 4 })
       this.departments = new DepartmentWaits(config, runtime.store, runtime.engine, runtime.sessions,
         id => !runtime!.effects.pending('relay', id) && !runtime!.effects.pending('help', id) && options.native.sessions.current(runtime!.masterId)?.status !== 'running',
@@ -1063,7 +1079,7 @@ export class OriginalProcess {
     const facts = input.targetInstanceIds.flatMap(targetId => {
       const target = observed.find(item => item.instanceId === targetId)
       const observedAt = target ? new Date(target.observedAtMs).toISOString() : new Date().toISOString()
-      return requirements.map(requirement => {
+      return taskRequirementsForTarget(requirements, targetId).map(requirement => {
         const repository = target?.parent_repository
         if (requirement.kind === 'repository' && target && repository?.state === 'single_commit'
           && requirement.headSha === repository.commit && requirement.baseSha === undefined) {
@@ -1108,6 +1124,14 @@ export class OriginalProcess {
       this.readinessFacts = []
       return []
     } // Absent evidence never establishes access.
+  }
+  private async inspectGrants(ids: readonly string[], ceiling?: readonly string[]) {
+    if (!this.host.inspectDelegation) return
+    const facts = await this.inspectReadiness(ceiling)
+    this.requireInspection(ids, facts)
+    const grants = new Map(this.inspectTargets(ceiling, facts).map(target => [target.instanceId, target.tools]))
+    if (ids.some(id => !grants.get(id)?.length)) throw new Error('The selected child has no current confirmed delegation grant')
+    return grants
   }
   private requireInspection(ids: readonly string[], facts: Inspection[]) {
     if (!this.host.inspectDelegation) return

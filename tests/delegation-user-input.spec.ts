@@ -8,7 +8,7 @@ import { Engine, latestAssignment, type Policy } from '../src/core/index.ts'
 import { DelegationTaskContextSchema, delegationSourceInputText, delegationSourceOf, delegationSourceText, delegationTaskCard } from '../src/sources/delegation-context.ts'
 import { triggerFor } from '../src/jarvis-gateway/source.ts'
 import { userAuthorizationFields } from '../src/executor/dsh.ts'
-import { preparationLaunch, preparationText } from '../src/process-runtime/delegation-preparation.ts'
+import { preparationInvocation, preparationLaunch, preparationText } from '../src/process-runtime/delegation-preparation.ts'
 import { DelegationRequestSchema } from '../src/process-runtime/delegation-contract.ts'
 import type { Trigger } from '../src/core/index.ts'
 
@@ -23,11 +23,40 @@ const request = { targetInstanceId: 'management', delegationId: 'bound-delegatio
   text: 'Prepare the requirements.', tools: ['read'], path: ['group'], taskContext: context }
 
 describe('verified real-user input material on a fixed delegation', () => {
-  it('offers paged reads for admitted replies without embedding the message in the preparation card', () => {
+  it('offers paged reads without exposing the reply before admission', () => {
     const text = preparationText(DelegationRequestSchema.parse(request))
     expect(text).not.toContain(source.text)
     expect(JSON.parse(text)).toMatchObject({ source_inputs: [{ origin_input_id: evidence.inputId,
       read: { tool: 'delegation_context_read', section: 'input', inputIndex: 0, limit: 8000 } }] })
+  })
+
+  it('budgets escaped text across the full card, keeps readers and rejects copied legacy frames', () => {
+    const invocation = preparationInvocation(request.delegationId, 1)
+    const render = (text: string) => preparationText(DelegationRequestSchema.parse({ ...request, taskContext: { ...context,
+      sourceInputs: [{ ...evidence, source: { ...source, text } }] } }), () => ({ handle: 'view', chars: 4 }), undefined, invocation)
+    const small = render(source.text), input = JSON.parse(small).source_inputs[0]
+    expect(input.text).toBe(delegationSourceInputText(DelegationTaskContextSchema.parse(context).sourceInputs![0]!))
+    expect(input.text.length).toBe(input.chars)
+    expect(JSON.parse(preparationText(DelegationRequestSchema.parse({ ...request, taskContext: undefined, text: small }),
+      undefined, undefined, invocation))).toEqual({ title: small })
+    expect(small.length).toBeLessThanOrEqual(7800)
+    const large = JSON.parse(render('"'.repeat(4000)))
+    expect(large).toMatchObject({ inlineCardComplete: true, inlineContextComplete: false,
+      assignment: { preferred: { handle: 'view' } }, source_inputs: [{ read: { inputIndex: 0, section: 'input' } }] })
+    expect(large).not.toHaveProperty('inlineBinding')
+    for (const reader of [large.source, large.assignment, ...large.source_inputs]) expect(reader).not.toHaveProperty('text')
+  })
+
+  it.each([1890, 8200])('keeps the recovery card within one page for a %i-character assignment', length => {
+    const assignment = 'a'.repeat(length)
+    const card = preparationText(DelegationRequestSchema.parse({ ...request, taskContext: { ...context, assignment } }),
+      undefined, undefined, preparationInvocation(request.delegationId, 1))
+    expect(card.length).toBeLessThanOrEqual(7800)
+    const parsed = JSON.parse(card)
+    expect(parsed.inlineCardComplete).toBe(true)
+    expect(parsed.inlineContextComplete).toBe(length === 1890)
+    expect(parsed.assignment.text).toBe(length === 1890 ? assignment : undefined)
+    expect(parsed.assignment.read).toMatchObject({ section: 'assignment', limit: 8000 })
   })
 
   it('snapshots an applied user choice on the first assignment before its child is created, without treating a model note as a choice', () => {
@@ -180,6 +209,8 @@ describe('verified real-user input material on a fixed delegation', () => {
       taskContext: { scope: '修复录音图标跳动', strength: 'explicit', assignment: '统筹修复', source: delegatedSource },
     })
     const prep = preparationText(delegatedReq)
+    const inline = preparationText(delegatedReq, undefined, undefined, preparationInvocation(request.delegationId, 1))
+    expect(JSON.parse(inline).source.text).toBe(delegationSourceText(delegatedSource))
     expect(prep).not.toContain(rawQuote)
     expect(JSON.parse(prep).source).toMatchObject({ gateway_summary: '交办摘要', gateway_summary_note: expect.stringContaining('不增加用户授权') })
     expect(delegationSourceText(delegatedSource)).toContain('交办摘要')
@@ -232,6 +263,7 @@ it('keeps oversized preparation cards behind an active paged read without droppi
     () => ({ chars: 2400, handle: 'verified' }))
   expect(full.length).toBeGreaterThan(100000)
   expect(JSON.parse(preparationLaunch(full)).card).toMatchObject({ chars: full.length, read: { section: 'card', limit: 32000 } })
+  expect(JSON.parse(preparationLaunch(full))).toMatchObject({ inlineCardComplete: false, inlineContextComplete: false })
   expect(JSON.parse(full).source_inputs.at(-1).origin_input_id).toBe('input-449')
   expect(JSON.parse(full).assignment.preferred.handle).toBe('verified')
   expect(preparationLaunch('a'.repeat(100000))).toHaveLength(100000)

@@ -486,6 +486,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/gateway-store.spec.ts` | Command identity indexing, schema 12 upgrade/rollback, receipt feedback context and the constrained public Source path |
 | `tests/gateway.spec.ts` | Gateway durable transport, original user messages, target/reference validation, JSON queries, feedback deduplication/batching, terminal receipts and conversation generations |
 | `tests/gateway-persistence.spec.ts` | Real SQLite transactions and abrupt subprocess exits across command registration, intake, routing and Outbox/Gateway delivery |
+| `tests/gateway-pump-idle.spec.ts` | Conditional `work_cursor` persistence, version-gated idle ticket reconciliation, incremental verification updates and reopened question delivery |
 | `tests/process-runtime-core.spec.ts` | Independent runtime assembly with real SQLite/Core/Gateway: scoped calls, duplicate user requests, identity ownership, worker capacity, result retention and interrupted work without replay |
 | `tests/process-capability-drain.spec.ts` | Original Runtime admission holds, durable queued inputs, continuation, exact stop scope, restart recovery and delegated stopping |
 | `tests/process-original-runtime.spec.ts` | Complete original Runtime through native ports, local work, original prompts and management, recovery and adopted historical identity |

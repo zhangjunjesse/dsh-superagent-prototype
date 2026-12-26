@@ -1,6 +1,8 @@
 /** Session tool registration, role-scoped resource reads, and routing/settings tool contracts. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { TICKET_STATES } from '../src/app/cards.ts'
+import { reportRelay } from '../src/app/notices.ts'
+import { routerCanReply } from '../src/app/tools/main.ts'
+import { TICKET_STATES, withReplySources } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
@@ -572,4 +574,84 @@ it('exposes Jarvis gateway_summary and non-authoritative note on trigger reads a
   h.runtime.store.triggers.save(otherSource)
   expect(await read(`trigger/${otherSource.id}`)).not.toHaveProperty('gateway_summary')
   expect(triggerMessage(otherSource, {})).not.toHaveProperty('gateway_summary')
+})
+
+it('shows the local read boundary and accepts only strict report decisions with a situation', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('71', '@bot 核对版本'))
+  const other = await h.acceptedTicket(feishu('72', '@bot 另查文件'))
+  const own = h.tools.get(sessionId)!
+  expect(own.get('orchestrator_read')).toMatchObject({ description: expect.stringContaining('ticket_id is ' + ticket.id) })
+  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: 'ticket/' + other.ticket.id })).rejects.toThrow('does not belong')
+  const decisions = (own.get('orchestrator_report') as unknown as { parameters: {
+    properties: { decisions: { description: string; items: { additionalProperties: boolean; required: string[] } } }
+  } }).parameters.properties.decisions
+  expect(decisions.items.additionalProperties).toBe(false)
+  expect(decisions.items.required).toContain('situation')
+  const decision = JSON.parse(decisions.description.match(/\{[^{}]+\}/)![0])
+  const report = (item: unknown) => h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: '不影响已交付文件。', decisions: [item] })
+  await expect(report({ ...decision, impact: 'extra' })).rejects.toThrow()
+  const { situation, ...missing } = decision
+  expect(situation).toBeTruthy()
+  await expect(report(missing)).rejects.toThrow()
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments[0]!.report).toBeUndefined()
+  expect(await report(decision)).not.toHaveProperty('terminal_completion')
+})
+
+it('refuses malformed parallel route items independently without falling back to a local assignment', async () => {
+  const trigger = feishu('73', '@bot 并行核对')
+  h.runtime.receive(trigger)
+  await h.runtime.idle()
+  const item = { trigger_id: trigger.id, kind: 'accept', title: 'Check', worktree_name: 'check', acknowledgement: '收到。' }
+  const decisions = [[], ['a'], ['a', 1], [null, 'b'], ['a', {}], ['a', 'a'], ['a', ' '], ['local', 'a'], Array.from('abcdefghi'), ['a', 'b']]
+    .map(target_instance_ids => ({ ...item, target_instance_ids }))
+  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [...decisions,
+    { ...item, target_instance_ids: ['a', 'b'], target_instance_id: 'a' }, { ...item, target_instance_id: '' },
+    { kind: 'ignore', trigger_id: trigger.id, reason: 'Already checked' }] }) as { results: Record<string, unknown>[] }
+  expect(results).toHaveLength(decisions.length + 3)
+  for (const result of results.slice(0, -1)) expect(result.refused).toBeTruthy()
+  expect(results.at(-1)).toMatchObject({ decision: 'ignore' })
+  expect(h.runtime.store.tickets.list()).toEqual([])
+})
+
+it('checks a shared subscribed thread once across ignored questions and unrelated channel-free tickets', async () => {
+  const first = feishu('74', '@bot 检查材料'), second = feishu('75', '@bot 核对清单')
+  delete first.channel
+  delete second.channel
+  await h.acceptedTicket(first)
+  const { ticket } = await h.acceptedTicket(second)
+  const store = h.runtime.store
+  const decision = store.decisions.get(ticket.decisionId)!
+  const ids = ['76', '77', '78'].map(id => {
+    const question = feishu(id, '需要确认吗？', { root_id: 'om_75' })
+    store.triggers.save(question)
+    return question.id
+  })
+  store.decisions.save({ ...decision, id: 'ignored-questions', kind: 'ignore', triggerIds: ids, ticketId: undefined })
+  const lookup = vi.spyOn(store.threads, 'get')
+  try {
+    expect(routerCanReply(store)).toBe(false)
+    expect(lookup).toHaveBeenCalledTimes(1)
+  } finally { lookup.mockRestore() }
+})
+
+it('relays an internal delegation question only for a linked external human asker', async () => {
+  const trigger = feishu('79', '@bot 核对版本')
+  delete trigger.channel
+  const { ticket } = await h.acceptedTicket(trigger)
+  expect(ticket.channels).toEqual([])
+  ticket.mandate.basis = { via: 'delegation', delegation: { delegationId: 'request', parentInstanceId: 'parent',
+    parentTicketId: 'original', parentAssignmentId: 'assignment', parentDecisionId: 'decision', tools: ['read'] } }
+  const asker = feishu('80', '需要什么版本？')
+  ticket.inputs.push({ id: 'attached', kind: 'trigger', triggerId: asker.id, human: true, at: asker.at })
+  const question = '请确认要核对的版本。'
+  const relay = () => withReplySources(h.runtime.store.triggers, () =>
+    reportRelay(ticket, { state: 'progress', summary: 'Checking', question }))
+  ticket.attention = { id: 'question', question }
+  expect(relay()).toBeUndefined()
+  ticket.attention.triggerId = asker.id
+  expect(relay()).toBeUndefined()
+  h.runtime.store.triggers.save(asker)
+  expect(JSON.parse(relay()!.text)).toMatchObject({ kind: 'worker_attention', ticket: {
+    reply_channel: true, attention: { trigger_id: asker.id }, result_delivery: expect.stringContaining('parent'),
+  } })
 })

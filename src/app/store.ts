@@ -240,11 +240,15 @@ export class Store implements Repositories {
       }
     }
   }
+  private versionQuery?: ReturnType<DatabaseSync['prepare']>
   /** Sample once per synchronous scan. Never consult or populate a cache from a savepoint.
    * Another connection cannot run our TEMP triggers, so a foreign commit retires all tokens. */
   committedVersions() {
     if (this.db.isTransaction) return
-    const sample = this.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get()!
+    // Includes direct SQL, aggregate edits (even with unchanged timestamps), triggers,
+    // verification records and delegation KV. Never reuse the sample across an await.
+    this.versionQuery ??= this.db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version')
+    const sample = this.versionQuery.get()!
     const external = Number(sample.external)
     if (this.external === undefined) this.atomic(() => this.observeWrites())
     if (external !== this.external) {

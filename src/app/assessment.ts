@@ -25,6 +25,12 @@ export const WorktreeNameSchema = z.string().max(nameLimit, nameError).regex(nam
   .describe(`Translate to specific English like fix-plan-color. No Chinese, pinyin or generic names. ${nameRules}`)
 /** A malformed field has not reached the engine. It confers no authority to reroute a refused command. */
 export const worktreeNameCorrection = 'For a worktree_name format error before routing, if the item is still undecided, correct only worktree_name and resubmit just that item once with orchestrator_route in the same turn. Keep the same trigger_id, action and target. Do not replay the batch.'
+export type InitialTarget = string | readonly string[]
+export type InspectedTools = ReadonlyMap<string, readonly string[]>
+export const ChildTargetSchema = z.string().min(1).max(80).refine(id => id.trim() === id && id !== 'local', 'Choose a direct child from execution_targets')
+export const ParallelTargetsSchema = z.array(ChildTargetSchema).min(2).max(8)
+  .refine(ids => new Set(ids).size === ids.length, 'target_instance_ids must contain distinct child instances')
+  .describe('accept only: 2–8 distinct direct children from execution_targets for independent parallel checks. Omit target_instance_id.')
 /** Schema for the main Session's proactive candidate assessment decision (`orchestrator_eval_decide`). */
 export const AssessmentSchema = z.object({
   decision: z.enum(['accept', 'ignore', 'unavailable']),
@@ -38,8 +44,10 @@ export const AssessmentSchema = z.object({
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),
-  target_instance_id: z.string().min(1).max(80).optional().describe('accept only: one configured direct child from execution_targets, or omit for the local Worker.'),
-}).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
+  target_instance_ids: ParallelTargetsSchema.optional(),
+  target_instance_id: ChildTargetSchema.optional().describe('accept only: one configured direct child from execution_targets, or omit for the local Worker.'),
+}).strict().refine(value => !value.target_instance_ids || !value.target_instance_id, 'Specify either target_instance_id or target_instance_ids, not both')
+  .refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
 
 /** Character limits in the initial thread window: for the trigger itself, its two nearest neighbours, other window messages, and stub previews. */
@@ -75,8 +83,8 @@ export interface AssessorHost {
   /** Native attachment work stays with the real Agent in a shared DSH host. */
   image?(sessionId: string, trigger: Trigger, message: { id: string; text: string }, key: string, signal: AbortSignal): Promise<unknown>
   /** Observes host availability before an accepted candidate fixes its target. */
-  prepareTarget?(triggerId: string, target?: string): Promise<void>
-  selectTarget?(triggerId: string, target: string | undefined, run: () => ReturnType<AssessorHost['engine']['decide']>, materialRequirements?: readonly TaskMaterialRequirement[]): ReturnType<AssessorHost['engine']['decide']>
+  prepareTarget?(triggerId: string, target?: InitialTarget): Promise<void | InspectedTools>
+  selectTarget?(triggerId: string, target: InitialTarget | undefined, run: () => ReturnType<AssessorHost['engine']['decide']>, materialRequirements?: readonly TaskMaterialRequirement[], inspected?: InspectedTools): ReturnType<AssessorHost['engine']['decide']>
 }
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
@@ -300,11 +308,12 @@ export class MasterAssessor implements Assessor {
     signal?.throwIfAborted()
     let outcome: AssessmentOutcome = assessmentOutcome(result as Assessment, this.host.settings(), candidate.strength)
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
-    if (result.target_instance_id && (outcome.kind !== 'accept' || !this.host.selectTarget)) throw new Error('An execution target is available only for an accepted candidate in an organization with direct children')
-    if (outcome.kind === 'accept' && this.host.prepareTarget) await this.host.prepareTarget(triggerId, result.target_instance_id)
+    const target = result.target_instance_ids ?? result.target_instance_id
+    if (target && (outcome.kind !== 'accept' || !this.host.selectTarget)) throw new Error('An execution target is available only for an accepted candidate in an organization with direct children')
+    const inspected = outcome.kind === 'accept' ? await this.host.prepareTarget?.(triggerId, target) : undefined
     signal?.throwIfAborted()
     const run = () => this.host.engine.decide(triggerId, { ...outcome, evalId: candidate.evalId })
-    const decision = outcome.kind === 'accept' && this.host.selectTarget ? this.host.selectTarget(triggerId, result.target_instance_id, run) : run()
+    const decision = outcome.kind === 'accept' && this.host.selectTarget ? this.host.selectTarget(triggerId, target, run, undefined, inspected || undefined) : run()
     return { state: decision.kind, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), reason: reasonText(decision.reason) }
   }
   /** Aborts any in-flight thread context or repository read commands when the runtime stops. */

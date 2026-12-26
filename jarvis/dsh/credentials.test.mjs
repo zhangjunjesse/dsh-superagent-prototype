@@ -9,6 +9,8 @@ import { Store } from '../store.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { GlobalCredentials } from './credentials.mjs';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
+import { DshBridge } from '../process-runtime/dsh-bridge.mjs';
+import { available, nativeFixture } from '../process-runtime/native-host-fixture.mjs';
 import { messageData, toolData, fixedFrames, protectedFeedback } from './credential-guard.mjs';
 import { fixedRoleInstructions } from '../../lib/process-runtime.js';
 import { defaultPromptText, fixedDailyInstructions, JarvisPrompts } from './prompts.mjs';
@@ -273,6 +275,77 @@ for (const secret of ['Markdown', 'queued', 'request.quote', '不等待结果'])
     }
   });
 }
+
+for (const injected of [true, false]) {
+  test('active and retired credentials never enter the inbox, session events or bridge state with ' +
+    (injected ? 'injected credentials' : 'only the installed global guard'),
+  { skip: !available }, async t => {
+    const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
+    const f = fixture(t), secret = 'sample"' + randomBytes(12).toString('hex');
+    await f.credentials.save(write(secret));
+    const credentials = f.credentials;
+    credentials.install(host.ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
+    const bridge = new DshBridge(host.ctx, host.config, async () => assert.fail('Unexpected tool'), injected ? { credentials } : undefined);
+    host.beforeClose(() => bridge.close());
+    let steps = 0;
+    host.setResponder(async function* () {
+      steps++;
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    });
+    const request = (id, text) => ({ role: 'jarvis', sessionKey: 'delegation:' + id, requestId: 'prepare:' + id,
+      systemPrompt: 'Prepare the assignment.', text });
+    for (const state of ['active', 'retired']) {
+      if (state === 'retired') await credentials.save({ action: 'remove', name: 'APP_PASSWORD', revision: 1 });
+      for (const field of ['source', 'assignment', 'input', 'ancestor', 'split', 'split-input', 'normal']) {
+        const fragments = field === 'split' ? { source: secret.slice(0, 16), assignment: secret.slice(16) }
+          : field === 'split-input' ? { input: secret.slice(0, 16), ancestor: secret.slice(16) } : { [field]: secret };
+        const item = name => ({ text: fragments[name] ?? 'Read only', read: { tool: 'delegation_context_read' } });
+        const input = request(state + '-' + field, JSON.stringify({ inlineCardComplete: true, inlineContextComplete: true,
+          source: item('source'), source_inputs: [item('input')], ancestor_constraints: [{ assignment: item('ancestor') }],
+          assignment: item('assignment') }));
+        if (field === 'normal') Object.assign(input, { sessionKey: 'conversation-' + state, text: secret });
+        const run = bridge.run(input);
+        without(bridge.capabilityActivity(), secret, secret.slice(7));
+        assert.deepEqual(await run, { status: 'failed', text: '', error: protectedFeedback });
+        const { agent } = bridge.sessions.get(input.sessionKey);
+        const { events } = await host.ctx.sessionController.inspect(agent.id);
+        assert.equal(events.some(e => ['agent/inbox/spliced', 'user/message'].includes(e.type)), false);
+        without([events, agent.session.snapshotEvents(), JSON.parse(readFileSync(bridge.file, 'utf8'))], secret.slice(7, 16), secret.slice(16));
+      }
+    }
+    assert.equal(steps, 0);
+    assert.equal((await bridge.run(request('clean', 'Read only'))).status, 'complete');
+    assert.equal(steps, 1);
+  });
+}
+
+test('only exact preparation and file search guidance is fixed, including with retired values in inline material', async t => {
+  const f = fixture(t), instructions = fixedRoleInstructions();
+  f.db.prepare('INSERT INTO settings VALUES (?,1,?)').run('dsh-prompts', JSON.stringify({ text: savedRole0ff5f92 }));
+  const frames = fixedFrames({ ...instructions, preparationSession }, fixedDailyInstructions());
+  const prompts = new JarvisPrompts({ store: f.store, gateway: { connected: () => false },
+    catalog: [{ name: 'glob' }], allowed: () => true });
+  const system = prompts.snapshot().effectiveText + '\n你是"助手"' + instructions.guidance.preparation;
+  assert.ok(system.includes(savedRole0ff5f92));
+  assert.match(system, /多个项目共用/);
+  assert.match(system, /第一步就调用/);
+  const material = text => messageData({ messages: [
+    { role: 'system', source: { kind: 'system-prompt' }, content: [{ type: 'text', text: system }] },
+    { role: 'user', source: { kind: 'superjarvis-process', role: 'jarvis', sessionKey: 'delegation:example' },
+      content: [{ type: 'text', text: JSON.stringify({ inlineContextComplete: true, authority: instructions.guidance.authority,
+        assignment: { read: {}, text }, source_inputs: [{ text }] }) }] },
+  ] }, frames);
+  const secret = '多个项目共用';
+  await f.credentials.save(write(secret));
+  await f.credentials.save({ ...write('第一步就调用', 1), name: 'SECOND' });
+  for (const retired of [false, true]) {
+    if (retired) await f.credentials.save({ action: 'remove', name: 'APP_PASSWORD', revision: 2 });
+    const credentials = retired ? f.open() : f.credentials;
+    assert.equal(await credentials.includesSecret(material('检查文件')), false);
+    assert.equal(await credentials.includesSecret(material(secret)), true);
+    assert.equal(await credentials.includesSecret(material('第一步就调用')), true);
+  }
+});
 
 test('foreground report instructions are fixed, while edits and tool output remain subject to credential checks', async t => {
   const f = fixture(t), secret = '之前怎么答复';

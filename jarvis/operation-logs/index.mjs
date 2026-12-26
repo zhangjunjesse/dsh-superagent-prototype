@@ -4,6 +4,7 @@ import { Sources } from './sources.mjs';
 import { redactText } from './redact.mjs';
 import { workMatterLookup } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 // A profile owns one log store. Forked logs include a copied prefix that never executed here.
 function historyBinding(binding,session) {
@@ -11,6 +12,9 @@ function historyBinding(binding,session) {
   if(!header)return binding;
   if(header.id!==binding.sessionId||!Number.isSafeInteger(header.createdAt)||header.createdAt<0)
     throw new Error('Session header does not match the bound history');
+  if (header.parentSession != null && (typeof header.parentSession !== 'string' ||
+      !header.parentSession.trim() || header.parentSession === header.id))
+    throw new Error('Invalid Session parent');
   const inherited=session.inheritedEventCount??0;
   if(!Number.isSafeInteger(inherited)||inherited<0||(!header.isSeeded&&inherited>0)||
       (header.isSeeded&&session.inheritedEventCount==null))
@@ -23,14 +27,29 @@ function historyBinding(binding,session) {
 
 const legacyReason='旧日志没有持久历史身份，禁止把两代统计直接相加。';
 const receiptOwner=binding=>binding.historyId??'legacy:'+binding.sessionId;
+const segmentAt=(segments,seq)=>segments.findLast(segment=>segment.first<=seq)?.history;
+function segmentOwner(owner,segments,seq) {
+  const historyId = segmentAt(segments,seq);
+  return owner.historyId && historyId && historyId !== owner.historyId ? {...owner,historyId} : owner;
+}
+function coveredSegments(store,owner,segments,next) {
+  return segments.every(({first,history},i)=>{
+    const end = Math.min(next,segments[i+1]?.first ?? next);
+    return first >= end || store.historyCovered(history,first,end,segmentOwner(owner,segments,first));
+  });
+}
 // DSH revisions are comparable only for one persistence service and Session.
 // A missing/unsupported metadata probe always falls back to the verified read.
 async function historyStamp(persistence, sessionId, signal) {
   if (typeof persistence.stat !== 'function') return;
   try {
     const snapshot = await persistence.stat(sessionId, { signal });
-    if (snapshot?.header?.id === sessionId && typeof snapshot.revision === 'string' && snapshot.revision)
-      return snapshot;
+    if (snapshot?.header?.id === sessionId && typeof snapshot.revision === 'string' && snapshot.revision) {
+      // Some adapters reuse a mutable header. Compare its value, including
+      // the parent, independently of field order and subsequent mutations.
+      const {header,revision,sizeBytes,formatStatus,eventCount,inheritedEventCount} = snapshot;
+      return structuredClone({header,revision,sizeBytes,formatStatus,eventCount,inheritedEventCount});
+    }
   } catch { signal.throwIfAborted(); }
 }
 const validTime=value=>typeof value==='number'&&Number.isFinite(value)&&value>=0?new Date(value).toISOString():null;
@@ -106,6 +125,7 @@ function modelUsage(store,binding,event) {
 export class OperationLogs {
   constructor(ctx,{dataFile,runtime,system}={}) {
     this.ctx=ctx;this.dataFile=dataFile;this.runtime=runtime;this.system=system;
+    this.verified = new Map();
     this.sessions=new Map();this.statuses=new Map();this.completed=new Map();this.sessionIndex=0;this.closed=false;this.storageFailure='';
   }
   async start() {
@@ -115,7 +135,11 @@ export class OperationLogs {
       this.unsubscribe=this.ctx.on?.('session/event',(session,event)=>{
         // Unknown Sessions are neither inspected nor buffered. Later trusted discovery backfills them.
         const binding=this.sessions.get(session?.id);if(!binding||this.closing||this.closed)return;
-        try { this.sessionEvent(historyBinding(binding,session),event,false); }
+        this.completed.delete(binding.sessionId);
+        try {
+          const owner = historyBinding(binding,session);
+          this.sessionEvent(segmentOwner(owner,this.store.historySegments(owner),event?.seq),event,false);
+        }
         catch(error){this.storageFailure=redactText(error.message);}
       });
       await this.refresh();this.schedule();
@@ -216,6 +240,7 @@ export class OperationLogs {
     const known=[...this.sessions.values()],persistence=this.ctx.sessionPersistence;
     if (this.historyProvider !== persistence) {
       this.completed.clear();
+      this.verified.clear();
       this.historyProvider = persistence;
     }
     if(!persistence?.open){this.mark('sessions','模型与工具会话','unavailable','会话持久记录读取接口不可用；仅能接收已知会话的新事件。');return;}
@@ -226,19 +251,35 @@ export class OperationLogs {
       try {
         const prior = this.completed.get(binding.sessionId);
         const stamp = await historyStamp(persistence, binding.sessionId, controller.signal);
-        if (prior && stamp?.revision === prior.revision && stamp.eventCount === prior.next &&
+        if (prior && stamp && isDeepStrictEqual(stamp,prior.stamp) &&
             historyBinding(binding, { header: stamp.header, inheritedEventCount: prior.inherited }).historyId === prior.historyId &&
             this.store.cursor(prior.key) === prior.next &&
-            (prior.next === prior.inherited || this.store.eventReceipt(prior.historyId, prior.next - 1) === prior.fingerprint)) {
+            (prior.next === prior.inherited || this.store.eventReceipt(prior.lastHistory, prior.next - 1) === prior.fingerprint)) {
           if (this.store.cursor(legacy) > 0) {
             this.store.gap(legacy,{reason:legacyReason});
             this.mark('sessions','模型与工具会话','partial',legacyReason);
           }
           continue;
         }
+        this.completed.delete(binding.sessionId);
         handle=await persistence.open(binding.sessionId,'read',{signal:controller.signal});
         const owner=historyBinding(binding,handle),key=owner.historyId?'history-v2:'+owner.historyId:legacy;
-        const offset=Math.max(owner.inherited??0,this.store.cursor(key));
+        const cursor = this.store.cursor(key);
+        // A split can move the contiguous cursor behind a previously observed
+        // tail. Keep that lower bound across pages and process restarts.
+        const endKey = 'history-end:'+owner.historyId;
+        const savedEnd = owner.historyId ? this.store.cursor(endKey) : 0;
+        let offset=Math.max(owner.inherited??0,cursor);
+        const segments = this.store.historySegments(owner), archive = this.store.archiveRevision();
+        const stable = async () => (!stamp || isDeepStrictEqual(stamp,await historyStamp(persistence,binding.sessionId,controller.signal)))
+          && this.store.cursor(key) === cursor && this.store.archiveRevision() === archive;
+        const rewind = () => this.store.gap('rewind:'+key,{reason:'会话历史倒退或游标内容变化，计量不完整。'});
+        const withoutCount = stamp && stamp.eventCount === undefined;
+        if (handle.id != null && handle.id !== binding.sessionId ||
+            stamp && (!isDeepStrictEqual(handle.header,stamp.header) ||
+              stamp.inheritedEventCount != null && stamp.inheritedEventCount !== owner.inherited ||
+              !withoutCount && (!Number.isSafeInteger(stamp.eventCount) || stamp.eventCount < owner.inherited)))
+          throw new Error('Session metadata changed or inherited bounds are invalid');
         if(owner.historyId&&this.store.cursor(legacy)>0){
           this.store.gap(legacy,{reason:legacyReason});
           this.mark('sessions','模型与工具会话','partial',legacyReason);
@@ -246,54 +287,188 @@ export class OperationLogs {
         // Recheck one boundary event in the same read. A truncated log must not look caught up.
         const overlap=offset>(owner.inherited??0)?1:0;
         const page=await handle.read(offset-overlap,200+overlap,{signal:controller.signal});
-        if(overlap&&(page.events[0]?.seq!==offset-1||!this.store.eventMatches(receiptOwner(owner),page.events[0]))) {
-          this.store.gap('rewind:'+key,{reason:'会话历史倒退或游标内容变化，计量不完整。'});
+        const boundary = offset-1, anchor = page.events[0];
+        const anchorHistory = segmentAt(segments,boundary);
+        const changed = overlap && (anchor?.seq!==boundary || !this.store.eventMatches(anchorHistory,anchor));
+        if (changed && (!stamp || anchor?.seq!==boundary || !this.store.eventReceipt(anchorHistory,boundary))) {
+          if (!await stable()) continue;
+          rewind();
+          this.verified.delete(key);
+          if (stamp && !page.events.length && (withoutCount || stamp.eventCount < offset)) {
+            this.links.atomicPage(() => {
+              this.store.setCursor(endKey,Math.max(savedEnd,cursor));
+              this.store.setCursor(key,owner.inherited);
+            });
+          }
           throw new Error('Session history cursor changed');
         }
         let pending = page.events.slice(overlap);
-        // A provider may cap the read at one event. Keep the verified overlap
-        // and resume at the next sequence instead of asking for it forever.
-        if (overlap && !pending.length && (stamp?.eventCount == null || stamp.eventCount > offset))
+        let emptyOffset = !overlap && !pending.length ? offset : undefined;
+        const previous = this.verified.get(key);
+        const sameArchive = previous && previous.archive === archive;
+        const sameStamp = isDeepStrictEqual(previous?.stamp,stamp);
+        const growing = stamp && sameArchive && !changed && previous.next===offset &&
+          stamp.revision!==previous.stamp.revision && isDeepStrictEqual(stamp.header,previous.stamp.header) &&
+          isDeepStrictEqual(stamp.formatStatus,previous.stamp.formatStatus) &&
+          (withoutCount || stamp.eventCount>offset) &&
+          !(stamp.sizeBytes < previous.stamp.sizeBytes);
+        const readNext = async () => {
           pending = (await handle.read(offset,200,{signal:controller.signal})).events;
-        let next=offset,collision;
+          if (!pending.length) emptyOffset=offset;
+        };
+        if (growing && overlap && !pending.length) await readNext();
+        // The ingestion cursor can move ahead of prefix verification. Only
+        // reuse proof for this exact revision. On another append, resume the
+        // unfinished scan first, then revisit its earlier part under the new
+        // revision. The anchor itself was checked by the overlapping read.
+        let remaining=[], separateTail=[];
+        if (stamp && overlap) {
+          if (sameStamp && sameArchive && !changed && previous.next===offset) {
+            remaining=previous.remaining.map(range=>({...range}));
+          } else {
+            const resume=growing && pending[0]?.seq===offset ? previous.remaining[0]?.from : undefined;
+            const start=resume ?? owner.inherited;
+            if (start<boundary) remaining.push({from:start,to:boundary});
+            if (start>owner.inherited) remaining.push({from:owner.inherited,to:start});
+          }
+          let conflict;
+          for (let pages=0; remaining.length && pages<8; pages++) {
+            const range=remaining[0];
+            const prefix=await handle.read(range.from,Math.min(200,range.to-range.from),{signal:controller.signal});
+            if (!prefix.events.length) { conflict=range.from; break; }
+            for (const event of prefix.events) {
+              if (event?.seq!==range.from || !this.store.eventMatches(segmentAt(segments,range.from),event)) {
+                conflict=range.from; break;
+              }
+              range.from++;
+            }
+            if (conflict!==undefined) break;
+            if (range.from>=range.to) remaining.shift();
+          }
+          if (conflict!==undefined || changed) {
+            const first = conflict ?? boundary, history = segmentAt(segments,first);
+            if (!this.store.eventReceipt(history,first)) {
+              if (await stable()) this.store.gap('missing:'+history+':'+first,{reason:'会话历史缺少用于核对的事件记录，计量不完整。'});
+              throw new Error('Session history receipt missing');
+            }
+            // An edited local receipt alone is not evidence of a source rewrite.
+            if (sameStamp && !sameArchive) {
+              if (await stable()) rewind();
+              throw new Error('Session receipt changed without a new source revision');
+            }
+            // The replacement segment will be checked as it is ingested.
+            // Preserve any still unchecked range preceding the split.
+            remaining=remaining.filter(range=>range.from<first);
+            const tail=pending;
+            offset=first;
+            pending=first===boundary ? [anchor] : (await handle.read(first,Math.min(200,cursor-first),{signal:controller.signal})).events;
+            if (pending[0]?.seq!==first || this.store.eventMatches(history,pending[0])) {
+              if (await stable()) rewind();
+              throw new Error('Inconsistent Session history at divergence');
+            }
+            // Preserve the already-read append even if rebuilding the new
+            // segment takes several pages. Advance only over contiguous rows.
+            if (offset+pending.length===cursor) pending=pending.concat(tail);
+            else separateTail=tail;
+          }
+        }
+        // A provider may cap the read at one event.
+        if (overlap && !pending.length && emptyOffset!==offset && (stamp?.eventCount == null || stamp.eventCount > offset))
+          await readNext();
+        const next=offset+pending.length;
+        if (!Number.isSafeInteger(next)) throw new Error('Invalid Session history offset');
+        let eof = stamp && stamp.eventCount===next;
+        if (withoutCount) {
+          eof = emptyOffset===next || (await handle.read(next,1,{signal:controller.signal})).events.length===0;
+          if (eof && next===owner.inherited && next>0 &&
+              (await handle.read(next-1,1,{signal:controller.signal})).events[0]?.seq!==next-1)
+            throw new Error('Session history is shorter than its inherited prefix');
+        }
+        // A nonempty lookahead proves at least one more event exists, even
+        // when this page has reached the old bound. An empty read under the
+        // same revision cannot contradict that observation on a later page.
+        const priorObservation = sameStamp ? previous?.observedEnd ?? 0
+          : savedEnd && withoutCount ? this.store.observedHistoryEnd(endKey,stamp) : 0;
+        const observedEnd = Math.max(cursor+separateTail.length, withoutCount && !eof ? next+1 : 0, priorObservation);
+        if (!Number.isSafeInteger(observedEnd)) throw new Error('Invalid Session history end');
+        const knownEnd = Math.max(savedEnd,observedEnd);
+        if (eof && next<knownEnd) {
+          // An empty page cannot override this read's anchor or detached tail.
+          // For an older bound, confirm truncation at both ends under the
+          // same pre/post stamp, unless stat already supplies an exact count.
+          if (next<observedEnd) eof=false;
+          else if (withoutCount) {
+            const oldTail=await handle.read(knownEnd-1,1,{signal:controller.signal});
+            eof=!oldTail.events.length && !(await handle.read(next,1,{signal:controller.signal})).events.length;
+          }
+        }
+        const unfinishedEnd = next<knownEnd && !eof ? knownEnd : 0;
+        // Only the retained prefix can still authenticate legacy base receipts.
+        const retained = Math.min(next,offset,segments[1]?.first ?? next);
+        const legacyTools = eof && !remaining.length ? this.store.legacyToolSequences(owner,retained) : [];
+        const originals = [];
+        for (const seq of legacyTools.slice(-16)) {
+          const original = (await handle.read(seq,1,{signal:controller.signal})).events[0];
+          if (original?.seq !== seq || !this.store.eventMatches(owner.historyId,original)) {
+            if (await stable()) rewind();
+            throw new Error('Session history tool receipt changed');
+          }
+          originals.push(original);
+        }
+        // Never hold a SQLite transaction across I/O. Publish neither events
+        // nor cursor from a page whose metadata changed during any read.
+        if (!await stable()) continue;
+        let collision;
         try {
           const committed = this.links.atomicPage(() => {
-            for(const event of pending) {
-              if(this.closed)break;
-              if(event?.seq!==next || typeof event.type !== 'string' || !event.type.trim())
+            if (this.store.cursor(key)!==cursor) throw new Error('Session cursor changed during read');
+            const staged=separateTail.length ? pending.concat(separateTail) : pending;
+            for (const [index,event] of staged.entries()) {
+              const expected=index<pending.length ? offset+index : cursor+index-pending.length;
+              if (this.closed || event?.seq!==expected || typeof event.type !== 'string' || !event.type.trim())
                 throw new Error('Session history sequence or event type is invalid');
-              const result = this.sessionEvent(owner,event,true);
-              if(result?.failed) {
-                collision = result.collision;
+              const history = segmentAt(segments,event.seq);
+              if (stamp && owner.historyId && this.store.eventReceipt(history,event.seq) &&
+                  !this.store.eventMatches(history,event)) {
+                const branch = this.store.branchHistory(owner.historyId,event.seq);
+                segments.splice(segments.filter(segment=>segment.first<event.seq).length);
+                segments.push({first:event.seq,history:branch});
+                collision=['collision:'+history+':'+event.seq,{reason:'同一会话历史序号的内容不一致，计量不完整。'}];
+                this.store.gap(...collision);
+                this.store.gap('rewind:history-v2:'+history,{reason:'会话历史倒退或内容变化，旧记录仍可查看。'});
+              }
+              const result = this.sessionEvent(segmentOwner(owner,segments,event.seq),event,true);
+              if (result?.failed) {
+                collision=result.collision ?? collision;
                 throw new Error('Session event could not be indexed');
               }
-              next++;
             }
+            for (const original of originals) {
+              if (!this.store.eventMatches(owner.historyId,original,true)) throw new Error('Session tool receipt changed');
+            }
+            if (eof && next<knownEnd) rewind();
+            if (savedEnd!==unfinishedEnd || unfinishedEnd && observedEnd>priorObservation)
+              this.store.saveHistoryEnd(endKey,unfinishedEnd,stamp,observedEnd);
             this.store.setCursor(key,next);
           });
-          if (!committed) { this.completed.delete(binding.sessionId); continue; }
+          if (!committed) continue;
         } catch(error) {
-          // The failed page rolled back, but a conflict with a committed receipt
-          // must remain visible and must disqualify a purported ready closure.
           if (collision) this.store.gap(...collision);
           throw error;
         }
-        this.completed.delete(binding.sessionId);
-        // A provider may cap a page by bytes. Only the matching absolute event
-        // count can certify the end of a history, even on a very short read.
-        if (owner.historyId && stamp?.eventCount === next && Number.isSafeInteger(next) &&
-            this.store.historyCovered(owner.historyId,owner.inherited,next,owner)) {
-          const after = await historyStamp(persistence, binding.sessionId, controller.signal);
-          if (after?.revision === stamp.revision && after.eventCount === next &&
-              historyBinding(binding, { header: stamp.header, inheritedEventCount: owner.inherited }).historyId === owner.historyId &&
-              historyBinding(binding, { header: after.header, inheritedEventCount: owner.inherited }).historyId === owner.historyId) {
-            const fingerprint = next > owner.inherited ? this.store.eventReceipt(owner.historyId, next - 1) : null;
-            if (next === owner.inherited || fingerprint)
-              this.completed.set(binding.sessionId, { revision: stamp.revision, historyId: owner.historyId, inherited: owner.inherited, key, next, fingerprint });
-          }
-        } else if (!stamp && !pending.length &&
-            this.store.historyCovered(receiptOwner(owner),owner.inherited??0,next,owner)) {
-          // Legacy readers can report exhaustion for this pass only.
+        legacyTools.splice(legacyTools.length-originals.length);
+        if (owner.historyId && stamp) {
+          this.verified.set(key,{stamp,archive,next,remaining,observedEnd});
+          if (!eof || unfinishedEnd || remaining.length || legacyTools.length) continue;
+          const last = pending.at(-1) ?? page.events.at(-1), lastHistory=segmentAt(segments,next-1);
+          if (this.store.cursor(key) !== next ||
+              next > owner.inherited && (last?.seq !== next-1 || !this.store.eventMatches(lastHistory,last)) ||
+              !coveredSegments(this.store,owner,segments,next)) continue;
+          const fingerprint = next > owner.inherited ? this.store.eventReceipt(lastHistory,next-1) : null;
+          this.store.legacyTurns.delete(owner.historyId);
+          this.completed.set(binding.sessionId, { stamp, revision: stamp.revision, lastHistory,
+            historyId: owner.historyId, inherited: owner.inherited, key, next, fingerprint });
+        } else if (!stamp && !unfinishedEnd && !pending.length && coveredSegments(this.store,owner,segments,next)) {
           exhausted.add(binding.sessionId);
         }
       }catch(error){this.completed.delete(binding.sessionId);this.mark('sessions','模型与工具会话','partial','部分已知会话历史暂不可读，将继续回补：'+redactText(error.message));}

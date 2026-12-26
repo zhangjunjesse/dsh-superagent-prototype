@@ -6,8 +6,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
 import { Engine, type Policy } from '../src/core/index.ts'
 import { fingerprint } from '../src/jarvis-gateway/contracts.ts'
+import { delegationSourceInputText, delegationSourceText } from '../src/sources/delegation-context.ts'
 import type { DelegationEnvelope } from '../src/process-runtime/delegation-contract.ts'
 import { InboundDelegations } from '../src/process-runtime/delegation-ingress.ts'
+import { TaskMaterialFactSchema, TaskMaterialRequirementSchema } from '../src/process-runtime/task-materials.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRun, type ProcessRunResult, type ProcessRuntime, type ProcessRuntimeOptions } from '../src/process-runtime/runtime.ts'
 import { controlledNative, routeOriginal } from './fixtures/native-ports.ts'
 
@@ -473,6 +475,50 @@ async function saveNormally(request: ProcessRun, owner: ProcessRuntime): Promise
   await save(owner, request)
   return { status: 'complete', text: 'Prepared.' }
 }
+
+it('withholds inline text for a mismatched material target and rejects admission after the original preparation', async () => {
+  const task = handoff('material-target'), context = task.request.taskContext!
+  const requirement = TaskMaterialRequirementSchema.parse({ id: 'checks', kind: 'ci', resource: 'github/checks',
+    operation: 'verify', repository: 'example/sample', headSha: '2'.repeat(40), ciRun: 'run-1', description: 'Verify checks' })
+  context.materialRequirements = [requirement]
+  context.materialFacts = [TaskMaterialFactSchema.parse({ requirementId: requirement.id, targetInstanceId: 'other-child',
+    state: 'verified', resource: requirement.resource, repository: requirement.repository, headSha: requirement.headSha,
+    ciRun: requirement.ciRun, source: 'ci', principal: 'ci:fixture', observedAt: new Date().toISOString() })]
+  const h = fixture(saveNormally)
+  await h.owner.delegation(task)
+  await wait(async () => expect(await h.owner.delegation(task)).toMatchObject({
+    status: 'failed', summary: expect.stringContaining('bound to target other-child') }))
+  expect(h.requests).toHaveLength(1)
+  const card = JSON.parse(h.requests[0]!.text)
+  expect(card.inlineContextComplete).toBe(false)
+  expect(card.source).not.toHaveProperty('text')
+  expect(card.assignment).not.toHaveProperty('text')
+  expect((await h.owner.state()).tickets).toHaveLength(0)
+})
+
+it('delivers the complete authorized card before the first save and keeps recovery bound to the live invocation', async () => {
+  const task = handoff('inline'), r = task.request, context = r.taskContext!
+  context.sourceInputs = [{ instanceId: 'parent', ticketId: r.parentTicketId, decisionId: r.parentDecisionId,
+    inputId: 'reply', commandId: 'append', operation: 'append',
+    source: { ...context.source, human: true, triggerId: 'reply', text: 'Keep both lines.\nInclude the date.' } }]
+  r.path = ['root', 'parent']
+  r.lineage = [{ delegationId: 'ancestor', parentInstanceId: 'root', parentTicketId: 'ticket', parentAssignmentId: 'assignment',
+    parentDecisionId: 'decision', childInstanceId: 'parent', childTicketId: r.parentTicketId, childAssignmentId: r.parentAssignmentId,
+    childDecisionId: r.parentDecisionId, tools: r.tools, strength: 'explicit', scope: 'Read one file', assignment: 'Do not edit.' }]
+  const h = fixture(saveNormally)
+  await h.owner.delegation(task)
+  await wait(async () => expect((await h.owner.delegation(task)).ticketId).toBeTruthy())
+  expect(h.requests).toHaveLength(1)
+  const launch = h.requests[0]!
+  expect(launch.systemPrompt).toContain('inlineContextComplete')
+  const { inlineBinding, ...card } = JSON.parse(launch.text)
+  expect(inlineBinding).toBe(fingerprint([launch.sessionKey, launch.requestId, card]))
+  expect(card).toMatchObject({ inlineCardComplete: true, inlineContextComplete: true,
+    source: { text: delegationSourceText(context.source) }, assignment: { text: context.assignment },
+    source_inputs: [{ text: delegationSourceInputText(context.sourceInputs[0]!) }],
+    ancestor_constraints: [{ assignment: { text: 'Do not edit.' } }] })
+  await expect(h.owner.tool({ ...launch, name: 'delegation_context_read', args: { section: 'card' } })).rejects.toThrow()
+})
 
 it('keeps one authorized preparation Session across serial handoffs and restart, with separate commands, reads, requests and child tickets', async () => {
   const tasks = ['first', 'second', 'third'].map(handoff), reads: string[] = []

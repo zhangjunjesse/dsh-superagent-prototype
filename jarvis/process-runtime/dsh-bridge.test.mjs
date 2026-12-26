@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { DshBridge } from './dsh-bridge.mjs';
+import { channel } from 'node:diagnostics_channel';
 
 const request = (changes = {}) => ({ sessionKey: 'conversation', role: 'jarvis', requestId: 'request-1', text: 'Please handle this task', systemPrompt: 'Serve this instance.', ...changes });
 
@@ -104,6 +105,36 @@ function fixture(t) {
   });
   return { ...runtime, root, config, bridge };
 }
+
+test('preparation reads may overlap, saves stay exclusive and diagnostic timing contains no payloads', async t => {
+  const f = fixture(t), timing = channel('jarvis.preparation.tool'), samples = [];
+  const collect = sample => samples.push(sample);
+  timing.subscribe(collect);
+  t.after(() => timing.unsubscribe(collect));
+  const reads = [], ready = Promise.withResolvers();
+  const bridge = f.bridge(f.config(), async ({ name, args }) => {
+    if (name === 'delegation_prepare') return { prepared: true };
+    reads.push(args.section);
+    if (reads.length === 2) ready.resolve();
+    await ready.promise;
+    return { text: 'Private input' };
+  });
+  f.scripts.push(async ({ agent, call }) => {
+    assert.equal(agent.ctx.definitions.get('delegation_context_read').isConcurrencySafe(), true);
+    assert.equal(agent.ctx.definitions.get('delegation_prepare').isConcurrencySafe(), false);
+    await Promise.all(['source', 'assignment'].map(section => call('delegation_context_read', { section })));
+    assert.deepEqual(await call('delegation_prepare', { summary: 'Private summary' }), { prepared: true });
+    return 'Done';
+  });
+  const result = await bridge.run(request({ sessionKey: 'delegation:timing', requestId: 'prepare:timing' }));
+  assert.equal(result.status, 'complete', f.errors[0]?.message);
+  assert.deepEqual(reads, ['source', 'assignment']);
+  assert.deepEqual(samples.map(s => s.name), ['delegation_context_read', 'delegation_context_read', 'delegation_prepare']);
+  for (const sample of samples) {
+    assert.deepEqual(Object.keys(sample).sort(), ['durationMs', 'name']);
+    assert.ok(Number.isFinite(sample.durationMs) && sample.durationMs >= 0);
+  }
+});
 
 test('Worker models and skills stay scoped, and explicit write access permits only workspace writes', async t => {
   const f = fixture(t), config = f.config('a', { workerTools: ['read','write'], workerSkills: ['review-code'],

@@ -119,6 +119,9 @@ it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission',
         }
         if (card.kind === 'candidate') { await routeOriginal(turn, 'Repair and validate marker', id === 'parent' ? 'child' : undefined); return }
         if (card.kind !== 'result_review' || id !== 'parent') return
+        expect(card.reply_channel).toBe(true)
+        expect(card.instruction).toContain('remaining_work')
+        expect(turn.policy.tools.some(tool => tool.name === 'orchestrator_reply')).toBe(true)
         const saved = JSON.parse(await originalText(turn, card.read))
         expect(await originalText(turn, card.original_request)).toContain(source)
         expect(card.scope).toBe('Repair and validate marker')
@@ -149,7 +152,7 @@ it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission',
             instructions: `Validate repair.txt at sha256 ${revision}. Record the tested SHA and observed result. Keep the original repair evidence.`,
             ...(target === 'child' ? { target_instance_id: 'child' } : {}) }
           const args = { ticket_id: card.ticket_id, assignment_id: card.assignment_id, review_id: card.review_id, decision }
-          await turn.tool('orchestrator_result_review', args)
+          expect(await turn.tool('orchestrator_result_review', args)).toMatchObject({ reply_channel: true, ticket: { reply_channel: true } })
           await turn.tool('orchestrator_result_review', args)
           continued = true
         } else {
@@ -198,8 +201,9 @@ it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission',
         expect(validatedRevision).toBe(handoff[0]!.version.sha256)
         expect(readFileSync(received, 'utf8')).toBe('repaired-marker-v1\n')
         writeFileSync(join(turn.policy.cwd, 'validation.txt'), `tested_sha256=${validatedRevision}\nobserved=repaired-marker-v1\npassed=true\n`)
-        await turn.tool('orchestrator_report', { state: 'ready', summary: `Validation passed for sha256 ${validatedRevision}; observed the repaired marker.`,
+        const reported = await turn.tool('orchestrator_report', { state: 'ready', summary: `Validation passed for sha256 ${validatedRevision}; observed the repaired marker.`,
           artifacts: [{ path: 'validation.txt', title: 'Versioned validation evidence' }] })
+        if (id === 'parent') expect(reported).not.toHaveProperty('terminal_completion')
       }
     })
     if (id === 'parent' && history) {

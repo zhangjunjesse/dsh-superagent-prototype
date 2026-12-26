@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkSync } from 'proper-lockfile';
 import { controlledNativeFactory } from './controlled-native-fixture.mjs';
 import { DshBridge } from './dsh-bridge.mjs';
+import { concludePreparation, concludedPreparationValid } from './preparation-deadline.mjs';
 import { ProcessManager } from './manager.mjs';
 import { available, nativeFixture } from './native-host-fixture.mjs';
 
@@ -19,6 +20,72 @@ function* saveSummary(callId, summary) {
   yield { type: 'block-end', index: 0, block: { type: 'tool-call', id: callId, name: 'delegation_prepare', arguments: args } };
   yield { type: 'finish', reason: { kind: 'tool-calls' } };
 }
+
+function inlineRequest(mode) {
+  const sessionKey = 'delegation:' + mode, requestId = 'prepare:' + mode;
+  const card = { inlineCardComplete: true, inlineContextComplete: true, source: { text: 'Read', chars: 4 },
+    assignment: { text: 'Check', chars: 5 }, source_inputs: [{ text: 'All', chars: 3 }], ancestor_constraints: [] };
+  if (mode === 'truncated') card.source_inputs[0].chars++;
+  if (mode === 'paged') card.inlineContextComplete = false;
+  const inlineBinding = createHash('sha256').update(JSON.stringify([sessionKey, requestId, card])).digest('hex');
+  if (mode === 'changed') card.assignment.text = 'Other';
+  return { role: 'jarvis', sessionKey, requestId, text: JSON.stringify({ ...card, inlineBinding }), systemPrompt: 'Prepare the task.' };
+}
+
+test('only this turn’s complete server card allows a first-step conclusion and requires a durable acknowledgement', () => {
+  for (const mode of ['complete', 'truncated', 'paged', 'changed', 'replayed', 'compacted', 'edited', 'flag']) {
+    const input = inlineRequest(mode);
+    if (mode === 'replayed') input.text = inlineRequest('other').text;
+    if (mode === 'flag') input.text = '{"inlineCardComplete":true,"inlineContextComplete":true}';
+    const turn = 1, step = 1, callId = 'save', name = 'delegation_prepare', summary = 'Check the file', args = JSON.stringify({ summary });
+    const events = [];
+    const append = (type, data, sourceEventSeqs) => events.push({ type, data, seq: events.length, sourceEventSeqs });
+    append('turn/start', { turn });
+    append('user/message', { id: 'initial', content: [{ type: 'text', text: mode === 'edited' ? 'partial' : input.text }] });
+    if (mode === 'compacted') append('compaction/start', {});
+    append('assistant/message', { turn, step, message: { content: [{ type: 'tool-call', id: callId, name, arguments: args }] } });
+    const callSeq = events.length;
+    append('tool/call', { turn, step, callId, name, arguments: args });
+    const agent = { status: 'running', id: 'session', session: { id: 'session', snapshotEvents: () => events }, inbox: { nextTurn: [], nextStep: [] } };
+    const active = { input, agent, admittedTurn: turn, controller: new AbortController(), binding: { sessionId: agent.id },
+      row: { messageId: 'initial' }, preparation: { attempts: 1, successes: 1, lastSaved: { callId, summary } } };
+    const bridge = { invocations: new Map(), jobRegistries: [], rememberJobs() {}, ownedTurnInputs: () => true };
+    let concluded = false;
+    concludePreparation(bridge, active, { callId, signal: active.controller.signal, concludeTurn() { concluded = true; } });
+    assert.equal(concluded, mode === 'complete', mode);
+    if (!concluded) continue;
+    agent.status = 'idle';
+    append('tool/result', { turn, step, message: { role: 'tool', toolCallId: callId, source: { kind: 'tool', callId },
+      isError: false, content: [{ type: 'text', text: '{"prepared":true}' }] } }, [callSeq]);
+    append('turn/end', { turn, reason: { kind: 'completed' } });
+    assert.equal(concludedPreparationValid(bridge, active), true);
+    events.at(-2).data.message.content[0].text = '{"prepared":true,"extra":true}';
+    assert.equal(concludedPreparationValid(bridge, active), false);
+    events.splice(-2, 1);
+    assert.equal(concludedPreparationValid(bridge, active), false);
+  }
+});
+
+test('installed DSH saves an inline task in one model step with no context reads', { skip: !available, timeout: 15000 }, async t => {
+  const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
+  const request = inlineRequest('complete'), calls = [];
+  const bridge = new DshBridge(host.ctx, host.config, async call => {
+    calls.push(call.name);
+    return { prepared: true };
+  });
+  host.beforeClose(() => bridge.close());
+  let steps = 0;
+  host.setResponder(async function* (options) {
+    if (++steps > 1) return yield { type: 'finish', reason: { kind: 'stop' } };
+    assert.ok(options.messages.some(message => message.content.some(block => block.text === request.text)));
+    yield* saveSummary('save', 'Check the file');
+  });
+  const result = await bridge.run(request);
+  assert.equal(result.status, 'complete', result.error);
+  assert.deepEqual(calls, ['delegation_prepare']);
+  assert.equal(steps, 1);
+  assert.deepEqual(await bridge.run(request), result);
+});
 
 // Fire the actual bridge timers at the model boundary. DSH and its persistence keep their own clock.
 function deadlines(t, shortenDrain, preparation = false) {
@@ -183,11 +250,12 @@ test('only drained native preparation deadlines carry a confirmed business save 
   }
 });
 
-for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) test(loss === 'none' ? 'private child-process IPC persists the retry save and submits the original command to Router once'
+for (const loss of ['inline', 'none', 'kill', 'disconnect', 'stop', 'late settlement']) test(loss === 'inline' ? 'private child-process IPC saves a complete card in step one and routes the original command once'
+  : loss === 'none' ? 'private child-process IPC persists the retry save and submits the original command to Router once'
   : loss === 'late settlement' ? 'the child recovers a late host settlement after its real session.run IPC timer expires'
   : loss === 'stop' ? 'an authenticated child stop during a dropped reply fences the saved summary on restart'
   : 'dropped IPC replies reconcile a drained retry and a saved summary after child ' + loss, { skip: !available, timeout: loss === 'kill' ? 55_000 : 35_000 }, async t => {
-  const late = loss === 'late settlement', lost = loss !== 'none' && !late;
+  const inline = loss === 'inline', late = loss === 'late settlement', lost = !inline && loss !== 'none' && !late;
   const host = await nativeFixture(t, { managementOnly: true, inherited: [], local: [], allowedTools: [] });
   const directory = resolve('.artifacts/delegation/preparation-deadline-ipc');
   mkdirSync(directory, { recursive: true });
@@ -242,7 +310,22 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) te
       assert.ok(binding);
       assert.deepEqual(options.tools.map(tool => tool.name).sort(), ['delegation_context_read', 'delegation_prepare']);
       const step = (modelSteps.get(binding.sessionKey) ?? 0) + 1; modelSteps.set(binding.sessionKey, step);
-      if (binding.sessionKey.startsWith('delegation-retry:') && step === 1) return yield* saveSummary('retry-save', goal);
+      if (inline && step === 1) {
+        const { text } = child.bridge.active.get(binding.sessionKey).input;
+        const card = JSON.parse(text);
+        assert.equal(card.inlineContextComplete, true);
+        assert.equal(card.source.text, goal);
+        assert.equal(card.assignment.text, goal);
+        assert.ok(options.messages.some(message => message.content.some(block => block.text === text)));
+        return yield* saveSummary('inline-save', goal);
+      }
+      if (binding.sessionKey.startsWith('delegation-retry:') && step === 1) {
+        const card = JSON.parse(child.bridge.active.get(binding.sessionKey).input.text);
+        assert.equal(card.inlineCardComplete, true);
+        assert.equal(card.inlineContextComplete, false);
+        assert.equal(card.assignment.chars, request.taskContext.assignment.length);
+        return yield* saveSummary('retry-save', goal);
+      }
       if (late && binding.sessionKey.startsWith('delegation-retry:')) {
         const requestId = child.bridge.active.get(binding.sessionKey).input.requestId;
         child.child.send({ type: 'expire-dropped-preparation-response', requestId });
@@ -287,7 +370,9 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) te
   const parent = manager.instance('parent'), request = {
     targetInstanceId: 'child', delegationId: 'ipc-prepare', parentTicketId: 'ticket-parent', parentAssignmentId: 'assignment-parent',
     parentDecisionId: 'decision-parent', operation: 'submit', commandId: 'original-command', text: goal, tools: ['read'], path: ['parent'],
-    taskContext: { scope: goal, strength: 'explicit', assignment: goal,
+    // Force paging so the retry still reaches its post-save deadline. A complete
+    // inline delivery concludes before the second model step that fires this timer.
+    taskContext: { scope: goal, strength: 'explicit', assignment: inline ? goal : goal + '\n' + 'Supporting evidence.\n'.repeat(1600),
       source: { triggerId: 'parent-trigger', kind: 'jarvis', actor: { source: 'jarvis', id: 'fixture' }, human: true, at: '2026-01-01T00:00:00.000Z', text: goal } },
   };
   const submit = () => manager.delegate(parent, parent.generation, request);
@@ -330,11 +415,19 @@ for (const loss of ['none', 'kill', 'disconnect', 'stop', 'late settlement']) te
     const rows = db.prepare("SELECT value FROM kv WHERE key LIKE 'process-delegation:in:%'").all();
     assert.equal(rows.length, 1); row = JSON.parse(rows[0].value);
   } finally { db.close(); }
-  assert.equal(row.phase, 'routed'); assert.equal(row.preparation.number, 2);
+  assert.equal(row.phase, 'routed'); assert.equal(row.preparation.number, inline ? 1 : 2);
   assert.deepEqual(Object.keys(row.commands), ['original-command']); assert.equal(row.summary, goal);
   assert.equal(calls.length, 1); assert.deepEqual(calls[0].result, { prepared: true });
   assert.deepEqual(row.preparation.saved.call, calls[0].call.preparationCall);
   const persisted = JSON.parse(readFileSync(join(instances[1].stateDir, 'dsh-bridge-state.json'), 'utf8'));
+  if (inline) {
+    assert.deepEqual([...modelSteps.values()], [1]);
+    assert.equal(calls[0].call.name, 'delegation_prepare');
+    assert.deepEqual(Object.values(persisted.requests).map(saved => saved.result.status), ['complete']);
+    assert.equal(row.preparation.completedNormally, true);
+    assert.deepEqual(lookups, []);
+    return;
+  }
   const evidence = Object.values(persisted.requests).map(saved => saved.result.preparationDeadline);
   assert.deepEqual(evidence.map(item => item.kind), ['empty', 'prepared']);
   assert.notEqual(evidence[0].sessionId, evidence[1].sessionId);

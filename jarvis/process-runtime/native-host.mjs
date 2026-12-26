@@ -578,7 +578,9 @@ export class NativeHost {
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
         sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy', text: policy.prompt, interpolate: false }] : assembly.sections,
-        tools: assembly.tools.filter(tool => allowed.has(tool.name)) };
+        tools: assembly.tools.filter(tool => allowed.has(tool.name)).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
+          ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
+          : tool) };
     }, { prepend: true }));
     binding.disposers.push(scope.on('agent/request', async (_payload, next) => {
       this.capabilityAdmission();
@@ -724,6 +726,40 @@ export class NativeHost {
     }
     return result;
   }
+  // The loop schedules siblings lazily. An idle invocation registry alone cannot prove this is the last call.
+  concludeReport(binding, assignmentId, execution, result) {
+    const completed = result?.terminal_completion, { agent, policy, id } = binding;
+    if (!completed || completed.outcome !== 'completed' || result.reported !== true || result.attention || result.department_wait ||
+        execution.arguments.state !== 'ready' || execution.parent || execution.agent !== agent || execution.signal.aborted ||
+        binding.parent || binding.role !== 'worker' || !assignmentId || !policy.ticketId || completed.ticket_id !== policy.ticketId ||
+        assignmentId !== completed.assignment_id || assignmentId !== binding.assignmentId || policy.assignmentId !== assignmentId ||
+        this.bindings.get(id) !== binding || binding.toolInvocations?.get(execution.callId) !== 'orchestrator_report' ||
+        binding.toolInvocations.size !== 1 || this.lifecycleStopping || this.closed || this.closing || !this.isCurrent() ||
+        agent.inbox.nextTurn.length || agent.inbox.nextStep.length || typeof execution.concludeTurn !== 'function') return;
+    const events = agent.session.snapshotEvents();
+    const index = events.findLastIndex(event => ['assistant/message', 'turn/end', 'step/end', 'step/start'].includes(event.type));
+    const response = events[index];
+    if (response?.type !== 'assistant/message' || response.data.interrupted) return;
+    const calls = response.data.message.content.filter(block => block.type === 'tool-call');
+    const last = calls.at(-1);
+    if (last?.id !== execution.callId || last.name !== 'orchestrator_report') return;
+    const settled = new Set(events.slice(index + 1).filter(event => event.type === 'tool/result').map(event => event.data.message.toolCallId));
+    if (calls.slice(0, -1).some(call => !settled.has(call.id))) return;
+    // Claimed inputs remain in the deduplication set after their user messages have been committed.
+    const claimed = new Set(binding.inFlightInputs);
+    for (let i = index - 1; i >= 0 && claimed.size; i--) if (events[i].type === 'user/message') claimed.delete(events[i].data.id);
+    if (claimed.size || this.journal.deliveries(id).some(row => !['acknowledged', 'revoked'].includes(row.state))) return;
+    const owners = this.backgroundOwners(id);
+    for (const child of this.bindings.values()) if (child.parent === id) {
+      if (child.agent.status !== 'idle' || child.agent.inbox.nextStep.length || child.agent.inbox.nextTurn.length) return;
+      owners.add(child.id);
+    }
+    if (this.uncertainBackground(owners).length) return;
+    for (const registry of new Set([...this.backgroundServices.get('jobs'), this.ctx.get('jobs')].filter(Boolean))) {
+      for (const owner of owners) if (registry.list(owner).some(job => job.owner === owner && ['running', 'stopping'].includes(job.status))) return;
+    }
+    execution.concludeTurn();
+  }
   async refresh(binding, descendant = false) {
     const { scope, agent, policy } = binding;
     binding.restriction?.(); binding.restriction = undefined;
@@ -785,6 +821,7 @@ export class NativeHost {
             const draft = definition.name === 'research_propose_candidate';
             const result = await this.owner('tool', { sessionId: binding.id, name: definition.name, args, ...(assignmentId && { assignmentId }),
               ...((draft || definition.name === 'orchestrator_report') && nativeFileAccess() && { nativeFileAccess: true }) }, execution.signal);
+            if (definition.name === 'orchestrator_report') this.concludeReport(binding, assignmentId, execution, result);
             if (draft) {
               this.capabilityAdmission(); execution.signal?.throwIfAborted();
               if (!nativeFileAccess()) throw new Error('Research draft Worker file access changed');
@@ -1115,10 +1152,13 @@ export class NativeHost {
     if (method === 'killJobs') return this.executor.killJobs(binding.id, input.reason, new Set(input.except));
     throw new Error('Unsupported native host operation');
   }
-  async drainBackground(sessionId, reason, keepInbox) {
+  backgroundOwners(sessionId) {
     // The persistent native ownership catalog includes descendants disposed by
     // drainChildren. Their shell jobs still require their exact owner's cleanup.
-    const ids = new Set([sessionId, ...this.journal.sessions().filter(row => row.parent === sessionId).map(row => row.id)]);
+    return new Set([sessionId, ...this.journal.sessions().filter(row => row.parent === sessionId).map(row => row.id)]);
+  }
+  async drainBackground(sessionId, reason, keepInbox) {
+    const ids = this.backgroundOwners(sessionId);
     const agents = [...ids].map(id => this.ctx.agents.get(id)).filter(Boolean), failures = [];
     const registries = new Set([...this.backgroundServices.get('jobs'), this.ctx.get('jobs')].filter(Boolean));
     // A native child disposal also releases its jobs registry. If cancellation

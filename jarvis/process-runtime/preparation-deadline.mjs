@@ -126,6 +126,28 @@ function idleExcept(bridge, active, execution) {
   return true;
 }
 
+// The authenticated business process reserves this frame (including for legacy
+// free-text titles). Its digest binds the exact serialized card to this request.
+// Never take a completeness claim from tool arguments, a summary or a prior turn.
+function deliveredInline(active, body, message) {
+  const { text, sessionKey, requestId } = active.input;
+  if (text.length > 7800 || !text.startsWith('{"inlineCardComplete":true,') ||
+      body.some(event => event.type === 'compaction/start' || event.data.source?.kind === 'compact-checkpoint' ||
+        event.type === 'assistant/message' && event !== message)) return false;
+  const input = body.find(event => event.type === 'user/message' && event.data.id === active.row.messageId);
+  if (!input || input.seq >= message.seq || input.data.content?.length !== 1 ||
+      input.data.content[0].type !== 'text' || input.data.content[0].text !== text) return false;
+  let parsed;
+  try { parsed = JSON.parse(text); } catch { return false; }
+  const { inlineBinding, ...card } = parsed;
+  if (card.inlineContextComplete !== true || card.card || !Array.isArray(card.ancestor_constraints) ||
+      !Array.isArray(card.source_inputs ?? [])) return false;
+  const full = item => typeof item?.text === 'string' && item.text.length === item.chars;
+  return full(card.source) && full(card.assignment) && card.ancestor_constraints.every(link => full(link?.assignment)) &&
+    (card.source_inputs ?? []).every(full) &&
+    inlineBinding === createHash('sha256').update(JSON.stringify([sessionKey, requestId, card])).digest('hex');
+}
+
 /** Tool dispatch events alone omit later calls in the same step. Inspect the complete committed assistant message. */
 export function concludePreparation(bridge, active, execution) {
   const { preparation, agent } = active;
@@ -140,9 +162,9 @@ export function concludePreparation(bridge, active, execution) {
   const batch = message.data.message.content.filter(block => block.type === 'tool-call');
   if (batch.length !== 1 || batch[0].name !== 'delegation_prepare' || batch[0].id !== call.data.callId ||
       batch[0].arguments !== call.data.arguments || preparation.lastSaved.callId !== call.data.callId) return;
-  // Legacy preparations with no material read keep their ordinary final step. This is a scheduling
-  // optimization only. Reading a page is never accepted as proof of complete model request coverage.
-  if (calls.length < 2 || !calls.slice(0, -1).every(read => {
+  // Only a complete, current delivery can skip the prior successful read requirement.
+  if (calls.length === 1 && !deliveredInline(active, own.body, message)) return;
+  if (!calls.slice(0, -1).every(read => {
     const result = linkedResult(own.body, read);
     return read.data.name === 'delegation_context_read' && result && result.seq < message.seq &&
       result.data.message.isError === false && !result.data.error;

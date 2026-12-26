@@ -964,3 +964,69 @@ test('a resumed Worker keeps the current instruction but drops stale updates eve
   assert.match(messages, /CURRENT_BUSINESS_RULES/);
   assert.doesNotMatch(messages, /OLD_HOST_RULES|MISSING_HOST_FILE/);
 });
+
+test('only a verified terminal report concludes the native Worker turn', { skip: !available, timeout: 20000 }, async t => {
+  let scenario, reports = 0;
+  const f = await nativeFixture(t, { local: [], inherited: [], allowedTools: [], businessTool: async (_id, name) => {
+    if (name !== 'orchestrator_report') return {};
+    reports++;
+    const { ticketId, assignmentId } = f.policy();
+    const terminal = { ticket_id: ticketId, assignment_id: assignmentId, outcome: 'completed' };
+    if (scenario === 'other ticket') terminal.ticket_id = 'other';
+    if (scenario === 'obsolete') terminal.assignment_id = 'previous';
+    if (scenario === 'cancelled') terminal.outcome = 'stopped';
+    if (scenario === 'pending input') f.host.bindings.get(f.policy().sessionId).inFlightInputs.add('uncommitted');
+    if (['review', 'thread', 'waiting', 'failed'].includes(scenario)) return { reported: true, notification: 'orchestrator' };
+    return { reported: true, terminal_completion: terminal };
+  } });
+  f.setPolicy({ tools: ['orchestrator_report', 'inspect'].map(name => ({ name, description: name,
+    parameters: { type: 'object', additionalProperties: true } })) });
+  await f.ensure();
+  const { sessionId } = f.policy(), agent = f.ctx.agents.get(sessionId);
+  const jobs = f.host.backgroundServices.get('jobs');
+  const childId = 'disposed-report-child';
+  f.host.journal.bind({ id: childId, parent: sessionId, role: 'worker', cwd: f.config.workspace, assignmentId: f.policy().assignmentId });
+  assert.equal(f.host.bindings.has(childId), false);
+  const registry = { list: owner => scenario === 'job' || (scenario === 'disposed child job' && owner === childId)
+    ? [{ owner, id: 'active', status: 'running' }] : [] };
+  jobs.add(registry);
+  f.beforeClose(() => jobs.delete(registry));
+  for (scenario of ['clean', 'review', 'thread', 'waiting', 'failed', 'cancelled', 'other ticket', 'obsolete', 'job', 'disposed child job', 'pending input', 'later call', 'last call']) {
+    const before = f.modelCalls.length, prior = reports;
+    f.setResponder(async function* () {
+      if (f.modelCalls.length > before + 1) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: 'Done' };
+        yield { type: 'block-end', index: 0, block: { type: 'text', text: 'Done' } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
+      const names = ['orchestrator_report'];
+      if (scenario === 'later call') names.push('inspect');
+      if (scenario === 'last call') names.unshift('inspect');
+      for (const [index, name] of names.entries()) {
+        const id = crypto.randomUUID();
+        const raw = JSON.stringify({ state: scenario === 'failed' ? 'failed' : scenario === 'waiting' ? 'blocked' : 'ready' });
+        yield { type: 'block-start', index, blockType: 'tool-call' };
+        yield { type: 'tool-call-delta', index, id, name, argumentsDelta: raw };
+        yield { type: 'block-end', index, block: { type: 'tool-call', id, name, arguments: raw } };
+      }
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+    });
+    await f.transport.sessions.deliver({ sessionId, requestId: 'report-' + before, text: scenario, mode: 'queue' });
+    await agent.whenIdle();
+    f.host.bindings.get(sessionId).inFlightInputs.delete('uncommitted');
+    assert.deepEqual(f.errors, []);
+    assert.equal(reports, prior + 1, scenario);
+    assert.equal(f.modelCalls.length - before, ['clean', 'last call'].includes(scenario) ? 1 : 2, scenario);
+  }
+});
+
+test('Router job output inspection advertises bounded waits and refuses a long wait', { skip: !available }, async t => {
+  const f = await nativeFixture(t, { role: 'orchestrator', local: [], allowedTools: ['job_output'], inherited: ['job_output'] });
+  await f.ensure();
+  const { tools } = await f.assemble(undefined, new AbortController().signal);
+  assert.match(tools.find(tool => tool.name === 'job_output').description, /wait: false.*5000.*automatically/);
+  assert.equal((await f.execute('job_output', { wait: true, timeout_ms: 5001 })).isError, true);
+  assert.equal((await f.execute('job_output', { wait: false })).isError, false);
+});

@@ -229,6 +229,8 @@ export class ProcessRuntime {
   private closed = false
   private closing?: Promise<void>
   private ticking?: Promise<void>
+  private idleRevision?: string
+  private activeRevision?: string
   private readonly pumpHealth = this.board.claim('process-pump')
 
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, private readonly options: ProcessRuntimeOptions) {
@@ -244,6 +246,7 @@ export class ProcessRuntime {
     const original = this.original
     this.store = original.runtime.store; this.engine = original.runtime.engine
     this.ledger = original.ledger; this.gateway = original.gateway; this.pump = original.pump
+    this.pump.observeStore(() => this.store.committedVersions()?.revision)
     this.draftHistory = new GithubDraftHistoryTracker(this.store, this.ledger, this.gateway)
     this.inbound = original.inbound; this.delegated = original.delegated; this.taskFiles = original.taskFiles
     this.ready = original.ready.then(async () => {
@@ -262,6 +265,9 @@ export class ProcessRuntime {
   }
   private async tick(): Promise<void> {
     if (this.stopping || this.closed) return
+    const idle = this.pump.idleRevision(!!this.host.readGithubDraftHistory)
+    if (idle !== undefined && idle === this.idleRevision) return
+    this.idleRevision = undefined
     if (this.host.readGithubDraftHistory) void this.draftHistory.poll(record =>
       this.host.readGithubDraftHistory!({ operationId: record.operationId })).catch(error => this.pumpHealth.set({ state: 'error', detail: fault(error) }))
     return this.ticking ??= (async () => {
@@ -269,7 +275,18 @@ export class ProcessRuntime {
       await this.original.reconcileDepartments()
       this.original.reconcileDepartmentNotices()
       const cancelling = this.store.tickets.cancelling()
-      if (!cancelling.length) return
+      if (!cancelling.length) {
+        // Keep the native retry, preparation, question and catalog timers in
+        // charge whenever their owners still have work, including handoffs.
+        if (idle === undefined || idle === this.activeRevision) return
+        if (!this.original.departments.active().length &&
+          !this.store.db.prepare(`SELECT 1 FROM kv WHERE lower(key) GLOB 'process-delegation:in:*'
+            AND json_extract(value,'$.phase') IN ('queued','preparing') LIMIT 1`).get() &&
+          !this.delegated.list().some(row => !row.finished || row.handoff && !row.stopped) &&
+          idle === this.pump.idleRevision(!!this.host.readGithubDraftHistory)) this.idleRevision = idle
+        else this.activeRevision = idle
+        return
+      }
       const outstanding = new Set(this.delegated.list().filter(row => row.snapshot?.executionStopped !== true).map(row => row.request.parentTicketId))
       const localStops = cancelling.filter(ticket => !outstanding.has(ticket.id))
       const results = await Promise.allSettled(localStops.map(async ticket => {

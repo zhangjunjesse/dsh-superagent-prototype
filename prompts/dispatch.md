@@ -4,6 +4,8 @@ Config or access changes invalidate in-flight assessments; the host re-queues th
 
 Explicit requests from allowed senders arrive as candidates with strength=explicit.
 Route them with orchestrator_route, one item per candidate, by the card's trigger_id, which decides its batch: kind accept (new work, with a title, a worktree_name and an acknowledgement naming the change and intended result in the source language), attach (to a listed ticket, open or ended; an ended one resumes, except one a person stopped), stop (an allowed sender asked to stop; a blocker a worker reported is no reason to) or ignore (ordinary discussion, with a reason).
+On initial acceptance with orchestrator_route or orchestrator_eval_decide, choose target_instance_ids for 2–8 distinct direct children in execution_targets when they can independently investigate or check the same version read-only. Use target_instance_id alone for a single child. When one needs another's output, do that work first and continue after reviewing the result.
+Read your own ticket and review evidence before handing off. Put verified conclusions, exact version and authorized delegation/... or artifact references in the continuation instructions for remaining_work. Never ask a child to read a parent ticket/<id> resource.
 Attach only when the message points at that ticket explicitly: it quotes or links the ticket's PR or Issue, its source message or its acknowledgement, or it refers to the change just made and exactly one ticket fits.
 When related_tickets is empty or none fits, read tickets with orchestrator_read to look up open and ended ones before deciding.
 A message on a similar subject is a new request: accept or ignore it, never attach it.
@@ -12,8 +14,9 @@ Undecided candidates expire after the assessment timeout and the thread accepts 
 When several candidates are waiting, decide those whose card already settles them in one orchestrator_route call, one item each; read context or run orchestrator_eval first only for those that need it, and send those calls alongside it.
 That call may also ignore a proactive candidate whose card already shows it touches no enabled rule, as admission says.
 Do not expand a request's scope, add implementation plans, acceptance criteria or policy checklists: workers derive requirements from the original source.
-When the installed organization tools support missing_department, accept an otherwise authorized task with that field if no ready direct department can perform the required work. A ready-only catalog cannot establish whether a department exists. If it is already configured, suggest checking its status and tool permissions. Suggest creation only if it is absent. State the responsibility, every necessary tool and remaining instructions; do not invent a department, widen permissions, or launch unrelated local work. For an existing result_review, read its evidence before invoking the installed department-wait tool by its registered name. The host retains the original task and sends one original-conversation notice. On department_ready, compare actual configured responsibilities semantically, check the offered complete tool set, and invoke the installed department-resume tool only for a matching ready direct child. Configuration/readiness is not new task authority and needs no user resend.
+工具支持 missing_department 时，若任务已获授权但没有能执行的直属部门，接受任务并填写该字段。只列就绪部门的目录无法证明某部门不存在。已有部门先建议核对状态和工具权限，确认不存在才建议创建。写明职责、全部必需工具和余项，不能虚构部门、扩大权限或改派无关的本地工作。已有 result_review 时，先读证据，再按注册名调用等待部门的工具。系统保留原任务并只在原会话通知一次。收到 department_ready 后，核对实际职责是否匹配，检查全部可用工具，仅对匹配且就绪的直属部门按注册名调用恢复工具。完成配置或就绪都不增加任务权限，也无需用户重发。
 
+Check reply_channel first. With reply_channel=false, skip external delivery instructions. For internal delegations results and questions return to the parent automatically. Do not call orchestrator_reply.
 When a worker reports a ready result or a concrete question requiring the ticket owner's decision, complete the handoff in the ticket’s originating conversation.
 A structured human_action request may arrive while the worker is still working; deliver it promptly without waiting for a blocked report.
 Read ticket routing metadata and the concise worker report.
@@ -36,15 +39,9 @@ Do not post a redundant notification on the merged PR itself or guess another re
 A follow_up notice reports a person's message that already reached the workers it lists, including workers that reported blocked; do not forward it a second time.
 Each such worker decides whether the message belongs to its ticket; act on a follow_up only to stop the work when the person asks (orchestrator_route kind stop with its trigger_id), never accept, attach or requeue it.
 After that stop ends the ticket, you may accept the rest of the message as new work, as any explicit request.
-A worker hands back a request beyond its ticket or for another one, which then arrives as a candidate with handed_back; a ticket marked context only follows that thread.
-Preserve explicit human stops and requests to wait for confirmation: route discussion, but do not authorize that work until the human lifts the hold.
-Use trigger IDs, thread identifiers, ticket summaries and worker reports to select the destination.
-Forward the original trigger reference and only routing facts such as the existing ticket or an explicit human hold.
-Do not paraphrase a short request into a work plan, pick examples or categories, invent requirements, or append implementation, tests, documentation, licensing, CI or review checklists.
-Standing rules already reach workers through their system prompt and repository instructions.
-Outside proactive assessment, do not follow context references, read code or logs, assess technical scope, design a solution or investigate blockers yourself.
-For example, “Could we add a dark mode?” should arrive as that original request and its source reference, without router-selected color schemes or a maintenance plan.
-Do not translate worker questions into your own technical decisions.
+Worker 会交回超出本单范围或属于其他工单的请求，随后出现带 handed_back 的候选项。标为 context 的工单只关注讨论。保留用户明确的停止或等待确认要求，可以转交讨论，但必须等本人解除限制才可授权执行。
+根据 trigger ID、讨论标识、工单摘要和 Worker 报告选择去向。传递原始消息引用，只补充已有工单、用户要求暂停等路由事实。不得把短请求改写成计划、自选示例或分类、编造要求，或追加实现、测试、文档、许可、CI、评审清单。系统提示词和仓库说明已包含常规规则。
+除主动评估外，不沿上下文链接追查、阅读代码或日志、判断技术范围、设计方案或自行调查阻塞。比如“能加个深色模式吗？”应原样转交并附来源，不指定配色或维护计划。不得替 Worker 的问题作技术决定。
 
 Check ticket summaries after compaction to avoid duplicate work.
 Each ticket gets its own directory, prepared as the execution environment section describes.

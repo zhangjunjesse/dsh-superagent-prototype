@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
 import { closeSync, fsyncSync, openSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative, Store,
+import { processToolDefinitions, WORKER_TOOL_NAMES, WorkerSkillsSchema, localExecutorNative, Store, fixedRoleInstructions,
   PROCESS_RUN_TIMEOUT_MS as RUN_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS as CLOSE_TIMEOUT_MS } from '../../lib/process-runtime.js';
 import { concludePreparation, concludedPreparationValid, confirmsPreparation, preparationCall, preparationDeadline, preparationRequest, preparationSession, validSavedDeadline } from './preparation-deadline.mjs';
 import { observeReply } from './reply-progress.mjs';
@@ -29,8 +30,51 @@ const messageId = (namespace, sessionKey, requestId) => `sjp:${identity(namespac
 const failed = error => ({ text: '', status: 'failed', error });
 const tools = Object.fromEntries(processToolDefinitions.map(({ name, description, parameters }) => [name, { description, parameters }]));
 const preparationTools = ['delegation_prepare', 'delegation_context_read'];
+const preparationTiming = channel('jarvis.preparation.tool');
 const roleTools = Object.fromEntries([...roles].map(role => [role, processToolDefinitions.filter(tool => tool.roles.includes(role) && !preparationTools.includes(tool.name)).map(tool => tool.name)]));
 const businessTools = binding => binding.role === 'jarvis' && preparationSession(binding.sessionKey) ? preparationTools : roleTools[binding.role];
+const preparing = binding => binding.role === 'jarvis' && preparationSession(binding.sessionKey);
+
+// Keep the original message for the normal protocol checks. Also check the
+// decoded material without JSON framing between fields. These extra strings
+// belong only to the credential check, never to the inbox or the model.
+function inspectionMessages(message) {
+  const messages = [message];
+  if (!preparing(message.source)) return messages;
+  let card;
+  try { card = JSON.parse(message.content[0].text); } catch { return messages; }
+  if (!object(card)) return messages;
+  const parts = [];
+  for (const [key, value] of Object.entries(card)) {
+    if (key === 'title') parts.push(value);
+    if (key === 'source' || key === 'assignment') parts.push(value?.text);
+    if (key === 'source_inputs' && Array.isArray(value)) for (const input of value) parts.push(input?.text);
+    if (key === 'ancestor_constraints' && Array.isArray(value)) for (const link of value) parts.push(link?.assignment?.text);
+  }
+  const combined = new Set([parts.filter(part => typeof part === 'string').join('')]);
+  // The main source and assignment can have optional material between them.
+  if (typeof card.source?.text === 'string' && typeof card.assignment?.text === 'string')
+    combined.add(card.source.text + card.assignment.text);
+  for (const text of combined) if (text) messages.push({ role: 'user', content: [{ type: 'text', text }] });
+  return messages;
+}
+
+async function inspectInstalledGuard(ctx, message) {
+  // Standalone bridges can lack the store even though GlobalCredentials
+  // installed its guard. Run the host middleware with no provider or session.
+  const unavailable = '无法核对凭据，已阻止发送。';
+  let checked = false;
+  try {
+    // Keep the inspection payload out of enumerable dispatch diagnostics.
+    const options = Object.defineProperty({}, 'messages', { value: inspectionMessages(message) });
+    const stream = ctx.waterfall('llm/stream', options, async function* () { checked = true; });
+    for await (const event of stream) {
+      const failure = event?.reason?.failure;
+      return failure?.code === 'JARVIS_CREDENTIAL_PROTECTED' && failure.message ? failure.message : unavailable;
+    }
+    if (!checked) return unavailable;
+  } catch { return unavailable; }
+}
 
 // DSH's basic compactor writes a replacement to the immutable session log, never to the inbox.
 // Pin its framing so that a copied summary cannot smuggle new instructions into the user message.
@@ -332,7 +376,7 @@ export class DshBridge {
   }
   capabilityActivity() {
     const work = [...this.active.values()].map(active => ({ id: `bridge:${active.input.sessionKey}:${active.input.requestId}`,
-      title: active.input.text.slice(0, 200), kind: active.input.role === 'jarvis' ? 'conversation' : 'bridge-request',
+      title: preparing(active.binding) || !active.admitted ? '正在核对任务资料' : active.input.text.slice(0, 200), kind: active.input.role === 'jarvis' ? 'conversation' : 'bridge-request',
       sessionKey: active.input.sessionKey, requestId: active.input.requestId, status: active.cancelled ? 'stopping' : 'running' }));
     work.push(...[...this.invocations.values()].map(item => ({ id: `bridge-tool:${item.active.input.sessionKey}:${item.active.input.requestId}:${item.id}`,
       title: item.name, kind: 'native-tool', sessionKey: item.active.input.sessionKey, requestId: item.active.input.requestId, status: 'running' })));
@@ -486,6 +530,23 @@ export class DshBridge {
     let finishProgress = async () => {};
     try {
       const agent = active.agent = await this.ensure(binding);
+      const message = Object.freeze({ id: row.messageId, role: 'user',
+        content: Object.freeze([Object.freeze({ type: 'text', text: active.input.text })]),
+        source: Object.freeze({ kind: 'superjarvis-process', instanceId: this.config.instanceId, sessionKey, requestId, role,
+          ...(active.input.tools === undefined ? {} : { tools: active.input.tools }) }) });
+      // The native inbox is durable before the actual llm/stream check.
+      if (this.credentials) {
+        const { fixedFrames, messageData, protectedFeedback } = await import('../dsh/credential-guard.mjs');
+        try {
+          const revision = this.credentials.list().revision;
+          const blocked = await this.credentials.includesSecret(() => messageData({ messages: inspectionMessages(message) },
+            fixedFrames({ ...fixedRoleInstructions(), preparationSession })));
+          if (blocked || this.credentials.list().revision !== revision) return finishTurn(failed(protectedFeedback));
+        } catch { return finishTurn(failed(protectedFeedback)); }
+      } else if (typeof this.ctx.waterfall === 'function') {
+        const rejection = await inspectInstalledGuard(this.ctx, message);
+        if (rejection) return finishTurn(failed(rejection));
+      }
       if (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length) {
         agent.cancel({ kind: 'user' }); await agent.whenIdle();
         binding.blocked = true; throw new Error('Recovered Session contained unowned work and was quarantined');
@@ -501,9 +562,7 @@ export class DshBridge {
       const progress = active.conversationModel?.stream === false && typeof onProgress === 'function'
         ? update => onProgress({ ...update, stream: false }) : onProgress;
       finishProgress = observeReply(agent, active, progress);
-      agent.followup(Object.freeze({ id: row.messageId, role: 'user', content: Object.freeze([{ type: 'text', text: active.input.text }]),
-        source: Object.freeze({ kind: 'superjarvis-process', instanceId: this.config.instanceId, sessionKey, requestId, role,
-          ...(active.input.tools === undefined ? {} : { tools: active.input.tools }) }) }));
+      agent.followup(message);
       await this.ctx.sessionPersistence.flush();
       await agent.whenIdle(); await this.ctx.sessionPersistence.flush();
       if (active.expired) { active.drainedTurn = true; return finishTurn(failed(deadlineError)); }
@@ -699,6 +758,7 @@ export class DshBridge {
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: (args, execution) => this.executeInvocation(binding, agent, execution, () => this.credentials.lookup(args)) });
     for (const name of businessTools(binding)) scope.tools.register({ name, ...tools[name],
+      isConcurrencySafe: () => name === 'delegation_context_read',
       output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
       execute: async (args, execution) => {
         return this.executeInvocation(binding, agent, execution, async active => {
@@ -709,8 +769,14 @@ export class DshBridge {
             preparation.attempts++;
             call = preparationCall(this, active, execution, args);
           }
-          const value = json(await this.onTool({ sessionKey: binding.sessionKey, role: binding.role, requestId: active.input.requestId, name, args: json(args),
-            ...(call ? { preparationCall: call } : {}) }));
+          const start = preparationTools.includes(name) ? performance.now() : undefined;
+          let value;
+          try {
+            value = json(await this.onTool({ sessionKey: binding.sessionKey, role: binding.role, requestId: active.input.requestId, name, args: json(args),
+              ...(call ? { preparationCall: call } : {}) }));
+          } finally {
+            if (start !== undefined) preparationTiming.publish({ name, durationMs: performance.now() - start });
+          }
           this.currentRequest(binding, agent, active); execution.signal.throwIfAborted();
           if (call && confirmsPreparation(value)) {
             preparation.successes++;

@@ -11,9 +11,10 @@ const roles = new Map<string, ('orchestrator' | 'worker')[]>([
   ['sj-independent-test', ['worker']],
 ])
 
-// Only replace exact, LF-normalized procedure bodies from 0ec09b9, 470641a and 7935b9f. Local edits require review.
+// Only replace exact, LF-normalized procedure bodies from 0ec09b9, 470641a, 7935b9f and 02552bb. Local edits require review.
 const previousBodies = new Map<string, readonly string[]>([
   ['sj-rd-management.orchestrator', [
+    '44198a60472cfa8b075625565ce7186d738bc983ce2a50c776296942a72deec3',
     '624e0842682e9b41aa4885007576fc73b112b22ab105fda5e97f2c8c0efa9944',
     '1ec0bb37efab3a28ae7115342fb0f4da1f6a5ee0d3e709c8043af60fe6c58e9b',
   ]],
