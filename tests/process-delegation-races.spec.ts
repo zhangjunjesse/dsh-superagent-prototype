@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Context } from '@deepseek-ai/cordis'
 import { Store } from '../src/app/store.ts'
@@ -31,7 +31,8 @@ afterEach(() => {
 const childSnapshot = (request: DelegationRequest, patch: Partial<DelegationSnapshot> = {}): DelegationSnapshot => ({
   delegationId: request.delegationId, parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId,
   childInstanceId: request.targetInstanceId, status: 'running', ticketId: 'child-ticket', assignmentId: 'child-assignment',
-  summary: 'Verified child result', receipts: {}, ...patch,
+  summary: 'Verified child result', ...patch,
+  receipts: { ...(!('ticketId' in patch) || patch.ticketId ? { [key(request.delegationId, 'submit')]: 'applied' as const } : {}), ...patch.receipts },
 })
 
 function fixture(send: (request: DelegationRequest) => Promise<DelegationSnapshot>, task?: { text: string; scope: string; assignment: string }) {
@@ -79,7 +80,12 @@ function fixture(send: (request: DelegationRequest) => Promise<DelegationSnapsho
     const assignment = latestAssignment(current())!, review = assignment.resultReviews!.at(-1)!
     return engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary: 'Original goal and current evidence verified.' })
   }
-  return { store, engine, proxy, current, append, accept, config, policy, localStarts, reviews, freeze: (value: boolean) => { held = value } }
+  const loseSubmitReceipt = () => {
+    const row = proxy.list()[0]!
+    delete row.snapshot!.receipts[row.request.commandId]
+    store.set(store.keys('process-delegation:out:')[0]!, row)
+  }
+  return { store, engine, proxy, current, append, accept, config, policy, localStarts, reviews, loseSubmitReceipt, freeze: (value: boolean) => { held = value } }
 }
 
 describe('passive result review polling', () => {
@@ -272,15 +278,18 @@ describe('passive result review polling', () => {
     })
     try {
       receipts[h.proxy.list()[0]!.request.commandId] = 'applied'
-      await h.proxy.tick(); await h.proxy.tick()
+      await h.proxy.tick()
+      now.mockReturnValue(1250)
+      await h.proxy.tick()
       completed = true
+      now.mockReturnValue(1750)
       await h.proxy.tick(); await h.proxy.tick()
       expect(operations).toEqual(['query', 'query', 'query'])
       expect(h.proxy.requestCancellation(h.current().id)).toBe(true)
       await h.proxy.tick()
       expect(operations.slice(-2)).toEqual(['query', 'stop'])
       expect(h.proxy.list()[0]).toMatchObject({ stopped: true, finished: false, failures: 1 })
-      drained = true; now.mockReturnValue(2001)
+      drained = true; now.mockReturnValue(2751)
       await h.proxy.tick(); await h.proxy.tick()
       expect(operations.slice(3)).toEqual(['query', 'stop', 'query', 'stop'])
       expect(h.proxy.list()[0]).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
@@ -469,6 +478,13 @@ it('stages a non-admission review after an append without fabricating a child re
 })
 
 describe('idle delegation polling', () => {
+  function pollClock() {
+    let time = Date.now()
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => time)
+    onTestFinished(() => now.mockRestore())
+    return (elapsed: number) => { time += elapsed }
+  }
+
   function waiting() {
     const operations: string[] = [], receipts: DelegationSnapshot['receipts'] = {}
     const h = fixture(async request => {
@@ -557,6 +573,7 @@ describe('idle delegation polling', () => {
   })
 
   it('writes nothing for ten identical running queries, but saves a changed artifact even with the same report hash', async () => {
+    const advance = pollClock()
     let title = 'Original'
     const url = '/jarvis/api/system/child/artifacts/child-ticket/file.txt'
     const send = vi.fn(async (request: DelegationRequest) => childSnapshot(request, {
@@ -566,17 +583,22 @@ describe('idle delegation polling', () => {
     await proxy.tick()
     const write = vi.spyOn(store, 'set'), changes = () => store.db.prepare('SELECT total_changes() AS n').get()!.n
     const initial = changes()
-    for (let i = 0; i < 10; i++) await proxy.tick()
+    for (let i = 0; i < 10; i++) {
+      advance(2000)
+      await proxy.tick()
+    }
     expect(send).toHaveBeenCalledTimes(11)
     expect(write).not.toHaveBeenCalled()
     expect(changes()).toBe(initial)
     title = 'Updated'
+    advance(2000)
     await proxy.tick()
     expect(write).toHaveBeenCalledTimes(1)
     expect(proxy.list()[0]!.snapshot?.artifacts?.[0]?.title).toBe(title)
   })
 
   it('only decodes locally changed history while a live binding changes on every tick', async () => {
+    const advance = pollClock()
     let sequence = 0
     const { proxy, store } = fixture(async request => childSnapshot(request, { summary: 'progress ' + ++sequence }))
     const [live] = store.keys('process-delegation:out:'), initial = proxy.list()[0]!
@@ -587,6 +609,7 @@ describe('idle delegation polling', () => {
     const read = vi.spyOn(store, 'get'), historyReads = () => read.mock.calls.map(([name]) => name).filter(name => history.includes(name))
     for (let i = 0; i < 10; i++) {
       store.set('unrelated', i)
+      advance(250)
       await proxy.tick()
     }
     expect(historyReads()).toEqual([])
@@ -706,6 +729,7 @@ describe('idle delegation polling', () => {
   })
 
   it('drains a previously finished binding reactivated by another writer during the scan', async () => {
+    const advance = pollClock()
     const stopped: string[] = []
     const { proxy, store } = fixture(async request => {
       if (request.operation === 'stop') {
@@ -716,7 +740,7 @@ describe('idle delegation polling', () => {
     })
     const live = store.keys('process-delegation:out:')[0]!, original = proxy.list()[0]!
     const name = 'process-delegation:out:!prior'
-    const prior = { ...original, request: { ...original.request, delegationId: 'prior', parentTicketId: 'other' }, submitAttempted: true }
+    const prior = { ...original, request: { ...original.request, delegationId: 'prior', commandId: key('prior', 'submit'), parentTicketId: 'other' }, submitAttempted: true }
     store.set(name, { ...prior, finished: true })
     await proxy.tick()
     const writer = new DatabaseSync(store.db.location()!), get = store.get.bind(store)
@@ -729,6 +753,7 @@ describe('idle delegation polling', () => {
       return get(key)
     })
     try {
+      advance(250)
       await proxy.tick()
       expect(stopped).toEqual(['prior'])
       expect(store.get(name)).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
@@ -1168,7 +1193,7 @@ describe('delegation completion fences', () => {
     try {
       await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.state).toBe('waiting')
-      disconnected = true
+      disconnected = true; time += 250
       await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.state).toBe('blocked')
       expect(h.current().ended).toBeUndefined()
@@ -1232,6 +1257,7 @@ describe('delegation completion fences', () => {
       const assignment = latestAssignment(h.current())!, review = assignment.resultReviews!.at(-1)!
       const decide = () => h.engine.resolveResultReview(h.current().id, assignment.id, review.id,
         { kind: 'accept', summary: 'The original completed evidence satisfies the goal.' })
+      h.loseSubmitReceipt()
       disconnected = true; await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.summary).toContain('connection or command outcome is unavailable')
       expect(decide).toThrow()
@@ -1254,8 +1280,10 @@ describe('delegation completion fences', () => {
     const h = fixture(async request => childSnapshot(request, { status: 'completed', summary }))
     await h.proxy.tick()
     const assignment = latestAssignment(h.current())!, original = assignment.resultReviews!.at(-1)!
+    h.loseSubmitReceipt()
     summary = 'Verified result B'; await h.proxy.tick()
     const intermediate = latestAssignment(h.current())!.resultReviews!.at(-1)!
+    h.loseSubmitReceipt()
     summary = 'Verified result A'; await h.proxy.tick(); await h.proxy.tick()
     const current = latestAssignment(h.current())!.resultReviews!.at(-1)!
     expect(current.evidenceRef).toBe(original.evidenceRef)

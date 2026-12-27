@@ -251,14 +251,10 @@ export class ArtifactBatches {
     if (allowed?.authorized !== true) throw new Error('Artifact has no current task grant');
     if (!lease.live) await this.manager.exclusive(target, async () => {
       this.current(lease); expires(lease.openingUntil, 240000);
-      if (target.management?.ended) await this.manager.closeManagement(target);
-      this.current(lease);
-      let owner = target.management;
-      if (!owner) {
-        const opening = target.artifactOpening = new AbortController();
-        try { owner = await this.manager.openManagement(target, opening.signal); }
-        finally { if (target.artifactOpening === opening) delete target.artifactOpening; }
-      }
+      const opening = target.artifactOpening = new AbortController();
+      let owner;
+      try { owner = await this.manager.managementOwner(target, opening.signal); }
+      finally { if (target.artifactOpening === opening) delete target.artifactOpening; }
       clearTimeout(owner.idleTimer);
       try {
         this.current(lease); expires(lease.openingUntil, 240000);
@@ -339,7 +335,7 @@ export class ArtifactBatches {
       const result = live ? { chunk: await live.call('artifact.read', request, expires(end, 30000, margin)) }
         : entry.owner ? await offline(entry.owner) : await this.manager.exclusive(target, async () => {
           check();
-          const owner = target.management ?? await this.manager.openManagement(target);
+          const owner = await this.manager.managementOwner(target);
           try { return await offline(owner); }
           finally { await this.manager.releaseReader(target, owner); }
         }, { kind: 'management', queue: true });

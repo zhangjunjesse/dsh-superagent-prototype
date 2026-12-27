@@ -6,8 +6,8 @@ import { EnginePart, type EngineOptions } from './part.ts'
 import type { Tickets } from './tickets.ts'
 import type { Assignments, WorkerReport } from './assignments.ts'
 
-/** A trusted executor may replace only this exact stale transport projection, never a newer report. */
-export type ResultReportRecovery = { state: 'blocked'; summary: string; at: string }
+/** A trusted executor may replace only this exact stale transport or failure report. */
+export type ResultReportRecovery = { state: 'blocked' | 'failed'; summary: string; at: string }
 
 const transportFields = Symbol('review transport fields')
 const grantOrder = Symbol('recorded grant order')

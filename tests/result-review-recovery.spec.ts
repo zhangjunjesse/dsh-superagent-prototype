@@ -11,7 +11,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
-import { canRetry, Engine, latestAssignment, reportReference, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
+import { canRetry, Engine, key, latestAssignment, reportReference, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
 import { retryRelay } from '../src/core/router-recovery.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
@@ -37,10 +37,16 @@ function owner(store: Store, canRetryReview?: (ticket: Ticket) => boolean) {
       authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision) } })
   const send = vi.fn(async (request: DelegationRequest): Promise<DelegationSnapshot> => ({ delegationId: request.delegationId,
     parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId, childInstanceId: 'child',
-    ticketId: 'child-ticket', assignmentId: 'child-assignment', status: 'completed', summary: 'Repair revision abc, validation outstanding.', receipts: {},
+    ticketId: 'child-ticket', assignmentId: 'child-assignment', status: 'completed', summary: 'Repair revision abc, validation outstanding.',
+    receipts: { [key(request.delegationId, 'submit')]: 'applied' },
     ...(request.operation === 'stop' ? { executionStopped: true } : {}) }))
   proxy = delegationWithHostMaterials(config, store, engine, send, () => false, () => true)
-  return { effects, engine, proxy, send, local }
+  const loseSubmitReceipt = () => {
+    const row = proxy.list()[0]!
+    delete row.snapshot!.receipts[row.request.commandId]
+    store.set(store.keys('process-delegation:out:')[0]!, row)
+  }
+  return { effects, engine, proxy, send, local, loseSubmitReceipt }
 }
 
 async function stagedReview() {
@@ -334,8 +340,10 @@ it('reopens a completed result after a lost connection with a fresh report and r
   const ticketId = first.engine.decide(trigger.id, { kind: 'accept', title: trigger.text, scope: trigger.text, reason: 'explicit' }).ticketId!
   await first.proxy.tick()
   const assignment = latestAssignment(item.store.tickets.get(ticketId)!)!, prior = assignment.resultReviews!.at(-1)!
+  first.loseSubmitReceipt()
   first.send.mockRejectedValueOnce(new Error('Completed child disconnected before acceptance'))
   await first.proxy.tick()
+  expect(first.proxy.list()[0]!.error).toContain('disconnected before acceptance')
   const afterBackoff = Date.now() + 1001, now = vi.spyOn(Date, 'now').mockReturnValue(afterBackoff)
   try {
     item.store.close(); item.store = new Store(file)
@@ -508,6 +516,7 @@ it('requires a fresh judgement for new evidence and for a historical result retu
   expect(review.evidenceRef).not.toBe(h.review.evidenceRef)
   expect(review.decision).toBeUndefined()
   expect(changed.report).toMatchObject({ state: 'waiting', summary: review.summary })
+  h.first.loseSubmitReceipt()
   h.first.send.mockImplementation(async () => original)
   await h.first.proxy.tick()
   const returned = latestAssignment(h.current())!, returnedReview = returned.resultReviews!.at(-1)!

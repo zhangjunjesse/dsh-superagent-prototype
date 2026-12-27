@@ -36,7 +36,8 @@ const peer = new ProcessPeer(process, {
   'lifecycle.drain'() { return { stopped: true }; },
   'lifecycle.delegation'({ request, sourceInstanceId }) {
     if (sourceInstanceId !== 'root' || request.targetInstanceId !== config.instanceId) throw new Error('Incorrect owner');
-    return { status: 'completed', commandId: request.commandId, pid: process.pid, executionStopped: request.operation === 'stop' };
+    const status = request.delegationId === 'failed-result' ? 'failed' : 'completed';
+    return { status, commandId: request.commandId, pid: process.pid, executionStopped: request.operation === 'stop' };
   },
   state() {
     const file = join(config.stateDir, 'fixture-value.json');
@@ -847,7 +848,8 @@ test('idle sleep keeps inspection offline, shares terminal query owners and stil
     previous.child.kill();
     await previous.exited;
     assert.equal(previous.ended, true);
-    assert.equal(item.management, previous);
+    assert.equal(item.management, undefined, 'an exited reader must release its host without waiting for another request');
+    assert.equal(previous.active, false);
     const next = await call(operation, 'recover-' + operation);
     assert.notEqual(next.pid, previous.child.pid);
     if (operation === 'stop') assert.equal(next.executionStopped, true);
@@ -858,6 +860,74 @@ test('idle sleep keeps inspection offline, shares terminal query owners and stil
   assert.ok((await control.executionView(node)).executionError);
   assert.equal(events().filter(event => event === 'management-open').length, opens + 1, 'unverified settings require the owner');
 });
+
+test('reconfiguration and shutdown drain a reused management owner even without an idle-sleep marker', { timeout: 15000 }, async t => {
+  const control = new SystemControl({}, options({ autoWakeChildren: true })), manager = control.manager;
+  t.after(() => control.close());
+  await setup(control);
+  await manager.start('root');
+  const root = manager.instance('root'), target = manager.instance('research');
+  const query = commandId => manager.delegate(root, root.generation, {
+    targetInstanceId: 'research', delegationId: 'failed-result', parentTicketId: 'ticket', parentAssignmentId: 'assignment',
+    parentDecisionId: 'decision', operation: 'query', commandId, tools: ['read'], path: ['root'] });
+  const reads = await Promise.all([query('first'), query('second')]);
+  const first = target.management;
+  assert.ok(first?.idleTimer);
+  assert.equal(target.generation, 0);
+  assert.equal(target.sleepReason, undefined);
+  assert.deepEqual(reads.map(row => [row.status, row.commandId, row.pid]),
+    [['failed', 'first', first.child.pid], ['failed', 'second', first.child.pid]]);
+  await manager.reconfigureManaged(control.runtimeConfig(control.nodes));
+  assert.equal(first.ended, true);
+  assert.equal(target.management, undefined);
+
+  await query('after-reconfigure');
+  const second = target.management;
+  assert.ok(second?.idleTimer);
+  await control.close();
+  assert.equal(second.ended, true);
+  assert.equal(target.management, undefined);
+  assert.equal(target.child, null);
+});
+
+for (const transition of ['reconfiguration', 'shutdown']) {
+  test(`a terminal query in flight when ${transition} begins releases its owner before the lifecycle sweep`, { timeout: 15000 }, async t => {
+    const control = new SystemControl({}, options({ autoWakeChildren: true })), manager = control.manager;
+    const received = Promise.withResolvers(), release = Promise.withResolvers();
+    t.after(async () => { release.resolve(); await control.close(); });
+    await setup(control);
+    await manager.start('root');
+    const root = manager.instance('root'), target = manager.instance('research');
+    const query = commandId => manager.delegate(root, root.generation, {
+      targetInstanceId: 'research', delegationId: 'delegation', parentTicketId: 'ticket', parentAssignmentId: 'assignment',
+      parentDecisionId: 'decision', operation: 'query', commandId, tools: ['read'], path: ['root'] });
+    await query('warm');
+    const owner = target.management;
+    assert.ok(owner?.idleTimer);
+    const call = owner.peer.call.bind(owner.peer);
+    t.mock.method(owner.peer, 'call', async (method, ...args) => {
+      const result = await call(method, ...args);
+      if (method === 'lifecycle.delegation') { received.resolve(); await release.promise; }
+      return result;
+    });
+
+    // Both sweeps wait for the parent first, so only the query can retire the child here.
+    const polling = manager.exclusive(root, async () => {
+      const result = await query('in-flight');
+      assert.equal(result.status, 'completed');
+      assert.equal(result.pid, owner.child.pid);
+      assert.equal(owner.ended, true);
+      assert.equal(target.management, undefined);
+    });
+    await Promise.race([received.promise, polling]);
+    const changing = transition === 'shutdown' ? manager.close() : manager.reconfigureManaged(control.runtimeConfig(control.nodes));
+    release.resolve();
+    await Promise.all([polling, changing]);
+    assert.equal(target.management, undefined);
+    assert.equal(target.generation, 0);
+    assert.equal(target.child, null);
+  });
+}
 
 test('progressive settings read committed models before slow catalogs without starting owners or trusting a different workspace', async t => {
   const { Store } = await import('../../lib/process-runtime.js');
@@ -1032,4 +1102,247 @@ test('a daily cleanup failure or rediscovered job bypasses both stopped executio
   await daily.nativeJobUncertainty({ ids: [daily.sessionId()] });
   assert.equal(daily.nativeUnknownJobs.size, 1);
   await requireOwner();
+});
+
+async function managementPersistence(t) {
+  const { NativeHost } = await import('./native-host.mjs');
+  const { NativeJournal } = await import('./native-journal.mjs');
+  const { controlledNativeFactory } = await import('./controlled-native-fixture.mjs');
+  const business = controlledNativeFactory(() => assert.fail('Unexpected model request')).factory;
+  const state = { failing: false, flushes: 0 };
+  const ctx = { subprocess: {}, sessionPersistence: { async flush() {
+    state.flushes++;
+    await state.onFlush?.();
+    if (state.failing) throw new Error('Session persistence unavailable');
+  } } };
+  const control = new SystemControl(ctx, options({ managerOptions: {
+    bridgeFactory: idleBridge,
+    nativeFactory: (config, peer, options) => options.managementOnly ? new NativeHost(ctx, config, peer, options) : business(config, peer, options),
+  } }));
+  t.after(async () => { state.failing = false; await control.close(); });
+  const saved = await setup(control), manager = control.manager, item = manager.instance('research');
+  const { instanceId, stateDir, workspace } = item.config;
+  new NativeJournal(join(stateDir, 'native-host.sqlite'), { instanceId, stateDir, workspace }).close();
+  const owner = await manager.openManagement(item);
+  assert.equal(owner.native.journal.db.isOpen, true);
+  const retired = () => {
+    assert.equal(owner.ended, true);
+    assert.equal(owner.active, false);
+    assert.equal(owner.peer.closed, true);
+    assert.equal(owner.native.wire.closed, true);
+    assert.equal(owner.native.journal.db.isOpen, false);
+    assert.equal(item.management, undefined);
+  };
+  return { control, manager, item, owner, state, retired, instanceId, revision: saved.revision };
+}
+
+test('failed idle persistence retires the reader and allows a fresh owner and business startup', { timeout: 30000 }, async t => {
+  const { manager, item, owner, state, retired, instanceId } = await managementPersistence(t);
+  manager.managementIdleMs = 20;
+  state.failing = true;
+  const before = state.flushes;
+  manager.idleManagement(item, owner);
+  await owner.exited;
+  if (item.operation) await assert.rejects(item.operation, /Session persistence unavailable/);
+  retired();
+  assert.ok(state.flushes >= before + 2, 'nested shutdown and host cleanup both attempted persistence');
+  assert.equal(owner.phase, 'failed');
+  assert.match(manager.status().instances.find(instance => instance.instanceId === instanceId).error, /Session persistence unavailable/);
+  state.failing = false;
+  await manager.management(instanceId, { method: 'GET', path: 'settings' }, { inspection: false });
+  const next = item.management;
+  assert.notEqual(next, owner);
+  assert.equal(next.phase, 'ready');
+  await manager.start(instanceId);
+  assert.equal(next.ended, true);
+  assert.equal(item.phase, 'running');
+  await manager.stop(instanceId);
+  assert.equal(item.phase, 'stopped');
+});
+
+for (const operation of ['shutdown', 'start']) test(`${operation} joins a failed idle close already in flight and reports its rejected flush`, { timeout: 20000 }, async t => {
+  const { manager, item, owner, state, retired } = await managementPersistence(t);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  t.after(() => resume.resolve());
+  state.failing = true;
+  state.onFlush = () => { started.resolve(); return resume.promise; };
+  manager.managementIdleMs = 20;
+  manager.idleManagement(item, owner);
+  await started.promise;
+  assert.equal(owner.phase, 'closing');
+  const run = () => operation === 'shutdown' ? manager.close() : manager.start(item.config.instanceId);
+  const pending = run();
+  resume.resolve();
+  await assert.rejects(pending, /Session persistence unavailable/);
+  retired();
+  assert.equal(item.cleanupPending, true);
+  state.failing = false;
+  await run();
+  assert.equal(item.cleanupPending, false);
+  assert.equal(item.phase, operation === 'shutdown' ? 'stopped' : 'running');
+});
+
+test('a killed management child immediately releases the host journal even without another reader', { timeout: 15000 }, async t => {
+  const { owner, retired } = await managementPersistence(t);
+  owner.child.kill('SIGKILL');
+  await owner.exited;
+  retired();
+  assert.equal(owner.phase, 'failed');
+});
+
+test('repeated shutdown keeps retrying management persistence after the child and reader retire', { timeout: 20000 }, async t => {
+  const { control, item, owner, state, retired } = await managementPersistence(t);
+  state.failing = true;
+  const attempts = [];
+  state.onFlush = () => attempts.push({ closed: Boolean(owner.native.closed), open: owner.native.journal.db.isOpen });
+  await assert.rejects(control.close(), /Session persistence unavailable/);
+  retired();
+  assert.equal(item.cleanupPending, true);
+  assert.equal(Boolean(owner.native.closed), false);
+  assert.ok(attempts.length >= 2);
+  assert.ok(attempts.every(attempt => !attempt.closed && attempt.open), 'flush must precede journal disposal');
+  const first = attempts.length;
+  await assert.rejects(control.close(), /Session persistence unavailable/);
+  assert.equal(attempts.length, first + 1);
+  assert.equal(item.cleanupPending, true);
+  assert.equal(Boolean(owner.native.closed), false);
+  state.failing = false;
+  await control.close();
+  assert.equal(attempts.length, first + 2);
+  assert.equal(owner.native.closed, true);
+  assert.equal(item.cleanupPending, false);
+});
+
+test('deletion queued behind a failed idle flush stays fenced until stop retries persistence', { timeout: 20000 }, async t => {
+  const { control, manager, item, owner, state, retired, instanceId } = await managementPersistence(t);
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  t.after(() => resume.resolve());
+  state.failing = true;
+  state.onFlush = () => { started.resolve(); return resume.promise; };
+  manager.managementIdleMs = 20;
+  manager.idleManagement(item, owner);
+  await started.promise;
+  let commits = 0;
+  const next = control.runtimeConfig(control.nodes.filter(node => node.id !== instanceId));
+  const remove = () => manager.reconfigureManaged(next, { persist: () => { commits++; } });
+  const deleting = remove();
+  resume.resolve();
+  await assert.rejects(deleting, /Session persistence unavailable/);
+  retired();
+  assert.equal(item.cleanupPending, true);
+  const before = state.flushes;
+  await assert.rejects(manager.stopInstance(item), /Session persistence unavailable/);
+  assert.equal(state.flushes, before + 1);
+  await assert.rejects(remove(), /Session persistence unavailable/);
+  assert.equal(manager.instance(instanceId), item);
+  assert.equal(commits, 0);
+  assert.equal(item.cleanupPending, true);
+  state.failing = false;
+  await manager.stopInstance(item);
+  assert.equal(owner.native.closed, true);
+  assert.equal(item.cleanupPending, false);
+  await remove();
+  assert.equal(commits, 1);
+  assert.equal(manager.instances.has(instanceId), false);
+});
+
+for (const operation of ['start', 'stop', 'shutdown']) {
+  test(`management persistence rejection reaches ${operation} and a later retry can finish`, { timeout: 30000 }, async t => {
+    const { manager, control, item, owner, state, retired, instanceId, revision } = await managementPersistence(t);
+    state.failing = true;
+    const run = () => operation === 'shutdown' ? control.close() : operation === 'stop'
+      ? control.action(instanceId, 'stop', revision, { view: 'topology' }) : manager.start(instanceId);
+    await assert.rejects(run(), error => {
+      if (operation === 'stop') assert.equal(error.status, 503);
+      assert.match((error.cause ?? error).message, /Session persistence unavailable/);
+      return true;
+    });
+    retired();
+    assert.equal(owner.phase, 'failed');
+    assert.equal(item.cleanupPending, true);
+    assert.equal(item.child, null);
+    state.failing = false;
+    await run();
+    assert.equal(item.cleanupPending, false);
+    assert.equal(item.phase, operation === 'start' ? 'running' : 'stopped');
+  });
+}
+
+for (const pending of [false, true]) {
+  test(`an unavailable connection endpoint cannot renew a management reader forever (pending: ${pending})`, { timeout: 10000 }, async t => {
+    const config = options();
+    config.managerOptions.managementIdleMs = 30;
+    const control = new SystemControl({}, config), manager = control.manager;
+    t.after(() => control.close());
+    await setup(control);
+    const item = manager.instance('research'), owner = await manager.openManagement(item);
+    const call = owner.peer.call.bind(owner.peer);
+    let probes = 0;
+    t.mock.method(owner.peer, 'call', async (method, input, ...rest) => {
+      if (method !== 'management' || input.path !== 'github/connection') return call(method, input, ...rest);
+      if (input.method === 'POST') return { status: 200, body: { job: { status: 'checking' } } };
+      probes++;
+      return { status: 503 };
+    });
+    if (pending) await manager.management('research', { method: 'POST', path: 'github/connection' });
+    else manager.idleManagement(item, owner);
+    await owner.exited;
+    if (item.operation) await item.operation;
+    assert.equal(item.management, undefined);
+    assert.equal(probes, pending ? 4 : 0);
+  });
+}
+
+test('connection URLs with a query string track starts, status changes and cancellation', async t => {
+  const control = new SystemControl({}, options()), manager = control.manager;
+  t.after(() => control.close());
+  await setup(control);
+  const item = manager.instance('research'), owner = await manager.openManagement(item);
+  const call = owner.peer.call.bind(owner.peer);
+  let status = 'checking';
+  t.mock.method(owner.peer, 'call', async (method, input, ...rest) => {
+    if (method !== 'management') return call(method, input, ...rest);
+    return { status: 200, body: { job: { status } } };
+  });
+  const connection = (method, path = 'github/connection') =>
+    manager.management(item.config.instanceId, { method, path: path + '?refresh=1' });
+  await connection('POST');
+  assert.equal(owner.connectionPending, true);
+  status = 'idle';
+  await connection('GET');
+  assert.equal(owner.connectionPending, false);
+  status = 'saving';
+  await connection('GET');
+  assert.equal(owner.connectionPending, true);
+  status = 'cancelled';
+  await connection('POST', 'github/connection/cancel');
+  assert.equal(owner.connectionPending, false);
+});
+
+test('idle management teardown survives failed event and status writes', { timeout: 10000 }, async t => {
+  const control = new SystemControl({}, options()), manager = control.manager;
+  t.after(() => control.close());
+  await setup(control);
+  const item = manager.instance('research'), owner = await manager.openManagement(item);
+  const call = owner.peer.call.bind(owner.peer);
+  t.mock.method(owner.peer, 'call', (method, ...args) => method === 'management' ? { status: 503 } : call(method, ...args));
+  const events = [];
+  const full = () => { throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+  const event = t.mock.method(manager, 'event', (_, name) => { events.push(name); full(); });
+  const record = t.mock.method(manager, 'record', full);
+  try {
+    owner.connectionPending = true;
+    manager.managementIdleMs = 20;
+    manager.idleManagement(item, owner);
+    await owner.exited;
+    if (item.operation) await assert.rejects(item.operation, /ENOSPC/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(events, ['management-connection-unavailable', 'management-close']);
+    assert.equal(item.management, undefined);
+    assert.match(item.managementError, /ENOSPC/);
+    assert.ok(record.mock.callCount() >= 2);
+  } finally {
+    event.mock.restore();
+    record.mock.restore();
+  }
 });

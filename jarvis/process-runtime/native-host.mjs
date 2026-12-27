@@ -1275,6 +1275,13 @@ export class NativeHost {
     this.closePromise = Promise.race([this.shutdownWork, deadline]).finally(() => clearTimeout(timer)).catch(error => { this.closePromise = undefined; throw error; });
     return this.closePromise;
   }
+  // A retired reader no longer serves requests. Release its handles separately
+  // from acknowledging persistence, which can still be retried by close().
+  releaseManagementReader() {
+    if (!this.managementOnly) return;
+    this.wire.close();
+    if (this.journal?.db.isOpen) this.journal.close();
+  }
   async shutdown() {
     if (this.closed) return;
     this.closing = true; this.lifetime.abort(new Error('Native instance stopped')); clearTimeout(this.retry);
@@ -1296,6 +1303,11 @@ export class NativeHost {
     if (failures.length) throw new AggregateError(failures, 'Native instance execution cleanup has not completed');
     for (const binding of [...this.bindings.values()]) await this.disposeBinding(binding);
     await this.ctx.sessionPersistence.flush();
+    if (this.managementOnly) {
+      this.releaseManagementReader();
+      this.closed = true;
+      return;
+    }
     for (const dispose of this.disposers.splice(0)) dispose();
     this.wire.close(); this.closed = true; await this.pumping; this.journal?.close();
   }

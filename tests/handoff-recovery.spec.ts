@@ -8,7 +8,7 @@ import { Store } from '../src/app/store.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { handoffTicket } from '../src/process-runtime/handoff.ts'
 import { InboundDelegations } from '../src/process-runtime/delegation-ingress.ts'
-import { Engine, latestAssignment, type Policy, type Trigger } from '../src/core/index.ts'
+import { Engine, key, latestAssignment, type Policy, type Trigger } from '../src/core/index.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { retryRelay } from '../src/core/router-recovery.ts'
 import { DepartmentWaits } from '../src/process-runtime/department-waits.ts'
@@ -31,7 +31,8 @@ const artifact = { instanceId: 'author', ticketId: 'author-ticket', assignmentId
 const result = (request: DelegationRequest, patch: Partial<DelegationSnapshot> = {}): DelegationSnapshot => ({
   delegationId: request.delegationId, parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId,
   childInstanceId: 'author', ticketId: 'author-ticket', assignmentId: 'author-assignment', status: 'completed',
-  summary: 'The registered result is produced; original validation remains.', receipts: {}, artifacts: [artifact], ...patch,
+  summary: 'The registered result is produced; original validation remains.', artifacts: [artifact], ...patch,
+  receipts: { [key(request.delegationId, 'submit')]: 'applied', ...patch.receipts },
 })
 function owner(store: Store, send: (request: DelegationRequest) => Promise<DelegationSnapshot>, targets = config.delegationTargets,
   grants?: () => string[]) {
@@ -47,7 +48,9 @@ function owner(store: Store, send: (request: DelegationRequest) => Promise<Deleg
       authorize: (ticket, assignment, decision) => proxy.authorizeReview(ticket, assignment, decision),
       request: (_ticket, _assignment, review) => { reviews.push({ id: review.id, evidenceRef: review.evidenceRef }) } } })
   proxy = delegationWithHostMaterials({ ...config, delegationTargets: targets }, store, engine, send, () => false, () => true)
-  return { engine, proxy, reviews }
+  // A due retry wakes an ordinary poll without changing the evidence under review.
+  const retryPoll = () => store.set(store.keys('process-delegation:out:')[0]!, { ...proxy.list()[0]!, failures: 1, retryAt: Date.now() })
+  return { engine, proxy, reviews, retryPoll }
 }
 function database() {
   const directory = mkdtempSync(join(tmpdir(), 'handoff-recovery-')), file = join(directory, 'core.sqlite'), item = { directory, store: new Store(file) }
@@ -479,6 +482,45 @@ it('recovers a handoff interrupted before producer query after SQLite reopens an
   expect(latestAssignment(db.item.store.tickets.get(ticketId)!)!.resultReviews?.[0]?.id).toBe(review.id)
 })
 
+for (const phase of ['query', 'stop'] as const) {
+  it.each(['missing', 'denied', 'awaitingWorker'])('blocks stale acceptance after a contradictory handoff ' + phase + ' (%s)', async fault => {
+    const db = database(), calls: string[] = []
+    let failing = false, stopped = false
+    const h = owner(db.item.store, async request => {
+      calls.push(request.operation)
+      if (request.operation === 'stop') stopped = true
+      const response = result(request, stopped ? { status: 'stopped', executionStopped: true } : {})
+      if (failing && request.operation === phase) {
+        const id = key(request.delegationId, 'submit')
+        if (fault === 'missing') delete response.receipts[id]
+        else if (fault === 'denied') response.receipts[id] = 'denied'
+        else response.awaitingWorker = [id]
+      }
+      return response
+    })
+    const ticketId = accept(h)
+    await h.proxy.tick()
+    const before = h.proxy.list()[0]!.snapshot
+    const assignment = latestAssignment(db.item.store.tickets.get(ticketId)!)!, review = assignment.resultReviews!.at(-1)!
+    const prepare = () => h.proxy.prepareReview(ticketId, assignment.id, review.id)
+    const complete = () => h.engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary: 'Verified result.' })
+    calls.length = 0
+    failing = true
+    await expect(prepare()).rejects.toThrow(/submit receipt/)
+    expect(calls).toEqual(phase === 'query' ? ['query'] : ['query', 'stop'])
+    expect(h.proxy.list()[0]!.snapshot).toEqual(before)
+    expect(h.proxy.list()[0]!.handoff?.error).toMatch(/submit receipt/)
+    expect(complete).toThrow(/handoff/i)
+    expect(db.item.store.tickets.get(ticketId)!.ended).toBeUndefined()
+    failing = false
+    const retry = prepare()
+    expect(complete).toThrow(/handoff/i)
+    await retry
+    expect(calls.slice(-2)).toEqual(['query', 'stop'])
+    expect(complete().ended?.outcome).toBe('completed')
+  })
+}
+
 it('gives user cancellation priority over a failed handoff and confirms only after the fixed producer is really stopped', async () => {
   const db = database(); let unavailable = false
   const transport = vi.fn(async (request: DelegationRequest) => {
@@ -593,7 +635,9 @@ it('clears earlier transport uncertainty only after the exact result and native 
   })
   const ticketId = accept(h); await h.proxy.tick()
   const assignment = latestAssignment(db.item.store.tickets.get(ticketId)!)!, review = assignment.resultReviews!.at(-1)!
+  h.retryPoll()
   unavailable = true; await h.proxy.tick()
+  expect(h.proxy.list()[0]!.error).toContain('Original producer polling disconnected')
   unavailable = false
   await h.proxy.prepareReview(ticketId, assignment.id, review.id)
   await h.proxy.tick()
@@ -628,6 +672,7 @@ it.each(['stopping-query', 'stopped-query', 'stopped-control-error'] as const)('
     h.engine.receive(trigger); h.engine.attach(ticketId, trigger.id)
   }
   if (mode === 'stopped-control-error') append('earlier-input-with-pending-control-ack')
+  else h.retryPoll()
   holdNext = true
   const poll = h.proxy.tick(); await entered.promise
   const preparing = h.proxy.prepareReview(ticketId, assignment.id, review.id); await stopEntered.promise

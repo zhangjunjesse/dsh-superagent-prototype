@@ -348,7 +348,8 @@ export class Runtime extends Service implements SourceHost {
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       if (options.initialize) {
         options.initialize(this)
-        this.ready = Promise.resolve().then(() => this.initialize())
+        // A synchronous failure in the enclosing owner can stop us before this turn.
+        this.ready = Promise.resolve().then(() => this.closing() ? undefined : this.initialize())
       } else this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.

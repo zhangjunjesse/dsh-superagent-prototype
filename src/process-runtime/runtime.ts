@@ -60,7 +60,7 @@ export { sameDelegationParent } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
 export { EngineConfigSchema, normalizeEngineConfig, defaultEngineConfig } from './engine-config.ts'
-export { OriginalAdoptionSchema, type OriginalAdoption, type ProcessRuntimeOptions } from './original-runtime.ts'
+export { OriginalAdoptionSchema, ProcessInitializationError, type OriginalAdoption, type ProcessRuntimeOptions } from './original-runtime.ts'
 export { CapabilityHoldSchema } from './capability-drain.ts'
 export { AgentDelivery, messageId } from '../app/delivery.ts'
 export { localExecutorNative } from '../executor/native.ts'
@@ -266,7 +266,7 @@ export class ProcessRuntime {
   private async tick(): Promise<void> {
     if (this.stopping || this.closed) return
     const idle = this.pump.idleRevision(!!this.host.readGithubDraftHistory)
-    if (idle !== undefined && idle === this.idleRevision) return
+    if (idle !== undefined && idle === this.idleRevision && this.delegated.canIdle) return
     this.idleRevision = undefined
     if (this.host.readGithubDraftHistory) void this.draftHistory.poll(record =>
       this.host.readGithubDraftHistory!({ operationId: record.operationId })).catch(error => this.pumpHealth.set({ state: 'error', detail: fault(error) }))
@@ -278,11 +278,10 @@ export class ProcessRuntime {
       if (!cancelling.length) {
         // Keep the native retry, preparation, question and catalog timers in
         // charge whenever their owners still have work, including handoffs.
-        if (idle === undefined || idle === this.activeRevision) return
+        if (idle === undefined || !this.delegated.canIdle || idle === this.activeRevision) return
         if (!this.original.departments.active().length &&
           !this.store.db.prepare(`SELECT 1 FROM kv WHERE lower(key) GLOB 'process-delegation:in:*'
             AND json_extract(value,'$.phase') IN ('queued','preparing') LIMIT 1`).get() &&
-          !this.delegated.list().some(row => !row.finished || row.handoff && !row.stopped) &&
           idle === this.pump.idleRevision(!!this.host.readGithubDraftHistory)) this.idleRevision = idle
         else this.activeRevision = idle
         return

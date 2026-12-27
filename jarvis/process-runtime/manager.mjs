@@ -24,6 +24,9 @@ import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, History
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
+function managementReady(owner) {
+  return owner?.phase === 'ready' && owner.active && !owner.closing && !owner.ended && !owner.peer.closed && owner.child.connected;
+}
 function statToken(file) {
   const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!st) return 'missing';
@@ -462,6 +465,9 @@ export class ProcessManager {
     this.operationPermits.revoke(item);
     this.#artifacts.revokeOwner(item);
     item.recoveryId = undefined;
+    // An idle close or one-shot read may be ahead of this stop in the slot.
+    // Its generation can disappear before stopInstance runs. Join its result.
+    item.stoppingManagement ??= item.management;
     item.phase = 'stopping'; item.cleanupPending = true;
     if (cancelStartup(item.startup)) this.event(item, 'startup-cancelling', { attemptId: item.startup.id, stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
     this.suspendParticipant(item, reason);
@@ -484,7 +490,7 @@ export class ProcessManager {
       ...(item.management ? { managementPid: item.management.ended ? null : item.management.child.pid, managementPhase: item.management.phase } : {}),
       ...(metadataPending(item) ? { metadataPending: true } : {}),
       ...(this.capabilityHolds.has(item.config.instanceId) ? { capabilityHold: { ...this.capabilityHolds.get(item.config.instanceId) } } : {}),
-      ...(item.cleanupPending ? { cleanupPending: true } : {}), ...(item.error ? { error: item.error } : {}) })) };
+      ...(item.cleanupPending ? { cleanupPending: true } : {}), ...(item.error || item.managementError ? { error: item.error || item.managementError } : {}) })) };
   }
   reconfigure(rawInstances, { persist = () => {} } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
@@ -588,6 +594,7 @@ export class ProcessManager {
       for (const item of previous.values()) {
         await this.exclusive(item, async () => {
           signal?.throwIfAborted();
+          if (item.pendingManagementCleanup) throw capabilityConflict('管理进程清理未确认，请稍后重试：' + item.managementError);
           const owner = item.management;
           if (!owner) return;
           await this.requireConnectionIdle(item, owner);
@@ -646,7 +653,7 @@ export class ProcessManager {
         const id = item.config.instanceId;
         let peer = item.peer, metadata = item.runtimeMetadata, native = item.native;
         if (item.phase === 'stopped' && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
-          const management = await this.#managementOwner(item);
+          const management = await this.managementOwner(item);
           try {
             signal?.throwIfAborted();
             await this.requireConnectionIdle(item, management);
@@ -787,7 +794,7 @@ export class ProcessManager {
         } else {
           if (item.phase !== 'stopped' || item.child || item.cleanupPending) throw new Error('Worker capability owner is not available');
           if (!existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) return;
-          const owner = await this.#managementOwner(item);
+          const owner = await this.managementOwner(item);
           clearTimeout(owner.idleTimer);
           try {
             await owner.peer.call('capabilities.hold', { operationId, held: true, frozen: true });
@@ -956,7 +963,7 @@ export class ProcessManager {
       // A never-initialized instance cannot contain a durable hold. Preserve
       // that state instead of creating a Store merely to clear an absent key.
       if (!existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) return;
-      const owner = await this.#managementOwner(item);
+      const owner = await this.managementOwner(item);
       clearTimeout(owner.idleTimer);
       try { await owner.peer.call('capabilities.hold', { operationId, held: false }); }
       finally { await this.releaseReader(item, owner); }
@@ -1049,22 +1056,25 @@ export class ProcessManager {
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
-    const stopEpoch = item.stopEpoch;
+    const stopEpoch = item.stopEpoch, previousManagement = item.management;
     if (item.phase !== 'running') this.#artifacts.revokeOwner(item);
     return this.exclusive(item, () => {
       // Keep the durable stop fence until preflight succeeds. A newer user
       // start only permits another manual retry of that failed preflight.
       if (manual && item.explicitlyStopped && item.stopEpoch === stopEpoch) item.manualStartEpoch = stopEpoch;
-      return this.startInstance(item, stopEpoch, guard, manual);
+      return this.startInstance(item, stopEpoch, guard, manual, previousManagement);
     });
   }
-  async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false) {
+  async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false, previousManagement) {
     guard?.();
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
     if (item.child && item.phase === 'running' && !item.cleanupPending) return this.status();
     // A timed-out participant, native drain or bound child stop retains ownership.
     // Retry every old owner before creating another business generation.
+    // The lifecycle slot may have waited for an idle close which already
+    // detached its generation. This start must still observe that outcome.
+    item.stoppingManagement ??= previousManagement;
     await this.#finishPriorCleanup(item);
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
@@ -1389,7 +1399,7 @@ export class ProcessManager {
       if (!includeGithub) return fact;
       if (!mutual.includes('read')) return { ...fact, github_source: { state: usable || !allowed ? 'forbidden' : 'unknown' } };
       const query = { parent, repository: fact.parent_repository.state === 'single_commit' ? fact.parent_repository.repository : null };
-      const currentPeer = () => target.peer ?? (target.management?.ended ? undefined : target.management?.peer);
+      const currentPeer = () => target.peer ?? (managementReady(target.management) ? target.management.peer : undefined);
       const config = target.config, peer = currentPeer(), targetEpoch = target.stopEpoch;
       const { phase, generation: ownerGeneration } = target;
       guards.set(instanceId, () => this.instances.get(instanceId) === target && target.config === config &&
@@ -1513,7 +1523,7 @@ export class ProcessManager {
       guard(true);
       return this.exclusive(target, async () => {
         guard(true);
-        const owner = await this.#managementOwner(target);
+        const owner = await this.managementOwner(target);
         try {
           guard(true);
           if (request.taskContext?.materialMode === 'pull' && owner.pullProtocol !== 1)
@@ -1576,17 +1586,19 @@ export class ProcessManager {
             suspendInFlight: !intent?.pending || intent.suspendInFlight === true,
           });
         }
-        const owner = await this.#managementOwner(target);
+        const owner = await this.managementOwner(target);
         let snapshot;
         try {
           snapshot = await owner.peer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000);
           return snapshot;
         } finally {
-          // Several parents' receipts can arrive together at the sleep boundary.
-          // Share only the idle owner. Every query still verifies the actual binding,
-          // and a stop or failed RPC retains the original one-shot drain semantics.
-          if (request.operation === 'query' && target.sleepReason === 'idle' && !target.explicitlyStopped
-              && !target.cleanupPending && !this.closing && !this.reconfiguring
+          // After a host restart a finished recipient can stay stopped without an
+          // idle-sleep marker. Share the owner only, rechecking the binding on every RPC.
+          if (request.operation === 'query' && !managementOwner && source.phase === 'running'
+              && target.phase === 'stopped' && !target.explicitlyStopped && !target.cleanupPending && !target.error && !target.managementError
+              && !this.closing && !this.reconfiguring && !this.topologyTransitions.has(sourceId)
+              && !this.topologyTransitions.has(request.targetInstanceId)
+              && managementReady(owner)
               && ['completed', 'failed'].includes(snapshot?.status)) this.idleManagement(target, owner);
           else await this.releaseReader(target, owner);
         }
@@ -1685,7 +1697,7 @@ export class ProcessManager {
   }
   stoppedSettingsSignature(item) {
     const { instanceId: id, stateDir, workspace } = item.config;
-    if (this.closing || this.reconfiguring || this.instances.get(id) !== item || item.phase !== 'stopped' || item.error ||
+    if (this.closing || this.reconfiguring || this.instances.get(id) !== item || item.phase !== 'stopped' || item.error || item.managementError ||
         item.child || item.peer || item.bridge || item.native || item.cleanupPending || item.management?.connectionPending ||
         item.management && (item.management.ended || item.management.phase !== 'ready') ||
         this.capabilityHolds.has(id) || this.capabilityTransitions.has(id) || this.topologyTransitions.has(id) ||
@@ -1735,6 +1747,7 @@ export class ProcessManager {
     } catch { /* The management owner handles incomplete or unreadable state. */ }
   }
   async manageStopped(item, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings', signal, guard } = {}) {
+    if (item.pendingManagementCleanup?.recoveryId && !this.closing) await this.#retryManagementCleanup(item);
     if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
     const id = item.config.instanceId;
     const method = String(request?.method ?? 'GET').toUpperCase();
@@ -1763,16 +1776,20 @@ export class ProcessManager {
         return response;
       }
     }
-    const owner = await this.#managementOwner(item);
+    const owner = await this.managementOwner(item);
     clearTimeout(owner.idleTimer);
-    const connection = ['github/connection', 'github/connection/cancel'].includes(request?.path);
+    const pathname = typeof request?.path === 'string' ? request.path.split('?', 1)[0] : undefined;
+    const connection = ['github/connection', 'github/connection/cancel'].includes(pathname);
     try {
       // Opening an offline owner can take time even after the queue drains.
       signal?.throwIfAborted();
       guard?.();
       if (connection && isMutating) owner.connectionPending = true;
       const result = await (owner.native ? owner.native.wire.call('management', request, signal) : owner.peer.call('management', request, 240000, signal));
-      if (connection && result?.status === 200) owner.connectionPending = ['checking', 'saving'].includes(result.body?.job?.status);
+      if (connection && result?.status === 200) {
+        owner.connectionPending = ['checking', 'saving'].includes(result.body?.job?.status);
+        owner.connectionMisses = 0;
+      }
       if (before && result?.status === 200) {
         // A successful owner response does not prove that damaged pointers or
         // metadata were repaired. Recheck them and the pre-read file signature.
@@ -1788,25 +1805,39 @@ export class ProcessManager {
       this.idleManagement(item, owner);
     }
   }
-  // Called under the lifecycle slot. An exited peer can remain registered until cleanup.
-  async #managementOwner(item) {
-    if (item.management?.ended) await this.closeManagement(item);
-    return item.management ?? this.openManagement(item);
+  // All offline readers share the lifecycle slot. Never lend a retiring generation.
+  async managementOwner(item, signal) {
+    if (managementReady(item.management)) return item.management;
+    if (item.management) await this.closeManagement(item);
+    return this.openManagement(item, signal);
   }
   async openManagement(item, signal) {
     signal?.throwIfAborted();
+    if (item.pendingManagementCleanup) throw capabilityConflict('管理进程清理未确认，请稍后重试：' + item.managementError);
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
     const stdout = openSync(join(item.config.stateDir, 'management-stdout.log'), 'a'), stderr = openSync(join(item.config.stateDir, 'management-stderr.log'), 'a');
     let child;
     try { child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [], windowsHide: true,
       stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() }); }
     finally { closeSync(stdout); closeSync(stderr); }
-    const owner = { child, id: randomUUID(), active: true, ended: false, phase: 'starting', native: undefined, peer: undefined, metadata: metadata(item.config) };
+    const owner = { child, id: randomUUID(), active: true, ended: false, connectionMisses: 0, phase: 'starting', native: undefined, peer: undefined, metadata: metadata(item.config) };
     item.management = owner;
     owner.exited = new Promise(resolveExit => {
-      const end = () => { if (!owner.ended) { owner.ended = true; if (owner.phase !== 'closing') owner.phase = 'failed'; owner.peer?.close('Management owner exited'); this.record(); resolveExit(); } };
+      const end = (code, signal) => {
+        if (owner.ended) return;
+        owner.ended = true;
+        this.#artifacts.revokeManagement(owner);
+        owner.peer?.close('Management owner exited');
+        if (owner.closing || item.management !== owner) { resolveExit(); return; }
+        // A crashed reader may have no future caller. Retire its host even if a
+        // revoked lease is still unwinding. Never wait for our own exit below.
+        owner.phase = 'failed';
+        owner.exitError = new Error(`Management owner exited unexpectedly (${code ?? signal ?? 'unknown'})`);
+        void this.closeManagement(item).catch(error => this.#reportManagementFailure(item, error)).finally(resolveExit);
+      };
       child.once('disconnect', () => this.#artifacts.revokeManagement(owner));
-      child.once('exit', end); child.once('close', end); child.once('error', end);
+      child.once('exit', end); child.once('close', end);
+      child.once('error', () => { if (!child.pid) end(null, 'spawn-error'); });
     });
     const denied = () => { throw new Error('Management-only instance cannot execute Sessions or delegation'); };
     const peer = owner.peer = new ProcessPeer(child, { 'session.run': denied, 'session.cancel': denied,
@@ -1831,7 +1862,11 @@ export class ProcessManager {
       owner.artifactBatch = initialized.artifactBatch;
       owner.pullProtocol = initialized.pullProtocol;
       owner.phase = 'ready'; this.record(); return owner;
-    } catch (error) { await this.closeManagement(item); throw error; }
+    } catch (error) {
+      try { if (item.management === owner) await this.closeManagement(item); }
+      catch (cleanup) { throw new AggregateError([error, cleanup], `${error.message} (cleanup failed: ${cleanup.message})`); }
+      throw error;
+    }
   }
   async requireConnectionIdle(item, owner) {
     if (owner.connectionPending && !owner.ended && !await this.managementIdle(item, owner)) {
@@ -1839,16 +1874,29 @@ export class ProcessManager {
       throw capabilityConflict('管理进程的连接检查、保存或清理尚未完成，请稍后重试');
     }
   }
-  async managementIdle(item, owner) {
+  async managementIdle(item, owner, expiring = false) {
+    // Most owners have only served reads. A missing connection endpoint on
+    // these owners must never renew their lease.
+    if (!owner.connectionPending) return true;
+    let check;
     try {
-      const check = await (owner.native
-        ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' })
+      check = await (owner.native
+        ? owner.native.wire.call('management', { method: 'GET', path: 'github/connection' }, undefined, 5000)
         : owner.peer.call('management', { method: 'GET', path: 'github/connection' }, 5000));
-      if (item.management !== owner || owner.ended || owner.readers?.size || !check
-        || check.status !== undefined && check.status !== 200) return false;
-      owner.connectionPending = ['checking', 'saving'].includes(check.body?.job?.status);
-      return !owner.connectionPending;
-    } catch { return false; }
+    } catch { /* A lost response is not proof that a connection job finished. */ }
+    if (item.management !== owner || !managementReady(owner) || owner.readers?.size) return false;
+    if (check?.status !== 200) {
+      // Reconfiguration always needs positive confirmation. For idle expiry,
+      // allow transient failures for four checks (one minute by default),
+      // then use the owner's graceful shutdown to drain the unobservable job.
+      if (!expiring || ++owner.connectionMisses < 4) return false;
+      try { this.event(item, 'management-connection-unavailable', { managementPid: owner.child.pid }); }
+      catch { /* A diagnostic write cannot extend the expired lease. */ }
+      return true;
+    }
+    owner.connectionMisses = 0;
+    owner.connectionPending = ['checking', 'saving'].includes(check.body?.job?.status);
+    return !owner.connectionPending;
   }
   idleManagement(item, owner) {
     if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready' || owner.readers?.size) return;
@@ -1858,37 +1906,87 @@ export class ProcessManager {
       if (item.operation || this.reconfiguring) { this.idleManagement(item, owner); return; }
       void this.exclusive(item, async () => {
         if (this.closing || item.management !== owner || owner.ended || owner.phase !== 'ready' || owner.readers?.size) return;
-        if (!await this.managementIdle(item, owner)) { this.idleManagement(item, owner); return; }
+        if (!await this.managementIdle(item, owner, true)) { this.idleManagement(item, owner); return; }
         if (item.management !== owner || owner.readers?.size || this.reconfiguring) { this.idleManagement(item, owner); return; }
         await this.closeManagement(item);
-      }, { kind: 'management' }).catch(error => { item.error = error.message; this.record(); });
+      }, { kind: 'management' }).catch(error => this.#reportManagementFailure(item, error));
     }, this.managementIdleMs);
     owner.idleTimer.unref?.();
   }
+  #reportManagementFailure(item, error) {
+    item.managementError = error.message;
+    try { this.record(); } catch { /* Keep the original failure available in memory. */ }
+  }
+  async #retryManagementCleanup(item) {
+    const pending = item.pendingManagementCleanup;
+    if (!pending) return;
+    await pending.native.close();
+    if (item.pendingManagementCleanup !== pending) return;
+    item.pendingManagementCleanup = undefined;
+    item.managementError = undefined;
+    // A concurrent stop owns its own cleanup fence and revokes this recovery ID.
+    if (pending.recoveryId && pending.recoveryId === item.recoveryId) {
+      item.recoveryId = undefined;
+      item.cleanupPending = false;
+      item.phase = 'stopped';
+      this.record();
+    }
+  }
   async closeManagement(item) {
     const owner = item.management;
-    if (!owner) return;
-    if (owner.readers?.size) throw capabilityConflict('制品交接尚未排空，请稍后重试');
+    if (!owner) return this.#retryManagementCleanup(item);
     if (owner.closing) return owner.closing;
-    owner.closing = (async () => {
-      clearTimeout(owner.idleTimer); owner.phase = 'closing'; this.record();
-      try { if (!owner.ended) await owner.peer.call('close', {}, 30000); }
-      catch (error) {
-        if (!owner.ended && owner.child.connected && owner.child.exitCode === null) { owner.phase = 'failed'; this.record(); throw error; }
-      }
-      let failure;
-      try { await owner.native?.close(); } catch (error) { failure = error; }
-      finally {
-        owner.active = false; owner.peer.close();
-        if (owner.child.connected) owner.child.disconnect();
-        const timeout = setTimeout(() => { if (!owner.ended) owner.child.kill(); }, 6000);
-        try { await owner.exited; } finally { clearTimeout(timeout); }
-      }
-      if (failure) { owner.phase = 'failed'; this.record(); throw failure; }
-      if (item.management === owner) item.management = undefined;
-      this.event(item, 'management-close', { managementPid: owner.child.pid });
-    })().catch(error => { owner.closing = undefined; throw error; });
+    if (!owner.ended && owner.readers?.size) throw capabilityConflict('制品交接尚未排空，请稍后重试');
+    // A management owner has no business generation to resume. A rejected
+    // session flush must fail the caller, but the failed runtime cannot be reused.
+    owner.closing = this.#retireManagement(item, owner);
     return owner.closing;
+  }
+  async #retireManagement(item, owner) {
+    const failures = [], canClose = !owner.ended && owner.phase !== 'failed' && owner.child.connected;
+    clearTimeout(owner.idleTimer);
+    owner.phase = 'closing';
+    // Even a local status-write failure must not strand the child or its journal.
+    try { this.record(); } catch (error) { failures.push(error); }
+    if (canClose) {
+      try { await owner.peer.call('close', {}, 30000); }
+      catch (error) { failures.push(error); }
+    }
+    owner.active = false;
+    owner.peer.close();
+    if (owner.child.connected) owner.child.disconnect();
+    const timeout = setTimeout(() => {
+      if (owner.ended) return;
+      failures.push(new Error('Management owner did not exit after disconnect'));
+      owner.child.kill('SIGKILL');
+    }, 6000);
+    try {
+      try { await owner.native?.close(); }
+      catch (error) {
+        failures.push(error);
+        // Never lend a rejected generation again. Keep its retryable host alive
+        // until persistence succeeds, including across queued lifecycle work.
+        const recoveryId = item.phase === 'stopped' && !item.cleanupPending ? randomUUID() : undefined;
+        if (recoveryId) { item.phase = 'failed'; item.recoveryId = recoveryId; }
+        item.pendingManagementCleanup = { native: owner.native, recoveryId };
+        item.cleanupPending = true;
+        item.managementError = error.message;
+        try { owner.native.releaseManagementReader?.(); } catch (failure) { failures.push(failure); }
+      }
+      if (!owner.ended) await owner.exited;
+    } finally {
+      clearTimeout(timeout);
+      if (item.management === owner) item.management = undefined;
+    }
+    const errors = owner.exitError ? [owner.exitError, ...failures] : failures;
+    owner.phase = errors.length ? 'failed' : 'closed';
+    if (!errors.length) item.managementError = undefined;
+    try {
+      this.event(item, 'management-close', { managementPid: owner.child.pid,
+        ...(errors.length && { error: errors.map(error => error.message).join('; ') }) });
+    } catch (error) { failures.push(error); }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('; '));
   }
   async releaseManagement(id) {
     const items = id === undefined ? [...this.instances.values()] : [this.instance(id)];
@@ -1930,7 +2028,7 @@ export class ProcessManager {
       preserveDepartmentWaits = intent.preserveDepartmentWaits === true;
     }
     if (!suspendInFlight && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
-      const owner = await this.#managementOwner(item);
+      const owner = await this.managementOwner(item);
       try { await owner.peer.call('lifecycle.drain', preserveDepartmentWaits ? { preserveDepartmentWaits: true } : {}, 30000); }
       finally { await this.closeManagement(item); }
     }
@@ -2069,7 +2167,7 @@ export class ProcessManager {
               owner && (owner.phase !== 'ready' || owner.ended || owner.closing || !owner.active))
             throw new Error('草稿撤销期间原连接所属部门已变化。');
         };
-        if (item.management?.ended) await this.closeManagement(item);
+        if (item.management && !managementReady(item.management)) await this.closeManagement(item);
         const existing = item.management, file = join(stateDir, 'orchestrator.sqlite');
         check(existing);
         if (!statSync(file, { throwIfNoEntry: false })?.isFile() || realpathSync(file) !== file)
@@ -2109,8 +2207,15 @@ export class ProcessManager {
       (owner, request) => this.#revokeOfflineDraft(owner, request, item)));
     // Start every owner's cancellation before awaiting any individual drain.
     const suspension = attempt(() => item.participantSuspension?.promise);
+    const previousOwner = item.stoppingManagement;
+    item.stoppingManagement = undefined;
     const management = attempt(async () => {
       await this.#artifacts.drainOwner(item);
+      if (previousOwner && previousOwner !== item.management) {
+        // Report the joined failure once. Still retire any successor in this slot.
+        const closed = await attempt(() => previousOwner.closing);
+        if (!closed && !item.management) return;
+      }
       await this.closeManagement(item);
     });
     const bridgeClosed = attempt(() => bridge?.close()).then(closed => { if (closed && item.bridge === bridge) item.bridge = null; });
@@ -2136,9 +2241,9 @@ export class ProcessManager {
     if (!item.child) {
       if (item.bridge && await attempt(() => item.bridge.close())) item.bridge = null;
       if (item.native && await attempt(() => item.native.close())) item.native = null;
-      await attempt(() => this.drainStoredDelegations(item, { preserveDepartmentWaits, suspendInFlight }));
+      if (!item.pendingManagementCleanup) await attempt(() => this.drainStoredDelegations(item, { preserveDepartmentWaits, suspendInFlight }));
     }
-    if (failures.length || item.child || item.bridge || item.native || item.management) {
+    if (failures.length || item.child || item.bridge || item.native || item.management || item.pendingManagementCleanup) {
       item.phase = 'failed'; item.cleanupPending = true;
       item.recoveryId = randomUUID();
       item.error = `Instance cleanup pending: ${failures.map(error => error.message).join('; ') || 'An owner remains active'}`;
@@ -2146,7 +2251,7 @@ export class ProcessManager {
       this.record(); throw new Error(item.error);
     }
     item.cleanupPending = this.cleanupIntent(item)?.pending === true;
-    item.phase = item.cleanupPending ? 'stopping' : 'stopped'; item.error = undefined;
+    item.phase = item.cleanupPending ? 'stopping' : 'stopped'; item.error = undefined; item.managementError = undefined;
     this.finishStartup(item, 'cancelled');
     this.record();
   }

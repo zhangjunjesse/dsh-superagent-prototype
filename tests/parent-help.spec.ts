@@ -1,6 +1,6 @@
 /** Real SQLite owners, Core admission, Worker progress and authenticated submit/query/reply/stop.
  * The fixture supplies controlled model decisions, session ids and host artifact attestations. */
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -89,6 +89,11 @@ function child(instanceId: string) {
   return { store, engine, inbound, send, ask, receive, finish, ticket }
 }
 async function fixture(count = 2, published?: () => ArtifactReference[], requirements?: TaskMaterialRequirement[]) {
+  // Each synthetic child turn runs synchronously. Let the first live poll of each
+  // newly admitted assignment become due before checking its next observation.
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now())
+  const advance = (ms: number) => { clock.mockReturnValue(Date.now() + ms) }
+  onTestFinished(() => { clock.mockRestore() })
   const targets = Array.from({ length: count }, (_, i) => 'qa' + i)
   const children = new Map([...targets, 'dev', 'first'].map(id => [id, child(id)]))
   const config = { instanceId: 'parent', workerTools: ['read','bash'],
@@ -125,15 +130,17 @@ async function fixture(count = 2, published?: () => ArtifactReference[], require
   await initial.tick()
   expect(initial.list().map(row => row.error)).toEqual([undefined])
   children.get('first')!.finish()
+  advance(250)
   await initial.tick()
   const review = assignment().resultReviews!.at(-1)!
   await initial.prepareReview(ticketId, assignment().id, review.id)
   engine.resolveResultReview(ticketId, assignment().id, review.id, { kind: 'continue', targetInstanceIds: targets,
     summary: 'Verify independently', instructions: 'Check the version.' })
   await initial.tick()
+  advance(250)
   const qa = targets.map(id => children.get(id)!)
   const resolve = (id: string) => proxy.resolveHelp({ request_id: id, action: 'delegate', target_instance_id: 'dev', summary: 'Prepare base.' })
-  return { calls, relays, engine, store, current, assignment, restart, qa, dev: children.get('dev')!, resolve, get proxy() { return proxy } }
+  return { calls, relays, engine, store, current, assignment, restart, qa, dev: children.get('dev')!, resolve, advance, get proxy() { return proxy } }
 }
 
 it.each([2, 8])('joins %i exact demands, survives restart and returns only authorized references to the original assignments', async count => {
@@ -503,6 +510,7 @@ it.each(['blocked-first', 'answer-first'] as const)('waits for nested consumptio
   expect(h.calls.filter(r => r.operation === 'help').map(r => r.targetInstanceId)).toEqual(['dev', 'qa0'])
   h.qa[0]!.receive()
   h.qa.forEach(team => team.finish())
+  h.advance(2000) // The independent sibling had no help request to wake its next poll.
   await h.proxy.tick()
   expect(h.proxy.helpReady(h.current(), h.assignment(), true)).toBe(true)
   expect(h.assignment().resultReviews).toHaveLength(1)
@@ -536,6 +544,7 @@ it('allows a fresh failure after reading a nested answer to proceed to failure r
   expect(h.calls.find(r => r.operation === 'help' && r.targetInstanceId === 'qa0')?.help?.text).toContain('未能交付')
   h.qa[0]!.receive()
   h.qa.forEach(team => team.finish())
+  h.advance(2000)
   await h.proxy.tick()
   expect(h.assignment().resultReviews).toHaveLength(1)
   expect(h.proxy.helpReady(h.current(), h.assignment(), true)).toBe(false)
