@@ -1179,6 +1179,361 @@ test('pause and early completion use the same plain terms in the summary, timeli
   assert.equal(setting().value.projects[0].logs[0].text, '提前完成「核对明日提醒」。');
 });
 
+async function mergedDispatchFixture(t) {
+  const fixture = lifecycleFixture(t);
+  const { store, setting, mutate } = fixture;
+  const projectId = 'proj-demo';
+  await mutateProject(store, { revision: setting().revision, action: 'create', id: projectId, name: '示例项目' });
+  const ids = ['m-item-1', 'm-item-2', 'm-item-3'];
+  for (const id of [...ids, 'm-other']) await mutate('create', id, { title: id, projectId, status: 'plan' });
+  const tags = ids.map(matterId => ({ kind: 'matter', matterId, projectId }));
+  const workRef = 'JW-batch001';
+  const result = { workRef, conversationId: 'conv', kind: 'result', text: '页面已完成，实测通过，请验收。' };
+  const deliver = (directive, event = result) => fixture.apply({
+    kind: 'background', workRefs: [workRef], directive, deliveryEvents: [event],
+  });
+  return { ...fixture, ids, tags, projectId, workRef, result, deliver };
+}
+
+test('merged dispatch binds the explicit group once and delivers an ordinary result to each member', async t => {
+  for (const source of ['tags', 'scopes', 'directive']) {
+    const { ids, tags, projectId, workRef, setting, read, apply, deliver } = await mergedDispatchFixture(t);
+    const other = read('m-other');
+    const receipt = { operation: 'new', workRef, status: 'queued' };
+    if (source === 'scopes') receipt.requirementScopes = ids.map(matterId => ({ matterId }));
+    const input = {
+      contextTags: source === 'tags' ? tags : [],
+      directive: source === 'directive' ? { matterIds: ids, projectId } : { matterId: 'm-other', title: '无关标题' },
+      gatewayReceipts: [receipt],
+    };
+    const turn = apply(input);
+    assert.equal(turn.matterId, null, source);
+    assert.equal(turn.matterSummary, null);
+    assert.equal(setting().value.matters.length, 4);
+    for (const id of ids) {
+      const matter = read(id);
+      assert.equal(matter.projectId, projectId);
+      assert.equal(matter.title, id);
+      assert.equal(matter.status, 'active');
+      assert.equal(matter.conversationId, 'conv');
+      assert.deepEqual(matter.workRefs, [workRef]);
+      assert.equal(matter.activeWorkRef, workRef);
+      assert.equal(matter.timeline.filter(row => row.workRef === workRef).length, 1);
+    }
+    const delivery = deliver({ matterId: ids[0], status: 'done', actionType: 'accept', acceptanceChecks: ['页面可打开'] });
+    assert.equal(delivery.matterId, null);
+    for (const id of ids) {
+      assert.equal(read(id).status, 'attention', id);
+      assert.equal(read(id).actionType, 'accept', id);
+      assert.deepEqual(read(id).acceptanceChecks, ['页面可打开']);
+    }
+    const after = setting();
+    for (const status of ['queued', 'replayed']) {
+      assert.equal(apply({ ...input, gatewayReceipts: [{ ...receipt, status }] }).matterId, null);
+      assert.deepEqual(setting(), after);
+    }
+    assert.deepEqual(read('m-other'), other);
+  }
+});
+
+test('merged work keeps a per-matter wait for progress, cancellation, questions, failure and a later delivery', async t => {
+  const { ids, tags, workRef, read, dispatch, deliver, result, apply } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags });
+  deliver({ status: 'blocked', shortSub: '等待资料' }, { ...result, kind: 'message', text: '资料还没到' });
+  for (const id of ids) assert.equal(read(id).status, 'blocked');
+  deliver({ status: 'done' }, { ...result, kind: 'failure', text: '测试失败' });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  deliver({ status: 'cancelled' });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  deliver({ status: 'done', acceptanceChecks: ['功能未实测'] });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  deliver(undefined);
+  for (const id of ids) {
+    assert.equal(read(id).status, 'attention');
+    assert.equal(read(id).actionType, 'accept');
+  }
+  apply({ kind: 'background', workRefs: [{ workRef, questionId: 'question' }],
+    deliveryEvents: [{ ...result, kind: 'question', attentionId: 'question', text: '请确认日期' }] });
+  for (const id of ids) {
+    assert.equal(read(id).activeQuestionId, 'question');
+    assert.equal(read(id).actionType, 'clarify');
+  }
+});
+
+test('a later veto on the current merged delivery withdraws pending acceptance on each member', async t => {
+  const { ids, tags, workRef, read, dispatch, deliver, result, apply } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags });
+  for (const reason of ['check', 'summary', 'stop']) {
+    deliver({ status: 'done' });
+    for (const id of ids) assert.equal(read(id).actionType, 'accept');
+    if (reason === 'check') deliver({ status: 'done', acceptanceChecks: ['功能未实测'] });
+    if (reason === 'summary') apply({ kind: 'background', workRefs: [workRef], deliveryEvents: [result],
+      turn: { assistant: '实测失败，不能验收。' } });
+    if (reason === 'stop') deliver({ status: 'cancelled' }, { ...result, kind: 'message', text: '已停止处理' });
+    for (const id of ids) assert.equal(read(id).actionType, 'clarify', reason);
+  }
+});
+
+test('each production item on a shared legacy delivery needs independent evidence', async t => {
+  for (const duplicate of [true, false]) {
+    const { ids, tags, workRef, mutate, read, dispatch, deliver, result } = await mergedDispatchFixture(t);
+    for (const id of ids) await mutate('update', id, { targetMilestone: '更新生产' });
+    dispatch(workRef, { contextTags: tags });
+    const records = ids.map(matterId => '生产实测 ' + JSON.stringify({ matterId, version: 'v1', role: '用户',
+      entry: '首页', action: '打开页面', observed: '显示正常', evidence: duplicate ? '同一张截图' : '截图-' + matterId }));
+    deliver({ status: 'done', acceptanceChecks: ['显示正常'] },
+      { ...result, reportRef: 'report-batch', text: [result.text, ...records].join('\n') });
+    for (const id of ids) {
+      assert.equal(read(id).actionType, duplicate ? 'clarify' : 'accept');
+      assert.equal(read(id).productionCheck?.evidence, duplicate ? undefined : '截图-' + id);
+    }
+  }
+});
+
+test('a receipt cannot enlarge an existing owner set or move work across conversations and projects', async t => {
+  const { apply, dispatch, ids, tags, projectId, workRef, read, setting, mutate } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags.slice(0, 2) });
+  const before = setting();
+  for (const status of ['queued', 'replayed']) {
+    for (const requirementScopes of [undefined, ids.map(matterId => ({ matterId }))]) {
+      apply({ contextTags: tags, directive: { matterIds: ids, status: 'blocked' },
+        gatewayReceipts: [{ operation: 'new', workRef, status, requirementScopes }] });
+      assert.deepEqual(setting(), before);
+    }
+  }
+  apply({ kind: 'background', workRefs: [workRef], conversationId: 'other', directive: { status: 'blocked' } });
+  assert.deepEqual(setting(), before);
+  await mutate('create', 'm-separate', { title: '另一项目的事项', status: 'plan' });
+  const separate = read('m-separate');
+  for (const [i, invalid] of ['m-separate', 'missing', ids[2]].entries()) {
+    dispatch('JW-invalid-' + i, { directive: { projectId, matterIds: [ids[2], invalid] } });
+    assert.deepEqual(read('m-separate'), separate);
+    assert.equal(read(ids[2]).activeWorkRef, null);
+  }
+  const single = dispatch('JW-solo', { contextTags: tags.slice(2), directive: { matterIds: ids } });
+  assert.equal(single.matterId, ids[2]);
+  for (const id of ids.slice(0, 2)) assert.equal(read(id).activeWorkRef, workRef);
+});
+
+test('model-only matter lists must match the submitted project and cannot replace ongoing or pending work', async t => {
+  const { ids, tags, projectId, store, read, setting, apply, dispatch, workRef, deliver } = await mergedDispatchFixture(t);
+  const otherProject = 'proj-other';
+  await mutateProject(store, { revision: setting().revision, action: 'create', id: otherProject, name: '另一项目' });
+  function claim(project, contextTags = [], receiptProject = project) {
+    const before = setting();
+    apply({ contextTags, directive: { matterIds: ids, projectId: project, status: 'active' },
+      gatewayReceipts: [{ operation: 'new', status: 'queued', workRef: 'JW-model', projectId: receiptProject }] });
+    assert.deepEqual(setting(), before);
+  }
+  claim(projectId, [], otherProject);
+  claim(projectId, [{ kind: 'project', projectId: otherProject }]);
+  claim(otherProject, [{ kind: 'project', projectId }], projectId);
+  dispatch(workRef, { contextTags: [tags[1]] });
+  claim(projectId);
+  deliver({ status: 'done', actionType: 'accept' });
+  assert.equal(read(ids[1]).actionType, 'accept');
+  claim(projectId);
+  claim(projectId, [], otherProject);
+});
+
+test('a verified single scope outranks an unrelated model hint, and a hint alone cannot change an active owner', async t => {
+  const { ids, projectId, store, read, setting, apply, dispatch, workRef, mutate } = await mergedDispatchFixture(t);
+  await mutateProject(store, { revision: setting().revision, action: 'create', id: 'proj-other', name: '另一项目' });
+  await mutate('update', 'm-other', { projectId: 'proj-other' });
+  dispatch('JW-other', { contextTags: [{ kind: 'matter', matterId: 'm-other' }] });
+  apply({ kind: 'background', workRefs: ['JW-other'], directive: { status: 'done' },
+    deliveryEvents: [{ workRef: 'JW-other', conversationId: 'conv', kind: 'result', text: '已交付，请验收。' }] });
+  const other = read('m-other');
+  assert.equal(other.actionType, 'accept');
+  const directive = { matterId: 'm-other', status: 'blocked' };
+  apply({ gatewayReceipts: [{ operation: 'new', workRef, projectId, matterId: ids[0] }], directive });
+  assert.equal(read(ids[0]).activeWorkRef, workRef);
+  assert.deepEqual(read('m-other'), other);
+  const before = setting();
+  for (const project of [projectId, 'proj-other']) {
+    apply({ gatewayReceipts: [{ operation: 'new', workRef: 'JW-model', projectId: project }], directive });
+    assert.deepEqual(setting(), before);
+  }
+});
+
+test('a deleted single dispatch stays suppressed on completion, retry and a late notification', async t => {
+  const { store, ids, tags, workRef, mutate, apply, setting, deliver } = await mergedDispatchFixture(t);
+  const receipt = { operation: 'new', workRef, matterId: ids[0], status: 'queued', receivedAt: new Date().toISOString() };
+  const turn = { id: 'timed-out', source: 'user', user: '处理这一项', conversationId: 'conv',
+    contextTags: [tags[0]], status: 'interrupted', gatewayReceipts: [receipt] };
+  store.addTurn(turn);
+  await mutate('delete', ids[0]);
+  for (const status of ['queued', 'replayed']) {
+    apply({ turn: { ...turn, assistant: '已提交。', gatewayReceipts: [{ ...receipt, status }] } });
+    assert.equal(setting().value.matters.length, 3);
+    assert.deepEqual(setting().value.trash[0].suppressedWorkRefs, [workRef]);
+  }
+  const before = setting();
+  deliver({ status: 'done' });
+  assert.deepEqual(setting(), before);
+});
+
+test('normal single and merged projections reject a replacement created after the original dispatch', async t => {
+  for (const via of ['single', 'tags', 'scopes', 'model']) {
+    const { ids, tags, projectId, store, workRef, read, setting, mutate, apply } = await mergedDispatchFixture(t);
+    const receivedAt = read(ids[2]).createdAt;
+    await mutate('delete', ids[0]);
+    await mutateTrash(store, { revision: setting().revision, action: 'empty' });
+    await mutate('create', ids[0], { projectId, title: '新事项', status: 'plan' });
+    const { revision, value } = setting();
+    value.matters.find(m => m.id === ids[0]).createdAt = new Date(Date.parse(receivedAt) + 1000).toISOString();
+    store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+    const replacement = read(ids[0]);
+    const receipt = { operation: 'new', workRef, status: 'queued', receivedAt };
+    if (via === 'scopes') receipt.requirementScopes = ids.map(matterId => ({ matterId }));
+    apply({ gatewayReceipts: [receipt], contextTags: via === 'tags' ? tags : via === 'single' ? [tags[0]] : [],
+      directive: via === 'model' ? { projectId, matterIds: ids } : undefined });
+    assert.deepEqual(read(ids[0]), replacement, via);
+    assert.equal(setting().value.matters.length, 4);
+    if (via === 'tags' || via === 'scopes') for (const id of ids.slice(1)) assert.equal(read(id).activeWorkRef, workRef);
+  }
+});
+
+test('one confirmed answer clears the exact shared question on every peer in one revision', async t => {
+  const { ids, tags, workRef, read, dispatch, apply, setting } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags });
+  const questionId = 'question-shared';
+  apply({ kind: 'background', workRefs: [{ workRef, questionId }],
+    deliveryEvents: [{ kind: 'question', workRef, attentionId: questionId, text: '哪天发布？' }] });
+  const answer = (question, status = 'queued') => apply({ contextTags: [tags[0]], userText: '周三',
+    gatewayReceipts: [{ operation: 'answer', workRef, questionId: question, status }] });
+  answer('wrong');
+  answer(questionId, 'denied');
+  for (const id of ids) assert.equal(read(id).activeQuestionId, questionId);
+  const before = setting().revision;
+  answer(questionId);
+  assert.equal(setting().revision, before + 1);
+  for (const id of ids) {
+    const m = read(id);
+    assert.equal(m.activeQuestionId, null);
+    assert.equal(m.status, 'active');
+    assert.equal(m.decisions.filter(d => d.tier === 'L3' && d.chosen === '周三').length, 1);
+  }
+  const answered = setting();
+  answer(questionId, 'replayed');
+  assert.deepEqual(setting(), answered);
+});
+
+test('a confirmed background answer releases only peers waiting for that question and never copies consent', async t => {
+  const { ids, tags, workRef, read, dispatch, apply, store, setting } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags });
+  const questionId = 'shared-question';
+  const question = { workRef, kind: 'question', attentionId: questionId, text: '周三发布吗？' };
+  apply({ kind: 'background', workRefs: [{ workRef, questionId }], deliveryEvents: [question] });
+  const { revision, value } = setting();
+  value.matters.find(m => m.id === ids[2]).activeQuestionId = 'later-question';
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const other = read(ids[2]);
+  const answer = { operation: 'answer', status: 'queued', commandId: 'answer-demo', matterId: ids[0], workRef, questionId };
+  apply({ kind: 'background', workRefs: [{ workRef, questionId, inactive: true }],
+    deliveryEvents: [question], gatewayReceipts: [answer] });
+  assertActive(read(ids[0]));
+  assertActive(read(ids[1]));
+  assert.equal(read(ids[1]).autoContinueCount, 0);
+  assert.deepEqual(read(ids[1]).decisions, []);
+  assert.deepEqual(read(ids[2]), other);
+});
+
+test('an unrelated predecessor or extra reference cannot select an owner outside the new dispatch', async t => {
+  for (const source of ['predecessor', 'mixed']) {
+    const { ids, tags, workRef, read, dispatch, apply } = await mergedDispatchFixture(t);
+    dispatch('JW-other', { contextTags: [{ kind: 'matter', matterId: 'm-other' }] });
+    const before = read('m-other');
+    const receipt = { operation: 'new', workRef, requirementScopes: ids.map(matterId => ({ matterId })) };
+    if (source === 'predecessor') receipt.predecessorWorkRef = 'JW-other';
+    apply({ gatewayReceipts: [receipt], contextTags: tags, workRefs: source === 'mixed' ? ['JW-other'] : [],
+      directive: { matterId: 'm-other', status: 'blocked' } });
+    assert.deepEqual(read('m-other'), before);
+    for (const id of ids) assert.deepEqual(read(id).workRefs, [workRef]);
+  }
+});
+
+test('deleted and paused matters stay inactive when an interrupted dispatch is recovered and replayed', async t => {
+  const { store, ids, tags, workRef, mutate, deliver, read, setting } = await mergedDispatchFixture(t);
+  store.addTurn({ id: 'original', source: 'user', conversationId: 'conv', status: 'interrupted', user: '一起处理',
+    contextTags: tags, gatewayReceipts: [{ operation: 'new', status: 'queued', workRef }] });
+  for (const id of ids.slice(0, 2)) await mutate('delete', id);
+  await mutate('update', ids[2], { status: 'active' });
+  await mutate('pause', ids[2]);
+  deliver({ status: 'done' });
+  assert.equal(read(ids[2]).status, 'paused');
+  assert.deepEqual(setting().value.matters.map(m => m.id).sort(), [ids[2], 'm-other']);
+  for (const entry of setting().value.trash) {
+    assert.deepEqual(entry.suppressedWorkRefs, [workRef]);
+    await mutateTrash(store, { action: 'restore', revision: setting().revision, trashId: entry.id });
+  }
+  const before = setting();
+  deliver({ status: 'done' });
+  assert.deepEqual(setting(), before);
+});
+
+test('recovery cannot attach old work to a new matter with a reused ID', async t => {
+  const { store, ids, tags, projectId, workRef, mutate, deliver, read, setting } = await mergedDispatchFixture(t);
+  const receivedAt = read(ids[2]).createdAt;
+  store.addTurn({ id: 'original', source: 'user', conversationId: 'conv', status: 'interrupted', user: '一起处理',
+    contextTags: tags, gatewayReceipts: [{ operation: 'new', status: 'queued', workRef, receivedAt }] });
+  await mutate('delete', ids[1]);
+  await mutateTrash(store, { action: 'empty', revision: setting().revision });
+  await mutate('create', ids[1], { title: '另一项需求', projectId, status: 'plan' });
+  const { revision, value } = setting();
+  value.matters.find(m => m.id === ids[1]).createdAt = new Date(Date.parse(receivedAt) + 1000).toISOString();
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
+  const replacement = read(ids[1]);
+  deliver({ status: 'done' });
+  assert.deepEqual(read(ids[1]), replacement);
+  for (const id of [ids[0], ids[2]]) assert.equal(read(id).actionType, 'accept');
+});
+
+test('a shared official report cannot override a same-work failure, cancellation or rejected checklist', async t => {
+  const { ids, workRef, read, apply, setting } = await mergedDispatchFixture(t);
+  const [project] = setting().value.projects;
+  const requirementScopes = ids.map(matterId => ({ matterId,
+    requirementsRevision: matterRequirements(read(matterId), project).requirementsRevision }));
+  apply({ gatewayReceipts: [{ operation: 'new', workRef, requirementScopes }] });
+  const reportRef = 'report-batch';
+  const text = '已交付，实测通过。限制说明：真机未测。';
+  const result = { workRef, reportRef, conversationId: 'conv', kind: 'result', materialMode: 'pull',
+    manualReview: requirementScopes, text, officialReport: { workRef, reportRef, summary: text } };
+  const deliver = (directive, extra = []) => apply({ kind: 'background', workRefs: [workRef], directive,
+    deliveryEvents: [result, ...extra.map(event => ({ workRef, ...event }))] });
+  for (const event of [{ kind: 'failure' }, { kind: 'message', passed: false }, { kind: 'receipt', status: 'cancelled' }]) {
+    deliver({ status: 'done' }, [event]);
+    for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  }
+  deliver({ status: 'done', acceptanceChecks: ['功能未实测'] });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  deliver({ status: 'done' }, [{ kind: 'failure', conversationId: 'unrelated' }]);
+  for (const id of ids) assert.equal(read(id).actionType, 'accept');
+  deliver({ status: 'cancelled' });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+});
+
+test('recovery does not revive deleted members, displace a newer task or claim work using a notification', async t => {
+  const { store, ids, tags, workRef, mutate, deliver, dispatch, read, setting } = await mergedDispatchFixture(t);
+  store.addTurn({ id: 'original', source: 'user', conversationId: 'conv', status: 'interrupted', user: '一起处理',
+    contextTags: tags, gatewayReceipts: [{ operation: 'new', status: 'queued', workRef }] });
+  await mutate('delete', ids[1]);
+  dispatch('JW-later', { contextTags: [tags[2]] });
+  const current = read(ids[2]);
+  const other = read('m-other');
+  deliver({ matterIds: ['m-other', ids[0]], status: 'done' });
+  assert.equal(read(ids[0]).actionType, 'accept');
+  assert.equal(read(ids[0]).activeWorkRef, workRef);
+  assert.deepEqual(read(ids[2]), current);
+  assert.deepEqual(read('m-other'), other);
+  assert.equal(read(ids[1]), undefined);
+  assert.equal(setting().value.matters.length, 3);
+  await mutate('delete', ids[0]);
+  deliver({ status: 'done' });
+  assert.equal(setting().value.matters.length, 2);
+  assert.deepEqual(read(ids[2]), current);
+});
+
 async function sharedBatch(t) {
   const fixture = lifecycleFixture(t);
   // The most recently created matter is deliberately first in storage.
@@ -1301,6 +1656,70 @@ test('mixed background references with overlapping owners isolate the exclusive 
       assert.equal(read(id).activeQuestionId, question);
       assert.equal(read(id).status, 'attention');
     }
+  }
+});
+
+test('splitting two orders preserves a veto on the targeted batch without blocking the other delivery', async t => {
+  for (const via of ['cancelled', 'check', 'summary', 'named', 'named-payment', 'named-cancellation', 'message', 'late']) {
+    const { apply, dispatch, read, ids, tags, workRef, result, deliver } = await mergedDispatchFixture(t);
+    const otherRef = 'JW-batch002';
+    dispatch(workRef, { contextTags: tags.slice(0, 2) });
+    dispatch(otherRef, { contextTags: [{ kind: 'matter', matterId: ids[2] }, { kind: 'matter', matterId: 'm-other' }] });
+    const veto = { cancelled: { matterId: ids[0], status: 'cancelled' },
+      'named-cancellation': { status: 'cancelled', shortSub: workRef + ' 交付已取消，' + otherRef + ' 已通过。' },
+      check: { matterIds: ids.slice(0, 2), acceptanceChecks: ['核心功能未测'] },
+      summary: { workRef, shortSub: '实测失败' }, late: { workRef, status: 'cancelled' } }[via];
+    const text = via === 'named' ? workRef + ' 实测失败，' + otherRef + ' 已通过。'
+      : via === 'named-payment' ? workRef + '：用户支付失败，' + otherRef + ' 实测通过。' : '';
+    const events = [result, { ...result, workRef: otherRef }];
+    if (via === 'message') events.push({ ...result, kind: 'message', passed: false });
+    if (via === 'late') {
+      deliver({ status: 'done' });
+      for (const id of ids.slice(0, 2)) assert.equal(read(id).actionType, 'accept');
+      events[0] = { ...result, kind: 'message', text: '团队已停止处理', businessProgress: [] };
+    }
+    apply({ kind: 'background', workRefs: [otherRef, workRef], deliveryEvents: events, directive: veto,
+      ...(text && { turn: { assistant: text } }) });
+    for (const id of ids.slice(0, 2)) assert.equal(read(id).actionType, 'clarify', via);
+    for (const id of [ids[2], 'm-other']) assert.equal(read(id).actionType, 'accept', via);
+  }
+});
+
+test('a nonexistent target cannot make a cancellation disappear from a mixed notification', async t => {
+  const { apply, dispatch, read, ids, tags, workRef, result } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags.slice(0, 2) });
+  const second = 'JW-batch002';
+  dispatch(second, { contextTags: [tags[2], { kind: 'matter', matterId: 'm-other' }] });
+  apply({ kind: 'background', workRefs: [workRef, second], deliveryEvents: [result, { ...result, workRef: second }],
+    directive: { status: 'cancelled', matterId: 'm-missing', shortSub: '本次交付已取消' } });
+  for (const id of [...ids, 'm-other']) assert.equal(read(id).actionType, 'clarify');
+});
+
+test('an unscoped cancellation cannot be lost when an unrelated progress update shares a notification', async t => {
+  const { apply, dispatch, read, ids, tags, workRef, result } = await mergedDispatchFixture(t);
+  dispatch(workRef, { contextTags: tags });
+  const other = dispatch('JW-batch002', { contextTags: [{ kind: 'matter', matterId: 'm-other' }] });
+  apply({ kind: 'background', workRefs: [workRef, 'JW-batch002'], directive: { status: 'cancelled' },
+    deliveryEvents: [result, { ...result, workRef: 'JW-batch002', kind: 'message', text: '团队正在整理资料' }] });
+  for (const id of ids) assert.equal(read(id).actionType, 'clarify');
+  assertActive(read(other.matterId));
+});
+
+test('explicit failures override a passing progress row both before and after review is requested', async t => {
+  for (const shared of [false, true]) for (const failure of [{ passed: false }, { outcome: 'failed' }]) {
+    const { ids, tags, workRef, read, dispatch, deliver, result } = await mergedDispatchFixture(t);
+    const selected = shared ? ids : ids.slice(0, 1);
+    dispatch(workRef, { contextTags: tags.slice(0, selected.length) });
+    const progress = { ...result, kind: 'message', text: '进展更新',
+      businessProgress: selected.map(id => ({ ...matterRequirements(read(id)), outcome: 'passed' })), ...failure };
+    deliver(undefined, progress);
+    for (const id of selected) assert.equal(read(id).actionType, 'clarify');
+    deliver({ status: 'done' });
+    for (const id of selected) assert.equal(read(id).actionType, 'accept');
+    deliver(undefined, { ...progress, conversationId: 'foreign' });
+    for (const id of selected) assert.equal(read(id).actionType, 'accept');
+    deliver(undefined, progress);
+    for (const id of selected) assert.equal(read(id).actionType, 'clarify');
   }
 });
 
@@ -2427,7 +2846,17 @@ test('trash restore refuses an unexpected duplicate active binding without disca
   const { store, setting, mutate, dispatch } = lifecycleFixture(t);
   const { matterId } = dispatch('JW-conflict');
   const { trash } = await mutate('delete', matterId);
-  dispatch('JW-conflict', { userText: '另一事项' });
+  const deleted = setting();
+  assert.equal(dispatch('JW-conflict', { userText: '另一事项' }).matterId, null);
+  assert.deepEqual(setting(), deleted);
+  // A replay can no longer introduce this historical inconsistency. Seed the
+  // conflicting stored record directly to keep testing the restore safeguard.
+  const other = dispatch('JW-independent', { userText: '另一事项' });
+  const { revision, value } = setting();
+  const duplicate = value.matters.find(m => m.id === other.matterId);
+  duplicate.workRefs = ['JW-conflict'];
+  duplicate.activeWorkRef = 'JW-conflict';
+  store.save(PROJECTS_MATTERS_SETTING_ID, revision, value);
   const before = setting();
   await assert.rejects(mutateTrash(store, { action: 'restore', revision: before.revision, trashId: trash[0].id }),
     error => error.status === 409 && /工单/.test(error.message));
@@ -3637,4 +4066,153 @@ test('production reports need explicit checks and must not synthesize verified r
   assert.equal(followUp.productionCheck, undefined);
   assert.match(formatProjectsMattersForPrompt(store, { kind: 'user' }), /真实用户路径/);
   assert.match(formatProjectsMattersForPrompt(store, { kind: 'background' }), /可见入口.*刷新读回.*健康检查/);
+});
+
+async function releaseFixture(t, scoped = false) {
+  const { mutate, read, dispatch, apply, store, setting } = lifecycleFixture(t);
+  const matterId = 'm-item-1', workRef = 'JW-batch001', reportRef = 'b'.repeat(32);
+  await mutate('create', matterId, { title: '更新列表', status: 'active', targetMilestone: '更新生产', acceptanceCriteria: '刷新后仍能看到记录' });
+  const { requirementsRevision } = matterRequirements(read(matterId));
+  const scope = { matterId, requirementsRevision };
+  dispatch(workRef, { contextTags: [{ kind: 'matter', matterId }],
+    gatewayReceipts: [{ operation: 'new', workRef, ...(scoped && scope) }] });
+  const baseline = setting().value;
+  const path = { version: 'v2', role: '普通用户', entry: '打开列表', action: '保存后刷新', observed: '记录仍在列表中', evidence: 'list-check.png' };
+  return ({ summary = '已上线，列表实测通过。', note = '', event, extra = [], directive, observed = path.observed } = {}) => {
+    store.save(PROJECTS_MATTERS_SETTING_ID, setting().revision, baseline);
+    const text = ['已上线，实测通过。', '生产实测 ' + JSON.stringify({ ...path, observed }), note].join('\n');
+    const result = { conversationId: 'conv', workRef, reportRef, kind: 'result', text, passed: true,
+      ...(scoped && { materialMode: 'pull', manualReview: [scope], officialReport: { workRef, reportRef, summary: text } }), ...event };
+    const fields = { op: 'update', matterId, status: 'attention', actionType: 'accept', acceptanceChecks: [path.observed], ...directive };
+    const turn = { assistant: [summary, '```jarvis-matter', JSON.stringify(fields), '```'].join('\n') };
+    const projection = apply({ kind: 'background', workRefs: [workRef], turn,
+      deliveryEvents: [result, ...extra.map(item => ({ conversationId: 'conv', workRef, ...item }))] });
+    assert.equal(projection.assistantText, summary);
+    return read(matterId);
+  };
+}
+
+test('production delivery preserves test boundary notes in replies and still allows acceptance', async t => {
+  for (const scoped of [false, true]) {
+    const deliver = await releaseFixture(t, scoped);
+    for (const note of [
+      '未测限制：线上实测用的是模拟浏览器（未在真机或 iPad Safari 上跑），且只测了家长账号，合成邮箱未测真实发信。',
+      '两项限制说明：实测是在无头浏览器中执行的，还没有在真实 iPad 上试过。',
+      '限制说明：真机未实测。', '未测边界：未测真实发信。', '测试限制：未测试其他浏览器。',
+      '已知限制：未覆盖其他机型。', '未覆盖边界：只核对了一个账号。',
+      '测试限制：只测桌面端，未测移动端。', '限制说明：未覆盖移动端 Safari 环境。',
+      '已知限制：本轮未测真实发信。', '未测限制：正式环境的真实发信未测。',
+      '限制说明：未实测 iPad Safari。未测真实发信。', '说明：本次未测真实发信。',
+      '**未测限制：**\n- 未在真机/iPad Safari 上跑\n- 合成邮箱未测真实发信。',
+      '（本轮只用模拟邮箱，未测真实发信）',
+      '（本次只用模拟器，未实测真机和 iPad Safari，仅核对了页面）',
+      '### 未测边界\n- 真机未测\n- 真实发信未测试。',
+    ]) {
+      const summary = '已上线，列表实测通过。' + note;
+      for (const input of [{ summary }, { note }, { summary, note, directive: { needAction: '请验收。' + note } }]) {
+        const matter = deliver(input);
+        assert.equal(matter.actionType, 'accept', JSON.stringify(input));
+        assert.equal(matter.status, 'attention');
+        assert.equal(matter.productionCheck.observed, '记录仍在列表中');
+        if (!scoped && input.directive) assert.equal(matter.needAction, input.directive.needAction);
+      }
+    }
+  }
+});
+
+test('a test limit heading never excuses a failed login, an untested feature or a cancelled delivery', async t => {
+  for (const scoped of [false, true]) {
+    const deliver = await releaseFixture(t, scoped);
+    const honest = '未测限制：线上实测用的是模拟浏览器（未在真机或 iPad Safari 上跑），且只测了家长账号（孩子端隔离由上线前同版独立测试验证），合成邮箱未测真实发信。';
+    assert.equal(deliver({ summary: '已上线，实测通过。' + honest, note: honest }).actionType, 'accept');
+    for (const reason of ['登录失败', '核心功能没测', '本次交付已取消', '其他角色未测', '浏览器支付失败', '合成邮箱发信失败']) {
+      for (const note of ['未测限制：' + reason, honest + reason + '。']) {
+        for (const input of [{ note }, { summary: '已上线。' + note }, { directive: { acceptanceChecks: [reason] } }]) {
+          assert.equal(deliver(input).actionType, 'clarify', JSON.stringify(input));
+        }
+      }
+    }
+  }
+});
+
+test('an official release report cannot use a scope heading to hide a blocker', async t => {
+  const deliver = await releaseFixture(t, true);
+  for (const note of ['实测 30 次，0 次失败。', '核心检查全部通过，无失败。']) {
+    assert.equal(deliver({ note }).actionType, 'accept', note);
+  }
+  for (const note of [
+    '未测限制：核心功能未完成。', '未测限制：仍未交付。', '未测限制：请勿验收。',
+    '已知限制：不能提交验收。', '未测限制：请暂缓验收。', '限制说明：主流程失败。',
+    '已知限制：功能还没有试过。',
+    '已知限制：主流程测试没有通过。', '已知限制：未测移动端。核心功能未测。',
+    '限制说明：真机未实测，未测移动端和支付功能。', '限制说明：合成邮箱未测真实发信，入口不可见。',
+  ]) {
+    for (const input of [{ note }, { summary: '已上线。' + note }, { directive: { acceptanceChecks: [note] } }]) {
+      const matter = deliver(input);
+      assert.equal(matter.actionType, 'clarify', JSON.stringify(input));
+      assert.equal(matter.productionCheck, undefined);
+      assert.deepEqual(matter.acceptanceChecks, []);
+    }
+  }
+});
+
+test('production limitations never hide failed delivery, adverse checks or missing production evidence', async t => {
+  const deliver = await releaseFixture(t);
+  const label = '未测限制：合成邮箱未测真实发信。';
+  const blocked = input => {
+    const matter = deliver(input);
+    assert.equal(matter.actionType, 'clarify', JSON.stringify(input));
+    assert.deepEqual(matter.acceptanceChecks, []);
+    assert.equal(matter.productionCheck, undefined);
+  };
+  for (const text of ['功能未实测', '功能未测', '实测失败', '核心功能失败', '入口缺失', '未通过验收', '验收不通过',
+    '不能验收', '无法验收', '支付未验证', '提交失败']) {
+    for (const summary of [text + '。' + label, '已上线。限制说明：真机未测，' + text, '已上线。' + label + '\n' + text]) {
+      blocked({ summary });
+      blocked({ note: summary });
+    }
+    blocked({ directive: { acceptanceChecks: ['列表检查通过', text] } });
+  }
+  blocked({ directive: { acceptanceChecks: [label] } });
+  blocked({ event: { acceptanceChecks: [label] } });
+  blocked({ directive: { acceptanceChecks: [...Array(LIMITS.maxAcceptanceChecks).fill('已通过'), '功能未测'] } });
+  blocked({ directive: { acceptanceChecks: ['核对'.repeat(LIMITS.maxCheckItemChars) + '实测失败'] } });
+  blocked({ observed: label });
+  blocked({ summary: '真实发信未测。' + label });
+  blocked({ directive: { shortSub: '实测失败。' + label } });
+  blocked({ directive: { needAction: '不能验收。' + label } });
+  blocked({ event: { text: '服务正常。' + label } });
+  blocked({ directive: { status: 'cancelled' } });
+  for (const event of [{ kind: 'failure' }, { passed: false },
+    ...['failed', 'untested', 'incomplete', 'cancelled', 'blocked', 'error', 'stopped'].map(outcome => ({ outcome }))]) {
+    blocked({ event, note: label });
+    blocked({ extra: [{ kind: 'message', ...event }] });
+  }
+  for (const status of ['cancelled', 'cancelling']) {
+    blocked({ extra: [{ kind: 'receipt', semanticKey: 'JW-batch001:receipt:' + status }] });
+    blocked({ extra: [{ kind: 'receipt', status }] });
+  }
+});
+
+test('environment notes neither establish a delivery nor revoke a real one while awaiting manual review', async t => {
+  const { seed, read, apply, write } = acceptanceFixture(t);
+  const workRef = 'JW-review';
+  const note = '测试限制：真机未实测，合成邮箱未测真实发信。';
+  const report = (text, directive) => apply({ kind: 'background', workRefs: [workRef], directive,
+    deliveryEvents: [{ kind: 'result', conversationId: 'conv', workRef, text }] });
+  for (const directive of [undefined, { status: 'attention', actionType: 'accept', shortSub: '待你验收。' + note }]) {
+    seed({ status: 'active', shortSub: '', verificationWorkRefs: [] });
+    report(note, directive);
+    await assert.rejects(write('验收通过'), { status: 403 });
+    report('列表已交付，请验收。' + note, directive);
+    const submitted = read('review');
+    assert.equal(submitted.status, 'attention');
+    if (directive) assert.equal(submitted.actionType, 'accept');
+    else assert.equal(submitted.manualAcceptanceWorkRef, workRef);
+    report('列表已交付，请验收。' + note, directive);
+    assert.equal(read('review').actionType, submitted.actionType);
+    report('列表入口缺失。' + note, directive);
+    assert.equal(read('review').actionType, 'clarify');
+    await assert.rejects(write('验收通过'), { status: 403 });
+  }
 });

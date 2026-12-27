@@ -9,7 +9,8 @@ import { createHash } from 'node:crypto';
 import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
 import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
-import { detectExplicitInvolvementIntent, mutateProject, getMatterById } from '../projects-matters.mjs';
+import { detectExplicitInvolvementIntent, mutateProject, getMatterById, requirementReceiptFor } from '../projects-matters.mjs';
+import { resolveContextTagsSnapshotSync } from '../context-tags.mjs';
 
 function dshPmFixture(t, { directoryData, workspace } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-dsh-pm-'));
@@ -234,6 +235,423 @@ test('DSH matter dispatch, continuation replay and replies preserve one binding 
   assert.match((await view()).shortSub, /已回复后台问题/);
   current.ended = { by: 'executor', outcome: 'completed', at: next.receivedAt };
   assert.equal((await view()).activeWorkCanSubmit, false);
+});
+
+async function batchFixture(t, { managed = false } = {}) {
+  const f = dshPmFixture(t);
+  const { runtime } = f;
+  await runtime.ready();
+  const identity = { deploymentId: managed ? 'root' : 'demo', principalId: 'local-user' };
+  const directory = managed ? join(runtime.config.workspace, 'instances', 'root', 'state') : runtime.config.workspace;
+  const ledger = new GatewayLedger(join(directory, 'jarvis-gateway.sqlite'), identity);
+  t.after(() => ledger.close());
+  const service = new GatewayService(ledger, { available: () => true, ticket: () => undefined, related: () => [] }, identity);
+  if (managed) {
+    runtime.getSystem = () => ({ rootDir: runtime.config.workspace });
+    runtime.gateway.connectOrganization({
+      async gateway(owner, request) {
+        assert.equal(owner, 'root');
+        if (request.operation === 'submit') {
+          service.submit(request.input, request.origin);
+          throw new Error('模拟交办后断开连接');
+        }
+        if (request.operation === 'events') return {
+          ...ledger.eventPage(request.conversationId, request.cursor, request.limit), works: ledger.works(),
+        };
+        if (request.operation === 'workAvailability') return service.submissionHints(request.workRefs);
+        assert.fail(request.operation);
+      },
+    }, join(runtime.config.workspace, 'organization.sqlite'));
+    runtime.gateway.pause();
+  } else f.ctx.get = name => name === 'jarvisGateway' ? service : undefined;
+  runtime.refreshGatewayTools();
+  const projectId = 'proj-demo';
+  const ids = ['m-item-1', 'm-item-2', 'm-item-3'];
+  let view = await runtime.saveProject({ revision: 0, action: 'create', id: projectId, name: '示例项目' });
+  for (const id of [...ids, 'm-other']) {
+    view = await runtime.saveMatter({ revision: view.revision, action: 'create', id, status: 'plan', projectId,
+      title: '调整入口 ' + id, targetMilestone: '更新生产', acceptanceCriteria: '入口可以打开' });
+  }
+  const { conversationId, generation, dshSessionId: sessionId } = runtime.store.sessionBinding();
+  const read = id => getMatterById(runtime.store, id).matter;
+  const contextTagIds = ['proj:' + projectId, ...ids.map(id => 'matter:' + id)];
+  const other = read('m-other');
+  const dispatch = async afterSubmit => {
+    const input = { id: 'dispatch-batch', text: '把这三项一起交给团队。', contextTagIds };
+    f.setResponder(async ({ tools, signal }) => {
+      await tools.get('jarvis_work_submit').execute({
+        operation: 'new', request: { quote: input.text, summary: input.text },
+      }, { signal });
+      return afterSubmit?.() ?? '已提交。';
+    });
+    await runtime.chat(input, () => {}, new AbortController().signal);
+    return runtime.store.turn(input.id);
+  };
+  const deliver = (event, assistant) => runtime.gateway.project({
+    batchId: 'batch-demo', deliveryId: 'batch-demo:1', conversationId, generation, sessionId, events: [{ conversationId, ...event }],
+  }, assistant);
+  const assertDelivered = async workRef => {
+    assert.equal((await runtime.projectsMatters()).matters.length, ids.length + 1);
+    assert.deepEqual(read('m-other'), other);
+    for (const id of ids) {
+      const matter = read(id);
+      assert.equal(matter.projectId, projectId);
+      assert.equal(matter.conversationId, conversationId);
+      assert.deepEqual(matter.workRefs, [workRef]);
+      assert.equal(matter.activeWorkRef, workRef);
+      assert.equal(matter.status, 'attention');
+      assert.equal(matter.actionType, 'accept');
+      assert.equal(matter.productionCheck.evidence, '检查记录 ' + id);
+      assert.equal(matter.autoContinueCount, 0);
+    }
+  };
+  return { runtime, ids, contextTagIds, conversationId, ledger, read, dispatch, deliver, assertDelivered };
+}
+
+function batchResult(workRef, manualReview, { legacy = false } = {}) {
+  const reportRef = 'report-demo';
+  const text = '入口均已上线，实测通过。';
+  const summary = [text, ...manualReview.map(({ matterId }) => '生产实测 ' + JSON.stringify({
+    matterId, version: 'v1', role: '普通用户', entry: '入口 ' + matterId, action: '打开页面',
+    observed: '显示内容 ' + matterId, evidence: '检查记录 ' + matterId,
+  }))].join('\n');
+  if (legacy) return { kind: 'result', workRef, reportRef, text: summary };
+  return { kind: 'result', workRef, reportRef, materialMode: 'pull', manualReview, text,
+    officialReport: { workRef, reportRef, summary } };
+}
+
+for (const outcome of ['complete', 'failed', 'interrupted']) {
+  test(`a committed batch survives chat status ${outcome} and each member gets its own production check`, async t => {
+    const { runtime, ids, conversationId, ledger, read, dispatch, deliver, assertDelivered } = await batchFixture(t);
+    if (outcome === 'interrupted') t.mock.timers.enable({ apis: ['setTimeout'] });
+    const turn = await dispatch(() => {
+      if (outcome === 'complete') return '已提交。\n```jarvis-matter\n{"op":"update","matterId":"m-other","status":"blocked"}\n```';
+      if (outcome === 'interrupted') t.mock.timers.tick(Number(runtime.model().value.timeout) * 1000);
+      throw new Error('模拟交办后回复中断');
+    });
+    assert.equal(turn.status, outcome);
+    if (outcome === 'interrupted') assert.equal(turn.error, '回复超时，已停止');
+    assert.equal(turn.assistant, outcome === 'complete' ? '已提交。' : '');
+    assert.equal(turn.matterId, undefined);
+    assert.equal(turn.gatewayReceipts.length, 1);
+    const [{ workRef, commandId, requirementScopes }] = turn.gatewayReceipts;
+    assert.equal(ledger.work(workRef).commandId, commandId);
+    const { origin } = ledger.command(commandId).command;
+    assert.equal(origin.userMessageId, turn.id);
+    assert.deepEqual(requirementScopes, origin.userContext.requirementsBatch.map(requirementReceiptFor));
+    assert.deepEqual(requirementScopes.map(row => row.matterId), ids);
+    for (const id of ids) {
+      const matter = read(id);
+      assert.equal(matter.status, 'active');
+      assert.equal(matter.conversationId, conversationId);
+      assert.deepEqual(matter.workRefs, [workRef]);
+      assert.equal(matter.activeWorkRef, workRef);
+      assert.equal(matter.timeline.filter(row => row.workRef === workRef).length, 1);
+      assert.deepEqual(matter.pendingVerificationWorkRefs, [workRef]);
+    }
+    const result = batchResult(workRef, requirementScopes);
+    deliver(result, result.text);
+    await assertDelivered(workRef);
+    const delivered = ids.map(read);
+    runtime.reconcile();
+    deliver(result, result.text);
+    assert.deepEqual(ids.map(read), delivered);
+    assert.equal(ledger.works().length, 1);
+  });
+}
+
+test('a shared delivery retries the entire revision and stays pending when all three writes conflict', async t => {
+  const { runtime, ledger, ids, conversationId, dispatch, deliver, assertDelivered } = await batchFixture(t);
+  const turn = await dispatch();
+  const [{ workRef, requirementScopes }] = turn.gatewayReceipts;
+  const event = batchResult(workRef, requirementScopes);
+  const { store } = runtime;
+  const original = store.setting('projects-matters');
+  const save = store.save.bind(store);
+  let conflicts = 3;
+  const attempts = [];
+  t.mock.method(store, 'save', (key, revision, value) => {
+    if (key !== 'projects-matters') return save(key, revision, value);
+    attempts.push(ids.map(id => value.matters.find(item => item.id === id).actionType));
+    return save(key, conflicts-- > 0 ? revision - 1 : revision, value);
+  });
+  assert.throws(() => deliver(event, event.text), { status: 409 });
+  assert.equal(attempts.length, 3);
+  assert.deepEqual(store.setting('projects-matters'), original);
+  assert.equal(store.turn('notification:batch-demo'), null);
+  assert.ok(!ledger.deliveries(conversationId).some(row => row.state === 'projected'));
+  conflicts = 1;
+  deliver(event, event.text);
+  assert.equal(attempts.length, 5);
+  for (const statuses of attempts) assert.deepEqual(statuses, ['accept', 'accept', 'accept']);
+  assert.equal(store.setting('projects-matters').revision, original.revision + 1);
+  await assertDelivered(workRef);
+  assert.equal(ledger.deliveries(conversationId).filter(row => row.state === 'projected').length, 1);
+});
+
+test('a late batch acknowledgement still binds the original selection after the timeout response', async t => {
+  const { runtime, ids, read, dispatch, deliver, assertDelivered } = await batchFixture(t);
+  const service = runtime.gateway.service();
+  const submit = service.submit.bind(service);
+  const committed = Promise.withResolvers(), reply = Promise.withResolvers();
+  t.mock.method(service, 'submit', (command, origin) => {
+    committed.resolve(submit(command, origin));
+    return reply.promise;
+  });
+  runtime.config.lifecycleDrainTimeoutMs = 35;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const chat = dispatch();
+  const result = await Promise.race([committed.promise, chat]);
+  const active = runtime.active;
+  try {
+    assert.equal(result.status, 'queued');
+    t.mock.timers.tick(Number(runtime.model().value.timeout) * 1000);
+    t.mock.timers.tick(runtime.config.lifecycleDrainTimeoutMs);
+    const turn = await chat;
+    assert.equal(turn.error, '回复超时，已停止');
+    assert.equal(turn.gatewayReceipts, undefined);
+    assert.equal(active.kind, 'draining');
+  } finally {
+    reply.resolve(result);
+    await active?.done;
+  }
+  const turn = runtime.store.turn(active.turn.id);
+  assert.equal(turn.status, 'interrupted');
+  assert.equal(turn.gatewayReceipts[0].workRef, result.workRef);
+  for (const id of ids) assert.equal(read(id).activeWorkRef, result.workRef);
+  const event = batchResult(result.workRef, turn.gatewayReceipts[0].requirementScopes);
+  deliver(event, event.text);
+  await assertDelivered(result.workRef);
+});
+
+for (const mode of ['direct', 'adopted', 'mismatched']) {
+  test(`lost batch acknowledgement checks the original gateway command and turn identity (${mode})`, async t => {
+    const { runtime, ids, ledger, read, dispatch, deliver, assertDelivered } = await batchFixture(t);
+    const before = ids.map(read);
+    const service = runtime.gateway.service();
+    const submit = service.submit.bind(service);
+    t.mock.method(service, 'submit', (command, origin) => {
+      submit(command, origin);
+      throw new Error('交办已保存，返回结果前连接断开');
+    });
+    const turn = await dispatch();
+    assert.equal(turn.status, 'failed');
+    assert.equal(turn.gatewayReceipts, undefined);
+    assert.deepEqual(ids.map(read), before);
+    const [{ workRef, commandId }] = ledger.works();
+    const { origin } = ledger.command(commandId).command;
+    assert.equal(origin.userMessageId, turn.id);
+    if (mode === 'mismatched') runtime.store.updateTurn({ ...turn, generation: turn.generation + 1, dshSessionId: 'other-session' });
+    const result = batchResult(workRef, origin.userContext.requirementsBatch.map(requirementReceiptFor));
+    if (mode === 'adopted') {
+      // The same command is now reached through the organization's original delivery ledger.
+      const stateDir = runtime.config.workspace;
+      runtime.gateway.connectOrganization(undefined, join(stateDir, 'organization.sqlite'), { adoptedRoot: { stateDir, identity: service.identity } });
+      runtime.gateway.pause();
+      const { conversationId, generation, dshSessionId } = turn;
+      const event = { ...result, id: 'batch-result', semanticKey: 'batch-result', conversationId, at: turn.createdAt, actionable: true };
+      ledger.receiveEvent(event.id, event, event);
+      const delivery = runtime.gateway.service().ledger.reserve(conversationId, generation, dshSessionId);
+      runtime.gateway.project(delivery, result.text);
+    } else deliver(result, result.text);
+    assert.equal(service.submit.mock.callCount(), 1);
+    const saved = runtime.store.turn(turn.id);
+    assert.equal(saved.status, 'failed');
+    if (mode === 'mismatched') {
+      assert.deepEqual(ids.map(read), before);
+      assert.equal(saved.gatewayReceipts, undefined);
+    } else {
+      await assertDelivered(workRef);
+      assert.equal(saved.gatewayReceipts.length, 1);
+      assert.equal(saved.gatewayReceipts[0].commandId, commandId);
+      assert.deepEqual(saved.gatewayReceipts[0].requirementScopes, origin.userContext.requirementsBatch.map(requirementReceiptFor));
+    }
+  });
+}
+
+for (const mode of ['current', 'switched']) {
+  test(`a timed-out batch survives cleared turns using only the committed command (${mode})`, async t => {
+    const { runtime, ids, ledger, read, dispatch, assertDelivered } = await batchFixture(t);
+    const service = runtime.gateway.service();
+    const submit = service.submit.bind(service);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    t.mock.method(service, 'submit', (command, origin) => {
+      submit(command, origin);
+      t.mock.timers.tick(Number(runtime.model().value.timeout) * 1000);
+      throw new Error('交办记录已保存，等待回复超时');
+    });
+    const turn = await dispatch();
+    t.mock.timers.reset();
+    assert.equal(turn.status, 'interrupted');
+    assert.equal(turn.gatewayReceipts, undefined);
+    const [{ workRef, commandId }] = ledger.works();
+    const { origin } = ledger.command(commandId).command;
+    if (mode === 'switched') await runtime.clear();
+    else runtime.store.clear();
+    const { conversationId, generation, dshSessionId } = runtime.store.sessionBinding();
+    assert.equal(generation, turn.generation + Number(mode === 'switched'));
+    assert.deepEqual(runtime.store.turns(), []);
+    for (const id of ids) assert.equal(read(id).activeWorkRef, null);
+    const result = batchResult(workRef, origin.userContext.requirementsBatch.map(requirementReceiptFor));
+    const event = { ...result, id: 'late-result', semanticKey: 'late-result', conversationId, at: turn.createdAt, actionable: true };
+    ledger.receiveEvent(event.id, event, event);
+    const delivery = ledger.reserve(conversationId, generation, dshSessionId);
+    runtime.gateway.project(delivery, result.text);
+    await assertDelivered(workRef);
+    const delivered = ids.map(read);
+    runtime.gateway.project(delivery, result.text);
+    assert.deepEqual(ids.map(read), delivered);
+    assert.equal(runtime.store.turn(turn.id), null);
+    assert.deepEqual(runtime.store.turns().map(row => row.source), ['gateway']);
+    assert.equal(service.submit.mock.callCount(), 1);
+  });
+}
+
+test('clearing the chat preserves an interrupted tagged batch even without a readable command', async t => {
+  const { runtime, ids, read, contextTagIds, conversationId, assertDelivered } = await batchFixture(t);
+  const { generation, dshSessionId } = runtime.store.sessionBinding();
+  const tags = resolveContextTagsSnapshotSync(runtime.store, contextTagIds);
+  const workRef = 'JW-batch004';
+  const createdAt = new Date().toISOString();
+  const turn = { id: 'legacy-batch', source: 'user', user: '一起处理。', conversationId, generation, dshSessionId,
+    status: 'interrupted', createdAt, ...tags,
+    gatewayReceipts: [{ operation: 'new', workRef, status: 'queued', receivedAt: createdAt, commandId: 'batch-command' }] };
+  runtime.store.addTurn(turn);
+  const scopes = runtime.gateway.extractUserContext(turn).requirementsBatch.map(requirementReceiptFor);
+  const saved = runtime.store.setting('projects-matters');
+  const conflict = t.mock.method(runtime.store, 'save', () => { throw Object.assign(new Error('事项已变化'), { status: 409 }); });
+  await assert.rejects(runtime.clear(), { status: 409 });
+  assert.equal(runtime.store.pendingSessionSwitch().phase, 'binding-committed');
+  assert.deepEqual(runtime.store.turn(turn.id), turn);
+  assert.deepEqual(runtime.store.setting('projects-matters'), saved);
+  conflict.mock.restore();
+  await runtime.resumeSessionSwitch();
+  assert.deepEqual(runtime.store.turns(), []);
+  for (const id of ids) assert.equal(read(id).activeWorkRef, workRef);
+  const binding = runtime.store.sessionBinding();
+  const result = batchResult(workRef, scopes, { legacy: true });
+  const response = ['已上线，请验收。', '```jarvis-matter', '{"op":"update","status":"done","acceptanceChecks":["入口可以打开"]}', '```'].join('\n');
+  runtime.gateway.project({ batchId: 'late-batch', deliveryId: 'late-batch:1', conversationId,
+    generation: binding.generation, sessionId: binding.dshSessionId, events: [{ ...result, conversationId }] }, response);
+  await assertDelivered(workRef);
+  assert.equal(runtime.store.turn(turn.id), null);
+});
+
+test('a command without its chat turn needs the original session and unchanged verified scope', async t => {
+  const { runtime, ledger, conversationId, dispatch } = await batchFixture(t);
+  const service = runtime.gateway.service();
+  const submit = service.submit.bind(service);
+  t.mock.method(service, 'submit', (command, origin) => {
+    submit(command, origin);
+    throw new Error('交办后连接中断');
+  });
+  await dispatch();
+  const [{ workRef, commandId }] = ledger.works();
+  const saved = ledger.command(commandId);
+  await runtime.clear();
+  for (const change of [
+    origin => { origin.sessionId = 'unrelated'; },
+    origin => { origin.generation++; },
+    origin => { origin.userContext.requirementsBatch[0].matterId = 'm-other'; },
+    origin => { origin.source = 'background'; },
+  ]) {
+    const record = structuredClone(saved);
+    change(record.command.origin);
+    const mock = t.mock.method(ledger, 'command', () => record);
+    assert.equal(runtime.dispatchFromLedger(ledger, workRef, conversationId, () => assert.fail('不能使用来源不明的交办记录')), undefined);
+    mock.mock.restore();
+  }
+  assert.deepEqual(runtime.store.turns(), []);
+});
+
+for (const cleared of [false, true]) {
+  test(`an imported notification can recover an interrupted dispatch from the original organization ledger (cleared: ${cleared})`, async t => {
+    const { runtime, ledger, dispatch, assertDelivered } = await batchFixture(t, { managed: true });
+    const turn = await dispatch();
+    assert.equal(turn.gatewayReceipts, undefined);
+    const [{ workRef, commandId }] = ledger.works();
+    const { origin } = ledger.command(commandId).command;
+    const result = batchResult(workRef, origin.userContext.requirementsBatch.map(requirementReceiptFor));
+    if (cleared) await runtime.clear();
+    const { conversationId, generation, dshSessionId } = runtime.store.sessionBinding();
+    const event = { ...result, id: 'imported-result', semanticKey: 'imported-result', conversationId, at: turn.createdAt, actionable: true };
+    ledger.receiveEvent(event.id, event, event);
+    const service = runtime.gateway.service();
+    await service.sync();
+    const delivery = service.ledger.reserve(conversationId, generation, dshSessionId);
+    const getSystem = runtime.getSystem;
+    runtime.getSystem = () => ({ rootDir: join(runtime.config.workspace, 'unavailable') });
+    assert.throws(() => runtime.gateway.project(delivery, result.text), /暂时无法核对原交办记录/);
+    assert.equal(runtime.store.turn('notification:' + delivery.batchId), null);
+    assert.equal(service.ledger.deliveries(conversationId).some(item => item.state === 'projected'), false);
+    runtime.getSystem = getSystem;
+    runtime.gateway.project(delivery, result.text);
+    await assertDelivered(workRef);
+    if (cleared) assert.equal(runtime.store.turn(turn.id), null);
+    else assert.equal(runtime.store.turn(turn.id).gatewayReceipts[0].commandId, commandId);
+    assert.equal(ledger.works().length, 1);
+  });
+}
+
+for (const via of ['contextTags', 'requirementScopes']) {
+  test(`background delivery recovers a missed batch projection from the original turn's ${via}`, async t => {
+    const { runtime, contextTagIds, conversationId, deliver, assertDelivered } = await batchFixture(t);
+    const { generation, dshSessionId } = runtime.store.sessionBinding();
+    const turn = { id: 'interrupted-batch', source: 'user', conversationId, generation, dshSessionId,
+      user: '请一起处理。', assistant: '', status: 'interrupted', createdAt: new Date().toISOString() };
+    const tags = resolveContextTagsSnapshotSync(runtime.store, contextTagIds);
+    const scopes = runtime.gateway.extractUserContext({ ...turn, ...tags }).requirementsBatch.map(requirementReceiptFor);
+    const workRef = 'JW-batch001';
+    const receipt = { operation: 'new', status: 'queued', workRef, commandId: 'batch-command', receivedAt: turn.createdAt };
+    // A restart after the receipt was saved but before the matter transaction. Older turns have only tags.
+    if (via === 'contextTags') Object.assign(turn, tags);
+    else receipt.requirementScopes = scopes;
+    runtime.store.addTurn({ ...turn, gatewayReceipts: [receipt] });
+    runtime.store.addTurn({ ...turn, id: 'later-control', ...resolveContextTagsSnapshotSync(runtime.store, ['matter:m-other']),
+      gatewayReceipts: [{ ...receipt, operation: 'append', commandId: 'later-command' }] });
+    const result = batchResult(workRef, scopes, { legacy: via === 'contextTags' });
+    const directive = { op: 'update', status: 'done', matterIds: ['m-other'], acceptanceChecks: ['入口可以打开'] };
+    deliver(result, ['已上线，请验收。', '```jarvis-matter', JSON.stringify(directive), '```'].join('\n'));
+    await assertDelivered(workRef);
+  });
+}
+
+test('reconcile restores a committed batch without native reply events and never applies a partial directive', async t => {
+  const { runtime, ids, contextTagIds, conversationId, read } = await batchFixture(t);
+  const { generation, dshSessionId } = runtime.store.sessionBinding();
+  const other = read('m-other');
+  const workRef = 'JW-batch003';
+  runtime.store.addTurn({ id: 'missed-batch', source: 'user', conversationId, generation, dshSessionId,
+    ...resolveContextTagsSnapshotSync(runtime.store, contextTagIds),
+    user: '一起处理。', assistant: '```jarvis-matter\n{"op":"update","matterId":"m-other","status":"blocked"}\n```',
+    status: 'interrupted', gatewayReceipts: [{ operation: 'new', workRef, commandId: 'batch-command', status: 'queued' }] });
+  runtime.reconcile();
+  for (const id of ids) {
+    assert.equal(read(id).status, 'active');
+    assert.deepEqual(read(id).workRefs, [workRef]);
+  }
+  assert.deepEqual(read('m-other'), other);
+  const saved = runtime.store.setting('projects-matters');
+  runtime.reconcile();
+  assert.deepEqual(runtime.store.setting('projects-matters'), saved);
+  assert.equal(runtime.store.turn('missed-batch').status, 'interrupted');
+  assert.equal(runtime.store.turn('missed-batch').assistant, '');
+});
+
+test('a background directive cannot recover a batch from an unrelated, denied or non-user turn', async t => {
+  const { runtime, ids, contextTagIds, conversationId, read, deliver } = await batchFixture(t);
+  const before = ids.map(read);
+  const workRef = 'JW-batch002';
+  const tags = resolveContextTagsSnapshotSync(runtime.store, contextTagIds);
+  const receipt = { operation: 'new', status: 'queued', workRef, commandId: 'unrelated-command' };
+  const base = { source: 'user', conversationId, ...tags, user: '一起处理。', assistant: '', status: 'interrupted' };
+  runtime.store.addTurn({ ...base, id: 'other-conversation', conversationId: 'another', gatewayReceipts: [receipt] });
+  runtime.store.addTurn({ ...base, id: 'other-reference', selectedWorkRef: workRef, gatewayReceipts: [{ ...receipt, workRef: 'JW-other' }] });
+  runtime.store.addTurn({ ...base, id: 'denied-order', gatewayReceipts: [{ ...receipt, status: 'denied' }] });
+  runtime.store.addTurn({ ...base, id: 'machine-turn', source: 'gateway', role: 'assistant', gatewayReceipts: [receipt] });
+  deliver({ kind: 'result', workRef, text: '已交付。' },
+    ['请验收。', '```jarvis-matter', JSON.stringify({ op: 'update', matterIds: ids, status: 'done' }), '```'].join('\n'));
+  assert.deepEqual(ids.map(read), before);
 });
 
 test('DSH projects new dispatch metadata without changing Gateway replay and settles a read-only pull response', async t => {

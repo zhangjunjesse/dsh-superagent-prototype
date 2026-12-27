@@ -1183,6 +1183,7 @@ export class JarvisGateway {
   }
   #commitNotification(delivery, assistantText) {
     const ledger = this.service().ledger;
+    const recoveredDispatches = this.runtime.restoreMatterReceipts?.(ledger, delivery, workReceipt);
     const activeReceipts = this.runtime.active?.kind === 'background' && this.runtime.active?.turn?.id === 'notification:' + delivery.batchId
       ? this.runtime.active.turn.gatewayReceipts
       : undefined;
@@ -1209,6 +1210,7 @@ export class JarvisGateway {
         const applied = extractAndApplyMatterUpdate(this.runtime.store, {
           turn: rawTurn,
           kind: 'background',
+          recoveredDispatches,
           gatewayReceipts,
           workRefs,
           deliveryEvents: delivery.events,
@@ -1219,7 +1221,9 @@ export class JarvisGateway {
           rawTurn.matterId = applied.matterId;
           rawTurn.matterSummary = applied.matterSummary;
         }
-      } catch {
+      } catch (error) {
+        // A malformed directive can be stripped. A failed save must leave the delivery pending.
+        if (!(error instanceof UserError && error.status === 400)) throw error;
         rawTurn.assistant = stripMatterDirectiveBlock(assistantText || '');
       }
       return this.runtime.store.notification(rawTurn);
