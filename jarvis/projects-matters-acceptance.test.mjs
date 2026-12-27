@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from './store.mjs';
-import { extractAndApplyMatterUpdate, getMatterById, matterRequirements, mutateMatter, requirementReceiptFor } from './projects-matters.mjs';
+import { extractAndApplyMatterUpdate, getMatterById, matterRequirements, mutateMatter, recoverMatterDispatch, requirementReceiptFor } from './projects-matters.mjs';
 
 const workRef = 'JW-reminder', id = 'reminder', conversationId = 'current-session';
 const reportRef = 'a'.repeat(32);
@@ -420,6 +420,162 @@ for (const status of ['attention', 'done']) test('automated rework requires a fr
   assert.equal(submit(fresh).actionType, 'accept');
   f.restart();
   assert.deepEqual(f.read().verification, fresh);
+});
+
+for (const status of ['attention', 'done']) test('interrupted rework keeps the authorized revision and retires the original evidence from ' + status, async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  for (const operation of ['new', 'append']) {
+    const f = await fixture(t);
+    assert.equal(f.report([f.result]).actionType, 'accept');
+    if (status === 'done') await f.mutate('accept_done');
+    const user = '退回修改：请重新检查入口';
+    const turn = { id: 'rework-turn', user, conversationId, source: 'user', status: 'interrupted',
+      selectedWorkRef: workRef, contextTagIds: ['matter:' + id], contextTags: [{ kind: 'matter', matterId: id }] };
+    const gateway = new JarvisGateway({ store: f.store, ctx: {}, config: { systemManagement: { businessPlan } } });
+    const { requirements } = gateway.extractUserContext(turn);
+    const target = operation === 'new' ? 'JW-retest' : workRef;
+    const receipt = { ...requirementReceiptFor(requirements), operation, workRef: target, status: 'queued',
+      receivedAt: new Date().toISOString(), ...(operation === 'new' && { predecessorWorkRef: workRef }) };
+    turn.gatewayReceipts = [receipt];
+    f.store.addTurn(turn);
+    f.restart();
+    assert.equal(recoverMatterDispatch(f.store, f.store.turn(turn.id)), true, operation);
+    f.restart();
+    const reopened = f.read();
+    assert.equal(reopened.status, 'active');
+    assert.equal(reopened.doneAt, null);
+    assert.equal(reopened.activeWorkRef, target);
+    assert.equal(reopened.rework?.reason, '请重新检查入口');
+    assert.deepEqual(reopened.retiredChecks, [{ workRef, reportRef }]);
+    assert.deepEqual(matterRequirements(reopened, undefined, businessPlan), requirements);
+    assert.equal(reopened.verification, undefined);
+    assert.equal(reopened.productionCheck, undefined);
+    const next = 'c'.repeat(32);
+    const submit = checks => f.report([{ ...f.result, workRef: target, reportRef: next,
+      text: '生产实测 ' + JSON.stringify({ ...path, evidence: checks[0].evidence }),
+      verification: { ...f.result.verification, workRef: target, reportRef: next, checks,
+        requirementsRevision: requirements.requirementsRevision, plan: requirements.plan } }], {}, { workRefs: [target] });
+    assert.equal(submit(f.result.verification.checks).actionType, 'clarify');
+    const fresh = f.result.verification.checks.map((check, i) => ({ ...check, jobId: 'retest-' + i, evidence: 'new-check-' + i }));
+    const ready = submit(fresh);
+    assert.equal(ready.actionType, 'accept');
+    recoverMatterDispatch(f.store, f.store.turn(turn.id));
+    assert.deepEqual(f.read(), ready);
+  }
+});
+
+test('a recovered replacement without predecessor metadata must match the authorized rework revision', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const { f, event } = await ordinaryDelivery(t);
+  const original = f.report([event]);
+  const user = '退回修改：请重新核对入口';
+  const gateway = new JarvisGateway({ store: f.store, config: {}, ctx: {} });
+  const { requirements } = gateway.extractUserContext({ conversationId, user, contextTagIds: ['matter:' + id] });
+  const next = 'JW-retest';
+  const receipt = { operation: 'new', workRef: next, status: 'queued', ...requirementReceiptFor(requirements) };
+  const turn = { source: 'user', conversationId, user, status: 'interrupted', gatewayReceipts: [receipt] };
+  recoverMatterDispatch(f.store, { ...turn, user: '退回修改：另一项要求', selectedWorkRef: workRef });
+  assert.deepEqual(f.read(), original);
+  recoverMatterDispatch(f.store, turn);
+  assert.equal(f.read().activeWorkRef, next);
+  assert.deepEqual(matterRequirements(f.read()), requirements);
+  const text = event.text.replace(path.evidence, 'new-evidence');
+  const updated = { ...event, workRef: next, manualReview: [requirementReceiptFor(requirements)],
+    text, officialReport: { workRef: next, reportRef, summary: text } };
+  assert.equal(f.report([updated], {}, { workRefs: [next] }).actionType, 'accept');
+});
+
+test('a single rework on a shared order preserves independent manual reviews and their evidence', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const f = await fixture(t, '更新生产', '入口可见', false, () => undefined);
+  const ids = [id, 'm-item-2', 'm-item-3'];
+  const read = key => getMatterById(f.store, key).matter;
+  for (const item of ids.slice(1)) await f.mutate('create', { id: item, title: '检查入口 ' + item,
+    targetMilestone: '更新生产', acceptanceCriteria: '入口可见', status: 'active' });
+  const batch = 'JW-batch001';
+  const original = ids.map(item => requirementReceiptFor(matterRequirements(read(item))));
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', turn: { assistant: '已交办' }, conversationId,
+    contextTags: ids.map(matterId => ({ kind: 'matter', matterId })),
+    gatewayReceipts: [{ operation: 'new', workRef: batch, requirementScopes: original }] });
+  const submit = (ref, rows, changed = []) => {
+    const text = rows.map(({ matterId }) => '生产实测 ' + JSON.stringify({ ...path, matterId,
+      evidence: (changed.includes(matterId) ? 'new-' : 'old-') + matterId })).join('\n');
+    return f.report([{ kind: 'result', workRef: batch, conversationId, reportRef: ref, materialMode: 'pull',
+      text, manualReview: rows, officialReport: { workRef: batch, reportRef: ref, summary: text } }], {}, { workRefs: [batch] });
+  };
+  submit(reportRef, original);
+  for (const item of ids) assert.equal(read(item).actionType, 'accept');
+  const peers = () => ids.slice(1).map(read);
+  const saved = peers();
+  const user = '退回修改：请重新检查第一个入口';
+  const turn = { conversationId, user, selectedWorkRef: batch, contextTagIds: ['matter:' + id] };
+  const gateway = new JarvisGateway({ store: f.store, ctx: {}, config: {} });
+  const updated = requirementReceiptFor(gateway.extractUserContext(turn).requirements);
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', userText: user, conversationId, turn,
+    contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts: [{ operation: 'append', workRef: batch, ...updated }] });
+  f.restart();
+  assert.equal(read(id).status, 'active');
+  assert.deepEqual(peers(), saved);
+  const rows = [updated, ...original.slice(1)];
+  assert.equal(submit('b'.repeat(32), rows).actionType, 'clarify');
+  assert.deepEqual(peers(), saved);
+  assert.equal(submit('c'.repeat(32), [updated], [id]).actionType, 'accept');
+  assert.deepEqual(peers(), saved);
+  assert.equal(submit('d'.repeat(32), rows, [id]).actionType, 'accept');
+  assert.deepEqual(peers(), saved);
+  submit(reportRef, original);
+  f.restart();
+  assert.equal(read(id).productionCheck.reportRef, 'c'.repeat(32));
+  assert.deepEqual(peers(), saved);
+  submit('e'.repeat(32), rows, [id, ids[1]]);
+  assert.equal(read(ids[1]).actionType, 'clarify');
+  assert.deepEqual(read(ids[2]), saved[1]);
+  // An explicit replacement order after acceptance must still select the
+  // completed member, never an open sibling on the shared predecessor.
+  await f.mutate('accept_done');
+  const beforeReplacement = peers();
+  const next = 'JW-retest';
+  const required = new JarvisGateway({ store: f.store, ctx: {}, config: {} }).extractUserContext(turn).requirements;
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', userText: user, conversationId, turn,
+    contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts: [
+      { operation: 'new', workRef: next, predecessorWorkRef: batch, ...requirementReceiptFor(required) },
+    ] });
+  assert.equal(read(id).activeWorkRef, next);
+  assert.deepEqual(matterRequirements(read(id)), required);
+  assert.deepEqual(peers(), beforeReplacement);
+});
+
+test('ordinary non-production rework cannot be submitted again by replaying the returned report', async t => {
+  for (const implicit of [false, true]) for (const identity of [{ reportRef }, { id: 'ordinary-result' }, {}]) {
+    const f = await fixture(t, '方案设计', '能打开页面', true);
+    const event = { kind: 'result', workRef, conversationId, text: '页面已完成，请验收。', ...identity };
+    const submit = row => f.report([row], {}, implicit ? { turn: { assistant: '请验收。' } } : {});
+    const pending = submit(event);
+    assert.equal(pending.status, 'attention');
+    assert.equal(implicit ? pending.manualAcceptanceWorkRef : pending.actionType, implicit ? workRef : 'accept');
+    extractAndApplyMatterUpdate(f.store, { kind: 'user', conversationId, turn: { assistant: '已收到' },
+      userText: '退回修改：请补上详情', contextTags: [{ kind: 'matter', matterId: id }] });
+    f.restart();
+    assert.equal(submit(event).status, 'active');
+    assert.ok(pending.lastSubmission.reportRef);
+    assert.deepEqual(f.read().retiredChecks, [{ workRef, reportRef: identity.reportRef ?? pending.lastSubmission.reportRef }]);
+    const latest = submit({ ...event, reportRef: 'b'.repeat(32), text: '详情已完成，请验收。' });
+    assert.equal(latest.status, 'attention');
+    assert.equal(latest.lastSubmission.reportRef, 'b'.repeat(32));
+    assert.deepEqual(submit(event), latest);
+  }
+});
+
+test('an ordinary production rework still needs new evidence even if the delivery has a new report ID', async t => {
+  const f = await fixture(t, '更新生产', '页面可见', true);
+  const event = { kind: 'result', workRef, conversationId, text: f.result.text, reportRef };
+  assert.equal(f.report([event]).actionType, 'accept');
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', conversationId, turn: { assistant: '已收到' },
+    userText: '退回修改：请再次实测入口', contextTags: [{ kind: 'matter', matterId: id }] });
+  f.restart();
+  const next = { ...event, reportRef: 'b'.repeat(32) };
+  assert.equal(f.report([next]).actionType, 'clarify');
+  assert.equal(f.report([{ ...next, text: event.text.replace(path.evidence, 'new-evidence') }]).actionType, 'accept');
 });
 
 test('ordinary rework without an automated predecessor still allows a manual review', async t => {

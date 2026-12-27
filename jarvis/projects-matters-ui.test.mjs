@@ -969,6 +969,31 @@ async function openReviewPage(t, matters) {
   return { ...page, anchor, hubRow };
 }
 
+test('a merged delivery keeps its test limitations visible and allows separate acceptance of each matter', async t => {
+  const ids = ['m-item-1', 'm-item-2'];
+  const note = '未测限制：实测用的是模拟浏览器，合成邮箱未测真实发信。';
+  const workRef = 'JW-batch001';
+  const { pm, row, anchor, d, byId, store, writes } = await openReviewPage(t,
+    ids.map(id => manualReview(id, { actionType: 'accept', workRefs: [workRef], activeWorkRef: workRef,
+      verificationWorkRefs: [], needAction: '已上线，请验收。\n' + note, acceptanceChecks: ['入口实测通过'] })));
+  for (const id of ids) {
+    assert.equal(anchor(id).querySelector('.anchor-status').textContent, '待你验收');
+    assert.equal(anchor(id).querySelector('.anchor-accept').textContent, '验收通过');
+    assert.ok(row(id).querySelector('.pm-row-accept'));
+    pm.openMatter(id);
+    assert.match(d.querySelector('.pm-accept-label').textContent, /待你验收/);
+    assert.ok(d.querySelector('.pm-accept-hero').textContent.includes(note));
+    assert.match(byId('pm-accept-done-btn').textContent, /验收通过/);
+    pm.closeSheet();
+  }
+  await pm.acceptDoneOnMatter(pm.getMatter(ids[0]));
+  const matters = store.setting('projects-matters').value.matters;
+  assert.equal(matters.find(m => m.id === ids[0]).status, 'done');
+  assert.equal(matters.find(m => m.id === ids[1]).actionType, 'accept');
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].id, ids[0]);
+});
+
 test('attention labels and actions agree in chat, the sidebar, matter details and the project drawer', async t => {
   const options = [{ title: '按原计划继续' }];
   const cases = [

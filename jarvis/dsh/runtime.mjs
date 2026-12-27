@@ -9,8 +9,12 @@ import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
-import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
+import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { commandFingerprint, commandId, UserContextSchema } from '../../lib/jarvis-gateway.js';
 import { serialize } from 'node:v8';
 import { symbols } from '@deepseek-ai/cordis';
 import { isTokenDelta } from '@deepseek-ai/dsh-llm';
@@ -67,10 +71,51 @@ export function parseDshModel(value) {
   return result;
 }
 
+// The organization notification database only mirrors events. For work imported
+// after a lost reply, read the owning process's immutable link and command together.
+function importedCommand(rootDir, organization, workRef, conversationId) {
+  const work = organization.work(workRef);
+  if (!rootDir || work?.owner !== 'root' || work.conversation_id !== conversationId) return;
+  const file = join(realpathSync(rootDir), 'instances', 'root', 'state', 'jarvis-gateway.sqlite');
+  if (realpathSync(file) !== file) return;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=250');
+    const row = db.prepare(`SELECT c.value FROM work_links w JOIN commands c ON c.id=w.command_id
+      WHERE w.work_ref=? AND json_extract(w.value,'$.workRef')=w.work_ref
+        AND json_extract(w.value,'$.conversationId')=? AND json_extract(w.value,'$.commandId')=c.id
+        AND json_extract(c.value,'$.id')=c.id AND c.transport!='rejected'
+        AND (SELECT value FROM metadata WHERE key='identity')=?`)
+      .get(workRef, conversationId, JSON.stringify(organization.rootIdentity));
+    if (!row) return;
+    const command = JSON.parse(row.value);
+    if (command.origin && organization.operationOwner(command.origin.userMessageId) === work.owner) return command;
+  } finally { db.close(); }
+}
+
+// Clearing the transcript replaces the native session, not the conversation.
+// A command from an older session must match the durable switch journal.
+function matchesDispatchSession(store, origin) {
+  const binding = store.sessionBinding();
+  if (binding?.conversationId !== origin.conversationId || !origin.sessionId ||
+      !Number.isSafeInteger(origin.generation) || origin.generation < 0) return false;
+  if (origin.generation === binding.generation) return origin.sessionId === binding.dshSessionId;
+  return origin.generation < binding.generation && !!store.db.prepare(`SELECT 1 FROM session_switches
+    WHERE phase IN ('binding-committed','projection-cleared','done')
+      AND json_extract(value,'$.from.conversationId')=? AND json_extract(value,'$.from.generation')=?
+      AND json_extract(value,'$.from.dshSessionId')=? LIMIT 1`)
+    .get(origin.conversationId, origin.generation, origin.sessionId);
+}
+
 function applyMatterToTurn(store, turn, { onlyIfUnlinked = false } = {}) {
   const isResearchTurn = /^\[RSI-RESEARCH\/[a-f0-9]{64}\](?:\n|$)/.test((turn.user || '').trim());
-  if (!isResearchTurn && turn.status === 'complete' && (!onlyIfUnlinked || !turn.matterId)) {
+  if (!isResearchTurn && (!onlyIfUnlinked || !turn.matterId)) {
     try {
+      if (turn.status !== 'complete') {
+        recoverMatterDispatch(store, turn);
+        turn.assistant = stripMatterDirectiveBlock(turn.assistant, { streaming: true });
+        return;
+      }
       const applied = extractAndApplyMatterUpdate(store, {
         turn,
         kind: 'user',
@@ -1002,6 +1047,60 @@ export class JarvisRuntime {
   async prompts() { return this.promptSettings.view(); }
   async previewPrompts(input) { return this.promptSettings.preview(input); }
   async savePrompts(input, { signal } = {}) { return this.promptSettings.save(input, { signal }); }
+  // A crash can leave a committed command in the owning ledger before the chat
+  // turn receives its receipt. Only the original new command can fill that gap.
+  dispatchFromLedger(ledger, workRef, conversationId, workReceipt) {
+    const imported = this.gateway.organization?.ledger === ledger && !this.gateway.organization.directLedger &&
+      this.gateway.organization.work?.(workRef)?.owner === 'root';
+    let command, identity;
+    if (imported) {
+      command = importedCommand(this.getSystem?.()?.rootDir, this.gateway.organization, workRef, conversationId);
+      identity = this.gateway.organization.rootIdentity;
+    } else {
+      for (const source of ledger.sources?.() ?? [ledger]) {
+        const work = source.work?.(workRef);
+        if (!work?.commandId || work.workRef !== workRef || work.conversationId !== conversationId) continue;
+        const record = source.command?.(work.commandId);
+        if (command || record?.command?.id !== work.commandId || record.transport === 'rejected') return;
+        command = record.command;
+        identity = source.identity;
+      }
+    }
+    if (!command || !identity || command.workRef !== workRef || command.operation !== 'new' ||
+        command.identity?.deploymentId !== identity.deploymentId || command.identity?.principalId !== identity.principalId) return;
+    const { origin } = command;
+    if (origin?.source !== 'user' || origin.conversationId !== conversationId || origin.autonomy ||
+        !origin.userMessageId || command.id !== commandId(identity, origin) || command.hash !== commandFingerprint(command)) return;
+    const turn = this.store.turn(origin.userMessageId);
+    if (turn && (turn.source !== 'user' || turn.conversationId !== conversationId || turn.user !== origin.text || turn.createdAt !== origin.at ||
+        turn.generation !== origin.generation || turn.dshSessionId !== origin.sessionId || turn.gatewayReceipts?.length)) return;
+    if (!turn && (!matchesDispatchSession(this.store, origin) ||
+        !UserContextSchema.safeParse(origin.userContext).success ||
+        !(origin.userContext.requirements || origin.userContext.requirementsBatch))) return;
+    const receipt = workReceipt({ ...command, commandId: command.id, status: 'queued' }, origin, 'new');
+    const gatewayReceipts = [{ ...receipt, summary: command.summary }];
+    if (turn) return { ...turn, gatewayReceipts };
+    // Reconstruct only the original selection for the matter transaction. Never
+    // repopulate cleared messages or infer membership from the new notification.
+    const contextTags = (origin.userContext.tags ?? []).flatMap(({ kind, id }) => {
+      if (kind === 'project' && id?.startsWith('proj:')) return [{ kind, projectId: id.slice(5) }];
+      if (kind === 'matter' && id?.startsWith('matter:')) return [{ kind, matterId: id.slice(7) }];
+      return [];
+    });
+    return { fromCommand: true, id: origin.userMessageId, source: origin.source, conversationId, user: origin.text,
+      generation: origin.generation, dshSessionId: origin.sessionId, createdAt: origin.at,
+      selectedWorkRef: origin.selectedWorkRef, contextTags, gatewayReceipts };
+  }
+  restoreMatterReceipts(ledger, delivery, workReceipt) {
+    try {
+      return restoreMatterReceipts(this.store, delivery, ref =>
+        this.dispatchFromLedger(ledger, ref, delivery.conversationId, workReceipt));
+    } catch (cause) {
+      // The existing delivery stays pending until its original dispatch can be read.
+      throw new Error('暂时无法核对原交办记录，稍后会重试。', { cause });
+    }
+  }
+
   async contextTags() { return readContextTagsView(this.store, { readOrganizationDirectory: this.readOrganizationDirectory }); }
   async saveContextTags(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
@@ -1138,7 +1237,14 @@ export class JarvisRuntime {
     for (const turn of this.store.turns()) {
       if (turn.dshSessionId !== this.agent.id || turn.status === 'complete') continue;
       const projection = project(turn, events);
-      if (!projection) continue;
+      if (!projection) {
+        if (turn.source === 'user' && turn.gatewayReceipts?.length && !turn.matterId) {
+          const previous = turn.assistant;
+          applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
+          if (turn.assistant !== previous) this.store.updateTurn(turn);
+        }
+        continue;
+      }
       // Preserve an explicit stop/timeout label while recovering canonical text.
       const explicitTimeout = turn.status === 'interrupted' && turn.error === '回复超时，已停止';
       Object.assign(turn, { assistant: projection.text }, turn.status === 'interrupted' && !explicitTimeout ? resultOf(projection.reason) : {});
@@ -1225,6 +1331,10 @@ export class JarvisRuntime {
     };
     const active = this.active = { kind: 'user', isRetry: Boolean(old), turn, cancel, done: finished.promise, promptSnapshot, lease };
     const release = () => {
+      // Submission can finish after the timeout response, while native tools are stopping.
+      if (active.kind === 'draining' && turn.gatewayReceipts?.length) {
+        applyMatterToTurn(this.store, turn, { onlyIfUnlinked: true });
+      }
       if (this.active === active) this.active = null;
       finished.resolve();
       this.gateway.kick().catch(() => {});
@@ -1418,7 +1528,10 @@ export class JarvisRuntime {
     }
     if (record.phase === 'binding-committed') {
       this.gateway.transfer(record);
-      record = this.store.clearSessionProjection(record.id);
+      record = this.store.atomic(() => {
+        preserveMatterDispatches(this.store, record.from.conversationId);
+        return this.store.clearSessionProjection(record.id);
+      });
     }
     if (record.phase === 'projection-cleared') this.store.completeSessionSwitch(record.id);
     this.detach(); this.agent = null;
