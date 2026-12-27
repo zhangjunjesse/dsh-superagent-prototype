@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { declaredTaskMaterials, delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
-import { Engine, key, latestAssignment, type Trigger } from '../src/core/index.ts'
+import { retryRelay } from '../src/core/router-recovery.ts'
+import { Engine, failureStatus, key, latestAssignment, reportReference, type Trigger } from '../src/core/index.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { createProcessRuntime, type ProcessHost, type ProcessRuntime, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import { OriginalProcess } from '../src/process-runtime/original-runtime.ts'
@@ -134,6 +135,7 @@ it.each(['http', 'main', 'restart', 'cancel', 'owner-stop'] as const)('queues or
   const beforeDisconnect = operations.length
   await originalMain!.tool('orchestrator_ticket_note', { ticket_id: offered.id, text: 'Independent validation is still pending.' })
   await vi.waitFor(async () => expect((await nodes.management.state()).tickets[0]?.assignments[0]?.report?.state).toBe('blocked'), { timeout: 5000 })
+  expect((await nodes.management.state()).events.items.filter(event => event.kind === 'failure')).toEqual([])
   expect(operations.slice(beforeDisconnect)).toContainEqual(expect.objectContaining({ operation: 'query', delegationId: originalDelegation }))
   const original = (await nodes.management.state()).tickets[0]!
   const request = { method: 'POST', path: `tickets/${original.id}/retry` } as const
@@ -154,6 +156,7 @@ it.each(['http', 'main', 'restart', 'cancel', 'owner-stop'] as const)('queues or
   }
   offline = false
   await vi.waitFor(() => expect(stopEntered).toBe(true), { timeout: 5000 })
+  expect((await nodes.management.state()).events.items.filter(event => event.kind === 'failure')).toEqual([])
   let detail: any
   await vi.waitFor(async () => {
     const state = await nodes.management.state(), workRef = 'items' in state.works ? state.works.items![0]!.workRef : ''
@@ -376,3 +379,109 @@ it.each(['missing-query', 'late-control', 'failed-control'] as const)('fences an
     expect(operations.filter(operation => operation.id !== oldId && operation.operation === 'submit')).toHaveLength(1)
   }
 })
+
+async function reviewedDelegation(outcome: 'blocked' | 'failed' | 'refused') {
+  const directory = mkdtempSync(join(tmpdir(), 'delegated-escalation-'))
+  directories.push(directory)
+  const stateDir = join(directory, 'state'), workspace = join(directory, 'workspace')
+  mkdirSync(stateDir); mkdirSync(workspace)
+  const config: ProcessRuntimeConfig = { instanceId: 'parent', organizationName: 'Parent', brainName: 'Parent', stateDir, workspace,
+    model: { provider: 'controlled', model: 'original' }, workerTools: ['read'], maxWorkers: 1,
+    delegationTargets: [{ instanceId: 'child', organizationName: 'Child', description: 'Checks the original request', tools: ['read'] }] }
+  const operations: string[] = []
+  let submitId: string | undefined
+  const native = controlledNative(async turn => {
+    if (turn.policy.role === 'orchestrator' && turn.text.startsWith('{') && JSON.parse(turn.text).kind === 'candidate')
+      await routeOriginal(turn, 'Inspect the supplied material', 'child')
+  })
+  const host: ProcessHost = { taskMaterials: declaredTaskMaterials, run: async () => { throw new Error('Unexpected local execution') },
+    cancel: async () => ({ cancelled: true }),
+    delegationCatalog: async () => ({ targets: config.delegationTargets!, readyInstanceIds: ['child'] }),
+    delegate: async request => {
+      operations.push(request.operation)
+      const binding = { delegationId: request.delegationId, parentTicketId: request.parentTicketId,
+        parentAssignmentId: request.parentAssignmentId, childInstanceId: request.targetInstanceId }
+      if (request.operation === 'submit') submitId = request.commandId
+      if (!submitId) return { ...binding, status: 'missing', receipts: {} }
+      if (outcome === 'refused' && !owner.delegated.list()[0]?.replacement)
+        return { ...binding, status: 'failed', summary: 'Child cannot admit the request.', receipts: { [submitId]: 'unavailable' } }
+      return { ...binding, status: outcome === 'refused' ? 'running' : outcome, ticketId: 'child-ticket', assignmentId: 'child-assignment',
+        summary: 'The requested material is inaccessible.', receipts: { [submitId]: 'applied' } }
+    } }
+  const owner = new OriginalProcess(config, host, { native: native.native }, {
+    prepare: async () => { throw new Error('Unexpected preparation') }, cancel: async () => {},
+  })
+  originals.push(owner)
+  await owner.ready
+  const conversationId = 'test-conversation', text = 'Inspect the supplied material.'
+  const command = owner.gateway.submit({ operation: 'new', request: { quote: text, summary: text } },
+    { conversationId, userMessageId: 'original', source: 'user', text, at: new Date().toISOString() })
+  if (!('workRef' in command)) throw new Error('Missing submitted request')
+  const { engine, store } = owner.runtime
+  const ticket = () => store.tickets.list()[0]!
+  const poll = async () => { await owner.pump.tick(); await owner.delegated.tick(); expect(native.errors).toEqual([]) }
+  const failures = () => owner.ledger.eventPage(conversationId).items.filter(event => event.kind === 'failure' && event.actionable)
+  await vi.waitFor(async () => {
+    await poll()
+    expect(ticket()?.assignments[0]?.resultReviews?.length).toBe(1)
+    expect(owner.ledger.work(command.workRef)?.ticketId).toBe(ticket().id)
+  }, { timeout: 6000 })
+  return { owner, engine, ticket, poll, failures, operations, workRef: command.workRef, conversationId }
+}
+
+it.each(['blocked', 'failed'] as const)('releases a %s report when its review cannot retry, preserving the undecided evidence', async outcome => {
+  const { owner, engine, ticket, poll, failures, workRef, conversationId } = await reviewedDelegation(outcome)
+  const review = engine.pendingReview(ticket())!
+  const failureRef = reportReference(ticket().assignments[0]!)!
+  const currentStatus = () => owner.gateway.failureStates(conversationId, [{ workRef, failureRef }])[0]!.status
+  const model = 'controlled'
+  let relay = review.id
+  for (const turn of (outcome === 'blocked' ? [1] : [1, 2, 3])) {
+    await poll()
+    expect(failures()).toEqual([])
+    expect(currentStatus()).toBe('held')
+    expect(failureStatus(ticket(), failureRef)).toBe('held')
+    expect(engine.router.failed({ turn, at: new Date(Date.now() - 300_000).toISOString(), model,
+      code: outcome === 'blocked' ? 'AUTH' : 'PROVIDER' }, id => id === relay)).toBe(1)
+    const { target, failure } = engine.router.pending()[0]!
+    if (failure.retryAt === undefined) break
+    expect(engine.router.eligible(target, model)).toBe(true)
+    engine.router.sent(target)
+    relay = retryRelay(review.id, turn)
+  }
+  expect(engine.pendingReview(ticket())!.modelFailure?.attempt).toBe(outcome === 'blocked' ? 1 : 3)
+  expect(engine.pendingReview(ticket())!.modelFailure?.retryAt).toBeUndefined()
+  expect(currentStatus()).toBe('current')
+  expect(failureStatus(ticket(), failureRef)).toBe('current')
+  await poll(); await poll()
+  expect(failures()).toMatchObject([{ reportRef: failureRef, text: review.summary }])
+  expect(engine.pendingReview(ticket())?.id).toBe(review.id)
+  expect(ticket().ended).toBeUndefined()
+  // A real retry admitted under a different model owns the same evidence again.
+  const { target } = engine.router.pending()[0]!
+  expect(engine.router.eligible(target, 'replacement')).toBe(true)
+  engine.router.sent(target)
+  expect(currentStatus()).toBe('held')
+  expect(failureStatus(ticket(), failureRef)).toBe('held')
+}, 12000)
+
+it('publishes the renewed decision after child admission changes during follow-up retry without stopping the child', async () => {
+  const { owner, ticket, poll, failures, operations, workRef, conversationId } = await reviewedDelegation('refused')
+  const detail = owner.gateway.query({ operation: 'get', workRef }) as { targetToken: string }
+  const text = 'Continue with the original scope.'
+  expect(owner.gateway.submit({ operation: 'append', targetToken: detail.targetToken, request: { quote: text, summary: text } },
+    { conversationId, userMessageId: 'follow-up', source: 'user', text, at: new Date().toISOString(), selectedWorkRef: workRef }))
+    .toMatchObject({ status: 'queued' })
+  await vi.waitFor(async () => {
+    await poll()
+    expect(owner.delegated.list()[0]?.replacement?.needsDecision).toBe(true)
+  }, { timeout: 8000 })
+  expect(ticket().delivery?.error).toContain('admission outcome changed')
+  await poll(); await poll()
+  expect(failures()).toMatchObject([{ receiptRef: expect.stringMatching(/^delivery:/), text: ticket().delivery!.error }])
+  expect(owner.gateway.failureStates(conversationId, [{ workRef, failureRef: failures()[0]!.receiptRef! }])).toMatchObject([{ status: 'current' }])
+  expect(owner.retries.pending(ticket())).toBe(true) // The original producer remains fenced pending a fresh decision.
+  expect(operations.filter(operation => operation === 'submit')).toHaveLength(1)
+  expect(operations).not.toContain('stop')
+  expect(ticket().assignments).toHaveLength(1)
+}, 18000)

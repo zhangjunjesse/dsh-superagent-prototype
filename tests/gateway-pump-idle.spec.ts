@@ -58,6 +58,25 @@ function fixture() {
   return { store, ledger, path, transport, finish, pump, project, sql, command, backend, advance: (ms: number) => now += ms }
 }
 
+it('retries an unreadable ticket without blocking other work or recording a complete sweep', async () => {
+  const h = fixture()
+  h.finish('first'); h.finish('second')
+  const lookup = h.backend.ticket
+  h.backend.ticket = id => {
+    if (id === 'first') throw new Error('ticket temporarily unreadable')
+    return lookup(id)
+  }
+  await h.pump.tick()
+  expect(h.ledger.eventPage('test').items.map(event => event.text)).toEqual(['second'])
+  expect(h.pump.idleRevision()).toBeUndefined()
+  h.finish('third')
+  await h.pump.tick()
+  expect(h.ledger.eventPage('test').items.map(event => event.text)).toEqual(['second', 'third'])
+  h.backend.ticket = lookup
+  await h.pump.tick()
+  expect(h.ledger.eventPage('test').items.map(event => event.text)).toEqual(['second', 'third', 'first'])
+})
+
 it('measures all statement executions on both connections for 40 idle ticks after reconciliation', async () => {
   const h = fixture()
   for (let i = 0; i < 6; i++) h.finish(String(i))

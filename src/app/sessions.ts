@@ -13,6 +13,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { modelName, RouterTurn } from './router-turn.ts'
+import { legacyBlockedRelayId } from './notices.ts'
 import { retryRelay, type RouterRecovery, type RouterRetry } from '../core/router-recovery.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
@@ -29,7 +30,7 @@ export interface SessionsHost {
   readonly context: Context
   /** Omit for the original same-process DSH path. */
   readonly native?: SessionNativePort
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys' | 'afterCommit'>
   readonly prompts: Pick<Prompts, 'current' | 'runtimeVersion' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -156,24 +157,54 @@ export function noWait({ name, arguments: input }: { name: string; arguments: un
  */
 class RestoredRouterInbox {
   private readonly queues = { 'next-step': [] as MessageId[], 'next-turn': [] as MessageId[] }
-  private readonly claimed = new Set<MessageId>()
+  private readonly claimed = new Map<MessageId, { seq: number; time: number }>()
+  readonly unreadReviews = new Map<MessageId, { requestId: string; seq: number; time: number }>()
+  private readonly restoredClaims = new Set<MessageId>()
+  readonly dropped = new Set<MessageId>()
+  readonly missingOnRestore = new Set<MessageId>()
   private notifications = 0
   private seq = -1
   private turn?: number
   private valid = true
   private ended = false
 
-  constructor(events: readonly SessionEvent[]) {
+  constructor(events: readonly SessionEvent[], expectQueued = true, noLiveClaims = false) {
     for (const event of events) this.observe(event)
+    // Discard historical claims from the retry barrier immediately when the
+    // idle host attests that its only remaining inputs are still queued.
+    if (noLiveClaims) this.claimed.clear()
     // A nonempty host snapshot without a corresponding queue or claim is not proof of a drain.
-    if (this.empty) this.valid = false
-    this.ended = false
+    if (expectQueued && this.empty) this.valid = false
+    // A subsequent cancellation may empty an idle queue without starting a turn.
+    this.ended = noLiveClaims
   }
 
-  private get empty() {
-    return !this.queues['next-step'].length && !this.queues['next-turn'].length && !this.claimed.size
-  }
+  private get queued() { return this.queues['next-step'].length || this.queues['next-turn'].length }
+  private get empty() { return !this.queued && !this.claimed.size }
   get drained() { return this.valid && this.ended && this.empty }
+  claimedOnly(id: MessageId): boolean {
+    return this.valid && this.claimed.has(id) && !this.queues['next-step'].includes(id) && !this.queues['next-turn'].includes(id)
+  }
+  trackReview(id: MessageId, requestId: string): boolean {
+    if (!this.claimedOnly(id)) return false
+    this.unreadReviews.set(id, { requestId, ...this.claimed.get(id)! })
+    return true
+  }
+  /** A nonempty snapshot can contain another pending message beside a lost pre-crash claim.
+   * A lone claim may itself be in flight and cannot be discarded on idle alone. */
+  trackRestoredClaim(id: MessageId): void {
+    if (this.queued && this.claimedOnly(id)) this.restoredClaims.add(id)
+  }
+  releaseAfterDrain(dropped: Set<MessageId>): void {
+    if (!this.valid || !this.ended || this.queued || this.notifications || !this.restoredClaims.size) return
+    for (const id of this.claimed.keys()) if (!this.restoredClaims.has(id)) return
+    for (const id of this.claimed.keys()) dropped.add(id)
+    this.claimed.clear()
+    this.restoredClaims.clear()
+  }
+  owns(id: MessageId): boolean {
+    return this.valid && (this.claimed.has(id) || this.queues['next-step'].includes(id) || this.queues['next-turn'].includes(id))
+  }
 
   claim(): void {
     // Native notifications follow the durable splice and carry no message identity of their own.
@@ -198,11 +229,19 @@ class RestoredRouterInbox {
         return
       }
       const removed = queue.splice(start, removedCount, ...inserted.map(message => message.id))
-      if (outcome !== 'canceled') for (const id of removed) {
+      if (outcome === 'canceled') for (const id of removed) this.dropped.add(id)
+      else for (const id of removed) {
         if (this.claimed.has(id)) this.valid = false
-        this.claimed.add(id)
+        this.claimed.set(id, { seq: event.seq, time: event.time })
+      }
+      for (const item of inserted) {
+        this.unreadReviews.delete(item.id)
+        if (this.restoredClaims.delete(item.id)) this.claimed.delete(item.id)
+        this.dropped.delete(item.id)
+        this.missingOnRestore.delete(item.id)
       }
     } else if (event.type === 'user/message' && this.turn !== undefined) {
+      this.restoredClaims.delete(event.data.id)
       if (this.claimed.delete(event.data.id) && this.notifications) this.notifications--
     }
   }
@@ -226,6 +265,8 @@ export class Sessions {
   private restoredInbox: 'clear' | 'passive' | 'pending' | RestoredRouterInbox = 'clear'
   // Scan persisted owners once on startup. Only this Session listener can add new Router failures.
   private checkRouterFailures = true
+  private readonly consumedRelays = new Set<string>()
+  private relayInbox = new RestoredRouterInbox([], false)
   private readonly routerTurn = new RouterTurn(() => this.routerModel(), (event, messages, previous) => {
     this.host.router().failed(event, id => messages.has(this.promptedId(id)), previous)
     this.checkRouterFailures = true
@@ -246,7 +287,7 @@ export class Sessions {
     if (!host.native) this.agentDelivery = new AgentDelivery(host.context)
     // Deliver relays and notices to the main Session in the order they were queued.
     host.effects.handle('relay', async ({ text, inspectReview, retry }, requestId) => {
-      const current = () => !retry || requestId === retryRelay(retry.id, retry.turn) && this.canResume(retry)
+      const current = () => !retry || requestId === retryRelay(retry.id, retry.turn, retry.deliverySeq) && this.canResume(retry)
       if (!current() || (retry && !this.routerIdle(retry))) return
       const body = inspectReview && host.prepareReviewCard ? await host.prepareReviewCard(inspectReview, requestId, text) : text
       if (!retry) return this.prompt(host.masterId, requestId, body, 'steer')
@@ -359,7 +400,7 @@ export class Sessions {
       const agent = ctx.agents.get(session.id)
       const binding = agent && agent.session === session ? this.bindings.get(agent) : undefined
       if (!agent || !binding || binding.subagent) return
-      if (agent.id === this.host.masterId) this.routerTurn.observe(event)
+      if (agent.id === this.host.masterId) this.observeRouter(event)
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
     })
@@ -376,6 +417,7 @@ export class Sessions {
       })
     })
     ctx.on('agent/status', ({ agent, status }) => {
+      if (agent.id === this.host.masterId && status === 'idle') this.routerBecameIdle()
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
@@ -406,7 +448,8 @@ export class Sessions {
       { syncExisting: role === 'orchestrator' })
     if (role === 'orchestrator') {
       this.appliedModel = modelName(settings.eval.model)
-      this.restoreRouter(result.agent.session.snapshotEvents(), result.agent.status === 'idle')
+      const { session, status, inbox } = result.agent
+      this.restoreRouter(session.snapshotEvents(), status === 'idle', !inbox.nextStep.length && !inbox.nextTurn.length)
     }
     await this.decorate(result.agent)
     ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
@@ -566,6 +609,7 @@ export class Sessions {
   }
   /** Run on a normal business pass. Only an idle Router can receive a new recovery relay. */
   resumeRouter(): void {
+    if (this.relayInbox.dropped.size) this.settleBlockers(false)
     // The first pass can precede the idle event and find no failures. Check deferred receipts before the fast path.
     if (this.routerTurn.hasDeferredReview && this.routerIdle({ kind: 'review' })) {
       this.routerTurn.flushDeferredReview((event, messages) => {
@@ -579,7 +623,7 @@ export class Sessions {
     if (!pending.length) { this.checkRouterFailures = false; return }
     for (const { target } of pending) {
       if (!this.routerIdle(target)) continue
-      const requestId = retryRelay(target.id, target.turn)
+      const requestId = retryRelay(target.id, target.turn, target.deliverySeq)
       if (this.host.effects.pending(target.kind === 'help' || target.kind === 'department' ? 'help' : 'relay', requestId) || !this.canResume(target)) continue
       if (target.kind === 'candidate') {
         this.relay(requestId, JSON.stringify({ kind: 'resume_candidate', eval_id: target.id, trigger_id: target.triggerId,
@@ -715,10 +759,121 @@ export class Sessions {
     })
     previous.restore(events.slice(0, start), new Set(candidates.map(item => this.promptedId(item.previousId!))))
   }
+  /** A delivery acknowledgement or an unrelated turn ending does not consume queued work. */
+  private recordRelay(event: SessionEvent): void {
+    if (event.type === 'user/message' && event.data.role === 'user' && event.data.source.kind === 'dsh-superagent'
+      && event.data.source.form === 'relay') {
+      this.relayInbox.dropped.delete(event.data.id)
+      this.relayInbox.missingOnRestore.delete(event.data.id)
+      this.relayInbox.unreadReviews.delete(event.data.id)
+      this.consumedRelays.add(event.data.id)
+    }
+  }
+  /** Only a verified nonempty snapshot can later prove a drain. Unknown snapshots stay pending. */
+  private trackedRouterInbox(): RestoredRouterInbox | undefined {
+    if (!this.host.native) return this.relayInbox
+    return this.restoredInbox instanceof RestoredRouterInbox ? this.restoredInbox : undefined
+  }
+  /** A crash can leave a historical claim without a user/message. Require a confirmed
+   * empty or fully drained inbox and an idle Router before releasing it. */
+  private routerBecameIdle(): void {
+    const { missingOnRestore, dropped } = this.relayInbox
+    const tracked = this.trackedRouterInbox()
+    tracked?.releaseAfterDrain(dropped)
+    if (tracked?.drained && tracked === this.restoredInbox) this.restoredInbox = 'clear'
+    for (const id of missingOnRestore) dropped.add(id)
+    missingOnRestore.clear()
+    this.settleBlockers()
+  }
+  private settleBlockers(turnEnded = true): void {
+    const dropped = this.relayInbox.dropped
+    if (!(turnEnded && this.consumedRelays.size) && !dropped.size) return
+    const retired = new Set(dropped)
+    for (const id of dropped) {
+      const claim = this.relayInbox.unreadReviews.get(id)
+      if (!claim) continue
+      if (this.host.effects.pending('relay', claim.requestId)) { retired.delete(id); continue }
+      if (this.host.router().lostReview(claim.requestId, claim.seq, claim.time, this.routerTurn.model))
+        this.checkRouterFailures = true
+    }
+    for (const ticket of this.host.store.tickets.active()) {
+      const relay = latestAssignment(ticket)?.report?.routerRelay
+      if (!relay?.pending) continue
+      const id = this.promptedId(relay.id)
+      if (!turnEnded || !this.consumedRelays.has(id)) {
+        if (!dropped.has(id)) continue
+        // The native inbox dropped this exact unconsumed relay. It can still arrive if the
+        // durable effect has not settled. Recheck that receipt on the next business pass.
+        if (this.host.effects.pending('relay', relay.id)) { retired.delete(id); continue }
+      }
+      relay.pending = false
+      this.host.store.tickets.save(ticket)
+    }
+    // A native cursor write can roll back these receipts. Retain the exact ids for a replayed
+    // turn/end until the entire transaction succeeds.
+    const settled = turnEnded ? [...this.consumedRelays] : []
+    this.host.store.afterCommit(() => {
+      for (const id of settled) this.consumedRelays.delete(id)
+      for (const id of retired) dropped.delete(id)
+    })
+  }
+  private observeRouter(event: SessionEvent): void {
+    this.routerTurn.observe(event)
+    this.recordRelay(event)
+    this.relayInbox.observe(event)
+    if (event.type === 'turn/end') this.settleBlockers()
+    else if (event.type === 'agent/inbox/spliced' && event.data.outcome === 'canceled') this.settleBlockers(false)
+  }
   /** Track completed history even on a busy master. Delivery still requires an idle master and a safe inbox. */
-  private restoreRouter(events: readonly SessionEvent[], idle: boolean, untracked = new Set<string>()): void {
+  private restoreRouter(events: readonly SessionEvent[], idle: boolean, inboxEmpty: boolean,
+    untracked = new Set<string>(), inboxClaimsEmpty = false): void {
     for (const id of this.host.router().reviewRelays()) untracked.add(this.promptedId(id))
     this.routerTurn.restore(events, untracked, idle)
+    // Upgrade an older queued or already admitted relay only when native history or the
+    // durable effect still proves its identity. An ordinary unresolved blocker stays visible.
+    this.relayInbox = new RestoredRouterInbox(events, false)
+    for (const requestId of this.host.router().reviewRelays()) {
+      const id = this.promptedId(requestId)
+      if (!this.relayInbox.trackReview(id, requestId)) continue
+      if (inboxEmpty || inboxClaimsEmpty || this.restoredInbox === 'passive') this.relayInbox.missingOnRestore.add(id)
+      else this.trackedRouterInbox()?.trackRestoredClaim(id)
+    }
+    for (const ticket of this.host.store.tickets.active()) {
+      const report = latestAssignment(ticket)?.report
+      if (report?.state !== 'blocked') continue
+      if (!report.routerRelay) {
+        if (ticket.attention && !ticket.attention.answeredBy) continue
+        const id = legacyBlockedRelayId(ticket, report.summary), message = this.promptedId(id)
+        if (!this.host.effects.pending('relay', id) && !this.relayInbox.owns(message)
+          && !events.some(event => event.type === 'user/message' && event.data.id === message
+            && event.data.role === 'user' && event.data.source.kind === 'dsh-superagent' && event.data.source.form === 'relay')) continue
+        report.routerRelay = { id, pending: true }
+        this.host.store.tickets.save(ticket)
+      }
+      if (report.routerRelay.pending) {
+        const message = this.promptedId(report.routerRelay.id)
+        // A different queued input may be cancelled without starting a turn. With host proof
+        // of no in-flight inputs, only a historical claim absent from both queues can expire.
+        // An older host's passive-only attestation supplies the same proof.
+        const lostClaim = (inboxClaimsEmpty || this.restoredInbox === 'passive') && this.relayInbox.claimedOnly(message)
+        if (!inboxEmpty && !lostClaim) {
+          this.trackedRouterInbox()?.trackRestoredClaim(message)
+          continue
+        }
+        // A never-admitted effect may still enqueue *after* this snapshot. Its acknowledgement
+        // can reach us before the live splice, so never infer a lost delivery from it later.
+        if (this.relayInbox.owns(message) || !this.host.effects.pending('relay', report.routerRelay.id))
+          this.relayInbox.missingOnRestore.add(message)
+      }
+    }
+    this.consumedRelays.clear()
+    if (this.relayInbox.dropped.size) this.settleBlockers(false)
+    const lastEnd = events.findLastIndex(event => event.type === 'turn/end')
+    for (const [i, event] of events.entries()) {
+      this.recordRelay(event)
+      if (i === lastEnd) this.settleBlockers()
+    }
+    if (idle) this.routerBecameIdle()
   }
   private nativeEvent(event: NativeSessionEvent): void {
     if (event.sessionId === this.host.masterId) {
@@ -726,7 +881,7 @@ export class Sessions {
         this.restoredInbox = event.inboxEmpty === true ? 'clear'
           : event.inboxEmpty !== false ? 'pending'
           : event.status === 'idle' && event.passiveReviewInbox === true ? 'passive'
-          : new RestoredRouterInbox(event.events)
+          : new RestoredRouterInbox(event.events, true, event.status === 'idle' && event.inboxClaimsEmpty === true)
         const departments = this.host.router().department
         const untracked = departments?.pending().filter(item => !item.modelFailure) ?? []
         const legacy = new Map(untracked.filter(item => item.legacy).map(item => [this.promptedId(item.id), item.id]))
@@ -736,18 +891,23 @@ export class Sessions {
           const id = legacy.get(item.data.id), body = item.data.content?.[0]
           if (id && body?.type === 'text') departments!.restoreOffer(id, body.text)
         }
-        this.restoreRouter(event.events, event.status === 'idle', new Set(untracked.map(item => this.promptedId(item.id))))
+        this.restoreRouter(event.events, event.status === 'idle', event.inboxEmpty === true,
+          new Set(untracked.map(item => this.promptedId(item.id))),
+          event.status === 'idle' && event.inboxEmpty === false && event.inboxClaimsEmpty === true)
         this.restoreDepartmentFailure(event)
       }
       // A host attestation covers only the snapshot that produced it.
       if (this.restoredInbox === 'passive' && (event.kind === 'claimed' ||
         event.kind === 'event' && event.event.type === 'agent/inbox/spliced')) this.restoredInbox = 'pending'
       if (this.restoredInbox instanceof RestoredRouterInbox) {
-        if (event.kind === 'event') this.restoredInbox.observe(event.event)
-        if (event.kind === 'claimed') this.restoredInbox.claim()
-        if (event.kind === 'status' && event.status === 'idle' && this.restoredInbox.drained) this.restoredInbox = 'clear'
+        if (event.kind === 'event') {
+          this.restoredInbox.observe(event.event)
+          if (event.event.type === 'agent/inbox/spliced' && event.event.data.outcome === 'canceled' && this.restoredInbox.drained)
+            this.restoredInbox = 'clear'
+        } else if (event.kind === 'claimed') this.restoredInbox.claim()
       } else if (event.kind === 'event' && event.event.type === 'turn/start') this.restoredInbox = 'clear'
-      if (event.kind === 'event') this.routerTurn.observe(event.event)
+      if (event.kind === 'event') this.observeRouter(event.event)
+      if (event.kind === 'status' && event.status === 'idle') this.routerBecameIdle()
       if (event.kind === 'restored') this.interrupted = this.interruptedInput(event)
       else if (event.kind === 'disposed' || event.kind === 'event' && event.event.type === 'turn/start') this.interrupted = undefined
     }

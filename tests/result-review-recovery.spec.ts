@@ -11,7 +11,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
 import { Store } from '../src/app/store.ts'
 import { Effects } from '../src/app/effects.ts'
-import { canRetry, Engine, key, latestAssignment, reportReference, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
+import { canRetry, Engine, failureStatus, key, latestAssignment, reportReference, type Policy, type Ticket, type Trigger } from '../src/core/index.ts'
 import { retryRelay } from '../src/core/router-recovery.ts'
 import { HealthBoard } from '../src/infra/health.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
@@ -88,6 +88,38 @@ it('recovers the new review after an undelivered note without accepting it or re
   expect(local).toHaveBeenCalledTimes(1)
   expect(ticket().undelivered).toContain(note.id)
   expect(ticket().ended).toBeUndefined()
+})
+
+it.each([false, true])('releases a failed local continuation after an authentication error (prior question: %s)', async priorQuestion => {
+  const { engine, proxy, router, ticket, ticketId, assignment, review, local } = await stagedReview()
+  await proxy.prepareReview(ticketId, assignment.id, review.id)
+  engine.resolveResultReview(ticketId, assignment.id, review.id, {
+    kind: 'continue', summary: 'Validation is outstanding.', instructions: 'Verify the supplied revision locally.',
+  })
+  const resumed = latestAssignment(ticket())!
+  engine.assignmentStarted(ticketId, resumed.id)
+  if (priorQuestion) engine.report(ticketId, { state: 'blocked', summary: 'Waiting for a choice.', question: 'Which file?' })
+  engine.report(ticketId, { state: 'failed', summary: 'The local check failed.' }, 'executor')
+  const current = latestAssignment(ticket())!, ref = reportReference(current)!, pending = engine.pendingReview(ticket())!
+  const failure = { turn: 7, at: pending.at, code: 'AUTH', model: 'test/router' } as const
+  expect(failureStatus(ticket(), ref)).toBe('held')
+  expect(router.failed(failure, id => id === review.id)).toBe(0)
+  expect(router.failed(failure, id => id === pending.id)).toBe(1)
+  expect(router.failed(failure, id => id === pending.id)).toBe(0)
+  const recorded = engine.pendingReview(ticket())!.modelFailure!
+  expect(recorded).toMatchObject({ ...failure, reportRef: ref, attempt: 1 })
+  expect(recorded.retryAt).toBeUndefined()
+  expect(failureStatus(ticket(), ref)).toBe('current')
+  expect(router.eligible(router.pending()[0]!.target, failure.model)).toBe(false)
+  expect(router.eligible(router.pending()[0]!.target, 'test/replacement')).toBe(!priorQuestion)
+  if (priorQuestion) expect(ticket().attention?.question).toBe('Which file?')
+  expect(latestAssignment(ticket())!.report).toEqual(current.report)
+  expect(local).toHaveBeenCalledTimes(1)
+  // An unrelated review of the same summary cannot claim the local producer's identity.
+  const other = engine.stageResultReview(ticketId, current.id, 'other-evidence', pending.summary, undefined,
+    { state: 'failed', summary: pending.summary })
+  expect(router.failed({ ...failure, turn: 8 }, id => id === other.id)).toBe(0)
+  expect(engine.pendingReview(ticket())!.modelFailure).toBeUndefined()
 })
 
 it.each(['question', 'delivery', 'cleared'] as const)('checks the blocked review gate with %s', async blocker => {
@@ -543,4 +575,48 @@ it.each(['blocked', 'failed', 'question', 'delivery'] as const)('does not erase 
   expect(h.current().attention).toEqual(before.attention)
   expect(canRetry(h.current())).toBe(true)
   expect(h.current().ended).toBeUndefined()
+})
+
+it('does not wedge a failed local resume review on non-AUTH Router failure with an answered or unanswered prior question', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'result-review-failed-question-')), store = new Store(join(directory, 'core.sqlite'))
+  opened.push({ directory, store })
+  const h = owner(store)
+  const makeLocalFailed = (id: string, answered: boolean) => {
+    const now = new Date().toISOString()
+    const trigger: Trigger = { id, source: 'jarvis', threads: [{ source: 'jarvis', id }],
+      actor: { source: 'jarvis', id: 'human' }, human: true, addressed: 'direct', at: now, text: 'Run local recovery.', meta: {} }
+    h.engine.receive(trigger)
+    const ticketId = h.engine.decide(trigger.id, { kind: 'accept', title: trigger.text, scope: trigger.text, reason: 'explicit' }).ticketId!
+    h.engine.report(ticketId, { state: 'blocked', summary: 'Need clarification before continuing.', question: 'Confirm scope?' })
+    const saved = store.tickets.get(ticketId)!
+    if (answered) saved.attention!.answeredBy = { commandId: 'cmd-' + id, triggerId: 'reply-' + id, at: now }
+    saved.assignments.push({
+      id: 'cont-' + id, state: 'running', createdAt: now, startedAt: now,
+      executionTarget: 'local', continuation: { reviewId: 'prev-' + id, instructions: 'Continue local check.' },
+    })
+    store.tickets.save(saved)
+    h.engine.report(ticketId, { state: 'failed', summary: 'Local resume failed with non-recoverable error.' })
+    const appended = latestAssignment(store.tickets.get(ticketId)!)!
+    return { ticketId, reviewId: appended.resultReviews!.at(-1)!.id, reportRef: reportReference(appended)! }
+  }
+
+  // Case A: answered prior question + RATE_LIMIT -> records retryable modelFailure (does not wedge silently with undefined modelFailure)
+  const answered = makeLocalFailed('answered-case', true)
+  expect(h.engine.router.failed({ turn: 10, at: new Date().toISOString(), model: 'test/model', code: 'RATE_LIMIT' },
+    id => id === answered.reviewId)).toBe(1)
+  const answeredTicket = store.tickets.get(answered.ticketId)!
+  expect(latestAssignment(answeredTicket)!.resultReviews![0]!.modelFailure).toMatchObject({ code: 'RATE_LIMIT', attempt: 1 })
+  expect(latestAssignment(answeredTicket)!.resultReviews![0]!.modelFailure?.retryAt).toBeTruthy()
+  expect(h.engine.router.pending().some(item => item.target.kind === 'review' && item.target.id === answered.reviewId)).toBe(true)
+
+  // Case B: unanswered prior question + RATE_LIMIT -> records terminal modelFailure (retryAt undefined) and releases failureStatus to 'current'
+  const unanswered = makeLocalFailed('unanswered-case', false)
+  expect(failureStatus(store.tickets.get(unanswered.ticketId)!, unanswered.reportRef)).toBe('held')
+  expect(h.engine.router.failed({ turn: 11, at: new Date().toISOString(), model: 'test/model', code: 'RATE_LIMIT' },
+    id => id === unanswered.reviewId)).toBe(1)
+  const unansweredTicket = store.tickets.get(unanswered.ticketId)!
+  const mf = latestAssignment(unansweredTicket)!.resultReviews![0]!.modelFailure
+  expect(mf).toMatchObject({ code: 'RATE_LIMIT', attempt: 1 })
+  expect(mf?.retryAt).toBeUndefined()
+  expect(failureStatus(unansweredTicket, unanswered.reportRef)).toBe('current')
 })

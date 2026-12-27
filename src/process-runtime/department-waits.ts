@@ -1,6 +1,6 @@
 /** Durable coordination on an original unresolved result review, not a second task lifecycle. */
 import { randomUUID } from 'node:crypto'
-import { key, latestAssignment, liveTicket, type Assignment, type ResultReview, type ResultReviewDecision, type Ticket } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket } from '../core/index.ts'
 import { retryRelay, type RouterDepartmentOwner, type RouterTodo } from '../core/router-recovery.ts'
 import type { Engine, RouterFailure } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
@@ -9,6 +9,7 @@ import { family } from '../kv.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../app/department-requirement.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { CapabilitySchema, type Capability, type DepartmentWait } from './delegation-contract.ts'
+import type { DelegationExecutor } from './delegation-executor.ts'
 const waits = family<DepartmentWait, [string]>('process-department:wait:')
 interface ReadyCycle {
   signature: string; generation: number; targets: string[]; owner?: string; decideBy?: number; deferredReason?: string; retryAt?: number; failures?: number
@@ -33,7 +34,8 @@ export class DepartmentWaits implements RouterDepartmentOwner {
   private readonly owner = randomUUID()
   constructor(private config: { instanceId: string; organizationName: string }, private store: Store, private engine: Engine,
     private sessions: Pick<Sessions, 'relay'>, private canReoffer: (requestId: string) => boolean = () => true,
-    private canRetry: (ticket: Ticket) => boolean = () => true) {
+    private canRetry: (ticket: Ticket) => boolean = () => true,
+    private reviewProducers?: DelegationExecutor['reviewProducers']) {
     engine.router.department = this
   }
   private targetsFor?: (ticket: Ticket) => Capability[]
@@ -227,12 +229,15 @@ export class DepartmentWaits implements RouterDepartmentOwner {
     })
   }
   private readyCard(wait: DepartmentWait, ticket: Ticket, review: ResultReview, targets: Capability[], identity: string, turn?: number) {
+    // A held review resumes through this card alone, including after a failed Router turn.
+    const producers = this.reviewProducers?.(ticket, latestAssignment(ticket)!, review)
     return JSON.stringify({ kind: 'department_ready', ticket_id: ticket.id, assignment_id: wait.assignmentId,
       ...(turn !== undefined && { retry_of_turn: turn }),
       review_id: review.id, wait_id: wait.id, ready_attempt_id: identity, original_request: ticket.mandate.basis.via === 'delegation'
         ? `delegation/${ticket.origin.triggerId}/source` : `trigger/${ticket.origin.triggerId}`,
       original_assignment: `ticket/${ticket.id}/assignment`, inputs: `ticket/${ticket.id}/inputs`,
       history: `ticket/${ticket.id}/assignments`, read: `ticket/${ticket.id}/review/${review.id}`,
+      ...((producers?.parallel_producers || producers?.rework_producer) && producers),
       missing_department: { responsibility: wait.responsibility, required_tools: wait.requiredTools, instructions: wait.instructions },
       execution_targets: targets,
       instruction: 'Read the original goal, inputs, evidence and configured responsibilities. Use orchestrator_department_resume for a qualified ready department. If none qualifies, record why with orchestrator_department_defer and the ready_attempt_id from this card. Continue the original mandate without a new user message.' })
@@ -264,9 +269,10 @@ export class DepartmentWaits implements RouterDepartmentOwner {
     this.store.set(readyCycles(wait.id), { ...cycle, failures, retryAt: Date.now() + Math.min(30000, 500 * 2 ** Math.min(failures - 1, 6)) })
   }
   /** A duplicate committed continuation is an original Engine read; no second assignment can be launched. */
-  resume(ticketId: string, assignmentId: string, reviewId: string, target: string, summary: string): Ticket {
+  resume(ticketId: string, assignmentId: string, reviewId: string, target: string, summary: string, rework?: ResultRework[]): Ticket {
     const wait = this.store.get(waits(key('department-wait', this.config.instanceId, ticketId, assignmentId)))
     if (!wait) throw new Error('No original department wait is bound to this task and assignment')
-    return this.engine.resolveResultReview(ticketId, assignmentId, reviewId, { kind: 'continue', summary, instructions: wait.instructions, targetInstanceId: target })
+    return this.engine.resolveResultReview(ticketId, assignmentId, reviewId, { kind: 'continue', summary, instructions: wait.instructions,
+      targetInstanceId: target, ...(rework && { rework }) })
   }
 }

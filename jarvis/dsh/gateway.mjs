@@ -1,7 +1,7 @@
 import { GatewayDelivery } from './gateway-delivery.mjs';
 import { UserError } from '../config.mjs';
 import { createHash } from 'node:crypto';
-import { isTerminalWork } from '../../lib/jarvis-gateway.js';
+import { isTerminalWork, reviewFailureStates, ticketFailureRef } from '../../lib/jarvis-gateway.js';
 import { OrganizationGateway } from './organization-gateway.mjs';
 import { canVerifyResearchSource } from '../../lib/process-runtime.js';
 import { currentObservation, observationPrefix, prepareResearch, researchSummary } from './rsi-intake.mjs';
@@ -34,6 +34,13 @@ const textHash = text => createHash('sha256').update(text).digest('hex');
 const queue = agent => [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
 const pollDelays = [1500, 1500, 1500, 2250, 3000, 3750, 4500];
 class QueueDeferred extends Error {}
+const hasTicketFailure = delivery => delivery.events.some(event => ticketFailureRef(event) !== undefined);
+const needsRetirement = review => review.obsolete.length || review.held.length;
+// Only a ledger that can retain and later recheck individual failures may
+// split an unverifiable batch. Never treat a missing verifier as approval.
+function deferFailures(service, delivery) {
+  if (service.ledger?.reviewHeld && service.ledger?.retireReconciled) return reviewFailureStates(delivery.events);
+}
 const referenceContract = 'references 只收当前用户原文中出现的完整 HTTP/HTTPS 链接；工作目录中的附件或文件路径不是已授权 URL。无符合条件的引用时省略 references。'
   + '用户提交完整 [RSI-RESEARCH/编号] 研发授权时只能用 new，quote 逐字引用完整消息，summary 必须为“' + researchSummary + '”，省略其他参数。';
 
@@ -204,7 +211,15 @@ export class JarvisGateway {
         const recovering = await this.recoverAutonomy();
         this.runtime.assertLease(lease);
         if (this.runtime.closing || this.paused || this.polling !== pass) return false;
-        const changed = await this.service()?.sync?.();
+        const service = this.service();
+        const changed = await service?.sync?.();
+        if (service?.reviewFailures) {
+          await service.ledger?.reviewHeld?.(this.runtime.store.sessionBinding().conversationId, async batch => {
+            const review = await (service.reviewPending ? service.reviewPending(batch) : service.reviewFailures(batch));
+            this.runtime.assertLease(lease);
+            return this.service() === service ? review : null;
+          });
+        }
         idle = changed === false && !recovering && !this.runtime.active && !this.draining;
       } catch { /* The source ledger and its cursor retain feedback for the next bounded pass. */ }
       try { this.runtime.assertLease(lease); } catch { return false; }
@@ -333,7 +348,7 @@ export class JarvisGateway {
     const evidence = await this.delivery.inspect(binding.dshSessionId, item.deliveryId);
     this.runtime.assertLease(lease);
     if (this.service() !== service) throw new UserError('后台通知模块正在切换', 409);
-    if (evidence.assistantCommitted) this.project(item, evidence.assistantText);
+    if (evidence.assistantCommitted) await this.project(item, evidence.assistantText);
     else if (evidence.pending || evidence.state === 'running' || evidence.state === 'unresolved') throw new UserError('原通知仍需核对，暂不能重复表达', 409);
     else this.nextAttempt(service, item, { failureAttempts: 0, lastFailure: undefined });
     this.lastError = undefined;
@@ -358,7 +373,7 @@ export class JarvisGateway {
       if (!pending.some(message => message.id === 'jarvis-gateway:' + item.deliveryId || item.recoveryId && message.id === 'jarvis-gateway-resume:' + item.recoveryId)) continue;
       const evidence = await this.delivery.inspect(agent, item.deliveryId);
       this.runtime.assertLease(lease);
-      if (evidence.assistantCommitted) this.project(item, evidence.assistantText);
+      if (evidence.assistantCommitted) await this.project(item, evidence.assistantText);
       else if (evidence.pending || evidence.state === 'running') throw new UserError('后台表达尚未安全停止，请稍后重新发送', 409);
       else this.nextAttempt(service, item);
     }
@@ -421,6 +436,23 @@ export class JarvisGateway {
       }
       return item;
     };
+    // A queued relay may survive a restart. Only cancel a queue we still own,
+    // and prove that the attempt is over before releasing sibling events.
+    const checkAdmission = async pending => {
+      const review = await service.reviewFailures?.(item) ?? deferFailures(service, item);
+      this.authorize(service, binding, active);
+      if (!review) throw new QueueDeferred('Cannot verify the current failure report');
+      if (!needsRetirement(review)) return;
+      if (pending) {
+        const verify = () => this.authorize(service, binding, active);
+        if (!await this.cancelOwned(agent, item, verify)) throw new QueueDeferred();
+        const evidence = await this.delivery.inspect(agent, item.deliveryId);
+        verify();
+        if (evidence.pending || ['running', 'unresolved'].includes(evidence.state)) throw new QueueDeferred();
+        service.ledger.retireReconciled(item, review);
+      } else service.ledger.supersede(item.batchId, review.obsolete, review.held);
+      throw new QueueDeferred('Superseded failure report');
+    };
     const timer = setTimeout(() => active.cancel('timeout'), Number(this.runtime.model().value.timeout) * 1000);
     try {
       agent = await this.runtime.ensureAgent();
@@ -428,8 +460,7 @@ export class JarvisGateway {
       active.delivery = item;
       await this.prepareBackgroundPrompt(active, agent);
       this.authorize(service, binding, active);
-      const existing = this.runtime.store.turn('notification:' + item.batchId);
-      if (existing) { service.ledger.saveDelivery({ ...syncItem(), state: 'projected', assistantText: existing.assistant }); return true; }
+      if (this.#acknowledgeExisting(service, syncItem())) return true;
       let evidence = await this.delivery.inspect(agent, item.deliveryId, signal);
       this.authorize(service, binding, active);
       if (evidence.pending && agent.status === 'idle') {
@@ -443,7 +474,7 @@ export class JarvisGateway {
             agent.cancel({ kind: 'user' }); await agent.whenIdle(); await this.runtime.ctx.sessionPersistence.flush();
             evidence = await this.delivery.inspect(agent, item.deliveryId);
             this.authorize(service, binding, active);
-            if (evidence.assistantCommitted) { this.project(syncItem(), evidence.assistantText); return true; }
+            if (evidence.assistantCommitted) return Boolean(await this.project(syncItem(), evidence.assistantText));
             if (evidence.pending || evidence.state === 'running') return false;
             item = this.nextAttempt(service, syncItem());
             active.delivery = item;
@@ -463,23 +494,29 @@ export class JarvisGateway {
             if (!owns()) throw new QueueDeferred('Feedback recovery queue changed before steering');
           };
           await this.runtime.protectCredentialHistory?.(agent, active, binding, signal, verifyQueue);
+          if (hasTicketFailure(item)) await checkAdmission(true);
           verifyQueue();
           item = { ...syncItem(), recoveryAttempt: (item.recoveryAttempt || 0) + 1,
             recoveryId: item.deliveryId + ':resume:' + ((item.recoveryAttempt || 0) + 1) };
           active.delivery = item;
           service.ledger.saveDelivery(item);
-          await this.delivery.resume(agent, item, { signal, authorize: verifyQueue });
+          await this.delivery.resume(agent, item, { signal, authorize: verifyQueue,
+            beforeAdmission: hasTicketFailure(item) ? () => checkAdmission(true) : undefined });
           evidence = await this.delivery.inspect(agent, item.deliveryId, signal);
           this.authorize(service, binding, active);
         }
       }
       if (!evidence.admitted) {
         if (queue(agent).length || agent.status !== 'idle') return false;
+        const authorize = () => this.authorizeFresh(service, binding, active, agent);
+        await this.runtime.protectCredentialHistory?.(agent, active, binding, signal, authorize);
+        authorize();
+        if (hasTicketFailure(item) && !service.reviewFailures) await checkAdmission(false);
         if (service.reviewDelivery && !await service.reviewDelivery(item)) return false;
-        this.authorize(service, binding, active);
-        await this.runtime.protectCredentialHistory?.(agent, active, binding, signal, () => this.authorizeFresh(service, binding, active, agent));
+        authorize();
         const text = notificationText(item);
-        evidence = await this.delivery.send(agent, { deliveryId: item.deliveryId, text }, { signal, authorize: () => this.authorizeFresh(service, binding, active, agent) });
+        evidence = await this.delivery.send(agent, { deliveryId: item.deliveryId, text }, { signal, authorize,
+          beforeAdmission: hasTicketFailure(item) ? () => checkAdmission(false) : undefined });
       }
       this.authorize(service, binding, active);
       item = { ...syncItem(), state: 'admitted' };
@@ -493,7 +530,11 @@ export class JarvisGateway {
       }
       this.authorize(service, binding, active);
       syncItem();
-      if (evidence.assistantCommitted) { this.project(item, evidence.assistantText); this.lastError = undefined; return true; }
+      if (evidence.assistantCommitted) {
+        const turn = await this.project(item, evidence.assistantText);
+        this.lastError = undefined;
+        return Boolean(turn);
+      }
       if (evidence.state === 'unresolved') this.lastError = '后台通知的接收记录仍待核对，可查询原任务。';
       else this.failAttempt(service, item);
       return false;
@@ -509,7 +550,7 @@ export class JarvisGateway {
         try {
           const evidence = await this.delivery.inspect(agent, item.deliveryId);
           this.authorizeStoredBinding(binding, active);
-          if (evidence.assistantCommitted) { this.project(syncItem(), evidence.assistantText); return true; }
+          if (evidence.assistantCommitted) return Boolean(await this.project(syncItem(), evidence.assistantText));
           if (!evidence.pending && !['running', 'unresolved'].includes(evidence.state) && (active.lifecycleStopped || ['preempt', 'shutdown'].includes(active.cancelReason))) this.nextAttempt(service, syncItem());
           else if (evidence.pending || evidence.state === 'running' || evidence.state === 'unresolved') service.ledger.saveDelivery({ ...syncItem(), state: 'admitted' });
           else this.failAttempt(service, syncItem());
@@ -884,6 +925,11 @@ export class JarvisGateway {
         && now.matter.autonomyGrant.id === proof.grantId && now.matter.activeWorkRef === proof.workRef
         && now.matter.autoContinueCount + 1 === proof.ordinal && active.delivery.batchId === proof.batchId;
     };
+    if (hasTicketFailure(active.delivery)) {
+      const review = await service.reviewFailures?.(active.delivery);
+      if (!review || needsRetirement(review) || this.service() !== service)
+        return { status: 'denied', reason: '任务情况有变化或暂时无法核实，未自动继续。' };
+    }
     const value = { origin, summary: input.request.summary, metadata };
     const reserved = store.atomic(() => verify() && store.db.prepare('INSERT OR IGNORE INTO autonomy_pending VALUES (?,?,?)')
       .run(proof.matterId, origin.userMessageId, JSON.stringify(value)).changes);
@@ -1105,7 +1151,37 @@ export class JarvisGateway {
         ...(researchUrls.size ? { researchArtifactUrls: [...researchUrls] } : {}) };
     });
   }
+  // The message and matter may have committed just before a lost ledger
+  // acknowledgement. Never retire and requeue siblings already shown together.
+  #acknowledgeExisting(service, delivery) {
+    const existing = this.runtime.store.turn('notification:' + delivery.batchId);
+    if (existing) service.ledger.saveDelivery({ ...delivery, state: 'projected', assistantText: existing.assistant });
+    return existing;
+  }
   project(delivery, assistantText) {
+    if (hasTicketFailure(delivery)) return this.projectFailure(delivery, assistantText);
+    return this.#commitNotification(delivery, assistantText);
+  }
+  // Every path with a committed native reply passes through here, including
+  // retry, cancellation, interrupted delivery and generation transfer.
+  async projectFailure(delivery, assistantText) {
+    const service = this.service(), active = this.runtime.active;
+    const existing = this.#acknowledgeExisting(service, delivery);
+    if (existing) return existing;
+    const review = await service.reviewFailures?.(delivery) ?? deferFailures(service, delivery);
+    const binding = this.runtime.store.sessionBinding();
+    if (!review || service !== this.service() || active !== this.runtime.active ||
+        binding.conversationId !== delivery.conversationId || binding.generation !== delivery.generation ||
+        binding.dshSessionId !== delivery.sessionId) {
+      throw new UserError('暂时无法核实任务的最新状态，通知已保留，稍后会再核对。', 409);
+    }
+    if (needsRetirement(review)) {
+      service.ledger.retireReconciled(delivery, review);
+      return;
+    }
+    return this.#commitNotification(delivery, assistantText);
+  }
+  #commitNotification(delivery, assistantText) {
     const ledger = this.service().ledger;
     const recoveredDispatches = this.runtime.restoreMatterReceipts?.(ledger, delivery, workReceipt);
     const activeReceipts = this.runtime.active?.kind === 'background' && this.runtime.active?.turn?.id === 'notification:' + delivery.batchId
@@ -1125,27 +1201,33 @@ export class JarvisGateway {
       batchId: delivery.batchId, deliveryId: delivery.deliveryId, assistant: assistantText,
       status: 'complete', error: '', createdAt: new Date().toISOString(), workRefs,
       ...(gatewayReceipts.length ? { gatewayReceipts } : {}) };
-    try {
-      const applied = extractAndApplyMatterUpdate(this.runtime.store, {
-        turn: rawTurn,
-        kind: 'background',
-        recoveredDispatches,
-        gatewayReceipts,
-        workRefs,
-        deliveryEvents: delivery.events,
-        conversationId: delivery.conversationId,
-      });
-      rawTurn.assistant = applied.assistantText;
-      if (applied.matterId) {
-        rawTurn.matterId = applied.matterId;
-        rawTurn.matterSummary = applied.matterSummary;
+    // A failed notification insert must roll back its matter update too.
+    // If only the ledger acknowledgement was lost, reuse the committed turn.
+    const turn = this.runtime.store.atomic(() => {
+      const existing = this.runtime.store.turn(rawTurn.id);
+      if (existing) return existing;
+      try {
+        const applied = extractAndApplyMatterUpdate(this.runtime.store, {
+          turn: rawTurn,
+          kind: 'background',
+          recoveredDispatches,
+          gatewayReceipts,
+          workRefs,
+          deliveryEvents: delivery.events,
+          conversationId: delivery.conversationId,
+        });
+        rawTurn.assistant = applied.assistantText;
+        if (applied.matterId) {
+          rawTurn.matterId = applied.matterId;
+          rawTurn.matterSummary = applied.matterSummary;
+        }
+      } catch (error) {
+        // A malformed directive can be stripped. A failed save must leave the delivery pending.
+        if (!(error instanceof UserError && error.status === 400)) throw error;
+        rawTurn.assistant = stripMatterDirectiveBlock(assistantText || '');
       }
-    } catch (error) {
-      // A malformed directive can be stripped. A failed save must leave the delivery pending.
-      if (!(error instanceof UserError && error.status === 400)) throw error;
-      rawTurn.assistant = stripMatterDirectiveBlock(assistantText || '');
-    }
-    const turn = this.runtime.store.notification(rawTurn);
+      return this.runtime.store.notification(rawTurn);
+    });
     ledger.saveDelivery({
       ...delivery,
       ...(gatewayReceipts.length ? { autonomyReceipts: structuredClone(gatewayReceipts) } : {}),
@@ -1161,12 +1243,12 @@ export class JarvisGateway {
     for (const item of ledger.deliveries(record.from.conversationId)) {
       if (item.generation !== record.from.generation || item.state === 'projected' || item.state === 'parked') continue;
       let evidence = await this.delivery.inspect(record.from.dshSessionId, item.deliveryId);
-      if (evidence.assistantCommitted) { this.project(item, evidence.assistantText); continue; }
+      if (evidence.assistantCommitted) { await this.project(item, evidence.assistantText); continue; }
       if (evidence.admitted) {
         const agent = await this.runtime.resolveSession(record.from.dshSessionId);
         if (!await this.cancelOwned(agent, item)) throw new UserError('原会话有其他待处理输入，当前无法安全清空', 409);
         evidence = await this.delivery.inspect(agent, item.deliveryId);
-        if (evidence.assistantCommitted) { this.project(item, evidence.assistantText); continue; }
+        if (evidence.assistantCommitted) { await this.project(item, evidence.assistantText); continue; }
         if (evidence.pending || evidence.state === 'running') throw new Error('The previous notification attempt is still active');
       }
       ledger.saveDelivery({ ...item, state: 'parked' });

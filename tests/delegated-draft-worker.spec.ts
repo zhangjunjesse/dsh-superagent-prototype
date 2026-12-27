@@ -92,6 +92,20 @@ async function organizationChain(deliverGithubDraft: NonNullable<ProcessHost['de
   return { nodes, worker: worker!, sessions, reviews }
 }
 
+async function expectInternalDraftReview(nodes: Record<Id, ProcessRuntime>, reason: string) {
+  await vi.waitFor(async () => {
+    const assignment = (await nodes.management.state()).tickets[0]!.assignments.at(-1)!
+    expect(assignment.report).toMatchObject({ state: 'blocked', summary: expect.stringContaining(reason) })
+    const review = assignment.resultReviews?.at(-1)
+    expect(review?.summary).toContain(reason)
+    expect(review?.decision).toBeUndefined()
+    const group = await nodes.group.state()
+    expect(group.delegations.outgoing[0]?.snapshot?.status).toBe('running')
+    expect(group.tickets[0]!.ended).toBeUndefined()
+    expect(group.events.items.filter(event => event.kind === 'failure')).toEqual([])
+  }, { timeout: 6000, interval: 35 })
+}
+
 it('delivers the managed draft from the actual development assignment and records the remote result on that ticket', async () => {
   const deliver = vi.fn(async () => receipt)
   const { nodes, worker } = await organizationChain(deliver)
@@ -168,8 +182,7 @@ it('delivers the registered local commit from the Worker checkout after observin
   await expect(worker.tool(toolName, { ...submit, candidate_sha: candidate.candidateSha })).rejects.toThrow()
   expect(deliverLocal).not.toHaveBeenCalled()
   await expect(worker.tool(toolName, submit)).rejects.toThrow('first acknowledgement was lost')
-  await vi.waitFor(async () => expect((await nodes.group.state()).events.items.some(event =>
-    event.kind === 'failure' && event.text.includes('first acknowledgement was lost'))).toBe(true), { timeout: 6000 })
+  await expectInternalDraftReview(nodes, 'first acknowledgement was lost')
   // Management recognizes the already-issued push and reads its C while keeping the checkout seed's original source H.
   const pushed = { ...branches, headSha: candidateSha, baseSha }
   inspect.mockResolvedValueOnce({ ...pushed, headSha: 'e'.repeat(40) }).mockResolvedValue(pushed)
@@ -186,6 +199,7 @@ it('delivers the registered local commit from the Worker checkout after observin
     'D "removed.md"', blobSha(baseSha, 'removed.md'), '另有变更路径']
   for (const token of required) expect(report).toContain(token)
   await vi.waitFor(() => expect([...reviews.keys()]).toEqual(expect.arrayContaining(['management', 'group'])), { timeout: 8000 })
+  expect((await nodes.group.state()).events.items.filter(event => event.kind === 'failure')).toEqual([])
   for (const summary of [report!, reviews.get('management')!, reviews.get('group')!]) {
     for (const token of required) expect(summary).toContain(token)
     for (const hidden of [binaryMarker, largeMarker, '\nFORGED REVIEW HEADING', 'later unpublished work', 'private staged edit', 'personal.txt', 'untracked data', 'z9.txt']) expect(summary).not.toContain(hidden)
@@ -245,9 +259,16 @@ it('returns the connection owner’s reason on the original order when a request
   const reason = 'The source branch no longer points to the bound candidate. No draft was created.'
   const { worker, nodes } = await organizationChain(async () => { throw new Error(reason) })
   await expect(worker.tool(toolName, input)).rejects.toThrow(reason)
+  await expectInternalDraftReview(nodes, reason)
+  // An explicit request for a decision must still reach the original conversation
+  // with the connection owner's reason, even when an internal review was pending.
+  const question = reason + ' Which revision should be used?'
+  await worker.tool('orchestrator_report', { state: 'blocked', summary: reason, human_action: question })
   await vi.waitFor(async () => {
     const group = await nodes.group.state()
-    expect(group.events.items.some(event => event.kind === 'failure' && event.text.includes(reason))).toBe(true)
+    expect(group.events.items.filter(event => event.kind === 'question').map(event => event.text)).toEqual([question])
+    expect(group.events.items.filter(event => event.kind === 'failure')).toEqual([])
+    expect(group.tickets[0]!.assignments.at(-1)?.report?.summary).toContain(reason)
     expect(group.tickets[0]!.ended).toBeUndefined()
   }, { timeout: 8000, interval: 35 })
 }, 22000)

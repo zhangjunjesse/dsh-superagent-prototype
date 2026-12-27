@@ -386,7 +386,8 @@ export class Assignments extends EnginePart {
     // have no worker evidence, so a fresh progress report can correct them.
     const observingWait = state.userCancelled || state.probe?.entered && (this.externalWait(ticket)
       || state.disposition === 'waiting' && !!state.lastWorkerReport)
-    assignment.report = { state: report.state, summary: report.summary, at: unchangedReport ? prevReport.at : at }
+    assignment.report = { state: report.state, summary: report.summary, at: unchangedReport ? prevReport.at : at,
+      ...(unchangedReport && prevReport.routerRelay && { routerRelay: prevReport.routerRelay }) }
     if (workerState && !state.probe?.entered) state.reportedFollowups = followups.read
     // Reporting settles deduplication. Keep the turn identity through late tool calls until the step ends.
     if (state.probe?.entered) state.probe.reported = true

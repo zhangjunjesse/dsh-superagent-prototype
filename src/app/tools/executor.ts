@@ -9,7 +9,7 @@ import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { withReplySources } from '../cards.ts'
-import { reportRelay, threadFollowedNotice } from '../notices.ts'
+import { queueReport, reportRelay, threadFollowedNotice } from '../notices.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import type { ResearchReceipt } from '../../process-runtime/research-receipt.ts'
@@ -190,8 +190,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (research && 'blocked' in research) {
           host.store.atomic(() => {
             const report = { state: 'blocked' as const, summary: research.blocked }
-            const relay = reportRelay(host.engine.report(ticketId, report, 'executor'), report, host.engine)
-            if (relay) host.sessions.relay(relay.id, relay.text)
+            const updated = host.engine.report(ticketId, report, 'executor'), relay = reportRelay(updated, report, host.engine)
+            if (relay) queueReport(host, updated, relay)
           })
           throw new Error(research.blocked)
         }
@@ -228,7 +228,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
           const updated = host.engine.report(ticketId, report, 'worker')
           const relay = withReplySources(host.resources.store.triggers, () => reportRelay(updated, report, host.engine))
-          if (relay) host.sessions.relay(relay.id, relay.text)
+          if (relay) queueReport(host, updated, relay)
           const assignment = latestAssignment(updated)
           const review = host.engine.pendingReview(updated)
           // Only the authoritative post-report state can end a native turn.

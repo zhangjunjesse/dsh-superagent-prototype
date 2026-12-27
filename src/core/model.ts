@@ -201,6 +201,8 @@ export interface Mandate {
 /** Durable model incident on an exact Router request. Raw provider messages may contain credentials. */
 export interface RouterFailure {
   turn: number
+  /** An acknowledged review lost before a read has a dequeue sequence, not a new model turn. */
+  deliverySeq?: number
   at: string
   code: 'QUOTA' | 'AUTH' | 'RATE_LIMIT' | 'PROVIDER' | 'INTERRUPTED' | 'MALFORMED_RESPONSE'
   model: string
@@ -328,6 +330,8 @@ export interface Assignment {
   idleBeforeStatus?: string
   report?: { state: ReportState; summary: string; at: string
     statusRequestId?: string; statusDelivered?: boolean
+    /** Receipt of the Router turn consuming this exact blocked report. A relay enqueue alone is not a decision. */
+    routerRelay?: { id: string; pending: boolean }
     /** Only the launcher can attest that handoff ended before the first native delivery. */
     undeliveredAtFailure?: string[] }
   /** Absent on older rows. Their last report and non-probe delivery clock remain readable. */
@@ -358,9 +362,17 @@ export interface ResultReview {
   at: string
   decision?: ResultReviewDecision & { at: string; assignmentId?: string }
 }
+/** A judgement about a specific completed parallel report, never a new grant. */
+export const REWORK_REASONS = ['changed_version', 'failed_check', 'acceptance_gap'] as const
+export interface ResultRework {
+  instanceId: string
+  evidenceRef: string
+  reason: typeof REWORK_REASONS[number]
+  detail: string
+}
 export type ResultReviewDecision =
   | { kind: 'accept'; summary: string }
-  | { kind: 'continue'; summary: string; instructions: string; targetInstanceId?: string; targetInstanceIds?: string[] }
+  | { kind: 'continue'; summary: string; instructions: string; targetInstanceId?: string; targetInstanceIds?: string[]; rework?: ResultRework[] }
 /** Stable identity derived from the actual saved report, shared by snapshots and Outbox context. */
 export function reportReference(assignment: Pick<Assignment, 'id' | 'report'>): string | undefined {
   const report = assignment.report

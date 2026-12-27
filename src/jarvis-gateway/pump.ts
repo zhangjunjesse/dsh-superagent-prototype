@@ -1,5 +1,5 @@
 /** Bounded transport/reconciliation steps. All recovery work is selected from durable state. */
-import { latestAssignment, reportReference, type ConsumptionReceipt, type Ticket } from '../core/index.ts'
+import { failureStatus, latestAssignment, recoveryPending, reportReference, type ConsumptionReceipt, type Ticket } from '../core/index.ts'
 import { fingerprint, GatewayFault, type Command, type GatewayEvent, type SuperagentBackend, type WorkLink } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
 
@@ -134,13 +134,20 @@ export class GatewayPump {
       // requires another complete sweep, including any prefix before restart.
       const revision = this.revision()
       const { page, offset, next } = this.ledger.reconcileWindow()
-      const contiguous = offset === 0 || this.sweep?.next === offset && this.sweep.revision === revision
+      let contiguous = offset === 0 || this.sweep?.next === offset && this.sweep.revision === revision
       this.sweep = undefined
       for (const work of page) {
         if (!work.ticketId) continue
-        const ticket = this.backend.ticket(work.ticketId)
+        let ticket: Ticket | undefined
+        try { ticket = this.backend.ticket(work.ticketId) }
+        catch {
+          // Retry this work on the next sweep. Do not clear its last known question
+          // or prevent other tickets on this page from publishing their results.
+          contiguous = false
+          continue
+        }
         if (!ticket) continue
-        const events = snapshotEvents(work,ticket,this.project)
+        const events = snapshotEvents(work,ticket,this.project,this.backend)
         this.ledger.atomic(() => {
           this.ledger.currentQuestion(work.workRef,events.find(event => event.kind === 'question')?.attentionId)
           for (const event of events) this.ledger.receiveSnapshot(event)
@@ -166,13 +173,19 @@ export class GatewayPump {
   }
 }
 export function semanticKey(workRef: string, kind: GatewayEvent['kind'], identity: string): string { return `${workRef}:${kind}:${identity}` }
+export function ticketFailureStatus(ticket: Ticket, ref: string, owner?: Pick<SuperagentBackend, 'recovering'>) {
+  if (!ref.startsWith('delivery:')) return failureStatus(ticket, ref, owner)
+  if (!ticket.delivery || ticket.cancellation || ref !== `delivery:${fingerprint(ticket.delivery)}`) return 'obsolete'
+  return recoveryPending(ticket, owner) ? 'held' : 'current'
+}
 /** Current actionable state compensation; does not claim to reconstruct transient historical states. */
-export function snapshotEvents(work: WorkLink, ticket: Ticket, project?: VerificationProjection): GatewayEvent[] {
+export function snapshotEvents(work: WorkLink, ticket: Ticket, project?: VerificationProjection,
+  owner?: Pick<SuperagentBackend, 'recovering'>): GatewayEvent[] {
   const events: GatewayEvent[] = []
   const add = (kind: GatewayEvent['kind'], identity: string, text: string, extra: Partial<GatewayEvent> = {}) => {
     const key = semanticKey(work.workRef,kind,identity)
     const { deferResult, ...proof } = project?.(ticket.id, work.workRef, extra.reportRef) ?? {}
-    if (deferResult && kind === 'result') return
+    if (deferResult && (kind === 'result' || kind === 'failure' && extra.reportRef)) return
     events.push({ id: key, semanticKey: key, workRef: work.workRef, conversationId: work.conversationId,
       kind, text: proof.officialReport?.summary ?? text, at: ticket.updatedAt, actionable: true, ...extra, ...proof })
   }
@@ -184,11 +197,12 @@ export function snapshotEvents(work: WorkLink, ticket: Ticket, project?: Verific
   const assignment = latestAssignment(ticket), report = assignment?.report
   if (assignment && report && ['ready','failed','blocked'].includes(report.state)) {
     const ref = reportReference(assignment)!
-    add(report.state === 'ready' ? 'result' : 'failure',ref,report.summary,{ reportRef: ref })
+    if (report.state === 'ready') add('result',ref,report.summary,{ reportRef: ref })
+    else if (ticketFailureStatus(ticket, ref, owner) === 'current') add('failure',ref,report.summary,{ reportRef: ref })
   }
   if (ticket.delivery) {
     const receiptRef = `delivery:${fingerprint(ticket.delivery)}`
-    add('failure', receiptRef, ticket.delivery.error, { receiptRef })
+    if (ticketFailureStatus(ticket, receiptRef, owner) === 'current') add('failure', receiptRef, ticket.delivery.error, { receiptRef })
   }
   return events
 }

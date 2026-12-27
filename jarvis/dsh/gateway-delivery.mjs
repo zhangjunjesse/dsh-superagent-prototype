@@ -146,13 +146,16 @@ export class GatewayDelivery {
     finally { if (this.writes.get(agent.id) === operation) this.writes.delete(agent.id); }
   }
 
-  async send(agent, input, { signal, authorize } = {}) {
+  async send(agent, input, { signal, authorize, beforeAdmission } = {}) {
     const { deliveryId, text } = input;
     const messageId = gatewayMessageId(deliveryId);
     if (typeof text !== 'string' || !text.trim() || text.length > 64000) throw new Error('Invalid Gateway delivery text');
     return this.inOrder(agent, async () => {
       signal?.throwIfAborted();
       const existing = await this.inspect(agent, deliveryId, signal);
+      // Ticket authority may have changed while the durable history was
+      // being read. Always recheck the synchronous queue fence after IPC.
+      if (!existing.admitted && beforeAdmission) await beforeAdmission();
       signal?.throwIfAborted();
       this.target(agent, authorize);
       if (existing.admitted) {
@@ -177,7 +180,7 @@ export class GatewayDelivery {
    * The caller persists recoveryId as a separate control attempt before calling.
    * A cancelled/failed control attempt is inspected, never silently reissued.
    */
-  async resume(agent, { deliveryId, recoveryId }, { signal, authorize } = {}) {
+  async resume(agent, { deliveryId, recoveryId }, { signal, authorize, beforeAdmission } = {}) {
     const message = recoveryMessage(deliveryId, recoveryId);
     return this.inOrder(agent, async () => {
       const events = await this.history(agent, signal);
@@ -185,6 +188,10 @@ export class GatewayDelivery {
       const delivery = gatewayDeliveryEvidence(events, deliveryId);
       const recovery = recoveryEvidence(events, deliveryId, recoveryId);
       if (recovery.admitted) return { ...recovery, reused: true, delivery };
+      if (beforeAdmission) {
+        await beforeAdmission();
+        signal?.throwIfAborted(); this.target(agent, authorize);
+      }
       if (!delivery.pending || agent.status !== 'idle' || agent.inbox.nextStep.length ||
           agent.inbox.nextTurn.length !== 1 || agent.inbox.nextTurn[0].id !== delivery.messageId) {
         throw new Error('Gateway recovery requires an idle Session with only the expected pending feedback');

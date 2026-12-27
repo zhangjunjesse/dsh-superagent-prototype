@@ -1,5 +1,5 @@
 /** Proxy executor: persistent bindings and polling, without occupying a local Worker slot. */
-import { Engine, key, latestAssignment, liveTicket, reviewGrantSet, withReviewTransport, type Assignment, type ResultReviewDecision, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
+import { Engine, REWORK_REASONS, key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, withReviewTransport, type Assignment, type ResultReview, type ResultReviewDecision, type ResultRework, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
 import type { Sessions } from '../app/sessions.ts'
 import type { ResolveHelp } from '../app/help.ts'
 import { ParentHelp, pendingHelp, settleStoppedHelp, verifyHelpSnapshot, type Supply } from './parent-help.ts'
@@ -7,7 +7,7 @@ import type { Store } from '../app/store.ts'
 import { family } from '../kv.ts'
 import { fingerprint } from '../jarvis-gateway/contracts.ts'
 import { DelegationRequestSchema, verifiedArtifactLineages, verifiedCurrentLineages, verifiedDecisionLineages, verifiedWorkerDecisions, verifiedDelegationArtifacts, verifiedDelegationLineage, verifiedDepartmentWaits, verifiedGithubDraftReceipt, verifiedGithubDraftFileCheck, type Capability, type DelegationRequest, type DelegationSnapshot, type VerifiedArtifact } from './delegation-contract.ts'
-import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, type DelegationSourceInput } from '../sources/delegation-context.ts'
+import { DelegationSourceInputSchema, DelegationTaskContextSchema, delegationSourceOf, mergeDelegationSourceInputs, safeEnd, type DelegationSourceInput } from '../sources/delegation-context.ts'
 import { acceptsNote, notePrefix, type InboundDelegations } from './delegation-ingress.ts'
 import { isPullTicket } from './pull-policy.ts'
 import { hasOperationGrant, type OperationAuthority, type OperationScope } from './material-checks.ts'
@@ -86,6 +86,20 @@ const taskMaterialBindings = family<TaskMaterialBundle, [string]>('process-deleg
 const TRANSPORT_UNAVAILABLE = 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.'
 const TOOLS_UNAVAILABLE = '部门执行权限已变更，缺少任务所需的工具，尚未提交该部门的任务。'
 const NO_CHILD_TICKET = 'The failed child has no receiving ticket. Its pending input could not be delivered.'
+function parallelSection(snapshot: DelegationSnapshot) {
+  return { heading: `### Parallel Target: ${snapshot.childInstanceId} (${snapshot.status})\n`,
+    body: snapshot.summary ?? `Child delegation ${snapshot.status}` }
+}
+type ReviewProducer = { instanceId: string; status: DelegationSnapshot['status']; evidenceRef: string; read: string }
+type ReviewCoverage = {
+  producer_state: DelegationSnapshot['status'] | WorkerReport['state'] | undefined
+  rework_rule?: string
+  rework_producer?: ReviewProducer
+  parallel_producers?: (ReviewProducer & {
+    organizationName?: string; ticketId: string | null; assignmentId: string | null
+    preview: string; chars: number; summary_range_utf16: number[]
+  })[]
+}
 type Config = {
   instanceId: string; workerTools: string[]; delegationTargets?: Capability[]; materialContractRequired?: boolean
   inspectSubmission?: (ticket: Ticket, target: string) => Promise<InspectedTools | undefined>
@@ -814,6 +828,22 @@ export class DelegationExecutor {
     return this.matchesReviewedBindings(ticket, assignment, review, report.state === 'failed' ? 'failed' : 'completed', true)
       && this.engine.router.matchesReview(ticket, assignment, review)
   }
+  /** A producer query or a new note can temporarily invalidate the decision context. Until
+   * the review is refreshed its exact evidence still belongs to the producer, even after a restart. */
+  recovering(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket), report = assignment?.report
+    if (!assignment || !report || !this.remote(ticket, assignment)) return false
+    const review = currentReview(assignment)
+    return this.entriesFor(ticket.id, assignment.id).some(({ row }) =>
+      !row.stopped && !row.replacement && row.request.parentDecisionId === ticket.decisionId && row.request.parentAssignmentId === assignment.id
+      && (row.handoff?.stopping || review && reviewRecovering(review) && row.reviewId === review.id
+        || !!row.error && row.retryAt !== undefined && report.summary === TRANSPORT_UNAVAILABLE))
+  }
+  retryNeedsDecision(ticket: Ticket, operationId: string): boolean {
+    const assignment = latestAssignment(ticket)
+    return !!assignment && this.entriesFor(ticket.id, assignment.id).some(({ row }) =>
+      row.request.parentDecisionId === ticket.decisionId && row.replacement?.operationId === operationId && row.replacement.needsDecision)
+  }
   /** Included in the Core review CAS so changed evidence, transport uncertainty or narrowed capabilities invalidate it. */
   reviewContext(ticket: Ticket, assignment: Assignment, tools: readonly string[] = reviewGrantSet(this.toolsFor?.(ticket) ?? this.config.workerTools)): unknown {
     if (assignment.executionTargets && assignment.executionTargets.length > 1) {
@@ -1134,6 +1164,47 @@ export class DelegationExecutor {
     const producer = entries.find(({ row }) => row.request.targetInstanceId === 'development')
     verifyResearchReceipt(trigger.text, producer?.row.snapshot)
   }
+  /** A continuation can send just one member of a former group back for another check.
+   * The original assignment still identifies the member, even across restarts. */
+  private parallelMember(ticket: Ticket, target: string): boolean {
+    return ticket.assignments.some(item => item.executionTargets && item.executionTargets.length > 1 && item.executionTargets.includes(target))
+  }
+  /** A new note invalidates a pending review, never the sibling's completion. Only a reviewed
+   * continuation can justify repeating that work. Explicit human retries keep their own path. */
+  checkRouterRetry(ticket: Ticket): void {
+    if (this.targets(ticket).some(target => this.parallelMember(ticket, target)) && this.results(ticket.id).some(item => item.status === 'completed'))
+      throw new Error('A parallel target already completed. Use orchestrator_result_review on the current review to assign only outstanding checks or justify rework.')
+  }
+  /** Check before stopping any producer and again in the decision transaction. An intervening
+   * assignment to another department does not erase a sibling's verified completion. */
+  requireRework(ticket: Ticket, targets: readonly string[], rework: readonly ResultRework[] = []): void {
+    const remaining = new Set(targets), reasons = new Map(rework.map(item => [item.instanceId, item]))
+    const completed = new Map<string, { evidenceRef: string; read: string }>()
+    if (reasons.size !== rework.length) throw new Error('Specify only one rework reason per target')
+    for (const assignment of ticket.assignments.toReversed()) {
+      if (!remaining.size) break
+      const review = assignment.resultReviews?.at(-1)
+      if (!review || assignment !== latestAssignment(ticket) && assignment.endedReason !== 'continuedAfterReview') continue
+      if (assignment.executionTargets && !assignment.executionTargets.some(id => remaining.has(id))) continue
+      if (!assignment.executionTargets && assignment.executionTarget && !remaining.has(assignment.executionTarget)) continue
+      const { parallel_producers, rework_producer } = this.reviewProducers(ticket, assignment, review)
+      // The latest verified result supersedes older evidence, including when a
+      // new check failed and the same department still has work left to do.
+      for (const producer of parallel_producers ?? (rework_producer ? [rework_producer] : [])) {
+        if (remaining.delete(producer.instanceId) && producer.status === 'completed') completed.set(producer.instanceId, producer)
+      }
+    }
+    // Explain refusals in the order requested, independent of which sibling last worked alone.
+    for (const target of targets) {
+      const producer = completed.get(target)
+      if (!producer) continue
+      const reason = reasons.get(target)
+      if (!reason || reason.evidenceRef !== producer.evidenceRef || !REWORK_REASONS.includes(reason.reason) || !reason.detail.trim())
+        throw new Error(`${target} already completed this task. Read ${producer.read} (evidenceRef ${producer.evidenceRef}). Only repeat with an explicit rework reason for a changed version, failed check or unmet requirement.`)
+      reasons.delete(target)
+    }
+    if (reasons.size) throw new Error('Rework must reference the latest completed reports for the selected parallel targets')
+  }
   authorizeReview(ticket: Ticket, assignment: Assignment, decision: ResultReviewDecision): void {
     const ceiling = this.toolsFor?.(ticket) ?? this.config.workerTools
     if (!ceiling.length) throw new Error('The original task has no remaining execution capability')
@@ -1170,6 +1241,7 @@ export class DelegationExecutor {
     const nextTargets = decision.targetInstanceIds?.length
       ? decision.targetInstanceIds
       : (decision.targetInstanceId ? [decision.targetInstanceId] : [])
+    this.requireRework(ticket, nextTargets, decision.rework)
     if (!nextTargets.length) return
     if (new Set(nextTargets).size !== nextTargets.length) throw new Error('Parallel continuation targets must be distinct child instances')
     for (const targetId of nextTargets) {
@@ -1557,8 +1629,8 @@ export class DelegationExecutor {
     const allCompleted = entries.every(e => e.row.snapshot?.status === 'completed')
     const anyFailed = entries.some(e => ['failed', 'stopped'].includes(e.row.snapshot?.status ?? ''))
     const sections = entries.map(e => {
-      const snap = e.row.snapshot!
-      return `### Parallel Target: ${snap.childInstanceId} (${snap.status})\n${snap.summary ?? `Child delegation ${snap.status}`}`
+      const { heading, body } = parallelSection(e.row.snapshot!)
+      return heading + body
     }).join('\n\n')
     const summary = delegatedSummary(this.store, ticket.id, assignmentId, sections, allCompleted ? 'completed' : anyFailed ? 'failed' : 'blocked', {
       parallel_producers: entries.map(e => ({
@@ -2181,6 +2253,50 @@ export class DelegationExecutor {
       snapshots.push(e.row.snapshot)
     }
     return snapshots
+  }
+  /** Build coverage from fixed bindings in target order. Never infer identities or status from report prose. */
+  reviewProducers(ticket: Ticket, assignment: Assignment, review: ResultReview): ReviewCoverage {
+    const entries = this.entriesFor(ticket.id, assignment.id)
+    if ((assignment.executionTargets?.length ?? 0) < 2 && entries.length < 2) {
+      const row = entries[0]?.row
+      if (row?.snapshot) this.verify(row, row.snapshot)
+      const instanceId = assignment.executionTarget
+      if (instanceId && this.parallelMember(ticket, instanceId)) {
+        if (!row?.snapshot || row.parallelTarget || row.supply || entries[0]!.name !== this.rowKey(row)
+          || row.request.parentTicketId !== ticket.id || row.request.parentAssignmentId !== assignment.id
+          || row.request.parentDecisionId !== ticket.decisionId || row.request.targetInstanceId !== instanceId
+          || this.evidence(row.snapshot) !== review.evidenceRef)
+          throw new Error('Individual review no longer matches the original parallel target and its latest report')
+        const status = row.snapshot.status
+        return { producer_state: status,
+          rework_producer: { instanceId, status, evidenceRef: review.evidenceRef, read: `ticket/${ticket.id}/review/${review.id}` },
+          ...(status === 'completed' && { rework_rule: 'This parallel target completed its individual check. To repeat it, supply rework using the latest rework_producer instanceId and evidenceRef as instance_id and evidence_ref, plus reason and detail for the changed version, failed check or unmet requirement.' }) }
+      }
+      return { producer_state: row?.snapshot?.status ?? assignment.report?.state }
+    }
+    const targets = assignment.executionTargets ?? entries.map(({ row }) => row.request.targetInstanceId)
+    if (targets.length !== entries.length || new Set(targets).size !== entries.length || this.combinedEvidence(entries) !== review.evidenceRef)
+      throw new Error('Parallel review no longer matches the full set of producer results')
+    let offset = 0
+    const parallel_producers = entries.map(({ name, row }, index) => {
+      const { snapshot, request } = row
+      if (!snapshot || name !== this.rowKey(row) || request.parentTicketId !== ticket.id || request.parentAssignmentId !== assignment.id
+        || request.parentDecisionId !== ticket.decisionId || request.targetInstanceId !== targets[index] || row.parallelTarget !== request.targetInstanceId)
+        throw new Error('Parallel review does not match its fixed assignment')
+      this.verify(row, snapshot)
+      const instanceId = snapshot.childInstanceId, { heading, body } = parallelSection(snapshot)
+      if (!review.summary.startsWith(heading + body + '\n\n', offset)) throw new Error('Parallel report section changed')
+      const start = offset + heading.length, end = start + body.length
+      offset = end + 2
+      return { instanceId, organizationName: this.config.delegationTargets?.find(target => target.instanceId === instanceId)?.organizationName,
+        status: snapshot.status, ticketId: snapshot.ticketId ?? null, assignmentId: snapshot.assignmentId ?? null,
+        evidenceRef: this.evidence(snapshot), read: `ticket/${ticket.id}/review/${review.id}`,
+        preview: body.slice(0, safeEnd(body, 0, 600)), chars: body.length, summary_range_utf16: [start, end] }
+    })
+    const producer_state = parallel_producers.every(item => item.status === 'completed') ? 'completed'
+      : parallel_producers.some(item => item.status === 'failed' || item.status === 'stopped') ? 'failed' : 'blocked'
+    return { producer_state, parallel_producers,
+      rework_rule: 'Read each parallel_producers entry and its full report. Each summary_range_utf16 is [start,end) in the decoded review.summary. An unseen result is not missing. When repeating a completed target, give rework with instance_id, evidence_ref from evidenceRef, reason and detail specifying the changed version, failed check or unmet acceptance condition.' }
   }
   result(ticketId: string): DelegationSnapshot | undefined {
     const ticket = this.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)

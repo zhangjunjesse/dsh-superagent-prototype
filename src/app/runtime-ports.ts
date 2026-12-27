@@ -41,6 +41,8 @@ export interface NativeSessionPolicy extends NativeSessionAuthority {
 export type NativeSessionEvent =
   /** Captured synchronously on real attachment and ordered before subsequent native events. */
   | { kind: 'restored'; sessionId: string; status: 'idle' | 'running'; inboxEmpty?: boolean;
+    /** An idle Router has queued messages but no input currently claimed by the native agent. */
+    inboxClaimsEmpty?: true;
     /** Only host-acknowledged next-step notices, with no pending turn or claimed input. */
     passiveReviewInbox?: true; events: readonly SessionEvent[] }
   | { kind: 'status'; sessionId: string; status: 'idle' | 'running'; cancelled: boolean; lifecycleStopping?: true;

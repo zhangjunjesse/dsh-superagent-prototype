@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { SessionSeq } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
@@ -12,7 +12,8 @@ import { Effects } from '../src/app/effects.ts'
 import { Prompts } from '../src/app/prompts.ts'
 import { Sessions } from '../src/app/sessions.ts'
 import { executorTools, type ExecutorToolsHost } from '../src/app/tools/executor.ts'
-import { Engine, key, latestAssignment, type DelegationAuthority, type Policy, type Trigger } from '../src/core/index.ts'
+import { Engine, failureStatus, key, latestAssignment, reportReference, type DelegationAuthority, type Policy, type Trigger } from '../src/core/index.ts'
+import { resultRelay } from '../src/app/notices.ts'
 import { WorkerHelpRequestSchema, workerHelpNativeRequestId, workerHelpSnapshot, workerHelpWaiting, type WorkerHelpRequest } from '../src/core/worker-help.ts'
 import { DshExecutor, workerSessionId } from '../src/executor/dsh.ts'
 import { HealthBoard } from '../src/infra/health.ts'
@@ -32,11 +33,12 @@ function setup(pull = true, turn?: (turn: NativeTurn) => Promise<void>, reviewRe
     resources: { store, context, native: native.sessions, prompts, commands, masterId: 'router', pages: new TextCache(100_000),
       promptVersion: () => prompts.current(), mayRead: () => true, feishuPageSize: () => 20, sourceLink: async () => ({}) },
     sendReplies: async () => {} })
+  const retryReview = vi.fn()
   const sessions: Sessions = new Sessions({ context, native: native.sessions, store, effects, masterDirectory: directory,
     mayResumeWorker: (ticketId, assignmentId, launch) => engine.mayResumeWorker(ticketId, assignmentId, launch),
     prompts, health: board.claim('models'), masterId: 'router',
     lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: (_agent, ticket) =>
-      ticket ? executorTools(toolHost(), ticket) : [], router: () => engine.router, retryReview: () => {}, workerTools: () => [] })
+      ticket ? executorTools(toolHost(), ticket) : [], router: () => engine.router, retryReview, workerTools: () => [] })
   const authority: DelegationAuthority = { delegationId: 'parent-link', parentInstanceId: 'parent', parentTicketId: 'upper-ticket',
     parentAssignmentId: 'upper-assignment', parentDecisionId: 'upper-decision', tools: [] }
   const trigger: Trigger = { id: 'request', source: 'delegation', threads: [{ source: 'delegation', id: 'request' }],
@@ -64,10 +66,11 @@ function setup(pull = true, turn?: (turn: NativeTurn) => Promise<void>, reviewRe
   engine.receive(trigger)
   const id = engine.decide(trigger.id, { kind: 'accept', title: 'Test', scope: 'Test UI only', reason: 'delegated' }).ticketId!
   const current = () => store.tickets.get(id)!
-  const append = (text: string) => {
+  const append = (text: string, attentionId?: string) => {
     const input: Trigger = { ...trigger, id: 'append', text, at: new Date().toISOString(), threads: [{ source: 'delegation', id: 'append' }],
       meta: { delegationId: authority.delegationId },
-      dispatch: { commandId: 'append-command', payloadHash: key(text), operation: 'append', expectedInitialRecipients: [],
+      dispatch: { commandId: 'append-command', payloadHash: key(text), operation: attentionId ? 'answer' : 'append', expectedInitialRecipients: [],
+        ...(attentionId && { attentionId }),
         targetTicketId: id, controlPrecondition: { mandateDecisionId: current().decisionId } } }
     authorized.set(input.id, JSON.stringify(input))
     engine.receive(input)
@@ -94,7 +97,7 @@ function setup(pull = true, turn?: (turn: NativeTurn) => Promise<void>, reviewRe
     executor.dispose(); sessions.dispose(); store.close(); rmSync(directory, { recursive: true, force: true })
   })
   return { id, current, report, sessions, ask, answer, store, engine, start, executor, effects, controlled, ensure, session, assignment,
-    drain, policy, append, revoke() { allowed = false } }
+    drain, policy, append, retryReview, revoke() { allowed = false } }
 }
 
 // The controlled worker reads its answer but never verifies it. Only the original
@@ -848,3 +851,352 @@ describe('guarded local Worker recovery', () => {
     expect(latestAssignment(h.current())?.execution).toMatchObject({ disposition: 'active', attempts: 0 })
   })
 })
+
+it.each(['current', 'legacy'] as const)('keeps the %s blocked report after an answered question internal until its own Router turn ends', async version => {
+  const h = setup(false)
+  const first = h.engine.report(h.id, { state: 'blocked', summary: 'Choose the input', question: 'Which file?' })
+  h.append('Use the selected file.', first.attention!.id)
+  const answered = h.current()
+  expect(answered.attention?.answeredBy).toBeDefined()
+  h.engine.inputsDelivered(h.id, h.assignment, answered.undelivered)
+  h.engine.inputsRead(h.id, answered.undelivered)
+  const report = h.report(), summary = 'The file is unavailable.'
+  const block = () => report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+  await block()
+  const ticket = h.current(), assignment = latestAssignment(ticket)!, ref = reportReference(assignment)!
+  const status = () => failureStatus(h.current(), ref, { recovering: ticket => !!h.engine.pendingReview(ticket) })
+  expect(status()).toBe('held')
+  let id = assignment.report!.routerRelay!.id
+  expect(h.effects.pending('relay', id)).toBe(true)
+  if (version === 'legacy') {
+    // Older versions saved the original relay in Effects without recording its owner on the report.
+    h.effects.cancel('relay', id)
+    delete assignment.report!.routerRelay
+    h.store.tickets.save(ticket)
+    const body = resultRelay(ticket, 'blocked', summary).text
+    id = 'report:' + key('worker-result', ticket.id, ticket.updatedAt, summary, body)
+    h.effects.enqueue('relay', id, { text: body })
+  }
+  const sessionId = 'router', time = Date.now()
+  const events: SessionEvent[] = [{ type: 'turn/start', seq: SessionSeq(1), time, data: { turn: 1 } }]
+  h.controlled.emit({ kind: 'restored', sessionId, status: 'running', events })
+  expect(status()).toBe('held')
+  const send = (event: SessionEvent) => h.controlled.emit({ kind: 'event', sessionId, event })
+  send({ type: 'turn/end', seq: SessionSeq(2), time, data: { turn: 1, reason: { kind: 'completed' } } })
+  expect(status()).toBe('held')
+  h.effects.cancel('relay', id)
+  send({ type: 'turn/start', seq: SessionSeq(3), time, data: { turn: 2 } })
+  send({ type: 'user/message', seq: SessionSeq(4), time, surfaceOp: 'append', data: {
+    id: h.sessions.promptedId(id), role: 'user', content: [{ type: 'text', text: summary }],
+    source: { kind: 'dsh-superagent', form: 'relay' },
+  } })
+  expect(status()).toBe('held')
+  const done = () => send({ type: 'turn/end', seq: SessionSeq(5), time, data: { turn: 2, reason: { kind: 'completed' } } })
+  expect(() => h.store.atomic(() => { done(); throw new Error('cursor failure') })).toThrow('cursor failure')
+  expect(status()).toBe('held')
+  done()
+  expect(status()).toBe('current')
+  await block()
+  expect(status()).toBe('current')
+  expect(h.effects.pending('relay')).toBe(false)
+})
+
+it.each(['live', 'restored'] as const)('releases the exact %s canceled Router relay only once its effect is settled', async path => {
+  const h = setup(false), report = h.report()
+  await report.execute(report.schema.parse({ state: 'blocked', summary: 'Missing an input' }), new AbortController().signal)
+  const assignment = latestAssignment(h.current())!, id = assignment.report!.routerRelay!.id
+  const status = () => failureStatus(h.current(), reportReference(assignment)!)
+  const sessionId = 'router', time = Date.now()
+  const events: SessionEvent[] = [
+    { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: {
+      target: 'next-step', start: 0, inserted: [{ id: h.sessions.promptedId(id), role: 'user', content: [{ type: 'text', text: 'Missing an input' }],
+        source: { kind: 'dsh-superagent', form: 'relay' } }],
+    } },
+    { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: {
+      target: 'next-step', start: 0, removedCount: 1, inserted: [], outcome: 'canceled',
+    } },
+  ]
+  if (path === 'restored') h.controlled.emit({ kind: 'restored', sessionId, status: 'idle', inboxEmpty: true, events })
+  else for (const event of events) h.controlled.emit({ kind: 'event', sessionId, event })
+  expect(status()).toBe('held')
+  h.effects.cancel('relay', id)
+  h.sessions.resumeRouter()
+  expect(status()).toBe('current')
+})
+
+it.each(['idle', 'running', 'queued', 'in-flight', 'unknown'] as const)(
+  'reconciles a Router crash after relay acknowledgement but before user/message (%s)', async state => {
+    const h = setup(false), report = h.report(), summary = 'Cannot obtain the requested file.'
+    await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+    const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+    const status = () => failureStatus(h.current(), reportReference(assignment)!)
+    const sessionId = 'router', time = Date.now()
+    const queued: SessionEvent = { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: {
+      target: 'next-step', start: 0, inserted: [{ id: h.sessions.promptedId(relay.id), role: 'user',
+        content: [{ type: 'text', text: summary }], source: { kind: 'dsh-superagent', form: 'relay' } }],
+    } }
+    const dequeue: SessionEvent = { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: {
+      target: 'next-step', start: 0, removedCount: 1, inserted: [],
+    } }
+    const events = state === 'queued' ? [queued] : [queued, dequeue]
+    // Native acceptance completes the durable delivery without recording a read.
+    const deliver = vi.spyOn(h.controlled.native.sessions, 'deliver').mockImplementation(async (_input, admission) => {
+      admission?.authorize?.()
+      for (const event of events) h.controlled.emit({ kind: 'event', sessionId, event })
+      admission?.accepted?.()
+    })
+    h.effects.start()
+    await h.effects.idle('relay')
+    expect(deliver).toHaveBeenCalledOnce()
+    expect(h.effects.pending('relay', relay.id)).toBe(false)
+    expect(status()).toBe('held')
+    const restore = () => h.controlled.emit({ kind: 'restored', sessionId, events,
+      status: state === 'running' ? 'running' : 'idle',
+      inboxEmpty: state === 'unknown' ? undefined : state === 'idle' || state === 'running' })
+    expect(() => h.store.atomic(() => { restore(); throw new Error('cursor failure') })).toThrow('cursor failure')
+    expect(status()).toBe('held')
+    restore()
+    expect(status()).toBe(state === 'idle' ? 'current' : 'held')
+    h.controlled.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+    expect(status()).toBe(state === 'idle' || state === 'running' ? 'current' : 'held')
+    if (state === 'queued' || state === 'in-flight' || state === 'unknown') {
+      if (state === 'queued') h.controlled.emit({ kind: 'event', sessionId, event: dequeue })
+      h.controlled.emit({ kind: 'event', sessionId, event: { type: 'turn/start', seq: SessionSeq(3), time, data: { turn: 1 } } })
+      h.controlled.emit({ kind: 'event', sessionId, event: { type: 'user/message', seq: SessionSeq(4), time,
+        surfaceOp: 'append', data: queued.data.inserted[0]! } })
+      expect(status()).toBe('held')
+      h.controlled.emit({ kind: 'event', sessionId, event: { type: 'turn/end', seq: SessionSeq(5), time,
+        data: { turn: 1, reason: { kind: 'completed' } } } })
+    }
+    expect(status()).toBe('current')
+    restore()
+    expect(status()).toBe('current')
+    expect(deliver).toHaveBeenCalledOnce()
+  })
+
+it('retains a durable Router delivery through empty recovery and a fresh enqueue', async () => {
+  const h = setup(false), report = h.report(), summary = 'Need the original file.'
+  await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+  const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+  const status = () => failureStatus(h.current(), reportReference(assignment)!)
+  const sessionId = 'router', time = Date.now()
+  const queued: SessionEvent = { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: {
+    target: 'next-turn', start: 0, inserted: [{ id: h.sessions.promptedId(relay.id), role: 'user',
+      content: [{ type: 'text', text: summary }], source: { kind: 'dsh-superagent', form: 'relay' } }],
+  } }
+  h.controlled.emit({ kind: 'restored', sessionId, status: 'idle', events: [], inboxEmpty: true })
+  expect(h.effects.pending('relay', relay.id)).toBe(true)
+  expect(status()).toBe('held')
+  // The native acknowledgement can race ahead of the new queue event on the bridge.
+  vi.spyOn(h.controlled.native.sessions, 'deliver').mockResolvedValue(undefined)
+  h.effects.start()
+  await h.effects.idle('relay')
+  expect(h.effects.pending('relay', relay.id)).toBe(false)
+  h.sessions.resumeRouter()
+  expect(status()).toBe('held')
+  h.controlled.emit({ kind: 'event', sessionId, event: queued })
+  h.controlled.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+  expect(status()).toBe('held')
+  h.controlled.emit({ kind: 'event', sessionId, event: { type: 'agent/inbox/spliced', seq: SessionSeq(2), time,
+    data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } } })
+  expect(status()).toBe('current')
+})
+
+it.each(['drained', 'still queued', 'live claim', 'unknown', 'pending effect'] as const)(
+  'reconciles an unread pre-crash claim after an unrelated restored Router input (%s)', async state => {
+    const h = setup(false), report = h.report(), summary = 'File unavailable'
+    await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+    const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+    const status = () => failureStatus(h.current(), reportReference(assignment)!)
+    const sessionId = 'router', time = Date.now()
+    const message = (id: string) => ({ id: h.sessions.promptedId(id), role: 'user' as const,
+      content: [{ type: 'text' as const, text: summary }], source: { kind: 'dsh-superagent' as const, form: 'relay' as const } })
+    const other = message('other'), events: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: { target: 'next-step', start: 0, inserted: [message(relay.id)] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(3), time, data: { target: 'next-turn', start: 0, inserted: [other] } },
+    ]
+    if (state !== 'pending effect') h.effects.cancel('relay', relay.id)
+    h.controlled.emit({ kind: 'restored', sessionId, status: 'idle', inboxEmpty: state === 'unknown' ? undefined : false, events })
+    const send = (event: SessionEvent) => h.controlled.emit({ kind: 'event', sessionId, event })
+    const idle = () => h.controlled.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+    idle()
+    expect(status()).toBe('held')
+    send({ type: 'turn/start', seq: SessionSeq(4), time, data: { turn: 1 } })
+    send({ type: 'agent/inbox/spliced', seq: SessionSeq(5), time, data: {
+      target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+    } })
+    h.controlled.emit({ kind: 'claimed', sessionId, human: false })
+    send({ type: 'user/message', seq: SessionSeq(6), time, surfaceOp: 'append', data: other })
+    if (state === 'still queued') send({ type: 'agent/inbox/spliced', seq: SessionSeq(7), time, data: {
+      target: 'next-step', start: 0, inserted: [message(relay.id)],
+    } })
+    if (state === 'live claim') h.controlled.emit({ kind: 'claimed', sessionId, human: false })
+    send({ type: 'turn/end', seq: SessionSeq(8), time, data: { turn: 1, reason: { kind: 'completed' } } })
+    expect(status()).toBe('held')
+    idle()
+    expect(status()).toBe(state === 'drained' ? 'current' : 'held')
+  })
+
+it.each(['passive', 'unverified', 'queued', 'pending effect'] as const)(
+  'distinguishes an acknowledged passive notice from a restored Router delivery (%s)', async state => {
+    const h = setup(false), report = h.report(), summary = 'Cannot read the requested file'
+    await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+    const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+    const input = { id: h.sessions.promptedId(relay.id), role: 'user' as const, content: [{ type: 'text' as const, text: summary }],
+      source: { kind: 'dsh-superagent' as const, form: 'relay' as const } }
+    const notice = { ...input, id: h.sessions.promptedId('notice'), source: {
+      kind: 'dsh-superagent' as const, form: 'notice' as const, summary: 'Saved context' } }
+    const time = Date.now(), events: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: { target: 'next-step', start: 0, inserted: [input] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(3), time, data: { target: 'next-step', start: 0,
+        inserted: state === 'queued' ? [notice, input] : [notice] } },
+    ]
+    if (state !== 'pending effect') h.effects.cancel('relay', relay.id)
+    h.controlled.emit({ kind: 'restored', sessionId: 'router', status: 'idle', inboxEmpty: false,
+      passiveReviewInbox: state === 'unverified' ? undefined : true, events })
+    expect(failureStatus(h.current(), reportReference(assignment)!)).toBe(state === 'passive' ? 'current' : 'held')
+    expect(h.controlled.deliveries).toEqual([])
+  })
+
+it.each(['confirmed', 'queued again', 'legacy', 'running', 'unknown'] as const)(
+  'checks the original claim when a different queued input is cancelled without a turn (%s)', async state => {
+    const h = setup(false), report = h.report(), summary = 'Input unavailable'
+    await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+    const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+    const input = { id: h.sessions.promptedId(relay.id), role: 'user' as const, content: [{ type: 'text' as const, text: summary }],
+      source: { kind: 'dsh-superagent' as const, form: 'relay' as const } }
+    const other = { ...input, id: h.sessions.promptedId('other') }
+    const time = Date.now(), sessionId = 'router', events: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: { target: 'next-step', start: 0, inserted: [input] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(3), time, data: { target: 'next-turn', start: 0,
+        inserted: state === 'queued again' ? [other, input] : [other] } },
+    ]
+    h.effects.cancel('relay', relay.id)
+    h.controlled.emit({ kind: 'restored', sessionId, status: state === 'running' ? 'running' : 'idle',
+      inboxEmpty: state === 'unknown' ? undefined : false, inboxClaimsEmpty: state === 'legacy' ? undefined : true, events })
+    h.controlled.emit({ kind: 'event', sessionId, event: { type: 'agent/inbox/spliced', seq: SessionSeq(4), time,
+      data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' } } })
+    expect(failureStatus(h.current(), reportReference(assignment)!)).toBe(state === 'confirmed' ? 'current' : 'held')
+  })
+
+it.each(['read', 'cancelled'])('clears a confirmed stale Router claim so another review can retry after the queue drains (%s)', async mode => {
+  const h = setup(false), summary = 'Source unavailable', report = h.report()
+  await report.execute(report.schema.parse({ state: 'blocked', summary }), new AbortController().signal)
+  const assignment = latestAssignment(h.current())!, relay = assignment.report!.routerRelay!
+  h.effects.cancel('relay', relay.id)
+  const time = Date.now() - 60_000, sessionId = 'router'
+  h.controlled.sessions.set(sessionId, { id: sessionId, status: 'idle' })
+  const input = { id: h.sessions.promptedId(relay.id), role: 'user' as const, content: [{ type: 'text' as const, text: summary }],
+    source: { kind: 'dsh-superagent' as const, form: 'relay' as const } }
+  const other = { ...input, id: h.sessions.promptedId('other') }
+  h.controlled.emit({ kind: 'restored', sessionId, status: 'idle', inboxEmpty: false, inboxClaimsEmpty: true, events: [
+    { type: 'agent/inbox/spliced', seq: SessionSeq(1), time, data: { target: 'next-step', start: 0, inserted: [input] } },
+    { type: 'agent/inbox/spliced', seq: SessionSeq(2), time, data: { target: 'next-step', start: 0, removedCount: 1, inserted: [] } },
+    { type: 'agent/inbox/spliced', seq: SessionSeq(3), time, data: { target: 'next-turn', start: 0, inserted: [other] } },
+  ] })
+  expect(failureStatus(h.current(), reportReference(assignment)!)).toBe('current')
+  const review = h.engine.stageResultReview(h.id, h.assignment, 'current-result', 'Review updated files')
+  expect(h.engine.router.failed({ at: new Date(time).toISOString(), model: 'default', code: 'INTERRUPTED', turn: 1 },
+    id => id === review.id)).toBe(1)
+  h.sessions.resumeRouter()
+  expect(h.retryReview).not.toHaveBeenCalled()
+  const send = (event: SessionEvent) => h.controlled.emit({ kind: 'event', sessionId, event })
+  if (mode === 'cancelled') {
+    send({ type: 'agent/inbox/spliced', seq: SessionSeq(4), time, data: {
+      target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled',
+    } })
+  } else {
+    send({ type: 'turn/start', seq: SessionSeq(4), time, data: { turn: 2 } })
+    send({ type: 'agent/inbox/spliced', seq: SessionSeq(5), time, data: {
+      target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+    } })
+    h.controlled.emit({ kind: 'claimed', sessionId, human: false })
+    send({ type: 'user/message', seq: SessionSeq(6), time, surfaceOp: 'append', data: other })
+    send({ type: 'turn/end', seq: SessionSeq(7), time, data: { turn: 2, reason: { kind: 'completed' } } })
+    h.controlled.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+  }
+  h.sessions.resumeRouter()
+  expect(h.retryReview).toHaveBeenCalledWith(h.engine.router.pending()[0]!.target)
+})
+
+it.each(['lost', 'running', 'pending effect', 'queued', 'unknown', 'in flight', 'retry', 'completed'] as const)(
+  'recovers only a confirmed unread review card after dequeue (%s)', async state => {
+    const h = setup(false, undefined, true), summary = 'Review the supplied source'
+    const sessionId = 'router', time = Date.now() - 180_000
+    h.controlled.sessions.set(sessionId, { id: sessionId, status: 'idle' })
+    const review = h.engine.stageResultReview(h.id, h.assignment, 'verified', summary, undefined,
+      state === 'completed' ? undefined : { state: 'blocked', summary })
+    const router = h.engine.router, ref = reportReference(latestAssignment(h.current())!)!
+    const status = () => failureStatus(h.current(), ref)
+    if (state === 'retry') {
+      h.effects.cancel('relay', review.id)
+      expect(router.failed({ turn: 7, at: new Date(time).toISOString(), model: 'default', code: 'QUOTA' },
+        id => id === review.id)).toBe(1)
+      router.sent(router.pending()[0]!.target)
+    }
+    const request = [...router.reviewRelays()][0]!
+    const input = { id: h.sessions.promptedId(request), role: 'user' as const, content: [{ type: 'text' as const, text: summary }],
+      source: { kind: 'dsh-superagent' as const, form: 'relay' as const } }
+    const events: SessionEvent[] = [
+      { type: 'agent/inbox/spliced', seq: SessionSeq(10), time, data: { target: 'next-turn', start: 0, inserted: [input] } },
+      { type: 'agent/inbox/spliced', seq: SessionSeq(11), time, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+    ]
+    if (state === 'queued') events.push({ type: 'agent/inbox/spliced', seq: SessionSeq(12), time,
+      data: { target: 'next-step', start: 0, inserted: [input] } })
+    if (state !== 'pending effect') {
+      vi.spyOn(h.controlled.native.sessions, 'deliver').mockResolvedValue(undefined)
+      h.effects.start()
+      await h.effects.idle('relay')
+      expect(h.effects.pending('relay', request)).toBe(false)
+    }
+    const restore = () => h.controlled.emit({ kind: 'restored', sessionId, status: state === 'running' ? 'running' : 'idle',
+      inboxEmpty: state === 'unknown' ? undefined : state !== 'queued' && state !== 'in flight', events })
+    if (state !== 'completed') expect(status()).toBe('held')
+    expect(() => h.store.atomic(() => { restore(); throw new Error('rollback') })).toThrow('rollback')
+    expect([...router.reviewRelays()]).toEqual([request])
+    restore()
+    if (state === 'running') {
+      expect(status()).toBe('held')
+      h.controlled.emit({ kind: 'status', sessionId, status: 'idle', cancelled: false })
+    }
+    if (state === 'completed') {
+      h.sessions.resumeRouter()
+      expect(h.retryReview).toHaveBeenCalledOnce()
+      expect(h.retryReview).toHaveBeenCalledWith(router.pending()[0]!.target)
+    } else {
+      const lost = state === 'lost' || state === 'running' || state === 'retry'
+      expect(status()).toBe(lost ? 'current' : 'held')
+      if (!lost) return
+      expect(router.pending()[0]!.failure).toMatchObject({ code: 'INTERRUPTED', reportRef: ref })
+      expect(router.pending()[0]!.failure.retryAt).toBeUndefined()
+      expect(router.pending()[0]!.failure.retrySentAt).toBeUndefined()
+    }
+    expect([...router.reviewRelays()]).not.toEqual([request])
+    const pending = router.pending()
+    restore()
+    expect(router.pending()).toEqual(pending)
+    expect(h.engine.pendingReview(h.current())?.id).toBe(review.id)
+    if (state === 'completed') {
+      // Losing a second acknowledged card before any real turn cannot reuse the first request id.
+      const target = pending[0]!.target, [second] = router.reviewRelays()
+      router.sent(target)
+      events.push({ type: 'agent/inbox/spliced', seq: SessionSeq(12), time, data: {
+        target: 'next-turn', start: 0, inserted: [{ ...input, id: h.sessions.promptedId(second!) }],
+      } }, { type: 'agent/inbox/spliced', seq: SessionSeq(13), time, data: {
+        target: 'next-turn', start: 0, removedCount: 1, inserted: [],
+      } })
+      restore()
+      const [third] = router.reviewRelays()
+      expect(third).not.toEqual(second)
+      expect(router.eligible(target, 'default')).toBe(false)
+      router.sent(target)
+      expect(router.pending()[0]!.failure.retrySentAt).toBeUndefined()
+      expect(router.eligible(router.pending()[0]!.target, 'default')).toBe(true)
+      expect(router.failed({ turn: 1, at: new Date(time).toISOString(), model: 'default', code: 'AUTH' },
+        id => id === third)).toBe(1)
+      expect(router.pending()[0]!.failure).toMatchObject({ turn: 1, code: 'AUTH', attempt: 3 })
+    }
+  })

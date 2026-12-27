@@ -13,7 +13,7 @@ import { JarvisRuntime } from './runtime.mjs';
 import { createJarvisHandler } from './index.mjs';
 import { currentInputSource, notificationText } from './gateway.mjs';
 // The Gateway package build is the public JS integration boundary for Jarvis.
-import { GatewayLedger, GatewayService } from '../../lib/jarvis-gateway.js';
+import { GatewayLedger, GatewayPump, GatewayService } from '../../lib/jarvis-gateway.js';
 import { createHash } from 'node:crypto';
 
 function harness(t, options = {}) {
@@ -1462,4 +1462,395 @@ test('gateway state covers adopted delivery commits and declines unknown live qu
   legacy.runtime.gateway.connectOrganization(undefined, join(legacy.directory, 'projection.sqlite'));
   legacy.runtime.gateway.pause();
   assert.equal(legacy.runtime.stateVersion(), null);
+});
+
+async function failureHarness(t, { organization = false, state = 'blocked' } = {}) {
+  const h = await trustedReplyHarness(t);
+  const { runtime, ledger, service } = h, { store, gateway } = runtime;
+  const binding = store.sessionBinding(), { conversationId, generation, dshSessionId } = binding;
+  const { ticket, workRef } = h.addWork(), assignment = ticket.assignments[0];
+  assignment.report = { state, summary: '等待处理检查异常', at: ticket.updatedAt };
+  const pump = new GatewayPump(ledger, service.backend);
+  await pump.tick();
+  if (organization) {
+    h.setService(undefined);
+    gateway.started = false; // This fixture drives each sync and delivery explicitly.
+    gateway.connectOrganization({ gateway: async (_owner, request) => {
+      if (request.operation === 'events') return ledger.eventPage(conversationId, request.cursor, request.limit);
+      if (request.operation === 'query') return service.query(request.input);
+      assert.equal(request.operation, 'failureStates');
+      return service.failureStates(request.conversationId, request.reports);
+    } }, join(h.directory, 'notifications.sqlite'));
+    gateway.organization.rememberWork(workRef, 'root', conversationId);
+    await gateway.organization.sync();
+  }
+  const owner = gateway.service().ledger;
+  const reserve = () => owner.reserve(conversationId, generation, dshSessionId);
+  await mutateMatter(store, { revision: 0, action: 'create', id: 'verification', title: '核实检查结果' });
+  extractAndApplyMatterUpdate(store, { kind: 'user', turn: { assistant: '已交办' }, conversationId,
+    contextTags: [{ kind: 'matter', matterId: 'verification' }], gatewayReceipts: [{ operation: 'new', workRef }] });
+  const before = store.setting('projects-matters');
+  const assertQuiet = () => {
+    assert.deepEqual(store.turns(), []);
+    assert.deepEqual(runtime.notifications().items, []);
+    assert.deepEqual(store.setting('projects-matters'), before);
+  };
+  gateway.paused = false;
+  return { ...h, gateway, store, ticket, assignment, workRef, pump, owner, reserve, binding, assertQuiet };
+}
+const staleReply = ['流程受阻，请用户处理。', '```jarvis-matter',
+  JSON.stringify({ op: 'update', matterId: 'verification', status: 'attention', actionType: 'clarify', summary: '检查异常' }), '```'].join('\n');
+
+for (const organization of [false, true]) test('recovery during generation drops the whole reply but regenerates the unaffected sibling once / '
+  + (organization ? 'organization' : 'local'), async t => {
+  const h = await failureHarness(t, { organization }), other = h.addWork();
+  other.ticket.assignments[0].report = { state: 'ready', summary: '独立任务已完成', at: other.ticket.updatedAt };
+  await h.pump.tick();
+  if (organization) {
+    h.gateway.organization.rememberWork(other.workRef, 'root', h.binding.conversationId);
+    await h.gateway.organization.sync();
+  }
+  const batch = h.reserve();
+  assert.deepEqual(batch.events.map(event => event.kind), ['failure', 'result']);
+  const sent = [];
+  h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+    await options.beforeAdmission?.(); options.authorize();
+    sent.push(input);
+    if (sent.length === 1) {
+      h.assignment.report = { state: 'waiting', summary: '正在继续检查', at: h.ticket.updatedAt };
+      h.assignment.execution = { disposition: 'active' };
+      return completed(staleReply);
+    }
+    return completed('独立任务已完成');
+  } };
+  assert.equal(await h.gateway.kick(), false);
+  assert.equal(sent.length, 1);
+  h.assertQuiet();
+  const remaining = h.reserve();
+  assert.notEqual(remaining.batchId, batch.batchId);
+  assert.deepEqual(remaining.events, [batch.events[1]]);
+  assert.equal(await h.gateway.kick(), true);
+  await h.gateway.kick();
+  assert.equal(sent.length, 2);
+  assert.ok(!sent[1].text.includes(h.workRef));
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant), ['独立任务已完成']);
+  assert.equal(h.owner.pendingCount(h.binding.conversationId), 0);
+  assert.equal(h.gateway.notificationStatus().notificationRetryable, false);
+});
+
+for (const state of ['blocked', 'failed']) test('a genuine ' + state + ' report gets one notification across repeated polls', async t => {
+  const h = await failureHarness(t, { state });
+  let sends = 0;
+  h.gateway.delivery = { inspect: async () => missing(), async send(_agent, _input, options) {
+    await options.beforeAdmission(); options.authorize(); sends++;
+    return completed(staleReply);
+  } };
+  for (let i = 0; i < 3; i++) { await h.pump.tick(); await h.gateway.kick(); }
+  assert.equal(sends, 1);
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant.trim()), ['流程受阻，请用户处理。']);
+  assert.equal(getMatterById(h.store, 'verification').matter.status, 'attention');
+  assert.equal(h.owner.pendingCount(h.binding.conversationId), 0);
+});
+
+test('a new assignment invalidates the earlier failure before sending even when both reports have identical text', async t => {
+  const h = await failureHarness(t);
+  h.ticket.assignments.push({ ...h.assignment, id: 'replacement' });
+  let sends = 0;
+  h.gateway.delivery = { inspect: async () => missing(), async send() { sends++; return completed(staleReply); } };
+  await h.gateway.kick();
+  assert.equal(sends, 0);
+  assert.equal(h.reserve(), undefined);
+  h.assertQuiet();
+  await h.pump.tick(); await h.gateway.kick();
+  assert.equal(sends, 1);
+});
+
+test('a report invalidated during the last native history read is never admitted', async t => {
+  const h = await failureHarness(t);
+  let reads = 0, sends = 0;
+  h.runtime.agent.followup = () => { sends++; };
+  h.gateway.delivery.inspect = async () => {
+    if (++reads === 2) h.ticket.ended = { outcome: 'completed', at: h.ticket.updatedAt, by: 'executor' };
+    return missing();
+  };
+  await h.gateway.kick();
+  assert.equal(reads, 2);
+  assert.equal(sends, 0);
+  assert.equal(h.reserve(), undefined);
+  h.assertQuiet();
+});
+
+for (const path of ['restart', 'manual retry', 'generation transfer', 'lost response']) test('obsolete committed failure on ' + path
+  + ' never changes the matter or the conversation', async t => {
+  const h = await failureHarness(t);
+  const batch = h.reserve();
+  let committed = path !== 'lost response';
+  if (committed) h.ledger.saveDelivery({ ...batch, state: path === 'manual retry' ? 'parked' : 'admitted', lastFailure: 'retry' });
+  const recover = () => { h.ticket.ended = { outcome: 'completed', at: h.ticket.updatedAt, by: 'executor' }; };
+  if (committed) recover();
+  h.gateway.delivery = { inspect: async () => committed ? completed(staleReply) : missing(), async send() {
+    committed = true; recover(); throw new Error('lost response');
+  } };
+  if (path === 'manual retry') await h.gateway.retry({ batchId: batch.batchId });
+  else if (path === 'generation transfer') await h.gateway.sealGeneration({ from: h.binding });
+  else await h.gateway.kick();
+  h.assertQuiet();
+  assert.equal(h.reserve(), undefined);
+  assert.equal(h.gateway.notificationStatus().notificationRetryable, false);
+  const [retired] = h.ledger.deliveries(h.binding.conversationId);
+  assert.equal(retired.state, 'parked');
+  assert.equal(retired.assistantText, undefined);
+  assert.deepEqual(retired.events, batch.events);
+});
+
+test('a restored queued failure is cancelled with ownership proof before any recovery steering', async t => {
+  const h = await failureHarness(t), batch = h.reserve();
+  h.ledger.saveDelivery({ ...batch, state: 'admitted' });
+  const agent = h.runtime.agent;
+  agent.inbox.nextTurn = [queuedMessage(batch)];
+  delete h.assignment.report;
+  let resumes = 0;
+  h.gateway.delivery = {
+    inspect: async () => agent.inbox.nextTurn.length
+      ? { ...missing(), admitted: true, state: 'pending', pending: true, payloadHash: hash(notificationText(batch)) }
+      : { ...missing(), admitted: true, state: 'cancelled' },
+    async resume() { resumes++; },
+  };
+  await h.gateway.kick();
+  assert.equal(resumes, 0);
+  assert.deepEqual(agent.inbox.nextTurn, []);
+  assert.equal(h.reserve(), undefined);
+  h.assertQuiet();
+});
+
+test('missing authority cannot discard or publish a committed failure, and restored authority is checked again', async t => {
+  const h = await failureHarness(t), batch = h.reserve();
+  h.ledger.saveDelivery({ ...batch, state: 'admitted' });
+  h.gateway.delivery = {
+    inspect: async (_agent, id) => id === batch.deliveryId ? completed(staleReply) : missing(),
+    async send(_agent, input, options) {
+      await options.beforeAdmission(); options.authorize();
+      assert.notEqual(input.deliveryId, batch.deliveryId);
+      return completed('已重新核实，检查仍需处理。');
+    },
+  };
+  h.tickets.delete(h.ticket.id);
+  await h.gateway.kick();
+  h.assertQuiet();
+  assert.equal(h.reserve(), undefined);
+  h.tickets.set(h.ticket.id, h.ticket);
+  await h.gateway.poll();
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant), ['已重新核实，检查仍需处理。']);
+  assert.equal(h.reserve(), undefined);
+});
+
+for (const organization of [false, true]) for (const duringGeneration of [false, true])
+  test('a missing ticket cannot block a sibling or a later result / ' + (organization ? 'organization' : 'local')
+    + (duringGeneration ? ' / before projection' : ' / before admission'), async t => {
+    const h = await failureHarness(t, { organization }), sent = [];
+    const addResult = async summary => {
+      const { ticket, workRef } = h.addWork();
+      ticket.assignments[0].report = { state: 'ready', summary, at: ticket.updatedAt };
+      await h.pump.tick();
+      if (organization) {
+        h.gateway.organization.rememberWork(workRef, 'root', h.binding.conversationId);
+        await h.gateway.organization.sync();
+      }
+      return workRef;
+    };
+    const second = await addResult('第二项已完成');
+    const batch = h.reserve();
+    assert.deepEqual(batch.events.map(e => e.workRef), [h.workRef, second]);
+    if (!duringGeneration) h.tickets.delete(h.ticket.id);
+    h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+      await options.beforeAdmission?.(); options.authorize();
+      sent.push(input);
+      if (input.text.includes(h.workRef)) {
+        assert.ok(duringGeneration && sent.length === 1);
+        h.tickets.delete(h.ticket.id);
+        return completed(staleReply);
+      }
+      return completed(input.text.includes(second) ? '第二项已完成' : '第三项已完成');
+    } };
+    assert.equal(await h.gateway.poll(), false);
+    h.assertQuiet();
+    assert.equal(sent.length, duringGeneration ? 1 : 0);
+    assert.deepEqual(h.reserve().events.map(e => e.workRef), [second]);
+    assert.equal(await h.gateway.poll(), true);
+    assert.equal(h.reserve(), undefined);
+    const third = await addResult('第三项已完成');
+    assert.deepEqual(h.reserve().events.map(e => e.workRef), [third]);
+    assert.equal(await h.gateway.poll(), true);
+    // A later lookup must retire the recovered task without reviving old text.
+    h.assignment.report = { state: 'waiting', summary: '已经恢复', at: h.ticket.updatedAt };
+    h.tickets.set(h.ticket.id, h.ticket);
+    await h.gateway.poll(); await h.gateway.poll();
+    assert.deepEqual(h.store.turns().map(turn => turn.assistant), ['第二项已完成', '第三项已完成']);
+    assert.equal(sent.length, duringGeneration ? 3 : 2);
+    assert.equal(h.owner.pendingCount(h.binding.conversationId), 0);
+    assert.notEqual(getMatterById(h.store, 'verification').matter.status, 'attention');
+  });
+
+for (const organization of [false, true]) for (const restored of ['open', 'answered'])
+  test('an unreadable question and failure cannot stall two other results / ' + (organization ? 'organization' : 'local')
+    + ' / ' + restored, async t => {
+    const h = await failureHarness(t, { organization, state: 'progress' });
+    h.ticket.attention = { id: 'scope', question: '请选择检查范围。' };
+    h.assignment.report = { state: 'failed', summary: '无法执行检查。', at: h.ticket.updatedAt };
+    const addResult = async summary => {
+      const work = h.addWork();
+      work.ticket.assignments[0].report = { state: 'ready', summary, at: work.ticket.updatedAt };
+      await h.pump.tick();
+      if (organization) {
+        h.gateway.organization.rememberWork(work.workRef, 'root', h.binding.conversationId);
+        await h.gateway.organization.sync();
+      }
+      return work.workRef;
+    };
+    await h.pump.tick();
+    const second = await addResult('第二项已完成');
+    const batch = h.reserve();
+    assert.deepEqual(batch.events.map(e => e.kind), ['question', 'failure', 'result']);
+    h.tickets.delete(h.ticket.id);
+    const sent = [];
+    h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+      await options.beforeAdmission?.(); options.authorize();
+      sent.push(input);
+      return completed(input.text.includes(second) ? '第二项已完成' : input.text.includes(h.workRef) ? '请选择检查范围。' : '第三项已完成');
+    } };
+    assert.equal(await h.gateway.poll(), false);
+    h.assertQuiet();
+    assert.deepEqual(h.reserve().events.map(e => e.workRef), [second]);
+    assert.equal(await h.gateway.poll(), true);
+    const third = await addResult('第三项已完成');
+    assert.deepEqual(h.reserve().events.map(e => e.workRef), [third]);
+    assert.equal(await h.gateway.poll(), true);
+    assert.deepEqual(h.store.turns().map(turn => turn.assistant), ['第二项已完成', '第三项已完成']);
+    assert.ok(sent.every(item => !item.text.includes(h.workRef)));
+    assert.equal(h.reserve(), undefined);
+    h.assignment.report = { state: 'waiting', summary: '正在继续检查', at: h.ticket.updatedAt };
+    if (restored === 'answered') h.ticket.attention.answeredBy = 'reply';
+    h.tickets.set(h.ticket.id, h.ticket);
+    await h.gateway.poll(); await h.gateway.poll();
+    assert.equal(sent.length, restored === 'open' ? 3 : 2);
+    if (restored === 'open') {
+      assert.ok(!sent[2].text.includes('无法执行检查。'));
+      assert.equal(h.store.turns()[2].workRefs[0].questionId, 'scope');
+    }
+    assert.equal(h.reserve(), undefined);
+  });
+
+test('a review that opens mid-generation holds the reply and only re-expresses a still-current escalation', async t => {
+  const h = await failureHarness(t), first = h.reserve(), generated = [];
+  let pendingReview = false;
+  h.service.backend.recovering = () => pendingReview;
+  h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+    await options.beforeAdmission(); options.authorize();
+    generated.push(input.deliveryId);
+    if (generated.length === 1) { pendingReview = true; return completed(staleReply); }
+    return completed('仍需提供检查权限。');
+  } };
+  await h.gateway.kick();
+  await h.gateway.poll();
+  h.assertQuiet();
+  assert.deepEqual(generated, [first.deliveryId]);
+  pendingReview = false;
+  await h.gateway.poll(); await h.gateway.poll();
+  assert.equal(new Set(generated).size, 2);
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant), ['仍需提供检查权限。']);
+  assert.equal(h.reserve(), undefined);
+});
+
+test('an unanswered question supersedes the old failure and reaches the user once with its answer action', async t => {
+  const h = await failureHarness(t);
+  h.ticket.attention = { id: 'choose', question: '请确认检查范围。' };
+  const sent = [];
+  h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+    options.authorize(); sent.push(input.text);
+    return completed(h.ticket.attention.question);
+  } };
+  for (let i = 0; i < 3; i++) { await h.pump.tick(); await h.gateway.kick(); }
+  assert.equal(sent.length, 1);
+  assert.ok(!sent[0].includes(h.assignment.report.summary));
+  const notices = h.runtime.notifications().items;
+  assert.equal(notices.length, 1);
+  assert.deepEqual(notices[0].turn.workRefs, [{ workRef: h.workRef, questionId: 'choose', inactive: false }]);
+  assert.equal(h.reserve(), undefined);
+});
+
+test('an already displayed question does not hide the next definitive executor failure', async t => {
+  const h = await failureHarness(t, { state: 'progress' }), question = '请确认检查范围。', failure = '执行失败，无法继续检查。';
+  h.ticket.attention = { id: 'scope', question };
+  h.assignment.report = { state: 'blocked', summary: '等待选择', at: h.ticket.updatedAt };
+  const sent = [];
+  h.gateway.delivery = { inspect: async () => missing(), async send(_agent, input, options) {
+    await options.beforeAdmission?.(); options.authorize(); sent.push(input.text);
+    return completed(input.text.includes(failure) ? failure : question);
+  } };
+  await h.pump.tick(); await h.gateway.kick();
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant), [question]);
+  h.assignment.report = { state: 'failed', summary: failure, at: h.ticket.updatedAt };
+  for (let i = 0; i < 3; i++) { await h.pump.tick(); await h.gateway.kick(); }
+  assert.equal(h.ticket.attention.answeredBy, undefined);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(h.store.turns().map(turn => turn.assistant), [question, failure]);
+  assert.equal(h.reserve(), undefined);
+});
+
+test('an obsolete report cannot spend an autonomous continuation or reserve a matter update', async t => {
+  const h = await failureHarness(t), delivery = h.reserve();
+  h.assignment.report = { state: 'progress', summary: '正在处理', at: h.ticket.updatedAt };
+  let submits = 0;
+  h.service.submitAutonomous = () => { submits++; };
+  const response = await h.gateway.submitAutonomous(h.service, { request: { summary: '继续检查' } },
+    { autonomy: { matterId: 'verification', batchId: delivery.batchId } }, { delivery }, h.runtime.captureLease());
+  assert.equal(response.status, 'denied');
+  assert.equal(submits, 0);
+  assert.equal(h.store.db.prepare('SELECT COUNT(*) AS count FROM autonomy_pending').get().count, 0);
+  h.assertQuiet();
+});
+
+test('a failed message write rolls back the matter change even if the task recovers before retry', async t => {
+  const h = await failureHarness(t), batch = h.reserve();
+  h.ledger.saveDelivery({ ...batch, state: 'admitted' });
+  const insert = h.store.notification.bind(h.store);
+  let writes = 0;
+  h.store.notification = () => { writes++; throw new Error('notification write failed'); };
+  h.gateway.delivery = { inspect: async () => completed(staleReply) };
+  await h.gateway.kick();
+  assert.ok(writes > 0);
+  h.assertQuiet();
+  assert.equal(h.reserve().deliveryId, batch.deliveryId);
+  h.store.notification = insert;
+  h.assignment.report = { state: 'waiting', summary: '已继续检查', at: h.ticket.updatedAt };
+  await h.gateway.kick();
+  h.assertQuiet();
+  assert.equal(h.reserve(), undefined);
+});
+
+test('a lost ledger acknowledgement cannot replay siblings after successful notification and subsequent recovery', async t => {
+  const h = await failureHarness(t), second = h.addWork();
+  second.ticket.assignments[0].report = { state: 'ready', summary: '另一项已完成', at: second.ticket.updatedAt };
+  await h.pump.tick();
+  const batch = h.reserve(), save = h.ledger.saveDelivery.bind(h.ledger);
+  assert.equal(batch.events.length, 2);
+  let issued = false, lost = false, committedMatter;
+  h.ledger.saveDelivery = value => {
+    if (!lost && value.state === 'projected') {
+      lost = true;
+      committedMatter = h.store.setting('projects-matters');
+      h.assignment.report = { state: 'waiting', summary: '已恢复', at: h.ticket.updatedAt };
+      throw new Error('lost ledger acknowledgement');
+    }
+    save(value);
+  };
+  h.gateway.delivery = { inspect: async () => issued ? completed(staleReply) : missing(),
+    async send() { issued = true; return completed(staleReply); } };
+  await h.gateway.kick();
+  assert.equal(lost, true);
+  assert.equal(h.reserve(), undefined);
+  assert.deepEqual(h.store.setting('projects-matters'), committedMatter);
+  assert.equal(h.store.turns().length, 1);
+  assert.equal(h.store.turns()[0].workRefs.length, 2);
+  assert.equal(h.ledger.deliveries(h.binding.conversationId)[0].state, 'projected');
 });

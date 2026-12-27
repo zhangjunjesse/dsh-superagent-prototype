@@ -98,7 +98,8 @@ export interface RuntimeOptions {
     prepare?(triggerId: string, target?: InitialTarget): Promise<void | InspectedTools>
     select(triggerId: string, target?: InitialTarget, materialRequirements?: readonly TaskMaterialRequirement[], inspected?: InspectedTools): void
     prepareAcceptance?: MainToolsHost['prepareAcceptance']
-    prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void>
+    prepareReview?: MainToolsHost['prepareReview']
+    checkRouterRetry?: MainToolsHost['checkRouterRetry']
   }
   confirmHelp?: ExecutorToolsHost['confirmHelp']
   prepareResearch?: ExecutorToolsHost['prepareResearch']
@@ -337,6 +338,7 @@ export class Runtime extends Service implements SourceHost {
         modelVerificationTools: options.modelVerificationTools,
         prepareTarget, selectTarget,
         prepareReview: options.routing?.prepareReview,
+        checkRouterRetry: options.routing?.checkRouterRetry,
         prepareAcceptance: options.routing?.prepareAcceptance,
         confirmHelp: options.confirmHelp, prepareResearch: options.prepareResearch, reportArtifacts: options.reportArtifacts,
         reportDecisions: (ticket, inputs) => recordWorkerDecisions(store, ticket,

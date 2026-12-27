@@ -976,6 +976,8 @@ export class NativeHost {
       // append synchronously; the owner excludes descendant Sessions.
       binding.restoredSeq = this.record({ kind: 'restored', sessionId: agent.id, status: agent.status,
         inboxEmpty: !agent.inbox.nextStep.length && !agent.inbox.nextTurn.length && !binding.inFlightInputs.size,
+        ...(binding.role === 'orchestrator' && agent.status === 'idle' && !binding.inFlightInputs.size &&
+          (agent.inbox.nextStep.length || agent.inbox.nextTurn.length) && { inboxClaimsEmpty: true }),
         ...(this.passiveReviewInbox(binding) && { passiveReviewInbox: true }),
         events: agent.session.snapshotEvents() });
     }

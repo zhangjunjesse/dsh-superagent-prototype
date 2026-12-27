@@ -138,6 +138,27 @@ export interface GatewayEvent {
   kind: 'question' | 'result' | 'failure' | 'receipt' | 'message'
   text: string; at: string; attentionId?: string; reportRef?: string; receiptRef?: string; actionable: boolean
 }
+// A ticket can supersede reports and failed input deliveries. Command and
+// transport refusals retain their independent, immutable receipt identities.
+export function ticketFailureRef(event: GatewayEvent): string | undefined {
+  if (event.kind !== 'failure') return
+  return event.reportRef ?? (event.receiptRef?.startsWith('delivery:') ? event.receiptRef : undefined)
+}
+/** A lookup is authoritative only for the requested work and exact report, in request order.
+ * Missing tickets, unavailable owners and unrecognized responses all defer just the affected
+ * failures. Reuse the durable review hold so retries never occupy the active delivery slot. */
+export function reviewFailureStates(failures: readonly GatewayEvent[], rows: unknown) {
+  const obsolete: string[] = [], held: string[] = []
+  for (const [index, event] of failures.entries()) {
+    const ref = ticketFailureRef(event)
+    if (ref === undefined) continue
+    const row = Array.isArray(rows) && rows.length === failures.length ? rows[index] : undefined
+    const status = row?.workRef === event.workRef && row.failureRef === ref ? row.status : undefined
+    if (status === 'obsolete') obsolete.push(event.id)
+    else if (status !== 'current') held.push(event.id)
+  }
+  return { obsolete, held }
+}
 /** Legacy producers have no report/receipt identity. Only adjacent identical feedback is coalesced for them. */
 export function feedbackIdentity(event: Pick<GatewayEvent, 'kind' | 'text' | 'reportRef' | 'receiptRef' | 'materialMode' | 'verification' | 'verifications' | 'manualReview' | 'officialReport'>): string {
   return JSON.stringify([event.kind, event.reportRef, event.receiptRef, event.text,
@@ -172,6 +193,8 @@ export interface SuperagentBackend {
   submit(command: Command): Promise<void>
   receipt(triggerId: string): BackendReceipt
   ticket(id: string): Ticket | undefined
+  /** Live review and recovery ownership, including retries awaiting verified cleanup. */
+  recovering?(ticket: Ticket): boolean
   related(references: readonly string[]): { ticketId: string; title: string }[]
 }
 /** A definitive ingress refusal, distinct from an unknown delivery result or temporary outage. */

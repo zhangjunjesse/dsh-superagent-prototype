@@ -3,7 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdirSync, chmodSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { ConsumptionReceipt } from '../core/index.ts'
-import { commandFingerprint, commandId, feedbackIdentity, fingerprint, repeatsFeedback, type Command, type CommandRecord, type Delivery, type DraftHistoryView, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
+import { commandFingerprint, commandId, feedbackIdentity, fingerprint, repeatsFeedback, ticketFailureRef, type Command, type CommandRecord, type Delivery, type DraftHistoryView, type GatewayEvent, type Identity, type Target, type WorkLink } from './contracts.ts'
 import type { GithubDraftHistoryRegistration } from '../process-runtime/github-draft-contract.ts'
 
 export interface ScheduledDraftRead {
@@ -42,6 +42,7 @@ export class GatewayLedger {
           CREATE INDEX IF NOT EXISTS events_work ON events(conversation_id, json_extract(value,'$.workRef'));
           CREATE TABLE IF NOT EXISTS event_delivery_state (event_id TEXT PRIMARY KEY, state TEXT NOT NULL
             CHECK(state IN ('active','inactive','replaced')));
+          CREATE TABLE IF NOT EXISTS held_failures (event_id TEXT PRIMARY KEY, batch_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS source_messages (id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, event_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS deliveries (batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, state TEXT NOT NULL, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS github_draft_reads (operation_id TEXT PRIMARY KEY, registration TEXT NOT NULL,
@@ -246,8 +247,9 @@ export class GatewayLedger {
   /** Retire only pending questions. A reserved or delivered manifest stays
    * immutable, so remember the close separately until the next opening. */
   currentQuestion(workRef: string, attentionId?: string): void {
-    const rows = this.db.prepare(`SELECT e.value,e.batch_id,m.key AS closed,s.state FROM events e
+    const rows = this.db.prepare(`SELECT e.value,e.batch_id,m.key AS closed,s.state,h.event_id AS held FROM events e
       LEFT JOIN event_delivery_state s ON s.event_id=e.id
+      LEFT JOIN held_failures h ON h.event_id=e.id
       LEFT JOIN metadata m ON m.key='closed-question:' || e.id WHERE json_extract(e.value,'$.workRef')=?
       AND json_extract(e.value,'$.kind')='question' ORDER BY e.rowid DESC`).all(workRef)
     const seen = new Set<string>()
@@ -258,7 +260,7 @@ export class GatewayLedger {
       if (row.batch_id !== null) {
         if (!row.closed && event.attentionId && event.attentionId !== attentionId)
           this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('closed-question:' + event.id, '1')
-      } else if ((row.state ? row.state === 'active' : event.actionable) !== current) {
+      } else if (!(current && row.held) && (row.state ? row.state === 'active' : event.actionable) !== current) {
         this.db.prepare('INSERT OR REPLACE INTO event_delivery_state VALUES (?,?)').run(event.id, current ? 'active' : 'inactive')
       }
     }
@@ -361,6 +363,30 @@ export class GatewayLedger {
     }
     return false
   }
+  /** The original held_failures table also retains temporarily unverifiable questions.
+   * Recheck only these held events. They must not occupy the active delivery slot. */
+  async reviewHeld(conversationId: string, check: (delivery: Pick<Delivery, 'conversationId' | 'events'>) =>
+    Promise<{ obsolete: string[]; held: string[] } | null>): Promise<void> {
+    const rows = this.db.prepare(`SELECT h.batch_id,e.value FROM held_failures h CROSS JOIN events e ON e.id=h.event_id
+      JOIN event_delivery_state s ON s.event_id=e.id WHERE e.conversation_id=? AND e.batch_id IS NULL AND s.state='inactive'`).all(conversationId)
+    for (let offset = 0; offset < rows.length; offset += 10) {
+      const page = rows.slice(offset, offset + 10)
+      const events = page.map(row => JSON.parse(String(row.value)) as GatewayEvent)
+      const review = await check({ conversationId, events })
+      if (!review) continue
+      this.atomic(() => {
+        for (const [i, event] of events.entries()) {
+          if (review.held.includes(event.id)) continue
+          if (review.obsolete.includes(event.id)) {
+            this.db.prepare('DELETE FROM held_failures WHERE event_id=? AND batch_id=?').run(event.id, page[i]!.batch_id!)
+          } else {
+            this.db.prepare(`UPDATE event_delivery_state SET state='active' WHERE event_id=? AND state='inactive'
+              AND EXISTS(SELECT 1 FROM held_failures WHERE event_id=? AND batch_id=?)`).run(event.id, event.id, page[i]!.batch_id!)
+          }
+        }
+      })
+    }
+  }
   reserve(conversationId: string, generation: number, sessionId: string): Delivery | undefined {
     return this.atomic(() => {
       const active = this.db.prepare("SELECT value FROM deliveries WHERE conversation_id=? AND state NOT IN ('projected','parked') ORDER BY rowid LIMIT 1").get(conversationId)
@@ -374,13 +400,21 @@ export class GatewayLedger {
       for (const event of rawEvents) {
         if (repeatsFeedback(previous, event)) {
           this.db.prepare("INSERT OR REPLACE INTO event_delivery_state VALUES (?,'inactive')").run(event.id)
+          this.db.prepare('DELETE FROM held_failures WHERE event_id=?').run(event.id)
           continue
         }
         events.push(event)
         if (events.length >= 10) break
       }
       if (!events.length) return undefined
-      const payloadHash = fingerprint(events), batchId = `jb_${fingerprint([conversationId,generation,events.map(event => event.id)])}`
+      // A released report can be the sole member again. Never reuse its
+      // previous native delivery ID or the text generated under that ID.
+      // Keep the prior identity across any further sibling retirements.
+      const identities = events.map(event => {
+        const held = (event.kind === 'failure' || event.kind === 'question') && this.db.prepare('SELECT batch_id FROM held_failures WHERE event_id=?').get(event.id)
+        return held ? [event.id, held.batch_id] : event.id
+      })
+      const payloadHash = fingerprint(events), batchId = `jb_${fingerprint([conversationId,generation,identities])}`
       const delivery: Delivery = { batchId, conversationId, generation, sessionId, events, payloadHash, attempt: 0,
         deliveryId: `${batchId}:0`, state: 'reserved' }
       for (const event of events) this.db.prepare('UPDATE events SET batch_id=? WHERE id=? AND batch_id IS NULL').run(batchId,event.id)
@@ -397,21 +431,42 @@ export class GatewayLedger {
     }
     this.db.prepare('INSERT INTO deliveries VALUES (?,?,?,?) ON CONFLICT(batch_id) DO UPDATE SET state=excluded.state,value=excluded.value')
       .run(delivery.batchId, delivery.conversationId, delivery.state, JSON.stringify(delivery))
+    if (delivery.state === 'projected' && delivery.events.some(event => event.kind === 'failure' || event.kind === 'question'))
+      this.db.prepare('DELETE FROM held_failures WHERE event_id IN (SELECT id FROM events WHERE batch_id=?)').run(delivery.batchId)
   }
   /** A never-admitted stale batch is retired, retaining its manifest; surviving events form a new batch. */
-  supersede(batchId: string, obsoleteIds: string[]): void {
+  supersede(batchId: string, obsoleteIds: string[], held: string[] = []): void {
+    this.retire(batchId, obsoleteIds, held)
+  }
+  /** Only after the host has inspected a completed or cancelled native attempt.
+   * A reply generated for a mixed manifest cannot be reused for its surviving events. */
+  retireReconciled(attempt: Delivery, review: { obsolete: string[]; held: string[] }): void {
+    this.retire(attempt.batchId, review.obsolete, review.held, attempt)
+  }
+  private retire(batchId: string, obsoleteIds: string[], held: string[], reconciled?: Delivery): void {
     this.atomic(() => {
       const row = this.db.prepare('SELECT value FROM deliveries WHERE batch_id=?').get(batchId)
       if (!row) throw new Error('Unknown notification batch')
       const delivery = JSON.parse(String(row.value)) as Delivery
-      if (delivery.state !== 'reserved') throw new Error('An admitted notification requires DSH reconciliation before retirement')
+      if (reconciled) {
+        const ids = [...obsoleteIds, ...held]
+        if (delivery.deliveryId !== reconciled.deliveryId || delivery.payloadHash !== reconciled.payloadHash
+          || delivery.recoveryId !== reconciled.recoveryId || delivery.state === 'projected'
+          || (delivery.state === 'parked' && !delivery.lastFailure)
+          || !ids.length || ids.some(id => !delivery.events.some(event =>
+            event.id === id && ticketFailureRef(event) !== undefined)))
+          throw new Error('Notification retirement does not match the reconciled failure attempt')
+      } else if (delivery.state !== 'reserved') throw new Error('An admitted notification requires DSH reconciliation before retirement')
       for (const event of delivery.events) {
         const current = this.db.prepare('SELECT 1 FROM events WHERE id=? AND batch_id=?').get(event.id,batchId)
         if (!current) continue
-        const obsolete = obsoleteIds.includes(event.id)
+        const obsolete = obsoleteIds.includes(event.id) || held.includes(event.id)
+        if (held.includes(event.id) && !obsoleteIds.includes(event.id))
+          this.db.prepare('INSERT OR REPLACE INTO held_failures VALUES (?,?)').run(event.id, batchId)
+        else if (obsolete) this.db.prepare('DELETE FROM held_failures WHERE event_id=?').run(event.id)
         // The parked batch still owns its original event IDs. A reopened
         // question must not re-create that same batch or revive both copies.
-        if (obsolete && event.kind === 'question')
+        if (obsoleteIds.includes(event.id) && event.kind === 'question')
           this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('closed-question:' + event.id, '1')
         if (obsolete) this.db.prepare(`INSERT INTO event_delivery_state VALUES (?,'inactive')
           ON CONFLICT(event_id) DO UPDATE SET state='inactive' WHERE state!='replaced'`).run(event.id)

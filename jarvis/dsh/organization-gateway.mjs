@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { commandId, isTerminalWork, repeatsFeedback, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
+import { commandId, isTerminalWork, repeatsFeedback, reviewFailureStates, ticketFailureRef, QuerySchema, SubmitSchema, GatewayLedger } from '../../lib/jarvis-gateway.js';
 import { UserError } from '../config.mjs';
 import { sqliteStateVersion } from '../store.mjs';
 
@@ -9,6 +9,10 @@ const unavailable = () => ({ status: 'unavailable', reason: '当前组织的任�
 const invalidProjection = () => ({ status: 'unavailable', reason: '任务状态数据校验未通过，暂无法安全读取当前工单。' });
 const conflict = () => ({ status: 'conflict', reason: '任务引用已失效，请重新查询原任务。' });
 const uncertain = () => ({ status: 'unavailable', reason: '任务引擎暂不可联系，本次登记结果尚未确认；请先查询原任务，重试仍会使用同一条消息关联。' });
+
+// Held events have no active batch. Preserve their actual source during the
+// private recheck without adding a routing claim to the event or model input.
+const heldSource = Symbol('held source');
 
 /** Existing native delivery manifests retain their actual database; a fresh install needs no legacy plugin. */
 class DeliveryLedgers {
@@ -57,7 +61,17 @@ class DeliveryLedgers {
     this.deliveries(delivery.conversationId, 'batch', delivery.batchId);
     this.owner(delivery.batchId).saveDelivery(delivery);
   }
-  supersede(batchId, ids) { this.owner(batchId).supersede(batchId, ids); }
+  supersede(batchId, ids, held) { this.owner(batchId).supersede(batchId, ids, held); }
+  async reviewHeld(conversationId, check) {
+    for (const ledger of this.sources()) {
+      await ledger.reviewHeld?.(conversationId, page => check({ ...page, [heldSource]: ledger }));
+    }
+  }
+  belongsToLegacy(delivery) {
+    const source = delivery[heldSource] ?? this.batches.get(delivery.batchId);
+    return !!source && source !== this.direct && source !== this.local && source === this.legacy()?.ledger;
+  }
+  retireReconciled(attempt, review) { this.owner(attempt.batchId).retireReconciled(attempt, review); }
   hasProjectedEvent(...args) { return this.sources().some(ledger => ledger.hasProjectedEvent?.(...args)); }
   transfer(...args) { this.assertComplete(); for (const ledger of this.sources()) ledger.transfer(...args); }
 }
@@ -82,6 +96,8 @@ export class OrganizationGateway {
         title TEXT NOT NULL, received_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS targets (token TEXT PRIMARY KEY, work_ref TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS pending_work_refs (conversation_id TEXT NOT NULL, work_ref TEXT NOT NULL,
+        PRIMARY KEY(conversation_id,work_ref));
       CREATE TABLE IF NOT EXISTS questions (work_ref TEXT PRIMARY KEY, question_id TEXT);
       CREATE TABLE IF NOT EXISTS artifacts (work_ref TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS artifact_snapshots (work_ref TEXT PRIMARY KEY, value TEXT NOT NULL, inherited_count INTEGER NOT NULL);
@@ -104,6 +120,7 @@ export class OrganizationGateway {
       this.connectManager(manager);
     } catch (error) { this.directLedger?.close(); this.feedbackLedger?.close(); this.db.close(); throw error; }
     this.closed = false;
+    this.lastPendingRef = new Map();
     this.submitting = new Set();
   }
   get ledger() { return this.deliveryLedgers; }
@@ -523,7 +540,12 @@ export class OrganizationGateway {
     const manager = this.manager;
     let changed = false;
     for (const conversation of this.db.prepare('SELECT * FROM conversations').all()) {
-      const page = await this.call('root', { operation: 'events', conversationId: conversation.id, cursor: Number(conversation.cursor), limit: 50 });
+      // Retry the original owner's missing links independently of the event cursor.
+      // Rotate bounded reads so a permanently missing link cannot starve later ones.
+      const workRefs = this.db.prepare(`SELECT work_ref FROM pending_work_refs WHERE conversation_id=?
+        ORDER BY work_ref<=?,work_ref LIMIT 50`).all(conversation.id, this.lastPendingRef.get(conversation.id) ?? '').map(row => row.work_ref);
+      const page = await this.call('root', { operation: 'events', conversationId: conversation.id, cursor: Number(conversation.cursor),
+        limit: 50, ...(workRefs.length && { workRefs }) });
       if (this.manager !== manager) throw new Error('Organization feedback owner changed');
       if (!Array.isArray(page?.items) || !Number.isSafeInteger(page.nextCursor) || page.nextCursor < Number(conversation.cursor)) throw new Error('Invalid organization feedback page');
       for (const work of page.works ?? []) {
@@ -534,7 +556,14 @@ export class OrganizationGateway {
       for (const item of page.items) {
         changed = true;
         const { cursor, ...event } = item;
-        if (event.conversationId !== conversation.id || !event.id || !event.semanticKey || !this.work(event.workRef)) throw new Error('Organization feedback has no verified task binding');
+        const work = this.work(event.workRef), ref = event.kind === 'question' ? event.attentionId : ticketFailureRef(event);
+        // Keep the source's exact evidence even if the work index is temporarily
+        // incomplete. It cannot be admitted until the same conversation owns it.
+        const unlinked = !work && typeof ref === 'string' && ref.length > 0 && ref.length <= 200
+          && typeof event.workRef === 'string' && event.workRef.length > 0 && event.workRef.length <= 200;
+        if (event.conversationId !== conversation.id || !event.id || !event.semanticKey ||
+            (!unlinked && work?.conversation_id !== conversation.id)) throw new Error('Organization feedback has no verified task binding');
+        if (unlinked) this.db.prepare('INSERT OR IGNORE INTO pending_work_refs VALUES (?,?)').run(conversation.id, event.workRef);
         // A real source event is immutable evidence; import before advancing the cursor so retries are safe.
         const identity = `organization:root:${event.id}`;
         const { actionable, ...evidence } = event;
@@ -548,6 +577,11 @@ export class OrganizationGateway {
         // even when the reply button already shows the correct question.
         (this.directLedger ?? this.feedbackLedger).currentQuestion(item.workRef, item.questionId ?? undefined);
       }
+      if (workRefs.length) {
+        this.lastPendingRef.set(conversation.id, workRefs.at(-1));
+        for (const work of page.works ?? []) this.db.prepare('DELETE FROM pending_work_refs WHERE conversation_id=? AND work_ref=?')
+          .run(conversation.id, work.workRef);
+      }
       if (page.nextCursor !== Number(conversation.cursor)) {
         changed = true;
         this.db.prepare('UPDATE conversations SET cursor=? WHERE id=?').run(page.nextCursor, conversation.id);
@@ -555,7 +589,73 @@ export class OrganizationGateway {
     }
     return changed;
   }
+  // Ask each durable owner in one read. A normal work query can run the
+  // scheduler, mint a token and import decisions into the user's matters.
+  async reviewFailures(delivery) {
+    const manager = this.manager, groups = new Map(), original = [], review = { obsolete: [], held: [] };
+    for (const event of delivery.events) {
+      if (ticketFailureRef(event) === undefined) continue;
+      const work = this.work(event.workRef);
+      if (!work) {
+        if (this.ledger.belongsToLegacy(delivery)) original.push(event);
+        else review.held.push(event.id);
+        continue;
+      }
+      if (work.conversation_id !== delivery.conversationId) { review.held.push(event.id); continue; }
+      if (!groups.has(work.owner)) groups.set(work.owner, []);
+      groups.get(work.owner).push(event);
+    }
+    const legacy = original.length ? this.legacy() : undefined;
+    // A missing work link, a stopped owner or a malformed reply cannot vouch
+    // for any other owner's failures. Keep only those events for a later read.
+    const checks = [...groups].map(async ([owner, events]) => {
+      const reports = events.map(event => ({ workRef: event.workRef, failureRef: ticketFailureRef(event) }));
+      let rows;
+      try { rows = await this.call(owner, { operation: 'failureStates', conversationId: delivery.conversationId, reports }); }
+      catch { /* This owner's authority is temporarily unavailable. */ }
+      return reviewFailureStates(events, rows);
+    });
+    if (original.length) checks.push((async () => {
+      try {
+        const result = await legacy?.reviewFailures?.({ ...delivery, events: original });
+        if (Array.isArray(result?.obsolete) && Array.isArray(result.held)) return result;
+      } catch { /* The original service can return after a restart. */ }
+      return reviewFailureStates(original);
+    })());
+    const batches = await Promise.all(checks);
+    if (this.closed || this.closing || manager !== this.manager || original.length && this.legacy() !== legacy) return null;
+    for (const batch of batches) {
+      review.obsolete.push(...batch.obsolete);
+      review.held.push(...batch.held);
+    }
+    return review;
+  }
+  async reviewPending(delivery) {
+    const manager = this.manager;
+    const stale = await this.reviewFailures(delivery);
+    if (!stale) return null;
+    for (const event of delivery.events) {
+      if (event.kind !== 'question') continue;
+      const work = this.work(event.workRef);
+      let projection;
+      try {
+        if (work ? work.conversation_id === delivery.conversationId : this.ledger.belongsToLegacy(delivery))
+          projection = await this.get(event.workRef);
+      } catch { /* An unavailable owner cannot close the question. */ }
+      if (!projection || projection.workRef !== event.workRef || ['unavailable', 'not_found'].includes(projection.status))
+        stale.held.push(event.id);
+      else if (projection.question?.id !== event.attentionId) stale.obsolete.push(event.id);
+    }
+    return manager === this.manager && !this.closed && !this.closing ? stale : null;
+  }
   async reviewDelivery(delivery) {
+    // A missing work link is not proof that this batch belongs to a legacy service.
+    const stale = await this.reviewPending(delivery);
+    if (!stale) return false;
+    if (stale.obsolete.length || stale.held.length) {
+      this.ledger.supersede(delivery.batchId, stale.obsolete, stale.held);
+      return false;
+    }
     const original = delivery.events.filter(event => !this.work(event.workRef));
     const old = this.legacy();
     if (original.length && !old) return false;
@@ -566,21 +666,18 @@ export class OrganizationGateway {
       if (!this.work(event.workRef)) continue;
       if (repeatsFeedback(previous, event)) { obsolete.push(event.id); continue; }
       if (event.kind === 'failure' || event.kind === 'result') {
-        if (event.kind === 'failure' && typeof this.ledger?.hasProjectedEvent === 'function') {
-          const projection = await this.get(event.workRef);
-          if (isTerminalWork(projection)
-            && this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) {
+        if (event.kind === 'failure' && this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) {
+          if (ticketFailureRef(event) !== undefined || isTerminalWork(await this.get(event.workRef))) {
             obsolete.push(event.id);
           }
         }
         continue;
       }
-      if (event.kind !== 'question') continue;
-      const projection = await this.get(event.workRef);
-      if (projection.status === 'unavailable' || projection.status === 'not_found') return false;
-      if (projection.question?.id !== event.attentionId) obsolete.push(event.id);
     }
-    if (obsolete.length) { this.ledger.supersede(delivery.batchId, obsolete); return false; }
+    if (obsolete.length) {
+      this.ledger.supersede(delivery.batchId, obsolete);
+      return false;
+    }
     return true;
   }
   close() {

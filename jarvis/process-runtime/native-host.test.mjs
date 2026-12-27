@@ -575,6 +575,7 @@ test('an acknowledged original injected notice remains durable idle context acro
   assert.equal((await f.host.capabilityActivity()).busy, false); assert.equal(f.modelCalls.length, 0);
   await f.restartNative(); await f.ensure();
   assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === id).passiveReviewInbox, undefined, 'a Worker is not the Router');
+  assert.equal(f.observed.findLast(event => event.kind === 'restored' && event.sessionId === id).inboxClaimsEmpty, undefined);
   assert.deepEqual(f.ctx.agents.get(id).inbox.nextStep, before, 'organization reload keeps the original controller-owned inbox');
   assert.deepEqual((await persistedInbox(f, id))['next-step'], before, 'the complete notice remains pending in real JSONL persistence');
   assert.equal((await f.host.capabilityActivity()).busy, false); assert.equal(f.modelCalls.length, 0);
@@ -589,6 +590,7 @@ test('only acknowledged next-step context permits an idle Router review retry wi
     await f.restartNative(); await f.ensure();
     const restored = f.observed.slice(cursor).findLast(event => event.kind === 'restored' && event.sessionId === id);
     assert.equal(restored.inboxEmpty, false);
+    assert.equal(restored.inboxClaimsEmpty, true, 'only queued messages, including when next-turn work is waiting');
     assert.equal(restored.passiveReviewInbox, expected);
     assert.equal(f.modelCalls.length, 0);
     return f.ctx.agents.get(id);

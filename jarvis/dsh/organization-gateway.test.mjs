@@ -6,6 +6,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { GatewayLedger, GatewayPump, GatewayService, commandId } from '../../lib/jarvis-gateway.js';
+import { ProcessRuntime } from '../../lib/process-runtime.js';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { OrganizationGateway } from './organization-gateway.mjs';
 import { JarvisGateway } from './gateway.mjs';
@@ -740,6 +741,7 @@ function withTicketGateway(t) {
   const pump = new GatewayPump(ledger, backend);
   f.manager.gateway = async (owner, op) => {
     assert.equal(owner, 'root');
+    if (op.operation === 'failureStates') return service.failureStates(op.conversationId, op.reports);
     if (op.operation === 'query') return { ...service.query(op.input), artifacts: [] };
     if (op.operation === 'events') return ledger.eventPage(op.conversationId, op.cursor, op.limit);
     return service.submit(op.input, op.origin);
@@ -775,7 +777,7 @@ test('merged and closed predecessors allow new work, but resumable completions a
   }
 });
 
-test('distinct failed retries survive identical text in pending, reserved and projected feedback on both ledgers', async t => {
+test('both ledgers retain every failed attempt but only notify the current one, even with identical text', async t => {
   const { start, bridge, ledger, service, pump } = withTicketGateway(t);
   const { ticket } = await start('retries');
   const report = async (id, state) => {
@@ -795,17 +797,189 @@ test('distinct failed retries survive identical text in pending, reserved and pr
     const batch = source.ledger.reserve(conversation, 1, 'session');
     assert.deepEqual(batch.events.map(event => event.text), ['构建失败', '需要确认', '构建失败']);
     assert.equal(new Set(batch.events.map(event => event.reportRef)).size, 3);
-    assert.equal(await source.reviewDelivery(batch), true);
-    source.ledger.saveDelivery({ ...batch, state: 'projected' });
+    assert.equal(await source.reviewDelivery(batch), false);
+    const current = source.ledger.reserve(conversation, 1, 'session');
+    assert.deepEqual(current.events, batch.events.slice(2));
+    assert.equal(await source.reviewDelivery(current), true);
+    source.ledger.saveDelivery({ ...current, state: 'projected' });
   }
   await report(4, 'failed');
-  ticket.ended = { by: 'human', outcome: 'stopped', at: ticket.updatedAt };
   for (const source of sources) {
     const next = source.ledger.reserve(conversation, 1, 'session');
     assert.equal(next.events.length, 1);
     assert.equal(await source.reviewDelivery(next), true, 'an independent retry was never projected');
   }
+  ticket.ended = { by: 'human', outcome: 'stopped', at: ticket.updatedAt };
+  for (const source of sources) {
+    const next = source.ledger.reserve(conversation, 1, 'session');
+    assert.equal(await source.reviewDelivery(next), false);
+    assert.equal(source.ledger.pendingCount(conversation), 0);
+  }
   assert.equal(ledger.eventPage(conversation).items.length, 4);
+});
+
+test('organization failure review defers unavailable or mismatched authority and discards only superseded reports', async t => {
+  const { start, bridge, manager, pump } = withTicketGateway(t);
+  const first = await start('first'), second = await start('second');
+  for (const work of [first, second]) work.ticket.assignments.push({ id: work.ticket.id + '-attempt', state: 'running',
+    report: { state: 'failed', summary: '检查失败', at: origin().at } });
+  await pump.tick(); await bridge.sync();
+  const reserve = () => bridge.ledger.reserve(origin().conversationId, 1, 'session');
+  let batch = reserve();
+  const read = manager.gateway;
+  assert.equal(batch.events.length, 2);
+  for (const response of [async () => { throw new Error('offline'); }, async () => [],
+    async (owner, request) => (await read(owner, request)).reverse()]) {
+    manager.gateway = response;
+    assert.equal(await bridge.reviewDelivery(batch), false);
+    assert.equal(reserve(), undefined);
+    await bridge.ledger.reviewHeld(batch.conversationId, page => bridge.reviewFailures(page));
+    assert.equal(reserve(), undefined);
+    manager.gateway = read;
+    await bridge.ledger.reviewHeld(batch.conversationId, page => bridge.reviewFailures(page));
+    const restored = reserve();
+    assert.deepEqual(restored.events, batch.events);
+    assert.notEqual(restored.deliveryId, batch.deliveryId);
+    batch = restored;
+  }
+  manager.gateway = read;
+  assert.equal(await bridge.reviewDelivery(batch), true);
+  first.ticket.assignments[0].report.state = 'waiting';
+  assert.equal(await bridge.reviewDelivery(batch), false);
+  assert.deepEqual(reserve().events.map(event => event.workRef), [second.workRef]);
+});
+
+test('an unlinked failure on the first page cannot stop imports or borrow a different owner', async t => {
+  const f = withTicketGateway(t);
+  const { start, pump, legacy, ledger, service, manager } = f;
+  let bridge = f.bridge;
+  const first = await start('first'), second = await start('second');
+  const { conversationId } = origin();
+  const reserve = () => bridge.ledger.reserve(conversationId, 1, 'session');
+  const report = (work, state) => work.ticket.assignments.push({ id: work.ticket.id + '-attempt', state: 'running',
+    report: { state, summary: '检查记录', at: origin().at } });
+  // Persist A first. Work ordering within one sweep is independent of submission order.
+  report(first, 'failed'); await pump.tick();
+  report(second, 'ready'); await pump.tick();
+  bridge.db.prepare('DELETE FROM works WHERE work_ref=?').run(first.workRef);
+  let available = false;
+  const read = manager.gateway, pages = [];
+  const runtime = Object.assign(Object.create(ProcessRuntime.prototype), {
+    gateway: service, ready: Promise.resolve(), tick: () => pump.tick(), options: {},
+    original: { workerDecisionsForTicket: () => [] }, artifactProjection: () => ({}),
+    ledger: Object.assign(Object.create(ledger), {
+      work: ref => ref === first.workRef && !available ? undefined : ledger.work(ref),
+    }),
+  });
+  manager.gateway = (owner, op) => {
+    if (op.operation !== 'events') return read(owner, op);
+    assert.equal(owner, 'root');
+    pages.push(op);
+    return runtime.gatewayRequest(op);
+  };
+  let foreignReads = 0;
+  legacy.reviewFailures = () => { foreignReads++; return { obsolete: [], held: [] }; };
+  await bridge.sync();
+  const initial = reserve();
+  assert.deepEqual(initial.events.map(event => event.workRef), [first.workRef, second.workRef]);
+  assert.equal(await bridge.reviewDelivery(initial), false);
+  const deliver = async work => {
+    const batch = reserve();
+    assert.deepEqual(batch.events.map(event => event.workRef), [work.workRef]);
+    assert.equal(await bridge.reviewDelivery(batch), true);
+    bridge.ledger.saveDelivery({ ...batch, state: 'projected' });
+  };
+  await deliver(second);
+  const third = await start('third');
+  report(third, 'ready');
+  await pump.tick(); await bridge.sync();
+  await bridge.ledger.reviewHeld(conversationId, batch => bridge.reviewFailures(batch));
+  await deliver(third);
+  assert.equal(foreignReads, 0);
+  assert.equal(reserve(), undefined);
+  await bridge.close();
+  bridge = f.create();
+  const cursor = ledger.eventPage(conversationId).nextCursor;
+  assert.equal(bridge.work(first.workRef), undefined);
+  await bridge.sync();
+  assert.equal(bridge.work(first.workRef), undefined);
+  available = true;
+  await bridge.sync();
+  assert.equal(pages.at(-1).cursor, cursor);
+  assert.deepEqual(pages.at(-1).workRefs, [first.workRef]);
+  assert.equal(bridge.work(first.workRef)?.owner, 'root');
+  assert.equal(bridge.work(first.workRef)?.conversation_id, conversationId);
+  await bridge.ledger.reviewHeld(conversationId, batch => bridge.reviewFailures(batch));
+  await deliver(first);
+  await bridge.sync();
+  assert.equal(pages.at(-1).workRefs, undefined);
+  assert.equal(ledger.eventPage(conversationId).nextCursor, cursor);
+  assert.equal(foreignReads, 0);
+  assert.equal(reserve(), undefined);
+});
+
+test('missing question links rotate past a whole page of unavailable tasks without changing conversations', async t => {
+  const { bridge, manager } = fixture(t), { conversationId } = origin();
+  const events = Array.from({ length: 51 }, (_, index) => ({
+    cursor: index + 1, id: 'question-' + index, semanticKey: 'ask-' + index, conversationId,
+    workRef: 'work-' + String(index).padStart(2, '0'), kind: 'question', attentionId: 'choice-' + index,
+    text: 'Which version?', at: origin().at, actionable: true,
+  }));
+  const last = events.at(-1), reads = [];
+  let source = 'other-conversation';
+  manager.gateway = async (owner, op) => {
+    assert.equal(owner, 'root');
+    const items = events.slice(op.cursor, op.cursor + op.limit);
+    reads.push(op.workRefs ?? []);
+    const works = reads.at(-1).includes(last.workRef) ? [{ workRef: last.workRef, conversationId: source }] : [];
+    return { items, nextCursor: items.at(-1)?.cursor ?? op.cursor, works,
+      questionStates: works.map(work => ({ workRef: work.workRef, questionId: last.attentionId })) };
+  };
+  await bridge.sync(); await bridge.sync();
+  assert.equal(reads.at(-1).length, 50);
+  await assert.rejects(bridge.sync(), /conversation mismatch/);
+  assert.equal(bridge.work(last.workRef), undefined);
+  source = conversationId;
+  await bridge.sync();
+  assert.equal(bridge.currentQuestion(last.workRef), last.attentionId);
+  await bridge.sync();
+  assert.equal(reads.at(-1).length, 50);
+  assert.equal(reads.at(-1).includes(last.workRef), false);
+  assert.equal(bridge.feedbackLedger.pendingCount(conversationId), events.length);
+});
+
+for (const unavailable of ['owner', 'link']) test('an unverifiable ' + unavailable + ' only defers its own failure', async t => {
+  const { start, bridge, manager, pump } = withTicketGateway(t);
+  const first = await start('first'), second = await start('second');
+  for (const work of [first, second]) work.ticket.assignments.push({ id: work.ticket.id + '-attempt', state: 'running',
+    report: { state: 'failed', summary: '检查中断', at: origin().at } });
+  await pump.tick(); await bridge.sync();
+  const conversationId = origin().conversationId;
+  const reserve = () => bridge.ledger.reserve(conversationId, 1, 'session');
+  const batch = reserve();
+  const read = manager.gateway;
+  if (unavailable === 'link') {
+    bridge.db.prepare('DELETE FROM works WHERE work_ref=?').run(first.workRef);
+  } else {
+    bridge.db.prepare('UPDATE works SET owner=? WHERE work_ref=?').run('offline', first.workRef);
+    manager.gateway = (owner, request) => {
+      if (owner === 'offline') throw new Error('owner is offline');
+      return read(owner, request);
+    };
+  }
+  assert.equal(await bridge.reviewDelivery(batch), false);
+  const current = reserve();
+  assert.deepEqual(current.events.map(event => event.workRef), [second.workRef]);
+  assert.equal(await bridge.reviewDelivery(current), true);
+  bridge.ledger.saveDelivery({ ...current, state: 'projected' });
+  await bridge.ledger.reviewHeld(conversationId, page => bridge.reviewFailures(page));
+  assert.equal(reserve(), undefined);
+  if (unavailable === 'owner') bridge.db.prepare('UPDATE works SET owner=? WHERE work_ref=?').run('root', first.workRef);
+  else bridge.rememberWork(first.workRef, 'root', conversationId);
+  await bridge.ledger.reviewHeld(conversationId, page => bridge.reviewFailures(page));
+  const restored = reserve();
+  assert.deepEqual(restored.events.map(event => event.workRef), [first.workRef]);
+  assert.equal(await bridge.reviewDelivery(restored), true);
 });
 
 test('cached predecessor links stop at eight hops across mixed owner snapshots, sync and restart', async t => {

@@ -154,3 +154,20 @@ test('a cancelled recovery control is retained as unsuccessful, never silently r
   const receipt = await f.delivery.resume(f.agent, { deliveryId: 'pending-original', recoveryId: 'cancelled-control' });
   assert.equal(receipt.state, 'cancelled'); assert.equal(receipt.reused, true); assert.equal(f.events.length, 3);
 });
+
+test('the final ticket check can stop both fresh input and restored steering after the native history read', async () => {
+  const f = fixture(), steps = [];
+  f.flush(async () => { steps.push('flush'); });
+  const beforeAdmission = async () => { steps.push('verify'); throw new Error('superseded'); };
+  const input = { deliveryId: 'check-current', text: 'background result' };
+  await assert.rejects(f.delivery.send(f.agent, input, { beforeAdmission }), /superseded/);
+  assert.deepEqual(steps, ['flush', 'verify']);
+  assert.equal(f.agent.inbox.nextTurn.length, 0);
+  await f.delivery.send(f.agent, input);
+  steps.length = 0;
+  await assert.rejects(f.delivery.resume(f.agent, { deliveryId: input.deliveryId, recoveryId: 'verify-steering' },
+    { beforeAdmission }), /superseded/);
+  assert.deepEqual(steps, ['flush', 'verify']);
+  assert.equal(f.agent.inbox.nextStep.length, 0);
+  assert.equal(f.agent.inbox.nextTurn.length, 1);
+});

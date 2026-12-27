@@ -64,8 +64,11 @@ it.each(['failed', 'blocked', 'dropped'])('rejects a local %s report despite pri
     const text = 'Verify the visible entry.'
     await root.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
       origin: { conversationId: 'one', userMessageId: 'turn', source: 'user', text, at: new Date().toISOString(), userContext: { requirements } } })
-    const results = async () => ((await root.gatewayRequest({ operation: 'events', conversationId: 'one' })) as {items: GatewayEvent[]})
-      .items.filter(e => e.kind === 'result')
+    const results = async () => {
+      const { items } = await root.gatewayRequest({ operation: 'events', conversationId: 'one' }) as { items: GatewayEvent[] }
+      expect(items.filter(e => e.kind === 'failure')).toEqual([])
+      return items.filter(e => e.kind === 'result')
+    }
     const healthy = () => expect(native.errors.map(e => e instanceof Error ? e.stack : String(e))).toEqual([])
     await vi.waitFor(() => { healthy(); expect(rejected).toBe(true) }, { timeout: 8000 })
     expect(workers).toHaveLength(2)

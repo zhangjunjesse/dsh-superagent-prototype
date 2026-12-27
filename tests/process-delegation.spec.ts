@@ -9,7 +9,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createProcessRuntime, effectiveWorkerTools, type ProcessRuntime, type ProcessRun, type ProcessHost, type ProcessRuntimeConfig } from '../src/process-runtime/runtime.ts'
 import type { DelegationRequest } from '../src/process-runtime/delegation-contract.ts'
 import { TaskMaterialFactSchema, TaskMaterialRequirementSchema, type TaskMaterialProvider } from '../src/process-runtime/task-materials.ts'
-import { controlledNative, originalText, processRunOf, routeOriginal } from './fixtures/native-ports.ts'
+import { controlledNative, originalText, processRunOf, routeOriginal, type NativeTurn } from './fixtures/native-ports.ts'
 
 const roots: string[] = [], runtimes: ProcessRuntime[] = []
 afterEach(async () => {
@@ -25,7 +25,8 @@ function configuration(id: string): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
-function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider } = {}) {
+function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
+  blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
   if (options.parentTools) configs.parent.workerTools = options.parentTools
   const calls: { instance: string; request: ProcessRun }[] = [], transport: DelegationRequest[] = [], stops: string[] = []
@@ -71,6 +72,8 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
     const native = controlledNative(async turn => {
       if (!turn.text.startsWith('{')) return
       let text = turn.text, input = JSON.parse(text)
+      if (turn.policy.role === 'orchestrator' && input.kind === 'worker_report' && input.state === 'blocked')
+        return options.blockedRouter?.(turn)
       if (turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id && input.read && input.chars) {
         // Source identity can make the input exceed the unchanged 1500-character delivery page.
         // Follow the same official full-input resource that the actual model receives.
@@ -83,8 +86,10 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
         await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
         return
       }
+      // A retry can reuse the same Worker session after verified cleanup of its previous assignment.
+      const previousStops = stops.length
       if (options.holdWorker && id === 'child') await new Promise<void>(resolve => waits.set(request.sessionKey, resolve))
-      if (!stops.includes(request.sessionKey)) {
+      if (!stops.slice(previousStops).includes(request.sessionKey)) {
         const call = (name: string, args: unknown) => turn.tool(name, args) as Promise<any>
         if (options.worker && id === 'child') await options.worker(request, { runtime: nodes[id], call })
         else await call('orchestrator_report', { state: 'ready', summary: `${id}: verified marker evidence` })
@@ -871,3 +876,66 @@ describe('single-hop SuperJarvis delegation', () => {
     expect((await h.nodes.child.state()).tickets[0]?.ended).toMatchObject({ by: 'executor', outcome: 'stopped' })
   }, 10000) // Includes a second complete parent application lifecycle and a subsequent stop admission.
 })
+
+it('keeps a restart shell blocker inside the child through Router admission and the original retry', async () => {
+  const release = Promise.withResolvers<void>(), journal = vi.fn(async () => true)
+  let blocked: NativeTurn | undefined, retried = false
+  const options = { holdWorker: true, blockedRouter: async (turn: NativeTurn) => {
+    blocked = turn
+    await release.promise
+    await turn.tool('orchestrator_ticket_retry', { ticket_id: JSON.parse(turn.text).ticket.ticket_id })
+    retried = true
+  } }
+  const h = pair(options)
+  try {
+    await h.nodes.parent.chat({ id: 'restart', text: 'Inspect the requested file. Retry after confirming recovery.' })
+    const before = await h.until(value => !!value.delegations.outgoing[0]?.accepted && [...h.waits.keys()].some(key => key.startsWith('worker:')))
+    const request = before.delegations.outgoing[0]!.request
+    await h.nodes.child.close({ suspendInFlight: true })
+    options.holdWorker = false
+    h.open('child')
+    h.nativePorts.child.executor.pendingShell = journal
+    await h.nodes.child.ready
+    await vi.waitFor(() => {
+      expect(h.nativeErrors.child).toEqual([])
+      expect(blocked).toBeDefined()
+    }, { timeout: 5000 })
+    expect(journal).toHaveBeenCalledOnce()
+    const pending = await h.nodes.child.state()
+    const assignments = pending.tickets[0]!.assignments
+    expect(assignments[0]!.endedReason).toBe('hostRestarted')
+    expect(assignments.at(-1)).toMatchObject({ state: 'pending', report: { state: 'blocked', routerRelay: { pending: true } } })
+    expect(h.calls.filter(item => item.request.role === 'worker')).toHaveLength(1)
+    const snapshot = await h.nodes.child.lifecycleDelegation({ sourceInstanceId: 'parent', request: {
+      ...request, operation: 'query', commandId: key(request.delegationId, 'query'), text: undefined,
+    } })
+    expect(snapshot).toMatchObject({ status: 'running', assignmentId: assignments.at(-1)!.id })
+    expect(snapshot.summary).toBeUndefined()
+    await vi.waitFor(async () => {
+      const state = await h.nodes.parent.state()
+      expect(state.delegations.outgoing[0]?.snapshot?.assignmentId).toBe(snapshot.assignmentId)
+    }, { timeout: 6000 })
+    const waiting = await h.nodes.parent.state()
+    expect(waiting.tickets[0]!.assignments[0]!.resultReviews).toBeUndefined()
+    expect(waiting.events.items.filter(row => row.kind === 'failure')).toEqual([])
+    release.resolve()
+    await vi.waitFor(async () => {
+      const state = await h.nodes.parent.state()
+      expect(h.nativeErrors.child).toEqual([])
+      expect(h.nativeErrors.parent).toEqual([])
+      expect((await h.nodes.child.state()).tickets[0]?.assignments.at(-1)?.report?.state).toBe('ready')
+      expect(state.tickets[0]?.ended?.outcome).toBe('completed')
+    }, { timeout: 6000 })
+    const done = await h.nodes.parent.state()
+    expect(retried).toBe(true)
+    expect(h.nativeErrors.child).toEqual([])
+    expect(done.tickets[0]!.assignments[0]!.resultReviews).toHaveLength(1)
+    expect(done.events.items.filter(row => row.kind === 'failure')).toEqual([])
+    expect(done.events.items.filter(row => row.kind === 'result')).toHaveLength(1)
+    expect(h.transport.filter(request => request.operation === 'submit')).toHaveLength(1)
+  } finally {
+    release.resolve()
+    for (const wake of h.waits.values()) wake()
+    await h.nodes.parent.close()
+  }
+}, 20000)

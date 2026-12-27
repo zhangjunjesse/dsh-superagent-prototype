@@ -587,6 +587,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     const configs = {} as Record<Id, ProcessRuntimeConfig>
     let failReviewOnce = true
     const submitted: Record<string, string[]> = {}
+    const submissions: string[] = []
     let holdManagementReview = true
     const parallelFailedReviewDelivered = Promise.withResolvers<{ turn: any; card: any }>()
     const releaseManagementReview = Promise.withResolvers<void>()
@@ -645,7 +646,10 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
           dual_checkout: 'unverified' as const, ci_logs: 'unverified' as const,
         })) }),
         delegate: async request => {
-          if (request.operation === 'submit') submitted[request.targetInstanceId] = [...request.tools]
+          if (request.operation === 'submit') {
+            submitted[request.targetInstanceId] = [...request.tools]
+            submissions.push(request.targetInstanceId)
+          }
           const target = nodes[request.targetInstanceId as Id]
           return ['query', 'stop'].includes(request.operation)
             ? target.lifecycleDelegation({ sourceInstanceId: id, request })
@@ -675,7 +679,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
           }
           const body = await originalText(turn, card.read)
           if (!body.includes('Parallel Target:')) {
-            await turn.tool('orchestrator_result_review', {
+            const dispatch = turn.tool('orchestrator_result_review', {
               ticket_id: card.ticket_id,
               assignment_id: card.assignment_id,
               review_id: card.review_id,
@@ -686,9 +690,21 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
                 target_instance_ids: ['qa', 'review'],
               },
             })
-            return
+            if (body.includes('DEV_READY')) {
+              await dispatch
+              return
+            }
+            // The single retry does not repeat the combined report. Its absence on
+            // this card must not let the Router launch a second pair of checks.
+            expect(body).toContain('REVIEW_READY_SECOND_TRY')
+            await expect(dispatch).rejects.toThrow(/qa already completed/)
           }
           if (body.includes('REVIEW_FAILED_ONCE')) {
+            expect(card.parallel_producers).toMatchObject([
+              { instanceId: 'qa', status: 'completed', preview: 'QA_READY' },
+              { instanceId: 'review', status: 'failed', preview: 'REVIEW_FAILED_ONCE' },
+            ])
+            await expect(turn.tool('orchestrator_ticket_retry', { ticket_id: card.ticket_id })).rejects.toThrow(/orchestrator_result_review/)
             if (holdManagementReview) {
               parallelFailedReviewDelivered.resolve({ turn, card })
               await releaseManagementReview.promise
@@ -754,6 +770,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
     holdManagementReview = false
     releaseManagementReview.resolve()
     await vi.waitFor(() => expect(finalDone).toBe(true), { timeout: 12000 })
+    expect(submissions.sort()).toEqual(initial ? ['qa', 'review', 'review'] : ['dev', 'qa', 'review', 'review'])
   }, 25000)
 })
 

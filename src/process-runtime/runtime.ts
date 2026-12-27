@@ -369,6 +369,18 @@ export class ProcessRuntime {
     return result
   }
 
+  /** Resolve each linked ticket once. A failed lookup must neither clear cached
+   * questions and artifacts nor prevent the other events from being read. */
+  private feedbackSnapshot({ workRef, ticketId }: { workRef: string; ticketId?: string }) {
+    if (!ticketId) return { ticket: undefined, question: { workRef, questionId: null } }
+    try {
+      const backend = this.gateway.backend
+      const ticket = backend.available() ? backend.ticket(ticketId) : undefined
+      if (!ticket || ticket.id !== ticketId) return
+      const questionId = !ticket.ended && !ticket.attention?.answeredBy ? ticket.attention?.id ?? null : null
+      return { ticket, question: { workRef, questionId } }
+    } catch { return }
+  }
   async feedback(raw: { cursor?: number; limit?: number } = {}) {
     await this.ready
     this.available()
@@ -380,9 +392,8 @@ export class ProcessRuntime {
       const works = this.ledger.works('', offset, 20)
       for (const work of works) {
         if (work.conversationId !== this.conversationId) continue
-        const ticket = work.ticketId ? this.store.tickets.get(work.ticketId) : undefined
-        questionStates.push({ workRef: work.workRef,
-          questionId: ticket && !ticket.ended && !ticket.attention?.answeredBy ? ticket.attention?.id ?? null : null })
+        const snapshot = this.feedbackSnapshot(work)
+        if (snapshot) questionStates.push(snapshot.question)
       }
       if (works.length < 20) break
     }
@@ -582,13 +593,17 @@ export class ProcessRuntime {
       z.object({ operation: z.literal('resolveAutonomy'), origin }).strict(),
       z.object({ operation: z.literal('query'), input: QuerySchema }).strict(),
       z.object({ operation: z.literal('workAvailability'), workRefs: z.array(z.string().min(1).max(200)).min(1).max(200) }).strict(),
+      z.object({ operation: z.literal('failureStates'), conversationId: z.string().min(1).max(200),
+        reports: z.array(z.object({ workRef: z.string().min(1).max(200), failureRef: z.string().min(1).max(200) }).strict()).min(1).max(10) }).strict(),
       z.object({ operation: z.literal('events'), conversationId: z.string().min(1).max(200),
+        workRefs: z.array(z.string().min(1).max(200)).max(50).optional(),
         cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0), limit: z.number().int().min(1).max(50).default(20) }).strict(),
     ]).parse(raw)
     if (request.operation === 'resolveAutonomy') return this.gateway.resolveAutonomy(request.origin)
     // This private list read observes committed state. It must not wake a
     // scheduler, wait behind an outstanding tick or deliver pending work.
     if (request.operation === 'workAvailability') return this.gateway.submissionHints(request.workRefs)
+    if (request.operation === 'failureStates') return this.gateway.failureStates(request.conversationId, request.reports)
     if (request.operation === 'submit') {
       if (this.original.capabilityDrain.frozen) throw new Error('Task submission is frozen while organization configuration changes')
       const result = request.origin.source === 'background'
@@ -602,21 +617,26 @@ export class ProcessRuntime {
       const projection = this.gateway.query(request.input)
       if (request.input.operation !== 'get') return projection
       const ticketId = this.ledger.work(request.input.workRef)?.ticketId
-      return { ...projection, ...this.artifactProjection(ticketId, request.input.workRef),
-        workerDecisions: this.original.workerDecisionsForTicket(ticketId),
+      const ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
+      return { ...projection, ...this.artifactProjection(ticket, request.input.workRef),
+        workerDecisions: this.original.workerDecisionsForTicket(ticket),
         departmentWaits: ticketId ? this.original.departmentWaitsForTicket(ticketId) : [] }
     }
     const page = this.ledger.eventPage(request.conversationId, request.cursor, request.limit)
     const refs = new Set(page.items.map(event => event.workRef))
+    for (const workRef of request.workRefs ?? []) refs.add(workRef)
+    const questionStates: { workRef: string; questionId: string | null }[] = []
     const works = [...refs].flatMap(workRef => {
-      const work = this.ledger.work(workRef)
+      // A failed link read can be retried by the same conversation after the cursor advances.
+      let work
+      try { work = this.ledger.work(workRef) } catch { return [] }
       if (!work || work.conversationId !== request.conversationId) return []
+      const snapshot = this.feedbackSnapshot(work)
+      if (snapshot) questionStates.push(snapshot.question)
       return [{ ...work, receivedAt: this.ledger.command(work.commandId)?.command.receivedAt ?? '',
-        workerDecisions: this.original.workerDecisionsForTicket(work.ticketId),
-        ...this.artifactProjection(work.ticketId, work.workRef) }]
+        ...(snapshot && { workerDecisions: this.original.workerDecisionsForTicket(snapshot.ticket),
+          ...this.artifactProjection(snapshot.ticket, workRef) }) }]
     })
-    const questionStates = works.map(work => ({ workRef: work.workRef,
-      questionId: (this.gateway.query({ operation: 'get', workRef: work.workRef }) as { question?: { id: string } }).question?.id ?? null }))
     return { ...page, works, questionStates }
   }
   async state() {
@@ -635,10 +655,9 @@ export class ProcessRuntime {
         directory: executionRoot(settings, this.original.runtime.machine.stateDir) },
       health, active: [...this.active.values()].map(({ sessionKey, role, requestId }) => ({ sessionKey, role, requestId })) }
   }
-  private artifactProjection(ticketId?: string, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
-    const ticket = ticketId ? this.store.tickets.get(ticketId) : undefined
-    const inherited = workRef ? this.original.predecessorArtifactsForWork(workRef)
-      : ticket ? this.original.predecessorArtifacts(ticket) : []
+  private artifactProjection(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
+    const inherited = ticket ? this.original.predecessorArtifacts(ticket)
+      : workRef ? this.original.predecessorArtifactsForWork(workRef) : []
     const own = ticket ? [
       ...this.taskFiles.links(this.config.instanceId, ticket.id).map(item => ({ ...item, instanceId: this.config.instanceId, ticketId: ticket.id })),
       ...this.delegated.artifacts(ticket.id),
@@ -949,7 +968,8 @@ export class ProcessRuntime {
   private delegationResult(snapshot: DelegationSnapshot): DelegationSnapshot {
     const downstream = snapshot.ticketId ? this.delegated.results(snapshot.ticketId) : []
     const tree = currentDelegationTree(snapshot, downstream)
-    const workerDecisions = this.original.workerDecisionsForTicket(snapshot.ticketId)
+    const ticket = snapshot.ticketId ? this.store.tickets.get(snapshot.ticketId) : undefined
+    const workerDecisions = this.original.workerDecisionsForTicket(ticket)
     const decisionLineages = []
     if (snapshot.ticketId && workerDecisions.length) {
       const leaves = verifiedCurrentLineages({ ...snapshot, ...tree }).map(path => path.at(-1)!)
@@ -968,7 +988,7 @@ export class ProcessRuntime {
       [this.inbound.resultLink(snapshot.delegationId, path[0]!.parentAssignmentId), ...path]) : []
     const receipt = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftReceipt(snapshot.ticketId, snapshot.assignmentId)
     const file = snapshot.ticketId && snapshot.assignmentId && this.original.githubDraftFileVerification(snapshot.ticketId, snapshot.assignmentId)
-    return { ...snapshot, artifacts: this.artifactProjection(snapshot.ticketId).artifacts, ...(receipt && { githubDraftReceipt: receipt }),
+    return { ...snapshot, artifacts: this.artifactProjection(ticket).artifacts, ...(receipt && { githubDraftReceipt: receipt }),
       ...(file && { githubDraftFileVerification: file }),
       ...(snapshot.ticketId ? { departmentWaits: this.original.departmentWaitsForTicket(snapshot.ticketId) } : {}),
       ...tree, ...(workerDecisions.length ? { workerDecisions } : {}), ...(decisionLineages.length ? { decisionLineages } : {}),

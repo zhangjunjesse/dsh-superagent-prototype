@@ -46,6 +46,7 @@ test('default check builds before serial npm package, worker, recovery and nativ
   })
   const additionalSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs', 'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
     'jarvis/process-runtime/research-draft-native-binding.test.mjs',
+    'jarvis/dsh/gateway.test.mjs', 'jarvis/dsh/gateway-delivery.test.mjs', 'jarvis/dsh/organization-gateway.test.mjs', 'jarvis/autonomous-delegation-closure.test.mjs',
     'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
     'jarvis/model-test/runner.test.mjs', 'jarvis/model-test/vault-client.test.mjs',
     'jarvis/process-runtime/model-verification.test.mjs', 'jarvis/process-runtime/model-isolation.test.mjs',
