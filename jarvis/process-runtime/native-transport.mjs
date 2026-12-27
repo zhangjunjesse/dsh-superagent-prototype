@@ -5,6 +5,9 @@ import { NativeWire } from './native-wire.mjs';
 import { encodeEnvironment } from './native-environment.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// The owner evaluates the exact queue entry, including launches with pending follow-ups.
+export const workerQueueDenied = (input, policy) => input?.mode === 'queue' && policy.role === 'worker' &&
+  (policy.userCancelled === true || policy.mayResumeWorker !== true);
 function reviveError(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || value instanceof Error) return value;
   if (typeof value.message !== 'string') return value;
@@ -17,7 +20,7 @@ function reviveError(value) {
   return error;
 }
 export class NativeTransport {
-  constructor(peer, config, { managementOnly = false } = {}) {
+  constructor(peer, config, { managementOnly = false, lifecycleStopping } = {}) {
     this.operation = new AsyncLocalStorage();
     this.config = config; this.managementOnly = managementOnly; this.views = new Map(); this.listeners = new Set();
     this.callbacks = undefined; this.store = undefined; this.attaching = undefined; this.closed = false;
@@ -43,6 +46,11 @@ export class NativeTransport {
       resolveModel: model => call('resolveModel', { model }),
     };
     this.executor = {
+      lifecycleStopping,
+      reconcileDeliveries: async sessionId => {
+        await this.attached();
+        return call('reconcileDeliveries', { sessionId });
+      },
       current: id => this.views.get(id),
       listen: listener => { this.listeners.add(listener); return () => this.listeners.delete(listener); },
       cancel: (sessionId, keepInbox) => call('cancel', { sessionId, keepInbox }),
@@ -57,6 +65,7 @@ export class NativeTransport {
       runningJobs: (sessionId, except) => call('runningJobs', { sessionId, except: [...except ?? []] }),
       collectJob: (sessionId, job, signal) => call('collectJob', { sessionId, job }, signal),
       untilQuiet: (sessionId, signal, except) => call('untilQuiet', { sessionId, except: [...except ?? []] }, signal),
+      pendingShell: sessionId => call('pendingShell', { sessionId }),
       killJobs: (sessionId, reason, except) => call('killJobs', { sessionId, reason, except: [...except ?? []] }),
     };
     this.deployment = {
@@ -133,7 +142,14 @@ export class NativeTransport {
         return true;
       });
       if (!accepted) return;
-      await this.wire.call('commitDelivery', { id, hash: checksum });
+      try {
+        const result = await this.wire.call('commitDelivery', { id, hash: checksum });
+        if (!result?.accepted) throw new Error('Native delivery not acknowledged');
+      } catch (cause) {
+        // The durable owner receipt is final, but the host still needs its
+        // acknowledgement. Retry that operation, never a fresh model prompt.
+        throw Object.assign(new Error(cause.message, { cause }), { name: 'NativeCommitPending' });
+      }
     } catch (error) {
       if (cancelled()) return;
       // A committed owner receipt is recovery evidence, never an unaccepted input.
@@ -146,14 +162,16 @@ export class NativeTransport {
   }
   async revokeDelivery(input) {
     if (typeof input.id !== 'string' || !input.id || typeof input.hash !== 'string' || !input.hash || typeof input.sessionId !== 'string') throw new Error('Invalid native delivery revocation identity');
-    const policy = await this.callbacks.policy(input.sessionId, false);
+    const policy = await this.callbacks.policy(input.sessionId, false, input.queuedInput?.requestId);
     if (!policy || policy.sessionId !== input.sessionId) throw new Error('Native delivery revocation has no matching Session owner');
     const authority = { role: policy.role, ...(policy.ticketId ? { ticketId: policy.ticketId } : {}), ...(policy.assignmentId ? { assignmentId: policy.assignmentId } : {}) };
     const obsolete = input.authority && hash(input.authority) !== hash(authority);
+    const denied = workerQueueDenied(input.queuedInput, policy)
+      && input.queuedInput.sessionId === input.sessionId && hash(input.queuedInput) === input.hash;
     return this.store.atomic(() => {
       const key = `native-transport:delivery:${input.id}`, old = this.store.get(key);
       if (old && (old.id !== input.id || old.hash !== input.hash || !['accepted', 'cancelled', 'revoked'].includes(old.state))) throw new Error('Native delivery revocation receipt conflict');
-      if (old?.state === 'cancelled' || old?.state === 'accepted' && !obsolete) return { revoked: false, receipt: old };
+      if (old?.state === 'cancelled' || old?.state === 'accepted' && !obsolete && !denied) return { revoked: false, receipt: old };
       if (old?.state === 'revoked') return { revoked: true, receipt: old };
       if (!old) {
         const frozen = this.callbacks.capabilityFrozen?.();
@@ -212,7 +230,7 @@ export class NativeTransport {
         throw new Error('Invalid Worker shell policy owner');
       return { operationId: input.operationId, sessionId, role, ticketId, assignmentId, allowedTools };
     }
-    if (method === 'policy') return Promise.resolve(this.callbacks.policy(input.sessionId, input.bind)).then(policy => ({ ...policy, environment: encodeEnvironment(policy.environment) }));
+    if (method === 'policy') return Promise.resolve(this.callbacks.policy(input.sessionId, input.bind, input.queueRequestId)).then(policy => ({ ...policy, environment: encodeEnvironment(policy.environment) }));
     if (method === 'authorize') {
       const operation = input.operationId ? { id: input.operationId } : undefined;
       const result = this.operation.run(operation,

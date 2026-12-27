@@ -227,7 +227,7 @@ export class ParentHelp implements RouterHelpOwner {
           this.host.engine.inputsRead(ticket.id, [command.inputId])
           const item = this.get(requestId(row, req))
           if (item?.attentionId && ticket.attention?.id === item.attentionId)
-            this.host.engine.report(ticket.id, { state: 'waiting', summary: '已向原求助方传达决定，等待核实。', question: null })
+            this.host.engine.report(ticket.id, { state: 'waiting', summary: '已向原求助方传达决定，等待核实。', question: null }, 'executor')
         }
       }
     }
@@ -297,7 +297,7 @@ export class ParentHelp implements RouterHelpOwner {
   private ask(ticket: Ticket, item: Help) {
     if (ticket.attention || item.attentionId || item.reply || !item.decision?.needs_user) return
     const attention = this.host.engine.report(ticket.id, { state: 'blocked', question: item.decision.summary,
-      summary: '求助需要用户决定或补充授权。', questionBinding: item.id }).attention
+      summary: '求助需要用户决定或补充授权。', questionBinding: item.id }, 'executor').attention
     if (!attention) throw new Error('The group failed to bind the requested user decision')
     item.attentionId = attention.id
     this.put(item)

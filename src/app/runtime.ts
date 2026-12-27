@@ -80,9 +80,10 @@ export interface RuntimeOptions {
   githubDraft?: ExecutorToolsHost['githubDraft']
   modelVerificationTools?: ExecutorToolsHost['modelVerificationTools']
   researchTools?: ExecutorToolsHost['researchTools']
-  engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry'>
+  engine?: Pick<EngineOptions, 'delegation' | 'resumeCompletedCommands' | 'admission' | 'resultReview' | 'retry' | 'localRecovery'>
   /** Freezes launches/continuations for an exact forced-stop confirmation; replies remain available. */
   executionHeld?(): boolean
+  lifecycleStopping?(): boolean
   beforeWorkerFile?(ticket: Ticket, nativeFileAssignment?: string): void
   beforeWorkerResume?(): Promise<void>
   /** Exact owner check for durable cancellation of an already staged/accepted native input. */
@@ -194,6 +195,7 @@ export class Runtime extends Service implements SourceHost {
         localTicket: options.localTicket, executionHeld: options.executionHeld, beforeWorkerFile: options.beforeWorkerFile, materialFetch: options.materialFetch,
         checkWorkerOperation: options.checkWorkerOperation,
         authorizeCapabilityStop: options.authorizeCapabilityStop,
+        mayResumeWorker: (ticketId, assignmentId, launch) => this.engine.mayResumeWorker(ticketId, assignmentId, launch),
         router: () => this.engine.router,
         retryReview: target => {
           const ticket = store.tickets.get(target.ticketId), assignment = ticket && latestAssignment(ticket)
@@ -348,7 +350,8 @@ export class Runtime extends Service implements SourceHost {
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       if (options.initialize) {
         options.initialize(this)
-        this.ready = Promise.resolve().then(() => this.initialize())
+        // A synchronous failure in the enclosing owner can stop us before this turn.
+        this.ready = Promise.resolve().then(() => this.closing() ? undefined : this.initialize())
       } else this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -389,7 +392,9 @@ export class Runtime extends Service implements SourceHost {
   pump(): Promise<void> { return this.passes.pump() }
   sendReplies(): Promise<void> { return this.outbox.sent() }
   management(request: ManagementRequest) { return managementApi(this.httpHost())(request) }
-  private closing(): boolean { return this.closingFlag }
+  private closing(): boolean {
+    return this.closingFlag || this.options.lifecycleStopping?.() === true || this.options.native?.executor.lifecycleStopping?.() === true
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {

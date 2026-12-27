@@ -1,13 +1,14 @@
 import { OperationChanges, fenceWorkerStop } from './operation-changes.mjs';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
-import { createProcessRuntime } from '../../lib/process-runtime.js';
+import { createProcessRuntime, ProcessInitializationError } from '../../lib/process-runtime.js';
 import { openArtifactLease } from './artifact-batch.mjs';
 import { NativeTransport } from './native-transport.mjs';
 import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
-let runtime, native, operationChanges, initializing = false, closing = false;
+let runtime, native, operationChanges, initializationCleanup, initializing = false, closing = false, stopping = false;
+const preserveWork = { preserveDepartmentWaits: true, suspendInFlight: true };
 const requireRuntime = () => {
   if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
   return runtime;
@@ -30,6 +31,24 @@ async function management(request, signal) {
   const { revision, settingsRevision, ...saved } = response.body;
   return { status: 200, body: { ...saved, blockRevision: revision, revision: settingsRevision } };
 }
+// A close can reach us before ready rejects. Both callers must join the same
+// shutdown and receive its failure before this process retires its transport.
+function closeInitialization(error) {
+  return initializationCleanup ??= (async () => {
+    try {
+      if (error instanceof ProcessInitializationError) await error.waitForCleanup();
+      else await runtime?.close(preserveWork);
+    } catch (failure) {
+      // When close started the shutdown, recover the startup error from ready.
+      const cause = error ?? await runtime.ready.then(() => undefined, reason => reason);
+      if (!cause) throw failure;
+      // ProcessPeer limits errors to 1000 characters. Reserve room for both causes.
+      const startup = String(cause.message ?? cause).slice(0, 400);
+      const cleanup = String(failure?.message ?? failure).slice(0, 560);
+      throw new AggregateError([cause, failure], `${startup} (cleanup failed: ${cleanup})`, { cause });
+    } finally { native?.close(); }
+  })();
+}
 async function initialize(config, managementOnly = false) {
     if (runtime || initializing || closing) throw new Error('Instance already initialized');
     initializing = true;
@@ -38,8 +57,8 @@ async function initialize(config, managementOnly = false) {
       const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot, ...businessConfig } = config;
       config = businessConfig;
       const adoption = readOriginalAdoption(config.stateDir, config.instanceId);
-      native = new NativeTransport(peer, config, { managementOnly });
-      runtime = await createProcessRuntime(config, {
+      native = new NativeTransport(peer, config, { managementOnly, lifecycleStopping: () => stopping || closing });
+      runtime = createProcessRuntime(config, {
         run: input => peer.call('session.run', input,
           config.instanceId === 'root' && input.role === 'jarvis' && input.sessionKey === 'jarvis'
             ? CONVERSATION_RPC_TIMEOUT_MS : undefined),
@@ -108,11 +127,13 @@ async function initialize(config, managementOnly = false) {
       native.delegationHandler = input => requireRuntime().delegation(input);
       native.stateHandler = () => requireRuntime().state();
       await runtime.ready;
+      if (closing) throw new Error('Startup cancelled before readiness');
       if (pullProtocol === 1 && operationProtocol === 2 && !managementOnly && typeof runtime.authorizeWorkerScope === 'function')
         operationChanges = new OperationChanges(native.store, config.stateDir, peer, lockRoot);
       return { ...(operationChanges && { operationProtocol }), pid: process.pid, instanceId: config.instanceId, artifactBatch: 1, ...(pullProtocol === 1 && { pullProtocol }), historyIndexVersion: 2, ready: managementOnly || startupReady };
     } catch (error) {
-      try { await runtime?.close(); } finally { native?.close(); }
+      closing = true;
+      await closeInitialization(error);
       throw error;
     }
     finally { initializing = false; }
@@ -169,6 +190,9 @@ const peer = new ProcessPeer(process, {
   'githubDraft.seed': input => requireRuntime().prepareGithubDraftSeed(input),
   'githubDraft.export': input => requireRuntime().exportGithubDraftCandidate(input),
   'githubDraft.performLocal': input => requireRuntime().performLocalGithubDraft(input),
+  // Fence settlement even during startup or while the parent is still draining
+  // other owners. Only close() decides whether this instance suspends or stops.
+  'lifecycle.stopping'() { stopping = true; },
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
   'lifecycle.fenceMissing': input => runtime.fenceMissingDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),
@@ -193,8 +217,18 @@ const peer = new ProcessPeer(process, {
   async close(input) {
     closing = true;
     operationChanges?.close();
-    if (runtime) await runtime.close(input);
-    native?.close();
+    if (initializing || initializationCleanup) {
+      try { await closeInitialization(); }
+      catch (failure) {
+        // The failed startup has no live owner to retry. Let IPC send both error
+        // responses before retiring this child so a fresh owner can recover.
+        setImmediate(() => { if (process.connected) process.disconnect(); });
+        throw failure;
+      }
+    } else {
+      await runtime?.close(input);
+      native?.close();
+    }
     return { stopped: true };
   },
 });
@@ -204,6 +238,12 @@ process.once('disconnect', () => {
   closing = true;
   const deadline = setTimeout(() => process.exit(1), 5000);
   // A prior authenticated close keeps its stop semantics even if its acknowledgement was lost.
-  const stopped = lostHost ? runtime?.hostDisconnected() : runtime?.close({ preserveDepartmentWaits: true, suspendInFlight: true });
-  Promise.resolve(stopped).catch(() => {}).finally(() => { native?.close(); clearTimeout(deadline); process.exit(0); });
+  const partial = initializationCleanup;
+  const stopped = partial ?? (lostHost ? runtime?.hostDisconnected() : runtime?.close(preserveWork));
+  Promise.resolve(stopped).catch(error => {
+    // A running owner's host-loss path deliberately preserves work after IPC has gone.
+    if (!partial && lostHost && error?.code === 'PROCESS_RPC_FAILED' && error.message === 'Instance process is not connected') return;
+    process.stderr.write(`Disconnected owner cleanup failed: ${error?.message ?? error}\n`);
+    process.exitCode = 1;
+  }).finally(() => { native?.close(); clearTimeout(deadline); process.exit(process.exitCode ?? 0); });
 });

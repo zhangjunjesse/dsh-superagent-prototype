@@ -1,9 +1,10 @@
 /** Controlled native protocol for real child-process business tests. This is not a DSH implementation. */
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { NativeWire } from './native-wire.mjs';
 import { nativeHash } from './native-journal.mjs';
-import { messageId } from '../../lib/process-runtime.js';
+import { localExecutorNative, messageId } from '../../lib/process-runtime.js';
 
 /** The controlled main Session accepts only after its scenario checks the original request and the actual child evidence. */
 export async function reviewDelegatedResult(tool, card, check) {
@@ -32,12 +33,22 @@ export function controlledNativeFactory(onTurn) {
   const factory = (config, peer, { managementOnly = false, isCurrent = () => true } = {}) => {
     let state = instances.get(config.instanceId);
     if (!state) { state = { sessions: new Map(), deliveries: new Map(), journal: [], cursor: 0 }; instances.set(config.instanceId, state); }
-    const active = new Set(); let closed = false, attached = false;
+    const active = new Set(); let closed = false, attached = false, stopping = false;
     let wire;
     const owner = (method, input) => wire.call(method, input);
     const event = async value => {
       const row = { seq: state.journal.length + 1, event: value }; state.journal.push(row);
       if (attached && !closed) { const ack = await owner('event', row); state.cursor = ack.cursor; }
+    };
+    // Emit raw agent transitions through the real listener. In particular a
+    // bare cancel has no cancellation provenance of its own.
+    const agents = new EventEmitter();
+    let emitted;
+    localExecutorNative(agents, undefined, () => stopping).listen(value => { emitted = event(value); });
+    const status = (agent, value) => {
+      agent.status = value;
+      agents.emit('agent/status', { agent, status: value });
+      return emitted;
     };
     const replay = async () => {
       for (const row of state.journal.filter(row => row.seq > state.cursor)) {
@@ -101,11 +112,12 @@ export function controlledNativeFactory(onTurn) {
         session.cancelCallbacks.add(cancelThisTurn);
         const runTurn = async () => {
           await new Promise(resolveTurn => setImmediate(resolveTurn));
-          if (turnCancelled) return;
+          if (stopping || turnCancelled) return;
           turnStarted = true;
           const policy = await owner('policy', { sessionId: session.id, bind: true });
-          if (turnCancelled) return;
-          session.status = 'running'; await event({ kind: 'status', sessionId: session.id, status: 'running', cancelled: false });
+          if (stopping || turnCancelled) return;
+          await status(session, 'running');
+          if (stopping || turnCancelled) return;
           const tool = async (name, args) => {
             await owner('authorize', { sessionId: session.id, operation: 'tool', toolName: name });
             return owner('tool', { sessionId: session.id, name, args, assignmentId: policy.assignmentId });
@@ -116,8 +128,7 @@ export function controlledNativeFactory(onTurn) {
           .catch(error => { if (!turnCancelled) { errors.push(error); console.error('Controlled native turn failed:', config.instanceId, session.id, error); } })
           .finally(async () => {
             session.cancelCallbacks.delete(cancelThisTurn);
-            session.status = 'idle';
-            if (!closed && !turnCancelled) await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: false }).catch(error => errors.push(error));
+            if (!closed && !turnCancelled && session.status === 'running') await status(session, 'idle').catch(error => errors.push(error));
             active.delete(pending);
           });
         active.add(pending); return { accepted: true };
@@ -126,13 +137,12 @@ export function controlledNativeFactory(onTurn) {
       if (method === 'holds') return [...state.deliveries.values()].some(row => row.input.sessionId === input.sessionId && row.input.requestId === input.requestId && row.state === 'acknowledged');
       if (method === 'cancel') {
         if (session) {
-          for (const fn of [...(session.cancelCallbacks ?? [])]) fn({ queuedOnly: Boolean(input.keepInbox) });
-          session.status = 'idle';
-          await event({ kind: 'status', sessionId: session.id, status: 'idle', cancelled: true });
+          for (const fn of [...(session.cancelCallbacks ?? [])]) fn();
+          if (session.status !== 'idle') await status(session, 'idle');
         }
         return;
       }
-      if (method === 'whenIdle') { await Promise.allSettled([...active]); return; }
+      if (method === 'whenIdle') { await session?.turnChain; return; }
       if (method === 'stopBackground') {
         if (session && input.keepInbox === false) {
           for (const fn of [...(session.cancelCallbacks ?? [])]) fn({ queuedOnly: true });
@@ -141,6 +151,7 @@ export function controlledNativeFactory(onTurn) {
       }
       if (['removePending', 'stopSubagents', 'killJobs'].includes(method)) return;
       if (method === 'runningJobs') return [];
+      if (method === 'pendingShell') return false;
       if (method === 'collectJob') return null;
       if (method === 'untilQuiet') return true;
       throw new Error(`Unsupported controlled native operation ${method}`);
@@ -149,7 +160,18 @@ export function controlledNativeFactory(onTurn) {
       try { return await dispatch(method, input); }
       catch (error) { console.error('Controlled native operation failed:', config.instanceId, method, error); throw error; }
     });
-    return { wire, async close() { if (closed) return; await Promise.allSettled([...active]); closed = true; wire.close(); } };
+    return { wire,
+      async setLifecycleStopping(value, ownerFence) {
+        if (!value || stopping) return;
+        stopping = true;
+        await ownerFence;
+        for (const session of state.sessions.values()) {
+          if (session.status === 'running' || session.cancelCallbacks?.size)
+            await wire.handler('cancel', { sessionId: session.id, keepInbox: true });
+        }
+      },
+      async close() { if (closed) return; await Promise.allSettled([...active]); closed = true; wire.close(); },
+    };
   };
   return { factory, errors, instances };
 }

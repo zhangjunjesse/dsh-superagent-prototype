@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
+import { fork } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { ProcessPeer } from './ipc.mjs';
@@ -27,6 +28,132 @@ function temporary(t) {
     rmSync(directory, { recursive: true, force: true });
   });
   return directory;
+}
+
+function forkOwner(workspace, handlers = {}) {
+  const child = fork(new URL('./child.mjs', import.meta.url), [], {
+    cwd: workspace, execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'], serialization: 'advanced', windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+  // Explicit IPC disconnect can omit the child 'close' event. Wait for exit and drained diagnostics separately.
+  const exited = Promise.all([once(child, 'exit'), once(child.stderr, 'end')]).then(([status]) => status);
+  const peer = new ProcessPeer(child, handlers, { timeoutMs: 10000 });
+  return { child, peer, exited, get stderr() { return stderr; } };
+}
+
+test('close during pending readiness reports both a long startup rejection and failed persistence before disconnect',
+  { timeout: 30000 }, async t => {
+  const directory = temporary(t), stateDir = join(directory, 'state'), workspace = join(directory, 'work');
+  mkdirSync(stateDir); mkdirSync(workspace);
+  const starting = Promise.withResolvers(), rejectReady = Promise.withResolvers();
+  const flushing = Promise.withResolvers(), rejectFlush = Promise.withResolvers();
+  const owner = forkOwner(workspace, {
+    'runtime.startup': async () => {
+      starting.resolve();
+      await rejectReady.promise;
+      throw new Error('Session recovery failed ' + 'x'.repeat(1500));
+    },
+  });
+  const { child, peer, exited } = owner;
+  let flushes = 0;
+  const host = new NativeWire(peer, 'native.host', 'native.owner', async method => {
+    if (method !== 'flush') throw new Error('Unexpected native operation ' + method);
+    flushes++;
+    flushing.resolve();
+    await rejectFlush.promise;
+    throw new Error('Persistence rejected the final flush');
+  });
+  try {
+    const initializing = peer.call('initialize', {
+      instanceId: 'fixture', organizationName: 'Fixture', brainName: 'Fixture', stateDir, workspace,
+      model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1,
+    }).then(value => ({ value }), error => ({ error }));
+    assert.equal(await Promise.race([starting.promise, initializing]), undefined);
+    const closing = peer.call('close').then(value => ({ value }), error => ({ error }));
+    // This round trip is ordered after close and before readiness is allowed to reject.
+    assert.equal(await host.call('receipt', { id: 'fixture' }, undefined, 5000), null);
+    rejectReady.resolve();
+    assert.equal(await Promise.race([flushing.promise, closing, initializing]), undefined);
+    assert.equal(existsSync(stateDir + '.lock'), true);
+    assert.equal(await host.call('receipt', { id: 'fixture' }, undefined, 5000), null);
+    rejectFlush.resolve();
+    const results = await Promise.all([initializing, closing]);
+    for (const { error } of results) {
+      assert.match(error?.message, /Session recovery failed/);
+      assert.match(error.message, /Persistence rejected the final flush/);
+    }
+    assert.equal(results[0].error.message, results[1].error.message);
+    if (child.connected) await once(child, 'disconnect', { signal: AbortSignal.timeout(5000) });
+    assert.deepEqual(await exited, [1, null]);
+    assert.equal(child.connected, false);
+    assert.equal(existsSync(stateDir + '.lock'), false);
+    assert.equal(flushes, 1);
+    assert.doesNotMatch(owner.stderr, /Native transport is closed|UnhandledPromiseRejection/);
+  } finally {
+    rejectReady.resolve(); rejectFlush.resolve();
+    host.close(); peer.close();
+    if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    await exited;
+  }
+});
+
+for (const scenario of ['concurrent close', 'flush failure', 'concurrent close and flush failure', 'disconnect']) {
+  test(`partial runtime construction keeps native persistence available until shutdown settles (${scenario})`,
+    { timeout: 30000 }, async t => {
+    const directory = temporary(t), stateDir = join(directory, 'state'), workspace = join(directory, 'work');
+    mkdirSync(stateDir); mkdirSync(workspace);
+    // TaskFiles validates this index synchronously after the nested Runtime has acquired its lock.
+    writeFileSync(join(stateDir, 'task-files.json'), JSON.stringify({ version: 0, tasks: {} }));
+    const owner = forkOwner(workspace), { child, peer, exited } = owner;
+    const entered = Promise.withResolvers(), release = Promise.withResolvers(), calls = [];
+    const host = new NativeWire(peer, 'native.host', 'native.owner', async method => {
+      calls.push(method);
+      if (method !== 'flush') throw new Error('Unexpected startup operation');
+      entered.resolve();
+      await release.promise;
+      if (scenario.includes('flush failure')) throw new Error('Persistence rejected the final flush');
+    });
+    try {
+      const initializing = peer.call(scenario === 'flush failure' ? 'initialize' : 'initializeManagement', {
+        instanceId: 'fixture', organizationName: 'Fixture', brainName: 'Fixture', stateDir, workspace,
+        model: { provider: 'fixture', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1,
+      }).then(value => ({ value }), error => ({ error }));
+      assert.equal(await Promise.race([entered.promise, initializing]), undefined, 'initializer returned before the flush');
+      assert.equal(existsSync(stateDir + '.lock'), true);
+      if (scenario === 'disconnect') {
+        child.disconnect();
+        assert.match((await initializing).error.message, /disconnected/);
+        assert.deepEqual(await exited, [1, null]);
+        assert.match(owner.stderr, /Disconnected owner cleanup failed/);
+      } else {
+        const failed = scenario.includes('flush failure');
+        const close = () => failed
+          ? assert.rejects(peer.call('close'), /Invalid task file index .*Persistence rejected the final flush/)
+          : peer.call('close').then(result => assert.deepEqual(result, { stopped: true }));
+        const closing = scenario.includes('concurrent close') ? close() : undefined;
+        // An ordered round trip after the close request proves that it still owns the open wire.
+        assert.equal(await host.call('receipt', { id: 'fixture' }, undefined, 5000), null);
+        release.resolve();
+        const { error } = await initializing;
+        assert.match(error.message, /Invalid task file index/);
+        if (failed) assert.match(error.message, /Persistence rejected the final flush/);
+        else assert.equal(error.message, 'Invalid task file index');
+        await (closing ?? close());
+        if (!failed) child.disconnect();
+        assert.deepEqual(await exited, [failed ? 1 : 0, null]);
+        if (failed) assert.match(owner.stderr, /Disconnected owner cleanup failed: Invalid task file index .*Persistence rejected the final flush/);
+      }
+      assert.equal(existsSync(stateDir + '.lock'), false);
+      assert.deepEqual(calls, ['flush']);
+      assert.doesNotMatch(owner.stderr, /Native transport is closed|UnhandledPromiseRejection/);
+    } finally {
+      release.resolve();
+      host.close(); peer.close();
+      if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+      await exited;
+    }
+  });
 }
 
 test('native IPC frames large requests and event histories without truncating Unicode or structured data', async t => {

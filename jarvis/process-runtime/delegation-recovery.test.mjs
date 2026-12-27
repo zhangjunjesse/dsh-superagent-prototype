@@ -57,6 +57,9 @@ async function organization(t, { pauseRouter = false, pauseWorker = false, start
   const rootDir = mkdtempSync(join(tmpdir(), 'delegation-recovery-'));
   const router = Promise.withResolvers(), worker = Promise.withResolvers(), cancelled = Promise.withResolvers();
   const { native, managerOptions } = ports(async ({ config, text, policy, tool }) => {
+    if (pauseWorker && policy.role === 'worker' && text.startsWith('The host restarted during this ticket.')) {
+      return tool('orchestrator_report', { state: 'ready', summary: 'Verified after restart.' });
+    }
     if (!text.startsWith('{')) return;
     const input = JSON.parse(text);
     if (policy.role === 'orchestrator' && input.kind === 'candidate') {
@@ -100,8 +103,49 @@ async function organization(t, { pauseRouter = false, pauseWorker = false, start
     await control.initialization;
     return control;
   };
-  return { rootDir, control, reopen, act, router, worker, manager: control.manager, child: control.manager.instance('child') };
+  return { rootDir, control, reopen, act, router, worker, native, manager: control.manager, child: control.manager.instance('child') };
 }
+
+test('a lifecycle cancellation before close leaves active work untouched and restart delivers exactly one recovery note', { timeout: 45000 }, async t => {
+  const { manager, control, worker, native, child, reopen } = await organization(t, { pauseWorker: true });
+  await submit(manager);
+  const ticketId = await worker.promise;
+  const sessionId = `worker-${ticketId}`, owner = native.instances.get('child');
+  const [original] = (await manager.state('child')).tickets.find(ticket => ticket.id === ticketId).assignments;
+  assert.equal(original.state, 'running');
+  const order = [], call = child.peer.call.bind(child.peer), handler = child.native.wire.handler;
+  child.peer.call = async (method, input, ...args) => {
+    if (method === 'close' && input.suspendInFlight) order.push('close');
+    const value = await call(method, input, ...args);
+    if (method === 'lifecycle.stopping') order.push('fenced');
+    return value;
+  };
+  child.native.wire.handler = (method, input, signal) => {
+    if (method === 'cancel' && input.sessionId === sessionId && owner.sessions.get(sessionId).status === 'running') order.push('cancel');
+    return handler(method, input, signal);
+  };
+  await control.close();
+  assert.deepEqual(order, ['fenced', 'cancel', 'close']);
+  const idle = owner.journal.map(row => row.event).filter(event => event.kind === 'status' && event.sessionId === sessionId && event.status === 'idle');
+  assert.deepEqual(idle, [{ kind: 'status', sessionId, status: 'idle', cancelled: true, lifecycleStopping: true }]);
+  assert.equal([...owner.deliveries.values()].some(row => row.input.text.includes('"kind":"worker_report"')), false);
+  const db = new DatabaseSync(join(child.config.stateDir, 'orchestrator.sqlite'), { readOnly: true });
+  try {
+    const suspended = JSON.parse(db.prepare('SELECT value FROM ticket WHERE id=?').get(ticketId).value);
+    assert.deepEqual(suspended.assignments, [original]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM effect WHERE kind='relay' AND value LIKE '%worker_report%'").get().n, 0);
+  } finally { db.close(); }
+  const restored = await reopen();
+  await until(async () => (await restored.manager.state('root')).tickets[0]?.ended?.outcome === 'completed');
+  const recovered = (await restored.manager.state('child')).tickets.find(ticket => ticket.id === ticketId);
+  assert.equal(recovered.assignments.length, 2);
+  assert.equal(recovered.assignments[0].endedReason, 'hostRestarted');
+  assert.equal(recovered.assignments[1].report.state, 'ready');
+  const notes = recovered.inputs.filter(input => input.kind === 'text' && input.text.startsWith('The host restarted during this ticket.'));
+  assert.equal(notes.length, 1);
+  assert.equal(recovered.undelivered.includes(notes[0].id), false);
+  assert.equal([...owner.deliveries.values()].filter(row => row.input.text.includes(notes[0].text) && row.state === 'acknowledged').length, 1);
+});
 
 test('a routed submit without a ticket restores its owner and the original Router decision after suspension', { timeout: 45000 }, async t => {
   const { control, manager, child, router, reopen } = await organization(t, { pauseRouter: true });
@@ -137,6 +181,46 @@ test('a routed submit without a ticket restores its owner and the original Route
   const timer = receiver.businessIdleTimer;
   assert.equal((await restored.manager.delegate(sender, sender.generation, request)).status, 'completed');
   assert.equal(receiver.businessIdleTimer, timer, 'passive polling must not keep a finished sibling awake');
+});
+
+test('terminal queries after a host restart reuse one stopped owner and recheck the original binding', { timeout: 45000 }, async t => {
+  const { control, manager, reopen, act } = await organization(t, { startChild: true });
+  await submit(manager);
+  await until(async () => (await manager.state('root')).tickets[0]?.ended?.outcome === 'completed');
+  const [binding] = (await manager.state('root')).delegations.outgoing;
+  const request = { ...binding.request, operation: 'query', text: undefined };
+  await control.close();
+
+  const restored = await reopen(), current = restored.manager;
+  const parent = current.instance('root'), child = current.instance('child');
+  assert.equal(child.phase, 'stopped');
+  assert.equal(child.generation, 0);
+  assert.equal(child.sleepReason, undefined);
+  assert.equal(child.explicitlyStopped, false);
+  assert.equal(child.management, undefined);
+  const opens = [];
+  current.observeProcesses((item, process, kind) => { if (item === child) opens.push([kind, process.pid]); });
+  const query = (changes = {}) => current.delegate(parent, parent.generation, { ...request, ...changes });
+  for (let i = 0; i < 5; i++) assert.equal((await query()).status, 'completed');
+  const owner = child.management;
+  assert.ok(owner?.idleTimer);
+  assert.deepEqual(opens, [['management', owner.child.pid]]);
+  assert.equal(child.generation, 0);
+  assert.equal(child.sleepReason, undefined);
+
+  await assert.rejects(query({ parentAssignmentId: 'other-assignment' }), /identity or permission conflict/);
+  assert.equal(child.management, undefined);
+  assert.equal(owner.ended, true);
+  assert.equal((await query()).status, 'completed');
+  const beforeStop = child.management;
+  assert.ok(beforeStop?.idleTimer);
+  await act('child', 'stop');
+  assert.equal(beforeStop.ended, true);
+  assert.equal(child.explicitlyStopped, true);
+  assert.equal(child.management, undefined);
+  await query();
+  assert.equal(child.management, undefined, 'a query after an explicit stop must release its owner immediately');
+  assert.equal(child.generation, 0);
 });
 
 test('an accepted parent stop fences a cold wake waiting on model checks', { timeout: 45000 }, async t => {
@@ -400,4 +484,62 @@ test('parent query after a middle owner crash recovers the exact live descendant
   assert.equal(await parentReviewed.promise, parent.request.parentTicketId);
   await Promise.all(['alpha', 'beta', 'gamma'].map(quiet));
   assert.deepEqual(native.errors, []);
+});
+
+test('a rejected session recovery flushes before failed startup returns and preserves the active child binding',
+  { timeout: 45000 }, async t => {
+  const { manager, worker } = await organization(t, { pauseWorker: true });
+  await submit(manager);
+  const ticketId = await worker.promise, parent = manager.instance('root');
+  const outgoing = async () => (await manager.state('root')).delegations.outgoing[0];
+  await until(async () => (await outgoing())?.snapshot?.ticketId === ticketId);
+  const before = await outgoing();
+  assert.equal(before.accepted, true);
+  const nativeFactory = manager.nativeFactory, delegate = manager.delegate.bind(manager);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), stops = [];
+  let flushes = 0;
+  manager.delegate = (source, generation, request, options) => {
+    if (request.operation === 'stop') stops.push(request.delegationId);
+    return delegate(source, generation, request, options);
+  };
+  manager.nativeFactory = (config, peer, options) => {
+    const host = nativeFactory(config, peer, options), handler = host.wire.handler;
+    if (config.instanceId === 'root' && !options.managementOnly) {
+      let rejected = false;
+      host.wire.handler = async (method, input, signal) => {
+        if (method === 'ensure') { rejected = true; throw new Error('Session recovery unavailable'); }
+        if (rejected && method === 'flush') {
+          flushes++;
+          entered.resolve(host);
+          await release.promise;
+        }
+        return handler(method, input, signal);
+      };
+    }
+    return host;
+  };
+  const restarting = manager.restart('root').then(value => ({ value }), error => ({ error }));
+  try {
+    const host = await Promise.race([entered.promise, restarting]);
+    assert.ok(host.wire, 'initialization returned before the final flush');
+    assert.equal(existsSync(parent.config.stateDir + '.lock'), true);
+    assert.equal(await host.wire.call('receipt', { id: 'fixture' }, undefined, 5000), null);
+  } finally {
+    release.resolve();
+    manager.nativeFactory = nativeFactory;
+  }
+  const result = await restarting;
+  assert.match(result.error?.message, /Session recovery unavailable/);
+  assert.doesNotMatch(result.error.message, /cleanup failed|Native transport is closed/i);
+  assert.equal(flushes, 1);
+  assert.equal(existsSync(parent.config.stateDir + '.lock'), false);
+  assert.deepEqual(stops, []);
+  await manager.start('root');
+  const after = await outgoing();
+  assert.deepEqual(after.request, before.request);
+  assert.equal(after.finished, undefined);
+  assert.equal(after.snapshot.ticketId, ticketId);
+  const ticket = (await manager.state('child')).tickets.find(item => item.id === ticketId);
+  assert.ok(ticket);
+  assert.equal(ticket.ended, undefined);
 });

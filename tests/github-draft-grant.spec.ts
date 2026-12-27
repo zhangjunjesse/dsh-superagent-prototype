@@ -198,12 +198,12 @@ it.each(['请管理部派研发部', '请让研发管理部安排研发部'])('k
   expect(h.gateway.service.draftRequirement(work.ticketId)).toMatchObject({ repository: 'acme/widget' })
 })
 
-it('accepts the complete group order captured during the remote-candidate acceptance run', async () => {
+it('accepts the complete group order with an explicit remote candidate', async () => {
   const h = fixture()
-  const text = '请研发管理部验证交付结果并安排研发部承办。请在 zhangjunjesse/dsh-superagent-prototype 从 codex/sj-eval-18-remote 到 codex/sj-eval-17-base 开一个草稿 PR，仅使用远端已有提交，不合并、不发布。'
+  const text = '请研发管理部验证交付结果并安排研发部承办。请在 example-team/sample-project 从 codex/sample-18-remote 到 codex/sample-17-base 开一个草稿 PR，仅使用远端已有提交，不合并、不发布。'
   const work = await h.open(text)
-  expect(h.gateway.service.draftGrant(work.ticketId)).toMatchObject({ repository: 'zhangjunjesse/dsh-superagent-prototype',
-    head: 'codex/sj-eval-18-remote', base: 'codex/sj-eval-17-base', draft: true, allowPush: false })
+  expect(h.gateway.service.draftGrant(work.ticketId)).toMatchObject({ repository: 'example-team/sample-project',
+    head: 'codex/sample-18-remote', base: 'codex/sample-17-base', draft: true, allowPush: false })
   expect(h.gateway.service.draftRequirement(work.ticketId)).toMatchObject({ workRef: work.workRef, ticketId: work.ticketId })
 })
 

@@ -131,7 +131,10 @@ describe('in-place original Worker capability configuration', () => {
     await localSubmit(runtime, 'new')
     await wait(async () => expect((await runtime.state()).tickets).toHaveLength(2))
     await wait(() => expect(native.policies.filter(policy => policy.role === 'worker')).toHaveLength(2))
-    expect(native.policies.filter(policy => policy.role === 'worker').at(-1)).toMatchObject({ allowedTools: expect.arrayContaining(['read', 'write']), selectedSkills: ['original-skill', 'new-skill'] })
+    // Sessions publishes the exact granted skills in canonical order for a stable policy signature.
+    expect(native.policies.filter(policy => policy.role === 'worker').at(-1)).toMatchObject({
+      allowedTools: expect.arrayContaining(['read', 'write']), selectedSkills: ['new-skill', 'original-skill'],
+    })
     expect((await runtime.state()).tickets.find(ticket => ticket.id === before.id)).toEqual(before)
     expect(native.errors).toEqual([])
   })
@@ -262,15 +265,21 @@ describe('in-place original Worker capability configuration', () => {
 
   it('updates stopped durable work through management ownership without starting a Session or changing the task', async () => {
     const config = configuration()
+    const release = Promise.withResolvers<void>()
     const first = fixture(config, async turn => {
       if (!turn.text.startsWith('{')) return
       if (turn.policy.role === 'orchestrator') await routeOriginal(turn)
-      else await turn.tool('orchestrator_report', { state: 'progress', summary: 'Original durable work has not completed' })
+      else {
+        await turn.tool('orchestrator_report', { state: 'progress', summary: 'Original durable work has not completed' })
+        await release.promise
+      }
     })
     await localSubmit(first.runtime, 'offline')
-    await wait(async () => expect((await first.runtime.state()).tickets[0]?.assignments.at(-1)?.report?.state).toBe('waiting'))
+    await wait(async () => expect((await first.runtime.state()).tickets[0]?.assignments.at(-1)?.report?.state).toBe('progress'))
     const before = (await first.runtime.state()).tickets[0]!
-    await first.runtime.close()
+    const closing = first.runtime.close()
+    release.resolve()
+    await closing
     const native = controlledNative(), denied = async () => { throw new Error('Management must not execute a Session') }
     const runtime = createProcessRuntime(config, { run: denied, cancel: denied }, { native: native.native, managementOnly: true }); runtimes.push(runtime)
     await runtime.capabilitiesHold({ operationId: 'change', held: true, frozen: true })

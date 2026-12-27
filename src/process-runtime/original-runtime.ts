@@ -130,6 +130,20 @@ function verifyAdoption(runtime: Runtime, config: ProcessRuntimeConfig, adoption
     || source.principalId !== undefined && source.principalId !== adoption.identity.principalId)) throw new Error('Adopted source identity does not match the original Gateway')
 }
 
+/** A synchronous constructor cannot return the partial owner. Retain its cleanup for the IPC caller. */
+export class ProcessInitializationError extends Error {
+  private readonly settled: Promise<PromiseSettledResult<void>[]>
+  constructor(cause: unknown, cleanup: Promise<void>) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause })
+    // Observe a rejection immediately, even for synchronous callers that handle the error later.
+    this.settled = Promise.allSettled([cleanup])
+  }
+  async waitForCleanup(): Promise<void> {
+    const [result] = await this.settled
+    if (result?.status === 'rejected') throw result.reason
+  }
+}
+
 /** Owns no replacement task loop: all local business rules are the original Runtime's. */
 export class OriginalProcess {
   readonly runtime: Runtime
@@ -307,10 +321,14 @@ export class OriginalProcess {
             }))
         },
         executionHeld: () => this.draining || (this.capabilityDrain?.frozen ?? false),
+        lifecycleStopping: () => this.draining,
         beforeWorkerFile: (ticket, assignment) => this.reconcileResearch(ticket, assignment),
         beforeWorkerResume: () => this.recoverResearchBeforeRestart(),
         authorizeCapabilityStop: operationId => this.capabilityDrain.authorizeStop(operationId),
         engine: { resumeCompletedCommands: true,
+          localRecovery: (ticket, assignment) => !this.closing && !this.pump.workerStopPending(ticket.id, ticket.decisionId)
+            && !this.localCleanup.has(assignment.id) && !this.retries.pending(ticket) && !this.departments.held(ticket)
+            && !this.delegated.remote(ticket, assignment),
           retry: { request: (ticket, assignment, eligible) => this.retries.request(ticket, assignment, eligible) },
           admission: { evaluate: trigger => !this.draining && this.capabilityDrain.evaluate(trigger), resume: ticket => !this.draining && this.capabilityDrain.resume(ticket),
             frozen: () => this.draining || this.capabilityDrain.frozen },
@@ -611,8 +629,21 @@ export class OriginalProcess {
       this.priorDrafts = new PriorDraftChecks(runtime.store, this.gateway, config.instanceId, ticketId => this.delegated.results(ticketId))
       this.ready = runtime.ready
     } catch (error) {
-      this.unregister?.(); ledger?.close(); void runtime?.stop(); throw error
+      if (runtime) throw new ProcessInitializationError(error, this.abortInitialization(runtime))
+      ledger?.close()
+      throw error
     }
+  }
+  private async abortInitialization(runtime: Runtime): Promise<void> {
+    // Stop synchronously before the deferred startup can install sessions. Keep the ledger
+    // and transport available until the nested owner has flushed and released its lock.
+    this.draining = true
+    const results = await Promise.allSettled([runtime.stop(), runtime.ready,
+      ...this.sourceScopes.reverse().map(async scope => scope.dispose())])
+    const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+    try { this.unregister?.() } catch (error) { failures.push(error) }
+    try { this.ledger.close() } catch (error) { failures.push(error) }
+    if (failures.length) throw new AggregateError(failures, failures.map(String).join(', '))
   }
   async reapplyCopySeed() {
     return reapplyCopySeed({
@@ -823,7 +854,7 @@ export class OriginalProcess {
         if (current && liveTicket(current) && latestAssignment(current)?.id === first.id && latestAssignment(current)?.state === 'running'
           && latestAssignment(current)?.report?.at === first.report?.at
           && (store.get(key)?.[0]?.pendingOperation || store.get(key)?.[0]?.pendingReady) && !this.closing)
-          engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` })
+          engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` }, 'executor')
       }
     }
   }
@@ -1193,7 +1224,16 @@ export class OriginalProcess {
     const review = assignment?.resultReviews?.at(-1)
     if (!ticket || !liveTicket(ticket) || !assignment || assignmentId && assignment.id !== assignmentId || !review || reviewId && review.id !== reviewId) throw new Error('Result review is no longer current')
     if (this.delegated.remote(ticket, assignment)) return this.delegated.prepareReview(ticketId, assignment.id, review.id)
-    if (!await this.stopLocalExecution(ticketId, assignment.id)) throw new Error('The original Worker assignment changed while stopping execution')
+    // A newer note can invalidate this review without changing either ID. Never stop its worker for stale evidence.
+    if (this.runtime.engine.pendingReview(ticket)?.id !== review.id) throw new Error('Result review is stale; read the current task and evidence')
+    const stopping = this.stopLocalExecution(ticketId, assignment.id)
+    if (!await stopping) throw new Error('The original Worker assignment changed while stopping execution')
+    const current = this.runtime.store.tickets.get(ticketId)
+    if (!current || this.runtime.engine.pendingReview(current)?.id !== review.id) {
+      const cleanup = this.localCleanup.get(assignment.id)
+      if (cleanup?.work === stopping && cleanup.settled && !this.retries.pending(ticket)) this.localCleanup.delete(assignment.id)
+      throw new Error('Result review is stale; read the current task and evidence')
+    }
     this.runtime.store.set(localHandoffs(assignment.id), { reviewId: review.id, evidenceRef: review.evidenceRef })
   }
   /** Review and retry share every cleanup invocation so no old stop can arrive after a replacement reuses the Worker Session. */

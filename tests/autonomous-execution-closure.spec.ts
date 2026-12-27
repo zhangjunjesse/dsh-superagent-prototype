@@ -212,9 +212,9 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
         ...(id === 'management'
           ? {
             delegationTargets: [
-              { instanceId: 'dev', organizationName: 'TTJF-研发部', description: 'Implements fixes and tests', tools: ['read', 'write'] },
-              { instanceId: 'qa', organizationName: 'TTJF-测试验收部', description: 'Independent browser & functional verification', tools: ['read', 'grep'] },
-              { instanceId: 'review', organizationName: 'TTJF-质量审核部', description: 'Independent code quality & security review', tools: ['read', 'grep'] },
+              { instanceId: 'dev', organizationName: 'SAMPLE-研发部', description: 'Implements fixes and tests', tools: ['read', 'write'] },
+              { instanceId: 'qa', organizationName: 'SAMPLE-测试验收部', description: 'Independent browser & functional verification', tools: ['read', 'grep'] },
+              { instanceId: 'review', organizationName: 'SAMPLE-质量审核部', description: 'Independent code quality & security review', tools: ['read', 'grep'] },
             ],
           }
           : { allowedParents: ['management'] }),
@@ -435,7 +435,7 @@ describe('Module 2, 3 & 4: non-destructive suspend, blocked draft artifacts + de
         ...(id === 'management'
           ? {
             delegationTargets: [
-              { instanceId: 'qa', organizationName: 'TTJF-测试验收部', description: 'Verifies predecessor patch', tools: ['read'] },
+              { instanceId: 'qa', organizationName: 'SAMPLE-测试验收部', description: 'Verifies predecessor patch', tools: ['read'] },
             ],
           }
           : { allowedParents: ['management'] }),

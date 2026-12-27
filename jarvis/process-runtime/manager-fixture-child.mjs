@@ -2,7 +2,7 @@
 import { readFileSync, existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ProcessPeer } from './ipc.mjs';
-let config, managementOnly = false, capabilityHold, capabilityTasks = [], stopBlocked = false, stopCalls = 0;
+let config, managementOnly = false, capabilityHold, capabilityTasks = [], stopBlocked = false, stopCalls = 0, holdOnDisconnect = false;
 const capabilityActivity = () => ({ instanceId: config.instanceId, held: Boolean(capabilityHold), operationId: capabilityHold?.operationId,
   frozen: capabilityHold?.frozen === true, busy: capabilityTasks.length > 0, tasks: capabilityTasks,
   fingerprint: capabilityTasks.length ? JSON.stringify(capabilityTasks.map(task => task.id)) : 'fixture-idle' });
@@ -52,7 +52,12 @@ const peer = new ProcessPeer(process, {
   taskMaterials(input) { return peer.call('taskMaterials', input); },
   'test.capabilityTask'(task) { capabilityTasks.push(task); return capabilityActivity(); },
   'test.stopBlocked'(input) { stopBlocked = input.blocked; return { stopCalls, stopBlocked }; },
+  'test.disconnectAndHold'() {
+    holdOnDisconnect = true;
+    setInterval(() => {}, 60000);
+    process.disconnect();
+  },
   'lifecycle.drain'() { return { stopped: true }; },
   close() { return { stopped: true }; },
 });
-process.on('disconnect', () => process.exit(0));
+process.on('disconnect', () => { if (!holdOnDisconnect) process.exit(0); });

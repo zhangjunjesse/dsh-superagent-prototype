@@ -205,7 +205,7 @@ beforeEach(async () => {
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         agents.get(sessionId)!.status = 'running'
       })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
+      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(() => { agents.get(sessionId)!.status = 'idle' }), whenIdle: async () => {} } as never)
       bindScopeParent(agents.get(sessionId)!, preset)
     }),
     selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
@@ -1448,15 +1448,26 @@ it('releases the database and the state directory lock when it fails to start, s
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
 
-it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
+it('recovers work once, keeps the PR subscription through the next restart and announces the merge on completion', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
-  // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Preparing changes' })
+  // Work interrupted before the PR exists needs a new assignment and one recovery note.
   const before = runtime.store.tickets.get(ticket.id)!
   runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id)
   await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
-  // The PR merged before the restart; the recovered work goes on, and nothing is said yet.
+  const recovered = runtime.store.tickets.get(ticket.id)!
+  expect(recovered.assignments).toHaveLength(2)
+  expect(recovered.inputs.filter(item => item.kind === 'text' && item.text.includes('host restarted'))).toHaveLength(1)
+  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
+  expect(runtime.store.threads.get('github:42')?.subscriptions).toContain(ticket.id)
+  const assignment = runningAssignment(recovered)!.id
+  runtime.engine.assignmentInterrupted(ticket.id, assignment)
+  await runtime.idle()
+  const waiting = runtime.store.tickets.get(ticket.id)!
+  expect(waiting.assignments).toHaveLength(2)
+  expect(runningAssignment(waiting)).toMatchObject({ id: assignment, execution: { disposition: 'waiting', attempts: 0 } })
+  expect(waiting.inputs).toEqual(recovered.inputs)
+  // The PR merged before the replacement began. Its remaining work must finish first.
   const merged = { number: 42, state: 'closed', merged: true, merged_at: before.assignments[0]!.createdAt, html_url: 'https://github.com/acme/widgets/pull/42',
     user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
   await observePull(runtime.context(githubKind), merged)
@@ -1482,7 +1493,8 @@ it('restarts a worker that was mid-work when the host stopped with the recovery 
     stopping.emit('agent/status', { agent, status: 'idle' } as never)
     stopping.emit('agent/error', { agent, turn: 1, step: 1, error: Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) } as never)
   })
-  const next = await restart()
+  // Restart with the original source present so the original grant can be revalidated.
+  const next = await restart({}, {}, { initialize: owner => { owner.sources.register(feishuKind) } })
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
@@ -1505,21 +1517,25 @@ it('keeps the report of a blocked, failed or ready worker whose turn ends, and r
   }
 })
 
-it('relays the status-request hint when a worker\'s turn ends with no text and no report', async () => {
+it('queues a single continuation and reports the facts when a worker ends silently', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   const agent = agents.get(sessionId)! as { status: string }
   agent.status = 'idle'
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting' }))
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'waiting',
-    summary: expect.stringContaining('orchestrator_ticket_request_status') })
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.execution)
+    .toMatchObject({ disposition: 'active', attempts: 1, turnPurpose: 'continuation' }))
+  await runtime.idle()
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
+  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'progress',
+    read: `ticket/${ticket.id}/assignments`, last_worker_report: null, turn_purpose: 'work', managed_background_work: false, continuation_required: true })
 })
 
 it('fails a ticket at once on a worker error that is not passing, and relays it', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1, error: new Error('Invalid tool schema') } as never)
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Invalid tool schema') }))
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'failed' })
+  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'failed',
+    last_worker_report: null, continuation_required: false })
 })
 
 it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
@@ -1736,7 +1752,8 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'progress' })
   // The host stops, and its jobs end with it.
   jobs = jobRegistry(); services.jobs = jobs.service
-  const next = await restart()
+  // Restart with the original source present so the original grant can be revalidated.
+  const next = await restart({}, {}, { initialize: owner => { owner.sources.register(feishuKind) } })
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
   expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
@@ -1869,7 +1886,8 @@ it('gives the Assignment a restart starts the messages the replaced one had deli
   expect(sent()).toBe(1)
   const inbox = (agents.get(sessionId)! as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
   inbox.nextTurn.length = 0; inbox.nextStep.length = 0
-  const next = await restart()
+  // Restart with the original source present so the original grant can be revalidated.
+  const next = await restart({}, {}, { initialize: owner => { owner.sources.register(feishuKind) } })
   await next.ready; await next.idle()
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
   expect(sent()).toBe(2)

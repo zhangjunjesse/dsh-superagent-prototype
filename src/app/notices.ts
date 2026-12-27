@@ -1,11 +1,11 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, key, latestAssignment, liveTicket, reportReference, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, key, latestAssignment, liveTicket, reportReference, type DomainEvent, type EngineForExecutor, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
 import type { Store } from './store.ts'
-import { hasExternalAsker, ticketCard } from './cards.ts'
+import { hasExternalAsker, ticketCard, workerExecutionFacts } from './cards.ts'
 
 /**
  * A background notice tuple for the main Session: `[name, value, summary]`, where `name` is the coalescing key in
@@ -106,17 +106,23 @@ export function followupRelay(message: { trigger_id: string },
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
 export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
-  // The status input and its delivery both touch the ticket. Neither is evidence for another Router turn.
   const assignment = latestAssignment(ticket)
-  const id = state === 'waiting' && assignment?.report?.state === 'waiting'
-    ? key('worker-waiting', ticket.id, assignment.id, text, replyTo ?? '', ticket.attention?.id ?? '',
+  const facts = workerExecutionFacts(ticket, assignment)
+  const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
+  const read = assignment?.report?.summary === text ? `ticket/${ticket.id}/result` : `ticket/${ticket.id}/assignments`
+  const body = JSON.stringify({ kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state,
+    ...replyTo ? { answer_to: replyTo } : {}, ...facts, ...summary, read })
+  let id: string
+  if (state === 'waiting' && assignment?.report?.state === 'waiting' && facts.managed_background_work !== true) {
+    // A status probe alone is no new waiting notice. An observed background timeout is separate evidence.
+    id = key('worker-waiting', ticket.id, assignment.id, text, replyTo ?? '', ticket.attention?.id ?? '',
       assignment.resultReviews?.at(-1)?.id ?? '', assignment.report.summary ? reportReference(assignment)! : '',
       ticket.inputs.findLast(input => !input.id.startsWith('status:'))?.id ?? '')
-    : key('worker-result', ticket.id, ticket.updatedAt, text)
-  const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
-  const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
-    ...summary, read: `ticket/${ticket.id}/result` }
-  return { id: `report:${id}`, text: JSON.stringify(report) }
+  } else if (state === 'progress' && !replyTo && facts.continuation_required && assignment?.execution) {
+    // Consecutive quiet turns can share both a summary and a clock tick.
+    id = key('worker-continuation', ticket.id, assignment.id, assignment.execution.requestId ?? String(assignment.execution.revision), body)
+  } else id = key('worker-result', ticket.id, ticket.updatedAt, text, body)
+  return { id: `report:${id}`, text: body }
 }
 /**
  * Converts a worker report recorded on `ticket` into a main-Session relay: a question for a person produces a
@@ -124,10 +130,10 @@ export function resultRelay(ticket: Ticket, state: string, text: string, replyTo
  * routine `progress` reports without `answers` stay internal.
  * @returns The steering `Relay`, or `undefined` when the report is not relayed to the main Session.
  */
-export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>): Relay | undefined {
+export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>,
+  engine?: Pick<EngineForExecutor, 'pendingReview'>): Relay | undefined {
   // The result-review relay carries the original goal and evidence. A ready-looking duplicate must not suggest delivery.
-  const review = latestAssignment(ticket)?.resultReviews?.at(-1)
-  if (['ready', 'dropped', 'blocked', 'failed'].includes(report.state) && review && !review.decision && review.summary === report.summary) return undefined
+  if (['ready', 'dropped', 'blocked', 'failed'].includes(report.state) && engine?.pendingReview(ticket)?.summary === report.summary) return undefined
   const asked = report.question ? ticket.attention : undefined
   if (ticket.mandate.basis?.via === 'delegation' && !ticket.channels.length && (asked || ticket.ended)) {
     const answer = report.answers && ticket.answers?.includes(report.answers) ? report.answers : undefined

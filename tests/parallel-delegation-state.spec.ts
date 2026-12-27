@@ -22,14 +22,17 @@ afterEach(() => {
 const childSnapshot = (request: DelegationRequest, patch: Partial<DelegationSnapshot> = {}): DelegationSnapshot => ({
   delegationId: request.delegationId, parentTicketId: request.parentTicketId, parentAssignmentId: request.parentAssignmentId,
   childInstanceId: request.targetInstanceId, status: 'running', ticketId: 'child-ticket', assignmentId: 'child-assignment',
-  summary: 'Verified child result', receipts: {}, ...patch,
+  summary: 'Verified child result', ...patch,
+  receipts: { ...(!('ticketId' in patch) || patch.ticketId ? { [key(request.delegationId, 'submit')]: 'applied' as const } : {}), ...patch.receipts },
 })
 
 type Reply = Partial<DelegationSnapshot>
-async function parallelFixture(child: (request: DelegationRequest) => Reply | Promise<Reply>, initial?: 'parallel' | 'missing' | 'single' | 'inspected' | 'recovery', research?: string) {
-  const directory = mkdtempSync(join(tmpdir(), 'process-delegation-race-')), store = new Store(join(directory, 'core.sqlite'))
+type SavedParent = { directory: string; ticketId: string; clock: number }
+async function parallelFixture(child: (request: DelegationRequest) => Reply | Promise<Reply>, initial?: 'parallel' | 'missing' | 'single' | 'inspected' | 'recovery',
+  research?: string, saved?: SavedParent) {
+  const directory = saved?.directory ?? mkdtempSync(join(tmpdir(), 'process-delegation-race-')), store = new Store(join(directory, 'core.sqlite'))
   opened.push({ directory, store })
-  let clock = 0, proxy: DelegationExecutor
+  let clock = saved?.clock ?? 0, proxy: DelegationExecutor
   const held = false
   const localStarts: string[] = [], reviews: string[] = []
   const tools: ('read' | 'write')[] = initial === 'inspected' || initial === 'recovery' || (initial === 'single' && !research) ? ['read', 'write'] : ['read']
@@ -68,12 +71,18 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
   })
   const original = message('original')
   if (research) original.text = research
-  engine.receive(original)
-  proxy.select(original.id, initial === 'single' ? targets[1]! : initial ? targets : 'child', initial === 'missing' ? [{
-    id: 'check-input', kind: 'environment', resource: 'input', operation: 'read', required: true, description: 'Verified input', targetInstanceId: 'review',
-  }] : undefined, selection)
-  const decision = engine.decide(original.id, { kind: 'accept', title: 'Inspect', scope: original.text, reason: 'explicit user request' })
-  const ticketId = decision.ticketId!
+  if (!saved) {
+    engine.receive(original)
+    proxy.select(original.id, initial === 'single' ? targets[1]! : initial ? targets : 'child', initial === 'missing' ? [{
+      id: 'check-input', kind: 'environment', resource: 'input', operation: 'read', required: true, description: 'Verified input', targetInstanceId: 'review',
+    }] : undefined, selection)
+  }
+  const ticketId = saved?.ticketId ?? engine.decide(original.id, { kind: 'accept', title: 'Inspect', scope: original.text, reason: 'explicit user request' }).ticketId!
+  const closeForRestart = (): SavedParent => {
+    store.close()
+    opened.splice(opened.findIndex(entry => entry.store === store), 1)
+    return { directory, ticketId, clock }
+  }
   const current = () => store.tickets.get(ticketId)!
   const input = (operation: 'append' | 'answer', id: string) => {
     const trigger = message(id, operation, current())
@@ -84,7 +93,7 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
     const assignment = latestAssignment(current())!, review = assignment.resultReviews!.at(-1)!
     return engine.resolveResultReview(ticketId, assignment.id, review.id, { kind: 'accept', summary: 'Original goal and current evidence verified.' })
   }
-  if (!initial) {
+  if (!saved && !initial) {
     await proxy.tick()
     const first = latestAssignment(current())!, review = first.resultReviews!.at(-1)!
     await proxy.prepareReview(ticketId, first.id, review.id)
@@ -93,8 +102,614 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
   }
   const assignment = () => latestAssignment(current())!
   const row = (id: string) => proxy.list().find(binding => binding.parallelTarget === id)!
-  return { store, engine, localStarts, get proxy() { return proxy }, restart: (prepare?: () => Promise<void>, inspect?: Inspect) => { proxy = bind(prepare, inspect) }, current, assignment, row, input, accept, reviews }
+  return { store, engine, localStarts, get proxy() { return proxy }, restart: (prepare?: () => Promise<void>, inspect?: Inspect) => { proxy = bind(prepare, inspect) }, current, assignment, row, input, accept, reviews, closeForRestart }
 }
+
+/** Keep the two independent child receipts across a full restart of the parent. */
+async function pollingPair(qa: Reply = { status: 'completed', summary: 'First result' },
+  review: Reply = { status: 'running', summary: 'Second result' }, onAnswer?: (reply: Reply, request: DelegationRequest) => void) {
+  const calls: DelegationRequest[] = [], receipts = new Map<string, DelegationSnapshot['receipts']>()
+  const operations = (id: string) => calls.filter(r => r.targetInstanceId === id).map(r => r.operation)
+  const child = (request: DelegationRequest): Reply => {
+    const id = request.targetInstanceId
+    calls.push(request)
+    if (request.operation === 'submit') receipts.set(id, {})
+    const applied = receipts.get(id)
+    if (!applied) return { status: 'missing', ticketId: undefined, assignmentId: undefined, summary: undefined }
+    if (request.operation !== 'query') applied[request.commandId] = 'applied'
+    const reply = id === 'qa' ? qa : review
+    if (request.operation === 'answer') onAnswer?.(reply, request)
+    return { ticketId: 'ticket-' + id, assignmentId: 'assignment-' + id, receipts: { ...applied },
+      ...(request.operation === 'stop' ? { status: 'stopped' as const, executionStopped: true, awaitingWorker: reply.awaitingWorker } : reply) }
+  }
+  const h = await parallelFixture(child, 'parallel')
+  await h.proxy.tick()
+  for (const id of ['qa', 'review']) expect(operations(id)).toEqual(['query', 'submit'])
+  calls.length = 0
+  const restart = (parent: typeof h) => parallelFixture(child, 'parallel', undefined, parent.closeForRestart())
+  return { h, restart, review, operations }
+}
+
+it('parks the completed sibling before review across a parent restart, without repeated queries or writes', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const pair = await pollingPair()
+    let h = pair.h
+    const first = h.row('qa')
+    expect(first).toMatchObject({ accepted: true, snapshot: { status: 'completed', receipts: { [first.request.commandId]: 'applied' } } })
+    expect(first.finished).not.toBe(true)
+    expect(first.snapshot?.executionStopped).not.toBe(true)
+    expect(first.reviewId).toBeUndefined()
+    expect(h.assignment().report?.state).toBe('waiting')
+    for (const restart of [false, true]) {
+      if (restart) h = await pair.restart(h)
+      const changes = () => h.store.db.prepare('SELECT total_changes() AS n').get()!.n
+      const before = changes(), queries = pair.operations('review').length
+      for (let i = 0; i < 8; i++) {
+        now.mockReturnValue(Date.now() + 2500)
+        await h.proxy.tick()
+      }
+      expect(pair.operations('review').slice(queries)).toEqual(Array(8).fill('query'))
+      expect(pair.operations('qa')).toEqual([])
+      expect(changes()).toBe(before)
+      expect(h.row('qa')).toEqual(first)
+      expect(h.assignment().resultReviews).toBeUndefined()
+      expect(h.reviews).toEqual([])
+    }
+    pair.review.status = 'completed'
+    now.mockReturnValue(Date.now() + 2500)
+    await h.proxy.tick()
+    const combined = h.assignment().resultReviews!
+    expect(combined).toHaveLength(1)
+    expect(combined[0]!.summary).toMatch(/First result[\s\S]+Second result/)
+    expect(h.reviews).toEqual([combined[0]!.id])
+    for (const id of ['qa', 'review']) expect(h.row(id).reviewId).toBe(combined[0]!.id)
+    const resumed = await pair.restart(h)
+    await resumed.proxy.tick()
+    expect(resumed.proxy.canIdle).toBe(true)
+    expect(resumed.assignment().resultReviews).toEqual(combined)
+    expect(resumed.reviews).toEqual([])
+    expect(pair.operations('qa')).toEqual([])
+    expect(pair.operations('review')).toHaveLength(17)
+  } finally { now.mockRestore() }
+})
+
+it('assembles one local review on recovery when both terminal snapshots predate the group review', async () => {
+  const pair = await pollingPair(), pending = pair.h.row('review')
+  const name = family<typeof pending, [string]>('process-delegation:out:')(key(pair.h.current().id, pair.h.assignment().id, 'review'))
+  pair.review.status = 'completed'
+  pair.h.store.set(name, { ...pending, snapshot: { ...pending.snapshot!, status: 'completed' } })
+  expect(pair.h.assignment().resultReviews).toBeUndefined()
+  const h = await pair.restart(pair.h)
+  await h.proxy.tick()
+  await h.proxy.tick()
+  expect(h.assignment().resultReviews).toHaveLength(1)
+  const review = h.assignment().resultReviews![0]!
+  expect(review.summary).toMatch(/First result[\s\S]+Second result/)
+  expect(h.reviews).toEqual([review.id])
+  for (const id of ['qa', 'review']) {
+    expect(h.row(id).reviewId).toBe(review.id)
+    expect(pair.operations(id)).toEqual([])
+  }
+})
+
+it.each(['denied', 'missing', 'awaiting worker'] as const)('refreshes an inconsistent settled append (%s) before local recovery', async fault => {
+  const pair = await pollingPair(), { h, operations } = pair
+  const inputs = [h.input('append', 'first'), h.input('append', 'second')]
+  await h.proxy.tick()
+  expect(h.current().undelivered).toEqual([])
+  const first = h.row('qa'), second = h.row('review')
+  const binding = family<typeof first, [string]>('process-delegation:out:')
+  const ticketId = h.current().id, assignmentId = h.assignment().id
+  const name = (target: string) => binding(key(ticketId, assignmentId, target))
+  const command = Object.values(first.commands).find(c => c.inputId === inputs[0]!.id)!
+  expect(command).toMatchObject({ settled: true, request: { operation: 'append' } })
+  const id = command.request.commandId, snapshot = first.snapshot!
+  expect(snapshot.receipts[id]).toBe('applied')
+  if (fault === 'missing') delete snapshot.receipts[id]
+  else if (fault === 'awaiting worker') snapshot.awaitingWorker = [id]
+  else snapshot.receipts[id] = 'denied'
+  h.store.set(name('qa'), first)
+  h.store.set(name('review'), { ...second, snapshot: { ...second.snapshot!, status: 'completed' } })
+  pair.review.status = 'completed'
+  const resumed = await pair.restart(h), before = operations('qa').length
+  const poll = resumed.proxy.tick()
+  expect(resumed.reviews).toEqual([])
+  await poll
+  expect(operations('qa').slice(before)).toEqual(['query'])
+  expect(resumed.row('qa').snapshot!.receipts[id]).toBe('applied')
+  expect(resumed.reviews).toHaveLength(1)
+  const bad = resumed.row('qa')
+  bad.snapshot!.receipts[id] = 'denied'
+  resumed.store.set(name('qa'), bad)
+  expect(() => resumed.accept()).toThrow(/append/i)
+  await resumed.proxy.tick()
+  expect(operations('qa').slice(before)).toEqual(['query', 'query'])
+  expect(resumed.reviews).toHaveLength(1)
+  resumed.accept()
+})
+
+it.each(['cancel', 'shutdown'])('drains a requeued applied append during %s', async mode => {
+  const qa: Reply = { status: 'running' }
+  const { h, operations } = await pollingPair(qa)
+  const input = h.input('append', 'update')
+  await h.proxy.tick()
+  const row = h.row('qa'), command = Object.values(row.commands).find(c => c.inputId === input.id)!
+  expect(command).toMatchObject({ settled: true, request: { operation: 'append' } })
+  const id = command.request.commandId
+  expect(row.snapshot!.receipts[id]).toBe('applied')
+  qa.awaitingWorker = [id]
+  if (mode === 'shutdown') await h.proxy.shutdown()
+  else {
+    h.engine.stopTicket(h.current().id, 'Cancel the group')
+    await h.proxy.tick()
+  }
+  for (const branch of ['qa', 'review']) {
+    expect(operations(branch)).toEqual(['query', 'append', 'query', 'stop'])
+    expect(h.row(branch)).toMatchObject({ finished: true, stopped: true, snapshot: { executionStopped: true } })
+    expect(h.row(branch).error).toBeUndefined()
+  }
+  expect(h.row('qa').snapshot!.awaitingWorker).toEqual([id])
+  expect(h.reviews).toEqual([])
+})
+
+for (const operation of ['submit', 'answer'] as const) {
+  it.each(['denied', 'missing', 'awaiting worker'])('requires the original ' + operation + ' receipt after a second answer (%s)', async fault => {
+    const pair = await pollingPair({ status: 'blocked', question: { id: 'one', text: 'First?' } }, undefined, (reply, request) => {
+      if (request.questionId === 'one') reply.question = { id: 'two', text: 'Second?' }
+      else { delete reply.question; reply.status = 'completed' }
+    })
+    const { h, operations } = pair
+    const first = h.input('answer', 'first')
+    await h.proxy.tick()
+    expect(h.current().attention?.question).toBe('Second?')
+    h.input('answer', 'second')
+    await h.proxy.tick()
+    const qa = h.row('qa'), review = h.row('review')
+    expect(qa.question?.childId).toBe('two')
+    expect(Object.values(qa.commands).map(c => c.settled)).toEqual([true, true])
+    const id = operation === 'submit' ? qa.request.commandId : Object.values(qa.commands).find(c => c.inputId === first.id)!.request.commandId
+    const snapshot = qa.snapshot!
+    expect(snapshot.receipts[id]).toBe('applied')
+    if (fault === 'missing') delete snapshot.receipts[id]
+    else if (fault === 'awaiting worker') snapshot.awaitingWorker = [id]
+    else snapshot.receipts[id] = 'denied'
+    const binding = family<typeof qa, [string]>('process-delegation:out:')
+    const name = (target: string) => binding(key(qa.request.parentTicketId, qa.request.parentAssignmentId, target))
+    h.store.set(name('qa'), qa)
+    h.store.set(name('review'), { ...review, snapshot: { ...review.snapshot!, status: 'completed' } })
+    pair.review.status = 'completed'
+    const resumed = await pair.restart(h), before = operations('qa').length
+    const poll = resumed.proxy.tick()
+    expect(resumed.reviews).toEqual([])
+    await poll
+    expect(operations('qa').slice(before)).toEqual(['query'])
+    expect(resumed.row('qa').snapshot!.receipts[id]).toBe('applied')
+    expect(resumed.reviews).toHaveLength(1)
+    const bad = resumed.row('qa')
+    bad.snapshot!.receipts[id] = 'denied'
+    resumed.store.set(name('qa'), bad)
+    expect(() => resumed.accept()).toThrow(new RegExp(operation))
+    await resumed.proxy.tick()
+    expect(operations('qa').slice(before)).toEqual(['query', 'query'])
+    expect(resumed.reviews).toHaveLength(1)
+    resumed.accept()
+  })
+}
+
+it.each(['running', 'completed', 'failed'] as const)('parks a completed sibling through a question and an answer returning %s', async status => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const pair = await pollingPair(undefined, { status: 'blocked', question: { id: 'choice', text: 'Proceed?' } }, reply => {
+      delete reply.question
+      reply.status = status
+      if (status === 'failed') reply.executionStopped = true
+    })
+    const { h, operations } = pair
+    const advance = async (ticks: number) => {
+      for (let i = 0; i < ticks; i++) {
+        now.mockReturnValue(Date.now() + 250)
+        await h.proxy.tick()
+      }
+    }
+    expect(h.current().attention?.question).toBe('Proceed?')
+    await advance(24)
+    expect(operations('qa')).toEqual([])
+    expect(operations('review')).toEqual(['query', 'query'])
+    h.input('answer', 'reply')
+    await h.proxy.tick()
+    expect(operations('review').slice(-2)).toEqual(['query', 'answer'])
+    expect(h.current().attention).toBeUndefined()
+    if (status === 'running') {
+      await advance(15)
+      expect(operations('review')).toHaveLength(8)
+      pair.review.status = 'completed'
+      await advance(8)
+    }
+    expect(h.reviews).toHaveLength(1)
+    expect(h.assignment().report?.state).toBe(status === 'failed' ? 'failed' : 'waiting')
+    const calls = operations('review')
+    await advance(24)
+    if (status === 'completed') {
+      // Older owners cleared attention but kept the question's report state.
+      const ticket = h.current()
+      latestAssignment(ticket)!.report!.state = 'blocked'
+      h.store.tickets.save(ticket)
+    }
+    const restarted = await pair.restart(h)
+    await restarted.proxy.tick()
+    expect(operations('qa')).toEqual([])
+    expect(operations('review')).toEqual(calls)
+    if (status === 'failed') expect(() => restarted.accept()).toThrow()
+    else restarted.accept()
+  } finally { now.mockRestore() }
+})
+
+it('backs off an unchanged running sibling while another branch waits on a mapped question', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const { h, operations } = await pollingPair({ status: 'running' }, { status: 'blocked', question: { id: 'choice', text: 'Proceed?' } })
+    for (let i = 1; i <= 15; i++) {
+      now.mockReturnValue(1000 + i * 250)
+      await h.proxy.tick()
+    }
+    expect(operations('qa')).toEqual(Array(4).fill('query'))
+    expect(operations('review')).toEqual(['query'])
+    h.input('append', 'both')
+    await h.proxy.tick()
+    for (const id of ['qa', 'review']) expect(operations(id).slice(-2)).toEqual(['query', 'append'])
+  } finally { now.mockRestore() }
+})
+
+it('backs off only unchanged running observations and resets the delay after real progress', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const { h, review, operations } = await pollingPair()
+    const expectDelay = async (delay: number) => {
+      const count = operations('review').length, due = Date.now() + delay
+      now.mockReturnValue(due - 1)
+      await h.proxy.tick()
+      expect(h.proxy.canIdle).toBe(false)
+      expect(operations('review')).toHaveLength(count)
+      now.mockReturnValue(due)
+      await h.proxy.tick()
+      expect(operations('review')).toEqual(Array(count + 1).fill('query'))
+    }
+    for (const delay of [250, 500, 1000, 2000]) await expectDelay(delay)
+    review.summary = 'New progress'
+    await expectDelay(2000)
+    expect(h.row('review').snapshot?.summary).toBe(review.summary)
+    await expectDelay(250)
+    expect(operations('qa')).toEqual([])
+  } finally { now.mockRestore() }
+})
+
+it('polls pending admission promptly, backs off, then wakes on a changed grant or a new owner', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const receipts: DelegationSnapshot['receipts'] = {}
+    let polls = 0
+    const h = await parallelFixture(request => {
+      if (request.operation === 'query') polls++
+      if (request.operation === 'submit') receipts[request.commandId] = 'pending'
+      return { status: Object.keys(receipts).length ? 'pending' : 'missing', ticketId: undefined, assignmentId: undefined,
+        summary: undefined, receipts: { ...receipts } }
+    }, 'single')
+    await h.proxy.tick()
+    await h.proxy.tick()
+    expect(polls).toBe(2)
+    now.mockReturnValue(1249)
+    await h.proxy.tick()
+    expect(polls).toBe(2)
+    now.mockReturnValue(1250)
+    await h.proxy.tick()
+    now.mockReturnValue(1749)
+    await h.proxy.tick()
+    expect(polls).toBe(3)
+    h.proxy.narrowCapabilities(['read'], [{ instanceId: 'review', organizationName: 'Review', description: 'Reviewer', tools: ['read'] }])
+    await h.proxy.tick()
+    expect(polls).toBe(4)
+    h.restart()
+    await h.proxy.tick()
+    expect(polls).toBe(5)
+  } finally { now.mockRestore() }
+})
+
+it('keeps the receipt of a delivered answer without treating the old mapping as an open question', async () => {
+  const receipts: DelegationSnapshot['receipts'] = {}
+  const calls: string[] = []
+  let answered = false
+  const h = await parallelFixture(request => {
+    if (request.targetInstanceId !== 'qa') return { status: 'running' }
+    calls.push(request.operation)
+    if (request.operation !== 'query') receipts[request.commandId] = 'applied'
+    if (request.operation === 'answer') answered = true
+    if (!Object.keys(receipts).length) return { status: 'missing', ticketId: undefined, assignmentId: undefined }
+    return answered ? { status: 'completed', receipts: { ...receipts } }
+      : { status: 'blocked', question: { id: 'choice', text: 'Proceed?' }, receipts: { ...receipts } }
+  }, 'parallel')
+  await h.proxy.tick()
+  h.input('answer', 'response')
+  await h.proxy.tick()
+  expect(h.current().attention).toBeUndefined()
+  expect(h.row('qa').question?.childId).toBe('choice')
+  expect(h.row('qa').snapshot?.status).toBe('completed')
+  h.restart()
+  await h.proxy.tick()
+  await h.proxy.tick()
+  expect(calls).toEqual(['query', 'submit', 'query', 'answer'])
+})
+
+it('drains both fixed producers on shutdown even when one is parked and the other is backing off', async () => {
+  const { h, operations } = await pollingPair()
+  await h.proxy.shutdown(h.current().id)
+  for (const id of ['qa', 'review']) {
+    expect(operations(id)).toEqual(['query', 'stop'])
+    expect(h.row(id)).toMatchObject({ finished: true, stopped: true, snapshot: { executionStopped: true } })
+  }
+})
+
+it.each(['failed', 'stopped'] as const)('requires actual stop proof to park a %s sibling', async status => {
+  const qa: Reply = { status }
+  const { h, operations } = await pollingPair(qa)
+  await h.proxy.tick()
+  expect(operations('qa')).toEqual(['query'])
+  qa.executionStopped = true
+  await h.proxy.tick()
+  expect(h.row('qa').snapshot?.executionStopped).toBe(true)
+  await h.proxy.tick()
+  expect(operations('qa')).toEqual(['query', 'query'])
+  expect(h.row('qa').finished).not.toBe(true)
+})
+
+it.each(['unrelated receipt', 'pending receipt', 'missing assignment', 'undelivered submit'] as const)(
+  'rechecks a completed sibling with incomplete evidence (%s)', async reason => {
+    const { h, operations } = await pollingPair()
+    const row = h.row('qa'), name = family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, h.assignment().id, 'qa'))
+    const snapshot = structuredClone(row.snapshot!)
+    if (reason === 'unrelated receipt') snapshot.receipts = { unrelated: 'applied' }
+    if (reason === 'pending receipt') snapshot.receipts.extra = 'pending'
+    if (reason === 'missing assignment') delete snapshot.assignmentId
+    if (reason === 'undelivered submit') snapshot.awaitingWorker = [row.request.commandId]
+    h.store.set(name, { ...row, snapshot })
+    await h.proxy.tick()
+    expect(operations('qa')).toEqual(['query'])
+    expect(h.row('qa').snapshot).toEqual(row.snapshot)
+    expect(h.assignment().resultReviews).toBeUndefined()
+  })
+
+it.each(['append', 'stop'] as const)('immediately delivers %s to both the parked and the throttled branch', async operation => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const { h, operations } = await pollingPair()
+    const input = operation === 'append' ? h.input('append', 'followup') : undefined
+    if (operation === 'stop') h.engine.stopTicket(h.current().id, 'Cancel the group')
+    await h.proxy.tick()
+    for (const id of ['qa', 'review']) {
+      expect(operations(id)).toEqual(['query', operation])
+      if (operation === 'stop') expect(h.row(id)).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
+      else expect(Object.values(h.row(id).commands)).toMatchObject([{ inputId: input!.id, settled: true }])
+    }
+    if (input) expect(h.current().undelivered).not.toContain(input.id)
+    expect(h.reviews).toEqual([])
+  } finally { now.mockRestore() }
+})
+
+it.each(['completed', 'running'] as const)('retains the verified stop when the other producer changes to %s during handoff', async status => {
+  const pair = await pollingPair(), { h, review, operations } = pair
+  review.status = 'failed'
+  h.restart()
+  await h.proxy.tick()
+  const previous = h.assignment().resultReviews!.at(-1)!
+  expect(h.assignment().report?.state).toBe('failed')
+  review.status = status
+  await expect(h.proxy.prepareReview(h.current().id, h.assignment().id, previous.id)).rejects.toThrow(/result changed/)
+  expect(operations('qa')).toEqual(['query', 'stop'])
+  expect(h.row('qa')).toMatchObject({ finished: true, snapshot: { status: 'completed', executionStopped: true } })
+  const resumed = await pair.restart(h)
+  if (status === 'running') {
+    expect(resumed.assignment().report?.summary).toContain('in progress')
+    expect(resumed.assignment().resultReviews).toEqual([previous])
+    review.status = 'completed'
+  }
+  await resumed.proxy.tick()
+  await resumed.proxy.tick()
+  const current = resumed.assignment(), next = current.resultReviews!.at(-1)!
+  expect(current.resultReviews).toHaveLength(2)
+  expect(next.id).not.toBe(previous.id)
+  expect(current.report).toMatchObject({ state: 'waiting', summary: next.summary })
+  expect(next.summary).toMatch(/First result[\s\S]+Second result/)
+  expect(operations('qa')).toEqual(['query', 'stop'])
+  expect(operations('review')).not.toContain('stop')
+  expect(resumed.row('qa').handoff?.error).toBeUndefined()
+  const decision = { kind: 'continue' as const, summary: 'Check again', instructions: 'Inspect the new result' }
+  expect(() => resumed.engine.resolveResultReview(resumed.current().id, current.id, next.id, decision)).toThrow(/verified stopped/)
+  await resumed.proxy.prepareReview(resumed.current().id, current.id, next.id)
+  for (const id of ['qa', 'review']) expect(resumed.row(id).handoff).toMatchObject({
+    reviewId: next.id, evidenceRef: next.evidenceRef, stopping: false, stopped: { executionStopped: true },
+  })
+  resumed.engine.resolveResultReview(resumed.current().id, current.id, next.id, decision)
+})
+
+it('protects the review during a slow sibling handoff, including a poll already in flight', async () => {
+  const waiting = Promise.withResolvers<void>(), late = Promise.withResolvers<void>()
+  let phase = 'initial', ordinaryQueries = 0
+  const h = await parallelFixture(async request => {
+    const first = request.targetInstanceId === 'qa'
+    if (request.operation === 'query' && phase === 'poll' && !first) {
+      await late.promise
+      return { status: 'running' }
+    }
+    if (request.operation === 'query' && phase === 'handoff') {
+      if (first) await waiting.promise
+      else ordinaryQueries++
+    }
+    return { status: first ? 'completed' : request.operation === 'stop' ? 'stopped' : 'failed', executionStopped: request.operation === 'stop' }
+  }, 'parallel')
+  await h.proxy.tick()
+  const { id, report, resultReviews } = h.assignment()
+  phase = 'poll'
+  const polling = h.proxy.tick()
+  phase = 'handoff'
+  const preparing = h.proxy.prepareReview(h.current().id, id, resultReviews![0]!.id)
+  late.resolve()
+  await polling
+  await h.proxy.tick()
+  expect(ordinaryQueries).toBe(0)
+  expect(h.assignment().report).toEqual(report)
+  expect(h.assignment().resultReviews).toEqual(resultReviews)
+  phase = 'finish'
+  waiting.resolve()
+  await preparing
+  expect(h.assignment().report).toEqual(report)
+})
+
+it('discards an ordinary poll that returns after a changed handoff has already been retired', async () => {
+  const late = Promise.withResolvers<Reply>()
+  let phase = 'initial'
+  const h = await parallelFixture(request => {
+    if (request.targetInstanceId === 'qa') return { status: 'completed', executionStopped: request.operation === 'stop' }
+    if (phase === 'poll') return late.promise
+    return { status: phase === 'initial' ? 'failed' : 'running' }
+  }, 'parallel')
+  await h.proxy.tick()
+  const { id, resultReviews } = h.assignment()
+  phase = 'poll'
+  const poll = h.proxy.tick()
+  phase = 'prepare'
+  await expect(h.proxy.prepareReview(h.current().id, id, resultReviews![0]!.id)).rejects.toThrow(/result changed/)
+  late.resolve({ status: 'failed' })
+  await poll
+  expect(h.row('review').snapshot?.status).toBe('running')
+  expect(h.assignment().report?.summary).toContain('in progress')
+  expect(h.assignment().resultReviews).toEqual(resultReviews)
+})
+
+it.each(['before query', 'after stop', 'legacy before query', 'legacy after stop'] as const)(
+  'resumes only the original handoff intent across a disconnect (%s)', async phase => {
+    let disconnected = false, changed = false
+    const calls: string[] = []
+    const h = await parallelFixture(request => {
+      const first = request.targetInstanceId === 'qa'
+      calls.push(request.targetInstanceId + '/' + request.operation)
+      if (disconnected && first && request.operation === (phase.endsWith('after stop') ? 'stop' : 'query')) throw new Error('interrupted')
+      return { status: first ? 'completed' : changed ? 'running' : 'failed', executionStopped: request.operation === 'stop' }
+    }, 'parallel')
+    await h.proxy.tick()
+    const { id, report, resultReviews } = h.assignment()
+    disconnected = true
+    await expect(h.proxy.prepareReview(h.current().id, id, resultReviews![0]!.id)).rejects.toThrow(/interrupted/)
+    const first = h.row('qa'), second = h.row('review')
+    const binding = family<typeof first, [string]>('process-delegation:out:')
+    const name = (target: string) => binding(key(h.current().id, id, target))
+    disconnected = false
+    changed = true
+    calls.length = 0
+    h.store.set(name('qa'), { ...first, handoff: { ...first.handoff!, retryAt: Date.now() + 30000 } })
+    h.restart()
+    await h.proxy.tick()
+    expect(calls).toEqual([])
+    expect(h.assignment().report).toEqual(report)
+    if (phase.startsWith('legacy')) {
+      h.store.set(name('review'), { ...second, snapshot: { ...second.snapshot!, status: 'running' } })
+    }
+    h.store.set(name('qa'), { ...first, handoff: { ...first.handoff!, retryAt: 0 } })
+    await h.proxy.tick()
+    expect(calls).not.toContain('review/stop')
+    if (phase === 'legacy before query') expect(calls).not.toContain('qa/stop')
+    else expect(h.row('qa')).toMatchObject({ finished: true, handoff: { superseded: true } })
+    expect(h.row('review').snapshot?.status).toBe('running')
+    expect(h.assignment().report?.summary).toContain('in progress')
+    expect(h.assignment().resultReviews).toEqual(resultReviews)
+  })
+
+for (const operation of ['submit', 'append', 'answer'] as const) {
+  it.each(['denied', 'missing', 'awaitingWorker'])('rechecks the saved handoff stop ' + operation + ' receipt before acceptance (%s)', async fault => {
+    const qa: Reply = { status: 'blocked', question: { id: 'choice', text: 'Proceed?' } }
+    const pair = await pollingPair(qa, undefined, reply => { delete reply.question; reply.status = 'running' })
+    const { h, operations } = pair
+    h.input('answer', 'choice')
+    await h.proxy.tick()
+    h.input('append', 'update')
+    qa.status = pair.review.status = 'completed'
+    await h.proxy.tick()
+    const assignment = h.assignment(), review = assignment.resultReviews!.at(-1)!
+    await h.proxy.prepareReview(h.current().id, assignment.id, review.id)
+    h.proxy.verifyStoppedResult(h.current(), h.assignment(), review)
+    const row = h.row('qa'), proof = row.handoff!.stopped!
+    const id = operation === 'submit' ? row.request.commandId
+      : Object.values(row.commands).find(command => command.request.operation === operation)!.request.commandId
+    expect(row.snapshot!.receipts[id]).toBe('applied')
+    expect(proof.receipts[id]).toBe('applied')
+    if (fault === 'missing') delete proof.receipts[id]
+    else if (fault === 'denied') proof.receipts[id] = 'denied'
+    else proof.awaitingWorker = [id]
+    h.store.set(family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, assignment.id, 'qa')), row)
+    const resumed = await pair.restart(h)
+    expect(() => resumed.proxy.verifyStoppedResult(resumed.current(), resumed.assignment(), review)).toThrow()
+    expect(() => resumed.accept()).toThrow(new RegExp(operation + ' receipt'))
+    const before = operations('qa').length, peer = operations('review')
+    if (fault === 'denied') await resumed.proxy.tick()
+    else await resumed.proxy.prepareReview(resumed.current().id, assignment.id, review.id)
+    expect(operations('qa').slice(before)).toEqual(['query', 'stop'])
+    expect(operations('review')).toEqual(peer)
+    expect(resumed.row('qa').snapshot).toEqual(row.snapshot)
+    const current = resumed.assignment()
+    resumed.proxy.verifyStoppedResult(resumed.current(), current, current.resultReviews!.at(-1)!)
+    expect(resumed.accept().ended?.outcome).toBe('completed')
+  })
+}
+
+it('repairs an append receipt on a drained sibling without replacing its result with the stop response', async () => {
+  const pair = await pollingPair(), { h, review, operations } = pair
+  h.input('append', 'more')
+  review.status = 'failed'
+  await h.proxy.tick()
+  review.status = 'running'
+  await expect(h.proxy.prepareReview(h.current().id, h.assignment().id, h.reviews.at(-1)!)).rejects.toThrow(/result changed/)
+  const row = h.row('qa'), original = structuredClone(row.snapshot)
+  const id = Object.keys(row.commands)[0]!
+  row.snapshot!.receipts[id] = 'denied'
+  h.store.set(family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, h.assignment().id, 'qa')), row)
+  const before = operations('qa').length
+  h.restart()
+  await h.proxy.tick()
+  expect(operations('qa').slice(before)).toEqual(['query'])
+  expect(h.row('qa').snapshot).toEqual(original)
+  expect(h.row('qa').handoff?.stopped).toEqual(row.handoff?.stopped)
+})
+
+it('parks completed siblings and backs off a running producer after a review is superseded, even after restart', async () => {
+  const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+  try {
+    const pair = await pollingPair(), { h, review, operations } = pair
+    review.status = 'failed'
+    now.mockReturnValue(1250)
+    await h.proxy.tick()
+    const previous = h.assignment().resultReviews!.at(-1)!
+    review.status = 'running'
+    await h.proxy.tick()
+    expect(h.assignment().report?.summary).toContain('in progress')
+    expect(h.assignment().resultReviews).toEqual([previous])
+    const before = operations('qa').length
+    const resumed = await pair.restart(h)
+    await resumed.proxy.tick()
+    for (const delay of [250, 500, 1000, 2000]) {
+      const count = operations('review').length, due = Date.now() + delay
+      now.mockReturnValue(due - 1)
+      await resumed.proxy.tick()
+      expect(operations('review')).toHaveLength(count)
+      now.mockReturnValue(due)
+      await resumed.proxy.tick()
+      expect(operations('review')).toHaveLength(count + 1)
+    }
+    review.status = 'completed'
+    now.mockReturnValue(Date.now() + 2000)
+    await resumed.proxy.tick()
+    expect(resumed.assignment().resultReviews).toHaveLength(2)
+    expect(operations('qa')).toHaveLength(before)
+  } finally { now.mockRestore() }
+})
 
 it('recovers a stopped parallel group with one refresh, one generation and one durable review per owner', async () => {
   const h = await parallelFixture(r => ({ status: 'completed', executionStopped: r.operation === 'stop' }))

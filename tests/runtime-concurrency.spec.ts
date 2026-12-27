@@ -213,7 +213,7 @@ describe('a worker that goes on after a passing failure', () => {
   const busy = () => Object.assign(new Error('Service Unavailable'), { status: 503 })
   const told = (sessionId: string) => h.deliveries.mock.calls.map(([call]) => call)
     .filter(call => call.sessionId === sessionId && call.text.includes('Your last turn failed for a passing reason'))
-  it('starts the count of passing failures again once its turn ends as turns do', async () => {
+  it.each(['waiting', 'continuing'])('starts the count of passing failures again after a normal turn (%s)', async outcome => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
@@ -222,12 +222,22 @@ describe('a worker that goes on after a passing failure', () => {
     try { fail(); fail(); fail(); await vi.advanceTimersByTimeAsync(60_000) } finally { vi.useRealTimers() }
     expect(told(one.sessionId)).toHaveLength(3)
     // Once the resumed turn ends normally, a later passing failure starts a new retry count rather than counting as the fourth in a row.
+    if (outcome === 'waiting') h.runtime.engine.report(one.ticket.id, { state: 'waiting', summary: 'Waiting for more input' })
     agent.status = 'idle'
     h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
-    fail()
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.idleAt).toBeDefined())
+    if (outcome === 'waiting') expect(latestAssignment(ticket())?.report?.state).toBe('waiting')
+    else await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try { fail(); await vi.advanceTimersByTimeAsync(15_000) } finally { vi.useRealTimers() }
     await h.runtime.idle()
-    expect(latestAssignment(ticket())?.report?.state).toBe('waiting')
+    expect(latestAssignment(ticket())?.state).toBe('running')
+    expect(told(one.sessionId)).toHaveLength(outcome === 'waiting' ? 3 : 4)
+    if (outcome === 'waiting') expect(latestAssignment(ticket())?.report?.state).toBe('waiting')
+    else {
+      expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation')
+      expect(latestAssignment(ticket())?.report).toBeUndefined()
+    }
   })
   it('waits while processing is paused, and goes on once it resumes', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -243,6 +253,17 @@ describe('a worker that goes on after a passing failure', () => {
       await vi.advanceTimersByTimeAsync(5000)
     } finally { vi.useRealTimers() }
     expect(told(one.sessionId)).toHaveLength(1)
+  })
+  it.each(['waiting', 'blocked'] as const)('does not revive a worker that reported %s during backoff', async state => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      h.ctx.emit('agent/error', { agent: h.agents.get(one.sessionId), turn: 1, step: 1, error: busy() } as never)
+      h.runtime.engine.report(one.ticket.id, { state, summary: 'Waiting for confirmation' })
+      await vi.advanceTimersByTimeAsync(60_000)
+    } finally { vi.useRealTimers() }
+    expect(told(one.sessionId)).toEqual([])
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe(state)
   })
   it('drops its timer when the host stops within the backoff', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -263,7 +284,7 @@ describe('a worker whose work runs in the background', () => {
       () => [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } }]
   }
   const minutes = (n: number) => vi.advanceTimersByTimeAsync(n * 60_000)
-  it('stays busy while its shell job runs, holding its slot, and reports waiting once the job ended and its turn ends', async () => {
+  it('stays busy while its shell job runs, holding its slot, and continues once the job ended and its turn ends', async () => {
     const settings = h.runtime.store.settings()
     h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -274,13 +295,22 @@ describe('a worker whose work runs in the background', () => {
     expect(latestAssignment(ticket())?.report).toBeUndefined()
     const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
     expect(latestAssignment(h.runtime.store.tickets.get(two.ticket.id)!)).toMatchObject({ state: 'pending' })
-    // The job ends, which wakes the worker with its result; its turn ends, and it reports waiting.
+    // The job ends, which wakes the worker with its result; its turn ends, and it continues unfinished work.
     h.jobs.end(job)
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    // The other ticket can take the freed slot first. Recovery must remain durable and respect the same limit.
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.attempts).toBe(1))
+    if (latestAssignment(ticket())?.execution?.disposition === 'queued') {
+      expect(h.runtime.effects.pending('delivery', one.ticket.id)).toBe(true)
+      h.runtime.engine.stopTicket(two.ticket.id)
+      await h.runtime.idle()
+      vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 5000 })
+      try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
+    }
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
   })
-  it('stays busy while a subagent of it works, and reports waiting once the turn its end woke it for ends', async () => {
+  it('stays busy while a subagent of it works, and continues once the turn its end woke it for ends', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     const child = h.subagents.spawn(one.sessionId)
@@ -289,7 +319,7 @@ describe('a worker whose work runs in the background', () => {
     h.subagents.settle(child)
     expect(h.agents.get(one.sessionId)!.status).toBe('running')
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
   })
   it('kills its shell jobs and releases its subagents when its ticket stops, whose ends wake no one, and lets it start new ones', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -306,7 +336,7 @@ describe('a worker whose work runs in the background', () => {
     // Its Session still admits subagents, as when the ticket resumes.
     expect(() => h.subagents.spawn(one.sessionId)).not.toThrow()
   })
-  it('reports waiting for the Assignment that replaced one whose idle still waited for its subagents', async () => {
+  it('continues only the Assignment that replaced one whose idle still waited for its subagents', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
     // The first Assignment's turn ends while a subagent of it works.
@@ -317,9 +347,9 @@ describe('a worker whose work runs in the background', () => {
     h.runtime.engine.retryTicket(one.ticket.id); await h.runtime.idle()
     await vi.waitFor(() => expect(latestAssignment(ticket())).toMatchObject({ state: 'running' }))
     expect(h.subagents.live(child)).toBe(false)
-    // The second Assignment's turn ends: it is reported waiting.
+    // The second Assignment's turn ends: it is continued.
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
     expect(ticket().assignments).toHaveLength(2)
   })
   /**
@@ -392,7 +422,7 @@ describe('a worker whose work runs in the background', () => {
     h.runtime.engine.note(one.ticket.id, 'CI passed on the pull request.'); await h.runtime.idle()
     await vi.waitFor(() => expect(h.agents.get(one.sessionId)!.status).toBe('running'))
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.disposition).toBe('waiting'))
     expect(h.jobs.service.kill).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(0)
   })
@@ -408,7 +438,7 @@ describe('a worker whose work runs in the background', () => {
   it('shows no turn end on a running Assignment whose worker works again, whatever turn ends were recorded', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.execution?.turnPurpose).toBe('continuation'))
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'On it again' })
     const page = await h.api('GET', `tickets/${one.ticket.id}`)
     expect((page.body as { assignments: Record<string, unknown>[] }).assignments[0]).not.toHaveProperty('turnEndedAt')
@@ -449,7 +479,16 @@ describe('a worker whose work runs in the background', () => {
     expect(h.jobs.service.kill).not.toHaveBeenCalled()
     expect(h.runtime.executor.activeCount()).toBe(1)
     h.jobs.end(job); idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    // The old ready report predates this request. Let the worker report on the tests it started.
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution).toMatchObject({
+      turnPurpose: 'continuation', disposition: 'active', attempts: 1,
+    }))
+    expect(h.runtime.executor.activeCount()).toBe(1)
+    await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Tests passed, awaiting review' })
+    idle(one.sessionId)
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.disposition).toBe('waiting'))
+    expect(h.runtime.executor.activeCount()).toBe(0)
+    expect(h.jobs.service.kill).not.toHaveBeenCalled()
   })
   it('gives each idle of a worker its own 30 minutes, not counting the turns that ends of its background work wake it for', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -472,7 +511,7 @@ describe('a worker whose work runs in the background', () => {
       await minutes(20)
     } finally { vi.useRealTimers() }
     await vi.waitFor(() => expect(h.jobs.service.kill).toHaveBeenCalledWith(second, one.sessionId, expect.any(String)))
-    expect(latestAssignment(ticket())?.report?.state).toBe('waiting')
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
   })
   it('kills the jobs that run 30 minutes after the turn ended, leaving its subagents, and reports waiting after the worker\'s words', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -495,6 +534,30 @@ describe('a worker whose work runs in the background', () => {
     // Stopping its subagent would wake it with the end, in the Assignment it was just reported waiting in.
     expect(h.subagents.live(child)).toBe(true)
     expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'waiting' })
+  })
+  it.each(['AbortError', 'IPC rejection'])('handles a background timeout reported as %s without losing progress or cleanup', async kind => {
+    const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Testing' })
+    const job = h.jobs.run(sessionId), child = h.subagents.spawn(sessionId)
+    const wait = vi.spyOn(h.runtime.executor['native'], 'untilQuiet').mockImplementationOnce((_id, signal) =>
+      new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(kind === 'AbortError'
+        ? signal.reason : Object.assign(new Error('Native caller cancelled'), { code: 'PROCESS_RPC_FAILED' })), { once: true })))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      idle(sessionId)
+      await minutes(29)
+      expect(h.jobs.service.kill).not.toHaveBeenCalled()
+      await minutes(1)
+    } finally { vi.useRealTimers() }
+    await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(2))
+    expect(h.jobs.service.kill).toHaveBeenCalledWith(job, sessionId, expect.any(String))
+    expect(h.subagents.live(child)).toBe(true)
+    expect(latestAssignment(h.runtime.store.tickets.get(ticket.id)!)).toMatchObject({
+      report: { state: 'progress', summary: 'Testing' }, execution: { managedBackgroundWork: true, attempts: 0 },
+    })
+    await vi.waitFor(() => expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({
+      kind: 'worker_report', state: 'waiting', managed_background_work: true, summary: expect.stringContaining(job),
+    }))
   })
   it('says a worker\'s subagents still run when only they ran 30 minutes after the turn ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
@@ -531,8 +594,9 @@ describe('a worker whose work runs in the background', () => {
   it('keeps an Input a restart found handed over to a settled worker, and delivers a waiting one once its subagents stopped', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const agent = h.agents.get(one.sessionId)!, ticket = () => h.runtime.store.tickets.get(one.ticket.id)!
+    h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.disposition).toBe('waiting'))
     // A subagent still runs, whose release is slow; one Input waits in the Session's inbox, another in the ticket.
     h.subagents.spawn(one.sessionId)
     const gate = deferred(), drain = h.subagents.service.drainChildren.getMockImplementation()!
@@ -692,6 +756,25 @@ describe('what a worker read', () => {
     await vi.waitFor(() => expect(claimed).toContain(copies()[0]![0].id))
     expect(copies()).toHaveLength(1)
   })
+  it('replaces an unread recovery note in the native inbox on a second interruption', async () => {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const agent = h.agents.get(one.sessionId)!
+    const notes = () => h.deliveries.mock.calls.map(([call]) => call)
+      .filter(call => call.sessionId === one.sessionId && call.text.includes('host restarted'))
+    const inbox = () => [...agent.inbox.nextTurn, ...agent.inbox.nextStep].map(item => item.id)
+    h.runtime.executor.resume()
+    await vi.waitFor(() => expect(notes()).toHaveLength(1))
+    const old = notes()[0]!.id
+    expect(inbox()).toContain(old)
+    const claimed: string[] = []
+    h.ctx.on('agent/inbox/claimed', ({ message }) => { claimed.push(message.id) })
+    h.runtime.executor.resume()
+    await vi.waitFor(() => expect(notes()).toHaveLength(2))
+    expect(claimed).not.toContain(old)
+    expect(inbox()).not.toContain(old)
+    expect(inbox()).toContain(notes()[1]!.id)
+    expect(h.runtime.store.tickets.get(one.ticket.id)!.inputs).toHaveLength(2)
+  })
   it('delivers once a message a crash left waiting in a worker\'s Session, which the restart puts back for the next Assignment', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     h.runtime.receive(feishu('2', '再改一下', { mentions: [], root_id: 'om_1' })); await h.runtime.idle()
@@ -736,7 +819,8 @@ describe('what a worker read', () => {
     const pass = failing(one.sessionId, '谢谢')
     h.runtime.receive(thanks); await h.runtime.idle()
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.idleAt).toBeDefined())
+    expect(ticket().delivery).toBeDefined()
     pass()
     // The retry wakes the worker, whose first step takes the message.
     await retried(async () => {
@@ -756,7 +840,7 @@ describe('what a worker read', () => {
     const thanks = feishu('2', '@bot 谢谢', { root_id: 'om_1' })
     h.runtime.receive(thanks); await h.runtime.idle()
     idle(one.sessionId)
-    await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+    await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.disposition).toBe('waiting'))
     await later()
     h.runtime.engine.threadClosed({ source: 'github', id: '7' }, 'merged', new Date().toISOString())
     await h.runtime.pump(); await h.runtime.idle()
@@ -780,10 +864,12 @@ it('wakes an idle worker for a status request in the slot kept for a person, whi
   const settings = h.runtime.store.settings()
   h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, maxWorkers: 1 } })
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
-  // Its worker ended its turn without a report, so it waits.
+  // A verified open pull request holds this worker until new input arrives.
+  h.runtime.engine.bindThread(one.ticket.id, { source: 'github', id: '7' }, true)
+  await h.runTool(one.sessionId, 'orchestrator_report', { state: 'progress', summary: 'Awaiting review' })
   h.agents.get(one.sessionId)!.status = 'idle'
   h.ctx.emit('agent/status', { agent: h.agents.get(one.sessionId), status: 'idle' } as never)
-  await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.state).toBe('waiting'))
+  await vi.waitFor(() => expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.execution?.disposition).toBe('waiting'))
   const two = await h.acceptedTicket(feishu('5', '@bot 修二'))
   expect(h.agents.get(two.sessionId)!.status).toBe('running')
   expect(h.runtime.engine.requestStatus(one.ticket.id)).toBe(true); await h.runtime.idle()
@@ -976,7 +1062,7 @@ it('keeps server-guided cooldown waits in a separate bounded budget so cooldown 
     vi.useRealTimers()
   }
 })
-it('reports a worker waiting when its turn ends after a person answered its blocked report', async () => {
+it('continues unfinished work when a person answered its blocked report', async () => {
   const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
   await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which color?' })
   // The person answers later than the report.
@@ -986,7 +1072,7 @@ it('reports a worker waiting when its turn ends after a person answered its bloc
   expect(waitsForPerson(ticket())).toBe(false)
   h.agents.get(one.sessionId)!.status = 'idle'
   h.ctx.emit('agent/status', { agent: h.agents.get(one.sessionId), status: 'idle' } as never)
-  await vi.waitFor(() => expect(latestAssignment(ticket())?.report?.state).toBe('waiting'))
+  await vi.waitFor(() => expect(latestAssignment(ticket())?.execution?.turnPurpose).toBe('continuation'))
 })
 
 it('resumes an ended ticket a person wrote to during a pause once it lifts, under the Policy then', async () => {
@@ -1119,4 +1205,78 @@ describe('the Executor\'s parts', () => {
     expect(ready.id).toMatch(/^report:/)
     expect(JSON.parse(ready.text)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: 't1' }, trigger_id: 'tr1', state: 'ready', answer_to: 'tr9', summary: 'Done' })
   })
+})
+
+it('records an implementation error after a status steer was accepted but before its step', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent = h.agents.get(sessionId)!
+  h.runtime.engine.report(ticket.id, { state: 'progress', summary: 'Implementing' })
+  expect(agent.status).toBe('running')
+  expect(h.runtime.engine.requestStatus(ticket.id)).toBe(true)
+  await h.runtime.idle()
+  const current = () => latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!
+  expect(current().report?.statusDelivered).toBe(true)
+  h.ctx.emit('agent/error', { agent, turn: 1, step: 1, error: new Error('Implementation failed') } as never)
+  await vi.waitFor(() => expect(current().report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Implementation failed') }))
+  h.runtime.engine.report(ticket.id, { state: 'progress', summary: 'Late probe' })
+  expect(current().report?.state).toBe('failed')
+})
+
+it('a direct user-aborted turn never queues continuation after progress or on restart', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent = h.agents.get(sessionId)!
+  h.runtime.engine.report(ticket.id, { state: 'progress', summary: 'Implementing' })
+  const count = h.deliveries.mock.calls.length
+  const reason = { kind: 'user' }
+  agent.cancel(reason)
+  h.ctx.emit('session/event', { id: sessionId } as never, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason } } } as never)
+  await vi.waitFor(() => expect(agent.status).toBe('idle'))
+  await h.runtime.idle()
+  const current = () => latestAssignment(h.runtime.store.tickets.get(ticket.id)!)!
+  expect(current().execution).toMatchObject({ attempts: 0, disposition: 'waiting' })
+  expect(current().execution?.requestId).toBeUndefined()
+  expect(current().report?.state).toBe('progress')
+  const assignment = current().id
+  h.runtime.engine.assignmentInterrupted(ticket.id, assignment)
+  expect(current().id).toBe(assignment)
+  expect(h.deliveries).toHaveBeenCalledTimes(count)
+})
+
+it('keeps the status turn through note delivery and returns to work when its Session reads the note', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对版本'))
+  const { engine, store } = h.runtime
+  const current = () => latestAssignment(store.tickets.get(ticket.id)!)!
+  engine.report(ticket.id, { state: 'progress', summary: 'Implementing' })
+  expect(engine.requestStatus(ticket.id)).toBe(true)
+  await h.runtime.idle()
+  h.step(sessionId)
+  await Promise.resolve()
+  engine.report(ticket.id, { state: 'progress', summary: 'Need input', question: 'Which version?' })
+  engine.note(ticket.id, 'Use the current compatibility matrix')
+  await h.runtime.idle()
+  expect(store.tickets.get(ticket.id)!.undelivered).toEqual([])
+  expect(current().execution).toMatchObject({ turnPurpose: 'status', probe: { entered: true } })
+  expect(engine.report(ticket.id, { state: 'ready', summary: 'Late status' }).ended).toBeUndefined()
+  h.step(sessionId)
+  await Promise.resolve()
+  expect(current().execution?.probe).toBeUndefined()
+  expect(current().execution?.turnPurpose).toBe('work')
+  expect(engine.report(ticket.id, { state: 'progress', summary: 'Answered', question: null }).attention).toBeUndefined()
+})
+
+it('a late probe error leaves the implementation blocker and unanswered question intact', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一'))
+  const agent = h.agents.get(sessionId)!
+  h.runtime.engine.report(ticket.id, { state: 'progress', summary: 'Implementing' })
+  expect(h.runtime.engine.requestStatus(ticket.id)).toBe(true)
+  await h.runtime.idle()
+  const blocked = h.runtime.engine.report(ticket.id, { state: 'blocked', summary: 'Needs input', question: 'Which version?' })
+  h.step(sessionId)
+  await Promise.resolve()
+  const current = () => h.runtime.store.tickets.get(ticket.id)!
+  expect(latestAssignment(current())?.execution?.probe?.entered).toBe(true)
+  h.ctx.emit('agent/error', { agent, turn: 1, step: 2, error: new Error('Probe failed') } as never)
+  await h.runtime.idle()
+  expect(latestAssignment(current())?.report).toEqual(latestAssignment(blocked)?.report)
+  expect(current().attention).toEqual(blocked.attention)
 })

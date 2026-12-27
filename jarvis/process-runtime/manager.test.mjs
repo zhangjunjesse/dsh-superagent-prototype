@@ -586,7 +586,8 @@ test('configureCapabilities replaces a dead offline owner before holding and con
   previous.child.kill();
   await previous.exited;
   assert.equal(previous.ended, true);
-  assert.equal(item.management, previous);
+  assert.equal(item.management, undefined, 'an exited reader must release its host without waiting for another request');
+  assert.equal(previous.active, false);
   const updated = structuredClone(options);
   updated.instances[0].workerTools = ['read', 'grep'];
   let commits = 0;

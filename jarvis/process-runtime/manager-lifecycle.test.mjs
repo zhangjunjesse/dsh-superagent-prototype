@@ -56,6 +56,69 @@ test('stop immediately revokes the participant and waits for its real cleanup wh
   } finally { gate.resolve(); daily.gate = undefined; await runtime.close(); }
 });
 
+test('a disconnected child surviving a failed close is killed and the missing acknowledgement remains visible', { timeout: 15000 }, async () => {
+  const runtime = manager(config(), participant());
+  try {
+    await runtime.start('alpha');
+    const item = runtime.instance('alpha'), child = item.child;
+    await assert.rejects(item.peer.call('test.disconnectAndHold'), /disconnected/);
+    assert.equal(child.connected, false);
+    assert.equal(child.exitCode, null);
+    let rescue = false;
+    const safety = setTimeout(() => { rescue = true; child.kill('SIGKILL'); }, 9000);
+    try {
+      await assert.rejects(runtime.stop('alpha'), /not connected/);
+      assert.equal(rescue, false);
+      assert.equal(item.child, null);
+      assert.equal(item.phase, 'failed');
+      assert.equal(item.cleanupPending, true);
+    } finally { clearTimeout(safety); }
+    await runtime.stop('alpha');
+    assert.equal(item.phase, 'stopped');
+  } finally { await runtime.close(); }
+});
+
+test('management retry requires both the disconnected child exit and the failed session flush', { timeout: 15000 }, async t => {
+  let failFlush = true;
+  const native = { async close() { if (failFlush) throw new Error('Session persistence unavailable'); } };
+  const runtime = new ProcessManager({}, config(), { entry, nativeFactory: () => native, bridgeFactory });
+  await runtime.initialization;
+  const item = runtime.instance('alpha'), owner = await runtime.openManagement(item);
+  const kill = owner.child.kill.bind(owner.child);
+  try {
+    await assert.rejects(owner.peer.call('test.disconnectAndHold'), /disconnected/);
+    const denied = t.mock.method(owner.child, 'kill', () => false);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const closing = runtime.closeManagement(item);
+    t.mock.timers.tick(6000);
+    assert.deepEqual(denied.mock.calls[0].arguments, ['SIGKILL']);
+    t.mock.timers.tick(6000);
+    await assert.rejects(closing, error => {
+      assert.match(error.message, /Management owner did not exit after disconnect/);
+      assert.match(error.message, /Child exit or cleanup was not confirmed/);
+      assert.match(error.message, /Session persistence unavailable/);
+      return true;
+    });
+    assert.equal(item.cleanupPending, true);
+    assert.equal(owner.ended, false);
+    await assert.rejects(runtime.openManagement(item), /Child exit or cleanup was not confirmed/);
+    const retry = runtime.closeManagement(item);
+    kill('SIGKILL');
+    await owner.exited;
+    await assert.rejects(retry, /Session persistence unavailable/);
+    assert.equal(item.cleanupPending, true);
+    failFlush = false;
+    await runtime.closeManagement(item);
+    assert.equal(item.cleanupPending, false);
+    assert.equal(item.phase, 'stopped');
+  } finally {
+    t.mock.timers.reset();
+    failFlush = false;
+    if (!owner.ended) kill('SIGKILL');
+    await runtime.close();
+  }
+});
+
 test('participant cleanup failure is visible and prevents a new generation until a successful retry', { timeout: 10000 }, async () => {
   const daily = participant(), runtime = manager(config(), daily);
   try {

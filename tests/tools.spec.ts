@@ -504,7 +504,7 @@ it('keeps the main Session\'s resources from an Executor Session, which lists on
 })
 
 it('returns already_pending without another delivery or waiting notice and keeps new evidence visible', async () => {
-  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 核对版本'))
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 核对版本'))
   const current = () => h.runtime.store.tickets.get(ticket.id)!
   const ask = () => h.runTool(h.runtime.masterId, 'orchestrator_ticket_request_status', { ticket_id: ticket.id })
   const waiting = h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'No result yet' })
@@ -517,10 +517,34 @@ it('returns already_pending without another delivery or waiting notice and keeps
   expect(await ask()).toMatchObject({ already_pending: true })
   expect(current().inputs.filter(input => input.id.startsWith('status:'))).toHaveLength(1)
   expect(resultRelay(current(), 'waiting', 'No result yet').id).toEqual(notice.id)
+  const unchanged = h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'No result yet' })
+  expect(resultRelay(unchanged, 'waiting', 'No result yet').id).toEqual(notice.id)
+  expect(await ask()).toMatchObject({ already_pending: true })
+  h.step(sessionId)
+  await Promise.resolve()
+  expect(current().assignments[0]!.execution?.probe?.entered).toBe(true)
   const next = h.runtime.engine.report(ticket.id, { state: 'waiting', summary: 'Checked a new revision' })
   expect(resultRelay(next, 'waiting', 'Checked a new revision').id).not.toBe(notice.id)
   expect(await ask()).toMatchObject({ reason: 'Asked the worker for a status report' })
   expect(current().inputs.filter(input => input.id.startsWith('status:'))).toHaveLength(2)
+})
+
+it('does not announce completion for a late status response to a blocked worker', async () => {
+  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 查看进度'))
+  const { engine, store } = h.runtime
+  engine.report(ticket.id, { state: 'progress', summary: 'Implementing' })
+  expect(engine.requestStatus(ticket.id)).toBe(true)
+  await h.runtime.idle()
+  engine.report(ticket.id, { state: 'blocked', summary: 'Need a decision', question: 'Which version?' })
+  h.step(sessionId)
+  await Promise.resolve()
+  expect(store.tickets.get(ticket.id)!.assignments[0]!.execution?.probe?.entered).toBe(true)
+  const result = await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Late status' })
+  expect(result).toMatchObject({ reported: false, notification: 'internal_only' })
+  expect(result).not.toHaveProperty('terminal_completion')
+  await h.runtime.idle()
+  expect(store.tickets.get(ticket.id)!.attention?.question).toBe('Which version?')
+  expect(relaysOf('worker_report')).toHaveLength(0)
 })
 
 it('reports failed delivery instead of telling the Router a status request is still pending', async () => {
@@ -545,7 +569,7 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
   expect(await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: other.id })).toEqual({ trigger_id: other.id, kind: 'attach',
     reason: expect.any(String), ticket: card })
   const status = await run('orchestrator_ticket_request_status', { ticket_id: ticket.id })
-  expect(status).toEqual({ reason: 'The worker is not waiting; nothing was sent', ticket: card })
+  expect(status).toEqual({ reason: 'No status request is available for this ticket right now. Nothing was sent.', ticket: card })
   await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The build broke.' })
   expect(await run('orchestrator_ticket_retry', { ticket_id: ticket.id })).toEqual({ reason: 'Started a new assignment', ticket: card })
   const chatter = feishu('4', '@bot 谢谢')
@@ -975,20 +999,20 @@ it('exposes Jarvis gateway_summary and non-authoritative note on trigger reads a
     human: true,
     at: '2026-12-11T15:34:49.571Z',
     text: '再来',
-    meta: { summary: '重新交办：TTJF 孩子端输入问题出方案' },
+    meta: { summary: '重新交办：为示例应用的输入问题提供方案' },
   }
   h.runtime.store.triggers.save(trigger)
   const page = await read(`trigger/${trigger.id}`)
   expect(page).toMatchObject({
     trigger_id: trigger.id,
     text: '再来',
-    gateway_summary: '重新交办：TTJF 孩子端输入问题出方案',
+    gateway_summary: '重新交办：为示例应用的输入问题提供方案',
     gateway_summary_note: expect.stringContaining('does not expand'),
   })
   expect(triggerMessage(trigger, {})).toMatchObject({
     trigger_id: trigger.id,
     text: '再来',
-    gateway_summary: '重新交办：TTJF 孩子端输入问题出方案',
+    gateway_summary: '重新交办：为示例应用的输入问题提供方案',
     gateway_summary_note: expect.stringContaining('does not expand'),
   })
 
