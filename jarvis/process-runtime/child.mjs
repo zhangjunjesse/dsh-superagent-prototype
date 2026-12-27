@@ -12,6 +12,24 @@ const requireRuntime = () => {
   if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
   return runtime;
 };
+// The IPC signal belongs to this invocation, never to the serialized body.
+// Only the settings owner can check both versions at the actual commit.
+async function management(request, signal) {
+  const owner = requireRuntime();
+  signal?.throwIfAborted();
+  if (request?.revisionScope !== 'settings' || request.method === 'GET') {
+    return owner.management({ ...request, signal });
+  }
+  if (request.method !== 'PUT' || !/^settings\/(eval|policy|executor)$/.test(request.path)) {
+    return { status: 400, body: { error: '请选择要修改的任务设置。' } };
+  }
+  const { revision: expectedRevision, blockRevision, value } = request.body ?? {};
+  if (expectedRevision === undefined) return { status: 400, body: { error: '请先查看任务设置的版本。' } };
+  const response = await owner.management({ ...request, signal, body: { revision: blockRevision, expectedRevision, value } });
+  if (response.status !== 200) return response;
+  const { revision, settingsRevision, ...saved } = response.body;
+  return { status: 200, body: { ...saved, blockRevision: revision, revision: settingsRevision } };
+}
 async function initialize(config, managementOnly = false) {
     if (runtime || initializing || closing) throw new Error('Instance already initialized');
     initializing = true;
@@ -86,7 +104,7 @@ async function initialize(config, managementOnly = false) {
           if (update.stage === 'finalizing' && update.status === 'complete') startupReady = true;
         },
         restart: () => { void peer.call('runtime.restart').catch(error => { process.stderr.write(`Organization restart request failed: ${error.message}\n`); }); } });
-      native.managementHandler = input => requireRuntime().management(input);
+      native.managementHandler = management;
       native.delegationHandler = input => requireRuntime().delegation(input);
       native.stateHandler = () => requireRuntime().state();
       await runtime.ready;
@@ -161,7 +179,7 @@ const peer = new ProcessPeer(process, {
   'research.authorize': input => requireRuntime().authorizeResearch(input),
   'artifact.read': input => runtime.readArtifact(input),
   'artifact.readForHost': input => runtime.readArtifactForHost(input),
-  management: input => requireRuntime().management(input),
+  management,
   'capabilities.hold': input => requireRuntime().capabilitiesHold(input),
   'capabilities.activity': input => requireRuntime().capabilitiesActivity(input),
   'capabilities.freeze': input => requireRuntime().capabilitiesFreeze(input),

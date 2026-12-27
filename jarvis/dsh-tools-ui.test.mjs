@@ -146,3 +146,29 @@ test('recent reports appear in read tools with a searchable caption and a persis
   assert.equal(f.button(name).getAttribute('aria-checked'), 'false');
   assert.deepEqual(f.calls.find(call => call.method === 'PUT').input, { name, revision: 1, allowed: false });
 });
+
+test('organization tools have a separate group, searchable captions and independent switches', async t => {
+  const names = ['jarvis_org_inspect', 'jarvis_org_manage', 'jarvis_org_control'];
+  const tools = ['jarvis_organization_directory', 'jarvis_projects_read', ...names, 'jarvis_work_submit']
+    .map(name => ({ name, allowed: true, description: '工具说明 ' + name, parameters: {} }));
+  const f = fixture(t, { revision: 5, tools }); await f.render();
+  const groups = [...f.host.querySelectorAll('section[aria-label]')];
+  assert.deepEqual(groups.map(group => group.getAttribute('aria-label')), ['读取、查询与计算', '项目管理', '组织架构与运维', '任务安排']);
+  assert.deepEqual([...groups[2].querySelectorAll('[data-dsh-tool]')].map(button => button.dataset.dshTool), names);
+  const labels = ['预览提示词', '删除部门需再次确认', '重启部门'];
+  for (const [index, name] of names.entries()) {
+    f.search(labels[index]);
+    assert.deepEqual(f.names(), [name]);
+    assert.ok(f.button(name).getAttribute('aria-label').includes(labels[index]));
+    f.button(name).click(); await settle();
+    assert.equal(f.button(name).getAttribute('aria-checked'), 'false');
+    await f.render(name);
+    assert.ok(f.host.querySelector('.cap-subtitle').textContent.includes(labels[index]));
+    assert.equal(f.button(name).getAttribute('aria-checked'), 'false');
+    await f.render();
+    assert.equal(f.host.querySelector('#dsh-tool-feedback').textContent, `${5 - index} 个已允许 · 6 个已提供`);
+  }
+  assert.deepEqual(f.calls.filter(call => call.method === 'PUT').map(call => call.input),
+    names.map((name, index) => ({ name, revision: 5 + index, allowed: false })));
+  assert.equal(f.button('jarvis_organization_directory').getAttribute('aria-checked'), 'true');
+});

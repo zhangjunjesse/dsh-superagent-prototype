@@ -12,7 +12,7 @@ import {
   COPY_SEED_FILE, COPY_SEED_FAILED_FILE, CopySeedSchema, Store, WORKER_TOOL_NAMES, WorkerSkillsSchema,
   defaultEngineConfig, effectiveWorkerTools, normalizeEngineConfig, readExecutionSummary,
 } from '../../lib/process-runtime.js';
-import { buildCopyPlan, collectSubtreeNodes, scanWorkspaceSkills } from './organization-copy.mjs';
+import { buildCopyPlan, collectSubtreeNodes, scanSkillsDirectory, scanWorkspaceSkills } from './organization-copy.mjs';
 
 const tools = ['read', 'glob', 'grep'];
 // Read-only execution projections may round-trip with an organization form, but are never persisted or applied.
@@ -131,8 +131,10 @@ function isMatchingCopySeedFile(filePath, instanceId, requestId) {
   }
 }
 
-function copySkillsTree(sourceWorkspace, targetWorkspace) {
+function copySkillsTree(sourceWorkspace, targetWorkspace, expectedDigest) {
+  const changed = () => new SystemControlError(409, '源组织技能文件在复制期间已变化，请重新预演后再复制');
   const scan = scanWorkspaceSkills(sourceWorkspace);
+  if (scan.digest !== expectedDigest) throw changed();
   if (!scan.exists) return;
   const targetDsh = join(targetWorkspace, '.dsh');
   const targetSkills = join(targetDsh, 'skills');
@@ -143,8 +145,15 @@ function copySkillsTree(sourceWorkspace, targetWorkspace) {
       const srcFile = join(sourceWorkspace, '.dsh', 'skills', ...file.relPath.split('/'));
       const dstFile = join(tempSkills, ...file.relPath.split('/'));
       mkdirSync(dirname(dstFile), { recursive: true });
-      copyFileSync(srcFile, dstFile);
+      try { copyFileSync(srcFile, dstFile); }
+      catch (error) {
+        if (['ENOENT', 'ENOTDIR', 'EISDIR'].includes(error.code)) throw changed();
+        throw error;
+      }
     }
+    // A source file can change after its scan. Check the bytes that will
+    // actually be installed while the tree is still private to this copy.
+    if (scanSkillsDirectory(tempSkills).digest !== expectedDigest) throw changed();
     renameSync(tempSkills, targetSkills);
   } finally {
     if (existsSync(tempSkills)) rmSync(tempSkills, { recursive: true, force: true });
@@ -508,11 +517,15 @@ export class SystemControl {
     if (!Number.isSafeInteger(revision) || revision !== this.revision) throw new SystemControlError(409, '系统配置已更新，请重新读取后再保存或操作实例');
     if (this.closing) throw new SystemControlError(503, '系统管理服务正在关闭');
   }
-  async checkModel(model) {
+  async checkModel(model, signal) {
+    signal?.throwIfAborted();
     if (this.validateModel) {
       try {
-        if (await this.validateModel(clone(model)) === false) throw new SystemControlError(400, '所选模型在当前 DSH 宿主中不可用');
+        const available = await this.validateModel(clone(model));
+        signal?.throwIfAborted();
+        if (available === false) throw new SystemControlError(400, '所选模型在当前 DSH 宿主中不可用');
       } catch (cause) {
+        signal?.throwIfAborted();
         if (cause instanceof SystemControlError) throw cause;
         throw new SystemControlError(400, '所选模型或推理强度在当前 DSH 宿主中不可用', { cause });
       }
@@ -691,8 +704,9 @@ export class SystemControl {
       effective: effectiveWorkerTools(current.workerTools), catalog: clone(catalog), ...(application ? { application } : {}) };
   }
   /** Scoped management delegates original Superagent operations to the process that owns this organization. */
-  async management(id, request) {
+  async management(id, request, options = {}) {
     await this.initialization;
+    options.signal?.throwIfAborted();
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     const node = this.nodes?.find(item => item.id === id);
     if (!node) throw new SystemControlError(404, '请先保存当前组织');
@@ -717,8 +731,11 @@ export class SystemControl {
           || !Array.isArray(input.tools) || !Array.isArray(input.skills)) throw new SystemControlError(400, 'Worker 工具与技能设置格式无效');
         this.assertRevision(input.revision);
         this.invalidateExecutionView(id);
-        await this.capabilityOperation(() => this.capabilities.save(id, input));
-        return { status: 200, body: await this.workerCapabilities(id) };
+        await this.capabilityOperation(() => this.capabilities.save(id, input, options));
+        options.signal?.throwIfAborted();
+        const body = await this.workerCapabilities(id);
+        options.signal?.throwIfAborted();
+        return { status: 200, body };
       }
     }
     if (request.path === 'worker-capabilities/application' && request.method === 'POST') {
@@ -733,14 +750,22 @@ export class SystemControl {
     if (String(request.path ?? '').split('?')[0].replace(/\/+$/, '') === 'copy-source') {
       throw new SystemControlError(404, '未找到此管理操作');
     }
-    return this.forwardManagement(id, request);
+    return this.forwardManagement(id, request, options);
   }
-  async forwardManagement(id, request) {
+  async forwardManagement(id, request, { signal, expectedOrgRevision = request?.systemRevision } = {}) {
     const mutating = Boolean(request?.method && !['GET', 'HEAD'].includes(String(request.method).toUpperCase()));
+    const guard = expectedOrgRevision === undefined ? undefined : () => {
+      if (this.revision !== expectedOrgRevision) throw new SystemControlError(409, '组织配置版本已变化，请刷新后再试');
+    };
+    signal?.throwIfAborted();
+    guard?.();
     if (mutating) this.invalidateExecutionView(id);
     try {
-      return await this.manager.management(id, request, { revision: this.revision });
+      return await this.manager.management(id, request, { revision: this.revision, signal, guard,
+        ...(request?.revisionScope === 'settings' && { inspection: false, purpose: 'settings-with-revision' }) });
     } catch (error) {
+      // IPC errors carry text only. Propagate the original cancellation to the caller.
+      signal?.throwIfAborted();
       if (error instanceof SystemControlError) throw error;
       if (error?.message === 'Instance must be fully stopped for offline management') {
         const current = this.manager.lifecycleState?.(id) ?? this.manager.status?.().instances?.find(item => item.instanceId === id);
@@ -758,16 +783,18 @@ export class SystemControl {
       if (mutating) this.invalidateExecutionView(id);
     }
   }
-  async readCopySourceSnapshot(id) {
+  async readCopySourceSnapshot(id, signal) {
     if (!existsSync(join(this.stateDirectory(id), 'orchestrator.sqlite'))) return null;
-    const response = await this.forwardManagement(id, { method: 'GET', path: 'copy-source' });
+    const response = await this.forwardManagement(id, { method: 'GET', path: 'copy-source' }, { signal });
+    signal?.throwIfAborted();
     if (response.status !== 200) {
       throw new SystemControlError(response.status || 503, response.body?.error || '暂时无法读取源组织配置');
     }
     return response.body;
   }
-  async collectCopySourceState(sourceId, includeDescendants = true, parentId) {
+  async collectCopySourceState(sourceId, includeDescendants = true, parentId, signal) {
     await this.initialization;
+    signal?.throwIfAborted();
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     if (!this.nodes) throw new SystemControlError(404, '尚未配置系统组织');
     const sourceNode = this.nodes.find(node => node.id === sourceId);
@@ -779,20 +806,24 @@ export class SystemControl {
     const subtree = collectSubtreeNodes(this.nodes, sourceId, includeDescendants);
     const cache = new Map();
     const loadCopySource = async id => {
-      if (!cache.has(id)) cache.set(id, await this.readCopySourceSnapshot(id));
+      if (!cache.has(id)) cache.set(id, await this.readCopySourceSnapshot(id, signal));
+      signal?.throwIfAborted();
       return cache.get(id);
     };
     const unitEntries = [];
     for (let offset = 0; offset < subtree.length; offset += 4) {
       const batch = await Promise.all(subtree.slice(offset, offset + 4).map(async node => {
         const copySource = await loadCopySource(node.id);
+        signal?.throwIfAborted();
         const parentRepository = readParentRepository(this.stateDirectory(node.id));
         const skills = scanWorkspaceSkills(node.workspace);
         return [node.id, { copySource, parentRepository, skills }];
       }));
+      signal?.throwIfAborted();
       unitEntries.push(...batch);
     }
     const parentCopySource = await loadCopySource(targetParentId);
+    signal?.throwIfAborted();
     const parentGithub = parentCopySource?.settings?.sources?.github;
     const externalParentGithub = parentGithub ? {
       enabled: parentGithub.enabled === true,
@@ -875,13 +906,15 @@ export class SystemControl {
     }
     throw new SystemControlError(500, '无法生成唯一的组织实例标识');
   }
-  async copyPlan(request) {
+  async copyPlan(request, { signal } = {}) {
+    signal?.throwIfAborted();
     if (!object(request)) throw new SystemControlError(400, '复制请求格式无效');
     if (request.includeDescendants !== undefined && typeof request.includeDescendants !== 'boolean') {
       throw new SystemControlError(400, 'includeDescendants 必须是布尔值');
     }
     const includeDescendants = request.includeDescendants !== false;
-    const sourceState = await this.collectCopySourceState(request.source, includeDescendants, request.parent);
+    const sourceState = await this.collectCopySourceState(request.source, includeDescendants, request.parent, signal);
+    signal?.throwIfAborted();
     return buildCopyPlan(request, sourceState);
   }
   previewPrompts(id, input) {
@@ -909,16 +942,22 @@ export class SystemControl {
       if (this.catalogRequests.get(workspace) === request) this.catalogRequests.delete(workspace);
     }
   }
-  async checkExecution(node, purpose = 'validation') {
+  async checkExecution(node, purpose = 'validation', signal) {
+    signal?.throwIfAborted();
     const view = await this.executionView(node, { inspection: false, purpose });
+    signal?.throwIfAborted();
     if (view.executionError) throw new SystemControlError(503, view.executionError);
     const roleModels = view.execution ? [view.execution.evalModel, view.execution.workerModel] : Object.values(node.roleModels ?? {});
-    for (const model of [node.model, ...roleModels].filter(Boolean)) await this.checkModel(model);
+    for (const model of [node.model, ...roleModels].filter(Boolean)) {
+      await this.checkModel(model, signal);
+      signal?.throwIfAborted();
+    }
     if (!this.capabilityCatalog) {
       if (node.workerTools.some(name => !tools.includes(name)) || node.workerSkills?.length) throw new SystemControlError(400, '宿主未提供 Worker 能力目录');
       return;
     }
     const catalog = await this.catalog(view.execution?.directory ?? node.workspace, true);
+    signal?.throwIfAborted();
     for (const name of node.workerTools) if (!catalog.tools.some(tool => tool.name === name && tool.available)) throw new SystemControlError(400, `Worker 工具 ${name} 在当前宿主不可用`);
     if (node.workerSkills?.length && !catalog.complete) throw new SystemControlError(400, '技能目录尚未完整读取，请稍后再试');
     for (const name of node.workerSkills ?? []) if (!catalog.skills.some(skill => skill.name === name)) throw new SystemControlError(400, `Worker 技能 ${name} 在当前工作目录不可用`);
@@ -945,7 +984,7 @@ export class SystemControl {
         .filter(key => !previous || !isDeepStrictEqual(previous[key], node[key])) };
     });
   }
-  async checkChangedModels(changes) {
+  async checkChangedModels(changes, signal) {
     const checked = new Set();
     for (const { node, previous, keys } of changes) {
       const models = [];
@@ -953,12 +992,18 @@ export class SystemControl {
       for (const role of ['router', 'worker']) if (!isDeepStrictEqual(node.roleModels[role], previous?.roleModels[role])) models.push(node.roleModels[role]);
       for (const model of models) {
         const key = JSON.stringify(model);
-        if (!checked.has(key)) { await this.checkModel(model); checked.add(key); }
+        if (!checked.has(key)) {
+          await this.checkModel(model, signal);
+          signal?.throwIfAborted();
+          checked.add(key);
+        }
       }
     }
   }
-  async saveCopy(input) {
+  async saveCopy(input, { signal } = {}) {
+    signal?.throwIfAborted();
     await this.initialization;
+    signal?.throwIfAborted();
     this.assertRevision(input.revision);
     if (this.saving || this.actions.size) throw new SystemControlError(409, '系统配置保存或实例启停正在进行，请稍后重试');
     if (!object(input.copy) || typeof input.copy.planDigest !== 'string' || !/^[a-f0-9]{64}$/.test(input.copy.planDigest)) {
@@ -973,7 +1018,8 @@ export class SystemControl {
     let committed = false;
     try {
       this.cleanupOrphanCopyArtifacts();
-      const plan = await this.copyPlan(copyRequest);
+      const plan = await this.copyPlan(copyRequest, { signal });
+      signal?.throwIfAborted();
       if (plan.digest !== planDigest) throw new SystemControlError(409, '源组织在预览后已修改，请重新预览');
       this.assertRevision(input.revision);
 
@@ -982,7 +1028,11 @@ export class SystemControl {
         if (!unit.seed) continue;
         for (const model of [unit.seed.settings.eval.model, unit.seed.settings.executor.model].filter(Boolean)) {
           const key = JSON.stringify(model);
-          if (!checkedModels.has(key)) { await this.checkModel(model); checkedModels.add(key); }
+          if (!checkedModels.has(key)) {
+            await this.checkModel(model, signal);
+            signal?.throwIfAborted();
+            checkedModels.add(key);
+          }
         }
       }
 
@@ -1008,12 +1058,15 @@ export class SystemControl {
         if (existsSync(stateDir) && readdirSync(stateDir).length > 0) {
           throw new SystemControlError(409, '新建组织的状态目录非空，无法安全写入复制配置');
         }
+        signal?.throwIfAborted();
         stagedPaths.push(join(this.rootDir, 'instances', newId), workspaceDir);
         Store.ensureDirectory(stateDir);
         mkdirSync(workspaceDir, { recursive: true });
         const sourceNode = this.nodes.find(node => node.id === unit.sourceId);
-        copySkillsTree(sourceNode.workspace, workspaceDir);
+        signal?.throwIfAborted();
+        copySkillsTree(sourceNode.workspace, workspaceDir, unit.skillsDigest);
         await ensureWorkspaceProjectBoundary(workspaceDir);
+        signal?.throwIfAborted();
         if (unit.seed) {
           atomicConfig(join(stateDir, COPY_SEED_FILE), {
             version: 1,
@@ -1067,18 +1120,25 @@ export class SystemControl {
         identities[node.id] = node.workspace;
       }
 
-      for (const newId of newIdSet) await this.checkExecution(nodes.find(node => node.id === newId));
+      for (const newId of newIdSet) {
+        await this.checkExecution(nodes.find(node => node.id === newId), 'validation', signal);
+        signal?.throwIfAborted();
+      }
       this.assertRevision(input.revision);
       const runtime = this.runtimeConfig(nodes);
       this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
       const revision = this.revision + 1;
-      const persist = () => this.commitConfiguration({ revision, nodes, identities });
-      await this.manager.reconfigureManaged(runtime, { persist });
-      committed = true;
-      this.nodes = nodes;
-      this.identities = identities;
-      this.revision = revision;
+      const persist = () => {
+        signal?.throwIfAborted();
+        this.commitConfiguration({ revision, nodes, identities });
+        // Once the configuration owns these directories, a late cancellation
+        // must never remove them, even before reconfigureManaged resolves.
+        committed = true;
+      };
+      signal?.throwIfAborted();
+      await this.manager.reconfigureManaged(runtime, { persist, signal });
       this.invalidateExecutionView();
+      signal?.throwIfAborted();
 
       const followUps = plan.followUps.map(item => {
         const instanceId = sourceToNew.get(item.sourceId);
@@ -1091,8 +1151,10 @@ export class SystemControl {
         return { kind: item.kind, instanceId, name: item.name, repository: item.repository };
       });
 
+      const snapshot = await this.get({ view: 'topology' });
+      signal?.throwIfAborted();
       return {
-        ...await this.get({ view: 'topology' }),
+        ...snapshot,
         view: 'configuration',
         saved: {
           effect: 'added-stopped',
@@ -1105,17 +1167,20 @@ export class SystemControl {
       if (!committed) {
         for (const path of stagedPaths) rmSync(path, { recursive: true, force: true });
       }
+      signal?.throwIfAborted();
       if (error instanceof SystemControlError) throw error;
       if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
       if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
       throw new SystemControlError(500, '系统配置未能保存，已恢复原配置，请检查服务日志', { cause: error });
     } finally { this.saving = false; }
   }
-  async save(input) {
+  async save(input, { signal } = {}) {
+    signal?.throwIfAborted();
     if (object(input) && Object.keys(input).every(key => key === 'revision' || key === 'copy') && Object.hasOwn(input, 'copy')) {
-      return this.saveCopy(input);
+      return this.saveCopy(input, { signal });
     }
     await this.initialization;
+    signal?.throwIfAborted();
     const proposed = this.saveNodes(input);
     this.assertRevision(input.revision);
     if (this.saving || this.actions.size) throw new SystemControlError(409, '系统配置保存或实例启停正在进行，请稍后重试');
@@ -1143,32 +1208,46 @@ export class SystemControl {
         identities[node.id] = node.workspace;
       }
       // Select validation from the normalized difference, never a caller's claimed scope or read-only execution projection.
-      if (scoped || moving.length) await this.checkChangedModels(changes);
-      else for (const change of changes) if (change.keys.length) await this.checkExecution(change.node, 'save');
+      if (scoped || moving.length) {
+        await this.checkChangedModels(changes, signal);
+        signal?.throwIfAborted();
+      } else for (const change of changes) if (change.keys.length) {
+        await this.checkExecution(change.node, 'save', signal);
+        signal?.throwIfAborted();
+      }
       this.assertRevision(input.revision);
       const runtime = this.runtimeConfig(nodes);
       this.capabilities.assertUnrelated(this.manager.affectedInstances(runtime));
       const revision = this.revision + 1;
-      const persist = () => this.commitConfiguration({ revision, nodes, identities });
+      const persist = () => {
+        signal?.throwIfAborted();
+        this.commitConfiguration({ revision, nodes, identities });
+      };
+      signal?.throwIfAborted();
       if (moving.length) {
         const inspect = new Set(moving.map(change => change.node.id));
         for (let count = -1; count !== inspect.size;) {
           count = inspect.size;
           for (const node of this.nodes) if (inspect.has(node.parent)) inspect.add(node.id);
         }
-        await this.manager.reconfigureTopology(runtime, { persist, inspectIds: [...inspect] });
+        await this.manager.reconfigureTopology(runtime, { persist, inspectIds: [...inspect], signal });
       } else if (scoped) this.manager.reconfigureScoped(runtime, { persist });
-      else await this.manager.reconfigureManaged(runtime, { persist });
-      this.nodes = nodes; this.identities = identities; this.revision = revision;
+      else await this.manager.reconfigureManaged(runtime, { persist, signal });
       this.invalidateExecutionView();
+      signal?.throwIfAborted();
       if (Object.hasOwn(input, 'update')) {
         // This response acknowledges the atomic commit; it must not wait for unrelated management or capability reads.
-        return { ...await this.get({ view: 'topology' }), view: 'configuration',
+        const snapshot = await this.get({ view: 'topology' });
+        signal?.throwIfAborted();
+        return { ...snapshot, view: 'configuration',
           saved: { instanceId: input.update.id, fields: changes.find(change => change.node.id === input.update.id).keys,
             effect: moving.length ? 'immediate' : 'next-start' } };
       }
-      return this.get();
+      // Keep the original lock boundary: loading catalogs for the response
+      // does not block the next save or roll back an acknowledged write.
+      return this.get().then(snapshot => { signal?.throwIfAborted(); return snapshot; });
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof SystemControlError) throw error;
       if (error.status) throw new SystemControlError(error.status, error.message, { cause: error, ...(Array.isArray(error.blockers) ? { blockers: error.blockers } : {}) });
       if (/must be stopped|already in progress/.test(error.message)) throw new SystemControlError(409, '请先停止所有受本次配置变更影响的实例，并等待会话清理完成', { cause: error });
@@ -1188,9 +1267,11 @@ export class SystemControl {
     if (inst?.config) inst.config.model = clone(nextModel);
     return { synced: true, changed: true, revision: this.revision };
   }
-  async action(id, action, revision, { view, recoveryId } = {}) {
+  async action(id, action, revision, { view, recoveryId, requireAncestorsRunning, signal } = {}) {
+    signal?.throwIfAborted();
     const rootStop = id === 'root' && action === 'stop';
     if (!rootStop) await this.initialization;
+    signal?.throwIfAborted();
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
     this.assertRevision(revision);
     if (!this.nodes?.some(node => node.id === id)) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
@@ -1198,12 +1279,25 @@ export class SystemControl {
     if (recoveryId !== undefined && (action !== 'start' || typeof recoveryId !== 'string' || !recoveryId || recoveryId.length > 128))
       throw new SystemControlError(400, '实例恢复参数不正确');
     await this.capabilityOperation(() => this.capabilities.assertUnrelated([id]));
+    signal?.throwIfAborted();
     this.assertRevision(revision);
     const previous = this.actions.get(id);
     if (this.saving || previous && (!rootStop || previous.action === 'stop')) throw new SystemControlError(409, '实例启停或系统配置保存正在进行，请稍后重试');
     const operation = { action };
     this.actions.set(id, operation);
     try {
+      const ancestors = action === 'start' && Array.isArray(requireAncestorsRunning) ? [...requireAncestorsRunning] : [];
+      const guard = () => {
+        signal?.throwIfAborted();
+        if (!ancestors.length) return;
+        const rows = this.manager.status().instances;
+        for (const ancestor of ancestors) {
+          const row = rows.find(item => item.instanceId === ancestor);
+          if (row?.phase !== 'running' || row.startup?.state === 'blocked' || row.cleanupPending) {
+            throw new SystemControlError(409, '上级部门当前未正常运行，已取消启动下级部门');
+          }
+        }
+      };
       let intent;
       // Acknowledged stop intent must survive power loss while native cleanup is still running.
       if (rootStop) intent = this.saveRootIntent(false, true);
@@ -1217,34 +1311,45 @@ export class SystemControl {
           let recovered;
           try { recovered = await this.manager.retryPendingCleanup(id, recoveryId); }
           catch (cause) {
+            signal?.throwIfAborted();
             if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代', { cause });
             throw new SystemControlError(503, '原实例清理尚未完成，请查看运行状态和会话清理结果', { cause });
           }
+          signal?.throwIfAborted();
           if (!recovered) throw new SystemControlError(409, '实例恢复状态已变化，请刷新后重试');
           this.invalidateExecutionView(id);
           if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         }
-        await this.checkExecution(this.nodes.find(node => node.id === id), action);
+        await this.checkExecution(this.nodes.find(node => node.id === id), action, signal);
+        signal?.throwIfAborted();
         if (this.closing || this.actions.get(id) !== operation) throw new SystemControlError(409, '实例启动已被停止请求取代');
         if (id === 'root') intent = this.saveRootIntent(true, this.rootIntent?.desiredRunning === true && this.rootIntent.confirmed === true);
       }
-      await this.manager[action](id, action === 'stop' ? undefined : { manual: true });
+      // Model checks and draining an earlier owner can each outlive an
+      // ancestor. Check here before dispatch and again before child startup.
+      guard();
+      await this.manager[action](id, action === 'stop' ? undefined : { manual: true, ...(signal || ancestors.length ? { guard } : {}) });
+      signal?.throwIfAborted();
       const runtime = this.manager.status().instances.find(instance => instance.instanceId === id);
       if (runtime.phase !== (action === 'stop' ? 'stopped' : 'running') || runtime.cleanupPending || action === 'stop' && runtime.pid !== null) {
         throw new SystemControlError(503, '实例运行操作尚未完成，请查看运行状态和会话清理结果');
       }
       if (id === 'root' && action !== 'stop') {
         if (this.closing || this.rootIntent !== intent) throw new SystemControlError(409, '实例启动已被停止请求取代');
+        signal?.throwIfAborted();
         this.saveRootIntent(true, true);
       }
-      return this.get({ view });
+      return this.get({ view }).then(snapshot => { signal?.throwIfAborted(); return snapshot; });
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof SystemControlError) throw error;
       throw new SystemControlError(503, '实例运行操作失败，请查看运行状态和服务日志', { cause: error });
     } finally { this.invalidateExecutionView(id); if (this.actions.get(id) === operation) this.actions.delete(id); }
   }
   async detail(id) {
-    const node = this.nodes?.find(node => node.id === id);
+    // Keep the CAS version paired with these fields even if another client
+    // saves the organization while the live worker counts are being queried.
+    const revision = this.revision, node = this.nodes?.find(node => node.id === id);
     if (!node) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
     let runtime = this.manager.status().instances.find(instance => instance.instanceId === id), stateAvailable = false, queryError;
     let counts = { workersRunning: null, tickets: null, openTickets: null };
@@ -1259,7 +1364,7 @@ export class SystemControl {
         stateAvailable = true; runtime = current;
       } catch { queryError = '暂时无法读取实例的实时运行数据'; runtime = this.manager.status().instances.find(instance => instance.instanceId === id); }
     }
-    return { available: true, revision: this.revision, instanceId: id, node: { ...clone(node), ...await this.executionView(node) }, runtime, stateAvailable, counts,
+    return { available: true, revision, instanceId: id, node: { ...clone(node), ...await this.executionView(node, { revision }) }, runtime, stateAvailable, counts,
       lifecycle: lifecycle(join(this.stateDirectory(id), 'lifecycle.jsonl'), id), ...(queryError ? { queryError } : {}) };
   }
   async close() {

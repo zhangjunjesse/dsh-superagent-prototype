@@ -16,7 +16,8 @@ const errorOf = message => Object.assign(new Error(message), { code: 'PROCESS_RP
 export class ProcessPeer {
   constructor(channel, handlers = {}, { timeoutMs = 300000 } = {}) {
     this.channel = channel; this.handlers = handlers; this.timeoutMs = timeoutMs;
-    this.delegations = new NativeWire(this, 'delegation.frames', 'delegation.frames', (method, input) => {
+    this.delegations = new NativeWire(this, 'delegation.frames', 'delegation.frames', (method, input, signal) => {
+      if (method === 'management' && Object.hasOwn(this.handlers, method)) return this.handlers[method](input, signal);
       if (!framedMethods.has(method) || !Object.hasOwn(this.handlers, method)) throw errorOf('Unsupported IPC operation');
       return this.handlers[method](input);
     });
@@ -43,10 +44,10 @@ export class ProcessPeer {
     if (Buffer.byteLength(frame) > LIMIT) throw errorOf('IPC message exceeds limit');
     this.channel.send(frame, error => { if (error) this.close('IPC delivery failed'); });
   }
-  call(method, value = {}, timeoutMs = this.timeoutMs) {
+  call(method, value = {}, timeoutMs = this.timeoutMs, signal) {
     if (this.closed) return Promise.reject(errorOf('Instance process is not connected'));
     if (!Number.isFinite(timeoutMs) || timeoutMs < 1) return Promise.reject(errorOf('Invalid RPC timeout'));
-    if (framedMethods.has(method)) return this.delegations.call(method, value, undefined, timeoutMs);
+    if (framedMethods.has(method) || method === 'management' && signal) return this.delegations.call(method, value, signal, timeoutMs);
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {

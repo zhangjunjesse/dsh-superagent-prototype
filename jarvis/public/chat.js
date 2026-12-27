@@ -2892,6 +2892,9 @@
     }
     if (typeof state.gateway === 'boolean') gatewayConnected = state.gateway;
     if (typeof state.csrf === 'string' && state.csrf) jarvis.state.csrf = state.csrf;
+    if (state.basic?.revision > jarvis.state.basic?.revision) {
+      document.dispatchEvent(new CustomEvent('jarvis:basic-updated', { detail: state.basic }));
+    }
     instance = state.instance || null;
     jarvis.state.instance = instance;
     stateSyncError = false;

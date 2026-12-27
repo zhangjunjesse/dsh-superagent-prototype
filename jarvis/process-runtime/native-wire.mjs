@@ -19,7 +19,13 @@ export class NativeWire {
         this.operations.get(id)?.abort(new Error('Native call deadline exceeded'));
         this.transfers.delete(id);
       },
-      [`${local}.cancel`]: ({ id }) => { this.cancelled.add(id); this.operations.get(id)?.abort(new Error('Native caller cancelled')); },
+      [`${local}.cancel`]: ({ id }) => {
+        const controller = this.operations.get(id);
+        // A response can still be in transit after invoke's finally ran.
+        if (!controller || this.cancelled.has(id)) return;
+        this.cancelled.add(id);
+        controller.abort(new DOMException('Native caller cancelled', 'AbortError'));
+      },
     };
     for (const [name, fn] of Object.entries(this.methods)) {
       if (Object.hasOwn(peer.handlers, name)) throw new Error('Native transport endpoint already registered');
@@ -61,7 +67,6 @@ export class NativeWire {
     if (this.closed || typeof id !== 'string' || typeof method !== 'string') throw new Error('Native transport is closed or invalid');
     if (this.operations.has(id)) throw new Error('Native operation is already running');
     const controller = new AbortController(); this.operations.set(id, controller);
-    if (this.cancelled.delete(id)) controller.abort(new Error('Native caller cancelled'));
     try {
       const result = await this.handler(method, this.decodeLocal(payload), controller.signal);
       controller.signal.throwIfAborted();
@@ -97,7 +102,8 @@ export class NativeWire {
     if (this.closed) throw new Error('Native transport is closed');
     signal?.throwIfAborted();
     const id = randomUUID(), encoded = this.encode(value);
-    if (encoded.transfer) {
+    if (!encoded.transfer) signal?.throwIfAborted();
+    else {
       const transfer = this.transfers.get(encoded.transfer.id);
       let uploaded = false;
       try {
@@ -105,6 +111,7 @@ export class NativeWire {
           signal?.throwIfAborted();
           await this.peer.call(`${this.remote}.upload`, { ...encoded.transfer, index, text: transfer.text.slice(index * PART, (index + 1) * PART) }, remaining());
         }
+        signal?.throwIfAborted();
         uploaded = true;
       } finally {
         this.transfers.delete(encoded.transfer.id);
@@ -112,10 +119,13 @@ export class NativeWire {
       }
     }
     const abort = () => { void this.peer.call(`${this.remote}.cancel`, { id }, 5000).catch(() => {}); };
-    signal?.addEventListener('abort', abort, { once: true });
-    if (signal?.aborted) abort();
     try {
-      const response = await this.peer.call(`${this.remote}.invoke`, { id, method, payload: encoded }, remaining());
+      // Queue invoke first on the ordered IPC channel. The receiver can
+      // then ignore cancellations for any ID without a running operation.
+      const pending = this.peer.call(`${this.remote}.invoke`, { id, method, payload: encoded }, remaining());
+      if (signal?.aborted) abort();
+      else signal?.addEventListener('abort', abort, { once: true });
+      const response = await pending;
       const result = await this.decodeRemote(response, remaining, deadline !== undefined);
       remaining();
       return result;

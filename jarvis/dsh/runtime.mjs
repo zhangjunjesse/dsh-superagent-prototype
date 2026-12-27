@@ -3,7 +3,8 @@ import { Store, assertChatSubmission, replaysChatTurn } from '../store.mjs';
 import { ModelDiscovery } from './model-discovery.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
 import { JarvisGateway, currentInputSource, gatewayToolNames } from './gateway.mjs';
-import { JarvisPrompts } from './prompts.mjs';
+import { JarvisPrompts, isOrgMutation, withoutOrgManagement } from './prompts.mjs';
+import { createOrgManagementExecutor, orgControlToolName, orgInspectToolName, orgManagementToolDefinitions, orgManagementToolNames } from './org-management-tools.mjs';
 import { showForegroundQuestions } from './reply-context.mjs';
 import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
@@ -14,7 +15,8 @@ import { serialize } from 'node:v8';
 import { symbols } from '@deepseek-ai/cordis';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
-const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames]);
+const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames, ...orgManagementToolNames]);
+const retryOrgDenied = '重新生成回复时仅可只读核对组织状态，不能重复执行组织修改或启停操作。';
 const activityHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fingerprint = work => activityHash(work.map(item => [item.kind, item.id]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 
@@ -86,9 +88,70 @@ function applyMatterToTurn(store, turn, { onlyIfUnlinked = false } = {}) {
   }
 }
 
+// Hidden action buttons and matter records are not a delivered explanation.
+// The chat renderer also hides quoted, list-prefixed and unclosed private fences.
+const privateFences = ['jarvis-matter', 'jarvis-actions'];
+// Match chat.js fenceMarker and fenceEnd on the original line. A list marker
+// can precede an opener, but only a quote prefix may precede a closer.
+function replyFence(line, opening) {
+  const prefix = opening
+    ? /[\p{Zs}\t\uFEFF]*(?:(>)|(?:[-*+]|\d+[.)])[\p{Zs}\t\uFEFF]+)/uy
+    : /[\p{Zs}\t\uFEFF]*(>)[\p{Zs}\t\uFEFF]?/uy;
+  let depth = 0, offset = 0, part;
+  while ((part = prefix.exec(line))) {
+    if (part[1]) depth++;
+    offset = prefix.lastIndex;
+  }
+  const match = /^[\p{Zs}\t\uFEFF]*(`{3,}|~{3,})(.*)$/u.exec(line.slice(offset));
+  if (!match || (match[1][0] === '`' && match[2].includes('`'))) return null;
+  return { depth, run: match[1], info: match[2].trim().toLowerCase() };
+}
+
+function hasVisibleReply(text) {
+  if (typeof text !== 'string' || !text) return false;
+  const lines = text.split(/\r\n?|[\n\u2028\u2029]/), visible = [];
+  let fence;
+  for (const [index, line] of lines.entries()) {
+    const marker = replyFence(line, !fence);
+    if (fence) {
+      if (marker && marker.depth <= fence.depth && marker.run.startsWith(fence.run) && !marker.info) fence = undefined;
+      continue;
+    }
+    // Match chat.js isMatterFence: the last line may contain only the
+    // unfinished start of the marker, before the full name has arrived.
+    if (marker?.info && privateFences.some(name => marker.info === name ||
+        (index === lines.length - 1 && name.startsWith(marker.info)))) {
+      fence = marker;
+      continue;
+    }
+    // Quote markers frame a line in the UI but convey no visible wording.
+    visible.push(line.replace(/^(?:[\p{Zs}\t\uFEFF]*>)+/u, ''));
+  }
+  // Removing format marks earlier could turn a malformed closer into a real
+  // one and count the rest of a hidden block as an explanation.
+  const content = visible.join('\n').replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, '').trim();
+  return content.length > 0 && !/^[-*_=\s]+$/.test(content);
+}
+
+export function isImmediateNextDeliveredTurn(store, conversationId, issuedTurnId, currentTurnId) {
+  const binding = store.sessionBinding();
+  if (binding?.status !== 'ready' || binding.conversationId !== conversationId) return false;
+  // The store orders turns by insertion, including notifications. Only user
+  // messages can confirm or interrupt a pending deletion.
+  const turns = store.turns().filter(turn => turn.conversationId === conversationId &&
+    turn.source !== 'gateway' && turn.role !== 'assistant');
+  const issued = turns.at(-2), current = turns.at(-1);
+  // Regeneration overwrites the same row. Its reply cannot retroactively
+  // deliver a confirmation issued by the failed original attempt.
+  const original = turn => turn?.source === 'user' && turn.attempt === 1 &&
+    turn.dshSessionId === binding.dshSessionId && turn.generation === binding.generation;
+  return original(issued) && original(current) && issued.id === issuedTurnId && current.id === currentTurnId &&
+    issued.status === 'complete' && hasVisibleReply(issued.assistant);
+}
+
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
 export class JarvisRuntime {
-  constructor(ctx, config, { readOrganizationDirectory, readRecentReports } = {}) {
+  constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem } = {}) {
     this.readRecentReports = readRecentReports;
     this.readOrganizationDirectory = readOrganizationDirectory;
     this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = []; this.projectToolDisposers = [];
@@ -111,6 +174,8 @@ export class JarvisRuntime {
     insert.run('dsh-model', JSON.stringify(defaults));
     insert.run('dsh-tools', JSON.stringify({}));
     this.promptSettings = new JarvisPrompts(this);
+    this.orgToolDisposers = [];
+    this.getSystem = config.systemManagement === false ? undefined : getSystem;
     this.store.initializeSessionBinding();
     this.gateway = new JarvisGateway(this);
     this.policy = this.store.setting('dsh-tools');
@@ -588,18 +653,40 @@ export class JarvisRuntime {
         this.assertLease(lease); return result;
       },
     })));
+    // A clear keeps the conversation ID but replaces the daily agent. Never carry
+    // a deletion confirmation into a fresh chat with no record of its impact.
+    if (typeof this.getSystem === 'function') this.executeOrgTool = createOrgManagementExecutor({
+      getSystem: this.getSystem,
+      getModelCatalog: () => this.modelCatalog(),
+      canControl: () => this.allowed(orgControlToolName),
+      isImmediateNextDeliveredTurn: isImmediateNextDeliveredTurn.bind(null, this.store),
+      getAssistantName: () => this.store.setting('basic'),
+      saveAssistantName: ({ revision, assistantName }) => this.saveBasic({ revision, value: { assistantName } }),
+      getRootPrompts: () => this.promptSettings.view(),
+      saveRootPrompts: (input, options) => this.savePrompts(input, options),
+      previewRootPrompts: input => this.promptSettings.preview(input),
+    });
+    const orgDefinitions = orgManagementToolDefinitions.filter(tool => this.providesBrainTool(tool.name));
+    if (typeof agent.ctx.tools.register === 'function') this.orgToolDisposers.push(...orgDefinitions.map(definition => agent.ctx.tools.register({ ...definition,
+      output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+      isConcurrencySafe: () => definition.name === orgInspectToolName,
+      execute: (args, execution) => this.executeOrgToolForAgent(agent, definition.name, args, execution),
+    })));
     this.refreshGatewayTools();
     this.bindings.push(agent.ctx.tools.guard(call => {
       try { this.assertLease(this.nativeWork.get(call)?.lease ?? this.nativeLease(agent)); } catch (error) { return error.message; }
       const isBg = this.active?.kind === 'background' || currentInputSource(agent).background;
       const allowBgSubmit = isBg && call.name === 'jarvis_work_submit' && Boolean(this.gateway.canBackgroundAutonomy?.());
-      return isBg && call.name !== 'jarvis_work_query' && !allowBgSubmit
-        ? '后台通知仅允许查询与表达，不能调用有副作用工具或产生用户授权。'
-        : this.allowed(call.name) ? undefined : call.name === credentialTool.name || isBrainDirectTool(call.name) || gatewayToolNames.has(call.name) || projectToolNames.has(call.name)
-          ? `工具 ${call.name} 已被用户关闭` : `贾维斯仅可直接读取、查询和计算；${call.name} 应通过任务交办由 Worker 执行`;
+      if (isBg && call.name !== 'jarvis_work_query' && !allowBgSubmit) return '后台通知仅允许查询与表达，不能调用有副作用工具或产生用户授权。';
+      if (this.active?.isRetry && isOrgMutation(call.name)) return retryOrgDenied;
+      if (this.allowed(call.name)) return;
+      return call.name === credentialTool.name || isBrainDirectTool(call.name) || gatewayToolNames.has(call.name) || projectToolNames.has(call.name) || orgManagementToolNames.has(call.name)
+        ? `工具 ${call.name} 已被用户关闭` : `贾维斯不能直接使用工具 ${call.name}，如需执行请交给有权限的执行助手（Worker）。`;
     }));
     this.bindExecutionLifecycle(agent);
     this.bindings.push(...bindDailyGlob(agent, this.config.workspace));
+    const showUserOnly = context => context.scope === agent &&
+      (this.active ? this.active.kind === 'user' && !currentInputSource(agent).background : !context.signal);
     // Native restrictions apply to inherited tools; this also filters own/local tools
     // and later registrations at the actual model-schema assembly boundary.
     this.bindings.push(agent.ctx.on('system-prompt/assemble', async (_assembly, context, next) => {
@@ -607,11 +694,16 @@ export class JarvisRuntime {
       const lease = context.signal ? this.nativeLease(agent) : undefined;
       const assembly = await next();
       if (context.signal) { this.assertLease(lease); context.signal.throwIfAborted(); }
-      const showUserOnly = context.scope === agent && this.active?.kind !== 'background' && (!context.signal || this.active?.kind === 'user');
-      return { ...assembly, tools: assembly.tools.filter(tool => this.allowed(tool.name) && ((tool.name !== organizationDirectoryName && tool.name !== recentReportsReadName && tool.name !== credentialTool.name && !projectToolNames.has(tool.name)) || showUserOnly)) };
+      const user = showUserOnly(context);
+      return { ...assembly, tools: assembly.tools.filter(({ name }) => this.allowed(name) && !(this.active?.isRetry && isOrgMutation(name)) && (user ||
+        name !== organizationDirectoryName && name !== recentReportsReadName && name !== credentialTool.name &&
+        !projectToolNames.has(name) && !orgManagementToolNames.has(name))) };
     }, { prepend: true }));
     this.bindings.push(agent.ctx.systemPrompt.section({ name: 'jarvis-role', order: 9999, complete: true, interpolate: false,
-      text: () => (this.active?.promptSnapshot ?? this.promptSettings.snapshot()).effectiveText }));
+      text: context => {
+        const snapshot = this.active?.promptSnapshot ?? this.promptSettings.snapshot(this.active?.isRetry ? 'retry' : this.active?.kind);
+        return context && !showUserOnly(context) ? withoutOrgManagement(snapshot) : snapshot.effectiveText;
+      } }));
   }
   bindExecutionLifecycle(agent) {
     this.bindings.push(agent.ctx.on('tools/pre-execute', async (execution, next) => {
@@ -652,6 +744,8 @@ export class JarvisRuntime {
   *detachSteps() {
     if (this.lifecycleManaged && this.agent) this.guardSessionAgent(this.agent);
     yield* this.gatewayToolDisposers.splice(0).reverse();
+    yield* this.orgToolDisposers.splice(0).reverse();
+    this.executeOrgTool = undefined;
     yield* this.projectToolDisposers.splice(0).reverse();
     yield* this.readToolDisposers.splice(0).reverse();
     const lift = this.liftRestriction;
@@ -716,10 +810,31 @@ export class JarvisRuntime {
     if (!allowSwitch && this.store.sessionBinding().status !== 'ready') throw new UserError('会话正在恢复切换，请重试清空或重新连接', 409);
   }
   providesBrainTool(name) {
+    if (orgManagementToolNames.has(name)) return typeof this.getSystem === 'function';
     if (name === credentialTool.name) return !!this.credentials;
     if (name === recentReportsReadName) return typeof this.readRecentReports === 'function';
     if (name === organizationDirectoryName) return typeof this.readOrganizationDirectory === 'function';
     return isBrainDirectTool(name) || gatewayToolNames.has(name) || projectToolNames.has(name);
+  }
+  async executeOrgToolForAgent(agent, name, args, execution) {
+    const active = this.active, signal = execution?.signal;
+    const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
+    const checkAccess = () => {
+      signal?.throwIfAborted();
+      this.assertLease(lease);
+      const origin = active?.kind === 'user' && this.active === active && execution?.agent === agent &&
+        this.agent === agent && this.allowed(name) && this.gateway.origin(agent);
+      if (!origin?.conversationId || origin.userMessageId !== active.turn.id) {
+        throw new UserError('只有集团贾维斯能在当前用户对话中管理组织', 403);
+      }
+      if (active.isRetry && isOrgMutation(name)) throw new UserError(retryOrgDenied, 403);
+      return origin;
+    };
+    // Pin the persisted user message, not the attempt ID. Retrying a reply is still the same turn.
+    const { conversationId, userMessageId } = checkAccess();
+    const result = await this.executeOrgTool(name, args, { conversationId, turnId: userMessageId, signal, checkAccess });
+    checkAccess();
+    return result;
   }
   async executeProjectToolForAgent(agent, name, args, execution) {
     const turn = this.active;
@@ -782,13 +897,14 @@ export class JarvisRuntime {
     this.liftRestriction = null;
     // An allow mask also excludes unknown inherited tools registered after discovery.
     // Our own capabilities are filtered at schema assembly and by the monotonic guard.
-    const owned = new Set([credentialTool.name, ...gatewayToolNames, ...projectToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
+    const owned = new Set([credentialTool.name, ...gatewayToolNames, ...projectToolNames, ...orgManagementToolNames, ...readCapabilityDefinitions.map(tool => tool.name)]);
     const inherited = (this.catalog || []).filter(tool => this.allowed(tool.name) && !owned.has(tool.name) && this.ctx.tools.get(tool.name, this.agent)).map(tool => tool.name);
     if (typeof this.agent.ctx.tools.restrict === 'function') this.liftRestriction = this.agent.ctx.tools.restrict({ allow: inherited });
   }
   tools() {
     return { revision: this.policy.revision, tools: (this.catalog || []).map(tool => ({ ...tool, allowed: this.allowed(tool.name),
-      kind: gatewayToolNames.has(tool.name) ? 'task_control' : projectToolNames.has(tool.name) ? 'project_management' : 'direct_read' })) };
+      kind: orgManagementToolNames.has(tool.name) ? 'organization_management' :
+        gatewayToolNames.has(tool.name) ? 'task_control' : projectToolNames.has(tool.name) ? 'project_management' : 'direct_read' })) };
   }
   saveTool(input) {
     this.idle();
@@ -877,7 +993,7 @@ export class JarvisRuntime {
   saveBasic(input) { return this.store.save('basic', input.revision, { assistantName: parseName(input.value?.assistantName) }); }
   async prompts() { return this.promptSettings.view(); }
   async previewPrompts(input) { return this.promptSettings.preview(input); }
-  async savePrompts(input) { return this.promptSettings.save(input); }
+  async savePrompts(input, { signal } = {}) { return this.promptSettings.save(input, { signal }); }
   async contextTags() { return readContextTagsView(this.store, { readOrganizationDirectory: this.readOrganizationDirectory }); }
   async saveContextTags(input) {
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
@@ -1085,7 +1201,7 @@ export class JarvisRuntime {
     const operationSignal = AbortSignal.any([signal, operation.signal, ...(lease ? [lease.controller.signal] : [])]);
     const finished = Promise.withResolvers();
     const cancel = (_reason, options) => { stopped = true; operation.abort(); agentForTurn?.cancel({ kind: 'user' }, options); };
-    const active = this.active = { kind: 'user', turn, cancel, done: finished.promise, promptSnapshot, lease };
+    const active = this.active = { kind: 'user', isRetry: Boolean(old), turn, cancel, done: finished.promise, promptSnapshot, lease };
     try {
       this.gateway.wake();
       const agent = agentForTurn = await this.ensureAgent(); this.assertLease(lease); operationSignal.throwIfAborted();

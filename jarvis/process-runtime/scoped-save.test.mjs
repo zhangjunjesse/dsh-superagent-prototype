@@ -211,3 +211,114 @@ test('scoped metadata renames enforce global uniqueness across different parents
   await update(control, 'writing', { name: '子部门乙' });
   assert.equal(control.nodes.find(node => node.id === 'writing').name, '子部门乙');
 });
+
+for (const operation of ['worker-capabilities', 'create', 'update', 'start']) {
+  test('P1-11 cancellation during model validation prevents ' + operation + ' before persistence or startup', async t => {
+    const { control, saved: { revision, nodes } } = await setup(t);
+    const before = disk(control);
+    const abort = new AbortController(), options = { signal: abort.signal };
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    const commits = t.mock.method(control, 'commitConfiguration');
+    const starts = t.mock.method(control.manager, 'start');
+    control.validateModel = async () => { entered.resolve(); await resume.promise; return true; };
+    const pending = {
+      'worker-capabilities': () => control.management('research', { method: 'PUT', path: 'worker-capabilities',
+        body: { revision, tools: ['read'], skills: [] } }, options),
+      create: () => control.save({ revision, nodes: [...nodes, child('review')] }, options),
+      update: () => control.save({ revision, update: { id: 'research', changes: { model: nextModel } } }, options),
+      start: () => control.action('research', 'start', revision, options),
+    }[operation]();
+    await entered.promise;
+    abort.abort();
+    resume.resolve();
+    await assert.rejects(pending, error => error === abort.signal.reason && error.name === 'AbortError');
+    assert.equal(commits.mock.callCount(), 0);
+    assert.equal(starts.mock.callCount(), 0);
+    assert.equal(control.revision, revision);
+    assert.deepEqual(disk(control), before);
+    assert.deepEqual(control.capabilities.records, []);
+    assert.equal(control.manager.instance('research').phase, 'stopped');
+    assert.equal(control.saving, false);
+    assert.equal(control.actions.size, 0);
+  });
+}
+
+test('P1-11 cancelling a removal while management drains leaves the original organization registered', async t => {
+  const { control, saved: { revision, nodes } } = await setup(t);
+  const before = disk(control), abort = new AbortController();
+  const commits = t.mock.method(control, 'commitConfiguration');
+  await control.manager.management('writing', { method: 'GET', path: 'settings' });
+  const close = control.manager.closeManagement.bind(control.manager);
+  t.mock.method(control.manager, 'closeManagement', async item => {
+    await close(item);
+    if (item.config.instanceId === 'writing') abort.abort();
+  });
+  await assert.rejects(control.save({ revision, nodes: nodes.filter(node => node.id !== 'writing') },
+    { signal: abort.signal }), error => error === abort.signal.reason);
+  assert.equal(commits.mock.callCount(), 0);
+  assert.deepEqual(disk(control), before);
+  assert.ok(control.manager.instances.has('writing'));
+  assert.equal(control.saving, false);
+});
+
+test('P1-10 stopping an ancestor during branch model validation prevents manager.start', async t => {
+  const { control, saved } = await setup(t);
+  const { revision } = await control.save({ revision: saved.revision, nodes: [
+    ...saved.nodes, child('group'), { ...child('branch'), parent: 'group' },
+  ] });
+  await control.action('group', 'start', revision);
+  const starts = t.mock.method(control.manager, 'start');
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  control.validateModel = async () => { entered.resolve(); await resume.promise; return true; };
+  const pending = control.action('branch', 'start', revision, { requireAncestorsRunning: ['group'] });
+  await entered.promise;
+  try { await control.action('group', 'stop', revision); }
+  finally { resume.resolve(); }
+  await assert.rejects(pending, { status: 409, message: '上级部门当前未正常运行，已取消启动下级部门' });
+  assert.equal(starts.mock.callCount(), 0);
+  assert.equal(control.manager.instance('group').phase, 'stopped');
+  assert.equal(control.manager.instance('branch').phase, 'stopped');
+  assert.equal(control.actions.size, 0);
+});
+
+test('P1-11 cancelling during pre-start cleanup preserves a manual stop until an explicit retry', async t => {
+  const { control, saved: { revision } } = await setup(t);
+  await control.action('research', 'stop', revision);
+  const item = control.manager.instance('research');
+  const generation = item.generation, abort = new AbortController();
+  const stop = control.manager.stopInstance.bind(control.manager);
+  const hook = t.mock.method(control.manager, 'stopInstance', async (...args) => {
+    const result = await stop(...args);
+    if (args[0] === item) abort.abort();
+    return result;
+  });
+  await assert.rejects(control.action('research', 'start', revision, { signal: abort.signal }),
+    error => error === abort.signal.reason);
+  hook.mock.restore();
+  assert.equal(item.phase, 'stopped');
+  assert.equal(item.explicitlyStopped, true);
+  assert.equal(item.generation, generation);
+  await control.action('research', 'start', revision, { signal: new AbortController().signal });
+  assert.equal(item.phase, 'running');
+  assert.equal(item.explicitlyStopped, false);
+});
+
+test('P1-11 cancellation during capability revalidation leaves only the previously accepted request for recovery', async t => {
+  const { control, saved: { revision } } = await setup(t);
+  const id = 'research', abort = new AbortController();
+  const previous = disk(control).nodes.find(node => node.id === id);
+  const commits = t.mock.method(control, 'commitConfiguration');
+  control.validateModel = async () => {
+    if (control.capabilities.pending(id)) abort.abort();
+    return true;
+  };
+  await assert.rejects(control.management(id, { method: 'PUT', path: 'worker-capabilities',
+    body: { revision, tools: ['read'], skills: [] } }, { signal: abort.signal }), error => error === abort.signal.reason);
+  assert.equal(commits.mock.callCount(), 1);
+  assert.deepEqual(disk(control).nodes.find(node => node.id === id), previous);
+  assert.equal(control.capabilities.pending(id).stage, 'waiting');
+  control.validateModel = async () => true;
+  await control.capabilities.tick();
+  assert.equal(control.capabilities.latest(id).state, 'applied');
+  assert.deepEqual(disk(control).nodes.find(node => node.id === id).workerTools, ['read']);
+});

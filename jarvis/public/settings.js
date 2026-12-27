@@ -366,13 +366,25 @@
     byId('basic-feedback').textContent = message;
     byId('basic-feedback').classList.toggle('error', error);
   }
+  let nameRevision;
   function loadBasic() {
+    nameRevision = jarvis.state.basic.revision;
     nameField.value = assistantIdentity.name;
     nameField.removeAttribute('aria-invalid');
     byId('basic-save').disabled = true;
     basicFeedback('无未保存的修改');
   }
+  document.addEventListener('jarvis:basic-updated', ({ detail }) => {
+    if (detail.revision <= jarvis.state.basic.revision) return;
+    const dirty = isNameDirty();
+    jarvis.state.basic = detail;
+    applyAssistantName(detail.value.assistantName);
+    if (!dirty || !isNameDirty()) loadBasic();
+    else basicFeedback('助手名称已更改。已保留你输入的名称，请核对后再编辑。', true);
+    renderRoleHeader();
+  });
   basicForm.addEventListener('input', () => {
+    if (!isNameDirty()) nameRevision = jarvis.state.basic.revision;
     nameField.removeAttribute('aria-invalid');
     byId('basic-save').disabled = !isNameDirty();
     basicFeedback(isNameDirty() ? '有未保存的修改' : '无未保存的修改');
@@ -387,7 +399,12 @@
     basicForm.inert = true; saving=true;
     basicFeedback('正在保存…');
     try {
-      jarvis.state.basic = await jarvis.api('/api/basic', 'PUT', { revision: jarvis.state.basic.revision, value: { assistantName: name } });
+      const updated = await jarvis.api('/api/basic', 'PUT', { revision: nameRevision, value: { assistantName: name } });
+      if (updated.revision < jarvis.state.basic.revision) {
+        basicFeedback('助手名称又有更新，请核对最新名称。', true);
+        return;
+      }
+      jarvis.state.basic = updated;
       applyAssistantName(jarvis.state.basic.value.assistantName);
       loadBasic(); renderRoleHeader();
       basicFeedback('设置已保存');

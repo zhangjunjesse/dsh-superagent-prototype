@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { listen } from './http.test-helpers.mjs';
 import { SystemControl } from './process-runtime/control.mjs';
 import { controlledNativeFactory } from './process-runtime/controlled-native-fixture.mjs';
 import { scanWorkspaceSkills } from './process-runtime/organization-copy.mjs';
@@ -13,11 +14,11 @@ const artifacts = resolve('.artifacts/organization-copy/e2e');
 mkdirSync(artifacts, { recursive: true });
 const model = { provider: 'controlled', model: 'copy-e2e' };
 
-function createHttpCaller(port) {
+function createHttpCaller(port, createConnection) {
   return (path, { method = 'GET', input } = {}) => new Promise((resolveReq, rejectReq) => {
     const req = httpRequest(`http://127.0.0.1:${port}/jarvis${path}`, {
       method,
-      agent: false,
+      ...(createConnection ? { createConnection } : { agent: false }),
       headers: {
         'content-type': 'application/json',
         'x-jarvis-csrf': 'e2e-csrf',
@@ -56,10 +57,10 @@ test('full HTTP copy commits 6-org subtree, applies seeds on startup, preserves 
 
   const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'signed-session' ? undefined : 401 } };
   const server = createServer(createJarvisHandler(ctx, { state: async () => ({ runtime: 'dsh' }) }, { csrf: 'e2e-csrf', system: control }));
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  ctx.webServer.port = server.address().port;
+  const { port, createConnection } = await listen(t, server);
+  ctx.webServer.port = port;
   t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
-  const api = createHttpCaller(ctx.webServer.port);
+  const api = createHttpCaller(port, createConnection);
 
   const srcMgmtWs = join(rootDir, 'workspaces', 'src-mgmt');
   mkdirSync(join(srcMgmtWs, '.dsh', 'skills', 'sj-rd-management'), { recursive: true });

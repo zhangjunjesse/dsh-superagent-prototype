@@ -2,9 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { listen } from '../http.test-helpers.mjs';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildCopyPlan, scanWorkspaceSkills } from './organization-copy.mjs';
@@ -243,13 +245,13 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
 
   const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'ok' ? undefined : 401 } };
   const server = createServer(createJarvisHandler(ctx, { state: async () => ({}) }, { csrf: 'csrf-1', system: control }));
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  ctx.webServer.port = server.address().port;
+  const { port, createConnection } = await listen(t, server);
+  ctx.webServer.port = port;
   t.after(() => new Promise(r => { server.closeAllConnections(); server.close(r); }));
 
   const call = (path, { method = 'GET', input, headers = {} } = {}) => new Promise((res, rej) => {
     const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
-      method,
+      method, createConnection,
       headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'csrf-1', 'x-test-session': 'ok', ...headers },
     }, response => {
       let data = '';
@@ -290,6 +292,57 @@ test('POST /api/system/copy-plan enforces auth/CSRF, scans workspace skills clea
   symlinkSync('/etc/hosts', join(mgmtNode.workspace, '.dsh', 'skills', 'sj-rd', 'escape'));
   const symRes = await call('/api/system/copy-plan', { method: 'POST', input: planBody });
   assert.equal(symRes.status, 400);
+});
+
+test('P1-05 saveCopy rejects a changed SKILL.md in the staged copy even when the source was restored', async t => {
+  const rootDir = realpathSync(mkdtempSync(join(tmpdir(), 'org-copy-race-')));
+  const control = new SystemControl({}, createGitBoundaryControlOptions()(rootDir));
+  t.after(async () => {
+    try { await control.close(); } finally { rmSync(rootDir, { recursive: true, force: true }); }
+  });
+  const initial = await control.get({ view: 'topology' });
+  const saved = await control.save({ revision: initial.revision, nodes: [...initial.nodes,
+    { id: 'source', parent: 'root', kind: 'instance', name: '资料组', model: defaultModel },
+    { id: 'child', parent: 'source', kind: 'instance', name: '核对组', model: defaultModel },
+  ] });
+  const workspace = saved.nodes.find(node => node.id === 'child').workspace;
+  const file = join(workspace, '.dsh', 'skills', 'review', 'SKILL.md');
+  mkdirSync(dirname(file), { recursive: true });
+  const original = '核对资料后记录差异。';
+  writeFileSync(file, original);
+  const request = { requestId: 'copy-review', source: 'source', parent: 'root', includeDescendants: true,
+    names: { source: '第二资料组', child: '第二核对组' } };
+  const plan = await control.copyPlan(request);
+  const input = { revision: saved.revision, copy: { ...request, planDigest: plan.digest } };
+  const snapshot = () => ['instances', 'workspaces'].map(name => readdirSync(join(rootDir, name)).sort());
+  const before = snapshot();
+  const copy = fs.copyFileSync;
+  let changed = false;
+  const hook = t.mock.method(fs, 'copyFileSync', (source, target, ...options) => {
+    if (source !== file) return copy(source, target, ...options);
+    // Change the bytes after the last source scan, then restore them before
+    // returning. Only verification of the actual copied tree can catch this.
+    writeFileSync(file, '核对范围已变更。');
+    try { copy(source, target, ...options); changed = true; }
+    finally { writeFileSync(file, original); }
+  });
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(control.saveCopy(input), error => error instanceof SystemControlError && error.status === 409 &&
+      error.message === '源组织技能文件在复制期间已变化，请重新预演后再复制');
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.equal(changed, true);
+  assert.equal(control.revision, saved.revision);
+  assert.deepEqual(snapshot(), before);
+  assert.deepEqual((await control.get({ view: 'topology' })).nodes.map(node => node.id), saved.nodes.map(node => node.id));
+  const retried = await control.saveCopy(input);
+  assert.equal(retried.revision, saved.revision + 1);
+  const childId = retried.saved.units.find(unit => unit.sourceId === 'child').newId;
+  const copied = retried.nodes.find(node => node.id === childId);
+  assert.equal(scanWorkspaceSkills(copied.workspace).digest, plan.units.find(unit => unit.sourceId === 'child').skillsDigest);
 });
 
 test('saveCopy commits subtree atomically while keeping running root alive, handles CAS/failures, and cleans orphan seeds safely', async t => {
@@ -634,3 +687,46 @@ test('saveCopy skips .git initialization when no ancestor directory has .git', a
   });
   assert.equal(existsSync(join(newMgmtWs, '.git')), false);
 });
+
+for (const stage of ['parent lookup', 'staged validation']) {
+  test('P1-11 abort during copy ' + stage + ' never commits or leaves a staged department', async t => {
+    const rootDir = realpathSync(mkdtempSync(join(tmpdir(), 'org-copy-abort-')));
+    const control = new SystemControl({}, createGitBoundaryControlOptions()(rootDir));
+    t.after(async () => {
+      try { await control.close(); } finally { rmSync(rootDir, { recursive: true, force: true }); }
+    });
+    const initial = await control.get({ view: 'topology' });
+    const { revision } = await control.save({ revision: initial.revision, nodes: [...initial.nodes,
+      { id: 'source', parent: 'root', kind: 'instance', name: '资料组', model: defaultModel },
+    ] });
+    const request = { requestId: 'copy-checked', source: 'source', parent: 'root', names: { source: '核对组' } };
+    const plan = await control.copyPlan(request);
+    const input = { revision, copy: { ...request, planDigest: plan.digest } };
+    const snapshot = () => [readFileSync(control.file, 'utf8'),
+      ...['instances', 'workspaces'].map(name => readdirSync(join(rootDir, name)).sort())];
+    const before = snapshot(), abort = new AbortController();
+    const commits = t.mock.method(control, 'commitConfiguration');
+    const allocated = t.mock.method(control, 'generateInstanceId');
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    if (stage === 'parent lookup') {
+      const read = control.readCopySourceSnapshot.bind(control);
+      t.mock.method(control, 'readCopySourceSnapshot', async id => {
+        if (id === 'root') { entered.resolve(); await resume.promise; }
+        return read(id);
+      });
+    } else {
+      control.validateModel = async () => { entered.resolve(); await resume.promise; return true; };
+    }
+    const options = { signal: abort.signal };
+    const pending = stage === 'parent lookup' ? control.saveCopy(input, options) : control.save(input, options);
+    await entered.promise;
+    abort.abort();
+    resume.resolve();
+    await assert.rejects(pending, error => error === abort.signal.reason && error.name === 'AbortError');
+    assert.equal(allocated.mock.callCount(), stage === 'parent lookup' ? 0 : 1);
+    assert.equal(commits.mock.callCount(), 0);
+    assert.equal(control.revision, revision);
+    assert.deepEqual(snapshot(), before);
+    assert.equal(control.saving, false);
+  });
+}

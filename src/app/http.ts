@@ -9,6 +9,7 @@ import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
+import { KV } from '../kv.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { UserError, type EngineForPeople, type Ticket } from '../core/index.ts'
@@ -140,7 +141,9 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 }
 export type PromptsView = ReturnType<typeof promptsView>
 
-interface Input<K extends keyof Api> {
+/** Supplied by the authenticated management transport, never parsed from the request body. */
+interface ManagementOptions { signal?: AbortSignal; revisionScope?: 'settings' }
+interface Input<K extends keyof Api> extends ManagementOptions {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
 type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
@@ -155,7 +158,8 @@ const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
-const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative(),
+  expectedRevision: z.number().int().nonnegative().optional() })
 const GithubConnectionRequest = z.object({
   revision: z.number().int().nonnegative(), repository: z.string().trim().max(2048),
   method: z.enum(['token', 'existing']), token: z.string().max(8192).optional(), cli: z.string().trim().max(4096).optional(),
@@ -183,7 +187,10 @@ function routes(runtime: HttpHost): Routes {
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
     'GET search': ({ query }) => search(views(runtime), query.q ?? '', runtime.sourceLinks),
     'GET sources': () => sourcesStatus(views(runtime), runtime.health, setupState(runtime)),
-    'GET settings': () => settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir),
+    'GET settings': ({ revisionScope }) => {
+      const view = settingsView(store, runtime.sources, runtime.health, setupState(runtime), runtime.machine.stateDir)
+      return revisionScope === 'settings' ? { ...view, revision: store.get(KV.settings.revision) ?? 0 } : view
+    },
     'GET configuration-migrations': () => ({ items: [] }),
     'GET deployment': () => {
       if (!runtime.machineSettings) throw new RouteError(404, 'Machine settings are managed by the DSH configuration page')
@@ -254,12 +261,13 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
-    'PUT settings/:block': async ({ params, body }) => {
+    'PUT settings/:block': async ({ params, body, signal }) => {
       const block = SettingsBlockSchema.parse(params.block)
       const known = !block.startsWith('source:') || runtime.sources.instances().some(instance => `source:${instance.id}` === block)
       if (!known) throw new RouteError(404, 'Source not found')
-      const request = SaveRequest.parse(await body())
-      return runtime.settings.save(block, request.value, request.revision, 'panel')
+      const { value, revision, expectedRevision } = SaveRequest.parse(await body())
+      if (expectedRevision === undefined && !signal) return runtime.settings.save(block, value, revision, 'panel')
+      return runtime.settings.save(block, value, revision, 'panel', { expectedRevision, signal })
     },
     'GET policy/history': () => policyHistory(store, runtime.sources, policyVersion(store.settings())),
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
@@ -288,7 +296,7 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
-export interface ManagementRequest { method: string; path: string; body?: unknown }
+export interface ManagementRequest extends ManagementOptions { method: string; path: string; body?: unknown }
 export interface ManagementResponse { status: number; body: unknown }
 /**
  * Runs the same management operations over an authenticated internal transport.
@@ -309,14 +317,20 @@ export function managementApi(runtime: HttpHost): (request: ManagementRequest) =
       const route = match(table, request.method, path.split('/'))
       if (!route) throw new RouteError(404, 'Unknown operation')
       await runtime.ready
-      const result = await route.run({ params: route.params as never, query, body: async (maxBytes = 128 * 1024) => {
+      const { signal, revisionScope } = request
+      signal?.throwIfAborted()
+      const result = await route.run({ params: route.params as never, query, signal, revisionScope, body: async (maxBytes = 128 * 1024) => {
         const serialized = JSON.stringify(request.body)
         if (serialized === undefined) throw new RouteError(400, 'The request body is not JSON')
         if (Buffer.byteLength(serialized) > maxBytes) throw new RouteError(400, `Request exceeds ${maxBytes} bytes`)
         return JSON.parse(serialized) as unknown
       } })
       return { status: 200, body: result }
-    } catch (error) { const [status, body] = failure(error); return { status, body } }
+    } catch (error) {
+      if (request?.signal?.aborted && error === request.signal.reason) throw error
+      const [status, body] = failure(error)
+      return { status, body }
+    }
   }
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {

@@ -7,7 +7,12 @@
   const toolRoute = name => rootTools+(name?'/'+encodeURIComponent(name):'');
   const legacyRoute = hash => hash.replace('#settings/organization/root/jarvis/','#settings/');
   const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
-  const captions = { jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_recent_reports_read: '快速查看近期部门汇报与任务成果', jarvis_projects_read: '查询项目、待办、前置事项和回收站', jarvis_projects_write: '管理项目、事项和进展记录，支持删除还原', jarvis_work_query: '查询已安排的任务', jarvis_work_submit: '安排任务并传递你的决定' };
+  const orgCaptions = {
+    jarvis_org_inspect: '查看组织架构、分工、模型和运行状态，预览提示词与复制方案',
+    jarvis_org_manage: '新建、复制或调整部门，设置职责、工作流程、提示词、模型、工具和技能。删除部门需再次确认',
+    jarvis_org_control: '启动、停止或重启部门，可一起启动或停止下级部门',
+  };
+  const captions = { ...orgCaptions, jarvis_credentials_list: '查询全局凭据名称与用途', read: '读取文件', read_image: '查看图片', glob: '查找文件', grep: '搜索内容', current_time: '查看当前时间', calculate: '计算与单位、日期换算', web_search: '搜索网页', web_fetch: '读取网页', jarvis_organization_directory: '查询组织架构与职责', jarvis_recent_reports_read: '快速查看近期部门汇报与任务成果', jarvis_projects_read: '查询项目、待办、前置事项和回收站', jarvis_projects_write: '管理项目、事项和进展记录，支持删除还原', jarvis_work_query: '查询已安排的任务', jarvis_work_submit: '安排任务并传递你的决定' };
   const projectTools = new Set(['jarvis_projects_read', 'jarvis_projects_write']);
   const taskControls = new Set(['jarvis_work_query', 'jarvis_work_submit']);
   const eligible = tool => Object.hasOwn(captions, tool.name);
@@ -18,12 +23,12 @@
     host.dataset.route = hash;
     const title = selected?.name || '工具';
     document.title = '组织架构管理 · ' + assistantIdentity.name;
-    host.innerHTML = `<div class="cap-heading"><div><p class="cap-eyebrow">贾维斯</p><h1 id="capabilities-title" tabindex="-1">${esc(title)}</h1><p class="cap-subtitle">${selected ? esc(captions[selected.name]) : esc(assistantIdentity.name) + ' 可以直接读取、查询和计算。需要执行的工作会通过「任务安排」交给后台。执行助手的工具在本组织单独设置。开关修改后立即保存。'}</p></div>${selected ? '<a class="cap-secondary" href="'+toolRoute()+'">返回工具</a>' : ''}</div><div class="cap-scroll">${selected ? detail(selected) : `<div class="cap-toolbar"><label class="cap-search"><input id="dsh-tool-search" type="search" aria-label="搜索工具" placeholder="搜索工具" value="${esc(query)}"></label></div>${listing(query)}`}</div><footer class="cap-list-footer"><p role="status" id="dsh-tool-feedback">${current.tools.filter(tool => tool.allowed).length} 个已允许 · ${current.tools.length} 个已提供</p></footer>`;
+    host.innerHTML = `<div class="cap-heading"><div><p class="cap-eyebrow">贾维斯</p><h1 id="capabilities-title" tabindex="-1">${esc(title)}</h1><p class="cap-subtitle">${selected ? esc(captions[selected.name]) : '选择 ' + esc(assistantIdentity.name) + ' 在对话中可以直接使用的工具。写文件、执行命令等工作通过「任务安排」交给后台。执行助手的工具在本组织单独设置。开关修改后立即保存。'}</p></div>${selected ? '<a class="cap-secondary" href="'+toolRoute()+'">返回工具</a>' : ''}</div><div class="cap-scroll">${selected ? detail(selected) : `<div class="cap-toolbar"><label class="cap-search"><input id="dsh-tool-search" type="search" aria-label="搜索工具" placeholder="搜索工具" value="${esc(query)}"></label></div>${listing(query)}`}</div><footer class="cap-list-footer"><p role="status" id="dsh-tool-feedback">${current.tools.filter(tool => tool.allowed).length} 个已允许 · ${current.tools.length} 个已提供</p></footer>`;
   }
   function listing(query) {
     const tools = current.tools.filter(tool => `${tool.name} ${captions[tool.name]} ${tool.description}`.toLowerCase().includes(query.toLowerCase()));
-    const kindOf = name => taskControls.has(name) ? 'task' : projectTools.has(name) ? 'project' : 'read';
-    return [['read', '读取、查询与计算'], ['project', '项目管理'], ['task', '任务安排']].map(([groupKey, label]) => {
+    const kindOf = name => taskControls.has(name) ? 'task' : projectTools.has(name) ? 'project' : Object.hasOwn(orgCaptions, name) ? 'org' : 'read';
+    return [['read', '读取、查询与计算'], ['project', '项目管理'], ['org', '组织架构与运维'], ['task', '任务安排']].map(([groupKey, label]) => {
       const group = tools.filter(tool => kindOf(tool.name) === groupKey);
       return group.length ? `<section class="cap-section" aria-label="${label}"><h2>${label}</h2><div class="cap-list">${group.map(row).join('')}</div></section>` : '';
     }).join('') || '<p class="cap-empty">没有匹配的工具</p>';
@@ -37,7 +42,8 @@
     return '<span class="cap-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' + paths + '</svg></span>';
   }
   function row(tool) {
-    return `<div class="cap-row"><a class="cap-row-main" href="${toolRoute(tool.name)}">${toolIcon(tool.name)}<div class="cap-row-copy"><strong>${esc(tool.name)}</strong><span>${esc(captions[tool.name] || tool.description.split('\n')[0].slice(0,95))}</span></div></a><span class="cap-status">${tool.allowed ? '已允许' : '已关闭'}</span><button class="cap-switch" role="switch" type="button" aria-label="允许使用 ${esc(tool.name)}" aria-checked="${tool.allowed}" data-dsh-tool="${esc(tool.name)}"><span></span></button></div>`;
+    const label = Object.hasOwn(orgCaptions, tool.name) ? '允许贾维斯' + orgCaptions[tool.name] : '允许使用 ' + tool.name;
+    return `<div class="cap-row"><a class="cap-row-main" href="${toolRoute(tool.name)}">${toolIcon(tool.name)}<div class="cap-row-copy"><strong>${esc(tool.name)}</strong><span>${esc(captions[tool.name] || tool.description.split('\n')[0].slice(0,95))}</span></div></a><span class="cap-status">${tool.allowed ? '已允许' : '已关闭'}</span><button class="cap-switch" role="switch" type="button" aria-label="${esc(label)}" aria-checked="${tool.allowed}" data-dsh-tool="${esc(tool.name)}"><span></span></button></div>`;
   }
   function detail(tool) {
     return `${row(tool)}<div class="cap-section dsh-tool-detail"><h2>工具说明</h2><p style="white-space:pre-wrap;line-height:1.8">${esc(tool.description)}</p></div><div class="cap-section dsh-tool-detail"><h2>调用参数</h2><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(tool.parameters, null, 2))}</pre></div>`;
