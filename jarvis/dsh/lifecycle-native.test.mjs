@@ -5,12 +5,12 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { available, nativeFixture } from '../process-runtime/native-host-fixture.mjs';
 
-async function fixture(t, { realCapabilities = false, legacy = false, isolatedJobs = false, drainTimeout = 10000 } = {}) {
+async function fixture(t, { realCapabilities = false, legacy = false, isolatedJobs = false, drainTimeout = 10000, getSystem } = {}) {
   const f = await nativeFixture(t, { managementOnly: true, realCapabilities, inherited: realCapabilities ? [] : ['read', 'write'], local: [] });
   const daily = join(f.modules, 'jarvis/dsh'); mkdirSync(daily, { recursive: true });
   mkdirSync(join(daily, 'desktop-entry'), { recursive: true });
   for (const name of ['runtime.mjs', 'credentials.mjs', 'credential-guard.mjs', 'gateway.mjs', 'gateway-delivery.mjs', 'organization-gateway.mjs', 'model-discovery.mjs', 'desktop-model-client.mjs',
-    'desktop-entry/model-protocol.mjs', 'prompts.mjs', 'read-capabilities.mjs', 'reply-context.mjs', 'rsi-intake.mjs', 'rsi-evidence.mjs']) copyFileSync(new URL(name, import.meta.url), join(daily, name));
+    'desktop-entry/model-protocol.mjs', 'prompts.mjs', 'org-management-tools.mjs', 'read-capabilities.mjs', 'reply-context.mjs', 'rsi-intake.mjs', 'rsi-evidence.mjs']) copyFileSync(new URL(name, import.meta.url), join(daily, name));
   cpSync(new URL('prompts/', import.meta.url), join(daily, 'prompts'), { recursive: true });
   for (const name of ['context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) copyFileSync(new URL('../' + name, import.meta.url), join(f.modules, 'jarvis', name));
   let context = f.ctx, jobsProvider, jobsProviderSequence = 0, installJobs;
@@ -34,7 +34,7 @@ async function fixture(t, { realCapabilities = false, legacy = false, isolatedJo
   };
   const { JarvisRuntime } = await import(pathToFileURL(join(daily, 'runtime.mjs')));
   const runtime = new JarvisRuntime(context, { dataFile: join(f.directory, 'daily.sqlite'), workspace: f.config.workspace,
-    lifecycleManaged: true, lifecycleDrainTimeoutMs: drainTimeout });
+    lifecycleManaged: true, lifecycleDrainTimeoutMs: drainTimeout }, { getSystem });
   f.beforeClose(async () => { if (!runtime.closed) { runtime.config.lifecycleDrainTimeoutMs = 10000; await runtime.close(); } });
   let state = { instanceId: 'root', configured: true, phase: 'stopped', generation: 0, cleanupPending: false };
   runtime.bindLifecycle({ state: () => state, runtimeId: 'isolated-daily-owner' });
@@ -86,6 +86,96 @@ test('installed DSH denies direct model requests and inherited/local tools befor
   assert.equal(f.runtime.agent, agent); assert.deepEqual(f.runtime.store.sessionBinding(), binding); assert.deepEqual(f.runtime.model(), settings);
   assert.ok((await f.runtime.prompts()).effectiveText.length > 0, 'full prompt previews remain available while stopped');
   f.start(); assert.equal((await f.execute('calculate', { operation: 'arithmetic', expression: '2+3' })).value.result, 5);
+});
+
+test('installed daily agent issues organization operations through the original tool loop and system controller', { skip: !available, timeout: 24000 }, async t => {
+  let system;
+  const f = await fixture(t, { getSystem: () => system });
+  const { SystemControl } = await import(pathToFileURL(join(f.modules, 'jarvis/process-runtime/control.mjs')));
+  system = new SystemControl(f.ctx, { rootDir: join(f.directory, 'organizations'), defaultModel: f.config.model });
+  f.beforeClose(() => system.close());
+  f.start();
+  const sequence = [
+    ['jarvis_org_inspect', { action: 'overview' }],
+    ['jarvis_org_manage', { action: 'create', name: '测试组' }],
+    ['jarvis_org_control', { action: 'stop', instanceId: 'root' }],
+  ];
+  const results = [];
+  let step = 0;
+  f.setResponder(async function* (request) {
+    const last = request.messages.at(-1);
+    if (last.role === 'tool') results.push(JSON.parse(last.content[0].text));
+    if (step < sequence.length) {
+      const [name, args] = sequence[step++], id = 'org-call-' + step;
+      const raw = JSON.stringify(typeof args === 'function' ? args(results.at(-1)) : args);
+      assert.ok(request.tools.some(tool => tool.name === name));
+      yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+      yield { type: 'tool-call-delta', index: 0, id, name, argumentsDelta: raw };
+      yield { type: 'block-end', index: 0, block: { type: 'tool-call', id, name, arguments: raw } };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
+    const text = results.at(-1)?.status === 'confirmation_required' ? results.at(-1).impact : '已核对组织设置。';
+    yield { type: 'block-start', index: 0, blockType: 'text' };
+    yield { type: 'text-delta', index: 0, text };
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  });
+  const id = 'sample-org-chat';
+  await f.runtime.chat({ id, text: '查看组织，创建测试组，再停止集团。' }, () => {}, new AbortController().signal);
+  assert.equal(f.runtime.store.turn(id).status, 'complete', f.errors.map(error => error.message).join('\n'));
+  assert.equal(results.length, sequence.length);
+  assert.equal(results[0].revision, 0);
+  assert.equal(results[1].status, 'created');
+  assert.match(results[1].note, /jarvis_org_control/);
+  assert.equal(results[2].status, 'denied');
+  const saved = await system.get({ view: 'topology' });
+  assert.equal(saved.revision, 1);
+  assert.equal(saved.nodes.find(node => node.id === results[1].instanceId)?.name, '测试组');
+  assert.equal(f.runtime.instanceState().canChat, true);
+
+  const child = { id: 'sample-review', name: '核对小组', parent: results[1].instanceId, kind: 'instance' };
+  const before = await system.save({ revision: saved.revision, nodes: [...saved.nodes, child] });
+  const remove = { action: 'delete', instanceId: child.id };
+  const confirm = previous => ({ ...remove, confirmName: child.name, confirmationToken: previous.confirmationToken });
+  // A model making two consecutive tool calls cannot stand in for a second user message.
+  sequence.push(['jarvis_org_manage', remove], ['jarvis_org_manage', confirm]);
+  await f.runtime.chat({ id: 'sample-remove', text: '请删除测试组下的核对小组。' }, () => {}, new AbortController().signal);
+  assert.equal(results[3].status, 'confirmation_required');
+  assert.equal(results[4].status, 'confirmation_required');
+  assert.match(results[4].reason, /同一轮/);
+  assert.notEqual(results[3].confirmationToken, results[4].confirmationToken);
+  assert.equal(f.runtime.store.turn('sample-remove').assistant, results[4].impact);
+  assert.equal(system.revision, before.revision);
+  // The first token belongs to the same user and department, but was superseded.
+  // Rejecting it must also revoke the second one before offering a fresh cycle.
+  for (const old of [3, 4]) {
+    sequence.push(['jarvis_org_manage', confirm(results[old])]);
+    const id = 'sample-stale-' + old;
+    await f.runtime.chat({ id, text: '确认删除核对小组。' }, () => {}, new AbortController().signal);
+    assert.equal(results.length, sequence.length);
+    assert.equal(results.at(-1).status, 'confirmation_required');
+    assert.equal(f.runtime.store.turn(id).assistant, results.at(-1).impact);
+    assert.equal(system.revision, before.revision);
+  }
+  assert.equal(new Set(results.slice(3).map(item => item.confirmationToken)).size, 4);
+  const pending = results.at(-1);
+  sequence.push(['jarvis_org_inspect', { action: 'overview' }]);
+  await f.runtime.chat({ id: 'sample-decline', text: '别删了，看看当前组织。' }, () => {}, new AbortController().signal);
+  assert.equal(results.at(-1).revision, before.revision);
+  assert.equal(f.runtime.store.turn('sample-decline').status, 'complete');
+  sequence.push(['jarvis_org_manage', confirm(pending)]);
+  await f.runtime.chat({ id: 'sample-later', text: '再考虑删除核对小组。' }, () => {}, new AbortController().signal);
+  assert.equal(results.at(-1).status, 'confirmation_required');
+  assert.notEqual(results.at(-1).confirmationToken, pending.confirmationToken);
+  assert.equal(f.runtime.store.turn('sample-later').assistant, results.at(-1).impact);
+  assert.equal(system.revision, before.revision);
+  sequence.push(['jarvis_org_manage', confirm]);
+  await f.runtime.chat({ id: 'sample-confirm', text: '确认删除核对小组。' }, () => {}, new AbortController().signal);
+  assert.equal(results.length, sequence.length);
+  assert.equal(results.at(-1).status, 'deleted');
+  assert.equal(system.revision, before.revision + 1);
+  assert.deepEqual((await system.get({ view: 'topology' })).nodes, saved.nodes);
 });
 
 test('installed native pre-policy waiting across suspend retains its old lease and cannot dispatch after resume', { skip: !available, timeout: 24000 }, async t => {

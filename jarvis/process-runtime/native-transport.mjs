@@ -170,7 +170,7 @@ export class NativeTransport {
     if (this.closed) throw new Error('Native application is closed');
     if (method === 'management') {
       if (!this.managementHandler) throw new Error('Management application is not ready');
-      return this.managementHandler(input);
+      return this.managementHandler(input, signal);
     }
     if (method === 'delegation') {
       if (this.managementOnly || !this.delegationHandler) throw new Error('Delegation application is not running');

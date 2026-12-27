@@ -115,6 +115,7 @@ export async function apply(ctx, config) {
   };
   const runtime = new JarvisRuntime(ctx, { ...config, lifecycleManaged: config.systemManagement !== false,
     dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, {
+    getSystem: config.systemManagement === false ? undefined : () => system,
     readOrganizationDirectory,
     readRecentReports: (args, origin) => readRecentReports({
       tasks, store: runtime.store, conversationId: origin.conversationId, organizationId: 'root',

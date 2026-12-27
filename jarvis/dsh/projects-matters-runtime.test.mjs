@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair } from 'node:stream';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -66,19 +67,19 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
   const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: workspace ?? dir }, {
     readOrganizationDirectory: directoryData ? async () => directoryData : undefined,
   });
-  let failDetail = false;
+  let failDetail = false, createConnection;
   const buildTaskSnapshot = (workRef, summaryLabel) => ({
     workRef,
     title: '测试任务',
-    organization: { name: 'TTJF-研发管理部' },
-    execution: { name: 'TTJF-质量审核部' },
+    organization: { name: 'SAMPLE-研发管理部' },
+    execution: { name: 'SAMPLE-质量审核部' },
     status: 'completed',
     statusLabel: '已完成',
     progress: { summary: summaryLabel },
     logs: { traceId: `work:root:${workRef}` },
     delegations: [{
       artifacts: [
-        { title: '合法报告', url: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md', downloadUrl: '/jarvis/api/system/dept-ttjf/artifacts/tk1/report.md?download=1' },
+        { title: '合法报告', url: '/jarvis/api/system/dept-sample/artifacts/tk1/report.md', downloadUrl: '/jarvis/api/system/dept-sample/artifacts/tk1/report.md?download=1' },
         { title: '危险链接', url: 'javascript:alert(1)' },
       ],
     }],
@@ -91,25 +92,39 @@ function dshPmFixture(t, { directoryData, workspace } = {}) {
     detailByRef: workRef => buildTaskSnapshot(workRef, `跨会话回退摘要 ${workRef}`),
   };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'test-csrf', tasks: tasksMock, invalidateModelCatalog: () => {} }));
+  const request = (path, options, callback) => httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`,
+    { ...options, createConnection }, callback);
   t.after(async () => {
     await new Promise(resolve => { server.closeAllConnections(); server.close(resolve); });
     await runtime.close();
     rmSync(dir, { recursive: true, force: true });
   });
   return {
-    ctx, runtime, server,
+    ctx, runtime, server, request,
     setResponder: fn => { responder = fn; },
     setFailDetail: val => { failDetail = Boolean(val); },
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text(),
     async listen() {
       await runtime.ready();
-      await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-      ctx.webServer.port = server.address().port;
+      try {
+        await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+        ctx.webServer.port = server.address().port;
+      } catch (error) {
+        if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+        // As in system-api.test.mjs, keep both HTTP parsers and the original handler.
+        ctx.webServer.port = 4200;
+        createConnection = () => {
+          const [client, peer] = duplexPair();
+          server.emit('connection', peer);
+          return client;
+        };
+        t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+      }
     },
     async api(path, { method = 'GET', input, headers = {} } = {}) {
       const payload = input === undefined ? undefined : JSON.stringify(input);
       return new Promise((resolve, reject) => {
-        const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, {
+        const req = request(path, {
           method,
           headers: { 'content-type': 'application/json', 'x-jarvis-csrf': 'test-csrf', 'x-test-login': 'yes', ...headers },
         }, res => {
@@ -231,9 +246,9 @@ test('DSH projects new dispatch metadata without changing Gateway replay and set
   const service = new GatewayService(ledger, { available: () => true, ticket: () => undefined, related: () => [] }, identity);
   runtime.gateway.service = () => service;
   runtime.refreshGatewayTools();
-  await mutateProject(runtime.store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分 APP' });
+  await mutateProject(runtime.store, { revision: 0, action: 'create', id: 'sample', name: '示例应用 APP' });
   const text = '去问一下';
-  const summary = '向 TTJF 研发管理部确认天天积分 APP（仓库 org/ttjf-app，生产 https://app.example.test）近期情况：1) 近期已合并/发布的代码清单...';
+  const summary = '向 SAMPLE 研发管理部确认示例应用 APP（仓库 org/sample-app，生产 https://app.example.test）近期情况：1) 近期已合并/发布的代码清单...';
   const results = [];
   f.setResponder(async ({ tools, signal }) => {
     const tool = tools.get('jarvis_work_submit');
@@ -250,8 +265,8 @@ test('DSH projects new dispatch metadata without changing Gateway replay and set
   assert.equal(turn.gatewayReceipts.length, 1);
   const [{ workRef, workKind }] = turn.gatewayReceipts;
   assert.equal(workKind, 'inquiry');
-  assert.deepEqual(turn.matterSummary, { id: turn.matterId, title: '向 TTJF 研发管理部确认天天积分 APP 近期情况',
-    projectId: 'ttjf', status: 'active', actionType: null, kind: 'inquiry' });
+  assert.deepEqual(turn.matterSummary, { id: turn.matterId, title: '向 SAMPLE 研发管理部确认示例应用 APP 近期情况',
+    projectId: 'sample', status: 'active', actionType: null, kind: 'inquiry' });
   const binding = runtime.store.sessionBinding();
   const failed = runtime.gateway.project({
     batchId: 'inquiry-failed', deliveryId: 'inquiry-failed:1', conversationId: binding.conversationId,
@@ -302,6 +317,33 @@ test('DSH matter receipts validate legacy predecessor hints and exclude denied s
   }
 });
 
+test('a question without event text keeps its identity and asks for a reply even if the background reports completion', async t => {
+  const { runtime } = dshPmFixture(t);
+  await runtime.ready();
+  const ledger = new GatewayLedger(join(runtime.config.workspace, 'question.sqlite'), { deploymentId: 'root', principalId: 'local-user' });
+  t.after(() => ledger.close());
+  runtime.gateway.service = () => ({ ledger });
+  const binding = runtime.store.sessionBinding();
+  const workRef = 'JW-abc123456789';
+  const notification = runtime.gateway.project({
+    batchId: 'batch-question', deliveryId: 'batch-question:1',
+    conversationId: binding.conversationId, generation: binding.generation, sessionId: binding.dshSessionId,
+    events: [{ workRef, kind: 'question', attentionId: 'q-pm-1' }],
+  }, '团队需要确认接口参数，请在回复后继续。\n```jarvis-matter\n{"op":"update","status":"done"}\n```');
+  assert.equal(notification.assistant, '团队需要确认接口参数，请在回复后继续。');
+  assert.equal(ledger.deliveries(binding.conversationId)[0].state, 'projected');
+  assert.ok(notification.matterId);
+  const { matter } = getMatterById(runtime.store, notification.matterId);
+  assert.equal(matter.status, 'attention');
+  assert.equal(matter.actionType, 'clarify');
+  assert.equal(matter.needAction, '团队正在等你回答问题，请到对话中回复。');
+  assert.equal(matter.activeQuestionId, 'q-pm-1');
+  assert.equal(matter.activeWorkRef, workRef);
+  assert.deepEqual(matter.workRefs, [workRef]);
+  assert.deepEqual(matter.acceptanceChecks, []);
+  assert.equal(matter.doneAt, null);
+});
+
 test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, background rules & safe lazy audit', async t => {
   const f = dshPmFixture(t, {
     directoryData: {
@@ -310,8 +352,8 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
       revision: 3,
       organizations: [
         { id: 'root', parentId: null, name: '集团中枢', phase: 'running', routing: { status: 'self' } },
-        { id: 'dept-ttjf', parentId: 'root', name: 'TTJF-研发管理部', phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
-        { id: 'child-qa', parentId: 'dept-ttjf', name: '质量子组', phase: 'stopped', routing: { status: 'not-target' } },
+        { id: 'dept-sample', parentId: 'root', name: 'SAMPLE-研发管理部', phase: 'running', routing: { candidate: true, available: true, status: 'ready' } },
+        { id: 'child-qa', parentId: 'dept-sample', name: '质量子组', phase: 'stopped', routing: { status: 'not-target' } },
       ],
     },
   });
@@ -319,7 +361,7 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
 
   // Auth & CSRF guards
   assert.equal((await f.api('/api/projects-matters', { headers: { 'x-test-login': 'no' } })).status, 401);
-  assert.equal((await f.api('/api/projects-matters/projects', { method: 'PUT', headers: { 'x-jarvis-csrf': 'wrong' }, input: { revision: 0, action: 'create', name: 'TTJF' } })).status, 403);
+  assert.equal((await f.api('/api/projects-matters/projects', { method: 'PUT', headers: { 'x-jarvis-csrf': 'wrong' }, input: { revision: 0, action: 'create', name: 'SAMPLE' } })).status, 403);
 
   const st = await f.api('/api/state');
   assert.equal(st.value.projectsMatters, true);
@@ -327,10 +369,10 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
   // Seed a project via API (direct-child organizations exposed, grandchildren excluded)
   const created = await f.api('/api/projects-matters/projects', {
     method: 'PUT',
-    input: { revision: 0, action: 'create', id: 'proj-ttjf', name: 'TTJF', defaultOrgId: 'dept-ttjf', guardrails: '不合并 main' },
+    input: { revision: 0, action: 'create', id: 'proj-sample', name: 'SAMPLE', defaultOrgId: 'dept-sample', guardrails: '不合并 main' },
   });
   assert.equal(created.status, 200);
-  assert.deepEqual(created.value.organizations.map(o => o.id), ['dept-ttjf']);
+  assert.deepEqual(created.value.organizations.map(o => o.id), ['dept-sample']);
 
   // Settings prompt view/preview MUST NOT leak active-turn Projects & Matters protocol
   const settingsView = await f.runtime.prompts();
@@ -342,20 +384,20 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
   const captured = [];
   f.setResponder(async ({ input }) => {
     captured.push({ system: f.compose(), content: input.content });
-    return '已收到，准备方案给你。\n```jarvis-matter\n{"op":"upsert","projectId":"proj-ttjf","title":"iPad 输入适配","workRefs":["JW-FAKE-IGNORED"],"status":"attention","actionType":"decide","needAction":"怎么推进？","options":[{"title":"提交待审 PR","recommended":true}]}\n```';
+    return '已收到，准备方案给你。\n```jarvis-matter\n{"op":"upsert","projectId":"proj-sample","title":"平板输入适配","workRefs":["JW-FAKE-IGNORED"],"status":"attention","actionType":"decide","needAction":"怎么推进？","options":[{"title":"提交待审 PR","recommended":true}]}\n```';
   });
 
   await f.runtime.chat({
     id: 'dsh-pm-turn-1',
-    text: '孩子端 iPad 打字不便，帮我推进',
-    contextTagIds: ['proj:proj-ttjf'],
+    text: '平板上打字不便，帮我推进',
+    contextTagIds: ['proj:proj-sample'],
   }, () => {}, new AbortController().signal);
 
   assert.equal(captured.length, 1);
   assert.match(captured[0].system, /仅集团贾维斯（root）负责维护用户的「项目与事项」视图/);
   assert.match(captured[0].system, /```jarvis-matter/);
-  assert.equal(captured[0].content[0].text, '孩子端 iPad 打字不便，帮我推进');
-  assert.match(captured[0].content[1].text, /当前项目 · TTJF/);
+  assert.equal(captured[0].content[0].text, '平板上打字不便，帮我推进');
+  assert.match(captured[0].content[1].text, /当前项目 · SAMPLE/);
 
   const savedTurn = f.runtime.store.turn('dsh-pm-turn-1');
   assert.equal(savedTurn.assistant, '已收到，准备方案给你。');
@@ -383,24 +425,46 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
   const bgPrepared = await f.runtime.promptSettings.prepare(bgSnapshot, f.runtime.agent, { turn: { source: 'gateway' }, kind: 'background' });
   assert.match(bgPrepared.effectiveText, /\["jarvis_work_query"\]/);
   assert.match(bgPrepared.effectiveText, /当前为后台反馈轮次约束/);
+  const doneDirective = '\n```jarvis-matter\n{"op":"update","status":"done"}\n```';
   const delivery = {
     batchId: 'batch-pm-1',
     deliveryId: 'batch-pm-1:1',
     conversationId: binding.conversationId,
     generation: binding.generation,
     sessionId: binding.dshSessionId,
-    events: [{ workRef: 'JW-abc123456789', kind: 'question', attentionId: 'q-pm-1' }],
+    events: [{ workRef: 'JW-abc123456789', kind: 'result', text: '测试报告已交付，请验收。' }],
   };
   const notifTurn = f.runtime.gateway.project(
     delivery,
-    '团队需要确认接口参数，请在回复后继续。\n```jarvis-matter\n{"op":"update","status":"done"}\n```',
+    '测试报告已交付，请验收。' + doneDirective,
   );
-  assert.equal(notifTurn.assistant, '团队需要确认接口参数，请在回复后继续。');
+  assert.equal(notifTurn.assistant, '测试报告已交付，请验收。');
   assert.ok(notifTurn.matterId);
   const bgMatter = getMatterById(f.runtime.store, notifTurn.matterId).matter;
   assert.equal(bgMatter.status, 'attention', 'background directive done coerced to attention/accept');
   assert.equal(bgMatter.actionType, 'accept');
   assert.deepEqual(bgMatter.workRefs, ['JW-abc123456789']);
+  assert.equal(bgMatter.activeQuestionId, null);
+  assert.equal(bgMatter.doneAt, null);
+
+  // A pending question cannot become a delivery even with the same terminal directive.
+  const questionTurn = f.runtime.gateway.project({
+    ...delivery, batchId: 'batch-pm-2', deliveryId: 'batch-pm-2:1',
+    events: [{ workRef: 'JW-def123456789', kind: 'question', attentionId: 'q-pm-1', text: '请确认接口参数。' }],
+  }, '团队需要确认接口参数，请在回复后继续。' + doneDirective);
+  assert.equal(questionTurn.assistant, '团队需要确认接口参数，请在回复后继续。');
+  assert.ok(questionTurn.matterId);
+  assert.notEqual(questionTurn.matterId, notifTurn.matterId);
+  const question = getMatterById(f.runtime.store, questionTurn.matterId).matter;
+  assert.equal(question.status, 'attention');
+  assert.equal(question.actionType, 'clarify');
+  assert.equal(question.activeQuestionId, 'q-pm-1');
+  assert.equal(question.activeWorkRef, 'JW-def123456789');
+  assert.deepEqual(question.workRefs, ['JW-def123456789']);
+  assert.equal(question.needAction, '请确认接口参数。');
+  assert.deepEqual(question.acceptanceChecks, []);
+  assert.equal(question.doneAt, null);
+  assert.deepEqual(getMatterById(f.runtime.store, notifTurn.matterId).matter, bgMatter);
 
   // Lazy /audit aggregates verified ticket info + valid artifact URLs only (strips javascript: links)
   const auditRes = await f.api(`/api/projects-matters/matters/${encodeURIComponent(notifTurn.matterId)}/audit`);
@@ -425,7 +489,7 @@ test('DSH /api/projects-matters enforces login + CSRF, prompt isolation, backgro
 
   // Verify static assets projects-matters.js / projects-matters.css served under strict CSP
   const pmJs = await new Promise((resolve, reject) => {
-    httpRequest(`http://127.0.0.1:${f.ctx.webServer.port}/jarvis/projects-matters.js`, res => {
+    f.request('/projects-matters.js', {}, res => {
       let body = ''; res.on('data', d => { body += d; }); res.on('end', () => resolve({ status: res.statusCode, csp: res.headers['content-security-policy'], body }));
     }).on('error', reject).end();
   });

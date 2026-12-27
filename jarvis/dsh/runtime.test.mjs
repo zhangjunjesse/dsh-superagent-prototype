@@ -10,10 +10,12 @@ import { LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { GlobalCredentials } from './credentials.mjs';
 import { createJarvisHandler, operationLogContext } from './index.mjs';
 import { JarvisRuntime, defaults, parseDshModel } from './runtime.mjs';
+import { SystemControl } from '../process-runtime/control.mjs';
+import { controlledNativeFactory } from '../process-runtime/controlled-native-fixture.mjs';
 import { DesktopModels } from './desktop-model-client.mjs';
 import { PROJECTS_MATTERS_SETTING_ID, getMatterById, mutateMatter, projectWriteToolName } from '../projects-matters.mjs';
 
-function harness(t) {
+function harness(t, options) {
   const dir = mkdtempSync(join(tmpdir(), 'jarvis-runtime-'));
   const eventListeners = new Map(), agents = new Map();
   const subscribe = (name, listener) => { const set = eventListeners.get(name) || new Set(); set.add(listener); eventListeners.set(name, set); return () => set.delete(listener); };
@@ -28,7 +30,7 @@ function harness(t) {
     },
     prompt: async () => { throw new Error('unexpected model request'); },
   } };
-  const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir });
+  const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir }, options);
   t.after(async () => { await runtime.close(); rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ctx, model: value => { resolveModel = value; },
     emit: name => { for (const listener of eventListeners.get(name) || []) listener(); } };
@@ -365,6 +367,227 @@ test('chat pins the original acceptance candidates before yielding, including on
   await chat({ id: 'sample-fresh-acceptance', text: '验收通过' });
   assert.deepEqual(outcomes, [403, 403, 'done']);
   assert.equal(getMatterById(store, 'm-first').matter.status, 'done');
+});
+
+async function organizationChat(t) {
+  const rootDir = mkdtempSync(join(tmpdir(), 'jarvis-org-chat-'));
+  const native = controlledNativeFactory(() => assert.fail('inspecting settings must not schedule work'));
+  const system = new SystemControl({}, { rootDir, defaultModel: { provider: 'sample', model: 'sample-model' },
+    managerOptions: { nativeFactory: native.factory } });
+  t.after(async () => { await system.close(); rmSync(rootDir, { recursive: true, force: true }); assert.deepEqual(native.errors, []); });
+  const initial = await system.get({ view: 'topology' });
+  const target = { id: 'sample', kind: 'instance', parent: 'root', name: '测试组' };
+  const saved = await system.save({ revision: initial.revision, nodes: [...initial.nodes, target] });
+  const { runtime, ctx } = harness(t, { getSystem: () => system });
+  await runtime.ready();
+  const chat = async (input, args, { reason = 'completed', text, tool = 'jarvis_org_manage' } = {}) => {
+    let result, error;
+    ctx.sessionController.prompt = async ({ requestId }, signal) => {
+      const { agent } = runtime, events = agent.session.snapshotEvents(), turn = events.length + 1;
+      events.push({ seq: events.length, type: 'turn/start', data: { turn } },
+        { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } });
+      try { result = await runtime.executeOrgToolForAgent(agent, tool, args, { agent, signal }); }
+      catch (caught) { error = caught; }
+      const reply = text ?? result?.impact ?? '已核对';
+      events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text: reply }] } } },
+        { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: reason } } });
+    };
+    await runtime.chat(input, () => {}, new AbortController().signal);
+    if (error) throw error;
+    return result;
+  };
+  const remove = { action: 'delete', instanceId: target.id };
+  const confirm = issued => ({ ...remove, confirmationToken: issued.confirmationToken, confirmName: target.name });
+  const inspectRoot = () => chat({ id: 'inspect-root-detail', text: '核对集团设置' },
+    { action: 'detail', instanceId: 'root' }, { tool: 'jarvis_org_inspect' });
+  return { runtime, system, saved, chat, remove, confirm, inspectRoot };
+}
+
+test('organization delete binds to the original attempt and expires on clear even when the conversation ID is reused', async t => {
+  const { runtime, system, saved, chat, remove, confirm } = await organizationChat(t);
+  const id = 'sample-delete';
+  const issued = await chat({ id, text: '删除测试组' }, remove, { reason: 'error', text: '' });
+  assert.equal(issued.status, 'confirmation_required');
+  assert.equal(runtime.store.turn(id).status, 'failed');
+  await assert.rejects(chat({ id, retry: true }, confirm(issued)), { status: 403, message: /重新生成回复/ });
+  assert.equal(runtime.store.turn(id).status, 'complete');
+  assert.equal(runtime.store.turn(id).attempt, 2);
+  const next = await chat({ id: 'sample-delete-again', text: '确认删除测试组' }, confirm(issued));
+  assert.equal(next.status, 'confirmation_required', 'a successful retry cannot revive a failed attempt’s token');
+  assert.notEqual(issued.confirmationToken, next.confirmationToken);
+  assert.equal(system.revision, saved.revision);
+  const original = runtime.store.sessionBinding();
+  await runtime.clear();
+  const current = runtime.store.sessionBinding();
+  assert.equal(current.conversationId, original.conversationId);
+  assert.notEqual(current.dshSessionId, original.dshSessionId);
+  assert.equal(current.generation, original.generation + 1);
+  const fresh = await chat({ id: 'sample-delete-other', text: '删除测试组' }, confirm(next));
+  assert.equal(fresh.status, 'confirmation_required', 'a new conversation cannot reuse the prior confirmation');
+  assert.notEqual(fresh.confirmationToken, next.confirmationToken);
+  assert.equal(system.revision, saved.revision);
+  const deleted = await chat({ id: 'sample-delete-confirm', text: '确认删除测试组' }, confirm(fresh));
+  assert.equal(deleted.status, 'deleted');
+  assert.equal(system.revision, saved.revision + 1);
+  assert.deepEqual((await system.get({ view: 'topology' })).nodes.map(node => node.id), ['root']);
+});
+
+test('organization delete requires a completed issuing turn with visible output in the original store', async t => {
+  const { runtime, system, saved, chat, remove, confirm } = await organizationChat(t);
+  for (const [reason, status, text] of [['error', 'failed', '正在说明删除影响'], ['aborted', 'stopped', '已停止'], ['completed', 'complete', '  \n ']]) {
+    const id = 'delete-' + reason;
+    const issued = await chat({ id, text: '删除测试组' }, remove, { reason, text });
+    assert.equal(issued.status, 'confirmation_required');
+    const turn = runtime.store.turn(id);
+    assert.equal(turn.status, status);
+    assert.equal(Boolean(turn.assistant.trim()), status !== 'complete');
+    const next = await chat({ id: id + '-confirm', text: '确认删除测试组' }, confirm(issued));
+    assert.equal(next.status, 'confirmation_required');
+    assert.notEqual(next.confirmationToken, issued.confirmationToken);
+    assert.equal(system.revision, saved.revision);
+  }
+});
+
+for (const [kind, text] of [
+  ['actions', '```jarvis-actions\n{"actions":[]}\n```'],
+  ['matter', '```jarvis-matter\n{}\n```'],
+  ['mixed', '  \n```jarvis-matter\n{}\n```\n> ~~~ jarvis-actions\n> {}\n> ~~~\n'],
+  ['unfinished actions', '- ```jarvis-actions\n{}'],
+  ['incomplete action prefix', '```jarvis-act'],
+  ['incomplete quoted matter prefix', '> - ~~~ Jarvis-MAT'],
+  ['zero-width format marks', '\u200B\u200C\u200D\u200E\u200F\u202A\u202B\u202C\u202D\u202E\u2060\u206F\uFEFF'],
+  ['actions with format marks', '\u2060\n```jarvis-actions\n{}\n```\n\u200B'],
+  ['nested delimiters', '```jarvis-actions\n- ```\n> ```\n{}\n```'],
+  ['malformed closer with a zero-width suffix', '```jarvis-actions\n{"actions":[]}\n```\u200B\n请确认本次操作'],
+  ['malformed closer with a quoted format mark', '> - ~~~~ jarvis-actions\r\n> {}\r\n> ~~~~\u2060\r\n请确认本次操作'],
+  ['malformed closer with a zero-width prefix', '```jarvis-actions\n{}\n\u200B```\n请确认本次操作'],
+  ['horizontal rules and format marks', '---\n\u2060\n* * *\n___\n==='],
+  ['horizontal rule before an unfinished action', '---\n```jarvis-act'],
+  ['quoted horizontal rules around an action', '> ---\n> ```jarvis-actions\n> {}\n> ```\n> ***'],
+]) test('organization delete rejects a completed reply containing only private ' + kind, async t => {
+  const { runtime, system, saved, chat, remove, confirm } = await organizationChat(t);
+  const id = 'delete-hidden';
+  const issued = await chat({ id, text: '删除测试组' }, remove, { text });
+  assert.equal(issued.status, 'confirmation_required');
+  assert.equal(runtime.store.turn(id).status, 'complete');
+  if (kind === 'actions') assert.equal(runtime.store.turn(id).assistant, text);
+  const next = await chat({ id: 'delete-hidden-confirm', text: '确认删除测试组' }, confirm(issued));
+  assert.equal(next.status, 'confirmation_required');
+  assert.notEqual(next.confirmationToken, issued.confirmationToken);
+  assert.equal(system.revision, saved.revision);
+});
+
+test('organization delete counts a visible explanation only after the actual matching closer', async t => {
+  const { system, saved, chat, remove, confirm } = await organizationChat(t);
+  const text = '> - ~~~~ jarvis-actions\n> {}\n> ~~~~\u200B\n隐藏内容\n> ~~~~~\n---\n\u200B删除后会保留业务文件。';
+  const issued = await chat({ id: 'delete-visible', text: '删除测试组' }, remove, { text });
+  assert.equal(issued.status, 'confirmation_required');
+  assert.equal((await chat({ id: 'delete-visible-confirm', text: '确认删除测试组' }, confirm(issued))).status, 'deleted');
+  assert.equal(system.revision, saved.revision + 1);
+});
+
+test('organization delete rejects an old token after an intervening user message and accepts only a fresh cycle', async t => {
+  const { runtime, system, saved, chat, remove, confirm } = await organizationChat(t);
+  const issued = await chat({ id: 'delete-request', text: '删除测试组' }, remove);
+  assert.equal(runtime.store.turn('delete-request').assistant, issued.impact);
+  await chat({ id: 'delete-decline', text: '别删了，看看当前组织。' }, { action: 'overview' }, { tool: 'jarvis_org_inspect' });
+  const renewed = await chat({ id: 'delete-later', text: '改为删除测试组' }, confirm(issued));
+  assert.equal(renewed.status, 'confirmation_required');
+  assert.notEqual(renewed.confirmationToken, issued.confirmationToken);
+  assert.equal(system.revision, saved.revision);
+  assert.equal((await chat({ id: 'delete-now', text: '确认删除测试组' }, confirm(renewed))).status, 'deleted');
+});
+
+test('a gateway notification does not interrupt two adjacent user turns with a visible deletion warning', async t => {
+  const { runtime, system, saved, chat, remove, confirm } = await organizationChat(t);
+  const text = '删除后会保留业务文件。\n```jarvis-actions\n{"actions":[]}\n```';
+  const issued = await chat({ id: 'delete-request', text: '删除测试组' }, remove, { text });
+  assert.equal(issued.status, 'confirmation_required');
+  runtime.store.notification({ id: 'notification:sample', conversationId: runtime.store.sessionBinding().conversationId,
+    source: 'gateway', role: 'assistant', status: 'complete', assistant: '事项有进展。' });
+  const result = await chat({ id: 'delete-confirm', text: '确认删除测试组' }, confirm(issued));
+  assert.equal(result.status, 'deleted');
+  assert.equal(system.revision, saved.revision + 1);
+});
+
+test('organization rename persists the validated root name in daily settings, the header, prompts and the real topology', async t => {
+  const { runtime, system, chat, inspectRoot } = await organizationChat(t);
+  const seen = await inspectRoot();
+  const rename = (brainName, revision, assistantRevision) => ({ action: 'update_info', instanceId: 'root', revision, assistantRevision, changes: { brainName } });
+  const original = runtime.store.setting('basic');
+  assert.equal(seen.assistantRevision, original.revision);
+  const result = await chat({ id: 'rename-root', text: '将集团助手改名为核对助手' }, rename(' 核对助手 ', seen.systemRevision, seen.assistantRevision));
+  assert.equal(result.status, 'saved');
+  const basic = { revision: original.revision + 1, value: { assistantName: '核对助手' } };
+  assert.deepEqual(runtime.store.setting('basic'), basic);
+  assert.deepEqual((await runtime.state()).basic, basic);
+  assert.match(runtime.promptSettings.snapshot().effectiveText, /助手显示名称："核对助手"/);
+  const graph = await chat({ id: 'inspect-root', text: '查看组织架构' }, { action: 'overview' }, { tool: 'jarvis_org_inspect' });
+  assert.equal(graph.nodes.find(node => node.id === 'root').brainName, '核对助手');
+  assert.equal((await system.get({ view: 'topology' })).nodes.find(node => node.id === 'root').brainName, '核对助手');
+  await assert.rejects(chat({ id: 'invalid-root', text: '修改集团助手名称' }, rename('核对\n助手', graph.revision, basic.revision)), /助手名称/);
+  assert.equal(system.revision, graph.revision);
+  assert.deepEqual(runtime.store.setting('basic'), basic);
+});
+
+for (const withConcurrency of [false, true]) test('a newer panel name wins a concurrent daily rename and the saved topology stays in sync' +
+  (withConcurrency ? ' with unapplied concurrency explicitly reported' : ''), async t => {
+  const { runtime, system, chat, inspectRoot } = await organizationChat(t);
+  const seen = await inspectRoot();
+  const basic = runtime.store.setting('basic');
+  let winner;
+  if (withConcurrency) {
+    // Make the real daily compare-and-save fail after its final pre-check.
+    const saveBasic = runtime.saveBasic.bind(runtime);
+    t.mock.method(runtime, 'saveBasic', input => {
+      winner = saveBasic({ revision: basic.revision, value: { assistantName: '新名称' } });
+      return saveBasic(input);
+    });
+  } else {
+    const save = system.save.bind(system);
+    t.mock.method(system, 'save', async input => {
+      const result = await save(input);
+      if (!winner) winner = runtime.saveBasic({ revision: basic.revision, value: { assistantName: '新名称' } });
+      return result;
+    });
+  }
+  const result = await chat({ id: 'rename-race', text: '更改集团助手名称' },
+    { action: 'update_info', instanceId: 'root', revision: seen.systemRevision, assistantRevision: seen.assistantRevision,
+      ...(withConcurrency && { settingsRevision: seen.settingsRevision }),
+      changes: { brainName: '旧名称', ...(withConcurrency && { concurrency: seen.settings.executor.value.maxWorkers === 1 ? 2 : 1 }) } });
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.code, 409);
+  if (withConcurrency) {
+    assert.deepEqual(result.unapplied, ['concurrency']);
+    const { body } = await system.management('root', { path: 'settings', method: 'GET' });
+    assert.equal(body.blocks.executor.revision, seen.settings.executor.revision);
+    assert.equal(body.blocks.executor.value.maxWorkers, seen.settings.executor.value.maxWorkers);
+  }
+  assert.deepEqual(runtime.store.setting('basic'), winner);
+  const root = (await system.get({ view: 'topology' })).nodes.find(node => node.id === 'root');
+  assert.equal(root.brainName, '新名称');
+  assert.equal(root.brainName, winner.value.assistantName);
+  assert.match(runtime.promptSettings.snapshot().effectiveText, /助手显示名称："新名称"/);
+});
+
+test('stopping a chat during daily prompt preparation cancels the real organization save before it writes', async t => {
+  const { runtime, chat, inspectRoot } = await organizationChat(t);
+  const original = runtime.store.setting('dsh-prompts');
+  const seen = await inspectRoot();
+  assert.equal(seen.rootPromptRevision, original.revision);
+  const id = 'cancel-prompt', text = '新的日常工作要求';
+  const prepare = runtime.promptSettings.prepare.bind(runtime.promptSettings);
+  let stopped = false;
+  t.mock.method(runtime.promptSettings, 'prepare', async (snapshot, ...args) => {
+    const prepared = await prepare(snapshot, ...args);
+    if (snapshot.text === text) stopped = runtime.stop(id);
+    return prepared;
+  });
+  await assert.rejects(chat({ id, text: '修改集团日常提示词' },
+    { action: 'update_prompts', scope: 'root_jarvis', instanceId: 'root', baseRevision: seen.rootPromptRevision, text }), { name: 'AbortError' });
+  assert.equal(stopped, true);
+  assert.equal(runtime.store.turn(id).status, 'stopped');
+  assert.deepEqual(runtime.store.setting('dsh-prompts'), original);
 });
 
 test('daily chat pins its conversation and replays persisted sends or regeneration attempts without reentering DSH', async t => {

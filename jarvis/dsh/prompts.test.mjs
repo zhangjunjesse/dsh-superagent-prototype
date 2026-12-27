@@ -4,13 +4,14 @@ import { mkdtempSync, rmSync, mkdirSync, copyFileSync, symlinkSync, existsSync }
 import { tmpdir, homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { createRequire } from 'node:module';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { JarvisRuntime } from './runtime.mjs';
-import { MAX_PROMPT_CHARS, defaultPromptText, fixedDailyInstructions } from './prompts.mjs';
+import { MAX_PROMPT_CHARS, defaultPromptText, fixedDailyInstructions, withoutOrgManagement } from './prompts.mjs';
+import { orgInspectToolName, orgManageToolName, orgControlToolName, orgManagementInstructions } from './org-management-tools.mjs';
 import { fixedFrames } from './credential-guard.mjs';
 import { fixedRoleInstructions } from '../../lib/process-runtime.js';
 
-function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
+function fixture(t, { Runtime = JarvisRuntime, directory, real, getSystem } = {}) {
   const dir = directory ?? mkdtempSync(join(tmpdir(), 'jarvis-prompts-'));
   const callbacks = new Map(), agents = new Map(), sections = new Map(), cleanups = [];
   let service, responder = async () => 'synthetic reply';
@@ -34,7 +35,7 @@ function fixture(t, { Runtime = JarvisRuntime, directory, real } = {}) {
         events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text }] } } }, { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: 'completed' } } });
       },
     } };
-  const runtime = new Runtime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir }, { readRecentReports: () => ({ items: [] }) });
+  const runtime = new Runtime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir }, { getSystem, readRecentReports: () => ({ items: [] }) });
   t.after(async () => { await runtime.close(); for (const cleanup of cleanups) await cleanup(); if (!directory) rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ctx, dir, sections, cleanups, setResponder: value => { responder = value; }, setService: value => { service = value; },
     compose: () => sections.get(runtime.agent.id).get('jarvis-role').text() };
@@ -89,6 +90,97 @@ test('daily search instructions use the exact fixed line for available foregroun
     assert.equal(frames.system(section.text + '修改'), section.text + '修改');
   }
   assert.doesNotMatch(runtime.promptSettings.snapshot('background').effectiveText, /glob 超时/);
+});
+
+test('organization guidance follows every switch combination, preserves role edits and stays out of background turns', async t => {
+  const { runtime } = fixture(t, { getSystem: () => assert.fail('rendering instructions must not call the management service') });
+  await runtime.ready();
+  const tools = [orgInspectToolName, orgManageToolName, orgControlToolName];
+  const frames = fixedFrames(fixedRoleInstructions(), fixedDailyInstructions());
+  const role = '自定义的部门工作要求', name = '组织架构设计与运维规范';
+  for (let mask = 0; mask < 8; mask++) {
+    const enabled = tools.map((_, i) => Boolean(mask & (1 << i)));
+    tools.forEach((tool, i) => runtime.saveTool({ name: tool, revision: runtime.tools().revision, allowed: enabled[i] }));
+    for (const kind of ['user', 'retry', 'background']) {
+      const allowed = enabled.map((on, i) => on && (kind === 'user' || (kind === 'retry' && i === 0)));
+      const [canInspect, canManage, canControl] = allowed;
+      const snapshot = runtime.promptSettings.snapshot(kind, role, { autoAutonomy: true });
+      const sections = snapshot.sections.filter(section => section.name === name);
+      assert.ok(frames.system(snapshot.effectiveText).includes(role));
+      const identity = snapshot.sections.find(section => section.name === '身份与运行状态').text;
+      const access = identity.split('\n').slice(4);
+      assert.match(access[0], kind !== 'background' ? /文件只能直接读取/ : /直接操作权限：只读/);
+      assert.equal(identity.includes('直接使用本轮已开启的组织工具'), canManage || canControl);
+      assert.equal(identity.includes('直接使用本轮已开启的项目管理工具'), kind !== 'background');
+      for (const line of access) {
+        assert.equal(frames.system(line), '');
+        assert.equal(frames.system(line + role), line + role);
+      }
+      for (const [i, tool] of tools.entries()) assert.equal(identity.includes(tool), allowed[i], tool);
+      const child = withoutOrgManagement(snapshot);
+      assert.doesNotMatch(child, /jarvis_org_(inspect|manage|control)|jarvis_projects_write|直接使用本轮已开启的/);
+      assert.match(child, /直接操作权限：只读/);
+      assert.ok(child.includes(role));
+      if (kind !== 'background') assert.match(child, /jarvis_recent_reports_read/);
+      if (!allowed.some(Boolean)) {
+        assert.deepEqual(sections, []);
+        assert.doesNotMatch(snapshot.effectiveText, /jarvis_org_(inspect|manage|control)/);
+        continue;
+      }
+      const text = orgManagementInstructions({ canInspect, canManage, canControl });
+      assert.deepEqual(sections, [{ name, editable: false, text }]);
+      assert.ok(text && snapshot.effectiveText.includes(text));
+      for (const [i, tool] of tools.entries()) assert.equal(text.includes(tool), allowed[i], tool);
+      for (const line of text.split('\n')) {
+        assert.equal(frames.system(line), '');
+        assert.equal(frames.system(line + '追加内容'), line + '追加内容');
+      }
+    }
+  }
+});
+
+test('file access, project changes and organization permissions agree in default, legacy and custom roles', async t => {
+  const { runtime } = fixture(t, { getSystem: () => assert.fail('display only') });
+  await runtime.ready();
+  const frames = fixedFrames(fixedRoleInstructions(), fixedDailyInstructions());
+  const legacyLine = '你直接使用的工具只用于读取资料、查询和确定性计算。写文件、修改资料、执行命令等操作均交给 Worker，包括看起来很小的修改。一次短阅读可以直接完成；需要大量文件或反复搜索的调查也应交办，保持前台能够继续对话。';
+  const legacy = defaultPromptText.replace(/^你可以直接阅读资料.*$/m, legacyLine);
+  assert.notEqual(legacy, defaultPromptText);
+  assert.equal(frames.system(legacyLine), '');
+  assert.equal(frames.system(legacyLine + '自定义'), legacyLine + '自定义');
+  await runtime.savePrompts({ revision: 0, text: legacy });
+  for (const projects of [true, false]) for (const departments of [true, false]) {
+    for (const [name, allowed] of [['jarvis_projects_write', projects], [orgManageToolName, departments], [orgControlToolName, departments]]) {
+      runtime.saveTool({ name, allowed, revision: runtime.tools().revision });
+    }
+    for (const role of [undefined, defaultPromptText, legacy.replace(/\r?\n/g, '\r\n')]) {
+      const snapshot = runtime.promptSettings.snapshot('user', role);
+      const prepared = await runtime.promptSettings.prepare(snapshot, runtime.agent, { turn: { source: 'user' } });
+      assert.equal(snapshot.text, role ?? legacy);
+      assert.equal(prepared.effectiveText.includes('直接使用本轮已开启的项目管理工具'), projects);
+      assert.equal(prepared.effectiveText.includes('直接使用本轮已开启的组织工具'), departments);
+      assert.equal(prepared.effectiveText.includes('jarvis_projects_write'), projects);
+      if (projects || departments) {
+        assert.doesNotMatch(prepared.effectiveText, /直接操作权限：只读|直接使用的工具只用于/);
+        assert.match(prepared.effectiveText, /文件只能直接读取.*执行命令要交给执行助手/);
+      } else assert.match(prepared.effectiveText, /直接操作权限：只读/);
+      const child = withoutOrgManagement(prepared);
+      assert.doesNotMatch(child, /jarvis_projects_write|jarvis_org_(inspect|manage|control)|直接使用本轮已开启的/);
+      assert.match(child, /直接操作权限：只读/);
+    }
+    const edited = legacy + '保留我的补充要求';
+    const custom = await runtime.previewPrompts({ text: edited });
+    assert.equal(custom.text, edited);
+    assert.ok(custom.effectiveText.includes(edited));
+    assert.ok(frames.system(custom.effectiveText).includes('保留我的补充要求'));
+  }
+  assert.deepEqual(runtime.store.setting('dsh-prompts'), { revision: 1, value: { text: legacy } });
+  // A tool enabled after the snapshot must not appear in its later project guidance.
+  const readOnly = runtime.promptSettings.snapshot();
+  runtime.saveTool({ name: 'jarvis_projects_write', allowed: true, revision: runtime.tools().revision });
+  const prepared = await runtime.promptSettings.prepare(readOnly, runtime.agent, { turn: { source: 'user' } });
+  assert.doesNotMatch(prepared.effectiveText, /jarvis_projects_write/);
+  assert.match(runtime.promptSettings.snapshot().effectiveText, /jarvis_projects_write/);
 });
 
 test('fixed briefing puts short spoken handoffs first and keeps task numbers and internal checklists out of replies', async t => {
@@ -219,6 +311,36 @@ test('failed preparation never commits, and CAS plus closing are rechecked after
   assert.equal(f.runtime.store.setting('dsh-prompts').revision, 1);
 });
 
+test('cancelling daily prompt changes during preparation or at the last session check leaves the stored role untouched', async t => {
+  const { runtime } = fixture(t);
+  await runtime.ready();
+  const before = runtime.store.setting('dsh-prompts'), input = { revision: before.revision, text: '不会保存的修改' };
+  const prompts = runtime.promptSettings, prepare = prompts.prepare.bind(prompts);
+  const save = t.mock.method(runtime.store, 'save');
+  const inFlight = new AbortController(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const hold = t.mock.method(prompts, 'prepare', async (...args) => {
+    const prepared = await prepare(...args);
+    entered.resolve();
+    await release.promise;
+    return prepared;
+  });
+  const pending = runtime.savePrompts(input, { signal: inFlight.signal });
+  await entered.promise;
+  inFlight.abort();
+  release.resolve();
+  await assert.rejects(pending, error => error === inFlight.signal.reason);
+  hold.mock.restore();
+  const late = new AbortController(), binding = runtime.store.sessionBinding.bind(runtime.store);
+  t.mock.method(prompts, 'prepare', async (...args) => {
+    const prepared = await prepare(...args);
+    t.mock.method(runtime.store, 'sessionBinding', () => { late.abort(); return binding(); });
+    return prepared;
+  });
+  await assert.rejects(runtime.savePrompts(input, { signal: late.signal }), error => error === late.signal.reason);
+  assert.equal(save.mock.callCount(), 0);
+  assert.deepEqual(runtime.store.setting('dsh-prompts'), before);
+});
+
 test('active user multi-step role remains fixed while editing and previewing; the next user turn uses the new revision', async t => {
   const f = fixture(t); await f.runtime.ready(); await f.runtime.savePrompts({ revision: 0, text: 'role before turn' });
   const entered = Promise.withResolvers(), release = Promise.withResolvers(), observed = [];
@@ -272,10 +394,11 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   // The copied package resolves exactly the host's peer instances; no live host is imported or connected.
   symlinkSync(join(host, 'node_modules'), join(directory, 'node_modules'), 'junction');
   symlinkSync(new URL('../../lib/', import.meta.url), join(directory, 'lib'), 'junction');
-  for (const name of ['dsh/runtime.mjs', 'dsh/credentials.mjs', 'dsh/credential-guard.mjs', 'dsh/read-capabilities.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
+  for (const name of ['dsh/runtime.mjs', 'dsh/credentials.mjs', 'dsh/credential-guard.mjs', 'dsh/read-capabilities.mjs', 'dsh/org-management-tools.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
     'dsh/desktop-model-client.mjs', 'dsh/desktop-entry/model-protocol.mjs', 'context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) {
     const target = join(directory, 'jarvis', name); mkdirSync(dirname(target), { recursive: true }); copyFileSync(new URL('../' + name, import.meta.url), target);
   }
+  symlinkSync(fileURLToPath(new URL('../process-runtime/', import.meta.url)), join(directory, 'jarvis', 'process-runtime'), 'junction');
   const { JarvisRuntime: HostRuntime } = await import(pathToFileURL(join(directory, 'jarvis/dsh/runtime.mjs')));
   const roots = []; const real = async (agent, definitions, cleanups) => {
     const root = new Context(), prompt = new SystemPrompt(root, { personaPrefix: 'You are a coding agent. Coding persona must be replaced.', personaSuffix: 'Inherited coding suffix.' }); roots.push(root);
@@ -288,7 +411,7 @@ test('installed DSH composes the sole role with official read guidance, tool sch
     foreign.ctx.systemPrompt.section({ name: 'tool:foreign', order: 1000, text: 'Foreign Session instructions must stay isolated.' });
     agent.compose = () => prompt.assemble({ agent, scope: agent }); cleanups.push(() => foreign.dispose(), () => own.dispose(), () => preset.dispose());
   };
-  const f = fixture(t, { Runtime: HostRuntime, directory, real });
+  const f = fixture(t, { Runtime: HostRuntime, directory, real, getSystem: () => assert.fail('assembly does not operate departments') });
   // Register removal after fixture shutdown, so Windows has no open SQLite handles.
   f.cleanups.push(() => rmSync(directory, { recursive: true, force: true })); await f.runtime.ready();
   const first = await f.runtime.prompts(); const read = first.sections.find(section => section.name === 'tool:read'); assert.ok(read); assert.match(read.text, /Use the read tool/);
@@ -322,6 +445,11 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   assert.deepEqual(retryPrompts[1].content, retryPrompts[0].content);
   assert.doesNotMatch(retryPrompts[0].system, /先检查已有结果/);
   assert.match(retryPrompts[1].system, /先检查已有结果/);
+  assert.match(retryPrompts[1].system, /只能核对组织状态，不能修改或启停部门/);
+  assert.match(retryPrompts[1].system, /jarvis_org_inspect/);
+  assert.doesNotMatch(retryPrompts[1].system, /jarvis_org_(manage|control)|confirmationToken/);
+  assert.match(retryPrompts[0].system, /jarvis_org_manage/);
+  assert.match(retryPrompts[0].system, /jarvis_org_control/);
   let reserved = false; const binding = f.runtime.store.sessionBinding();
   const manifest = { batchId: 'native-background-batch', deliveryId: 'native-background-delivery', generation: binding.generation, sessionId: binding.dshSessionId, events: [] };
   f.setService({ submit() {}, query() {}, ledger: { reserve: () => reserved ? null : (reserved = true, manifest), saveDelivery() {}, pendingCount: () => 0, deliveries: () => [] } });
@@ -339,6 +467,12 @@ test('installed DSH composes the sole role with official read guidance, tool sch
   assert.ok(actual[0].tools.some(tool => tool.name === 'jarvis_recent_reports_read'));
   assert.ok(!background[0].tools.some(tool => tool.name === 'jarvis_recent_reports_read'));
   assert.doesNotMatch(renderPrompt(background[0]), /jarvis_recent_reports_read/);
+  for (const name of [orgInspectToolName, orgManageToolName, orgControlToolName]) {
+    assert.ok(actual[0].tools.some(tool => tool.name === name));
+    assert.ok(renderPrompt(actual[0]).includes(name));
+    assert.ok(!background[0].tools.some(tool => tool.name === name));
+    assert.ok(!renderPrompt(background[0]).includes(name));
+  }
   const briefing = first.sections.find(section => section.name === '表达与汇报规范');
   for (const assembly of [actual[0], background[0]]) assert.ok(renderPrompt(assembly).includes(briefing.text));
   assert.doesNotMatch(renderPrompt(background[0]), /Background concurrent draft|Saved during native background|coding agent/);

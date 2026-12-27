@@ -4,11 +4,12 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Context } from '@deepseek-ai/cordis';
+import { Context, Service } from '@deepseek-ai/cordis';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import { SystemPrompt } from '@deepseek-ai/dsh-system-prompt';
-import { ToolRuntime, defineTool } from '@deepseek-ai/dsh-tools';
+import { ToolRuntime, assertObjectJsonSchema, defineTool } from '@deepseek-ai/dsh-tools';
 import { JarvisRuntime } from './runtime.mjs';
+import { SystemControl } from '../process-runtime/control.mjs';
 
 function removeFixture(directory) {
   const absolute = resolve(directory), prefix = resolve(tmpdir()) + sep + 'jarvis-tool-catalog-';
@@ -23,11 +24,12 @@ if (process.env.JARVIS_TOOL_CATALOG_RUNTIME) {
   after(() => removeFixture(directory));
   symlinkSync(fileURLToPath(new URL('../../node_modules/', import.meta.url)), join(directory, 'node_modules'), 'junction');
   symlinkSync(fileURLToPath(new URL('../../lib/', import.meta.url)), join(directory, 'lib'), 'junction');
-  for (const name of ['dsh/runtime.mjs', 'dsh/credentials.mjs', 'dsh/credential-guard.mjs', 'dsh/read-capabilities.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
+  for (const name of ['dsh/runtime.mjs', 'dsh/credentials.mjs', 'dsh/credential-guard.mjs', 'dsh/read-capabilities.mjs', 'dsh/prompts.mjs', 'dsh/prompts/jarvis.md', 'dsh/org-management-tools.mjs', 'dsh/gateway.mjs', 'dsh/reply-context.mjs', 'dsh/rsi-intake.mjs', 'dsh/rsi-evidence.mjs', 'dsh/organization-gateway.mjs', 'dsh/gateway-delivery.mjs', 'dsh/model-discovery.mjs',
     'dsh/desktop-model-client.mjs', 'dsh/desktop-entry/model-protocol.mjs', 'context-tags.mjs', 'projects-matters.mjs', 'store.mjs', 'config.mjs']) {
     const target = join(directory, 'jarvis', name); mkdirSync(dirname(target), { recursive: true });
     copyFileSync(name === 'dsh/runtime.mjs' ? resolve(process.env.JARVIS_TOOL_CATALOG_RUNTIME) : new URL('../' + name, import.meta.url), target);
   }
+  symlinkSync(fileURLToPath(new URL('../process-runtime/', import.meta.url)), join(directory, 'jarvis', 'process-runtime'), 'junction');
   Runtime = (await import(pathToFileURL(join(directory, 'jarvis/dsh/runtime.mjs')))).JarvisRuntime;
 }
 
@@ -37,12 +39,25 @@ const forbiddenNames = ['write', 'edit', 'working_directory', 'pwsh', 'bash', 'j
 const policy = Object.fromEntries([...closedNames.map(name => [name, false]), ...forbiddenNames.map(name => [name, true]), ['web_fetch', true]]);
 const syntheticTool = (name, calls) => defineTool({ name, description: 'Catalog fixture ' + name, parameters: {},
   output: { schema: { type: 'object', additionalProperties: true }, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-  execute: async () => { calls.push(name); return { fixture: true, name }; } });
+  execute: async args => { calls.push(name); return { fixture: true, name, ...(name === 'glob' && { root: args.path }) }; } });
 
-async function fixture(t, { readOrganizationDirectory } = {}) {
+async function fixture(t, { readOrganizationDirectory, getSystem, systemManagement, searchProvider = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'jarvis-tool-catalog-state-'));
   const root = new Context(); new SystemPrompt(root, {}); const tools = new ToolRuntime(root, { mode: 'native' });
   const agents = new Map(), scopes = [], calls = [], callbacks = new Map(); let service, worker;
+  if (searchProvider) {
+    // Daily glob requires a registered search owner and a verified directory.
+    // Keep the call counter here. read-capabilities.test.mjs checks the installed search implementation.
+    class Directory extends Service {
+      constructor() { super(root, 'workingDirectory'); }
+      async ensure() { return directory; }
+    }
+    new Directory();
+    await root.plugin({ name: 'tool-fs-search', inject: ['tools', 'workingDirectory'], apply(ctx) {
+      ctx.tools.register(syntheticTool('glob', calls));
+      ctx.on('tools/post-execute', (_execution, _result, next) => next());
+    } }, {});
+  }
   const subscribe = (name, listener) => {
     const listeners = callbacks.get(name) ?? new Set(); listeners.add(listener); callbacks.set(name, listeners);
     return () => listeners.delete(listener);
@@ -55,7 +70,9 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
         const events = [], presetKey = {}, externalKey = {};
         const agent = { id: sessionId, status: 'idle', inbox: { nextTurn: [], nextStep: [] }, session: { snapshotEvents: () => events }, cancel() {}, whenIdle: async () => {} };
         const preset = createScope(root, presetKey);
-        for (const name of [...closedNames, ...enabledNames, ...forbiddenNames, 'web_fetch']) preset.ctx.tools.register(syntheticTool(name, calls));
+        for (const name of [...closedNames, ...enabledNames, ...forbiddenNames, 'web_fetch']) {
+          if (!searchProvider || name !== 'glob') preset.ctx.tools.register(syntheticTool(name, calls));
+        }
         const external = createScope(root, externalKey, { parent: presetKey });
         external.ctx.tools.restrict({ deny: ['external_blocked', 'web_fetch'] });
         const own = createScope(root, agent, { parent: externalKey }); agent.ctx = own.ctx;
@@ -65,8 +82,8 @@ async function fixture(t, { readOrganizationDirectory } = {}) {
       },
       prompt: async () => { throw new Error('Tool catalog checks must not invoke a model'); },
     } };
-  const runtime = new Runtime(ctx, { dataFile: join(directory, 'state.sqlite'), workspace: directory }, { readOrganizationDirectory });
-  t.after(async () => { await runtime.close(); for (const scope of scopes.reverse()) await scope.dispose(); removeFixture(directory); });
+  const runtime = new Runtime(ctx, { dataFile: join(directory, 'state.sqlite'), workspace: directory, systemManagement }, { readOrganizationDirectory, getSystem });
+  t.after(async () => { await runtime.close(); for (const scope of scopes.reverse()) await scope.dispose(); await root.fiber.dispose(); removeFixture(directory); });
   runtime.policy = runtime.store.save('dsh-tools', runtime.policy.revision, policy);
   await runtime.ready();
   const rows = () => runtime.tools().tools;
@@ -134,11 +151,13 @@ test('ensureAgent and cleared replacement sessions keep the persisted closed cat
 });
 
 test('a closed tool can be explicitly reopened, executed and closed again without disappearing after refresh', async t => {
-  const f = await fixture(t), revision = f.runtime.tools().revision;
+  const f = await fixture(t, { searchProvider: true }), revision = f.runtime.tools().revision;
   const opened = f.runtime.saveTool({ name: 'glob', allowed: true, revision });
   assert.equal(opened.revision, revision + 1); assert.equal(opened.tools.find(tool => tool.name === 'glob')?.allowed, true);
   f.runtime.refreshGatewayTools(); assert.equal(f.modelNames().has('glob'), true);
-  const result = await f.execute('glob'); assert.equal(result.isError, false); assert.deepEqual(f.calls, ['glob']);
+  assert.equal((await f.execute('glob')).isError, true, 'the reopened tool still requires a search pattern');
+  const result = await f.execute('glob', { pattern: '*.sqlite' }); assert.equal(result.isError, false, result.error?.message); assert.deepEqual(f.calls, ['glob']);
+  assert.match(result.content[0].text, /搜索目录.*已排除.*\.git/);
   const closed = f.runtime.saveTool({ name: 'glob', allowed: false, revision: opened.revision });
   assert.equal(closed.revision, revision + 2); f.runtime.refreshGatewayTools(); assertCatalog(f);
   assert.equal(f.runtime.store.setting('dsh-tools').value.glob, false);
@@ -300,4 +319,191 @@ test('project management tools expose project_management kind, enforce user-turn
     f.runtime.saveTool({ name, allowed: true, revision: f.runtime.tools().revision });
     assert.ok((await f.wireNames()).has(name));
   }
+});
+
+const organizationCalls = [
+  ['jarvis_org_inspect', { action: 'overview' }],
+  ['jarvis_org_manage', { action: 'update_info', instanceId: 'child', revision: 1, changes: { name: '核对组' } }],
+  ['jarvis_org_control', { action: 'start', instanceId: 'child' }],
+];
+
+test('organization tools are absent without system management, including inherited names', async t => {
+  const disabled = await fixture(t, { systemManagement: false, getSystem: () => assert.fail('management is disabled') });
+  const standalone = await fixture(t);
+  for (const f of [standalone, disabled]) {
+    for (const [name, args] of organizationCalls) {
+      const dispose = f.root.tools.register(syntheticTool(name, f.calls));
+      try {
+        f.runtime.refreshToolCatalog();
+        assert.equal(f.runtime.providesBrainTool(name), false);
+        assert.equal(f.rows().some(tool => tool.name === name), false);
+        assert.equal((await f.wireNames()).has(name), false);
+        assert.equal((await f.execute(name, args)).isError, true);
+        assert.throws(() => f.runtime.saveTool({ name, allowed: true, revision: f.runtime.tools().revision }), /工具设置/);
+      } finally { dispose(); }
+    }
+    assert.deepEqual(f.calls, []);
+  }
+});
+
+test('organization tools are scoped to the daily user, including during autonomous background feedback', async t => {
+  let reads = 0;
+  const f = await fixture(t, { getSystem: () => { reads++; } });
+  const { runtime, root } = f;
+  const child = { id: 'child' }, childScope = createScope(root, child, { parent: runtime.agent });
+  child.ctx = childScope.ctx;
+  try {
+    const assembly = await root.systemPrompt.assemble({ scope: child });
+    assert.doesNotMatch(assembly.sections.map(section => section.text).join('\n'), /jarvis_org_(inspect|manage|control)/);
+    for (const [name, args] of organizationCalls) {
+      const row = f.rows().find(tool => tool.name === name);
+      assert.equal(row?.kind, 'organization_management');
+      assert.equal(row.allowed, true);
+      assertObjectJsonSchema(row.parameters);
+      assert.ok((await f.wireNames()).has(name));
+      assert.equal(assembly.tools.some(tool => tool.name === name), false);
+      assert.equal((await f.execute(name, args, child)).isError, true);
+      assert.equal((await f.execute(name, args, f.worker())).isError, true);
+      assert.equal((await f.execute(name, args)).isError, true, 'native calls need a persisted user turn');
+    }
+  } finally { await childScope.dispose(); }
+  runtime.active = { kind: 'background', promptSnapshot: runtime.promptSettings.snapshot('background', undefined, { autoAutonomy: true }) };
+  t.mock.method(runtime.gateway, 'canBackgroundAutonomy', () => true);
+  try {
+    for (const [name, args] of organizationCalls) {
+      assert.equal((await f.wireNames()).has(name), false);
+      const denied = await f.execute(name, args);
+      assert.equal(denied.isError, true);
+      assert.match(denied.content[0].text, /后台通知/);
+    }
+  } finally { runtime.active = null; }
+  assert.equal(reads, 0, 'discovery and rejected operations never reach the organization service');
+});
+
+test('organization switches persist independently across session replacement and unregister old tools', async t => {
+  const f = await fixture(t, { getSystem: () => assert.fail('disabled calls must not read the system') });
+  for (const [name, args] of organizationCalls) {
+    const previous = f.runtime.agent;
+    f.runtime.saveTool({ name, allowed: false, revision: f.runtime.tools().revision });
+    await f.runtime.clear();
+    assert.equal(previous.ctx.tools.get(name, previous), undefined);
+    f.runtime.refreshGatewayTools();
+    const wire = await f.wireNames();
+    for (const [other] of organizationCalls) {
+      assert.equal(f.rows().find(tool => tool.name === other)?.allowed, other !== name);
+      assert.equal(wire.has(other), other !== name);
+    }
+    const denied = await f.execute(name, args);
+    assert.equal(denied.isError, true);
+    assert.ok(denied.content[0].text.includes('工具 ' + name + ' 已被用户关闭'));
+    f.runtime.saveTool({ name, allowed: true, revision: f.runtime.tools().revision });
+    assert.equal((await f.wireNames()).has(name), true);
+  }
+});
+
+test('retry after a real creation keeps inspection and blocks repeated changes and controls at every entry', async t => {
+  let system;
+  // The controller writes its final process state before the fixture removes the workspace.
+  t.after(() => system?.close());
+  const f = await fixture(t, { getSystem: () => system });
+  const { runtime } = f;
+  const { agent, ctx } = runtime;
+  system = new SystemControl(ctx, { rootDir: join(runtime.config.workspace, 'organizations'), defaultModel: { provider: 'sample', model: 'sample-model' } });
+  const setControl = allowed => runtime.saveTool({ name: 'jarvis_org_control', allowed, revision: runtime.tools().revision });
+  const retryError = '重新生成回复时仅可只读核对组织状态，不能重复执行组织修改或启停操作。';
+  const events = agent.session.snapshotEvents(), calls = [], denied = [], wires = [];
+  ctx.sessionController.prompt = async ({ requestId }, signal) => {
+    const turn = wires.length + 1;
+    events.push({ seq: events.length, type: 'turn/start', data: { turn } },
+      { seq: events.length + 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } });
+    wires.push(await f.wireNames());
+    if (turn === 1) {
+      calls.push(await f.execute('jarvis_org_manage', { action: 'create', id: 'child', name: '测试组' }));
+    } else {
+      calls.push(await f.execute('jarvis_org_inspect', { action: 'overview' }));
+      for (const [name, args] of organizationCalls.slice(1)) {
+        const guarded = await f.execute(name, args);
+        const direct = await runtime.executeOrgToolForAgent(agent, name, args, { agent, signal }).catch(error => error);
+        denied.push({ guarded, direct });
+      }
+    }
+    events.push({ seq: events.length, type: 'assistant/message', data: { turn, message: { content: [{ type: 'text', text: '已核对' }] } } },
+      { seq: events.length + 1, type: 'turn/end', data: { turn, reason: { kind: turn === 1 ? 'error' : 'completed' } } });
+  };
+  const id = 'sample-retry-create', chat = input => runtime.chat(input, () => {}, new AbortController().signal);
+  setControl(false);
+  await chat({ id, text: '新建测试组。' });
+  assert.equal(runtime.store.turn(id).status, 'failed');
+  assert.equal(calls[0].value.status, 'created');
+  assert.doesNotMatch(calls[0].value.note, /jarvis_org_control/);
+  assert.ok(wires[0].has('jarvis_org_manage'));
+  assert.ok(!wires[0].has('jarvis_org_control'));
+  const before = await system.get({ view: 'topology' });
+  setControl(true);
+  await chat({ id, retry: true });
+  assert.equal(runtime.store.turn(id).status, 'complete');
+  assert.ok(wires[1].has('jarvis_org_inspect'));
+  assert.ok(!wires[1].has('jarvis_org_manage'));
+  assert.ok(!wires[1].has('jarvis_org_control'));
+  assert.equal(calls[1].isError, false);
+  assert.equal(calls[1].value.revision, before.revision);
+  assert.equal(calls[1].value.nodes.find(node => node.id === 'child').name, '测试组');
+  assert.equal(denied.length, 2);
+  for (const { guarded, direct } of denied) {
+    assert.equal(guarded.isError, true);
+    assert.ok(guarded.content[0].text.includes(retryError));
+    assert.equal(direct.status, 403);
+    assert.equal(direct.message, retryError);
+  }
+  const after = await system.get({ view: 'topology' });
+  assert.equal(after.revision, before.revision);
+  assert.deepEqual(after.nodes, before.nodes);
+  assert.equal(after.runtime.instances.find(row => row.instanceId === 'child').phase, 'stopped');
+  for (const [name] of organizationCalls) assert.ok((await f.wireNames()).has(name));
+});
+
+test('native organization tools use the current model catalog and real daily prompts only in authenticated chat', async t => {
+  let system, catalogCalls = 0;
+  t.after(() => system?.close());
+  const f = await fixture(t, { getSystem: () => system });
+  const { runtime } = f;
+  const { agent, ctx } = runtime;
+  system = new SystemControl(ctx, { rootDir: join(runtime.config.workspace, 'organizations'), defaultModel: { provider: 'sample', model: 'sample-model' } });
+  runtime.invalidateModelCatalog();
+  ctx.sessionController.modelCatalog = async () => {
+    catalogCalls++;
+    return { groups: [{ id: 'sample', models: [{ id: 'sample-model' }] }], default: { provider: 'sample', model: 'sample-model' } };
+  };
+  const results = [];
+  const original = runtime.promptSettings.snapshot();
+  const text = '给出可核对的事实和具体建议。';
+  ctx.sessionController.prompt = async ({ requestId }) => {
+    const events = agent.session.snapshotEvents();
+    events.push({ seq: 0, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } });
+    const daily = { scope: 'root_jarvis', instanceId: 'root', text };
+    results.push(await f.execute('jarvis_org_inspect', { action: 'models' }),
+      await f.execute('jarvis_org_inspect', { action: 'prompts_preview', ...daily }),
+      await f.execute('jarvis_org_manage', { action: 'update_prompts', baseRevision: original.revision, ...daily }),
+      await f.execute('jarvis_org_control', { action: 'restart', instanceId: 'root' }));
+    results.push(runtime.active.promptSnapshot.text);
+    events.push({ seq: 2, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'jarvis-gateway' } } });
+    results.push(await f.execute('jarvis_org_manage', { action: 'update_prompts', baseRevision: results[2].value.revision, ...daily, text: '后台无权修改' }));
+    results.push(await f.wireNames());
+    events.push({ seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '已保存' }] } } },
+      { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  };
+  await runtime.chat({ id: 'sample-org-user', text: '查一下模型，预览并更新集团日常提示词，再重启集团。' }, () => {}, new AbortController().signal);
+  assert.equal(results.length, 7);
+  for (const result of results.slice(0, 4)) assert.equal(result.isError, false, JSON.stringify(result.content));
+  assert.equal(catalogCalls, 1);
+  assert.match(JSON.stringify(results[0].value), /sample-model/);
+  assert.ok(JSON.stringify(results[1].value).includes(text));
+  assert.equal(results[2].value.revision, original.revision + 1);
+  assert.equal(results[3].value.status, 'denied');
+  assert.equal(results[4], original.text);
+  assert.equal(results[5].isError, true);
+  assert.match(results[5].content[0].text, /后台通知/);
+  for (const [name] of organizationCalls) assert.equal(results[6].has(name), false, 'mixed input must not expose organization tools');
+  assert.deepEqual(runtime.store.setting('dsh-prompts'), { revision: original.revision + 1, value: { text } });
 });

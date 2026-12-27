@@ -19,10 +19,10 @@ const until = async (predicate, label = 'UI condition') => {
   while (!predicate()) { if (Date.now() > deadline) throw new Error('Timed out: ' + label); await delay(10); }
 };
 
-async function open(t, { hash = route, runtime = 'dsh', capability = true, active = false, savedPrompts = promptDto(), hook } = {}) {
+async function open(t, { hash = route, runtime = 'dsh', capability = true, active = false, savedPrompts = promptDto(), hook, instance } = {}) {
   const dom = new JSDOM(html, { url: 'http://prompts.invalid/jarvis/' + hash, runScripts: 'dangerously', pretendToBeVisual: true });
   const w = dom.window, d = w.document, requests = [], errors = [];
-  const state = { runtime, promptManagement: capability, csrf: 'fixture-csrf', gateway: false,
+  const state = { runtime, instance, promptManagement: capability, csrf: 'fixture-csrf', gateway: false,
     basic: { revision: 1, value: { assistantName: '贾维斯' } },
     model: { revision: 2, hasKey: false, value: { endpoint: 'provider', model: 'chat-model', temperature: '', maxTokens: '', reasoning: 'max', timeout: '120', stream: true } },
     models: { groups: [{ id: 'provider', name: '已连接服务', models: [{ id: 'chat-model', name: '日常模型', reasoning: { efforts: [{ id: 'max', name: 'Max' }] } }] }] },
@@ -64,6 +64,31 @@ async function open(t, { hash = route, runtime = 'dsh', capability = true, activ
   const expand = async () => { id('prompt-preview').open = true; await until(() => /已按当前草稿/.test(id('prompt-preview-feedback').textContent), 'draft preview'); };
   return { w, d, id, go, input, submit, expand, backend, requests, promptRequests };
 }
+
+test('a rename from chat refreshes the header and a clean name field without rebasing an unsaved edit', async t => {
+  const ui = await open(t, { hash: '#settings/organization/root/jarvis/basic',
+    instance: { instanceId: 'root', phase: 'running', generation: 1, runtimeId: 'test', canChat: true },
+    hook: request => request.path === '/api/basic' ? Response.json({ error: '名称已变化' }, { status: 409 }) : undefined });
+  const field = ui.id('setting-assistantName');
+  const refresh = async (revision, assistantName) => {
+    ui.backend.state.basic = { revision, value: { assistantName } };
+    ui.d.dispatchEvent(new ui.w.Event('jarvis:instance-updated'));
+    await until(() => ui.d.title.endsWith(assistantName), 'new name in page title');
+    assert.ok([...ui.d.querySelectorAll('[data-assistant-name]')].every(element => element.textContent === assistantName));
+    assert.ok(ui.id('input').placeholder.includes(assistantName));
+  };
+  await refresh(2, '核对助手');
+  assert.equal(field.value, '核对助手');
+  field.value = '我的草稿';
+  field.dispatchEvent(new ui.w.Event('input', { bubbles: true }));
+  await refresh(3, '资料助手');
+  assert.equal(field.value, '我的草稿');
+  assert.match(ui.id('basic-feedback').textContent, /保留/);
+  ui.id('basic-form').dispatchEvent(new ui.w.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => ui.id('basic-feedback').textContent === '名称已变化');
+  assert.equal(ui.requests.find(row => row.path === '/api/basic').body.revision, 2);
+  assert.equal(field.value, '我的草稿');
+});
 
 test('root Jarvis owns the prompt tab with saved text and a collapsed preview', async t => {
   const ui = await open(t, { hash: '#settings/model' });

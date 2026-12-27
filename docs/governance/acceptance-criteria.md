@@ -129,3 +129,200 @@
 ### 2026-12-24 UTC · 旧消息中出现过新登记的凭据
 
 用户在同一工作台登记曾发过的密钥，随后仅提及凭据名称的消息连续两次被拦截。验收要求同一会话保留用户原始记录和原工单，下一轮模型只看到遮盖过的历史文本，当前消息、上下文标签、请求绑定、其他历史和工具权限保持。涵盖换值、删除、进程重载、重复发送、重叠匹配、原生会话投影、权限失效和凭据提供方故障。不能把历史遮盖当作新输入、授权或派工，不能为通过测试跳过最终发送检查。用随机值和本地受控模型验证，不外发用户内容、不重放工单。
+
+### 2026-12-26 · Wave 6（U-12）组织管理与运维
+
+1. 只在集团的用户对话中提供三个可单独关闭的工具和相应固定说明。关闭组织管理、换会话、子作用域和后台反馈均不能越权。验证取消、重试、开关持久化和工具移除。界面分组与文案检查一起运行。
+2. 从原组织管理服务核对层级、职责、模型、工具、技能及运行状态。新建不启动，提示词保存失败须保留并报告已建部门。验证复制计划、名称冲突、版本冲突、移动受阻和保存后再查。不允许通过对话修改工作目录、命令、来源或凭据。
+3. 用真实任务引擎读写、预览、重开并对照历史版本。核对沟通、范围、交付、具名操作流程、指定内置段落及其原始版本，验证增删、恢复默认、占位符检查与并发冲突。集团日常提示词只影响后续轮次。分别验证分派模型与模式、规则、执行模型与并发，以及工具与技能的实际应用或等待状态。部分失败保留逐项结果。
+4. 删除以外的明确变更不额外确认。删除须绑定同一对话、同一部门、准确名称和组织版本，只能在说明影响后紧接的下一条用户消息中确认，十分钟内一次有效。验证缺失、伪造、同轮、过期、重用、跨对话、改名及重新检查时状态变化。存在下级、目标或上级未完全停止时不给确认码。集团不可移除，删除后保留历史、工作目录及原上级。
+5. 启动先上级后下级，停止先下级后上级，跳过已达目标的部门。禁止停止、重启集团，整组停止明确跳过集团。核验逐项状态、等待设置、失败后续办和真实进程。对照 `jarvis/dsh/org-management-tools.test.mjs`、对话、提示词、工具目录、管理接口及界面专项，区分实测、受控输入和未验证范围。
+
+#### 本地核验环境与命令
+
+2026-12-26，基线 `806d1cd`，使用指定 Node v24.24.0、已安装的会话服务和现有编译产物。以下命令在本轮工作树根目录执行。
+
+```zsh
+NODE="$(cd ../../worker-first-31/node_modules/node-darwin-x64/bin && pwd)/node"
+export JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)"
+export PATH="$(cd ../../finish-repair/powershell/bin && pwd):$(dirname "$NODE"):$PATH"
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{org-management-tools,runtime,prompts,prompts-api,tool-catalog,read-capabilities,system-api}.test.mjs jarvis/{dsh-tools-ui,plain-language-copy,prompts-ui}.test.mjs
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{lifecycle-native,credentials,projects-matters-runtime,recent-reports,close-retry,runtime-lifecycle,lifecycle-suspension}.test.mjs jarvis/process-runtime/scoped-save.test.mjs
+"$NODE" --test scripts/rsi-gate.test.mjs
+"$NODE" --test jarvis/plain-language-copy.test.mjs
+"$NODE" --test jarvis/chat-send-ui.test.mjs
+for file in $(git diff --name-only -- '*.js' '*.mjs') jarvis/dsh/org-management-tools{,.test}.mjs; do
+  "$NODE" --check "$file" || exit 1
+done
+git diff --check
+```
+
+首次独立评审前，前两组分别通过 192 项与 109 项，清单测试通过 1 项。单跑文案通过 30 项，已计入第一组。这些数字只描述评审前的版本。
+
+原生会话中，同一轮连续调用两次删除没有改动组织，下一条用户消息确认后才删除。默认版本与 21 次保存共 22 版，原接口分页返回 20 版和 2 版。复制计划生成后改变源提示词，原服务拒绝保存，组织数量和版本均不变。原生模型响应和部分状态输入受控，未调用外部模型。系统不允许监听本机端口，受影响的 HTTP 测试使用成对数据流，保留原请求、响应与权限检查。未执行会重新构建 `lib/` 的全仓检查，未部署或进行发布回退演练。
+
+开发中组织专项一度为 17/19，首轮十组为 187/188。修正了测试环境的工具与会话清理接口，删除后改用只读方式逐版核对历史，未假设能直接用旧编号恢复。之后十组通过 190/190，再加入跨页历史和复制竞争两项。清单测试中有两次子进程运行超过 12 秒。保留原时限，单独复跑两次均通过。额外项目测试的基线与处理见[防复发记录](regression-register.md)，权限及恢复边界见[已知限制](known-limitations.md)。
+
+### U-12 首次独立评审后的检查记录（历史）
+
+首次独立评审发现 0 项 P0、9 项 P1、9 项 P2，结论为不通过。当时的修复范围为 P1-01 至 P1-09 以及 P2-01、02、04、05、07、09。以下记录仅对应第二次评审前的版本。
+
+1. 删除只认同一对话与部门的最新确认码。失败、重新申请或被阻止后原码失效。签发轮次必须已完成并有可见回复，失败后重新生成不能补足授权。重试只保留组织查询，不能写入或启停。保存日常提示词前取消必须不写入。
+2. 手动停止整组要把休眠部门改为明确停用，全部失败不得显示部分成功。冲突后重新查询，再处理原范围内的其余部门。
+3. 当时检查了传入预览信息和版本时的冲突处理，以及先改分派、最后保存规则的顺序。第二次评审又发现省略版本和开启自动分派时的问题，现行要求见下文。
+4. 读取指定提示词版本与历史分页。保留原有内置段落修改依据，核实默认内容变化。内置技能不可移除，内容未变化不新增版本。集团助手名称使用同一名称校验，核对组织、对话提示词、页面标题和并发修改。
+5. 按实际开关提示能否启动、管理组织或修改项目。保留待答问题未提供文本时的默认提示。记录指定测试、额外检查和未验证范围，不依赖临时目录留存。
+
+#### 第二次独立评审前的本地验证（历史）
+
+| 测试范围 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 组织工具、运行时、提示词、权限、管理接口及界面，共 10 个文件 | 218 | 0 | 0 |
+| 原生会话、凭据、项目、汇报、恢复、启停及组织保存，共 8 个文件 | 110 | 0 | 0 |
+| 自动检查清单 | 1 | 0 | 0 |
+| 额外的聊天页面检查 | 61 | 0 | 0 |
+| 单跑中文文案，已计入第一组 | 30 | 0 | 0 |
+
+指定的 19 个文件共 329 项，加上聊天页面共 390 项。20 个脚本的语法检查及 `git diff --check` 通过。依赖链接目标未变，`lib/` 内 25 个文件的 SHA-256 校验值与本轮开始前一致。
+
+用当时修改前的组织工具运行同一批 13 项测试，原版本全部失败，修复后全部通过。另有 6 项在会话与组织工具尚未接通时复现旧行为。首次联调 6/7，测试先清理了组织目录，调整关闭顺序后通过 7/7。三文件联测初次 83/84，修正文案以保留原角色标识后通过 84/84。另一次交叉检查在部门运行中交错读取职责和更新组织，原先读取旧职责却得到新版本，测试 0/1。在读取部门时同时固定版本后原场景通过 1/1，已在第一组复跑。上述专项测试未跳过用例，部分 HTTP 测试因系统限制使用原有配对数据流。没有执行发布、线上使用或外部模型质量验收。
+
+### U-12 第二次独立评审后的验收要求（历史，复制参数按第三次评审补齐）
+
+第二次独立评审确认 P1-02、03、04、08、09 已修复，仍有 0 项 P0、5 项 P1，其中 P1-10 为新增问题。本次还处理 P2-01、09、12、14。当时的评审结论为不通过。第三次评审结论和本轮验证见下文。
+
+| 操作 | 必须来自本次查看的内容 |
+|---|---|
+| `clone` | 必须沿用 `copy_plan` 返回的三个字段。用 `revision` 核对组织版本，用 `planDigest` 核对复制内容，用 `requestId` 识别重复请求 |
+| `update_info` | 改部门资料时以 `systemRevision` 填写 `revision`。集团助手改名还需 `assistantRevision`。按第四次评审要求，只改并发数时必填 `settingsRevision`，`revision` 可选 |
+| `update_prompts` | 任务引擎用 `promptRevision`，日常助手用 `rootPromptRevision`，均填入 `baseRevision` |
+| `update_engine` | 修改分派、规则或执行设置带上 `settingsRevision`，修改工具或技能带上 `capabilitiesRevision`，同时修改须两者齐备 |
+
+1. **P1-01、P2-14**　签发确认码的原始回复须已完成，去掉 `jarvis-matter`、`jarvis-actions` 和空白后仍有可见文字。每项测试单独领取新码，分别验证同轮、跨对话、名称错误、过期、仅有内部指令、用户中途说“别删了”后再用旧码均无法删除。后台通知不占用下一条用户消息。失败或重发后不能沿用同一对话同一部门的旧码。
+2. **P1-05、06、P2-12**　缺必填版本或复制摘要返回 400，提示先查看。版本或复制范围变化返回 409，不能擅自换成最新版本继续。集团助手改名与并发数一同提交时，若名称保存冲突，结果须用 `unapplied` 列明未处理的 `concurrency`。
+3. **P1-07**　管理页按设置分项核对版本。对话工具另核对同一部门的设置总版本 `settings-revision`。只读一次设置，首次写入使用调用者提供的总版本，后续依次使用上次保存返回的总版本，同时保留原 `Settings.save` 对每一项的版本检查。从非自动切换为自动分派时先保存规则，再保存分派设置。已经自动分派或其他情况先分派再规则。之后处理执行设置，工具和技能单独核对版本。每次保存前检查取消。
+4. 分别验证从观察改为自动时，规则已保存但操作被取消，或规则写入失败，两种情况下都保持观察模式。另验证先保存观察模式后，管理页抢先开启自动分派，后续规则写入须返回 409。核对每项结果，不假定已保存内容会自动撤销。
+5. **P1-10、P2-01**　整组操作逐个核对从集团到目标的完整上级路径。整支迁移时，分支和直属上级未变的后代都跳过。上级启动失败或受阻，不能继续启动其下级。任何操作报错后重新查询，覆盖 503 和 409。无法核实当前层级就跳过。没有成功且有失败时整组报告失败。
+6. **P2-09**　检查验收记录、防复发记录和能力矩阵，区分历史统计、本轮验证与待独立复验的结论。复跑使用上文命令和仓库内测试，不依赖临时日志。
+
+#### 第二次独立评审后的本地验证
+
+2026-12-26，使用上文指定的 Node v24.24.0 和现有编译产物。五次运行均正常退出，无取消或待办用例。
+
+| 核验范围 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|
+| 组织工具、对话、提示词、权限、管理接口和界面，10 个文件 | 251 | 0 | 0 |
+| 原生会话、凭据、项目、汇报、恢复、启停和组织保存，8 个文件 | 110 | 0 | 0 |
+| `scripts/rsi-gate.test.mjs` | 1 | 0 | 0 |
+| 额外核对聊天页面 | 61 | 0 | 0 |
+| 单独复跑中文文案，已计入第一组 | 30 | 0 | 0 |
+
+指定的 19 个文件共 362 项，加上聊天页面，去重后共 423 项。对全部 21 个改动脚本执行 `node --check`，并执行 `git diff --check`，均通过。用 `readlink` 核对依赖链接目标，用 `shasum -a 256` 对照运行前后 `lib/` 的文件清单及内容，25 个文件均未变化。
+
+真实管理服务下，规则保存后取消或规则保存失败时，部门都保持观察模式。在运行中和已停止的部门分别插入管理页改动，后续规则保存均返回 409，原规则保留。另验证重复保存相同设置不会错误地推进总版本。整组操作中移动整支部门后，原分支和下级都未启动。模拟 503 时用真实组织变更核对后续部门收到的新版本。删除测试覆盖原生会话中请求、撤回、拒绝旧确认码和重新确认的全过程。
+
+只核验了上述本地范围。测试使用受控的模型回复和故障时机，未验证真实模型对授权的理解。未执行会重建 `lib/` 的全仓检查，未发布。下文另记第三次评审。
+
+### U-12 第三次独立评审后的验收与验证（历史）
+
+第三次独立评审确认上一轮五项复现通过，又报告六项并发或边界问题，以及 P2-09、P2-12。第四次评审结论见下文。下列检查使用本地工作树、指定 Node v24.24.0 和重新构建的 `lib/`。
+
+| 问题 | 必须核实的行为 |
+|---|---|
+| P1-01 | 回复中只有完整或未写完的内部操作标记、空白或不可见字符时，下一轮不得使用原确认码删除部门。 |
+| P1-05、P2-09 | 对话复制须带齐预览的 `revision`、`planDigest`、`requestId`。在复制中途改动技能文件，立即恢复原文件，也须在安装前识别临时副本的差异，返回 409 并清理。本次不得生成部门。 |
+| P1-06 | 新建部门的初始提示词只用第 0 版保存。若管理页已保存第 1 版，保留部门和该版内容，明确报告初始提示词保存失败。修改并发数的请求排到时，再核对取消状态和组织版本，发生冲突时不发送修改。 |
+| P1-07、P1-11、P2-12 | 只有从非自动切换为自动时才先保存规则。已经自动分派时，若新模型不可用，不得应用新规则。异步检查后，在 SQLite 写入前同步检查取消、设置总版本和分项版本。冲突或取消不能增加本次历史记录。成功时返回提交时的版本，避免因随后发生的编辑误报 409。重复保存相同内容也须返回检查时的版本。 |
+| P1-10 | 启动下级前，按当前快照核对除集团外的每一级上级。上级停机、等待设置、仍在清理或缺少运行记录时，均跳过下级启动。 |
+
+#### 复跑命令
+
+```zsh
+NODE="$(cd ../../worker-first-31/node_modules/node-darwin-x64/bin && pwd)/node"
+export JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)"
+export PATH="$(cd ../../finish-repair/powershell/bin && pwd):$(dirname "$NODE"):$PATH"
+npm run typecheck && npm run build
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{org-management-tools,runtime,prompts,prompts-api,tool-catalog,read-capabilities,system-api}.test.mjs jarvis/{dsh-tools-ui,plain-language-copy,prompts-ui}.test.mjs
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{lifecycle-native,credentials,projects-matters-runtime,recent-reports,close-retry,runtime-lifecycle,lifecycle-suspension}.test.mjs jarvis/process-runtime/scoped-save.test.mjs
+"$NODE" --test --test-concurrency=1 jarvis/process-runtime/{organization-copy,control,manager,manager-lifecycle,native-transport,transport}.test.mjs jarvis/organization-copy.e2e.test.mjs
+"$NODE" --test --test-concurrency=1 jarvis/{chat-send-ui,organization-loading}.test.mjs
+"$NODE" node_modules/vitest/vitest.mjs run --no-cache --configLoader runner --maxWorkers=1 tests/{settings,http,process-engine-settings,process-original-runtime,machine-settings,prompt-config,prompts}.spec.ts tests/{panel-settings,panel-prompts}.spec.tsx
+"$NODE" --test scripts/rsi-gate.test.mjs
+"$NODE" --test jarvis/plain-language-copy.test.mjs
+git ls-files -mo --exclude-standard -- '*.js' '*.mjs' | sort -u | while IFS= read -r file; do
+  "$NODE" --check "$file" || exit 1
+done
+git diff --check
+```
+
+#### 本轮本地结果
+
+修改前，针对对话可见文字和上级状态的 8 项、针对新建、排队与设置保存的 9 项、针对设置保存时机和返回版本的 5 项，以及复制中途改写技能文件的单项检查均复现问题。修改后，同一批用例已通过，计入下表。
+
+| 最终运行范围 | 文件数 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|---:|
+| 组织工具、对话、提示词、权限、管理接口和界面 | 10 | 267 | 0 | 0 |
+| 原生会话、凭据、项目、汇报、恢复、启停与组织保存 | 8 | 110 | 0 | 0 |
+| 组织复制、进程管理、通信、六部门复制端到端流程 | 7 | 109 | 0 | 0 |
+| 聊天与组织页面 | 2 | 78 | 0 | 0 |
+| 设置、管理接口、任务引擎、提示词和管理页的 Vitest 专项 | 9 | 92 | 0 | 0 |
+| RSI 检查脚本自身的测试 | 1 | 1 | 0 | 0 |
+| **去重合计** | **37** | **657** | **0** | **0** |
+
+单独复跑中文文案 30 项全部通过，已计入第一组。类型检查与构建通过。对当前工作树全部 31 个变更脚本执行语法检查，`git diff --check` 通过。依赖仍是指向原位置的符号链接。重新构建的 `lib/` 共 25 个文件，核对了入口文件和包含总版本检查的运行代码。依赖和构建产物均未加入版本控制。
+
+本地环境不允许监听回环端口。受影响的 HTTP 测试使用成对数据流连接真实请求解析器和服务处理逻辑，未验证实际端口监听。模型输入和部分竞争时机由测试控制。取消必须在写入前送达保存设置的进程，已提交的改动不会被之后的取消撤销。未执行全仓 `pnpm check`，未发布，未完成最终独立复验。
+
+### U-12 第四次独立评审后的验收与验证
+
+用户提供的第四次评审确认 P1-05 和 P1-06A 已修复，15 个编译后的 JavaScript 文件与源码构建结果一致。本轮修复仍待独立复验。
+
+| 项目 | 验收要求 |
+|---|---|
+| P1-01 | 用原始行判断内部指令的起止。结束标记后有零宽字符时不能提前结束隐藏区块。去掉不可见字符后，空白或只有分隔线的回复均不能用于删除确认。 |
+| P1-06B | 修改部门资料用组织版本，修改并发数用设置版本。只改并发数时可省略组织版本，如提供则在发送前核对。两处保存互不加锁，结果须分别报告当前组织版本及本次执行设置的版本。 |
+| P1-07、P2-12 | 设置写入返回 500 或连接异常时，立即查验设置总版本、分项版本和经原设置规则处理的内容。已保存时报告同步或连接异常，未变时报告没有变化。无法核实时明确说明，不能认定未保存，也不得自行重写。不得用随后出现的其他编辑版本继续保存。 |
+| P1-10 | 整组启动把除集团外的完整上级列表交给运行管理服务。模型检查和旧进程清理完成后再次核对上级状态。若上级已停、等待设置或尚在清理，停止下级启动。 |
+| P1-11 | 组织保存、复制、启停及执行权限保存接收当前轮次的取消信号。在模型校验或上级资料查询时取消，不得写入组织或启动下级。申请已持久保存后中断，保留原有进度供恢复。 |
+| P2-16 | 仅跟踪仍在运行的取消请求。上传结束前取消不能执行操作。执行完成后才收到取消，不能留下该编号。验证普通进程通信和原生通信。 |
+
+#### 第四轮复跑命令
+
+在本地基线 `806d1cd` 的现有工作树运行，使用指定 Node v24.24.0。源码目录本轮未改动，沿用上轮构建。通过 `readlink` 核对依赖链接，通过 `shasum -a 256` 分别核对测试前后编译产物的文件清单和内容。
+
+```zsh
+NODE="$(cd ../../worker-first-31/node_modules/node-darwin-x64/bin && pwd)/node"
+export JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)"
+export PATH="$(cd ../../finish-repair/powershell/bin && pwd):$(dirname "$NODE"):$PATH"
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{org-management-tools,runtime,prompts,prompts-api,tool-catalog,read-capabilities,system-api}.test.mjs jarvis/{dsh-tools-ui,plain-language-copy,prompts-ui}.test.mjs
+"$NODE" --test --test-concurrency=2 jarvis/dsh/{lifecycle-native,credentials,projects-matters-runtime,recent-reports,close-retry,runtime-lifecycle,lifecycle-suspension}.test.mjs jarvis/process-runtime/scoped-save.test.mjs
+"$NODE" --test --test-concurrency=1 jarvis/process-runtime/{organization-copy,control,manager,manager-lifecycle,native-transport,transport}.test.mjs jarvis/organization-copy.e2e.test.mjs
+"$NODE" --test --test-concurrency=1 jarvis/process-runtime/{capability-applications-review,capability-waiting-delegation}.test.mjs
+"$NODE" --test --test-concurrency=1 jarvis/{chat-send-ui,organization-loading}.test.mjs
+"$NODE" node_modules/vitest/vitest.mjs run --no-cache --configLoader runner --maxWorkers=1 tests/{settings,http,process-engine-settings,process-original-runtime,machine-settings,prompt-config,prompts}.spec.ts tests/{panel-settings,panel-prompts}.spec.tsx
+"$NODE" --test jarvis/plain-language-copy.test.mjs
+"$NODE" --test scripts/rsi-gate.test.mjs
+git ls-files -mo --exclude-standard -- '*.js' '*.mjs' | sort -u | while IFS= read -r file; do
+  "$NODE" --check "$file" || exit 1
+done
+git diff --check
+```
+
+#### 第四轮本地结果
+
+修复前，隐藏文字和分隔线的 6 项反例、组织工具的 7 项复现、组织保存与复制的 8 项复现、通信层的 3 项复现均未通过。补测还复现了两处问题。权限申请已保存后再次校验时收到取消，当前操作仍会多写 4 次。连接中断且错误状态码为 0 时，工具未核实按真实规则去掉首尾空格后的内容。修复后这些场景均通过，列入以下最终统计。
+
+| 范围 | 文件数 | 通过 | 失败 | 跳过 |
+|---|---:|---:|---:|---:|
+| 组织工具、对话、提示词、权限、管理接口及界面 | 10 | 284 | 0 | 0 |
+| 会话、凭据、项目、汇报、恢复、启停与组织保存 | 8 | 118 | 0 | 0 |
+| 组织复制、进程管理、通信及六部门复制端到端 | 7 | 114 | 0 | 0 |
+| 执行权限应用和等待中委派 | 2 | 7 | 0 | 0 |
+| 聊天与组织页面 | 2 | 78 | 0 | 0 |
+| Vitest 设置、管理接口、任务引擎、提示词及管理页 | 9 | 92 | 0 | 0 |
+| RSI 检查脚本自身的测试 | 1 | 1 | 0 | 0 |
+| **去重合计** | **39** | **694** | **0** | **0** |
+
+文案专项单独复跑 30 项通过，已计入第一组。工作树中 33 个改动脚本的语法检查和 `git diff --check` 均通过。依赖链接目标不变，`lib/` 共 25 个文件的内容和文件清单与本轮开始时一致，其中 15 个为 JavaScript。未重新构建，未提交依赖或编译产物。
+
+HTTP 端口监听受限的用例仍以成对数据流运行真实请求和处理逻辑。使用受控模型输入和故障时机，未验证外部模型的判断能力、实际端口监听或线上运行效果。未运行全仓 `pnpm check`，未发布，待独立复验。

@@ -20,7 +20,11 @@ const MAX_ORGANIZATIONS = 60;
 
 /** Read-only walk of `<workspace>/.dsh/skills` returning deterministic hashes and UTF-8 text previews for scan-only hits. */
 export function scanWorkspaceSkills(workspaceDir) {
-  const skillsRoot = join(workspaceDir, '.dsh', 'skills');
+  return scanSkillsDirectory(join(workspaceDir, '.dsh', 'skills'));
+}
+
+/** Preview and staged-copy verification use identical path ordering and byte hashes. */
+export function scanSkillsDirectory(skillsRoot) {
   if (!existsSync(skillsRoot)) return { exists: false, files: [], digest: sha256('') };
   const rootStat = lstatSync(skillsRoot);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {

@@ -54,6 +54,81 @@ test('native operation cancellation reaches the original operation and waits for
   await started; lifetime.abort();
   await assert.rejects(running, /Original operation stopped/);
   assert.equal(stopped, true);
+  assert.equal(owner.cancelled.size, 0);
+});
+
+test('P1-11 the management fallback carries cancellation without serializing the signal in the request', async t => {
+  const [caller, owner] = peers(t), abort = new AbortController();
+  const started = Promise.withResolvers();
+  const request = { method: 'PUT', path: 'settings/eval', body: { revision: 0 } };
+  let received, committed = false;
+  owner.handlers.management = async (input, signal) => {
+    started.resolve({ input, signal });
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    received = signal.reason;
+    signal.throwIfAborted();
+    committed = true;
+  };
+  const pending = caller.call('management', request, 5000, abort.signal);
+  const { input, signal } = await started.promise;
+  assert.deepEqual(input, request);
+  assert.ok(signal instanceof AbortSignal);
+  abort.abort();
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(received.name, 'AbortError');
+  assert.equal(committed, false);
+  assert.equal(owner.delegations.operations.size, 0);
+  assert.equal(owner.delegations.cancelled.size, 0);
+});
+
+test('P2-16 cancelling during the last upload releases it without invoking management', async t => {
+  const [caller, owner] = peers(t), abort = new AbortController();
+  const upload = owner.handlers['delegation.frames.upload'];
+  owner.handlers['delegation.frames.upload'] = input => {
+    upload(input);
+    if (input.index === input.parts - 1) abort.abort();
+  };
+  let calls = 0;
+  owner.handlers.management = () => { calls++; };
+  await assert.rejects(caller.call('management', { text: 'x'.repeat(100000) }, 5000, abort.signal), { name: 'AbortError' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls, 0);
+  assert.equal(caller.pending.size, 0);
+  assert.equal(caller.delegations.transfers.size, 0);
+  assert.equal(owner.delegations.transfers.size, 0);
+  assert.equal(owner.delegations.cancelled.size, 0);
+});
+
+test('P2-16 IPC management drops late cancellations between completion and response delivery', async t => {
+  const [caller, owner] = peers(t), abort = new AbortController();
+  const invoke = owner.handlers['delegation.frames.invoke'];
+  owner.handlers['delegation.frames.invoke'] = async input => {
+    const response = await invoke(input);
+    abort.abort();
+    return response;
+  };
+  owner.handlers.management = () => ({ status: 200 });
+  assert.deepEqual(await caller.call('management', {}, 5000, abort.signal), { status: 200 });
+  assert.equal(caller.pending.size, 0);
+  assert.equal(owner.delegations.operations.size, 0);
+  assert.equal(owner.delegations.cancelled.size, 0);
+});
+
+test('P2-16 a late cancellation during a native response transfer leaves no cancelled operation', async t => {
+  const [a, b] = peers(t), abort = new AbortController();
+  const text = 'x'.repeat(100000);
+  const owner = new NativeWire(b, 'owner', 'host', () => text);
+  const host = new NativeWire(a, 'host', 'owner', async () => null);
+  t.after(() => { host.close(); owner.close(); });
+  const part = b.handlers['owner.part'];
+  b.handlers['owner.part'] = input => {
+    abort.abort();
+    return part(input);
+  };
+  assert.equal(await host.call('read', {}, abort.signal), text);
+  assert.equal(owner.transfers.size, 0);
+  assert.equal(owner.operations.size, 0);
+  assert.equal(owner.cancelled.size, 0);
 });
 
 test('native IPC rejects an altered response frame instead of serving a partial history', async t => {

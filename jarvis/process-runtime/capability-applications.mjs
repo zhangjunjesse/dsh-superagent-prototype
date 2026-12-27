@@ -85,8 +85,10 @@ export class CapabilityApplications {
       for (const record of this.records.filter(item => active(item) && item.state !== 'failed')) await this.advance(record.id);
     });
   }
-  async save(instanceId, input) {
+  async save(instanceId, input, { signal } = {}) {
+    signal?.throwIfAborted();
     return this.exclusive(async () => {
+      signal?.throwIfAborted();
       const control = this.control;
       control.assertRevision(input.revision);
       const pending = this.pending(instanceId);
@@ -95,7 +97,8 @@ export class CapabilityApplications {
       const proposed = clone(control.nodes), node = proposed.find(item => item.id === instanceId);
       node.workerTools = input.tools; node.workerSkills = input.skills;
       const normalized = control.normalizeNodes(proposed), target = normalized.find(item => item.id === instanceId);
-      await control.checkExecution(target);
+      await control.checkExecution(target, 'validation', signal);
+      signal?.throwIfAborted();
       control.assertRevision(input.revision);
       const affected = control.manager.affectedInstances(control.runtimeConfig(normalized));
       if (!affected.length) return;
@@ -106,9 +109,12 @@ export class CapabilityApplications {
         tools: target.workerTools, skills: target.workerSkills ?? [],
         previous: { tools: clone(original.workerTools), skills: clone(original.workerSkills ?? []) },
         affected, desiredRunning: statuses.filter(item => affected.includes(item.instanceId) && item.phase === 'running').map(item => item.instanceId) };
-      // Persist first. A host crash after this point restores the same holds and target.
+      // This is the durable handoff. After it, recovery owns the application
+      // and must finish or keep the same pending record and holds.
+      signal?.throwIfAborted();
       this.persist([...this.records, record]);
-      await this.advance(record.id);
+      await this.advance(record.id, signal);
+      signal?.throwIfAborted();
     });
   }
   async action(instanceId, input) {
@@ -139,11 +145,15 @@ export class CapabilityApplications {
       || item.work?.some(work => work.kind === 'unknown' || work.kind === 'lifecycle'))) return undefined;
     return digest({ id: record.id, tools: record.tools, skills: record.skills, fingerprint: activity.fingerprint });
   }
-  async restoreRunning(record) {
+  async restoreRunning(record, signal) {
     for (const id of record.desiredRunning) {
+      signal?.throwIfAborted();
       const current = this.control.manager.status().instances.find(item => item.instanceId === id);
       if (this.control.canRecoverInstance?.(id) === false) continue;
-      if (current?.phase !== 'running') await this.control.manager.start(id, { capabilityOperationId: record.id });
+      if (current?.phase !== 'running') {
+        await this.control.manager.start(id, { capabilityOperationId: record.id });
+        signal?.throwIfAborted();
+      }
     }
   }
   targetNodes(record) {
@@ -151,23 +161,27 @@ export class CapabilityApplications {
     node.workerTools = clone(record.tools); node.workerSkills = clone(record.skills);
     return nodes;
   }
-  async coverDelegationLimits(record) {
+  async coverDelegationLimits(record, signal) {
     const manager = this.control.manager, nodes = this.targetNodes(record);
     const additional = manager.affectedInstances(this.control.runtimeConfig(nodes)).filter(id => !record.affected.includes(id));
     if (!additional.length) return record;
     // A pending intent written by an older host may omit a child's incoming grant.
     this.assertUnrelated(additional);
     const running = manager.status().instances.filter(item => additional.includes(item.instanceId) && item.phase === 'running');
+    signal?.throwIfAborted();
     record = this.update(record.id, { affected: [...record.affected, ...additional], desiredRunning: [...record.desiredRunning, ...running.map(item => item.instanceId)] });
     await manager.holdCapabilities(additional, record.id);
+    signal?.throwIfAborted();
     return record;
   }
-  async advance(id) {
+  async advance(id, signal) {
+    signal?.throwIfAborted();
     let record = this.records.find(item => item.id === id);
     if (!record || !active(record) || record.state === 'failed' || this.closed) return;
     const control = this.control, manager = control.manager;
     try {
       await manager.holdCapabilities(record.affected, record.id);
+      signal?.throwIfAborted();
       if (record.stage === 'cancelling') {
         await this.restoreRunning(record);
         await manager.releaseCapabilities(record.affected, record.id);
@@ -188,32 +202,48 @@ export class CapabilityApplications {
         record = this.update(id, { state: 'waiting', stage: 'waiting', forceActivity: undefined });
       }
       if (record.stage === 'waiting') {
-        record = await this.coverDelegationLimits(record);
-        await this.restoreRunning(record);
+        record = await this.coverDelegationLimits(record, signal);
+        signal?.throwIfAborted();
+        await this.restoreRunning(record, signal);
+        signal?.throwIfAborted();
         const activity = await manager.capabilityActivity(record.affected);
+        signal?.throwIfAborted();
         if (activity.busy) return;
-        await control.checkExecution(this.targetNodes(record).find(item => item.id === record.instanceId));
+        await control.checkExecution(this.targetNodes(record).find(item => item.id === record.instanceId), 'validation', signal);
+        signal?.throwIfAborted();
         if (!await manager.freezeIdleCapabilities(record.affected, id)) return;
-        try { record = this.update(id, { state: 'applying', stage: 'configuring', error: undefined }); }
+        try {
+          signal?.throwIfAborted();
+          record = this.update(id, { state: 'applying', stage: 'configuring', error: undefined });
+        }
         catch (error) { await manager.unfreezeCapabilityWork(record.affected, id); throw error; }
       }
       if (record.stage === 'configuring') {
         const nodes = this.targetNodes(record);
-        await control.checkExecution(nodes.find(item => item.id === record.instanceId));
+        await control.checkExecution(nodes.find(item => item.id === record.instanceId), 'validation', signal);
+        signal?.throwIfAborted();
         await manager.configureCapabilities(record.affected, id, control.runtimeConfig(nodes), () => {
+          signal?.throwIfAborted();
           record = this.update(id, { state: 'applying', stage: 'committed', committedAt: now(), error: undefined }, nodes);
         });
+        signal?.throwIfAborted();
       }
       if (record.stage === 'committed' || record.stage === 'releasing') {
         // The acknowledged work has stopped and the new config is committed.
         // Keep admission held, but allow original Session attachment at startup.
         await manager.unfreezeCapabilityWork(record.affected, record.id);
-        await this.restoreRunning(record);
+        signal?.throwIfAborted();
+        await this.restoreRunning(record, signal);
+        signal?.throwIfAborted();
         record = this.update(id, { state: 'applying', stage: 'releasing' });
         await manager.releaseCapabilities(record.affected, record.id);
+        signal?.throwIfAborted();
         this.update(id, { state: 'applied', stage: 'complete', appliedAt: now(), error: undefined });
       }
     } catch (error) {
+      // Cancellation ends the foreground attempt. Leave its durable stage
+      // intact for tick(), just as after an interruption of this owner.
+      signal?.throwIfAborted();
       const current = this.records.find(item => item.id === id);
       // Keep the durable stage: retry resumes exactly where the failure occurred.
       this.update(id, { state: 'failed', ...(current.stage === 'forcing' && error.status === 409 ? { stage: 'waiting', forceActivity: undefined } : {}),

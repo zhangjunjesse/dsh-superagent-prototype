@@ -299,7 +299,7 @@ t.describe('plain language', () => {
   const root = new URL('../', import.meta.url);
   const files = readdirSync(new URL('jarvis/public/', root))
     .filter(name => /\.(?:html|js)$/.test(name)).sort().map(name => 'jarvis/public/' + name);
-  for (const relativePath of [...files, 'src/client/locales.ts', 'jarvis/context-tags.mjs', 'jarvis/projects-matters.mjs']) {
+  for (const relativePath of [...files, 'src/client/locales.ts', 'jarvis/context-tags.mjs', 'jarvis/projects-matters.mjs', 'jarvis/dsh/org-management-tools.mjs']) {
     t.test(relativePath, () => {
       const hits = findings(relativePath, readFileSync(new URL(relativePath, root), 'utf8'));
       assert.equal(hits.length, 0, hits.join('\n'));

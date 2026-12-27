@@ -573,7 +573,8 @@ export class ProcessManager {
     if (!addition) for (const [id, participant] of this.lifecycleParticipants) participant.setCapabilityHold?.(this.capabilityHolds.get(id));
     return this.status();
   }
-  async reconfigureManaged(rawInstances, { persist = () => {} } = {}) {
+  async reconfigureManaged(rawInstances, { persist = () => {}, signal } = {}) {
+    signal?.throwIfAborted();
     if (this.closing || this.reconfiguring) throw new Error('Runtime configuration is changing or closing');
     const next = configuration(rawInstances, this.rootDir);
     if (onlyAddsChildren(this.instances, next)) return this.applyConfiguration(next, persist);
@@ -583,14 +584,18 @@ export class ProcessManager {
       // No exclusive lock is held while an authorized holder drains. Historical controls can still finish.
       const previous = this.instances, configs = new Map([...previous].map(([id, item]) => [id, item.config]));
       await this.#artifacts.drain();
+      signal?.throwIfAborted();
       for (const item of previous.values()) {
         await this.exclusive(item, async () => {
+          signal?.throwIfAborted();
           const owner = item.management;
           if (!owner) return;
           await this.requireConnectionIdle(item, owner);
+          signal?.throwIfAborted();
           try { await this.closeManagement(item); }
           catch (error) { throw capabilityConflict('管理进程清理未确认，请稍后重试：' + error.message); }
         }, { kind: 'management', queue: true });
+        signal?.throwIfAborted();
       }
       if (this.instances !== previous || [...previous].some(([id, item]) =>
         item.config !== configs.get(id) || item.operation || item.management || this.#artifacts.busy(item)))
@@ -602,7 +607,8 @@ export class ProcessManager {
     finally { this.reconfiguring = false; if (this.reconfiguration === operation) this.reconfiguration = undefined; }
   }
   /** Move an existing organization under a fenced, fully inspected graph without replacing its identity. */
-  async reconfigureTopology(rawInstances, { persist = () => {}, inspectIds = [] } = {}) {
+  async reconfigureTopology(rawInstances, { persist = () => {}, inspectIds = [], signal } = {}) {
+    signal?.throwIfAborted();
     if (this.closing || this.reconfiguring) throw capabilityConflict('组织关系正在更新，请稍后重试');
     const next = configuration(rawInstances, this.rootDir), changed = this.affectedInstances(rawInstances);
     if (next.size !== this.instances.size) throw new Error('A topology move cannot add or remove organizations');
@@ -641,19 +647,29 @@ export class ProcessManager {
         let peer = item.peer, metadata = item.runtimeMetadata, native = item.native;
         if (item.phase === 'stopped' && existsSync(join(item.config.stateDir, 'orchestrator.sqlite'))) {
           const management = await this.#managementOwner(item);
-          await this.requireConnectionIdle(item, management);
+          try {
+            signal?.throwIfAborted();
+            await this.requireConnectionIdle(item, management);
+            signal?.throwIfAborted();
+          } catch (error) {
+            // This owner has not joined the topology cleanup list yet.
+            this.idleManagement(item, management);
+            throw error;
+          }
           clearTimeout(management.idleTimer); peer = management.peer; metadata = management.metadata; native = management.native;
         }
         if (peer) {
           const owner = { item, peer, metadata, generation: item.generation, prepared: false };
           owners.push(owner);
           const snapshot = await peer.call('topology.activity', {});
+          signal?.throwIfAborted();
           if (snapshot?.instanceId !== id || !Array.isArray(snapshot.tasks) || typeof snapshot.busy !== 'boolean') throw new Error('Unconfirmed organization topology work');
           blockers.push(...snapshot.tasks.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (snapshot.busy && !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
         } else if (item.phase !== 'stopped') throw new Error('Organization topology owner is unavailable');
         for (const port of [native, item.bridge, this.lifecycleParticipants.get(id)]) if (port?.capabilityActivity) {
           const activity = await port.capabilityActivity();
+          signal?.throwIfAborted();
           if (!activity || !Array.isArray(activity.work) || typeof activity.busy !== 'boolean') throw new Error('Unconfirmed native organization work');
           blockers.push(...activity.work.map(task => normalizeTopologyBlocker(task, this.instances, id, item.config.organizationName)));
           if (activity.busy && !activity.work.length) throw new Error('Unconfirmed native organization work');
@@ -664,6 +680,7 @@ export class ProcessManager {
       for (const owner of owners) {
         owner.prepareSent = true;
         const snapshot = await owner.peer.call('topology.prepare', { operationId });
+        signal?.throwIfAborted();
         owner.prepared = snapshot?.prepared === true;
         if (snapshot?.busy) {
           if (!Array.isArray(snapshot.tasks) || !snapshot.tasks.length) throw new Error('Unconfirmed organization topology work');
@@ -677,7 +694,12 @@ export class ProcessManager {
         item.bridge?.setCapabilityHold?.(hold); item.native?.setCapabilityHold?.(hold); this.lifecycleParticipants.get(id)?.setCapabilityHold?.(hold);
       }
       await Promise.all(items.map(item => this.githubDrafts.revoke(item)));
-      for (const owner of owners) { applied.push(owner); await configure(owner, next); }
+      signal?.throwIfAborted();
+      for (const owner of owners) {
+        applied.push(owner);
+        await configure(owner, next);
+        signal?.throwIfAborted();
+      }
       // Every affected original owner is still frozen; commit and manager policy change share one turn.
       for (const item of items) item.config = next.get(item.config.instanceId).config;
       try { this.record(); persist(); committed = true; this.stoppedSettingsCache.clear(); this.configurationRevision++; }
@@ -1033,10 +1055,10 @@ export class ProcessManager {
       // Keep the durable stop fence until preflight succeeds. A newer user
       // start only permits another manual retry of that failed preflight.
       if (manual && item.explicitlyStopped && item.stopEpoch === stopEpoch) item.manualStartEpoch = stopEpoch;
-      return this.startInstance(item, stopEpoch, guard);
+      return this.startInstance(item, stopEpoch, guard, manual);
     });
   }
-  async startInstance(item, stopEpoch = item.stopEpoch, guard) {
+  async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false) {
     guard?.();
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
@@ -1048,7 +1070,7 @@ export class ProcessManager {
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
     guard?.();
     if (guard) this.capabilityLifecycle(item);
-    if (guard && item.explicitlyStopped) throw new Error('Automatic start cannot supersede an explicit stop');
+    if (guard && !manual && item.explicitlyStopped) throw new Error('Automatic start cannot supersede an explicit stop');
     try {
       if (relative(item.config.workspace, realpathSync(item.config.workspace))) throw new Error('Instance workspace changed');
       ensureWorkspaceBoundary(item.config.workspace);
@@ -1622,25 +1644,29 @@ export class ProcessManager {
     if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance generation changed');
     return result;
   }
-  management(id, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings' } = {}) {
+  management(id, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings', signal, guard } = {}) {
     if (this.closing || this.reconfiguring) return Promise.reject(new Error('Runtime configuration is changing or closing'));
     const item = this.instance(id);
     const read = request?.method === 'GET' && request.path === 'settings' && request.body === undefined;
     const inspect = read && inspection && request.inspection !== false &&
       (item.phase !== 'stopped' || this.participantAllowsInspection(item));
-    const pending = read && this.settingsReads.get(item);
+    // A shared read must never inherit another caller's cancellation or version.
+    const share = read && !signal && !guard;
+    const pending = share && this.settingsReads.get(item);
     // Joining only the current queue tail prevents a later read from crossing a
     // write or lifecycle operation, even when the configuration has not changed.
     if (pending && pending.operation === item.operation && pending.revision === revision && pending.config === item.config &&
         pending.purpose === purpose && pending.inspect === inspect) return pending.result.then(value => structuredClone(value));
     const result = this.exclusive(item, async () => {
-      if (item.phase !== 'running') return this.manageStopped(item, request, { inspection: inspect, revision, purpose });
+      signal?.throwIfAborted();
+      guard?.();
+      if (item.phase !== 'running') return this.manageStopped(item, request, { inspection: inspect, revision, purpose, signal, guard });
       const peer = item.peer, native = item.native, generation = item.generation;
-      const value = await (native ? native.wire.call('management', request) : peer.call('management', request));
+      const value = await (native ? native.wire.call('management', request, signal) : peer.call('management', request, undefined, signal));
       if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance changed while managing configuration');
       return value;
     }, { kind: 'management', queue: true });
-    if (!read) return result;
+    if (!share) return result;
     const current = { operation: item.operation, result, config: item.config, revision, purpose, inspect };
     this.settingsReads.set(item, current);
     return result.finally(() => { if (this.settingsReads.get(item) === current) this.settingsReads.delete(item); });
@@ -1708,7 +1734,7 @@ export class ProcessManager {
       if (view && before === this.stoppedSettingsSignature(item)) return view;
     } catch { /* The management owner handles incomplete or unreadable state. */ }
   }
-  async manageStopped(item, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings' } = {}) {
+  async manageStopped(item, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings', signal, guard } = {}) {
     if (this.closing || item.child || item.bridge || item.native || item.cleanupPending || !['stopped', 'failed'].includes(item.phase)) throw new Error('Instance must be fully stopped for offline management');
     const id = item.config.instanceId;
     const method = String(request?.method ?? 'GET').toUpperCase();
@@ -1740,9 +1766,12 @@ export class ProcessManager {
     const owner = await this.#managementOwner(item);
     clearTimeout(owner.idleTimer);
     const connection = ['github/connection', 'github/connection/cancel'].includes(request?.path);
-    if (connection && isMutating) owner.connectionPending = true;
     try {
-      const result = await (owner.native ? owner.native.wire.call('management', request) : owner.peer.call('management', request, 240000));
+      // Opening an offline owner can take time even after the queue drains.
+      signal?.throwIfAborted();
+      guard?.();
+      if (connection && isMutating) owner.connectionPending = true;
+      const result = await (owner.native ? owner.native.wire.call('management', request, signal) : owner.peer.call('management', request, 240000, signal));
       if (connection && result?.status === 200) owner.connectionPending = ['checking', 'saving'].includes(result.body?.job?.status);
       if (before && result?.status === 200) {
         // A successful owner response does not prove that damaged pointers or
@@ -2121,7 +2150,7 @@ export class ProcessManager {
     this.finishStartup(item, 'cancelled');
     this.record();
   }
-  restart(id, { capabilityOperationId, manual = false } = {}) {
+  restart(id, { capabilityOperationId, manual = false, guard } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
@@ -2132,7 +2161,7 @@ export class ProcessManager {
     return this.exclusive(item, async () => {
       if (manual && item.explicitlyStopped && item.stopEpoch === stopEpoch) item.manualStartEpoch = stopEpoch;
       await this.stopInstance(item, { preserveDepartmentWaits: true, suspendInFlight: true });
-      return this.startInstance(item, stopEpoch);
+      return this.startInstance(item, stopEpoch, guard, manual);
     });
   }
   async close() {

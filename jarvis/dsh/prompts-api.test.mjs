@@ -68,7 +68,8 @@ test('prompt API keeps the briefing read-only in saved and draft views of a pre-
   const store = new Store(':memory:'); t.after(() => store.close());
   const custom = '  原有角色\n{{literal}}  ';
   store.db.prepare('INSERT INTO settings VALUES (?,1,?)').run('dsh-prompts', JSON.stringify({ text: custom }));
-  const prompts = new JarvisPrompts({ store, catalog: [{ name: 'jarvis_recent_reports_read' }], allowed: () => true, gateway: { connected: () => false }, ensureAgent: async () => ({ ctx: { systemPrompt: {} } }) });
+  const catalog = ['jarvis_recent_reports_read', 'jarvis_org_inspect', 'jarvis_org_manage', 'jarvis_org_control'].map(name => ({ name }));
+  const prompts = new JarvisPrompts({ store, catalog, allowed: name => name !== 'jarvis_org_control', gateway: { connected: () => false }, ensureAgent: async () => ({ ctx: { systemPrompt: {} } }) });
   const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } }, {
     prompts: () => prompts.view(), previewPrompts: input => prompts.preview(input), savePrompts: input => prompts.save(input),
   }, { csrf: 'fixture' });
@@ -95,6 +96,14 @@ test('prompt API keeps the briefing read-only in saved and draft views of a pre-
     assert.match(lookup.text, /先调用 jarvis_recent_reports_read/);
     assert.ok(value.effectiveText.includes(lookup.text));
     assert.ok(value.effectiveText.includes(briefing.text));
+    const org = value.sections.find(section => section.name === '组织架构设计与运维规范');
+    assert.equal(org.editable, false);
+    assert.match(org.text, /jarvis_org_inspect/);
+    assert.match(org.text, /jarvis_org_manage/);
+    assert.ok(value.effectiveText.includes(org.text));
+    assert.match(value.effectiveText, /文件只能直接读取[\s\S]*直接使用本轮已开启的组织工具/);
+    assert.doesNotMatch(value.effectiveText, /直接操作权限：只读|直接使用本轮已开启的项目管理工具/);
+    assert.doesNotMatch(value.effectiveText, /jarvis_org_control/);
   }
   const sections = [{ name: '表达与汇报规范', editable: true, text: '覆盖系统规范' }];
   assert.equal((await request('PUT', { revision: 1, text: '替换角色', sections })).status, 400);
