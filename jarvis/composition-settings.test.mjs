@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { JSDOM } from 'jsdom';
 import { createApp } from './server.mjs';
+import { listenApp } from './http.test-helpers.mjs';
 
 const publicRoot = new URL('./public/', import.meta.url);
 const html = readFileSync(new URL('index.html', publicRoot), 'utf8');
@@ -29,7 +30,7 @@ async function open(t, { hash = '', legacy = false } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'jarvis-composition-settings-'));
   const app = createApp({ dataFile: join(directory, 'state.sqlite') });
   app.store.addTurn({ id: 'existing-conversation', user: '之前的工作目标', assistant: '已经保留的对话结果', status: 'complete', createdAt: '2026-11-14T00:00:00.000Z' });
-  const origin = await app.listen();
+  const { origin, fetch: request } = await listenApp(t, app);
   const dom = new JSDOM(html, { url: origin + '/' + hash, runScripts: 'dangerously', pretendToBeVisual: true });
   const w = dom.window, document = w.document, errors = [], writes = [], dialogs = [];
   w.sessionStorage.setItem('superjarvis.composition.draft.v1',JSON.stringify(legacyDraft));
@@ -45,7 +46,7 @@ async function open(t, { hash = '', legacy = false } = {}) {
   w.HTMLElement.prototype.scrollTo = () => {};
   w.fetch = (url, options = {}) => {
     if (options.method && options.method !== 'GET') writes.push({ url: String(url), method: options.method });
-    return fetch(new URL(url, origin), options);
+    return request(new URL(url, origin), options);
   };
   for (const name of ['alert', 'confirm', 'prompt']) w[name] = message => { dialogs.push({ name, message }); return false; };
   w.addEventListener('error', event => { errors.push(String(event.error || event.message)); event.preventDefault(); });
@@ -100,7 +101,7 @@ async function open(t, { hash = '', legacy = false } = {}) {
     current('development');
     action('edit', 'development').click();
   };
-  const state = async () => (await fetch(origin + '/api/state')).json();
+  const state = async () => (await request(origin + '/api/state')).json();
   if (hash==='#settings/system' && !legacy) await until(()=>visibleRoute(hash),'initial system settings');
   return { w, document, id, go, visibleRoute, button, input, edit, editDevelopment, action, current, state };
 }
