@@ -52,7 +52,8 @@ export const MatterRequirementsSchema = z.object({
   targetMilestone: z.string().min(1).max(80),
   scope: z.string().max(1000),
   acceptanceCriteria: z.string().max(500),
-  rework: z.strictObject({ reason: z.string().min(1), excluded: z.array(z.string().regex(/^[a-f0-9]{64}$/)) }).optional(),
+  rework: z.strictObject({ reason: z.string().min(1), excluded: z.array(z.string().regex(/^[a-f0-9]{64}$/)),
+    requiresPlan: z.literal(true).optional() }).optional(),
   requiredChecks: z.array(z.string().min(1).max(500)).max(500),
   plan: BusinessPlanSchema.optional(),
 }).strict()
@@ -126,16 +127,23 @@ export interface GatewayVerification {
 }
 export interface GatewayEvent {
   materialMode?: 'pull'; verification?: GatewayVerification; verifications?: GatewayVerification[]
+  /** Reviewed requirements without an automated plan. Never an automatic pass. */
+  manualReview?: Pick<MatterRequirements, 'matterId' | 'requirementsRevision'>[]
+  /** Accepted Core report. Channel wording is never production evidence. */
+  officialReport?: { workRef: string; reportRef: string; summary: string }
+  /** A correction supersedes pending delivery of the same report, including after import. */
+  revisesReport?: true
   businessProgress?: Pick<GatewayVerification, 'matterId' | 'requirementsRevision' | 'outcome'>[]
   id: string; semanticKey: string; workRef: string; conversationId: string
   kind: 'question' | 'result' | 'failure' | 'receipt' | 'message'
   text: string; at: string; attentionId?: string; reportRef?: string; receiptRef?: string; actionable: boolean
 }
 /** Legacy producers have no report/receipt identity. Only adjacent identical feedback is coalesced for them. */
-export function feedbackIdentity(event: Pick<GatewayEvent, 'kind' | 'text' | 'reportRef' | 'receiptRef' | 'materialMode' | 'verification' | 'verifications'>): string {
+export function feedbackIdentity(event: Pick<GatewayEvent, 'kind' | 'text' | 'reportRef' | 'receiptRef' | 'materialMode' | 'verification' | 'verifications' | 'manualReview' | 'officialReport'>): string {
   return JSON.stringify([event.kind, event.reportRef, event.receiptRef, event.text,
     ...(event.materialMode || event.verification ? [event.materialMode, event.verification] : []),
-    ...(event.verifications ? [event.verifications] : [])])
+    ...(event.verifications ? [event.verifications] : []), ...(event.manualReview ? [{ manualReview: event.manualReview }] : []),
+    ...(event.officialReport ? [event.officialReport] : [])])
 }
 export function repeatsFeedback(previous: Map<string, string>, event: GatewayEvent): boolean {
   const last = previous.get(event.workRef)

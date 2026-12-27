@@ -114,7 +114,8 @@ it.each(['proxy identity', 'cleanup and recovery'])('verifies the actual Worker 
     expect(report!.verification).toMatchObject({ outcome: 'passed', reportRef: report!.reportRef, checks: [{producer: 'test'}] })
     // Cached Gateway events alone would hide a lost binding. Reproject the persisted record with the restarted owner.
     const project = (owner: ProcessRuntime) => owner['original']['business'].project(ticketId, report!.workRef, report!.reportRef)
-    const proof = { materialMode: 'pull', verification: report!.verification }
+    const proof = { materialMode: 'pull', verification: report!.verification,
+      officialReport: { workRef: report!.workRef, reportRef: report!.reportRef, summary: report!.text } }
     expect(project(root)).toEqual(proof)
     await root.close()
     const reopened = open('root')

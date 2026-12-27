@@ -40,6 +40,8 @@ export class GatewayLedger {
             value TEXT NOT NULL, batch_id TEXT);
           CREATE INDEX IF NOT EXISTS events_pending ON events(conversation_id, batch_id);
           CREATE INDEX IF NOT EXISTS events_work ON events(conversation_id, json_extract(value,'$.workRef'));
+          CREATE TABLE IF NOT EXISTS event_delivery_state (event_id TEXT PRIMARY KEY, state TEXT NOT NULL
+            CHECK(state IN ('active','inactive','replaced')));
           CREATE TABLE IF NOT EXISTS source_messages (id TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, event_id TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS deliveries (batch_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, state TEXT NOT NULL, value TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS github_draft_reads (operation_id TEXT PRIMARY KEY, registration TEXT NOT NULL,
@@ -244,7 +246,8 @@ export class GatewayLedger {
   /** Retire only pending questions. A reserved or delivered manifest stays
    * immutable, so remember the close separately until the next opening. */
   currentQuestion(workRef: string, attentionId?: string): void {
-    const rows = this.db.prepare(`SELECT e.value,e.batch_id,m.key AS closed FROM events e
+    const rows = this.db.prepare(`SELECT e.value,e.batch_id,m.key AS closed,s.state FROM events e
+      LEFT JOIN event_delivery_state s ON s.event_id=e.id
       LEFT JOIN metadata m ON m.key='closed-question:' || e.id WHERE json_extract(e.value,'$.workRef')=?
       AND json_extract(e.value,'$.kind')='question' ORDER BY e.rowid DESC`).all(workRef)
     const seen = new Set<string>()
@@ -255,14 +258,13 @@ export class GatewayLedger {
       if (row.batch_id !== null) {
         if (!row.closed && event.attentionId && event.attentionId !== attentionId)
           this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('closed-question:' + event.id, '1')
-      } else if (event.actionable !== current) {
-        this.db.prepare('UPDATE events SET value=? WHERE id=? AND batch_id IS NULL')
-          .run(JSON.stringify({ ...event, actionable: current }), event.id)
+      } else if ((row.state ? row.state === 'active' : event.actionable) !== current) {
+        this.db.prepare('INSERT OR REPLACE INTO event_delivery_state VALUES (?,?)').run(event.id, current ? 'active' : 'inactive')
       }
     }
   }
-  /** Only current Core snapshots may revise a projection. Ordinary producer
-   * payloads and already reserved notification batches remain immutable. */
+  /** A pending event may already have crossed another ledger's cursor.
+   * Corrections always get a new identity, including before reservation. */
   receiveSnapshot(event: GatewayEvent): void {
     this.atomic(() => {
       const question = event.kind === 'question' && event.attentionId
@@ -274,22 +276,17 @@ export class GatewayLedger {
           .get(event.conversationId, event.workRef, event.kind, question ? '$.attentionId' : '$.reportRef', question || report || null)
         if (row) {
           const previous = JSON.parse(String(row.value)) as GatewayEvent
-          const evidence = (value: GatewayEvent) => fingerprint([value.materialMode, value.verification, value.verifications])
+          const evidence = (value: GatewayEvent) => fingerprint([value.materialMode, value.verification, value.verifications,
+            value.manualReview, value.officialReport])
+          // A legacy automated result may already have been delivered by another ledger.
+          // Compare its original summary as the report without rewriting the stored event.
+          if (report && event.kind === 'result' && event.officialReport && !previous.officialReport
+            && previous.materialMode === 'pull' && !previous.manualReview && (previous.verification || previous.verifications?.length)
+            && evidence({ ...previous, officialReport: { workRef: previous.workRef, reportRef: report, summary: previous.text } }) === evidence(event)) return
           const reopened = question && this.db.prepare('SELECT 1 FROM metadata WHERE key=?').get('closed-question:' + previous.id)
           if (report && evidence(previous) !== evidence(event) || reopened) {
-            if (row.batch_id === null && previous.actionable && !reopened) {
-              const updated = { ...previous, materialMode: event.materialMode,
-                verification: event.verification, verifications: event.verifications }
-              // eventPage cursors are rowids. Move this one pending notification
-              // beyond all published cursors while keeping its producer links.
-              this.db.prepare(`UPDATE events SET rowid=(SELECT MAX(rowid)+1 FROM events), value=?
-                WHERE id=? AND batch_id IS NULL`).run(JSON.stringify(updated),previous.id)
-            } else {
-              // Chain to the prior event so repeated pass/fail/pass transitions
-              // and repeated openings each get one distinct delivery identity.
-              const id = 'revision:' + fingerprint([event.semanticKey, previous.id, evidence(event)])
-              this.receiveEvent('snapshot:' + id, id, { ...event, id, semanticKey: id })
-            }
+            const id = 'revision:' + fingerprint([event.semanticKey, previous.id, evidence(event)])
+            this.receiveEvent('snapshot:' + id, id, { ...event, id, semanticKey: id, ...(report && { revisesReport: true }) })
             return
           }
           if (previous.semanticKey !== event.semanticKey) return
@@ -331,7 +328,15 @@ export class GatewayLedger {
         this.db.prepare('INSERT INTO source_messages VALUES (?,?,?)').run(producerId, hash, String(existingSemantic.id))
         return
       }
-      if (event.actionable && (event.kind === 'failure' || event.kind === 'result')) {
+      if (event.revisesReport && event.reportRef && (event.kind === 'failure' || event.kind === 'result')) {
+        // Also runs in downstream ledgers. A reader may have missed intermediate
+        // revisions. A reserved manifest stays intact, but its older report
+        // must not become eligible again on retirement or generation transfer.
+        this.db.prepare(`INSERT OR REPLACE INTO event_delivery_state
+          SELECT id,'replaced' FROM events WHERE conversation_id=?
+          AND json_extract(value,'$.workRef')=? AND json_extract(value,'$.kind')=?
+          AND json_extract(value,'$.reportRef')=?`).run(event.conversationId, event.workRef, event.kind, event.reportRef)
+      } else if (event.actionable && (event.kind === 'failure' || event.kind === 'result')) {
         const dup = this.db.prepare(`SELECT id,value,batch_id FROM events WHERE conversation_id=?
           AND json_extract(value,'$.workRef')=? ORDER BY rowid DESC LIMIT 1`).get(event.conversationId, event.workRef)
         const last = dup?.batch_id === null ? JSON.parse(String(dup.value)) as GatewayEvent : undefined
@@ -360,15 +365,15 @@ export class GatewayLedger {
     return this.atomic(() => {
       const active = this.db.prepare("SELECT value FROM deliveries WHERE conversation_id=? AND state NOT IN ('projected','parked') ORDER BY rowid LIMIT 1").get(conversationId)
       if (active) return JSON.parse(String(active.value))
-      const rawEvents = this.db.prepare("SELECT value FROM events WHERE conversation_id=? AND batch_id IS NULL AND json_extract(value,'$.actionable')=1 ORDER BY rowid LIMIT 25")
-        .all(conversationId).map(row => JSON.parse(String(row.value)) as GatewayEvent).filter(event => event.actionable)
+      const rawEvents = this.db.prepare(`SELECT e.value FROM events e LEFT JOIN event_delivery_state s ON s.event_id=e.id
+        WHERE e.conversation_id=? AND e.batch_id IS NULL AND COALESCE(s.state='active',json_extract(e.value,'$.actionable'))=1
+        ORDER BY e.rowid LIMIT 25`).all(conversationId).map(row => ({ ...JSON.parse(String(row.value)), actionable: true } as GatewayEvent))
       if (!rawEvents.length) return undefined
       const previous = new Map<string, string>()
       const events: GatewayEvent[] = []
       for (const event of rawEvents) {
         if (repeatsFeedback(previous, event)) {
-          this.db.prepare('UPDATE events SET value=? WHERE id=? AND batch_id IS NULL')
-            .run(JSON.stringify({ ...event, actionable: false }), event.id)
+          this.db.prepare("INSERT OR REPLACE INTO event_delivery_state VALUES (?,'inactive')").run(event.id)
           continue
         }
         events.push(event)
@@ -401,16 +406,16 @@ export class GatewayLedger {
       const delivery = JSON.parse(String(row.value)) as Delivery
       if (delivery.state !== 'reserved') throw new Error('An admitted notification requires DSH reconciliation before retirement')
       for (const event of delivery.events) {
-        const current = this.db.prepare('SELECT value FROM events WHERE id=? AND batch_id=?').get(event.id,batchId)
+        const current = this.db.prepare('SELECT 1 FROM events WHERE id=? AND batch_id=?').get(event.id,batchId)
         if (!current) continue
-        const value = JSON.parse(String(current.value)) as GatewayEvent
         const obsolete = obsoleteIds.includes(event.id)
         // The parked batch still owns its original event IDs. A reopened
         // question must not re-create that same batch or revive both copies.
         if (obsolete && event.kind === 'question')
           this.db.prepare('INSERT OR IGNORE INTO metadata VALUES (?,?)').run('closed-question:' + event.id, '1')
-        this.db.prepare('UPDATE events SET value=?,batch_id=NULL WHERE id=?').run(JSON.stringify({ ...value,
-          actionable: obsolete ? false : value.actionable }),event.id)
+        if (obsolete) this.db.prepare(`INSERT INTO event_delivery_state VALUES (?,'inactive')
+          ON CONFLICT(event_id) DO UPDATE SET state='inactive' WHERE state!='replaced'`).run(event.id)
+        this.db.prepare('UPDATE events SET batch_id=NULL WHERE id=?').run(event.id)
       }
       // Retirement is not a failed expression that the user should be invited to retry.
       this.saveDelivery({...delivery,state:'parked',lastFailure:undefined,nextAttemptAt:undefined})
@@ -421,12 +426,18 @@ export class GatewayLedger {
   }
   pendingCount(conversationId: string): number {
     return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM events e LEFT JOIN deliveries d ON e.batch_id=d.batch_id
-      WHERE e.conversation_id=? AND json_extract(e.value,'$.actionable')=1 AND (e.batch_id IS NULL OR d.state!='projected')`).get(conversationId)?.count ?? 0)
+      LEFT JOIN event_delivery_state s ON s.event_id=e.id
+      WHERE e.conversation_id=? AND (e.batch_id IS NOT NULL OR COALESCE(s.state='active',json_extract(e.value,'$.actionable'))=1)
+      AND (e.batch_id IS NULL OR d.state!='projected')`).get(conversationId)?.count ?? 0)
   }
   eventPage(conversationId: string, cursor = 0, limit = 20): { items: (GatewayEvent & { cursor: number })[]; nextCursor: number } {
     if (!Number.isSafeInteger(cursor) || cursor < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error('Invalid event page')
-    const rows = this.db.prepare('SELECT rowid,value FROM events WHERE conversation_id=? AND rowid>? ORDER BY rowid LIMIT ?').all(conversationId,cursor,limit)
-    return { items: rows.map(row => ({ ...JSON.parse(String(row.value)),cursor:Number(row.rowid) })),
+    // actionable is delivery state, excluded from the immutable producer payload.
+    const rows = this.db.prepare(`SELECT e.rowid,e.value,s.state FROM events e LEFT JOIN event_delivery_state s ON s.event_id=e.id
+      WHERE e.conversation_id=? AND e.rowid>? AND (s.state IS NOT 'replaced' OR e.batch_id IS NOT NULL)
+      ORDER BY e.rowid LIMIT ?`).all(conversationId,cursor,limit)
+    return { items: rows.map(row => ({ ...JSON.parse(String(row.value)),
+      ...(row.state && row.state !== 'replaced' && { actionable: row.state === 'active' }),cursor:Number(row.rowid) })),
       nextCursor: rows.length ? Number(rows.at(-1)!.rowid) : cursor }
   }
   /** Caller must reconcile/cancel every old expression first. No live attempt may silently cross generations. */

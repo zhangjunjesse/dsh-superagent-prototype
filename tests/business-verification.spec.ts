@@ -3,8 +3,13 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { fingerprint, type BusinessPlan } from '../src/jarvis-gateway/contracts.ts'
-import { assessBusiness, type BusinessQuery } from '../src/process-runtime/business-verification.ts'
+import { Store as CoreStore } from '../src/app/store.ts'
+import type { Ticket } from '../src/core/index.ts'
+import { fingerprint, UserContextSchema, type BusinessPlan, type GatewayEvent } from '../src/jarvis-gateway/contracts.ts'
+import { GatewayLedger } from '../src/jarvis-gateway/ledger.ts'
+import { jarvisKind, triggerFor } from '../src/jarvis-gateway/source.ts'
+import { assessBusiness, BusinessVerification, type BusinessQuery } from '../src/process-runtime/business-verification.ts'
+import { pinPull } from '../src/process-runtime/pull-policy.ts'
 import { createProcessRuntime } from '../src/process-runtime/runtime.ts'
 import { acceptOriginalReview, controlledNative, routeOriginal } from './fixtures/native-ports.ts'
 import { browserJob, browserObservations, browserStep } from './fixtures/business-observations.ts'
@@ -21,6 +26,159 @@ const query: BusinessQuery = { workRef: 'work', ticketId: 'original', decisionId
 function fixture(q = query) {
   return browserObservations(q, q.producers[0]!, plan.checks, 'released')
 }
+
+it.each(['ordinary', 'no observer', 'invalid plan', 'mixed batch'])('reviews production with the original requirements — %s', async scenario => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-production-')), workspace = join(dir, 'workspace')
+  mkdirSync(workspace)
+  const { plan: _, ...plain } = { ...requirements, targetMilestone: '更新生产' }
+  const planned = { ...plain, matterId: 'planned', plan: { ...plan, productionCheckId: plan.checks[0]!.id,
+    productionTarget: { environment: 'release', production: true as const },
+    checks: plan.checks.map(step => ({ ...step, instanceId: 'root' })) } }
+  const mixed = scenario === 'mixed batch', blocked = scenario === 'no observer' || scenario === 'invalid plan'
+  if (scenario === 'invalid plan') planned.plan.productionCheckId = 'unknown'
+  for (const bad of [null, false, {}, { ...plan, checks: [] }]) {
+    expect(UserContextSchema.safeParse({ requirements: { ...plain, plan: bad } }).success).toBe(false)
+  }
+  const userContext = mixed ? { requirementsBatch: [plain, planned] } : { requirements: blocked ? planned : plain }
+  const quote = '生产实测 ' + JSON.stringify({ matterId: plain.matterId, version: 'released', role: '用户', entry: '首页',
+    action: '打开详情', observed: '显示详情', evidence: 'trace/details' })
+  let line = '', reviewed = false
+  const observer = vi.fn(async (q: BusinessQuery) => {
+    const data = browserObservations(q, q.producers[0]!, planned.plan.checks, 'released')
+    Object.assign(data.jobs[0]!, { environment: 'release', production: true })
+    const { role, entry, action, version, observed, evidence } = data.jobs[0]!.operations[0]!
+    line = '生产实测 ' + JSON.stringify({ matterId: planned.matterId, version, role, entry, action, observed, evidence })
+    return data
+  })
+  const native = controlledNative(async turn => {
+    if (!turn.text.startsWith('{')) return
+    const card = JSON.parse(turn.text)
+    if (turn.policy.role !== 'orchestrator') {
+      await turn.tool('orchestrator_report', { state: 'ready', summary: '已完成测试和复核。' })
+    } else if (card.kind === 'candidate') await routeOriginal(turn, 'Review the release')
+    else if (card.kind === 'result_review') {
+      if (blocked) await expect(acceptOriginalReview(turn, quote)).rejects.toThrow(/缺少同版本/)
+      else if (mixed) {
+        await expect(acceptOriginalReview(turn, quote)).rejects.toThrow(/生产实测/)
+        await expect(acceptOriginalReview(turn, quote + '\n' + line.replace('released', 'stale'))).rejects.toThrow(/生产实测/)
+        const duplicate = line.replace('"matterId":"planned"', '"matterId":"' + plain.matterId + '"')
+        await expect(acceptOriginalReview(turn, duplicate + '\n' + line)).rejects.toThrow(/生产实测/)
+        await expect(acceptOriginalReview(turn, quote.replace('"matterId":"' + plain.matterId + '",', '') + '\n' + line)).rejects.toThrow(/生产实测/)
+        await acceptOriginalReview(turn, quote + '\n' + line)
+      } else await acceptOriginalReview(turn, '已上线，请验收。\n' + quote)
+      reviewed = true
+    }
+  })
+  const node = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root', stateDir: join(dir, 'state'),
+    workspace, model: { provider: 'controlled', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1 }, {
+    async authorizePull() { throw new Error('No transfer') }, async cancel() {}, async run() { throw new Error('No chat') },
+    ...(scenario !== 'no observer' && { businessEvidence: observer }),
+  }, { native: native.native })
+  try {
+    const text = '请核对本次生产更新'
+    await node.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
+      origin: { conversationId: 'one', userMessageId: 'turn', source: 'user', text, at: new Date().toISOString(), userContext } })
+    await vi.waitFor(async () => {
+      const { items } = await node.gatewayRequest({ operation: 'events', conversationId: 'one' }) as { items: GatewayEvent[] }
+      expect(native.errors).toEqual([])
+      expect(reviewed).toBe(true)
+      const results = items.filter(item => item.kind === 'result')
+      expect(results).toHaveLength(blocked ? 0 : 1)
+      expect(observer.mock.calls.every(([q]) => q.requirements.matterId === planned.matterId)).toBe(true)
+      if (scenario === 'ordinary') expect(observer).not.toHaveBeenCalled()
+      const records = node['original'].runtime.store.db.prepare("SELECT value FROM kv WHERE key LIKE 'process-delegation:business-results:%'").all()
+      expect(records).toHaveLength(scenario === 'ordinary' ? 0 : 1)
+      if (blocked) expect(JSON.parse(String(records[0]!.value)).assessment.outcome).toBe('incomplete')
+      else {
+        expect(results[0]).toMatchObject({ materialMode: 'pull', manualReview: [{ matterId: plain.matterId,
+          requirementsRevision: plain.requirementsRevision }] })
+        expect(results[0]?.verification).toBeUndefined()
+        if (mixed) expect(results[0]?.verifications).toMatchObject([{ matterId: planned.matterId, outcome: 'passed' }])
+        else expect(results[0]?.verifications).toBeUndefined()
+      }
+    }, { timeout: 6000 })
+    if (scenario === 'no observer') {
+      const store = node['original'].runtime.store, ticket = store.tickets.list()[0]!
+      const origin = store.triggers.get(ticket.origin.triggerId)!
+      const next = { ...plain, matterId: planned.matterId, requirementsRevision: 'b'.repeat(64) }
+      store.triggers.save({ ...origin, id: 'revision', meta: { userContext: { requirements: next } },
+        dispatch: { operation: 'append', commandId: 'revise', payloadHash: fingerprint(next), expectedInitialRecipients: [],
+          targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } })
+      ticket.inputs.push({ kind: 'trigger', id: 'additional', triggerId: 'revision', at: origin.at })
+      expect(() => node['original']['business'].verify(ticket, ticket.assignments.at(-1)!)).toThrow(/原工单安排了自动检查/)
+      const revision = 'c'.repeat(64)
+      const restored = { ...planned, requirementsRevision: revision, plan: { ...planned.plan, requirementsRevision: revision } }
+      store.triggers.save({ ...origin, id: 'restore', meta: { userContext: { requirements: restored } },
+        dispatch: { operation: 'append', commandId: 'restore', payloadHash: fingerprint(restored), expectedInitialRecipients: [],
+          targetTicketId: ticket.id, controlPrecondition: { mandateDecisionId: ticket.decisionId } } })
+      ticket.inputs.push({ kind: 'trigger', id: 'new-revision', triggerId: 'restore', at: origin.at })
+      expect(node['original']['business'].scope(ticket)?.items).toEqual([restored])
+      // R2 must no longer block R3, but R3 still needs its own observations.
+      expect(() => node['original']['business'].verify(ticket, ticket.assignments.at(-1)!)).toThrow(/缺少同版本/)
+    }
+    if (scenario === 'ordinary') {
+      const owner = node['original'], ticket = owner.runtime.store.tickets.list()[0]!
+      const result = owner.ledger.eventPage('one').items.find(event => event.kind === 'result')!
+      const work = owner.ledger.work(result.workRef)!, order = owner.ledger.command(work.commandId)!
+      const official = ticket.assignments.at(-1)!.report!.summary
+      expect(official).toContain(quote)
+      expect(result).toMatchObject({ officialReport: { workRef: work.workRef, reportRef: result.reportRef, summary: official } })
+      // Exercise the channel winning the race with the next snapshot sweep.
+      const ledger = new GatewayLedger(join(dir, 'outbox.sqlite'), order.command.identity)
+      try {
+        ledger.enqueue(order.command)
+        ledger.settle(order.command.id, order.consumption!)
+        const channel = jarvisKind(ledger, order.command.identity, owner['business'].project.bind(owner['business'])).channel!
+        await channel.send({} as never, { id: 'short-notice', ticketId: ticket.id, channel: triggerFor(order.command).channel!,
+          kind: 'reply', text: '生产实测 {"evidence":"unrelated"}', context: { purpose: 'result', reportRef: result.reportRef } })
+        const published = ledger.eventPage('one').items
+        expect(published).toHaveLength(1)
+        expect(published[0]).toMatchObject({ text: official, officialReport: result.officialReport, manualReview: result.manualReview })
+        ledger.receiveSnapshot(result)
+        expect(ledger.eventPage('one').items).toEqual(published)
+      } finally { ledger.close() }
+    }
+  } finally { await node.close(); rmSync(dir, { recursive: true, force: true }) }
+}, 12000)
+
+it('requires a plan and fresh job evidence on a new rework ticket without predecessor inputs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'rework-')), store = new CoreStore(join(root, 'state.sqlite'))
+  const at = new Date().toISOString(), actor = { source: 'jarvis', id: 'user' }
+  const old = fixture().jobs[0]!, revision = 'b'.repeat(64)
+  const rework = { reason: '请重新核对', requiresPlan: true as const,
+    excluded: [fingerprint(['job', [producer.instanceId, old.id]]), fingerprint(['evidence', old.operations[0]!.evidence])] }
+  const reviewer = new BusinessVerification(store, async q => {
+    const result = fixture(q)
+    if (reuse === 'evidence') result.jobs[0]!.operations[0]!.evidence = old.operations[0]!.evidence
+    return result
+  }, () => [reuse === 'job' ? producer : { ...producer, assignmentId: 'retest' }])
+  let reuse = 'job'
+  try {
+    for (const id of ['missing', 'restored']) {
+      const scope = { ...requirements, requirementsRevision: revision, rework,
+        plan: id === 'missing' ? undefined : { ...plan, requirementsRevision: revision } }
+      store.triggers.save({ id, source: 'jarvis', actor, threads: [{ source: 'jarvis', id }], human: true, at,
+        text: rework.reason, meta: { predecessorWorkRef: query.workRef, workRef: id, userContext: { requirements: scope } } })
+      const ticket: Ticket = { id, title: id, decisionId: id, channels: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at,
+        origin: { triggerId: id, triggerIds: [id] }, mandate: { actor, scope: id, strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' } },
+        assignments: [{ id, state: 'running', createdAt: at, resultReviews: [{ id, at, evidenceRef: id, contextRef: id, summary: id }] }] }
+      store.tickets.save(ticket)
+      expect(pinPull(store, ticket, true)).toBe(true)
+      const verify = () => reviewer.verify(ticket, ticket.assignments[0]!)
+      if (id === 'missing') {
+        expect(verify).toThrow(/原工单安排了自动检查/)
+        continue
+      }
+      expect(verify).toThrow(/缺少同版本/)
+      for (reuse of ['job', 'evidence', 'neither']) {
+        await reviewer.refresh(id, id, id)
+        if (reuse === 'neither') expect(verify).not.toThrow()
+        else expect(verify).toThrow(/缺少同版本/)
+      }
+    }
+  } finally { store.close(); rmSync(root, { recursive: true, force: true }) }
+})
+
 it('requires all checks and their source job with the same actor, action, version and observations', () => {
   expect(assessBusiness(query, fixture()).outcome).toBe('passed')
   const qa = { instanceId: 'qa', ticketId: 'qa-ticket', assignmentId: 'review' }

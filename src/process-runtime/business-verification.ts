@@ -111,6 +111,7 @@ export class BusinessVerification {
     if (origin?.source !== 'jarvis') return
     const ids = [...new Set([ticket.origin.triggerId, ...ticket.inputs.flatMap(input => input.kind === 'trigger' ? [input.triggerId] : [])])]
     const scopes = new Map<string, MatterRequirements>()
+    const automated = new Set<string>(), revisions = new Map<string, string>()
     for (const id of ids) {
       const trigger = id === ticket.origin.triggerId ? origin : this.store.triggers.get(id)
       if (trigger?.source !== 'jarvis') continue
@@ -122,22 +123,35 @@ export class BusinessVerification {
       for (const item of items) {
         const prior = scopes.get(item.matterId)
         if (established && !prior) throw new Error('原工单关联的事项不一致')
-        if (prior?.requirementsRevision === item.requirementsRevision && fingerprint(prior) !== fingerprint(item))
+        const revision = item.matterId + ':' + item.requirementsRevision
+        const digest = fingerprint(item)
+        if (revisions.has(revision) && revisions.get(revision) !== digest)
           throw new Error('同一事项修订的验收计划发生变化')
+        revisions.set(revision, digest)
+        if (item.plan !== undefined || item.rework?.requiresPlan) automated.add(item.matterId)
         scopes.set(item.matterId, item)
       }
     }
+    // A later revision can restore a missing plan. Never substitute an earlier
+    // revision's successful observations for that latest revision.
+    for (const id of automated) if (scopes.get(id)?.plan === undefined)
+      throw new Error('原工单安排了自动检查，请先核对新要求对应的检查项目。')
     const workRef = (origin.meta as Record<string, unknown> | undefined)?.workRef
     if (scopes.size && typeof workRef === 'string') return { workRef, items: [...scopes.values()] }
   }
-  private queries(ticket: Ticket, assignment: Assignment): BusinessQuery[] {
+  private queries(ticket: Ticket, assignment: Assignment) {
     const scope = this.scope(ticket)
-    if (!scope) return []
+    if (!scope) return
     const review = assignment.resultReviews?.at(-1)
     if (!review) throw new Error('必须按原验收标准复核本次报告')
-    const producers = this.producers(ticket)
-    return scope.items.map(requirements => ({ workRef: scope.workRef, requirements, ticketId: ticket.id,
+    // All scoped work still needs the original review. Only an explicit plan
+    // authorizes an observer query. Keep the original batch identity for retries.
+    const planned = scope.items.filter(item => item.plan !== undefined)
+    const manual = scope.items.filter(item => item.plan === undefined)
+    const producers = planned.length ? this.producers(ticket) : []
+    const queries = planned.map(requirements => ({ workRef: scope.workRef, requirements, ticketId: ticket.id,
       decisionId: ticket.decisionId, assignmentId: assignment.id, reviewId: review.id, evidenceRef: review.evidenceRef, producers }))
+    return { workRef: scope.workRef, batch: scope.items.length > 1, queries, manual }
   }
   // Preserve existing single-matter keys. All members of a batch share the review but own different evidence.
   private recordKey(query: BusinessQuery, batch: boolean) {
@@ -150,9 +164,9 @@ export class BusinessVerification {
         throw new Error('原指派或报告已变更')
       return this.queries(ticket, assignment)
     }
-    const queries = read()
-    if (!queries.length) return
-    const batch = queries.length > 1
+    const scope = read()
+    if (!scope?.queries.length) return
+    const { queries, batch } = scope
     const pending = await Promise.all(queries.map(async query => {
       // Retrying one failed member must not start its siblings again. The immutable review,
       // evidence, producer set and requirements all participate in checked()'s binding.
@@ -167,7 +181,7 @@ export class BusinessVerification {
         assessedAt: new Date().toISOString(), binding: fingerprint(query), assessment, observations: assessment.checks.length ? observations : null } }
     }))
     this.store.atomic(() => {
-      if (fingerprint(read()) !== fingerprint(queries)) throw new Error('验收期间执行方或原要求发生变化')
+      if (fingerprint(read()) !== fingerprint(scope)) throw new Error('验收期间执行方或原要求发生变化')
       for (const { key, value } of pending) this.store.set(key, value)
     })
     if (batch && pending.some(item => item.value.assessment.outcome !== 'passed')) {
@@ -182,9 +196,9 @@ export class BusinessVerification {
         && fingerprint(assessBusiness(query, record.observations)) === fingerprint(record.assessment)) return record
   }
   verify(ticket: Ticket, assignment: Assignment, summary = assignment.report?.summary) {
-    const queries = this.queries(ticket, assignment)
-    if (!queries.length) return
-    const batch = queries.length > 1
+    const scope = this.queries(ticket, assignment)
+    if (!scope?.queries.length) return
+    const { queries, batch } = scope
     const verified = queries.map(query => {
       const key = this.recordKey(query, batch)
       const record = this.checked(query, batch)
@@ -194,7 +208,7 @@ export class BusinessVerification {
       }
       return { key, record }
     })
-    if (!matchesProduction(summary, verified.map(item => item.record.assessment)))
+    if (!matchesProduction(summary, verified.map(item => item.record.assessment), scope.manual))
       throw new Error('生产实测与原计划指定的角色、入口、操作或证据不符')
     if (assignment.report?.state === 'ready') {
       const reportRef = reportReference(assignment)
@@ -209,35 +223,50 @@ export class BusinessVerification {
     if (!ticket || !isPullTicket(this.store, ticket)) return {}
     const mode = { materialMode: 'pull' as const }
     const assignment = latestAssignment(ticket)
-    if (!assignment || !reportRef || ticket.ended?.outcome !== 'completed' && ticket.ended?.outcome !== 'merged'
-      || ticket.cancellation || assignment.report?.state !== 'ready' || reportReference(assignment) !== reportRef) return mode
-    const queries = this.queries(ticket, assignment)
+    if (!assignment || !reportRef || ticket.cancellation || assignment.report?.state !== 'ready'
+      || reportReference(assignment) !== reportRef) return mode
+    if (!ticket.ended && this.scope(ticket)) return { ...mode, deferResult: true }
+    if (ticket.ended?.outcome !== 'completed' && ticket.ended?.outcome !== 'merged'
+      || assignment.resultReviews?.at(-1)?.decision?.kind !== 'accept') return mode
+    const scope = this.queries(ticket, assignment)
+    if (!scope || scope.workRef !== workRef) return mode
+    const officialReport = { workRef, reportRef, summary: assignment.report.summary }
+    const { queries, batch, manual } = scope
     const verifications: GatewayVerification[] = []
     for (const query of queries) {
-      const record = this.checked(query, queries.length > 1)
-      if (!record || query.workRef !== workRef || record.reportRef !== reportRef) return mode
+      const record = this.checked(query, batch)
+      if (!record || record.reportRef !== reportRef) return mode
       verifications.push({ ...record.assessment, reportRef })
     }
-    if (!verifications.length || !matchesProduction(assignment.report.summary, verifications)) return mode
-    return verifications.length > 1 ? { ...mode, verifications } : { ...mode, verification: verifications[0]! }
+    if (!matchesProduction(assignment.report.summary, verifications, manual)) return mode
+    const manualReview = manual.map(({ matterId, requirementsRevision }) => ({ matterId, requirementsRevision }))
+    return { ...mode, officialReport, ...(manualReview.length && { manualReview }),
+      ...(verifications.length && (batch ? { verifications } : { verification: verifications[0]! })) }
   }
 }
 
-function matchesProduction(summary: string | undefined, assessments: Assessment[]) {
+function matchesProduction(summary: string | undefined, assessments: Assessment[], manual: MatterRequirements[]) {
   const expected = assessments.filter(item => item.targetMilestone === '更新生产')
-  if (!expected.length) return true
+  if (!assessments.length) return true
   const lines = summary?.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('生产实测 ')) ?? []
-  if (lines.length !== expected.length) return false
+  const optional = new Set(manual.filter(item => item.targetMilestone === '更新生产').map(item => item.matterId))
+  if (!expected.length && !optional.size) return true
+  const sources = new Set(assessments.flatMap(item => item.checks.map(check => check.evidence.trim())))
   const missing = new Set(expected.map(item => item.matterId))
   for (const line of lines) {
     let row: Record<string, unknown>
     try { row = JSON.parse(line.slice('生产实测 '.length)) } catch { return false }
     if (!row || typeof row !== 'object') return false
-    const item = assessments.length === 1 && row.matterId === undefined ? expected[0] : expected.find(a => a.matterId === row.matterId)
+    if (typeof row.matterId === 'string' && optional.delete(row.matterId)) {
+      if (typeof row.evidence !== 'string' || !row.evidence.trim() || sources.has(row.evidence.trim())) return false
+      sources.add(row.evidence.trim())
+      continue
+    }
+    const item = !manual.length && assessments.length === 1 && row.matterId === undefined ? expected[0] : expected.find(a => a.matterId === row.matterId)
     if (!item || !missing.delete(item.matterId)) return false
     const op = item.checks.find(c => c.id === item.plan?.productionCheckId)
     if (!op || !(['version','role','entry','action','observed','evidence'] as const).every(field =>
       op[field] === row[field] && op[field].length <= 240)) return false
   }
-  return true
+  return missing.size === 0
 }

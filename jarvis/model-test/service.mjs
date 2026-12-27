@@ -62,6 +62,16 @@ const safeScope = input => Object.fromEntries(['instanceId','ticketId','assignme
   'rootAssignmentId','workRef','matterId','requirementsRevision','acceptanceId'].map(k => [k, input[k]]));
 
 export class ModelTests {
+  // Keep project ownership independent of the optional SQLite ledger. Until
+  // startup succeeds a managed project cannot fall back to an ordinary plan.
+  static unavailablePlan(store, config, plan) {
+    const projects = new Set(Array.isArray(config.projects) ? config.projects.map(row => row?.projectId) : []);
+    return original => {
+      const projectId = getMatterById(store, original.matterId)?.matter.projectId;
+      if (projectId && projects.has(projectId)) throw new Block('unavailable');
+      if (plan !== undefined) return plan(original);
+    };
+  }
   #active = new Map();
   #editing = new Set();
   #closed = false;

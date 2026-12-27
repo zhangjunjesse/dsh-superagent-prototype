@@ -180,11 +180,13 @@ it('replaces stale verification on the same report and delivers corrections with
   const ref = events()[0]!.reportRef
   expect(ref).toBeTruthy()
   expect(events()[0]?.verification?.outcome).toBe('passed')
+  const original = events()[0]!
   expect(h.ledger.eventPage('test').nextCursor).toBe(1)
   save('failed')
   await h.pump.tick()
   expect(events()).toHaveLength(1)
   expect(events()[0]).toMatchObject({ reportRef: ref, verification: { outcome: 'failed' } })
+  expect(events()[0]?.id).not.toBe(original.id)
   const revoked = h.ledger.eventPage('test', 1)
   expect(revoked.items).toEqual(events())
   expect(revoked.nextCursor).toBeGreaterThan(1)
@@ -194,6 +196,7 @@ it('replaces stale verification on the same report and delivers corrections with
   save('passed')
   await h.pump.tick()
   expect(h.ledger.eventPage('test', revoked.nextCursor).items).toEqual(events())
+  expect(new Set([original.id, revoked.items[0]!.id, events()[0]!.id]).size).toBe(3)
   const batch = h.ledger.reserve('test', 1, 'session')!
   expect(batch.events).toHaveLength(1)
   expect(batch.events[0]?.verification?.outcome).toBe('passed')
@@ -212,6 +215,58 @@ it('replaces stale verification on the same report and delivers corrections with
     .run(JSON.stringify({ verifications: [{ outcome: 'passed' }, { outcome: 'failed' }] }))
   await h.pump.tick()
   expect(events().at(-1)?.verifications?.map(v => v.outcome)).toEqual(['passed','failed'])
+})
+
+it.each(['single', 'batch'])('does not redeliver a projected legacy automated report on upgrade (%s)', async mode => {
+  const h = fixture()
+  h.finish('report')
+  const verdict = { outcome: 'passed', matterId: 'first' }
+  const proof = mode === 'single' ? { verification: verdict } : { verifications: [verdict, { ...verdict, matterId: 'second' }] }
+  h.project.mockReturnValue({ materialMode: 'pull', ...proof })
+  await h.pump.tick()
+  const delivery = h.ledger.reserve('test', 1, 'session')!
+  h.ledger.saveDelivery({ ...delivery, state: 'projected' })
+  const before = h.ledger.eventPage('test')
+  const event = delivery.events[0]!
+  expect(event.officialReport).toBeUndefined()
+  const officialReport = { workRef: event.workRef, reportRef: event.reportRef!, summary: event.text }
+  const upgraded = { ...event, officialReport }
+  h.ledger.receiveSnapshot(upgraded)
+  h.ledger.receiveSnapshot(upgraded)
+  expect(h.ledger.eventPage('test')).toEqual(before)
+  expect(h.ledger.pendingCount('test')).toBe(0)
+  expect(h.ledger.reserve('test', 1, 'session')).toBeUndefined()
+
+  const revoke = { outcome: 'failed' as const }
+  h.ledger.receiveSnapshot({ ...upgraded,
+    verification: event.verification && { ...event.verification, ...revoke },
+    verifications: event.verifications?.map((entry, i) => i ? entry : { ...entry, ...revoke }) })
+  const correction = h.ledger.reserve('test', 1, 'session')!
+  expect(correction.events).toHaveLength(1)
+  expect(correction.events[0]!.id).not.toBe(event.id)
+  expect(correction.events[0]!.officialReport).toEqual(officialReport)
+})
+
+it.each(['transfer', 'supersede'])('does not resurrect a corrected report after %s releases the old batch', async route => {
+  const h = fixture()
+  h.finish('report')
+  await h.pump.tick()
+  const old = h.ledger.reserve('test', 1, 'first')!
+  const event = old.events[0]!
+  const officialReport = { workRef: event.workRef, reportRef: event.reportRef!, summary: event.text }
+  h.ledger.receiveSnapshot({ ...event, officialReport, materialMode: 'pull',
+    manualReview: [{ matterId: 'ordinary', requirementsRevision: 'a'.repeat(64) }] })
+  expect(h.ledger.reserve('test', 1, 'first')).toEqual(old)
+  if (route === 'transfer') {
+    h.ledger.saveDelivery({ ...old, state: 'parked' })
+    h.ledger.transfer('test', 1, { generation: 2, sessionId: 'second' }, 'change')
+  } else h.ledger.supersede(old.batchId, [])
+  expect(h.ledger.pendingCount('test')).toBe(1)
+  const next = h.ledger.reserve('test', 2, 'second')!
+  expect(next.events).toHaveLength(1)
+  expect(next.events[0]?.id).not.toBe(event.id)
+  expect(next.events[0]?.officialReport).toEqual(officialReport)
+  expect(h.ledger.deliveries('test')[0]?.events).toEqual(old.events)
 })
 
 it('surfaces the same question again after an answer, including after projection', async () => {
@@ -271,10 +326,18 @@ it('reserves only the revoked result seen by an incremental reader, even across 
   h.ledger.receiveSnapshot(revoked)
   const updated = h.ledger.eventPage('test', second.nextCursor)
   expect(updated.items).toHaveLength(1)
-  expect(updated.items[0]).toMatchObject({ id: original.id, verification: { outcome: 'failed' } })
+  expect(updated.items[0]).toMatchObject({ reportRef: original.reportRef, verification: { outcome: 'failed' } })
+  expect(updated.items[0]!.id).not.toBe(original.id)
+  const db = new DatabaseSync(h.transport)
+  try {
+    const saved = db.prepare('SELECT rowid, value FROM events WHERE id=?').get(original.id)!
+    expect({ ...JSON.parse(String(saved.value)), cursor: saved.rowid }).toEqual(original)
+  } finally { db.close() }
   expect(h.ledger.eventPage('test', cursor).items).toEqual([...second.items, ...updated.items])
   const batch = h.ledger.reserve('test', 1, 'session')!
-  expect(batch.events.filter(item => item.id === original.id)).toEqual([revoked])
+  const { cursor: _next, ...correction } = updated.items[0]!
+  expect(batch.events.filter(item => item.workRef === original.workRef)).toEqual([correction])
+  expect(correction).toMatchObject({ ...revoked, id: correction.id, semanticKey: correction.semanticKey })
   expect(h.ledger.reserve('test', 1, 'session')).toEqual(batch)
   h.ledger.saveDelivery({ ...batch, state: 'projected' })
   expect(h.ledger.reserve('test', 1, 'session')).toBeUndefined()

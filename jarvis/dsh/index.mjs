@@ -126,12 +126,16 @@ export async function apply(ctx, config) {
   runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
   runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
   const csrf = randomBytes(32).toString('hex');
+  // ready() starts notification recovery. Block model-test dispatch even
+  // during that window and replace this guard only after successful startup.
+  const modelConfig = config.systemManagement?.modelTest;
+  if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement,
+    businessPlan: ModelTests.unavailablePlan(runtime.store, modelConfig, config.systemManagement.businessPlan) };
   // Session-switch recovery needs its durable notification ledgers before optional engine management initializes.
   try {
     if (config.systemManagement !== false) runtime.gateway.connectOrganization(undefined, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
     await runtime.ready();
   } catch (error) { await runtime.close(); throw error; }
-  const modelConfig = config.systemManagement?.modelTest;
   if (config.systemManagement !== false) {
     try {
       modelTests = new ModelTests({ stateDir: config.stateDir, store: runtime.store,
@@ -139,11 +143,15 @@ export async function apply(ctx, config) {
         plan: config.systemManagement?.businessPlan, observer: config.systemManagement?.businessEvidence }, {
         isolated: () => !!verificationRuntime() && workersIsolated(system, ctx),
       });
+      modelTests.start();
       if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement, businessPlan: modelTests.plan };
-    } catch { ctx.logger.warn('项目测试凭据服务初始化失败，真实模型验证已停用'); }
+    } catch {
+      modelTests?.close();
+      modelTests = undefined;
+      ctx.logger.warn('模型验证服务启动失败。请检查服务，恢复后再提交需要模型验证的项目任务。');
+    }
   }
   const modelVerification = modelConfig && modelTests ? modelTests.execute : undefined;
-  if (modelTests) modelTests.start();
   try {
     if (config.systemManagement !== false) system = new SystemControl(ctx, {
       rootDir: config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'),

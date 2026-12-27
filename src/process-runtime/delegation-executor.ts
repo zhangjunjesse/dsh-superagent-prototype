@@ -22,7 +22,8 @@ export interface DelegationBinding {
   request: DelegationRequest; accepted?: boolean; stopped?: boolean; finished?: boolean;
   parallelTarget?: string;
   supply?: Supply;
-  commands: Record<string, { request: DelegationRequest; inputId?: string; settled?: boolean; rejected?: boolean; superseded?: true }>;
+  commands: Record<string, { request: DelegationRequest; inputId?: string; settled?: boolean; rejected?: boolean; superseded?: true;
+    appendAttempt?: 'queued' | 'sent' | 'terminal-conflict' }>;
   snapshot?: DelegationSnapshot; reportHash?: string; question?: { parentId: string; childId: string }; error?: string;
   retryAt?: number; failures?: number; submitAttempted?: boolean;
   reviewId?: string;
@@ -114,6 +115,21 @@ function consumed(snapshot: DelegationSnapshot, id: string): boolean {
   return snapshot.receipts?.[id] === 'applied' && !snapshot.awaitingWorker?.includes(id)
 }
 
+/** A failed admission, a missing ticket or a disputed receipt is not proof of a closed recipient. */
+function closedForAppend(row: Binding, snapshot = row.snapshot): boolean {
+  return !!row.parallelTarget && !row.stopped && !row.replacement && !!snapshot?.ticketId && !!snapshot.assignmentId
+    && terminalForPolling(row, snapshot) && (snapshot.status === 'stopped' || !!snapshot.summary?.trim())
+    && !snapshot.question && !snapshot.awaitingWorker?.length && consumed(snapshot, row.request.commandId)
+    && !disputedInput(row, snapshot) && !disputedReviewInput(row)
+}
+
+/** A later query can prove the receipt but cannot date the refusal. Older
+ * bindings lack a first-attempt marker, even when they inferred a terminal conflict. */
+function directTerminalConflict(command: Binding['commands'][string], snapshot: DelegationSnapshot) {
+  return command.request.operation === 'append' && !command.request.help && command.appendAttempt === 'terminal-conflict'
+    && snapshot.receipts[command.request.commandId] === 'conflict'
+}
+
 /** Only check deliveries actually claimed by the parent. A refusal or an obsolete
  * question does not claim delivery. A completed result always requires a submit. */
 function* deliveredInputs(row: Binding, snapshot: DelegationSnapshot): Generator<[string, DelegationRequest]> {
@@ -176,7 +192,7 @@ function sameQuestion(row: Binding, snapshot: DelegationSnapshot): boolean {
 
 /** Withdrawing a stale delivery does not authorize completion over the user's last answer. */
 function unconsumedAnswer(row: Binding, ticket: Ticket): boolean {
-  if (!Object.values(row.commands).some(command => command.superseded)) return false
+  if (!Object.values(row.commands).some(command => command.superseded && command.request.operation === 'answer')) return false
   for (let i = ticket.inputs.length - 1; i >= 0; i--) {
     const id = key(row.request.delegationId, 'input', ticket.inputs[i]!.id), command = row.commands[id]
     if (command?.request.operation === 'answer') return !!command.superseded || !command.settled || !!command.rejected
@@ -712,8 +728,24 @@ export class DelegationExecutor {
       return failed === (outcome === 'failed') && this.combinedEvidence(entries) === review.evidenceRef
     } catch { return false }
   }
-  /** A mapped question and its addressed answer wake only the receiving branch.
-   * Unrelated attention, append and ambiguous routing still wake every producer. */
+  /** Broadcast only to open siblings. If everyone has already ended, retain
+   * the normal refusal path rather than silently consuming the parent's input. */
+  private skipAppend(row: Binding, ticket: Ticket, snapshot: DelegationSnapshot, inputId: string): boolean {
+    if (!closedForAppend(row, snapshot)) return false
+    const targets = latestAssignment(ticket)?.executionTargets
+    if (!targets || targets.length < 2 || !targets.includes(row.request.targetInstanceId)) return false
+    const peers = this.entriesFor(ticket.id, row.request.parentAssignmentId)
+    return peers.length === targets.length && peers.some(({ row: peer }) => {
+      if (peer.parallelTarget === row.parallelTarget || peer.stopped || peer.finished || peer.replacement
+        || peer.request.parentDecisionId !== ticket.decisionId || peer.parallelTarget !== peer.request.targetInstanceId) return false
+      const snap = peer.snapshot
+      if (!snap || !terminalForPolling(peer, snap)) return true
+      const id = key(peer.request.delegationId, 'input', inputId)
+      return peer.commands[id]?.request.operation === 'append' && consumed(snap, id)
+    })
+  }
+  /** A mapped answer wakes only the receiving branch. A broadcast append
+   * wakes every open branch without querying a verified closed sibling. */
   private passiveInputs(row: Binding, ticket: Ticket): boolean {
     const attention = ticket.attention
     if (attention) {
@@ -727,20 +759,33 @@ export class DelegationExecutor {
         || sibling.replacement || sibling.handoff || !question || sibling.question?.childId !== question.id
         || question.text !== attention.question) return false
     }
-    return ticket.undelivered.every(id => ticket.inputs.some(input => input.id === id && input.kind === 'trigger'
-      && (ticket.origin.triggerIds.includes(input.triggerId) || attention?.answeredBy?.triggerId === input.triggerId)))
+    let skippedAppend = false
+    for (const id of ticket.undelivered) {
+      const input = ticket.inputs.find(item => item.id === id)
+      if (input?.kind !== 'trigger') return false
+      if (ticket.origin.triggerIds.includes(input.triggerId) || attention?.answeredBy?.triggerId === input.triggerId) continue
+      if (!row.parallelTarget || !row.snapshot || this.store.triggers.get(input.triggerId)?.dispatch?.operation !== 'append'
+        || !this.skipAppend(row, ticket, row.snapshot, id)) return false
+      skippedAppend = true
+    }
+    // A sibling's refusal or an older review cannot give the closed child
+    // somewhere to deliver this append. The parent still owns the failure.
+    return skippedAppend || !ticket.delivery && !currentReview(latestAssignment(ticket)!)
   }
   private passive(row: Binding, ticket: Ticket, snapshot: DelegationSnapshot): boolean {
     const { request } = row
     return !row.supply && !row.stopped && !row.replacement && (!row.finished && !row.handoff || supersededStop(row))
-      && !currentReview(latestAssignment(ticket)!) && !disputedReviewInput(row)
+      && !disputedReviewInput(row)
       && row.error === undefined && row.retryAt === undefined && !row.failures
       && request.operation === 'submit' && request.parentTicketId === ticket.id && request.parentDecisionId === ticket.decisionId
-      && !ticket.cancellation && !ticket.delivery && this.passiveInputs(row, ticket)
+      && !ticket.cancellation && this.passiveInputs(row, ticket)
       && !snapshot.question && !snapshot.admissionFence && !snapshot.launchFailure && !snapshot.awaitingWorker?.length
       && !snapshot.departmentWaits?.length && !pendingHelp(row, snapshot) && !snapshot.help?.requests.some(item => item.status === 'open')
       && (!row.question || answeredQuestion(row, snapshot))
-      && !Object.values(row.commands).some(command => !command.settled || command.rejected) && !unconsumedAnswer(row, ticket)
+      && !Object.values(row.commands).some(command => !command.settled || command.rejected
+        && !(directTerminalConflict(command, snapshot) && command.inputId
+          && ticket.undelivered.includes(command.inputId) && this.skipAppend(row, ticket, snapshot, command.inputId)))
+      && !unconsumedAnswer(row, ticket)
       && !Object.entries(snapshot.receipts).some(([id, receipt]) => receipt === 'pending'
         && !(snapshot.status === 'pending' && id === request.commandId))
   }
@@ -1197,7 +1242,14 @@ export class DelegationExecutor {
       const trigger = this.store.triggers.get(input.triggerId), operation = trigger?.dispatch?.operation
       if (!trigger || !operation || !['append', 'answer'].includes(operation)) continue
       const commandId = key(row.request.delegationId, 'input', input.id)
-      if (row.commands[commandId]) continue
+      const saved = row.commands[commandId]
+      if (operation === 'append' && (!saved || !saved.settled && saved.appendAttempt === 'queued') && !snapshot.receipts[commandId]
+        && this.skipAppend(row, ticket, snapshot, input.id)) {
+        // An input can arrive during query IPC, before a queued command was sent.
+        delete row.commands[commandId]
+        continue
+      }
+      if (saved) continue
       if (operation === 'answer') {
         if (this.coordination?.userAnswer(ticket, row, trigger, input.id)) continue
         if (row.parallelTarget) {
@@ -1220,8 +1272,9 @@ export class DelegationExecutor {
         if (phase === 'send' && !sameQuestion(row, snapshot)) continue
       }
       const inputContext = this.sourceInput(ticket, input)
-      row.commands[commandId] = { inputId: input.id, request: { ...row.request, operation: operation as 'append' | 'answer', commandId,
-        text: trigger.text, ...(inputContext ? { inputContext } : {}), ...(operation === 'answer' ? { questionId: row.question!.childId } : {}) } }
+      row.commands[commandId] = { inputId: input.id, ...(row.parallelTarget && operation === 'append' && { appendAttempt: 'queued' }),
+        request: { ...row.request, operation: operation as 'append' | 'answer', commandId,
+          text: trigger.text, ...(inputContext ? { inputContext } : {}), ...(operation === 'answer' ? { questionId: row.question!.childId } : {}) } }
     }
   }
   /** Match only the original, admitted parent answer. Never redirect its text to a new question. */
@@ -1364,9 +1417,17 @@ export class DelegationExecutor {
         // The original admission failed definitively. There is no ticket to receive this or any later control.
         command.settled = true; command.rejected = true
         this.engine.deliveryFailed(ticket.id, assignmentId, 'Child ' + row.request.targetInstanceId + ': ' + NO_CHILD_TICKET)
+      } else if (!command.settled && !receipt && command.request.operation === 'append' && command.inputId
+        && command.appendAttempt !== 'queued' && closedForAppend(row, snapshot)) {
+        // An attempted command (including a legacy one) cannot become a skipped
+        // recipient after transport loss. End retries and surface the unknown delivery.
+        command.settled = true; command.rejected = true
       } else if (receipt && receipt !== 'pending' && receipt !== 'applied' && !command.settled) {
         command.settled = true; command.rejected = true
-        this.engine.deliveryFailed(ticket.id, assignmentId, `Child ${row.request.targetInstanceId} rejected ${command.request.operation}: ${receipt}`)
+        // A closed recipient's direct conflict is provisional until the other
+        // recipients settle. Never publish a failure just to clear it later.
+        if (!directTerminalConflict(command, snapshot))
+          this.engine.deliveryFailed(ticket.id, assignmentId, `Child ${row.request.targetInstanceId} rejected ${command.request.operation}: ${receipt}`)
       }
     }
     delete row.error
@@ -1411,16 +1472,42 @@ export class DelegationExecutor {
         this.engine.inputsRead(ticket.id, originIds)
       }
     }
-    for (const inputId of [...ticket.undelivered]) {
+    const pendingAppends = new Set<string>()
+    for (const inputId of ticket.undelivered) {
       const matchingCmds = entries.flatMap(e => Object.values(e.row.commands).filter(c => c.inputId === inputId))
       if (!matchingCmds.length) continue
       const isAnswer = matchingCmds.some(c => c.request.operation === 'answer')
-      const allApplied = isAnswer
+      const append = matchingCmds.every(c => c.request.operation === 'append' && !c.request.help)
+      let allApplied: boolean
+      if (append && expectedCount >= 2 && entries.length === expectedCount) {
+        const outcome = this.parallelAppendDelivery(entries, inputId)
+        if (outcome === 'pending') pendingAppends.add(inputId)
+        allApplied = outcome === 'delivered'
+      } else allApplied = isAnswer
         ? matchingCmds.some(c => c.settled && !c.rejected && !c.superseded)
-        : (entries.length === expectedCount && matchingCmds.length === expectedCount && matchingCmds.every(c => c.settled && !c.rejected))
+        : entries.length === expectedCount && matchingCmds.length === expectedCount && matchingCmds.every(c => c.settled && !c.rejected)
       if (allApplied) {
         this.engine.inputsDelivered(ticket.id, assignmentId, [inputId])
         this.engine.inputsRead(ticket.id, [inputId])
+      }
+    }
+    // Core clears the previous delivery error on any successful input. Another
+    // append or answer can still be rejected in the same batch.
+    if (ticket.undelivered.length) {
+      const current = this.store.tickets.get(ticket.id)!
+      if (!current.delivery && current.undelivered.length) {
+        for (const { row } of entries) {
+          const failed = Object.values(row.commands).find(c => c.rejected && c.inputId
+            && current.undelivered.includes(c.inputId) && !pendingAppends.has(c.inputId))
+          if (!failed) continue
+          const receipt = row.snapshot?.receipts[failed.request.commandId]
+          this.engine.deliveryFailed(ticket.id, assignmentId, receipt && receipt !== 'applied'
+            ? `Child ${row.request.targetInstanceId} rejected ${failed.request.operation}: ${receipt}`
+            : !receipt && failed.request.operation === 'append' && row.snapshot?.ticketId
+            ? '部门已结束任务，无法确认追加内容是否送达。请核对本次交付是否包含追加要求。'
+            : `Child ${row.request.targetInstanceId} did not deliver the input to its Worker.`)
+          break
+        }
       }
     }
 
@@ -1503,6 +1590,42 @@ export class DelegationExecutor {
       e.row.reportHash = evidence
       this.store.setIfChanged(e.name, e.row)
     }
+  }
+  private parallelAppendDelivery(entries: { name: BindingKey; row: Binding }[], inputId: string): 'pending' | 'failed' | 'delivered' {
+    let applied = false, pending = false
+    const conflicts = []
+    for (const entry of entries) {
+      const { row } = entry, snapshot = row.snapshot
+      const id = key(row.request.delegationId, 'input', inputId), command = row.commands[id]
+      if (command && (command.inputId !== inputId || command.request.commandId !== id || command.request.operation !== 'append'
+        || command.superseded)) return 'failed'
+      // The peer may still be querying before enqueueing, sending the RPC or
+      // waiting for the Worker. Continue checking for definitive refusals.
+      if (command ? !command.settled : !closedForAppend(row, snapshot)) { pending = true; continue }
+      if (command && !command.rejected) {
+        if (!snapshot || !consumed(snapshot, id)) return 'failed'
+        applied = true
+        continue
+      }
+      if (!snapshot || !closedForAppend(row, snapshot) || row.error || !row.accepted) return 'failed'
+      this.verify(row, snapshot, 'review')
+      if (!command) {
+        if (snapshot.receipts[id] !== undefined) return 'failed'
+        continue
+      }
+      if (!directTerminalConflict(command, snapshot)) return 'failed'
+      conflicts.push({ ...entry, command })
+    }
+    if (pending) return 'pending'
+    if (!applied) return 'failed'
+    // Keep the original command and refusal for recovery. Never claim this
+    // recipient consumed it or exempt any of its earlier delivered inputs.
+    for (const { name, row, command } of conflicts) {
+      command.superseded = true
+      delete command.rejected
+      this.store.setIfChanged(name, row)
+    }
+    return 'delivered'
   }
   private apply(row: Binding, snapshot: DelegationSnapshot): void {
     this.verify(row, snapshot)
@@ -1949,6 +2072,9 @@ export class DelegationExecutor {
           const command = row.commands[id]
           if (!command || command.settled) continue
           if (snapshot.receipts[command.request.commandId] === 'applied') continue
+          if (row.parallelTarget && command.request.operation === 'append' && !command.request.help && command.inputId
+            && (snapshot.receipts[id] === 'conflict' || !snapshot.receipts[id] && (command.appendAttempt === 'queued'
+              ? this.skipAppend(row, current, snapshot, command.inputId) : closedForAppend(row, snapshot)))) continue
           if (command.request.help && (!snapshot.help?.requests.some(req => req.id === command.request.help!.id
             && req.revision === command.request.help!.revision && req.assignmentId === command.request.help!.assignmentId
             && req.status === 'open') || snapshot.receipts[command.request.commandId])) continue
@@ -1966,10 +2092,26 @@ export class DelegationExecutor {
               || owner.attention.answeredBy?.triggerId !== input.triggerId || !owner.undelivered.includes(input.id)) continue
           }
           if (command.request.help && !this.coordination?.maySend(row, command.request.commandId)) continue
+          // Commit the attempt before IPC. After a lost reply or restart a
+          // retry can only replay a receipt whose original timing is unknown.
+          const firstAppend = row.parallelTarget && command.appendAttempt === 'queued' && command.inputId
+            && command.request.operation === 'append' && !command.request.help && !snapshot.receipts[id]
+            && command.request.commandId === id && id === key(row.request.delegationId, 'input', command.inputId)
+          if (firstAppend) {
+            command.appendAttempt = 'sent'
+            this.store.setIfChanged(name, row)
+          }
           snapshot = await this.send(command.request)
           row = reload()
           if (superseded(row)) return
           this.verify(row, snapshot)
+          const saved = row.commands[id]
+          if (firstAppend && saved?.appendAttempt === 'sent' && !saved.settled && saved.inputId === command.inputId
+            && snapshot.receipts[id] === 'conflict' && closedForAppend(row, snapshot)
+            && fingerprint(saved.request) === fingerprint(command.request)) {
+            saved.appendAttempt = 'terminal-conflict'
+            this.store.setIfChanged(name, row)
+          }
         }
         // A stop during control delivery fences late reports as well.
         row = refresh()

@@ -172,6 +172,49 @@ test('current owner validates a changed question even when a display cache still
   assert.equal(f.legacyCalls.length, 0);
 });
 
+test('an emitted report is immutable across two SQLite ledgers, lost cursors and later evidence', async t => {
+  const f = fixture(t);
+  const { workRef } = await f.bridge.submit(request(), origin());
+  const { conversationId, at } = origin();
+  const producer = new GatewayLedger(join(f.directory, 'producer.sqlite'), { deploymentId: 'local', principalId: 'user' });
+  t.after(() => producer.close());
+  const consumer = f.bridge.feedbackLedger;
+  f.manager.gateway = async (_, input) => producer.eventPage(conversationId, input.cursor);
+  const pending = { id: 'early', semanticKey: 'early', conversationId, workRef, kind: 'result', materialMode: 'pull',
+    text: '请核实最新进展。', reportRef: 'release', at, actionable: true };
+  producer.receiveEvent('outbox', pending, pending);
+  const before = producer.eventPage(conversationId);
+  const original = producer.db.prepare('SELECT rowid, value FROM events WHERE id=?').get(pending.id);
+  await f.bridge.sync();
+  assert.equal(consumer.pendingCount(conversationId), 1);
+  const summary = '团队已完成测试，请验收。';
+  const accepted = { ...pending, text: summary, manualReview: [{ matterId: 'example', requirementsRevision: 'a'.repeat(64) }],
+    officialReport: { workRef, reportRef: pending.reportRef, summary } };
+  producer.receiveSnapshot(accepted);
+  await f.bridge.sync();
+  const after = producer.eventPage(conversationId, before.nextCursor);
+  assert.equal(after.items.length, 1);
+  assert.notEqual(after.items[0].id, pending.id);
+  assert.deepEqual(producer.db.prepare('SELECT rowid, value FROM events WHERE id=?').get(pending.id), original);
+  assert.equal(after.items[0].text, summary);
+  f.bridge.db.prepare('UPDATE conversations SET cursor=0 WHERE id=?').run(conversationId);
+  producer.receiveSnapshot(accepted);
+  await f.bridge.sync();
+  for (const ledger of [producer, consumer]) {
+    assert.equal(ledger.pendingCount(conversationId), 1);
+    const delivery = ledger.reserve(conversationId, 1, 'session');
+    assert.deepEqual(delivery.events.map(row => row.text), [summary]);
+    assert.deepEqual(delivery.events[0].officialReport, accepted.officialReport);
+    assert.deepEqual(delivery.events[0].manualReview, accepted.manualReview);
+  }
+  const next = { ...pending, kind: 'message', id: 'later', semanticKey: 'later', text: '后续进展' };
+  producer.receiveEvent(next.id, next, next);
+  assert.equal(await f.bridge.sync(), true);
+  assert.equal(consumer.eventPage(conversationId).items.at(-1).text, next.text);
+  assert.equal(await f.bridge.sync(), false);
+  assert.throws(() => producer.receiveEvent('outbox', accepted, accepted), /immutable payload/);
+});
+
 test('feedback import needs no old work row and recovers a lost cursor without duplicate messages', async t => {
   const f = fixture(t), first = await f.bridge.submit(request(), origin());
   const event = { cursor: 1, id: 'real-ledger-event', semanticKey: 'question:1', workRef: first.workRef, conversationId: origin().conversationId,

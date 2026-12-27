@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../store.mjs';
 import { getMatterById, matterRequirements } from '../projects-matters.mjs';
-import { createJarvisHandler } from '../dsh/index.mjs';
+import { apply, createJarvisHandler } from '../dsh/index.mjs';
+import { JarvisRuntime } from '../dsh/runtime.mjs';
 import { ModelTests } from './service.mjs';
 import { requestLimits, Block } from './provider.mjs';
 
@@ -85,6 +86,61 @@ function harness(t, profile = config) {
   return { get service() { return service; }, restart() { service.close(); service = create(); },
     input, save, stateDir, bind, update, hooks, events, accounts, vault, store };
 }
+
+test('a failed model verification database blocks dispatch only for configured projects', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'model-startup-'));
+  // SQLite must fail to open this directory as a database. Leave the main store usable.
+  mkdirSync(join(stateDir, 'project-model-tests.sqlite'));
+  const noop = () => () => {}, warnings = [], disposers = [];
+  const close = async () => { for (const dispose of disposers.splice(0).reverse()) await dispose(); };
+  t.after(async () => {
+    await close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  const ready = t.mock.method(JarvisRuntime.prototype, 'ready');
+  const start = businessPlan => apply({
+    on: noop, effect: fn => disposers.push(fn()), logger: { info() {}, warn: message => warnings.push(message) },
+    tools: { get: () => undefined }, llm: {}, sessionPersistence: { flush: async () => {} },
+    webServer: { host: '127.0.0.1', register: noop },
+    sessionController: {
+      modelCatalog: async () => ({ groups: [] }),
+      resolveAgent: async id => ({ agent: { id, cancel() {}, whenIdle: async () => {}, session: { snapshotEvents: () => [] },
+        ctx: { on: noop, tools: { schemas: () => [], guard: noop }, systemPrompt: { section: noop } } } }),
+    },
+  }, { stateDir, workspace: stateDir, systemManagement: { modelTest: config, businessPlan } });
+  await start();
+  assert.ok(warnings.some(message => message.includes('模型验证')));
+  const { store } = ready.mock.calls[0].this;
+  const { revision, value } = store.setting('projects-matters');
+  for (const i of [1, 2]) {
+    value.projects.push({ id: 'p-' + i, name: 'project ' + i, createdAt: stamp, mode: 'sj' });
+    value.matters.push({ id: 'm-' + i, projectId: 'p-' + i, title: 'verify ' + i, createdAt: stamp,
+      status: i === 1 ? 'plan' : 'active', targetMilestone: '提交待审 PR', acceptanceCriteria: step.id, workRefs: [] });
+  }
+  store.save('projects-matters', revision, value);
+  const context = (...ids) => ready.mock.calls.at(-1).this.gateway.extractUserContext({
+    conversationId: 'current', contextTagIds: ids.map(id => 'matter:' + id),
+  });
+  assert.throws(() => context('m-1'), { status: 409 });
+  assert.throws(() => context('m-2', 'm-1'), { status: 409 });
+  const ordinary = context('m-2').requirements;
+  assert.equal(ordinary.matterId, 'm-2');
+  assert.deepEqual(ordinary.requiredChecks, [step.id]);
+  assert.equal(ordinary.plan, undefined);
+  await close();
+
+  // Recovery must preserve an independent host plan without allowing it to
+  // replace a model test on the managed project.
+  const plan = ({ requirementsRevision }) => ({ requirementsRevision, version: config.projects[0].commit, checks: [step] });
+  await start(plan);
+  assert.throws(() => context('m-1'), { status: 409 });
+  assert.deepEqual(context('m-2').requirements.plan, plan(ordinary));
+  await close();
+  rmSync(join(stateDir, 'project-model-tests.sqlite'), { recursive: true });
+  await start(plan);
+  assert.deepEqual(context('m-1').requirements.plan.modelChecks, [step.id]);
+  assert.deepEqual(context('m-2').requirements.plan, plan(ordinary));
+});
 
 test('one project connection for two work orders, durable usage, isolated evidence and idempotent receipts', async t => {
   const h = harness(t);

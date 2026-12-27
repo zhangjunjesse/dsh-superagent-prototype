@@ -21,7 +21,7 @@ function businessPlan({ requirementsRevision, requiredChecks, targetMilestone })
       role: path.role, entry: path.entry, channel: 'browser', action: index ? '刷新并重新登录后对账' : path.action, expected: path.observed })) };
 }
 
-async function fixture(t, targetMilestone = '更新生产', acceptanceCriteria = '入口可见；积分只计一次', legacy = false) {
+async function fixture(t, targetMilestone = '更新生产', acceptanceCriteria = '入口可见；积分只计一次', legacy = false, resolvePlan = businessPlan) {
   const dir = mkdtempSync(join(tmpdir(), 'matter-verification-'));
   const file = join(dir, 'state.sqlite');
   let store = new Store(file);
@@ -31,7 +31,7 @@ async function fixture(t, targetMilestone = '更新生产', acceptanceCriteria =
   });
   await mutate('create', { title: '未来提醒提前完成', scope: '普通用户从正常入口提前完成', targetMilestone, acceptanceCriteria, status: 'active' });
   const read = () => getMatterById(store, id).matter;
-  const requirements = matterRequirements(read(), undefined, businessPlan);
+  const requirements = matterRequirements(read(), undefined, resolvePlan);
   const { requirementsRevision, requiredChecks, plan } = requirements;
   const receipt = { operation: 'new', workRef, ...(!legacy && requirementReceiptFor(requirements)) };
   extractAndApplyMatterUpdate(store, { kind: 'user', turn: { assistant: '交办' }, conversationId,
@@ -49,8 +49,229 @@ async function fixture(t, targetMilestone = '更新生产', acceptanceCriteria =
       deliveryEvents: events, turn: { assistant: directive(fields) }, ...extra });
     return read();
   };
-  return { file, dir, store, mutate, report, result, read, restart() { store.close(); store = new Store(file); } };
+  return { file, dir, get store() { return store; }, mutate, report, result, read, restart() { store.close(); store = new Store(file); } };
 }
+
+async function ordinaryDelivery(t) {
+  const f = await fixture(t, '更新生产', '入口可见；积分只计一次', false, () => undefined);
+  const { verification, ...event } = f.result;
+  const { matterId, requirementsRevision } = verification;
+  assert.equal(verification.plan, undefined);
+  assert.deepEqual(f.read().verificationScopes, [{ workRef, requirementsRevision }]);
+  const text = '团队已按验收标准完成更新，请验收。\n' + event.text;
+  return { f, event: { ...event, manualReview: [{ matterId, requirementsRevision }], text,
+    officialReport: { workRef, reportRef, summary: text } } };
+}
+
+test('an automated revision stays pinned on successor work after restart and work history eviction', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const f = await fixture(t);
+  const turn = { conversationId, user: '继续核对', contextTagIds: ['matter:' + id] };
+  const extract = plan => new JarvisGateway({ store: f.store, config: { systemManagement: { businessPlan: plan } }, ctx: {} })
+    .extractUserContext(turn);
+  const requirements = matterRequirements(f.read());
+  const changed = input => {
+    const plan = businessPlan(input);
+    plan.checks[0].role = '管理员';
+    return plan;
+  };
+  const check = () => {
+    for (const plan of [undefined, () => undefined, changed]) assert.throws(() => extract(plan), { status: 409 });
+    assert.deepEqual(extract(businessPlan).requirements.plan, f.result.verification.plan);
+  };
+  // Import an older persisted record that only has the per-work receipt.
+  const saved = f.store.setting('projects-matters');
+  delete saved.value.matters[0].planDigests;
+  f.store.save('projects-matters', saved.revision, saved.value);
+  f.restart();
+  check();
+  await f.mutate('pause');
+  check();
+  await f.mutate('resume');
+  const manual = requirementReceiptFor(requirements);
+  for (let index = 0; index <= 20; index++) {
+    const next = 'JW-next-' + index;
+    extractAndApplyMatterUpdate(f.store, { kind: 'user', turn: { assistant: '已交办' }, conversationId,
+      contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts: [{ operation: 'new', workRef: next, ...manual }] });
+  }
+  f.restart();
+  assert.ok(!f.read().workRefs.includes(workRef));
+  check();
+  assert.throws(() => new JarvisGateway({ store: f.store, config: {}, ctx: {} })
+    .extractUserContext({ ...turn, selectedWorkRef: 'JW-next-19' }), { status: 409 });
+  const next = f.read().activeWorkRef, summary = f.result.text;
+  const event = { kind: 'result', conversationId, materialMode: 'pull', text: summary, workRef: next, reportRef,
+    officialReport: { workRef: next, reportRef, summary }, manualReview: [manual] };
+  assert.equal(f.report([event], {}, { workRefs: [next] }).actionType, 'clarify');
+  // A successor with an old-format receipt must not lose the revision's plan.
+  const successor = 'JW-successor';
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', turn: { assistant: '已交办' }, conversationId,
+    contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts: [{ operation: 'new', workRef: successor }] });
+  f.restart();
+  assert.equal(f.report([{ kind: 'result', conversationId, workRef: successor, reportRef, text: summary }],
+    {}, { workRefs: [successor] }).actionType, 'clarify');
+  await f.mutate('update', { acceptanceCriteria: '核对新入口' });
+  assert.notEqual(extract(undefined).requirements.requirementsRevision, requirements.requirementsRevision);
+});
+
+test('the first automated plan received on append pins the revision even after an ordinary dispatch', async t => {
+  const { f, event } = await ordinaryDelivery(t);
+  const original = matterRequirements(f.read(), undefined, businessPlan);
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', turn: { assistant: '补充核对' }, conversationId,
+    contextTags: [{ kind: 'matter', matterId: id }],
+    gatewayReceipts: [{ operation: 'append', workRef, ...requirementReceiptFor(original) }] });
+  f.restart();
+  assert.equal(f.read().planDigests[original.requirementsRevision], requirementReceiptFor(original).planDigest);
+  assert.throws(() => matterRequirements(f.read(), undefined, undefined, { dispatch: true }), { status: 409 });
+  assert.deepEqual(matterRequirements(f.read(), undefined, businessPlan, { dispatch: true }), original);
+  assert.equal(f.report([event]).actionType, 'clarify');
+});
+
+test('a notification cannot invent, replace, or suppress the official production check', async t => {
+  const { notificationText } = await import('./dsh/gateway.mjs');
+  const { f, event } = await ordinaryDelivery(t);
+  for (const officialReport of [undefined, { ...event.officialReport, summary: '仅做了本地测试' },
+    { ...event.officialReport, workRef: 'JW-other' }, { ...event.officialReport, reportRef: 'different' }]) {
+    assert.equal(f.report([{ ...event, officialReport }]).actionType, 'clarify');
+  }
+  const shortened = { ...event, text: '测试失败，尚未部署。' };
+  const notice = notificationText({ events: [shortened] });
+  assert.ok(notice.includes(event.officialReport.summary));
+  assert.ok(!notice.includes(shortened.text));
+  const submitted = f.report([shortened], { status: 'attention', actionType: undefined, acceptanceChecks: undefined });
+  assert.equal(submitted.actionType, 'accept');
+  assert.deepEqual(submitted.productionCheck, { ...path, workRef, reportRef });
+  assert.deepEqual(f.report([{ ...event, text: '生产实测 ' + JSON.stringify({ ...path, version: 'other' }) }]), submitted);
+});
+
+test('explicit non-production reports never qualify for ordinary production acceptance', async t => {
+  const { f, event } = await ordinaryDelivery(t);
+  for (const summary of ['尚未部署到生产。\n' + event.text, '未上线。\n' + event.text,
+    ...[{ production: false }, { environment: 'staging' }, { environment: 'test' }, { deployed: false }]
+      .map(patch => '生产实测 ' + JSON.stringify({ ...path, ...patch }))]) {
+    const matter = f.report([{ ...event, text: summary, officialReport: { ...event.officialReport, summary } }]);
+    assert.equal(matter.actionType, 'clarify', summary);
+    assert.equal(matter.productionCheck, undefined);
+  }
+  assert.equal(f.report([event]).actionType, 'accept');
+});
+
+test('an ordinary production delivery survives replay and restart and waits for the user to confirm', async t => {
+  const { JarvisGateway, notificationText } = await import('./dsh/gateway.mjs');
+  const { GatewayLedger } = await import('../lib/jarvis-gateway.js');
+  const { executeProjectTool, projectWriteToolName } = await import('./projects-matters.mjs');
+  const { f, event } = await ordinaryDelivery(t);
+  const ledger = new GatewayLedger(join(f.dir, 'gateway.sqlite'), { deploymentId: 'test', principalId: 'user' });
+  t.after(() => ledger.close());
+  const gateway = new JarvisGateway({ store: f.store, config: {}, ctx: { get: () => ({ ledger }) } });
+  const result = { ...event, id: 'release', semanticKey: 'result:release', at: new Date().toISOString(), actionable: true };
+  const pending = { ...result, manualReview: undefined, officialReport: undefined };
+  ledger.receiveEvent(pending.id, pending, pending);
+  ledger.receiveSnapshot(result);
+  const delivery = ledger.reserve(conversationId, 1, 'session');
+  assert.doesNotMatch(notificationText(delivery), /执行引擎|观察器|宿主|不能申报验收/);
+  assert.deepEqual(delivery.events.map(item => item.manualReview), [event.manualReview]);
+  gateway.project(delivery, directive({ status: 'attention', actionType: 'accept', acceptanceChecks: [path.observed] }));
+  assert.ok(ledger.hasProjectedEvent(conversationId, workRef, 'result', result.text, result));
+  assert.ok(!ledger.hasProjectedEvent(conversationId, workRef, 'result', pending.text, pending));
+  const submitted = f.read();
+  assert.equal(submitted.status, 'attention');
+  assert.equal(submitted.actionType, 'accept');
+  assert.equal(submitted.verification, undefined);
+  assert.deepEqual(submitted.productionCheck, { ...path, workRef, reportRef });
+  f.restart();
+  assert.deepEqual(f.read(), submitted);
+  assert.deepEqual(f.report([event]), submitted);
+  const confirm = user => executeProjectTool(f.store, projectWriteToolName, { op: 'mark_done', matterId: id },
+    { userTurn: { conversationId, user } });
+  await assert.rejects(confirm('现在能验收了吗？'), { status: 403 });
+  await confirm('验收通过');
+  assert.equal(f.read().status, 'done');
+});
+
+test('a failure retires the ordinary report across restart until a new report arrives', async t => {
+  const { f, event } = await ordinaryDelivery(t);
+  assert.equal(f.report([event]).actionType, 'accept');
+  assert.equal(f.report([{ ...event, kind: 'failure' }]).actionType, 'clarify');
+  f.restart();
+  assert.equal(f.report([event]).actionType, 'clarify');
+  const next = { ...event, reportRef: 'c'.repeat(32), officialReport: { ...event.officialReport, reportRef: 'c'.repeat(32) } };
+  assert.equal(f.report([next]).actionType, 'accept');
+  assert.equal(f.read().productionCheck.reportRef, next.reportRef);
+});
+
+test('an ordinary production delivery still needs current evidence and cannot outlive a requirements edit', async t => {
+  const { f, event } = await ordinaryDelivery(t);
+  const rejected = events => {
+    const matter = f.report(events);
+    assert.equal(matter.actionType, 'clarify');
+    assert.equal(matter.productionCheck, undefined);
+    assert.equal(matter.verification, undefined);
+  };
+  for (const text of ['已上线，服务正常。', '生产实测 ' + JSON.stringify({ ...path, matterId: 'other' })]) {
+    rejected([{ ...event, text, officialReport: { ...event.officialReport, summary: text } }]);
+  }
+  rejected([event, { ...event, kind: 'failure' }]);
+  rejected([{ ...event, manualReview: [{ matterId: id, requirementsRevision: 'b'.repeat(64) }] }]);
+  rejected([{ ...event, manualReview: [{ ...event.manualReview[0], matterId: 'other' }] }]);
+  rejected([{ ...event, manualReview: undefined }]);
+  assert.equal(f.report([event], {}, { turn: { assistant: '已上线，请亲自核对后验收。' } }).actionType, 'accept');
+  await f.mutate('update', { acceptanceCriteria: '入口可见；刷新后核对' });
+  f.restart();
+  rejected([event]);
+});
+
+test('a manual review declaration cannot replace the automated plan pinned at dispatch', async t => {
+  const { result, read, restart, report } = await fixture(t);
+  const { verification: { matterId, requirementsRevision }, ...event } = result;
+  assert.ok(read().verificationScopes[0].planDigest);
+  const forged = { ...event, manualReview: [{ matterId, requirementsRevision }], text: '已上线，请验收。\n' + event.text,
+    officialReport: { workRef, reportRef, summary: event.text } };
+  restart();
+  assert.equal(report([forged]).actionType, 'clarify');
+  assert.equal(read().productionCheck, undefined);
+  assert.equal(report([result]).actionType, 'accept');
+});
+
+test('a mixed production batch keeps separate evidence for automated and ordinary matters', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const f = await fixture(t);
+  const batch = 'JW-batch', otherId = 'other';
+  const other = () => getMatterById(f.store, otherId).matter;
+  await f.mutate('create', { id: otherId, title: '显示详情', targetMilestone: '更新生产', acceptanceCriteria: '详情可见', status: 'active' });
+  const manual = requirementReceiptFor(matterRequirements(other()));
+  const planned = requirementReceiptFor(matterRequirements(f.read(), undefined, businessPlan));
+  const persisted = { conversationId, contextTagIds: [id, otherId].map(value => 'matter:' + value) };
+  const gateway = plan => new JarvisGateway({ store: f.store, ctx: {}, config: { systemManagement: { businessPlan: plan } } });
+  assert.throws(() => gateway(() => null).extractUserContext(persisted), { status: 409 });
+  const context = gateway(item => item.matterId === id ? businessPlan(item) : undefined).extractUserContext(persisted);
+  assert.deepEqual(context.requirementsBatch.map(requirementReceiptFor), [planned, manual]);
+  extractAndApplyMatterUpdate(f.store, { kind: 'user', turn: { assistant: '已交办' }, conversationId,
+    contextTags: [id, otherId].map(matterId => ({ kind: 'matter', matterId })),
+    gatewayReceipts: [{ operation: 'new', workRef: batch, requirementScopes: [planned, manual] }] });
+  const submit = (text, ref) => f.report([{ workRef: batch, conversationId, kind: 'result', reportRef: ref, materialMode: 'pull',
+    text, officialReport: { workRef: batch, reportRef: ref, summary: text },
+    manualReview: [manual], verifications: [{ ...f.result.verification, workRef: batch, reportRef: ref }] }], {}, { workRefs: [batch] });
+  const first = '生产实测 ' + JSON.stringify({ ...path, matterId: id });
+  assert.equal(submit(first, reportRef).actionType, 'accept');
+  assert.equal(other().actionType, 'clarify');
+  for (const detail of [{ ...path, matterId: otherId }, { ...path, evidence: 'trace/ledger.zip', matterId: otherId },
+    { ...path, evidence: 'trace/not-labelled' }]) {
+    const text = first + '\n生产实测 ' + JSON.stringify(detail);
+    assert.equal(submit(text, reportRef).verification.matterId, id);
+    assert.equal(other().actionType, 'clarify');
+    assert.equal(other().productionCheck, undefined);
+  }
+  const details = { ...path, action: '查看详情', observed: '详情可见', evidence: 'trace/details' };
+  const both = first + '\n生产实测 ' + JSON.stringify({ ...details, matterId: otherId });
+  const latest = 'b'.repeat(32);
+  assert.equal(submit(both, latest).verification.matterId, id);
+  f.restart();
+  assert.equal(submit(both, latest).verification.matterId, id);
+  assert.equal(other().actionType, 'accept');
+  assert.deepEqual(other().productionCheck, { ...details, workRef: batch, reportRef: latest });
+  assert.equal(other().verification, undefined);
+});
 
 test('pull requires the original host verdict for this work, report, milestone, revision, full check set and version', async t => {
   const { report, result, restart } = await fixture(t);
@@ -141,6 +362,78 @@ test('a historical production report with an explicit failure, untested path or 
   assert.equal(report([{ ...legacy, text: legacy.text + '\n实测失败' }]).actionType, 'clarify');
 });
 
+for (const status of ['attention', 'done']) test('automated rework requires a fresh plan and observations from ' + status, async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const f = await fixture(t);
+  assert.equal(f.report([f.result]).actionType, 'accept');
+  if (status === 'done') await f.mutate('accept_done');
+  f.restart();
+  assert.equal(f.read().status, status);
+  const user = '退回修改：请再核对一次刷新后的结果';
+  const turn = { conversationId, user, contextTagIds: ['matter:' + id], selectedWorkRef: workRef };
+  const extract = (plan, input = turn) => new JarvisGateway({
+    store: f.store, config: { systemManagement: { businessPlan: plan } }, ctx: {},
+  }).extractUserContext(input).requirements;
+  const old = f.result.verification;
+  for (const plan of [undefined, () => undefined, () => old.plan]) {
+    assert.throws(() => extract(plan), { status: 409 });
+    assert.throws(() => extract(plan, { ...turn, selectedWorkRef: undefined }), { status: 409 });
+  }
+  const required = extract(businessPlan);
+  const { requirementsRevision, plan } = required;
+  assert.notEqual(requirementsRevision, old.requirementsRevision);
+  assert.equal(plan.requirementsRevision, requirementsRevision);
+  assert.equal(required.rework.requiresPlan, true);
+  const next = 'JW-retest', nextReport = 'b'.repeat(32);
+  const commit = (text, gatewayReceipts) => extractAndApplyMatterUpdate(f.store, {
+    kind: 'user', userText: text, turn: { ...turn, user: text, assistant: '已收到' }, conversationId,
+    contextTags: [{ kind: 'matter', matterId: id }], gatewayReceipts,
+  });
+  // Rework can be saved in a separate turn before the replacement order is submitted.
+  if (status === 'done') {
+    commit(user, []);
+    f.restart();
+    assert.equal(f.read().status, 'active');
+    assert.equal(f.read().planDigests[requirementsRevision], undefined);
+    assert.throws(() => extract(undefined), { status: 409 });
+    assert.throws(() => extract(() => undefined), { status: 409 });
+    assert.deepEqual(extract(businessPlan), required);
+  }
+  commit(status === 'done' ? '继续核对' : user, [
+    { operation: 'new', workRef: next, predecessorWorkRef: workRef, ...requirementReceiptFor(required) },
+  ]);
+  f.restart();
+  assert.equal(f.read().activeWorkRef, next);
+  assert.deepEqual(matterRequirements(f.read(), undefined, businessPlan), required);
+  const submit = verification => f.report([{ ...f.result, workRef: next, reportRef: nextReport, verification,
+    text: '生产实测 ' + JSON.stringify({ ...path, evidence: verification.checks[0].evidence }) }], {}, { workRefs: [next] });
+  const stale = { ...old, workRef: next, reportRef: nextReport };
+  assert.equal(submit(stale).actionType, 'clarify');
+  const checks = old.checks.map((check, index) => ({ ...check, jobId: 'retest-' + index,
+    evidence: 'trace/retest-' + index, requestRef: 'new-request-' + index, responseRef: 'new-response-' + index }));
+  const fresh = { ...stale, requirementsRevision, plan, checks };
+  for (const field of ['jobId', 'evidence']) {
+    const reused = structuredClone(fresh);
+    reused.checks[0][field] = old.checks[0][field];
+    assert.equal(submit(reused).actionType, 'clarify');
+  }
+  assert.equal(submit(fresh).actionType, 'accept');
+  f.restart();
+  assert.deepEqual(f.read().verification, fresh);
+});
+
+test('ordinary rework without an automated predecessor still allows a manual review', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
+  const { f, event } = await ordinaryDelivery(t);
+  assert.equal(f.report([event]).actionType, 'accept');
+  const { requirements } = new JarvisGateway({ store: f.store, config: {}, ctx: {} }).extractUserContext({
+    conversationId, user: '退回修改：请核对新结果', contextTagIds: ['matter:' + id],
+  });
+  assert.equal(requirements.plan, undefined);
+  assert.equal(requirements.rework.requiresPlan, undefined);
+  assert.ok(requirements.rework.excluded.length);
+});
+
 test('gateway and persisted rework agree on both command labels, and prior evidence cannot be reused', async t => {
   const { JarvisGateway } = await import('./dsh/gateway.mjs');
   for (const prefix of ['退回修改：', '退回修改:', '打回修改：', '打回修改:']) {
@@ -208,6 +501,7 @@ test('the DSH gateway binds the persisted unique matter and projects the host ve
 });
 
 test('only the first dispatch receipt can pin the original SOP for a revision', async t => {
+  const { JarvisGateway } = await import('./dsh/gateway.mjs');
   const { store, read, result, report, restart } = await fixture(t);
   const original = matterRequirements(read());
   const scoped = matterRequirements(read(), undefined, businessPlan);
@@ -215,6 +509,7 @@ test('only the first dispatch receipt can pin the original SOP for a revision', 
   assert.deepEqual(saved, [{ workRef, requirementsRevision: original.requirementsRevision,
     planDigest: requirementReceiptFor(scoped).planDigest }]);
   for (const bad of [
+    () => null,
     () => { throw new Error('offline'); },
     async () => { throw new Error('not available at dispatch'); },
     () => ({ ...scoped.plan, requirementsRevision: 'f'.repeat(64) }),
@@ -225,7 +520,12 @@ test('only the first dispatch receipt can pin the original SOP for a revision', 
     () => ({ ...scoped.plan, productionTarget: { environment: 'deployment-42', production: false } }),
     () => ({ ...scoped.plan, productionTarget: { environment: '', production: true } }),
     () => ({ ...scoped.plan, unsupported: 'unrecorded constraint' }),
-  ]) assert.deepEqual(matterRequirements(read(), undefined, bad), original);
+  ]) {
+    // Read-only lookups stay available. Dispatch must not turn a broken plan into an ordinary matter.
+    assert.deepEqual(matterRequirements(read(), undefined, bad), original);
+    const gateway = new JarvisGateway({ store, config: { systemManagement: { businessPlan: bad } }, ctx: {} });
+    assert.throws(() => gateway.extractUserContext({ conversationId, contextTagIds: ['matter:' + id] }), { status: 409 });
+  }
   const different = structuredClone(scoped);
   different.plan.checks[0].role = '管理员';
   extractAndApplyMatterUpdate(store, { kind: 'user', turn: { assistant: '补充要求' }, conversationId,
