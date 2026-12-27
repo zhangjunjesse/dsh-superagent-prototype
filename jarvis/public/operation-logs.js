@@ -819,6 +819,7 @@
     timeline.querySelector('[data-zoom="in"]').disabled = zoom === 4;
     if (zoom === 1) byId('logs-tl-scroll').scrollLeft = 0;
     syncSegmentLabelVisibility();
+    layoutArtifactTrays();
   }
   byId('logs-tl-toolbar').addEventListener('click', event => {
     const action = event.target.closest('[data-zoom]')?.dataset.zoom;
@@ -878,6 +879,575 @@
     return svg;
   }
 
+  const VALID_ARTIFACT_URL = /^\/jarvis\/api\/system\/([a-z][a-z0-9-]{0,47})\/artifacts\/([^/?#]+)\/([^?#]+)$/;
+  function validArtifact(item, organizationId) {
+    const match = typeof item?.url === 'string' && VALID_ARTIFACT_URL.exec(item.url);
+    if (!match || match[1] !== organizationId || item.organizationId !== organizationId) return null;
+    let parts;
+    try { parts = [match[2], ...match[3].split('/')].map(decodeURIComponent); }
+    catch { return null; }
+    if (parts.some(part => !part || part === '.' || part === '..' || /[\u0000-\u001f\u007f-\u009f\u2028\u2029/\\:]/u.test(part))) return null;
+    if (item.ticketId !== parts[0]) return null;
+    const versioned = parts[1] === '@version' && parts.length >= 5 && /^[a-f0-9]{64}$/.test(parts[3]);
+    if (versioned !== match[3].startsWith('@version/') ||
+        versioned && item.assignmentId != null && item.assignmentId !== parts[2]) return null;
+    const name = parts.at(-1), dot = name.lastIndexOf('.');
+    const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+    const clean = typeof item.title === 'string' ? item.title.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim() : '';
+    // Match artifactTitle on the server without dropping ordinary prose slashes.
+    const hasPath = /\\|[a-z]:\/|^\/|[^\p{L}\p{N}<]\/\S|\/(?:Users|home|var|tmp|private|etc|opt|Volumes|srv|mnt|root|usr|Library|System|Applications)\//iu.test(clean)
+      || /\/[^\s/()（）【】[\]，。；：]+\.[a-z]{2,6}(?=$|[\s)）\]】>，。；：])/iu.test(clean);
+    const title = (hasPath || !clean ? name : clean).slice(0, 240);
+    const kind = ['doc', 'image', 'data', 'code', 'log'].includes(item.kind) ? item.kind : 'file';
+    return { name, title, kind, ext, organizationId, ticketId: parts[0], assignmentId: item.assignmentId,
+      url: item.url, downloadUrl: item.url + '?download=1', size: item.size };
+  }
+
+  // Accept lane-only and segment-only responses, showing each URL in one tray.
+  function collectLaneArtifacts(lane) {
+    const items = new Map(), bound = new Set();
+    function collect(list, segment) {
+      const result = [];
+      for (const item of Array.isArray(list) ? list : []) {
+        const file = validArtifact(item, lane.organizationId);
+        if (!file || bound.has(file.url)) continue;
+        if (!items.has(file.url)) {
+          if (items.size >= 100) continue;
+          items.set(file.url, file);
+        }
+        if (segment) {
+          bound.add(file.url);
+          result.push(items.get(file.url));
+        }
+      }
+      return result;
+    }
+    collect(lane.artifacts);
+    for (const segment of lane.segments) segment.artifacts = collect(segment.artifacts, true);
+    lane.artifacts = [...items.values()];
+  }
+
+  const artifactPaths = {
+    doc: 'M14 2H5v20h14V7z M14 2v5h5 M8 12h8 M8 16h6',
+    image: 'M6 3h12q3 0 3 3v12q0 3-3 3H6q-3 0-3-3V6q0-3 3-3z M3 17l5-5 4 4 4-5 5 6 M9 8a1.3 1.3 0 1 1-2.6 0A1.3 1.3 0 1 1 9 8z',
+    data: 'M9 3H7q-2 0-2 3v3q0 3-3 3 3 0 3 3v3q0 3 2 3h2 M15 3h2q2 0 2 3v3q0 3 3 3-3 0-3 3v3q0 3-2 3h-2',
+    code: 'M7 6l-5 6 5 6 M17 6l5 6-5 6 M14 3l-4 18',
+    log: 'M4 5l7 7-7 7 M13 19h7',
+    file: 'M20 11l-9 9a5.7 5.7 0 0 1-8-8l9-9a4 4 0 0 1 6 6l-9 9a2.1 2.1 0 0 1-3-3l8-8',
+    download: 'M12 3v12 M7 10l5 5 5-5 M4 15v5h16v-5',
+  };
+  function artifactIcon(kind, size = 13) {
+    const svg = svgElement('svg', { viewBox: '0 0 24 24', width: size, height: size, fill: 'none', stroke: 'currentColor',
+      'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true' });
+    svg.append(svgElement('path', { d: artifactPaths[kind] }));
+    return svg;
+  }
+  function artifactBadge(kind) {
+    const badge = node('span', 'logs-artifact-badge');
+    badge.dataset.kind = kind;
+    badge.append(artifactIcon(kind, 16));
+    return badge;
+  }
+  function artifactSize(bytes) {
+    if (!isCount(bytes)) return '';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let i = 0;
+    while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+    return Number(bytes.toFixed(1)) + ' ' + units[i];
+  }
+  function artifactButton(className, text, label, action) {
+    const button = node('button', className, text);
+    button.type = 'button';
+    button.setAttribute('aria-label', label);
+    button.addEventListener('click', event => { event.stopPropagation(); action(button); });
+    return button;
+  }
+  function artifactLinks(file) {
+    const open = node('a', '', '新窗口打开'), download = node('a', '', '下载');
+    open.target = '_blank';
+    open.rel = 'noopener noreferrer';
+    setArtifactLinks(open, download, file);
+    return [open, download];
+  }
+  function setArtifactLinks(open, download, file) {
+    open.href = file.url;
+    download.href = file.downloadUrl;
+    download.download = file.name;
+  }
+  const overflowGroups = new WeakMap();
+  function artifactButtons(lane, segment, files, strip = false) {
+    const group = node('div', strip ? 'logs-tl-inspector-artifacts' : 'logs-tl-artifacts');
+    group.dataset.artifactGroup = JSON.stringify([strip, lane.id, null, segment?.id]);
+    const limit = strip || files.length <= 4 ? 4 : 3;
+    if (strip) group.append(node('span', '', '输出物 (' + files.length + ')'));
+    // URLs are unique per lane even when two neighboring trays have to merge.
+    const key = file => JSON.stringify([strip, lane.id, file.url]);
+    files.slice(0, limit).forEach((file, index) => {
+      const button = artifactButton(strip ? 'logs-tl-artifact-chip' : 'logs-tl-artifact-btn', '', '查看输出物：' + file.title,
+        trigger => openArtifactPreview(lane, files, index, trigger));
+      button.dataset.artifactKey = key(file);
+      button.dataset.kind = file.kind;
+      button.title = file.title + (file.name !== file.title ? ' (' + file.name + ')' : '');
+      button.append(artifactIcon(file.kind));
+      if (strip) button.append(node('span', '', file.title));
+      group.append(button);
+    });
+    if (files.length > limit) {
+      const label = '查看全部 ' + files.length + ' 项输出物';
+      const more = artifactButton(strip ? 'logs-tl-inspector-more' : 'logs-tl-artifact-more',
+        '+' + (files.length - limit) + (strip ? ' 查看全部' : ''), label, toggleArtifactPopover);
+      more.title = label;
+      more.dataset.artifactKey = group.dataset.artifactGroup;
+      overflowGroups.set(more, { lane, files, hidden: files.slice(limit).map(key) });
+      more.setAttribute('aria-expanded', 'false');
+      group.append(more);
+    }
+    return group;
+  }
+  const artifactTracks = [];
+  function trayGroup(segment, files, start, width) {
+    // Include padding and borders (10px), 20px buttons and 3px gaps. Reserve
+    // the full CSS max-width when the last control is a variable-width count.
+    const pixels = files.length > 4 ? 112 : 10 + files.length * 20 + (files.length - 1) * 3;
+    return { segment, files, start, end: Math.min(100, start + width), pixels };
+  }
+  function layoutArtifactTrays() {
+    if (!artifactTracks.length) return;
+    // All tracks share one ruler. Measure it once per resize, including zoom transitions.
+    const width = artifactTracks[0].track.getBoundingClientRect().width || 320 * zoom;
+    const gap = 4, focused = document.activeElement;
+    for (const row of artifactTracks) {
+      const { lane, track, groups } = row;
+      const needed = groups.reduce((sum, group) => sum + group.pixels + gap, -gap);
+      const dense = needed > width;
+      if (row.dense !== dense) {
+        for (const group of row.visible ?? []) group.tray.remove();
+        // When separate trays cannot fit even edge to edge, the single lane
+        // collection still exposes every file. The inspector stays stage-specific.
+        row.visible = dense ? [trayGroup(null, lane.artifacts, groups[0].start, groups.at(-1).end - groups[0].start)] : groups;
+        for (const group of row.visible) {
+          group.tray = artifactButtons(lane, group.segment, group.files);
+          track.append(group.tray);
+        }
+        row.dense = dense;
+      }
+      // Nudge right only as needed, reserving space for the remaining trays.
+      let left = 0, remaining = dense ? row.visible[0].pixels : needed;
+      for (const { tray, start, end, pixels } of row.visible) {
+        const alignEnd = end > 28;
+        const offset = alignEnd ? pixels : 0;
+        const desired = (alignEnd ? end : start) * width / 100 - offset;
+        const x = Math.max(left, Math.min(desired, width - remaining));
+        tray.dataset.align = alignEnd ? 'end' : 'start';
+        tray.style.left = Math.min(100, (x + offset) * 100 / width) + '%';
+        left = x + pixels + gap;
+        remaining -= pixels + gap;
+      }
+    }
+    if (focused?.dataset.artifactKey != null && !focused.isConnected) restoreArtifactFocus(focused);
+  }
+  if (typeof ResizeObserver === 'function') new ResizeObserver(layoutArtifactTrays).observe(board);
+
+  // These surfaces live outside the board. Polling can update the rows without
+  // replacing a focused list item, changing the preview collection or refetching a file.
+  let artifactPopover = null, artifactPreview = null, resumeArtifactFocus = null;
+  function artifactTrigger(trigger) {
+    if (trigger.isConnected) return trigger;
+    const buttons = [...timeline.querySelectorAll('[data-artifact-key]')];
+    const key = trigger.dataset.artifactKey;
+    return buttons.find(button => button.dataset.artifactKey === key) ||
+      buttons.find(button => overflowGroups.get(button)?.hidden.includes(key)) ||
+      buttons.find(button => overflowGroups.get(trigger)?.hidden.includes(button.dataset.artifactKey)) ||
+      buttons.find(button => button.parentElement.dataset.artifactGroup === key);
+  }
+  function restoreArtifactFocus(trigger) {
+    // A refresh can replace a whole stage while its department still has files.
+    const laneId = overflowGroups.get(trigger)?.lane.id;
+    const track = laneId && artifactTracks.find(row => row.lane.id === laneId)?.track;
+    (artifactTrigger(trigger) || track?.querySelector('.logs-tl-artifact-btn') ||
+      board.querySelector('.logs-tl-lane-header.is-selected') || byId('logs-tl-scroll'))
+      .focus({ preventScroll: true });
+  }
+  function closeArtifactPopover(restore = true) {
+    if (!artifactPopover) return;
+    const { card, trigger } = artifactPopover;
+    artifactPopover = null;
+    card.remove();
+    const anchor = artifactTrigger(trigger);
+    if (overflowGroups.has(anchor)) anchor.setAttribute('aria-expanded', 'false');
+    if (restore) restoreArtifactFocus(trigger);
+  }
+  function syncArtifactPopover() {
+    const { card, list, department, count, files: previous } = artifactPopover;
+    const trigger = artifactTrigger(artifactPopover.trigger);
+    const group = overflowGroups.get(trigger);
+    if (!group) return closeArtifactPopover();
+    const { lane, files } = group;
+    artifactPopover.trigger = trigger;
+    trigger.setAttribute('aria-expanded', 'true');
+    // Keep focused rows and the scroll position intact on an unchanged poll.
+    if (lane.organizationName !== department.textContent || files.length !== previous.length ||
+        files.some(({ url, title, size, kind }, i) => url !== previous[i].url || title !== previous[i].title ||
+          size !== previous[i].size || kind !== previous[i].kind)) {
+      card.setAttribute('aria-label', lane.organizationName + '的输出物');
+      department.textContent = lane.organizationName;
+      count.textContent = '共 ' + files.length + ' 项输出物';
+      renderArtifactList(list, lane, files, trigger, previous);
+      artifactPopover.files = files;
+    }
+    const rect = trigger.getBoundingClientRect();
+    const { width, height } = card.getBoundingClientRect();
+    const left = Math.min(rect.left, window.innerWidth - width - 12);
+    const top = rect.bottom + 6 + height <= window.innerHeight - 12 ? rect.bottom + 6 : rect.top - height - 6;
+    card.style.left = Math.max(12, left) + 'px';
+    card.style.top = Math.max(12, Math.min(top, window.innerHeight - height - 12)) + 'px';
+  }
+  function renderArtifactList(list, lane, files, trigger, previous) {
+    const focused = document.activeElement;
+    const indexBefore = [...list.children].findIndex(row => row.contains(focused));
+    list.replaceChildren();
+    files.forEach((file, index) => {
+      const row = node('li'), info = node('span', 'logs-tl-pop-info');
+      const button = artifactButton('logs-tl-pop-item', '', '查看输出物：' + file.title, () => {
+        closeArtifactPopover(false);
+        openArtifactPreview(lane, files, index, trigger);
+      });
+      info.append(node('strong', '', file.title), node('small', '', [file.name, artifactSize(file.size)].filter(Boolean).join(' · ')));
+      button.append(artifactBadge(file.kind), info);
+      button.title = file.title;
+      const download = node('a', 'logs-tl-pop-dl');
+      download.href = file.downloadUrl;
+      download.download = file.name;
+      download.title = '下载 ' + file.name;
+      download.setAttribute('aria-label', download.title);
+      download.append(artifactIcon('download', 15));
+      row.append(button, download);
+      list.append(row);
+    });
+    if (indexBefore >= 0) {
+      const index = files.findIndex(file => file.url === previous[indexBefore].url);
+      const row = list.children[index < 0 ? Math.min(indexBefore, files.length - 1) : index];
+      row.querySelector(focused.matches('a') ? 'a' : 'button').focus({ preventScroll: true });
+    }
+  }
+  function toggleArtifactPopover(trigger) {
+    const same = artifactPopover && artifactTrigger(artifactPopover.trigger) === trigger;
+    closeArtifactPopover(false);
+    if (same) return;
+    const card = node('section', 'logs-tl-artifact-popover');
+    const header = node('header'), list = node('ul'), department = node('strong'), count = node('span');
+    header.append(department, count, artifactButton('logs-tl-pop-close', '×', '关闭输出物列表', () => closeArtifactPopover()));
+    card.append(header, list);
+    page.append(card);
+    artifactPopover = { card, trigger, list, department, count, files: [] };
+    syncArtifactPopover();
+    list.querySelector('button').focus({ preventScroll: true });
+  }
+  document.addEventListener('click', event => {
+    if (artifactPopover && !artifactPopover.card.contains(event.target) &&
+        !artifactTrigger(artifactPopover.trigger)?.contains(event.target)) closeArtifactPopover(false);
+  }, true);
+  window.addEventListener('scroll', event => {
+    if (artifactPopover && !artifactPopover.card.contains(event.target instanceof Node ? event.target : null)) closeArtifactPopover();
+  }, true);
+  window.addEventListener('resize', () => { closeArtifactPopover(); layoutArtifactTrays(); });
+
+  // Only create known text elements. In particular, document markup never supplies
+  // attributes, links, or an HTML fragment to the application document.
+  function markdownInline(parent, text) {
+    let offset = 0;
+    for (const match of text.matchAll(/`([^`\n]+)`|\*\*([^*\n]+)\*\*/g)) {
+      parent.append(text.slice(offset, match.index), node(match[1] ? 'code' : 'strong', '', match[1] || match[2]));
+      offset = match.index + match[0].length;
+    }
+    parent.append(text.slice(offset));
+    return parent;
+  }
+  function renderArtifactMarkdown(text) {
+    const article = node('article', 'logs-artifact-markdown');
+    const lines = text.split(/\r?\n/);
+    const cells = line => line.trim().replace(/^\||\|$/g, '').split('|').map(cell => cell.trim());
+    const isTable = i => lines[i].includes('|') && lines[i + 1]?.includes('|') &&
+      cells(lines[i + 1]).every(cell => /^:?-{3,}:?$/.test(cell));
+    const list = /^\s*([-*+]|\d+\.)\s+(.+)$/;
+    let paragraph = [];
+    function flush() {
+      if (paragraph.length) article.append(markdownInline(node('p'), paragraph.join('\n')));
+      paragraph = [];
+    }
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i], heading = /^(#{1,4})\s+(.+)$/.exec(line), item = list.exec(line);
+      if (!line.trim()) { flush(); i++; continue; }
+      if (/^\s*`{3}/.test(line)) {
+        flush();
+        const start = ++i;
+        while (i < lines.length && !/^\s*`{3}\s*$/.test(lines[i])) i++;
+        const pre = node('pre');
+        pre.append(node('code', '', lines.slice(start, i++).join('\n')));
+        article.append(pre);
+      } else if (heading) {
+        flush();
+        article.append(markdownInline(node('h' + heading[1].length), heading[2]));
+        i++;
+      } else if (item) {
+        flush();
+        const ordered = item[1].endsWith('.'), items = node(ordered ? 'ol' : 'ul');
+        let next = item;
+        while (next && next[1].endsWith('.') === ordered) {
+          items.append(markdownInline(node('li'), next[2]));
+          next = list.exec(lines[++i]);
+        }
+        article.append(items);
+      } else if (/^>\s?/.test(line)) {
+        flush();
+        const quote = [];
+        while (lines[i]?.startsWith('>')) quote.push(lines[i++].replace(/^>\s?/, ''));
+        article.append(markdownInline(node('blockquote'), quote.join('\n')));
+      } else if (isTable(i)) {
+        flush();
+        const table = node('table'), head = node('thead'), body = node('tbody');
+        function row(tag, line) {
+          const tr = node('tr');
+          for (const cell of cells(line)) tr.append(markdownInline(node(tag), cell));
+          return tr;
+        }
+        head.append(row('th', line));
+        i += 2;
+        while (lines[i]?.includes('|')) body.append(row('td', lines[i++]));
+        table.append(head, body);
+        article.append(table);
+      } else {
+        paragraph.push(line);
+        i++;
+      }
+    }
+    flush();
+    return article;
+  }
+
+  const previewByteLimit = 512 * 1024, diffLineLimit = 3000;
+  // Limit the read as well as the display. A cut through a multibyte character
+  // leaves its incomplete prefix in the decoder, out of the preview.
+  async function previewText(response, signal) {
+    const limit = previewByteLimit;
+    const reader = response.body?.getReader();
+    let bytes, truncated = false;
+    if (reader) {
+      bytes = new Uint8Array(limit);
+      let used = 0;
+      try {
+        while (!signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const size = Math.min(value.length, limit - used);
+          bytes.set(value.subarray(0, size), used);
+          used += size;
+          if (size < value.length) {
+            truncated = true;
+            await reader.cancel();
+            break;
+          }
+        }
+      } finally { reader.releaseLock(); }
+      bytes = bytes.subarray(0, used);
+    } else {
+      const blob = new Blob([await response.text()]);
+      truncated = blob.size > limit;
+      bytes = await blob.slice(0, limit).arrayBuffer();
+    }
+    return { text: new TextDecoder().decode(bytes, { stream: truncated }), truncated };
+  }
+  function showMarkdown(body, text) {
+    const bar = node('div', 'logs-artifact-views'), content = node('div');
+    const rendered = renderArtifactMarkdown(text), raw = node('pre', 'logs-artifact-code', text);
+    function show(view) {
+      for (const button of bar.children) button.setAttribute('aria-pressed', String(button.dataset.artifactView === view));
+      content.replaceChildren(view === 'raw' ? raw : rendered);
+    }
+    for (const [view, label] of [['rendered', '排版'], ['raw', '原文']]) {
+      const button = artifactButton('', label, label, () => show(view));
+      button.dataset.artifactView = view;
+      bar.append(button);
+    }
+    body.append(bar, content);
+    show('rendered');
+  }
+  function needsExactJson(text) {
+    // Ignore quoted strings, including escaped quotes, when inspecting numeric literals.
+    const tokens = text.replace(/\\./g, '').replace(/"[^"]*"/g, '');
+    if (/\d{16}|\d[eE][+-]?\d/.test(tokens)) return true;
+    for (const [decimal] of tokens.matchAll(/\b\d+\.\d+/g)) {
+      if (decimal.replace('.', '').replace(/^0+/, '').length >= 15) return true;
+    }
+    return false;
+  }
+  function showArtifactText(body, file, { text, truncated }) {
+    const { ext } = file;
+    const diff = ext === 'diff' || ext === 'patch';
+    const lines = diff && text.split(/\r\n?|\n/, diffLineLimit + 1);
+    const limitedLines = diff && lines.length > diffLineLimit;
+    body.replaceChildren();
+    if (truncated || limitedLines) {
+      const limits = [truncated && '512 KB', limitedLines && diffLineLimit + ' 行'].filter(Boolean);
+      const note = node('p', 'logs-artifact-note', '预览最多显示 ' + limits.join('、') + '。');
+      const download = node('a', '', '下载完整文件');
+      download.href = file.downloadUrl;
+      download.download = file.name;
+      note.append(download);
+      body.append(note);
+    }
+    if (ext === 'md') return showMarkdown(body, text);
+    const pre = node('pre', 'logs-artifact-code');
+    if (diff) {
+      pre.classList.add('logs-artifact-diff');
+      for (const [index, line] of lines.slice(0, diffLineLimit).entries()) {
+        const span = node('span', '', line);
+        if (line.startsWith('@@')) span.dataset.line = 'hunk';
+        else if (line.startsWith('+')) span.dataset.line = 'add';
+        else if (line.startsWith('-')) span.dataset.line = 'del';
+        if (index) pre.append('\n');
+        pre.append(span);
+      }
+    } else {
+      // Keep exact source digits for large identifiers and raw text whenever
+      // indentation itself would push a complete file over the preview budget.
+      if (ext === 'json' && !truncated && !needsExactJson(text)) {
+        try {
+          const pretty = JSON.stringify(JSON.parse(text), null, 2);
+          if (new Blob([pretty]).size <= previewByteLimit) text = pretty;
+        }
+        catch { /* Keep incomplete JSON readable. */ }
+      }
+      pre.textContent = text;
+    }
+    body.append(pre);
+  }
+
+  const imageExtensions = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg']);
+  const textExtensions = new Set(['md', 'json', 'diff', 'patch', 'txt', 'log', 'js', 'cjs', 'mjs', 'ts', 'tsx',
+    'jsx', 'py', 'css', 'sh', 'csv', 'yaml', 'yml', 'xml']);
+  async function previewContent(body, file, signal) {
+    const message = node('p', 'logs-artifact-message', '正在加载输出物…');
+    message.setAttribute('role', 'status');
+    body.replaceChildren(message);
+    body.scrollTop = 0;
+    function failed() {
+      if (signal.aborted) return;
+      message.textContent = '暂时无法加载该输出物，可尝试下载查看';
+      body.replaceChildren(message);
+    }
+    if (imageExtensions.has(file.ext) || file.ext === 'html' || file.ext === 'htm') {
+      const image = imageExtensions.has(file.ext);
+      const media = image ? node('img', 'logs-artifact-img') : node('iframe', 'logs-artifact-frame');
+      if (image) media.alt = file.title;
+      else {
+        media.setAttribute('sandbox', 'allow-scripts');
+        media.title = file.title;
+      }
+      media.addEventListener('error', failed, { once: true });
+      media.addEventListener('load', async () => {
+        if (signal.aborted) return;
+        // A sandboxed frame also fires load for an HTTP error page. Check the
+        // status at the authenticated route without inspecting frame contents.
+        if (!image) {
+          try {
+            const status = await fetch(file.url, { method: 'HEAD', signal, redirect: 'error', mode: 'same-origin' });
+            if (!status.ok) return failed();
+          } catch { return failed(); }
+        }
+        message.remove();
+      }, { once: true });
+      signal.addEventListener('abort', () => { media.remove(); media.removeAttribute('src'); }, { once: true });
+      media.src = file.url;
+      const container = node('div', 'logs-artifact-media');
+      container.append(message, media);
+      body.replaceChildren(container);
+      return;
+    }
+    if (!textExtensions.has(file.ext)) {
+      const info = node('div', 'logs-artifact-file'), actions = node('div', 'logs-artifact-actions');
+      actions.append(...artifactLinks(file));
+      info.append(artifactBadge(file.kind), node('strong', '', file.name), node('p', '', '暂不支持页内直接预览此格式'), actions);
+      body.replaceChildren(info);
+      return;
+    }
+    try {
+      const response = await fetch(file.url, { signal, redirect: 'error', mode: 'same-origin' });
+      if (signal.aborted) return;
+      if (!response.ok) return failed();
+      const result = await previewText(response, signal);
+      if (!signal.aborted) showArtifactText(body, file, result);
+    } catch { failed(); }
+  }
+
+  function closeArtifactPreview(restore = true) {
+    if (!artifactPreview) return;
+    const { modal, controller, trigger } = artifactPreview;
+    artifactPreview = null;
+    controller.abort();
+    modal.close?.();
+    modal.remove();
+    if (restore) restoreArtifactFocus(trigger);
+  }
+  function openArtifactPreview(lane, files, index, trigger) {
+    const initial = validArtifact(files[index], lane.organizationId);
+    if (!initial) return;
+    closeArtifactPopover(false);
+    closeArtifactPreview(false);
+    const modal = node('dialog', 'logs-artifact-modal'), card = node('div', 'logs-artifact-card');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-labelledby', 'logs-artifact-modal-title');
+    const header = node('header', 'logs-artifact-header'), info = node('div', 'logs-artifact-info');
+    const actions = node('div', 'logs-artifact-actions'), counter = node('span');
+    const close = artifactButton('logs-artifact-close', '×', '关闭预览', () => closeArtifactPreview());
+    const body = node('div', 'logs-artifact-body');
+    if (files.length > 1) {
+      const stepper = node('div', 'logs-artifact-stepper');
+      const prev = artifactButton('', '‹', '上一项', () => step(-1));
+      const next = artifactButton('', '›', '下一项', () => step(1));
+      prev.dataset.artifactNav = 'prev';
+      next.dataset.artifactNav = 'next';
+      counter.setAttribute('aria-live', 'polite');
+      stepper.append(prev, counter, next);
+      actions.append(stepper);
+    }
+    const [open, download] = artifactLinks(initial);
+    actions.append(open, download, close);
+    header.append(info, actions);
+    card.append(header, body);
+    modal.append(card);
+    modal.addEventListener('click', event => { if (event.target === modal) closeArtifactPreview(); });
+    modal.addEventListener('cancel', event => { event.preventDefault(); closeArtifactPreview(); });
+    function step(delta) {
+      if (delta && files.length === 1) return;
+      index = (index + delta + files.length) % files.length;
+      const file = delta ? validArtifact(files[index], lane.organizationId) : initial;
+      if (!file) return;
+      // Links and navigation buttons keep their DOM identity. Controls in the
+      // outgoing file (such as the Markdown toggle) need a new focus target.
+      if (delta && !actions.contains(document.activeElement)) {
+        actions.querySelector(delta < 0 ? '[data-artifact-nav="prev"]' : '[data-artifact-nav="next"]').focus({ preventScroll: true });
+      }
+      artifactPreview?.controller.abort();
+      const controller = new AbortController();
+      artifactPreview = { modal, trigger, controller, step };
+      const title = node('h2', '', file.title), caption = node('div');
+      title.id = 'logs-artifact-modal-title';
+      title.title = file.title;
+      caption.append(title, node('p', '', [lane.organizationName, file.name, artifactSize(file.size)].filter(Boolean).join(' · ')));
+      info.replaceChildren(artifactBadge(file.kind), caption);
+      counter.textContent = (index + 1) + ' / ' + files.length;
+      if (delta) setArtifactLinks(open, download, file);
+      previewContent(body, file, controller.signal);
+    }
+    page.append(modal);
+    step(0);
+    if (modal.showModal) modal.showModal();
+    else modal.open = true;
+    close.focus({ preventScroll: true });
+  }
+
   const laneStatuses = new Map([['running', '执行中'], ['waiting', '等待中'], ['completed', '已完成'], ['failed', '执行失败'], ['stopped', '已停止']]);
   function laneHeader(lane) {
     const header = node('button', 'logs-tl-label logs-tl-lane-header');
@@ -907,8 +1477,15 @@
     return header;
   }
   const LANE_HEIGHT = 64;
+  const LANE_HEIGHT_ARTIFACTS = 78;
   function timelineLane(lane, position, totalMs) {
     const row = node('div', 'logs-tl-lane'), track = node('div', 'logs-tl-track');
+    collectLaneArtifacts(lane);
+    const remaining = new Set(lane.artifacts), groups = [];
+    const hasArtifacts = remaining.size > 0;
+    const height = hasArtifacts ? LANE_HEIGHT_ARTIFACTS : LANE_HEIGHT;
+    const barCenterY = hasArtifacts ? 26 : LANE_HEIGHT / 2;
+    row.classList.toggle('has-artifacts', hasArtifacts);
     row.append(laneHeader(lane), track);
     // Keep every department on one compact horizontal row; never stack sequential micro-stages vertically.
     const minimum = 10 / 320 * 100;
@@ -935,6 +1512,10 @@
       bar.append(text, dur);
       bar.addEventListener('click', () => inspectStage(lane, segment));
       track.append(bar);
+      if (segment.artifacts.length) {
+        groups.push(trayGroup(segment, segment.artifacts, start, width));
+        for (const file of segment.artifacts) remaining.delete(file);
+      }
       for (const error of segment.errors || []) {
         const at = position(error.at);
         if (at == null) continue;
@@ -946,8 +1527,14 @@
         track.append(dot);
       }
     }
-    row.style.height = LANE_HEIGHT + 'px';
-    return { row, height: LANE_HEIGHT };
+    if (remaining.size) {
+      const start = position(lane.startedAt) ?? 0;
+      const width = totalMs > 0 && isCount(lane.durationMs) ? lane.durationMs / totalMs * 100 : 0;
+      groups.push(trayGroup(null, [...remaining], start, width));
+    }
+    if (groups.length) artifactTracks.push({ lane, track, groups: groups.sort((a, b) => a.start - b.start) });
+    row.style.height = height + 'px';
+    return { row, height, barCenterY };
   }
 
   function preferredSegment(segments) {
@@ -978,7 +1565,7 @@
   function inspectStage(lane, segment) {
     selectedLane = lane.id;
     selectedSegment = segment?.id;
-    for (const button of board.querySelectorAll('button')) {
+    for (const button of board.querySelectorAll('button[data-lane-id]')) {
       const selected = button.dataset.laneId === lane.id &&
         (!button.hasAttribute('data-segment-id') || button.dataset.segmentId === selectedSegment);
       button.classList.toggle('is-selected', selected);
@@ -1039,6 +1626,8 @@
     }
     const summary = segment?.summary || lane.currentAction;
     if (summary) inspector.append(node('p', 'logs-tl-summary', summary));
+    const files = segment && lane.segments.length ? segment.artifacts : lane.artifacts;
+    if (files.length) inspector.append(artifactButtons(lane, segment, files, true));
     const records = node('div', 'logs-tl-records');
     if (segment?.milestones?.length) records.append(stageEvents(segment.milestones, false));
     if (segment?.errors?.length) records.append(stageEvents(segment.errors, true));
@@ -1048,6 +1637,10 @@
   }
 
   function resetTimeline() {
+    resumeArtifactFocus = null;
+    artifactTracks.length = 0;
+    closeArtifactPopover(false);
+    closeArtifactPreview(false);
     timelineData = selectedLane = selectedSegment = null;
     for (const element of [board, inspector, byId('logs-tl-health')]) element.replaceChildren();
     for (const id of ['logs-tl-health', 'logs-tl-toolbar', 'logs-tl-scroll', 'logs-tl-message', 'logs-tl-inspector']) byId(id).hidden = true;
@@ -1064,10 +1657,11 @@
     const scroller = byId('logs-tl-scroll'), scrollLeft = scroller.scrollLeft;
     const focused = document.activeElement;
     const rows = node('div', 'logs-tl-rows'), centers = new Map();
+    artifactTracks.length = 0;
     let y = 0;
     for (const lane of lanes) {
-      const { row, height } = timelineLane(lane, position, ms);
-      centers.set(lane.id, y + height / 2);
+      const { row, height, barCenterY } = timelineLane(lane, position, ms);
+      centers.set(lane.id, y + barCenterY);
       y += height;
       rows.append(row);
     }
@@ -1076,6 +1670,7 @@
     board.replaceChildren(timelineRuler(data), rows);
     syncSegmentLabelVisibility();
     byId('logs-tl-toolbar').hidden = scroller.hidden = !lanes.length;
+    layoutArtifactTrays();
     const message = byId('logs-tl-message');
     message.hidden = Boolean(lanes.length);
     message.textContent = '这条任务还没有部门执行记录。';
@@ -1094,7 +1689,9 @@
       inspector.replaceChildren();
       if (selectedId !== null) clearDetail();
     }
-    if (focused && !focused.isConnected) {
+    if (focused?.dataset.artifactKey != null) {
+      restoreArtifactFocus(focused);
+    } else if (focused && !focused.isConnected) {
       const { laneId, segmentId, logId, eventList, stageLogs, stagePick } = focused.dataset;
       const restored = [...timeline.querySelectorAll('button')].find(({ dataset }) => {
         if (laneId != null) return dataset.laneId === laneId && dataset.segmentId === segmentId;
@@ -1105,6 +1702,7 @@
       restored?.focus({ preventScroll: true });
     }
     scroller.scrollLeft = scrollLeft;
+    if (artifactPopover) syncArtifactPopover();
     timelineData = data;
   }
 
@@ -1587,6 +2185,14 @@
     resetFilterPage({ restoreId: !usageMode() && selectedTrace === filters.trace ? selectedDetail?.id : null });
   }
   function suspendReads() {
+    if (!active) resumeArtifactFocus = null;
+    else if (timelineMode()) {
+      const focused = document.activeElement;
+      resumeArtifactFocus ??= artifactPreview?.trigger ?? artifactPopover?.trigger ??
+        (focused?.dataset.artifactKey != null ? focused : null);
+    }
+    closeArtifactPopover(false);
+    closeArtifactPreview(false);
     clearTimeout(timer);
     clearTimeout(searchTimer);
     clearTimeout(thresholdTimer);
@@ -1603,6 +2209,10 @@
   function updateVisibility({ refresh = true, restoreId = null } = {}) {
     clearTimeout(timer);
     if (!visible()) { suspendReads(); return; }
+    if (resumeArtifactFocus) {
+      restoreArtifactFocus(resumeArtifactFocus);
+      resumeArtifactFocus = null;
+    }
     const limit = usageMode() ? readThreshold() : null;
     if (pendingQuery() || limit !== null && limit !== minTokens) {
       applyFilters();
@@ -1784,6 +2394,17 @@
   });
   document.addEventListener('keydown', event => {
     if (!visible()) return;
+    if (artifactPreview || artifactPopover) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        if (artifactPreview) closeArtifactPreview();
+        else closeArtifactPopover();
+      } else if (artifactPreview && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+        event.preventDefault();
+        artifactPreview.step(event.key === 'ArrowLeft' ? -1 : 1);
+      }
+      return;
+    }
     const tag = document.activeElement?.tagName;
     const inField = tag && ['INPUT', 'SELECT', 'TEXTAREA'].includes(tag);
     if (event.key === '/' && !timelineMode() && !inField && !event.metaKey && !event.ctrlKey) {

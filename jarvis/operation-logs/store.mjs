@@ -2019,7 +2019,7 @@ function timelineText(value, fallback, limit=100) {
   const relativePath=/(?<![\p{L}\p{M}\p{N}_-])(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+(?![\p{L}\p{M}\p{N}_-])/u;
   const encodedPath=/%(?:25)*(?:2f|5c|2e)/i;
   // Allow decimal numbers and versions such as v2.1.3 or V4.1 while catching filenames with extensions.
-  const dottedFile=/(?<![\p{L}\p{M}\p{N}_-])(?!(?:[A-Za-z]-?)?v?\d+(?:\.\d+)+(?![\p{L}\p{M}\p{N}_-]))[\p{L}\p{M}\p{N}_-]*\.(?:[A-Za-z][A-Za-z0-9_-]{0,11}|\d{4})(?![\p{L}\p{M}\p{N}_-])/iu;
+  const dottedFile=/(?<![\p{L}\p{M}\p{N}_-])(?!(?:[A-Za-z]-?)?v?\d+(?:\.\d+)+(?![\p{L}\p{M}\p{N}_-]))[\p{L}\p{M}\p{N}_-]*\.(?:\p{L}[\p{L}\p{M}\p{N}_-]{0,11}|\d{4})(?![\p{L}\p{M}\p{N}_-])/iu;
   if (quotedIdentifier || schemaError || diagnostic.test(line) || buildFile.test(line) ||
       windowsPath.test(line) || unixPath.test(line) || relativePath.test(line) ||
       encodedPath.test(line) || dottedFile.test(line)) return fallback;

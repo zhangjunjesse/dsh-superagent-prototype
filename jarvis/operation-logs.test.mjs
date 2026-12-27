@@ -49,7 +49,7 @@ async function open(t, { hash = '#logs', runtime = 'dsh', rows = [event(3), even
   w.fetch = async (url, options = {}) => {
     const parsed = new URL(url, w.location.href), path = parsed.pathname.replace(/^\/jarvis/, ''), method = options.method || 'GET';
     const request = { path, method, query: parsed.searchParams, body: options.body ? JSON.parse(options.body) : undefined }; requests.push(request);
-    if (backend.hook) { const response = await backend.hook(request); if (response) return response; }
+    if (backend.hook) { const response = await backend.hook(request, options); if (response) return response; }
     if (path === '/api/state') return Response.json(backend.state);
     if (path === '/api/system') return Response.json({ available: true, configured: true, revision: 1, rootId: 'root', nodes: [organization('root', null), organization('child', 'root')],
       defaults: { model, workerTools: ['read'] }, catalogs: { root: { tools: [], skills: [], complete: true } }, runtime: { instances: [] } });
@@ -2872,4 +2872,618 @@ test('执行图 regression: keeps each department on a single compact row and hi
   pills[1].click();
   assert.equal(ui.d.activeElement?.dataset.stagePick, 'm2');
   assert.equal(ui.view.querySelector('.logs-tl-segment.is-selected')?.dataset.segmentId, 'm2');
+});
+
+function timelineArtifact(name, kind, title = name, organizationId = 'dept-dev') {
+  const url = '/jarvis/api/system/' + organizationId + '/artifacts/sample/' + encodeURIComponent(name);
+  return { name, kind, title, organizationId, ticketId: 'sample', assignmentId: null, at: timelineTime(70), size: 39424,
+    ext: name.split('.').at(-1), url, downloadUrl: url + '?download=1' };
+}
+
+function sampleOutputs() {
+  return [timelineArtifact('report.md', 'doc', '报告'), timelineArtifact('data.json', 'data', '数据'),
+    timelineArtifact('preview.png', 'image', '预览图'), timelineArtifact('changes.diff', 'code', '改动'),
+    timelineArtifact('build.log', 'log', '构建记录'), timelineArtifact('archive.zip', 'file', '压缩包')];
+}
+
+async function openOutputs(t, artifacts, { read, configure } = {}) {
+  const data = timelineFixture(sampleTraces[2].traceId);
+  const lane = data.lanes[1];
+  Object.assign(lane, { organizationId: 'dept-dev', organizationName: '开发部', artifacts });
+  lane.segments[0].artifacts = artifacts;
+  configure?.(data);
+  const ui = await openTimeline(t, { reply: traceId => ({ ...data, traceId }) });
+  const respond = ui.backend.hook;
+  ui.backend.hook = (request, options) => request.path.includes('/artifacts/')
+    ? read?.(request.path.split('/').at(-1), options.signal) : respond(request);
+  await ui.enter();
+  return { ...ui, data, board: ui.id('logs-tl-board'),
+    icons: () => [...ui.id('logs-tl-board').querySelectorAll('.logs-tl-artifact-btn')],
+    popover: () => ui.d.querySelector('.logs-tl-artifact-popover'), modal: () => ui.d.querySelector('.logs-artifact-modal'),
+    key: key => ui.d.dispatchEvent(new ui.w.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })) };
+}
+
+test('时间轴输出物只显示小图标，按阶段靠左或靠右排，交接箭头跟随每行的阶段中心', async t => {
+  const outputs = sampleOutputs().slice(0, 4);
+  const ui = await openOutputs(t, outputs);
+  const style = ui.d.createElement('style');
+  style.textContent = readFileSync(new URL('operation-logs.css', publicRoot), 'utf8');
+  ui.d.head.append(style);
+  const css = node => ui.w.getComputedStyle(node);
+  const rows = () => [...ui.board.querySelectorAll('.logs-tl-lane')];
+  const arrows = () => [...ui.board.querySelectorAll('.logs-tl-arrows path')].map(path => [
+    Number(path.parentNode.getAttribute('y')), Number(path.getAttribute('d').split(' ').at(-1)),
+  ]);
+  const legend = ui.view.querySelector('.logs-tl-legend li:last-child');
+  assert.equal(legend.textContent.trim(), '输出物');
+  assert.equal(css(legend.querySelector('[data-swatch="artifact"][aria-hidden="true"]')).width, '10px');
+  assert.deepEqual(rows().map(row => [row.style.height, row.classList.contains('has-artifacts')]), [['64px', false], ['78px', true]]);
+  // The arrows begin and end at the bar edges, 15px above/below the center.
+  assert.deepEqual(arrows(), [[32 + 15, 28], [64 + 26 - 15, -28]]);
+  const tray = rows()[1].querySelector('.logs-tl-artifacts');
+  assert.equal(tray.dataset.align, 'end');
+  assert.equal(parseFloat(tray.style.left).toFixed(3), '91.234');
+  assert.equal(css(tray).top, '46px');
+  assert.equal(css(tray).transform, 'translateX(-100%)');
+  assert.equal(css(rows()[1].querySelector('.logs-tl-segment')).top, '26px');
+  assert.equal(tray.querySelector('.logs-tl-artifact-more'), null);
+  assert.equal(ui.icons().length, 4);
+  for (const [index, button] of ui.icons().entries()) {
+    const { title, name } = outputs[index];
+    assert.equal(button.type, 'button');
+    assert.equal(button.title, title + ' (' + name + ')');
+    assert.equal(button.getAttribute('aria-label'), '查看输出物：' + title);
+    assert.equal(css(button).width, '20px');
+    const svg = button.querySelector('svg');
+    assert.equal(svg.namespaceURI, 'http://www.w3.org/2000/svg');
+    assert.equal(svg.getAttribute('width'), '13');
+    assert.equal(svg.getAttribute('height'), '13');
+    assert.equal(ui.board.textContent.includes(name), false);
+    assert.equal(ui.board.textContent.includes(title), false);
+  }
+  assert.equal(ui.requests.some(r => r.path.includes('/artifacts/')), false);
+  const first = ui.data.lanes[0], note = timelineArtifact('note.txt', 'doc', '记录', first.organizationId);
+  first.artifacts = first.segments[1].artifacts = [note];
+  await ui.tick();
+  const left = rows()[0].querySelector('.logs-tl-artifacts');
+  assert.equal(left.dataset.align, 'start');
+  assert.equal(left.style.left, '1%');
+  assert.equal(css(rows()[0].querySelector('.logs-tl-error-dot')).top, '10px');
+  assert.deepEqual(arrows(), [[26 + 15, 48], [78 + 26 - 15, -48]]);
+});
+
+test('时间轴输出物忽略不属于本部门或路径无效的链接，空行也保留该部门已核实的文件', async t => {
+  const file = timelineArtifact('report.md', 'doc');
+  const base = file.url.slice(0, -file.name.length);
+  const invalid = ['../x.md', '%2e%2E/x.md', 'a//b', '%2f', '%5c', 'a%3ab', 'a%0ab', '%00', '%ff', 'file?q', 'a#b',
+    'report%E2%80%A8part.md', 'report%E2%80%A9part.md']
+    .map(value => base + value).concat(['javascript:void(0)', file.url.replace('dept-dev', 'dept-spec'), file.url.replace('sample', '%2E')]);
+  const mismatches = [{ organizationId: undefined }, { organizationId: null }, { organizationId: 'dept-spec' },
+    { ticketId: undefined }, { ticketId: null }, { ticketId: 'another' }];
+  const ui = await openOutputs(t, [
+    ...invalid.map(url => ({ ...file, url })),
+    ...mismatches.map((fields, i) => ({ ...timelineArtifact('file-' + i + '.md', 'doc'), ...fields })),
+  ], { read: () => new Response('内容') });
+  assert.equal(ui.board.querySelector('.has-artifacts,.logs-tl-artifacts'), null);
+  assert.equal(ui.view.querySelector('.logs-tl-inspector-artifacts'), null);
+  const lane = ui.data.lanes[1];
+  lane.segments = [];
+  lane.artifacts = [{ ...file, url: base + '%40version/report.md' }];
+  await ui.tick();
+  assert.equal(ui.icons().length, 1);
+  ui.board.querySelector('.logs-tl-lane-header[data-lane-id="second"]').click();
+  const chip = ui.view.querySelector('.logs-tl-inspector-artifacts .logs-tl-artifact-chip');
+  assert.ok(chip.textContent.includes(file.title));
+  chip.click();
+  assert.equal(ui.modal().querySelector('[data-artifact-nav]'), null);
+  assert.equal(ui.modal().querySelector('[download]').getAttribute('href'), base + '%40version/report.md?download=1');
+  ui.key('Escape');
+});
+
+test('时间轴输出物的图标、清单和预览标题不会显示本机目录', async t => {
+  const paths = [
+    '输出到/示例文件.md', '输出到/项目<甲>组/示例文档.md', '/ 临时文件.md',
+    '报告 /Users/private-folder/工作/report.md', 'C:\\private-folder\\reports\\report.md',
+    '\\\\private-folder\\share\\report.md', '生成位置：/dir/private-folder/report.md',
+    '/tmp/private-folder/report.md', '下载自 D:/private-folder/report.md',
+  ];
+  const prose = ['完成/取消/改期', 'Before/After 对比', '1/2', 'PR #55'];
+  const files = [...paths, ...prose].map((title, i) => timelineArtifact('report-' + i + '.md', 'doc', title));
+  const expected = files.map((file, i) => i < paths.length ? file.name : file.title);
+  const ui = await openOutputs(t, files, { read: () => new Response('报告正文') });
+  const check = element => {
+    assert.doesNotMatch(element.textContent, /private-folder/);
+    for (const item of element.querySelectorAll('[title],[aria-label]')) {
+      assert.doesNotMatch(item.title + ' ' + item.getAttribute('aria-label'), /private-folder/);
+    }
+  };
+  check(ui.view);
+  assert.deepEqual(ui.icons().map(button => button.title), files.slice(0, 3).map(file => file.name));
+  ui.board.querySelector('.logs-tl-artifact-more').click();
+  check(ui.popover());
+  const items = ui.popover().querySelectorAll('.logs-tl-pop-item');
+  assert.deepEqual([...items].map(item => item.title), expected);
+  items[0].click();
+  for (const title of expected) {
+    check(ui.modal());
+    assert.equal(ui.id('logs-artifact-modal-title').textContent, title);
+    ui.key('ArrowRight');
+  }
+});
+
+test('时间轴输出物只列出所选阶段的文件，切到没有文件的审核阶段会隐藏清单', async t => {
+  const file = timelineArtifact('notes.txt', 'doc');
+  const ui = await openOutputs(t, [file], { configure(data) {
+    data.lanes[1].segments.push({ ...data.lanes[0].segments.at(-1), artifacts: [] });
+  } });
+  const strip = () => ui.view.querySelector('.logs-tl-inspector-artifacts');
+  assert.match(strip().textContent, /notes\.txt/);
+  ui.view.querySelector('[data-stage-pick="review"]').click();
+  assert.ok(!strip());
+  assert.equal(ui.icons().length, 1);
+  await ui.tick();
+  assert.ok(!strip());
+  ui.view.querySelector('[data-stage-pick="work"]').click();
+  assert.match(strip().textContent, /notes\.txt/);
+});
+
+test('时间轴输出物按同一部门不同轮次分别显示，重名文件预览对应的版本', async t => {
+  const files = ['first', 'second'].map(id => {
+    const item = timelineArtifact('notes.txt', 'doc', '报告');
+    const url = item.url.replace('/notes.txt', '/@version/' + id + '/' + 'a'.repeat(64) + '/notes.txt');
+    return { ...item, url, assignmentId: id, downloadUrl: url + '?download=1' };
+  });
+  const ui = await openOutputs(t, files, { configure(data) {
+    const lane = data.lanes[1], current = lane.segments[0];
+    lane.segments = [
+      { ...current, id: 'first', startedAt: timelineTime(0), endedAt: timelineTime(10), durationMs: 10000,
+        active: false, artifacts: [files[0]] },
+      { ...current, id: 'second', artifacts: [files[1]] },
+    ];
+  }, read: () => new Response('内容') });
+  const trays = [...ui.board.querySelectorAll('.logs-tl-artifacts')];
+  assert.equal(trays.length, 2);
+  assert.equal(ui.icons().length, 2);
+  for (const [index, tray] of trays.entries()) {
+    tray.querySelector('.logs-tl-artifact-btn').click();
+    assert.equal(ui.modal().querySelector('a[download]').getAttribute('href'), files[index].downloadUrl);
+    ui.key('Escape');
+  }
+});
+
+test('时间轴输出物在紧邻的短阶段均可点击，两端的图标都在时间轴内', async t => {
+  const files = [0, 1, 98, 99].map(i => timelineArtifact('report-' + i + '.txt', 'doc'));
+  const ui = await openOutputs(t, files, { configure(data) {
+    const lane = data.lanes[1];
+    lane.segments = [0, 1, 98, 99].map((start, i) => ({
+      ...lane.segments[0], id: 'segment-' + i, startedAt: timelineTime(start), endedAt: timelineTime(start + 1),
+      durationMs: 1000, active: false, artifacts: [files[i]],
+    }));
+  }, read: () => new Response('正文') });
+  // JSDOM does not lay out inline elements. Use the track's minimum width and
+  // the 20px button with 4px padding and 1px border on each side of the tray.
+  const width = 320, single = 30;
+  function checkTrays(expected) {
+    const trays = [...ui.board.querySelectorAll('.logs-tl-artifacts')];
+    const fileNames = [];
+    let edge = 0;
+    for (const tray of trays) {
+      const icons = [...tray.querySelectorAll('.logs-tl-artifact-btn')];
+      const more = tray.querySelector('.logs-tl-artifact-more');
+      const trayWidth = single + (icons.length - 1) * 23 + (more ? 27 : 0);
+      const anchor = parseFloat(tray.style.left) * (tray.style.left.endsWith('%') ? width / 100 : 1);
+      const left = tray.dataset.align === 'end' ? anchor - trayWidth : anchor;
+      assert.ok(left >= edge - .01, '相邻两组图标不应互相遮住，最左侧图标应在时间轴内');
+      edge = left + trayWidth;
+      assert.ok(edge <= width + .01, '右侧图标不应超出时间轴');
+      if (more) {
+        more.click();
+        fileNames.push(...[...ui.popover().querySelectorAll('a[download]')].map(link => link.download));
+        ui.key('Escape');
+      } else fileNames.push(...icons.map(icon => icon.title));
+    }
+    assert.deepEqual(fileNames.sort(), expected.map(file => file.name).sort());
+  }
+  checkTrays(files);
+  for (const icon of ui.icons()) {
+    icon.click();
+    assert.equal(ui.id('logs-artifact-modal-title').textContent, icon.title);
+    ui.key('Escape');
+  }
+  // Four full groups no longer fit. Each file must remain reachable once.
+  const lane = ui.data.lanes[1];
+  lane.artifacts = lane.segments.flatMap((segment, i) => {
+    segment.artifacts = files.map(file => timelineArtifact(i + '-' + file.name, 'doc'));
+    return segment.artifacts;
+  });
+  await ui.tick();
+  checkTrays(lane.artifacts);
+});
+
+test('时间轴输出物超过四项时可查看全部，列表能下载、预览、随时关闭，刷新时保留焦点', async t => {
+  const outputs = sampleOutputs();
+  outputs[0].title = '<img src=x onerror="window.xss=1">';
+  outputs[0].downloadUrl = 'javascript:void(0)';
+  const ui = await openOutputs(t, outputs, { read: () => new Response('构建已完成') });
+  const more = () => ui.board.querySelector('.logs-tl-artifact-more');
+  assert.equal(ui.icons().length, 3);
+  assert.equal(more().type, 'button');
+  assert.equal(more().textContent, '+3');
+  assert.equal(more().title, '查看全部 6 项输出物');
+  const strip = ui.view.querySelector('.logs-tl-inspector-artifacts');
+  assert.match(strip.textContent, /输出物\s*[(（]6[)）]/);
+  assert.equal(strip.querySelectorAll('.logs-tl-artifact-chip').length, 4);
+  const all = [...strip.querySelectorAll('button')].find(btn => /\+2\s*查看全部/.test(btn.textContent));
+  all.click();
+  assert.equal(ui.popover().querySelectorAll('.logs-tl-pop-item').length, 6);
+  ui.key('Escape');
+  assert.equal(ui.popover(), null);
+  const rect = ui.w.HTMLElement.prototype.getBoundingClientRect;
+  ui.w.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.matches('.logs-tl-artifact-more')) return { left: 985, top: 730, right: 1010, bottom: 750, width: 25, height: 20 };
+    if (this.matches('.logs-tl-artifact-popover')) return { width: 348, height: 340 };
+    return rect.call(this);
+  };
+  more().click();
+  const pop = ui.popover(), items = pop.querySelectorAll('.logs-tl-pop-item');
+  assert.equal(ui.id('logs-tl-scroll').contains(pop), false);
+  assert.ok(parseFloat(pop.style.left) >= 12 && parseFloat(pop.style.left) + 348 <= ui.w.innerWidth - 12);
+  assert.ok(parseFloat(pop.style.top) >= 12 && parseFloat(pop.style.top) + 340 <= 730);
+  assert.match(pop.textContent, /开发部.*共\s*6\s*项输出物.*report.md.*38\.5\s*KB/);
+  assert.equal(pop.querySelector('img,[onerror]'), null);
+  assert.equal(items.length, outputs.length);
+  const downloads = pop.querySelectorAll('a.logs-tl-pop-dl[download]');
+  assert.deepEqual([...downloads].map(link => link.getAttribute('href')), outputs.map(item => item.url + '?download=1'));
+  pop.querySelector('ul').dispatchEvent(new ui.w.Event('scroll'));
+  assert.equal(ui.popover(), pop);
+  items[4].focus();
+  await ui.tick();
+  assert.equal(ui.popover(), pop);
+  assert.equal(ui.d.activeElement, items[4]);
+  items[4].click();
+  assert.equal(ui.popover(), null);
+  await until(() => ui.modal()?.querySelector('.logs-artifact-code'));
+  assert.equal(ui.id('logs-artifact-modal-title').textContent, '构建记录');
+  assert.match(ui.modal().textContent, /5\s*\/\s*6/);
+  ui.key('Escape');
+  assert.equal(ui.modal(), null);
+  assert.equal(ui.d.activeElement, more());
+  for (const close of [() => more().click(), () => ui.board.click(),
+    () => ui.id('logs-tl-scroll').dispatchEvent(new ui.w.Event('scroll')), () => ui.w.dispatchEvent(new ui.w.Event('resize'))]) {
+    more().click();
+    assert.ok(ui.popover());
+    close();
+    assert.equal(ui.popover(), null);
+  }
+});
+
+test('时间轴输出物清单随刷新替换文件和下载地址，保留焦点并按新顺序预览', async t => {
+  const files = sampleOutputs();
+  const ui = await openOutputs(t, files, { read: name => new Response(name) });
+  const more = () => ui.board.querySelector('.logs-tl-artifact-more');
+  more().click();
+  const card = ui.popover(), downloads = () => [...card.querySelectorAll('.logs-tl-pop-dl')];
+  downloads()[4].focus();
+  files.splice(0, 2, timelineArtifact('latest.log', 'log', '最新进度'));
+  files[3].title = '更新后的记录';
+  await ui.tick();
+  assert.equal(ui.popover(), card);
+  assert.equal(more().getAttribute('aria-expanded'), 'true');
+  assert.match(card.textContent, /共 5 项输出物.*最新进度.*更新后的记录/);
+  assert.doesNotMatch(card.textContent, /report\.md|data\.json/);
+  assert.deepEqual(downloads().map(link => link.getAttribute('href')), files.map(file => file.downloadUrl));
+  assert.ok(ui.d.activeElement === downloads()[3]);
+  files[3] = timelineArtifact('updated.log', 'log', '本次记录');
+  await ui.tick();
+  assert.ok(ui.d.activeElement === downloads()[3]);
+  assert.equal(downloads()[3].getAttribute('href'), files[3].downloadUrl);
+  assert.doesNotMatch(card.textContent, /build\.log/);
+  card.querySelector('.logs-tl-pop-item').click();
+  await until(() => ui.modal()?.querySelector('.logs-artifact-code'));
+  assert.equal(ui.modal().querySelector('.logs-artifact-code').textContent, 'latest.log');
+  assert.match(ui.modal().textContent, /1\s*\/\s*5/);
+  ui.key('Escape');
+  assert.ok(ui.d.activeElement === more());
+});
+
+test('时间轴输出物减少至四项或更少时关闭清单，焦点回到该部门的文件', async t => {
+  const files = sampleOutputs();
+  const ui = await openOutputs(t, files);
+  ui.board.querySelector('.logs-tl-artifact-more').click();
+  files.length = 3;
+  await ui.tick();
+  assert.equal(ui.popover(), null);
+  assert.ok(ui.icons().includes(ui.d.activeElement));
+
+  files.push(...sampleOutputs().slice(3));
+  await ui.tick();
+  ui.view.querySelector('.logs-tl-inspector-more').click();
+  assert.ok(ui.popover());
+  files.length = 4;
+  await ui.tick();
+  assert.equal(ui.popover(), null);
+  assert.ok(ui.d.activeElement.matches('.logs-tl-artifact-chip'));
+
+  files.push(...sampleOutputs().slice(4));
+  await ui.tick();
+  ui.board.querySelector('.logs-tl-artifact-more').click();
+  ui.data.lanes[1].segments[0].id += '-latest';
+  files.length = 3;
+  await ui.tick();
+  assert.equal(ui.popover(), null);
+  assert.ok(ui.icons().includes(ui.d.activeElement));
+});
+
+test('时间轴输出物可原地阅读 Markdown、JSON、图片和差异，标题及正文中的标签只显示为文字', async t => {
+  const outputs = sampleOutputs().slice(0, 4);
+  const hostile = '<img onerror="window.xss=1" src=x><script>window.xss=2</script>';
+  outputs[0].title = hostile;
+  const markdown = ['# 标题', '## 小节', '### 细节', '#### 补充', '', '正文 **要点** 和 `例子`', hostile,
+    '', '- 清单', '', '1. 步骤', '', '> 引用', '', '| 甲 | 乙 |', '| --- | --- |', '| 1 | 2 |', '',
+    '```js', hostile, '```'].join('\n');
+  const content = { 'report.md': markdown, 'data.json': '{"值":1}', 'changes.diff': '@@ -1 +1 @@\n-旧的\n+新的' + hostile };
+  const ui = await openOutputs(t, outputs, { read: name => new Response(content[name]) });
+  const icon = ui.icons()[0];
+  icon.focus();
+  icon.click();
+  const modal = ui.modal();
+  assert.ok(modal);
+  const dialog = '[role="dialog"][aria-modal="true"][aria-labelledby="logs-artifact-modal-title"]';
+  assert.ok(modal.matches(dialog) || modal.querySelector(dialog));
+  assert.equal(ui.id('logs-artifact-modal-title').textContent, hostile);
+  assert.match(modal.textContent, /开发部.*report.md.*38\.5\s*KB/);
+  assert.match(modal.textContent, /1\s*\/\s*4/);
+  assert.equal(modal.querySelector('a[target="_blank"][rel~="noopener"][rel~="noreferrer"]').getAttribute('href'), outputs[0].url);
+  assert.equal(modal.querySelector('a[download]').getAttribute('href'), outputs[0].downloadUrl);
+  const md = () => modal.querySelector('.logs-artifact-markdown');
+  await until(md);
+  for (const [selector, text] of [['h1', '标题'], ['h2', '小节'], ['h3', '细节'], ['h4', '补充'],
+    ['p strong', '要点'], ['p code', '例子'], ['ul li', '清单'], ['ol li', '步骤'], ['blockquote', '引用'],
+    ['table th', '甲'], ['table td', '1'], ['pre', hostile]]) assert.equal(md().querySelector(selector)?.textContent.trim(), text, selector);
+  assert.ok(md().querySelector('p').textContent.includes('正文'));
+  assert.equal(modal.querySelector('img,script,[onerror]'), null);
+  modal.querySelector('[data-artifact-view="raw"]').click();
+  assert.equal(modal.querySelector('pre').textContent, markdown);
+  modal.querySelector('[data-artifact-view="rendered"]').click();
+  assert.ok(md().querySelector('table'));
+  const nav = action => ui.modal().querySelector('[data-artifact-nav="' + action + '"]').click();
+  nav('next');
+  await until(() => ui.modal().querySelector('pre.logs-artifact-code')?.textContent === JSON.stringify({ 值: 1 }, null, 2));
+  assert.equal(ui.id('logs-artifact-modal-title').textContent, '数据');
+  ui.key('ArrowRight');
+  const image = ui.modal().querySelector('img.logs-artifact-img');
+  assert.equal(image.getAttribute('src'), outputs[2].url);
+  assert.equal(image.alt, outputs[2].title);
+  image.dispatchEvent(new ui.w.Event('error'));
+  assert.match(ui.modal().textContent, /无法|失败/);
+  nav('next');
+  await until(() => ui.modal().querySelector('pre.logs-artifact-code.logs-artifact-diff'));
+  for (const [kind, prefix] of [['add', '+新的'], ['del', '-旧的'], ['hunk', '@@']]) {
+    assert.ok(ui.modal().querySelector('.logs-artifact-diff [data-line="' + kind + '"]').textContent.startsWith(prefix));
+  }
+  assert.equal(ui.modal().querySelector('img,script,[onerror]'), null);
+  assert.equal(ui.w.xss, undefined);
+  ui.key('ArrowLeft');
+  assert.equal(ui.modal().querySelector('img.logs-artifact-img').getAttribute('src'), outputs[2].url);
+  nav('prev');
+  assert.equal(ui.id('logs-artifact-modal-title').textContent, '数据');
+  ui.modal().querySelector('[aria-label="关闭预览"]').click();
+  assert.equal(ui.modal(), null);
+  assert.equal(ui.d.activeElement, icon);
+});
+
+test('时间轴输出物在隔离窗口中预览网页，无法直接预览的文件保留打开和下载入口', async t => {
+  const web = timelineArtifact('report.html', 'doc'), pdf = timelineArtifact('report.pdf', 'doc');
+  const ui = await openOutputs(t, [web, pdf], { read: () => new Response(null, { status: 404 }) });
+  const chip = ui.view.querySelector('.logs-tl-artifact-chip');
+  chip.focus();
+  chip.click();
+  const frame = ui.modal().querySelector('iframe.logs-artifact-frame');
+  assert.equal(frame.getAttribute('sandbox'), 'allow-scripts');
+  assert.equal(frame.getAttribute('src'), web.url);
+  assert.equal(frame.title, web.title);
+  frame.dispatchEvent(new ui.w.Event('load'));
+  await until(() => ui.modal().textContent.includes('暂时无法加载该输出物，可尝试下载查看'));
+  assert.equal(ui.requests.filter(r => r.path.endsWith('/report.html') && r.method === 'HEAD').length, 1);
+  assert.equal(ui.modal().querySelector('iframe'), null);
+  ui.key('ArrowRight');
+  assert.equal(ui.modal().querySelector('iframe'), null);
+  assert.match(ui.modal().textContent, /暂不支持页内直接预览此格式/);
+  assert.equal(ui.modal().querySelector('a[target="_blank"]').getAttribute('href'), pdf.url);
+  assert.equal(ui.modal().querySelector('a[download]').getAttribute('href'), pdf.downloadUrl);
+  ui.modal().click();
+  assert.equal(ui.modal(), null);
+  assert.equal(ui.d.activeElement, chip);
+});
+
+test('时间轴输出物限制 Markdown 预览字节数，JSON 不完整时显示原文，读取失败时提示下载', async t => {
+  const files = sampleOutputs().slice(0, 2).concat(timelineArtifact('error.txt', 'doc'), timelineArtifact('readme.txt', 'doc'));
+  const ui = await openOutputs(t, files, { read: name => {
+    if (name === 'report.md') return new Response('文'.repeat(180000) + '结尾');
+    if (name === 'data.json') return new Response('{"未写完":');
+    if (name === 'error.txt') return new Response('错误详情', { status: 404 });
+    throw new Error('连接失败');
+  } });
+  ui.icons()[0].click();
+  await until(() => ui.modal()?.querySelector('.logs-artifact-markdown'));
+  assert.match(ui.modal().textContent, /512\s*KB|截断/);
+  ui.modal().querySelector('[data-artifact-view="raw"]').click();
+  const raw = ui.modal().querySelector('pre').textContent;
+  assert.ok(Buffer.byteLength(raw) <= 512 * 1024 && Buffer.byteLength(raw) > 511 * 1024);
+  assert.doesNotMatch(raw, /结尾|\ufffd/);
+  ui.key('ArrowRight');
+  await until(() => ui.modal().querySelector('pre.logs-artifact-code')?.textContent === '{"未写完":');
+  for (const file of files.slice(2)) {
+    ui.key('ArrowRight');
+    await until(() => ui.modal().textContent.includes('暂时无法加载该输出物，可尝试下载查看'));
+    assert.equal(ui.modal().querySelector('a[download]').getAttribute('href'), file.downloadUrl);
+    assert.doesNotMatch(ui.modal().textContent, /错误详情|连接失败/);
+  }
+});
+
+test('时间轴输出物对 JSON、代码、日志和差异都按字节限制预览，中文保持完整', async t => {
+  const files = [timelineArtifact('sample.json', 'data'), timelineArtifact('source.js', 'code'),
+    timelineArtifact('build.log', 'log'), timelineArtifact('changes.diff', 'code')];
+  const text = '字'.repeat(180000) + '结束';
+  const ui = await openOutputs(t, files, { read: name => new Response(name === 'sample.json' ? JSON.stringify({ value: text }) : text) });
+  for (const [i, file] of files.entries()) {
+    ui.icons()[i].click();
+    await until(() => ui.modal().querySelector('pre.logs-artifact-code'));
+    const body = ui.modal().querySelector('.logs-artifact-body'), raw = body.querySelector('pre').textContent;
+    const bytes = Buffer.byteLength(raw);
+    assert.ok(bytes <= 512 * 1024 && bytes > 511 * 1024, file.name + ' 实际字节数 ' + bytes);
+    assert.doesNotMatch(raw, /结束|\ufffd/);
+    assert.match(body.querySelector('.logs-artifact-note').textContent, /512\s*KB/);
+    assert.equal(body.querySelector('a[download]').getAttribute('href'), file.downloadUrl);
+    ui.key('Escape');
+  }
+});
+
+test('时间轴输出物的大整数不丢精度，排版后的 JSON 不超出预览上限', async t => {
+  const files = [timelineArtifact('records.json', 'data'), timelineArtifact('rows.json', 'data')];
+  const big = '{"id":9007199254740993,"items":[-123456789012345678901]}';
+  const rows = '[' + '0,'.repeat(110000) + '1]';
+  const ui = await openOutputs(t, files, { read: name => new Response(name === 'records.json' ? big : rows) });
+  const text = () => ui.modal().querySelector('pre.logs-artifact-code')?.textContent;
+  ui.icons()[0].click();
+  await until(text);
+  assert.match(text(), /9007199254740993/);
+  assert.match(text(), /-123456789012345678901/);
+  ui.key('ArrowRight');
+  await until(() => text()?.startsWith('['));
+  assert.ok(Buffer.byteLength(text()) <= 512 * 1024);
+  assert.deepEqual(JSON.parse(text()), JSON.parse(rows));
+});
+
+test('时间轴输出物在 JSON 中保留高精度小数和科学计数法的原文', async t => {
+  const numbers = ['123456789012345.51', '-0.000123456789012345', '1e400', '2.5e+12', '3E-11'];
+  const ordinary = { 标题: '记录中的 "1e400"', 数值: 3.14 };
+  const values = numbers.map(number => '{"数值":' + number + '}').concat(JSON.stringify(ordinary));
+  const files = values.map((_, i) => timelineArtifact(i + '.json', 'data'));
+  const ui = await openOutputs(t, files, { read: name => new Response(values[parseInt(name, 10)]) });
+  ui.icons()[0].click();
+  const code = () => ui.modal().querySelector('pre.logs-artifact-code');
+  for (const [i, raw] of values.entries()) {
+    if (i) ui.key('ArrowRight');
+    await until(code);
+    assert.equal(code().textContent, i === values.length - 1 ? JSON.stringify(ordinary, null, 2) : raw);
+  }
+});
+
+test('时间轴输出物预览差异最多显示三千行，能直接下载完整文件', async t => {
+  const file = timelineArtifact('changes.patch', 'code');
+  const patch = Array.from({ length: 3001 }, (_, i) => '+第' + (i + 1) + '行').join('\n');
+  const ui = await openOutputs(t, [file], { read: () => new Response(patch) });
+  ui.icons()[0].click();
+  await until(() => ui.modal().querySelector('.logs-artifact-diff'));
+  const body = ui.modal().querySelector('.logs-artifact-body'), diff = body.querySelector('.logs-artifact-diff');
+  assert.equal(diff.querySelectorAll('span').length, 3000);
+  assert.match(diff.textContent, /第3000行/);
+  assert.doesNotMatch(diff.textContent, /第3001行/);
+  assert.match(body.querySelector('.logs-artifact-note').textContent, /3,?000\s*行/);
+  assert.equal(body.querySelector('a[download]').getAttribute('href'), file.downloadUrl);
+});
+
+test('时间轴输出物增加到五项、切换预览和重新显示页面后，键盘焦点仍可用', async t => {
+  const files = sampleOutputs().slice(0, 4);
+  const ui = await openOutputs(t, files, { read: () => new Response('正文') });
+  const more = () => ui.board.querySelector('.logs-tl-artifact-more');
+  ui.icons()[3].focus();
+  files.push(timelineArtifact('extra.log', 'log'));
+  await ui.tick();
+  assert.ok(more() && ui.d.activeElement === more());
+  more().click();
+  await ui.setVisibility('hidden');
+  assert.ok(!ui.popover());
+  await ui.setVisibility('visible');
+  await until(ui.ready);
+  assert.ok(ui.d.activeElement === more());
+
+  ui.icons()[0].focus();
+  ui.icons()[0].click();
+  await until(() => ui.modal().querySelector('[data-artifact-view="raw"]'));
+  ui.modal().querySelector('[data-artifact-view="raw"]').focus();
+  ui.key('ArrowRight');
+  await until(() => ui.modal().querySelector('pre.logs-artifact-code'));
+  assert.ok(ui.modal().contains(ui.d.activeElement));
+  for (const [selector, key, i] of [['a[download]', 'ArrowLeft', 0], ['a[target="_blank"]', 'ArrowRight', 1]]) {
+    ui.modal().querySelector(selector).focus();
+    ui.key(key);
+    assert.equal(ui.id('logs-artifact-modal-title').textContent, files[i].title);
+    assert.ok(ui.d.activeElement.matches(selector));
+    assert.equal(ui.d.activeElement.getAttribute('href'), i === 0 ? files[i].downloadUrl : files[i].url);
+  }
+  await ui.setVisibility('hidden');
+  assert.ok(!ui.modal());
+  await ui.setVisibility('visible');
+  await until(ui.ready);
+  assert.ok(ui.d.activeElement === ui.icons()[0]);
+});
+
+test('时间轴输出物切换和退出会取消读取，迟到的结果不能覆盖新文件，刷新保留预览和焦点', async t => {
+  const loads = [];
+  const ui = await openOutputs(t, sampleOutputs().slice(0, 2), { read: (name, signal) => {
+    const request = Promise.withResolvers();
+    loads.push({ name, signal, ...request });
+    return request.promise;
+  } });
+  ui.icons()[0].click();
+  await until(() => loads.length === 1);
+  assert.equal(loads[0].signal.aborted, false);
+  assert.match(ui.modal().textContent, /读取|加载/);
+  ui.key('ArrowRight');
+  await until(() => loads.length === 2);
+  assert.equal(loads[0].signal.aborted, true);
+  assert.equal(loads[1].signal.aborted, false);
+  loads[1].resolve(Response.json({ result: '新文件' }));
+  await until(() => ui.modal().querySelector('pre')?.textContent.includes('新文件'));
+  loads[0].resolve(new Response('迟到的内容'));
+  const modal = ui.modal(), close = modal.querySelector('[aria-label="关闭预览"]');
+  close.focus();
+  ui.data.lanes[1].currentAction = '进度已更新';
+  await ui.tick();
+  assert.equal(ui.timelineRequests().length, 2);
+  assert.equal(ui.modal(), modal);
+  assert.equal(ui.d.activeElement, close);
+  assert.match(modal.textContent, /新文件/);
+  assert.doesNotMatch(modal.textContent, /迟到的内容/);
+  assert.equal(loads.length, 2);
+  ui.key('ArrowLeft');
+  await until(() => loads.length === 3);
+  ui.key('Escape');
+  assert.equal(loads[2].signal.aborted, true);
+  assert.equal(ui.modal(), null);
+  assert.equal(ui.d.activeElement, ui.icons()[0]);
+  loads[2].resolve(new Response('退出后的内容'));
+  await delay(0);
+  assert.equal(ui.modal(), null);
+});
+
+test('时间轴输出物在切换任务、退出时间轴或离开日志时自动关闭', async t => {
+  const ui = await openOutputs(t, sampleOutputs(), { read: () => new Response('内容') });
+  const more = () => ui.board.querySelector('.logs-tl-artifact-more').click();
+  more();
+  assert.ok(ui.popover());
+  ui.d.querySelector('[data-pick-trace="sample-late"]').click();
+  await until(ui.ready);
+  assert.equal(ui.popover(), null);
+  ui.icons()[0].click();
+  assert.ok(ui.modal());
+  ui.d.querySelector('[data-pick-trace="sample-early"]').click();
+  await until(ui.ready);
+  assert.equal(ui.modal(), null);
+  ui.icons()[0].click();
+  ui.d.querySelector('[data-log-mode="all"]').click();
+  await until(() => ui.view.hidden);
+  assert.equal(ui.modal(), null);
+  await ui.enter();
+  more();
+  await ui.setVisibility('hidden');
+  assert.equal(ui.popover(), null);
+  await ui.setVisibility('visible');
+  await until(ui.ready);
+  ui.icons()[0].click();
+  await ui.go('');
+  assert.equal(ui.modal(), null);
+  assert.equal(ui.popover(), null);
 });

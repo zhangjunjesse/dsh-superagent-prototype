@@ -17,7 +17,7 @@ import { SystemControl, SystemControlError } from '../process-runtime/control.mj
 import { workerCatalog } from '../process-runtime/worker-catalog.mjs';
 import { handleConversationRequest } from '../process-runtime/conversation-http.mjs';
 import { handleArtifactRequest } from '../process-runtime/artifact-http.mjs';
-import { OperationLogs } from '../operation-logs/index.mjs';
+import { OperationLogs, attachTimelineArtifacts } from '../operation-logs/index.mjs';
 import { readOriginalAdoption } from '../process-runtime/original-adoption.mjs';
 import { registerOriginalManagement } from './original-management.mjs';
 import { localShutdownState, registerLocalShutdown } from './local-shutdown.mjs';
@@ -334,7 +334,12 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         if (req.method !== 'GET') throw new UserError('运行日志只支持读取', 405);
         if (path === '/api/logs') return json(res, 200, await logs.list(new URL(req.url, `http://${host}`).searchParams));
         if (path === '/api/logs/usage') return json(res, 200, await logs.usage(new URL(req.url, `http://${host}`).searchParams));
-        if (path === '/api/logs/timeline') return json(res, 200, await logs.timeline(new URL(req.url, `http://${host}`).searchParams));
+        if (path === '/api/logs/timeline') {
+          const timeline = await logs.timeline(new URL(req.url, `http://${host}`).searchParams);
+          try { attachTimelineArtifacts(timeline, await tasks?.timelineArtifacts?.(timeline.traceId)); }
+          catch { attachTimelineArtifacts(timeline, null); }
+          return json(res, 200, timeline);
+        }
         const match = /^\/api\/logs\/([1-9][0-9]*)$/.exec(path);
         if (match && Number.isSafeInteger(Number(match[1]))) return json(res, 200, await logs.detail(Number(match[1])));
         throw new UserError('未找到此日志记录', 404);

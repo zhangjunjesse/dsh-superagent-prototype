@@ -1,10 +1,13 @@
 import { test } from 'node:test';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, StatementSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs, { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createServer, request as httpRequest } from 'node:http';
+import { duplexPair } from 'node:stream';
 import { GatewayLedger, key } from '../../lib/jarvis-gateway.js';
 import { Store } from '../../lib/process-runtime.js';
 import { TaskVisibility, parseTaskQuery } from './task-visibility.mjs';
@@ -12,7 +15,7 @@ import { createJarvisHandler } from './index.mjs';
 
 const at = '2026-11-18T01:00:00.000Z', later = '2026-11-18T02:00:00.000Z';
 function fixture(t, ids = ['root', 'studio']) {
-  const directory = mkdtempSync(join(tmpdir(), 'jarvis-task-visibility-')), rootDir = join(directory, 'system'), stores = {}, ledgers = {};
+  const directory = mkdtempSync(join(realpathSync(tmpdir()), 'jarvis-task-visibility-')), rootDir = join(directory, 'system'), stores = {}, ledgers = {};
   const nodes = ids.map(id => ({ id, parent: id === 'root' ? null : 'root', name: id === 'root' ? '集团中枢' : `组织${id}` }));
   const phases = new Map(ids.map(id => [id, 'running']));
   for (const id of ids) {
@@ -25,12 +28,13 @@ function fixture(t, ids = ['root', 'studio']) {
   const runtime = { store: { sessionBinding: () => binding, setting: name => settings.get(name) }, state: async () => ({ binding, runtime: 'dsh', turns: [] }),
     gateway: { service: () => undefined, legacyService: () => undefined } };
   const system = { rootDir, nodes, manager: { status: () => ({ instances: [...phases].map(([instanceId, phase]) => ({ instanceId, phase })) }),
+    instance: id => ({ config: { stateDir: join(rootDir, 'instances', id, 'state'), workspace: join(rootDir, 'files', id) } }),
     state: () => { throw new Error('Task reads must never invoke state/tick'); }, gateway: () => { throw new Error('Task reads must never invoke Gateway'); },
     management: () => { throw new Error('Task reads must never start a management owner'); } } };
   const tasks = new TaskVisibility({ runtime, system });
   t.after(() => {
     for (const ledger of Object.values(ledgers)) ledger.close(); for (const store of Object.values(stores)) store.close();
-    assert.equal(dirname(resolve(directory)), resolve(tmpdir())); assert.ok(basename(directory).startsWith('jarvis-task-visibility-'));
+    assert.equal(dirname(resolve(directory)), realpathSync(tmpdir())); assert.ok(basename(directory).startsWith('jarvis-task-visibility-'));
     rmSync(directory, { recursive: true, force: true });
   });
   return { directory, rootDir, stores, ledgers, runtime, system, phases, tasks, settings, bind: value => { binding = value; } };
@@ -179,6 +183,14 @@ test('a child completing its work does not mark the owning JW complete before pa
 test('group task follows historical assignment bindings to the actual leaf and its artifacts after a move', t => {
   const f = fixture(t, ['root', 'studio', 'research']), first = delegated(f);
   const leaf = ticket('leaf'), manager = first.child, assignment = manager.assignments[0];
+  first.parent.assignments[0].executionTarget = 'studio';
+  assignment.executionTarget = 'research';
+  f.stores.root.tickets.save(first.parent);
+  f.stores.studio.tickets.save(manager);
+  const { stateDir, workspace } = f.system.manager.instance('research').config;
+  leaf.execution.directory = workspace;
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, 'report.csv'), 'a,b');
   const request = { ...first.request, delegationId: 'second', parentTicketId: manager.id, parentAssignmentId: assignment.id,
     parentDecisionId: manager.decisionId, targetInstanceId: 'research', path: ['root', 'studio'] };
   leaf.mandate.basis = { via: 'delegation', delegation: { ...request, parentInstanceId: 'studio' } };
@@ -195,8 +207,15 @@ test('group task follows historical assignment bindings to the actual leaf and i
     [['root', 'studio', first.parent.id, manager.id], ['studio', 'research', manager.id, leaf.id]]);
   assert.equal(item.execution.workerId, 'worker-leaf'); assert.equal(item.execution.instanceId, 'research');
   assert.deepEqual(item.delegations[1].artifacts, [artifact]); assert.equal(item.delegations[1].report.summary, 'export verified');
+  const timelineFiles = () => f.tasks.timelineArtifacts(item.logs.traceId).get(artifact.instanceId);
+  assert.equal(timelineFiles(), undefined, 'a delegated link alone cannot authorize an existing file');
+  writeFileSync(join(stateDir, 'task-files.json'), JSON.stringify({
+    version: 1, tasks: { [leaf.id]: { workspace, artifacts: [{ path: 'report.csv' }] } },
+  }));
+  assert.deepEqual(timelineFiles().map(file => [file.url, file.kind, file.size]), [[url, 'data', null]]);
   assert.equal(f.tasks.list({ organizationId: 'research' }).items[0].logs.traceId, `work:root:${first.workRef}`);
   leaf.mandate.basis.delegation.parentAssignmentId = 'other-assignment'; f.stores.research.tickets.save(leaf);
+  assert.equal(timelineFiles(), undefined);
   const mismatch = f.tasks.detail(first.workRef, { conversationId: 'conversation-a' }).item;
   assert.equal(mismatch.execution.workerId, null); assert.equal(mismatch.delegations[1].childTicketId, null);
 });
@@ -268,13 +287,214 @@ test('managed source junction escapes are not read', t => {
   assert.equal(result.available, false); assert.deepEqual(result.items, []); assert.equal(JSON.stringify(result).includes('outside-canary'), false);
 });
 
+test('timeline retains registered versions without a separate bundle hash across a department stop and completion', t => {
+  const id = 'dept-spec', f = fixture(t, ['root', id]), task = ticket('sample');
+  const assignment = task.assignments[0], trace = 'ticket:' + id + ':' + task.id;
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const version = { path: 'report.md', size: 0, sha256: digest('') };
+  const { stateDir: state, workspace } = f.system.manager.instance(id).config;
+  task.execution.directory = workspace;
+  mkdirSync(workspace, { recursive: true });
+  const versionRoot = join(state, 'task-artifact-versions', digest(task.id), digest(assignment.id), version.sha256);
+  mkdirSync(versionRoot, { recursive: true });
+  writeFileSync(join(versionRoot, version.path), '');
+  const register = currentBundle => writeFileSync(join(state, 'task-files.json'), JSON.stringify({
+    version: 1, tasks: { [task.id]: { currentBundle, workspace: task.execution.directory,
+      versions: [{ assignmentId: assignment.id, path: version.path, version }] } },
+  }));
+  register({ assignmentId: assignment.id, bundle: version.sha256 });
+  f.stores[id].tickets.save(task);
+  const read = () => f.tasks.timelineArtifacts(trace).get(id);
+  const [file] = read();
+  assert.equal(file.size, 0);
+  assert.equal(file.at, assignment.startedAt);
+  assert.equal(file.url, '/jarvis/api/system/dept-spec/artifacts/sample/@version/' + assignment.id + '/' + version.sha256 + '/report.md');
+  f.phases.set(id, 'stopped');
+  assert.deepEqual(read(), [file]);
+  assignment.endedAt = later;
+  assignment.state = 'ended';
+  task.ended = { outcome: 'completed', by: 'executor', at: later };
+  f.stores[id].tickets.save(task);
+  assert.deepEqual(read(), [{ ...file, at: later }]);
+  register({ assignmentId: 'other', bundle: version.sha256 });
+  assert.equal(read(), undefined);
+});
+
+function bindTimelineChild(f, source, parent, assignment, target, child) {
+  const identity = { delegationId: 'link-' + child.id, parentTicketId: parent.id, parentAssignmentId: assignment.id };
+  const request = { ...identity, parentDecisionId: parent.decisionId, targetInstanceId: target, operation: 'submit', commandId: 'send-' + child.id };
+  const snapshot = { ...identity, childInstanceId: target, ticketId: child.id, assignmentId: child.assignments[0].id, status: 'running' };
+  f.stores[source].set('process-delegation:out:' + key(parent.id, assignment.id), { request, snapshot });
+  child.mandate.basis = { via: 'delegation', delegation: { ...identity, parentInstanceId: source, parentDecisionId: parent.decisionId } };
+}
+
+function saveTimelineChildren(f, id, children) {
+  const { stateDir, workspace } = f.system.manager.instance(id).config, tasks = {};
+  mkdirSync(workspace, { recursive: true });
+  for (const child of children) {
+    const path = child.id + '.md';
+    if (child.execution) child.execution.directory = workspace;
+    f.stores[id].tickets.save(child);
+    writeFileSync(join(workspace, path), child.id);
+    tasks[child.id] = { workspace, artifacts: [{ path }] };
+  }
+  writeFileSync(join(stateDir, 'task-files.json'), JSON.stringify({ version: 1, tasks }));
+}
+
+test('timeline follows initial single-department routes across two levels without assignment targets', t => {
+  const spec = 'dept-spec', dev = 'dept-dev', f = fixture(t, ['root', spec, dev]);
+  f.system.nodes.find(node => node.id === dev).parent = spec;
+  const parent = ticket('parent', { execution: undefined }), child = ticket('child', { execution: undefined }), leaf = ticket('leaf');
+  const { workRef } = work(f, parent.id, { ticketId: parent.id });
+  const route = 'process-delegation:route:' + parent.origin.triggerId;
+  f.stores.root.tickets.save(parent);
+  // bindInitialTargets only populates executionTargets for parallel selections.
+  f.stores.root.set(route, { target: spec });
+  f.stores[spec].set('process-delegation:route:' + child.origin.triggerId, { target: dev });
+  bindTimelineChild(f, 'root', parent, parent.assignments[0], spec, child);
+  bindTimelineChild(f, spec, child, child.assignments[0], dev, leaf);
+  saveTimelineChildren(f, spec, [child]);
+  saveTimelineChildren(f, dev, [leaf]);
+  const read = () => [...f.tasks.timelineArtifacts('work:root:' + workRef)]
+    .flatMap(([id, files]) => files.map(file => [id, file.ticketId, file.name]));
+  const expected = [[spec, child.id, 'child.md'], [dev, leaf.id, 'leaf.md']];
+  assert.deepEqual(read(), expected);
+  f.stores.root.set(route, { target: dev });
+  assert.deepEqual(read(), [], 'a route cannot authorize a binding to a different department');
+  f.stores.root.set(route, { target: 'local' });
+  const { kv } = countTimelineQueries(t);
+  assert.deepEqual(read(), [], 'local selection must not follow a stale binding');
+  assert.ok(kv.every(sql => !sql.includes('process-delegation:out:')), 'a local selection needs no outbound lookup even before execution starts');
+  f.stores.root.delete(route);
+  assert.deepEqual(read(), expected, 'a ticket without local execution can still have a verified outgoing binding');
+  parent.execution = { directory: f.system.manager.instance('root').config.workspace };
+  f.stores.root.tickets.save(parent);
+  assert.deepEqual(read(), [], 'a local ticket without a route must ignore a stray outbound row');
+  f.stores.root.set(route, spec);
+  assert.deepEqual(read(), expected, 'legacy string routes are also valid when an execution directory was recorded');
+  leaf.mandate.basis.delegation.parentDecisionId = 'wrong';
+  f.stores[dev].tickets.save(leaf);
+  assert.deepEqual(read(), [expected[0]], 'the route and outbound row alone cannot authorize a child');
+});
+
+function countTimelineQueries(t) {
+  const kv = [], tickets = [];
+  // Count executions rather than prepares, including a single statement reused in a loop.
+  for (const method of ['get', 'all', 'iterate']) {
+    const run = StatementSync.prototype[method];
+    t.mock.method(StatementSync.prototype, method, function (...args) {
+      if (/\bFROM\s+kv\b/i.test(this.sourceSQL)) kv.push([this.sourceSQL, ...args].join(' '));
+      if (/\bFROM\s+ticket\b/i.test(this.sourceSQL)) tickets.push(this.sourceSQL);
+      return run.apply(this, args);
+    });
+  }
+  return { kv, tickets };
+}
+
+test('timeline batches 100 verified child tickets and their route lookups in the same department', t => {
+  const target = 'dept-dev', next = 'dept-test', f = fixture(t, ['root', target, next]);
+  f.system.nodes.find(node => node.id === next).parent = target;
+  const parent = ticket('parent', { execution: undefined });
+  parent.assignments = Array.from({ length: 100 }, (_, i) =>
+    ({ id: 'round-' + i, state: 'ended', startedAt: at, executionTarget: target }));
+  f.stores.root.tickets.save(parent);
+  const children = parent.assignments.map((assignment, i) => {
+    const child = ticket('child-' + i);
+    bindTimelineChild(f, 'root', parent, assignment, target, child);
+    return child;
+  });
+  saveTimelineChildren(f, target, children);
+  const { kv, tickets } = countTimelineQueries(t);
+  const files = f.tasks.timelineArtifacts('ticket:root:parent').get(target);
+  assert.deepEqual(new Set(files.map(file => file.ticketId)), new Set(children.map(child => child.id)));
+  assert.equal(tickets.length, 2, 'one parent read and one child batch');
+  assert.match(tickets[1], /\bid\s+IN\s*\(/i);
+  const outbound = kv.filter(sql => sql.includes('process-delegation:out:'));
+  assert.equal(outbound.length, 1);
+  assert.match(outbound[0], /\bkey\s+IN\s*\(/i);
+  assert.ok(kv.length <= 2, 'at most one additional route batch for local children');
+
+  // Two distinct parents at the next level also share one batch per department.
+  const leaves = children.slice(0, 2).map((child, i) => {
+    const leaf = ticket('leaf-' + i);
+    child.assignments[0].executionTarget = next;
+    f.stores[target].tickets.save(child);
+    bindTimelineChild(f, target, child, child.assignments[0], next, leaf);
+    return leaf;
+  });
+  saveTimelineChildren(f, next, leaves);
+  tickets.length = kv.length = 0;
+  const results = f.tasks.timelineArtifacts('ticket:root:parent');
+  assert.deepEqual(results.get(next).map(file => file.ticketId).sort(), leaves.map(leaf => leaf.id));
+  assert.equal(tickets.length, 3);
+  assert.equal(kv.filter(sql => sql.includes('process-delegation:out:')).length, 2);
+});
+
+test('timeline polling skips local outbound lookups and reuses only unchanged file indexes', t => {
+  const f = fixture(t, ['root', 'dept-dev']);
+  const task = ticket('sample'), trace = 'ticket:root:sample';
+  task.assignments = Array.from({ length: 100 }, (_, i) => ({ id: 'round-' + i, state: 'ended', startedAt: at }));
+  const { stateDir, workspace } = f.system.manager.instance('root').config;
+  task.execution.directory = workspace;
+  f.stores.root.tickets.save(task);
+  mkdirSync(workspace, { recursive: true });
+  const file = join(workspace, 'report.md'), index = join(stateDir, 'task-files.json');
+  const register = title => writeFileSync(index, JSON.stringify({
+    version: 1, tasks: { [task.id]: { workspace, artifacts: [{ path: 'report.md', title }] } },
+  }));
+  writeFileSync(file, '内容');
+  register('初稿');
+  const { kv } = countTimelineQueries(t);
+  const read = () => f.tasks.timelineArtifacts(trace).get('root')?.[0]?.title;
+  const spy = t.mock.method(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  const reads = () => spy.mock.calls.filter(call => call.arguments[0] === index).length;
+  try {
+    assert.equal(read(), '初稿');
+    assert.equal(read(), '初稿');
+    assert.ok(kv.length <= 2, 'at most one route lookup per poll');
+    assert.ok(kv.every(sql => sql.includes('process-delegation:route:') && !sql.includes('process-delegation:out:')));
+    assert.equal(reads(), 1);
+    f.stores.root.set('process-delegation:route:' + task.origin.triggerId, { target: 'local' });
+    register('终稿');
+    fs.utimesSync(index, new Date(at), new Date(at)); // Same number of bytes, different modification time.
+    assert.equal(read(), '终稿');
+    assert.equal(reads(), 2);
+    register('修改后的报告');
+    assert.equal(read(), '修改后的报告');
+    assert.equal(reads(), 3);
+    rmSync(file);
+    assert.equal(read(), undefined, 'a cached registration cannot hide a file deletion');
+    writeFileSync(file, '已恢复');
+    assert.equal(read(), '修改后的报告');
+    assert.equal(reads(), 3);
+    assert.ok(kv.every(sql => !sql.includes('process-delegation:out:')));
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 async function api(t, tasks, runtime = { state: async () => ({ runtime: 'dsh' }) }) {
   const ctx = { webServer: { port: 0 }, connection: { requestRejection: req => req.headers['x-test-session'] === 'signed' ? undefined : 401 } };
   const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'csrf', tasks }));
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); ctx.webServer.port = server.address().port;
+  let createConnection;
+  try {
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    ctx.webServer.port = server.address().port;
+  } catch (error) {
+    if (error.code !== 'EPERM' || error.syscall !== 'listen') throw error;
+    t.diagnostic('Loopback listen denied. Running HTTP over paired streams.');
+    ctx.webServer.port = 4200;
+    createConnection = () => {
+      const [client, peer] = duplexPair();
+      server.emit('connection', peer);
+      return client;
+    };
+  }
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   return (path, { method = 'GET', headers = {} } = {}) => new Promise((resolve, reject) => {
-    const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, { method,
+    const req = httpRequest(`http://127.0.0.1:${ctx.webServer.port}/jarvis${path}`, { method, createConnection,
       headers: { 'x-test-session': 'signed', 'x-jarvis-csrf': 'csrf', ...headers } }, res => {
       let value = ''; res.setEncoding('utf8'); res.on('data', chunk => { value += chunk; });
       res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, value: JSON.parse(value) }));

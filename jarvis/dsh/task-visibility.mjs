@@ -6,6 +6,8 @@ import { key, latestAssignment, reportReference, ticketStage } from '../../lib/j
 import { verifiedDelegationArtifacts } from '../../lib/process-runtime.js';
 import { UserError } from '../config.mjs';
 import { redactText } from '../operation-logs/redact.mjs';
+import { artifactTitle } from '../operation-logs/timeline-artifacts.mjs';
+import { readArtifactIndex, registeredArtifacts } from './timeline-artifact-files.mjs';
 
 const json = value => { try { return typeof value === 'string' ? JSON.parse(value) : value; } catch { return null; } };
 const time = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
@@ -15,6 +17,25 @@ const text = (value, limit = 4000) => {
 };
 const orgId = /^[a-z][a-z0-9-]{0,47}$/;
 const workId = /^JW-[A-Za-z0-9-]{1,196}$/;
+const parallelTargetsOf = assignment => Array.isArray(assignment.executionTargets) && assignment.executionTargets.length > 1
+  ? assignment.executionTargets : null;
+const singleTargetOf = assignment => assignment.executionTarget ??
+  (Array.isArray(assignment.executionTargets) ? assignment.executionTargets[0] : null);
+const delegationKey = (ticket, assignment, parallelTarget) => 'process-delegation:out:' +
+  (parallelTarget ? key(ticket.id, assignment.id, parallelTarget) : key(ticket.id, assignment.id));
+const routeKey = ticket => `process-delegation:route:${ticket.origin.triggerId}`;
+const routeTarget = route => typeof route === 'string' ? route : route?.target;
+const ticketRecord = (id, value) => value?.id === id && Array.isArray(value.assignments)
+  && Array.isArray(value.undelivered) && value.origin ? value : null;
+
+// The parent's binding and snapshot are checked before loading a candidate.
+// The child's own mandate must independently name this same delegation.
+function verifiedChild({ source, request, snapshot, valid }, candidate) {
+  const authority = candidate?.mandate?.basis?.via === 'delegation' && candidate.mandate.basis.delegation;
+  return valid && authority && candidate.id === snapshot.ticketId && authority.delegationId === request.delegationId
+    && authority.parentInstanceId === source.id && authority.parentTicketId === request.parentTicketId
+    && authority.parentAssignmentId === request.parentAssignmentId && authority.parentDecisionId === request.parentDecisionId;
+}
 const labels = { queued: '等待执行', routing: '正在分派', running: '执行中', waiting: '等待后续事件', blocked: '执行受阻',
   failed: '执行失败', completed: '已完成', stopped: '已停止', rejected: '未接纳', unknown: '当前执行状态未确认', unavailable: '任务状态暂不可读取' };
 const active = new Set(['queued', 'routing', 'running']);
@@ -81,10 +102,10 @@ function recordedState(ticket) {
 
 /** A request owns short-lived read-only handles. It never opens an offline runtime or runs a reconciliation tick. */
 class TaskRead {
-  constructor(service) {
+  constructor(service, { includeStatus = true } = {}) {
     this.service = service; this.runtime = service.runtime; this.system = service.system; this.handles = [];
     this.sources = new Map(); this.failures = new Set(); this.matterIndex = undefined;
-    this.instances = new Map((this.system?.manager?.status?.().instances ?? []).map(item => [item.instanceId, item]));
+    this.instances = new Map(includeStatus ? (this.system?.manager?.status?.().instances ?? []).map(item => [item.instanceId, item]) : []);
   }
   close() { for (const db of this.handles.reverse()) { try { db.close(); } catch { /* Request handles have no writes to commit. */ } } }
   database(id, name) {
@@ -149,8 +170,16 @@ class TaskRead {
     if (!source?.core || typeof id !== 'string') return null;
     try {
       const value = json(source.core.prepare('SELECT value FROM ticket WHERE id=?').get(id)?.value);
-      return value?.id === id && Array.isArray(value.assignments) && Array.isArray(value.undelivered) && value.origin ? value : null;
+      return ticketRecord(id, value);
     } catch { this.failures.add(source.id); return null; }
+  }
+  tickets(source, ids) {
+    if (!source?.core || !ids.size) return new Map();
+    try {
+      const rows = source.core.prepare('SELECT id, value FROM ticket WHERE id IN (SELECT value FROM json_each(?))')
+        .all(JSON.stringify([...ids]));
+      return new Map(rows.map(({ id, value }) => [id, ticketRecord(id, json(value))]));
+    } catch { this.failures.add(source.id); return new Map(); }
   }
   kv(source, name) {
     if (!source?.core) return null;
@@ -311,9 +340,7 @@ class TaskRead {
         ...(incident && { error: routerIssue(source, incident, '协调').progress.summary, retryAt: time(incident.retryAt) }) }];
     });
   }
-  assignmentEdge(source, ticket, assignment, ancestors, fallbackTarget, parallelTarget, current) {
-    const outKey = parallelTarget ? key(ticket.id, assignment.id, parallelTarget) : key(ticket.id, assignment.id);
-    const binding = this.kv(source, `process-delegation:out:${outKey}`);
+  assignmentEdge(source, ticket, assignment, ancestors, fallbackTarget, parallelTarget, binding) {
     const request = binding?.request, snapshot = binding?.snapshot;
     const target = request?.targetInstanceId ?? fallbackTarget;
     if (!target || target === 'local' || !orgId.test(target)) return null;
@@ -323,10 +350,15 @@ class TaskRead {
     const valid = bound && snapshot && snapshot.delegationId === request.delegationId && snapshot.parentTicketId === ticket.id
       && snapshot.parentAssignmentId === assignment.id && snapshot.childInstanceId === target;
     const child = !ancestors.has(target) && (!binding || bound) ? this.source(target) : null;
+    return { source, request, snapshot, target, bound, valid, child };
+  }
+  projectAssignmentEdge(source, ticket, assignment, ancestors, fallbackTarget, parallelTarget, current) {
+    const binding = this.kv(source, delegationKey(ticket, assignment, parallelTarget));
+    const edge = this.assignmentEdge(source, ticket, assignment, ancestors, fallbackTarget, parallelTarget, binding);
+    if (!edge) return null;
+    const { request, snapshot, target, bound, valid, child } = edge;
     const candidate = valid && snapshot.status !== 'pending' ? this.ticket(child, snapshot.ticketId) : null;
-    const authority = candidate?.mandate?.basis?.via === 'delegation' && candidate.mandate.basis.delegation;
-    const verified = authority && authority.delegationId === request.delegationId && authority.parentInstanceId === source.id
-      && authority.parentTicketId === ticket.id && authority.parentAssignmentId === assignment.id && authority.parentDecisionId === ticket.decisionId;
+    const verified = verifiedChild(edge, candidate);
     const pending = binding && (!snapshot || snapshot.status === 'pending');
     const admission = current && pending && bound && (!snapshot || valid) && snapshot?.ticketId == null && snapshot?.assignmentId == null
       && (snapshot?.receipts?.[request.commandId] ?? 'pending') === 'pending'
@@ -357,7 +389,7 @@ class TaskRead {
   executionView(source, ticket, ancestors = new Set(), activePath = true) {
     const path = new Set(ancestors).add(source.id), current = latestAssignment(ticket);
     const route = current && !current.executionTarget && !(current.executionTargets?.length > 1)
-      ? this.kv(source, `process-delegation:route:${ticket.origin.triggerId}`) : null;
+      ? routeTarget(this.kv(source, routeKey(ticket))) : null;
     let state = this.fresh(source, recordedState(ticket), Boolean(ticket.ended));
     const ownReport = this.report(ticket, source);
     let progress = ownReport;
@@ -372,9 +404,7 @@ class TaskRead {
     const delegations = [];
     for (const assignment of this.detail ? ticket.assignments : current ? [current] : []) {
       const latest = assignment.id === current?.id;
-      const parallelTargets = Array.isArray(assignment.executionTargets) && assignment.executionTargets.length > 1
-        ? assignment.executionTargets
-        : null;
+      const parallelTargets = parallelTargetsOf(assignment);
       const targetSpecs = parallelTargets
         ? parallelTargets.map(t => ({ fallback: t, parallel: t }))
         : [{ fallback: assignment.executionTarget ?? (latest ? route : null), parallel: undefined }];
@@ -383,7 +413,7 @@ class TaskRead {
         ? ({ answer: 6, delivery: 5, failed: 4, blocked: 3, review: 2 }[stage.action] ?? 2) : 1;
       let selectedPriority = -1;
       for (const spec of targetSpecs) {
-        const edge = this.assignmentEdge(source, ticket, assignment, path, spec.fallback, spec.parallel, latest && live && !needsPerson);
+        const edge = this.projectAssignmentEdge(source, ticket, assignment, path, spec.fallback, spec.parallel, latest && live && !needsPerson);
         if (!edge) continue;
         const { child, candidate, hop, status } = edge;
         if (latest && hop.delegationId && ownReport?.source === 'worker-report') ownReport.source = 'delegation-snapshot';
@@ -596,9 +626,128 @@ class TaskRead {
   }
 }
 
+const producedAt = (ticket, assignment) => time(assignment.report?.at) || time(assignment.endedAt)
+  || time(assignment.startedAt) || time(ticket.updatedAt);
+
+function timelineRecords(source, keys) {
+  const names = [...keys];
+  if (!names.length) return new Map();
+  try {
+    const rows = source.core.prepare('SELECT key, value FROM kv WHERE key IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(names));
+    return new Map(rows.map(row => [row.key, json(row.value)]));
+  } catch { return null; }
+}
+
+// A single initial selection lives on the trigger. Resolve all such routes
+// together before computing outgoing keys, so even a queued local task has none.
+function* timelineEdges(reader, source, parents) {
+  const routes = new Set(), lookups = new Map();
+  for (const { ticket } of parents) {
+    if (ticket.origin.triggerId && ticket.assignments.some(item => item && singleTargetOf(item) == null)) routes.add(routeKey(ticket));
+  }
+  const selections = timelineRecords(source, routes);
+  if (!selections) return;
+  for (const { ticket, ancestors } of parents) {
+    const route = routeKey(ticket);
+    const fallback = routeTarget(selections.get(route));
+    for (const assignment of ticket.assignments) {
+      if (typeof assignment?.id !== 'string' || !assignment.id) continue;
+      const parallel = parallelTargetsOf(assignment);
+      for (const target of parallel ?? [singleTargetOf(assignment) ?? fallback]) {
+        // An old delegation can lack a route but retain its verified binding.
+        // Never infer a target from a stray binding for a local execution.
+        if (target == null) {
+          if (ticket.execution || selections.has(route)) continue;
+        } else if (typeof target !== 'string' || target === 'local' || !orgId.test(target) || ancestors.has(target)) continue;
+        const parallelTarget = parallel ? target : undefined;
+        lookups.set(delegationKey(ticket, assignment, parallelTarget), { ticket, ancestors, assignment, target, parallelTarget });
+      }
+    }
+  }
+  const rows = timelineRecords(source, lookups.keys());
+  if (!rows) return;
+  for (const [name, { ticket, ancestors, assignment, target, parallelTarget }] of lookups) {
+    const binding = rows.get(name), actual = binding?.request?.targetInstanceId;
+    if (typeof actual !== 'string' || target != null && actual !== target) continue;
+    const edge = reader.assignmentEdge(source, ticket, assignment, ancestors, target, parallelTarget, binding);
+    if (!edge?.valid || !edge.child?.core || edge.snapshot.status === 'pending' || typeof edge.snapshot.ticketId !== 'string') continue;
+    if (![edge.request.delegationId, edge.request.parentDecisionId].every(id => typeof id === 'string' && id.trim())) continue;
+    yield { edge, ancestors };
+  }
+}
+
+function collectTimelineArtifacts(reader, source, ticket, cache) {
+  const visited = new Set([source.id + ':' + ticket.id]), indexes = new Map(), groups = new Map(), rollups = [];
+  let level = [{ source, ticket, ancestors: new Set([source.id]) }];
+  while (level.length) {
+    const links = [];
+    for (const [owner, parents] of Map.groupBy(level, entry => entry.source)) {
+      if (!indexes.has(owner)) indexes.set(owner, readArtifactIndex(cache, reader.system, owner));
+      const group = groups.get(owner.id) ?? new Map();
+      for (const { ticket } of parents) {
+        if (group.size >= 100) break;
+        for (const { artifact, assignment } of registeredArtifacts(indexes.get(owner), owner, ticket)) {
+          artifact.at = assignment ? producedAt(ticket, assignment) : null;
+          group.set(artifact.url, artifact);
+          if (group.size === 100) break;
+        }
+      }
+      if (group.size) groups.set(owner.id, group);
+      for (const link of timelineEdges(reader, owner, parents)) links.push(link);
+    }
+    // Parents can converge on the same department. Fetch its tickets together,
+    // then verify each mandate against its own parent before visiting it.
+    level = [];
+    for (const [child, entries] of Map.groupBy(links, link => link.edge.child)) {
+      const tickets = reader.tickets(child, new Set(entries.map(({ edge }) => edge.snapshot.ticketId)));
+      for (const { edge, ancestors } of entries) {
+        const candidate = tickets.get(edge.snapshot.ticketId);
+        if (!verifiedChild(edge, candidate)) continue;
+        const id = child.id + ':' + candidate.id;
+        if (visited.has(id)) continue;
+        visited.add(id);
+        level.push({ source: child, ticket: candidate, ancestors: new Set(ancestors).add(child.id) });
+        if (edge.snapshot.artifacts?.length) rollups.push(edge.snapshot);
+      }
+    }
+  }
+  // Only enrich registered URLs. Prefer the nearest producer's title to a
+  // more distant ancestor's rollup after all descendants have been checked.
+  for (const snapshot of rollups.reverse()) {
+    let items;
+    try { items = verifiedDelegationArtifacts(snapshot); }
+    catch { continue; }
+    for (const item of items) {
+      const registered = groups.get(item.instanceId)?.get(item.url);
+      if (!registered || registered.ticketId !== item.ticketId || registered.title !== registered.name ||
+        item.assignmentId != null && registered.assignmentId !== item.assignmentId) continue;
+      registered.title = artifactTitle(item.title, registered.name);
+    }
+  }
+  return new Map([...groups].map(([id, group]) => [id, [...group.values()]]));
+}
+
 /** Bounded projections over existing authority and immutable associations. No task state is stored here. */
 export class TaskVisibility {
+  #artifactIndexes = new Map();
   constructor({ runtime, system } = {}) { this.runtime = runtime; this.system = system; }
+  timelineArtifacts(traceId) {
+    const match = typeof traceId === 'string' && /^(work|ticket):([^:]+):(.+)$/.exec(traceId);
+    if (!match || !orgId.test(match[2]) || match[1] === 'work' && !workId.test(match[3])) return new Map();
+    const [, type, owner, reference] = match, reader = new TaskRead(this, { includeStatus: false });
+    try {
+      let source = reader.source(owner), ticketId = reference;
+      if (type === 'work') {
+        const info = reader.work(source, reference) ?? (owner === 'root' ? reader.work(reader.legacy(), reference) : null);
+        if (info?.work.workRef !== reference) return new Map();
+        source = info.source;
+        ticketId = info.work.ticketId;
+      }
+      const ticket = reader.ticket(source, ticketId);
+      return ticket ? collectTimelineArtifacts(reader, source, ticket, this.#artifactIndexes) : new Map();
+    } finally { reader.close(); }
+  }
   binding(conversationId) {
     const binding = this.runtime?.store?.sessionBinding?.();
     if (!binding || binding.conversationId !== conversationId) throw new UserError('未找到当前对话的任务', 404);
