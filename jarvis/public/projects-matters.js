@@ -302,7 +302,9 @@
     if (m?.status !== 'attention') return null;
     const hasOptions = Array.isArray(m.options) && m.options.length > 0;
     if (m.activeQuestionId) return hasOptions && m.actionType !== 'clarify' ? 'decide' : 'clarify';
-    const text = `${m.shortSub || ''}\n${m.needAction || ''}`;
+    // The server excludes scoped test limitations only for classification.
+    // Render shortSub and needAction verbatim in the list and details.
+    const text = m.reviewText ?? `${m.shortSub || ''}\n${m.needAction || ''}`;
     const blocked = futureReview.test(text) || adverseReview.test(text) || m.pendingVerificationWorkRefs?.includes(m.activeWorkRef);
     if (m.actionType === 'accept') return !m.verification && blocked ? 'clarify' : 'accept';
     if (m.actionType === 'clarify') return 'clarify';
