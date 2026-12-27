@@ -1,3 +1,6 @@
+import { reportRelay } from '../src/app/notices.ts'
+import { workerExecutionFacts } from '../src/app/cards.ts'
+import { canRetry } from '../src/core/stage.ts'
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, UserError, followupOwners, key, runningAssignment, ticketOutcome, ticketStage,
   waitsForPerson } from '../src/core/index.ts'
@@ -12,9 +15,10 @@ interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
   admission?: EngineOptions['admission']
+  delegation?: EngineOptions['delegation']
   resultReview?: EngineOptions['resultReview']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, admission, resultReview }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, admission, delegation, resultReview }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -44,6 +48,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, a
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
     ...admission ? { admission } : {},
+    ...delegation ? { delegation } : {},
     ...resultReview ? { resultReview } : {},
     ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
@@ -768,6 +773,209 @@ describe('follow-up owners', () => {
   })
 })
 describe('interrupted assignments', () => {
+  it.each(['unread', 'read'])('recovers a %s human follow-up after a legacy waiting report without replaying the probe', receipt => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.report(id, { state: 'waiting', summary: 'Awaiting next input' })
+    h.tick(1)
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = h.repo.tickets.get(id)!.undelivered[0]!
+    h.settle()
+    h.tick(1)
+    h.engine.receive(trigger('2', { actor: guest }))
+    h.settle()
+    if (receipt === 'read') h.read(id)
+    const ticket = h.repo.tickets.get(id)!, legacy = runningAssignment(ticket)!
+    const followup = ticket.inputs.at(-1)!
+    expect(ticket.undelivered).toEqual([])
+    expect(followup).toMatchObject({ kind: 'trigger', triggerId: '2', human: true, deliveredTo: legacy.id })
+    if (receipt === 'read') expect(followup.kind === 'trigger' && followup.readAt! > legacy.report!.at).toBe(true)
+    else expect(followup).toMatchObject({ readAt: null })
+    // A pre-upgrade row has no execution record and keeps the probe marker on the old report.
+    delete legacy.execution
+    Object.assign(legacy.report!, { statusRequestId: probe, statusDelivered: true })
+    h.repo.tickets.save(ticket)
+    h.engine.assignmentInterrupted(id, legacy.id)
+    const recovered = h.repo.tickets.get(id)!
+    expect(recovered.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(recovered.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('host restarted') })
+    const replay = receipt === 'read' ? [] : [followup.id]
+    expect(recovered.undelivered).toEqual([...replay, recovered.inputs.at(-1)!.id])
+    h.settle()
+    expect(h.delivered.map(([, input]) => input)).toEqual([probe, followup.id, ...replay, recovered.inputs.at(-1)!.id])
+  })
+  it('requeues an unread human follow-up despite an open pull request subscription', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    h.engine.report(id, { state: 'progress', summary: 'Awaiting review on the pull request' })
+    h.tick(1)
+    h.engine.receive(trigger('2', { actor: guest }))
+    h.settle()
+    const ticket = h.repo.tickets.get(id)!, assignment = runningAssignment(ticket)!
+    const followup = ticket.inputs.at(-1)!
+    expect(h.repo.threads.get('github:7')?.subscriptions).toContain(id)
+    expect(ticket.undelivered).toEqual([])
+    expect(followup).toMatchObject({ kind: 'trigger', human: true, deliveredTo: assignment.id, readAt: null })
+    h.engine.assignmentInterrupted(id, assignment.id)
+    const recovered = h.repo.tickets.get(id)!
+    expect(recovered.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(recovered.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('host restarted') })
+    expect(recovered.undelivered).toEqual([followup.id, recovered.inputs.at(-1)!.id])
+  })
+  it.each(['progress', 'waiting', 'ready'] as const)('requeues an unread authorized parent append despite an open pull request and a preceding step reporting %s', state => {
+    const source = 'delegation'
+    const authority = { delegationId: 'request', parentInstanceId: 'parent', parentTicketId: 'parent-ticket',
+      parentAssignmentId: 'parent-assignment', parentDecisionId: 'parent-decision', tools: ['read'] } as const
+    const authorized = new Map<string, string>()
+    const h = harness({}, { delegation: {
+      authorize: item => authorized.get(item.id) === JSON.stringify(item) ? authority : undefined,
+      revalidate: mandate => mandate.basis.via === 'delegation' && mandate.basis.delegation.delegationId === authority.delegationId,
+    } })
+    const command = (id: string, text: string, target?: Ticket): Trigger => ({
+      id, text, source, actor: { source, id: authority.parentInstanceId }, human: false, addressed: 'direct',
+      threads: [{ source, id }], at: '2026-09-23T00:00:00.000Z', meta: {},
+      dispatch: { commandId: id, operation: target ? 'append' : 'new', payloadHash: key(id, text), expectedInitialRecipients: [],
+        ...(target && { targetTicketId: target.id, controlPrecondition: { mandateDecisionId: target.decisionId } }) },
+    })
+    const start = command('start', 'Check the change')
+    authorized.set(start.id, JSON.stringify(start))
+    h.engine.receive(start)
+    const id = h.engine.decide('start', { kind: 'accept', title: 'Inspect', scope: 'Read only', reason: 'Requested' }).ticketId!
+    h.settle()
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    const progress = h.engine.report(id, { state: 'progress', summary: 'Awaiting review' })
+    h.tick(1)
+    const append = command('append', 'Check another file', progress)
+    authorized.set(append.id, JSON.stringify(append))
+    h.engine.receive(append)
+    h.engine.attach(id, 'append')
+    h.settle()
+    if (state !== 'progress') {
+      h.tick(1)
+      h.engine.report(id, { state, summary: 'The preceding step finished' })
+    }
+    const ticket = h.repo.tickets.get(id)!, assignment = runningAssignment(ticket)!
+    const followup = ticket.inputs.at(-1)!
+    expect(h.repo.threads.get('github:7')?.subscriptions).toContain(id)
+    expect(ticket.undelivered).toEqual([])
+    expect(followup).toMatchObject({ kind: 'trigger', delegated: true, deliveredTo: assignment.id, readAt: null })
+    expect(followup).not.toHaveProperty('human')
+    if (state !== 'progress') {
+      expect(h.engine.workerQuiet(id, assignment.id, assignment.execution!.revision)).toBeUndefined()
+      expect(h.engine.mayResumeWorker(id, assignment.id)).toBe(true)
+    }
+    h.engine.assignmentInterrupted(id, assignment.id)
+    const recovered = h.repo.tickets.get(id)!
+    expect(recovered.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(recovered.inputs.at(-1)).toMatchObject({ kind: 'text', text: expect.stringContaining('host restarted') })
+    expect(recovered.undelivered).toEqual([followup.id, recovered.inputs.at(-1)!.id])
+  })
+  it('retains the queued continuation for a read follow-up across quiet and restart with an open pull request', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    h.engine.report(id, { state: 'waiting', summary: 'Awaiting review' })
+    h.tick(1)
+    h.engine.receive(trigger('2', { actor: guest }))
+    h.settle()
+    h.read(id)
+    const current = () => runningAssignment(h.repo.tickets.get(id)!)!
+    const assignment = current()
+    expect(h.engine.mayResumeWorker(id, assignment.id)).toBe(true)
+    h.engine.workerQuiet(id, assignment.id, assignment.execution!.revision)
+    const request = current().execution!.requestId!
+    expect(current().execution).toMatchObject({ disposition: 'queued', attempts: 1 })
+    expect(h.engine.mayResumeWorker(id, assignment.id, request)).toBe(true)
+    vi.mocked(h.executor.deliver).mockClear()
+    h.engine.assignmentInterrupted(id, assignment.id)
+    expect(current().execution?.requestId).toBe(request)
+    expect(h.executor.deliver).toHaveBeenCalledOnce()
+    h.engine.continuationAccepted(id, assignment.id, request)
+    expect(h.engine.mayResumeWorker(id, assignment.id)).toBe(true)
+    h.engine.assignmentInterrupted(id, assignment.id)
+    expect(h.repo.tickets.get(id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(h.repo.tickets.get(id)!.undelivered).toEqual([h.repo.tickets.get(id)!.inputs.at(-1)!.id])
+    expect(h.repo.tickets.get(id)!.inputs.at(-1)).toMatchObject({ text: expect.stringContaining('host restarted') })
+  })
+  it('orders follow-up reads and identical progress reports within one millisecond on an open pull request', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    const progress = { state: 'progress', summary: 'Awaiting review' } as const
+    const original = runningAssignment(h.engine.report(id, progress))!
+    for (const message of ['2', '3']) {
+      h.engine.receive(trigger(message, { actor: guest }))
+      h.settle()
+      h.read(id)
+      expect(h.repo.tickets.get(id)!.inputs.at(-1)).toMatchObject({ readAt: original.report!.at })
+      expect(h.engine.mayResumeWorker(id, original.id)).toBe(true)
+      if (message === '2') {
+        const updated = h.engine.report(id, progress)
+        expect(runningAssignment(updated)!.report?.at).toBe(original.report!.at)
+        expect(h.engine.mayResumeWorker(id, original.id)).toBe(false)
+        h.engine.assignmentInterrupted(id, original.id)
+        expect(h.repo.tickets.get(id)!.assignments).toHaveLength(1)
+      }
+    }
+    h.engine.assignmentInterrupted(id, original.id)
+    expect(h.repo.tickets.get(id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+    expect(h.repo.tickets.get(id)!.undelivered).toEqual([h.repo.tickets.get(id)!.inputs.at(-1)!.id])
+  })
+  it('keeps waiting on an open pull request for an unread machine update without verified authority', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const pr = { source: 'github', id: '7' }
+    h.engine.bindThread(id, pr, true)
+    h.engine.report(id, { state: 'progress', summary: 'Awaiting review' })
+    h.engine.receive(trigger('2', { source: 'delegation', actor: { source: 'delegation', id: 'parent' }, human: false, threads: [pr] }))
+    h.settle()
+    const ticket = h.repo.tickets.get(id)!
+    expect(ticket.inputs.at(-1)).toMatchObject({ kind: 'trigger', readAt: null })
+    expect(ticket.inputs.at(-1)).not.toHaveProperty('delegated')
+    h.engine.assignmentInterrupted(id, runningAssignment(ticket)!.id)
+    expect(h.executor.start).toHaveBeenCalledTimes(1)
+  })
+  it('advances identical progress once after reading a new follow-up and keeps waiting on the pull request', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    const report = { state: 'progress', summary: 'Awaiting review' } as const
+    const first = runningAssignment(h.engine.report(id, report))!.report!
+    h.tick(1)
+    h.engine.receive(trigger('2', { actor: guest }))
+    h.settle()
+    h.read(id)
+    h.tick(1)
+    const updated = runningAssignment(h.engine.report(id, report))!
+    expect(updated.report!.at > first.at).toBe(true)
+    h.tick(1)
+    expect(runningAssignment(h.engine.report(id, report))!.report).toEqual(updated.report)
+    h.engine.assignmentInterrupted(id, updated.id)
+    expect(h.repo.tickets.get(id)!.assignments).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledTimes(1)
+  })
+  it('keeps waiting on an open pull request after reporting on the last human follow-up', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    h.engine.receive(trigger('2', { actor: guest }))
+    h.settle()
+    h.read(id)
+    h.tick(1)
+    const progress = h.engine.report(id, { state: 'progress', summary: 'Awaiting review on the pull request' })
+    h.engine.assignmentInterrupted(id, runningAssignment(progress)!.id)
+    expect(h.repo.tickets.get(id)!.assignments).toHaveLength(1)
+    expect(h.executor.start).toHaveBeenCalledTimes(1)
+  })
+  it('does not restart an interrupted progress turn with an open pull request subscription', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+    const progress = h.engine.report(id, { state: 'progress', summary: 'Awaiting review on the pull request' })
+    const assignment = runningAssignment(progress)!
+    expect(assignment.execution?.turnPurpose).toBe('work')
+    expect(h.repo.threads.get('github:7')?.subscriptions).toContain(id)
+    h.engine.assignmentInterrupted(id, assignment.id)
+    const waiting = h.repo.tickets.get(id)!
+    expect(waiting.assignments).toHaveLength(1)
+    expect(runningAssignment(waiting)?.report).toEqual(assignment.report)
+    expect(waiting.undelivered).toEqual([])
+    expect(h.executor.start).toHaveBeenCalledTimes(1)
+    expect(h.executor.deliver).not.toHaveBeenCalled()
+  })
   it('starts an Assignment interrupted mid-work again with a note, and hands one that waits what waits for it', () => {
     const h = harness()
     const interrupted = accepted(h).ticketId!
@@ -1328,7 +1536,7 @@ describe('ticket commands', () => {
     expect(h.engine.resolveResultReview(ticketId, current.id, review.id, { kind: 'accept', summary: 'Verified' }).ended?.outcome).toBe('completed')
   })
 
-  it('retries a ticket that reported failed with a new Assignment, and asks only a waiting worker for its status', () => {
+  it('retries a ticket that reported failed with a new Assignment, and asks for status only after the worker has reported', () => {
     const h = harness()
     const ticketId = accepted(h).ticketId!
     expect(() => h.engine.retryTicket(ticketId)).toThrow(new UserError('notRetryable'))
@@ -1983,5 +2191,345 @@ describe('orchestrator model failure', () => {
     expect(h.router.eligible(target, 'test/b')).toBe(false)
     h.pump()
     expect(h.router.pending()).toHaveLength(0)
+  })
+})
+
+describe('quiet Worker recovery and observational probes', () => {
+  it('keeps just the latest recovery note pending across consecutive interruptions', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const ticket = () => h.repo.tickets.get(id)!
+    h.engine.receive(trigger('2'))
+    const original = ticket().undelivered[0]!
+    for (let i = 0; i < 2; i++) {
+      h.engine.assignmentInterrupted(id, runningAssignment(ticket())!.id)
+      h.engine.assignmentStarted(id, ticket().assignments.at(-1)!.id)
+    }
+    const notes = ticket().inputs.filter(input => input.kind === 'text' && input.text.includes('host restarted'))
+    expect(notes).toHaveLength(2)
+    expect(ticket().undelivered).toEqual([original, notes.at(-1)!.id])
+  })
+
+  it('retains the original worker report while the result waits for review', () => {
+    const h = harness({}, { resultReview: { request: vi.fn(), reviewLocal: () => true } }), id = accepted(h).ticketId!
+    const saved = h.engine.report(id, { state: 'ready', summary: 'Checked' })
+    const assignment = runningAssignment(saved)!
+    expect(assignment.report?.state).toBe('waiting')
+    expect(assignment.execution?.lastWorkerReport?.state).toBe('ready')
+    expect(h.engine.requestStatus(id)).toBe(false)
+  })
+
+  it('retries the exact failed status request until superseded without masking a work delivery failure', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const ticket = () => h.repo.tickets.get(id)!, assignment = runningAssignment(ticket())!.id
+    const progress = { state: 'progress', summary: 'Checking' } as const
+    h.engine.report(id, progress)
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = ticket().undelivered[0]!
+    h.engine.deliveryFailed(id, assignment, 'Probe unavailable')
+    expect(h.engine.requestStatus(id)).toBe(false)
+    expect(h.engine.mayResumeWorker(id, assignment, probe)).toBe(true)
+    h.engine.report(id, progress)
+    expect(ticket().delivery).toBeUndefined()
+    expect(ticket().undelivered).toEqual([])
+    expect(h.engine.mayResumeWorker(id, assignment, probe)).toBe(false)
+    h.engine.receive(trigger('2'))
+    expect(h.engine.requestStatus(id)).toBe(true)
+    h.engine.deliveryFailed(id, assignment, 'Work unavailable')
+    h.engine.report(id, progress)
+    expect(ticket().delivery?.error).toBe('Work unavailable')
+    expect(ticket().undelivered).toEqual([ticket().inputs.find(input => input.kind === 'trigger')!.id])
+  })
+
+  it('orders a pure probe separately from work even in the same tick and across restart', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const current = () => runningAssignment(h.repo.tickets.get(id)!)!
+    const assignment = current().id
+    h.engine.note(id, 'An earlier observation')
+    h.settle()
+    h.engine.report(id, { state: 'waiting', summary: 'Awaiting an event' })
+    expect(current().deliveredAt).toBe(current().report!.at)
+    const delivered = current().deliveredAt
+    h.tick(1)
+    expect(h.engine.requestStatus(id)).toBe(true)
+    h.settle()
+    expect(current().deliveredAt).toBe(delivered)
+    expect(current().execution).toMatchObject({ turnPurpose: 'status', disposition: 'waiting' })
+    h.engine.assignmentInterrupted(id, assignment)
+    expect(current().id).toBe(assignment)
+    expect(h.engine.requestStatus(id)).toBe(true)
+    h.engine.receive(trigger('2'))
+    h.engine.inputsDelivered(id, assignment, h.repo.tickets.get(id)!.undelivered)
+    expect(current().execution?.disposition).toBe('active')
+    h.engine.assignmentInterrupted(id, assignment)
+    expect(h.repo.tickets.get(id)!.assignments[0]!.endedReason).toBe('hostRestarted')
+  })
+
+  it('preserves progress through an observation, deduplicates and bounds retries including restart', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const current = () => runningAssignment(h.repo.tickets.get(id)!)!
+    const progress = { state: 'progress', summary: 'Checking' } as const
+    h.engine.report(id, progress)
+    expect(h.engine.requestStatus(id)).toBe(true)
+    h.settle()
+    h.engine.report(id, progress)
+    const queued = new Set<string>()
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const assignment = current(), revision = assignment.execution!.revision
+      const queuedTicket = h.engine.workerQuiet(id, assignment.id, revision)!
+      const record = runningAssignment(queuedTicket)!
+      expect(record.report).toMatchObject(progress)
+      expect(record.execution).toMatchObject({ disposition: 'queued', attempts: attempt, managedBackgroundWork: false,
+        turnPurpose: attempt === 1 ? 'status' : attempt === 2 ? 'work' : 'continuation' })
+      const request = record.execution!.requestId!
+      queued.add(request)
+      expect(h.engine.workerQuiet(id, assignment.id, revision)).toBeUndefined()
+      expect(h.engine.workerQuiet(id, assignment.id, record.execution!.revision)).toBeUndefined()
+      expect(h.engine.requestStatus(id)).toBe(false)
+      h.engine.assignmentInterrupted(id, assignment.id)
+      expect(current().execution?.requestId).toBe(request)
+      expect(h.engine.mayResumeWorker(id, assignment.id, request)).toBe(true)
+      h.engine.continuationAccepted(id, assignment.id, request)
+      expect(h.engine.mayResumeWorker(id, assignment.id, request)).toBe(false)
+      if (attempt === 1) {
+        h.engine.assignmentInterrupted(id, assignment.id)
+        h.settle()
+        expect(current().id).not.toBe(assignment.id)
+        expect(current().execution?.attempts).toBe(1)
+      }
+      h.engine.report(id, progress)
+    }
+    expect(queued.size).toBe(3)
+    const last = current()
+    h.engine.workerQuiet(id, last.id, last.execution!.revision)
+    expect(current().report?.state).toBe('blocked')
+    expect(current().execution).toMatchObject({ attempts: 3, disposition: 'handoff', lastWorkerReport: { state: 'progress' } })
+    h.engine.assignmentInterrupted(id, last.id)
+    expect(current().id).toBe(last.id)
+  })
+
+  it('recovers a legacy synthetic idle after fresh progress but retains a verified subscription', () => {
+    for (const subscribed of [false, true]) {
+      const h = harness(), id = accepted(h).ticketId!
+      if (subscribed) h.engine.bindThread(id, { source: 'github', id: '7' }, true)
+      const ticket = h.repo.tickets.get(id)!, legacy = runningAssignment(ticket)!
+      legacy.report = { state: 'waiting', at: ticket.updatedAt, summary: 'Checking' }
+      delete legacy.execution
+      h.repo.tickets.save(JSON.parse(JSON.stringify(ticket)))
+      expect(h.engine.requestStatus(id)).toBe(true)
+      h.settle()
+      const fresh = h.engine.report(id, { state: 'progress', summary: 'Checking' })
+      h.engine.workerQuiet(id, legacy.id, runningAssignment(fresh)!.execution!.revision)
+      h.engine.assignmentInterrupted(id, legacy.id)
+      const current = runningAssignment(h.repo.tickets.get(id)!)!
+      expect(current.id).toBe(legacy.id)
+      expect(current.report?.state).toBe('progress')
+      expect(current.execution?.disposition).toBe(subscribed ? 'waiting' : 'queued')
+    }
+  })
+
+  it.each(['question', 'review'] as const)('never probes or resumes a pending %s, even when a probe was queued first', kind => {
+    const h = harness({}, { resultReview: { request: vi.fn() } }), id = accepted(h).ticketId!
+    const current = () => runningAssignment(h.repo.tickets.get(id)!)!
+    const assignment = current().id
+    h.engine.report(id, { state: 'progress', summary: 'Working' })
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const review = kind === 'review' && h.engine.stageResultReview(id, assignment, 'evidence', 'Review this')
+    if (!review) h.engine.report(id, { state: 'progress', summary: 'Need details', question: 'Which file?' })
+    h.settle()
+    expect(h.delivered).toHaveLength(0)
+    expect(h.engine.requestStatus(id)).toBe(false)
+    h.engine.workerQuiet(id, assignment, current().execution!.revision)
+    h.engine.assignmentInterrupted(id, assignment)
+    expect(current().id).toBe(assignment)
+    expect(current().execution?.disposition).toBe('waiting')
+    if (review) expect(h.engine.resolveResultReview(id, assignment, review.id, { kind: 'accept', summary: 'Verified' }).ended?.outcome).toBe('completed')
+    else expect(h.repo.tickets.get(id)!.attention?.question).toBe('Which file?')
+  })
+
+  it('rolls back a failed queue write and rechecks cancellation, pause and authority at admission', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.repo.tickets.get(id)!)!
+    vi.mocked(h.executor.deliver).mockImplementationOnce(() => { throw new Error('queue failure') })
+    expect(() => h.engine.workerQuiet(id, assignment.id, 0)).toThrow('queue failure')
+    expect(runningAssignment(h.repo.tickets.get(id)!)).toEqual(assignment)
+    const queued = h.engine.workerQuiet(id, assignment.id, 0)!
+    const request = runningAssignment(queued)!.execution!.requestId!
+    const mayResume = () => h.engine.mayResumeWorker(id, assignment.id, request)
+    h.setPaused(true)
+    expect(mayResume()).toBe(false)
+    h.setPaused(false)
+    expect(mayResume()).toBe(true)
+    h.setVersion('revoked')
+    expect(mayResume()).toBe(false)
+    h.engine.assignmentInterrupted(id, assignment.id)
+    expect(h.repo.tickets.get(id)!.assignments).toHaveLength(1)
+    h.setVersion('v1')
+    h.engine.stopTicket(id)
+    expect(mayResume()).toBe(false)
+  })
+})
+
+describe('status delivery and result ownership', () => {
+  it.each([
+    ['blocked', 'ready'], ['blocked', 'dropped'], ['progress', 'progress'],
+  ] as const)('preserves an unanswered %s question after a late %s status response', (state, late) => {
+    const h = harness(), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.engine.report(id, { state: 'progress', summary: 'Implementing' }))!
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = h.repo.tickets.get(id)!.undelivered[0]!
+    h.engine.inputsDelivered(id, assignment.id, [probe], true)
+    h.engine.report(id, { state, summary: 'Need a decision', question: 'Which version?' })
+    h.engine.inputsRead(id, [probe])
+    const before = h.repo.tickets.get(id)!
+    expect(before.attention?.question).toBe('Which version?')
+    const result = h.engine.report(id, { state: late, summary: 'Late status', ...(late === 'progress' ? { question: null } : {}) })
+    expect(result.ended).toBeUndefined()
+    expect(result.attention).toEqual(before.attention)
+    expect(h.repo.tickets.get(id)).toEqual(before)
+  })
+
+  it.each(['ready', 'dropped', 'progress'] as const)('guards a late %s status response until a newer note is read', late => {
+    const h = harness(), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.engine.report(id, { state: 'progress', summary: 'Implementing' }))!
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = h.repo.tickets.get(id)!.undelivered[0]!
+    h.engine.inputsDelivered(id, assignment.id, [probe], true)
+    h.engine.inputsRead(id, [probe])
+    h.engine.report(id, { state: 'progress', summary: 'Need a decision', question: 'Which version?' })
+    const note = h.engine.note(id, 'The compatibility matrix changed').undelivered[0]!
+    h.engine.inputsDelivered(id, assignment.id, [note], true)
+    const before = h.repo.tickets.get(id)!
+    expect(before.undelivered).toEqual([])
+    expect(before.attention?.question).toBe('Which version?')
+    const result = h.engine.report(id, { state: late, summary: 'Late status', ...(late === 'progress' ? { question: null } : {}) })
+    expect(result.ended).toBeUndefined()
+    expect(result.attention).toEqual(before.attention)
+    expect(h.repo.tickets.get(id)).toEqual(before)
+    expect(runningAssignment(before)!.execution?.probe?.entered).toBe(true)
+    h.engine.inputsRead(id, [note])
+    expect(runningAssignment(h.repo.tickets.get(id)!)!.execution?.probe).toBeUndefined()
+    expect(h.engine.report(id, { state: 'progress', summary: 'Decision no longer needed', question: null }).attention).toBeUndefined()
+  })
+
+  it.each([true, false])('keeps a status response observational until the newer trigger is read (human=%s)', human => {
+    const h = harness(), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.engine.report(id, { state: 'progress', summary: 'Implementing' }))!
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = h.repo.tickets.get(id)!.undelivered[0]!
+    h.engine.inputsDelivered(id, assignment.id, [probe], true)
+    h.engine.inputsRead(id, [probe])
+    h.engine.report(id, { state: 'progress', summary: 'Need a decision', question: 'Which version?' })
+    h.engine.receive(trigger('2', { actor: guest, human }))
+    h.settle()
+    const before = h.repo.tickets.get(id)!, input = before.inputs.at(-1)!
+    expect(input).toMatchObject({ kind: 'trigger', triggerId: '2', readAt: null, deliveredTo: assignment.id })
+    expect(before.undelivered).toEqual([])
+    expect(before.attention?.question).toBe('Which version?')
+    expect(h.engine.report(id, { state: 'ready', summary: 'Late status' })).toEqual(before)
+    expect(runningAssignment(before)!.execution).toMatchObject({ turnPurpose: 'status', probe: { id: probe, entered: true } })
+    h.engine.inputsRead(id, [input.id])
+    const current = runningAssignment(h.repo.tickets.get(id)!)!
+    expect(current.execution?.probe).toBeUndefined()
+    expect(current.execution).toMatchObject({ turnPurpose: 'work', disposition: 'active' })
+    expect(h.engine.report(id, { state: 'progress', summary: 'Question resolved', question: null }).attention).toBeUndefined()
+  })
+
+  it('keeps an accepted status steer pending across progress and entry until its report', () => {
+    const h = harness(), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.engine.report(id, { state: 'progress', summary: 'Implementing' }))!
+    expect(h.engine.requestStatus(id)).toBe(true)
+    const probe = h.repo.tickets.get(id)!.undelivered[0]!
+    h.engine.inputsDelivered(id, assignment.id, [probe], true)
+    const updated = h.engine.report(id, { state: 'progress', summary: 'Tests started' })
+    expect(runningAssignment(updated)!.execution?.probe).toEqual({ id: probe, entered: false })
+    expect(h.engine.requestStatus(id)).toBe(false)
+    expect(h.repo.tickets.get(id)).toEqual(updated)
+    h.engine.inputsRead(id, [probe])
+    expect(runningAssignment(h.repo.tickets.get(id)!)!.execution?.probe?.entered).toBe(true)
+    expect(h.engine.requestStatus(id)).toBe(false)
+    expect(h.repo.tickets.get(id)!.inputs.filter(input => input.id.startsWith('status:'))).toHaveLength(1)
+    h.engine.report(id, { state: 'progress', summary: 'Tests running' })
+    expect(h.engine.requestStatus(id)).toBe(true)
+  })
+
+  it.each(['blocked', 'failed', 'ready', 'review'] as const)('a delivered probe cannot overwrite an in-flight %s report', state => {
+    const h = harness({}, state === 'review' ? { resultReview: { request: vi.fn(), reviewLocal: () => true } } : {})
+    const id = accepted(h).ticketId!
+    if (state === 'ready') h.engine.bindThread(id, { source: 'github', id: '17' }, true)
+    h.engine.report(id, { state: 'progress', summary: 'Implementing' })
+    expect(h.engine.requestStatus(id)).toBe(true)
+    h.settle()
+    expect(h.delivered.at(-1)?.[1]).toMatch(/^status:/)
+    const result = h.engine.report(id, { state: state === 'review' ? 'ready' : state, summary: 'Implementation result',
+      ...state === 'blocked' ? { question: 'Which version?' } : {} })
+    const before = runningAssignment(result)!
+    const late = h.engine.report(id, { state: 'progress', summary: 'Still checking', question: null })
+    expect(runningAssignment(late)).toEqual(before)
+    expect(late.attention).toEqual(result.attention)
+    expect(h.engine.workerQuiet(id, before.id, before.execution!.revision)).toBeUndefined()
+    if (state === 'review') {
+      const review = before.resultReviews!.at(-1)!
+      expect([...h.engine.router.reviewRelays()]).toEqual([review.id])
+      expect(h.engine.resolveResultReview(id, before.id, review.id, { kind: 'accept', summary: 'Verified' }).ended?.outcome).toBe('completed')
+    }
+  })
+
+  it.each(['probe', 'continue', 'restart', 'retry'] as const)('a delivered note invalidates a local review before %s', action => {
+    const h = harness({}, { resultReview: { request: vi.fn(), reviewLocal: () => true } })
+    const id = accepted(h).ticketId!
+    const initial = runningAssignment(h.engine.report(id, { state: 'ready', summary: 'Check the build' }))!
+    const review = initial.resultReviews!.at(-1)!
+    expect(h.engine.requestStatus(id)).toBe(false)
+    h.engine.note(id, 'Check the new input too')
+    h.settle()
+    const current = () => runningAssignment(h.repo.tickets.get(id)!)!
+    expect(current().execution?.disposition).toBe('active')
+    expect(h.engine.mayResumeWorker(id, initial.id)).toBe(true)
+    expect(() => h.engine.resolveResultReview(id, initial.id, review.id, { kind: 'accept', summary: 'Old result' })).toThrow(/stale/)
+    if (action === 'probe') expect(h.engine.requestStatus(id)).toBe(true)
+    if (action === 'continue') {
+      const queued = h.engine.workerQuiet(id, initial.id, current().execution!.revision)!
+      expect(runningAssignment(queued)!.execution).toMatchObject({ disposition: 'queued', attempts: 1 })
+    }
+    if (action === 'restart') {
+      h.engine.assignmentInterrupted(id, initial.id)
+      h.settle()
+      expect(current().id).not.toBe(initial.id)
+      expect(h.repo.tickets.get(id)!.inputs.at(-1)).toMatchObject({ text: expect.stringContaining('host restarted') })
+    }
+    if (action === 'retry') {
+      const blocker = { state: 'blocked', summary: review.summary } as const
+      const updated = h.engine.report(id, blocker)
+      expect(reportRelay(updated, blocker, h.engine)?.text).toContain('"state":"blocked"')
+      expect(canRetry(updated)).toBe(true)
+      h.engine.retryTicket(id)
+      h.settle()
+      expect(current().id).not.toBe(initial.id)
+    }
+  })
+
+  it('preserves a newer authoritative review even when the old result is still pending', () => {
+    const h = harness({}, { resultReview: { request: vi.fn() } }), id = accepted(h).ticketId!
+    const assignment = runningAssignment(h.repo.tickets.get(id)!)!.id
+    const first = h.engine.stageResultReview(id, assignment, 'first', 'Draft')
+    const second = h.engine.stageResultReview(id, assignment, 'second', 'Verified')
+    expect(h.engine.pendingReview(h.repo.tickets.get(id)!)).toEqual(second)
+    expect(() => h.engine.resolveResultReview(id, assignment, first.id, { kind: 'accept', summary: 'Old' })).toThrow(/stale/)
+    expect(h.engine.resolveResultReview(id, assignment, second.id, { kind: 'accept', summary: 'New' }).ended?.outcome).toBe('completed')
+  })
+
+  it.each(['single', 'parallel'] as const)('a %s child projection is never a local worker report', kind => {
+    const h = harness({}, { prepareTicket(ticket) {
+      const assignment = ticket.assignments[0]!
+      if (kind === 'single') assignment.executionTarget = 'child'
+      else assignment.executionTargets = ['child', 'sibling']
+      return ticket
+    } })
+    const id = accepted(h).ticketId!
+    const ticket = h.engine.report(id, { state: 'blocked', summary: 'Child unavailable' })
+    expect(runningAssignment(ticket)!.execution!.lastWorkerReport).toBeNull()
+    expect(workerExecutionFacts(ticket).last_worker_report).toBeNull()
+    delete runningAssignment(ticket)!.execution
+    expect(workerExecutionFacts(ticket).last_worker_report).toBeNull()
   })
 })

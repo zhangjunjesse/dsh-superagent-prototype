@@ -9,16 +9,16 @@ Each open Ticket has one stage, determined by what it is waiting for. Read the t
 | Stage | Condition | Panel label |
 | --- | --- | --- |
 | person / delivery | Delivering an Input to the Executor Session failed; it is retried after 2 seconds, then after a delay that doubles up to a minute, and a success, a new Assignment or the Ticket's end clears it | Input undelivered |
-| person / answer | It has an Attention | Awaiting answer |
-| person / review | The latest Report is `ready` | Awaiting review |
+| person / answer | It has an unanswered Attention | Awaiting answer |
+| person / review | The latest Report is `ready` and no new work is active or queued | Awaiting review |
 | person / blocked, failed | The latest Report is `blocked` or `failed`, and no person's message reached the Ticket since | Blocked · Failed |
-| working / queued | No Assignment, or a pending one | Queued |
-| idle | The latest Report is `waiting`, or the Assignment ended | Waiting for a Trigger |
+| working / queued | No Assignment, a pending Assignment or a queued continuation | Queued |
+| idle | The Executor recorded a wait, the Assignment ended or an older Assignment has only a `waiting` Report | Waiting for a Trigger |
 | working | Everything else | Working |
 
 A `person` stage means the Ticket cannot continue without human input. A new human message releases a `blocked` or `failed` Ticket to its Executor, so it moves to the next matching stage, usually `working`.
 
-An `idle` Ticket has finished its turn without an outstanding question. A Trigger on a subscribed Thread can continue it.
+An `idle` Ticket can still have unfinished work. A Trigger on a subscribed Thread can continue it. The Executor records the work it owes separately from its worker's last Report, so a Ticket can be waiting even when the worker last reported `progress`.
 
 ## The Executor
 
@@ -30,9 +30,9 @@ The main Session uses `dsh-superagent-router`, with the same 5-second shell and 
 
 ### Background work and worker slots
 
-When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
+When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. A completed job or subagent wakes the Executor with its result in the same slot. Once the turn and all managed background work have ended, the Executor checks whether the Assignment still owes work.
 
-After each turn, background work has at most 30 minutes to finish. At that limit, shell jobs are killed and the Ticket is reported waiting. The report includes the Executor's last words and which jobs were killed or subagents remain active. Subagents are allowed to continue. The Executor reads killed-job results on its next turn.
+After each turn, background work has at most 30 minutes to finish. At that limit, the Executor kills overdue shell jobs and sends a `waiting` notice with its last words and which jobs were killed or subagents remain active. It keeps any existing `progress` Report. Subagents can continue. The Executor reads killed-job results on its next turn.
 
 A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after any `blocked` or `failed` Report.
 
@@ -42,9 +42,25 @@ A person can also start a turn by writing directly in the Executor Session. Its 
 
 When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
 
-Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
+Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. The owner marks shutdown before cancelling workers and retains Inputs not yet taken into Session history. Shutdown waits up to 10 seconds for background work to stop. A cancellation or an idle check that finishes during shutdown cannot settle the interrupted turn or send a waiting notice.
 
 Worker subagents, including nested ones, use DeepSeek Harness's `standard` preset with the worker's permissions. They retain only the worker's allowed work tools, and lose those tools when the Ticket ends. Under `standard`, a shell command moves to the background after 60 seconds. A subagent's jobs are killed when it ends.
+
+### Status requests and unfinished work
+
+The main Session can use `orchestrator_ticket_request_status` when a local worker's latest Report is `progress` or `waiting` and no handoff or continuation is pending. Repeating a pending request sends nothing. The worker is asked only to report. Delivery leaves the time of the last work Input and the continuation budget unchanged.
+
+When a status message arrives during a work step, that step still owns its result and any error. The status step begins when the Session reads the message. A late response cannot replace a blocker, failure or result awaiting review. Only a review that matches the current request and authorization can hold the work. A direct user cancellation keeps the work paused across restart until a new work Input arrives.
+
+A worker that was waiting stays waiting even if it answers with `progress`. An older Assignment may have only a `waiting` Report that the Executor generated at the end of a turn. If fresh `progress` arrives and no evidence of an actual wait remains, the Executor can continue unfinished work. A question for a person, a wait for help, a pending result review or an open pull request the Ticket still follows prevents automatic continuation.
+
+For an active, authorized local Assignment that ends a turn with work unfinished, the Executor queues one continuation under the same Mandate. This applies even if the turn was a status request or ended without a Report. The continuation uses a normal worker slot. The Executor rechecks the Assignment, authorization and pending Inputs before delivery. If the outcome of a previous shell command or the delivery of the continuation cannot be confirmed, the Executor reports `blocked` so the result can be checked before a retry.
+
+The native host identifies the message that woke the Session. If the owner has already accepted an Input but native confirmation fails, the host reconciles the original receipt and authorization before admitting more work. A provider retry also checks for an unresolved shell operation.
+
+After three automatic continuations, another quiet turn with unfinished work produces a `blocked` Report. A restart preserves the count. A new human or authorized delegated request for work, or an answer to a worker's request for help, gives the worker a fresh budget.
+
+Routine progress stays internal. A `worker_report` notice gives the main Session the state and time of the last worker Report (`last_worker_report`), the reason for the turn (`turn_purpose`), whether the Executor observed managed background work (`managed_background_work`) and whether a continuation is queued (`continuation_required`). The last Report can be `null`. When the turn purpose or background work is unknown, the notice says `unknown`.
 
 ### Preparing a Ticket directory
 
@@ -155,9 +171,9 @@ A retry ends the current Assignment and starts a new one in the same Executor Se
 The Executor model applies only when a Session is created; an existing Session keeps its model.
 ### Restart
 
-Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
+At startup the Executor checks local Assignments, oldest Ticket first. An interrupted, authorized Assignment with active work ends with "host restarted". Its replacement receives a recovery note directing it to check the directory, git history and GitHub and to avoid repeating a completed external action. A queued continuation keeps its delivery identity across a restart.
 
-Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
+Assignments that are waiting, ready, blocked or failed keep their state unless new work reached them. A status request alone leaves a waiting Assignment in place. The Executor reconciles outstanding help and any unread answers before deciding whether to restart.
 
 Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
 

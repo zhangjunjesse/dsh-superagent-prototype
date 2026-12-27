@@ -209,7 +209,8 @@ export async function nativeFixture(t, { managementOnly = false, role = 'worker'
   let transport = new transportModule.NativeTransport(ownerPeer, config, { managementOnly });
   const store = new coreModule.Store(join(stateDir, 'core.sqlite')); transport.bindStore(store);
   let current = true, ended = false, policy = { sessionId: 'fixture-worker', role, cwd: workspace, skillDirectory: workspace, ticketId: role === 'worker' ? 'fixture-ticket' : undefined,
-    assignmentId: role === 'worker' ? 'assignment-one' : undefined, promptRevision: 1, prompt: 'Original full fixture policy', complete: role === 'orchestrator',
+    assignmentId: role === 'worker' ? 'assignment-one' : undefined, mayResumeWorker: role === 'worker',
+    promptRevision: 1, prompt: 'Original full fixture policy', complete: role === 'orchestrator',
     skills: [], selectedSkills: [], tools: [], allowedTools, initialModel: config.model, environment: { ORG: config.instanceId, GH_TOKEN: undefined } };
   const authorizations = [], observed = [];
   const callbacks = {

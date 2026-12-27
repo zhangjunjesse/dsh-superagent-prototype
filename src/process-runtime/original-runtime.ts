@@ -307,10 +307,14 @@ export class OriginalProcess {
             }))
         },
         executionHeld: () => this.draining || (this.capabilityDrain?.frozen ?? false),
+        lifecycleStopping: () => this.draining,
         beforeWorkerFile: (ticket, assignment) => this.reconcileResearch(ticket, assignment),
         beforeWorkerResume: () => this.recoverResearchBeforeRestart(),
         authorizeCapabilityStop: operationId => this.capabilityDrain.authorizeStop(operationId),
         engine: { resumeCompletedCommands: true,
+          localRecovery: (ticket, assignment) => !this.closing && !this.pump.workerStopPending(ticket.id, ticket.decisionId)
+            && !this.localCleanup.has(assignment.id) && !this.retries.pending(ticket) && !this.departments.held(ticket)
+            && !this.delegated.remote(ticket, assignment),
           retry: { request: (ticket, assignment, eligible) => this.retries.request(ticket, assignment, eligible) },
           admission: { evaluate: trigger => !this.draining && this.capabilityDrain.evaluate(trigger), resume: ticket => !this.draining && this.capabilityDrain.resume(ticket),
             frozen: () => this.draining || this.capabilityDrain.frozen },
@@ -823,7 +827,7 @@ export class OriginalProcess {
         if (current && liveTicket(current) && latestAssignment(current)?.id === first.id && latestAssignment(current)?.state === 'running'
           && latestAssignment(current)?.report?.at === first.report?.at
           && (store.get(key)?.[0]?.pendingOperation || store.get(key)?.[0]?.pendingReady) && !this.closing)
-          engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` })
+          engine.report(ticket.id, { state:'blocked', summary:`Research recovery blocked due to ${detail}. Preserve the workspace for review.` }, 'executor')
       }
     }
   }
@@ -1193,7 +1197,16 @@ export class OriginalProcess {
     const review = assignment?.resultReviews?.at(-1)
     if (!ticket || !liveTicket(ticket) || !assignment || assignmentId && assignment.id !== assignmentId || !review || reviewId && review.id !== reviewId) throw new Error('Result review is no longer current')
     if (this.delegated.remote(ticket, assignment)) return this.delegated.prepareReview(ticketId, assignment.id, review.id)
-    if (!await this.stopLocalExecution(ticketId, assignment.id)) throw new Error('The original Worker assignment changed while stopping execution')
+    // A newer note can invalidate this review without changing either ID. Never stop its worker for stale evidence.
+    if (this.runtime.engine.pendingReview(ticket)?.id !== review.id) throw new Error('Result review is stale; read the current task and evidence')
+    const stopping = this.stopLocalExecution(ticketId, assignment.id)
+    if (!await stopping) throw new Error('The original Worker assignment changed while stopping execution')
+    const current = this.runtime.store.tickets.get(ticketId)
+    if (!current || this.runtime.engine.pendingReview(current)?.id !== review.id) {
+      const cleanup = this.localCleanup.get(assignment.id)
+      if (cleanup?.work === stopping && cleanup.settled && !this.retries.pending(ticket)) this.localCleanup.delete(assignment.id)
+      throw new Error('Result review is stale; read the current task and evidence')
+    }
     this.runtime.store.set(localHandoffs(assignment.id), { reviewId: review.id, evidenceRef: review.evidenceRef })
   }
   /** Review and retry share every cleanup invocation so no old stop can arrive after a replacement reuses the Worker Session. */

@@ -79,7 +79,7 @@ export class GithubDraftWorker {
 
   private report(ticketId: string, state: 'blocked' | 'ready', summary: string): void {
     const { engine, sessions } = this.runtime(), report = { state, summary }
-    const updated = engine.report(ticketId, report), relay = reportRelay(updated, report)
+    const updated = engine.report(ticketId, report, 'executor'), relay = reportRelay(updated, report, engine)
     if (relay) sessions.relay(relay.id, relay.text)
   }
 

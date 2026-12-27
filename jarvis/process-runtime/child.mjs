@@ -7,7 +7,7 @@ import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
-let runtime, native, operationChanges, initializing = false, closing = false;
+let runtime, native, operationChanges, initializing = false, closing = false, stopping = false;
 const requireRuntime = () => {
   if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
   return runtime;
@@ -38,7 +38,7 @@ async function initialize(config, managementOnly = false) {
       const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot, ...businessConfig } = config;
       config = businessConfig;
       const adoption = readOriginalAdoption(config.stateDir, config.instanceId);
-      native = new NativeTransport(peer, config, { managementOnly });
+      native = new NativeTransport(peer, config, { managementOnly, lifecycleStopping: () => stopping || closing });
       runtime = await createProcessRuntime(config, {
         run: input => peer.call('session.run', input,
           config.instanceId === 'root' && input.role === 'jarvis' && input.sessionKey === 'jarvis'
@@ -169,6 +169,9 @@ const peer = new ProcessPeer(process, {
   'githubDraft.seed': input => requireRuntime().prepareGithubDraftSeed(input),
   'githubDraft.export': input => requireRuntime().exportGithubDraftCandidate(input),
   'githubDraft.performLocal': input => requireRuntime().performLocalGithubDraft(input),
+  // Fence settlement even during startup or while the parent is still draining
+  // other owners. Only close() decides whether this instance suspends or stops.
+  'lifecycle.stopping'() { stopping = true; },
   'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
   'lifecycle.fenceMissing': input => runtime.fenceMissingDelegation(input),
   'lifecycle.drain': input => runtime.drainDelegations(input),

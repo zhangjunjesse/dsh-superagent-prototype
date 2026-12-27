@@ -84,3 +84,48 @@ it.each(['failed', 'blocked', 'dropped'])('rejects a local %s report despite pri
     rmSync(dir, { recursive: true, force: true })
   }
 }, 25000)
+
+it('rejects stale local evidence before stopping the worker that received a new note', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-note-'))
+  const workspace = join(dir, 'work')
+  mkdirSync(workspace)
+  const note = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>()
+  let verified = false
+  const native = controlledNative(async turn => {
+    if (turn.text.startsWith('Note from the orchestrator')) { note.resolve(); await finish.promise; return }
+    if (!turn.text.startsWith('{')) return
+    const card = JSON.parse(turn.text)
+    if (turn.policy.role !== 'orchestrator') {
+      if (card.ticket_id) await turn.tool('orchestrator_report', { state: 'ready', summary: 'Initial inspection' })
+      return
+    }
+    if (card.kind === 'candidate') return void await routeOriginal(turn, 'Inspect visible entry')
+    if (card.kind !== 'result_review') return
+    await turn.tool('orchestrator_ticket_note', { ticket_id: card.ticket_id, text: 'Inspect the other page too.' })
+    await note.promise
+    await expect(turn.tool('orchestrator_result_review', { ticket_id: card.ticket_id, assignment_id: card.assignment_id,
+      review_id: card.review_id, decision: { kind: 'continue', summary: 'Earlier inspection', instructions: 'Retry' } })).rejects.toThrow(/stale/)
+    expect(cancel).not.toHaveBeenCalled()
+    expect(await turn.tool('orchestrator_ticket_request_status', { ticket_id: card.ticket_id })).toMatchObject({
+      reason: 'Asked the worker for a status report',
+    })
+    verified = true
+  })
+  const cancel = vi.spyOn(native.native.executor, 'cancel')
+  const root = createProcessRuntime({ instanceId: 'root', organizationName: 'root', brainName: 'root', stateDir: join(dir, 'state'),
+    workspace, model: { provider: 'controlled', model: 'fixture' }, workerTools: ['read'], maxWorkers: 1 }, {
+    async authorizePull() { throw new Error('No transfer expected') }, async cancel() {}, async run() { throw new Error('No chat expected') },
+    async businessEvidence() { throw new Error('Stale review must not request acceptance') },
+  }, { native: native.native })
+  try {
+    const text = 'Verify the visible entry.'
+    await root.gatewayRequest({ operation: 'submit', input: { operation: 'new', request: { quote: text, summary: text } },
+      origin: { conversationId: 'one', userMessageId: 'turn', source: 'user', text, at: new Date().toISOString(), userContext: { requirements } } })
+    await vi.waitFor(() => { expect(native.errors).toEqual([]); expect(verified).toBe(true) }, { timeout: 8000 })
+  } finally {
+    note.resolve()
+    finish.resolve()
+    await root.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 15000)

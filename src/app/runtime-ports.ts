@@ -23,6 +23,11 @@ export interface NativeSessionAuthority {
   allowedTools: string[];
 }
 export interface NativeSessionPolicy extends NativeSessionAuthority {
+  /** A previous receipt may no longer authorize restarting the current Worker's cancelled turn. */
+  userCancelled?: true;
+  /** Launch identity identifies pending initial inputs. Every queue entry requires live owner eligibility. */
+  assignmentRequestId?: string;
+  mayResumeWorker?: boolean;
   cwd: string;
   promptRevision: number; prompt: string; complete: boolean;
   /** Original Settings/environment.root, sampled with this policy; distinct from a ticket's cwd. */
@@ -38,15 +43,17 @@ export type NativeSessionEvent =
   | { kind: 'restored'; sessionId: string; status: 'idle' | 'running'; inboxEmpty?: boolean;
     /** Only host-acknowledged next-step notices, with no pending turn or claimed input. */
     passiveReviewInbox?: true; events: readonly SessionEvent[] }
-  | { kind: 'status'; sessionId: string; status: 'idle' | 'running'; cancelled: boolean }
+  | { kind: 'status'; sessionId: string; status: 'idle' | 'running'; cancelled: boolean; lifecycleStopping?: true;
+    /** Only a running event emitted synchronously by that exact native inbox insertion. */
+    deliveryMessageId?: string }
   | { kind: 'claimed'; sessionId: string; human: boolean }
-  | { kind: 'event'; sessionId: string; event: SessionEvent }
-  | { kind: 'error'; sessionId: string; error: unknown }
+  | { kind: 'event'; sessionId: string; event: SessionEvent; internalCancellation?: true }
+  | { kind: 'error'; sessionId: string; error: unknown; lifecycleStopping?: true }
   | { kind: 'disposed'; sessionId: string }
 
 export interface NativeSessionCallbacks {
   /** Called before each real prompt assembly; bind=true persists its original prompt revision. */
-  policy(sessionId: string, bind: boolean): Promise<NativeSessionPolicy> | NativeSessionPolicy;
+  policy(sessionId: string, bind: boolean, queueRequestId?: string): Promise<NativeSessionPolicy> | NativeSessionPolicy;
   /** Synchronous live lookup for native Worker shell invocations. Authorize still runs separately. */
   operationPolicy(sessionId: string): NativeSessionAuthority;
   /** Validate against the actual owner before native execution, never a copied Ticket. */
@@ -98,6 +105,12 @@ export interface SessionNativePort {
 }
 
 export interface ExecutorNativePort {
+  /** Retry accepted native receipts. False requires reopening the original Session first. */
+  reconcileDeliveries?(sessionId: string): Promise<boolean>;
+  /** Set by the owner before lifecycle cancellation, including while a quiet check is outstanding. */
+  lifecycleStopping?(): boolean;
+  /** The original shell journal also accounts for detached jobs and disposed descendants. */
+  pendingShell?(sessionId: string): Promise<boolean>;
   current(sessionId: string): NativeSession | undefined;
   /** Ordered host events have durable cursors; transport retries must not repeat domain effects. */
   listen(listener: (event: NativeSessionEvent) => void): () => void;

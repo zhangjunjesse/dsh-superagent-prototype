@@ -56,6 +56,28 @@ test('stop immediately revokes the participant and waits for its real cleanup wh
   } finally { gate.resolve(); daily.gate = undefined; await runtime.close(); }
 });
 
+test('a disconnected child surviving a failed close is killed and the missing acknowledgement remains visible', { timeout: 15000 }, async () => {
+  const runtime = manager(config(), participant());
+  try {
+    await runtime.start('alpha');
+    const item = runtime.instance('alpha'), child = item.child;
+    await assert.rejects(item.peer.call('test.disconnectAndHold'), /disconnected/);
+    assert.equal(child.connected, false);
+    assert.equal(child.exitCode, null);
+    let rescue = false;
+    const safety = setTimeout(() => { rescue = true; child.kill('SIGKILL'); }, 9000);
+    try {
+      await assert.rejects(runtime.stop('alpha'), /not connected/);
+      assert.equal(rescue, false);
+      assert.equal(item.child, null);
+      assert.equal(item.phase, 'failed');
+      assert.equal(item.cleanupPending, true);
+    } finally { clearTimeout(safety); }
+    await runtime.stop('alpha');
+    assert.equal(item.phase, 'stopped');
+  } finally { await runtime.close(); }
+});
+
 test('participant cleanup failure is visible and prevents a new generation until a successful retry', { timeout: 10000 }, async () => {
   const daily = participant(), runtime = manager(config(), daily);
   try {

@@ -37,29 +37,39 @@ function matchingValue(value: unknown, order: DepartmentMatchOrder): unknown {
   return Object.fromEntries(Object.entries(value).filter(([name]) => !fields.includes(name)))
 }
 
+/** Admission, notifications and resolution must compare the same request and authority. */
+export function reviewContext(options: EngineOptions, ticket: Ticket, assignment: Assignment,
+  purpose: 'execution' | DepartmentMatchOrder = 'execution'): string {
+  // Delivery/read receipts do not change the request. Text, routing notes, policy and authority do.
+  const inputs = ticket.inputs.map(input => {
+    if (input.kind !== 'trigger') return input
+    const { readAt: _read, deliveredAt: _at, deliveredTo: _to, ...material } = input
+    return { ...material, trigger: options.repo.triggers.get(input.triggerId) }
+  })
+  const material = { inputs, mandate: ticket.mandate,
+    execution: ticket.execution, follows: ticket.follows, policy: options.policy().version,
+    authority: options.resultReview?.context?.(ticket, assignment) }
+  // Providers may embed a delegated binding inside other grants. Preserve every unmarked grant in either view.
+  const json = purpose === 'execution' ? JSON.stringify(material) : JSON.stringify(material, (_key, value) => matchingValue(value, purpose))
+  return key('review-context', ticket.decisionId, assignment.id, json)
+}
+
+export function matchesReviewReport(assignment: Assignment, review: ResultReview): boolean {
+  const report = assignment.report
+  return assignment.state === 'running' && !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
+    && report.summary === review.summary && report.at <= review.at
+}
+
 /** Holds executor evidence until the owner judges the original goal; decisions and continuation commit atomically. */
 export class ResultReviews extends EnginePart {
   constructor(options: EngineOptions, private readonly tickets: Tickets, private readonly assignments: Assignments) { super(options) }
 
   context(ticket: Ticket, assignment: Assignment, purpose: 'execution' | DepartmentMatchOrder = 'execution'): string {
-    // Delivery/read receipts do not change the request. Text, routing notes, policy and authority do.
-    const inputs = ticket.inputs.map(input => {
-      if (input.kind !== 'trigger') return input
-      const { readAt: _read, deliveredAt: _at, deliveredTo: _to, ...material } = input
-      return { ...material, trigger: this.repo.triggers.get(input.triggerId) }
-    })
-    const material = { inputs, mandate: ticket.mandate,
-      execution: ticket.execution, follows: ticket.follows, policy: this.policy().version,
-      authority: this.options.resultReview?.context?.(ticket, assignment) }
-    // Providers may embed a delegated binding inside other grants. Preserve every unmarked grant in either view.
-    const json = purpose === 'execution' ? JSON.stringify(material) : JSON.stringify(material, (_key, value) => matchingValue(value, purpose))
-    return key('review-context', ticket.decisionId, assignment.id, json)
+    return reviewContext(this.options, ticket, assignment, purpose)
   }
   /** Repeated text cannot bind a newer producer report to a historical review. */
   matchesReport(assignment: Assignment, review: ResultReview): boolean {
-    const report = assignment.report
-    return assignment.state === 'running' && !!report && (report.state === 'waiting' || report.state === 'blocked' || report.state === 'failed')
-      && report.summary === review.summary && report.at <= review.at
+    return matchesReviewReport(assignment, review)
   }
 
   private current(ticketId: string, assignmentId: string): { ticket: Ticket; assignment: Assignment } {
@@ -70,10 +80,11 @@ export class ResultReviews extends EnginePart {
   }
   private reportAcceptance(ticket: Ticket, assignment: Assignment, judgement: string): Ticket {
     const summary = this.options.resultReview?.acceptedSummary?.(ticket, assignment, judgement) ?? judgement
-    return this.assignments.report(ticket.id, { state: 'ready', summary, question: null })
+    return this.assignments.report(ticket.id, { state: 'ready', summary, question: null }, null)
   }
   /** The trusted executor supplies an evidence identity after checking its actual producer binding. */
-  stage(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, report?: WorkerReport, recovery?: ResultReportRecovery): ResultReview {
+  stage(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, report?: WorkerReport, recovery?: ResultReportRecovery,
+    workerState: WorkerReport['state'] | null = null): ResultReview {
     if (!evidenceRef.trim() || !summary.trim()) throw new Error('Result review requires evidence identity and summary')
     let { ticket, assignment } = this.current(ticketId, assignmentId)
     const contextRef = this.context(ticket, assignment), previous = assignment.resultReviews?.at(-1)
@@ -96,7 +107,7 @@ export class ResultReviews extends EnginePart {
     const blocked = !!ticket.delivery || (!!ticket.attention && !clearsAttention) || report?.state === 'blocked' || report?.state === 'failed'
       || !recovering && (assignment.report?.state === 'blocked' || assignment.report?.state === 'failed')
     this.assignments.report(ticketId, { ...report, state: report?.state === 'failed' ? 'failed' : blocked ? 'blocked' : 'waiting', summary,
-      question: clearsAttention ? null : report?.question })
+      question: clearsAttention ? null : report?.question }, workerState)
     ;({ ticket, assignment } = this.current(ticketId, assignmentId))
     const review: ResultReview = { id, evidenceRef, contextRef, summary, at: this.now() }
     assignment.resultReviews = [...assignment.resultReviews ?? [], review]

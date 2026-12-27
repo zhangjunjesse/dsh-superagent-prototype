@@ -21,6 +21,8 @@ export interface EngineOptions {
   resumeCompletedCommands?: boolean
   /** Maintenance admission keeps queued source inputs durable while already admitted work drains. */
   admission?: { evaluate(trigger: Trigger): boolean; resume(ticket: Ticket): boolean; frozen?(): boolean }
+  /** Original owner veto for automatic local work, including a stop already accepted upstream. */
+  localRecovery?(ticket: Ticket, assignment: Assignment): boolean
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   /** An executor owner may durably defer explicit replacement until scoped cleanup has been verified. */
   retry?: { request(ticket: Ticket, assignment: Assignment, eligible: boolean): 'pending' | 'ready' }

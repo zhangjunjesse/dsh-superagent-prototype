@@ -127,7 +127,14 @@ it.each(['http', 'main', 'restart', 'cancel', 'owner-stop'] as const)('queues or
   await nodes.management.chat({ id: 'original-request', text: 'Repair and validate the original marker without widening tool permissions.' })
   await vi.waitFor(async () => expect((await nodes.management.state()).delegations.outgoing[0]?.snapshot?.status).toBe('completed'), { timeout: 5000 })
   offline = true
+  // A completed offer waits locally for review. A new fact requires contact with
+  // the original producer, so the outage is observed before retry is requested.
+  const offered = (await nodes.management.state()).tickets[0]!
+  expect(offered.assignments[0]?.report?.state).toBe('waiting')
+  const beforeDisconnect = operations.length
+  await originalMain!.tool('orchestrator_ticket_note', { ticket_id: offered.id, text: 'Independent validation is still pending.' })
   await vi.waitFor(async () => expect((await nodes.management.state()).tickets[0]?.assignments[0]?.report?.state).toBe('blocked'), { timeout: 5000 })
+  expect(operations.slice(beforeDisconnect)).toContainEqual(expect.objectContaining({ operation: 'query', delegationId: originalDelegation }))
   const original = (await nodes.management.state()).tickets[0]!
   const request = { method: 'POST', path: `tickets/${original.id}/retry` } as const
   const retry = () => entry === 'main'

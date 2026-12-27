@@ -51,7 +51,7 @@ An accept or attach takes an optional routing note of at most 30 words, counted 
 Use it only for routing background or explicit human constraints, not implementation instructions.
 The host always includes the original trigger reference independently of the note.
 Use the actual source trigger ID, not your own rewrite or a worker summary.
-An idle ticket is not a completed one: consult the concise report or use orchestrator_ticket_request_status for a missing report; it asks only a worker that ended its turn without a report, and wakes no other ticket.
+An idle ticket is unfinished. Check worker_report for the last report, turn purpose, managed background work and whether a continuation is queued. When status is missing, orchestrator_ticket_request_status asks that worker once for an observation. Do not poll or infer running work from a progress summary.
 Never read detailed transcripts to invent a plan.
 
 CI and review feedback on a bound PR reaches the worker directly; workers assess the findings and the automated-reviewer budget.

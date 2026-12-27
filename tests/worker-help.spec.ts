@@ -2,6 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { SessionSeq } from '@deepseek-ai/dsh-session'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
@@ -15,11 +16,11 @@ import { Engine, key, latestAssignment, type DelegationAuthority, type Policy, t
 import { WorkerHelpRequestSchema, workerHelpNativeRequestId, workerHelpSnapshot, workerHelpWaiting, type WorkerHelpRequest } from '../src/core/worker-help.ts'
 import { DshExecutor, workerSessionId } from '../src/executor/dsh.ts'
 import { HealthBoard } from '../src/infra/health.ts'
-import { controlledNative } from './fixtures/native-ports.ts'
+import { controlledNative, type NativeTurn } from './fixtures/native-ports.ts'
 
 const opened: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of opened.splice(0)) await close(); vi.useRealTimers() })
-function setup(pull = true, turn?: () => Promise<void>) {
+function setup(pull = true, turn?: (turn: NativeTurn) => Promise<void>, reviewResults = false) {
   const directory = mkdtempSync(join(tmpdir(), 'worker-help-'))
   const store = new Store(join(directory, 'core.sqlite'))
   const board = new HealthBoard(), effects = new Effects(store, board)
@@ -32,6 +33,7 @@ function setup(pull = true, turn?: () => Promise<void>) {
       promptVersion: () => prompts.current(), mayRead: () => true, feishuPageSize: () => 20, sourceLink: async () => ({}) },
     sendReplies: async () => {} })
   const sessions: Sessions = new Sessions({ context, native: native.sessions, store, effects, masterDirectory: directory,
+    mayResumeWorker: (ticketId, assignmentId, launch) => engine.mayResumeWorker(ticketId, assignmentId, launch),
     prompts, health: board.claim('models'), masterId: 'router',
     lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: (_agent, ticket) =>
       ticket ? executorTools(toolHost(), ticket) : [], router: () => engine.router, retryReview: () => {}, workerTools: () => [] })
@@ -43,12 +45,16 @@ function setup(pull = true, turn?: () => Promise<void>) {
     dispatch: { commandId: 'request-command', payloadHash: key('test'), operation: 'new', expectedInitialRecipients: [] } }
   const policy: Policy = { version: 'v1', paused: false, evalTimeoutMs: 60_000,
     gate: () => ({ admissible: false, reason: 'not_human' }), revalidate: () => false, admitsInferred: () => false }
+  const authorized = new Map([[trigger.id, JSON.stringify(trigger)]])
   let allowed = true
   const start = vi.fn(), stop = vi.fn()
   const engine: Engine = new Engine({ repo: store, policy: () => policy,
+    resultReview: reviewResults ? { request: (ticket, assignment, review) => sessions.relay(review.id, JSON.stringify({
+      kind: 'result_review', ticket_id: ticket.id, assignment_id: assignment.id, review_id: review.id, producer_state: assignment.report?.state,
+    })) } : undefined,
     scope: { scope: () => ({ listened: true, observed: false }) }, assessor: { request: vi.fn(), release: vi.fn() },
     executor: { start, stop, deliver: (ticket, assignment) => executor.deliver(ticket, assignment) },
-    delegation: { authorize: item => item.id === trigger.id ? authority : undefined, revalidate: () => allowed },
+    delegation: { authorize: item => authorized.get(item.id) === JSON.stringify(item) ? authority : undefined, revalidate: () => allowed },
     outbox: { send: vi.fn(), withdraw: vi.fn(), status: () => undefined } })
   const executor = new DshExecutor({ context, engine, sessions, store, effects, native: native.executor,
     health: board.claim('worker'), machine: { stateDir: directory }, lifetime: new AbortController().signal,
@@ -58,6 +64,15 @@ function setup(pull = true, turn?: () => Promise<void>) {
   engine.receive(trigger)
   const id = engine.decide(trigger.id, { kind: 'accept', title: 'Test', scope: 'Test UI only', reason: 'delegated' }).ticketId!
   const current = () => store.tickets.get(id)!
+  const append = (text: string) => {
+    const input: Trigger = { ...trigger, id: 'append', text, at: new Date().toISOString(), threads: [{ source: 'delegation', id: 'append' }],
+      meta: { delegationId: authority.delegationId },
+      dispatch: { commandId: 'append-command', payloadHash: key(text), operation: 'append', expectedInitialRecipients: [],
+        targetTicketId: id, controlPrecondition: { mandateDecisionId: current().decisionId } } }
+    authorized.set(input.id, JSON.stringify(input))
+    engine.receive(input)
+    engine.attach(id, input.id)
+  }
   const assignment = latestAssignment(current())!.id
   engine.assignmentStarted(id, assignment)
   const session = workerSessionId(id)
@@ -79,7 +94,19 @@ function setup(pull = true, turn?: () => Promise<void>) {
     executor.dispose(); sessions.dispose(); store.close(); rmSync(directory, { recursive: true, force: true })
   })
   return { id, current, report, sessions, ask, answer, store, engine, start, executor, effects, controlled, ensure, session, assignment,
-    drain, policy, revoke() { allowed = false } }
+    drain, policy, append, revoke() { allowed = false } }
+}
+
+// The controlled worker reads its answer but never verifies it. Only the original
+// answer is delivered, then bounded recovery must expose that omission.
+function expectSingleAnswerAndBoundedRecovery(h: ReturnType<typeof setup>) {
+  const messages = h.controlled.deliveries.filter(turn => turn.sessionId === h.session)
+  expect(h.controlled.deliveries.filter(turn => turn.text.includes('worker-help'))).toHaveLength(1)
+  expect(h.controlled.deliveries).toHaveLength(4)
+  expect(messages.filter(turn => turn.text.includes('worker-help'))).toHaveLength(1)
+  expect(messages.slice(1).map(turn => turn.text)).toEqual(Array(3).fill(expect.stringContaining('Continue only unfinished work')))
+  expect(new Set(messages.map(turn => turn.requestId)).size).toBe(4)
+  expect(latestAssignment(h.current())?.report?.state).toBe('blocked')
 }
 
 describe('Worker help within the original pull delegation', () => {
@@ -111,6 +138,7 @@ describe('Worker help within the original pull delegation', () => {
     expect(h.ask('base')).toEqual(first)
     const second = h.ask('candidate', true)
     expect(workerHelpWaiting(h.current())).toBe(true)
+    expect(h.engine.requestStatus(h.id)).toBe(false)
     h.engine.report(h.id, { state: 'progress', summary: 'Later progress' })
     expect(workerHelpSnapshot(h.current()).requests).toHaveLength(2)
     const resolve = () => h.engine.report(h.id, { state: 'progress', summary: 'Verified', workerHelp: { resolved: [first.id, second.id] } })
@@ -147,6 +175,8 @@ describe('Worker help within the original pull delegation', () => {
     const h = setup()
     await h.ensure()
     const request = h.ask('base', true)
+    expect(h.engine.requestStatus(h.id)).toBe(false)
+    expect(workerHelpWaiting(h.current())).toBe(true)
     h.executor.resume()
     await vi.waitFor(() => expect(latestAssignment(h.current())?.report?.state).toBe('waiting'))
     expect(h.start).toHaveBeenCalledTimes(1)
@@ -154,8 +184,26 @@ describe('Worker help within the original pull delegation', () => {
     h.executor.resume()
     await h.drain()
     expect(h.current().assignments).toHaveLength(1)
-    expect(h.controlled.deliveries).toHaveLength(1)
+    expectSingleAnswerAndBoundedRecovery(h)
     expect(h.current().undelivered).toEqual([])
+  })
+  it('a user stop overrides help verification and a queued probe until fresh work arrives', () => {
+    const h = setup()
+    const request = h.ask('file')
+    h.answer(request)
+    const ids = h.current().undelivered
+    h.engine.inputsDelivered(h.id, h.assignment, ids)
+    h.engine.inputsRead(h.id, ids)
+    h.engine.report(h.id, { state: 'progress', summary: 'Verifying the answer' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+    h.engine.turnEnded(h.id, h.assignment, true)
+    h.engine.assignmentInterrupted(h.id, h.assignment)
+    expect(h.current().undelivered).toEqual([])
+    expect(latestAssignment(h.current())).toMatchObject({ id: h.assignment, execution: { disposition: 'waiting', attempts: 0 } })
+    expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(false)
+    h.engine.note(h.id, 'New input')
+    h.engine.inputsDelivered(h.id, h.assignment, h.current().undelivered)
+    expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(true)
   })
   it('preserves the request identity and requeues unread answers only on a confirmed transfer', () => {
     const h = setup()
@@ -230,8 +278,137 @@ describe('Worker help within the original pull delegation', () => {
     vi.setSystemTime(due + 3000)
     await h.drain()
     expect(h.current().workerHelp!.retry).toBeUndefined()
-    expect(h.controlled.deliveries).toHaveLength(1)
+    expectSingleAnswerAndBoundedRecovery(h)
     expect(h.controlled.deliveries[0]!.text).toContain(request.id)
+  })
+  it.each([['human', false], ['delegated', false], ['delegated', true]] as const)(
+    'retries a 503 for a read %s follow-up on an open pull request only while unhandled (reported=%s)', async (source, reported) => {
+      const error = new Error('HTTP 503 temporarily unavailable')
+      const progress = { state: 'progress', summary: 'Awaiting review' } as const
+      let first = true
+      const h = setup(false, async turn => {
+        if (first) {
+          first = false
+          if (reported) await turn.tool('orchestrator_report', progress)
+          throw error
+        }
+        await turn.tool('orchestrator_report', progress)
+      })
+      await h.ensure()
+      const pr = { source: 'github', id: '7' }
+      h.engine.bindThread(h.id, pr, true)
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+      h.engine.report(h.id, progress)
+      await vi.advanceTimersByTimeAsync(1)
+      if (source === 'delegated') h.append('Check the updated file')
+      else h.engine.receive({ id: 'comment', source: pr.source, threads: [pr], human: true, actor: { source: pr.source, id: 'reviewer' },
+        at: new Date().toISOString(), text: 'Check the updated file', meta: {} })
+      await h.drain()
+      const input = h.current().inputs.at(-1)!
+      expect(input).toMatchObject({ kind: 'trigger', [source]: true, readAt: expect.any(String), deliveredTo: h.assignment })
+      expect(h.current().workerHelp).toBeUndefined()
+      expect(h.controlled.errors).toEqual([error])
+      await vi.advanceTimersByTimeAsync(14_999)
+      expect(h.controlled.deliveries).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+      await h.drain()
+      const requests = [key(input.id)]
+      if (!reported) requests.push(key(`retry:${h.assignment}:1`))
+      expect(h.controlled.deliveries.map(item => item.requestId)).toEqual(requests)
+      expect(h.controlled.errors).toEqual([error])
+      expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(false)
+    })
+  it('reconciles an accepted 503 retry for a worker without help history and never fails or replays the prompt', async () => {
+    const h = setup(false)
+    await h.ensure()
+    h.engine.report(h.id, { state: 'progress', summary: 'Checking inputs' })
+    const before = latestAssignment(h.current())!.report
+    const reconcile = vi.fn(async () => true).mockRejectedValueOnce(new Error('Host still unavailable'))
+    h.controlled.native.executor.reconcileDeliveries = reconcile
+    const send = vi.spyOn(h.controlled.native.sessions, 'deliver').mockImplementationOnce(async (_input, callbacks) => {
+      callbacks?.authorize?.()
+      callbacks?.accepted?.()
+      throw Object.assign(new Error('commitDelivery interrupted'), { name: 'NativeCommitPending' })
+    })
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await h.drain()
+    expect(send.mock.calls[0]![0].requestId).toBe(key(`retry:${h.assignment}:1`))
+    expect(latestAssignment(h.current())?.report).toEqual(before)
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith(h.session)
+    expect(h.effects.pending('delivery', h.id)).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    await h.drain()
+    expect(reconcile).toHaveBeenCalledTimes(2)
+    expect(h.effects.pending('delivery', h.id)).toBe(false)
+    expect(send).toHaveBeenCalledOnce()
+    expect(latestAssignment(h.current())?.report).toEqual(before)
+  })
+  it.each([false, true])('never replays a 503 after an unconfirmed shell command (help history: %s)', async help => {
+    const h = setup()
+    await h.ensure()
+    if (help) h.ask('source')
+    const check = vi.fn(async () => true)
+    h.controlled.native.executor.pendingShell = check
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+    await vi.advanceTimersByTimeAsync(15_000)
+    await h.drain()
+    expect(check).toHaveBeenCalledExactlyOnceWith(h.session)
+    expect(h.controlled.deliveries).toEqual([])
+    expect(latestAssignment(h.current())?.report).toMatchObject({ state: 'blocked', summary: expect.stringContaining('命令') })
+    expect(h.current().workerHelp?.retry).toBeUndefined()
+    expect(h.effects.pending('delivery')).toBe(false)
+  })
+  it.each([
+    { state: 'blocked', question: 'Which input is approved?' },
+    { state: 'blocked' },
+    { state: 'progress', question: 'Which input is approved?' },
+    { state: 'waiting' },
+  ] as const)('does not wake a pull delegation on provider retry during a real wait %j', async report => {
+    for (const duringBackoff of [false, true]) {
+      const h = setup()
+      await h.ensure()
+      h.ask('source')
+      const wait = () => h.engine.report(h.id, { ...report, summary: 'Waiting for confirmation' })
+      if (!duringBackoff) wait()
+      h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+      if (duringBackoff) {
+        expect(h.current().workerHelp?.retry).toBeDefined()
+        wait()
+      }
+      const before = h.current()
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(Date.now() + 60_000)
+      await h.drain()
+      expect(h.controlled.deliveries).toEqual([])
+      expect(h.current().workerHelp?.retry).toBeUndefined()
+      expect(latestAssignment(h.current())?.report).toEqual(latestAssignment(before)?.report)
+      expect(h.current().attention).toEqual(before.attention)
+      vi.useRealTimers()
+    }
+  })
+  it('preserves a new human blocker while checking an older provider retry against the shell journal', async () => {
+    const h = setup()
+    await h.ensure()
+    h.ask('source')
+    const check = Promise.withResolvers<boolean>()
+    const journal = vi.fn(() => check.promise)
+    h.controlled.native.executor.pendingShell = journal
+    vi.useFakeTimers({ toFake: ['Date'] })
+    h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+    vi.setSystemTime(h.current().workerHelp!.retry!.due)
+    const drained = h.drain()
+    try {
+      await vi.waitFor(() => expect(journal).toHaveBeenCalledOnce())
+      h.engine.report(h.id, { state: 'blocked', summary: 'Need approval', question: 'Which source is approved?' })
+    } finally { check.resolve(true) }
+    await drained
+    expect(h.controlled.deliveries).toEqual([])
+    expect(h.current().workerHelp?.retry).toBeUndefined()
+    expect(latestAssignment(h.current())?.report).toMatchObject({ state: 'blocked', summary: 'Need approval' })
+    expect(h.current().attention?.question).toBe('Which source is approved?')
   })
   it('charges consecutive transient failures to the same retry budget even when every failed turn goes idle', async () => {
     const error = new Error('HTTP 503 temporarily unavailable')
@@ -285,7 +462,7 @@ describe('Worker help within the original pull delegation', () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(Date.now() + 3000)
     await h.drain()
-    expect(h.controlled.deliveries).toHaveLength(1)
+    expectSingleAnswerAndBoundedRecovery(h)
   })
   it('discards a stale idle callback when a reply arrives during the native quiet check', async () => {
     const h = setup()
@@ -301,7 +478,7 @@ describe('Worker help within the original pull delegation', () => {
     expect(latestAssignment(h.current())?.report?.state).toBe('progress')
     expect(workerHelpWaiting(h.current())).toBe(false)
     await h.drain()
-    expect(h.controlled.deliveries).toHaveLength(1)
+    expectSingleAnswerAndBoundedRecovery(h)
   })
   it('lets only the coordinator retire a forwarded revision when its child has replaced it', () => {
     const h = setup()
@@ -340,3 +517,334 @@ describe('Worker help within the original pull delegation', () => {
 })
 
 function pick(request: WorkerHelpRequest) { return { id: request.id, revision: request.revision } }
+
+describe('guarded local Worker recovery', () => {
+  const idle = (h: ReturnType<typeof setup>) => h.controlled.emit({ kind: 'status', sessionId: h.session, status: 'idle', cancelled: false })
+  it.each(['revoked mandate', 'new blocker'])('withdraws an accepted recovery launch with a pending restart note after a %s', async change => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'progress', summary: 'Checking inputs' })
+    h.engine.assignmentInterrupted(h.id, h.assignment)
+    const assignment = latestAssignment(h.current())!
+    expect(h.current().assignments[0]!.endedReason).toBe('hostRestarted')
+    expect(h.current().undelivered).toEqual([key('input', h.id, 'restart', assignment.id)])
+    h.engine.assignmentStarted(h.id, assignment.id)
+    const request = key(`assignment:${h.id}:${assignment.id}`)
+    const launch = () => h.sessions.nativePolicy(h.session, false, request)
+    expect(launch()).toMatchObject({ assignmentRequestId: request, mayResumeWorker: true })
+    expect(h.sessions.nativePolicy(h.session, false, key('unrelated')).mayResumeWorker).toBe(false)
+    if (change === 'revoked mandate') h.revoke()
+    else h.engine.report(h.id, { state: 'blocked', summary: 'Approval needed' })
+    expect(launch().mayResumeWorker).toBe(false)
+  })
+
+  it.each(['revoked mandate', 'new blocker'])('withdraws native continuation eligibility after owner acceptance and a %s', async change => {
+    const h = setup()
+    await h.ensure()
+    h.engine.workerQuiet(h.id, h.assignment, 0)
+    const request = latestAssignment(h.current())!.execution!.requestId!
+    h.engine.continuationAccepted(h.id, h.assignment, request)
+    expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(true)
+    expect(h.sessions.nativePolicy(h.session, false)).toMatchObject({
+      mayResumeWorker: true, assignmentRequestId: key(`assignment:${h.id}`),
+    })
+    if (change === 'revoked mandate') h.revoke()
+    else h.engine.report(h.id, { state: 'blocked', summary: 'Approval needed' })
+    expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(false)
+    expect(h.sessions.nativePolicy(h.session, false)).toMatchObject({ mayResumeWorker: false })
+    expect(latestAssignment(h.current())!.execution?.userCancelled).toBeUndefined()
+  })
+
+  it('a direct user abort recorded only in native history never grants a continuation', async () => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'progress', summary: 'In progress' })
+    vi.spyOn(h.controlled.native.executor, 'events').mockResolvedValueOnce([
+      { type: 'turn/end', seq: SessionSeq(1), time: Date.now(), data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } },
+    ])
+    idle(h)
+    await vi.waitFor(() => expect(latestAssignment(h.current())?.execution).toMatchObject({ userCancelled: true, disposition: 'waiting', attempts: 0 }))
+    expect(h.engine.mayResumeWorker(h.id, h.assignment)).toBe(false)
+    expect(h.sessions.nativePolicy(h.session, false).userCancelled).toBe(true)
+    await h.drain()
+    expect(h.controlled.deliveries).toEqual([])
+    expect(h.effects.pending('delivery')).toBe(false)
+  })
+
+  it('relays only a result review for the blocker when a reviewed continuation exhausts all three turns', async () => {
+    const h = setup(true, async turn => {
+      await turn.tool('orchestrator_report', { state: 'progress', summary: 'Checking remaining work' })
+    }, true)
+    const initial = h.engine.stageResultReview(h.id, h.assignment, 'partial-result', 'Still missing evidence')
+    const next = h.engine.resolveResultReview(h.id, h.assignment, initial.id, {
+      kind: 'continue', summary: 'Remaining evidence is required', instructions: 'Check remaining files',
+    })
+    const assignment = latestAssignment(next)!
+    expect(assignment.continuation?.reviewId).toBe(initial.id)
+    h.engine.assignmentStarted(h.id, assignment.id)
+    await h.ensure()
+    const relay = vi.spyOn(h.sessions, 'relay')
+    h.engine.report(h.id, { state: 'progress', summary: 'Checking remaining work' })
+    idle(h)
+    await h.drain()
+    await vi.waitFor(() => expect(latestAssignment(h.current())?.report?.state).toBe('blocked'))
+    const blocked = latestAssignment(h.current())!
+    expect(blocked.execution?.attempts).toBe(3)
+    expect(h.controlled.errors).toEqual([])
+    expect(h.controlled.deliveries).toHaveLength(3)
+    expect(blocked.resultReviews).toHaveLength(1)
+    expect(blocked.resultReviews![0]!.summary).toBe(blocked.report!.summary)
+    const cards = relay.mock.calls.map(([, text]) => JSON.parse(text))
+    expect(cards.map(card => [card.kind, card.state ?? card.producer_state])).toEqual([
+      ['worker_report', 'progress'], ['worker_report', 'progress'], ['worker_report', 'progress'], ['result_review', 'blocked'],
+    ])
+    expect(cards.at(-1)).toMatchObject({ assignment_id: assignment.id, review_id: blocked.resultReviews![0]!.id })
+  })
+  it.each(['progress', 'waiting'] as const)('a status-only progress reply respects the original %s obligation through idle and restart', async state => {
+    const h = setup(true, async turn => {
+      await turn.tool('orchestrator_report', { state: 'progress', summary: 'Still checking' })
+    })
+    await h.ensure()
+    h.engine.report(h.id, { state, summary: 'Checking' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+    expect(h.engine.requestStatus(h.id)).toBe(false)
+    await h.drain()
+    const current = () => latestAssignment(h.current())!
+    await vi.waitFor(() => expect(current().execution?.disposition).toBe(state === 'waiting' ? 'waiting' : 'handoff'))
+    expect(h.controlled.errors).toEqual([])
+    const messages = h.controlled.deliveries.filter(turn => turn.sessionId === h.session)
+    expect(messages[0]!.text).toContain('status-only')
+    expect(current().deliveredAt).toBeUndefined()
+    expect(current().execution?.lastWorkerReport?.state).toBe('progress')
+    const reports = h.store.db.prepare("SELECT value FROM effect WHERE kind='relay' ORDER BY seq").all()
+      .map(row => JSON.parse(JSON.parse(String(row.value)).text))
+    if (state === 'waiting') {
+      expect(messages).toHaveLength(1)
+      expect(reports).toEqual([])
+      expect(current().execution).toMatchObject({ attempts: 0, turnPurpose: 'status', disposition: 'waiting' })
+    } else {
+      expect(messages.slice(1).map(item => item.text)).toEqual(Array(3).fill(expect.stringContaining('Continue only unfinished work')))
+      expect(new Set(messages.map(item => item.requestId)).size).toBe(4)
+      expect(current().report?.state).toBe('blocked')
+      expect(reports.map(r => r.state)).toEqual(['progress', 'progress', 'progress', 'blocked'])
+      expect(reports[0]).toMatchObject({ kind: 'worker_report', last_worker_report: { state: 'progress' },
+        managed_background_work: false, turn_purpose: 'status', continuation_required: true })
+      expect(reports.at(-1)).toMatchObject({ last_worker_report: { state: 'progress' },
+        managed_background_work: false, turn_purpose: 'continuation', continuation_required: false })
+    }
+    h.executor.resume()
+    await h.drain()
+    expect(h.current().assignments).toHaveLength(1)
+    expect(h.controlled.deliveries).toHaveLength(messages.length)
+  })
+
+  it('keeps a failed observation out of implementation retries', async () => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'waiting', summary: 'Waiting for a reply' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+    h.engine.inputsDelivered(h.id, h.assignment, h.current().undelivered)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+    idle(h)
+    await vi.advanceTimersByTimeAsync(60_000)
+    await h.drain()
+    expect(h.controlled.deliveries).toEqual([])
+    expect(latestAssignment(h.current())?.report).toMatchObject({ state: 'waiting' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+  })
+
+  it('does not report a delayed retry failure after the owner begins shutdown', async () => {
+    const h = setup()
+    await h.ensure()
+    let stopping = false
+    h.controlled.native.executor.lifecycleStopping = () => stopping
+    const before = h.current(), gate = Promise.withResolvers<void>()
+    const send = vi.spyOn(h.controlled.native.sessions, 'deliver').mockReturnValueOnce(gate.promise)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    h.controlled.emit({ kind: 'error', sessionId: h.session, error: new Error('HTTP 503 temporarily unavailable') })
+    await vi.advanceTimersByTimeAsync(15_000)
+    expect(send).toHaveBeenCalledOnce()
+    stopping = true
+    gate.reject(new Error('Stopped during delivery'))
+    await new Promise(resolve => setImmediate(resolve))
+    expect(h.current()).toEqual(before)
+    expect(h.effects.pending('relay')).toBe(false)
+  })
+
+  it.each(['cancel', 'stopBackground', 'whenIdle'] as const)('blocks recovery if %s fails before a replacement can run', async method => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'progress', summary: 'Running' })
+    vi.spyOn(h.controlled.native.executor, method).mockRejectedValueOnce(new Error('Stop unconfirmed'))
+    h.executor.resume()
+    await vi.waitFor(() => expect(latestAssignment(h.current())?.report?.state).toBe('blocked'))
+    expect(latestAssignment(h.current())?.execution?.lastWorkerReport).toBeNull()
+    expect(h.current().assignments[0]!.execution?.lastWorkerReport?.state).toBe('progress')
+    expect(h.controlled.deliveries).toEqual([])
+    expect(h.effects.pending('relay')).toBe(true)
+  })
+
+  it('expires an older probe before recording a help wait and never wakes the waiter at restart', async () => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'progress', summary: 'Checking' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+    h.ask('missing input', true)
+    expect(workerHelpWaiting(h.current())).toBe(true)
+    h.executor.resume()
+    await h.drain()
+    expect(h.current().assignments).toHaveLength(1)
+    expect(h.controlled.deliveries).toEqual([])
+    expect(workerHelpWaiting(h.current())).toBe(true)
+  })
+
+  it.each(['whenIdle', 'untilQuiet', 'events'] as const)('fences a lifecycle cancellation while awaiting %s', async method => {
+    const h = setup()
+    await h.ensure()
+    const before = h.engine.report(h.id, { state: 'progress', summary: 'Running' })
+    const gate = Promise.withResolvers<void>(), port = h.controlled.native.executor
+    let stopping = false
+    port.lifecycleStopping = () => stopping
+    const wait = method === 'events' ? vi.spyOn(port, 'events').mockImplementationOnce(async () => { await gate.promise; return [] })
+      : method === 'untilQuiet' ? vi.spyOn(port, 'untilQuiet').mockImplementationOnce(async () => { await gate.promise; return true })
+      : vi.spyOn(port, 'whenIdle').mockImplementationOnce(() => gate.promise)
+    idle(h)
+    await vi.waitFor(() => expect(wait).toHaveBeenCalled())
+    stopping = true
+    gate.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(h.current()).toEqual(before)
+    expect(h.effects.pending('delivery')).toBe(false)
+    expect(h.effects.pending('relay')).toBe(false)
+    stopping = false
+    h.engine.assignmentInterrupted(h.id, h.assignment)
+    expect(h.current().assignments[0]?.endedReason).toBe('hostRestarted')
+    expect(h.current().inputs).toMatchObject([{ text: expect.stringContaining('host restarted') }])
+  })
+
+  it.each(['report', 'turn', 'cancel'] as const)('discards an old history result after a newer %s', async change => {
+    const h = setup()
+    await h.ensure()
+    const gate = Promise.withResolvers<void>()
+    const history = vi.spyOn(h.controlled.native.executor, 'events').mockImplementationOnce(async () => { await gate.promise; return [] })
+    h.engine.report(h.id, { state: 'progress', summary: 'Earlier' })
+    idle(h)
+    await vi.waitFor(() => expect(history).toHaveBeenCalled())
+    if (change === 'report') h.engine.report(h.id, { state: 'progress', summary: 'Later' })
+    else h.controlled.emit({ kind: 'status', sessionId: h.session, status: change === 'turn' ? 'running' : 'idle', cancelled: change === 'cancel' })
+    const expected = h.current()
+    gate.resolve()
+    await new Promise(resolve => setImmediate(resolve))
+    expect(h.current()).toEqual(expected)
+    expect(latestAssignment(h.current())?.idleAt).toBeUndefined()
+    expect(h.effects.pending('delivery')).toBe(false)
+    expect(h.effects.pending('relay')).toBe(false)
+  })
+
+  it.each(['pending', 'unknown', 'ack'] as const)('blocks instead of repeating uncertain execution (%s)', async reason => {
+    const h = setup()
+    await h.ensure()
+    h.controlled.native.executor.pendingShell = async () => {
+      if (reason === 'unknown') throw new Error('Journal unavailable')
+      return reason === 'pending'
+    }
+    if (reason === 'ack') vi.spyOn(h.controlled.native.sessions, 'deliver').mockImplementationOnce(async (_input, callbacks) => {
+      callbacks?.authorize?.()
+      callbacks?.accepted?.()
+      throw new Error('Commit acknowledgment lost')
+    })
+    h.engine.workerQuiet(h.id, h.assignment, 0)
+    await h.drain()
+    expect(h.controlled.deliveries.filter(turn => turn.sessionId === h.session)).toEqual([])
+    expect(latestAssignment(h.current())?.report?.state).toBe('blocked')
+    expect(h.effects.pending('relay')).toBe(true)
+    h.engine.assignmentInterrupted(h.id, h.assignment)
+    expect(h.current().assignments).toHaveLength(1)
+  })
+
+  it('keeps the queued request when the old turn wakes during restart cancellation', async () => {
+    const h = setup()
+    await h.ensure()
+    h.engine.workerQuiet(h.id, h.assignment, 0)
+    const queued = latestAssignment(h.current())!.execution!
+    expect(queued.disposition).toBe('queued')
+    const gate = Promise.withResolvers<void>()
+    const stopping = vi.spyOn(h.controlled.native.executor, 'stopBackground').mockReturnValueOnce(gate.promise)
+    h.executor.resume()
+    await vi.waitFor(() => expect(stopping).toHaveBeenCalledOnce())
+    h.controlled.emit({ kind: 'status', sessionId: h.session, status: 'running', cancelled: false })
+    h.controlled.emit({ kind: 'status', sessionId: h.session, status: 'idle', cancelled: true })
+    gate.resolve()
+    expect(latestAssignment(h.current())?.execution).toEqual(queued)
+    await h.drain()
+    expect(h.controlled.deliveries.filter(turn => turn.sessionId === h.session)[0]?.requestId).toBe(key(queued.requestId!))
+  })
+
+  it.each([true, false])('distinguishes its own running event before native acceptance from another wake (own=%s)', async own => {
+    const h = setup()
+    await h.ensure()
+    const session = h.controlled.sessions.get(h.session)!
+    let accepted = 0
+    const send = vi.spyOn(h.controlled.native.sessions, 'deliver').mockImplementationOnce(async (input, callbacks) => {
+      callbacks?.authorize?.()
+      session.status = 'running'
+      h.controlled.emit({ kind: 'status', sessionId: h.session, status: 'running', cancelled: false,
+        deliveryMessageId: own ? `dsh-superagent:${input.requestId}` : 'other-producer' })
+      callbacks?.authorize?.()
+      callbacks?.accepted?.()
+      accepted++
+    })
+    h.engine.workerQuiet(h.id, h.assignment, 0)
+    const request = latestAssignment(h.current())!.execution!.requestId!
+    await h.drain()
+    expect(send).toHaveBeenCalledOnce()
+    expect(accepted).toBe(own ? 1 : 0)
+    const state = latestAssignment(h.current())!.execution!
+    expect(state).toMatchObject({ disposition: 'active', attempts: own ? 1 : 0, turnPurpose: own ? 'continuation' : 'work' })
+    expect(state.requestId).toBe(own ? request : undefined)
+    if (own) expect(h.effects.pending('delivery')).toBe(false)
+  })
+
+  it('retries an accepted status commit from the delivery effect even after the domain inbox empties', async () => {
+    const h = setup()
+    await h.ensure()
+    h.engine.report(h.id, { state: 'waiting', summary: 'Waiting for details' })
+    expect(h.engine.requestStatus(h.id)).toBe(true)
+    const request = h.current().undelivered[0]!
+    const commit = vi.fn(async () => true)
+    h.controlled.native.executor.reconcileDeliveries = commit
+    const send = vi.spyOn(h.controlled.native.sessions, 'deliver').mockImplementationOnce(async (_input, callbacks) => {
+      callbacks?.authorize?.()
+      callbacks?.accepted?.()
+      throw Object.assign(new Error('commitDelivery interrupted'), { name: 'NativeCommitPending' })
+    })
+    await h.drain()
+    expect(h.current().undelivered).toEqual([])
+    expect(h.effects.pending('delivery')).toBe(true)
+    expect(commit).not.toHaveBeenCalled()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 5000)
+    await h.drain()
+    expect(commit).toHaveBeenCalledExactlyOnceWith(h.session)
+    expect(send).toHaveBeenCalledOnce()
+    expect(send.mock.calls[0]![0].requestId).toBe(key(request))
+    expect(h.effects.pending('delivery')).toBe(false)
+    expect(latestAssignment(h.current())?.report?.state).toBe('waiting')
+  })
+
+  it('cancels a queued continuation when another turn starts during the journal check', async () => {
+    const h = setup()
+    await h.ensure()
+    const gate = Promise.withResolvers<boolean>(), check = vi.fn(() => gate.promise)
+    h.controlled.native.executor.pendingShell = check
+    h.engine.workerQuiet(h.id, h.assignment, 0)
+    const drained = h.drain()
+    await vi.waitFor(() => expect(check).toHaveBeenCalledOnce())
+    h.controlled.emit({ kind: 'status', sessionId: h.session, status: 'running', cancelled: false })
+    gate.resolve(false)
+    await drained
+    expect(h.controlled.deliveries).toEqual([])
+    expect(latestAssignment(h.current())?.execution).toMatchObject({ disposition: 'active', attempts: 0 })
+  })
+})

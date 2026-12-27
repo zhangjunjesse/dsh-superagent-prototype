@@ -7,7 +7,7 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, latestAssignment, liveTicket, type Ticket } from '../core/index.ts'
-import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
+import { assignmentRequestId, mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
@@ -52,6 +52,7 @@ export interface SessionsHost {
   nativeEnvironment?(): Record<string, string | undefined>
   skillDirectory?(): string
   localTicket?(ticket: Ticket): boolean
+  mayResumeWorker?(ticketId: string, assignmentId: string, launch?: { launch: true }): boolean
   /** Freeze new model requests and input deliveries while an exact stop set is confirmed. */
   executionHeld?(): boolean
   materialFetch?: Pick<import('../process-runtime/material-fetch.ts').MaterialFetch, 'authorizePath'>
@@ -297,7 +298,7 @@ export class Sessions {
     if (this.host.native) {
       if (this.nativeDispose) return
       this.nativeDispose = this.host.native.install({
-        policy: (id, bind) => this.nativePolicy(id, bind),
+        policy: (id, bind, queueRequestId) => this.nativePolicy(id, bind, queueRequestId),
         operationPolicy: id => this.nativeAuthority(id, this.ticketForId(id)),
         authorize: (id, operation, tool, file, invocationAssignment) => {
           this.authorizeNative(id, operation, tool)
@@ -621,7 +622,7 @@ export class Sessions {
         : WORK_TOOLS.filter(name => !ceiling || ceiling.includes(name)) }
   }
   /** Uses the same original composition, skill text and version binding as the local DSH path. */
-  nativePolicy(sessionId: string, bind: boolean): NativeSessionPolicy {
+  nativePolicy(sessionId: string, bind: boolean, queueRequestId?: string): NativeSessionPolicy {
     const ticket = this.ticketForId(sessionId), authority = this.nativeAuthority(sessionId, ticket)
     const master = authority.role === 'orchestrator'
     // Preview/recovery reads never admit work. Binding a real request still requires the current live owner.
@@ -646,7 +647,15 @@ export class Sessions {
       if (this.surfaces.size > 32) this.surfaces.delete(this.surfaces.keys().next().value!)
     }
     const { instructions } = surface
+    const assignment = ticket && latestAssignment(ticket)
+    const launch = ticket && assignment && key(assignmentRequestId(ticket, assignment))
     return { ...authority,
+      ...(ticket && assignment && {
+        ...(assignment.execution?.userCancelled && { userCancelled: true as const }),
+        assignmentRequestId: launch,
+        mayResumeWorker: this.host.mayResumeWorker?.(ticket.id, assignment.id,
+          launch && launch === queueRequestId ? { launch: true } : undefined) === true,
+      }),
       cwd: ticket?.execution?.directory ?? this.host.masterDirectory ?? '', promptRevision: version.revision,
       prompt: `[dsh-superagent prompt revision ${version.revision}]\n${prompt}\n${ticket ? mandateInstructions(ticket.mandate) : ''}${instructions ? '\n' + instructions : ''}`,
       complete: master, skillDirectory, skills, environment: this.host.nativeEnvironment?.() ?? {},

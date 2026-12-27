@@ -5,14 +5,15 @@ import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, reportReference, runningAssignment, settled, threadKey, waitsForPerson, withdrawn } from './model.ts'
 import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
   Trigger, TriggerDisposition } from './model.ts'
-import type { AssessmentOutcome, Repositories } from './ports.ts'
+import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
+import { matchesReviewReport, reviewContext } from './result-reviews.ts'
 import { canRetry } from './stage.ts'
 
 const sameChannel = (a: ChannelRef, b: ChannelRef): boolean => JSON.stringify(a) === JSON.stringify(b)
 const STATUS_REQUEST = 'Report the current ticket status with orchestrator_report. This is a status-only request: do not resume implementation or perform external actions.'
-const statusInput = (input: TicketInput | undefined) =>
+export const statusInput = (input: TicketInput | undefined) =>
   input?.kind === 'text' && input.id.startsWith('status:') && input.text === STATUS_REQUEST
 /** Whether an Input is ordinary automation without human or verified delegated authority. */
 export const automatic = (input: TicketInput | undefined): boolean => statusInput(input) || input?.kind === 'note'
@@ -24,66 +25,46 @@ export const automatic = (input: TicketInput | undefined): boolean => statusInpu
 const readBefore = (input: Extract<TicketInput, { kind: 'trigger' }>, until: string): boolean => input.readAt === undefined
   ? (input.deliveredAt && input.deliveredAt > input.at ? input.deliveredAt : input.at) <= until : !!input.readAt && input.readAt < until
 
-// Both receipts can have the same timestamp. The queue transition starts the requested turn.
-// Only an idle receipt written after that transition can settle it.
-type StatusAssignment = Assignment & { idleBeforeStatus?: string }
-type StatusReport = NonNullable<Assignment['report']> & { statusRequestId?: string; statusDelivered?: boolean }
-
-function recordStatusReceipt(ticket: Ticket) {
-  const assignment: StatusAssignment | undefined = runningAssignment(ticket)
-  if (!assignment || !liveTicket(ticket)) return
-  const report: StatusReport | undefined = assignment.report
-  if (!report?.statusRequestId) {
-    // A fresh report can end the request before the next idle receipt.
-    if (assignment.idleBeforeStatus) {
-      assignment.idleAt ??= assignment.idleBeforeStatus
-      delete assignment.idleBeforeStatus
-    }
-    return
+// Delivery and idle can share a millisecond. Only a later receipt ends a delivered probe.
+export function finishStatus(assignment: Assignment) {
+  if (assignment.report?.statusDelivered) {
+    delete assignment.report.statusDelivered
+    delete assignment.report.statusRequestId
   }
-  if (ticket.undelivered.includes(report.statusRequestId)) return
-  if (!report.statusDelivered) {
-    report.statusDelivered = true
-    if (assignment.idleAt) {
-      assignment.idleBeforeStatus = assignment.idleAt
-      delete assignment.idleAt
-    }
-  } else if (assignment.idleAt) {
-    delete report.statusRequestId
-    delete report.statusDelivered
+  if (assignment.idleBeforeStatus) {
+    assignment.idleAt ??= assignment.idleBeforeStatus
     delete assignment.idleBeforeStatus
   }
 }
 
-/** Assignment delivery and turn end both save through this engine's ticket port. Apply the transition
- * in that same write and transaction, leaving the shared store and its other consumers untouched. */
-function withStatusReceipts(repo: Repositories): Repositories {
-  const { triggers, threads, decisions, tickets } = repo
-  return { triggers, threads, decisions, atomic: work => repo.atomic(work),
-    tickets: { get: id => tickets.get(id), list: () => tickets.list(), open: () => tickets.open(), active: () => tickets.active(),
-      save(ticket) { recordStatusReceipt(ticket); tickets.save(ticket) } } }
+export function pendingReview(options: EngineOptions, ticket: Ticket, assignment: Assignment) {
+  const review = assignment.resultReviews?.at(-1)
+  return review && !review.decision && matchesReviewReport(assignment, review)
+    && review.contextRef === reviewContext(options, ticket, assignment) ? review : undefined
 }
 
 function workerReadUntil(ticket: Ticket, progress = true) {
-  return ticket.assignments.reduce((until, { idleBeforeStatus }: StatusAssignment) =>
+  return ticket.assignments.reduce((until, { idleBeforeStatus }) =>
     idleBeforeStatus && idleBeforeStatus > until ? idleBeforeStatus : until, readUntil(ticket, progress))
 }
 
-/** A waiting report can also represent a held result or a question. Neither is an idle turn. */
-function idleAssignment(ticket: Ticket) {
+/** Never steer a status probe into a handoff or a scheduled recovery. */
+function observableAssignment(ticket: Ticket) {
   const assignment = runningAssignment(ticket), report = assignment?.report
-  if (!liveTicket(ticket) || ticket.delivery || !assignment || report?.state !== 'waiting' || ticket.attention && !ticket.attention.answeredBy
-    || workerHelpWaiting(ticket)) return
-  const review = assignment.resultReviews?.at(-1)
-  if (review && !review.decision && review.summary === report.summary && report.at <= review.at) return
+  if (!liveTicket(ticket) || !assignment || !report || !['waiting', 'progress'].includes(report.state)
+    || ticket.attention && !ticket.attention.answeredBy || workerHelpWaiting(ticket) || ticket.workerHelp?.retry
+    || assignment.execution?.disposition === 'queued' || assignment.executionTargets?.length
+    || assignment.executionTarget && assignment.executionTarget !== 'local') return
   return assignment
 }
 
 /** The waiting report survives delivery. A new report replaces it, and a quiet turn can end without a report. */
 export function pendingStatusRequest(ticket: Ticket) {
-  const assignment = idleAssignment(ticket), report = assignment?.report
+  const assignment = observableAssignment(ticket), report = assignment?.report
   if (!assignment || !report) return
-  const pending = 'statusRequestId' in report && report.statusRequestId
+  // An implementation report can replace the report before the accepted steer enters history.
+  const probe = assignment.execution?.probe
+  const pending = probe && !probe.reported ? probe.id : report.statusRequestId
   return ticket.inputs.findLast(input => statusInput(input)
     && (input.id.startsWith(`status:${ticket.id}:${assignment.id}:`) || input.id.startsWith(`status:${ticket.id}:${report.at}`))
     && (ticket.undelivered.includes(input.id) || input.id === pending))?.id
@@ -97,7 +78,6 @@ export function pendingStatusRequest(ticket: Ticket) {
  */
 export class Tickets extends EnginePart {
   constructor(options: EngineOptions, private readonly replies: Replies) {
-    options.repo = withStatusReceipts(options.repo)
     super(options)
   }
 
@@ -220,16 +200,16 @@ export class Tickets extends EnginePart {
     else if (note) this.addInput(ticket, input(key('input', ticketId, 'trigger', trigger.id, 'note', note)))
   }
   /**
-   * Ask a running worker whose latest report is `waiting` for a status report; leaves any other ticket alone.
+   * Ask for a status update without changing the underlying work or waiting obligation.
    * @returns whether the status request input was queued.
    * @throws UserError when the ticket is unknown.
    */
   requestStatus(ticketId: string): boolean {
-    const ticket = this.require(ticketId), assignment = idleAssignment(ticket)
-    if (!assignment || pendingStatusRequest(ticket)) return false
+    const ticket = this.require(ticketId), assignment = observableAssignment(ticket)
+    if (!assignment || ticket.delivery || pendingReview(this.options, ticket, assignment) || pendingStatusRequest(ticket) || !this.dispatch.revalidate(ticket.mandate)
+      || this.options.localRecovery?.(ticket, assignment) === false) return false
     const id = `status:${ticketId}:${assignment.id}:${key(reportReference(assignment)!, String(ticket.inputs.length))}`
-    const report: StatusReport = { ...assignment.report!, statusRequestId: id, statusDelivered: false }
-    assignment.report = report
+    assignment.report = { ...assignment.report!, statusRequestId: id, statusDelivered: false }
     this.addInput(ticket, { id, kind: 'text', text: STATUS_REQUEST, at: this.now() })
     return true
   }
@@ -438,7 +418,13 @@ export class Tickets extends EnginePart {
   restart(ticket: Ticket, running: Assignment, reason: string, note: string): void {
     this.endAssignment(ticket, running, reason)
     this.requeueUntaken(ticket, running)
+    // A second interruption before the first recovery note was delivered replaces only that note.
+    const previousNote = key('input', ticket.id, 'restart', running.id)
+    ticket.undelivered = ticket.undelivered.filter(id => id !== previousNote)
     const assignment = this.newAssignment(ticket, running)
+    // A process restart is not a fresh grant of automatic recovery attempts.
+    if (running.execution?.attempts) assignment.execution = { disposition: 'active', turnPurpose: 'work',
+      attempts: running.execution.attempts, revision: 0 }
     const at = this.now()
     const input: TicketInput = { id: key('input', ticket.id, 'restart', assignment.id), kind: 'text', text: note, at }
     ticket.inputs.push(input); ticket.undelivered.push(input.id); ticket.updatedAt = at
@@ -510,7 +496,7 @@ export class Tickets extends EnginePart {
     const latest = latestAssignment(ticket)
     if (taken || !(Date.parse(latest?.createdAt ?? '') > Date.parse(at))) return taken
     const report = latest?.report
-    const later = ticket.inputs.some(input => input.kind !== 'policy-changed' && Date.parse(input.at) > Date.parse(report?.at ?? ''))
+    const later = ticket.inputs.some(input => input.kind !== 'policy-changed' && !statusInput(input) && Date.parse(input.at) > Date.parse(report?.at ?? ''))
     return report?.state !== 'ready' || ticket.undelivered.length > 0 || later
   }
   /** Add a pending Assignment; a failed delivery to the one before it no longer concerns the ticket. */

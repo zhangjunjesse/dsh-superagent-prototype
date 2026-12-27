@@ -107,10 +107,16 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
   const model = { provider: 'controlled-test', model: 'autowake-v1' };
   const taskGoal = 'Fix mic icon jump and survive host restart without killing ticket.';
   let holdChildFinish = true;
+  let recoveryNotes = 0;
   let childWorkerEntered = false;
   const cancelGate = Promise.withResolvers();
 
   const sharedNative = controlledNativeFactory(async ({ config, text, policy, tool }) => {
+    if (config.instanceId === 'sample-team' && policy.role === 'worker' && text.startsWith('The host restarted during this ticket.')) {
+      assert.equal(holdChildFinish, false);
+      recoveryNotes++;
+      return tool('orchestrator_report', { state: 'ready', summary: 'MIC_FIXED_AFTER_RESTART' });
+    }
     if (!text.startsWith('{')) return;
     const input = JSON.parse(text);
     if (policy.role === 'orchestrator') {
@@ -121,7 +127,7 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
           title: input.text,
           worktree_name: 'mic-fix',
           acknowledgement: 'Accepted task.',
-          ...(config.instanceId === 'root' ? { target_instance_id: 'ttjf-mgmt' } : {}),
+          ...(config.instanceId === 'root' ? { target_instance_id: 'sample-team' } : {}),
         };
         const routed = await tool('orchestrator_route', { decisions: [accept] });
         assert.equal(routed.results[0].decision, 'accept');
@@ -135,13 +141,13 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
       return;
     }
     if (!input.ticket_id) return;
-    if (config.instanceId === 'ttjf-mgmt') {
+    if (config.instanceId === 'sample-team') {
       childWorkerEntered = true;
       if (holdChildFinish) {
         await cancelGate.promise;
         return;
       }
-      await tool('orchestrator_report', { state: 'ready', summary: 'MIC_FIXED_AFTER_RESTART' });
+      // The assignment card alone does not establish that the recovery note arrived.
     }
   });
 
@@ -150,7 +156,7 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
       const host = sharedNative.factory(config, peer, options);
       const origHandler = host.wire.handler;
       host.wire.handler = async (method, input, signal) => {
-        if (config.instanceId === 'ttjf-mgmt' && method === 'cancel') cancelGate.resolve();
+        if (config.instanceId === 'sample-team' && method === 'cancel') cancelGate.resolve();
         return origHandler(method, input, signal);
       };
       return host;
@@ -188,12 +194,12 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
     const initial = await control.get();
     const rootNode = { ...initial.nodes[0], concurrency: 1, workerTools: ['read'] };
     const childNode = {
-      id: 'ttjf-mgmt',
+      id: 'sample-team',
       parent: 'root',
       kind: 'instance',
-      name: 'TTJF-研发管理部',
+      name: '示例-研发管理部',
       brainName: '研发负责人',
-      description: '统筹 TTJF 研发闭环',
+      description: '统筹 示例 研发闭环',
       capabilities: '需求、研发、测试、上线',
       concurrency: 1,
       workerTools: ['read'],
@@ -201,24 +207,24 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
       model,
     };
     const saved = await control.save({ revision: initial.revision, nodes: [rootNode, childNode] });
-    // Start ONLY root — leave ttjf-mgmt STOPPED!
+    // Start ONLY root — leave sample-team STOPPED!
     await control.action('root', 'start', saved.revision);
-    const childStatusBefore = control.manager.status().instances.find(i => i.instanceId === 'ttjf-mgmt');
+    const childStatusBefore = control.manager.status().instances.find(i => i.instanceId === 'sample-team');
     assert.equal(childStatusBefore.phase, 'stopped');
 
     // Directory reports auto-wake available while stopped!
     const dirBefore = await control.organizationDirectory();
-    const childDirBefore = dirBefore.organizations.find(o => o.id === 'ttjf-mgmt');
+    const childDirBefore = dirBefore.organizations.find(o => o.id === 'sample-team');
     assert.deepEqual(childDirBefore.routing, { candidate: true, available: true, status: 'auto-wake' });
 
-    // Delegate task to root: root Router selects stopped ttjf-mgmt and auto-wakes it on demand!
+    // Delegate task to root: root Router selects stopped sample-team and auto-wakes it on demand!
     await control.manager.chat('root', { id: 'turn-1', text: taskGoal });
     for (let i = 0; i < 300 && !childWorkerEntered; i++) {
       assert.deepEqual(native.errors, []);
       await delay(30);
     }
     assert.equal(childWorkerEntered, true, 'stopped child org must auto-wake and start worker');
-    assert.equal(control.manager.status().instances.find(i => i.instanceId === 'ttjf-mgmt').phase, 'running');
+    assert.equal(control.manager.status().instances.find(i => i.instanceId === 'sample-team').phase, 'running');
 
     // Simulate 4318 host restart while the delegated ticket is in-flight!
     await control.close();
@@ -229,7 +235,7 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
     ({ control, native } = makeControl());
     await control.initialization;
 
-    // Both ttjf-mgmt and root must be automatically restored with the original ticket alive (NOT stopped by human)!
+    // Both sample-team and root must be automatically restored with the original ticket alive (NOT stopped by human)!
     let completedTicket = null;
     for (let i = 0; i < 120; i++) {
       assert.deepEqual(native.errors, []);
@@ -243,20 +249,21 @@ test('Module 2 (SystemControl + ProcessManager): autoWakeChildren wakes stopped 
     }
     assert.ok(completedTicket, 'in-flight delegated ticket must resume and complete after host restart');
     assert.equal(completedTicket.ended.outcome, 'completed');
+    assert.equal(recoveryNotes, 1);
     assert.notEqual(completedTicket.ended.reason, 'Owning organization runtime stopped.');
 
     // Explicit manual stop sets durable explicitlyStopped across host restart and keeps routing unavailable!
     const top = await control.get({ view: 'topology' });
-    await control.action('ttjf-mgmt', 'stop', top.revision);
+    await control.action('sample-team', 'stop', top.revision);
     const dirAfterManualStop = await control.organizationDirectory();
-    const childDirStopped = dirAfterManualStop.organizations.find(o => o.id === 'ttjf-mgmt');
+    const childDirStopped = dirAfterManualStop.organizations.find(o => o.id === 'sample-team');
     assert.equal(childDirStopped.routing.available, false);
 
     await control.close();
     ({ control, native } = makeControl());
     await control.initialization;
     const dirAfterRestart = await control.organizationDirectory();
-    const childDirAfterRestart = dirAfterRestart.organizations.find(o => o.id === 'ttjf-mgmt');
+    const childDirAfterRestart = dirAfterRestart.organizations.find(o => o.id === 'sample-team');
     assert.equal(childDirAfterRestart.routing.available, false, 'explicitlyStopped must persist across host restart');
   } finally {
     holdChildFinish = false;
@@ -277,8 +284,8 @@ test('Module 3 (Stratified L1/L2/L3 Autonomy & Matter Major Decision Ledger): pa
   await mutateProject(store, {
     revision: 0,
     action: 'create',
-    id: 'ttjf',
-    name: '天天积分 APP',
+    id: 'sample',
+    name: '示例应用 APP',
     mode: 'sj',
     goal: '打造稳定的家庭积分激励应用',
     guardrails: '禁止删除用户历史积分数据；上线前必须完成 SQLite 备份恢复演练',
@@ -287,7 +294,7 @@ test('Module 3 (Stratified L1/L2/L3 Autonomy & Matter Major Decision Ledger): pa
     revision: 1,
     action: 'create',
     id: 'm-mic-bug',
-    projectId: 'ttjf',
+    projectId: 'sample',
     title: '修复 AI 助手输入框录音图标位置跳动 BUG',
     scope: '空输入与输入文字时录音图标位置固定不跳动，推进至生产环境更新',
     involvement: 'auto',
@@ -298,7 +305,7 @@ test('Module 3 (Stratified L1/L2/L3 Autonomy & Matter Major Decision Ledger): pa
 
   // 1. Seed initial workRef from user turn
   extractAndApplyMatterUpdate(store, {
-    turn: { assistant: '已立项并交办 TTJF-研发管理部。' },
+    turn: { assistant: '已立项并交办 示例-研发管理部。' },
     kind: 'user',
     userText: '修复录音图标跳动并直接推进上线',
     contextTags: [{ kind: 'matter', matterId: 'm-mic-bug' }],
@@ -311,13 +318,13 @@ test('Module 3 (Stratified L1/L2/L3 Autonomy & Matter Major Decision Ledger): pa
     '已完成 3 列 Grid 修复并通过 5 视口 0px 偏移验证。',
     '',
     '### 自主决策留痕',
-    '- **[录音槽采用 48px 固定右列 Grid 布局]**｜主体：TTJF-研发部｜背景：flex 子项重排导致跳动 192px｜备选：3列 Grid 固定右列 / absolute 浮层｜采用：3列 Grid（minmax(0,1fr) auto 48px）｜依据：多行输入零遮挡且 5 视口偏移 0px｜证据：064f4c3',
+    '- **[录音槽采用 48px 固定右列 Grid 布局]**｜主体：示例-研发部｜背景：flex 子项重排导致跳动 192px｜备选：3列 Grid 固定右列 / absolute 浮层｜采用：3列 Grid（minmax(0,1fr) auto 48px）｜依据：多行输入零遮挡且 5 视口偏移 0px｜证据：abcdef1',
   ].join('\n');
   const parsedL1 = parseWorkerDecisionBlocks(workerSummary, { workRef: 'JW-auto-001' });
   assert.equal(parsedL1.length, 1);
   assert.equal(parsedL1[0].tier, 'L1');
-  assert.equal(parsedL1[0].actorName, 'TTJF-研发部');
-  assert.equal(parsedL1[0].evidence, '064f4c3');
+  assert.equal(parsedL1[0].actorName, '示例-研发部');
+  assert.equal(parsedL1[0].evidence, 'abcdef1');
 
   // Simulate background turn where L2 Root Jarvis answered a scope question via jarvis_work_submit AND relayed L1 report:
   extractAndApplyMatterUpdate(store, {
@@ -340,7 +347,7 @@ test('Module 3 (Stratified L1/L2/L3 Autonomy & Matter Major Decision Ledger): pa
   assert.equal(mAfterBg.activeWorkCanSubmit, false);
   assert.equal(mAfterBg.decisions.length, 2);
   assert.ok(mAfterBg.decisions.some(d => d.tier === 'L2' && d.actorName === '集团贾维斯'));
-  assert.ok(mAfterBg.decisions.some(d => d.tier === 'L1' && d.actorName === 'TTJF-研发部'));
+  assert.ok(mAfterBg.decisions.some(d => d.tier === 'L1' && d.actorName === '示例-研发部'));
 
   // 3. Verify L3 user record_decision adds L3 decision and resets autoContinueCount to 0 (and model directive cannot spoof L3/user)!
   extractAndApplyMatterUpdate(store, {
@@ -428,10 +435,10 @@ test('Module 3 (JarvisGateway L2 security boundaries): background jarvis_work_su
   runtime.refreshGatewayTools();
 
   const binding = runtime.store.sessionBinding();
-  await mutateProject(runtime.store, { revision: 0, action: 'create', id: 'ttjf', name: '天天积分', mode: 'sj', guardrails: '严禁删库' });
-  await mutateMatter(runtime.store, { revision: 1, action: 'create', id: 'm-auto', projectId: 'ttjf', title: '托管事项', involvement: 'auto',
+  await mutateProject(runtime.store, { revision: 0, action: 'create', id: 'sample', name: '示例应用', mode: 'sj', guardrails: '严禁删库' });
+  await mutateMatter(runtime.store, { revision: 1, action: 'create', id: 'm-auto', projectId: 'sample', title: '托管事项', involvement: 'auto',
     scope: '固定布局', acceptanceCriteria: '独测、质审、生产核验', targetMilestone: '更新生产', status: 'active' });
-  await mutateMatter(runtime.store, { revision: 2, action: 'create', id: 'm-deep', projectId: 'ttjf', title: '重点参与事项', involvement: 'deep', targetMilestone: '更新生产', status: 'active' });
+  await mutateMatter(runtime.store, { revision: 2, action: 'create', id: 'm-deep', projectId: 'sample', title: '重点参与事项', involvement: 'deep', targetMilestone: '更新生产', status: 'active' });
 
   extractAndApplyMatterUpdate(runtime.store, {
     turn: { assistant: '立项托管' }, kind: 'user', contextTags: [{ kind: 'matter', matterId: 'm-auto' }],
@@ -644,7 +651,7 @@ test('Module 3 (JarvisGateway L2 security boundaries): background jarvis_work_su
   await prepareDelivery();
   mockGatewayService.query = async args => {
     mockGatewayService.query = originalQuery;
-    await mutateProject(runtime.store, { revision: setting().revision, action: 'update', id: 'ttjf', guardrails: '仅设计' });
+    await mutateProject(runtime.store, { revision: setting().revision, action: 'update', id: 'sample', guardrails: '仅设计' });
     return originalQuery(args);
   };
   assert.equal((await submit(next)).status, 'denied');

@@ -24,6 +24,20 @@ import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, History
 
 const childEntry = fileURLToPath(new URL('./child.mjs', import.meta.url));
 const roles = new Set(['jarvis', 'router', 'worker']);
+// Losing IPC does not confirm exit. Give the original child time to exit on
+// its own, then require confirmation even when forced termination fails.
+async function waitForChildExit(owner, child) {
+  let kill, deadline;
+  try {
+    await Promise.race([owner.exited, new Promise((_, reject) => {
+      kill = setTimeout(() => {
+        if (owner.child !== child || owner.ended || child.exitCode !== null || child.signalCode) return;
+        try { child.kill('SIGKILL'); } catch (error) { reject(error); }
+      }, 6000);
+      deadline = setTimeout(() => reject(new Error('Child exit or cleanup was not confirmed')), 12000);
+    })]);
+  } finally { clearTimeout(kill); clearTimeout(deadline); }
+}
 function statToken(file) {
   const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!st) return 'missing';
@@ -465,7 +479,15 @@ export class ProcessManager {
     item.phase = 'stopping'; item.cleanupPending = true;
     if (cancelStartup(item.startup)) this.event(item, 'startup-cancelling', { attemptId: item.startup.id, stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
     this.suspendParticipant(item, reason);
-    item.native?.setLifecycleStopping?.(true);
+    if (item.native?.setLifecycleStopping && !item.nativeStopping) {
+      // Fence all business owners now. Waiting for their ordered close calls
+      // would leave later owners settling turns while earlier ones drain.
+      // On IPC loss native admission must stay closed and cancellation must
+      // still run. The regular close acknowledgement remains mandatory.
+      const fence = item.peer?.call('lifecycle.stopping', {}, 3000).catch(() => {});
+      item.nativeStopping = Promise.resolve(item.native.setLifecycleStopping(true, fence));
+      void item.nativeStopping.catch(() => {});
+    }
     item.bridge?.setLifecycleStopping?.(true);
     this.record();
   }
@@ -1082,6 +1104,7 @@ export class ProcessManager {
       this.saveChildIntent(item, false);
     item.sleepReason = undefined; item.sleepAt = undefined;
     item.phase = 'starting'; item.error = undefined; item.generation++;
+    item.nativeStopping = undefined;
     item.runtimeMetadata = metadata(item.config);
     item.startup = beginStartup(item.generation);
     const generation = item.generation;
@@ -1881,8 +1904,7 @@ export class ProcessManager {
       finally {
         owner.active = false; owner.peer.close();
         if (owner.child.connected) owner.child.disconnect();
-        const timeout = setTimeout(() => { if (!owner.ended) owner.child.kill(); }, 6000);
-        try { await owner.exited; } finally { clearTimeout(timeout); }
+        await waitForChildExit(owner, owner.child);
       }
       if (failure) { owner.phase = 'failed'; this.record(); throw failure; }
       if (item.management === owner) item.management = undefined;
@@ -2105,8 +2127,12 @@ export class ProcessManager {
     const attempt = async operation => { try { await operation(); return true; } catch (error) { failures.push(error); return false; } };
     const child = item.child;
     const bridge = item.bridge;
-    await attempt(() => this.githubDrafts.revoke(item, undefined,
-      (owner, request) => this.#revokeOfflineDraft(owner, request, item)));
+    await Promise.all([
+      attempt(() => this.githubDrafts.revoke(item, undefined,
+        (owner, request) => this.#revokeOfflineDraft(owner, request, item))),
+      attempt(() => item.nativeStopping),
+    ]);
+    item.nativeStopping = undefined;
     // Start every owner's cancellation before awaiting any individual drain.
     const suspension = attempt(() => item.participantSuspension?.promise);
     const management = attempt(async () => {
@@ -2129,9 +2155,8 @@ export class ProcessManager {
         if (await attempt(() => native?.close())) item.native = null;
         item.peer?.close();
         if (child.connected) child.disconnect();
-        const timer = setTimeout(() => { if (item.child === child) child.kill(); }, 6000);
-        try { await item.exited; } finally { clearTimeout(timer); }
-      } else if (!child.connected || child.exitCode !== null) await item.exited;
+      }
+      if (closed || !child.connected || child.exitCode !== null) await attempt(() => waitForChildExit(item, child));
     } else await Promise.all([suspension, management, bridgeClosed]);
     if (!item.child) {
       if (item.bridge && await attempt(() => item.bridge.close())) item.bridge = null;

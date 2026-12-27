@@ -556,7 +556,7 @@ describe('Gateway commands and durable transport', () => {
   })
   it('exposes the foreground gateway summary in threadContext body when quote differs without replacing originalMessage', async () => {
     const h = fixture(), text = '再来'
-    const summary = '重新交办：TTJF 孩子端输入问题出方案'
+    const summary = '重新交办：SAMPLE 孩子端输入问题出方案'
     const result = h.service().submit({operation:'new',request:{quote:'再来',summary}},h.origin('followup-short',text))
     if (!('commandId' in result)) throw new Error('receipt missing')
     const command = h.ledger.command(result.commandId)!.command
