@@ -1,7 +1,8 @@
 /** Submission validation and bounded projections, with explicit dependencies and no execution loop. */
 import { latestAssignment, ticketStage, type Ticket } from '../core/index.ts'
-import { AutonomySchema, boundedText, repeatsFeedback, commandFingerprint, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
+import { AutonomySchema, boundedText, repeatsFeedback, reviewFailureStates, ticketFailureRef, commandFingerprint, commandId, fingerprint, referenceUrls, referenceIdentity, QuerySchema, SubmitSchema, type Command, type Delivery, type Identity, type SubmitResult,
   type SuperagentBackend, type Target, type UserTurn, type WorkLink } from './contracts.ts'
+import { ticketFailureStatus } from './pump.ts'
 import type { GatewayLedger } from './ledger.ts'
 import { currentDraftGrant, draftInstruction, draftRequirement } from './draft-grant.ts'
 
@@ -161,28 +162,61 @@ export class GatewayService {
     return { items: items.slice(0,input.limit).map(work => this.project(work, false)),
       nextCursor: items.length > input.limit ? input.cursor + input.limit : null }
   }
+  /** Private, read-only delivery check. Unknown authority must neither authorize nor discard a notification. */
+  failureStates(conversationId: string, reports: readonly { workRef: string; failureRef: string }[]) {
+    return reports.map(request => {
+      try {
+        const work = this.ledger.work(request.workRef)
+        if (!work?.ticketId || work.conversationId !== conversationId) return { ...request, status: 'missing' }
+        if (!this.backend.available()) return { ...request, status: 'unavailable' }
+        const ticket = this.backend.ticket(work.ticketId)
+        const status = ticket?.id === work.ticketId ? ticketFailureStatus(ticket, request.failureRef, this.backend) : 'missing'
+        return { ...request, status }
+      } catch {
+        return { ...request, status: 'unavailable' }
+      }
+    })
+  }
+  reviewFailures(delivery: Pick<Delivery, 'events' | 'conversationId'>) {
+    const failures = delivery.events.filter(event => ticketFailureRef(event) !== undefined)
+    const reports = failures.map(event => ({ workRef: event.workRef, failureRef: ticketFailureRef(event)! }))
+    return reviewFailureStates(failures, this.failureStates(delivery.conversationId, reports))
+  }
+  /** A question needs a live answer target. Unknown ownership defers only that question. */
+  reviewPending(delivery: Pick<Delivery, 'events' | 'conversationId'>) {
+    const review = this.reviewFailures(delivery)
+    for (const event of delivery.events) {
+      if (event.kind !== 'question') continue
+      let ticket: Ticket | undefined
+      try {
+        const work = this.ledger.work(event.workRef)
+        if (work?.ticketId && work.conversationId === delivery.conversationId && this.backend.available()) {
+          const current = this.backend.ticket(work.ticketId)
+          if (current?.id === work.ticketId) ticket = current
+        }
+      } catch { /* A failed lookup is not evidence that the question closed. */ }
+      if (!ticket) review.held.push(event.id)
+      else if (ticket.ended || !ticket.attention || ticket.attention.id !== event.attentionId || ticket.attention.answeredBy)
+        review.obsolete.push(event.id)
+    }
+    return review
+  }
   /** Call only after DSH inspection proves this reserved attempt has not been admitted. */
   reviewDelivery(delivery: Delivery): boolean {
-    if (!this.backend.available()) return false
-    // Missing authority is not evidence that a question is current; retain the batch for recovery.
-    if (delivery.events.some(event => event.kind === 'question' && !this.backend.ticket(this.ledger.work(event.workRef)?.ticketId ?? ''))) return false
+    const stale = this.reviewPending(delivery)
     const previous = new Map<string, string>()
     const obsolete = delivery.events.filter(event => {
-      if (repeatsFeedback(previous, event)) return true
-      if (event.kind === 'failure' || event.kind === 'result') {
-        if (event.kind === 'failure') {
-          const work = this.ledger.work(event.workRef)
-          const ticket = work?.ticketId ? this.backend.ticket(work.ticketId) : undefined
-          if (ticket?.ended && this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) return true
-        }
-        return false
-      }
-      if (event.kind !== 'question') return false
+      if (stale.obsolete.includes(event.id) || repeatsFeedback(previous, event)) return true
+      if (event.kind !== 'failure' || stale.held.includes(event.id)
+        || !this.ledger.hasProjectedEvent(delivery.conversationId, event.workRef, 'failure', event.text, event)) return false
+      if (ticketFailureRef(event) !== undefined) return true
       const work = this.ledger.work(event.workRef)
-      const ticket = work?.ticketId ? this.backend.ticket(work.ticketId) : undefined
-      return !!ticket && (ticket.ended || !ticket.attention || ticket.attention.id !== event.attentionId || ticket.attention.answeredBy)
+      return !!(work?.ticketId && this.backend.ticket(work.ticketId)?.ended)
     }).map(event => event.id)
-    if (obsolete.length) { this.ledger.supersede(delivery.batchId,obsolete); return false }
+    if (obsolete.length || stale.held.length) {
+      this.ledger.supersede(delivery.batchId, obsolete, stale.held)
+      return false
+    }
     return true
   }
   private project(work: WorkLink, detail: boolean) {

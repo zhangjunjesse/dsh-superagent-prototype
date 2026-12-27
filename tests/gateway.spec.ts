@@ -236,6 +236,210 @@ describe('Gateway stop acknowledgement and crash recovery', () => {
 })
 
 describe('Gateway commands and durable transport', () => {
+  it('delivers a later executor failure once even if its previously delivered question remains unanswered', async () => {
+    const h = fixture(), receipt = h.enqueue(), conversationId = h.origin().conversationId
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
+    const question = h.engine.report(ticketId, { state: 'blocked', summary: '等待确认', question: '要检查哪个版本？' })
+    const reserve = () => h.ledger.reserve(conversationId, 1, 'session')
+    h.advance(); await h.pump().tick()
+    const first = reserve()!
+    expect(first.events).toMatchObject([{ kind: 'question', attentionId: question.attention!.id }])
+    expect(h.service().reviewDelivery(first)).toBe(true)
+    h.ledger.saveDelivery({ ...first, state: 'projected' })
+    h.reopen()
+    const ticket = h.engine.report(ticketId, { state: 'failed', summary: '执行环境已关闭，无法完成检查' })
+    expect(ticket.attention).toEqual(question.attention)
+    h.advance(); await h.pump().tick()
+    const next = reserve()!
+    expect(next.events).toMatchObject([{ kind: 'failure', actionable: true, reportRef: reportReference(ticket.assignments[0]!) }])
+    expect(h.service().reviewDelivery(next)).toBe(true)
+    h.ledger.saveDelivery({ ...next, state: 'projected' })
+    h.advance(); await h.pump().tick()
+    expect(reserve()).toBeUndefined()
+  })
+  it('checks exact failure ownership and report identity over private IPC without advancing work or minting tokens', async () => {
+    const h = fixture(), receipt = h.enqueue()
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    const runtime = Object.assign(Object.create(ProcessRuntime.prototype), {
+      gateway: h.service(), ready: Promise.resolve(), tick: vi.fn(() => { throw new Error('unexpected scheduling') }),
+      options: { managementOnly: false },
+    }) as ProcessRuntime
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
+    const ticket = h.engine.report(ticketId, { state: 'blocked', summary: '需要补充权限' })
+    h.advance(); await h.pump().tick()
+    const target = vi.spyOn(h.ledger, 'target')
+    const report = { workRef: receipt.workRef, failureRef: reportReference(ticket.assignments[0]!)! }
+    const request = { operation: 'failureStates', conversationId: h.origin().conversationId, reports: [report] }
+    const query = (extras = {}) => runtime.gatewayRequest({ ...request, ...extras })
+    expect(await query()).toEqual([{ ...report, status: 'current' }])
+    expect(await query({ conversationId: 'other' })).toEqual([{ ...report, status: 'missing' }])
+    const lookup = h.backend.ticket
+    h.backend.ticket = () => { throw new Error('read interrupted') }
+    expect(await query()).toEqual([{ ...report, status: 'unavailable' }])
+    h.backend.ticket = lookup
+    expect(await query({ reports: [{ ...report, failureRef: 'other' }] })).toMatchObject([{ status: 'obsolete' }])
+    await expect(query({ reports: Array(11).fill(report) })).rejects.toThrow()
+    await expect(query({ owner: 'other' })).rejects.toThrow()
+    h.backend.recovering = () => true
+    expect(await query()).toEqual([{ ...report, status: 'held' }])
+    h.engine.report(ticketId, { state: 'waiting', summary: '已继续检查' })
+    expect(await query()).toEqual([{ ...report, status: 'obsolete' }])
+    h.offline()
+    expect(await query()).toEqual([{ ...report, status: 'unavailable' }])
+    expect(target).not.toHaveBeenCalled()
+  })
+  it('keeps the other question hints and events when a ticket read fails after a failure was queued', async () => {
+    const h = fixture(), conversationId = h.origin().conversationId
+    const start = async (id: string) => {
+      const receipt = h.enqueue(id)
+      if (!('commandId' in receipt)) throw new Error('receipt missing')
+      await h.pump().tick()
+      const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+      h.engine.assignmentStarted(ticketId, h.repo.tickets.get(ticketId)!.assignments[0]!.id)
+      return { ticketId, workRef: receipt.workRef }
+    }
+    const first = await start('first'), second = await start('second')
+    h.engine.report(first.ticketId, { state: 'failed', summary: '检查未通过' })
+    const question = h.engine.report(second.ticketId, { state: 'blocked', summary: '等待选择', question: '要检查哪个版本？' })
+    h.advance(); await h.pump().tick()
+    const workerDecisionsForTicket = vi.fn((ticket: Ticket) => {
+      if (ticket.id !== second.ticketId) throw new Error('unreadable decisions')
+      return []
+    })
+    const artifactProjection = vi.fn((ticket: Ticket) => {
+      if (ticket.id !== second.ticketId) throw new Error('unreadable artifacts')
+      return { artifacts: [], inheritedArtifactCount: 0 }
+    })
+    const runtime = Object.assign(Object.create(ProcessRuntime.prototype), {
+      gateway: h.service(), ledger: h.ledger, ready: Promise.resolve(), tick: () => h.pump().tick(),
+      options: { managementOnly: false }, original: { workerDecisionsForTicket }, artifactProjection,
+    }) as ProcessRuntime
+    const lookup = h.backend.ticket
+    h.backend.ticket = id => {
+      if (id === first.ticketId) throw new Error('read interrupted')
+      return lookup(id)
+    }
+    const target = vi.spyOn(h.ledger, 'target')
+    const page = await runtime.gatewayRequest({ operation: 'events', conversationId }) as {
+      items: GatewayEvent[]; questionStates: { workRef: string; questionId: string | null }[]; works: { workRef: string }[]; nextCursor: number
+    }
+    expect(page.items.filter(event => event.actionable).map(event => event.kind).sort()).toEqual(['failure', 'question'])
+    expect(page.questionStates).toEqual([{ workRef: second.workRef, questionId: question.attention!.id }])
+    expect(page.works.find(work => work.workRef === first.workRef)).toMatchObject(first)
+    expect(page.works.find(work => work.workRef === first.workRef)).not.toHaveProperty('artifacts')
+    expect(page.works.find(work => work.workRef === second.workRef)).toMatchObject({ ...second, artifacts: [], workerDecisions: [] })
+    expect(workerDecisionsForTicket).toHaveBeenCalledTimes(1)
+    expect(artifactProjection).toHaveBeenCalledTimes(1)
+    // A later lookup for an unresolved link must also leave its siblings readable.
+    const work = h.ledger.work.bind(h.ledger)
+    vi.spyOn(h.ledger, 'work').mockImplementation(ref => {
+      if (ref === first.workRef) throw new Error('Work lookup interrupted')
+      return work(ref)
+    })
+    const retry = await runtime.gatewayRequest({ operation: 'events', conversationId, cursor: page.nextCursor,
+      workRefs: [first.workRef, second.workRef] })
+    expect(retry).toMatchObject({ items: [], works: [second], questionStates: page.questionStates, nextCursor: page.nextCursor })
+    expect(target).not.toHaveBeenCalled()
+  })
+  it.each(['work', 'ticket'])('isolates an unreadable %s while its unanswered question waits across restart', async lookup => {
+    const h = fixture(), conversationId = h.origin().conversationId
+    const receipt = h.enqueue()
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    const ticket = h.repo.tickets.get(ticketId)!
+    ticket.attention = { id: 'choice', question: '请选择版本。' }
+    h.repo.tickets.save(ticket)
+    h.advance(); await h.pump().tick()
+    const reserve = () => h.ledger.reserve(conversationId, 1, 'session')
+    const initial = reserve()!
+    expect(initial.events.map(e => e.kind)).toEqual(['question'])
+    const failed = () => { throw new Error('Lookup interrupted') }
+    const read = lookup === 'work' ? vi.spyOn(h.ledger, 'work').mockImplementation(failed)
+      : vi.spyOn(h.backend, 'ticket').mockImplementation(failed)
+    expect(h.service().reviewDelivery(initial)).toBe(false)
+    read.mockRestore()
+    h.reopen()
+    // A repeated cached hint cannot override the hold before the next authoritative check.
+    h.ledger.currentQuestion(receipt.workRef, 'choice')
+    expect(reserve()).toBeUndefined()
+    await h.ledger.reviewHeld(conversationId, async page => h.service().reviewPending(page))
+    const resumed = reserve()!
+    expect(resumed.events).toEqual(initial.events)
+    expect(resumed.deliveryId).not.toBe(initial.deliveryId)
+    expect(h.service().reviewDelivery(resumed)).toBe(true)
+    h.ledger.saveDelivery({ ...resumed, state: 'projected' })
+    await h.ledger.reviewHeld(conversationId, async () => { throw new Error('already delivered') })
+    expect(reserve()).toBeUndefined()
+  })
+  it('persists a temporary review hold and never reuses a native reply after a released sibling is batched again', async () => {
+    const h = fixture(), conversationId = h.origin().conversationId
+    const add = (id: string) => {
+      const event: GatewayEvent = { id, semanticKey: id, workRef: 'work-' + id, conversationId, kind: 'failure',
+        reportRef: 'report-' + id, text: '需要处理', at: h.origin().at, actionable: true }
+      h.ledger.receiveEvent(id, event, event)
+      return event
+    }
+    const reserve = () => h.ledger.reserve(conversationId, 1, 'session')!
+    const first = add('one'), original = reserve()
+    h.ledger.saveDelivery({ ...original, state:'admitted' })
+    const hold = { held: [first.id], obsolete: [] }
+    expect(() => h.ledger.retireReconciled({ ...original, deliveryId: 'another' }, hold)).toThrow()
+    h.ledger.retireReconciled(original, hold)
+    h.reopen()
+    expect(reserve()).toBeUndefined()
+    await h.ledger.reviewHeld(conversationId, async () => null)
+    await h.ledger.reviewHeld(conversationId, async () => hold)
+    expect(reserve()).toBeUndefined()
+    const second = add('two')
+    await h.ledger.reviewHeld(conversationId, async batch => {
+      expect(batch.events).toEqual([first])
+      return { held: [], obsolete: [] }
+    })
+    const mixed = reserve()
+    expect(mixed.events).toEqual([first, second])
+    h.ledger.supersede(mixed.batchId, [second.id])
+    h.reopen()
+    const next = reserve()
+    expect(next.deliveryId).not.toBe(original.deliveryId)
+    expect(next.events).toEqual([first])
+    h.ledger.saveDelivery({ ...next, state: 'projected' })
+    h.reopen()
+    await h.ledger.reviewHeld(conversationId, async () => { throw new Error('already projected') })
+    expect(reserve()).toBeUndefined()
+    expect(h.ledger.deliveries(conversationId).map(item => item.state)).toEqual(['parked','parked','projected'])
+  })
+  it('keeps a failed input delivery under the same review and preserves independent command failures', async () => {
+    const h = fixture(), receipt = h.enqueue()
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    const ticket = h.repo.tickets.get(ticketId)!, work = h.ledger.work(receipt.workRef)!
+    const conversationId = work.conversationId
+    ticket.delivery = { error: '输入未送达', at: h.origin().at }
+    h.repo.tickets.save(ticket)
+    const [failure] = snapshotEvents(work, ticket)
+    expect(failure).toMatchObject({ kind: 'failure', receiptRef: expect.stringMatching(/^delivery:/) })
+    const batch = { conversationId, events: [failure!, { ...failure!, id: 'command', receiptRef: 'command:refused' }] }
+    h.backend.recovering = () => true
+    expect(snapshotEvents(work, ticket, undefined, h.backend)).toEqual([])
+    // The command receipt must first bind this work to its ticket. Until then
+    // the authority is unknown, even though the engine has accepted the task.
+    expect(h.service().reviewFailures(batch)).toEqual({ held: [failure!.id], obsolete: [] })
+    expect(h.service().failureStates(conversationId, [{ workRef: receipt.workRef, failureRef: failure!.receiptRef! }]))
+      .toMatchObject([{ status: 'missing' }])
+    h.advance(); await h.pump().tick()
+    expect(h.ledger.work(receipt.workRef)?.ticketId).toBe(ticketId)
+    expect(h.service().reviewFailures(batch)).toEqual({ held: [failure!.id], obsolete: [] })
+    delete ticket.delivery
+    h.repo.tickets.save(ticket)
+    expect(h.service().reviewFailures(batch)).toEqual({ held: [], obsolete: [failure!.id] })
+  })
   it('reads matter availability from the original ledger without advancing a pending command, creating a token or serving details', async () => {
     const h = fixture(true), receipt = h.enqueue()
     if (!('commandId' in receipt)) throw new Error('receipt missing')
@@ -433,7 +637,7 @@ describe('Gateway commands and durable transport', () => {
   })
   it('keeps continuous progress snapshots quiet and batches deduplicated questions and results by their actual identities', async () => {
     const h = fixture(), tasks: {workRef:string;ticketId:string;command:Command}[] = []
-    for (let index=0;index<12;index++) {
+    for (let index=0;index<18;index++) {
       const receipt = h.enqueue(`feedback-${index}`)
       if (!('commandId' in receipt)) throw new Error('receipt missing')
       await h.pump().tick()
@@ -457,15 +661,17 @@ describe('Gateway commands and durable transport', () => {
     for (const [index,task] of tasks.entries()) {
       const ticket = h.engine.report(task.ticketId,index<6
         ? {state:'blocked',summary:`等待决定 ${index}`,question:`请选择方案 ${index}`}
+        : index<12 ? {state:'blocked',summary:`缺少必要材料 ${index}`}
         : {state:'ready',summary:`已验证结果 ${index}`})
       const ref = reportReference(ticket.assignments.at(-1)!)!
       if (index<6) expected.push({workRef:task.workRef,kind:'question',attentionId:ticket.attention!.id})
-      expected.push({workRef:task.workRef,kind:index<6?'failure':'result',reportRef:ref})
+      else expected.push({workRef:task.workRef,kind:index<12?'failure':'result',reportRef:ref})
     }
     // Repeated bounded snapshot pages must not turn one saved report into repeated notifications.
     for (let repeat=0;repeat<20;repeat++) await h.pump().tick()
     const kind = jarvisKind(h.ledger,identity)
     for (const [index,task] of tasks.entries()) {
+      if (index>=6 && index<12) continue
       const ticket = h.repo.tickets.get(task.ticketId)!, ref = reportReference(ticket.assignments.at(-1)!)!
       const message = {id:`feedback-outbox-${index}`,channel:triggerFor(task.command).channel!,ticketId:task.ticketId,
         kind:'reply' as const,text:index<6 ? ticket.attention!.question : ticket.assignments.at(-1)!.report!.summary,
@@ -495,6 +701,35 @@ describe('Gateway commands and durable transport', () => {
     expect(h.ledger.reserve('conversation-1',1,'session-1')).toBeUndefined()
     expect(h.ledger.deliveries('conversation-1')).toHaveLength(2)
     expect(h.outbox.send).not.toHaveBeenCalled()
+  })
+  it.each(['blocked', 'failed'] as const)('holds a current %s review across restart and emits one failure only when no owner remains', async state => {
+    const h = fixture(), receipt = h.enqueue()
+    if (!('commandId' in receipt)) throw new Error('receipt missing')
+    await h.pump().tick()
+    const ticketId = h.accept(h.ledger.command(receipt.commandId)!.command.triggerId).ticketId!
+    const assignmentId = h.repo.tickets.get(ticketId)!.assignments[0]!.id
+    h.engine.assignmentStarted(ticketId, assignmentId)
+    const summary = '缺少执行所需的权限'
+    const review = h.engine.stageResultReview(ticketId, assignmentId, 'proof', summary, undefined, { state, summary })
+    h.backend.recovering = ticket => !!h.engine.pendingReview(ticket)
+    const work = h.ledger.work(receipt.workRef)!, ticket = h.repo.tickets.get(ticketId)!
+    expect(h.engine.pendingReview(ticket)?.id).toBe(review.id)
+    expect(snapshotEvents(work, ticket)).toEqual([])
+    expect(snapshotEvents(work, { ...ticket, delivery: { at: ticket.updatedAt, error: '待核对' } }, undefined, h.backend)).toEqual([])
+    h.advance()
+    await h.pump().tick()
+    h.reopen()
+    await h.pump().tick()
+    const actionable = () => h.ledger.eventPage(h.origin().conversationId).items.filter(event => event.actionable)
+    expect(actionable()).toEqual([])
+    const current = h.engine.report(ticketId, { state, summary: '确认无法继续，需要新的权限' })
+    expect(h.engine.pendingReview(current)).toBeUndefined()
+    expect(snapshotEvents(work, current, () => ({ deferResult: true }), h.backend)).toEqual([])
+    for (let i = 0; i < 3; i++) await h.pump().tick()
+    h.reopen()
+    await h.pump().tick()
+    expect(actionable()).toEqual([expect.objectContaining({ kind: 'failure',
+      reportRef: reportReference(current.assignments[0]!), text: '确认无法继续，需要新的权限' })])
   })
   it('keeps the actual user-selected work fixed even when the text mentions another work', async () => {
     const h = fixture(), first = h.enqueue('first'), second = h.enqueue('second')

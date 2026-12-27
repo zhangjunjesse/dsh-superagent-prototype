@@ -10,7 +10,7 @@ import { Runtime } from '../app/runtime.ts'
 import { replyCapability } from '../app/cards.ts'
 import { tool } from '../app/tools/tool.ts'
 import { retryRelay } from '../core/router-recovery.ts'
-import { key, latestAssignment, liveTicket, reviewGrantSet, type Assignment, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, reviewGrantSet, reviewRecovering, type Assignment, type ResultRework, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import type { RuntimeNativePorts } from '../app/runtime-ports.ts'
 import type { Machine } from '../deployment.ts'
 import type { StartupObserver } from '../setup.ts'
@@ -374,11 +374,11 @@ export class OriginalProcess {
               if (this.departments?.held(ticket)) return
               const view = reviewView(runtime!.store, ticket.id, assignment.id, review, runtime!.masterId, false)
               const resource = `ticket/${ticket.id}/review/${review.id}`
-              const producerState = this.delegated.result(ticket.id)?.status ?? assignment.report?.state
-              const failedAdmissions = producerState === 'failed' || assignment.report?.state === 'failed'
+              const producers = this.delegated.reviewProducers(ticket, assignment, review)
+              const failedAdmissions = producers.producer_state === 'failed' || assignment.report?.state === 'failed'
                 ? this.delegated.failedAdmissions(ticket, assignment) : []
-              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn) : review.id, JSON.stringify({ kind: 'result_review', ...replyCapability(ticket, runtime!.store.triggers),
-              ...(retry && { retry_of_turn: retry.turn }),
+              runtime!.sessions.relay(retry ? retryRelay(review.id, retry.turn, retry.deliverySeq) : review.id, JSON.stringify({ kind: 'result_review', ...replyCapability(ticket, runtime!.store.triggers),
+              ...(retry && (retry.deliverySeq === undefined ? { retry_of_turn: retry.turn } : { retry_of_delivery: retry.deliverySeq })),
               ticket_id: ticket.id, assignment_id: assignment.id, review_id: review.id, evidence_ref: review.evidenceRef,
               scope: ticket.mandate.scope, original_request: ticket.mandate.basis.via === 'delegation'
                 ? `delegation/${ticket.origin.triggerId}/source` : `trigger/${ticket.origin.triggerId}`,
@@ -386,8 +386,8 @@ export class OriginalProcess {
               original_assignment: `ticket/${ticket.id}/assignment`, inputs: `ticket/${ticket.id}/inputs`,
               history: `ticket/${ticket.id}/assignments`, read: resource, dossier: { resource },
               ...(view && { preferred: view.preferred }),
-              summary: review.summary.slice(0, 600), chars: review.summary.length,
-              producer_state: producerState,
+              summary: producers.parallel_producers?.map(item => `${item.instanceId} (${item.status})`).join(', ') ?? review.summary.slice(0, 600),
+              chars: review.summary.length, ...producers,
               ...(isPull(ticket) && { material_mode: 'pull', readiness_rule: pullRule }),
               ...(failedAdmissions.length && { failed_admissions: failedAdmissions }),
               execution_targets: (config.delegationTargets ?? []).map(target => ({ ...target,
@@ -443,7 +443,8 @@ export class OriginalProcess {
                 text: '批量实测进度（尚未整单送验）\n' + progress.items.map(item => item.matterId + ' · ' + labels[item.outcome]).join('\n') })
             }
           },
-          prepareReview: (id, target, assignmentId, reviewId) => this.prepareReview(id, target, assignmentId, reviewId),
+          prepareReview: (id, target, assignmentId, reviewId, rework) => this.prepareReview(id, target, assignmentId, reviewId, rework),
+          checkRouterRetry: ticket => this.delegated.checkRouterRetry(ticket),
         },
         executor: local => ({
           requestCancellation: ticket => this.delegated.requestCancellation(ticket.id)
@@ -508,15 +509,15 @@ export class OriginalProcess {
         reportMissingDepartment: (ticketId, requirement, summary) => this.departments.stage(ticketId, requirement, summary),
         holdForDepartment: (ticketId, assignmentId, reviewId, requirement, summary) => this.departments.hold(ticketId, assignmentId, reviewId, requirement, summary),
         deferDepartment: (ticketId, assignmentId, reviewId, attemptId, reason) => this.departments.defer(ticketId, assignmentId, reviewId, attemptId, reason),
-        resumeDepartment: async (ticketId, assignmentId, reviewId, target, summary) => {
+        resumeDepartment: async (ticketId, assignmentId, reviewId, target, summary, rework) => {
           const committed = runtime!.store.tickets.get(ticketId)?.assignments.find(item => item.id === assignmentId)?.resultReviews?.find(item => item.id === reviewId)?.decision
-          if (committed) return this.departments.resume(ticketId, assignmentId, reviewId, target, summary)
+          if (committed) return this.departments.resume(ticketId, assignmentId, reviewId, target, summary, rework)
           try {
             await this.refreshDelegationCatalog()
             const ticket = runtime!.store.tickets.get(ticketId)
             this.departments.validateResume(ticketId, assignmentId, reviewId, target, ticket ? this.departmentTargets(ticket) : [])
-            await this.prepareReview(ticketId, target, assignmentId, reviewId)
-            return this.departments.resume(ticketId, assignmentId, reviewId, target, summary)
+            await this.prepareReview(ticketId, target, assignmentId, reviewId, rework)
+            return this.departments.resume(ticketId, assignmentId, reviewId, target, summary, rework)
           } catch (error) {
             this.departments.failedResume(ticketId, assignmentId, reviewId, target)
             throw error
@@ -568,8 +569,13 @@ export class OriginalProcess {
         if (!current || !liveTicket(current) || latestAssignment(current)?.id !== assignmentId || current.decisionId !== ticket.decisionId) return
         this.runtime.store.set(inspectionRecords(assignmentId), { at: Date.now(), facts })
       })
+      const recovering = (ticket: Ticket) => {
+        const retry = this.retries.pendingId(ticket)
+        if (retry) return !this.delegated.retryNeedsDecision(ticket, retry)
+        return reviewRecovering(runtime!.engine.pendingReview(ticket)) || this.departments.held(ticket) || this.delegated.recovering(ticket)
+      }
       this.inbound = new InboundDelegations(config, runtime.store, runtime.engine,
-        { ...preparation, admitted: id => this.delegationReady(id), acceptNew: () => this.delegationReady() })
+        { ...preparation, admitted: id => this.delegationReady(id), acceptNew: () => this.delegationReady(), recovering })
       if (options.delegationLimits) this.inbound.configureTopology(options.delegationLimits)
       // The runtime replaces both arrays on catalog refresh and grant changes.
       // Keep the executor on the current verified catalog, including revocations.
@@ -604,7 +610,7 @@ export class OriginalProcess {
       }, { limit: () => this.draining || this.capabilityDrain.frozen ? 0 : 4 })
       this.departments = new DepartmentWaits(config, runtime.store, runtime.engine, runtime.sessions,
         id => !runtime!.effects.pending('relay', id) && !runtime!.effects.pending('help', id) && options.native.sessions.current(runtime!.masterId)?.status !== 'running',
-        ticket => this.delegationReady() && !this.retries.pending(ticket))
+        ticket => this.delegationReady() && !this.retries.pending(ticket), this.delegated.reviewProducers.bind(this.delegated))
       this.capabilityDrain = new CapabilityDrain(runtime, this.inbound,
         () => options.native.sessions.current(runtime!.masterId)?.status === 'running', !options.managementOnly, options.capabilityHold)
       this.retries = new ExplicitRetries({ store: runtime.store, effects: runtime.effects, engine: runtime.engine,
@@ -619,7 +625,7 @@ export class OriginalProcess {
         ready: (ticket, assignment, operationId) => this.delegated.remote(ticket, assignment)
           ? this.delegated.retryReady(ticket, assignment, operationId)
           : runtime!.store.get(localRetryStops(assignment.id))?.operationId === operationId && this.localCleanup.get(assignment.id)?.settled === true })
-      const backend = new SourceBackend(runtime.context(kind), identity)
+      const backend = new SourceBackend(runtime.context(kind), identity, recovering)
       this.gateway = new GatewayService(ledger, backend, identity, Date.now, { resumeCompletedCommands: true, canResumeCompleted: ticket => !this.delegated.remote(ticket) })
       this.pump = new GatewayPump(ledger, backend, Date.now, project, host.fenceWorkerStop?.bind(host))
       if (options.managementOnly) {
@@ -1190,7 +1196,8 @@ export class OriginalProcess {
     await this.refreshDelegationCatalog().catch(() => {}) // Failed catalog clears readyTargets.
     const ticket = this.runtime.store.tickets.get(ticketId)
     const card = JSON.parse(text)
-    const expected = card.retry_of_turn === undefined ? card.review_id : retryRelay(card.review_id, card.retry_of_turn)
+    const expected = card.retry_of_turn === undefined && card.retry_of_delivery === undefined
+      ? card.review_id : retryRelay(card.review_id, card.retry_of_turn, card.retry_of_delivery)
     if (id !== expected || !ticket || latestAssignment(ticket)?.resultReviews?.at(-1)?.id !== card.review_id) return text
     const tools = this.workerCapabilities(ticket).tools
     const facts = await this.inspectReadiness(tools)
@@ -1209,7 +1216,7 @@ export class OriginalProcess {
     return body
   }
   /** Shared by normal reviews and missing-department resumes; no second execution starts before the old one is known quiet. */
-  async prepareReview(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void> {
+  async prepareReview(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string, rework?: ResultRework[]): Promise<void> {
     const requestedTargets = Array.isArray(target) ? [...target] : (typeof target === 'string' && target ? [target] : [])
     if (requestedTargets.length) await this.refreshDelegationCatalog()
     const original = this.runtime.store.tickets.get(ticketId)
@@ -1223,6 +1230,7 @@ export class OriginalProcess {
     const ticket = this.runtime.store.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
     const review = assignment?.resultReviews?.at(-1)
     if (!ticket || !liveTicket(ticket) || !assignment || assignmentId && assignment.id !== assignmentId || !review || reviewId && review.id !== reviewId) throw new Error('Result review is no longer current')
+    this.delegated.requireRework(ticket, requestedTargets, rework)
     if (this.delegated.remote(ticket, assignment)) return this.delegated.prepareReview(ticketId, assignment.id, review.id)
     // A newer note can invalidate this review without changing either ID. Never stop its worker for stale evidence.
     if (this.runtime.engine.pendingReview(ticket)?.id !== review.id) throw new Error('Result review is stale; read the current task and evidence')
@@ -1365,8 +1373,7 @@ export class OriginalProcess {
     if (revision !== undefined && revision === delegationScanVersion(this.runtime.store))
       this.noDepartmentWaits = { revision, tickets: empty }
   }
-  workerDecisionsForTicket(ticketId?: string) {
-    const ticket = ticketId && this.runtime.store.tickets.get(ticketId)
+  workerDecisionsForTicket(ticket?: Ticket) {
     if (!ticket) return []
     const rows = [...workerDecisionHistory(this.runtime.store, ticket, this.config.instanceId), ...this.delegated.workerDecisions(ticket.id)]
     return [...new Map(rows.map(row => [row.id, row])).values()].sort((a, b) => a.at.localeCompare(b.at))

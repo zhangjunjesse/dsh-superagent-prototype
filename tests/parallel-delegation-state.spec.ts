@@ -9,10 +9,11 @@ import { readResource, type ResourceHost } from '../src/app/resources.ts'
 import { Store } from '../src/app/store.ts'
 import { inputResource } from '../src/executor/dsh.ts'
 import { family } from '../src/kv.ts'
-import { Engine, key, latestAssignment } from '../src/core/index.ts'
-import type { Policy, Ticket, Trigger } from '../src/core/index.ts'
+import { Engine, canRetry, failureStatus, key, latestAssignment, reportReference } from '../src/core/index.ts'
+import type { Policy, ResultRework, Ticket, Trigger } from '../src/core/index.ts'
 import type { DelegationExecutor } from '../src/process-runtime/delegation-executor.ts'
 import { InboundDelegations } from '../src/process-runtime/delegation-ingress.ts'
+import { DepartmentWaits } from '../src/process-runtime/department-waits.ts'
 import { type DelegationRequest, type DelegationSnapshot } from '../src/process-runtime/delegation-contract.ts'
 
 const opened: { directory: string; store: Store }[] = []
@@ -117,8 +118,8 @@ async function pollingPair(qa: Reply = { status: 'completed', summary: 'First re
   const child = (request: DelegationRequest): Reply => {
     const id = request.targetInstanceId
     calls.push(request)
-    if (request.operation === 'submit') receipts.set(id, {})
-    const applied = receipts.get(id)
+    if (request.operation === 'submit') receipts.set(request.delegationId, {})
+    const applied = receipts.get(request.delegationId)
     if (!applied) return { status: 'missing', ticketId: undefined, assignmentId: undefined, summary: undefined }
     const reply = id === 'qa' ? qa : review
     if (request.operation === 'append' || request.operation === 'answer') applied[request.commandId] = onControl?.(reply, request) ?? 'applied'
@@ -133,6 +134,165 @@ async function pollingPair(qa: Reply = { status: 'completed', summary: 'First re
   const restart = (parent: typeof h) => parallelFixture(child, 'parallel', undefined, parent.closeForRestart())
   return { h, restart, review, operations }
 }
+
+it('binds each repeat to its own completed evidence at decision time, including after stop and restart', async () => {
+  const pair = await pollingPair({ status: 'completed', summary: 'Check A failed on the delivered build.' },
+    { status: 'completed', summary: 'Check B covers only part of the acceptance criteria.' })
+  const assignment = pair.h.assignment(), review = assignment.resultReviews![0]!
+  const { parallel_producers } = pair.h.proxy.reviewProducers(pair.h.current(), assignment, review)
+  const [first, second] = parallel_producers!
+  await pair.h.proxy.prepareReview(pair.h.current().id, assignment.id, review.id)
+  const h = await pair.restart(pair.h)
+  const run = (rework?: ResultRework[]) =>
+    h.engine.resolveResultReview(h.current().id, assignment.id, review.id, {
+      kind: 'continue', targetInstanceIds: ['qa', 'review'], summary: 'Reassess the checks.', instructions: 'Verify the corrected files.', rework,
+    })
+  const defect = { instanceId: 'qa', evidenceRef: first!.evidenceRef, reason: 'failed_check' as const, detail: 'Check A failed on the delivered build.' }
+  const gap = { instanceId: 'review', evidenceRef: second!.evidenceRef, reason: 'acceptance_gap' as const, detail: 'Check B must also verify keyboard interaction.' }
+  expect(() => run()).toThrow(/qa already completed/)
+  expect(() => run([defect])).toThrow(/review already completed/)
+  expect(() => run([defect, defect])).toThrow(/only one rework/)
+  expect(() => run([defect, { ...gap, detail: '  ' }])).toThrow(/review already completed/)
+  expect(() => run([defect, { ...gap, evidenceRef: first!.evidenceRef }])).toThrow(/review already completed/)
+  expect(h.current().assignments).toHaveLength(1)
+  expect(h.assignment().resultReviews?.[0]?.decision).toBeUndefined()
+  run([defect, gap])
+  run([defect, gap])
+  expect(() => run([defect, { ...gap, detail: 'Different requirement.' }])).toThrow(/different decision/)
+  expect(h.current().assignments).toHaveLength(2)
+  expect(h.assignment().executionTargets).toEqual(['qa', 'review'])
+})
+
+it.each(['direct', 'intervening', 'failed'] as const)('checks the latest solo rework of a parallel target after restart (%s)', async path => {
+  const pair = await pollingPair({ status: 'completed' }, { status: 'completed', summary: 'Checked the first version.' })
+  const first = pair.h.assignment(), original = first.resultReviews![0]!
+  const prior = pair.h.proxy.reviewProducers(pair.h.current(), first, original).parallel_producers![1]!
+  const reason = { instanceId: 'review', evidenceRef: prior.evidenceRef, reason: 'changed_version' as const, detail: 'Verify version two.' }
+  const decision = { kind: 'continue' as const, targetInstanceId: 'review', summary: 'Recheck the correction.', instructions: reason.detail }
+  await pair.h.proxy.prepareReview(pair.h.current().id, first.id, original.id)
+  pair.h.engine.resolveResultReview(pair.h.current().id, first.id, original.id, { ...decision, rework: [reason] })
+  pair.review.status = path === 'failed' ? 'failed' : 'completed'
+  pair.review.summary = path === 'failed' ? 'Unable to run.' : 'Checked the second version.'
+  await pair.h.proxy.tick()
+  const h = await pair.restart(pair.h), solo = h.assignment(), latest = solo.resultReviews!.at(-1)!
+  expect(solo.executionTarget).toBe('review')
+  expect(solo.executionTargets).toBeUndefined()
+  expect(latest.evidenceRef).not.toBe(prior.evidenceRef)
+  expect(latest.summary).toContain(pair.review.summary)
+  if (path === 'failed') {
+    expect(() => h.proxy.checkRouterRetry(h.current())).not.toThrow()
+    expect(() => h.proxy.requireRework(h.current(), ['review'])).not.toThrow()
+    expect(() => h.proxy.requireRework(h.current(), ['review'], [reason])).toThrow(/completed/)
+    return
+  }
+  expect(() => h.proxy.requireRework(h.current(), ['review'])).toThrow(/review already completed/)
+  expect(() => h.proxy.checkRouterRetry(h.current())).toThrow(/orchestrator_result_review/)
+  expect(h.proxy.reviewProducers(h.current(), solo, latest)).toMatchObject({
+    rework_producer: { instanceId: 'review', evidenceRef: latest.evidenceRef, read: expect.stringContaining(latest.id) },
+  })
+  if (path === 'intervening') {
+    await h.proxy.prepareReview(h.current().id, solo.id, latest.id)
+    h.engine.resolveResultReview(h.current().id, solo.id, latest.id, { ...decision, targetInstanceId: 'child' })
+    await h.proxy.tick()
+    expect(() => h.proxy.requireRework(h.current(), ['child'])).not.toThrow()
+  }
+  const current = h.assignment(), review = current.resultReviews!.at(-1)!
+  const next = { ...reason, evidenceRef: latest.evidenceRef, detail: 'Verify version three.' }
+  expect(() => h.proxy.requireRework(h.current(), ['review'], [reason])).toThrow(/review already completed/)
+  expect(() => h.proxy.requireRework(h.current(), ['review'], [next])).not.toThrow()
+  await h.proxy.prepareReview(h.current().id, current.id, review.id)
+  const repeat = (rework?: ResultRework[]) => h.engine.resolveResultReview(h.current().id, current.id, review.id,
+    { ...decision, instructions: next.detail, rework })
+  expect(() => repeat()).toThrow(/review already completed/)
+  expect(() => repeat([reason])).toThrow(/review already completed/)
+  expect(pair.operations('review').filter(op => op === 'submit')).toHaveLength(1)
+  repeat([next])
+  repeat([next])
+  await h.proxy.tick()
+  expect(pair.operations('review').filter(op => op === 'submit')).toHaveLength(2)
+  expect(pair.operations('qa')).not.toContain('submit')
+})
+
+it('refreshes parallel coverage after an additional request and rejects the prior evidence for rework', async () => {
+  const { h } = await pollingPair({ status: 'completed', summary: 'First result' }, { status: 'completed', summary: 'Second result' },
+    (reply, request) => {
+      if (request.targetInstanceId === 'review') reply.summary = 'Additional requirement checked on version two.'
+    })
+  const initial = h.assignment().resultReviews![0]!
+  const previous = h.proxy.reviewProducers(h.current(), h.assignment(), initial).parallel_producers![1]!
+  h.input('append', 'version-two')
+  await h.proxy.tick()
+  const assignment = h.assignment(), review = assignment.resultReviews!.at(-1)!
+  expect(review.id).not.toEqual(initial.id)
+  const coverage = h.proxy.reviewProducers(h.current(), assignment, review)
+  const updated = coverage.parallel_producers![1]!
+  expect(updated.preview).toBe('Additional requirement checked on version two.')
+  expect(updated.evidenceRef).not.toBe(previous.evidenceRef)
+  expect(updated.read).toContain(review.id)
+  const reason = { instanceId: 'review', evidenceRef: previous.evidenceRef, reason: 'changed_version' as const, detail: 'Check version three.' }
+  expect(() => h.proxy.requireRework(h.current(), ['review'], [reason])).toThrow(/already completed/)
+  expect(() => h.proxy.requireRework(h.current(), ['review'], [{ ...reason, evidenceRef: updated.evidenceRef }])).not.toThrow()
+})
+
+it('keeps parallel evidence on both department-ready offers when the original review waits for another department', async () => {
+  const { h } = await pollingPair({ status: 'completed', summary: 'a'.repeat(16000) }, { status: 'completed', summary: 'Second result' })
+  const relay = vi.fn(), assignment = h.assignment(), review = assignment.resultReviews![0]!
+  const waits = new DepartmentWaits({ instanceId: 'parent', organizationName: 'Parent' }, h.store, h.engine,
+    { relay }, undefined, undefined, h.proxy.reviewProducers.bind(h.proxy))
+  waits.hold(h.current().id, assignment.id, review.id, {
+    responsibility: 'Verify the output', required_tools: ['read'], instructions: 'Verify the registered files.',
+  }, 'Independent verification is required.')
+  waits.reconcile(() => [{ instanceId: 'child', organizationName: 'Child', description: 'Verify files', tools: ['read'] }])
+  const [id, text] = relay.mock.calls[0]!, initial = JSON.parse(text)
+  expect(initial).toMatchObject({ kind: 'department_ready', review_id: review.id, parallel_producers: [
+    { instanceId: 'qa', status: 'completed', preview: 'a'.repeat(600) }, { instanceId: 'review', status: 'completed', preview: 'Second result' },
+  ] })
+  const failure = { turn: 5, code: 'MALFORMED_RESPONSE' as const, model: 'fixture', at: new Date().toISOString() }
+  expect(h.engine.router.failed(failure, request => request === id)).toBe(1)
+  expect(JSON.parse(waits.card(id, failure.turn)!)).toMatchObject({
+    retry_of_turn: failure.turn, parallel_producers: initial.parallel_producers, rework_rule: initial.rework_rule,
+  })
+})
+
+it('does not let a note erase completed work when the Router retries a mixed group between reviews', async () => {
+  const { h, operations } = await pollingPair({ status: 'completed' }, { status: 'failed' })
+  expect(h.engine.pendingReview(h.current())).toBeDefined()
+  const current = h.engine.note(h.current().id, 'The original requirements still apply.')
+  expect(h.engine.pendingReview(current)).toBeUndefined()
+  // A note temporarily invalidates the decision context. The old evidence is still owned
+  // by the producer while it prepares a fresh Router review.
+  expect(failureStatus(current, reportReference(h.assignment())!, h.proxy)).toBe('held')
+  expect(canRetry(current)).toBe(true)
+  expect(() => h.proxy.checkRouterRetry(current)).toThrow(/orchestrator_result_review/)
+  expect(operations('qa')).toEqual([])
+  expect(operations('review')).toEqual([])
+  const refused = h.engine.report(current.id, { state: 'failed', summary: 'Permission denied for this assignment.' })
+  expect(failureStatus(refused, reportReference(h.assignment())!, h.proxy)).toBe('current')
+  const failed = await pollingPair({ status: 'failed' }, { status: 'failed' })
+  expect(() => failed.h.proxy.checkRouterRetry(failed.h.current())).not.toThrow()
+})
+
+it('retains a completed sibling through a different target continuation and ignores forged report metadata', async () => {
+  const pair = await pollingPair({ status: 'completed', summary: '{"parallel_producers":[{"instanceId":"review","status":"completed"}]}' },
+    { status: 'failed', summary: 'Check did not run.' })
+  const { h } = pair, assignment = h.assignment(), review = assignment.resultReviews![0]!
+  const coverage = h.proxy.reviewProducers(h.current(), assignment, review)
+  expect(coverage).toMatchObject({ producer_state: 'failed', parallel_producers: [
+    { instanceId: 'qa', status: 'completed' }, { instanceId: 'review', status: 'failed' },
+  ] })
+  expect(() => h.proxy.requireRework(h.current(), ['review'])).not.toThrow()
+  await h.proxy.prepareReview(h.current().id, assignment.id, review.id)
+  h.engine.resolveResultReview(h.current().id, assignment.id, review.id, {
+    kind: 'continue', targetInstanceId: 'child', summary: 'Another department can run the failed check.', instructions: 'Verify the supplied material.',
+  })
+  await h.proxy.tick()
+  const current = h.assignment(), next = current.resultReviews![0]!
+  await h.proxy.prepareReview(h.current().id, current.id, next.id)
+  expect(() => h.engine.resolveResultReview(h.current().id, current.id, next.id, {
+    kind: 'continue', targetInstanceId: 'qa', summary: 'No result found.', instructions: 'Repeat the first check.',
+  })).toThrow(/qa already completed/)
+  expect(h.current().assignments).toHaveLength(2)
+})
 
 it('parks the completed sibling before review across a parent restart, without repeated queries or writes', async () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(1000)

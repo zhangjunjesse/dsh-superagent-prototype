@@ -27,8 +27,13 @@ export class ExplicitRetries {
       && context(ticket, assignment) === intent.context ? { ticket, assignment } : undefined
   }
   pending(ticket: Ticket): boolean {
+    return this.pendingId(ticket) !== undefined
+  }
+  /** A retry awaiting a fresh decision still fences the old producer. Notification
+   * eligibility must also inspect the replacement bound to this exact intent. */
+  pendingId(ticket: Ticket): string | undefined {
     const assignment = latestAssignment(ticket), intent = assignment && this.host.store.get(intents(key('explicit-retry', ticket.id, assignment.id)))
-    return !!intent && ['pending', 'prepared'].includes(intent.phase) && !!this.current(intent)
+    return intent && ['pending', 'prepared'].includes(intent.phase) && this.current(intent) ? intent.id : undefined
   }
   /** Called in the original retry transaction. Later input stays attached to this accepted intent. */
   request(ticket: Ticket, assignment: Assignment, eligible: boolean): 'pending' | 'ready' {

@@ -5,6 +5,7 @@ import { triggerMessage } from '../executor/dsh.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
 import type { Store } from './store.ts'
+import type { Sessions } from './sessions.ts'
 import { hasExternalAsker, ticketCard, workerExecutionFacts } from './cards.ts'
 
 /**
@@ -75,6 +76,21 @@ export const threadFollowedNotice = (ticketId: string, thread: string, reason: s
 
 /** Steering relay payload for the main Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
 export interface Relay { id: string; text: string }
+
+/** Called in the report transaction. Keep the exact relay identity through native admission and
+ * restart. A repeat of an already consumed report cannot reopen its Router turn. */
+export function queueReport(host: { store: Pick<Store, 'tickets'>; sessions: Pick<Sessions, 'relay'> },
+  ticket: Ticket, relay: Relay): void {
+  const report = latestAssignment(ticket)?.report
+  if (report?.state === 'blocked' && (!ticket.attention || ticket.attention.answeredBy)) {
+    // An unchanged report retains the original durable effect and its immutable body, even
+    // if an unrelated update has changed the surrounding ticket card in the meantime.
+    if (report.routerRelay) return
+    report.routerRelay = { id: relay.id, pending: true }
+    host.store.tickets.save(ticket)
+  }
+  host.sessions.relay(relay.id, relay.text)
+}
 /** What a follow-up asks of the main Session: nothing but a stop the person asks for, since its ticket's worker decides it. */
 const FOLLOWUP_NOTE = 'Its ticket\'s worker has it and decides; act only if the person asks to stop the work '
   + '(orchestrator_route kind stop with this trigger_id).'
@@ -113,7 +129,9 @@ export function resultRelay(ticket: Ticket, state: string, text: string, replyTo
   const body = JSON.stringify({ kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state,
     ...replyTo ? { answer_to: replyTo } : {}, ...facts, ...summary, read })
   let id: string
-  if (state === 'waiting' && assignment?.report?.state === 'waiting' && facts.managed_background_work !== true) {
+  if (state === 'blocked' && assignment?.report?.state === 'blocked' && assignment.report.summary === text) {
+    id = key('worker-blocked', ticket.id, reportReference(assignment)!, replyTo ?? '')
+  } else if (state === 'waiting' && assignment?.report?.state === 'waiting' && facts.managed_background_work !== true) {
     // A status probe alone is no new waiting notice. An observed background timeout is separate evidence.
     id = key('worker-waiting', ticket.id, assignment.id, text, replyTo ?? '', ticket.attention?.id ?? '',
       assignment.resultReviews?.at(-1)?.id ?? '', assignment.report.summary ? reportReference(assignment)! : '',
@@ -123,6 +141,10 @@ export function resultRelay(ticket: Ticket, state: string, text: string, replyTo
     id = key('worker-continuation', ticket.id, assignment.id, assignment.execution.requestId ?? String(assignment.execution.revision), body)
   } else id = key('worker-result', ticket.id, ticket.updatedAt, text, body)
   return { id: `report:${id}`, text: body }
+}
+/** Prior writers used the complete relay body. Only its exact persisted id can prove a pending legacy blocker. */
+export function legacyBlockedRelayId(ticket: Ticket, summary: string): string {
+  return 'report:' + key('worker-result', ticket.id, ticket.updatedAt, summary, resultRelay(ticket, 'blocked', summary).text)
 }
 /**
  * Converts a worker report recorded on `ticket` into a main-Session relay: a question for a person produces a

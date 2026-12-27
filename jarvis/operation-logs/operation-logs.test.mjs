@@ -1232,6 +1232,17 @@ test('real DSH steer matches a Router review admission by message ID and exact b
   assert.equal(relay({...message,data:{...message.data,id:row.data.id}}),'unverified');
   const tampered=JSON.stringify({...JSON.parse(retryText),retry_of_turn:8});
   assert.equal(relay({...message,data:{...message.data,content:[{type:'text',text:tampered}]}}),'unverified');
+  const restored=JSON.stringify({...JSON.parse(text),retry_of_delivery:11});
+  const restoredId=identity('review-redelivery:'+review_id+':11').slice(0,32);
+  await f.transport.sessions.deliver({sessionId,requestId:restoredId,text:restored,mode:'steer'});
+  await agent.whenIdle();
+  const receipt=f.host.journal.db.prepare('SELECT * FROM deliveries WHERE id=?').get(identity(sessionId,restoredId));
+  const recovery=reviewAdmission(receipt,JSON.parse(receipt.value));
+  const recovered=agent.session.snapshotEvents().find(item=>item.type==='user/message'&&item.data.id===f.coreModule.messageId(restoredId));
+  assert.ok(recovery.reviewAdmission);
+  assert.equal(relay(recovered),recovery.reviewAdmission);
+  const ambiguous=JSON.stringify({...JSON.parse(restored),retry_of_turn:7});
+  assert.equal(relay({...recovered,data:{...recovered.data,content:[{type:'text',text:ambiguous}]}}),'unverified');
 });
 
 test('Router review usage needs an exact consumed relay, acknowledged host journal and the matching Core decision chain',async t=>{

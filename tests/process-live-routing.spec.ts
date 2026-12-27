@@ -331,24 +331,35 @@ describe('live child catalogs on the original Router path', () => {
     expect(h.native.parent.errors).toEqual([]); expect(h.native.added.errors).toEqual([])
   })
 
-  it('adds a target before an existing catalog entry while preserving that entry and its active fixed task', async () => {
-    const h = harness(), started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(); releases.push(release.resolve)
+  it('adds a target before an existing catalog entry while preserving that entry and its active fixed task', async ({ onTestFinished }) => {
+    // Two sequential workers each await the application's periodic pass, followed by
+    // the parent's progress poll. Drive those real callbacks without sleeping through
+    // multiple scheduling periods inside the five-second test deadline.
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    const advanceUntil = (check: () => Promise<void> | void) => wait(async () => {
+      await vi.advanceTimersByTimeAsync(250)
+      await check()
+    })
+    const h = harness(), release = Promise.withResolvers<void>(); releases.push(release.resolve)
+    let started = false
     h.catalog.targets.push(capability('first'))
-    h.hooks.worker = async id => { if (id === 'first') { started.resolve(); await release.promise } }
+    h.hooks.worker = async id => { if (id === 'first') { started = true; await release.promise } }
     const first = h.open('first'); await first.ready; const parent = h.open('parent')
-    await submit(parent, 'old-binding', 'Read through the original child'); await started.promise
+    await submit(parent, 'old-binding', 'Read through the original child')
+    await advanceUntil(() => { expect(started).toBe(true) })
     const previous = (await parent.state()).delegations.outgoing[0]!.request
     await first.capabilitiesHold({ operationId: 'first-child-maintenance', held: true })
     expect(await first.delegation({ sourceInstanceId: 'parent', request: previous })).toMatchObject({ status: 'running' })
     h.catalog.targets.unshift(capability('added')); await h.open('added').ready
     await submit(parent, 'new-binding', 'Read through a newly available child')
-    await wait(async () => expect((await parent.state()).tickets.filter(ticket => ticket.ended?.outcome === 'completed')).toHaveLength(1))
+    await advanceUntil(async () => expect((await parent.state()).tickets.filter(ticket => ticket.ended?.outcome === 'completed')).toHaveLength(1))
     expect(h.cards.filter(item => item.instanceId === 'parent')[1]!.card.execution_targets).toEqual([capability('added')])
     const ongoing = (await parent.state()).delegations.outgoing.find(row => row.request.parentTicketId === previous.parentTicketId)!
     expect(ongoing.request).toEqual(previous); expect(ongoing.stopped).not.toBe(true)
     expect((await first.state()).tickets[0]?.ended).toBeUndefined()
     release.resolve()
-    await wait(async () => expect((await parent.state()).tickets.filter(ticket => ticket.ended?.outcome === 'completed')).toHaveLength(2))
+    await advanceUntil(async () => expect((await parent.state()).tickets.filter(ticket => ticket.ended?.outcome === 'completed')).toHaveLength(2))
     expect(h.sent.filter(request => request.delegationId === previous.delegationId && request.operation === 'submit')).toEqual([previous])
     expect(h.native.parent.errors).toEqual([])
   })

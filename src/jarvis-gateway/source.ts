@@ -96,7 +96,8 @@ function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMess
 }
 /** Public SourceContext adapter; absent capabilities fail closed instead of reaching private Runtime fields. */
 export class SourceBackend implements SuperagentBackend {
-  constructor(private readonly context: SourceContext, private readonly identity: Identity) {}
+  constructor(private readonly context: SourceContext, private readonly identity: Identity,
+    readonly recovering?: SuperagentBackend['recovering']) {}
   available(): boolean {
     const config = this.context.config<Identity & Record<string,unknown>>(SOURCE)
     return this.context.configured() && !!this.context.submitConstrained && !!this.context.commandReceipt

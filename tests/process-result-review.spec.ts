@@ -21,7 +21,7 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 const digest = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex')
-function configuration(id: 'parent' | 'child'): ProcessRuntimeConfig {
+function configuration(id: 'parent' | 'child' | 'peer'): ProcessRuntimeConfig {
   const directory = mkdtempSync(join(tmpdir(), `result-review-${id}-`)); directories.push(directory)
   const workspace = join(directory, 'workspace'); mkdirSync(workspace)
   return { instanceId: id, organizationName: id, brainName: `${id} brain`, stateDir: join(directory, 'state'), workspace,
@@ -44,6 +44,143 @@ function textOnly(input: NativeTurn, turn: number, time: number): SessionEvent[]
     { type: 'turn/end', seq: SessionSeq(seq + 3), time, data: { turn, reason: { kind: 'completed' } } },
   ]
 }
+
+it('keeps every parallel producer on the initial and retry cards and refuses an unseen-result repeat before cleanup', async () => {
+  const first = 'First check, version one'.padEnd(599, '.') + '😀' + 'a'.repeat(50_000) + 'END-OF-FIRST'
+  const second = 'Second check detected a rendering defect on version one.'
+  const targets = ['child', 'peer'] as const, ids = [...targets, 'parent'] as const
+  type Id = typeof ids[number]
+  const nodes = {} as Record<Id, ProcessRuntime>, ports = {} as Record<Id, ReturnType<typeof controlledNative>>
+  const turns: NativeTurn[] = [], completions: string[] = [], submitted: string[] = [], stops: string[] = []
+  const releaseFirst = Promise.withResolvers<void>()
+  releases.push(() => releaseFirst.resolve())
+  let history = '', pages = 0, reassessed = false
+  for (const id of ids) {
+    const config = configuration(id)
+    if (id === 'parent') config.delegationTargets = targets.map(instanceId => ({
+      instanceId, organizationName: 'Team ' + instanceId, description: 'Independent checks', tools: ['read'],
+    }))
+    const host: ProcessHost = {
+      taskMaterials: declaredTaskMaterials, cancel: async () => ({ cancelled: true }),
+      delegationCatalog: async () => ({ targets: config.delegationTargets ?? [], readyInstanceIds: id === 'parent' ? [...targets] : [] }),
+      inspectDelegation: async () => (config.delegationTargets ?? []).map(({ instanceId, tools }) => ({
+        instanceId, tools, lifecycle: 'running', parent_repository: { state: 'unknown' }, dual_checkout: 'unverified', ci_logs: 'unverified',
+      })),
+      delegate: async request => {
+        const target = request.targetInstanceId as Id, envelope = { sourceInstanceId: id, request }
+        if (request.operation === 'submit') submitted.push(target)
+        if (request.operation === 'stop') stops.push(target)
+        const result = await (['query', 'stop'].includes(request.operation)
+          ? nodes[target].lifecycleDelegation(envelope) : nodes[target].delegation(envelope))
+        if (result.status === 'completed' && !completions.includes(target)) {
+          completions.push(target)
+          if (target === 'peer') releaseFirst.resolve()
+        }
+        return result
+      },
+      run: async request => {
+        const call = (name: string, args: unknown) => nodes[id].tool({ sessionKey: request.sessionKey, role: request.role, requestId: request.requestId, name, args })
+        if (request.sessionKey.startsWith('delegation:')) {
+          if (id === 'peer' && submitted.length === 3) {
+            let offset: number | null = 0
+            while (offset !== null) {
+              const page = await call('delegation_context_read', { section: 'assignment', offset, limit: 32000 }) as { text: string; next_offset: number | null }
+              history += page.text
+              pages++
+              offset = page.next_offset
+            }
+          }
+          await call('delegation_prepare', { summary: 'Check the assigned revision.' })
+        } else await call('jarvis_work_submit', { operation: 'new', request: { quote: request.text, summary: request.text } })
+        return { status: 'complete', text: 'Accepted.' }
+      },
+    }
+    const port = ports[id] = controlledNative(async turn => {
+      if (!turn.text.startsWith('{')) return
+      const card = JSON.parse(turn.text)
+      if (turn.policy.role === 'worker') {
+        if (id === 'child') await releaseFirst.promise
+        await turn.tool('orchestrator_report', { state: 'ready', summary: id === 'child' ? first : submitted.length === 3 ? 'Fixed on version two.' : second })
+      } else if (id !== 'parent') await routeOriginal(turn)
+      else if (card.kind === 'candidate') await turn.tool('orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: card.trigger_id,
+        title: 'Independent checks', acknowledgement: 'I will check both results.', worktree_name: 'check-both', target_instance_ids: targets }] })
+      else if (card.kind === 'result_review') {
+        if (submitted.length < 3) turns.push(turn)
+        else {
+          expect(card.rework_producer).toMatchObject({ instanceId: 'peer', status: 'completed',
+            evidenceRef: card.evidence_ref, read: card.read })
+          expect(card.evidence_ref).not.toBe(justification.evidence_ref)
+          const before = [...stops]
+          for (const decision of [blind, change]) {
+            await expect(turn.tool('orchestrator_result_review', { ticket_id: card.ticket_id,
+              assignment_id: card.assignment_id, review_id: card.review_id, decision })).rejects.toThrow(/peer already completed/)
+          }
+          expect(stops).toEqual(before)
+          await acceptOriginalReview(turn, 'Checked the corrected version.')
+          reassessed = true
+        }
+      }
+    })
+    nodes[id] = createProcessRuntime(config, host, { native: port.native })
+    owners.push(nodes[id])
+  }
+  await nodes.parent.chat({ id: 'check-both', text: 'Check both results and reassess any defect on the corrected version.' })
+  const noErrors = () => { for (const id of ids) expect(ports[id].errors).toEqual([]) }
+  await vi.waitFor(() => { noErrors(); expect(turns).toHaveLength(1) }, { timeout: 7000 })
+  await ports.parent.idle()
+  expect(completions).toEqual(['peer', 'child'])
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const now = Date.now()
+  for (const event of textOnly(turns[0]!, 146, now)) ports.parent.emit({ kind: 'event', sessionId: turns[0]!.sessionId, event })
+  vi.setSystemTime(now + 30_000)
+  await vi.waitFor(() => { noErrors(); expect(turns).toHaveLength(2) }, { timeout: 5000 })
+  const [initial, retry] = turns.map(turn => JSON.parse(turn.text))
+  expect(initial.retry_of_turn).toBeUndefined()
+  expect(retry).toMatchObject({ retry_of_turn: 146, review_id: initial.review_id, evidence_ref: initial.evidence_ref })
+  expect(retry.parallel_producers).toEqual(initial.parallel_producers)
+  for (const card of [initial, retry]) {
+    expect(card.producer_state).toBe('completed')
+    expect(card.parallel_producers).toHaveLength(2)
+    const full = JSON.parse(await originalText(turns[1]!, card.read))
+    expect(full.summary).toContain(first)
+    expect(full.summary).toContain(second)
+    const manifest = JSON.parse(full.summary.slice(full.summary.lastIndexOf('\n\n') + 2))
+    for (const [index, target] of targets.entries()) {
+      const child = (await nodes[target].state()).tickets[0]!
+      expect(card.parallel_producers[index]).toMatchObject({ instanceId: target, organizationName: 'Team ' + target, status: 'completed',
+        ticketId: child.id, assignmentId: child.assignments[0]!.id, evidenceRef: manifest.parallel_producers[index].evidence_ref, read: card.read,
+        preview: index ? second : first.slice(0, 599), chars: index ? second.length : first.length })
+      const [start, end] = card.parallel_producers[index].summary_range_utf16
+      if (index) expect(start).toBeGreaterThan(50_000)
+      expect(full.summary.slice(start, end)).toBe(index ? second : first)
+    }
+  }
+  const decide = (decision: object) => turns[1]!.tool('orchestrator_result_review',
+    { ticket_id: retry.ticket_id, assignment_id: retry.assignment_id, review_id: retry.review_id, decision })
+  const blind = { kind: 'continue', target_instance_id: 'peer', summary: 'Second result is missing.', instructions: 'Repeat version one.' }
+  await expect(decide(blind)).rejects.toThrow(/already completed/)
+  const justification = { instance_id: 'peer', evidence_ref: retry.parallel_producers[1].evidenceRef, reason: 'changed_version',
+    detail: 'Version two fixes the rendering defect found on version one.' }
+  await expect(decide({ ...blind, rework: [{ ...justification, evidence_ref: retry.parallel_producers[0].evidenceRef }] })).rejects.toThrow(/already completed/)
+  expect(stops).toEqual([])
+  expect(submitted).toHaveLength(2)
+  expect((await nodes.parent.state()).tickets[0]!.assignments).toHaveLength(1)
+  const change = { ...blind, summary: 'Reassess version two.', instructions: 'Verify the rendering fix on version two.', rework: [justification] }
+  await decide(change)
+  await decide(change)
+  await expect(decide(blind)).rejects.toThrow(/different decision/)
+  await vi.waitFor(() => { noErrors(); expect(reassessed).toBe(true) }, { timeout: 7000 })
+  expect(submitted.filter(item => item === 'peer')).toHaveLength(2)
+  expect(submitted.filter(item => item === 'child')).toHaveLength(1)
+  expect(pages).toBeGreaterThan(1)
+  expect(history).toContain(first)
+  expect(history).toContain(second)
+  const assignments = (await nodes.parent.state()).tickets[0]!.assignments
+  expect(assignments).toHaveLength(2)
+  expect(assignments[0]!.resultReviews![0]!.decision).toMatchObject({
+    rework: [{ instanceId: 'peer', evidenceRef: justification.evidence_ref, reason: justification.reason, detail: justification.detail }],
+  })
+}, 25000)
 
 it.each(['local', 'child', 'indexed child', 'live omission', 'restart omission', 'restart interruption',
   'busy restart', 'before idle', 'unknown retry', 'exhausted', 'answered blocker'] as const)('reviews a repair, continues %s validation, checks its version and only then delivers completion', async scenario => {

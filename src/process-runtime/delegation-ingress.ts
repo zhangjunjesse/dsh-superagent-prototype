@@ -1,7 +1,7 @@
 /** Durable machine ingress. It never creates a human UserTurn or writes a Ticket directly. */
 import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { workerHelpSnapshot } from '../core/worker-help.ts'
-import { Engine, key, latestAssignment, liveTicket, waitsForPerson, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
+import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewRecovering, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
 import { z } from 'zod'
 import { family, record } from '../kv.ts'
@@ -95,7 +95,7 @@ export class InboundDelegations {
   private handoffRow?: { id: string; revision: string; row: Incoming }
   private readonly queryRows = new Map<string, { version: symbol; row: Incoming }>()
   constructor(private config: Config, private store: Store, private engine: Engine,
-    private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean }) {}
+    private callbacks: PreparationHost & { admitted?(id: string): boolean; acceptNew?(): boolean; recovering?(ticket: Ticket): boolean }) {}
 
   private related(source: string, request: DelegationRequest): boolean {
     return source !== this.config.instanceId && !!this.config.allowedParents?.includes(source)
@@ -340,8 +340,12 @@ export class InboundDelegations {
       && report?.state === 'failed' && report.undeliveredAtFailure
       && report.undeliveredAtFailure.length === ticket.undelivered.length
       && report.undeliveredAtFailure.every((id, i) => ticket.undelivered[i] === id)
+    // Only the producer can check the live review context and the retry owner. Parents see an
+    // ordinary running snapshot until this producer actually needs escalation.
     const stalledReport = ticket && report && (report.state === 'blocked' || report.state === 'failed')
-      && waitsForPerson(ticket) && (!hasUndeliveredControl || failedLaunch) ? report : undefined
+      && (!hasUndeliveredControl || failedLaunch) && failureStatus(ticket, reportReference(assignment!)!, {
+        recovering: this.callbacks.recovering ?? (current => reviewRecovering(this.engine.pendingReview(current))),
+      }, 'delegation') === 'current' ? report : undefined
     const status = row.phase === 'stopped' || ticket?.ended?.outcome === 'stopped' ? 'stopped'
       : ticket?.ended?.outcome === 'completed' ? 'completed'
       : row.phase === 'failed' || rejected || stalledReport?.state === 'failed' ? 'failed'

@@ -14,7 +14,7 @@ import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
-import { resultRelay } from '../app/notices.ts'
+import { queueReport, resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { until } from './background.ts'
 import { localExecutorNative } from './native.ts'
@@ -516,7 +516,7 @@ export class DshExecutor implements Executor {
   private blockRecovery(ticket: Ticket, assignment: Assignment, summary: string): void {
     this.host.store.atomic(() => {
       const updated = this.host.engine.blockRecovery(ticket.id, assignment.id, summary)
-      if (updated && !this.host.engine.pendingReview(updated)) this.relay(resultRelay(updated, 'blocked', summary))
+      if (updated && !this.host.engine.pendingReview(updated)) queueReport(this.host, updated, resultRelay(updated, 'blocked', summary))
     })
   }
   /** The durable delivery row owns this wake. It uses neither a user slot nor a fresh mandate. */
@@ -1284,7 +1284,7 @@ export class DshExecutor implements Executor {
         if (!updated) return
         const assignment = runningAssignment(updated)!
         if (assignment.report?.state === 'blocked' && assignment.execution?.disposition === 'handoff') {
-          if (!engine.pendingReview(updated)) this.relay(resultRelay(updated, 'blocked', assignment.report.summary))
+          if (!engine.pendingReview(updated)) queueReport(this.host, updated, resultRelay(updated, 'blocked', assignment.report.summary))
         } else {
           const summary = report?.state === 'progress' ? report.summary : 'Worker ended without a status report. Continuation queued.'
           this.relay(resultRelay(updated, 'progress', summary))

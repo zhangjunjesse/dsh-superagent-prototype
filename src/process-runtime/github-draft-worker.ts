@@ -1,7 +1,7 @@
 /** The original Worker delivers its own assignment through the authenticated connection owner. */
 import { z } from 'zod'
 import { key, latestAssignment, type Ticket } from '../core/index.ts'
-import { reportRelay } from '../app/notices.ts'
+import { queueReport, reportRelay } from '../app/notices.ts'
 import type { Runtime } from '../app/runtime.ts'
 import { tool, type Tool } from '../app/tools/tool.ts'
 import { family } from '../kv.ts'
@@ -78,9 +78,9 @@ export class GithubDraftWorker {
   }
 
   private report(ticketId: string, state: 'blocked' | 'ready', summary: string): void {
-    const { engine, sessions } = this.runtime(), report = { state, summary }
+    const runtime = this.runtime(), { engine } = runtime, report = { state, summary }
     const updated = engine.report(ticketId, report, 'executor'), relay = reportRelay(updated, report, engine)
-    if (relay) sessions.relay(relay.id, relay.text)
+    if (relay) queueReport(runtime, updated, relay)
   }
 
   private blocked(binding: AssignmentBinding, summary: string, error: unknown): void {

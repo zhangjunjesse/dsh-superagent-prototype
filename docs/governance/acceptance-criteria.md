@@ -340,3 +340,85 @@ HTTP 端口监听受限的用例仍以成对数据流运行真实请求和处理
 复审补充要求。新任务和重启后沿用同版计划约束，后续版恢复计划后能重新核验。模型验证初始化失败只阻止受影响的任务。两个独立数据库依次同步通知和最终报告，不得改写相同编号的内容或卡住后续读取。通知不能添加或掩盖生产证据，未部署、非生产及混用其他事项证据均不能送验。追加拒收丢失回复或缺少原始证明时保留失败，直接回复证实已结束且其他部门随后处理时，整个过程零次失败通知。保留其他拒收和恢复检查。
 
 返工时，原本要求自动检查的事项缺少新计划须返回 409。单独保存退回意见后重启仍须拦截。补上新计划后，旧任务或旧证据均不能通过，新的实测可以通过。普通事项返工仍允许人工验收。升级前已送达的单项和批量报告仅补上相同正式原文时，事件编号和读取位置保持原样，真实结论更正仍须送达。
+
+### 2026-12-27 Wave 12 编排修复
+
+用户要求在 `feat/wave12-orchestration-fixes`（本地基线 `2c6aed3`）只改工作区，不提交、不部署。现有重启保护产生的阻塞会在内部处理期间被当成失败，已排队的旧报告在生成回复期间失效仍能改写事项。并行复核共用 600 字，长报告遮住其他部门，导致已有完成记录的工作被重复分配。
+
+- 根据当前工单、执行记录、报告标识和复核状态决定能否向上报告。在准备生成通知及写入消息和事项前再次核实。重启后仍能安全重试，内部恢复期间用户收到零条失败通知。混合批次中旧报告不能写入文字或改变事项，其余通知保留。确需人工处理的问题、无法继续的阻塞和已确认失败各只通知一次。
+- 并行首轮和重试复核都逐一展示部门、状态、工单、执行记录、证据和独立限长的摘要。用首份超过 15000 字、第二份先完成的场景检查完整结果仍可分页读取。已有结果不能仅因声称缺失被重派，新版本和缺陷复查仍可执行。
+- 由本轮开发和独立评审核对。运行类型检查、构建、委派、复核、通知和事项专项。受控模型和本机测试不能证明线上已生效，发布、实单与全仓检查另计。
+
+#### 本地验证方法和复测记录
+
+macOS x64、Node 22.23.5、pnpm 11.7.0。基线为 `2c6aed3`，开发与独立复审均未提交或部署。运行期间本地 `origin/main` 前进两个提交至 `6ce7fb0`，仅四份治理文档与本轮路径重叠，未合并。日志保存在工作区外，以下为 zsh 复验命令。原有依赖链接指向工作区外，默认配置加载器不能写入该目录，改用 runner 并关闭测试缓存。
+
+```sh
+pnpm typecheck && pnpm build
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{process-delegation,delegation-preparation,autonomous-execution-closure,process-result-review,parallel-delegation-state,explicit-retry-safety,gateway,worker-help,worker-local-review,process-delegation-races,model-surface,stage,tools,result-review-recovery,department-notice-scan,process-department-waits,router-turn,business-verification}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{cards,class-docs,core-delegation,core-engine,delegation-history,delegation-stop-fence,delegation-suspension,delegation-user-input,delivery,docs,executor-native,gateway-*,handoff-*,matter-batch,outbox,parallel-lineage,process-delegation-artifacts,process-handoff,process-legacy-continuation,process-multilevel-delegation,process-original-runtime,process-runtime-core,runtime,runtime-concurrency,worker-business-review,worker-first-flow,worker-reports-transaction}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{process-live-routing,delegated-draft-worker,process-github-draft,process-local-draft-recovery,research-draft-worker}.spec.ts
+node --test --test-concurrency=2 jarvis/dsh/gateway.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/autonomous-delegation-closure.test.mjs jarvis/dsh/gateway-delivery.test.mjs jarvis/dsh/projects-matters-runtime.test.mjs jarvis/projects-matters.test.mjs jarvis/projects-matters-acceptance.test.mjs jarvis/plain-language-copy.test.mjs
+# 以下一项另用 Node 24.24.0
+node --test scripts/rsi-gate.test.mjs
+git diff --check
+```
+
+开发中曾遇到工具描述超预算、旧测试重复分配整组、混合事件分批进入通知、子任务失败后旧问题仍生效和补充要求后复核失效。已分别修正并增加断言。上轮中断的扩大检查不计入总数。本轮首组最初 606 项通过、1 项失败，测试误把尚未关联的工单当成可以核实的报告，增加关联前后断言后，单文件 46 项及整组 607 项均通过。第二组 652 项通过。第三组串行初测 51 项通过、3 项失败。基线单独对比原草稿用例 2 项通过，路由 1 项超时。按[防复发记录](regression-register.md)修正两项与本轮目标冲突的误报预期和路由测试的时间控制，独立复审确认未放宽时限或减少任务检查。
+
+Node 22 的测试事件缺少 `entryFile`，持续检查脚本自身的测试在基线和本工作区分别为 0 项通过、1 项失败。用本机离线缓存的 Node 24.24.0 执行同一命令，1 项通过，0 项失败。未调整观察规则。受控测试不代表产品已发布，未运行全仓 `pnpm check` 或生产实单。
+
+最终结果为类型检查和构建均成功，第三组复验 54 项通过。三组 Vitest 覆盖 54 个不同文件，合计 1,313 项通过。8 个 Jarvis 测试文件共 298 项通过。两类专项均为 0 失败、0 跳过，合计 1,611 项。另计上述持续检查脚本 1 项。新增测试内容经独立复核和标识扫描，未发现私有名称、域名、仓库、组织编号或真实工单号。`git diff --check` 通过。验收日志保存在仓库外的本机临时目录。
+
+#### Wave 12 独立复审后的追加验收
+
+用户要求在同一工作区修复复审指出的五项 P1 和第一项 P2。先前通过的专项未覆盖以下边界。保留原有目标和验证，不改依赖，不暂存、提交、合并、变基或部署。
+
+- 已送达的旧问题不能遮住随后真正的失败。复核遇到认证错误或耗尽重试、委派需要重新决定时，应当通知。仍在重试或复核的报告不能提前通知。
+- 消息已从队列取出但尚未被读取时发生崩溃，重启后若没有仍在处理的轮次、排队消息或待发送记录，须解除等待。仍可送达的消息继续受到保护。
+- 同批无法核实的失败单独保留，不写入旧文字或更改事项。同批的正常结果和后续事件照常送达，恢复核实后保持幂等。
+- 并行完成后单独返工，再次分配同一目标仍需以最新已完成结果为依据，规则对有无返工说明一致。通过正反例、跨轮及重启验证。
+
+本次复核增加了两种重启情形。一种只剩不需要处理的提示，另一种是队列中另一条消息被取消且没有新一轮处理。恢复时由原会话确认是否仍有正在接收的消息，同时检查两个队列和待发送记录。无法读取单项任务时，只返回已知关联，保留之前的问题和制品。其他任务照常显示。签收过的旧问题、复核认证错误、第三次失败和需要重新决定的重试均有单独验证。
+
+类型检查和构建成功。三组 Vitest 共 56 个不同文件，分别通过 635、698、54 项，共 1387 项。再次检查 8 个相关文件通过 194 项，未重复计数。Node 22.23.5 的八个消息与事项测试文件通过 306 项，原生会话通过 68 项。以上专项 0 失败、0 跳过。另用 Node 22.23.5 和 Node 24.24.0 分别执行同一个持续检查脚本测试，前者 0 通过、1 失败，后者 1 通过、0 失败，均无跳过。同一小测试的通过事件在 Node 22 缺少 `entryFile`，Node 24 有该字段且指向正确文件。保留原检查要求。
+
+实现中先后遇到跨轮返工证据类型不完整、任务详情缺失时返回类型遗漏可选字段。已明确声明证据结构并在能核实任务时提供详情。一次合并运行中 305 项通过、1 项失败、68 项跳过。用例原先假设同次扫描的顺序，现分两次保存事件以固定失败在先。原生会话测试指定已有本地运行包后单独执行，无跳过。新测试使用合成数据，检查新增行未发现私有名称、地址、仓库、组织编号或真实工单号。测试日志保存在工作区外。仍限受控环境，未运行全仓检查、提交或部署。
+
+复验命令如下。最后一项 Node 测试分别在两个版本中运行。
+
+```sh
+pnpm typecheck && pnpm build
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{process-delegation,delegation-preparation,autonomous-execution-closure,process-result-review,parallel-delegation-state,explicit-retry-safety,gateway,worker-help,worker-local-review,process-delegation-races,model-surface,stage,tools,result-review-recovery,department-notice-scan,process-department-waits,router-turn,business-verification}.spec.ts
+DELEGATION_TIMING_DIR="$(mktemp -d)" pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{cards,class-docs,core-delegation,core-engine,delegation-history,delegation-stop-fence,delegation-suspension,delegation-user-input,delivery,docs,executor-native,gateway-*,handoff-*,matter-batch,outbox,parallel-lineage,process-conversation,process-delegation-artifacts,process-handoff,process-legacy-continuation,process-multilevel-delegation,process-original-runtime,process-runtime-core,runtime,retry-health,runtime-concurrency,worker-business-review,worker-first-flow,worker-reports-transaction}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{process-live-routing,delegated-draft-worker,process-github-draft,process-local-draft-recovery,research-draft-worker}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{gateway,gateway-pump-idle,worker-reports-transaction,process-runtime-core,process-conversation,process-result-review,router-turn,worker-help}.spec.ts
+node --test --test-concurrency=2 jarvis/dsh/gateway.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/autonomous-delegation-closure.test.mjs jarvis/dsh/gateway-delivery.test.mjs jarvis/dsh/projects-matters-runtime.test.mjs jarvis/projects-matters.test.mjs jarvis/projects-matters-acceptance.test.mjs jarvis/plain-language-copy.test.mjs
+JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)" node --test jarvis/process-runtime/native-host.test.mjs
+node --test scripts/rsi-gate.test.mjs
+git diff --check
+```
+
+#### Wave 12 最后五项边界复验
+
+本次仅在原工作区继续修复。验证本地恢复失败后认证出错仍记录最终失败，重启时核实已取出但未读取的复核消息，同时清除已确认丢失的队列记录。保留仍在处理、仍可送达或无法判断的消息。验证同一任务的问题和失败均暂时无法核实时，其余两项先后正常送达。首次缺少任务关联时，来源恢复后无须新事件或手工补全也能重新核实。用合成数据、真实持久记录和受控时序分别覆盖成功与失败，保留原权限、历史和去重规则。未获授权提交或部署。
+
+最终类型检查与构建通过。两批 Vitest 分别通过 647 项与 698 项。补充测试后再次运行其中 12 个文件，通过 474 项，随后再次核对 3 个文件，通过 147 项。按每个文件最后一次完整运行统计，51 个文件合计 1,347 项，0 失败、0 跳过。Node 22.23.5 的消息、事项、操作日志等 9 个测试文件首次通过 503 项，0 失败，2 项因默认路径找不到本机运行包而跳过。指定已有运行包后，两项单独重跑均通过。原生会话通过 68 项，0 失败、0 跳过。合计 1,920 项，0 失败、0 未执行。环境不允许本地端口监听，部分 HTTP 测试沿用仓库支持的成对数据流。没有进行全仓或线上验证。
+
+独立复查补充了旧问题与认证错误并存、后续关联查询抛错和最后一条排队消息被取消三种情况。修复前均能重现，修复后均通过。一次类型检查发现队列已清空时不应再处理同一事件的取件分支，将两种事件明确分开后通过。持续检查脚本单独统计，Node 22.23.5 为 0 通过、1 失败，Node 24.24.0 为 1 通过、0 失败，均无跳过。用同一简单测试核实前者的通过事件缺少脚本要求的 `entryFile`，后者包含正确路径，未修改检查要求。核对新增测试内容未发现私有名称、地址、仓库、组织编号或真实工单号。未暂存、提交或部署。
+
+以下是复验命令。最后的脚本测试分别在上述两个 Node 版本执行。
+
+```sh
+pnpm typecheck && pnpm build
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{process-delegation,delegation-preparation,autonomous-execution-closure,process-result-review,parallel-delegation-state,explicit-retry-safety,gateway,worker-help,worker-local-review,process-delegation-races,model-surface,stage,tools,result-review-recovery,department-notice-scan,process-department-waits,router-turn,business-verification}.spec.ts
+DELEGATION_TIMING_DIR="$(mktemp -d)" pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{cards,class-docs,core-delegation,core-engine,delegation-history,delegation-stop-fence,delegation-suspension,delegation-user-input,delivery,docs,executor-native,gateway-*,handoff-*,matter-batch,outbox,parallel-lineage,process-conversation,process-delegation-artifacts,process-handoff,process-legacy-continuation,process-multilevel-delegation,process-original-runtime,process-runtime-core,runtime,retry-health,runtime-concurrency,worker-business-review,worker-first-flow,worker-reports-transaction}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{gateway,gateway-persistence,gateway-pump-idle,worker-help,router-turn,result-review-recovery,process-runtime-core,process-conversation,process-result-review,explicit-retry-safety,stage,core-engine}.spec.ts
+pnpm exec vitest run --configLoader runner --no-cache --maxWorkers=2 --reporter=verbose tests/{worker-help,result-review-recovery,router-turn}.spec.ts
+node --test --test-concurrency=2 jarvis/dsh/gateway.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/autonomous-delegation-closure.test.mjs jarvis/dsh/gateway-delivery.test.mjs jarvis/dsh/projects-matters-runtime.test.mjs jarvis/projects-matters.test.mjs jarvis/projects-matters-acceptance.test.mjs jarvis/plain-language-copy.test.mjs jarvis/operation-logs/operation-logs.test.mjs
+JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)" node --test --test-name-pattern='real DSH steer matches|installed JSONL persistence' jarvis/operation-logs/operation-logs.test.mjs
+JARVIS_DSH_PACKAGE="$(cd ../../dsh-runtime/lib/node_modules/@deepseek-ai/dsh && pwd)" node --test jarvis/process-runtime/native-host.test.mjs
+node --test scripts/rsi-gate.test.mjs
+git diff --check
+git diff --cached --quiet
+```

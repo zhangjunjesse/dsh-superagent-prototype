@@ -2,7 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { REWORK_REASONS, UserError, followupOwners, key, reasonText, threadKey, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople, type ResultRework, type Ticket }
   from '../../core/index.ts'
 import { pendingStatusRequest } from '../../core/tickets.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
@@ -41,13 +41,20 @@ export interface MainToolsHost {
   prepareTarget?(triggerId: string, target?: InitialTarget): Promise<void | InspectedTools>
   /** Refresh dynamic verification facts before the unchanged synchronous review CAS. */
   prepareAcceptance?(ticketId: string, assignmentId: string, reviewId: string): Promise<void>
-  prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string): Promise<void>
+  prepareReview?(ticketId: string, target?: string | readonly string[], assignmentId?: string, reviewId?: string, rework?: ResultRework[]): Promise<void>
+  checkRouterRetry?(ticket: Ticket): void
   waitForDepartment?(ticketId: string, requirement: DepartmentRequirement, summary: string): unknown
   resolveHelp?(decision: ResolveHelp): unknown
   holdForDepartment?(ticketId: string, assignmentId: string, reviewId: string, requirement: DepartmentRequirement, summary: string): unknown
   deferDepartment?(ticketId: string, assignmentId: string, reviewId: string, attemptId: string, reason: string): unknown
-  resumeDepartment?(ticketId: string, assignmentId: string, reviewId: string, target: string, summary: string): Promise<unknown>
+  resumeDepartment?(ticketId: string, assignmentId: string, reviewId: string, target: string, summary: string, rework?: ResultRework[]): Promise<unknown>
 }
+const ReworkSchema = z.array(z.strictObject({
+  instance_id: ChildTargetSchema, evidence_ref: z.string().regex(/^[a-f0-9]{64}$/),
+  reason: z.enum(REWORK_REASONS), detail: z.string().trim().min(1).max(2000),
+})).min(1).max(8).optional().describe('For completed parallel targets only.')
+const reworkOf = (items: z.infer<typeof ReworkSchema>): ResultRework[] | undefined =>
+  items?.map(({ instance_id, evidence_ref, reason, detail }) => ({ instanceId: instance_id, evidenceRef: evidence_ref, reason, detail }))
 /** Schedules an Engine pass to execute the recorded routing decision and formats the tool response. */
 function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: string; ticketId?: string | undefined }) {
   host.requestPass()
@@ -272,8 +279,8 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
       name: 'orchestrator_department_resume',
       description: 'After reading the department_ready card, judge the actual ready direct department against the missing responsibility and original task. Explain that semantic match in summary. The owner refreshes readiness and checks every required tool against the task authorization before continuing the original result review. Repeated identical calls do not execute twice.',
       schema: z.object({ ticket_id: z.string().min(1), assignment_id: z.string().min(1), review_id: z.string().min(1),
-        target_instance_id: z.string().min(1).max(80), summary: z.string().trim().min(1).max(20000) }).strict(),
-      execute: async args => host.resumeDepartment!(args.ticket_id, args.assignment_id, args.review_id, args.target_instance_id, args.summary),
+        target_instance_id: z.string().min(1).max(80), summary: z.string().trim().min(1).max(20000), rework: ReworkSchema }).strict(),
+      execute: async args => host.resumeDepartment!(args.ticket_id, args.assignment_id, args.review_id, args.target_instance_id, args.summary, reworkOf(args.rework)),
     })] : [],
     tool({
       name: 'orchestrator_result_review',
@@ -285,6 +292,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
             instructions: z.string().trim().min(1).max(100000).describe('Read your own ticket and review first. In remaining_work pass verified findings, version and authorized delegation/... or artifact references. Never ask a child to read a parent ticket/<id> resource.'),
             target_instance_id: z.string().min(1).max(80).optional(),
             target_instance_ids: z.array(z.string().min(1).max(80)).min(2).max(8).optional(),
+            rework: ReworkSchema,
           }).strict(),
         ]) }).strict(),
       execute: async (args, signal) => {
@@ -303,10 +311,11 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
           : undefined
         if (args.decision.kind === 'accept' && !committed && host.prepareAcceptance)
           await host.prepareAcceptance(args.ticket_id, args.assignment_id, args.review_id)
-        if (args.decision.kind === 'continue' && !committed) await host.prepareReview?.(args.ticket_id, reviewTarget, args.assignment_id, args.review_id)
+        const rework = args.decision.kind === 'continue' ? reworkOf(args.decision.rework) : undefined
+        if (args.decision.kind === 'continue' && !committed) await host.prepareReview?.(args.ticket_id, reviewTarget, args.assignment_id, args.review_id, rework)
         signal.throwIfAborted()
         const decision = args.decision.kind === 'accept' ? args.decision : { kind: 'continue' as const,
-          summary: args.decision.summary, instructions: args.decision.instructions,
+          summary: args.decision.summary, instructions: args.decision.instructions, ...(rework && { rework }),
           ...(args.decision.target_instance_ids ? { targetInstanceIds: args.decision.target_instance_ids }
             : args.decision.target_instance_id ? { targetInstanceId: args.decision.target_instance_id } : {}) }
         const updated = host.engine.resolveResultReview(args.ticket_id, args.assignment_id, args.review_id, decision)
@@ -318,7 +327,12 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
       description: 'Request a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered. The original producer stays bound until its execution is verified stopped.',
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => {
-        const before = host.store.tickets.get(args.ticket_id)?.assignments.at(-1)?.id, current = host.engine.retryTicket(args.ticket_id)
+        const { before, current } = host.store.atomic(() => {
+          const ticket = host.store.tickets.get(args.ticket_id)
+          if (ticket) host.checkRouterRetry?.(ticket)
+          const before = ticket?.assignments.at(-1)?.id
+          return { before, current: host.engine.retryTicket(args.ticket_id) }
+        })
         return routed(host, { reason: current.assignments.at(-1)?.id === before
           ? 'Retry queued; verifying that the original execution has stopped before replacement' : 'Started a new assignment', ticketId: current.id })
       },

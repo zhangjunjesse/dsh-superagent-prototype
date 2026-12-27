@@ -29,6 +29,11 @@ export function reviewFailure(assignment) {
 
 function reviewRequest(card) {
   if(typeof card?.review_id!=='string')return;
+  if(card.retry_of_delivery!==undefined) {
+    if(card.retry_of_turn===undefined&&Number.isSafeInteger(card.retry_of_delivery)&&card.retry_of_delivery>=0)
+      return key('review-redelivery:'+card.review_id+':'+card.retry_of_delivery);
+    return;
+  }
   if(card.retry_of_turn===undefined)return key(card.review_id);
   if(Number.isSafeInteger(card.retry_of_turn)&&card.retry_of_turn>=0)
     return key('router-retry:'+card.review_id+':'+card.retry_of_turn);
