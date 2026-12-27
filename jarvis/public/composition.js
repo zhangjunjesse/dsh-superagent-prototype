@@ -9,12 +9,14 @@
       return {
         railCollapsed: saved?.railCollapsed === true,
         foldedIds: new Set(Array.isArray(saved?.foldedIds) ? saved.foldedIds.filter(id => typeof id === 'string' && id) : []),
+        listFoldedIds: new Set(Array.isArray(saved?.listFoldedIds) ? saved.listFoldedIds.filter(id => typeof id === 'string' && id) : []),
       };
-    } catch { return { railCollapsed: false, foldedIds: new Set() }; }
+    } catch { return { railCollapsed: false, foldedIds: new Set(), listFoldedIds: new Set() }; }
   }
   function saveDirectoryPreferences() {
     try {
-      localStorage.setItem(UI_STORAGE, JSON.stringify({ railCollapsed, foldedIds: [...foldedIds] }));
+      localStorage.setItem(UI_STORAGE, JSON.stringify({ railCollapsed, foldedIds: [...foldedIds],
+        ...(listFoldedIds.size ? { listFoldedIds: [...listFoldedIds] } : {}) }));
     } catch { /* Keep this window usable when browser storage is unavailable. */ }
   }
   const symbols = {
@@ -100,7 +102,10 @@
   const projectionSeq = new Map();
   const modelPickers = new Map();
   let overviewMode = 'topology', railSearch = '', railFilter = 'all', pendingBatchAction = null, batchProgress = null, pendingControl = null;
-  let { railCollapsed, foldedIds } = readDirectoryPreferences();
+  let { railCollapsed, foldedIds, listFoldedIds } = readDirectoryPreferences();
+  const listSelectedIds = new Set();
+  let discarded = false;
+  let listFilter = 'all', listBatchConfirm = null, batchDialog = null, batchModelPicker = null;
   let deleteConfirmOpen = false, deleteConfirmText = '', deleteError = '';
   let moveDialog = null, formBlockers = [];
   let savedWindowDraft; try { savedWindowDraft=sessionStorage.getItem(STORAGE); } catch { /* unavailable browser storage remains a recoverable save error */ }
@@ -125,6 +130,11 @@
   moveModalHost.id = 'org-move-modal-host';
   moveModalHost.hidden = true;
   page.append(moveModalHost);
+  const batchModalHost = document.createElement('div');
+  batchModalHost.className = 'org-modal-host';
+  batchModalHost.id = 'org-batch-modal-host';
+  batchModalHost.hidden = true;
+  page.append(batchModalHost);
   const containingFrame=window.frameElement;
   const byId = id => page.querySelector('#' + id);
   const node = id => state.nodes.find(n => n.id === id);
@@ -425,11 +435,12 @@
       state = {version:1,nodes:structuredClone(snapshot.nodes)};
       if (!node(currentInstanceId)) currentInstanceId = snapshot.rootId;
     }
+    pruneListSelection(snapshot.nodes);
     document.dispatchEvent(new Event('jarvis:organization-updated'));
   }
   function schedulePoll() {
     clearTimeout(service.pollTimer);
-    if (!visible() || document.visibilityState === 'hidden' || !connected() || service.busy) return;
+    if (discarded || !visible() || document.visibilityState === 'hidden' || !connected() || service.busy) return;
     service.pollTimer = setTimeout(() => refreshService(), 5000);
   }
   function addBusyToken(token) {
@@ -500,10 +511,10 @@
     const client = apiClient(); if (!client) { service.phase='unavailable'; return; }
     const readiness=clientReadiness(client);
     const epoch=service.epoch;
-    service.request = (async () => {
+    const request = (async () => {
       try {
         if (!organizationMode() && !await readiness) return;
-        const steadyPoll = organizationMode() && !initial && service.clientReady && connected() && !settingsPending() && !service.error;
+        const steadyPoll = organizationMode() && !initial && service.clientReady && connected() && !settingsPending() && !service.error && !service.retrySettings;
         let snapshot = organizationMode() && (initial || !service.clientReady || steadyPoll)
           ? await client.api('/api/system?view=topology') : await readFullSettings(client, epoch);
         if (epoch!==service.epoch) return;
@@ -529,8 +540,10 @@
         if (epoch!==service.epoch) return;
         const hydrated = settingsPending();
         const changed = snapshot.revision !== service.snapshot?.revision;
-        const focusedField = main.contains(document.activeElement) && document.activeElement.matches('input,textarea,select');
+        const focusedField = main.contains(document.activeElement) && document.activeElement.matches('input,textarea,select')
+          && !document.activeElement.closest('#org-list-view');
         installSnapshot(snapshot, !editor && !focusedField);
+        service.retrySettings = false;
         if ((initial || hydrated) && !editor) render();
         else if (changed && !editor && !focusedField && currentView !== 'draft-review' && visible()) render();
         else updateRuntimeStatus();
@@ -541,14 +554,20 @@
         service.error = error.message || '无法连接运行服务。';
         if (!connected()) service.phase='unavailable';
         if (initial && !editor) render(); else updateRuntimeStatus();
-      } finally { service.request=null; schedulePoll(); }
-    })();
-    return service.request;
+      }
+    })().finally(() => {
+      if (service.request !== request) return;
+      service.request = null;
+      schedulePoll();
+    });
+    service.request = request;
+    return request;
   }
   function mergeNodeProjection(detail) {
     if (!detail?.available || !detail.instanceId || !service.snapshot) return;
     const id = detail.instanceId;
-    if ((detail.node && detail.node.id !== id) || (Number.isSafeInteger(detail.revision) && detail.revision < service.snapshot.revision)) return;
+    // Parent links and the rest of the tree must be from the same configuration.
+    if ((detail.node && detail.node.id !== id) || (Number.isSafeInteger(detail.revision) && detail.revision !== service.snapshot.revision)) return;
     service.details.set(id, detail);
     const incoming = detail.node;
     if (incoming && typeof incoming === 'object') {
@@ -593,7 +612,7 @@
     document.dispatchEvent(new Event('jarvis:organization-updated'));
   }
   async function refreshOrganizationProjection(id) {
-    if (!connected() || !id) return null;
+    if (discarded || !connected() || !id) return null;
     const client = apiClient();
     if (!client) return null;
     const seq = (projectionSeq.get(id) ?? 0) + 1;
@@ -602,18 +621,20 @@
     try {
       const detail = await client.api('/api/system/' + encodeURIComponent(id));
       if (epoch !== service.epoch || projectionSeq.get(id) !== seq) return null;
-      if (detail?.instanceId === id) {
-        mergeNodeProjection(detail);
-        updateRuntimeStatus();
-        // A single node cannot validate the global revision of other organizations.
-        if (Number.isSafeInteger(detail.revision) && detail.revision > service.snapshot.revision) {
-          const topology = await client.api('/api/system?view=topology').catch(() => null);
-          if (epoch === service.epoch && projectionSeq.get(id) === seq && topology?.available && topology.revision >= detail.revision && topology.revision >= service.snapshot.revision) {
-            installSnapshot({ ...topology, view: service.snapshot?.view || 'configuration' }, !editor);
-            updateRuntimeStatus();
-          }
-        }
+      if (!detail?.available || detail.instanceId !== id || (detail.node && detail.node.id !== id)) return null;
+      // Never merge a newer parent link into the old tree, even temporarily.
+      const changed = Number.isSafeInteger(detail.revision) && detail.revision > service.snapshot.revision;
+      if (changed) {
+        const topology = await client.api('/api/system?view=topology');
+        if (epoch !== service.epoch || projectionSeq.get(id) !== seq || !topology?.available ||
+          topology.revision < detail.revision || topology.revision < service.snapshot.revision) return null;
+        installSnapshot({ ...topology, view: service.snapshot?.view || 'configuration' }, !editor);
       }
+      const stale = Number.isSafeInteger(detail.revision) && detail.revision < service.snapshot.revision;
+      if (!stale) mergeNodeProjection(detail);
+      if (changed && !editor && currentView === 'overview' && overviewMode === 'list') render();
+      else updateRuntimeStatus();
+      if (stale) return null;
       return detail;
     } catch {
       return null;
@@ -654,11 +675,12 @@
     return `${breadcrumb()}<div class="page-heading" data-current-instance="${escape(n.id)}"><div class="title-block"><h1 id="composition-title" tabindex="-1">${escape(n.name)}</h1><p>${escape(n.description)}</p></div><div class="heading-actions">${pill(n)}${button('组织设置','edit',n.id,'secondary','settings')}</div></div>${viewNavigation()}`;
   }
   const normalizeOrgName = value => String(value ?? '').trim().normalize('NFKC').toLowerCase();
-  function ancestry(id) {
-    const result = []; let current = node(id);
-    while (current) { result.unshift(current); current = node(current.parent); }
+  function ancestry(id, nodes = state.nodes) {
+    const result = []; let current = nodes.find(item => item.id === id);
+    while (current) { result.unshift(current); current = nodes.find(item => item.id === current.parent); }
     return result;
   }
+  const batchPath = id => JSON.stringify(ancestry(id, service.snapshot.nodes).map(item => item.id));
   const organizationPath = id => ancestry(id).map(item => item.name).join(' / ');
   function collectSubtreeIds(rootTargetId) {
     const ids = new Set([rootTargetId]);
@@ -868,6 +890,8 @@
     }
   }
   function render() {
+    if (batchDialog && (currentView !== 'overview' || requestedEditorRoute || overviewMode !== 'list' || batchDialog.scope !== currentInstanceId)) closeBatchDialog(false);
+    if (currentView !== 'overview' || requestedEditorRoute || overviewMode !== 'list') listBatchConfirm = null;
     if (currentView !== 'overview' || requestedEditorRoute) detachTopologyCanvas();
     if (currentView!=='editor') { unmountEngine(); unmountRouterModel(); }
     ensureService();
@@ -1115,11 +1139,190 @@
         el.dataset.action === focus.action && el.dataset.id === focus.id)?.focus({ preventScroll: true });
     }
   }
-  function renderOverviewList() {
-    const hierarchy = flattenHierarchy(currentInstanceId, 0);
-    if (!hierarchy.length) return '<div class="empty-state"><p>这里还没有下级组织。</p></div>';
-    const headHtml = `<div class="org-list-head" aria-hidden="true"><span>组织与职责</span><span>状态</span><span>模型配置</span><span>并发容量</span><span class="org-list-head-ops">操作</span></div>`;
-    const rowsHtml = hierarchy.map(({ node: item, depth }) => {
+  function pruneListSelection(nodes) {
+    const orgs = nodes.filter(n => n.kind !== 'worker');
+    const parents = new Set(orgs.map(n => n.parent));
+    const before = listFoldedIds.size;
+    for (const id of listFoldedIds) if (!parents.has(id)) listFoldedIds.delete(id);
+    if (before !== listFoldedIds.size) saveDirectoryPreferences();
+    for (const id of listSelectedIds) if (!orgs.some(n => n.id === id)) listSelectedIds.delete(id);
+    if (listBatchConfirm?.ids.some(id => !listSelectedIds.has(id))) listBatchConfirm = null;
+  }
+  function listEntries() {
+    const all = flattenHierarchy(currentInstanceId, 0);
+    const descCounts = new Map();
+    // In reverse traversal each child's total is known before its parent.
+    for (let i = all.length - 1; i > 0; i--) {
+      const { id, parent } = all[i].node;
+      descCounts.set(parent, (descCounts.get(parent) || 0) + 1 + (descCounts.get(id) || 0));
+    }
+    const branches = all.map(entry => entry.node.id).filter(id => descCounts.has(id));
+    const anyFolded = branches.some(id => listFoldedIds.has(id));
+    const counts = { all: all.length, running: 0, stopped: 0, sleeping: 0 };
+    const listStatus = id => !service.error && service.snapshot?.configured && runtimeOf(id) ? runtimeStateAttr(id) : null;
+    for (const { node: item } of all) {
+      const s = listStatus(item.id);
+      if (s === 'running' || s === 'sleeping' || s === 'stopped') counts[s]++;
+    }
+    let visible;
+    if (listFilter !== 'all') {
+      visible = all.filter(entry => listStatus(entry.node.id) === listFilter);
+    } else {
+      visible = [];
+      let hiddenBelow = Infinity;
+      for (const entry of all) {
+        if (entry.depth > hiddenBelow) continue;
+        hiddenBelow = Infinity;
+        visible.push(entry);
+        if (descCounts.has(entry.node.id) && listFoldedIds.has(entry.node.id)) hiddenBelow = entry.depth;
+      }
+    }
+    return { all, visible, descCounts, counts, branches, anyFolded };
+  }
+  function eligibleForBatch(id, action, selected) {
+    const rt = runtimeOf(id);
+    if (selected && !rt?.phase) return false;
+    return action === 'start' ? canBatchStart(rt, id) : canBatchStop(rt) || (selected && idleSleeping(rt));
+  }
+  function selectedTargets(action) {
+    return [...listSelectedIds].filter(id => eligibleForBatch(id, action, true));
+  }
+  function sameBatchTargets({ ids, action, revision }) {
+    const current = selectedTargets(action);
+    return !service.error && revision === service.snapshot?.revision && current.length === ids.length && current.every((id, i) => id === ids[i]);
+  }
+  function batchResultsHtml(results) {
+    return `<ul>${results.map(r => `<li class="is-${escape(r.status)}"><strong>${escape(r.name)}</strong><span>${escape(r.detail)}</span></li>`).join('')}</ul>`;
+  }
+  function renderListBatchBarHtml(visibleEntries) {
+    const ids = [...listSelectedIds];
+    const startable = selectedTargets('start').length, stoppable = selectedTargets('stop').length;
+    const activeBatch = batchProgress?.selected;
+    if (!ids.length && !activeBatch) return '';
+    const busy = service.busy || service.error || settingsPending() || !connected() || !service.snapshot?.configured;
+    if (activeBatch) {
+      const verb = batchProgress.action === 'start' ? '启动' : '停止';
+      return `<div class="org-list-batch-bar is-running" id="org-list-batch-bar" role="status">
+        <div class="org-list-batch-left"><strong>正在批量${verb}（${batchProgress.done}/${batchProgress.total}）</strong><span>${escape(batchProgress.currentName ? `当前：${batchProgress.currentName}` : '处理中…')}</span></div>
+        ${batchProgress.rows.length ? `<div class="org-batch-results">${batchResultsHtml(batchProgress.rows)}</div>` : ''}
+      </div>`;
+    }
+    const visibleIds = visibleEntries.map(e => e.node.id);
+    const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => listSelectedIds.has(id));
+    let confirmHtml = '';
+    if (listBatchConfirm) {
+      const verb = listBatchConfirm.action === 'start' ? '启动' : '停止';
+      const targetCount = listBatchConfirm.action === 'start' ? startable : stoppable;
+      const rootWarn = listBatchConfirm.action === 'stop' && listBatchConfirm.ids.includes(rootId())
+        ? '（包含集团中枢，停止后当前日常对话也会中断）' : '';
+      confirmHtml = `<div class="org-list-batch-confirm" id="org-list-batch-confirm" role="status">
+        <span>确认批量${verb}所选的 ${targetCount} 个组织${escape(rootWarn)}？</span>
+        <div class="org-list-batch-confirm-btns">
+          <button type="button" class="btn ${listBatchConfirm.action === 'stop' ? 'danger' : 'primary'}" data-action="list-batch-confirm-go"${busy || !targetCount ? ' disabled' : ''}>确认${verb}</button>
+          <button type="button" class="btn secondary" data-action="list-batch-confirm-cancel">取消</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="org-list-batch-bar" id="org-list-batch-bar">
+      <div class="org-list-batch-row">
+        <div class="org-list-batch-left">
+          <strong data-list-selected-count>已选 ${ids.length} 个组织</strong>
+          ${!allVisibleSelected && visibleIds.length > 1 ? '<button type="button" class="btn quiet" data-action="list-select-visible">全选当前</button>' : ''}
+          <button type="button" class="btn quiet" data-action="list-clear-selection">清空</button>
+        </div>
+        <div class="org-list-batch-actions">
+          <button type="button" class="btn secondary" data-action="list-batch-start"${busy || !startable ? ' disabled' : ''}>${icon('play')}<span>批量启动 (${startable})</span></button>
+          <button type="button" class="btn secondary" data-action="list-batch-stop"${busy || !stoppable ? ' disabled' : ''}>${icon('stop')}<span>批量停止 (${stoppable})</span></button>
+          <button type="button" class="btn secondary" data-action="list-batch-model-open"${busy ? ' disabled' : ''}>${icon('settings')}<span>批量换模型…</span></button>
+          <button type="button" class="btn secondary" data-action="list-batch-cap-open"${busy ? ' disabled' : ''}>${icon('bots')}<span>批量调并发…</span></button>
+        </div>
+      </div>
+      ${confirmHtml}
+    </div>`;
+  }
+  function rememberListFocus() {
+    const view = byId('org-list-view');
+    const active = document.activeElement;
+    if (!view) return () => {};
+    const focused = view.contains(active);
+    const { scrollTop, scrollLeft } = view;
+    const rowId = active.closest?.('[data-list-org]')?.dataset.listOrg;
+    return () => {
+      const next = byId('org-list-view');
+      if (!next) return;
+      if (next !== view) { next.scrollTop = scrollTop; next.scrollLeft = scrollLeft; }
+      if (!focused || active.isConnected) return;
+      const target = [...next.querySelectorAll('button, input, summary, a')].find(el =>
+        el.tagName === active.tagName && el.id === active.id && el.dataset.action === active.dataset.action &&
+        el.dataset.id === active.dataset.id && el.getAttribute('href') === active.getAttribute('href') &&
+        el.closest('[data-list-org]')?.dataset.listOrg === rowId);
+      (target || byId('org-list-select-all'))?.focus({ preventScroll: true });
+    };
+  }
+  function syncListSelectionUi() {
+    if (overviewMode !== 'list') return;
+    let view = byId('org-list-view');
+    if (!view) return;
+    const restore = rememberListFocus();
+    const entries = listEntries();
+    const visibleIds = entries.visible.map(e => e.node.id);
+    const cards = [...view.querySelectorAll('[data-list-org]')];
+    // A poll can swap two matching rows without changing the filter count.
+    if (cards.length !== visibleIds.length || cards.some((card, i) => card.dataset.listOrg !== visibleIds[i])) {
+      view.outerHTML = renderOverviewList(entries);
+      view = byId('org-list-view');
+      if (!view) return;
+    }
+    if (listBatchConfirm && !sameBatchTargets(listBatchConfirm)) listBatchConfirm = null;
+    const checkedCount = visibleIds.filter(id => listSelectedIds.has(id)).length;
+    const master = byId('org-list-select-all');
+    master.disabled = !visibleIds.length || service.busy;
+    master.checked = visibleIds.length > 0 && checkedCount === visibleIds.length;
+    master.indeterminate = checkedCount > 0 && checkedCount < visibleIds.length;
+    for (const cb of view.querySelectorAll('.org-list-cb')) {
+      const selected = listSelectedIds.has(cb.dataset.id);
+      cb.closest('.org-list-card').classList.toggle('is-selected', selected);
+      if (cb.checked !== selected) cb.checked = selected;
+      cb.disabled = service.busy;
+    }
+    for (const [id, html] of [
+      ['org-list-toolbar', renderListToolbar(entries)],
+      ['org-list-batch-slot', renderListBatchBarHtml(entries.visible)],
+    ]) {
+      const slot = byId(id);
+      if (slot._rendered !== html) { slot._rendered = html; slot.innerHTML = html; }
+    }
+    restore();
+  }
+  function renderListToolbar({ all, visible, counts, branches, anyFolded }) {
+    const foldBtnText = anyFolded ? '全部展开' : '收起下级';
+    const filterItems = [
+      ['all', `全部 ${counts.all}`],
+      ['running', `运行中 ${counts.running}`],
+      ['stopped', `已停止 ${counts.stopped}`],
+      ...(counts.sleeping || listFilter === 'sleeping' ? [['sleeping', `休眠 ${counts.sleeping}`]] : []),
+    ];
+    return `<div class="org-list-toolbar-left">
+        ${branches.length ? `<button type="button" class="btn secondary org-list-fold-all" data-action="toggle-all-list-branches"${listFilter !== 'all' ? ' disabled title="清除状态筛选后可折叠层级"' : ''}>${icon('layers')}<span>${foldBtnText}</span></button>` : ''}
+        <div class="org-list-filters" role="group" aria-label="按运行状态筛选">
+          ${filterItems.map(([key, label]) => `<button type="button" class="org-list-filter-pill${listFilter === key ? ' active' : ''}" data-action="list-filter" data-id="${key}" aria-pressed="${listFilter === key}">${label}</button>`).join('')}
+        </div>
+      </div>
+      <div class="org-list-toolbar-right">
+        <span class="org-list-count-note">显示 ${visible.length} / ${all.length} 个组织${!listSelectedIds.size && connected() ? ' · 勾选可批量操作' : ''}</span>
+      </div>
+    `;
+  }
+  function renderOverviewList({ all, visible, descCounts } = listEntries()) {
+    const scope = new Set(all.map(entry => entry.node.id));
+    for (const id of listSelectedIds) if (!scope.has(id)) listSelectedIds.delete(id);
+    if (!all.length) return '<div class="empty-state"><p>这里还没有下级组织。</p></div>';
+    const toolbarHtml = '<div class="org-list-toolbar" id="org-list-toolbar"></div><div id="org-list-batch-slot"></div>';
+    const headHtml = `<div class="org-list-head">
+      <label class="org-list-cb-wrap" title="全选当前显示组织"><input type="checkbox" id="org-list-select-all" aria-label="全选当前显示组织"></label>
+      <span>组织与职责</span><span>状态</span><span>模型配置</span><span>并发容量</span><span class="org-list-head-ops">操作</span>
+    </div>`;
+    const rowsHtml = visible.length ? visible.map(({ node: item, depth }) => {
       const brainModel = effectiveBrainModel(item);
       const brainHref = item.kind === 'root' ? '#settings/model' : editorRoute(item.id, 'brain');
       const workerHref = editorRoute(item.id, 'access');
@@ -1130,14 +1333,26 @@
       const copySource = item.origin ? (item.origin.sourceName || (item.origin.sourceId ? node(item.origin.sourceId)?.name || item.origin.sourceId : '')) : '';
       const originBadge = copySource ? `<span class="org-origin-badge" title="复制自 ${escape(copySource)}">复制自 ${escape(copySource)}</span>` : '';
       const branchButtons = branchControlButtonsHtml(item.id);
+      const descCount = descCounts.get(item.id) || 0;
+      const isFolded = listFilter === 'all' && descCount > 0 && listFoldedIds.has(item.id);
+      const toggleBtn = descCount > 0 && listFilter === 'all'
+        ? `<button type="button" class="org-list-disclosure${isFolded ? ' is-folded' : ''}" data-action="toggle-list-branch" data-id="${escape(item.id)}" aria-label="${isFolded ? '展开' : '收起'} ${escape(item.name)} 的 ${descCount} 个下级" aria-expanded="${!isFolded}" title="${isFolded ? '展开下级' : '收起下级'}">${icon('chevron')}</button>`
+        : '<span class="org-list-disclosure-spacer" aria-hidden="true"></span>';
+      const foldedBadge = isFolded ? `<span class="proxy-child-count">+${descCount}</span>` : '';
+      const selected = listSelectedIds.has(item.id);
+      const selectBranchBtn = descCount > 0
+        ? `<button type="button" class="btn secondary" data-action="list-select-branch" data-id="${escape(item.id)}">${icon('check')}<span>选中本分支 (${descCount + 1})</span></button>`
+        : '';
       const secondaryControls = item.kind === 'instance' && connected()
         ? `${button('复制…', 'copy-org-open', item.id, 'secondary', 'copy')}${button('移动到…', 'move-org-open', item.id, 'secondary', 'move')}`
         : '';
-      return `<article class="org-list-card" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" data-depth="${Math.min(depth, 4)}" style="--org-depth:${Math.min(depth, 4)}">
+      return `<article class="org-list-card${selected ? ' is-selected' : ''}" data-list-org="${escape(item.id)}" data-runtime-state="${stateAttr}" data-depth="${Math.min(depth, 4)}" style="--org-depth:${Math.min(depth, 4)}">
+        <label class="org-list-cb-wrap"><input type="checkbox" class="org-list-cb" data-action="list-select-row" data-id="${escape(item.id)}" aria-label="选中 ${escape(item.name)}"${selected ? ' checked' : ''}></label>
         <div class="org-list-col-org">
+          ${toggleBtn}
           ${tile(item)}
           <div class="org-list-name-copy">
-            <div class="org-list-name-line"><h3 title="${escape(item.name)}">${escape(item.name)}</h3>${originBadge}</div>
+            <div class="org-list-name-line"><h3 title="${escape(item.name)}">${escape(item.name)}</h3>${foldedBadge}${originBadge}</div>
             <p class="org-list-desc" title="${escape(descText)}">${escape(descText)}</p>
           </div>
         </div>
@@ -1154,6 +1369,7 @@
           <details class="org-row-more">
             <summary class="org-row-more-btn" aria-label="更多操作：${escape(item.name)}" title="更多操作">⋯</summary>
             <div class="org-row-more-menu">
+              ${selectBranchBtn}
               <button type="button" class="btn secondary" data-view="runtime" data-instance-id="${escape(item.id)}">${icon('activity')}<span>运行状态</span></button>
               <span class="org-branch-actions" data-branch-actions="${escape(item.id)}">${branchButtons}</span>
               ${secondaryControls}
@@ -1162,10 +1378,11 @@
         </div>
         <div class="org-blocked-callout" data-org-blocked-guide="${escape(item.id)}"${guide ? '' : ' hidden'}>${guide ? orgBlockedCalloutHtml(guide) : ''}</div>
       </article>`;
-    }).join('');
-    return `<div class="org-list-workspace" id="org-list-view"><div class="org-list-cards">${headHtml}${rowsHtml}</div></div>`;
+    }).join('') : '<div class="org-list-empty">当前筛选条件下没有匹配的组织。</div>';
+    return `<div class="org-list-workspace" id="org-list-view" data-revision="${escape(service.snapshot?.revision)}"><div class="org-list-shell">${toolbarHtml}<div class="org-list-cards">${headHtml}${rowsHtml}</div></div></div>`;
   }
   function renderOverview() {
+    const restore = rememberListFocus();
     const previous = topologyView?.id === currentInstanceId ? {
       fit: topologyView.fit, selectedId: topologyView.selectedId,
       left: topologyView.canvas.scrollLeft, top: topologyView.canvas.scrollTop,
@@ -1215,6 +1432,9 @@
         void refreshTopologyTasks();
       }
       mountTopologyCanvas(n.id, previous);
+    } else {
+      syncListSelectionUi();
+      restore();
     }
   }
   function taskPage(id) {
@@ -1902,8 +2122,17 @@
     }
   }
   function updateRuntimeStatus() {
-    if (!connected()) return;
+    if (!connected() || discarded) return;
+    // An inline action or a poll finishing in a hidden tab can replace the tree
+    // without changing visible IDs. Refresh names, hierarchy and the breadcrumb too.
+    const list = byId('org-list-view');
+    if (list && !editor && currentView === 'overview' && list.dataset.revision !== String(service.snapshot.revision)) {
+      renderOverview();
+      main.insertAdjacentHTML('afterbegin', serviceNotice());
+    }
     syncDirectoryRail();
+    syncListSelectionUi();
+    syncBatchDialog();
     for (const tasks of main.querySelectorAll('[data-task-organization]')) paintTaskPage(tasks);
     const notice=main.querySelector('.system-service-note'), message=notice?.querySelector('[data-system-service-message]');
     if (message) {
@@ -2110,54 +2339,93 @@
       document.dispatchEvent(new Event('jarvis:instance-updated'));
     }
   }
-  async function runBatchControl(action, scopeId = null) {
-    if (!connected() || settingsPending() || service.busy || !service.snapshot.configured) return;
-    const ordered = (scopeId ? flattenHierarchy(scopeId, 0) : flattenHierarchy()).map(entry => entry.node);
-    const list = action === 'start'
-      ? ordered.filter(n => canBatchStart(runtimeOf(n.id), n.id))
-      : ordered.reverse().filter(n => canBatchStop(runtimeOf(n.id)));
+  function installBatchSnapshot(snapshot) {
+    if (!snapshot?.available || !Array.isArray(snapshot.runtime?.instances) || snapshot.revision < service.snapshot.revision) {
+      throw new Error('组织状态未同步，请刷新后核对。');
+    }
+    const changed = snapshot.revision !== service.snapshot.revision;
+    if (!changed && snapshot.view === 'topology') {
+      service.snapshot = { ...service.snapshot, runtime: snapshot.runtime };
+    } else {
+      installSnapshot(snapshot.view === 'topology' ? { ...snapshot, view: 'configuration' } : snapshot, !editor);
+      if (changed && !editor && currentView === 'overview') render();
+    }
+  }
+  async function runBatchControl(action, scopeId = null, selectedIds = null) {
+    if (!connected() || settingsPending() || service.error || service.busy || !service.snapshot.configured) return;
+    const selectedSet = Array.isArray(selectedIds) ? new Set(selectedIds) : null;
+    const eligible = id => eligibleForBatch(id, action, !!selectedSet);
+    const list = flattenHierarchy(scopeId || rootId()).map(entry => entry.node)
+      .filter(n => (!selectedSet || selectedSet.has(n.id)) && eligible(n.id));
+    if (action === 'stop') list.reverse();
     const scopeName = scopeId ? nameOf(scopeId) : '';
     pendingBatchAction = null;
-    if (!list.length) { syncDirectoryRail(); return; }
+    listBatchConfirm = null;
+    if (!list.length) { syncDirectoryRail(); syncListSelectionUi(); return; }
     const results = [];
     let skipped = 0;
     const release = acquireServiceBusy();
+    const states = action === 'start'
+      ? [['started', '已启动'], ['starting', '启动中'], ['blocked', '等待设置'], ['stopping', '停止中'], ['cleanup', '等待清理'], ['failed', '启动失败'], ['unconfirmed', '状态待确认']]
+      : [['stopped', '已停止'], ['stopping', '停止中'], ['cleanup', '等待清理'], ['failed', '停止失败'], ['unconfirmed', '状态待确认']];
+    const labels = new Map(states);
+    const progress = { action, scopeName, selected: !!selectedSet, done: 0, total: list.length, currentName: '', errors: [], rows: [] };
+    const started = [];
+    const paths = new Map(list.map(item => [item.id, batchPath(item.id)]));
     try {
-      batchProgress = { action, scopeId, scopeName, done: 0, total: list.length, currentName: '', errors: [] };
-      updateRuntimeStatus();
+      batchProgress = progress;
       for (const item of list) {
-        // Each response can change the eligibility of organizations still in the queue.
-        if (action === 'start' && !canBatchStart(runtimeOf(item.id), item.id)) {
+        if (batchProgress !== progress) return;
+        // Never expand the confirmed set or follow a moved target into a different branch.
+        const current = service.snapshot.nodes.find(n => n.id === item.id);
+        if (!current || current.kind === 'worker' || batchPath(item.id) !== paths.get(item.id) || !eligible(item.id)) {
           skipped++;
-          batchProgress.done++;
+          progress.rows.push({ name: item.name, detail: '状态或层级已变化，已跳过', status: 'skipped' });
+          progress.done++;
           continue;
         }
         pendingControl = { id: item.id, action, startedAt: Date.now() };
-        batchProgress.currentName = item.name;
+        progress.currentName = current.name;
         updateRuntimeStatus();
         try {
           const snapshot = await apiClient().api('/api/system/' + encodeURIComponent(item.id) + '/' + action, 'POST', { revision: service.snapshot.revision, view: 'topology' });
-          if (snapshot?.available && snapshot.runtime) {
-            service.snapshot = snapshot.revision === service.snapshot.revision ? { ...service.snapshot, runtime: snapshot.runtime } : { ...service.snapshot, revision: snapshot.revision, runtime: snapshot.runtime };
-          }
+          if (batchProgress !== progress) return;
+          installBatchSnapshot(snapshot);
           service.details.delete(item.id);
-          const runtime = snapshot?.runtime?.instances?.find(entry => entry.instanceId === item.id);
-          results.push(action === 'start' ? startOutcome(runtime) : stopOutcome(runtime));
-          if (action === 'start') void refreshOrganizationProjection(item.id);
+          const runtime = runtimeOf(item.id);
+          const outcome = action === 'start' ? startOutcome(runtime) : stopOutcome(runtime);
+          results.push(outcome);
+          const status = ['started', 'stopped'].includes(outcome) ? 'ok' : outcome === 'failed' ? 'error' : 'pending';
+          progress.rows.push({ name: current.name, detail: labels.get(outcome), status });
+          if (action === 'start') started.push(item.id);
         } catch (error) {
-          batchProgress.errors.push(`${item.name}：${error.message || '失败'}`);
+          if (batchProgress !== progress) return;
+          const detail = error?.message || '请求失败，请核对运行状态。';
+          progress.errors.push(`${current.name}：${detail}`);
+          progress.rows.push({ name: current.name, detail, status: 'error' });
+          if (error?.status === 409) {
+            try {
+              const latest = await apiClient().api('/api/system?view=topology');
+              if (batchProgress !== progress) return;
+              installBatchSnapshot(latest);
+            } catch {
+              if (batchProgress !== progress) return;
+              service.error = '无法刷新组织配置，请重新连接后核对。';
+              skipped += list.length - progress.done - 1;
+              break;
+            }
+          }
         } finally {
           pendingControl = null;
         }
-        batchProgress.done++;
+        progress.done++;
         updateRuntimeStatus();
       }
+      // Earlier detail reads must not race the next control response.
+      for (const id of started) if (node(id)) void refreshOrganizationProjection(id);
       const label = action === 'start' ? '启动' : '停止';
       const complete = action === 'start' ? 'started' : 'stopped';
       if (skipped || results.some(result => result !== complete)) {
-        const states = action === 'start'
-          ? [['started', '已启动'], ['starting', '启动中'], ['blocked', '等待设置'], ['stopping', '停止中'], ['cleanup', '等待清理'], ['failed', '启动失败'], ['unconfirmed', '状态待确认']]
-          : [['stopped', '已停止'], ['stopping', '停止中'], ['cleanup', '等待清理'], ['failed', '停止失败'], ['unconfirmed', '状态待确认']];
         const counts = states.map(([state, label]) => [results.filter(result => result === state).length, label])
           .filter(([count]) => count).map(([count, label]) => `${count} 个${label}`);
         const scope = scopeName ? `「${scopeName}」分支` : '';
@@ -2179,7 +2447,414 @@
       pendingControl = null;
       batchProgress = null;
       release();
-      document.dispatchEvent(new Event('jarvis:instance-updated'));
+      if (!discarded) document.dispatchEvent(new Event('jarvis:instance-updated'));
+    }
+  }
+  function destroyBatchModelPicker() {
+    batchModelPicker?.destroy?.();
+    batchModelPicker = null;
+  }
+  function closeBatchDialog(restoreFocus = true) {
+    if (!batchDialog || batchDialog.busy) return;
+    const { opener } = batchDialog;
+    destroyBatchModelPicker();
+    batchDialog = null;
+    batchModalHost.hidden = true;
+    batchModalHost.replaceChildren();
+    if (restoreFocus) {
+      // settings.js releases inert after observing the hidden host.
+      const focus = () => {
+        if (!batchDialog && !discarded && visible()) {
+          (main.querySelector(`[data-action="${opener}"]`) || byId('org-list-select-all'))?.focus({ preventScroll: true });
+        }
+      };
+      if (main.inert) queueMicrotask(focus);
+      else focus();
+    }
+  }
+  function childBrainUnavailable(id) {
+    if (id === rootId()) return false;
+    const rt = runtimeOf(id);
+    return !rt || rt.phase !== 'stopped' || rt.pid != null || !!rt.cleanupPending || rt.startup?.state === 'starting';
+  }
+  function batchDialogContext(d) {
+    return JSON.stringify([service.error, settingsPending(), service.snapshot?.configured,
+      d.ids.map(id => [id, nameOf(id), childBrainUnavailable(id)])]);
+  }
+  function syncBatchDialog() {
+    if (!batchDialog || batchDialog.busy) return;
+    const d = batchDialog;
+    d.ids = d.ids.filter(id => listSelectedIds.has(id));
+    if (!d.ids.length) { closeBatchDialog(); return; }
+    if (d.context !== batchDialogContext(d)) renderBatchDialog();
+  }
+  function openBatchDialog(kind) {
+    if (batchDialog || !connected() || service.error || settingsPending() || service.busy || !service.snapshot?.configured) return;
+    const ids = [...listSelectedIds].filter(id => node(id) && node(id).kind !== 'worker');
+    if (!ids.length) return;
+    const firstNode = node(ids[0]);
+    const defaultModel = effectiveWorkerModel(firstNode) || effectiveBrainModel(firstNode) || service.snapshot.defaults?.model || {};
+    const anyRunningChild = ids.some(childBrainUnavailable);
+    batchDialog = {
+      kind, ids, scope: currentInstanceId,
+      opener: kind === 'model' ? 'list-batch-model-open' : 'list-batch-cap-open',
+      roles: kind === 'model'
+        ? { brain: !anyRunningChild, router: organizationMode() && anyRunningChild, worker: true }
+        : { brain: false, router: false, worker: false },
+      model: {
+        provider: defaultModel?.provider || '',
+        model: defaultModel?.model || '',
+        ...(defaultModel?.reasoningEffort && defaultModel.reasoningEffort !== 'default' ? { reasoningEffort: defaultModel.reasoningEffort } : {}),
+      },
+      skipRunningBrain: true,
+      capacity: Number.isInteger(firstNode?.execution?.maxWorkers) ? firstNode.execution.maxWorkers : (firstNode?.concurrency || 2),
+      busy: false,
+      finished: false,
+      done: 0,
+      total: 0,
+      currentName: '',
+      results: [],
+      error: '',
+    };
+    listBatchConfirm = null;
+    syncListSelectionUi();
+    renderBatchDialog();
+  }
+  function batchSelectedSummary(ids) {
+    const names = ids.slice(0, 4).map(id => nameOf(id));
+    return ids.length > 4 ? `${names.join('、')} 等 ${ids.length} 个组织` : `${names.join('、')}（共 ${ids.length} 个）`;
+  }
+  function renderBatchDialog() {
+    const d = batchDialog;
+    if (!d) return;
+    const active = document.activeElement;
+    const scrollTop = batchModalHost.querySelector('.org-modal-body')?.scrollTop || 0;
+    const restorePicker = batchModelPicker?.panel?.contains(active);
+    destroyBatchModelPicker();
+    batchModalHost.hidden = false;
+    d.context = batchDialogContext(d);
+    const isModel = d.kind === 'model';
+    const title = isModel ? `批量更换模型（${d.ids.length} 个组织）` : `批量调整并发容量（${d.ids.length} 个组织）`;
+    const runningChildren = d.ids.filter(childBrainUnavailable);
+    const anyRole = d.roles.brain || d.roles.router || d.roles.worker;
+    const canSubmit = !d.busy && !service.error && !settingsPending() && service.snapshot?.configured && (isModel
+      ? (anyRole && Boolean(d.model?.provider && d.model?.model))
+      : (Number.isInteger(d.capacity) && d.capacity >= 1 && d.capacity <= 16));
+    let formHtml = '';
+    if (isModel) {
+      const runningNotice = d.roles.brain && runningChildren.length
+        ? `<div class="org-batch-notice" role="status"><p>所选组织中有 ${runningChildren.length} 个部门还未确认停机（${runningChildren.slice(0, 3).map(id => escape(nameOf(id))).join('、')}${runningChildren.length > 3 ? ' 等' : ''}），更换大脑模型需先停机。</p><label class="org-batch-check-inline"><input type="checkbox" id="org-batch-skip-running"${d.skipRunningBrain ? ' checked' : ''}${d.busy ? ' disabled' : ''}><span>自动跳过运行中部门的大脑模型，其余照常更新</span></label></div>`
+        : '';
+      formHtml = `<div class="org-batch-section">
+        <span class="org-batch-label">1. 选择要批量修改的角色（可多选）</span>
+        <div class="org-batch-roles">
+          <label class="org-batch-role-card${d.roles.brain ? ' is-on' : ''}"><input type="checkbox" data-batch-role="brain"${d.roles.brain ? ' checked' : ''}${d.busy ? ' disabled' : ''}><span><strong>大脑模型（贾维斯）</strong><small>子部门需已停止，下次启动生效；集团同步日常对话模型</small></span></label>
+          ${organizationMode() ? `<label class="org-batch-role-card${d.roles.router ? ' is-on' : ''}"><input type="checkbox" data-batch-role="router"${d.roles.router ? ' checked' : ''}${d.busy ? ' disabled' : ''}><span><strong>任务分派模型</strong><small>可热更新，下次任务分派即生效（无需停机）</small></span></label>` : ''}
+          <label class="org-batch-role-card${d.roles.worker ? ' is-on' : ''}"><input type="checkbox" data-batch-role="worker"${d.roles.worker ? ' checked' : ''}${d.busy ? ' disabled' : ''}><span><strong>任务执行模型</strong><small>写入任务引擎执行配置，保存后生效</small></span></label>
+        </div>
+      </div>
+      <div class="org-batch-section">
+        <span class="org-batch-label">2. 选择目标模型与思考强度</span>
+        <div id="org-batch-model-picker" class="instance-model-catalog"></div>
+      </div>
+      ${runningNotice}`;
+    } else {
+      const presets = [2, 4, 8, 16];
+      formHtml = `<div class="org-batch-section">
+        <label class="org-batch-label" for="org-batch-capacity-input">同时执行的任务数（1–16）</label>
+        <div class="org-batch-cap-row">
+          <input id="org-batch-capacity-input" type="number" min="1" max="16" value="${Number.isFinite(d.capacity) ? d.capacity : ''}"${d.busy ? ' disabled' : ''}>
+          <div class="org-batch-presets">${presets.map(v => `<button type="button" class="btn secondary${d.capacity === v ? ' is-active' : ''}" data-action="batch-cap-preset" data-id="${v}"${d.busy ? ' disabled' : ''}>${v} 个</button>`).join('')}</div>
+        </div>
+        <p class="org-batch-help">将统一写入所选各组织的执行配置，达到上限后其余任务自动排队。</p>
+      </div>`;
+    }
+    const progressHtml = d.busy
+      ? `<div class="org-batch-progress" role="status"><strong>正在批量保存（${d.done}/${d.total}）</strong><span>${escape(d.currentName ? `当前：${d.currentName}` : '处理中…')}</span></div>`
+      : '';
+    const resultsHtml = d.results.length
+      ? `<div class="org-batch-results" id="org-batch-results">${batchResultsHtml(d.results)}</div>`
+      : '';
+    const okCount = d.results.filter(r => r.status === 'ok').length;
+    const skipCount = d.results.filter(r => r.status === 'skipped').length;
+    const failCount = d.results.filter(r => r.status === 'error').length;
+    const footHint = d.finished
+      ? `已完成：${okCount} 个成功${skipCount ? `，${skipCount} 个跳过` : ''}${failCount ? `，${failCount} 个失败` : ''}`
+      : batchSelectedSummary(d.ids);
+    batchModalHost.innerHTML = `<div class="org-modal-backdrop" role="presentation"><div class="org-modal" id="org-batch-modal" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="org-batch-title">
+      <div class="org-modal-head">
+        <div><h2 id="org-batch-title">${escape(title)}</h2><p class="org-modal-sub">${escape(batchSelectedSummary(d.ids))}</p></div>
+        <button type="button" class="btn quiet" data-action="batch-dialog-close"${d.busy ? ' disabled' : ''}>关闭</button>
+      </div>
+      <div class="org-modal-body">
+        ${formHtml}
+        <p class="field-error" id="org-batch-error" role="alert"${d.error ? '' : ' hidden'}>${escape(d.error)}</p>
+        ${progressHtml}
+        ${resultsHtml}
+      </div>
+      <div class="org-modal-foot">
+        <span class="muted">${escape(footHint)}</span>
+        <div class="org-modal-actions">
+          <button type="button" class="btn secondary" data-action="batch-dialog-close"${d.busy ? ' disabled' : ''}>${d.finished ? '完成' : '取消'}</button>
+          <button type="button" class="btn primary" data-action="batch-dialog-submit"${!canSubmit ? ' disabled' : ''}>${d.busy ? '正在应用…' : (d.finished ? '再次应用' : '开始批量应用')}</button>
+        </div>
+      </div>
+    </div></div>`;
+    if (isModel && window.jarvisModels?.mount) {
+      const target = batchModalHost.querySelector('#org-batch-model-picker');
+      if (target) {
+        batchModelPicker = window.jarvisModels.mount(target, {
+          id: 'org-batch-model',
+          label: '目标模型',
+          onSelect(next, descriptor) {
+            if (batchDialog !== d || d.busy) return;
+            d.model = { provider: next.provider, model: next.model,
+              ...(descriptor?.reasoning?.efforts?.some(item => item.id === d.model.reasoningEffort)
+                ? { reasoningEffort: d.model.reasoningEffort } : {}) };
+            batchModelPicker.update(apiClient()?.state?.models, d.model);
+            const btn = batchModalHost.querySelector('[data-action="batch-dialog-submit"]');
+            btn.disabled = !anyRole || !d.model.provider || !d.model.model || !!service.error || settingsPending();
+          },
+          onEffort(value) {
+            if (batchDialog !== d || d.busy) return;
+            if (value === 'default' || !value) delete d.model.reasoningEffort;
+            else d.model.reasoningEffort = value;
+            batchModelPicker.update(apiClient()?.state?.models, d.model);
+          },
+          async onRefresh() {
+            const picker = batchModelPicker;
+            const models = await apiClient().api('/api/models/refresh', 'POST', { force: true });
+            if (batchDialog !== d || picker !== batchModelPicker || d.busy) return;
+            apiClient().state.models = models;
+            document.dispatchEvent(new Event('jarvis:catalog-updated'));
+          },
+        });
+        batchModelPicker.update(apiClient()?.state?.models, d.model);
+        batchModelPicker.setDisabled?.(d.busy);
+      }
+    }
+    const modal = byId('org-batch-modal');
+    const controls = [...modal.querySelectorAll('input, button')];
+    const matching = controls.find(el => el.id === active.id && el.dataset.action === active.dataset.action &&
+      el.dataset.id === active.dataset.id && el.dataset.batchRole === active.dataset.batchRole && el.tagName === active.tagName);
+    const focus = d.busy ? modal : restorePicker ? batchModelPicker?.trigger : matching ||
+      (d.finished ? modal.querySelector('.org-modal-foot [data-action="batch-dialog-close"]') : modal.querySelector('input'));
+    (focus || modal).focus({ preventScroll: true });
+    modal.querySelector('.org-modal-body').scrollTop = scrollTop;
+  }
+  function paintBatchDialogProgress() {
+    if (!batchDialog) return;
+    const body = batchModalHost.querySelector('.org-modal-body');
+    if (!body) return;
+    const progressEl = body.querySelector('.org-batch-progress');
+    if (progressEl) {
+      progressEl.innerHTML = `<strong>正在批量保存（${batchDialog.done}/${batchDialog.total}）</strong><span>${escape(batchDialog.currentName ? `当前：${batchDialog.currentName}` : '处理中…')}</span>`;
+    }
+    let resultsEl = body.querySelector('#org-batch-results');
+    if (!resultsEl && batchDialog.results.length) {
+      resultsEl = document.createElement('div');
+      resultsEl.className = 'org-batch-results';
+      resultsEl.id = 'org-batch-results';
+      body.append(resultsEl);
+    }
+    if (resultsEl) {
+      resultsEl.innerHTML = batchResultsHtml(batchDialog.results);
+    }
+  }
+  async function refreshBatchConfiguration(d) {
+    const snapshot = await apiClient().api('/api/system?view=topology');
+    if (batchDialog === d) installBatchSnapshot(snapshot);
+  }
+  async function saveBatchBrain(d, target) {
+    const { id } = target;
+    const client = apiClient();
+    const model = d.model;
+    if (id === rootId()) {
+      const current = client.state.model;
+      if (!current?.value || !Number.isSafeInteger(current.revision)) throw new Error('请先刷新日常对话模型设置。');
+      const value = { ...current.value, endpoint: model.provider, model: model.model, reasoning: model.reasoningEffort || 'default' };
+      let saved;
+      try {
+        saved = await client.api('/api/model', 'PUT', { revision: current.revision, value });
+        if (batchDialog !== d) return;
+        if (saved?.revision !== current.revision + 1 || saved.value?.endpoint !== value.endpoint ||
+          saved.value?.model !== value.model || saved.value?.reasoning !== value.reasoning) throw new Error('未能确认日常对话模型，请刷新后核对。');
+      } catch (error) {
+        if (batchDialog === d && (error?.status === 409 || !error?.status || error.status >= 500)) {
+          const latest = await client.api('/api/state').catch(() => null);
+          if (batchDialog === d && latest?.model?.value && Number.isSafeInteger(latest.model.revision) &&
+            latest.model.revision > client.state.model.revision) {
+            client.state.model = latest.model;
+            document.dispatchEvent(new Event('jarvis:model-updated'));
+          }
+        }
+        throw error;
+      }
+      if (client.state.model.revision > saved.revision) throw new Error('模型已被修改，请核对后重试。');
+      client.state.model = saved;
+      document.dispatchEvent(new Event('jarvis:model-updated'));
+      // syncRootModel may advance the organization version independently, or do nothing.
+      try { await refreshBatchConfiguration(d); }
+      catch { throw new Error('日常对话模型已保存，未能确认集团模型，请刷新后核对。'); }
+      if (organizationMode() && !sameField('model', node(id)?.model, model)) {
+        throw new Error('日常对话模型已保存，集团模型尚未同步。');
+      }
+      return;
+    }
+    if (!sameField('model', node(id)?.model, target.model)) throw new Error('模型已被修改，请核对后重试。');
+    const revision = service.snapshot.revision;
+    const snapshot = await client.api('/api/system', 'PUT', { revision, update: { id, changes: { model } } });
+    if (batchDialog !== d) return;
+    const saved = snapshot?.saved;
+    const actual = snapshot?.nodes?.find(item => item.id === id);
+    if (snapshot?.revision !== revision + 1 || !sameField('model', actual?.model, model) ||
+      saved?.instanceId !== id || saved.effect !== 'next-start' || !Array.isArray(saved.fields) ||
+      saved.fields.some(key => key !== 'model') || (!saved.fields.length && !sameField('model', target.model, model))) {
+      throw new Error('未能确认组织模型，请刷新后核对。');
+    }
+    installBatchSnapshot(snapshot);
+  }
+  async function saveBatchSettings(d, id, report) {
+    const capacity = d.kind === 'capacity';
+    const workerChange = capacity ? { maxWorkers: d.capacity } : { model: d.model };
+    const workerLabel = capacity ? '并发' : '执行';
+    const workerSuccess = capacity ? `并发已设为 ${d.capacity}` : '执行已更新';
+    if (!organizationMode()) {
+      // Legacy system management accepts these fields only on the full nodes route.
+      const revision = service.snapshot.revision;
+      const nodes = service.snapshot.nodes.map(configurationNode);
+      const org = nodes.find(item => item.id === id);
+      if (capacity) org.concurrency = d.capacity;
+      else org.roleModels = { ...org.roleModels, worker: d.model };
+      const snapshot = await apiClient().api('/api/system', 'PUT', { revision, nodes });
+      if (batchDialog !== d) return;
+      const actual = snapshot?.nodes?.find(item => item.id === id);
+      if (snapshot?.revision !== revision + 1 || (capacity ? actual?.concurrency !== d.capacity :
+        !sameField('model', actual?.roleModels?.worker, d.model))) throw new Error('未能确认组织设置，请刷新后核对。');
+      installBatchSnapshot(snapshot);
+      report(workerSuccess);
+      return;
+    }
+    const path = `/api/system/instances/${encodeURIComponent(id)}/superagent/settings`;
+    const settings = await apiClient().api(path);
+    const changes = [];
+    if (d.roles.router) changes.push(['eval', '分派', { model: d.model }, '分派已更新']);
+    if (d.roles.worker || capacity) changes.push(['executor', workerLabel, workerChange, workerSuccess]);
+    let attempted = false;
+    for (const [key, label, patch, success] of changes) {
+      if (batchDialog !== d) return;
+      const block = settings?.blocks?.[key];
+      // A block PUT replaces the entire value. Missing fields would be reset to defaults.
+      const fields = key === 'eval' ? ['model', 'mode', 'timeoutSeconds'] : ['model', 'maxWorkers', 'directory', 'prepare', 'blockedCommands'];
+      if (!Number.isSafeInteger(block?.revision) || block.revision < 0 || !block.value ||
+        !fields.every(field => Object.hasOwn(block.value, field))) {
+        report(`无法读取${label}设置，请刷新后重试。`, 'error');
+        continue;
+      }
+      try {
+        attempted = true;
+        const saved = await apiClient().api(path + '/' + key, 'PUT', {
+          revision: block.revision, value: { ...block.value, ...patch },
+        });
+        if (saved?.saved === false || !Number.isSafeInteger(saved?.revision) || saved.revision < block.revision) {
+          throw new Error('未能确认保存结果，请刷新后核对。');
+        }
+        report(success);
+      } catch (error) {
+        report(`${label}保存失败：${error?.message || '请核对后重试。'}`, 'error');
+      }
+    }
+    // Even a partial write or a dropped response can change the effective settings.
+    if (attempted && batchDialog === d) {
+      const detail = await refreshOrganizationProjection(id);
+      if (batchDialog === d && (!detail?.node?.execution || detail.node.executionError)) {
+        for (const org of [node(id), service.snapshot.nodes.find(item => item.id === id)]) {
+          if (org) { delete org.execution; org.executionError = '执行设置尚未同步'; }
+        }
+        service.retrySettings = true;
+        report('未能刷新执行设置，将自动重试读取。', 'notice');
+      }
+    }
+  }
+  async function applyBatchTarget(d, target) {
+    const { id, name, path } = target;
+    const valid = () => listSelectedIds.has(id) && batchPath(id) === path && node(id)?.kind !== 'worker';
+    if (!valid()) return { id, name, status: 'skipped', detail: '组织已移除或层级已变化' };
+    const notes = [];
+    let status = 'skipped';
+    function report(note, result = 'ok') {
+      notes.push(note);
+      if (result === 'error' || result === 'ok' && status !== 'error') status = result;
+    }
+    if (d.roles.brain) {
+      if (childBrainUnavailable(id)) {
+        if (d.skipRunningBrain) report('大脑已跳过（请先确认部门已停止）', 'skipped');
+        else report('大脑保存失败：请先停止部门并等待清理完成。', 'error');
+      } else {
+        try {
+          await saveBatchBrain(d, target);
+          report('大脑已更新');
+        } catch (error) {
+          report(`大脑保存失败：${error?.message || '请核对后重试。'}`, 'error');
+          // Do not retry this write with another client's revision. Reconcile for later targets.
+          if (batchDialog === d && (error?.status === 409 || !error?.status || error.status >= 500)) {
+            try { await refreshBatchConfiguration(d); }
+            catch { report('无法刷新组织配置，请重新读取。', 'error'); }
+          }
+        }
+      }
+    }
+    if (batchDialog === d && (d.kind === 'capacity' || d.roles.router || d.roles.worker)) {
+      if (!valid()) report('组织已移除或层级已变化，未修改执行设置。', 'error');
+      else {
+        try { await saveBatchSettings(d, id, report); }
+        catch (error) { report(`设置读写失败：${error?.message || '请核对后重试。'}`, 'error'); }
+      }
+    }
+    return { id, name, status, detail: notes.join(' · ') };
+  }
+  async function executeBatchDialog() {
+    const d = batchDialog;
+    if (!d || d.busy || service.error || settingsPending() || service.busy || !service.snapshot?.configured) return;
+    d.error = '';
+    if (d.kind === 'model') {
+      if (!d.roles.brain && !d.roles.router && !d.roles.worker) d.error = '请至少选择一个角色。';
+      else if (!d.model?.provider || !d.model?.model) d.error = '请先选择目标模型。';
+    } else if (!Number.isInteger(d.capacity) || d.capacity < 1 || d.capacity > 16) {
+      d.error = '同时执行的任务数须为 1–16 的整数。';
+    }
+    if (d.error) { renderBatchDialog(); return; }
+    const targets = d.ids.filter(id => listSelectedIds.has(id) && node(id)).map(id =>
+      ({ id, name: nameOf(id), path: batchPath(id), model: node(id).model }));
+    if (!targets.length) { closeBatchDialog(); return; }
+    const release = acquireServiceBusy();
+    try {
+      Object.assign(d, { busy: true, finished: false, done: 0, total: targets.length, results: [], currentName: '' });
+      renderBatchDialog();
+      updateRuntimeStatus();
+      for (const target of targets) {
+        if (batchDialog !== d) return;
+        d.currentName = target.name;
+        paintBatchDialogProgress();
+        const result = await applyBatchTarget(d, target);
+        if (batchDialog !== d) return;
+        d.results.push(result);
+        d.done++;
+        paintBatchDialogProgress();
+      }
+      const ok = d.results.filter(r => r.status === 'ok').length;
+      const failed = d.results.filter(r => r.status === 'error').length;
+      const skipped = d.done - ok - failed;
+      announce(`批量${d.kind === 'model' ? '换模型' : '调并发'}完成：${ok} 个成功${skipped ? `，${skipped} 个跳过` : ''}${failed ? `，${failed} 个失败` : ''}`);
+    } finally {
+      release();
+      d.busy = false;
+      d.finished = true;
+      d.currentName = '';
+      if (batchDialog === d) {
+        d.ids = d.ids.filter(id => listSelectedIds.has(id));
+        renderBatchDialog();
+      }
     }
   }
   function draftProblems(draft) {
@@ -2776,7 +3451,22 @@
     closeRowMenus(inside);
   });
   document.addEventListener('keydown', event => {
-    if (!visible() || event.key !== 'Escape') return;
+    if (!visible() || event.isComposing) return;
+    if (batchDialog) {
+      if (batchModelPicker?.isOpen) return; // The model menu owns its own Escape and Tab.
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopImmediatePropagation(); closeBatchDialog();
+      } else if (event.key === 'Tab') {
+        const controls = [...batchModalHost.querySelectorAll(':is(button,input):enabled')];
+        const edge = event.shiftKey ? controls[0] : controls.at(-1);
+        if (!controls.length || document.activeElement === edge || !batchModalHost.contains(document.activeElement)) {
+          event.preventDefault();
+          (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
+        }
+      }
+      return;
+    }
+    if (event.key !== 'Escape') return;
     const openMenu = main.querySelector('.org-row-more[open]');
     if (!openMenu) return;
     openMenu.open = false;
@@ -2853,7 +3543,76 @@
     }
     if (action==='batch-cancel') { pendingBatchAction=null; syncDirectoryRail(); return; }
     if (action==='batch-confirm') { if (pendingBatchAction) void runBatchControl(pendingBatchAction.action, pendingBatchAction.scopeId); return; }
-    if (action==='overview-mode') { if (overviewMode===id || !['topology','list'].includes(id)) return; overviewMode=id; render(); return; }
+    if (action==='toggle-list-branch') {
+      if (listFilter !== 'all' || !id) return;
+      if (listFoldedIds.has(id)) listFoldedIds.delete(id); else listFoldedIds.add(id);
+      saveDirectoryPreferences();
+      render();
+      return;
+    }
+    if (action==='toggle-all-list-branches') {
+      if (listFilter !== 'all') return;
+      const { branches, anyFolded } = listEntries();
+      // Keep the current organization and its immediate children visible when possible.
+      if (anyFolded) branches.forEach(id => listFoldedIds.delete(id));
+      else for (const id of branches) if (id !== currentInstanceId || branches.length === 1) listFoldedIds.add(id);
+      saveDirectoryPreferences();
+      render();
+      return;
+    }
+    if (action==='list-filter') {
+      if (!['all', 'running', 'stopped', 'sleeping'].includes(id) || listFilter === id) return;
+      listFilter = id;
+      render();
+      return;
+    }
+    if (action==='list-select-branch') {
+      if (!id) return;
+      for (const { node: item } of flattenHierarchy(id, 0)) listSelectedIds.add(item.id);
+      listBatchConfirm = null;
+      syncListSelectionUi();
+      return;
+    }
+    if (action==='list-select-visible') {
+      for (const { node: item } of listEntries().visible) listSelectedIds.add(item.id);
+      listBatchConfirm = null;
+      syncListSelectionUi();
+      return;
+    }
+    if (action==='list-clear-selection') {
+      listSelectedIds.clear();
+      listBatchConfirm = null;
+      syncListSelectionUi();
+      return;
+    }
+    if (action==='list-batch-start' || action==='list-batch-stop') {
+      const batchAction = action === 'list-batch-start' ? 'start' : 'stop';
+      const ids = selectedTargets(batchAction);
+      if (!ids.length || service.error) return;
+      listBatchConfirm = { action: batchAction, ids, revision: service.snapshot.revision };
+      syncListSelectionUi();
+      return;
+    }
+    if (action==='list-batch-confirm-cancel') { listBatchConfirm = null; syncListSelectionUi(); return; }
+    if (action==='list-batch-confirm-go') {
+      if (!listBatchConfirm || !sameBatchTargets(listBatchConfirm)) { syncListSelectionUi(); return; }
+      const { action: batchAct, ids } = listBatchConfirm;
+      void runBatchControl(batchAct, null, ids);
+      return;
+    }
+    if (action==='list-batch-model-open') { openBatchDialog('model'); return; }
+    if (action==='list-batch-cap-open') { openBatchDialog('capacity'); return; }
+    if (action==='batch-dialog-close') { closeBatchDialog(); return; }
+    if (action==='batch-dialog-submit') { void executeBatchDialog(); return; }
+    if (action==='batch-cap-preset') {
+      if (batchDialog && !batchDialog.busy) {
+        batchDialog.capacity = Number(id);
+        batchDialog.error = '';
+        renderBatchDialog();
+      }
+      return;
+    }
+    if (action==='overview-mode') { if (overviewMode===id || !['topology','list'].includes(id)) return; overviewMode=id; listBatchConfirm=null; render(); return; }
     if (action==='router-model-retry') { captureForm(); unmountRouterModel(); renderEditor(); return; }
     if (action==='engine-retry') { unmountEngine(); renderEditor(); return; }
     if (action === 'topology-config' || action === 'topology-worker-config') { requestEditor(id,action === 'topology-worker-config'?'access':organizationMode()?'brain':'basic'); return; }
@@ -2899,6 +3658,16 @@
   }
   page.addEventListener('input', event=> {
     if(event.target.id==='org-move-tree-search' && moveDialog) { moveDialog.search = event.target.value; updateMoveTreeOptions(); return; }
+    if(event.target.id==='org-batch-capacity-input' && batchDialog && !batchDialog.busy) {
+      batchDialog.capacity = event.target.value === '' ? NaN : Number(event.target.value);
+      batchDialog.error = '';
+      for (const preset of batchModalHost.querySelectorAll('[data-action="batch-cap-preset"]')) {
+        preset.classList.toggle('is-active', Number(preset.dataset.id) === batchDialog.capacity);
+      }
+      const submitBtn = batchModalHost.querySelector('[data-action="batch-dialog-submit"]');
+      if (submitBtn) submitBtn.disabled = !!service.error || settingsPending() || !(Number.isInteger(batchDialog.capacity) && batchDialog.capacity >= 1 && batchDialog.capacity <= 16);
+      return;
+    }
     if(event.target.id==='org-rail-search') { railSearch=event.target.value; syncDirectoryRail(); return; }
     if(event.target.id==='org-delete-confirm-input') {
       deleteConfirmText=event.target.value; deleteError='';
@@ -2918,17 +3687,49 @@
     if (event.target.id === 'org-rail-search' && !event.target.value) { railSearch = ''; syncDirectoryRail(); }
   });
   page.addEventListener('change', event=> {
+    if (event.target.closest?.('#org-list-view') && (service.busy || batchDialog)) { syncListSelectionUi(); return; }
+    if (event.target.id === 'org-list-select-all') {
+      const { visible } = listEntries();
+      if (event.target.checked) visible.forEach(e => listSelectedIds.add(e.node.id));
+      else visible.forEach(e => listSelectedIds.delete(e.node.id));
+      listBatchConfirm = null;
+      syncListSelectionUi();
+      return;
+    }
+    if (event.target.matches?.('.org-list-cb[data-id]')) {
+      const cid = event.target.dataset.id;
+      if (event.target.checked) listSelectedIds.add(cid); else listSelectedIds.delete(cid);
+      listBatchConfirm = null;
+      syncListSelectionUi();
+      return;
+    }
+    if (batchDialog && !batchDialog.busy && event.target.closest?.('#org-batch-modal-host')) {
+      if (event.target.dataset.batchRole) {
+        batchDialog.roles[event.target.dataset.batchRole] = event.target.checked;
+        batchDialog.error = '';
+        renderBatchDialog();
+        return;
+      }
+      if (event.target.id === 'org-batch-skip-running') {
+        batchDialog.skipRunningBrain = event.target.checked;
+        return;
+      }
+    }
     if (!editor || !event.target.closest('#unit-form') || event.target.closest('[data-org-delete-zone], [data-router-model-host]')) return;
     editor.dirty=true; setDraftIndicator('有未保存的更改');
     if (connected() && /^(brain|router|worker)(ModelProvider|ModelId|ReasoningEffort)$/.test(event.target.name)) syncModelChoices();
   });
   page.addEventListener('submit', event=> { if(event.target.id==='unit-form') saveEditor(event); });
   window.addEventListener('beforeunload', event=> { if(editor?.dirty || engineDirty() || engineBusy() || routerModelDirty() || routerModelBusy()) { event.preventDefault(); event.returnValue=''; } });
-  const visibilityChanged=() => { clearTimeout(service.pollTimer); if (visible()) { if (connected() && !service.busy) refreshService(); else if (service.phase==='idle') render(); } };
+  const visibilityChanged=() => { clearTimeout(service.pollTimer); if (!discarded && visible()) { if (connected() && !service.busy) refreshService(); else if (service.phase==='idle') render(); } };
   document.addEventListener('visibilitychange',visibilityChanged);
-  document.addEventListener('jarvis:catalog-updated',()=>{ syncModelChoices(); updateRuntimeStatus(); });
+  document.addEventListener('jarvis:catalog-updated',()=>{
+    syncModelChoices();
+    if (batchDialog) batchModelPicker?.update(apiClient()?.state?.models, batchDialog.model);
+    updateRuntimeStatus();
+  });
   document.addEventListener('jarvis:github-setup-updated',()=>{ if (visible()) updateRuntimeStatus(); });
-  document.addEventListener('jarvis:model-updated',()=>{ updateRuntimeStatus(); if(connected() && !editor && !service.busy) void refreshService(); });
+  document.addEventListener('jarvis:model-updated',()=>{ updateRuntimeStatus(); if(!discarded && connected() && !editor && !service.busy) void refreshService(); });
   window.addEventListener('hashchange',visibilityChanged);
   const visibilityObserver=new MutationObserver(visibilityChanged);
   visibilityObserver.observe(page,{attributes:true,attributeFilter:['hidden']});
@@ -2937,6 +3738,9 @@
   if (containingFrame) visibilityObserver.observe(containingFrame,{attributes:true,attributeFilter:['hidden']});
   moveModalHost.addEventListener('keydown', event => {
     if (event.key === 'Escape' && moveDialog && !moveDialog.busy) closeMoveDialog();
+  });
+  batchModalHost.addEventListener('click', event => {
+    if (event.target === batchModalHost.firstElementChild) closeBatchDialog();
   });
   window.jarvisCompositionHelpers = {
     page,
@@ -2972,7 +3776,7 @@
     requestEditor,
     goTo,
     isEditorDirty: () => !!(editor?.dirty || engineDirty() || routerModelDirty()),
-    isBusy: () => !!(service.busy || engineBusy() || routerModelBusy() || moveDialog?.busy),
+    isBusy: () => !!(service.busy || engineBusy() || routerModelBusy() || moveDialog?.busy || batchDialog?.busy),
     acquireServiceBusy,
     setServiceBusy,
     selectInstanceAndRefresh: (snapshot, targetId) => {
@@ -2998,6 +3802,10 @@
     },
     isBusy: () => service.busy || engineBusy() || routerModelBusy(),
     render(hash) {
+      if (batchDialog?.busy && hash !== lastRequestedRoute) return;
+      const reopening = discarded;
+      discarded = false;
+      if (reopening && connected() && !service.busy) void refreshService();
       captureForm();
       if (organizationMode() && hash===organizationBase && hash!==lastRequestedRoute) { editor=null; requestedEditorRoute=null; currentInstanceId=rootId(); currentView='overview'; }
       lastRequestedRoute=hash;
@@ -3008,6 +3816,32 @@
       render();
     },
     isDirty: () => !!editor?.dirty || engineDirty() || routerModelDirty(),
-    discard() { engineMount?.controller?.discard(); unmountEngine(); routerModelMount?.controller?.discard(); unmountRouterModel(); requestedEditorRoute=null; lastRequestedRoute=null; detachTopologyCanvas(); lastTopologyTasksAt=0; lastTopologyTasksRevision=null; clearTimeout(service.pollTimer); editor=null; pendingDestination=null; service.conflict=null; deleteConfirmOpen=false; deleteConfirmText=''; deleteError=''; moveDialog=null; formBlockers=[]; moveModalHost.hidden=true; moveModalHost.replaceChildren(); document.dispatchEvent(new Event('jarvis:composition-discard')); currentInstanceId=rootId(); currentView='overview'; overviewMode='topology'; search=''; railSearch=''; railFilter='all'; pendingBatchAction=null; batchProgress=null; expandedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom=1; rail.hidden=true; rail._batchRendered=''; const rl=byId('org-rail-list'); if(rl) rl._rendered=''; page.classList.remove('has-directory-rail','rail-collapsed'); main.replaceChildren(); },
+    discard() {
+      discarded = true;
+      engineMount?.controller?.discard(); unmountEngine();
+      routerModelMount?.controller?.discard(); unmountRouterModel();
+      service.epoch++;
+      service.request = null;
+      if (service.phase === 'loading') service.phase = 'idle';
+      clearTimeout(service.pollTimer); clearTimeout(runtimeControlPoll?.timer); clearTimeout(toastTimer);
+      runtimeControlPoll = null; pendingControl = null;
+      const toast = byId('composition-toast');
+      if (toast) toast.hidden = true;
+      requestedEditorRoute = null; lastRequestedRoute = null;
+      detachTopologyCanvas(); lastTopologyTasksAt = 0; lastTopologyTasksRevision = null;
+      editor = null; pendingDestination = null; service.conflict = null;
+      deleteConfirmOpen = false; deleteConfirmText = ''; deleteError = ''; formBlockers = [];
+      moveDialog = null; moveModalHost.hidden = true; moveModalHost.replaceChildren();
+      destroyBatchModelPicker(); batchDialog = null; batchModalHost.hidden = true; batchModalHost.replaceChildren();
+      listBatchConfirm = null; listSelectedIds.clear(); listFilter = 'all';
+      pendingBatchAction = null; batchProgress = null;
+      document.dispatchEvent(new Event('jarvis:composition-discard'));
+      currentInstanceId = rootId(); currentView = 'overview'; overviewMode = 'topology';
+      search = ''; railSearch = ''; railFilter = 'all';
+      expandedInstances.clear(); expandedPools.clear(); taskPages.clear(); topologyZoom = 1;
+      rail.hidden = true; rail._batchRendered = '';
+      const rl = byId('org-rail-list'); if (rl) rl._rendered = '';
+      page.classList.remove('has-directory-rail', 'rail-collapsed'); main.replaceChildren();
+    },
   };
 })();
