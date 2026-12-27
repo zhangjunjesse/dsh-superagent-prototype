@@ -13,8 +13,15 @@ import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prep
 import { createHash } from 'node:crypto';
 import { serialize } from 'node:v8';
 import { symbols } from '@deepseek-ai/cordis';
+import { isTokenDelta } from '@deepseek-ai/dsh-llm';
 
 export const defaults = { endpoint: '', model: '', temperature: '', maxTokens: '', reasoning: 'default', timeout: '120', stream: true };
+const maxChatSeconds = 3600;
+const stoppingReply = '上一条回复还在停止，请稍后再试。';
+const chatProgressEvents = new Set([
+  'turn/start', 'turn/end', 'step/start', 'step/end', 'tool/call', 'tool/result',
+  'assistant/delta', 'assistant/message', 'delivery-accepted', 'session-log-deepseek/delivery-accepted',
+]);
 const initiallyAllowed = new Set([credentialTool.name, ...brainDirectToolNames, 'jarvis_work_query', 'jarvis_work_submit', ...projectToolNames, ...orgManagementToolNames]);
 const retryOrgDenied = '重新生成回复时仅可只读核对组织状态，不能重复执行组织修改或启停操作。';
 const activityHash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -52,7 +59,7 @@ export function parseDshModel(value) {
     result[key] = typeof initial === 'string' ? value[key].trim() : value[key];
   }
   if (!result.endpoint || !result.model || !result.reasoning) throw new UserError('请选择模型服务和模型');
-  for (const [key, min, max, integer] of [['temperature', 0, 2, false], ['maxTokens', 1, 1000000, true], ['timeout', 1, 3600, true]]) {
+  for (const [key, min, max, integer] of [['temperature', 0, 2, false], ['maxTokens', 1, 1000000, true], ['timeout', 1, maxChatSeconds, true]]) {
     if (result[key] === '' && key !== 'timeout') continue;
     const number = Number(result[key]);
     if (!result[key] || !Number.isFinite(number) || number < min || number > max || (integer && !Number.isInteger(number))) throw new UserError(`${key} 的数值范围不正确`);
@@ -281,6 +288,7 @@ export class JarvisRuntime {
     if (!hold && this.lease && !this.suspending && !this.suspendFailed) this.gateway.start();
   }
   nativeLease(agent, turn) {
+    if (this.active?.kind === 'draining') throw new UserError(stoppingReply, 409);
     if (!this.lifecycleManaged) return this.captureLease();
     const key = turn ?? (agent.status && agent.status !== 'idle' ? agent.session.snapshotEvents().findLast(event => event.type === 'turn/start')?.data.turn : undefined);
     let turns = this.nativeTurns.get(agent);
@@ -1107,10 +1115,13 @@ export class JarvisRuntime {
     } catch { /* A failed validator must not prevent a complete state read. */ }
     const { turns, notificationCursor } = this.store.turnSnapshot();
     const questions = this.gateway.currentQuestions(turns, unavailable);
+    // The HTTP reply has ended, but the native session is still occupied.
+    const draining = this.active?.kind === 'draining';
+    const visible = draining ? null : this.active;
     const state = { runtime: 'dsh', promptManagement: true, contextTags: true, projectsMatters: true, basic: this.store.setting('basic'), model: { ...this.model(), hasKey: false },
-      models, turns: this.gateway.viewTurns(turns, questions), notificationCursor, active: this.active?.turn?.id || null,
-      activeSource: this.active?.kind || null, replyContext: this.gateway.replyContextView(turns),
-      instance,
+      models, turns: this.gateway.viewTurns(turns, questions), notificationCursor, active: visible?.turn?.id || null,
+      activeSource: visible?.kind || null, replyContext: this.gateway.replyContextView(turns),
+      instance: draining && instance.canChat ? { ...instance, canChat: false, reason: stoppingReply } : instance,
       binding: this.store.sessionBinding(), gateway: this.gateway.connected(), pendingNotifications: this.gateway.pending(), ...this.gateway.notificationStatus() };
     onVersion?.(reliable ? version : null);
     return state;
@@ -1196,12 +1207,42 @@ export class JarvisRuntime {
         return value === undefined || ['gatewayReceipts', 'presentedQuestions', 'replyContext', 'gatewayReplyIntent'].includes(field) && !old ? [] : [[field, value]];
       })) };
     const unsub = [];
-    let timer, accepted = false, stored = false, endReason, stopped = false, timedOut = false, agentForTurn;
+    let idleTimer, limitTimer, drainTimer, pendingDrain, agentForTurn, cancelOptions;
+    let watching = true, stored = false, stopped = false, timedOut = false;
     const operation = new AbortController();
     const operationSignal = AbortSignal.any([signal, operation.signal, ...(lease ? [lease.controller.signal] : [])]);
     const finished = Promise.withResolvers();
-    const cancel = (_reason, options) => { stopped = true; operation.abort(); agentForTurn?.cancel({ kind: 'user' }, options); };
+    const drainExpired = Promise.withResolvers();
+    const clearWatchdog = () => { watching = false; clearTimeout(idleTimer); clearTimeout(limitTimer); };
+    const cancel = (_reason, options) => {
+      clearWatchdog();
+      // Repeated stops must not extend the first cancellation's deadline.
+      drainTimer ??= setTimeout(() => drainExpired.resolve(false), this.config.lifecycleDrainTimeoutMs ?? 15000);
+      stopped = true;
+      cancelOptions = options;
+      operation.abort();
+      agentForTurn?.cancel({ kind: 'user' }, options);
+    };
     const active = this.active = { kind: 'user', isRetry: Boolean(old), turn, cancel, done: finished.promise, promptSnapshot, lease };
+    const release = () => {
+      if (this.active === active) this.active = null;
+      finished.resolve();
+      this.gateway.kick().catch(() => {});
+    };
+    const persistIdle = async () => {
+      await agentForTurn.whenIdle();
+      clearWatchdog();
+      await this.ctx.sessionPersistence.flush();
+    };
+    // A rejected idle check or flush is not proof of cleanup. Let a subsequent
+    // stop retry confirmation without ever submitting the prompt again.
+    const requireDrainRetry = () => {
+      active.cancel = (...args) => {
+        active.cancel = cancel;
+        try { cancel(...args); }
+        finally { persistIdle().then(release, requireDrainRetry); }
+      };
+    };
     try {
       this.gateway.wake();
       const agent = agentForTurn = await this.ensureAgent(); this.assertLease(lease); operationSignal.throwIfAborted();
@@ -1231,11 +1272,23 @@ export class JarvisRuntime {
       });
       stored = true;
       emit({ type: 'start', turn });
-      let lastSaved = 0;
+      const timeoutMs = Number(config.timeout) * 1000;
+      const expire = () => {
+        if (!watching || operationSignal.aborted) return;
+        timedOut = true;
+        try { cancel(); } catch { /* Only actual idle can release the session. */ }
+      };
+      let lastSaved = 0, latestStart, nativeTurn;
+      const progress = () => {
+        if (nativeTurn === undefined || !watching || operationSignal.aborted || this.active !== active || lease && this.lease !== lease) return;
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(expire, timeoutMs);
+      };
       unsub.push(agent.ctx.on('agent/assistant-stream', ({ agent: sourceAgent, frame }) => {
         if (sourceAgent && sourceAgent !== agent) return;
         if (this.active !== active || lease && this.lease !== lease) return;
         if (!currentInputSource(agent, turn.requestId).user) return;
+        if (frame.type === 'start' || frame.type === 'end' || frame.type === 'chunk' && isTokenDelta(frame.chunk)) progress();
         if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') {
           turn.assistant += frame.chunk.text;
           if (config.stream) emit({ type: 'delta', text: frame.chunk.text });
@@ -1248,40 +1301,74 @@ export class JarvisRuntime {
         }
       }));
       unsub.push(this.ctx.on('session/event', (session, event) => {
-        if (session !== agent.session) return;
-        if (event.type === 'turn/end') endReason = event.data.reason;
+        if (session !== agent.session || event.seq < turn.dshStartSeq || event.surfaceOp?.op === 'replace') return;
+        // A start is provisional until the matching input identifies its turn.
+        if (event.type === 'turn/start') latestStart = event.data?.turn;
+        const ownInput = event.type === 'user/message' && event.data?.source?.rpcId === turn.requestId;
+        if (ownInput) nativeTurn = event.data.turn ?? latestStart;
+        else if ((event.data?.turn ?? latestStart) !== nativeTurn) return;
+        if (ownInput || chatProgressEvents.has(event.type)) progress();
       }));
       signal.addEventListener('abort', cancel, { once: true });
       operationSignal.throwIfAborted();
       this.assertLease(lease);
-      timer = setTimeout(() => { timedOut = true; cancel(); }, Number(config.timeout) * 1000);
+      // Progress extends only the idle deadline. Even a busy tool loop must stop.
+      limitTimer = setTimeout(expire, Math.min(maxChatSeconds * 1000, timeoutMs * 5));
+      idleTimer = setTimeout(expire, timeoutMs);
       const promptContent = turn.contextTags?.length
         ? [{ type: 'text', text }, { type: 'text', text: formatContextTagsForTurnContent(turn.contextTags, { inSystemPrompt: true }) }]
         : [{ type: 'text', text }];
-      await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: promptContent, mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
-      accepted = true;
-      await agent.whenIdle();
-      await this.ctx.sessionPersistence.flush();
+      const run = async () => {
+        let accepted = false;
+        try {
+          await this.ctx.sessionController.prompt({ sessionId: agent.id, requestId: turn.requestId, content: promptContent, mode: 'followup', clientTimeZone: this.config.timeZone || 'Asia/Shanghai' }, operationSignal);
+          accepted = true;
+          // Admission may finish after cancellation already reached an idle agent.
+          if (operationSignal.aborted && agent.status === 'running') agent.cancel({ kind: 'user' }, cancelOptions);
+          progress();
+          await persistIdle();
+        } catch (error) {
+          if (!stopped && !accepted) throw error;
+          if (!stopped) cancel();
+          // A prompt rejected on abort can still have queued native work.
+          await persistIdle();
+        }
+        return true;
+      };
+      const native = run();
+      const settled = await Promise.race([native, drainExpired.promise]).catch(error => {
+        if (!stopped) throw error;
+        return false;
+      });
+      if (!settled) {
+        // Retain identity for late receipts and lifecycle joins, revoke user
+        // authority, and finish the response without permitting another turn.
+        active.kind = 'draining';
+        pendingDrain = native;
+        return;
+      }
       const projection = project(turn, agent.session.snapshotEvents());
       turn.assistant = projection?.text || '';
       Object.assign(turn, resultOf(projection?.reason));
-      if (timedOut) Object.assign(turn, { status: 'interrupted', error: '回复超时，已停止' });
-      else if (stopped) Object.assign(turn, { status: 'stopped', error: '已停止生成' });
     } catch (error) {
       if (!stored) throw error;
       Object.assign(turn, { status: operationSignal.aborted ? 'stopped' : 'failed', error: error instanceof UserError ? error.message : operationSignal.aborted ? '已停止生成' : '回复失败，请检查模型服务后重试' });
-      if (accepted) { cancel(); await agentForTurn.whenIdle(); }
     } finally {
-      clearTimeout(timer); signal.removeEventListener('abort', cancel); unsub.forEach(dispose => dispose());
+      clearWatchdog(); clearTimeout(drainTimer); signal.removeEventListener('abort', cancel); unsub.forEach(dispose => dispose());
       try {
         if (stored) {
+          if (timedOut) Object.assign(turn, { status: 'interrupted', error: '回复超时，已停止' });
+          else if (stopped) Object.assign(turn, { status: 'stopped', error: '已停止生成' });
           showForegroundQuestions(turn);
           applyMatterToTurn(this.store, turn);
           this.store.updateTurn(turn);
           emit({ type: 'done', turn });
         }
       }
-      finally { if (this.active === active) this.active = null; finished.resolve(); this.gateway.kick().catch(() => {}); }
+      finally {
+        if (pendingDrain) pendingDrain.then(release, requireDrainRetry);
+        else release();
+      }
     }
   }
   stop(id) { if (this.active?.turn?.id !== id) return false; this.active.cancel?.(); return true; }

@@ -34,7 +34,7 @@
   let isRendering = false;
   const pageHidden = () => document.hidden || document.visibilityState === 'hidden';
   const reading = {
-    following: true, unread: false, anchor: null, suppressScroll: false, writtenTop: null,
+    following: true, unread: false, anchor: null, restoring: false, lastTop: null,
     protectZeroUntil: 0, pendingScroll: null,
     framePending: false, frameId: null, frameTimer: null,
   };
@@ -42,7 +42,7 @@
   const cancelFrame = window.cancelAnimationFrame?.bind(window) ?? clearTimeout;
   const messageSizes = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
     // A scroll on reveal can arrive before the observer reports the new height.
-    if (!thread.clientHeight) reading.suppressScroll = true;
+    if (!thread.clientHeight) reading.restoring = true;
     else scheduleReading();
   });
   messageSizes?.observe(thread);
@@ -61,9 +61,9 @@
     showReadingState();
     if (!immediate) return scheduleReading();
     cancelReadingFrame();
-    reading.suppressScroll = false;
+    reading.restoring = false;
     thread.scrollTop = thread.scrollHeight;
-    reading.writtenTop = thread.scrollTop;
+    reading.lastTop = thread.scrollTop;
   }
   function markNewReply() {
     if (reading.following || reading.unread) return;
@@ -89,13 +89,15 @@
   function applyReading({ settle }) {
     const height = thread.clientHeight;
     if (!height || pageHidden()) {
-      reading.suppressScroll = true;
+      reading.restoring = true;
       return;
     }
     const { anchor, following } = reading;
     const bottom = Math.max(0, thread.scrollHeight - height);
-    let target = bottom;
-    if (anchor && (!following || reading.pendingScroll)) {
+    // A redraw can happen between input and the browser's first movement.
+    // Preserve that viewport without turning it into a history anchor.
+    let target = reading.pendingScroll?.top ?? bottom;
+    if (!reading.pendingScroll && !following && anchor) {
       if (anchor.key && !anchor.article?.isConnected) {
         anchor.article = Array.from(thread.children).find(article => article.dataset.chatKey === anchor.key);
       }
@@ -105,22 +107,23 @@
       target = Math.max(0, Math.min(target, bottom));
     }
     // Reassert the restored position once layout has settled, including rounded writes.
-    if ((settle && reading.suppressScroll) || Math.abs(thread.scrollTop - target) > 0.5) {
+    if ((settle && reading.restoring) || Math.abs(thread.scrollTop - target) > 0.5) {
       thread.scrollTop = target;
-      reading.writtenTop = thread.scrollTop;
     }
+    reading.lastTop = thread.scrollTop;
     if (settle) {
       // A redraw can deliver its reset to zero just after the restoration frame.
-      if (reading.suppressScroll) reading.protectZeroUntil = performance.now() + 80;
-      reading.suppressScroll = false;
-      if (!following && bottom - target <= 1) followLatest();
+      if (reading.restoring) reading.protectZeroUntil = performance.now() + 80;
+      reading.restoring = false;
+      // Only a real clamp should undo a deliberate small scroll into history.
+      if (!following && target === bottom) followLatest();
     }
   }
   function restoreReading() {
     // Replacing or revealing the thread can queue a scroll at zero after render returns.
     if (pageHidden() || !thread.clientHeight) clearScrollIntent();
     if (reading.pendingScroll) return;
-    reading.suppressScroll = true;
+    reading.restoring = true;
     cancelReadingFrame();
     if (pageHidden()) return;
     applyReading({ settle: false });
@@ -137,6 +140,7 @@
     reading.framePending = true;
     const settle = () => {
       if (reading.frameId !== id) return;
+      captureScrollBeforeUpdate();
       cancelReadingFrame();
       applyReading({ settle: true });
     };
@@ -149,7 +153,6 @@
     if (!reading.pendingScroll) return;
     clearTimeout(reading.pendingScroll.timer);
     reading.pendingScroll = null;
-    if (reading.following) reading.anchor = null;
   }
   let touchStart = null;
   function onThreadTouch(event) {
@@ -166,56 +169,68 @@
       touchStart = point;
       if (point || event.target.closest('button, a, summary, input, textarea, [role="button"]')) return;
     } else if (touchStart && Math.abs(point.y - touchStart.y) <= Math.abs(point.x - touchStart.x)) return;
-    onScrollIntent(event);
+    onScrollIntent(event, touchStart && point.y < touchStart.y);
   }
-  // Allow only rounding of fractional scroll positions at the lower edge.
+  // scrollHeight and clientHeight are integers, scrollTop can be fractional at zoom.
+  const bottomTolerance = 4;
   function atThreadBottom() {
-    return thread.scrollHeight - thread.clientHeight - thread.scrollTop <= 1;
+    return thread.scrollHeight - thread.clientHeight - thread.scrollTop <= bottomTolerance;
   }
-  function threadHasMoved() {
-    if (!reading.following && atThreadBottom()) return true;
-    // A layout adjustment can move the saved article since it was captured.
-    if (reading.writtenTop !== null) return thread.scrollTop !== reading.writtenTop;
-    if (reading.following) return !atThreadBottom();
-    return reading.anchor && Math.abs(thread.scrollTop - reading.anchor.scrollTop) > 1;
+  function captureScrollBeforeUpdate() {
+    const { pendingScroll, following, lastTop } = reading;
+    if (following && !pendingScroll) return;
+    // A native drag can move in either direction before scroll fires.
+    if (pendingScroll ? thread.scrollTop !== pendingScroll.top :
+        thread.scrollTop !== lastTop && atThreadBottom()) onThreadScroll();
   }
-  function onScrollIntent(event) {
+  function onScrollIntent(event, down = false) {
     if (event.type === 'wheel' && event.deltaY === 0) return;
+    if (event.type === 'wheel') down = event.deltaY > 0;
     if (event.type === 'pointerdown') {
-      // Only the scrollbar gutter belongs to the thread and lies outside its client area.
+      // An overlay scrollbar occupies the edge of the client area, with no gutter.
       if (event.target !== thread || event.button !== 0) return;
       const { left, right } = thread.getBoundingClientRect();
       const start = left + thread.clientLeft;
+      const end = start + thread.clientWidth;
+      const edge = right - end < 1 ? right - 14 : end;
       if (event.clientX < left || event.clientX >= right ||
-          (event.clientX >= start && event.clientX < start + thread.clientWidth)) return;
+          (event.clientX >= start && event.clientX < edge)) return;
     }
     if (event.type === 'keydown') {
       if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) return;
       if (event.target.closest('input, textarea') ||
           (event.key === ' ' && event.target.closest('button, summary, [role="button"]'))) return;
+      down = ['ArrowDown', 'PageDown', 'End'].includes(event.key) || event.key === ' ' && !event.shiftKey;
     }
     cancelReadingFrame();
-    reading.suppressScroll = false;
+    reading.restoring = false;
     reading.protectZeroUntil = 0;
     if (event.type === 'wheel' || event.type === 'touchmove') {
       // The compositor can move the viewport before a passive listener runs.
-      // Keep an unchanged write marked until its own scroll event arrives.
-      if (threadHasMoved()) {
-        reading.writtenTop = null;
-        onThreadScroll();
+      if (reading.lastTop !== null && thread.scrollTop !== reading.lastTop) {
+        onThreadScroll(!down);
         return;
       }
-    } else reading.writtenTop = null;
+    }
+    // A downward gesture at the end may never produce a scroll event.
+    // Keep following immediately, even if a delta or resize is already queued.
+    if (down && (reading.following || atThreadBottom())) {
+      clearScrollIntent();
+      if (!reading.following) followLatest();
+      else if (!atThreadBottom()) scheduleReading();
+      return;
+    }
     // Defer layout writes until the browser reports the movement. A nested
     // scroller can consume the gesture, so don't wait indefinitely.
-    if (event.type === 'wheel' || event.type === 'keydown' || event.type === 'touchmove') {
-      reading.pendingScroll ??= { top: thread.scrollTop };
+    if (event.type !== 'touchstart') {
+      reading.pendingScroll ??= { top: thread.scrollTop, bottom: thread.scrollHeight - thread.clientHeight };
       const pending = reading.pendingScroll;
+      pending.down = down;
       clearTimeout(pending.timer);
       pending.timer = setTimeout(() => {
-        clearScrollIntent();
         if (thread.scrollTop !== pending.top) onThreadScroll();
-        else scheduleReading();
+        clearScrollIntent();
+        scheduleReading();
       }, 250);
     }
   }
@@ -225,37 +240,42 @@
   for (const type of ['wheel', 'pointerdown', 'keydown']) {
     thread.addEventListener(type, onScrollIntent, { capture: true, passive: true });
   }
-  function onThreadScroll() {
+  function onThreadScroll(upwardGesture = false) {
     if (isRendering) return;
     if (!thread.clientHeight || pageHidden()) {
-      reading.suppressScroll = true;
+      reading.restoring = true;
       return;
     }
-    if (reading.suppressScroll) {
-      scheduleReading();
-      return;
-    }
-    // Our last write can fire after the next delta has already increased scrollHeight.
-    if (thread.scrollTop === reading.writtenTop) return;
-    if (thread.scrollTop === 0 && reading.writtenTop > 0 && performance.now() < reading.protectZeroUntil) {
+    // A write or a movement already seen by a passive listener can report the
+    // same position again, even after the next delta has grown the thread.
+    if (thread.scrollTop === reading.lastTop) return;
+    if (thread.scrollTop === 0 && (reading.restoring ||
+        reading.lastTop > 0 && performance.now() < reading.protectZeroUntil)) {
       applyReading({ settle: false });
       return;
     }
+    const pending = reading.pendingScroll;
+    const previous = pending?.top ?? reading.lastTop;
+    // A single drag delivers many scroll events after its initial intent clears.
+    // A shorter composer can also clamp the old position past the new bottom.
+    const movingUp = thread.scrollTop < previous &&
+      (upwardGesture || pending && !pending.down || previous <= thread.scrollHeight - thread.clientHeight);
+    // A composer resize can change the bottom between the movement and scroll.
+    const reachedBeforeResize = pending && thread.scrollTop > pending.top &&
+      Math.abs(thread.scrollTop - pending.bottom) <= bottomTolerance;
     clearScrollIntent();
+    reading.restoring = false;
     reading.protectZeroUntil = 0;
-    reading.writtenTop = null;
-    recordScrollPosition();
-  }
-  function recordScrollPosition() {
-    if (atThreadBottom()) {
-      if (!reading.following || reading.pendingScroll) followLatest();
+    reading.lastTop = thread.scrollTop;
+    if (reachedBeforeResize || !movingUp && atThreadBottom()) {
+      if (!reading.following || reachedBeforeResize) followLatest();
       return;
     }
     reading.following = false;
     rememberPosition();
     showReadingState();
   }
-  thread.addEventListener('scroll', onThreadScroll, { passive: true });
+  thread.addEventListener('scroll', () => onThreadScroll(), { passive: true });
   jump.addEventListener('click', () => followLatest({ immediate: true }));
   thread.addEventListener('click', event => {
     if (reading.following && event.target.closest('summary')) {
@@ -2328,6 +2348,7 @@
       ? '已发给贾维斯，等待确认安排' : '已发送，等待回复';
   }
   function render() {
+    captureScrollBeforeUpdate();
     isRendering = true;
     try { rebuildThread(); }
     finally { isRendering = false; }
@@ -2356,13 +2377,6 @@
     for (const button of anchorCopyTimers.keys()) clearAnchorCopyTimer(button);
     messageSizes?.disconnect();
     messageSizes?.observe(thread);
-    // Capture any movement before replaceChildren resets scrollTop, even if
-    // the scroll event has not arrived yet.
-    const pending = reading.pendingScroll;
-    if (pending && thread.clientHeight && !pageHidden()) {
-      if (thread.scrollTop !== pending.top) recordScrollPosition();
-      else rememberPosition();
-    }
     thread.replaceChildren(); nodes.clear(); taskCards.clear();
     const projection = projectedTurns();
     const pm = jarvis.state?.projectsMatters && window.jarvisProjectsMatters;
@@ -2499,7 +2513,6 @@
     if (messageSizes) for (const article of thread.children) messageSizes.observe(article);
     if (reading.pendingScroll && thread.clientHeight && !pageHidden()) {
       applyReading({ settle: false });
-      reading.pendingScroll.top = thread.scrollTop;
     } else restoreReading();
     queueTasks();
   }
@@ -2543,7 +2556,7 @@
     byId('reset').disabled = busy;
     notificationRetry.disabled = !canChat();
     renderInstanceStatus();
-    resizeInput();
+    if (input.value !== measuredDraft) resizeInput();
   }
   const replyContext = document.createElement('div'); replyContext.className = 'reply-context'; replyContext.hidden = true;
   byId('composer').prepend(replyContext);
@@ -2861,15 +2874,23 @@
     } catch { /* Durable cursor remains unchanged; the next visible poll recovers. */ }
     finally { if (document.visibilityState !== 'hidden') notificationTimer = setTimeout(syncNotifications, 2500); }
   }
+  let measuredDraft;
   function resizeInput() {
     // Measure again after wrapping, deletion or sending; empty placeholders never grow the field.
     const style = getComputedStyle(input);
     const minimum = parseFloat(style.minHeight) || 36;
     const maximum = parseFloat(style.maxHeight) || 240;
+    // Reading scrollHeight forces layout. Keep the box from briefly shrinking
+    // to one line and clamping the thread's scrollTop during that measurement.
+    const box = input.parentElement;
+    const minHeight = box.style.minHeight;
+    box.style.minHeight = box.getBoundingClientRect().height + 'px';
     input.style.height = 'auto';
     const contentHeight = input.value ? input.scrollHeight : minimum;
     input.style.height = Math.max(minimum, Math.min(maximum, contentHeight)) + 'px';
     input.style.overflowY = contentHeight > maximum ? 'auto' : 'hidden';
+    box.style.minHeight = minHeight;
+    measuredDraft = input.value;
   }
   function replaceTurn(turn) {
     chatRevision++;
@@ -2879,6 +2900,26 @@
   function scheduleStatePoll() {
     clearTimeout(pollTimer);
     if (!pageHidden() && (instance || busy || visiblePending().some(entry => entry.phase === 'uncertain'))) pollTimer = setTimeout(followActive, busy ? 1200 : 5000);
+  }
+  function updateStreamingReply(turn) {
+    captureScrollBeforeUpdate();
+    const node = nodes.get(turn.id);
+    renderChatReply(node.content, turn.assistant);
+    if (node.delivery) {
+      node.delivery.hidden = Boolean(turn.assistant);
+      node.delivery.textContent = turn.assistant ? '' : waitingForReply(turn);
+    }
+    scheduleReading();
+  }
+  function streamingTextChange(next, previousJson) {
+    if (next.length !== turns.length) return;
+    const i = next.findIndex((turn, index) => turn.status === 'streaming' && turn.assistant !== turns[index].assistant);
+    if (i < 0 || !nodes.has(next[i].id) || outbox.has(next[i].id)) return;
+    // Status transitions, receipts, actions and other structural changes still
+    // require the full projection. Only replace text in a live streaming reply.
+    const unchanged = next.slice();
+    unchanged[i] = { ...next[i], assistant: turns[i].assistant };
+    if (JSON.stringify(unchanged) === previousJson) return next[i];
   }
   function syncState(state) {
     chatRevision++;
@@ -2915,9 +2956,15 @@
         activeStream.accepted = true; activeId = state.activeSource === 'background' ? null : state.active;
       }
     }
+    let streamingUpdate;
     if (!activeStream || activeStream.interrupted) {
       if (Array.isArray(state.turns)) {
-        if (JSON.stringify(turns) !== JSON.stringify(state.turns)) { turns = state.turns; changed = true; }
+        const previousJson = JSON.stringify(turns);
+        if (previousJson !== JSON.stringify(state.turns)) {
+          if (!changed) streamingUpdate = streamingTextChange(state.turns, previousJson);
+          turns = state.turns;
+          changed = true;
+        }
         advanceNotifications(state.notificationCursor);
       }
       activeId = state.activeSource === 'background' ? null : state.active;
@@ -2926,7 +2973,9 @@
     syncNotificationStatus(state);
     syncReplyContext(state.replyContext);
     controls();
-    if (changed || busyBefore !== busy || availableBefore !== canChat()) render();
+    const controlsChanged = busyBefore !== busy || availableBefore !== canChat();
+    if (streamingUpdate && !controlsChanged) updateStreamingReply(streamingUpdate);
+    else if (changed || controlsChanged) render();
     if (changed) document.dispatchEvent(new Event('jarvis:turn-completed'));
   }
   function abortRoutinePoll() {
@@ -3006,10 +3055,7 @@
           if (!turn) continue;
           chatRevision++;
           turn.assistant = event.type === 'replace' ? event.text : turn.assistant + event.text;
-          const node = nodes.get(turn.id);
-          renderChatReply(node.content, turn.assistant);
-          if (node.delivery) { node.delivery.hidden = Boolean(turn.assistant); node.delivery.textContent = turn.assistant ? '' : waitingForReply(turn); }
-          scheduleReading();
+          updateStreamingReply(turn);
         }
         if (event.type === 'done') {
           stream.finalTurn = event.turn;
