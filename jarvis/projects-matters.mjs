@@ -313,8 +313,16 @@ function adverseReport(event) {
     ['failed', 'untested', 'incomplete', 'cancelled', 'blocked', 'error', 'stopped'].includes(event.outcome);
 }
 
+function explicitlyNotDeployed(text) {
+  return typeof text === 'string' && /(?:尚未|还未|暂未|没有|未能|并未|未)(?:正式)?(?:部署|上线|发布到生产|更新生产)|非生产环境|\b(?:not deployed|not in production|staging only)\b/iu.test(text);
+}
+
 function productionQuotes(value) {
   if (!isPlainObject(value) || value.passed === false || value.tested === false ||
+      value.production !== undefined && value.production !== true || value.deployed !== undefined && value.deployed !== true ||
+      value.environment !== undefined && (!proofText(value.environment) ||
+        /(?:^|[-_.\s/])(?:stag(?:e|ing)|preprod(?:uction)?|non[-_]?prod(?:uction)?|test(?:ing)?|dev(?:elopment)?|local|sandbox|qa|uat|preview)(?:$|[-_.\s/])|测试|预发|开发|非生产/iu.test(value.environment)) ||
+      explicitlyNotDeployed(value.observed) ||
       value.expected !== undefined && value.expected !== value.observed ||
       ['outcome', 'status'].some(key => value[key] !== undefined && value[key] !== 'passed') ||
       ['uncovered', 'failures', 'conflicts'].some(key => value[key]?.length) ||
@@ -336,12 +344,15 @@ function productionRecord(matter, events) {
   if (results.length !== 1) return;
   const event = results[0];
   if (event.kind !== 'result' || adverseReport(event) || typeof event.reportRef !== 'string' || !event.reportRef.trim()
-    || typeof event.text !== 'string' || matter.conversationId && event.conversationId !== matter.conversationId) return;
+    || typeof event.text !== 'string' || explicitlyNotDeployed(event.text)
+    || matter.conversationId && event.conversationId !== matter.conversationId) return;
   // Parse one named record from the actual result, never arbitrary substrings picked by the group model.
   const records = event.text.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('生产实测 '));
   if (records.length !== 1) return;
   try {
-    const quotes = productionQuotes(JSON.parse(records[0].slice('生产实测 '.length)));
+    const source = JSON.parse(records[0].slice('生产实测 '.length));
+    if (source?.matterId !== undefined && source.matterId !== matter.id) return;
+    const quotes = productionQuotes(source);
     if (quotes) return { workRef: matter.activeWorkRef, reportRef: event.reportRef, ...quotes };
   } catch { return; }
 }
@@ -354,6 +365,24 @@ function scopedReports(matter, events) {
 // Only a dispatch receipt can pin a plan. Keep the first binding even if a
 // later response or a changed SOP offers different terms for that revision.
 const digestPattern = /^[a-f0-9]{64}$/u;
+// Work history is bounded. Import earlier dispatch pins before trimming that
+// history and keep the first automated plan for each revision on the matter.
+function pinnedPlans(matter) {
+  const digests = {};
+  if (isPlainObject(matter.planDigests)) {
+    for (const [revision, hash] of Object.entries(matter.planDigests)) {
+      if (digestPattern.test(revision) && digestPattern.test(hash)) digests[revision] = hash;
+    }
+  }
+  if (Array.isArray(matter.verificationScopes)) {
+    for (const row of matter.verificationScopes) {
+      if (digestPattern.test(row?.requirementsRevision) && digestPattern.test(row.planDigest))
+        digests[row.requirementsRevision] ??= row.planDigest;
+    }
+  }
+  return digests;
+}
+
 export function requirementReceiptFor(requirements) {
   if (!requirements?.requirementsRevision) return {};
   const { matterId, requirementsRevision, plan } = requirements;
@@ -362,7 +391,9 @@ export function requirementReceiptFor(requirements) {
   }) };
 }
 
-function trackVerification(matter, events, receipts) {
+function trackVerification(matter, events, receipts, projects = []) {
+  const ref = matter.activeWorkRef;
+  const newWork = receipts.some(row => row.workRef === ref && row.operation === 'new');
   receipts = receipts.flatMap(receipt => {
     if (!Array.isArray(receipt.requirementScopes)) return [receipt];
     const scoped = receipt.requirementScopes.filter(row => row?.matterId === matter.id);
@@ -372,6 +403,7 @@ function trackVerification(matter, events, receipts) {
     if (receipt.workRef !== matter.activeWorkRef || receipt.matterId !== matter.id ||
         !['new', 'append', 'answer'].includes(receipt.operation) || !digestPattern.test(receipt.requirementsRevision)) continue;
     const { workRef, requirementsRevision, planDigest } = receipt;
+    if (digestPattern.test(planDigest)) (matter.planDigests ??= {})[requirementsRevision] ??= planDigest;
     if (!matter.verificationScopes?.some(row => row.workRef === workRef && row.requirementsRevision === requirementsRevision)) {
       (matter.verificationScopes ??= []).push({ workRef, requirementsRevision,
         ...(digestPattern.test(planDigest) && { planDigest }) });
@@ -379,10 +411,14 @@ function trackVerification(matter, events, receipts) {
   }
   // A dispatch pins the verification requirement, but is not a delivery.
   // In particular an append to a legacy order must not change its evidence rules.
-  const ref = matter.activeWorkRef;
   const reported = new Set(matter.verificationWorkRefs);
   const pending = new Set(matter.pendingVerificationWorkRefs);
-  if (receipts.some(row => row.workRef === ref && row.operation === 'new' && row.requirementsRevision)) pending.add(ref);
+  // A legacy successor receipt can omit the scope. It cannot remove a plan
+  // already pinned on this revision, even after the previous work aged out.
+  if (newWork && (matter.rework?.requiresPlan || receipts.some(row => row.workRef === ref && row.operation === 'new' && row.requirementsRevision)
+      || matter.planDigests?.[matterRequirements(matter, projects.find(item => item.id === matter.projectId))?.requirementsRevision])) {
+    pending.add(ref);
+  }
   for (const event of events) {
     if (event?.workRef !== ref) continue;
     if (event.materialMode === 'pull' || event.verification !== undefined) pending.add(ref);
@@ -422,7 +458,8 @@ function verifiedChecks(matter, project, verdict, record) {
   const dispatch = matter.verificationScopes?.find(row => row.workRef === verdict.workRef &&
     row.requirementsRevision === original.requirementsRevision);
   const plan = originalPlan(original, verdict.plan);
-  if (!plan || !dispatch?.planDigest || requirementReceiptFor({ ...original, plan }).planDigest !== dispatch.planDigest ||
+  if (!plan || !dispatch?.planDigest || pinnedPlans(matter)[original.requirementsRevision] !== dispatch.planDigest ||
+      requirementReceiptFor({ ...original, plan }).planDigest !== dispatch.planDigest ||
       verdict.checks.length !== plan.checks.length || verdict.requiredChecks.length !== plan.checks.length) return;
   const version = verdict.checks[0]?.version;
   if (plan.version && plan.version !== version) return;
@@ -467,6 +504,31 @@ function submissionVerdict(matter, events) {
   return result.verification;
 }
 
+// An absent verdict alone never authorizes manual review. Match the accepted
+// report to both the dispatch receipt and the current requirements.
+function manualScope(matter, project, revision) {
+  return revision && matterRequirements(matter, project)?.requirementsRevision === revision
+    && !matter.rework?.requiresPlan && !pinnedPlans(matter)[revision]
+    && matter.verificationScopes?.some(row => row.workRef === matter.activeWorkRef
+      && row.requirementsRevision === revision && row.planDigest === undefined);
+}
+
+function manualSubmission(matter, project, events, record) {
+  const results = events.filter(e => ['result', 'failure', 'question'].includes(e.kind));
+  const result = results[0];
+  if (results.length !== 1 || result.kind !== 'result' || result.materialMode !== 'pull' || !proofText(result.reportRef)
+      || !officialResult(result) || result.workRef !== matter.activeWorkRef
+      || result.verification !== undefined || result.verifications !== undefined || !Array.isArray(result.manualReview)
+      || typeof result.text !== 'string' || !result.text.trim() || events.some(adverseReport)) return;
+  const scopes = result.manualReview.filter(row => row?.matterId === matter.id);
+  const revision = scopes[0]?.requirementsRevision;
+  if (scopes.length !== 1 || !manualScope(matter, project, revision)
+      || matter.retiredChecks?.some(row => row.workRef === result.workRef && row.reportRef === result.reportRef)
+      || record && matter.rework?.excluded?.includes(sourceHash('evidence', record.evidence))) return;
+  return { workRef: result.workRef, reportRef: result.reportRef, manualRevision: revision,
+    sources: record ? [sourceHash('evidence', record.evidence)] : [] };
+}
+
 const sourceHash = (kind, value) => createHash('sha256').update(JSON.stringify([kind, value])).digest('hex');
 function submissionStamp(verification, productionCheck) {
   const ref = verification ?? productionCheck;
@@ -488,13 +550,16 @@ function reworkReason(text) {
 
 // Resolve the same revision before the submit RPC and when committing the user's turn.
 // A new report number alone cannot turn prior observations into a fresh retest.
-export function reworkRequest(matter, text) {
+export function reworkRequest(matter, text, project) {
   if (!matter || !['attention', 'done'].includes(matter.status)) return;
   const reason = reworkReason(text);
   if (!reason) return;
   const previous = submissionStamp(matter.verification, matter.productionCheck) ?? matter.lastSubmission;
   const excluded = [...new Set([...(matter.rework?.excluded ?? []), ...(previous?.sources ?? [])])];
-  return { reason, excluded, revision: (matter.requirementsEpoch ?? 0) + 1 };
+  // A retest inherits the obligation, never the old plan digest or its result.
+  const priorRevision = matterRequirements(matter, project)?.requirementsRevision;
+  const requiresPlan = matter.rework?.requiresPlan || pinnedPlans(matter)[priorRevision];
+  return { reason, excluded, ...(requiresPlan && { requiresPlan: true }), revision: (matter.requirementsEpoch ?? 0) + 1 };
 }
 
 function retireReport(matter, prior) {
@@ -508,7 +573,9 @@ function retireReport(matter, prior) {
 }
 
 function requireVerification(matter, reason) {
-  if (matter.verification) retireReport(matter, matter);
+  if (matter.verification || (matter.actionType === 'accept' && matter.lastSubmission?.manualRevision)) {
+    retireReport(matter, matter);
+  }
   delete matter.productionCheck;
   delete matter.verification;
   matter.options = [];
@@ -541,6 +608,11 @@ function recheckSubmission(matter, projects) {
   }
   if (!matter.verification && !requiresVerification(matter)) return;
   const project = projects.find(item => item.id === matter.projectId);
+  const submission = matter.lastSubmission;
+  if (!matter.verification && !matter.activeQuestionId && submission && submission.workRef === matter.activeWorkRef
+      && manualScope(matter, project, submission.manualRevision)
+      && (matter.targetMilestone !== '更新生产' || matter.productionCheck?.reportRef === submission.reportRef
+        && submission.sources.includes(sourceHash('evidence', matter.productionCheck.evidence)))) return;
   const checks = verifiedChecks(matter, project, matter.verification, matter.productionCheck);
   if (!checks || matter.activeQuestionId) requireVerification(matter, '当前验收记录缺失或已失效');
   else matter.acceptanceChecks = checks;
@@ -548,13 +620,19 @@ function recheckSubmission(matter, projects) {
 
 // A later delivery cannot silently approve a new build using an earlier result.
 // Only a host-projected conflict on this exact pending submission can retire it.
-function retireConflictingSubmission(matter, events, refs, at) {
+function retireConflictingSubmission(matter, events, refs, at, project) {
   const prior = matter.productionCheck;
   if (matter.status !== 'attention' || matter.actionType !== 'accept' || !matter.activeWorkRef) return false;
   const current = scopedReports(matter, events);
   const question = current.find(e => e.kind === 'question' && e.attentionId &&
     refs.some(r => !r.inactive && r.workRef === e.workRef && r.questionId === e.attentionId));
   const conflict = current.some(e => {
+    if (!matter.verification && matter.lastSubmission?.manualRevision) {
+      if (e.kind !== 'result') return adverseReport(e);
+      const record = productionRecord(matter, [e]);
+      return !isDeepStrictEqual(manualSubmission(matter, project, [e], record), matter.lastSubmission)
+        || !isDeepStrictEqual(record, prior);
+    }
     if (e.materialMode === 'pull' && !matter.verification) return true;
     if (adverseReport(e)) return true;
     if (e.kind !== 'result') return false;
@@ -916,9 +994,9 @@ function originalPlan(original, source) {
     ...(productionTarget && { productionTarget: { environment: productionTarget.environment, production: true } }), checks, ...(modelChecks && { modelChecks: [...modelChecks] }) };
 }
 
-// The optional function belongs to the trusted host, never to a model or
-// browser setting. Losing its SOP snapshot must not prevent a Worker starting.
-export function matterRequirements(matter, project, businessPlan) {
+// Only the trusted host can supply a plan. At dispatch, distinguish an
+// inapplicable plan (undefined) from failure to capture a configured one.
+export function matterRequirements(matter, project, businessPlan, { dispatch = false } = {}) {
   if (!matter?.targetMilestone) return;
   const acceptanceCriteria = matter.acceptanceCriteria ?? '';
   const original = {
@@ -932,17 +1010,23 @@ export function matterRequirements(matter, project, businessPlan) {
     requiredChecks: [...new Set(acceptanceCriteria.split(/[\r\n;；]+/u).map(line => line.trim()).filter(Boolean))],
   };
   if (matter.rework) {
-    original.rework = { reason: matter.rework.reason, excluded: matter.rework.excluded };
+    original.rework = { reason: matter.rework.reason, excluded: matter.rework.excluded,
+      ...(matter.rework.requiresPlan && { requiresPlan: true }) };
     original.requirementsRevision = sourceHash('rework', [original.requirementsRevision, original.rework]);
   }
-  if (typeof businessPlan === 'function' && original.requiredChecks.length) {
+  const pinned = dispatch && pinnedPlans(matter)[original.requirementsRevision];
+  const required = dispatch && (pinned || original.rework?.requiresPlan);
+  if (businessPlan !== undefined && (dispatch || original.requiredChecks.length)) {
     try {
       const source = businessPlan(structuredClone(original));
+      if (source === undefined && !required) return original;
       if (source instanceof Promise) source.catch(() => {});
       const plan = originalPlan(original, source);
-      if (plan) original.plan = plan;
-    } catch { /* Missing or invalid plans remain ineligible for automatic acceptance. */ }
+      if (plan && (!pinned || requirementReceiptFor({ ...original, plan }).planDigest === pinned)) return { ...original, plan };
+    } catch { /* Never include private provider errors in the user message. */ }
   }
+  if (required) throw new UserError('这项任务原定的自动检查缺失或已改变，尚未提交。请恢复原检查安排后重试。', 409);
+  if (dispatch && businessPlan !== undefined) throw new UserError('无法核对这项任务的检查安排，尚未提交。请核对验收项目后重试。', 409);
   return original;
 }
 
@@ -966,6 +1050,7 @@ function normalizeStoredMatter(raw, validProjectIds) {
   if (!title) return null;
   const projectId = typeof raw.projectId === 'string' && (!validProjectIds || validProjectIds.has(raw.projectId)) ? raw.projectId : null;
   const workRefs = normalizeWorkRefs(raw.workRefs);
+  const planDigests = pinnedPlans(raw);
   // History alone does not identify a live target for an action.
   const activeWorkRef = workRefs.includes(raw.activeWorkRef) ? raw.activeWorkRef : null;
   let status = MATTER_STATUSES.includes(raw.status) ? raw.status : 'active';
@@ -1006,7 +1091,9 @@ function normalizeStoredMatter(raw, validProjectIds) {
       typeof raw.lastSubmission.reportRef === 'string' && Array.isArray(raw.lastSubmission.sources) &&
       { lastSubmission: structuredClone(raw.lastSubmission) }),
     ...(raw.rework && typeof raw.rework.reason === 'string' && Array.isArray(raw.rework.excluded) &&
-      { rework: { reason: raw.rework.reason, excluded: raw.rework.excluded.filter(hash => digestPattern.test(hash)) } }),
+      { rework: { reason: raw.rework.reason, excluded: raw.rework.excluded.filter(hash => digestPattern.test(hash)),
+        ...(raw.rework.requiresPlan === true && { requiresPlan: true }) } }),
+    ...(Object.keys(planDigests).length && { planDigests }),
     ...(Array.isArray(raw.verificationScopes) && { verificationScopes: raw.verificationScopes
       .filter(row => row && workRefs.includes(row.workRef) && digestPattern.test(row.requirementsRevision))
       .map(({ workRef, requirementsRevision, planDigest }) => ({ workRef, requirementsRevision,
@@ -2381,7 +2468,7 @@ function projectInstructions({ background, projectLines, matterLines, extraDiges
       '- 界面功能需按真实用户路径核对。注明目标版本和环境、普通用户角色与数据前提，从正常起点找到可见入口，实际操作、刷新读回并检查下游展示，附可复核的截图或测试记录。接口调用、直接改状态、静态资源一致和健康检查均不能证明入口可用。缺证据时在授权范围内继续核验或明确报告阻塞，不得宣称全流程通过。禁止为验证擅自写入生产数据。',
       '- 仅当本批当前工单的最终结果有独立的「生产实测 」单行 JSON 记录，包含 version、role、entry、action、observed、evidence，且没有未答问题、失败或继续交办时，才可提交「更新生产」验收。只引用本单记录，缺失时先要求负责部门补测。',
       '- 批量事项分别按原要求和实测结论核对。每条生产实测记录需同时给出对应的 matterId，某一条达标不能代表整批达标。',
-      '- 新工单只能依据执行引擎对当前验收标准和实际作业的核验结果送验。生产记录的版本、观测和证据位置必须能与同一实测项对应。没有实测结论、未测、失败和冲突都要如实报告，不能用自填检查表申请验收。',
+      '- 按当前事项逐项核对团队交付的版本和实测证据。安排了自动检查的事项还须全部检查通过。符合要求后，用日常用语说明结果和剩余限制，请用户确认验收。缺少证据、未测、失败和冲突都要如实说明，不能用自填检查表代替实测。',
       '- 绝不可修改 matter.involvement 或项目配置；只能操作本次后台反馈关联的事项与真实 workRef。',
       ...(autonomyHeader !== undefined ? [
         autonomyHeader,
@@ -2731,21 +2818,44 @@ export function extractAndApplyMatterUpdate(store, input = {}) {
   return projectMatterTurn(store, input);
 }
 
+function officialResult(event) {
+  const report = event?.officialReport;
+  return event?.kind === 'result' && event.materialMode === 'pull' && report?.workRef === event.workRef
+    && report?.reportRef === event.reportRef && typeof report?.summary === 'string' && !!report.summary.trim();
+}
+
 // A work order can include several matters. Select only the host verdict and labelled production
 // line for the current member. Never copy a sibling's evidence or the assistant's checklist.
 function memberEvent(event, member) {
   if (event?.kind !== 'result') return event;
   const { id: matterId } = member;
+  let manualReview = Array.isArray(event.manualReview) ? event.manualReview.filter(row => row?.matterId === matterId) : undefined;
+  const reserved = new Set(), own = [];
+  if (manualReview?.length) {
+    for (const verdict of Array.isArray(event.verifications) ? event.verifications : []) {
+      for (const check of Array.isArray(verdict?.checks) ? verdict.checks : []) {
+        if (typeof check?.evidence === 'string') reserved.add(check.evidence.trim());
+      }
+    }
+  }
   const text = typeof event.text === 'string' ? event.text.split(/\r?\n/u).filter(line => {
     if (!line.trim().startsWith('生产实测 ')) return true;
-    try { return JSON.parse(line.trim().slice('生产实测 '.length))?.matterId === matterId; }
+    try {
+      const row = JSON.parse(line.trim().slice('生产实测 '.length));
+      if (typeof row?.evidence === 'string') {
+        if (row.matterId === matterId) own.push(row.evidence.trim());
+        else reserved.add(row.evidence.trim());
+      }
+      return row?.matterId === matterId;
+    }
     catch { return true; } // Malformed records must still fail closed.
   }).join('\n') : event.text;
   // An inquiry can veto closure on any failed verdict. Never copy another member's production text.
   if (member.kind === 'inquiry') return { ...event, text };
+  if (own.some(value => reserved.has(value))) manualReview = undefined;
   const verdicts = Array.isArray(event.verifications) ? event.verifications.filter(v => v?.matterId === matterId) : [];
   const verification = !event.verification && verdicts.length === 1 ? verdicts[0] : undefined;
-  return { ...event, batchMember: true, verification, verifications: undefined, text };
+  return { ...event, batchMember: true, verification, verifications: undefined, manualReview, text };
 }
 
 function projectMatterTurn(store, {
@@ -2815,9 +2925,12 @@ function projectMatterTurn(store, {
     if (deliveryEvents.length && !current.length && !normalizedReceipts.length && !normalizedEventRefs.some(r => r.questionId)) {
       return { assistantText: cleanedText, matterId: null, matterSummary: null };
     }
-    deliveryEvents = current;
+    // A notification can be abbreviated or independently worded. Only the
+    // immutable report supplies production evidence, including negative facts.
+    deliveryEvents = current.map(event => officialResult(event) ? { ...event, text: event.officialReport.summary } : event);
     const inquiry = owners.length === 1 && owners[0].kind === 'inquiry';
-    if (!inquiry && (owners.length > 1 || owners.length && deliveryEvents.some(event => Array.isArray(event.verifications)))) {
+    if (!inquiry && (owners.length > 1 || owners.length && deliveryEvents.some(event =>
+        Array.isArray(event.verifications) || event.manualReview?.length > 1))) {
       store.atomic(() => {
         for (const owner of owners) {
           projectMatterTurn(store, {
@@ -2829,20 +2942,22 @@ function projectMatterTurn(store, {
       });
       return { assistantText: cleanedText, matterId: null, matterSummary: null };
     }
-    if (!inquiry && !directive && deliveryEvents.some(e =>
-        e.kind === 'result' && e.materialMode === 'pull' && e.verification?.matterId)) {
-      directive = { op: 'update', status: 'attention', actionType: 'accept' };
+    const submittedForReview = !directive || (directive.status === 'attention' && !directive.actionType
+      && !directive.options?.length && !normalizedReceipts.length && deliveryEvents.some(officialResult));
+    if (!inquiry && submittedForReview && deliveryEvents.some(e =>
+        e.kind === 'result' && e.materialMode === 'pull' && (e.verification?.matterId || e.manualReview?.length))) {
+      directive = { ...directive, op: 'update', status: 'attention', actionType: 'accept' };
     }
     // An ordinary delivery may ask the user to check the result without a
     // structured choice or checklist. Keep production and pull checks below.
     if (!inquiry && !directive?.actionType && !directive?.options?.length && !directive?.acceptanceChecks?.length
       && (!directive?.status || ['attention', 'active'].includes(directive.status)) && !normalizedReceipts.length) {
-      const results = current.filter(e => e.kind === 'result');
+      const results = deliveryEvents.filter(e => e.kind === 'result');
       const words = [directive?.shortSub, directive?.needAction, ...results.map(e => e.text)];
       if (results.length || directive?.status === 'attention') words.push(cleanedText);
       const request = words.find(text => typeof text === 'string' && asksForAcceptance(text));
       // A generated invitation cannot turn a progress message into a delivery.
-      if (hasReviewDelivery(current) && !words.some(blocksManualAcceptance)) {
+      if (hasReviewDelivery(deliveryEvents) && !words.some(blocksManualAcceptance)) {
         implicitAcceptance = true;
         directive = { op: 'update', ...directive, status: 'attention',
           shortSub: directive?.shortSub || '团队已交付，待你验收',
@@ -3103,7 +3218,8 @@ function projectMatterTurn(store, {
             deliveryEvents = fresh;
           }
           if (kind === 'background' && prior.actionType === 'accept' && !question) {
-            if (retireConflictingSubmission(matter, deliveryEvents, normalizedEventRefs, timestamp)) {
+            if (retireConflictingSubmission(matter, deliveryEvents, normalizedEventRefs, timestamp,
+              state.projects.find(item => item.id === matter.projectId))) {
               matter.updatedAt = timestamp;
               store.save(PROJECTS_MATTERS_SETTING_ID, revision, state);
             }
@@ -3128,7 +3244,7 @@ function projectMatterTurn(store, {
             activateMatter(matter, summary);
             pushTimeline(matter, summary, { at: timestamp, workRef: newReceipt.workRef });
           }
-          trackVerification(matter, deliveryEvents, currentReceipts);
+          trackVerification(matter, deliveryEvents, currentReceipts, state.projects);
           const requireVerdict = requiresVerification(matter);
           let guardedSubmission = false;
           // Apply structured directive when present and within role guardrails.
@@ -3203,6 +3319,7 @@ function projectMatterTurn(store, {
                 const verdict = requireVerdict && kind === 'background' && submissionVerdict(matter, events);
                 const project = state.projects.find(item => item.id === matter.projectId);
                 const checks = verdict && verifiedChecks(matter, project, verdict, record);
+                const manual = requireVerdict && kind === 'background' && manualSubmission(matter, project, events, record);
                 delete matter.productionCheck;
                 delete matter.verification;
                 if (kind === 'background' && (directive.status === 'cancelled' || events.some(adverseReport) ||
@@ -3211,21 +3328,28 @@ function projectMatterTurn(store, {
                 } else if (production && ((!requireVerdict && !parsedChecks.length) || kind === 'background' && !record)) {
                   requireVerification(matter, '缺少生产实测记录');
                   matter.needAction = '当前工单缺少可核对的生产实测记录。请团队补齐部署版本、角色、入口、操作、结果与证据位置。';
-                } else if (requireVerdict && !checks) {
+                } else if (requireVerdict && !checks && !manual) {
                   requireVerification(matter, '缺少与当前验收标准一致的实测结论');
                 } else if (kind === 'background' && !guardedSubmission &&
                   (!hasReviewDelivery(deliveryEvents) || blocksManualAcceptance(cleanedText))) {
                   deferManualReview(matter);
                 } else {
                   if (record) matter.productionCheck = record;
-                  if (checks || record) matter.lastSubmission = submissionStamp(checks ? verdict : undefined, record);
-                  if (checks) {
+                  if (manual) {
+                    matter.lastSubmission = manual;
+                    matter.options = [];
+                    matter.shortSub = '团队已交付，待你验收';
+                    matter.needAction = '请核对本次交付的结果，确认后再点「验收通过」。';
+                    matter.acceptanceChecks = record ? normalizeChecks([record.action + ' · ' + record.observed], { truncate: true }) : parsedChecks;
+                  } else if (checks) {
+                    matter.lastSubmission = submissionStamp(verdict, record);
                     matter.verification = structuredClone(verdict);
                     matter.acceptanceChecks = checks;
                     matter.options = [];
                     matter.shortSub = '实测结论已核对，待你验收';
                     matter.needAction = '请核对本次交付与实测记录，确认是否符合原验收标准。';
                   } else {
+                    if (record) matter.lastSubmission = submissionStamp(undefined, record);
                     // A new delivery replaces the previous wait. Only its own
                     // summary and request may qualify or veto the new review.
                     if (kind === 'background') {
@@ -3325,12 +3449,13 @@ function projectMatterTurn(store, {
             }
 
             if (contextMatterTag?.matterId === matter.id && trimmedUser) {
-              const rework = reworkRequest(prior, trimmedUser);
+              const rework = reworkRequest(prior, trimmedUser, state.projects.find(item => item.id === prior.projectId));
               if (rework) {
                 // Capture the pre-turn record even if an append or replacement order changed the binding above.
                 retireReport(matter, prior);
-                const { reason, revision, excluded } = rework;
-                matter.rework = { reason, excluded };
+                const { revision, ...request } = rework;
+                const { reason } = request;
+                matter.rework = request;
                 matter.requirementsEpoch = revision;
                 matter.status = 'active';
                 matter.doneAt = null;
@@ -3457,7 +3582,7 @@ function projectMatterTurn(store, {
               peer.activeWorkRef = newReceipt.workRef;
               activateMatter(peer, `已随这批事项一起提交给团队（${newReceipt.workRef}）`);
               if (conversationId && !peer.conversationId) peer.conversationId = conversationId;
-              trackVerification(peer, [], normalizedReceipts);
+              trackVerification(peer, [], normalizedReceipts, state.projects);
               recheckSubmission(peer, state.projects);
               pushTimeline(peer, peer.shortSub, { at: timestamp, workRef: newReceipt.workRef });
               peer.updatedAt = timestamp;
@@ -3540,7 +3665,7 @@ export function recordBackgroundAutonomyReceipt(store, { matterId, batchId, rece
           matter.activeWorkRef = receipt.workRef;
           if (!matter.activeQuestionId || matter.activeQuestionId === receipt.questionId) matter.activeQuestionId = null;
         }
-        trackVerification(matter, [], [receipt]);
+        trackVerification(matter, [], [receipt], state.projects);
         if (countKey) {
           if (sameGrant) matter.autoContinueCount = (matter.autoContinueCount || 0) + 1;
           if (proof && receipt.commandId) {

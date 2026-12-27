@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { delegationWithHostMaterials } from './fixtures/authorized-materials.ts'
+import { TextCache } from '../src/app/cache.ts'
+import { readResource, type ResourceHost } from '../src/app/resources.ts'
 import { Store } from '../src/app/store.ts'
+import { inputResource } from '../src/executor/dsh.ts'
 import { family } from '../src/kv.ts'
 import { Engine, key, latestAssignment } from '../src/core/index.ts'
 import type { Policy, Ticket, Trigger } from '../src/core/index.ts'
@@ -107,7 +110,8 @@ async function parallelFixture(child: (request: DelegationRequest) => Reply | Pr
 
 /** Keep the two independent child receipts across a full restart of the parent. */
 async function pollingPair(qa: Reply = { status: 'completed', summary: 'First result' },
-  review: Reply = { status: 'running', summary: 'Second result' }, onAnswer?: (reply: Reply, request: DelegationRequest) => void) {
+  review: Reply = { status: 'running', summary: 'Second result' },
+  onControl?: (reply: Reply, request: DelegationRequest) => DelegationSnapshot['receipts'][string] | void) {
   const calls: DelegationRequest[] = [], receipts = new Map<string, DelegationSnapshot['receipts']>()
   const operations = (id: string) => calls.filter(r => r.targetInstanceId === id).map(r => r.operation)
   const child = (request: DelegationRequest): Reply => {
@@ -116,9 +120,9 @@ async function pollingPair(qa: Reply = { status: 'completed', summary: 'First re
     if (request.operation === 'submit') receipts.set(id, {})
     const applied = receipts.get(id)
     if (!applied) return { status: 'missing', ticketId: undefined, assignmentId: undefined, summary: undefined }
-    if (request.operation !== 'query') applied[request.commandId] = 'applied'
     const reply = id === 'qa' ? qa : review
-    if (request.operation === 'answer') onAnswer?.(reply, request)
+    if (request.operation === 'append' || request.operation === 'answer') applied[request.commandId] = onControl?.(reply, request) ?? 'applied'
+    else if (request.operation !== 'query') applied[request.commandId] = 'applied'
     return { ticketId: 'ticket-' + id, assignmentId: 'assignment-' + id, receipts: { ...applied },
       ...(request.operation === 'stop' ? { status: 'stopped' as const, executionStopped: true, awaitingWorker: reply.awaitingWorker } : reply) }
   }
@@ -194,10 +198,14 @@ it('assembles one local review on recovery when both terminal snapshots predate 
 })
 
 it.each(['denied', 'missing', 'awaiting worker'] as const)('refreshes an inconsistent settled append (%s) before local recovery', async fault => {
-  const pair = await pollingPair(), { h, operations } = pair
+  const qa: Reply = { status: 'running' }
+  const pair = await pollingPair(qa), { h, operations } = pair
   const inputs = [h.input('append', 'first'), h.input('append', 'second')]
   await h.proxy.tick()
   expect(h.current().undelivered).toEqual([])
+  qa.status = 'completed'
+  h.restart()
+  await h.proxy.tick()
   const first = h.row('qa'), second = h.row('review')
   const binding = family<typeof first, [string]>('process-delegation:out:')
   const ticketId = h.current().id, assignmentId = h.assignment().id
@@ -478,21 +486,266 @@ it.each(['unrelated receipt', 'pending receipt', 'missing assignment', 'undelive
     expect(h.assignment().resultReviews).toBeUndefined()
   })
 
-it.each(['append', 'stop'] as const)('immediately delivers %s to both the parked and the throttled branch', async operation => {
+it('immediately delivers stop to both the parked and the throttled branch', async () => {
   const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
   try {
     const { h, operations } = await pollingPair()
-    const input = operation === 'append' ? h.input('append', 'followup') : undefined
-    if (operation === 'stop') h.engine.stopTicket(h.current().id, 'Cancel the group')
+    h.engine.stopTicket(h.current().id, 'Cancel the group')
     await h.proxy.tick()
     for (const id of ['qa', 'review']) {
-      expect(operations(id)).toEqual(['query', operation])
-      if (operation === 'stop') expect(h.row(id)).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
-      else expect(Object.values(h.row(id).commands)).toMatchObject([{ inputId: input!.id, settled: true }])
+      expect(operations(id)).toEqual(['query', 'stop'])
+      expect(h.row(id)).toMatchObject({ finished: true, snapshot: { executionStopped: true } })
     }
-    if (input) expect(h.current().undelivered).not.toContain(input.id)
     expect(h.reviews).toEqual([])
   } finally { now.mockRestore() }
+})
+
+it.each(['completed', 'failed', 'stopped', 'completion race'] as const)(
+  'keeps a parallel append visible for combined review without polling the finished sibling (%s)', async scenario => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    try {
+      const race = scenario === 'completion race'
+      const qa: Reply = { status: race ? 'running' : scenario, executionStopped: scenario === 'failed' || scenario === 'stopped' }
+      const { h, review, operations } = await pollingPair(qa, undefined, (reply, request) => {
+        if (request.targetInstanceId === 'qa') { reply.status = 'completed'; return 'conflict' }
+      })
+      const failures = vi.spyOn(h.engine, 'deliveryFailed')
+      const before = h.row('qa'), input = h.input('append', 'followup')
+      await h.proxy.tick()
+      const sent = race ? ['query', 'append'] : []
+      expect(operations('qa')).toEqual(sent)
+      if (race) expect(h.row('qa').snapshot?.receipts[key(before.request.delegationId, 'input', input.id)]).toBe('conflict')
+      else expect(h.row('qa')).toEqual(before)
+      expect(operations('review')).toEqual(['query', 'append'])
+      const id = key(h.row('review').request.delegationId, 'input', input.id)
+      expect(h.row('review').commands[id]).toMatchObject({ inputId: input.id, settled: true, request: { text: 'read requirement followup' } })
+      expect(h.row('review').snapshot?.receipts[id]).toBe('applied')
+      expect(h.current().delivery).toBeUndefined()
+      expect(failures).not.toHaveBeenCalled()
+      expect(h.current().undelivered).toEqual([])
+      expect(h.current().inputs.find(i => i.id === input.id)).toMatchObject({ deliveredTo: h.assignment().id, readAt: expect.any(String) })
+      for (let i = 0; i < 15; i++) {
+        now.mockReturnValue(Date.now() + 250)
+        await h.proxy.tick()
+      }
+      expect(operations('review').slice(2)).toEqual(Array(4).fill('query'))
+      expect(h.reviews).toEqual([])
+      review.status = 'completed'
+      now.mockReturnValue(Date.now() + 2000)
+      await h.proxy.tick()
+      expect(operations('qa')).toEqual(sent)
+      expect(h.reviews).toHaveLength(1)
+      const host = { store: h.store, masterId: 'parent', pages: new TextCache(10000), sourceLink: async () => ({}) } as unknown as ResourceHost
+      const read = (path: string) => readResource(host, path, undefined, undefined)
+      const resource = inputResource(h.current().id, input.id)
+      expect(await read(`ticket/${h.current().id}/review/${h.reviews[0]}`)).toMatchObject({
+        dossier: { inputs: { items: expect.arrayContaining([expect.objectContaining({ trigger_id: 'followup', read: resource })]) } },
+      })
+      expect(await read(resource)).toMatchObject({ text: expect.stringContaining('read requirement followup') })
+      if (qa.status === 'completed') expect(h.accept().ended?.outcome).toBe('completed')
+      else expect(() => h.accept()).toThrow()
+    } finally { now.mockRestore() }
+  })
+
+it.each(['failed', 'stopped'] as const)('still broadcasts an append without proof that a %s child stopped', async status => {
+  const { h, operations } = await pollingPair({ status })
+  h.input('append', 'followup')
+  await h.proxy.tick()
+  for (const target of ['qa', 'review']) expect(operations(target)).toEqual(['query', 'append'])
+  expect(h.current().undelivered).toEqual([])
+})
+
+it.each(['applied', 'conflict'] as const)('waits for the other append RPC before reporting a terminal refusal (%s)', async outcome => {
+  const slow = Promise.withResolvers<Reply>()
+  const h = await parallelFixture(request => {
+    if (request.operation !== 'append') return { status: 'running' }
+    if (request.targetInstanceId === 'review') return slow.promise
+    return { status: 'completed', receipts: { [request.commandId]: 'conflict' } }
+  }, 'parallel')
+  await h.proxy.tick()
+  const input = h.input('append', 'followup')
+  const failures = vi.spyOn(h.engine, 'deliveryFailed')
+  const ticking = h.proxy.tick()
+  await new Promise(resolve => setImmediate(resolve))
+  const command = Object.values(h.row('review').commands)[0]!
+  try {
+    expect(Object.values(h.row('qa').commands)).toMatchObject([{ settled: true, rejected: true }])
+    expect(command.settled).not.toBe(true)
+    expect(h.current().undelivered).toContain(input.id)
+    expect(h.current().delivery).toBeUndefined()
+    expect(failures).not.toHaveBeenCalled()
+  } finally {
+    slow.resolve({ status: outcome === 'applied' ? 'running' : 'completed', receipts: { [command.request.commandId]: outcome } })
+    await ticking
+  }
+  if (outcome === 'applied') {
+    expect(failures).not.toHaveBeenCalled()
+    expect(h.current().delivery).toBeUndefined()
+    expect(h.current().undelivered).toEqual([])
+  } else {
+    expect(failures).toHaveBeenCalledTimes(1)
+    expect(h.current().delivery?.error).toContain('rejected append: conflict')
+    expect(h.current().undelivered).toEqual([input.id])
+  }
+})
+
+it.each(['conflict', 'missing', 'legacy'] as const)('keeps an unconfirmed append when the first query after transport loss shows completion (%s)', async receipt => {
+  let refused: string | undefined
+  let attempts = 0
+  const applied: DelegationSnapshot['receipts'] = {}
+  const child = (request: DelegationRequest): Reply => {
+    if (request.targetInstanceId === 'qa') {
+      if (request.operation === 'append') {
+        attempts++
+        refused = request.commandId
+        throw new Error(receipt === 'conflict' ? 'Child refused while running, reply lost' : 'Request lost')
+      }
+      if (refused) return { status: 'completed', receipts: receipt === 'conflict' ? { [refused]: 'conflict' } : {} }
+    }
+    if (request.operation === 'append') applied[request.commandId] = 'applied'
+    return { status: 'running', receipts: { ...applied } }
+  }
+  const h = await parallelFixture(child, 'parallel')
+  await h.proxy.tick()
+  const input = h.input('append', 'lost')
+  await h.proxy.tick()
+  expect(h.row('qa').snapshot?.status).toBe('running')
+  expect(h.row('qa').error).toContain(receipt === 'conflict' ? 'reply lost' : 'Request lost')
+  const row = h.row('qa')
+  expect(row.commands[refused!]?.appendAttempt).toBe('sent')
+  if (receipt === 'legacy') {
+    delete row.commands[refused!]!.appendAttempt
+    h.store.set(family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, h.assignment().id, 'qa')), row)
+  }
+  expect(Object.values(h.row('review').commands)).toMatchObject([{ settled: true, inputId: input.id }])
+  const now = vi.spyOn(Date, 'now').mockReturnValue(h.row('qa').retryAt! + 1)
+  try {
+    const resumed = await parallelFixture(child, 'parallel', undefined, h.closeForRestart())
+    await resumed.proxy.tick()
+    expect(resumed.row('qa').snapshot?.status).toBe('completed')
+    expect(resumed.row('qa').snapshot?.receipts[refused!]).toBe(receipt === 'conflict' ? 'conflict' : undefined)
+    expect(resumed.row('qa').commands[refused!]).toMatchObject({ settled: true, rejected: true })
+    expect(resumed.current().undelivered).toEqual([input.id])
+    expect(resumed.current().delivery?.error).toContain(receipt === 'conflict' ? 'rejected append: conflict' : '无法确认追加内容是否送达')
+    expect(resumed.current().inputs.find(i => i.id === input.id)).not.toHaveProperty('deliveredTo')
+    await resumed.proxy.tick()
+    expect(resumed.current().undelivered).toEqual([input.id])
+    expect(attempts).toBe(1)
+  } finally { now.mockRestore() }
+})
+
+it('recovers a persisted direct terminal conflict only once the sibling Worker consumes that exact append', async () => {
+  let rejected!: DelegationRequest
+  const qa: Reply = { status: 'running' }
+  const pair = await pollingPair(qa, undefined, (reply, request) => {
+    if (request.targetInstanceId === 'qa') { reply.awaitingWorker = [request.commandId]; return }
+    rejected = request
+    reply.status = 'completed'
+    return 'conflict'
+  })
+  const { h, operations } = pair, input = h.input('append', 'followup')
+  const failures = vi.spyOn(h.engine, 'deliveryFailed')
+  await h.proxy.tick()
+  expect(h.current().undelivered).toContain(input.id)
+  expect(failures).not.toHaveBeenCalled()
+  expect(h.row('review').commands[rejected.commandId]).toMatchObject({ settled: true, rejected: true, inputId: input.id })
+  // A delivery error can survive a restart separately from the direct reply.
+  h.engine.deliveryFailed(h.current().id, h.assignment().id, 'Child review rejected append: conflict')
+  const resumed = await pair.restart(h)
+  await resumed.proxy.tick()
+  expect(resumed.current().undelivered).toContain(input.id)
+  delete qa.awaitingWorker
+  await resumed.proxy.tick()
+  expect(operations('review')).toEqual(['query', 'append'])
+  expect(resumed.current().undelivered).toEqual([])
+  expect(resumed.current().delivery).toBeUndefined()
+  for (const target of ['qa', 'review']) expect(operations(target).filter(op => op === 'append')).toHaveLength(1)
+  const calls = operations('review')
+  resumed.restart()
+  await resumed.proxy.tick()
+  expect(operations('review')).toEqual(calls)
+})
+
+it.each([false, true])('never treats a legacy terminal snapshot as a direct refusal (inferred flag %s)', async inferred => {
+  const qa: Reply = { status: 'running' }
+  const pair = await pollingPair(qa, undefined, (reply, request) => {
+    if (request.targetInstanceId === 'qa') { reply.awaitingWorker = [request.commandId]; return }
+    reply.status = 'completed'
+    return 'conflict'
+  })
+  const { h } = pair, input = h.input('append', 'followup')
+  await h.proxy.tick()
+  const row = h.row('review')
+  const id = key(row.request.delegationId, 'input', input.id)
+  row.commands[id] = { request: row.commands[id]!.request, inputId: input.id, settled: true, rejected: true,
+    ...(inferred && { terminalConflict: true }) }
+  h.store.set(family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, h.assignment().id, 'review')), row)
+  h.engine.deliveryFailed(h.current().id, h.assignment().id, 'Child review rejected append: conflict')
+  const resumed = await pair.restart(h)
+  await resumed.proxy.tick()
+  expect(resumed.current().undelivered).toContain(input.id)
+  delete qa.awaitingWorker
+  await resumed.proxy.tick()
+  expect(resumed.current().undelivered).toEqual([input.id])
+  expect(resumed.current().delivery?.error).toContain('rejected append: conflict')
+  expect(resumed.row('review').commands[id]).toMatchObject({ settled: true, rejected: true })
+})
+
+it.each(['both conflict', 'running conflict', 'terminal denial', 'answer denial'] as const)(
+  'retains the delivery error and original input after a parallel rejection (%s)', async fault => {
+    const answering = fault === 'answer denial'
+    const qa: Reply = answering ? { status: 'blocked', question: { id: 'choice', text: 'Proceed?' } } : { status: 'running' }
+    const { h, operations } = await pollingPair(qa, undefined, (reply, request) => {
+      if (fault === 'both conflict') { reply.status = 'completed'; return 'conflict' }
+      if (request.targetInstanceId !== 'qa') return
+      if (fault === 'terminal denial') reply.status = 'completed'
+      return fault === 'running conflict' ? 'conflict' : 'denied'
+    })
+    const operation = answering ? 'answer' : 'append', input = h.input(operation, 'followup')
+    await h.proxy.tick()
+    expect(operations('qa')).toEqual(['query', operation])
+    if (!answering) expect(operations('review')).toEqual(['query', 'append'])
+    expect(h.current().delivery?.error).toContain(`rejected ${operation}:`)
+    expect(h.current().undelivered).toContain(input.id)
+    expect(h.current().inputs.find(i => i.id === input.id)).not.toHaveProperty('deliveredTo')
+    if (fault === 'both conflict') expect(() => h.accept()).toThrow(/Unconsumed/)
+  })
+
+it.each(['running', 'completed'] as const)('preserves the first rejection when the second append succeeds (%s)', async status => {
+  const { h } = await pollingPair({ status: 'running' }, undefined, (reply, request) => {
+    if (request.targetInstanceId !== 'qa') return
+    if (request.text === 'read requirement first') return 'conflict'
+    reply.status = status
+  })
+  const first = h.input('append', 'first'), second = h.input('append', 'second')
+  await h.proxy.tick()
+  expect(h.current().undelivered).toEqual([first.id])
+  expect(h.current().delivery?.error).toContain('rejected append: conflict')
+  expect(h.current().inputs.find(i => i.id === second.id)).toMatchObject({ deliveredTo: h.assignment().id })
+})
+
+it('does not excuse a persisted running rejection when the first query after restart shows completion', async () => {
+  const qa: Reply = { status: 'running' }
+  const pair = await pollingPair(qa, undefined, (_, r) => r.targetInstanceId === 'qa' ? 'conflict' : undefined)
+  const h = pair.h, first = h.input('append', 'first')
+  await h.proxy.tick()
+  const row = h.row('qa')
+  delete row.commands[key(row.request.delegationId, 'input', first.id)]!.appendAttempt
+  h.store.set(family<typeof row, [string]>('process-delegation:out:')(key(h.current().id, h.assignment().id, 'qa')), row)
+  qa.status = 'completed'
+  const resumed = await pair.restart(h)
+  await resumed.proxy.tick()
+  expect(resumed.current().undelivered).toEqual([first.id])
+  expect(resumed.current().delivery?.error).toContain('rejected append: conflict')
+})
+
+it('keeps a completed sibling parked when the only open recipient refuses an append', async () => {
+  const { h, operations } = await pollingPair(undefined, undefined, () => 'denied')
+  const input = h.input('append', 'rejected')
+  for (let count = 0; count < 4; count++) await h.proxy.tick()
+  expect(operations('qa')).toEqual([])
+  expect(h.current().delivery?.error).toContain('rejected append: denied')
+  expect(h.current().undelivered).toContain(input.id)
 })
 
 it.each(['completed', 'running'] as const)('retains the verified stop when the other producer changes to %s during handoff', async status => {
@@ -631,7 +884,9 @@ for (const operation of ['submit', 'append', 'answer'] as const) {
     h.input('answer', 'choice')
     await h.proxy.tick()
     h.input('append', 'update')
+    await h.proxy.tick()
     qa.status = pair.review.status = 'completed'
+    h.restart()
     await h.proxy.tick()
     const assignment = h.assignment(), review = assignment.resultReviews!.at(-1)!
     await h.proxy.prepareReview(h.current().id, assignment.id, review.id)
@@ -661,9 +916,13 @@ for (const operation of ['submit', 'append', 'answer'] as const) {
 }
 
 it('repairs an append receipt on a drained sibling without replacing its result with the stop response', async () => {
-  const pair = await pollingPair(), { h, review, operations } = pair
+  const qa: Reply = { status: 'running' }
+  const pair = await pollingPair(qa), { h, review, operations } = pair
   h.input('append', 'more')
+  await h.proxy.tick()
+  qa.status = 'completed'
   review.status = 'failed'
+  h.restart()
   await h.proxy.tick()
   review.status = 'running'
   await expect(h.proxy.prepareReview(h.current().id, h.assignment().id, h.reviews.at(-1)!)).rejects.toThrow(/result changed/)

@@ -3,7 +3,8 @@ import { latestAssignment, reportReference, type ConsumptionReceipt, type Ticket
 import { fingerprint, GatewayFault, type Command, type GatewayEvent, type SuperagentBackend, type WorkLink } from './contracts.ts'
 import type { GatewayLedger } from './ledger.ts'
 
-export type VerificationProjection = (ticketId: string, workRef: string, reportRef?: string) => Pick<GatewayEvent, 'materialMode' | 'verification' | 'verifications'>
+export type VerificationProjection = (ticketId: string, workRef: string, reportRef?: string) =>
+  Pick<GatewayEvent, 'materialMode' | 'verification' | 'verifications' | 'manualReview' | 'officialReport'> & { deferResult?: boolean }
 export type WorkerStopNotice = { operationId: string; ticketId: string; decisionId: string; phase: 'pending' | 'settled' }
 type StopFence = { notice: WorkerStopNotice; pendingAck?: boolean; sending?: Promise<void>; retryAt?: number }
 
@@ -170,8 +171,10 @@ export function snapshotEvents(work: WorkLink, ticket: Ticket, project?: Verific
   const events: GatewayEvent[] = []
   const add = (kind: GatewayEvent['kind'], identity: string, text: string, extra: Partial<GatewayEvent> = {}) => {
     const key = semanticKey(work.workRef,kind,identity)
+    const { deferResult, ...proof } = project?.(ticket.id, work.workRef, extra.reportRef) ?? {}
+    if (deferResult && kind === 'result') return
     events.push({ id: key, semanticKey: key, workRef: work.workRef, conversationId: work.conversationId,
-      kind, text, at: ticket.updatedAt, actionable: true, ...extra, ...project?.(ticket.id, work.workRef, extra.reportRef) })
+      kind, text: proof.officialReport?.summary ?? text, at: ticket.updatedAt, actionable: true, ...extra, ...proof })
   }
   if (ticket.cancellation) {
     add('receipt', ticket.ended ? 'cancelled' : 'cancelling', ticket.ended ? '已取消' : '正在取消，等待确认', { actionable: false })

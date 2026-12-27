@@ -85,9 +85,13 @@ function ingest(ledger: GatewayLedger, identity: Identity, message: OutboundMess
   const kind: GatewayEvent['kind'] = context?.purpose === 'attention' && context.attentionId ? 'question'
     : context?.purpose === 'result' && context.reportRef ? 'result' : message.kind === 'acknowledgement' ? 'receipt' : 'message'
   const key = semanticKey(work.workRef,kind, context?.attentionId ?? context?.reportRef ?? message.id)
+  const { deferResult, ...proof } = (work.ticketId
+    ? project?.(work.ticketId, work.workRef, kind === 'result' ? context?.reportRef : undefined) : undefined) ?? {}
+  // The pump publishes the accepted report after the review commits.
+  if (kind === 'result' && deferResult) return
   ledger.receiveEvent(`outbox:${message.id}`,message,{ id: key, semanticKey: key, workRef: work.workRef,
-    conversationId: work.conversationId, kind, text: message.text, at: new Date().toISOString(), actionable: kind !== 'receipt',
-    ...work.ticketId && project?.(work.ticketId, work.workRef, context?.reportRef),
+    conversationId: work.conversationId, kind, text: proof.officialReport?.summary ?? message.text,
+    at: new Date().toISOString(), actionable: kind !== 'receipt', ...proof,
     ...(context?.attentionId ? { attentionId: context.attentionId } : {}), ...(context?.reportRef ? { reportRef: context.reportRef } : {}) })
 }
 /** Public SourceContext adapter; absent capabilities fail closed instead of reaching private Runtime fields. */
