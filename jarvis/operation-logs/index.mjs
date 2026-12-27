@@ -6,6 +6,7 @@ import { workMatterLookup } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { setImmediate as yieldToIO } from 'node:timers/promises';
+export { attachTimelineArtifacts } from './timeline-artifacts.mjs';
 
 // A profile owns one log store. Forked logs include a copied prefix that never executed here.
 function historyBinding(binding,session) {

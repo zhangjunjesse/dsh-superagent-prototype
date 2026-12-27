@@ -2,10 +2,15 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { duplexPair } from 'node:stream';
+import { createHash } from 'node:crypto';
+import { GatewayLedger, key } from '../../lib/jarvis-gateway.js';
+import { Store } from '../../lib/process-runtime.js';
 import { createJarvisHandler, apply } from './index.mjs';
-import { OperationLogs } from '../operation-logs/index.mjs';
+import { TaskVisibility } from './task-visibility.mjs';
+import { OperationLogs, attachTimelineArtifacts } from '../operation-logs/index.mjs';
 import { UserError } from '../config.mjs';
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import fs, { mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 
@@ -37,10 +42,10 @@ function send(url, { method, headers, body, createConnection }) {
   });
 }
 
-async function host(t, logs, connection = { requestRejection: req => req.headers['x-test-login'] === 'yes' ? undefined : 401 }) {
+async function host(t, logs, connection = { requestRejection: req => req.headers['x-test-login'] === 'yes' ? undefined : 401 }, { system, tasks } = {}) {
   const ctx = { webServer: { port: 0 }, connection };
   const runtime = { state: async () => ({ runtime: 'dsh', turns: [], active: null }) };
-  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'fixture-csrf', logs }));
+  const server = createServer(createJarvisHandler(ctx, runtime, { csrf: 'fixture-csrf', logs, system, tasks }));
   const { port, createConnection } = await listen(t, server);
   ctx.webServer.port = port;
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
@@ -473,6 +478,470 @@ test('timeline HTTP returns the verified usage and safe coverage of the same arc
   assert.deepEqual(page.value.coverage,(await request('/api/logs')).value.coverage);
   assert.deepEqual(page.value.coverage,(await request('/api/logs/usage')).value.coverage);
   assert.equal(logs.store.changes(),before);
+});
+
+const artifactAt = seconds => new Date(Date.UTC(2026, 0, 1, 0, 0, seconds)).toISOString();
+const digest = text => createHash('sha256').update(text).digest('hex');
+
+async function artifactHost(t) {
+  const rootDir = mkdtempSync(join(realpathSync(tmpdir()), 'logs-artifacts-'));
+  const ids = ['root', 'dept-spec', 'dept-dev'], stores = {}, configs = {}, tickets = {}, calls = [];
+  const trace = 'work:root:JW-sample', workRef = 'JW-sample';
+  const logs = new OperationLogs({}, { dataFile: ':memory:' });
+  await logs.start();
+  clearTimeout(logs.timer);
+  logs.timer = undefined;
+  const save = id => stores[id].tickets.save(tickets[id]);
+  for (const [i, id] of ids.entries()) {
+    const stateDir = join(rootDir, 'instances', id, 'state'), workspace = join(rootDir, 'files', id);
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    configs[id] = { stateDir, workspace };
+    stores[id] = new Store(join(stateDir, 'orchestrator.sqlite'));
+    tickets[id] = { id: 'case-' + i, decisionId: 'decision-' + i, origin: { triggerId: 'trigger-' + i },
+      title: '整理报告', execution: { directory: workspace }, inputs: [], undelivered: [], updatedAt: artifactAt(40),
+      assignments: [{ id: 'round-' + i, state: 'running', startedAt: artifactAt(10) }] };
+    save(id);
+    for (const traceId of [trace, 'ticket:' + id + ':' + tickets[id].id]) {
+      for (const [n, event] of ['step/start', 'step/end'].entries()) {
+        logs.store.append({ at: artifactAt(10 + 30 * n), organizationId: id, organizationName: '部门' + i,
+          event, level: 'info', role: 'worker', title: '执行', summary: '整理报告', traceId,
+          refs: { ticketId: tickets[id].id }, detail: {} }, [traceId, i, n].join('-'));
+      }
+    }
+  }
+  const identity = { deploymentId: 'sample', principalId: 'user' }, at = artifactAt(0);
+  const ledger = new GatewayLedger(join(configs.root.stateDir, 'jarvis-gateway.sqlite'), identity);
+  t.after(async () => {
+    ledger.close();
+    for (const store of Object.values(stores)) store.close();
+    await logs.close();
+    assert.equal(dirname(resolve(rootDir)), realpathSync(tmpdir()));
+    assert.ok(basename(rootDir).startsWith('logs-artifacts-'));
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  ledger.enqueue({ id: 'cmd', workRef, triggerId: 'trigger-0', threadId: 'thread', operation: 'new', hash: 'hash',
+    identity, receivedAt: at, summary: '整理报告', quote: '整理报告', references: [],
+    origin: { conversationId: 'chat', userMessageId: 'msg', text: '整理报告', source: 'user', at } });
+  ledger.settle('cmd', { commandId: 'cmd', payloadHash: 'hash', triggerId: 'trigger-0', outcome: 'applied', ticketId: tickets.root.id, at });
+  function delegate(from, to, artifacts = []) {
+    const parent = tickets[from], child = tickets[to], assignment = parent.assignments.at(-1);
+    const request = { targetInstanceId: to, operation: 'submit', commandId: 'send-' + to, delegationId: 'link-' + to,
+      parentTicketId: parent.id, parentAssignmentId: assignment.id, parentDecisionId: parent.decisionId };
+    const parallelTarget = assignment.executionTargets?.includes(to) ? to : undefined;
+    if (!parallelTarget) assignment.executionTarget = to;
+    save(from);
+    const outKey = parallelTarget ? key(parent.id, assignment.id, to) : key(parent.id, assignment.id);
+    stores[from].set('process-delegation:out:' + outKey, { request, parallelTarget,
+      snapshot: { delegationId: request.delegationId, parentTicketId: parent.id, parentAssignmentId: assignment.id,
+        childInstanceId: to, ticketId: child.id, assignmentId: child.assignments.at(-1).id, status: 'running', receipts: {}, artifacts } });
+    child.mandate = { basis: { via: 'delegation', delegation: { ...request, parentInstanceId: from } } };
+    save(to);
+  }
+  const record = method => () => { calls.push(method); throw new Error(method); };
+  const system = { rootDir, nodes: ids.map((id, i) => ({ id, parent: ids[i - 1] ?? null, name: '部门' + i })),
+    management: record('management'), manager: { status: () => ({ instances: ids.map(instanceId => ({ instanceId, phase: 'stopped' })) }),
+      instance: id => ({ config: configs[id] }), start: record('start'), wakeTarget: record('wakeTarget'), managementOwner: record('managementOwner'),
+      state: record('state'), gateway: record('gateway'), management: record('manager.management') } };
+  const tasks = new TaskVisibility({ system });
+  const request = await host(t, logs, undefined, { system, tasks });
+  const read = async (traceId = trace) => {
+    const page = await request('/api/logs/timeline?trace=' + encodeURIComponent(traceId));
+    assert.equal(page.status, 200);
+    assert.equal(page.headers['cache-control'], 'no-store');
+    assert.ok(!page.text.includes(rootDir));
+    assert.deepEqual(calls, []);
+    return Object.fromEntries(page.value.lanes.map(lane => [lane.organizationId, lane]));
+  };
+  const index = id => join(configs[id].stateDir, 'task-files.json');
+  const versionPath = (id, item) => join(configs[id].stateDir, 'task-artifact-versions', digest(tickets[id].id),
+    digest(item.assignmentId), item.version.sha256, item.path);
+  const register = (id, data) => writeFileSync(index(id), JSON.stringify({ version: 1, tasks: {
+    [tickets[id].id]: { workspace: configs[id].workspace, ...data }, unrelated: { artifacts: [{ path: 'unrelated.txt' }] },
+  } }));
+  return { read, request, logs, delegate, save, configs, tickets, stores, ledger, index, register, versionPath, tasks, system };
+}
+
+test('timeline HTTP reads registered files through verified delegations before rollup and retains earlier versions', async t => {
+  const { read, request, logs, delegate, save, configs, tickets, stores, ledger, index, register, versionPath } = await artifactHost(t);
+  const spec = 'dept-spec', dev = 'dept-dev', child = tickets[dev];
+  tickets[spec].assignments[0].executionTargets = [dev, 'dept-review'];
+  save(spec);
+  child.assignments[0].report = { state: 'progress', at: artifactAt(35) };
+  child.assignments.unshift({ id: 'first', state: 'ended', endedAt: artifactAt(20) });
+  delegate('root', spec, [{ title: '无效记录' }]);
+  delegate(spec, dev);
+  writeFileSync(join(configs.root.workspace, 'notes.txt'), '说明');
+  writeFileSync(join(configs[spec].workspace, 'preview.PNG'), '图片');
+  register('root', { artifacts: [{ path: 'notes.txt', title: '  说明  ' }] });
+  register(spec, { artifacts: [{ path: 'preview.PNG' }] });
+  const contents = '# 报告', path = '输出/report.md', assignmentId = 'round-2', bundle = digest('bundle');
+  const version = { path, sha256: digest(contents), size: Buffer.byteLength(contents), bundle };
+  const prior = { path, assignmentId: 'first', version: { path, sha256: digest('old'), size: 3 } };
+  const current = { path, assignmentId, version };
+  for (const item of [prior, current]) {
+    const file = versionPath(dev, item);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, item === current ? contents : 'old');
+  }
+  register(dev, { currentBundle: { assignmentId, bundle }, artifacts: [{ path }], versions: [
+    prior, current, { ...current, version: { ...version, bundle: digest('replaced') } },
+    { ...current, assignmentId: 'absent' },
+  ] });
+  const snapshot = () => [...Object.values(stores).map(store => store.db.prepare('SELECT value FROM ticket').all()),
+    ledger.db.prepare('SELECT * FROM commands').all(), ...Object.keys(configs).map(id => readFileSync(index(id), 'utf8')), logs.store.changes()];
+  const before = snapshot(), lanes = await read();
+  assert.deepEqual(snapshot(), before);
+  assert.equal(lanes.root.artifacts[0].title, '说明');
+  assert.equal(lanes[spec].artifacts[0].kind, 'image');
+  assert.equal(lanes[spec].artifacts[0].ext, 'png');
+  for (const lane of Object.values(lanes)) {
+    assert.deepEqual(lane.segments.flatMap(segment => segment.artifacts), lane.artifacts);
+  }
+  const prefix = '/jarvis/api/system/dept-dev/artifacts/case-2/';
+  const suffix = encodeURIComponent('输出') + '/report.md';
+  const url = prefix + '@version/round-2/' + bundle + '/' + suffix;
+  const oldUrl = prefix + '@version/first/' + prior.version.sha256 + '/' + suffix;
+  const files = lanes[dev].artifacts;
+  assert.deepEqual(files.map(item => item.url).sort(), [oldUrl, url].sort());
+  assert.equal(files.find(item => item.url === oldUrl).at, artifactAt(20));
+  const expected = { url, downloadUrl: url + '?download=1', title: 'report.md', name: 'report.md', ext: 'md', kind: 'doc',
+    size: version.size, at: artifactAt(35), organizationId: dev, ticketId: child.id, assignmentId };
+  assert.deepEqual(files.find(item => item.url === url), expected);
+  assert.deepEqual((await read('ticket:dept-dev:case-2'))[dev].artifacts, files);
+  child.assignments.at(-1).execution = { disposition: 'waiting' };
+  save(dev);
+  assert.deepEqual((await read())[dev].artifacts, files);
+  child.ended = { outcome: 'completed', at: artifactAt(40) };
+  save(dev);
+  assert.deepEqual((await read())[dev].artifacts, files);
+  for (const [link, body] of [[lanes.root.artifacts[0].url, '说明'], [lanes[spec].artifacts[0].url, '图片'],
+    [url, contents], [oldUrl, 'old'], [expected.downloadUrl, contents]]) {
+    const response = await request(link.slice('/jarvis'.length));
+    assert.equal(response.status, 200);
+    assert.equal(response.text, body);
+  }
+  const artifact = (link, title) => ({ instanceId: dev, ticketId: child.id, url: link, downloadUrl: link + '?download=1', title });
+  const unregistered = prefix + 'status.log', superseded = url.replace(bundle, digest('replaced'));
+  writeFileSync(join(configs[dev].workspace, 'status.log'), '未登记');
+  delegate(spec, dev, [artifact(url, '核对报告'), artifact(unregistered, '未登记文件'), artifact(superseded, '已替换文件'),
+    artifact(prefix + '%2e%2e/extra.txt', '无效路径')]);
+  const merged = (await read())[dev].artifacts;
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged.find(item => item.url === url), { ...expected, title: '核对报告' });
+  assert.deepEqual(merged.find(item => item.url === oldUrl), files.find(item => item.url === oldUrl));
+  assert.equal(merged.some(item => item.url === superseded || item.url === unregistered), false);
+  assert.equal((await request(unregistered.slice('/jarvis'.length))).status, 404);
+  const registration = readFileSync(index(dev));
+  rmSync(index(dev));
+  assert.deepEqual((await read())[dev].artifacts, [], 'delegation cannot replace a missing file index');
+  writeFileSync(index(dev), registration);
+  child.mandate.basis.delegation.parentAssignmentId = 'wrong';
+  save(dev);
+  assert.deepEqual((await read())[dev].artifacts, []);
+});
+
+test('timeline keeps only the last published bundle of each earlier round, including all its files', async t => {
+  const { read, request, register, tickets, versionPath, save } = await artifactHost(t);
+  const id = 'dept-dev', task = tickets[id], trace = 'ticket:' + id + ':' + task.id;
+  task.assignments.unshift({ id: 'first', state: 'ended', endedAt: artifactAt(20) });
+  save(id);
+  const versions = [];
+  // TaskFiles appends each newly published set of files to the same history.
+  function publish(assignmentId, contents) {
+    const entries = Object.entries(contents).map(([path, text]) => ({ path, sha256: digest(text), size: Buffer.byteLength(text) }));
+    const bundle = digest(JSON.stringify(entries.sort((a, b) => a.path.localeCompare(b.path))));
+    for (const version of entries) {
+      const item = { path: version.path, assignmentId, version: { ...version, bundle } };
+      const file = versionPath(id, item);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, contents[item.path]);
+      versions.push(item);
+    }
+    register(id, { versions, currentBundle: { assignmentId, bundle }, artifacts: entries.map(({ path }) => ({ path })) });
+  }
+  publish('first', { 'removed.log': '旧记录', 'report.md': '草稿' });
+  publish('first', { 'notes.txt': '说明', 'report.md': '修订稿' });
+  const prior = (await read(trace))[id].artifacts;
+  assert.deepEqual(prior.map(item => item.name), ['notes.txt', 'report.md']);
+  publish('round-2', { 'report.md': '终稿' });
+  const [current, ...earlier] = (await read(trace))[id].artifacts;
+  assert.equal(current.assignmentId, 'round-2');
+  assert.deepEqual(earlier, prior);
+  for (const [item, expected] of [[current, '终稿'], [earlier[0], '说明'], [earlier[1], '修订稿']]) {
+    assert.equal((await request(item.url.slice('/jarvis'.length))).text, expected);
+  }
+});
+
+test('timeline HTTP checks metadata on each poll while serving verifies immutable bytes', async t => {
+  const { read, request, register, configs, tickets, versionPath, save } = await artifactHost(t);
+  const id = 'dept-dev', task = tickets[id], trace = 'ticket:' + id + ':' + task.id;
+  const path = 'report.md', assignmentId = task.assignments[0].id;
+  const entry = { path, assignmentId, version: { path, sha256: digest('ok'), size: 2 } };
+  const file = versionPath(id, entry);
+  const url = '/api/system/dept-dev/artifacts/case-2/@version/round-2/' + entry.version.sha256 + '/' + path;
+  register(id, { versions: [entry], artifacts: [{ path }] });
+  const check = async (status, listed = status === 200) => {
+    const lane = (await read(trace))[id];
+    const expected = listed ? ['/jarvis' + url] : [];
+    assert.deepEqual(lane.artifacts.map(item => item.url), expected);
+    assert.deepEqual(lane.segments.flatMap(segment => segment.artifacts.map(item => item.url)), expected);
+    assert.equal((await request(url)).status, status);
+  };
+  await check(404);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, 'ok');
+  await check(200);
+  task.execution = {};
+  save(id);
+  await check(409);
+  task.execution.directory = configs.root.workspace;
+  save(id);
+  await check(409);
+  task.execution.directory = configs[id].workspace;
+  save(id);
+  await check(200);
+  writeFileSync(file, 'no');
+  await check(409, true); // Same size is listed, but the download gate rejects the changed bytes.
+  assert.equal((await request(url + '?download=1')).status, 409);
+  writeFileSync(file, 'long');
+  await check(409);
+  rmSync(file);
+  await check(404);
+  mkdirSync(file);
+  assert.deepEqual((await read(trace))[id].artifacts, []);
+  renameSync(dirname(file), dirname(file) + '-previous');
+  writeFileSync(join(configs[id].workspace, path), 'ok');
+  symlinkSync(configs[id].workspace, dirname(file), 'junction');
+  await check(409); // Correct bytes outside the immutable directory are not a version.
+});
+
+test('timeline bounds cold reads and never reads artifact contents, even on the first poll', async t => {
+  const { configs, tickets, index, register, tasks, versionPath } = await artifactHost(t);
+  const id = 'dept-dev', task = tickets[id], trace = 'ticket:' + id + ':' + task.id;
+  const assignmentId = task.assignments[0].id, bundle = digest('reports');
+  const versions = Array.from({ length: 100 }, (_, i) => {
+    const path = 'report-' + i + '.md';
+    const item = { path, assignmentId, version: { path, bundle, sha256: digest('ok'), size: 2 } };
+    const file = versionPath(id, item);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'ok');
+    return item;
+  });
+  register(id, { versions, currentBundle: { assignmentId, bundle } });
+  const file = index(id), read = () => tasks.timelineArtifacts(trace).get(id) ?? [];
+  const registry = readFileSync(file, 'utf8');
+  const reads = t.mock.method(fs, 'readFileSync'), chunks = t.mock.method(fs, 'readSync');
+  syncBuiltinESMExports();
+  try {
+    assert.equal(read().length, 100);
+    assert.equal(chunks.mock.calls.length, 0);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), [file]);
+    const limit = 4 * 1024 * 1024;
+    writeFileSync(file, registry + ' '.repeat(limit + 1 - Buffer.byteLength(registry)));
+    assert.deepEqual(read(), []);
+    assert.equal(reads.mock.calls.length, 1, 'an oversized registry must be rejected before reading');
+    writeFileSync(file, registry + ' '.repeat(limit - Buffer.byteLength(registry)));
+    assert.equal(read().length, 100);
+    assert.equal(reads.mock.calls.length, 2);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  const legacy = { path: 'notes.txt' };
+  writeFileSync(join(configs[id].workspace, legacy.path), '说明');
+  const invalid = Array.from({ length: 255 }, () => ({ path: '..' }));
+  register(id, { artifacts: [...invalid, legacy, { path: 'report.md' }] });
+  assert.deepEqual(read().map(item => item.name), [legacy.path]);
+  register(id, { artifacts: [...invalid, {}, legacy] });
+  assert.deepEqual(read(), []);
+  // Versions are appended, so even long histories must include the latest report.
+  register(id, { versions: [versions[0], ...invalid, versions[1]], currentBundle: { assignmentId, bundle } });
+  assert.deepEqual(read().map(item => item.name), [versions[1].path]);
+});
+
+test('timeline HTTP verifies legacy file containment and preserves authorized original directories', async t => {
+  const { read, request, register, configs, tickets, save } = await artifactHost(t);
+  const id = 'dept-spec', task = tickets[id], trace = 'ticket:' + id + ':' + task.id;
+  const { workspace } = configs[id], original = join(dirname(workspace), 'original'), path = 'report.md';
+  mkdirSync(original);
+  writeFileSync(join(original, path), '原始报告');
+  mkdirSync(join(workspace, 'folder'));
+  symlinkSync(original, join(workspace, 'moved'), 'junction');
+  register(id, { artifacts: [{ path }, { path: 'folder' }, { path: 'moved/report.md' }] });
+  assert.deepEqual((await read(trace))[id].artifacts, [], 'missing, directory and escaped file');
+  const url = '/api/system/dept-spec/artifacts/case-1/report.md';
+  assert.equal((await request(url)).status, 404);
+  assert.equal((await request(url.replace(path, 'moved/report.md'))).status, 409);
+  register(id, { workspace: original, artifacts: [{ path }] });
+  assert.deepEqual((await read(trace))[id].artifacts, []);
+  assert.equal((await request(url)).status, 409);
+  task.execution.directory = original;
+  save(id);
+  assert.deepEqual((await read(trace))[id].artifacts.map(item => item.url), ['/jarvis' + url]);
+  assert.equal((await request(url)).text, '原始报告');
+  rmSync(join(original, path));
+  assert.deepEqual((await read(trace))[id].artifacts, []);
+});
+
+test('timeline redacts absolute paths from registered and delegated titles before publishing', async t => {
+  const { read, register, delegate, configs, tickets, tasks } = await artifactHost(t);
+  const id = 'dept-spec', ticketId = tickets[id].id;
+  const paths = ['Users', 'home', 'var', 'tmp', 'private', 'etc', 'opt', 'Volumes', 'folder']
+    .map(root => '报告位于 /' + root + '/local-folder/report.md')
+    .concat(['/dir/file', '</dir/file.md>', 'C:\\local-folder\\report.md', 'D:/local-folder/report.md', '\\\\server\\local-folder\\report.md']);
+  paths.push('输出到/示例文件.md', '输出到/项目<甲>组/示例文档.md', '/ 临时文件.md');
+  const prose = ['完成/取消/改期', 'Before/After 对比', '1/2', 'PR #55'];
+  const entries = [...paths, ...prose].map((title, i) => ({ path: 'file-' + i + '.log', title }));
+  for (const entry of entries) writeFileSync(join(configs[id].workspace, entry.path), '记录');
+  const snapshots = entries.map(({ path, title }) => {
+    const url = '/jarvis/api/system/' + id + '/artifacts/' + ticketId + '/' + path;
+    return { instanceId: id, ticketId, title, url, downloadUrl: url + '?download=1' };
+  });
+  const names = entries.map((item, i) => i < paths.length ? item.path : item.title);
+  async function verify() {
+    assert.deepEqual(tasks.timelineArtifacts('work:root:JW-sample').get(id).map(item => item.title), names);
+    const lane = (await read())[id];
+    assert.deepEqual(lane.artifacts.map(item => item.title), names);
+    assert.ok(lane.artifacts.every(item => item.kind === 'log'));
+    assert.doesNotMatch(JSON.stringify(lane), /local-folder/);
+  }
+  delegate('root', id);
+  register(id, { artifacts: entries });
+  await verify();
+  register(id, { artifacts: entries.map(({ path }) => ({ path })) });
+  delegate('root', id, snapshots);
+  await verify();
+  const lane = { organizationId: id, segments: [{ kind: 'review' }] };
+  attachTimelineArtifacts({ lanes: [lane] }, { [id]: snapshots.map(item => ({ ...item, organizationId: id })) });
+  assert.deepEqual(lane.artifacts.map(item => item.title), names);
+  assert.doesNotMatch(JSON.stringify(lane), /local-folder/);
+});
+
+test('timeline HTTP skips malformed local files, caps unique items and survives unavailable task records', async t => {
+  const { read, index, register, logs, tasks, configs } = await artifactHost(t);
+  const trace = 'ticket:dept-dev:case-2', dev = 'dept-dev';
+  const empty = async () => {
+    const lane = (await read(trace))[dev];
+    assert.deepEqual(lane.artifacts, []);
+    for (const segment of lane.segments) assert.deepEqual(segment.artifacts, []);
+  };
+  await empty();
+  for (const corrupt of ['{', JSON.stringify({ version: 2, tasks: { 'case-2': { artifacts: [{ path: 'other.md' }] } } })]) {
+    writeFileSync(index(dev), corrupt);
+    await empty();
+  }
+  const path = 'report.md', assignmentId = 'round-2', version = { path, sha256: digest('ok'), size: 2 };
+  register(dev, { artifacts: [{ path }], currentBundle: { assignmentId, bundle: digest('missing') } });
+  await empty();
+  const unsafe = ['.', '../bad', 'a/./b', 'a//b', 'a:b', 'a\\b', 'a\u0000b', 'a\u001fb', '/bad', 'bad/'];
+  register(dev, { artifacts: [{ path }], versions: [
+    { path, assignmentId: 'unknown', version },
+    ...unsafe.map(path => ({ path, assignmentId, version: { ...version, path } })),
+    ...[{ path: 'other.md' }, { sha256: 'bad' }, { size: -1 }, { size: 1.2 }, { bundle: 'bad' }]
+      .map(changes => ({ path, assignmentId, version: { ...version, ...changes } })),
+  ] });
+  await empty();
+  const entries = [{ path: 'report.JSON', title: '长'.repeat(300) },
+    ...Array.from({ length: 110 }, (_, i) => ({ path: i + '.diff' }))];
+  for (const item of entries) writeFileSync(join(configs[dev].workspace, item.path), '{}');
+  register(dev, { artifacts: [null, entries[0]] });
+  await empty();
+  register(dev, { artifacts: [...unsafe.map(path => ({ path })), entries[0], ...entries] });
+  const items = (await read(trace))[dev].artifacts;
+  assert.deepEqual(tasks.timelineArtifacts(trace).get(dev), items);
+  assert.equal(items.length, 100);
+  assert.equal(new Set(items.map(item => item.url)).size, 100);
+  assert.equal(items[0].kind, 'data');
+  assert.equal(items[0].title.length, 240);
+  assert.ok(items.slice(1).every(item => item.kind === 'code'));
+  const request = await host(t, logs, undefined, { tasks: { timelineArtifacts() { throw new Error('private-error'); } } });
+  const response = await request('/api/logs/timeline?trace=' + encodeURIComponent(trace));
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.value.lanes[0].artifacts, []);
+  assert.doesNotMatch(response.text, /private-error/);
+});
+
+test('timeline HTTP distinguishes legacy names from version URLs and requires a complete delegation identity', async t => {
+  const { tickets, stores, delegate, register, configs, read, request, save } = await artifactHost(t);
+  const id = 'dept-spec', root = tickets.root, child = tickets[id];
+  const path = '@version/report.md';
+  mkdirSync(join(configs[id].workspace, '@version'));
+  writeFileSync(join(configs[id].workspace, path), '成果');
+  register(id, { artifacts: [{ path }, { path: '@version/round/' + digest('alias') + '/report.md' }] });
+  delegate('root', id);
+  const { artifacts } = (await read())[id];
+  assert.deepEqual(artifacts.map(file => file.url), ['/jarvis/api/system/dept-spec/artifacts/case-1/%40version/report.md']);
+  assert.equal((await request(artifacts[0].url.slice('/jarvis'.length))).text, '成果');
+
+  const out = 'process-delegation:out:' + key(root.id, root.assignments[0].id);
+  const binding = stores.root.get(out);
+  delete binding.request.delegationId;
+  delete binding.snapshot.delegationId;
+  delete child.mandate.basis.delegation.delegationId;
+  stores.root.set(out, binding);
+  save(id);
+  assert.deepEqual((await read())[id].artifacts, []);
+
+  delete root.decisionId;
+  save('root');
+  delegate('root', id);
+  assert.deepEqual((await read())[id].artifacts, []);
+});
+
+test('only root work traces may use the legacy owner, and only for a verified work link', async t => {
+  const { system, stores, ledger, register, delegate, configs } = await artifactHost(t);
+  const runtime = { gateway: { service: () => ({ ledger }) }, ctx: { orchestrator: { store: stores.root } } };
+  const tasks = new TaskVisibility({ runtime, system: { ...system, nodes: system.nodes.filter(node => node.id !== 'root') } });
+  delegate('root', 'dept-spec');
+  writeFileSync(join(configs.root.workspace, 'notes.md'), '说明');
+  writeFileSync(join(configs['dept-spec'].workspace, 'preview.png'), '图片');
+  register('root', { artifacts: [{ path: 'notes.md' }] });
+  register('dept-spec', { artifacts: [{ path: 'preview.png' }] });
+  const files = tasks.timelineArtifacts('work:root:JW-sample');
+  assert.equal(files.get('root')[0].name, 'notes.md');
+  assert.equal(files.get('dept-spec')[0].name, 'preview.png');
+  for (const trace of ['work:dept-spec:JW-sample', 'work:root:JW-missing', 'work:root:invalid',
+    'work:root:JW-sample:extra', 'ticket:root:case-0', 'ticket:../root:case-0', 'other:root:JW-sample']) {
+    assert.equal(tasks.timelineArtifacts(trace).size, 0, trace);
+  }
+});
+
+test('timeline attachment validates decoded paths, assigns every output once, and supports both map and object inputs', () => {
+  const org = 'dept-spec', prefix = '/jarvis/api/system/' + org + '/artifacts/case-1/';
+  const artifact = (name, at = null) => ({ url: prefix + name, title: name, organizationId: org, ticketId: 'case-1', at });
+  const files = [artifact('one.md', artifactAt(4)), artifact('two.md', artifactAt(14)),
+    artifact('three.md', artifactAt(21)), artifact('four.md')];
+  const invalid = ['.', '..', 'x/%2e%2E/test', '%2f', '%5c', 'a%3ab', 'x//y', 'a%00b', '%7f', '%zz', 'x?y', 'x#y',
+    'report%E2%80%A8part.md', 'report%E2%80%A9part.md']
+    .map(name => artifact(name));
+  for (const url of ['/other', prefix.replace(org, 'dept-dev') + 'other', prefix.replace('case-1', '%2e%2e') + 'other']) {
+    invalid.push({ ...files[0], url });
+  }
+  for (const field of ['organizationId', 'ticketId']) {
+    for (const value of [null, undefined, '', 'other']) invalid.push({ ...artifact('wrong.md'), [field]: value });
+  }
+  const all = [...invalid, ...files, files[0]];
+  const segment = (kind, start, end) => ({ kind, startedAt: artifactAt(start), endedAt: artifactAt(end) });
+  for (const [input, kinds, counts] of [
+    [new Map([[org, all]]), ['work', 'review', 'work', 'wait_children'], [3, 0, 1, 0]],
+    [{ [org]: all }, ['intake', 'review', 'wait_children'], [0, 4, 0]],
+    [{ [org]: all }, ['wait_children', 'wait_children'], [0, 4]],
+    [{ [org]: all }, [], []],
+  ]) {
+    const timeline = { lanes: [{ organizationId: org, segments: kinds.map((kind, i) => segment(kind, i * 20, i * 20 + 10)) },
+      { organizationId: 'dept-dev', segments: [] }] };
+    const [lane, absent] = attachTimelineArtifacts(timeline, input).lanes;
+    assert.deepEqual(lane.artifacts.map(item => item.url), files.map(item => item.url));
+    assert.deepEqual(lane.segments.map(item => item.artifacts.length), counts);
+    assert.deepEqual(lane.segments.flatMap(item => item.artifacts.map(file => file.url)), kinds.length ? files.map(file => file.url) : []);
+    assert.deepEqual(absent.artifacts, []);
+  }
+  const work = [segment('work', 0, 10), segment('work', 20, 60)];
+  const timed = [artifact('near.md', artifactAt(16)), artifact('inside.md', artifactAt(22))];
+  attachTimelineArtifacts({ lanes: [{ organizationId: org, segments: work }] }, { [org]: timed });
+  assert.deepEqual(work[0].artifacts, []);
+  assert.deepEqual(work[1].artifacts.map(file => file.url), timed.map(item => item.url));
 });
 
 test('timeline never publishes diagnostic codes, stack frames or relative filenames in public text',async t=>{
