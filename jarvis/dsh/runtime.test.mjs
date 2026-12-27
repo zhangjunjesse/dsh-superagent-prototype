@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,7 +34,7 @@ function harness(t, options) {
   const runtime = new JarvisRuntime(ctx, { dataFile: join(dir, 'state.sqlite'), workspace: dir }, options);
   t.after(async () => { await runtime.close(); rmSync(dir, { recursive: true, force: true }); });
   return { runtime, ctx, model: value => { resolveModel = value; },
-    emit: name => { for (const listener of eventListeners.get(name) || []) listener(); } };
+    emit: (name, ...args) => { for (const listener of eventListeners.get(name) || []) listener(...args); } };
 }
 
 test('only the scoped JSONL history reader has a stable read-only identity and bypasses recursive Cordis wrappers', async t => {
@@ -320,6 +321,368 @@ test('stop before request admission cancels without calling the model', async t 
   assert.equal((await runtime.state()).turns.length, 0);
   assert.deepEqual(runtime.store.setting(PROJECTS_MATTERS_SETTING_ID), original);
 });
+
+async function pendingChat(t, { timeout = '120', stream = true, earlierTurn = false, awaitingInput = false } = {}) {
+  const { runtime, ctx, emit } = harness(t);
+  await runtime.ready();
+  const model = runtime.model();
+  await runtime.saveModel({ revision: model.revision, value: { ...model.value, timeout, stream } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { agent } = runtime, events = agent.session.snapshotEvents(), output = [];
+  const id = 'active-reply', entered = Promise.withResolvers(), idle = Promise.withResolvers();
+  const record = (type, data = {}) => {
+    const event = { seq: events.length, type, data: type === 'user/message' ? data : { turn: 1, ...data } };
+    if (['user/message', 'assistant/message', 'tool/result'].includes(type)) event.surfaceOp = 'append';
+    events.push(event);
+    emit('session/event', agent.session, event);
+  };
+  const chunk = (chunk, source = agent) => emit('agent/assistant-stream', { agent: source, frame: { type: 'chunk', chunk } });
+  ctx.sessionController.prompt = async ({ requestId }) => {
+    if (awaitingInput) return;
+    if (earlierTurn) {
+      record('turn/start', { turn: 0 });
+      record('user/message', { source: { kind: 'user', rpcId: 'previous-request' } });
+      record('turn/end', { turn: 0, reason: { kind: 'completed' } });
+    }
+    record('turn/start');
+    record('step/start', { step: 1 });
+    record('user/message', { source: { kind: 'user', rpcId: requestId } });
+  };
+  agent.whenIdle = () => { entered.resolve(); return idle.promise; };
+  const cancel = agent.cancel = t.mock.fn(() => idle.resolve());
+  const controller = new AbortController();
+  const done = runtime.chat({ id, text: '检查结果' }, event => output.push(structuredClone(event)), controller.signal);
+  await Promise.race([entered.promise, done]);
+  assert.equal(runtime.active?.turn.id, id);
+  const finish = async () => {
+    idle.resolve();
+    await done;
+    const saved = runtime.store.turn(id);
+    assert.equal(runtime.active, null);
+    assert.deepEqual(output.at(-1), { type: 'done', turn: saved });
+    return saved;
+  };
+  return { runtime, id, record, chunk, cancel, finish, emit, output, idle, done, controller };
+}
+
+test('daily chat watchdog ignores progress before the matching user input arrives', async t => {
+  const { record, cancel, finish } = await pendingChat(t, { awaitingInput: true });
+  t.mock.timers.tick(90_000);
+  record('turn/start');
+  record('user/message', { source: { kind: 'user', rpcId: 'previous-request' } });
+  record('tool/result');
+  record('step/end');
+  t.mock.timers.tick(30_000);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal((await finish()).error, '回复超时，已停止');
+});
+
+test('daily chat watchdog binds progress to the matching request after an unrelated turn starts first', async t => {
+  const { record, cancel, finish } = await pendingChat(t, { earlierTurn: true });
+  t.mock.timers.tick(90_000);
+  record('tool/call');
+  t.mock.timers.tick(90_000);
+  assert.equal(cancel.mock.callCount(), 0);
+  record('tool/result', { turn: 0 });
+  t.mock.timers.tick(30_000);
+  assert.equal(cancel.mock.callCount(), 1, 'late progress from the prior turn cannot extend the deadline');
+  assert.equal((await finish()).status, 'interrupted');
+});
+
+test('daily chat watchdog disarms both deadlines before a slow flush at the outer limit', async t => {
+  const { runtime, record, cancel, finish } = await pendingChat(t, { timeout: '1' });
+  const flushing = Promise.withResolvers(), saved = Promise.withResolvers();
+  runtime.ctx.sessionPersistence.flush = () => { flushing.resolve(); return saved.promise; };
+  for (let step = 0; step < 9; step++) {
+    t.mock.timers.tick(500);
+    record('step/start', { step });
+  }
+  t.mock.timers.tick(499);
+  record('assistant/message', { message: { content: [{ type: 'text', text: '已完成' }] } });
+  record('turn/end', { reason: { kind: 'completed' } });
+  const done = finish();
+  await flushing.promise;
+  t.mock.timers.tick(1);
+  record('delivery-accepted');
+  t.mock.timers.tick(1_000);
+  saved.resolve();
+  const turn = await done;
+  assert.equal(cancel.mock.callCount(), 0);
+  assert.equal(turn.status, 'complete');
+  assert.equal(turn.assistant, '已完成');
+});
+
+test('a tool ignoring cancellation cannot hold the HTTP reply open or allow concurrent session reuse', async t => {
+  const { runtime, ctx, emit } = harness(t);
+  await runtime.ready();
+  runtime.config.lifecycleDrainTimeoutMs = 35;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { agent } = runtime, entered = Promise.withResolvers(), idle = Promise.withResolvers();
+  const events = agent.session.snapshotEvents();
+  ctx.sessionController.prompt = t.mock.fn(async ({ requestId }) => {
+    events.push({ seq: 0, type: 'turn/start', data: { turn: 1 } },
+      { seq: 1, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user', rpcId: requestId } } },
+      { seq: 2, type: 'tool/call', data: { turn: 1 } });
+  });
+  agent.whenIdle = () => { entered.resolve(); return idle.promise; };
+  agent.cancel = t.mock.fn();
+  const handler = createJarvisHandler({ webServer: { port: 4200 }, connection: { requestRejection: () => undefined } },
+    runtime, { csrf: 'fixture' });
+  const input = { id: 'blocked-tool', text: '查询进度' };
+  const req = { method: 'POST', url: '/jarvis/api/chat',
+    headers: { host: '127.0.0.1:4200', 'content-type': 'application/json', 'x-jarvis-csrf': 'fixture' },
+    async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(input)); } };
+  const frames = [];
+  const res = Object.assign(new EventEmitter(), {
+    writeHead(status) { this.status = status; this.headersSent = true; },
+    write(line) { frames.push(JSON.parse(line)); },
+    end() { this.ended = true; },
+  });
+  const http = handler(req, res);
+  await Promise.race([entered.promise, http]);
+  const active = runtime.active;
+  const delta = text => emit('agent/assistant-stream', { agent, frame: { type: 'chunk', chunk: { type: 'text-delta', text } } });
+  try {
+    delta('已查询');
+    t.mock.timers.tick(120_000);
+    assert.equal(agent.cancel.mock.callCount(), 1);
+    t.mock.timers.tick(34);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!res.ended);
+    t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(res.ended, true);
+    assert.equal(res.status, 200);
+    await http;
+    const turn = runtime.store.turn(input.id);
+    assert.equal(turn.status, 'interrupted');
+    assert.equal(turn.error, '回复超时，已停止');
+    assert.equal(turn.assistant, '已查询');
+    assert.deepEqual(frames.at(-1), { type: 'done', turn });
+    const state = await runtime.state();
+    assert.equal(state.active, null);
+    assert.equal(state.activeSource, null);
+    assert.equal(state.instance.canChat, false);
+    assert.equal(runtime.gateway.origin(agent), undefined);
+    assert.ok((await runtime.capabilityActivity()).busy);
+    const send = payload => runtime.chat(payload, () => {}, new AbortController().signal);
+    await send(input); // An exact replay reads the terminal result without executing.
+    await assert.rejects(send({ ...input, id: 'next-request' }), { status: 409 });
+    await assert.rejects(send({ ...input, retry: true }), { status: 409 });
+    await assert.rejects(runtime.clear(), { status: 409 });
+    assert.equal(ctx.sessionController.prompt.mock.callCount(), 1);
+    delta('迟到的内容');
+    assert.deepEqual(runtime.store.turn(input.id), turn);
+  } finally {
+    idle.resolve();
+    await http;
+    await active?.done;
+  }
+  assert.deepEqual(frames.map(frame => frame.type), ['start', 'delta', 'done']);
+  assert.equal(runtime.active, null);
+  assert.ok((await runtime.state()).instance.canChat);
+  assert.equal(runtime.store.turn(input.id).status, 'interrupted');
+  events.push({ seq: 3, type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '已确认结果' }] } } },
+    { seq: 4, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+  runtime.reconcile();
+  assert.equal(runtime.store.turn(input.id).assistant, '已确认结果');
+  assert.equal(runtime.store.turn(input.id).status, 'interrupted');
+  assert.equal(runtime.store.turn(input.id).error, '回复超时，已停止');
+  await runtime.chat({ ...input, id: 'next-request' }, () => {}, new AbortController().signal);
+  assert.equal(ctx.sessionController.prompt.mock.callCount(), 2);
+});
+
+for (const cause of ['stop', 'disconnect']) {
+  test(`${cause} bounds the wait for an unresponsive tool without releasing the native session`, async t => {
+    const { runtime, id, record, controller, idle, done, output } = await pendingChat(t);
+    runtime.config.lifecycleDrainTimeoutMs = 35;
+    const active = runtime.active, cancel = runtime.agent.cancel = t.mock.fn();
+    try {
+      record('tool/call');
+      t.mock.timers.tick(60_000);
+      if (cause === 'stop') assert.equal(runtime.stop(id), true);
+      else controller.abort();
+      assert.equal(cancel.mock.callCount(), 1);
+      t.mock.timers.tick(34);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(output.at(-1).type, 'start');
+      if (cause === 'stop') runtime.stop(id); // Repeating stop must not extend the wait.
+      t.mock.timers.tick(1);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(output.at(-1).type, 'done');
+      await done;
+      const saved = runtime.store.turn(id);
+      assert.equal(saved.status, 'stopped');
+      assert.equal(saved.error, '已停止生成');
+      assert.deepEqual(output.at(-1).turn, saved);
+      assert.equal(runtime.active, active);
+      assert.equal((await runtime.state()).instance.canChat, false);
+      await assert.rejects(runtime.chat({ id: 'next-request', text: '下一条' }, () => {}, new AbortController().signal), { status: 409 });
+    } finally {
+      idle.resolve();
+      await done;
+      await active.done;
+    }
+    assert.equal(runtime.active, null);
+    assert.ok((await runtime.state()).instance.canChat);
+    assert.deepEqual(output.map(event => event.type), ['start', 'done']);
+  });
+}
+
+test('failed idle confirmation after a timeout keeps the session fenced until a stop retry and flush succeed', async t => {
+  const { runtime, id, idle, done, output } = await pendingChat(t, { timeout: '1' });
+  const active = runtime.active, agent = runtime.agent;
+  agent.cancel = () => {};
+  const flushed = Promise.withResolvers();
+  let retried = false;
+  runtime.ctx.sessionPersistence.flush = () => flushed.promise;
+  try {
+    t.mock.timers.tick(1_000);
+    t.mock.timers.tick(15_000);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(output.at(-1).type, 'done');
+    await done;
+    idle.reject(new Error('idle check failed'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runtime.active, active);
+    assert.throws(() => runtime.idle(), { status: 409 });
+    agent.whenIdle = async () => {};
+    retried = runtime.stop(id);
+    assert.equal(retried, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(runtime.active, active, 'saving must finish before another request can start');
+  } finally {
+    agent.whenIdle = async () => {};
+    idle.resolve();
+    flushed.resolve();
+    if (!retried) runtime.stop(id);
+  }
+  await active.done;
+  assert.equal(runtime.active, null);
+  assert.deepEqual(output.map(event => event.type), ['start', 'done']);
+  assert.equal(runtime.store.turn(id).error, '回复超时，已停止');
+});
+
+test('daily chat watchdog times out on inactivity despite unrelated session events and empty stream chunks', async t => {
+  const { record, emit, chunk, cancel, finish } = await pendingChat(t);
+  t.mock.timers.tick(60_000);
+  record('session/title');
+  record('step/start', { turn: 2 });
+  emit('session/event', {}, { type: 'tool/result', data: { turn: 1 } });
+  chunk({ type: 'text-delta', text: '其他回复' }, {});
+  chunk({ type: 'reasoning-delta', text: '' });
+  t.mock.timers.tick(59_999);
+  assert.equal(cancel.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(cancel.mock.callCount(), 1);
+  const saved = await finish();
+  assert.equal(saved.status, 'interrupted');
+  assert.equal(saved.error, '回复超时，已停止');
+});
+
+test('daily chat watchdog extends a multi-step reply at every step, tool, delivery, message and streamed delta', async t => {
+  const { record, chunk, output, cancel, finish } = await pendingChat(t);
+  const message = text => record('assistant/message', { message: { content: [{ type: 'text', text }] } });
+  for (const advance of [
+    () => message('已检查'),
+    () => record('tool/call'),
+    () => record('tool/result'),
+    () => record('step/end', { step: 1 }),
+    () => record('step/start', { step: 2 }),
+    () => record('session-log-deepseek/delivery-accepted'),
+    () => chunk({ type: 'text-delta', text: '全部完成' }),
+    () => message('全部完成'),
+  ]) {
+    t.mock.timers.tick(67_000);
+    assert.equal(cancel.mock.callCount(), 0);
+    advance();
+  }
+  record('turn/end', { reason: { kind: 'completed' } });
+  const saved = await finish();
+  assert.equal(saved.status, 'complete');
+  assert.equal(saved.assistant, '已检查\n\n全部完成');
+  assert.deepEqual(output.map(event => event.type), ['start', 'delta', 'done']);
+  t.mock.timers.tick(600_000);
+  assert.equal(cancel.mock.callCount(), 0);
+});
+
+test('daily chat watchdog tracks reasoning and tool argument progress even with streaming display disabled', async t => {
+  const { runtime, record, chunk, output, cancel, finish } = await pendingChat(t, { stream: false });
+  for (const advance of [
+    () => record('delivery-accepted'),
+    () => chunk({ type: 'reasoning-delta', text: '思考中' }),
+    () => chunk({ type: 'tool-call-delta', argumentsDelta: '{}' }),
+    () => record('assistant/delta', { text: '回复' }),
+    () => chunk({ type: 'text-delta', text: '回复' }),
+  ]) {
+    t.mock.timers.tick(67_000);
+    advance();
+  }
+  t.mock.timers.tick(119_999);
+  assert.equal(cancel.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(cancel.mock.callCount(), 1);
+  record('assistant/message', { interrupted: true, message: { content: [{ type: 'text', text: '回复' }] } });
+  record('turn/end', { reason: { kind: 'aborted' } });
+  const saved = await finish();
+  assert.equal(saved.assistant, '回复');
+  assert.equal(saved.error, '回复超时，已停止');
+  runtime.reconcile();
+  assert.deepEqual(runtime.store.turn(saved.id), saved);
+  assert.deepEqual(output.map(event => event.type), ['start', 'done']);
+});
+
+for (const [timeout, limit] of [['1', 5_000], ['1200', 3_600_000]]) {
+  test(`daily chat watchdog stops continuously active tools at the ${limit} ms outer limit`, async t => {
+    const { record, cancel, finish } = await pendingChat(t, { timeout });
+    const interval = Number(timeout) * 500;
+    for (let elapsed = interval; elapsed < limit; elapsed += interval) {
+      t.mock.timers.tick(interval);
+      record('tool/call');
+      record('tool/result');
+    }
+    t.mock.timers.tick(interval - 1);
+    assert.equal(cancel.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    assert.equal(cancel.mock.callCount(), 1);
+    assert.equal((await finish()).error, '回复超时，已停止');
+  });
+}
+
+test('daily chat watchdog preserves manual stop during a slow cancellation', async t => {
+  const { runtime, id, cancel, finish } = await pendingChat(t);
+  assert.equal(runtime.stop(id), true);
+  t.mock.timers.tick(600_000);
+  assert.equal(cancel.mock.callCount(), 1);
+  assert.equal((await finish()).status, 'stopped');
+});
+
+for (const [cause, outcome] of [['timeout', 'rejects'], ['timeout', 'starts'], ['stop', 'starts'], ['disconnect', 'starts']]) {
+  test(`daily chat watchdog handles ${cause} when a pending prompt ${outcome} after cancellation`, async t => {
+    const { runtime, ctx } = harness(t);
+    await runtime.ready();
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const { agent } = runtime, entered = Promise.withResolvers();
+    agent.status = 'idle';
+    agent.cancel = () => { agent.status = 'idle'; };
+    ctx.sessionController.prompt = async (_, signal) => {
+      entered.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      if (outcome === 'rejects') signal.throwIfAborted();
+      agent.status = 'running';
+    };
+    const id = 'admission-timeout', controller = new AbortController();
+    const done = runtime.chat({ id, text: '检查结果' }, () => {}, controller.signal);
+    await entered.promise;
+    if (cause === 'stop') runtime.stop(id);
+    else if (cause === 'disconnect') controller.abort();
+    else t.mock.timers.tick(120_000);
+    await done;
+    assert.equal(agent.status, 'idle');
+    assert.equal(runtime.store.turn(id).status, cause === 'timeout' ? 'interrupted' : 'stopped');
+    assert.equal(runtime.store.turn(id).error, cause === 'timeout' ? '回复超时，已停止' : '已停止生成');
+  });
+}
 
 test('failed model validation on retry preserves the previous partial reply', async t => {
   const { runtime, model } = harness(t); await runtime.ready();

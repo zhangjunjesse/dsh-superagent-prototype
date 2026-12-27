@@ -413,6 +413,201 @@ test('downward scrolling survives resize, navigation and redraw before scroll an
   }
 });
 
+test('reaching the streaming reply during a redraw beats the old history position and subsequent growth', async t => {
+  const turn = { ...reply('active', ''), status: 'streaming' };
+  const { w, thread, jump, state, heights, scroll, refreshBeforeFrame, resize, frame } = await page(t, [
+    reply('a', '上文'), turn,
+  ], { observeResize: true });
+  scroll(620);
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: 140 }));
+  thread.scrollTop = 760; // The compositor moved before scroll was delivered.
+  state.active = turn.id;
+  await refreshBeforeFrame();
+  thread.dispatchEvent(new w.Event('scroll'));
+  assert.ok(jump.hidden);
+  assert.equal(thread.scrollTop, 760);
+  frame();
+
+  // Momentum can also reach the bottom between a full redraw and its restore frame.
+  scroll(620);
+  turn.contextTags = [];
+  await refreshBeforeFrame();
+  scroll(760);
+  heights.set('assistant:active', 560);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 900);
+  assert.ok(jump.hidden);
+
+  // The composer can grow after the movement but before either scroll or the poll.
+  scroll(760);
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: 140 }));
+  thread.scrollTop = 900;
+  thread.clientHeight -= 80;
+  resize();
+  turn.assistant = '新回复';
+  await refreshBeforeFrame();
+  thread.dispatchEvent(new w.Event('scroll'));
+  frame();
+  assert.equal(thread.scrollTop, 980);
+  assert.ok(jump.hidden);
+});
+
+test('wheeling down at the bottom keeps following through a new streaming turn and composer resize', async t => {
+  const { w, thread, jump, state, refresh, resize, frame } = await page(t, [reply('a', '上文')], { observeResize: true });
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: 120 }));
+  state.turns.push({ ...reply('active', ''), status: 'streaming' });
+  state.active = 'active';
+  await refresh();
+  assert.match(thread.textContent, /正在回复/);
+  assert.equal(thread.scrollTop, 760);
+  assert.ok(jump.hidden);
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: 80 }));
+  for (const height of [100, 240]) {
+    thread.clientHeight = height;
+    if (height === 240) {
+      // A shorter composer clamps scrollTop before the next downward wheel.
+      thread.scrollTop = thread.scrollHeight - height;
+      thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: 80 }));
+      assert.ok(jump.hidden);
+    }
+    resize();
+    frame();
+    assert.equal(thread.scrollTop, thread.scrollHeight - height);
+    assert.ok(jump.hidden);
+  }
+});
+
+test('a two-pixel bottom gap resumes following, but a small deliberate upward scroll pauses it', async t => {
+  const { w, thread, jump, heights, scroll, frame, resize } = await page(t, [reply('a', '原文')], { observeResize: true });
+  scroll(100);
+  scroll(258);
+  assert.ok(jump.hidden);
+  heights.set('assistant:a', 500);
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 340);
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -2 }));
+  scroll(338);
+  resize();
+  frame();
+  assert.equal(jump.hidden, false);
+  assert.equal(thread.scrollTop, 338);
+  jump.click();
+  thread.scrollTop = 338;
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -2 }));
+  assert.equal(jump.hidden, false);
+  thread.dispatchEvent(new w.Event('scroll'));
+  frame();
+  assert.equal(jump.hidden, false);
+  assert.equal(thread.scrollTop, 338);
+});
+
+test('continuous small upward drags stay paused across the entire bottom tolerance', async t => {
+  const { w, thread, jump, scroll, resize, frame } = await page(t, [
+    reply('a', '上文'), reply('b', '下文'),
+  ], { observeResize: true });
+  for (const pointer of [true, false]) {
+    assert.equal(thread.scrollTop, 760);
+    if (pointer) thread.dispatchEvent(new w.MouseEvent('pointerdown', { clientX: 525, button: 0 }));
+    for (const top of [758, 756]) {
+      scroll(top);
+      assert.equal(jump.hidden, false, 'scrolling up to ' + top);
+      resize();
+      frame();
+      assert.equal(thread.scrollTop, top);
+    }
+    scroll(758);
+    assert.ok(jump.hidden, 'reversing toward the bottom resumes following');
+    frame();
+  }
+  scroll(758);
+  resize();
+  thread.scrollTop = 756; // The next movement precedes its scroll event.
+  frame();
+  assert.equal(thread.scrollTop, 756);
+  thread.dispatchEvent(new w.Event('scroll'));
+  assert.equal(jump.hidden, false);
+});
+
+test('scrolling up during a streaming poll preserves history and text-only polls keep the articles', async t => {
+  const turn = { ...reply('active', ''), status: 'streaming' };
+  const { w, thread, jump, heights, scroll, refresh, resize, frame } = await page(t, [
+    reply('a', '上文'), reply('b', '正在读这条'), turn,
+  ], { observeResize: true });
+  const articles = [...thread.children];
+  thread.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -500 }));
+  thread.scrollTop = 617;
+  turn.assistant = '第一段';
+  await refresh();
+  scroll(617);
+  heights.set('assistant:a', 495);
+  heights.set('assistant:active', 620);
+  turn.assistant += '第二段';
+  await refresh();
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 692);
+  assert.equal(jump.hidden, false);
+  assert.equal(jump.textContent.trim(), '有新消息');
+  assert.match(thread.textContent, /第一段第二段/);
+  assert.ok(thread.querySelectorAll('.send-status')[2].hidden);
+  for (const [i, article] of articles.entries()) assert.equal(thread.children[i], article);
+});
+
+test('a scrollbar drag with no gutter takes over before the restore frame', async t => {
+  const { w, thread, jump, scroll, frame } = await page(t, [reply('a', '上文')]);
+  thread.getBoundingClientRect = () => ({ top: 50, left: 40, right: 520, width: 480 });
+  w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+  thread.dispatchEvent(new w.MouseEvent('pointerdown', { clientX: 516, button: 0 }));
+  scroll(0);
+  frame();
+  assert.equal(thread.scrollTop, 0);
+  assert.equal(jump.hidden, false);
+  scroll(260);
+  assert.ok(jump.hidden);
+});
+
+test('polling and editing a tall draft never temporarily enlarge the thread and clamp its scroll position', async t => {
+  const { w, thread, jump, input, state, refresh, resize, frame } = await page(t, [
+    reply('a', '上文'), { ...reply('active', ''), status: 'streaming' },
+  ], { observeResize: true });
+  state.active = 'active';
+  await refresh();
+  let measurements = 0, draftHeight = 180;
+  // Measure the textarea inside the composer, including space for its warning.
+  // A forced layout clamps scrollTop even if the composer immediately grows back.
+  const box = input.parentElement;
+  const boxHeight = () => Math.max(parseFloat(box.style.minHeight) || 0, 108 + (parseFloat(input.style.height) || 36));
+  box.getBoundingClientRect = () => ({ height: boxHeight() });
+  Object.defineProperty(input, 'scrollHeight', { get() {
+    measurements++;
+    thread.clientHeight = 384 - boxHeight();
+    thread.scrollTop = thread.scrollTop;
+    return draftHeight;
+  } });
+  input.value = '草稿\n'.repeat(6);
+  input.dispatchEvent(new w.Event('input'));
+  thread.clientHeight = 96;
+  resize();
+  frame();
+  assert.equal(input.style.height, '180px');
+  assert.equal(measurements, 1);
+  await refresh();
+  assert.equal(measurements, 1);
+  assert.equal(thread.scrollTop, 904);
+  assert.ok(jump.hidden);
+  draftHeight += 24;
+  input.value += '再写一行';
+  input.dispatchEvent(new w.Event('input'));
+  thread.clientHeight = 384 - boxHeight();
+  thread.dispatchEvent(new w.Event('scroll'));
+  resize();
+  frame();
+  assert.equal(thread.scrollTop, 928);
+  assert.ok(jump.hidden);
+});
+
 test('a compositor scroll before the passive wheel listener stays paused past the 250 ms timeout', async t => {
   const { w, thread, jump, frame, state, refresh } = await page(t, [
     reply('a', '上文'), reply('b', '阅读这里'), reply('c', '下文'),
