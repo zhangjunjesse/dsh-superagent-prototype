@@ -27,6 +27,8 @@ test('lost foreground acknowledgment fences the same action through a restart, r
   f.access.start(f.data);
   symlinkSync(f.data.cwd, join(f.data.cwd, 'alias'), 'junction');
   const restarted = f.open();
+  assert.equal(restarted.pending(f.data.ticketId), true);
+  assert.equal(restarted.pending('other'), false);
   assert.throws(() => restarted.start({ ...f.data, args: { command: ' secret input  ' } }), /Shell 证据/);
   assert.throws(() => restarted.start({ ...f.data, sessionId: 'second', assignmentId: 'a2',
     args: { command: 'secret input', workdir: 'alias' } }), /Shell 证据/);
@@ -49,8 +51,10 @@ for (const kind of ['promoted', 'background']) test(kind + ' needs the original 
   const data = { jobId: 'job-1', owner, kind: 'bash', toolCall: { callId: 'shell-1', rootCallId: 'shell-1' },
     startedAt: Date.now(), cause: 'producer', producerReported: true, status: 'completed', finishedAt: Date.now(), detail: 'exit code: 0' };
   f.access.observe(owner, [{ type: 'job/settled', data: { ...data, owner: 'foreign' }, seq: 9 }]);
+  assert.equal(f.access.pending(f.data.ticketId), true);
   assert.throws(() => f.access.start(f.data), /Shell 证据/);
   f.access.observe(owner, [{ type: 'job/settled', data, seq: 10 }]);
+  assert.equal(f.access.pending(f.data.ticketId), false);
   assert.equal(f.records()[0].job.settled.exitCode, 0);
   assert.doesNotThrow(() => f.open().start({ ...f.data, execution: { callId: 'second' } }));
 });
@@ -120,6 +124,7 @@ test('installed DSH Bash joins a live job to the actual call, denies duplicate s
   assert.equal(started.isError, false, JSON.stringify(started));
   assert.equal(started.value.kind, 'promoted');
   const job = started.value.jobId, owner = f.policy().sessionId;
+  assert.equal(await f.transport.executor.pendingShell(owner), true);
   assert.equal(rows()[0].job.id, job);
   assert.equal(rows()[0].assignmentId, f.policy().assignmentId);
   assert.equal(rows()[0].sessionId, owner);
@@ -131,6 +136,7 @@ test('installed DSH Bash joins a live job to the actual call, denies duplicate s
   assert.equal((await f.execute('job_kill', { job_id: job })).isError, false);
   await f.transport.executor.collectJob(owner, { id: job, name: 'Wait for original job' }, AbortSignal.timeout(5000));
   assert.equal(rows()[0].job.settled.status, 'killed');
+  assert.equal(await f.transport.executor.pendingShell(owner), true);
   assert.equal(rows()[0].job.settled.producerReported, true);
   assert.equal(rows()[0].outcome, 'promoted');
   assert.equal((await f.execute('bash', { description: 'Read local shell state', command: 'printf independent' })).value.exitCode, 0);

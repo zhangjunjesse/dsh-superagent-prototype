@@ -1193,9 +1193,11 @@ describe('delegation completion fences', () => {
     try {
       await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.state).toBe('waiting')
+      expect(latestAssignment(h.current())!.execution?.lastWorkerReport).toBeNull()
       disconnected = true; time += 250
       await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.state).toBe('blocked')
+      expect(latestAssignment(h.current())!.execution?.lastWorkerReport).toBeNull()
       expect(h.current().ended).toBeUndefined()
       expect(h.proxy.list()[0]!.error).toContain('Child IPC disconnected')
       const attempts = sent.length
@@ -1204,6 +1206,7 @@ describe('delegation completion fences', () => {
       disconnected = false; time += 1001
       await h.proxy.tick()
       expect(latestAssignment(h.current())!.report?.state).toBe('waiting')
+      expect(latestAssignment(h.current())!.execution?.lastWorkerReport).toBeNull()
       expect(h.proxy.list()[0]!.error).toBeUndefined()
       expect(h.proxy.list()[0]!.retryAt).toBeUndefined()
       expect(sent.map(request => request.operation)).toEqual(['query', 'query', 'query'])

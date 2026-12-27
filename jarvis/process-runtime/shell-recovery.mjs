@@ -189,6 +189,8 @@ export function shellRecovery(journal, registries) {
   }
   return {
     start, observe,
+    // A quiet registry cannot settle an interrupted, detached or unacknowledged command.
+    pending(ticketId) { return journal.byScope(digest(['ticket', ticketId])).length > 0; },
     notice(sessionId) {
       const rows = journal.bySession(sessionId);
       return rows.length ? '\n' + rows.slice(-4).map(row => message(inspect(row, false))).join('\n') : '';

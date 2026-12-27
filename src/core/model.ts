@@ -298,6 +298,24 @@ export type AssignmentState = 'pending' | 'running' | 'ended'
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
  */
 export type ReportState = 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
+/** Execution receipts are independent of what the worker said. A probe never grants work. */
+export interface WorkerExecution {
+  disposition: 'active' | 'waiting' | 'queued' | 'handoff'
+  turnPurpose: 'work' | 'status' | 'continuation'
+  /** A steer can enter the inbox while the previous implementation step is still in flight. */
+  probe?: { id: string; entered: boolean; reported?: true }
+  /** Count of authorized follow-ups already read when this assignment last reported work. */
+  reportedFollowups?: number
+  /** A user stop survives restart until a new work input arrives. */
+  userCancelled?: true
+  /** Increases even for two identical reports or inputs in the same clock tick. */
+  revision: number
+  attempts: number
+  managedBackgroundWork?: boolean
+  lastWorkerReport?: { state: ReportState; at: string } | null
+  /** Stable native delivery identity, retained through acceptance until the next settlement. */
+  requestId?: string
+}
 /** Binding between a ticket and one executor instance. */
 export interface Assignment {
   id: string
@@ -306,10 +324,15 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
+  /** Older writers temporarily moved idleAt here during a status-only request. */
+  idleBeforeStatus?: string
   report?: { state: ReportState; summary: string; at: string
+    statusRequestId?: string; statusDelivered?: boolean
     /** Only the launcher can attest that handoff ended before the first native delivery. */
     undeliveredAtFailure?: string[] }
-  /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
+  /** Absent on older rows. Their last report and non-probe delivery clock remain readable. */
+  execution?: WorkerExecution
+  /** When work last reached the worker. Status-only requests do not move this clock. */
   deliveredAt?: string
   /**
    * When a turn of its worker last ended with nothing left to run for it and nothing waiting for it: what its Session took

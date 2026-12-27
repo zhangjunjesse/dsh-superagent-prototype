@@ -26,7 +26,7 @@ import { type DelegationViewProvider, delegationSourceInputCard, delegationSourc
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
-  { name: 'tickets', holds: '工单按新到旧排列。报告 ready、blocked、failed 对应 person/review、person/blocked、person/failed。待答复为 person/answer，输入未送达为 person/delivery，执行中或排队为 working 或 working/queued，本轮未报告为 idle。已结束的显示结果' },
+  { name: 'tickets', holds: '工单按新到旧排列。报告 ready、blocked、failed 对应 person/review、person/blocked、person/failed。待答复为 person/answer，输入未送达为 person/delivery，执行中或排队为 working 或 working/queued，正在等待后续消息为 idle。已结束的显示结果' },
   { name: 'triggers', holds: '触发消息与去向，最新在前' },
   { name: 'threads', holds: '订阅的讨论、名称、工单、评估和轮询错误，最近活动在前' },
   { name: 'thread/<key>', holds: '讨论名称、链接、工单、最近决策和消息，最新在前', executor: true },

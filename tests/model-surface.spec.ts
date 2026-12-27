@@ -11,7 +11,8 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { latestAssignment } from '../src/core/index.ts'
 import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
-import { TICKET_STATES } from '../src/app/cards.ts'
+import { assignmentLine, TICKET_STATES } from '../src/app/cards.ts'
+import { resultRelay } from '../src/app/notices.ts'
 import { Runtime } from '../src/app/runtime.ts'
 import { workerSessionId } from '../src/executor/dsh.ts'
 import { Store } from '../src/app/store.ts'
@@ -96,7 +97,7 @@ async function start() {
     const collected = { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') }
     return { done: Promise.resolve({ exitCode: 0, signal: null }), collected }
   } }
-  const agents = new Map<string, { status: string }>()
+  const agents = new Map<string, { status: string; inbox: { nextStep: UserMessage[] } }>()
   const tools = new Map<string, Map<string, Tool>>()
   const sections = new Map<string, Section>()
   const skills = new Map<string, Skill[]>()
@@ -126,7 +127,7 @@ async function start() {
     }
     const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
     agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
-      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session } as never)
+      inject: record, status: 'idle', cancel: () => { agents.get(sessionId)!.status = 'idle' }, whenIdle: async () => {}, session } as never)
   }
   const resolveAgent = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const ctx = new Context()
@@ -210,18 +211,33 @@ async function drive(host: Host) {
   const rules = policy.rules.map(rule => rule.id === 'visual' ? { ...rule, enabled: false }
     : rule.id === 'copy' ? { ...rule, instruction: `${rule.instruction} Keep the wording short.` } : rule)
   await runtime.settings.save('policy', { ...policy, rules }, runtime.store.blockRevision('policy'), 'panel')
-  // Worker b's turn ends: it is idle, as DSH says when it emits the event.
+  await runtime.idle()
+  // A status-only steer answers the Router without granting any new work.
+  await run(workerB, 'orchestrator_report', { state: 'progress', summary: 'Checking the changes.' })
+  expect(await run(master, 'orchestrator_ticket_request_status', { ticket_id: b })).toMatchObject({
+    reason: 'Asked the worker for a status report',
+  })
+  await runtime.idle()
+  const probe = host.agents.get(workerB)!.inbox.nextStep.at(-1)!
+  expect(probe.id).toBe(runtime.sessions.promptedId(latestAssignment(runtime.store.tickets.get(b)!)!.report!.statusRequestId!))
+  host.ctx.emit('session/event', { id: workerB } as never, { type: 'user/message', data: probe } as never)
+  await Promise.resolve()
+  const progress = { state: 'progress', summary: 'The check has not finished.' }
+  expect(await run(workerB, 'orchestrator_report', progress)).toMatchObject({ notification: 'internal_only' })
+  const beforeIdle = host.inputs.length
   host.agents.get(workerB)!.status = 'idle'
   host.ctx.emit('agent/status', { agent: host.agents.get(workerB), status: 'idle' } as never)
-  await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(b)!)?.report?.state).toBe('waiting'))
-  runtime.engine.requestStatus(b)
-  // Resume runs once the status request reached the worker (whose Assignment is then busy rather than settled), so it gets the recovery note.
+  await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(b)!)?.execution?.turnPurpose).toBe('continuation'))
   await runtime.idle()
+  expect(latestAssignment(runtime.store.tickets.get(b)!)?.report).toMatchObject(progress)
   expect(runtime.store.tickets.get(b)!.undelivered).toEqual([])
+  const continuations = host.inputs.slice(beforeIdle).filter(input => input.sessionId === workerB)
+  expect(continuations).toHaveLength(1)
+  // An interruption of the resumed implementation still needs the host recovery note.
   runtime.executor.resume()
   await runtime.pump()
   await runtime.idle()
-  return { a, b, workerA, workerB, refusal }
+  return { a, b, workerA, workerB, refusal, continuation: continuations[0]!.text }
 }
 
 function walk(node: unknown, visit: (node: Record<string, unknown>, property?: string) => void, property?: string): void {
@@ -237,7 +253,7 @@ function walk(node: unknown, visit: (node: Record<string, unknown>, property?: s
 }
 
 /** Collect all model-visible text surfaces (prompt sections, tool schemas, skills, errors, and session inputs) with their owning module. */
-function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<ReturnType<typeof drive>>): Surface[] {
+function collect(host: Host, { a, b, workerA, workerB, refusal, continuation }: Awaited<ReturnType<typeof drive>>): Surface[] {
   const { runtime } = host
   const surfaces: Surface[] = []
   const config = runtime.prompts.current().config
@@ -262,6 +278,8 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
     surfaces.push({ where: `skill ${name}`, owner: PROMPTS, role: 'both', text: `${description}\n${content}` })
   }
   surfaces.push({ where: 'orchestrator tool orchestrator_reply error', owner: ERRORS, role: 'orchestrator', text: refusal })
+  // Guarded continuations are native prompts, separate from ticket inputs.
+  surfaces.push({ where: 'worker input continuation', owner: EXECUTOR, role: 'worker', text: continuation })
   for (const { text } of host.inputs.filter(input => input.sessionId === runtime.masterId)) {
     const value = JSON.parse(text) as Record<string, unknown>
     const kind = String(value.kind ?? Object.keys(value)[0])
@@ -362,9 +380,61 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
     'orchestrator prompt runtime/admission', 'orchestrator input candidate', 'orchestrator input worker_attention', 'orchestrator input worker_report',
     'orchestrator input thread_unrelated', 'orchestrator input ticket_ended', 'orchestrator input settings_saved', 'worker input assignment (explicit)',
     'worker input assignment (inferred)', 'worker input policy-changed', 'worker input resumed', 'worker input status',
-    'worker input recovery', 'worker input note', 'worker input trigger (context)', 'orchestrator input follow_up',
+    'worker input recovery', 'worker input continuation', 'worker input note', 'worker input trigger (context)', 'orchestrator input follow_up',
     'orchestrator input thread_followed', 'orchestrator tool orchestrator_reply error']) expect(wheres).toContain(where)
   expect(sessions.refusal).not.toBe('')
+})
+
+it('delivers observed quiet-turn facts to the Router once while ordinary progress stays internal', () => {
+  const reports = surfaces.filter(item => item.where === 'orchestrator input worker_report').map(item => JSON.parse(item.text))
+  expect(reports.filter(report => report.ticket.ticket_id === sessions.b)).toEqual([expect.objectContaining({
+    ticket: expect.objectContaining({ state: 'working/queued' }), state: 'progress', last_worker_report: { state: 'progress', at: expect.any(String) },
+    turn_purpose: 'status', managed_background_work: false, continuation_required: true,
+  })])
+  expect(reports.find(report => report.ticket.ticket_id === sessions.a && report.state === 'ready')).toMatchObject({
+    last_worker_report: { state: 'ready', at: expect.any(String) }, continuation_required: false,
+  })
+})
+
+it('keeps escalation separate from worker evidence and makes no claim about unobserved background work', () => {
+  const ticket = structuredClone(host.runtime.store.tickets.get(sessions.b)!)
+  const assignment = latestAssignment(ticket)!
+  const at = ticket.updatedAt
+  assignment.report = { state: 'blocked', summary: 'No final result.', at }
+  assignment.execution = { disposition: 'handoff', attempts: 2, revision: 4, turnPurpose: 'continuation',
+    managedBackgroundWork: false, lastWorkerReport: { state: 'progress', at } }
+  const facts = { last_worker_report: { state: 'progress', at }, turn_purpose: 'continuation',
+    managed_background_work: false, continuation_required: false }
+  const report = () => JSON.parse(resultRelay(ticket, 'blocked', 'No final result.').text)
+  expect(report()).toMatchObject({ state: 'blocked', ...facts })
+  expect(assignmentLine(ticket, assignment)).toMatchObject(facts)
+  assignment.execution.lastWorkerReport = null
+  expect(report().last_worker_report).toBeNull()
+  delete assignment.execution
+  expect(report()).toMatchObject({ last_worker_report: null, turn_purpose: 'unknown',
+    managed_background_work: 'unknown', continuation_required: false })
+})
+
+it('distinguishes consecutive quiet turns in the same tick and leaves a retry of the same relay idempotent', () => {
+  const ticket = structuredClone(host.runtime.store.tickets.get(sessions.b)!)
+  const assignment = latestAssignment(ticket)!
+  assignment.execution = { disposition: 'queued', attempts: 1, revision: 1, turnPurpose: 'continuation',
+    requestId: 'resume-one', managedBackgroundWork: false }
+  const relay = () => resultRelay(ticket, 'progress', 'Checking the changes.')
+  const first = relay()
+  expect(relay()).toEqual(first)
+  expect(first.text).not.toContain('resume-one')
+  expect(JSON.parse(first.text)).toMatchObject({ continuation_required: true, last_worker_report: null })
+  assignment.execution.revision++
+  expect(relay()).toEqual(first)
+  assignment.execution.requestId = 'resume-two'
+  assignment.execution.attempts++
+  expect(relay().id).not.toBe(first.id)
+  assignment.execution.disposition = 'waiting'
+  assignment.execution.managedBackgroundWork = true
+  expect(JSON.parse(resultRelay(ticket, 'waiting', 'Still running.').text)).toMatchObject({
+    managed_background_work: true, continuation_required: false,
+  })
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {

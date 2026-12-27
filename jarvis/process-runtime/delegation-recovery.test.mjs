@@ -57,6 +57,9 @@ async function organization(t, { pauseRouter = false, pauseWorker = false, start
   const rootDir = mkdtempSync(join(tmpdir(), 'delegation-recovery-'));
   const router = Promise.withResolvers(), worker = Promise.withResolvers(), cancelled = Promise.withResolvers();
   const { native, managerOptions } = ports(async ({ config, text, policy, tool }) => {
+    if (pauseWorker && policy.role === 'worker' && text.startsWith('The host restarted during this ticket.')) {
+      return tool('orchestrator_report', { state: 'ready', summary: 'Verified after restart.' });
+    }
     if (!text.startsWith('{')) return;
     const input = JSON.parse(text);
     if (policy.role === 'orchestrator' && input.kind === 'candidate') {
@@ -100,8 +103,49 @@ async function organization(t, { pauseRouter = false, pauseWorker = false, start
     await control.initialization;
     return control;
   };
-  return { rootDir, control, reopen, act, router, worker, manager: control.manager, child: control.manager.instance('child') };
+  return { rootDir, control, reopen, act, router, worker, native, manager: control.manager, child: control.manager.instance('child') };
 }
+
+test('a lifecycle cancellation before close leaves active work untouched and restart delivers exactly one recovery note', { timeout: 45000 }, async t => {
+  const { manager, control, worker, native, child, reopen } = await organization(t, { pauseWorker: true });
+  await submit(manager);
+  const ticketId = await worker.promise;
+  const sessionId = `worker-${ticketId}`, owner = native.instances.get('child');
+  const [original] = (await manager.state('child')).tickets.find(ticket => ticket.id === ticketId).assignments;
+  assert.equal(original.state, 'running');
+  const order = [], call = child.peer.call.bind(child.peer), handler = child.native.wire.handler;
+  child.peer.call = async (method, input, ...args) => {
+    if (method === 'close' && input.suspendInFlight) order.push('close');
+    const value = await call(method, input, ...args);
+    if (method === 'lifecycle.stopping') order.push('fenced');
+    return value;
+  };
+  child.native.wire.handler = (method, input, signal) => {
+    if (method === 'cancel' && input.sessionId === sessionId && owner.sessions.get(sessionId).status === 'running') order.push('cancel');
+    return handler(method, input, signal);
+  };
+  await control.close();
+  assert.deepEqual(order, ['fenced', 'cancel', 'close']);
+  const idle = owner.journal.map(row => row.event).filter(event => event.kind === 'status' && event.sessionId === sessionId && event.status === 'idle');
+  assert.deepEqual(idle, [{ kind: 'status', sessionId, status: 'idle', cancelled: true, lifecycleStopping: true }]);
+  assert.equal([...owner.deliveries.values()].some(row => row.input.text.includes('"kind":"worker_report"')), false);
+  const db = new DatabaseSync(join(child.config.stateDir, 'orchestrator.sqlite'), { readOnly: true });
+  try {
+    const suspended = JSON.parse(db.prepare('SELECT value FROM ticket WHERE id=?').get(ticketId).value);
+    assert.deepEqual(suspended.assignments, [original]);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM effect WHERE kind='relay' AND value LIKE '%worker_report%'").get().n, 0);
+  } finally { db.close(); }
+  const restored = await reopen();
+  await until(async () => (await restored.manager.state('root')).tickets[0]?.ended?.outcome === 'completed');
+  const recovered = (await restored.manager.state('child')).tickets.find(ticket => ticket.id === ticketId);
+  assert.equal(recovered.assignments.length, 2);
+  assert.equal(recovered.assignments[0].endedReason, 'hostRestarted');
+  assert.equal(recovered.assignments[1].report.state, 'ready');
+  const notes = recovered.inputs.filter(input => input.kind === 'text' && input.text.startsWith('The host restarted during this ticket.'));
+  assert.equal(notes.length, 1);
+  assert.equal(recovered.undelivered.includes(notes[0].id), false);
+  assert.equal([...owner.deliveries.values()].filter(row => row.input.text.includes(notes[0].text) && row.state === 'acknowledged').length, 1);
+});
 
 test('a routed submit without a ticket restores its owner and the original Router decision after suspension', { timeout: 45000 }, async t => {
   const { control, manager, child, router, reopen } = await organization(t, { pauseRouter: true });

@@ -6,6 +6,7 @@ import * as original from '../../lib/process-runtime.js';
 import { workerBoundary, checkInstructionPaths } from './workspace-boundary.mjs';
 import { shellRecovery, nativeShellJournal } from './shell-recovery.mjs';
 import { NativeWire } from './native-wire.mjs';
+import { workerQueueDenied } from './native-transport.mjs';
 import { NativeJournal, nativeHash } from './native-journal.mjs';
 import { executeWithCredentials } from './credential-execution.mjs';
 import { decodeEnvironment, scopedSubprocessEnvironment } from './native-environment.mjs';
@@ -183,7 +184,8 @@ export class NativeHost {
     this.trusted = new Map((adoption?.sessions ?? []).map(session => [session.sessionId, session]));
     this.adoptedAt = Date.parse(adoption?.completedAt ?? '');
     this.environment = scopedSubprocessEnvironment(ctx.subprocess);
-    this.executor = original.localExecutorNative(ctx, id => Boolean(this.journal?.session(id)));
+    this.executor = original.localExecutorNative(ctx, id => Boolean(this.journal?.session(id)),
+      () => this.lifecycleStopping || this.closing);
     this.wire = new NativeWire(peer, 'native.host', 'native.owner', (method, input, signal) => this.dispatch(method, input, signal));
     const identity = { instanceId: config.instanceId, stateDir: realpathSync.native(config.stateDir), workspace: realpathSync.native(config.workspace) };
     installNativeLifecycleGuard(ctx, [config]);
@@ -220,9 +222,12 @@ export class NativeHost {
   active() {
     if (this.closed || this.closing || !this.isCurrent()) throw new Error('Native instance generation is no longer active');
   }
-  setLifecycleStopping(stopping = true) {
+  async setLifecycleStopping(stopping = true, ownerFence) {
     if (!stopping || this.lifecycleStopping) return;
+    // Mark this owner before *any* abort listener can emit a synchronous idle.
+    // New work is denied immediately, including while the child confirms its fence.
     this.lifecycleStopping = true;
+    if (ownerFence) await ownerFence;
     this.lifetime.abort(new Error('Native instance is stopping'));
     for (const binding of this.bindings.values()) {
       if (!binding.parent) binding.agent.cancel({ kind: 'user' }, { keepInbox: true });
@@ -376,8 +381,8 @@ export class NativeHost {
     const registersArtifacts = method === 'tool' && input.name === 'orchestrator_report' && input.args?.artifacts?.length;
     return this.wire.call(method, input, signal, registersArtifacts ? 180000 : undefined);
   }
-  async policy(sessionId, bind = false) {
-    const policy = await this.owner('policy', { sessionId, bind });
+  async policy(sessionId, bind = false, queueRequestId) {
+    const policy = await this.owner('policy', { sessionId, bind, ...(queueRequestId && { queueRequestId }) });
     if (!policy || policy.sessionId !== sessionId || !['orchestrator', 'worker'].includes(policy.role) || !isAbsolute(policy.cwd || '') || !isAbsolute(policy.skillDirectory || '') ||
       typeof policy.prompt !== 'string' || !Number.isSafeInteger(policy.promptRevision) || policy.promptRevision < 0 ||
       policy.complete !== (policy.role === 'orchestrator') || !Array.isArray(policy.skills) || !Array.isArray(policy.tools) || !Array.isArray(policy.allowedTools)) throw new Error('Invalid original Session policy');
@@ -602,7 +607,8 @@ export class NativeHost {
       return { ...assembly,
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
-        sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy', text: policy.prompt, interpolate: false }] : assembly.sections,
+        sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy',
+          text: policy.prompt + (binding.role === 'worker' ? this.shell.notice(binding.id) : ''), interpolate: false }] : assembly.sections,
         tools: assembly.tools.filter(tool => allowed.has(tool.name)).sort(byName).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
           ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
           : tool) };
@@ -977,6 +983,10 @@ export class NativeHost {
   }
   record(event) {
     if (this.closed || !this.journal?.session(event.sessionId)) return;
+    if (event.kind === 'status' && event.status === 'running') {
+      const deliveryMessageId = this.bindings.get(event.sessionId)?.inserting;
+      if (deliveryMessageId) event = { ...event, deliveryMessageId };
+    }
     if (event.kind === 'event' && event.event.type === 'job/settled' && event.event.data.owner === event.sessionId)
       this.pendingShellLaunches.get(JSON.stringify([event.sessionId, event.event.data.jobId, event.event.data.startedAt]))?.();
     const seq = this.journal.append(event.kind === 'error' ? { ...event, error: errorValue(event.error) } : event);
@@ -1012,7 +1022,15 @@ export class NativeHost {
     if (row.state === 'acknowledged') return row;
     if (row.state === 'awaiting-owner') return row;
     await this.owner('authorize', { sessionId: input.sessionId, operation: 'delivery' });
-    await this.delivery.send(binding.agent, input.requestId, input.text, input.mode, this.lifetime.signal, () => { this.active(); this.capabilityAdmission(); });
+    // AgentDelivery's two synchronous callbacks bracket the actual steer/followup,
+    // not its history read or persistence flush. Only this call can claim its wake.
+    const message = original.messageId(input.requestId);
+    const clear = () => { if (binding.inserting === message) delete binding.inserting; };
+    try {
+      await this.delivery.send(binding.agent, input.requestId, input.text, input.mode, this.lifetime.signal, () => {
+        this.active(); this.capabilityAdmission(); binding.inserting = message;
+      }, clear);
+    } finally { clear(); }
     const latest = this.journal.delivery(id);
     if (['acknowledged', 'revoked'].includes(latest.state)) return latest;
     const staged = { ...row, state: 'awaiting-owner' }; this.journal.saveDelivery(staged); return staged;
@@ -1034,14 +1052,25 @@ export class NativeHost {
     const accepted = await this.owner('receipt', { id });
     if (accepted?.state === 'cancelled') return this.recordStoppedDelivery(row, accepted);
     if (!accepted || accepted.hash !== hash || accepted.state !== 'accepted') throw new Error('Owning application did not commit delivery acceptance');
-    const policy = await this.policy(row.input.sessionId);
-    if (row.authority && nativeHash(row.authority) !== nativeHash(admissionAuthority(policy))) {
+    const eligible = async () => {
+      const policy = await this.policy(row.input.sessionId, false, row.input.mode === 'queue' ? row.input.requestId : undefined);
+      if (row.authority && nativeHash(row.authority) !== nativeHash(admissionAuthority(policy))) {
+        await this.revokeDelivery({ id, hash });
+        throw new Error('Native input belongs to an obsolete assignment');
+      }
+      if (!workerQueueDenied(row.input, policy)) return true;
       await this.revokeDelivery({ id, hash });
-      throw new Error('Native input belongs to an obsolete assignment');
-    }
+      return false;
+    };
+    if (!await eligible()) return { accepted: true, cancelled: true };
     await this.owner('authorize', { sessionId: row.input.sessionId, operation: 'delivery' });
     const binding = this.binding(row.input.sessionId);
-    if (!await this.delivery.holds(binding.agent, row.input.requestId)) {
+    const held = await this.delivery.holds(binding.agent, row.input.requestId);
+    // Both history inspection and queue restoration yield to the owner. Its earlier receipt
+    // cannot override a cancellation, a new blocker or a revoked mandate during either await.
+    const workerQueue = binding.role === 'worker' && row.input.mode === 'queue';
+    if (workerQueue && !await eligible()) return { accepted: true, cancelled: true };
+    if (!held) {
       const current = this.journal.delivery(id);
       if (current.state === 'revoked') {
         if (current.capabilityStop) return this.recordStoppedDelivery(current, await this.owner('receipt', { id }));
@@ -1056,6 +1085,7 @@ export class NativeHost {
           this.active(); this.capabilityAdmission();
           if (this.journal.delivery(id).state === 'revoked') throw new Error('Native delivery was revoked before recovery enqueue');
         });
+        if (workerQueue && !await eligible()) return { accepted: true, cancelled: true };
       }
       const enqueued = binding.agent.session.snapshotEvents().some(event => event.type === 'agent/inbox/spliced' &&
         event.data.inserted.some(message => message.id === messageId));
@@ -1077,14 +1107,15 @@ export class NativeHost {
     const receipt = await this.owner('receipt', { id });
     if (receipt?.state === 'cancelled') { this.recordStoppedDelivery(row, receipt); return { revoked: true }; }
     if (!receipt && this.capabilityHold?.frozen) throw new Error('Unaccepted native admission remains staged while capability execution is frozen');
-    if (receipt) {
-      const policy = await this.policy(row.input.sessionId);
-      if (!row.authority || nativeHash(row.authority) === nativeHash(admissionAuthority(policy))) throw new Error('Native admission already has an owner receipt');
+    if (receipt && receipt.state !== 'revoked') {
+      const policy = await this.policy(row.input.sessionId, false, row.input.mode === 'queue' ? row.input.requestId : undefined);
+      if (!row.authority || !workerQueueDenied(row.input, policy) && nativeHash(row.authority) === nativeHash(admissionAuthority(policy))) throw new Error('Native admission already has an owner receipt');
     }
     const binding = this.bindings.get(row.input.sessionId), messageId = original.messageId(row.input.requestId);
     const events = binding ? binding.agent.session.snapshotEvents() : (await this.ctx.sessionController.inspect(row.input.sessionId)).events;
     if (events.some(event => event.type === 'user/message' && event.data.id === messageId)) throw new Error('Native input was already read; outcome requires recovery');
-    const decision = await this.owner('revokeDelivery', { id, hash, sessionId: row.input.sessionId, ...(row.authority ? { authority: row.authority } : {}) });
+    const decision = await this.owner('revokeDelivery', { id, hash, sessionId: row.input.sessionId, ...(row.authority ? { authority: row.authority } : {}),
+      ...(receipt?.state === 'accepted' && row.input.mode === 'queue' && { queuedInput: row.input }) });
     if (!decision?.revoked) {
       if (decision?.receipt?.state === 'cancelled') { this.recordStoppedDelivery(row, decision.receipt); return { revoked: true }; }
       throw new Error('Native admission already has an owner receipt');
@@ -1102,7 +1133,18 @@ export class NativeHost {
     const policy = await this.policy(binding.id);
     for (const row of this.journal.deliveries(binding.id)) {
       if (['acknowledged', 'revoked'].includes(row.state) || !row.authority) continue;
-      if (nativeHash(row.authority) !== nativeHash(admissionAuthority(policy))) await this.revokeDelivery({ id: row.id, hash: row.hash });
+      if (nativeHash(row.authority) !== nativeHash(admissionAuthority(policy))) {
+        await this.revokeDelivery({ id: row.id, hash: row.hash });
+      } else if (binding.role === 'worker' && row.state === 'awaiting-owner') {
+        // The owner may have durably removed the input before the commit RPC
+        // arrived. Only its exact receipt can release this Session's admission.
+        const receipt = await this.owner('receipt', { id: row.id });
+        if (!receipt) continue;
+        this.lifecycleAdmission(); this.capabilityAdmission();
+        if (receipt.id !== row.id || receipt.hash !== row.hash) throw new Error('Native delivery receipt identity changed');
+        if (receipt.state === 'revoked') await this.revokeDelivery({ id: row.id, hash: row.hash });
+        else await this.commitDelivery({ id: row.id, hash: row.hash });
+      }
     }
   }
   async sourceImage({ sessionId, input }, signal) {
@@ -1124,7 +1166,7 @@ export class NativeHost {
     this.active();
     // Keep receipts, cancellation and persistence callable while the business
     // owner drains; a stopping generation cannot start another execution.
-    if (['ensure', 'deliver', 'probe', 'runPrepare', 'readSourceImage'].includes(method)) {
+    if (['ensure', 'deliver', 'reconcileDeliveries', 'probe', 'runPrepare', 'readSourceImage'].includes(method)) {
       this.lifecycleAdmission(); signal = AbortSignal.any([signal, this.lifetime.signal].filter(Boolean));
     }
     if (this.lifecycleStopping && method === 'delegate' && !['query', 'stop'].includes(input?.operation)) this.lifecycleAdmission();
@@ -1179,6 +1221,12 @@ export class NativeHost {
       return { sessions: [...this.bindings.values()].filter(binding => !binding.parent).map(binding => ({ id: binding.id, status: binding.agent.status })) };
     }
     if (method === 'ensure') return this.ensure(input);
+    if (method === 'reconcileDeliveries') {
+      if (!this.gated(input.sessionId)) return true;
+      if (!this.bindings.has(input.sessionId)) return false;
+      await this.reconcileAdmissions(this.binding(input.sessionId));
+      return true;
+    }
     if (method === 'deliver') return this.stageDelivery(input);
     if (method === 'commitDelivery') return this.commitDelivery(input);
     if (method === 'revokeDelivery') return this.revokeDelivery(input);
@@ -1200,6 +1248,10 @@ export class NativeHost {
     if (method === 'runningJobs') return this.executor.runningJobs(binding.id, new Set(input.except));
     if (method === 'collectJob') return this.executor.collectJob(binding.id, input.job, signal);
     if (method === 'untilQuiet') return this.executor.untilQuiet(binding.id, signal, new Set(input.except));
+    if (method === 'pendingShell') {
+      if (binding.parent || binding.role !== 'worker' || !binding.policy.ticketId) throw new Error('Unknown Worker shell owner');
+      return this.shell.pending(binding.policy.ticketId) || this.uncertainBackground(this.backgroundOwners(binding.id)).length > 0;
+    }
     if (method === 'killJobs') return this.executor.killJobs(binding.id, input.reason, new Set(input.except));
     throw new Error('Unsupported native host operation');
   }

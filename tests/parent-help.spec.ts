@@ -231,6 +231,7 @@ it('routes only a necessary group decision to the original attention and sends t
   h.proxy.resolveHelp({ ...decision, needs_user: 'authority' })
   const ticket = h.current()
   expect(ticket.attention?.question).toBe(decision.summary)
+  expect(h.assignment().execution?.lastWorkerReport).toBeNull()
   await h.proxy.tick()
   expect(h.current().attention).toEqual(ticket.attention)
   const response: Trigger = { id: 'user-answer', source: 'jarvis', threads: [{ source: 'jarvis', id: 'answer-thread' }],
@@ -250,6 +251,7 @@ it('routes only a necessary group decision to the original attention and sends t
   h.qa[0]!.receive()
   await h.proxy.tick()
   expect(h.current().attention).toBeUndefined()
+  expect(h.assignment().execution?.lastWorkerReport).toBeNull()
   expect(h.current().undelivered).toEqual([])
 })
 

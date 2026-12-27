@@ -7,11 +7,11 @@ import { key } from './ids.ts'
 import type { Assignment, ChannelRef, CommandReceipt, ConsumptionReceipt, Decision, PolicyEffect, ResultReview, ResultReviewDecision, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
-import { Assignments, type WorkerReport } from './assignments.ts'
+import { Assignments, MAX_CONTINUATIONS, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
-import { Tickets } from './tickets.ts'
+import { pendingReview, Tickets } from './tickets.ts'
 import { RouterRecovery } from './router-recovery.ts'
 import { ResultReviews, type DepartmentMatchOrder, type ResultReportRecovery } from './result-reviews.ts'
 
@@ -170,7 +170,7 @@ export class Engine {
     return result.value!
   }
   /**
-   * Ask a running worker that waits in `waiting` state for its status; any other worker is left alone.
+   * Request one observation of an open worker without disturbing a pending handoff.
    * @returns whether the worker was asked.
    * @throws UserError when the ticket is unknown.
    */
@@ -237,8 +237,8 @@ export class Engine {
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
    * an Assignment that no longer runs is dropped. Its worker reads each once its Session takes it into a step (`inputsRead`).
    */
-  inputsDelivered(ticketId: string, assignmentId: string, inputIds: string[]): void {
-    this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds) })
+  inputsDelivered(ticketId: string, assignmentId: string, inputIds: string[], steer = false): void {
+    this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds, steer) })
   }
   /**
    * The Executor's fact that the worker's Session of an open ticket took the messages that carried Inputs into a step, from
@@ -249,8 +249,39 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
   }
   /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
-  turnEnded(ticketId: string, assignmentId: string): void {
-    this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
+  turnEnded(ticketId: string, assignmentId: string, userCancelled = false): void {
+    this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId, userCancelled) })
+  }
+  /** A verified quiet turn either rests, queues one more turn, or escalates through the normal review path. */
+  workerQuiet(ticketId: string, assignmentId: string, revision: number): Ticket | undefined {
+    return this.repo.atomic(() => {
+      const result = this.assignments.quiet(ticketId, assignmentId, revision)
+      if (result === 'exhausted') return this.blockRecovery(ticketId, assignmentId,
+        `已自动续做 ${MAX_CONTINUATIONS} 次，工作仍未完成，也没有后台任务在运行。请核对已有成果和剩余工作后再重试。`)
+      return result === 'queued' ? this.repo.tickets.get(ticketId) : undefined
+    })
+  }
+  blockRecovery(ticketId: string, assignmentId: string, summary: string): Ticket | undefined {
+    return this.repo.atomic(() => {
+      const current = this.repo.tickets.get(ticketId), assignment = current && latestAssignment(current)
+      if (!current || !liveTicket(current) || assignment?.id !== assignmentId || assignment.state === 'ended') return
+      // A launch refused before admission must not start via ResultReviews.stage and deliver its recovery note.
+      const updated = assignment.state === 'pending' ? this.assignments.report(ticketId, { state: 'blocked', summary }, null)
+        : this.report(ticketId, { state: 'blocked', summary }, 'executor')
+      const state = latestAssignment(updated)!.execution!
+      state.managedBackgroundWork = assignment.execution?.managedBackgroundWork
+      this.repo.tickets.save(updated)
+      return updated
+    })
+  }
+  mayResumeWorker(ticketId: string, assignmentId: string, requestId?: string | { launch: true }): boolean {
+    return this.assignments.mayResume(ticketId, assignmentId, requestId)
+  }
+  continuationAccepted(ticketId: string, assignmentId: string, requestId: string): void {
+    this.repo.atomic(() => { this.assignments.acceptedContinuation(ticketId, assignmentId, requestId) })
+  }
+  supersedeContinuation(ticketId: string, assignmentId: string): void {
+    this.repo.atomic(() => { this.assignments.supersedeContinuation(ticketId, assignmentId) })
   }
   /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
   deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
@@ -286,6 +317,12 @@ export class Engine {
   handback(ticketId: string, triggerId: string, reason: string): boolean {
     return this.repo.atomic(() => this.evals.handback(ticketId, triggerId, reason))
   }
+  /** A status steer cannot revise a handoff or answer a question raised by the preceding work. */
+  statusSuperseded(ticket: Ticket): boolean {
+    const assignment = latestAssignment(ticket), execution = assignment?.execution
+    return liveTicket(ticket) && assignment?.state === 'running' && !!execution?.probe
+      && (execution.disposition === 'handoff' || !!ticket.attention && !ticket.attention.answeredBy || !!this.pendingReview(ticket))
+  }
   /**
    * Record a report on an open ticket's current Assignment. Its question for a person (`attention`) is asked, kept, or
    * cleared (`null` or a `ready` report), and a replaced attention question whose reply has not been sent yet is withdrawn
@@ -296,21 +333,29 @@ export class Engine {
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
-  report(ticketId: string, report: WorkerReport): Ticket {
+  report(ticketId: string, report: WorkerReport, origin?: 'worker' | 'executor'): Ticket {
     return this.repo.atomic(() => {
       const ticket = this.repo.tickets.get(ticketId), assignment = ticket && latestAssignment(ticket)
+      // Real executor failures and recovery blockers still belong to the implementation.
+      if (ticket && (origin !== 'executor' || report.state === 'progress' || report.state === 'waiting')
+        && this.statusSuperseded(ticket)) return ticket
       if (ticket && workerHelpPending(ticket) && report.state === 'ready') throw new Error('Resolve pending Worker help before reporting ready')
       if (report.workerHelp && report.state !== 'progress') throw new Error('Worker help requires a progress report')
+      // Child projections and recovery actions are not statements by the local worker.
+      const workerState = origin !== 'executor' && ticket && assignment && !assignment.executionTargets?.length
+        && (!assignment.executionTarget || assignment.executionTarget === 'local')
+        && (origin === 'worker' || this.options.localRecovery?.(ticket, assignment) !== false) ? report.state : null
       // Ordinary local ready reports retain their original semantics. A reviewed task's local continuation returns to its owner.
       const localContinuation = !!assignment && (!!assignment.continuation || !!ticket && report.state === 'ready' && this.options.resultReview?.reviewLocal?.(ticket))
         && (!assignment.executionTarget || assignment.executionTarget === 'local')
         && !assignment.executionTargets?.length
       if (this.options.resultReview && localContinuation && ['ready', 'dropped', 'blocked', 'failed'].includes(report.state)) {
         if (report.state === 'ready' && report.question) throw new UserError('questionWithResult')
-        this.reviews.stage(ticketId, assignment.id, key('local-result', assignment.id, report.state, report.summary, report.question ?? ''), report.summary, report)
+        this.reviews.stage(ticketId, assignment.id, key('local-result', assignment.id, report.state, report.summary, report.question ?? ''),
+          report.summary, report, undefined, workerState)
         return this.repo.tickets.get(ticketId)!
       }
-      return this.assignments.report(ticketId, report)
+      return this.assignments.report(ticketId, report, workerState)
     })
   }
   /** The parent transport supplies the authenticated original delegation, never a model-supplied identity. */
@@ -325,6 +370,11 @@ export class Engine {
   }
   workerHelpAvailable(ticket: Ticket): boolean { return this.assignments.workerHelpAvailable(ticket) }
   mayDeliverHelp(ticketId: string, assignmentId: string): void { this.assignments.mayDeliverHelp(ticketId, assignmentId) }
+  /** Current report and evidence must still refer to the same request. */
+  pendingReview(ticket: Ticket): ResultReview | undefined {
+    const assignment = latestAssignment(ticket)
+    return assignment && pendingReview(this.options, ticket, assignment)
+  }
   /** A verified executor result waits for the owner; recovery can replace only the named stale transport report. */
   stageResultReview(ticketId: string, assignmentId: string, evidenceRef: string, summary: string, recovery?: ResultReportRecovery, report?: WorkerReport): ResultReview {
     return this.repo.atomic(() => this.reviews.stage(ticketId, assignmentId, evidenceRef, summary, report, recovery))
@@ -367,4 +417,5 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+  | 'pendingReview' | 'statusSuperseded' | 'workerQuiet' | 'mayResumeWorker' | 'continuationAccepted' | 'supersedeContinuation' | 'blockRecovery'
   | 'mayDeliverHelp' | 'workerHelpAvailable' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

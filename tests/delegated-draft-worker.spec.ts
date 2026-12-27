@@ -18,7 +18,7 @@ const candidate = {
   candidateSha: 'b'.repeat(40), baseSha: 'a'.repeat(40),
 }
 const receipt = {
-  // Operation identity for the fixed group order JW-b4f4e6157a26 and these authorized branches.
+  // Operation identity for the fixture’s fixed group order and authorized branches.
   ...candidate, observedBaseSha: candidate.baseSha, operationId: '5becaa8b597e094235e18ed9c3f8d26d3c2390941cffc18191422309818138a8',
   url: 'https://github.com/example/project/pull/27', number: 27, draft: true as const,
 }
@@ -349,8 +349,13 @@ it.each(['text', 'another order'] as const)('keeps the original draft order open
   const { nodes, worker, sessions } = await organizationChain(async () => ({ ...receipt, operationId: 'a-different-original-order' }))
   if (source === 'text') await worker.tool('orchestrator_report', { state: 'ready', summary: 'Draft PR delivered: ' + receipt.url })
   else await worker.tool(toolName, input)
-  await vi.waitFor(() => expect(sessions.group.deliveries.some(turn => turn.text.includes('"kind":"result_review"'))).toBe(true),
-    { timeout: 6000 })
+  // An earlier blocker can also produce a review. Wait for the completed offer
+  // whose draft evidence the group actually attempts to accept.
+  await vi.waitFor(() => expect(sessions.group.deliveries.some(turn => {
+    if (!turn.text.startsWith('{')) return false
+    const card = JSON.parse(turn.text)
+    return card.kind === 'result_review' && card.producer_state === 'completed'
+  })).toBe(true), { timeout: 6000 })
   await sessions.group.idle()
   const state = await nodes.group.state()
   expect(state.tickets[0]?.ended).toBeUndefined()

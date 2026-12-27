@@ -325,7 +325,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
     }),
     tool({
       name: 'orchestrator_ticket_request_status',
-      description: 'Request a missing report on an idle ticket once. If already_pending, await the report without polling.',
+      description: 'Request a status update on a working or idle ticket once. This does not resume work. If already_pending, await the report without polling.',
       schema: z.object({ ticket_id: z.string() }).strict(),
       execute: async args => {
         const ticketId = args.ticket_id
@@ -334,7 +334,7 @@ export function mainTools(host: MainToolsHost, agent: Pick<Agent, 'id'>): Tool[]
         const pending = pendingStatusRequest(ticket)
         return { ...ticket.delivery ? { reason: 'Input delivery failed. Check the ticket before retrying.' }
           : pending ? { already_pending: true, reason: 'A status report was already requested. Wait for the report.' }
-          : { reason: 'The worker is not waiting; nothing was sent' },
+          : { reason: 'No status request is available for this ticket right now. Nothing was sent.' },
           ticket: withReplySources(host.store.triggers, () => ticketCard(ticket)) }
       },
     }),

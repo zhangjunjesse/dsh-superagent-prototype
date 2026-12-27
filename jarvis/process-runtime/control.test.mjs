@@ -749,9 +749,9 @@ test('assertUniqueNames enforces global organization name uniqueness while loadi
   const saved = await setup(control, [
     child({ id: 'dept-a', name: 'A部门' }),
     child({ id: 'dept-b', name: 'B部门' }),
-    child({ id: 'leaf-a', parent: 'dept-a', name: 'TTJF-研发部' }),
+    child({ id: 'leaf-a', parent: 'dept-a', name: 'SAMPLE-研发部' }),
   ]);
-  for (const candidate of ['TTJF-研发部', '  ttjf-研发部  ', 'ＴＴＪＦ-研发部', '集团中枢']) {
+  for (const candidate of ['SAMPLE-研发部', '  sample-研发部  ', 'ＳＡＭＰＬＥ-研发部', '集团中枢']) {
     await assert.rejects(
       control.save({
         revision: control.revision,
@@ -769,12 +769,12 @@ test('assertUniqueNames enforces global organization name uniqueness while loadi
   await control.close();
 
   const disk = JSON.parse(readFileSync(join(setupOptions.rootDir, 'system-config.json'), 'utf8'));
-  disk.nodes.find(node => node.id === 'leaf-b').name = 'TTJF-研发部';
+  disk.nodes.find(node => node.id === 'leaf-b').name = 'SAMPLE-研发部';
   writeFileSync(join(setupOptions.rootDir, 'system-config.json'), JSON.stringify(disk, null, 2));
   const reopened = new SystemControl({}, setupOptions);
   t.after(() => reopened.close());
   const loaded = await reopened.get({ view: 'topology' });
-  assert.equal(loaded.nodes.filter(node => node.name === 'TTJF-研发部').length, 2);
+  assert.equal(loaded.nodes.filter(node => node.name === 'SAMPLE-研发部').length, 2);
 
   const modelB = { ...defaultModel, model: 'model-b' };
   const modelSaved = await reopened.save({ revision: reopened.revision, update: { id: 'dept-a', changes: { model: modelB } } });

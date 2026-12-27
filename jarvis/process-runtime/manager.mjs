@@ -27,6 +27,20 @@ const roles = new Set(['jarvis', 'router', 'worker']);
 function managementReady(owner) {
   return owner?.phase === 'ready' && owner.active && !owner.closing && !owner.ended && !owner.peer.closed && owner.child.connected;
 }
+// Losing IPC does not confirm exit. Give the original child time to exit on
+// its own, then require confirmation even when forced termination fails.
+async function waitForChildExit(owner, child, onForce) {
+  let kill, deadline;
+  try {
+    await Promise.race([owner.exited, new Promise((_, reject) => {
+      kill = setTimeout(() => {
+        if (owner.child !== child || owner.ended || child.exitCode !== null || child.signalCode) return;
+        try { onForce?.(); child.kill('SIGKILL'); } catch (error) { reject(error); }
+      }, 6000);
+      deadline = setTimeout(() => reject(new Error('Child exit or cleanup was not confirmed')), 12000);
+    })]);
+  } finally { clearTimeout(kill); clearTimeout(deadline); }
+}
 function statToken(file) {
   const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!st) return 'missing';
@@ -471,7 +485,15 @@ export class ProcessManager {
     item.phase = 'stopping'; item.cleanupPending = true;
     if (cancelStartup(item.startup)) this.event(item, 'startup-cancelling', { attemptId: item.startup.id, stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
     this.suspendParticipant(item, reason);
-    item.native?.setLifecycleStopping?.(true);
+    if (item.native?.setLifecycleStopping && !item.nativeStopping) {
+      // Fence all business owners now. Waiting for their ordered close calls
+      // would leave later owners settling turns while earlier ones drain.
+      // On IPC loss native admission must stay closed and cancellation must
+      // still run. The regular close acknowledgement remains mandatory.
+      const fence = item.peer?.call('lifecycle.stopping', {}, 3000).catch(() => {});
+      item.nativeStopping = Promise.resolve(item.native.setLifecycleStopping(true, fence));
+      void item.nativeStopping.catch(() => {});
+    }
     item.bridge?.setLifecycleStopping?.(true);
     this.record();
   }
@@ -1092,6 +1114,7 @@ export class ProcessManager {
       this.saveChildIntent(item, false);
     item.sleepReason = undefined; item.sleepAt = undefined;
     item.phase = 'starting'; item.error = undefined; item.generation++;
+    item.nativeStopping = undefined;
     item.runtimeMetadata = metadata(item.config);
     item.startup = beginStartup(item.generation);
     const generation = item.generation;
@@ -1920,7 +1943,8 @@ export class ProcessManager {
   async #retryManagementCleanup(item) {
     const pending = item.pendingManagementCleanup;
     if (!pending) return;
-    await pending.native.close();
+    if (pending.owner && !pending.owner.ended) await waitForChildExit(pending.owner, pending.owner.child);
+    await pending.native?.close();
     if (item.pendingManagementCleanup !== pending) return;
     item.pendingManagementCleanup = undefined;
     item.managementError = undefined;
@@ -1955,29 +1979,29 @@ export class ProcessManager {
     owner.active = false;
     owner.peer.close();
     if (owner.child.connected) owner.child.disconnect();
-    const timeout = setTimeout(() => {
-      if (owner.ended) return;
+    // Start the exit deadline alongside persistence. On a crash the exit
+    // handler itself awaits this cleanup, so never join it once it has run.
+    const exit = owner.ended ? undefined : waitForChildExit(owner, owner.child, () => {
       failures.push(new Error('Management owner did not exit after disconnect'));
-      owner.child.kill('SIGKILL');
-    }, 6000);
-    try {
-      try { await owner.native?.close(); }
-      catch (error) {
-        failures.push(error);
-        // Never lend a rejected generation again. Keep its retryable host alive
-        // until persistence succeeds, including across queued lifecycle work.
-        const recoveryId = item.phase === 'stopped' && !item.cleanupPending ? randomUUID() : undefined;
-        if (recoveryId) { item.phase = 'failed'; item.recoveryId = recoveryId; }
-        item.pendingManagementCleanup = { native: owner.native, recoveryId };
-        item.cleanupPending = true;
-        item.managementError = error.message;
-        try { owner.native.releaseManagementReader?.(); } catch (failure) { failures.push(failure); }
-      }
-      if (!owner.ended) await owner.exited;
-    } finally {
-      clearTimeout(timeout);
-      if (item.management === owner) item.management = undefined;
+    }).catch(error => { failures.push(error); });
+    let retryNative;
+    try { await owner.native?.close(); }
+    catch (error) {
+      failures.push(error);
+      retryNative = owner.native;
+      try { owner.native.releaseManagementReader?.(); } catch (failure) { failures.push(failure); }
     }
+    await exit;
+    if (retryNative || !owner.ended) {
+      // Never lend a rejected generation again. A replacement must wait for
+      // both the original child's exit and the original host's persistence.
+      const recoveryId = item.phase === 'stopped' && !item.cleanupPending ? randomUUID() : undefined;
+      if (recoveryId) { item.phase = 'failed'; item.recoveryId = recoveryId; }
+      item.pendingManagementCleanup = { native: retryNative, owner: owner.ended ? undefined : owner, recoveryId };
+      item.cleanupPending = true;
+      item.managementError = failures.map(error => error.message).join('; ');
+    }
+    if (item.management === owner) item.management = undefined;
     const errors = owner.exitError ? [owner.exitError, ...failures] : failures;
     owner.phase = errors.length ? 'failed' : 'closed';
     if (!errors.length) item.managementError = undefined;
@@ -2203,8 +2227,12 @@ export class ProcessManager {
     const attempt = async operation => { try { await operation(); return true; } catch (error) { failures.push(error); return false; } };
     const child = item.child;
     const bridge = item.bridge;
-    await attempt(() => this.githubDrafts.revoke(item, undefined,
-      (owner, request) => this.#revokeOfflineDraft(owner, request, item)));
+    await Promise.all([
+      attempt(() => this.githubDrafts.revoke(item, undefined,
+        (owner, request) => this.#revokeOfflineDraft(owner, request, item))),
+      attempt(() => item.nativeStopping),
+    ]);
+    item.nativeStopping = undefined;
     // Start every owner's cancellation before awaiting any individual drain.
     const suspension = attempt(() => item.participantSuspension?.promise);
     const previousOwner = item.stoppingManagement;
@@ -2234,9 +2262,8 @@ export class ProcessManager {
         if (await attempt(() => native?.close())) item.native = null;
         item.peer?.close();
         if (child.connected) child.disconnect();
-        const timer = setTimeout(() => { if (item.child === child) child.kill(); }, 6000);
-        try { await item.exited; } finally { clearTimeout(timer); }
-      } else if (!child.connected || child.exitCode !== null) await item.exited;
+      }
+      if (closed || !child.connected || child.exitCode !== null) await attempt(() => waitForChildExit(item, child));
     } else await Promise.all([suspension, management, bridgeClosed]);
     if (!item.child) {
       if (item.bridge && await attempt(() => item.bridge.close())) item.bridge = null;

@@ -4128,6 +4128,20 @@ test('usage follows late proof, revoked review attribution and matching parent l
   assert.equal((await logs.usage({groupBy:'session'})).summary.verifiedTotalTokens,20);
 });
 
+// A GET can exhaust its 25 ms budget between related rows. Check every
+// partial result for progress and bound retries by the fixture's row count.
+async function completeRequestUsage(logs, remaining) {
+  const partial=page=>page.coverage.sources.some(source=>source.id==='token-usage' && source.status==='partial');
+  let page=await logs.usage({groupBy:'request'});
+  for(;partial(page) && remaining>0;remaining--){
+    const previous=page.statsVersion;
+    page=await logs.usage({groupBy:'request'});
+    assert.ok(page.statsVersion>previous);
+  }
+  assert.equal(partial(page),false);
+  return page;
+}
+
 test('usage re-evaluates response reuse on corruption, pruning and history splits across external SQLite edits',async t=>{
   const {logs}=await fixture(t),owner=usageOwner('rewrite',{refs:{ticketId:'one'}});
   const event0=settlement(0,reportedUsage,{responseId:'same',text:'compressed'.repeat(500)});
@@ -4136,7 +4150,7 @@ test('usage re-evaluates response reuse on corruption, pruning and history split
   t.after(()=>external.close());
   const read=async()=>{
     const rows=readModelUsage(logs.dataFile).items;
-    const page=await logs.usage({groupBy:'request'});
+    const page=await completeRequestUsage(logs,6);
     assert.deepEqual(page.items.filter(i=>i.countedRequests).map(i=>i.latestId).sort((a,b)=>a-b),
       rows.filter(r=>r.countable).map(i=>i.id));
     assert.equal(page.items.reduce((sum,i)=>sum+i.duplicateRequests,0),rows.filter(i=>i.duplicateOf).length);
@@ -4365,7 +4379,7 @@ test('usage quarantines malformed and forged receipts without stranding valid ro
     }
     recordUsage(logs,owner,settlement(changes.length,reportedUsage));
   });
-  const page=await logs.usage({groupBy:'request'});
+  const page=await completeRequestUsage(logs,changes.length+1);
   assert.equal(page.summary.verifiedTotalTokens,20);
   assert.equal(page.summary.unverifiedRequests,changes.length);
   assert.equal(page.summary.countedRequests,1);

@@ -44,6 +44,40 @@ test('stopping a native lifecycle fences execution immediately while cancellatio
   assert.ok(Array.isArray(await f.host.dispatch('inspect', { sessionId })));
 });
 
+test('lifecycle abort reaches the native journal and transport as a cancelled idle only after the business fence', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] });
+  await f.ensure();
+  const entered = Promise.withResolvers(), fence = Promise.withResolvers(), stopped = Promise.withResolvers();
+  const sessionId = f.policy().sessionId, agent = f.ctx.agents.get(sessionId);
+  f.setResponder(async function* (request) {
+    entered.resolve();
+    if (!request.signal.aborted) await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }));
+    yield { type: 'finish', reason: { kind: 'aborted' } };
+  });
+  f.transport.executor.listen(event => {
+    if (event.kind === 'status' && event.status === 'idle' && event.sessionId === sessionId) stopped.resolve(event);
+  });
+  await f.transport.sessions.deliver({ sessionId, requestId: 'suspend-worker', text: 'Check the current file.', mode: 'queue' });
+  await entered.promise;
+  // The event cursor may be replayed by an owner that is no longer closing.
+  f.host.lifetime.signal.addEventListener('abort', () => f.ctx.emit('agent/error', {
+    agent, turn: 1, step: 1, error: new DOMException('Cancelled during shutdown', 'AbortError'),
+  }), { once: true });
+  const stopping = f.host.setLifecycleStopping(true, fence.promise);
+  try {
+    assert.throws(() => f.host.lifecycleAdmission(), /stopping/);
+    assert.equal(agent.status, 'running');
+    assert.equal(f.host.lifetime.signal.aborted, false);
+  } finally { fence.resolve(); }
+  await stopping;
+  await agent.whenIdle();
+  const idle = await stopped.promise;
+  assert.deepEqual(idle, { kind: 'status', sessionId, status: 'idle', cancelled: true, lifecycleStopping: true });
+  assert.equal(f.observed.find(event => event.kind === 'error' && event.error.name === 'AbortError')?.lifecycleStopping, true);
+  const recorded = f.host.journal.events(0).map(row => row.event).filter(event => event.kind === 'status' && event.status === 'idle');
+  assert.deepEqual(recorded, [idle]);
+});
+
 test('native delivery cannot cross a lifecycle stop while awaiting its original policy', { skip: !available, timeout: 12000 }, async t => {
   const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
   const entered = Promise.withResolvers(), release = Promise.withResolvers(), original = f.host.policy;
@@ -281,6 +315,146 @@ test('real original AgentDelivery waits for owner acceptance before model admiss
   await f.transport.sessions.deliver(input);
   assert.equal(f.modelCalls.length, 1, 'retry of acknowledged delivery does not duplicate native input');
 });
+
+test('the real followup running event carries the exact delivery identity before owner acceptance', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
+  const input = { sessionId: f.policy().sessionId, requestId: 'continuation-one', text: 'Continue unfinished work', mode: 'queue' };
+  const running = Promise.withResolvers(), order = [];
+  f.transport.executor.listen(event => {
+    if (event.kind === 'status' && event.status === 'running') {
+      order.push('running'); running.resolve(event.deliveryMessageId);
+    }
+  });
+  // Hold the native staging reply until the real event crossed the wire first.
+  const stage = f.host.stageDelivery.bind(f.host);
+  f.host.stageDelivery = async value => {
+    const row = await stage(value);
+    assert.equal(row.state, 'awaiting-owner');
+    assert.equal(await running.promise, f.coreModule.messageId(input.requestId));
+    return row;
+  };
+  await f.transport.sessions.deliver(input, { accepted: () => order.push('accepted') });
+  await f.ctx.agents.get(input.sessionId).whenIdle();
+  assert.deepEqual(order, ['running', 'accepted']);
+  assert.equal(f.modelCalls.length, 1);
+  assert.equal(f.host.journal.deliveries(input.sessionId)[0].state, 'acknowledged');
+});
+
+for (const restart of [false, true]) test(`a failed commitDelivery resumes the accepted Worker input once without restaging (restart=${restart})`, { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
+  const input = { sessionId: f.policy().sessionId, requestId: 'probe-one', text: 'Report current status', mode: 'steer' };
+  const commit = f.host.commitDelivery.bind(f.host);
+  let receipts = 0;
+  f.host.commitDelivery = async () => { throw new Error('commitDelivery interrupted'); };
+  await assert.rejects(f.transport.sessions.deliver(input, { accepted: () => { receipts++; } }), { name: 'NativeCommitPending' });
+  const [staged] = f.host.journal.deliveries(input.sessionId);
+  assert.equal(staged.state, 'awaiting-owner');
+  assert.equal(f.host.gated(input.sessionId), true);
+  assert.equal(f.modelCalls.length, 0);
+  f.host.commitDelivery = commit;
+  if (restart) { await f.restartNative(); await f.ensure(); }
+  else assert.equal(await f.transport.executor.reconcileDeliveries(input.sessionId), true);
+  await f.ctx.agents.get(input.sessionId).whenIdle();
+  assert.equal(f.host.journal.delivery(staged.id).state, 'acknowledged');
+  assert.equal(f.host.gated(input.sessionId), false);
+  assert.equal(await f.transport.executor.reconcileDeliveries(input.sessionId), true);
+  assert.equal(receipts, 1);
+  assert.equal(f.modelCalls.length, 1);
+  assert.equal(f.ctx.agents.get(input.sessionId).session.snapshotEvents().filter(event =>
+    event.type === 'user/message' && event.data.id === f.coreModule.messageId(input.requestId)).length, 1);
+});
+
+test('cold reconciliation revokes a user-cancelled continuation accepted before commitDelivery failed', { skip: !available, timeout: 12000 }, async t => {
+  const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
+  const sessionId = f.policy().sessionId;
+  const input = { sessionId, requestId: 'cancelled-continuation', text: 'Continue unfinished work', mode: 'queue' };
+  f.host.commitDelivery = async () => { throw new Error('commitDelivery interrupted'); };
+  await assert.rejects(f.transport.sessions.deliver(input), { name: 'NativeCommitPending' });
+  const [staged] = f.host.journal.deliveries(sessionId);
+  const receipt = () => f.store.get(`native-transport:delivery:${staged.id}`);
+  assert.equal(staged.state, 'awaiting-owner');
+  assert.equal(receipt().state, 'accepted');
+  await f.transport.executor.cancel(sessionId, false);
+  await f.ctx.agents.get(sessionId).whenIdle();
+  f.setPolicy({ userCancelled: true });
+  await f.restartNative(); await f.ensure();
+  await f.ctx.agents.get(sessionId).whenIdle();
+  assert.equal(f.host.journal.delivery(staged.id).state, 'revoked');
+  assert.equal(receipt().state, 'revoked');
+  assert.equal(receipt().accepted, true);
+  assert.equal(f.host.gated(sessionId), false);
+  assert.equal(await f.transport.executor.reconcileDeliveries(sessionId), true);
+  assert.equal(await f.transport.sessions.holds(sessionId, input.requestId), false);
+  assert.equal(f.modelCalls.length, 0);
+});
+
+for (const change of ['ineligible before restart', 'cancel during holds', 'cancel during holds with input present']) {
+  test(`cold continuation rechecks execution eligibility (${change})`, { skip: !available, timeout: 12000 }, async t => {
+    const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
+    const sessionId = f.policy().sessionId;
+    f.setPolicy({ mayResumeWorker: true, assignmentRequestId: 'launch' });
+    const input = { sessionId, requestId: 'pending-continuation', text: 'Continue unfinished work', mode: 'queue' };
+    f.host.commitDelivery = async () => { throw new Error('commitDelivery interrupted'); };
+    await assert.rejects(f.transport.sessions.deliver(input), { name: 'NativeCommitPending' });
+    const [row] = f.host.journal.deliveries(sessionId);
+    const receipt = () => f.store.get(`native-transport:delivery:${row.id}`);
+    assert.equal(receipt().state, 'accepted');
+    assert.equal(row.state, 'awaiting-owner');
+    await f.restartNative();
+    const delivery = f.host.delivery;
+    const send = t.mock.method(delivery, 'send');
+    if (change === 'ineligible before restart') f.setPolicy({ mayResumeWorker: false });
+    else {
+      t.mock.method(delivery, 'holds', async () => {
+        await Promise.resolve();
+        f.setPolicy({ userCancelled: true, mayResumeWorker: false });
+        return change === 'cancel during holds with input present';
+      });
+    }
+    await f.ensure();
+    await f.ctx.agents.get(sessionId).whenIdle();
+    assert.equal(f.host.journal.delivery(row.id).state, 'revoked');
+    assert.equal(receipt().state, 'revoked');
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(f.host.gated(sessionId), false);
+    assert.equal(f.modelCalls.length, 0);
+  });
+}
+
+for (const change of ['eligible', 'revoked or blocked', 'revoked during holds']) {
+  test(`cold reconciliation checks the exact recovery launch (${change})`, { skip: !available, timeout: 12000 }, async t => {
+    const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();
+    const sessionId = f.policy().sessionId;
+    const input = { sessionId, requestId: 'recovery-launch', text: 'Resume original assignment', mode: 'queue' };
+    f.setPolicy({ assignmentRequestId: input.requestId, mayResumeWorker: true });
+    f.host.commitDelivery = async () => { throw new Error('commitDelivery interrupted'); };
+    await assert.rejects(f.transport.sessions.deliver(input), { name: 'NativeCommitPending' });
+    const [row] = f.host.journal.deliveries(sessionId);
+    const receipt = () => f.store.get(`native-transport:delivery:${row.id}`);
+    assert.equal(row.state, 'awaiting-owner');
+    assert.equal(receipt().state, 'accepted');
+    await f.restartNative();
+    const policy = t.mock.method(f.transport.callbacks, 'policy');
+    const delivery = f.host.delivery, send = t.mock.method(delivery, 'send');
+    if (change === 'revoked or blocked') f.setPolicy({ mayResumeWorker: false });
+    if (change === 'revoked during holds') {
+      t.mock.method(delivery, 'holds', async () => {
+        await Promise.resolve();
+        f.setPolicy({ mayResumeWorker: false });
+        return false;
+      });
+    }
+    await f.ensure();
+    await f.ctx.agents.get(sessionId).whenIdle();
+    const eligible = change === 'eligible';
+    assert.ok(policy.mock.calls.filter(call => call.arguments[2] === input.requestId).length >= 2);
+    assert.equal(f.host.journal.delivery(row.id).state, eligible ? 'acknowledged' : 'revoked');
+    assert.equal(receipt().state, eligible ? 'accepted' : 'revoked');
+    if (!eligible) assert.equal(send.mock.callCount(), 0);
+    assert.equal(f.host.gated(sessionId), false);
+    assert.equal(f.modelCalls.length, eligible ? 1 : 0);
+  });
+}
 
 test('owner acceptance failure rolls back actual Core state and revokes the exact staged native input', { skip: !available, timeout: 12000 }, async t => {
   const f = await nativeFixture(t, { inherited: [], local: [], allowedTools: [] }); await f.ensure();

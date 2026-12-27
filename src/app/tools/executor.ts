@@ -17,7 +17,7 @@ import { ArtifactSchema } from '../../process-runtime/task-files.ts'
 import { DepartmentRequirementSchema, type DepartmentRequirement } from '../department-requirement.ts'
 
 export interface ExecutorToolsHost {
-  readonly engine: Pick<EngineForExecutor, 'report' | 'workerHelpAvailable' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
+  readonly engine: Pick<EngineForExecutor, 'report' | 'pendingReview' | 'statusSuperseded' | 'workerHelpAvailable' | 'reply' | 'markUnrelated' | 'handback' | 'followForContext'>
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
@@ -163,6 +163,8 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
         signal.throwIfAborted()
+        const skipped = { reported: false, notification: 'internal_only' }
+        if (host.engine.statusSuperseded(current)) return skipped
         const { artifacts } = args
         const workerHelp = args.help || args.help_resolved?.length || args.help_wait !== undefined
           ? { request: args.help, resolved: args.help_resolved, wait: args.help_wait } : undefined
@@ -176,6 +178,11 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (args.pr_number != null && (!host.github.configured() || !host.github.deployment.github)) throw new Error('This organization has no verified GitHub repository and account; a local result cannot claim a pull request')
         const confirm = args.help_resolved?.length ? await host.confirmHelp?.(current, args.help_resolved, signal) : undefined
         const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        // Recheck after asynchronous lookups, before recording evidence, claiming a PR or notifying the owner.
+        if (args.help_resolved?.length || args.pr_number != null) {
+          const latest = host.store.tickets.get(ticketId)
+          if (latest && host.engine.statusSuperseded(latest)) return skipped
+        }
         // Running original tests must never hold the SQLite write transaction.
         const research = args.state === 'ready' || artifacts?.length
           ? host.prepareResearch?.(current, artifacts ?? [], args.state === 'ready' && !args.missing_department
@@ -183,7 +190,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (research && 'blocked' in research) {
           host.store.atomic(() => {
             const report = { state: 'blocked' as const, summary: research.blocked }
-            const relay = reportRelay(host.engine.report(ticketId, report), report)
+            const relay = reportRelay(host.engine.report(ticketId, report, 'executor'), report, host.engine)
             if (relay) host.sessions.relay(relay.id, relay.text)
           })
           throw new Error(research.blocked)
@@ -219,13 +226,13 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
           const report = { state: args.state, summary: fullSummary, ...(workerHelp ? { workerHelp } : {}), ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
             ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
-          const updated = host.engine.report(ticketId, report)
-          const relay = withReplySources(host.resources.store.triggers, () => reportRelay(updated, report))
+          const updated = host.engine.report(ticketId, report, 'worker')
+          const relay = withReplySources(host.resources.store.triggers, () => reportRelay(updated, report, host.engine))
           if (relay) host.sessions.relay(relay.id, relay.text)
           const assignment = latestAssignment(updated)
-          const review = assignment?.resultReviews?.at(-1)
+          const review = host.engine.pendingReview(updated)
           // Only the authoritative post-report state can end a native turn.
-          const reviewRequired = assignment?.resultReviews?.some(item => !item.decision)
+          const reviewRequired = !!review
           const completed = args.state === 'ready' && updated.id === ticketId && updated.ended?.outcome === 'completed'
             && assignment?.state === 'ended' && assignment.report?.state === 'ready'
             && assignment.id === latestAssignment(current)?.id && assignment.id === latestAssignment(ticket)?.id
@@ -234,7 +241,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
             && !updated.undelivered.length && !updated.follows?.some(item => !item.closed) && !workerHelpPending(updated)
             && !reviewRequired
             ? { ticket_id: ticketId, assignment_id: assignment.id, outcome: updated.ended.outcome } : undefined
-          const notification = relay || review && !review.decision ? 'orchestrator' : 'internal_only'
+          const notification = relay || review ? 'orchestrator' : 'internal_only'
           // A relay alone does not imply review. Only this owner can distinguish these states.
           const reason = updated.cancellation || updated.ended?.outcome === 'stopped' ? 'cancelled'
             : reviewRequired ? 'review_required'

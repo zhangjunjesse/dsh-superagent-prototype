@@ -1,7 +1,7 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type ResultReview, type Thread, type Ticket, type TicketInput,
-  type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { latestAssignment, latestReport, liveTicket, reasonText, threadKey, ticketStage, type Decision, type Mandate, type ResultReview,
+  type Thread, type Ticket, type TicketInput, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { safeEnd } from '../sources/delegation-context.ts'
 import { readBudget } from '../process-runtime/delegation-history.ts'
 import { pullOf } from '../sources/github-pull.ts'
@@ -77,8 +77,22 @@ export function inputLine(ticket: Ticket, input: TicketInput, worker = false) {
   return { kind: input.kind, at: input.at, ...names, ...ticket.undelivered.includes(input.id) ? { undelivered: true } : {} }
 }
 type ReviewView = (assignment: string, review: ResultReview) => { preferred: { read: string; chars: number; limit: number } } | undefined
+/** Keep observed work separate from a worker's claim and from the Executor's own escalation. */
+export function workerExecutionFacts(ticket: Ticket, assignment = latestAssignment(ticket)) {
+  const execution = assignment?.execution
+  // A legacy report may be a child projection or a system notice. Only claim recorded worker evidence.
+  const delegated = assignment?.executionTargets?.length || assignment?.executionTarget && assignment.executionTarget !== 'local'
+  const report = delegated ? null : execution?.lastWorkerReport
+  return {
+    last_worker_report: report ? { state: report.state, at: report.at } : null,
+    turn_purpose: execution?.turnPurpose ?? 'unknown',
+    managed_background_work: execution?.managedBackgroundWork ?? 'unknown',
+    continuation_required: liveTicket(ticket) && assignment?.state === 'running' && execution?.disposition === 'queued',
+  }
+}
 export function assignmentLine(ticket: Ticket, item: Ticket['assignments'][number], view?: ReviewView) {
   return { id: item.id, state: item.state, at: item.createdAt, ...(item.endedReason ? { ended_reason: reasonText({ code: item.endedReason }) } : {}),
+    ...(item.execution ? workerExecutionFacts(ticket, item) : {}),
     ...(item.executionTargets?.length ? { execution_targets: item.executionTargets } : item.executionTarget ? { execution_target: item.executionTarget } : {}),
     ...(item.continuation ? { continuation: { review_id: item.continuation.reviewId, read: `ticket/${ticket.id}/continuation/${item.id}` } } : {}),
     ...(item.resultReviews?.length ? { result_reviews: item.resultReviews.map(review => ({ id: review.id, at: review.at,

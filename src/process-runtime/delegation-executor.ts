@@ -1337,7 +1337,9 @@ export class DelegationExecutor {
     })
   }
   private report(ticket: Ticket, report: WorkerReport) {
-    return this.relay(ticket, () => this.engine.report(ticket.id, report))
+    // A single remote target can be bound by the trigger alone. Its status
+    // and transport failures are never reports by the local worker.
+    return this.relay(ticket, () => this.engine.report(ticket.id, report, 'executor'))
   }
   private stageReview(ticket: Ticket, assignmentId: string, evidence: string, summary: string,
     recovery?: Parameters<Engine['stageResultReview']>[4], report?: WorkerReport) {
