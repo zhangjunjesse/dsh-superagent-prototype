@@ -18,7 +18,7 @@ export const name = 'dsh-superagent-jarvis-gateway'
 export const inject = ['orchestrator']
 export const GatewayConfig = z.object({ stateDir: z.string().refine(isAbsolute), deploymentId: z.string().min(1), principalId: z.string().min(1) }).strict()
 
-const frozenPhases = new Set(['stopping', 'backing_up', 'switching', 'starting', 'verifying', 'rolling_back', 'releasing'])
+const frozenPhases = new Set(['queued', 'draining', 'stopping', 'backing_up', 'switching', 'starting', 'verifying', 'rolling_back', 'releasing'])
 const recoveryRequired = z.object({ needsRecovery: z.literal(true) })
 
 // The watchdog replaces files atomically. Include the inode so equal-length

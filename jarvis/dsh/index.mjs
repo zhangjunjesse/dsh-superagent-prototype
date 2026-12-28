@@ -6,6 +6,7 @@ import { symbols } from '@deepseek-ai/cordis';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
 import { GlobalCredentials } from './credentials.mjs';
 import { JarvisRuntime } from './runtime.mjs';
+import { OrganizationGateway } from './organization-gateway.mjs';
 import { developmentPreview, developmentSuggestions, prepareResearch } from './rsi-intake.mjs';
 import { fixedDailyInstructions } from './prompts.mjs';
 import { canVerifyResearchSource, fixedRoleInstructions } from '../../lib/process-runtime.js';
@@ -105,6 +106,13 @@ function freezeReason(selfUpdate) {
   if (selfUpdate?.writeFreezeReason) return selfUpdate.writeFreezeReason();
   return selfUpdate?.isWriteFrozen?.()
     ? { code: 'SELF_UPDATE_VERIFYING', message: '新版本正在做启动后的安全检查，请稍等几秒再操作。' } : null;
+}
+
+function organizationHold(selfUpdate) {
+  const reason = freezeReason(selfUpdate);
+  if (reason) return { ...reason, status: 503 };
+  if (selfUpdate?.isDraining?.()) return { status: 409, code: 'SELF_UPDATE_DRAINING',
+    message: '系统正在准备升级，暂不启停或修改部门，请等待升级完成或先取消升级。' };
 }
 
 function bindUpdateGuards(runtime, selfUpdate) {
@@ -229,8 +237,8 @@ export async function apply(ctx, config) {
     const managed = system && {
       get closing() { return system.closing; },
       management(id, input) {
-        const reason = freezeReason(selfUpdate);
-        if (reason) return { status: 503, body: { error: reason.message, code: reason.code } };
+        const reason = organizationHold(selfUpdate);
+        if (reason) return { status: reason.status, body: { error: reason.message, code: reason.code } };
         return system.management(id, input);
       },
     };
@@ -241,9 +249,11 @@ export async function apply(ctx, config) {
     try {
       logs = new OperationLogs(operationLogContext(ctx), { dataFile: join(config.stateDir, 'operation-logs.sqlite'), runtime, system });
       await logs.start();
-    } catch {
+      if (executionHeld && logs.storageFailure) throw new Error('Operation log storage failed');
+    } catch (error) {
       try { await logs?.close(); } catch { /* Optional log cleanup must not affect the conversation service. */ }
       logs = undefined;
+      if (executionHeld) throw error;
       ctx.logger.warn('运行日志暂不可用，原对话和任务服务继续运行');
     }
   }
@@ -295,16 +305,29 @@ export async function apply(ctx, config) {
       if (systemError || system?.initializationError) throw new Error('Organization verification failed');
       // Keep HTTP writes closed during handover. Startup itself must see the
       // watchdog's current decision, independent of the local handover flag.
-      runtime.setWriteFreezeGuard(() => selfUpdate.recordedFreezeReason?.({ initializing: true }) ?? null);
+      const startupHold = () => selfUpdate.recordedFreezeReason?.({ initializing: true }) ?? null;
+      runtime.setWriteFreezeGuard(() => runtime.executionHeld ? startupHold() : freezeReason(selfUpdate));
       try {
         runtime.assertWriteAllowed();
         runtime.openDailyStore(runtime.config.dataFile);
         initializeDailyServices();
         connectGateway(system?.manager);
+        // Ordinary boots tolerate an unavailable gateway. A candidate must
+        // have opened its actual ledger before any organization can deliver.
+        if (system && !(runtime.gateway.organization instanceof OrganizationGateway))
+          throw new Error('Organization gateway initialization failed');
         await runtime.ready();
         if (stopping) return;
         runtime.assertWriteAllowed();
         startModelTests();
+        await startLogs();
+        if (stopping) return;
+        runtime.assertWriteAllowed();
+        // Releasing the daily runtime starts polling under the HTTP freeze.
+        // Only then may the root executor, outbox and child recovery run.
+        await runtime.releaseExecutionHold();
+        if (stopping) return;
+        if (startupHold()) throw new Error('Verification release interrupted');
         if (system) {
           // Ordinary startup records individual child failures and continues.
           // A candidate must report a failed restore before the watchdog commits it.
@@ -314,15 +337,13 @@ export async function apply(ctx, config) {
             row.phase !== 'running' && row.error && row.error !== previous.get(row.instanceId));
           if (failed) throw new Error('Organization recovery failed');
         }
-        if (stopping) return;
-        runtime.assertWriteAllowed();
-        await startLogs();
+        if (!stopping && startupHold()) throw new Error('Verification release interrupted');
       } catch (error) {
         modelTests?.close();
         modelTests = undefined;
         throw error;
       } finally { bindUpdateGuards(runtime, selfUpdate); }
-    }, () => { if (!stopping) return runtime.releaseExecutionHold(); });
+    });
   }
   const tasks = new TaskVisibility({ runtime, system });
   const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },
@@ -407,12 +428,17 @@ export function createJarvisHandler(ctx, runtime, services) {
         const peer = ctx.connection.admit?.(req)?.peer;
         if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner') throw new UserError(message, 403);
       };
+      // Even a management GET can start a process that opens writable stores.
+      const managed = systemPath && /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
+      const instance = systemPath && /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);
+      const changesOrganization = managed || (req.method === 'PUT' && path === '/api/system') ||
+        (req.method === 'POST' && (path === '/api/system/copy-plan' || instance?.[2]));
       const ensureWritable = () => {
         ensureServing();
-        const reason = mutating && freezeReason(selfUpdate);
+        const reason = changesOrganization ? organizationHold(selfUpdate) : mutating && freezeReason(selfUpdate);
         if (!reason) return;
-        requireOwner('请从当前工作区的浏览器页面操作。');
-        throw Object.assign(new UserError(reason.message, 503), { code: reason.code });
+        if (mutating) requireOwner('请从当前工作区的浏览器页面操作。');
+        throw Object.assign(new UserError(reason.message, reason.status ?? 503), { code: reason.code });
       };
       if (updatePath) {
         const current = () => requireOwner('请从当前工作区的浏览器页面管理系统升级。');
@@ -511,10 +537,6 @@ export function createJarvisHandler(ctx, runtime, services) {
         throw new UserError('未找到此日志记录', 404);
       }
       if (systemPath) {
-        const managed = /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
-        // Even a management GET can start an owner that opens writable databases.
-        const reason = managed && freezeReason(selfUpdate);
-        if (reason) throw Object.assign(new UserError(reason.message, 503), { code: reason.code });
         if (!system) throw new UserError(systemError || '当前宿主尚未启用实例管理', 503);
         if (managed) {
           if (req.method === 'PUT' && managed[2] === 'parent-repository') {
@@ -553,14 +575,13 @@ export function createJarvisHandler(ctx, runtime, services) {
         }
         const promptPreview = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/prompts\/preview$/.exec(path);
         if (promptPreview && req.method === 'POST') return json(res, 200, await system.previewPrompts(promptPreview[1], await body(req, 400000)));
-        const match = /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);
-        if (match && !match[2] && req.method === 'GET') return json(res, 200, await system.detail(match[1]));
-        if (match?.[2] && req.method === 'POST') {
+        if (instance && !instance[2] && req.method === 'GET') return json(res, 200, await system.detail(instance[1]));
+        if (instance?.[2] && req.method === 'POST') {
           const input = await body(req);
           if (Object.keys(input).some(key => !['revision', 'view', 'recoveryId'].includes(key)) || !Number.isSafeInteger(input.revision)
-            || input.recoveryId !== undefined && (match[2] !== 'start' || typeof input.recoveryId !== 'string' || !input.recoveryId || input.recoveryId.length > 128)
+            || input.recoveryId !== undefined && (instance[2] !== 'start' || typeof input.recoveryId !== 'string' || !input.recoveryId || input.recoveryId.length > 128)
             || input.revision < 0 || input.view !== undefined && input.view !== 'topology') throw new UserError('实例操作参数不正确');
-          return json(res, 200, await system.action(match[1], match[2], input.revision, { view: input.view, recoveryId: input.recoveryId }));
+          return json(res, 200, await system.action(instance[1], instance[2], input.revision, { view: input.view, recoveryId: input.recoveryId }));
         }
         throw new UserError('未找到此实例操作', 404);
       }

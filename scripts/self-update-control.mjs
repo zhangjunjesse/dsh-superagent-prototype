@@ -19,7 +19,7 @@ const usage = `用法  node scripts/self-update-control.mjs <命令> --home <工
 const labels = {
   queued: '已提交，等待开始', draining: '正在等待任务结束', stopping: '正在停止服务',
   backing_up: '正在备份数据', switching: '正在切换版本', starting: '正在启动服务',
-  verifying: '正在检查新版本', rolling_back: '正在恢复原版本', completed: '更新完成',
+  verifying: '正在检查新版本', releasing: '正在恢复数据访问', rolling_back: '正在恢复原版本', completed: '更新完成',
   rolled_back: '更新失败，已恢复原版本', cancelled: '更新已取消', failed: '更新失败', recovered: '恢复完成',
 };
 

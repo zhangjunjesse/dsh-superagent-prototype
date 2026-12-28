@@ -273,9 +273,22 @@ function abandoned(tx) {
   return !(Date.now() - Date.parse(tx.createdAt) < 60_000);
 }
 
+// A managed restart needs the same release acknowledgement as an update.
+// Keep the interrupted transaction intact, including its original backup ID.
+function endRecoveryCheck(paths, check) {
+  const state = loadState(paths);
+  if (state.recovery && !state.needsRecovery) writeJsonAtomic(paths.stateFile, { ...state, needsRecovery: true });
+  if (check.previousTransaction) writeJsonAtomic(paths.transactionFile, check.previousTransaction);
+  else rmSync(paths.transactionFile, { force: true });
+  return check.previousTransaction;
+}
+
 function reconcile(paths) {
   const tx = readJson(paths.transactionFile);
   if (!active(tx)) return tx;
+  if (tx.action === 'recover' && tx.phase === 'releasing') {
+    return abandoned(tx) && !lockHeld(paths.lockFile) ? endRecoveryCheck(paths, tx) : tx;
+  }
   tx.id ??= tx.txId ?? randomUUID();
   const result = loadState(paths).lastResult;
   if (result && result.txId === tx.id && terminal.has(result.status)) {
@@ -299,6 +312,7 @@ function readRecords(homePath) {
     transaction = withMetadata(homePath, reconcile);
     state = loadState(paths);
   }
+  if (state.recovery) state.needsRecovery = true;
   return { state, transaction };
 }
 
@@ -565,22 +579,41 @@ function profileConfig(home, profile, launch) {
     ['jarvis', 'jarvis'], ['dsh-superagent-jarvis', 'jarvis'],
     ['jarvis-gateway', 'gateway'], ['dsh-superagent-jarvis-gateway', 'gateway'],
   ]);
-  const enabled = new Map();
+  // Cordis indexes inserted entries before applying subsequent ID patches.
+  // Overrides replace whole fields (including config) and retain omitted ones.
+  const byId = new Map(), roots = [];
+  function index(entry) {
+    if (!validEntry(entry)) throw new Error('工作区配置格式无效，无法确认数据目录。');
+    if (entry.id) byId.set(entry.id, entry);
+    if (entry.group && Array.isArray(entry.config)) entry.config.forEach(index);
+  }
   for (const row of entries) {
-    if (row.disabled === true || row.enabled === false) continue;
-    for (const entry of [row, ...(row.insert ?? [])]) {
+    const target = byId.get(row.id);
+    if (target && !row.insert) {
+      if (target.name && row.name && target.name !== row.name) continue;
+      Object.assign(target, row);
+      continue;
+    }
+    const inserted = row.insert ?? [row];
+    if (target) {
+      if (!target.group) continue;
+      if (!Array.isArray(target.config)) target.config = [];
+      target.config.push(...inserted);
+    } else roots.push(...inserted);
+    inserted.forEach(index);
+  }
+  function* activeEntries(rows) {
+    for (const entry of rows) {
       if (entry.disabled === true || entry.enabled === false) continue;
-      const kind = /\/jarvis-gateway$/.test(entry.name) ? 'gateway'
-        : /\/jarvis$/.test(entry.name) ? 'jarvis' : plugins.get(entry.id);
-      if (!kind) continue;
-      if (entry.id) plugins.set(entry.id, kind);
-      // Cordis replaces a whole config. Later patches can refer only to the ID.
-      const key = entry.id ?? entry;
-      if (!enabled.has(key) || Object.hasOwn(entry, 'config')) enabled.set(key, { kind, config: entry.config });
+      if (entry.group && Array.isArray(entry.config)) yield* activeEntries(entry.config);
+      else yield entry;
     }
   }
   const configs = {};
-  for (const { kind, config } of enabled.values()) {
+  for (const { id, name, config } of activeEntries(roots)) {
+    const kind = /\/jarvis-gateway$/.test(name) ? 'gateway'
+      : /\/jarvis$/.test(name) ? 'jarvis' : plugins.get(id);
+    if (!kind) continue;
     if (configs[kind]) throw new Error('同时启用了多个同类插件，无法确认数据目录。请检查工作区配置。');
     if (config != null && !validEntry(config)) throw new Error('无法确认工作区的数据目录。');
     configs[kind] = config ?? {};
@@ -603,12 +636,8 @@ export function resolveRuntimePaths(homePath, configHome = homePath) {
   const home = resolve(homePath);
   const launch = readJson(localPath(configHome, 'launch.json'), {});
   const profile = validateProfile(launch.profile ?? 'jarvis');
-  const { jarvis: config = {}, gateway } = profileConfig(configHome, profile, launch);
-  if (!Object.hasOwn(config, 'stateDir') && Object.keys(config).length) {
-    throw new Error('工作区配置中缺少数据目录。请检查 stateDir。');
-  }
-  const useDefault = [undefined, '', 'jarvis-state', './jarvis-state'].includes(config.stateDir);
-  const stateDir = checkedDir(home, useDefault ? join(home, 'jarvis-state') : config.stateDir);
+  const { jarvis: config = { stateDir: join(home, 'jarvis-state') }, gateway } = profileConfig(configHome, profile, launch);
+  const stateDir = checkedDir(home, config.stateDir);
   const rootDir = checkedDir(home, config.systemManagement?.rootDir ?? join(stateDir, 'superjarvis'));
   return { profile, stateDir, rootDir,
     ...(gateway && { gatewayStateDir: checkedDir(home, gateway.stateDir) }),
@@ -992,27 +1021,28 @@ function backupLayout(homePath, paths, savedWorkspaces = []) {
   const home = resolve(homePath);
   const inWorkspace = workspaceExclusions(paths, savedWorkspaces);
   const directories = new Set([paths.rootDir, paths.stateDir]);
-  const gateway = paths.gatewayStateDir;
-  // Reach a configured gateway directly, even if scanning its parent is forbidden.
-  if (gateway && (inWorkspace(gateway) || ![...directories].some(dir => inside(dir, gateway)))) directories.add(gateway);
+  const gateway = paths.gatewayStateDir && checkedDir(home, paths.gatewayStateDir);
+  // The gateway keeps its own logical paths even when its parent becomes a
+  // workspace. Only these files are allowed through the workspace exclusion.
+  const gatewayFiles = new Map();
+  if (gateway) for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const name = 'jarvis-gateway.sqlite' + suffix;
+    gatewayFiles.set(join(gateway, name), '@external/gateway/' + name);
+  }
   const roots = [...directories].map(dir => {
     checkedDir(home, dir);
-    const gatewayOnly = dir !== paths.rootDir && dir !== paths.stateDir;
-    if (!gatewayOnly && inWorkspace(dir)) throw new Error('数据目录与组织的工作目录重叠，无法安全备份或恢复。');
+    if (inWorkspace(dir)) throw new Error('数据目录与组织的工作目录重叠，无法安全备份或恢复。');
     // Preserve the original home-relative layout. External locations use
     // fixed logical names, never arbitrary absolute paths from manifest rows.
     const prefix = inside(home, dir) ? relative(home, dir).split(sep).join('/') :
-      dir === paths.rootDir ? '@external/system' : dir === paths.stateDir ? '@external/state' : '@external/gateway';
-    return { dir, prefix, gatewayOnly };
+      dir === paths.rootDir ? '@external/system' : '@external/state';
+    return { dir, prefix };
   }).sort((a, b) => b.prefix.length - a.prefix.length);
   const config = ['launch.json', 'profiles/' + validateProfile(paths.profile) + '/cordis.patch.yml'];
-  const gatewayFiles = ['', '-wal', '-shm', '-journal'].map(suffix => 'jarvis-gateway.sqlite' + suffix);
   const system = roots.find(root => root.dir === paths.rootDir);
   const configPath = name => system.prefix + '/' + name;
   function selected(root, name) {
     if (name.split('/').some(excluded)) return false;
-    // A standalone gateway may share its directory with unrelated services.
-    if (root.gatewayOnly) return gatewayFiles.includes(name);
     return database(name) || name.endsWith('.json') || (root.dir === paths.rootDir &&
       (/^adoption\/.+/.test(name) || /^instances\/[^/]+\/.+/.test(name)));
   }
@@ -1020,35 +1050,36 @@ function backupLayout(homePath, paths, savedWorkspaces = []) {
     if (typeof path !== 'string' || /[\\\0]/.test(path) ||
         path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('备份清单包含无效的路径。');
     if (config.includes(path)) return localPath(home, path);
+    for (const [file, canonical] of gatewayFiles) {
+      // Older backups may use the path relative to the profile home.
+      if (path === canonical || (inside(home, file) && path === relative(home, file).split(sep).join('/'))) {
+        return localPath(gateway, file);
+      }
+    }
     const root = roots.find(item => path.startsWith(item.prefix + '/'));
     const name = root && path.slice(root.prefix.length + 1);
     if (!root || !selected(root, name)) throw new Error('备份清单包含不属于当前工作区的文件。');
     const file = localPath(root.dir, name);
-    if (!root.gatewayOnly && inWorkspace(file)) throw new Error('备份中的文件现在位于组织工作目录内，已停止恢复。');
+    if (!gatewayFiles.has(file) && inWorkspace(file)) throw new Error('备份中的文件现在位于组织工作目录内，已停止恢复。');
     return file;
   }
   function list() {
-    const files = config.filter(path => stat(target(path))?.isFile());
+    const files = [...gatewayFiles.values(), ...config].filter(path => stat(target(path))?.isFile());
     function visit(root, subdir = '') {
       const dir = subdir ? localPath(root.dir, subdir) : root.dir;
       if (!existsSync(dir)) return;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (excluded(entry.name) || inWorkspace(join(dir, entry.name))) continue;
+        const file = join(dir, entry.name);
+        if (excluded(entry.name) || gatewayFiles.has(file) || inWorkspace(file)) continue;
         const name = subdir ? subdir + '/' + entry.name : entry.name;
         if (entry.isDirectory()) {
-          if (!roots.some(other => other.dir === join(dir, entry.name))) visit(root, name);
+          if (!directories.has(file)) visit(root, name);
         } else if (entry.isSymbolicLink()) {
           throw new Error('数据目录包含未经确认的链接：' + name);
         } else if (entry.isFile() && selected(root, name)) files.push(root.prefix + '/' + name);
       }
     }
-    for (const root of roots) {
-      if (!root.gatewayOnly) visit(root);
-      else for (const name of gatewayFiles) {
-        const path = root.prefix + '/' + name;
-        if (stat(target(path))?.isFile()) files.push(path);
-      }
-    }
+    for (const root of roots) visit(root);
     return files.sort();
   }
   return { target, list, configPath };
@@ -1083,7 +1114,10 @@ export function createPrecisionBackup(homePath, backupId, {
   try {
     mkdirSync(temp, { recursive: true, mode: 0o700 });
     const selected = new Set(layout.list());
-    const files = [...selected].filter(path => !orphanSidecar(path, selected)).map(path => {
+    for (const path of selected) {
+      if (orphanSidecar(path, selected)) throw new Error('缺少与附属文件对应的数据库，已停止备份：' + path);
+    }
+    const files = [...selected].map(path => {
       const source = layout.target(path), copy = join(temp, path);
       cloneFile(source, copy);
       const size = stat(copy).size, hash = fileHash(copy);
@@ -1145,7 +1179,8 @@ function readBackupManifest(homePath, backupId) {
     manifest.configPresence[name] !== records.has(layout.configPath(name)))) {
     throw new Error('备份中的组织配置记录与文件清单不一致。');
   }
-  for (const entry of manifest.files) layout.target(entry.path);
+  const targets = new Set(manifest.files.map(entry => layout.target(entry.path)));
+  if (targets.size !== manifest.files.length) throw new Error('备份清单中有多个文件指向同一恢复位置。');
   manifest.runtimePaths = paths;
   return manifest;
 }
@@ -1218,7 +1253,8 @@ export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, 
 function restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release }) {
   const { backupId } = manifest;
   const saved = new Set(manifest.files.map(entry => entry.path));
-  const stray = layout.list().filter(path => database(path) && !saved.has(path)).map(layout.target);
+  const savedTargets = new Set(manifest.files.map(entry => layout.target(entry.path)));
+  const stray = layout.list().filter(database).map(layout.target).filter(file => !savedTargets.has(file));
   // Older manifests do not establish that a missing config was absent.
   for (const name of managedConfigs) {
     if (manifest.configPresence?.[name] !== false) continue;
@@ -1373,7 +1409,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     if (active(tx)) throw problem(409, '更新程序仍在运行，请等待它退出后再恢复。');
     return { tx, state: loadState(files), unlock: takeLock(files) };
   });
-  let releaseLauncher, recovering = false;
+  let releaseLauncher, recoveryCheck, recovering = false;
   const lockId = randomUUID();
   const assertOwner = () => {
     if (readJson(join(home, 'launcher.lock'))?.lockId !== lockId) throw writerError('启动服务的程序已改变，请重新核对状态。');
@@ -1507,6 +1543,23 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
         },
       });
       if (owner?.status === 'already-running') throw writerError('服务被其他程序启动，请重新检查运行状态。');
+      if (!release.isLegacyBaseline) {
+        // The service reads the raw failure flags and cannot resume its held
+        // writers while either is set. Freeze external writes with the phase
+        // first. The recovery record remains visible until verification wins.
+        withMetadata(home, files => {
+          recoveryCheck = saveTx(files, { id: randomUUID(), action: 'recover', phase: 'releasing',
+            workerPid: process.pid, targetReleaseId: releaseId, previousTransaction: tx });
+          const current = loadState(files);
+          delete current.needsRecovery;
+          if (current.lastResult?.needsRecovery) delete current.lastResult.needsRecovery;
+          writeJsonAtomic(files.stateFile, current);
+        });
+      }
+    } else if (!release.isLegacyBaseline && !state.needsRecovery && !state.lastResult?.needsRecovery) {
+      // A running owner has no startup callback to release. Do not feed it
+      // the temporary failure flag set by this inspection.
+      record({ needsRecovery: undefined });
     }
     await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths });
     assertOwner();
@@ -1528,6 +1581,10 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     }
     throw error;
   } finally {
-    try { releaseLauncher?.(); } finally { withMetadata(home, unlock); }
+    try {
+      if (recoveryCheck) withMetadata(home, files => endRecoveryCheck(files, recoveryCheck));
+    } finally {
+      try { releaseLauncher?.(); } finally { withMetadata(home, unlock); }
+    }
   }
 }

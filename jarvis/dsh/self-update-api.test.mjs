@@ -9,6 +9,7 @@ import { Context } from '@deepseek-ai/cordis';
 import { listen } from '../http.test-helpers.mjs';
 import { SystemControl } from '../process-runtime/control.mjs';
 import { ModelTests } from '../model-test/service.mjs';
+import { OperationLogs } from '../operation-logs/index.mjs';
 import { ProcessManager } from '../process-runtime/manager.mjs';
 import { NativeTransport } from '../process-runtime/native-transport.mjs';
 import { controlledNativeFactory } from '../process-runtime/controlled-native-fixture.mjs';
@@ -504,6 +505,50 @@ test('candidate verification and recovery block all mutations after authenticati
   assert.equal(update.writeFreezeReason(), null);
   assert.equal((await post('basic', basic, 'PUT')).status, 200);
   assert.match(await (await post('chat', chat)).text(), /"status":"complete"/);
+});
+
+for (const mode of ['drain', 'immediate']) test('organization writes and management owners stay paused during ' +
+  (mode === 'drain' ? 'draining' : 'unconfirmed queued launch'), async t => {
+  const write = t.mock.fn(() => ({ ok: true }));
+  const management = t.mock.fn(() => ({ status: 200, body: { ok: true } }));
+  const system = {
+    manager: { status: () => ({ instances: [] }) },
+    get: options => ({ view: options.view }), detail: id => ({ id }),
+    save: write, copyPlan: write, action: write, management,
+  };
+  const { post, request, update, storeApi } = await fixture(t, { system });
+  const { transaction } = await update.apply({ mode, releaseId: 'release-3', confirmBusy: false });
+  if (mode === 'drain') storeApi.data.transaction.phase = 'draining';
+  assert.equal(update.isDraining(), true);
+  const panel = 'system/instances/root/superagent/prompts?revision=3';
+  const routes = [['PUT', 'system'], ['POST', 'system/copy-plan'], ['POST', 'system/root/start'],
+    ['POST', 'system/research/stop'], ['POST', 'system/research/restart'], ['GET', panel], ['PUT', panel], ['POST', panel]];
+  const send = (method, path) => method === 'GET' ? request(path) : post(path, { revision: 3 }, method);
+  assert.equal((await request(panel, undefined, { cookie: '' })).status, 401);
+  assert.equal((await request(panel, undefined, { origin: 'https://other.example' })).status, 403);
+  assert.equal((await request('system', {}, {}, 'PUT')).status, 403);
+  assert.equal((await request('system/root/start', {}, { 'x-jarvis-csrf': csrf, 'x-api-peer': 'other' })).status, 403);
+  for (const [method, path] of routes) {
+    const response = await send(method, path);
+    assert.equal(response.status, 409, method + ' ' + path);
+    assert.deepEqual(await response.json(), { code: 'SELF_UPDATE_DRAINING',
+      error: '系统正在准备升级，暂不启停或修改部门，请等待升级完成或先取消升级。' });
+  }
+  assert.deepEqual(await (await request('system?view=topology')).json(), { view: 'topology' });
+  assert.deepEqual(await (await request('system/root')).json(), { id: 'root' });
+  // The watchdog can advance before the next drain heartbeat clears the local lock.
+  const phase = storeApi.data.transaction.phase;
+  storeApi.data.transaction.phase = 'stopping';
+  for (const [method, path] of routes) {
+    const response = await send(method, path);
+    assert.equal(response.status, 503);
+    assert.equal((await response.json()).code, 'SELF_UPDATE_VERIFYING');
+  }
+  assert.deepEqual([write.mock.callCount(), management.mock.callCount()], [0, 0]);
+  storeApi.data.transaction.phase = phase;
+  assert.equal((await post('self-update/cancel', { transactionId: transaction.id })).status, 200);
+  for (const [method, path] of routes) assert.equal((await send(method, path)).status, 200);
+  assert.deepEqual([write.mock.callCount(), management.mock.callCount()], [5, 3]);
 });
 
 test('health acknowledges writable startup before commit while management GETs and writes stay frozen', { timeout: 10000 }, async t => {
@@ -1249,10 +1294,13 @@ test('verification preserves the root database and PID and defers real child rec
   } finally { await update.close(); await system.close(); }
 });
 
-for (const failedChild of [false, true]) test(failedChild
-  ? 'plugin reports failed when an organization restore records an error without rejecting'
-  : 'plugin boot holds daily recovery, gateway, and model maintenance through verification and recovery',
-{ timeout: 15000 }, async t => {
+for (const [failure, name] of [
+  [null, 'plugin completes local startup under the write freeze before releasing organization execution'],
+  ['child', 'plugin reports failed when an organization restore records an error without rejecting'],
+  ['gateway', 'gateway storage failure prevents organization execution during release'],
+  ['logs', 'log storage failure prevents organization execution during release'],
+  ['daily', 'daily runtime release failure prevents organization execution'],
+]) test(name, { timeout: 15000 }, async t => {
   const home = temporaryHome(t), file = join(home, 'jarvis-dsh.sqlite');
   const noop = () => () => {}, effects = [], agents = new Map(), warnings = [];
   agents.list = () => agents.values();
@@ -1274,19 +1322,33 @@ for (const failedChild of [false, true]) test(failedChild
   await prior.close();
   const before = readFileSync(file);
   const start = t.mock.method(ModelTests.prototype, 'start'), reconcile = t.mock.method(ModelTests.prototype, 'reconcile');
-  const resumed = t.mock.method(JarvisRuntime.prototype, 'releaseExecutionHold');
-  if (failedChild) {
-    const release = SystemControl.prototype.releaseExecutionHold;
-    t.mock.method(SystemControl.prototype, 'releaseExecutionHold', async function () {
-      await release.call(this);
-      const status = this.manager.status.bind(this.manager);
-      t.mock.method(this.manager, 'status', options => {
-        const view = status(options);
-        view.instances.push({ instanceId: 'child', phase: 'stopped', error: 'Restore failed' });
-        return view;
-      });
+  const order = [];
+  const startLogs = OperationLogs.prototype.start;
+  t.mock.method(OperationLogs.prototype, 'start', async function () {
+    await startLogs.call(this);
+    order.push('logs ready');
+  });
+  const releaseDaily = JarvisRuntime.prototype.releaseExecutionHold;
+  const resumed = t.mock.method(JarvisRuntime.prototype, 'releaseExecutionHold', async function () {
+    await nextTurn();
+    if (failure === 'daily') throw new Error('Daily startup failed');
+    releaseDaily.call(this);
+    order.push('daily ready');
+  });
+  const release = SystemControl.prototype.releaseExecutionHold;
+  const organizations = t.mock.method(SystemControl.prototype, 'releaseExecutionHold', async function () {
+    order.push('organizations');
+    assert.equal(start.mock.callCount(), 1);
+    assert.equal(resumed.mock.calls[0].this.gateway.intakeHeld(), true);
+    await release.call(this);
+    if (failure !== 'child') return;
+    const status = this.manager.status.bind(this.manager);
+    t.mock.method(this.manager, 'status', options => {
+      const view = status(options);
+      view.instances.push({ instanceId: 'child', phase: 'stopped', error: 'Restore failed' });
+      return view;
     });
-  }
+  });
   const { update, storeApi } = service(t);
   storeApi.data.transaction = { phase: 'verifying' };
   const gatewayFile = join(home, 'organization-gateway.sqlite');
@@ -1314,18 +1376,25 @@ for (const failedChild of [false, true]) test(failedChild
     assert.deepEqual([start.mock.callCount(), reconcile.mock.callCount(), resumed.mock.callCount(), agents.size], [0, 0, 0, 0]);
     assert.equal(existsSync(gatewayFile), false);
     assert.deepEqual(readFileSync(file), before);
+    // Force actual SQLite open failures, including the gateway's normal fallback.
+    if (failure === 'gateway') mkdirSync(gatewayFile);
+    if (failure === 'logs') mkdirSync(join(home, 'operation-logs.sqlite'));
     storeApi.data.transaction.phase = 'releasing';
     storeApi.data.lastResult = null;
-    if (failedChild) {
+    if (failure) {
       await t.waitFor(() => assert.equal(update.verificationState(), 'failed'), { timeout: 5000 });
       const health = await (await get('health')).json();
       assert.equal(health.verificationState, 'failed');
       assert.equal(health.needsRecovery, true);
-      assert.equal(resumed.mock.callCount(), 0);
+      assert.equal(organizations.mock.callCount(), failure === 'child' ? 1 : 0);
+      assert.equal(resumed.mock.callCount(), ['daily', 'child'].includes(failure) ? 1 : 0);
+      assert.deepEqual(order, failure === 'child' ? ['logs ready', 'daily ready', 'organizations']
+        : failure === 'daily' ? ['logs ready'] : []);
       assert.equal(update.writeFreezeReason().code, 'SELF_UPDATE_NEEDS_RECOVERY');
       return;
     }
     await t.waitFor(() => assert.equal(update.verificationState(), 'ready', warnings.join(', ')), { timeout: 5000 });
+    assert.deepEqual(order, ['logs ready', 'daily ready', 'organizations']);
     assert.equal((await (await get('health')).json()).verificationState, 'ready');
     assert.equal(update.isWriteFrozen(), true);
     storeApi.data.transaction.phase = 'completed';
@@ -1342,13 +1411,13 @@ for (const failedChild of [false, true]) test(failedChild
   }
 });
 
-test('standalone Cordis gateway freezes before SQLite startup, during polling and across a pending submission', async t => {
+test('standalone Cordis gateway pauses from queued through drain and verification, including in-flight submissions', async t => {
   const ctx = new Context(), home = temporaryHome(t), dir = join(home, 'self-update');
   mkdirSync(dir);
   const previous = process.env.DSH_HOME;
   const file = join(dir, 'transaction.json'), journal = join(dir, 'restore-journal.json'), state = join(dir, 'state.json');
-  const phase = phase => {
-    writeFileSync(file + '.new', JSON.stringify({ phase }));
+  const phase = (phase, fields) => {
+    writeFileSync(file + '.new', JSON.stringify({ phase, ...fields }));
     renameSync(file + '.new', file);
   };
   const identity = { deploymentId: 'test', principalId: 'owner' };
@@ -1371,8 +1440,12 @@ test('standalone Cordis gateway freezes before SQLite startup, during polling an
   const advance = async ms => { t.mock.timers.tick(ms); await nextTurn(); };
   try {
     process.env.DSH_HOME = home;
-    phase('verifying');
+    phase('queued', { mode: 'immediate', confirmBusy: false });
     applyGateway(ctx, { stateDir: home, ...identity });
+    await advance(1000);
+    phase('draining', { mode: 'drain' });
+    await advance(1000);
+    phase('verifying');
     await advance(1000);
     phase('releasing');
     await advance(1000);
@@ -1396,7 +1469,11 @@ test('standalone Cordis gateway freezes before SQLite startup, during polling an
       assert.equal(ledger.committedRevision(), revision);
       assert.deepEqual(submissions, []);
     };
-    for (const value of ['stopping', 'backing_up', 'switching', 'starting', 'verifying', 'releasing', 'rolling_back']) {
+    for (const confirmBusy of [false, true]) {
+      phase('queued', { mode: 'immediate', confirmBusy });
+      await paused();
+    }
+    for (const value of ['draining', 'stopping', 'backing_up', 'switching', 'starting', 'verifying', 'releasing', 'rolling_back']) {
       phase(value);
       await paused();
     }

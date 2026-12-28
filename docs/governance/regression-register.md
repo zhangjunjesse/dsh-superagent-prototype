@@ -770,3 +770,11 @@ scripts/rsi-intake.test.mjs 检查越界时无组织调用、无源码登记及�
 3. 确认没有正在接收的消息时，立即清理恢复队列中已丢失的记录。其他消息处理完或直接被取消后都能继续。见 `worker-help.spec.ts` 和操作日志关联测试。
 4. 同一任务的问题和失败可能同时无法查询。分别保留，核实后只送达仍然有效的内容。检查同批结果、后来新增的结果、重启、已回答的问题、查询抛错与重复状态提示。见 `gateway.spec.ts` 和 `gateway.test.mjs`。
 5. 保存来源暂时缺少的任务关联，按会话分批复查。即使没有新事件，重启后也能恢复。验证来源不匹配时拒绝，前 50 条持续不可用时也能处理下一条。见 `organization-gateway.test.mjs`。
+
+
+## 2026-12-27 · 自升级与自动回滚四轮独立审查及真机演练防复发记录
+
+- **无头 Chrome 预检误拦与 macOS 钥匙串挂起**：真机隔离演练首次触发 `/favicon.ico` 404 误报和独立 `HOME` 下 `Network.setCookie` 卡死钥匙串。永久防线：`self-update-stage.mjs` 仅过滤 `network` 来源的 `/favicon.ico` 404 并输出脱敏错误详情，同时为无头 Chrome 固定追加 `--use-mock-keychain` 与 `--password-store=basic`。
+- **观察期过短、验证期写入污染与两阶段解冻（B1/B3/H1）**：初版仅 2 次快速探活且验证期允许写入与组织后台执行，可能在新版启动后 1 秒崩溃或解冻失败时丢数据/重放外发。永久防线：看门狗强制 10 秒连续健康观察（`minSoakMs`）并实行 `verifying → releasing → completed` 两阶段提交；观察期冻结用户写入、独立网关 `pump.tick()`、管理子进程及组织外发执行，本地服务全部就绪后再释放执行权，失败即自动回滚。
+- **冷备/还原并发写库、孤立 WAL 与自定义工作目录（B2/H3/H4/H5）**：初版仅检查主 PID、按目录名 `workspaces` 排除且先覆盖主库再验完整性。永久防线：记录子进程真实启动时间，备份/还原全程持有根锁与单组织锁，动态合并 Cordis 配置（先合并再过滤 `disabled`、独立 Gateway 固定 `@external/gateway` 桶）并按 `system-config.json` 精准排除自定义工作目录，拒绝孤立 `-wal`/`-shm`，切链前与还原后均在独立副本跑 `PRAGMA quick_check`，`launch-local.mjs` 与 `macos-control.mjs` 增加未完成恢复日志的预启动拦截。
+- **并发任务防抢跑、纯只读体检与多页签防丢草稿（H6/H7/M1–M5/L1–L2）**：`state({ readOnly: true, summaryOnly: true })` 避免轮询触发 `pump.tick()` 并合并并发查询；未确认立即升级先锁排空再体检并由看门狗停机前复核新鲜探针，期间拦住部门启停；前端覆盖事项、项目补充说明、下拉草稿、标签与失败重发保护，新增 `jarvis.sessionEpoch` 防止旧轮询覆盖新 CSRF，并补齐 `failedPhase` 与恢复状态展示。所有防线已纳入 `npm run test:self-update`（317 项）并接入 `package.json` `check` 与 `scripts/rsi-gate.mjs`。

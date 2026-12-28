@@ -577,6 +577,15 @@ function operator(home, ...args) {
   return result;
 }
 
+test('operator status describes releasing without changing the machine-readable phase', t => {
+  const { home, transactionFile } = installed(t);
+  writeJsonAtomic(transactionFile, { id: 'active-check', phase: 'releasing', workerPid: process.pid });
+  const status = operator(home, 'status');
+  assert.equal(status.status, 0, status.stderr);
+  assert.match(status.stdout, /更新进度\s+正在恢复数据访问\s+active-check/);
+  assert.equal(JSON.parse(operator(home, 'status', '--json').stdout).transaction.phase, 'releasing');
+});
+
 test('operator status, apply --wait and recover use the persisted transaction and distinguish failed and verified recovery', async t => {
   const { home, candidate, args, transactionFile, currentLink, legacy } = installed(t);
   const launchFile = join(home, 'launch.json'), config = readJson(launchFile);
@@ -742,6 +751,80 @@ test('recovery uses the committed current release when completion was saved befo
   assert.equal(readJson(f.transactionFile).phase, 'completed');
   assert.equal(message(f.db), 'partial');
   for (const link of [f.plugin, f.currentLink]) assert.equal(realpathSync(link), f.candidate.snapshotPath);
+});
+
+function managedRecovery(t) {
+  const f = installed(t);
+  atomicSwitchReleaseLink(f.home, f.candidate.snapshotPath);
+  writeJsonAtomic(f.stateFile, { current: f.candidate, currentReleaseId: f.candidate.releaseId,
+    needsRecovery: true, lastResult: { status: 'failed', needsRecovery: true } });
+  return { ...f, deps: recoveryChecks(f, f.candidate.releaseId) };
+}
+
+test('managed recovery never reports success while health is pending, failed or still requires recovery', async t => {
+  for (const status of ['verifying', 'releasing', 'failed', 'needsRecovery']) {
+    const f = managedRecovery(t);
+    let time = 0;
+    await assert.rejects(recoverInterruptedUpdate(f.home, {
+      ...f.deps, verifyTimeoutMs: 30, pollMs: 5, now: () => time, delay: async ms => { time += ms; },
+      fetchImpl: async url => {
+        const response = await f.deps.fetchImpl(url);
+        if (!url.endsWith('api/health')) return response;
+        const flags = status === 'needsRecovery' ? { needsRecovery: true } : { verificationState: status };
+        return Response.json({ ...await response.json(), ...flags });
+      },
+    }), /未能恢复正常运行|验证超时/);
+    const state = readSelfUpdateState(f.home);
+    assert.equal(state.needsRecovery, true);
+    assert.equal(state.lastResult.status, 'failed');
+    assert.equal(state.transaction, null);
+    assert.equal(time, ['failed', 'needsRecovery'].includes(status) ? 0 : 30);
+  }
+});
+
+test('managed recovery keeps writes frozen until the service confirms it has resumed', async t => {
+  const { SelfUpdateService } = await import('./self-update-service.mjs');
+  const f = managedRecovery(t);
+  const samples = new Set();
+  let service, resumed = false;
+  t.after(() => service?.close());
+  const result = await recoverInterruptedUpdate(f.home, {
+    ...f.deps, verifyTimeoutMs: 3000, pollMs: 20,
+    startService: async (...args) => {
+      const owner = await f.deps.startService(...args);
+      service = new SelfUpdateService({ homePath: f.home, packageRoot: f.candidate.snapshotPath, deferInspection: true });
+      service.onVerificationReleased(async () => { resumed = true; });
+      return owner;
+    },
+    fetchImpl: async url => {
+      const response = await f.deps.fetchImpl(url);
+      if (!url.endsWith('api/health')) return response;
+      assert.ok(service.isWriteFrozen());
+      assert.ok(readSelfUpdateSummary(f.home).needsRecovery);
+      const verificationState = service.verificationState();
+      samples.add(verificationState);
+      return Response.json({ ...await response.json(), verificationState, needsRecovery: service.needsRecovery() });
+    },
+  });
+  assert.deepEqual([...samples], ['releasing', 'ready']);
+  assert.equal(resumed, true);
+  assert.equal(result.status, 'recovered');
+  assert.equal(readSelfUpdateSummary(f.home).needsRecovery, false);
+  assert.equal(service.isWriteFrozen(), false);
+});
+
+test('an interrupted recovery check preserves the original transaction and blocks unverified updates', t => {
+  const f = managedRecovery(t);
+  const previousTransaction = { id: 'original', phase: 'failed', backupId: 'before-update' };
+  writeJsonAtomic(f.transactionFile, { id: 'check', action: 'recover', phase: 'releasing',
+    workerPid: 99_999_999, previousTransaction });
+  writeJsonAtomic(f.stateFile, { current: f.candidate, currentReleaseId: f.candidate.releaseId,
+    recovery: { txId: previousTransaction.id, backupId: previousTransaction.backupId } });
+  const state = readSelfUpdateState(f.home);
+  assert.equal(state.needsRecovery, true);
+  assert.deepEqual(state.transaction, previousTransaction);
+  assert.equal(readJson(f.stateFile).needsRecovery, true);
+  assert.throws(() => createTransaction(f.home, f.args), /尚未确认恢复/);
 });
 
 test('recovery rejects an active worker, unknown writers, unrelated journals and contradictory release records', async t => {
@@ -1195,12 +1278,14 @@ test('restore removes only candidate-created managed config files and keeps the 
   assert.deepEqual(readJson(join(rootDir, 'system-config.json')), { nodes: [] });
 });
 
-test('orphan WAL and SHM files are omitted on backup and rejected before any live database changes', t => {
+test('orphan WAL and SHM files abort backup and restore before any live database changes', t => {
   for (const suffix of ['-wal', '-shm']) {
     const home = workspace(t), paths = resolveSelfUpdatePaths(home);
     const name = 'jarvis-state/chat.sqlite', pending = sqliteFixture(t, 'pending', true);
     put(home, name + suffix, pending[suffix.slice(1)]);
-    assert.deepEqual(createPrecisionBackup(home, 'orphan').files, []);
+    assert.throws(() => createPrecisionBackup(home, 'orphan'), /缺少.*数据库.*chat\.sqlite-/);
+    assert.equal(existsSync(join(paths.backupsDir, 'orphan')), false);
+    assert.deepEqual(readFileSync(join(home, name + suffix)), pending[suffix.slice(1)]);
     const file = put(home, name, pending.main);
     const manifest = createPrecisionBackup(home, 'before');
     const dir = join(paths.backupsDir, 'before');
@@ -1316,7 +1401,27 @@ test('after candidate config removal a recovery retry does not check or touch th
   assert.equal(readJson(f.stateFile).needsRecovery, false);
 });
 
-test('Cordis skips disabled plugins and rejects ambiguous or malformed active state directories', t => {
+test('Cordis applies later enable, disable and configuration patches before selecting stores', t => {
+  const home = workspace(t), patch = join(home, 'profiles/jarvis/cordis.patch.yml');
+  const stateDir = join(home, 'active'), gatewayStateDir = join(home, 'gateway');
+  const entries = [
+    { insert: [
+      { id: 'assistant', name: 'dsh-superagent/jarvis', disabled: true, config: { stateDir: 'obsolete' } },
+      { id: 'remote', name: 'dsh-superagent/jarvis-gateway', enabled: false, config: { stateDir: gatewayStateDir } },
+    ] },
+    { id: 'assistant', disabled: false, config: { stateDir } }, { id: 'remote', enabled: true },
+  ];
+  writeJsonAtomic(patch, entries);
+  assert.deepEqual(resolveRuntimePaths(home), { profile: 'jarvis', stateDir, rootDir: join(stateDir, 'superjarvis'), gatewayStateDir });
+  const group = { id: 'group', group: true, config: entries[0].insert };
+  writeJsonAtomic(patch, [{ insert: [group] }, ...entries.slice(1)]);
+  assert.deepEqual(resolveRuntimePaths(home), { profile: 'jarvis', stateDir, rootDir: join(stateDir, 'superjarvis'), gatewayStateDir });
+  writeJsonAtomic(patch, [...entries, { id: 'assistant', disabled: true }, { id: 'remote', enabled: false }]);
+  const fallback = join(home, 'jarvis-state');
+  assert.deepEqual(resolveRuntimePaths(home), { profile: 'jarvis', stateDir: fallback, rootDir: join(fallback, 'superjarvis') });
+});
+
+test('Cordis skips disabled plugins and requires unambiguous absolute state directories for active plugins', t => {
   const home = workspace(t), patch = join(home, 'profiles/jarvis/cordis.patch.yml');
   const stateDir = join(home, 'active'), gatewayStateDir = join(home, 'gateway');
   const jarvis = { id: 'dsh-superagent-jarvis', config: { stateDir } };
@@ -1331,11 +1436,8 @@ test('Cordis skips disabled plugins and rejects ambiguous or malformed active st
     { id: 'dsh-superagent-jarvis-gateway', ...flags, config: { stateDir: 42 } }]);
     assert.deepEqual(resolveRuntimePaths(home), { profile: 'jarvis', stateDir, rootDir: join(stateDir, 'superjarvis'), gatewayStateDir });
   }
-  for (const config of [{}, { stateDir: '' }, { stateDir: 'jarvis-state' }, { stateDir: './jarvis-state' }]) {
-    writeJsonAtomic(patch, [{ id: 'jarvis', config }]);
-    assert.equal(resolveRuntimePaths(home).stateDir, join(home, 'jarvis-state'));
-  }
-  for (const config of [{ workspace: home }, { stateDir: 'custom' }, { stateDir: null }, { stateDir: 42 }, { stateDir: [] }]) {
+  for (const config of [{}, { workspace: home }, { stateDir: '' }, { stateDir: 'jarvis-state' }, { stateDir: './jarvis-state' },
+    { stateDir: 'custom' }, { stateDir: null }, { stateDir: 42 }, { stateDir: [] }]) {
     writeJsonAtomic(patch, [{ id: 'jarvis', config }]);
     assert.throws(() => resolveRuntimePaths(home), /数据目录/);
   }
@@ -1359,10 +1461,29 @@ test('a standalone gateway inside an organization workspace keeps its database a
     put(gateway, 'jarvis-gateway.sqlite-export'),
   ];
   const backup = createPrecisionBackup(home, 'workspace-gateway');
-  assert.deepEqual(backup.files.filter(row => row.path.includes('projects/')).map(row => row.path),
-    ['', '-shm', '-wal'].map(suffix => 'jarvis-state/superjarvis/projects/alpha/storage/jarvis-gateway.sqlite' + suffix));
+  assert.ok(backup.files.every(row => !row.path.includes('projects/')));
+  assert.deepEqual(backup.files.filter(row => row.path.startsWith('@external/gateway/')).map(row => row.path),
+    ['', '-shm', '-wal'].map(suffix => '@external/gateway/jarvis-gateway.sqlite' + suffix));
   for (const path of [file, file + '-wal', file + '-shm', ...unrelated]) writeFileSync(path, 'later');
   restorePrecisionBackup(home, 'workspace-gateway');
   assert.equal(message(file), 'gateway');
   for (const path of unrelated) assert.equal(readFileSync(path, 'utf8'), 'later');
+});
+
+test('registering a surrounding workspace does not move or duplicate gateway backup files', t => {
+  const home = workspace(t), { rootDir } = resolveRuntimePaths(home);
+  const project = join(rootDir, 'projects/alpha'), gateway = join(project, 'storage');
+  writeJsonAtomic(join(home, 'profiles/jarvis/cordis.patch.yml'), [{ id: 'jarvis-gateway', config: { stateDir: gateway } }]);
+  const file = put(gateway, 'jarvis-gateway.sqlite', sqliteFixture(t, 'before').main);
+  const backup = createPrecisionBackup(home, 'gateway-before');
+  assert.deepEqual(backup.files.filter(row => row.path.endsWith('.sqlite')).map(row => row.path),
+    ['@external/gateway/jarvis-gateway.sqlite']);
+  writeJsonAtomic(join(rootDir, 'system-config.json'), { nodes: [{ id: 'alpha', workspace: project }] });
+  const sibling = put(gateway, 'project.sqlite', 'personal');
+  writeFileSync(file, sqliteFixture(t, 'candidate').main);
+  put(gateway, 'jarvis-gateway.sqlite-shm', 'stale');
+  restorePrecisionBackup(home, 'gateway-before');
+  assert.equal(message(file), 'before');
+  assert.equal(existsSync(file + '-shm'), false);
+  assert.equal(readFileSync(sibling, 'utf8'), 'personal');
 });

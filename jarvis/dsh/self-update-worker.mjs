@@ -127,16 +127,18 @@ export async function verifyService(home, release, started, expectRoot, deps = {
   const checkPid = () => {
     if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) throw new Error('服务启动后意外退出。');
   };
-  let reason, firstHealthyAt, healthySamples = 0;
+  const managedRecovery = !beginRelease && !release.isLegacyBaseline;
+  let reason, firstHealthyAt, healthySamples = 0, expectsReady = false;
   const owner = readJson(join(home, 'runtime.json'));
   do {
     checkPid();
     const { ok, health } = await get('api/health') ?? {};
-    // The watchdog checks both launches. Separate operator recovery keeps
-    // its recovery flag set until the original service has passed the soak.
-    if (beginRelease && (health?.verificationState === 'failed' || health?.needsRecovery === true)) {
+    if (health?.verificationState === 'failed' || health?.needsRecovery === true) {
       throw new Error('服务未能恢复正常运行，请检查启动日志。');
     }
+    // Older releases omit this field. Once a managed service reports a
+    // pending handover, only an explicit ready can finish operator recovery.
+    if (managedRecovery && health?.verificationState !== undefined) expectsReady = true;
     reason = '服务没有正常响应';
     if (ok && health?.ready === true) {
       if (health.releaseId !== release.releaseId && (!release.isLegacyBaseline || health.releaseId != null)) {
@@ -149,10 +151,10 @@ export async function verifyService(home, release, started, expectRoot, deps = {
           (runtime?.localShutdown === 1 && (!runtime.startedAt || health.startedAt !== runtime.startedAt))) {
         throw new Error('无法确认正在运行的服务身份。');
       }
-      if (releasing && health.verificationState !== undefined && health.verificationState !== 'ready') {
+      if ((expectsReady || (releasing && health.verificationState !== undefined)) && health.verificationState !== 'ready') {
         reason = '服务还没有恢复正常运行';
       } else if (!await get('')) reason = '无法打开贾维斯页面';
-      else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing)) reason = '集团没有恢复运行';
+      else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing || managedRecovery)) reason = '集团没有恢复运行';
       else reason = null;
     }
     checkPid();
@@ -366,8 +368,9 @@ export async function runUpdateTransaction(homePath, txId, deps = {}) {
     const backupId = `backup-${tx.id}`;
     change('backing_up', { switchAttempted: false });
     requireStopped();
-    const backup = await ops.createPrecisionBackup(home, backupId, { ...backupOptions(), fromReleaseId: tx.fromReleaseId });
-    savedWorkspaces.push(...(backup?.workspaceDirs ?? []));
+    await ops.createPrecisionBackup(home, backupId, { ...backupOptions(), fromReleaseId: tx.fromReleaseId });
+    const backup = verifyPrecisionBackup(home, backupId);
+    savedWorkspaces.push(...(backup.workspaceDirs ?? []));
     change('backing_up', { backupId });
     requireStopped();
     requireRelease(tx.targetRelease, tx.targetReleaseId);

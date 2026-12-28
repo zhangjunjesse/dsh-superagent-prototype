@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { Script } from 'node:vm';
 import { JSDOM, VirtualConsole } from 'jsdom';
+import { defaultModel } from './config.mjs';
 
 const read = name => readFileSync(new URL('./public/' + name, import.meta.url), 'utf8');
 const draftKey = 'superjarvis:self-update-draft';
@@ -106,7 +107,7 @@ async function page(t, { available = true, staged = [candidate], running = inact
     if (route === 'state') return server.state?.() ?? Response.json({
       csrf: server.csrf,
       projectsMatters: sidebar,
-      ...(settings && { basic: { revision: 1, value: { assistantName: '贾维斯' } }, model: { revision: 1, value: {} } }),
+      ...(settings && { basic: { revision: 1, value: { assistantName: '贾维斯' } }, model: { revision: 1, value: defaultModel } }),
       ...(chat && { model: { value: { endpoint: 'configured' } }, turns: [], active: null, runtime: 'dsh', replyContext,
         binding: { conversationId: 'chat', generation: 0, dshSessionId: 'session', status: 'ready' },
         instance: { instanceId: 'root', phase: 'running', generation: 1, runtimeId: 'session', canChat: true } }),
@@ -1039,6 +1040,7 @@ test('项目管理中仅填补充说明、收起待办或项目草稿后，升�
     ['__inbox__', 'ph-inbox-inline-title', true],
     ['p', 'ph-inline-title', true],
     ['p', 'ph-inline-status', true],
+    ['p', 'ph-inline-group', true],
   ]) {
     const { w, ui, click, id, server, detail, advance, dialog, button, navigation } = await page(t, { hub });
     const toggle = () => hub === 'p' ? id('ph-toggle-inline-capture') :
@@ -1046,13 +1048,13 @@ test('项目管理中仅填补充说明、收起待办或项目草稿后，升�
     toggle().click();
     const editor = id(field);
     const select = editor.tagName === 'SELECT';
-    editor.value = select ? 'idea' : '重启后继续补充';
+    editor.value = field === 'ph-inline-group' ? '' : select ? 'idea' : '重启后继续补充';
     editor.dispatchEvent(new w.Event(select ? 'change' : 'input', { bubbles: true }));
     if (collapse) {
       toggle().click();
       assert.equal(id(field), null);
     }
-    assert.equal(w.projectHubUI.isDirty(), !select, field);
+    assert.equal(w.projectHubUI.isDirty(), true, field);
     server.health = () => finish(detail);
     await ui.open();
     await click('立即升级并重启');
@@ -1416,4 +1418,176 @@ test('其他页面重新连接期间不能用旧的登录信息提交升级，�
   assert.equal(reads.filter(path => path === 'state').length, 2);
   await click('立即升级并重启');
   assert.equal(posts[0].csrf, server.csrf);
+});
+
+test('退回时页面错过重启阶段，等待中的首次 404 会开始检查旧版能否持续响应', async t => {
+  for (const phase of ['queued', 'draining']) {
+    const transaction = { id: 'tx1', action: 'rollback', mode: 'drain', phase,
+      creatorPid: 20, fromReleaseId: current.releaseId, targetReleaseId: 'rel-1' };
+    const { ui, server, reads, messages, advance, button, banner, dialog, navigation } =
+      await page(t, { transaction, channel: true });
+    await ui.open();
+    assert.ok(button('取消退回'));
+    server.read = () => new Response(null, { status: 404 });
+    server.health = () => Response.json({ ready: true, pid: 21 });
+    await advance(1200);
+    assert.equal(reads.at(-1), 'self-update');
+    assert.equal(ui.state.reconnecting, true);
+    assert.equal(button('取消退回'), undefined);
+    assert.equal(dialog().querySelector('[aria-current="step"]').textContent, '检查健康状态');
+    assert.match(banner.textContent, /正在重启服务/);
+    assert.doesNotMatch(dialog().textContent, /暂时无法读取升级信息|重新检查|已恢复响应/);
+    await advance(15_600);
+    assert.equal(ui.state.reconnecting, true);
+    assert.deepEqual(messages, []);
+    await advance(1200);
+    assert.equal(ui.state.reconnecting, false);
+    assert.equal(reads.filter(route => route === 'health').length, 14);
+    assert.match(dialog().textContent, /先前版本已恢复响应/);
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].toReleaseId, 'rel-1');
+    assert.equal(messages[0].legacy, true);
+    assert.deepEqual(navigation, []);
+  }
+});
+
+test('等待升级时直接收到 404 不会把它当作退回旧版', async t => {
+  const transaction = { id: 'tx1', action: 'apply', mode: 'drain', phase: 'draining' };
+  const { ui, server, advance, reads, button, messages } = await page(t, { transaction, channel: true });
+  await ui.open();
+  server.read = () => new Response(null, { status: 404 });
+  await advance(20_000);
+  assert.equal(ui.state.reconnecting, false);
+  assert.ok(button('重新检查'));
+  assert.equal(reads.includes('health'), false);
+  assert.deepEqual(messages, []);
+});
+
+test('登录信息更新前或更新中发出的聊天请求晚到，不会覆盖新登录信息', async t => {
+  for (const origin of ['session-rotated', 'during-refresh', 'reconnect']) {
+    const { w, jarvis, id, ui, peer, server, detail, advance, reads, click, posts } =
+      await page(t, { chat: true, channel: true });
+    const stale = Promise.withResolvers();
+    const oldState = structuredClone(jarvis.state);
+    oldState.instance.generation = 999;
+    const event = { type: 'session-rotated', eventId: 'rotation-1', action: 'apply', restoredReleaseId: current.releaseId };
+    if (origin === 'during-refresh') {
+      const refresh = Promise.withResolvers();
+      server.state = () => refresh.promise;
+      peer.onmessage({ data: event });
+      server.state = () => stale.promise;
+      w.dispatchEvent(new w.Event('online'));
+      assert.equal(reads.filter(route => route === 'state').length, 3);
+      server.csrf = 'new-session';
+      refresh.resolve(Response.json({ csrf: server.csrf }));
+    } else {
+      server.state = () => stale.promise;
+      await advance(5000);
+      assert.equal(reads.filter(route => route === 'state').length, 2);
+      server.state = null;
+      if (origin === 'reconnect') {
+        await ui.open();
+        await click('立即升级并重启');
+        server.csrf = 'new-session';
+        server.health = () => finish(detail, 'failed');
+        await advance(1200);
+        ui.close();
+      } else {
+        server.csrf = 'new-session';
+        peer.onmessage({ data: event });
+      }
+    }
+    await settle();
+    assert.equal(jarvis.state.csrf, server.csrf);
+    stale.resolve(Response.json(oldState));
+    await settle();
+    assert.equal(jarvis.state.csrf, server.csrf, origin);
+    assert.equal(jarvis.state.instance.generation, 1, origin);
+    server.chat = () => Response.json({ error: '请稍后重试。', code: 'SELF_UPDATE_VERIFYING' }, { status: 503 });
+    id('input').value = '重新连接后发送';
+    id('input').dispatchEvent(new w.Event('input', { bubbles: true }));
+    id('composer').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+    await settle();
+    assert.equal(posts.at(-1).route, 'chat');
+    assert.equal(posts.at(-1).csrf, server.csrf, origin);
+  }
+});
+
+test('恢复检查失败时显示具体步骤', async t => {
+  const result = { id: 'recovery', action: 'recover', status: 'failed', failedPhase: 'recovering', needsRecovery: true };
+  const { ui, dialog } = await page(t, { result });
+  await ui.open();
+  const text = dialog().querySelector('[role=status]').textContent;
+  assert.match(text, /在「恢复检查」这一步出了问题/);
+  assert.doesNotMatch(text, /没有记录具体在哪一步出错|recovering/);
+});
+
+test('只改分类或分组就会在离开时提示保存，改回初始值后不再阻止刷新', async t => {
+  for (const [field, value] of [['ph-inline-status', 'idea'], ['ph-inline-group', ''],
+    ['ph-cap-status', 'active'], ['ph-cap-group', '']]) {
+    const { w, id, ui, click, detail, server, advance, navigation } = await page(t, { hub: 'p', settings: true });
+    const inline = field.startsWith('ph-inline-');
+    const toggle = () => id('ph-toggle-inline-capture').click();
+    if (inline) toggle();
+    else w.projectHubUI.openCapture();
+    const initial = id(field).value;
+    assert.equal(initial, field.endsWith('status') ? 'plan' : '近期计划');
+    assert.equal(w.projectHubUI.isDirty(), false);
+    const select = option => {
+      id(field).value = option;
+      id(field).dispatchEvent(new w.Event('change', { bubbles: true }));
+    };
+    select(value);
+    assert.equal(w.projectHubUI.isDirty(), true, field);
+    if (inline) toggle();
+    assert.equal(w.projectHubUI.isDirty(), true);
+    w.history.replaceState(null, '', '#settings');
+    w.dispatchEvent(new w.HashChangeEvent('hashchange'));
+    assert.equal(w.location.hash, '#projects/p/p');
+    id('ph-unsaved-stay').click();
+    if (inline) toggle();
+    assert.equal(id(field).value, value);
+    select(initial);
+    assert.equal(w.projectHubUI.isDirty(), false);
+    server.health = () => finish(detail);
+    await ui.open();
+    await click('立即升级并重启');
+    await advance(2400);
+    assert.equal(navigation.length, 1, field);
+  }
+});
+
+test('只改新建待办的下拉选项也会阻止倒计时结束后自动刷新', async t => {
+  for (const [field, value] of [['ph-cap-group', ''], ['ph-cap-status', 'blocked']]) {
+    const { w, id, ui, click, detail, server, advance, dialog, navigation, button } = await page(t, { hub: 'p' });
+    server.health = () => finish(detail);
+    await ui.open();
+    await click('立即升级并重启');
+    await advance(1200);
+    assert.ok(button('立即刷新'));
+    w.projectHubUI.openCapture();
+    id(field).value = value;
+    id(field).dispatchEvent(new w.Event('change', { bubbles: true }));
+    await advance(2400);
+    assert.deepEqual(navigation, []);
+    assert.match(dialog().textContent, /保存完当前内容后点击刷新/);
+    assert.equal(id(field).value, value);
+  }
+});
+
+test('保存后沿用上次所选分组，重新打开不会误报草稿', async t => {
+  const { w, id } = await page(t, { hub: 'p' });
+  const toggle = () => id('ph-toggle-inline-capture').click();
+  toggle();
+  id('ph-inline-group').value = '';
+  id('ph-inline-group').dispatchEvent(new w.Event('change', { bubbles: true }));
+  assert.equal(w.projectHubUI.isDirty(), true);
+  id('ph-inline-title').value = '安排新任务';
+  id('ph-inline-title').dispatchEvent(new w.Event('input', { bubbles: true }));
+  id('ph-inline-form').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await settle();
+  assert.equal(w.projectHubUI.isDirty(), false);
+  toggle();
+  assert.equal(id('ph-inline-group').value, '');
+  assert.equal(w.projectHubUI.isDirty(), false);
 });

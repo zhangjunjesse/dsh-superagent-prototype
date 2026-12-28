@@ -107,61 +107,21 @@
       if (text) forgetDraft();
     } catch { /* Storage can be unavailable in a private window. */ }
   }
-  // Project Hub owns the text drafts. Remember selection-only changes too,
-  // since the group can have a nonempty default even in a pristine form.
-  let changedSelection = false, sidebarDraft = false;
+  // The sidebar removes its form when switching tabs. Project Hub tracks its
+  // own drafts, including selections that have been changed back to defaults.
+  let sidebarDraft = false;
   function watchDrafts() {
-    let savingForm;
-    const resetHub = () => {
-      savingForm = undefined;
-      changedSelection = false;
-    };
-    const startSave = () => {
-      if (changedSelection && byId('ph-inline-title')?.value.trim()) savingForm = byId('ph-inline-form');
-    };
-    document.addEventListener('change', ({ target }) => {
-      if (target.id === 'ph-inline-status' || target.id === 'ph-inline-group') {
-        changedSelection = true;
-        savingForm = undefined;
-      }
-    }, true);
-    document.addEventListener('submit', ({ target }) => {
-      if (target.id === 'ph-inline-form') startSave();
-    }, true);
     document.addEventListener('click', ({ target }) => {
-      const button = target.closest?.('button');
-      if (!button) return;
-      const id = button.id;
-      if (button.closest('#ph-root')) savingForm = undefined;
-      if (id === 'ph-inline-save-dispatch') startSave();
-      if (id === 'ph-unsaved-discard') resetHub();
+      const id = target.closest?.('button')?.id;
       if (id === 'pm-tab-ops') sidebarDraft ||= !!(byId('pm-create-project-form') || byId('pm-edit-project-form'));
       if (id === 'pm-tab-projects') sidebarDraft = false;
     }, true);
-    document.addEventListener('jarvis:matters-updated', () => {
-      const pending = savingForm;
-      if (!pending) return;
-      if (!byId('ph-inline-form')) {
-        savingForm = undefined;
-        return;
-      }
-      // Both success and failure send this event. Only the successful save
-      // then closes the form. A manual collapse invalidates the pending save.
-      setTimeout(() => {
-        if (savingForm !== pending) return;
-        savingForm = undefined;
-        if (!byId('ph-inline-form')) changedSelection = false;
-      }, 0);
-    });
-    window.addEventListener('hashchange', () => {
-      if (window.projectHubUI?.isActive?.() === false) resetHub();
-    });
   }
   function hasEdits() {
     const pm = window.jarvisProjectsMatters;
     if (jarvis.hasReplyEdits?.() || pm?.isSheetOpen?.() || pm?.isSaving?.() || sidebarDraft) return true;
-    if (window.projectHubUI?.isActive?.() !== false && (changedSelection ||
-        ['ph-inline-title', 'ph-inbox-inline-title', 'ph-inbox-inline-next'].some(id => byId(id)?.value.trim()))) return true;
+    if (window.projectHubUI?.isActive?.() !== false &&
+        ['ph-inline-title', 'ph-inbox-inline-title', 'ph-inbox-inline-next'].some(id => byId(id)?.value.trim())) return true;
     // A collapsed tag picker can still carry a selection that the text draft cannot restore.
     if (jarvis.contextTags?.getSelectedIds?.()?.length) return true;
     if (document.querySelector([
@@ -349,24 +309,27 @@
   }
 
   function stepName(phase, rollback) {
+    if (phase === 'recovering') return '恢复检查';
     if (rollback && phase === 'starting') return '启动上一版本';
     if (rollback && phase === 'rolling_back') return '恢复原版本';
     return steps[stepIndex(phase)]?.[1];
   }
   function progressSection() {
     const section = node('section'), list = node('ol', 'su-steps');
-    const index = stepIndex(phase());
     const rollback = watching?.action === 'rollback';
+    const checkingRollback = rollback && waiting(phase()) && reconnectAt !== null;
+    const index = stepIndex(checkingRollback ? 'verifying' : phase());
     section.append(node('h3', '', rollback ? '正在退回上一版本' : '正在升级'));
     for (const [i, [name]] of steps.entries()) {
       if (name === 'rolling_back' && phase() !== name) continue;
-      const done = i < index && phase() !== 'rolling_back';
+      const done = i < index && phase() !== 'rolling_back' && !checkingRollback;
       const step = node('li', done ? 'su-done' : '', stepName(name, rollback));
       if (i === index) step.setAttribute('aria-current', 'step');
       list.append(step);
     }
     const immediate = waiting(phase()) && view?.transaction?.mode === 'immediate';
-    const detail = rollback && phase() === 'rolling_back' ? '退回过程检查未通过，正在恢复原版本。' :
+    const detail = checkingRollback ? '正在检查先前版本能否持续响应。' :
+      rollback && phase() === 'rolling_back' ? '退回过程检查未通过，正在恢复原版本。' :
       !watching?.action && phase() === 'rolling_back' ? '正在恢复原来运行的版本。' :
       phase() === 'releasing' ? '正在恢复数据访问和各部门的工作，请稍候。' :
       immediate ? '已选择立即重启，正在准备停止服务。' : view?.transaction?.detail || steps[index]?.[2];
@@ -653,7 +616,11 @@
   async function syncSession(signal) {
     const state = await jarvis.api('/api/state', 'GET', undefined, signal);
     if (!signal.aborted) {
-      if (state?.csrf) jarvis.state.csrf = state.csrf;
+      if (state?.csrf) {
+        // Invalidate chat reads that started before or during this refresh.
+        jarvis.sessionEpoch = (jarvis.sessionEpoch || 0) + 1;
+        jarvis.state.csrf = state.csrf;
+      }
       if (typeof state?.selfUpdate?.needsRecovery === 'boolean') summary.needsRecovery = state.selfUpdate.needsRecovery;
     }
     return state?.selfUpdate;
@@ -812,11 +779,15 @@
         data = await jarvis.api('/api/self-update', 'GET', undefined, signal);
       } catch (error) {
         // Older releases have health and state, but no upgrade endpoint.
-        if (op !== request || !health || !watching || error.status !== 404) throw error;
+        if (op !== request || !watching || error.status !== 404) throw error;
+        const rollback = watching.action === 'rollback';
+        if (!health && !rollback) throw error;
         problem = undefined;
+        // A sleeping tab can miss every restart phase. The 404 itself is
+        // not a health sample, so start the same probe loop from scratch.
+        if (!health) return reconnect();
         // Some older health responses omit the version. Never claim a successful
         // rollback if the server reports a different version or we were upgrading.
-        const rollback = watching.action === 'rollback';
         const matches = !health.releaseId || !watching.target || health.releaseId === watching.target;
         const releaseId = health.releaseId || (rollback && watching.target) || watching.fromReleaseId;
         // A candidate can answer a few requests and then exit before its

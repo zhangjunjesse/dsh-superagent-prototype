@@ -2988,13 +2988,15 @@
     controller.abort();
   }
   async function refreshChatState({ fresh = false } = {}) {
-    if (!fresh && stateRequest?.revision === viewRevision && stateRequest.chatRevision === chatRevision) return stateRequest.promise;
+    const sessionEpoch = jarvis.sessionEpoch || 0;
+    if (!fresh && stateRequest?.revision === viewRevision && stateRequest.chatRevision === chatRevision &&
+        stateRequest.sessionEpoch === sessionEpoch) return stateRequest.promise;
     abortRoutinePoll();
-    const request = { revision: viewRevision, chatRevision, controller: fresh ? null : new AbortController() };
+    const request = { revision: viewRevision, chatRevision, sessionEpoch, controller: fresh ? null : new AbortController() };
     stateRequest = request;
     const scope = taskBindingKey(jarvis.state.binding);
-    const current = () => stateRequest === request && request.revision === viewRevision &&
-      request.chatRevision === chatRevision && scope === taskBindingKey(jarvis.state.binding);
+    const current = () => stateRequest === request && sessionEpoch === (jarvis.sessionEpoch || 0) &&
+      request.revision === viewRevision && request.chatRevision === chatRevision && scope === taskBindingKey(jarvis.state.binding);
     request.promise = (async () => {
       const binding = taskBindingKey(taskBinding);
       const etag = !fresh && !stateSyncError && binding === scope ? appliedEtag : undefined;

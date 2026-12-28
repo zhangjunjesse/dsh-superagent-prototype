@@ -424,6 +424,21 @@ test('verification defaults to ten seconds from the first healthy observation an
   }
 });
 
+test('verification without a release callback fails immediately on either service recovery signal', async t => {
+  const f = fixture(t), release = detectRunningRelease(f.home);
+  for (const health of [{ verificationState: 'failed' }, { verificationState: 'ready', needsRecovery: true }]) {
+    let requests = 0;
+    await assert.rejects(verifyService(f.home, release, { pid: 56780 }, false, {
+      ...f.deps,
+      fetchImpl: async () => {
+        requests++;
+        return Response.json({ ready: true, pid: 56780, ...health }, { status: health.needsRecovery ? 200 : 503 });
+      },
+    }), /未能恢复正常运行/);
+    assert.equal(requests, 1);
+  }
+});
+
 test('the worker commits only after the full soak and the candidate confirms writable services are ready', async t => {
   const f = fixture(t);
   let time = 0, samples = 0;
@@ -562,6 +577,44 @@ test('backup failure restarts the stopped version without attempting a data rest
   assert.equal(f.state().lastResult.activeReleaseId, f.fromReleaseId);
   f.links(f.baseline);
 });
+
+for (const action of ['apply', 'rollback']) {
+  test(action + ' checks the new backup database before publishing its ID or switching either link', async t => {
+    const f = fixture(t);
+    if (action === 'rollback') {
+      await f.run(f.queue());
+      f.data('latest');
+      f.calls.length = 0;
+    }
+    const tx = action === 'apply' ? f.queue() : f.rollback(true);
+    const live = join(f.home, 'jarvis-state/user.sqlite');
+    const original = readFileSync(live);
+    const damaged = Buffer.from(original);
+    // Damage a b-tree page before copying so the manifest and its hashes
+    // are valid, but the backup cannot pass SQLite's structural check.
+    const pageSize = damaged.readUInt16BE(16);
+    assert.ok(pageSize > 1 && pageSize < damaged.length);
+    damaged[pageSize] = 0xff;
+    const result = await f.run(tx, {
+      createPrecisionBackup: (...args) => {
+        writeFileSync(live, damaged);
+        try { return createPrecisionBackup(...args); }
+        finally { writeFileSync(live, original); }
+      },
+      atomicSwitchReleaseLink: () => assert.fail('Unverified backup allowed a link switch'),
+      restorePrecisionBackup: () => assert.fail('Unverified backup allowed a restore'),
+    });
+    assert.equal(result.phase, 'failed');
+    assert.match(result.error, /数据库检查失败.*user\.sqlite/);
+    assert.equal(result.result.failedPhase, 'backing_up');
+    assert.equal(result.switchAttempted, false);
+    assert.ok(!Object.hasOwn(f.getTx(), 'backupId'));
+    assert.deepEqual(f.calls, ['stop', 'start-' + tx.fromReleaseId]);
+    assert.equal(f.state().lastResult.activeReleaseId, tx.fromReleaseId);
+    f.links(tx.fromRelease.snapshotPath);
+    assert.deepEqual(readFileSync(live), original);
+  });
+}
 
 test('a failed backup followed by failed release of the original needs no missing backup during recovery', async t => {
   const f = fixture(t);

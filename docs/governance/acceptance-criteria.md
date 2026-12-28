@@ -464,3 +464,16 @@ git diff --cached --quiet
 - 限制说明不能掩盖登录失败、核心功能没测或取消。混合任务通知按归属保留负面结论，进度消息中的明确失败也要生效。
 - 模型给出的列表不能跨项目或替换已有工作。单项、合并交办和重试都要核对删除记录及事项身份。整批只保存一次，写入冲突要重试整批，重试用尽后通知仍可重试。
 - 清空对话后仍能按原交办恢复。已确认的答复要同步到同一任务、同一问题的所有相关事项。单项退回后，超时与正常回复保留相同的退回原因、验收要求和旧证据，旧报告不得重新送验，其他事项的验收状态保持不变。
+
+
+### 2026-12-27 · 自升级、排空保护、自动回滚与网页确认验收（分支 `feat/self-update-loop`）
+
+1. **打包预检与隔离试跑**：干净仓库经 `scripts/self-update-stage.mjs` 执行 `pnpm typecheck`、`pnpm build`、`jarvis/plain-language-copy.test.mjs`、`scripts/rsi-package-health.mjs`，在临时端口拉起真实 `@deepseek-ai/dsh` 与无头 Chrome（`--use-mock-keychain`）校验页面、登录态与截图（0 控制台/页面/CSP 违规），默认阻止修改升级器核心文件（含 `scripts/self-update-*.mjs`）。
+2. **精准冷备与完整性门禁**：动态合并 Cordis 插件配置（先全量合并再过滤 `disabled`、拒绝非法非绝对路径 `stateDir`），精确排除 `system-config.json` 中已配置工作目录及 `.git` 镜像，覆盖全部状态库（含 `operation-stops.sqlite`、`github-draft-attempts.sqlite` 与独立 Gateway `@external/gateway`），备份/还原全周期持锁，拒绝孤立 `-wal`/`-shm`，切链前与还原后均在独立副本执行 SQLite `PRAGMA quick_check`。
+3. **排空保护、两阶段解冻与自动回滚**：排空及未确认立即升级期间拦截新对话、新派单、部门启停、管理进程与独立网关 `pump.tick()`，同时放行在途任务自然结束与等待人工回复；候选版启动后须通过 10 秒连续健康观察（`verifying`）及本地存储就绪后的两阶段解冻（`releasing → completed`）；任一环节失败自动切回旧快照、还原冷备库、持久化 `failedPhase` 与脱敏日志；预启动拦截未完成恢复日志，支持 `scripts/self-update-control.mjs recover` 独立恢复与手动退回默认保数据。
+4. **宿主机实测结果（Node `v24.24.0`、`TMPDIR=/private/tmp`、`JARVIS_DSH_PACKAGE` 指向本机已装 DSH）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node scripts/rsi-package-health.mjs "$(pwd)"`：退出码 `0`（包含 `/jarvis/self-update.js` 与 `/jarvis/self-update.css`）。
+   - `npm run test:self-update`：**317 通过 / 0 失败 / 0 跳过**（`self-update.test.mjs` 62、`self-update-worker.test.mjs` 86、`self-update-api.test.mjs` 42、`self-update-ui.test.mjs` 59、`macos-control.test.mjs` 37、`plain-language-copy.test.mjs` 31）。
+   - `node --test scripts/rsi-gate.test.mjs`：**1 通过 / 0 失败**；`tests/gateway.spec.ts` **50/50**、`tests/process-delegation.spec.ts` + `tests/runtime-concurrency.spec.ts` **113/113**、`jarvis/project-hub-ui.test.mjs` **28/28**、`jarvis/chat-send-ui.test.mjs` **61/61**。
+   - **真实隔离 DSH + 无头 Chrome 三场景全链路演练**（`e2e-self-update-drill.mjs`）：场景 A（A → B 弹窗点击升级 + 精准冷备 11 文件排除 25MB 模拟工作区与 `.git` 镜像 + 10 秒观察期 + Chrome 静默重连保留输入框草稿 + 0 报错/0 CSP 违规）、场景 B（缺陷候选 C 写坏主库并启动崩溃 → 自动回滚 B + 还原 SQLite + 界面展示 `failedPhase: 'starting'`）、场景 C（手动退回 B → A 且 `restoreBackup: false` 保留升级后新数据）全部通过。
