@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { randomInt } from 'node:crypto';
@@ -18,10 +18,12 @@ import {
   latestLaunchUrl,
   LAUNCH_LOCAL,
   openService,
+  psField,
   readLaunchConfig,
   redactTokens,
   renderLaunchAgentPlist,
   resolveNode24Executable,
+  startSecond,
   startService,
   stopService,
   restartService,
@@ -436,6 +438,24 @@ function installLauncher(root) {
   writeFileSync(script, '');
   return script;
 }
+
+test('psField preserves UTF-8 arguments and a parseable start time under LC_ALL=C', { skip: process.platform === 'win32' }, async () => {
+  const path = '/tmp/测试路径/项目';
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)', path], { stdio: 'ignore' });
+  await once(child, 'spawn');
+  const closed = once(child, 'close');
+  const previous = process.env.LC_ALL;
+  try {
+    process.env.LC_ALL = 'C';
+    assert.ok(psField(child.pid, 'command').includes(path));
+    assert.ok(Number.isFinite(startSecond(psField(child.pid, 'lstart'))));
+  } finally {
+    if (previous === undefined) delete process.env.LC_ALL;
+    else process.env.LC_ALL = previous;
+    child.kill();
+    await closed;
+  }
+});
 
 test('legacy stop recognizes release launchers, but rejects unrelated paths, flags and escaped links', async t => {
   const outside = makeHome();
