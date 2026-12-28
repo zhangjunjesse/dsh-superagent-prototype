@@ -172,10 +172,11 @@ async function inspectOrganizations(system) {
 }
 
 export class SelfUpdateService {
-  constructor({ homePath, packageRoot, runtime, system, storeApi, startedAt, deferInspection = false }) {
+  constructor({ homePath, packageRoot, runtime, system, workspaceHub, storeApi, startedAt, deferInspection = false }) {
     this.homePath = homePath;
     this.packageRoot = packageRoot;
     this.runtime = runtime;
+    this.workspaceHub = workspaceHub;
     this.system = system;
     this.startedAt = startedAt ?? new Date(Date.now() - process.uptime() * 1000).toISOString();
     this.available = false;
@@ -204,6 +205,16 @@ export class SelfUpdateService {
   releaseId() { return this.runningReleaseId; }
   isDraining() { return !!this.drain || !!this.preflight; }
   isPreflighting() { return !!this.preflight; }
+  // A confirmed immediate restart skips the drain. Do not let a new file
+  // operation start between its last workspace check and the worker stopping us.
+  isWorkspaceUpdatePending() { return this.isDraining() || waitingPhase(this.verificationRecord().phase); }
+
+  // State polling already has a lightweight summary. Do not open the full
+  // update history to decide whether to advertise the workspace controls.
+  canShowWorkspace(summary) {
+    return !this.available || !!(summary?.available && !summary.needsRecovery && !this.releaseFailed &&
+      !this.releasePending && !frozenPhases.has(summary.activePhase));
+  }
 
   verificationRecord({ summaryOnly = false } = {}) {
     try {
@@ -302,6 +313,29 @@ export class SelfUpdateService {
     } catch { return { available: false }; }
   }
 
+  workspaceActivity() {
+    try {
+      const hub = this.workspaceHub ?? this.runtime?.workspaceHub;
+      const work = hub ? hub.getActiveBlockingWork() : [];
+      if (Array.isArray(work)) {
+        // The host inspects interrupted file operations before returning this
+        // list. An abandoned process record is not a live writer. Leases and
+        // background jobs still need explicit cleanup even if their parent died.
+        const blocking = work.filter(item => item.ownerAlive !== false ||
+          item.kind === 'slot' || item.kind === 'runtime');
+        return { workspaceBlockingCount: blocking.length,
+          ...(blocking.length && { summary: '有工作目录正在修改或写回文件，或有后台任务尚未结束。请等这些操作结束后再升级。' }) };
+      }
+    } catch { /* A failed inspection cannot establish that files are safe to replace. */ }
+    return { workspaceBlockingCount: 0, queryError: true, summary: '无法确认工作目录是否仍在使用，请稍后再试。' };
+  }
+
+  assertWorkspaceIdle() {
+    const activity = this.workspaceActivity();
+    if (activity.queryError || activity.workspaceBlockingCount)
+      throw Object.assign(new UserError(activity.summary, 409), { code: 'SELF_UPDATE_WORKSPACE_BUSY' });
+  }
+
   async inspectBusyWork() {
     let organizations = [], queryError = false;
     try {
@@ -310,11 +344,14 @@ export class SelfUpdateService {
     } catch { queryError = true; }
     const active = this.runtime?.active;
     const chatActive = active?.kind === 'user';
-    const blockingCount = organizations.filter(row => row.blocking).length + Number(!!active) + Number(queryError);
+    // Sample after awaiting organization queries. Keep lease IDs and run tokens local.
+    const workspace = this.workspaceActivity();
+    const blockingCount = organizations.filter(row => row.blocking).length + Number(!!active) +
+      Number(queryError || !!workspace.queryError) + workspace.workspaceBlockingCount;
     return { checkedAt: new Date().toISOString(), hasBlockingWork: blockingCount > 0, chatActive, blockingCount,
       activeShellCount: organizations.reduce((count, row) => count + row.activeShells, 0),
       waitingHumanCount: organizations.reduce((count, row) => count + row.waitingHuman, 0),
-      organizations, ...(queryError && { queryError: true, summary: checking }) };
+      organizations, ...(queryError && { queryError: true, summary: checking }), ...workspace };
   }
 
   readState() {
@@ -365,7 +402,8 @@ export class SelfUpdateService {
       if (this.drain !== drain) return;
       this.store.writeDrainProbe(this.homePath, { pid: process.pid, startedAt: this.startedAt, txId: drain.txId,
         updatedAt: busy.checkedAt, blockingCount: busy.blockingCount, hasBlockingWork: busy.hasBlockingWork,
-        chatActive: busy.chatActive, organizations: busy.organizations });
+        chatActive: busy.chatActive, organizations: busy.organizations, workspaceBlockingCount: busy.workspaceBlockingCount,
+        ...(busy.queryError && { queryError: true }), ...(busy.summary && { summary: busy.summary }) });
     } finally { drain.pending = false; }
   }
 
@@ -406,6 +444,7 @@ export class SelfUpdateService {
       throw new UserError('升级方式或备份选项不正确。');
     if (this.preflight?.txId) this.syncDrain(this.readState().transaction);
     if (this.preflight) throw new UserError('正在检查当前任务，请稍后重试。', 409);
+    if (mode === 'immediate' && confirmBusy) this.assertWorkspaceIdle();
     if (mode !== 'immediate' || confirmBusy) return this.launch(action, releaseId, mode, restoreBackup, confirmBusy);
     // This admission lock is independent of any durable drain. A status read,
     // cancellation or failed create must not clear the other lock.
@@ -422,7 +461,7 @@ export class SelfUpdateService {
         busy.blockingCount++;
         busy.hasBlockingWork = true;
       }
-      if (busy.hasBlockingWork) throw Object.assign(new UserError('刚刚有部门开始处理任务，请确认是等任务完成还是立即暂停升级。', 409),
+      if (busy.hasBlockingWork) throw Object.assign(new UserError(busy.summary ?? '刚刚有部门开始处理任务，请确认是等任务完成还是立即暂停升级。', 409),
         { code: 'SELF_UPDATE_BUSY_CHANGED', busy });
       return await this.launch(action, releaseId, mode, restoreBackup, confirmBusy, lock);
     } catch (error) {
@@ -471,6 +510,7 @@ export class SelfUpdateService {
   switchMode({ transactionId, mode }) {
     this.assertAvailable();
     if (mode !== 'immediate') throw new UserError('只能改为立即升级。');
+    this.assertWorkspaceIdle();
     const transaction = this.store.updateTransactionMode(this.homePath, identifier(transactionId), mode);
     // Repeating "immediate" on an unconfirmed transaction grants no new permission.
     this.syncDrain(transaction);

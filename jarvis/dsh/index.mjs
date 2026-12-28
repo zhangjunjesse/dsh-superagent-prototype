@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { symbols } from '@deepseek-ai/cordis';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
 import { GlobalCredentials } from './credentials.mjs';
-import { JarvisRuntime } from './runtime.mjs';
+import { JarvisRuntime, legacyWorkspaces } from './runtime.mjs';
 import { OrganizationGateway } from './organization-gateway.mjs';
 import { developmentPreview, developmentSuggestions, prepareResearch } from './rsi-intake.mjs';
 import { fixedDailyInstructions } from './prompts.mjs';
@@ -27,7 +27,7 @@ import { TaskVisibility } from './task-visibility.mjs';
 import { workersIsolated } from '../process-runtime/model-isolation.mjs';
 import { verificationRuntime } from '../model-test/runner.mjs';
 import { ModelTests } from '../model-test/service.mjs';
-import { getMatterById } from '../projects-matters.mjs';
+import { getMatterById, isWorkRef } from '../projects-matters.mjs';
 
 export const name = 'dsh-superagent-jarvis';
 export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPersistence', 'tools', 'systemPrompt', 'llm', 'webServer', 'connection',
@@ -37,7 +37,7 @@ const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'self-update.js', 'self-update.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'workspace-hub-ui.js', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'self-update.js', 'self-update.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 
 // A wildcard is valid only on its own. Ignore empty list members, keeping
@@ -117,7 +117,8 @@ function organizationHold(selfUpdate) {
 
 function bindUpdateGuards(runtime, selfUpdate) {
   if (!selfUpdate) return;
-  runtime.setDrainGuard?.(() => selfUpdate.isDraining?.(), () => selfUpdate.isPreflighting?.());
+  runtime.setDrainGuard?.(() => selfUpdate.isDraining?.(), () => selfUpdate.isPreflighting?.(),
+    () => selfUpdate.isWorkspaceUpdatePending?.() || selfUpdate.isDraining?.());
   runtime.setWriteFreezeGuard?.(() => freezeReason(selfUpdate));
 }
 
@@ -155,6 +156,7 @@ export async function apply(ctx, config) {
   // during that window and replace this guard only after successful startup.
   const modelConfig = config.systemManagement?.modelTest;
   function initializeDailyServices() {
+    runtime.openWorkspaceHub({ releasing: runtime.executionHeld });
     // Keep the private store in the DSH owner. Only references cross into Agent sessions.
     runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
     runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
@@ -339,8 +341,11 @@ export async function apply(ctx, config) {
         }
         if (!stopping && startupHold()) throw new Error('Verification release interrupted');
       } catch (error) {
-        modelTests?.close();
-        modelTests = undefined;
+        try { modelTests?.close(); }
+        finally {
+          modelTests = undefined;
+          await runtime.closeWorkspaceHub();
+        }
         throw error;
       } finally { bindUpdateGuards(runtime, selfUpdate); }
     });
@@ -357,22 +362,28 @@ export function createJarvisHandler(ctx, runtime, services) {
   const { csrf, system, systemError, tasks, selfUpdate, isStopping } = services;
   bindUpdateGuards(runtime, selfUpdate);
   const stateKey = randomBytes(32);
-  const stateFields = () => {
+  const browserOwner = peer => !!peer && peer === ctx.connection.browserPeer && peer.principal?.kind === 'owner';
+  const stateFields = req => {
+    // Use the same authenticated peer for the capability and its validator.
+    let peer;
+    try { peer = ctx.connection.admit?.(req)?.peer; }
+    catch { /* An unverified caller gets no owner capability or validator. */ }
     const fields = { csrf, ...(tasks ? { tasksAvailable: true } : {}) };
     if (selfUpdate?.available) fields.selfUpdate = selfUpdate.summary();
-    if (!runtime.credentials) return { fields, reliable: true };
+    if (browserOwner(peer) && runtime.workspaceHub?.db?.isOpen && !runtime.executionHeld && !runtime.closing &&
+        (selfUpdate?.canShowWorkspace?.(fields.selfUpdate) ?? !freezeReason(selfUpdate))) fields.workspaceHub = true;
+    if (!runtime.credentials) return { fields, peer, reliable: true };
     const { modelTests } = services;
     let projects;
     try { projects = modelTests ? modelTests.verificationProjects?.() : []; }
     catch { /* An unreadable list must not validate a previously empty list. */ }
     const reliable = Array.isArray(projects) && projects.every(id => typeof id === 'string');
-    return { fields: { ...fields, globalCredentials: true, verificationProjects: Array.isArray(projects) ? projects : [] }, reliable };
+    return { fields: { ...fields, globalCredentials: true, verificationProjects: Array.isArray(projects) ? projects : [] }, peer, reliable };
   };
-  const stateTag = (req, version, { fields, reliable }) => {
+  const stateTag = (req, version, { fields, peer, reliable }) => {
     if (!reliable || !csrf || !version || typeof version !== 'string') return null;
     try {
-      const connection = ctx.connection, peer = connection.admit?.(req)?.peer;
-      if (connection.admit && !peer) return null;
+      if (ctx.connection.admit && !peer) return null;
       // Scope the opaque validator to this handler, authenticated caller and
       // requested view. Neither credentials nor internal revisions go on the wire.
       const headers = Object.keys(req.headers).filter(key => ['host', 'cookie', 'authorization'].includes(key) || key.startsWith('x-'))
@@ -393,8 +404,8 @@ export function createJarvisHandler(ctx, runtime, services) {
       // URL parsing removes dot segments, which could otherwise turn a bad
       // screenshot path into a different endpoint.
       const rawPath = req.url.split(/[?#]/, 1)[0];
-      if (rawPath.startsWith('/jarvis/api/self-update/') && /\\|\/(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath))
-        throw new UserError('升级文件路径不正确。');
+      if (/^\/jarvis\/api\/(?:self-update|workspace-hub)\//.test(rawPath) && /\\|\/(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath))
+        throw new UserError('文件路径不正确。');
       const path = new URL(req.url, `http://${host}`).pathname.slice('/jarvis'.length);
       if (req.method === 'GET' && path === '/api/health') {
         const local = localShutdownState();
@@ -414,19 +425,20 @@ export function createJarvisHandler(ctx, runtime, services) {
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
       const projectsMattersPath = path === '/api/projects-matters' || path.startsWith('/api/projects-matters/');
+      const workspacePath = path === '/api/workspace-hub' || path.startsWith('/api/workspace-hub/');
       const comparePath = path === '/api/rsi/compare';
-      if (mutating && selfUpdate || credentialsPath || updatePath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
-        if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('当前宿主未提供 DSH 登录认证', 503);
+      if (mutating && selfUpdate || credentialsPath || updatePath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || workspacePath || comparePath || dailyConversationPaths.has(path)) {
+        if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('暂时无法验证登录状态，请稍后再试。', 503);
         const rejection = ctx.connection.requestRejection(req);
         if (rejection !== undefined) throw new UserError(rejection === 401
-          ? 'DSH 登录已失效，请通过宿主入口重新打开' : 'DSH 不允许访问此资源', rejection);
+          ? '登录已失效，请重新登录后再试。' : '当前账号无权访问。', rejection);
       }
-      if (mutating && (req.headers['x-jarvis-csrf'] !== csrf || (updatePath || selfUpdate) && !csrf))
+      if (mutating && (req.headers['x-jarvis-csrf'] !== csrf || (updatePath || workspacePath || projectsMattersPath || selfUpdate) && !csrf))
         throw new UserError('页面会话已失效，请刷新页面', 403);
+      const isOwner = () => browserOwner(ctx.connection.admit?.(req)?.peer);
       const requireOwner = message => {
         ensureServing();
-        const peer = ctx.connection.admit?.(req)?.peer;
-        if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner') throw new UserError(message, 403);
+        if (!isOwner()) throw new UserError(message, 403);
       };
       // Even a management GET can start a process that opens writable stores.
       const managed = systemPath && /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
@@ -490,6 +502,20 @@ export function createJarvisHandler(ctx, runtime, services) {
         ensureWritable();
         return value;
       };
+      if (workspacePath) {
+        const check = () => {
+          requireOwner('请从当前工作区的浏览器页面管理工作目录。');
+          const frozen = freezeReason(selfUpdate);
+          if (frozen) throw Object.assign(new UserError(frozen.message, 503), { code: frozen.code });
+          if (mutating && (selfUpdate?.isWorkspaceUpdatePending?.() || selfUpdate?.isDraining?.()))
+            throw Object.assign(new UserError('系统正在准备升级，请稍后再操作工作目录。', 409), { code: 'SELF_UPDATE_DRAINING' });
+        };
+        check();
+        const input = req.method === 'POST' ? await body(req, 1_048_576) : undefined;
+        check();
+        const result = await workspaceRequest(runtime, services, req.method, path.slice('/api/workspace-hub/'.length), input);
+        return json(res, 200, result);
+      }
       if (credentialsPath) {
         const current = () => {
           requireOwner('请从当前工作区的浏览器页面管理凭据。');
@@ -596,14 +622,14 @@ export function createJarvisHandler(ctx, runtime, services) {
         const unavailable = () => { reliable = false; };
         let version = readStateVersion(runtime, unavailable);
         if (condition && version) {
-          const tag = stateTag(req, version, stateFields());
+          const tag = stateTag(req, version, stateFields(req));
           if (!tag) unavailable();
           if (matchesStateTag(condition, tag) && version === readStateVersion(runtime, unavailable) && reliable) return notModified(tag);
         }
         // The model read can suspend. Recheck the version covering the actual
         // snapshot so a concurrent commit cannot lend its tag to an older body.
         const state = await runtime.state({ onVersion: value => { version = value; } });
-        const view = stateFields();
+        const view = stateFields(req);
         const tag = reliable && version && version === readStateVersion(runtime) ? stateTag(req, version, view) : null;
         // A due catalog refresh may have supplied the first usable validator.
         if (matchesStateTag(condition, tag)) return notModified(tag);
@@ -618,6 +644,15 @@ export function createJarvisHandler(ctx, runtime, services) {
       }
       if (projectsMattersPath) {
         const { modelTests } = services;
+        // All four endpoints return the whole view, including deleted projects.
+        // Only the browser owner may see local paths or environment overrides.
+        const projectResponse = view => {
+          if (!isOwner()) {
+            for (const project of view.projects ?? []) delete project.assets;
+            for (const row of view.trash ?? []) if (row.project) delete row.project.assets;
+          }
+          return json(res, 200, view);
+        };
         const modelTest = /^\/api\/projects-matters\/projects\/([a-z0-9][a-z0-9_-]{0,47})\/model-test$/.exec(path);
         if (modelTest) {
           if (!modelTests) throw new UserError('项目模型验证尚未就绪', 503);
@@ -635,11 +670,22 @@ export function createJarvisHandler(ctx, runtime, services) {
         }
         if (path === '/api/projects-matters' && req.method === 'GET') {
           const view = await runtime.projectsMatters();
-          return json(res, 200, modelTests ? modelTests.mark(view) : view);
+          return projectResponse(modelTests ? modelTests.mark(view) : view);
         }
-        if (path === '/api/projects-matters/projects' && req.method === 'PUT') return json(res, 200, await runtime.saveProject(await body(req, 1_048_576)));
-        if (path === '/api/projects-matters/matters' && req.method === 'PUT') return json(res, 200, await runtime.saveMatter(await body(req, 1_048_576)));
-        if (path === '/api/projects-matters/trash' && req.method === 'PUT') return json(res, 200, await runtime.saveProjectsTrash(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/projects' && req.method === 'PUT') {
+          const input = await body(req, 1_048_576);
+          if ('assets' in input || input.action === 'delete' && runtime.store.setting('projects-matters').value.projects
+              .some(p => p.id === input.id && p.assets)) requireOwner('请从当前工作区的浏览器页面修改项目来源。');
+          return projectResponse(await runtime.saveProject(input));
+        }
+        if (path === '/api/projects-matters/matters' && req.method === 'PUT') return projectResponse(await runtime.saveMatter(await body(req, 1_048_576)));
+        if (path === '/api/projects-matters/trash' && req.method === 'PUT') {
+          const input = await body(req, 1_048_576);
+          if (runtime.store.setting('projects-matters').value.trash?.some(row =>
+            (input.action === 'empty' || row.id === input.trashId) && row.project?.assets))
+            requireOwner('请从当前工作区的浏览器页面管理项目来源。');
+          return projectResponse(await runtime.saveProjectsTrash(input));
+        }
         const auditMatch = /^\/api\/projects-matters\/matters\/([a-z0-9][a-z0-9_-]{0,63})\/audit$/.exec(path);
         if (auditMatch && req.method === 'GET') return json(res, 200, matterAudit(runtime, tasks, auditMatch[1]));
         throw new UserError('未找到此项目与事项操作', 404);
@@ -743,6 +789,10 @@ export function createJarvisHandler(ctx, runtime, services) {
         ...(known && typeof error.code === 'string' ? { code: error.code } : {}),
         ...(error instanceof UserError && error.code === 'SELF_UPDATE_BUSY_CHANGED' ? { busy: error.busy } : {}),
         ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
+        ...(known && Array.isArray(error.conflicts) ? { conflicts: error.conflicts } : {}),
+        ...(known && typeof error.recoveryRequired === 'boolean' ? { recoveryRequired: error.recoveryRequired } : {}),
+        ...(known && typeof error.interrupted === 'boolean' ? { interrupted: error.interrupted } : {}),
+        ...(known && typeof error.warning === 'string' && error.warning ? { warning: error.warning } : {}),
       });
     }
   };
@@ -875,4 +925,74 @@ function matterAudit(runtime, tasks, matterId) {
   } catch { /* Graceful audit degradation: partial turns cannot block viewing available ticket metadata. */ }
 
   return { matterId, tickets, files: [...fileMap.values()] };
+}
+
+const workspaceActions = new Map([
+  ['detect', ['input']],
+  ['preflight', ['projectIds', 'matterIds', 'scopes', 'adHocMounts']],
+  ['land', ['workRef', 'revName', 'alias', 'mode', 'targetBranch']],
+  ['writeback', ['workRef', 'revName', 'alias']],
+  ['undo', ['workRef', 'kind', 'receiptId']],
+  ['cleanup-legacy', ['dryRun', 'organizationIds']],
+  ['slots/acknowledge', ['slotId']],
+]);
+
+// A profile prefix and project key can be separated by dots. Each part
+// must be nonempty, followed by one colon and a canonical slot index.
+const recoverySlotId = /^[\p{L}\p{N}_-]+(?:\.[\p{L}\p{N}_-]+)*:(?:0|[1-9]\d*)$/u;
+
+function workspaceRequest(runtime, services, method, action, input) {
+  const revision = /^revisions\/([^/]+)$/.exec(action);
+  const read = !!revision || action === 'status' || action === 'legacy-workspaces';
+  const keys = workspaceActions.get(action);
+  if (!read && !keys) throw new UserError('未找到这个工作目录操作。', 404);
+  if (method !== (read ? 'GET' : 'POST')) throw new UserError('请求方式不正确。', 405);
+  if (!read && Object.keys(input).some(key => !keys.includes(key))) throw new UserError('请求中有不支持的选项。');
+  const workRef = revision?.[1] ?? input?.workRef;
+  if ((revision || keys?.includes('workRef')) && !isWorkRef(workRef)) throw new UserError('请提供有效的任务编号。');
+  if (action === 'land' || action === 'writeback') {
+    if (typeof input.revName !== 'string' || !/^r[1-9]\d*$/.test(input.revName)) throw new UserError('请指定有效的版本。');
+    if ((action === 'writeback' || input.alias !== undefined) && (typeof input.alias !== 'string' ||
+        !input.alias.trim() || /[/\\:\0]|\.$/.test(input.alias))) throw new UserError('请指定有效的来源别名。');
+    if (action === 'land' && (!['merge', 'branch', 'patch'].includes(input.mode) ||
+        input.targetBranch !== undefined && (typeof input.targetBranch !== 'string' ||
+        !input.targetBranch || /(^-|\.\.|@\{|[\x00-\x20~^:?*\[\\]|[./]$)/.test(input.targetBranch))))
+      throw new UserError('请检查应用方式和目标分支。');
+  }
+  if (action === 'undo' && (!['git', 'folder'].includes(input.kind) || typeof input.receiptId !== 'string' || !input.receiptId))
+    throw new UserError('请指定要撤销的操作和记录编号。');
+  if (action === 'slots/acknowledge' && (typeof input.slotId !== 'string' || input.slotId.length > 128 ||
+      !recoverySlotId.test(input.slotId)))
+    throw new UserError('请提供有效的工作目录编号。');
+  if (action === 'cleanup-legacy' && (input.dryRun !== undefined && typeof input.dryRun !== 'boolean' ||
+      input.organizationIds !== undefined && (!Array.isArray(input.organizationIds) ||
+      input.organizationIds.some(id => typeof id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(id)))))
+    throw new UserError('请检查清理方式和部门编号。');
+  const store = runtime.openWorkspaceHub();
+  const ops = runtime.workspaces;
+  if (revision) return ops.read(() => ops.history(workRef));
+  if (action === 'legacy-workspaces') return legacyWorkspaces(runtime, services);
+  if (action === 'status') return {
+    available: true, dataRoot: store.dataRoot, diskFreeBytes: ops.api.getDiskFreeBytes(store.dataRoot),
+    activeBlocking: store.getActiveBlockingWork().map(({ kind, workRef, ownerAlive }) => ({ kind, workRef, ownerAlive })),
+    recoverySlots: typeof store.listRecoverySlots === 'function' ? store.listRecoverySlots() : [],
+    legacySummary: legacyWorkspaces(runtime, services),
+  };
+  // This guarded POST only confirms an already recovered directory in a
+  // synchronous store transaction. An empty workRef in hub_operations would
+  // make an unassigned slot appear busy during its own check.
+  if (action === 'slots/acknowledge') return ops.read(() => {
+    if (typeof store.acknowledgeRecoveredSlotById !== 'function')
+      throw new UserError('暂时无法确认工作目录的状态，请稍后再试。', 503);
+    return store.acknowledgeRecoveredSlotById(input.slotId);
+  });
+  if (action === 'detect') return ops.read(() => ops.detect(input.input));
+  if (action === 'preflight') return ops.read(() => ops.preflight(input));
+  if (action === 'cleanup-legacy' && input.dryRun !== false)
+    return ops.read(() => legacyWorkspaces(runtime, services, input));
+  return ops.run(action, workRef, id => {
+    if (action === 'cleanup-legacy') return legacyWorkspaces(runtime, services, input, id);
+    if (action === 'undo') return ops.undo(id, input);
+    return ops.applyRevision(id, action === 'land' ? 'git' : 'folder', input);
+  }, input);
 }

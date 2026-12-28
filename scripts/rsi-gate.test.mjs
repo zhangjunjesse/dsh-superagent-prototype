@@ -1,9 +1,78 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { assembleSnapshot } from '../jarvis/dsh/self-update-stage.mjs'
+import { UPDATER_PROTECTED_FILES } from '../jarvis/dsh/self-update.mjs'
+import { applyProposal, repair } from './rsi-package.mjs'
+
+test('the update snapshot and npm package include workspace runtime files and exclude tests at every depth', t => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'rsi-hub-package-')))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const source = join(cwd, 'source'), snapshot = join(cwd, 'snapshot')
+  const hub = 'jarvis/workspace-hub'
+  const pkg = JSON.parse(readFileSync('package.json'))
+  assert.ok(pkg.files.includes(hub))
+  assert.ok(pkg.files.includes('!' + hub + '/**/*.test.mjs'))
+  assert.ok(UPDATER_PROTECTED_FILES.includes('jarvis/dsh/setup-local.mjs'))
+  // The workspace tests create short-lived repositories alongside the modules.
+  cpSync(hub, join(source, hub), { recursive: true,
+    filter: file => !/^(?:\.|trial-|xcrun_db$)/.test(file.split(/[\\/]/).at(-1)) })
+  mkdirSync(join(source, hub, '.case-temp'))
+  writeFileSync(join(source, hub, '.case-temp', 'hub.sqlite'), 'test data')
+  writeFileSync(join(source, hub, 'xcrun_db'), 'local tool cache')
+  mkdirSync(join(source, hub, 'trial-temp'))
+  writeFileSync(join(source, hub, 'trial-temp', 'data'), 'local trial')
+  mkdirSync(join(source, hub, 'nested'))
+  writeFileSync(join(source, hub, 'nested/keep.mjs'), 'export {}')
+  writeFileSync(join(source, hub, 'nested/skip.test.mjs'), 'export {}')
+  mkdirSync(join(source, 'scripts'))
+  for (const file of ['scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs'])
+    copyFileSync(file, join(source, file))
+  mkdirSync(join(source, 'node_modules'))
+  const files = pkg.files.filter(rule => rule.startsWith(hub) || rule.startsWith('!' + hub))
+  writeFileSync(join(source, 'package.json'), JSON.stringify({ name: pkg.name, version: pkg.version, files }))
+  const info = assembleSnapshot(source, snapshot, { snapshotPath: source }, process.execPath)
+  assert.equal(info.dependencyMode, 'shared')
+  const packed = spawnSync('npm pack --offline --ignore-scripts --json --dry-run', {
+    cwd: source, shell: true, windowsHide: true, encoding: 'utf8', timeout: 15000,
+    env: { ...process.env, npm_config_cache: join(cwd, 'cache') },
+  })
+  assert.equal(packed.status, 0, packed.stderr)
+  const [archive] = JSON.parse(packed.stdout)
+  const listed = new Set(archive.files.map(file => file.path))
+  const staged = new Set(readdirSync(join(snapshot, hub), { recursive: true }))
+  for (const scratch of ['.case-temp/hub.sqlite', 'xcrun_db', 'trial-temp/data']) {
+    assert.ok(!listed.has(hub + '/' + scratch))
+    assert.ok(!staged.has(join(scratch)))
+  }
+  for (const file of readdirSync(join(source, hub), { recursive: true })) {
+    if (!file.endsWith('.mjs')) continue
+    const include = !file.endsWith('.test.mjs')
+    assert.equal(listed.has(hub + '/' + file.replaceAll('\\', '/')), include, file)
+    assert.equal(staged.has(file), include, file)
+    if (include) assert.deepEqual(readFileSync(join(snapshot, hub, file)), readFileSync(join(source, hub, file)))
+  }
+})
+
+test('workspace test exclusions can only be repaired for observed nested test files', () => {
+  const modules = ['dsh', 'process-runtime', 'operation-logs', 'workspace-hub']
+  const from = modules.map(name => '!jarvis/' + name + '/*.test.mjs')
+  const to = modules.map(name => '!jarvis/' + name + '/**/*.test.mjs')
+  const manifest = JSON.stringify({ files: from })
+  const expected = JSON.stringify({ files: to })
+  const leaks = modules.map(name => 'jarvis/' + name + '/subdir/extra.test.mjs')
+  const proposal = { id: 'four', replacements: from.map((rule, i) => ({ from: rule, to: to[i] })) }
+  assert.equal(repair(manifest, leaks), expected)
+  assert.equal(applyProposal(manifest, { id: proposal.id, leaks }, proposal), expected)
+  for (const invalid of ['jarvis/workspace-hub/../extra.test.mjs', 'jarvis/workspace-hub/subdir/runtime.mjs']) {
+    const bad = [...leaks.slice(0, -1), invalid]
+    assert.throws(() => repair(manifest, bad), /Unexpected test path/)
+    assert.throws(() => applyProposal(manifest, { id: proposal.id, leaks: bad }, proposal), /scope/)
+  }
+})
 
 test('default check builds before serial npm package, worker, recovery and native checks, and fails on skips', t => {
   const manifest = JSON.parse(readFileSync('package.json'))
@@ -17,12 +86,18 @@ test('default check builds before serial npm package, worker, recovery and nativ
     'jarvis/dsh/macos-control.test.mjs', 'jarvis/plain-language-copy.test.mjs']) {
     assert.ok(updateSuites.includes(path), 'Missing self-update suite ' + path)
   }
+  const efficiencySuites = manifest.scripts['test:efficiency'].split(/\s+/)
+  for (const path of ['jarvis/process-runtime/wave1-runtime.test.mjs', 'jarvis/workspace-hub/workspace-hub.test.mjs',
+    'jarvis/dsh/workspace-hub-api.test.mjs', 'jarvis/workspace-hub-ui.test.mjs']) {
+    assert.equal(efficiencySuites.filter(file => file === path).length, 1, path)
+  }
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'rsi-gate-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
   mkdirSync(join(cwd, 'jarvis/operation-logs'), { recursive: true })
   mkdirSync(join(cwd, 'jarvis/process-runtime'))
   mkdirSync(join(cwd, 'jarvis/model-test'))
+  mkdirSync(join(cwd, 'jarvis/workspace-hub'))
   writeFileSync(join(cwd, 'jarvis/config.mjs'), '')
   writeFileSync(join(cwd, 'jarvis/operation-logs/operation-logs.test.mjs'),
     "import test from 'node:test'; test('log privacy', () => {})")
@@ -52,6 +127,8 @@ test('default check builds before serial npm package, worker, recovery and nativ
   })
   const additionalSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs', 'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
     'jarvis/dsh/self-update-api.test.mjs',
+    'jarvis/process-runtime/wave1-runtime.test.mjs', 'jarvis/workspace-hub/workspace-hub.test.mjs',
+    'jarvis/dsh/workspace-hub-api.test.mjs', 'jarvis/workspace-hub-ui.test.mjs',
     'jarvis/process-runtime/research-draft-native-binding.test.mjs',
     'jarvis/dsh/gateway.test.mjs', 'jarvis/dsh/gateway-delivery.test.mjs', 'jarvis/dsh/organization-gateway.test.mjs', 'jarvis/autonomous-delegation-closure.test.mjs',
     'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
@@ -61,9 +138,9 @@ test('default check builds before serial npm package, worker, recovery and nativ
     'jarvis/process-runtime/operation-recovery.test.mjs', 'jarvis/process-runtime/operation-permits.test.mjs',
     'scripts/delegation-experiment.test.mjs']
   for (const path of additionalSuites) writeFileSync(join(cwd, path), `
-    import { writeFileSync } from 'node:fs'
+    import { appendFileSync } from 'node:fs'
     import test from 'node:test'
-    test('execute ${path}', () => writeFileSync('${path}.ran', 'yes'))
+    test('execute ${path}', () => appendFileSync('${path}.ran', 'yes'))
   `)
   const passed = run()
   assert.equal(passed.status, 0, passed.stdout + passed.stderr)

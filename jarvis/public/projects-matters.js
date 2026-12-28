@@ -126,6 +126,27 @@
   const toggleBtn = byId('context-toggle');
   const conversationEl = document.querySelector('section.conversation');
   if (!sidebar || !conversationEl) return;
+  let workspace = null;
+  function syncWorkspace() {
+    const enabled = jarvis.state?.workspaceHub === true && Boolean(window.jarvisWorkspaceHub);
+    if (enabled === Boolean(workspace)) return;
+    workspace?.dispose();
+    for (const draft of [state.newProjDraft, state.editProjDraft]) {
+      if (!draft?.editor) continue;
+      draft.editor.card.remove();
+      delete draft.editor;
+    }
+    workspace = enabled ? window.jarvisWorkspaceHub.create({
+      client: jarvis, el, getMatter, getProject,
+      getOrganizations: () => state.organizations,
+      isSaving: () => state.saving,
+      scope: () => bindingEpoch + liveBindingKey(jarvis.state?.binding),
+    }) : null;
+    if (live.scopeChanged()) live.reset();
+    if (state.loaded) renderAll();
+    window.projectHubUI?.syncWorkspace?.();
+  }
+  document.addEventListener('jarvis:workspace-hub-changed', syncWorkspace);
 
   function available(node) {
     if (!node?.isConnected || node.matches(':disabled, input[type="hidden"]') ||
@@ -377,6 +398,7 @@
   }
 
   async function refresh({ force = false } = {}) {
+    syncWorkspace();
     if (live.scopeChanged()) live.reset();
     if (!jarvis.state?.projectsMatters) return { ok: false };
     const reqConversationId = jarvis.state.binding?.conversationId;
@@ -522,6 +544,7 @@
     const restore = (!silent || sheetOverlay.contains(document.activeElement)) ? sheetOrigin : null;
     sheetOrigin = null;
     state.activeMatterId = null;
+    workspace?.delivery('sheet', null);
     rememberOption(null);
     renderedMatter = null;
     state.stageEditing = false;
@@ -1597,6 +1620,9 @@
       actionCol.prepend(callout);
     }
 
+    const delivery = workspace?.delivery('sheet', m);
+    if (delivery) actionCol.append(delivery);
+
     // Right Column: Single-Source Metadata & Collapsed Audit
     const metaCol = el('div', 'pm-sheet-meta-col');
     metaCol.append(buildProgressBlock(m));
@@ -2080,11 +2106,15 @@
       submitBtn.disabled = state.saving;
       acts.append(cancelBtn, submitBtn);
 
-      form.append(nameInput, orgSelect, guardInput, acts);
+      form.append(nameInput, orgSelect, guardInput);
+      const editor = npDraft.editor ??= workspace?.projectEditor();
+      if (editor) { editor.sync(); form.append(editor.card); }
+      form.append(acts);
       form.addEventListener('submit', async ev => {
         ev.preventDefault();
         const name = nameInput.value.trim();
         if (!name) { showToast('项目名称不能为空'); nameInput.focus(); return; }
+        if (editor && !editor.valid()) return;
         const clientId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
         const res = await sendMutation('/api/projects-matters/projects', {
           action: 'create',
@@ -2092,6 +2122,7 @@
           name,
           defaultOrgId: orgSelect.value || null,
           guardrails: guardInput.value.trim(),
+          ...editor?.payload(),
         });
         if (res.ok) {
           const created = res.data?.projects?.find(p => p.id === clientId);
@@ -2189,23 +2220,29 @@
         saveBtn.id = 'pm-save-proj-btn';
         saveBtn.disabled = state.saving;
         acts.append(delBtn, saveBtn);
-        sForm.append(pName, pOrg, pGuard, acts);
+        sForm.append(pName, pOrg, pGuard);
+        const editor = epDraft.editor ??= workspace?.projectEditor(epDraft.original);
+        if (editor) { editor.sync(); sForm.append(editor.card); }
+        sForm.append(acts);
         sForm.addEventListener('submit', async ev => {
           ev.preventDefault();
           const nm = pName.value.trim();
           if (!nm) { showToast('项目名称不能为空'); pName.focus(); return; }
+          if (editor && !editor.valid()) return;
           const res = await sendMutation('/api/projects-matters/projects', {
             action: 'update',
             id: activeProj.id,
             name: nm,
             defaultOrgId: pOrg.value || null,
             guardrails: pGuard.value.trim(),
+            ...editor?.payload(),
           }, epDraft.original);
           if (res.ok) {
             state.showProjectSettings = false;
             state.editProjDraft = null;
             const updatedProj = getProject(activeProj.id);
             if (updatedProj) jarvis.contextTags?.setProjectContext?.(updatedProj);
+            renderSidebar();
             showToast('已更新项目设置');
           }
         });
@@ -2311,6 +2348,7 @@
     }
 
     root.append(scroller);
+    if (workspace) root.append(workspace.cleanup);
     sidebar.replaceChildren(root);
     measureProjectTabs();
     tabsScroll.scrollLeft = scrollLeft;
@@ -2984,6 +3022,9 @@
 
   function isInlineFormFocused() {
     const activeEl = document.activeElement;
+    if (activeEl?.tagName === 'BUTTON') {
+      return Boolean(activeEl.closest('#pm-create-project-form, #pm-edit-project-form, .pm-wh-cleanup'));
+    }
     if (!activeEl || !['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName)) return false;
     return Boolean(activeEl.closest('#pm-create-project-form, #pm-edit-project-form, .pm-edit-strip'));
   }
@@ -3093,6 +3134,7 @@
     getLiveProgress: live.get,
     findMatterForTurn,
     isSharedWorkRef,
+    getWorkspace: () => jarvis.state?.workspaceHub === true ? workspace : null,
     sendMutation,
     checkCurrentCard,
     confirmOptionOnMatter,

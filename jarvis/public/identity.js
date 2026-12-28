@@ -11,14 +11,25 @@ function applyAssistantName(name) {
 
 // Keep HTTP metadata with the exact response, outside the state JSON.
 const stateEtags = new WeakMap();
+let currentJarvisState = null;
+let stateReadSequence = 0;
 const jarvis = {
-  state: null,
+  get state() { return currentJarvisState; },
+  set state(next) {
+    const previous = currentJarvisState;
+    currentJarvisState = next;
+    if (previous && (previous.workspaceHub === true) !== (next?.workspaceHub === true)) {
+      document.dispatchEvent(new Event('jarvis:workspace-hub-changed'));
+    }
+  },
   initialReleaseId: null,
   url(path) { return (location.pathname.startsWith('/jarvis/') ? '/jarvis' : '') + path; },
   stateEtag(state) { return stateEtags.get(state); },
-  async api(path, method = 'GET', body, signal, onExecution, { etag } = {}) {
+  async api(path, method = 'GET', body, signal, onExecution, { etag, replaceState = false } = {}) {
     const streaming = path === '/api/system' && method === 'GET' && typeof onExecution === 'function';
     const readingState = path === '/api/state' && method === 'GET';
+    const stateRead = readingState && ++stateReadSequence;
+    const previousState = jarvis.state;
     const headers = {};
     if (streaming) headers.Accept = 'application/x-ndjson';
     if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -43,13 +54,26 @@ const jarvis = {
       if (typeof value?.code === 'string') error.code = value.code;
       if (value?.busy && typeof value.busy === 'object') error.busy = value.busy;
       if (Array.isArray(value?.blockers)) error.blockers = value.blockers;
+      if (Array.isArray(value?.conflicts)) error.conflicts = value.conflicts;
+      if (value?.recoveryRequired === true) error.recoveryRequired = true;
+      if (value?.interrupted === true) error.interrupted = true;
+      if (typeof value?.warning === 'string') error.warning = value.warning;
       throw error;
     }
     if (response.status === 200 && responseTag) stateEtags.set(value, responseTag);
+    // Chat applies only selected fields from its periodic state reads. A full
+    // response can also grant or revoke workspace access. A 304 changes nothing.
+    if (readingState && stateRead === stateReadSequence && !signal?.aborted && previousState === jarvis.state) {
+      if (replaceState || !previousState) {
+        jarvis.state = value;
+      } else if ((previousState.workspaceHub === true) !== (value?.workspaceHub === true)) {
+        jarvis.state = { ...previousState, workspaceHub: value?.workspaceHub === true };
+      }
+    }
     return value;
   },
   async refresh() {
-    jarvis.state = await jarvis.api('/api/state');
+    await jarvis.api('/api/state', 'GET', undefined, undefined, undefined, { replaceState: true });
     return jarvis.state;
   },
 };

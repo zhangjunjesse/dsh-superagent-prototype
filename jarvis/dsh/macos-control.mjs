@@ -48,7 +48,12 @@ export function buildEnv(extra = {}, baseEnv = process.env, nodeExec = process.e
     ...(baseEnv.PATH ? baseEnv.PATH.split(':') : []),
   ].filter(Boolean);
   const deduped = [...new Set(pathEntries)];
-  return { ...baseEnv, ...extra, PATH: deduped.join(':') };
+  const env = { ...baseEnv, ...extra, PATH: deduped.join(':') };
+  // A service started by a Worker must outlive that command. Strip both
+  // ownership markers after applying overrides, before spawning the service.
+  delete env.SUPERJARVIS_RUN_ID;
+  delete env.SUPERJARVIS_RUN_TOKEN;
+  return env;
 }
 
 export function redactTokens(text) {

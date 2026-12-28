@@ -21,6 +21,8 @@ for (const name of readdirSync('scripts').sort()) {
 const paths = Array.from(files, name => 'scripts/' + name)
 paths.push('jarvis/operation-logs/operation-logs.test.mjs', 'jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs',
   'jarvis/dsh/self-update-api.test.mjs',
+  'jarvis/process-runtime/wave1-runtime.test.mjs', 'jarvis/workspace-hub/workspace-hub.test.mjs',
+  'jarvis/dsh/workspace-hub-api.test.mjs', 'jarvis/workspace-hub-ui.test.mjs',
   'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs', 'jarvis/process-runtime/research-draft-native-binding.test.mjs',
   'jarvis/dsh/gateway.test.mjs', 'jarvis/dsh/gateway-delivery.test.mjs', 'jarvis/dsh/organization-gateway.test.mjs', 'jarvis/autonomous-delegation-closure.test.mjs',
   'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',

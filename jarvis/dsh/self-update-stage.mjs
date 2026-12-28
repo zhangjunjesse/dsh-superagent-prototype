@@ -129,7 +129,7 @@ export function assembleSnapshot(sourceDir, snapshotPath, current, nodePath) {
     if (name === 'locale/*.json') {
       for (const file of readdirSync(join(sourceDir, 'locale'))) if (file.endsWith('.json')) copy('locale/' + file);
     } else {
-      if (!/^(?:lib|cordis\.patch\.yml|prompts|skills|README\.md|jarvis\/(?:dsh|model-test|process-runtime|operation-logs|public|DSH-INTEGRATION\.md|[\w.-]+\.mjs)|scripts\/rsi-[\w.-]+\.mjs)$/.test(name)) {
+      if (!/^(?:lib|cordis\.patch\.yml|prompts|skills|README\.md|jarvis\/(?:dsh|model-test|process-runtime|operation-logs|workspace-hub|public|DSH-INTEGRATION\.md|[\w.-]+\.mjs)|scripts\/rsi-[\w.-]+\.mjs)$/.test(name)) {
         throw new Error(`发布清单中有未核对的路径，请检查 ${name}。`);
       }
       copy(name);

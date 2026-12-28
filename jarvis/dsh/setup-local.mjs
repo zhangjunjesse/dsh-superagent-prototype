@@ -1,140 +1,264 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, symlinkSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve, join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
 import { parseProfilePatch, standardWorkspacePatch } from './profile.mjs';
 import { ensureWorkspaceBoundary, WORKSPACE_MARKER } from '../process-runtime/workspace-boundary.mjs';
 
-// Creates a separate local DSH profile; never replaces an existing profile or copies credentials.
-const [homeArg, dshPackageArg] = process.argv.slice(2);
-if (!homeArg || !dshPackageArg) throw new Error('Usage: setup-local.mjs <new DSH_HOME> <installed dsh package directory>');
-const home = resolve(homeArg), dshPackage = resolve(dshPackageArg);
-if (!existsSync(join(dshPackage, 'lib/bin.js')) || !existsSync(join(dshPackage, 'node_modules'))) {
-  throw new Error(`Invalid installed DSH package directory: ${dshPackage} (expected lib/bin.js and node_modules)`);
-}
-const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const profile = join(home, 'profiles/jarvis');
-if (existsSync(join(profile, 'cordis.patch.yml'))) throw new Error('Profile exists; refusing to replace it');
-// Use the shipped preset rows verbatim, including policy overrides and isolated pruners.
-const bundle = await parseProfilePatch(readFileSync(join(repo, 'cordis.patch.yml'), 'utf8'), dshPackage);
-function presetPlugin(preset, id) {
-  const entry = bundle.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === preset);
-  const plugin = entry?.config.plugins.find(row => row.id === id);
-  if (!plugin) throw new Error(`Missing bundled plugin ${preset}/${id}`);
-  return plugin;
-}
-mkdirSync(profile, { recursive: true });
-mkdirSync(join(home, 'workspace'), { recursive: true });
-ensureWorkspaceBoundary(join(home, 'workspace'));
-const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
-if (!existsSync(join(home, 'profiles/node_modules'))) symlinkSync(join(dshPackage, 'node_modules'), join(home, 'profiles/node_modules'), dirLinkType);
-mkdirSync(join(profile, 'node_modules'), { recursive: true });
-symlinkSync(repo, join(profile, 'node_modules/dsh-superagent'), dirLinkType);
-writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'dsh-profile-jarvis', private: true,
-  dependencies: { 'dsh-superagent': 'link:' + repo.replaceAll('\\', '/') },
-  dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } }, null, 2));
-writeFileSync(join(profile, 'cordis.yml'), '[]\n');
-const windows = process.platform === 'win32';
-const shellGroup = () => ({
-  id: 'shell',
-  name: 'cordis:group',
-  group: true,
-  isolate: { shell: true },
-  config: [
-    { id: windows ? 'pwsh-sandbox' : 'bash-sandbox', name: windows ? '@deepseek-ai/dsh-pwsh-sandbox' : '@deepseek-ai/dsh-bash-sandbox', config: { timeoutMs: 5000, maxTimeoutMs: 5000 } },
-    { id: windows ? 'tool-pwsh' : 'tool-bash', name: windows ? '@deepseek-ai/dsh-tool-pwsh' : '@deepseek-ai/dsh-tool-bash' },
-  ],
-});
-const plugins = [
-  ...['time-context', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'skill-filesystem', 'tool-skill', process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash']
-    .map(id => ({ id, name: '@deepseek-ai/dsh-' + id, ...(id === 'tool-fs-search' ? { config: { sampleOverCapGlobResults: false } } : {}) })),
-  presetPlugin('jarvis', 'compaction'),
-];
-const superagentPresets = () => [
-  {
-    id: 'dsh-superagent-worker-preset',
-    name: '@deepseek-ai/dsh-agent-preset',
-    config: {
-      id: 'dsh-superagent-worker',
-      name: 'dsh-superagent 执行器',
-      description: 'dsh-superagent 的执行器 Session 专用，不供手动选择。前台命令超 5 秒转入后台，只含执行工作所需的工具。',
-      order: 90,
-      plugins: [
-        { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a coding agent powered by the {{model}} model.' } },
-        presetPlugin('dsh-superagent-worker', 'agent-instructions'),
-        { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
-        shellGroup(),
-        { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
-        { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
-        { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs', config: { waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 } },
-        { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
-        { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        presetPlugin('dsh-superagent-worker', 'compaction'),
-        {
-          id: 'delegation',
-          name: 'cordis:group',
-          group: true,
-          isolate: { workflowEngine: true },
-          config: [
-            { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
-            { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true, agentPreset: 'standard' } },
-          ],
-        },
-        { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
-        { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: false, searchTimeoutMs: 60000 } },
-      ],
-    },
-  },
-  {
-    id: 'dsh-superagent-router-preset',
-    name: '@deepseek-ai/dsh-agent-preset',
-    config: {
-      id: 'dsh-superagent-router',
-      name: 'dsh-superagent 主 Session',
-      description: 'dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。',
-      order: 91,
-      plugins: [
-        { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
-        shellGroup(),
-        { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { write: false, edit: false } },
-        { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs', config: { waitTimeoutMs: 5000, maxWaitTimeoutMs: 5000 } },
-        { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
-        { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
-        presetPlugin('dsh-superagent-router', 'compaction'),
-      ],
-    },
-  },
-];
-const patch = [ { insert: [
-  { id: 'preset-jarvis', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'jarvis', name: '贾维斯', plugins } },
-  { id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: join(home, 'jarvis-state'), workspace: join(home, 'workspace'), preset: 'jarvis' } },
-  { id: 'jarvis-panel', name: './node_modules/dsh-superagent/jarvis/dsh/panel/index.mjs' },
-  ...superagentPresets(),
-] }, await standardWorkspacePatch(dshPackage, WORKSPACE_MARKER) ];
-// Optional non-secret route from the existing local app. Its key is decrypted only in the launcher process.
-const source = process.platform === 'win32' && process.env.LOCALAPPDATA
-  ? join(process.env.LOCALAPPDATA, 'Jarvis-superagent/jarvis.sqlite')
-  : '';
-if (source && existsSync(source)) {
-  const db = new DatabaseSync(source, { readOnly: true });
-  const model = JSON.parse(db.prepare("SELECT value FROM settings WHERE id='model'").get().value);
-  const basic = JSON.parse(db.prepare("SELECT value FROM settings WHERE id='basic'").get().value);
-  db.close();
-  if (model.endpoint && model.model) {
-    if (model.sampling === 'topP') throw new Error('Existing Top P setting needs an explicit migration decision');
-    patch.push({ id: 'llm-pi-ai', config: { providers: { 'jarvis-provider': { displayName: '自定义模型服务', api: 'openai-completions', baseURL: model.endpoint, apiKeyEnv: 'JARVIS_DSH_MODEL_KEY',
-      retryPolicy: { mode: 'normal', maxRetries: Number(model.retries) },
-      models: [{ id: model.model, name: model.model, ...(model.reasoning !== 'default' ? { reasoningEfforts: { [model.reasoning]: model.reasoning } } : {}) }] } } } });
-    const target = patch[0].insert[1].config;
-    if (new URL(model.endpoint).origin === 'https://api.deepseek.com') target.modelDiscovery = { provider: 'jarvis-provider', settingsNs: 'llm-pi-ai' };
-    target.initialModel = { endpoint: 'jarvis-provider', model: model.model, temperature: model.sampling === 'temperature' ? model.temperature : '', maxTokens: model.maxTokens,
-      reasoning: model.reasoning, timeout: model.timeout, stream: model.stream };
-    target.initialName = basic.assistantName;
-    writeFileSync(join(home, 'credential-source.json'), JSON.stringify({ dataFile: source, endpoint: model.endpoint }));
+const workerPreset = 'dsh-superagent-worker';
+const foregroundMs = 60000, maxForegroundMs = 600000;
+
+// Scope the migration to plugin rows. Arbitrary settings and other presets (including
+// the installed standard preset) may also contain a five-second timeout.
+function upgradeTimeouts(entries, changes) {
+  function visit(rows, preset) {
+    if (!Array.isArray(rows)) return rows;
+    return rows.map(row => {
+      if (Array.isArray(row?.insert)) return { ...row, insert: visit(row.insert, preset) };
+      const config = row?.config;
+      if (!config || typeof config !== 'object') return row;
+      if (Array.isArray(config.plugins)) {
+        if (row.name !== undefined && row.name !== '@deepseek-ai/dsh-agent-preset') return row;
+        // An existing preset patch can identify its target by row ID alone.
+        // A custom preset that reused the row ID still owns its own settings.
+        const id = config.id === undefined && row.id === 'dsh-superagent-worker-preset' ? workerPreset : config.id;
+        if (id !== workerPreset) return row;
+        return { ...row, config: { ...config, plugins: visit(config.plugins, id) } };
+      }
+      if (preset !== workerPreset) return row;
+      if (Array.isArray(config)) {
+        const group = row.name === 'cordis:group' || row.group === true || (row.name === undefined && row.id === 'shell');
+        return group ? { ...row, config: visit(config, preset) } : row;
+      }
+      const name = row.name ?? '@deepseek-ai/dsh-' + row.id;
+      const jobs = name === '@deepseek-ai/dsh-tool-jobs';
+      if (!jobs && !['@deepseek-ai/dsh-bash-sandbox', '@deepseek-ai/dsh-pwsh-sandbox'].includes(name)) return row;
+      const timeout = jobs ? 'waitTimeoutMs' : 'timeoutMs', cap = jobs ? 'maxWaitTimeoutMs' : 'maxTimeoutMs';
+      if (config[timeout] !== 5000 && config[cap] !== 5000) return row;
+      // Clone instead of mutating YAML aliases shared with an unrelated plugin.
+      const next = { ...config };
+      if (next[cap] === 5000) next[cap] = maxForegroundMs;
+      if (next[timeout] === 5000) {
+        // tool-jobs rejects a default above the user's custom cap at startup.
+        if (!jobs || next[cap] === undefined) next[timeout] = foregroundMs;
+        else if (typeof next[cap] === 'number') next[timeout] = Math.min(foregroundMs, next[cap]);
+      }
+      for (const key of [timeout, cap]) {
+        if (config[key] !== next[key]) changes.push({ config, key, value: next[key] });
+      }
+      return { ...row, config: next };
+    });
   }
+  return visit(entries);
 }
-writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch, null, 2));
-const launch = { home, dshPackage, profile: 'jarvis', port: 4318 };
-if (Number(process.versions.node.split('.')[0]) >= 24) launch.nodePath = process.execPath;
-writeFileSync(join(home, 'launch.json'), JSON.stringify(launch, null, 2));
-console.log(JSON.stringify({ profile, port: 4318, workspace: join(home, 'workspace') }));
+
+// Keep the user's comments, formatting and unevaluated !!js expressions. Cordis's
+// parser reports scalar end offsets and the containing mapping on close. Verify
+// all edits against the expected tree since aliases can share a scalar or mapping.
+async function yamlProfile(text, dshPackage) {
+  const host = createRequire(join(dshPackage, 'package.json'));
+  const include = host.resolve('@deepseek-ai/cordis-plugin-include');
+  const { load, dump } = createRequire(include)('js-yaml');
+  const { entryListSchema: schema } = await import(pathToFileURL(include));
+  const offsets = new WeakMap(), stack = [];
+  const parse = source => load(source, { schema });
+  const patch = load(text, { schema, listener(event, { kind, result, position, input }) {
+    if (event === 'open') return stack.push({ fields: new Map() });
+    const { fields } = stack.pop();
+    if (kind === 'mapping' && fields.size) offsets.set(result, fields);
+    const parent = stack.at(-1);
+    if (!parent || kind !== 'scalar') return;
+    if (result === 5000 && parent.key) {
+      const end = input.slice(0, position).trimEnd().length;
+      if (input.slice(end - 4, end) === '5000') parent.fields.set(parent.key, end - 4);
+    }
+    parent.key = typeof result === 'string' ? result : undefined;
+  } });
+  function encode(updated, changes) {
+    const edits = changes.map(({ config, key, value }) => ({ at: offsets.get(config)?.get(key), value }));
+    if (edits.every(edit => edit.at !== undefined) && new Set(edits.map(edit => edit.at)).size === edits.length) {
+      let output = text;
+      const bom = Number(text.startsWith('\uFEFF'));
+      for (const { at, value } of edits.sort((a, b) => b.at - a.at)) {
+        output = output.slice(0, at + bom) + value + output.slice(at + bom + 4);
+      }
+      if (isDeepStrictEqual(parse(output), updated)) return output;
+    }
+    // A shared alias may need two distinct values after migration.
+    return dump(updated, { schema });
+  }
+  return { patch, encode, parse };
+}
+
+export async function migrateLocalTimeouts(home, dshPackage) {
+  const path = join(home, 'profiles/jarvis/cordis.patch.yml');
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return false;
+  if (!info.isFile()) throw new Error('本地配置文件路径异常，请检查 cordis.patch.yml。');
+  const text = readFileSync(path, 'utf8');
+  let profile;
+  try { profile = { patch: JSON.parse(text), encode: data => JSON.stringify(data, null, 2), parse: JSON.parse }; }
+  catch { profile = await yamlProfile(text, dshPackage); }
+  if (!Array.isArray(profile.patch) || profile.patch.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+    throw new Error('配置文件格式有误，请检查 cordis.patch.yml。');
+  }
+  const changes = [];
+  const updated = upgradeTimeouts(profile.patch, changes);
+  if (!changes.length) return false;
+  const output = profile.encode(updated, changes);
+  if (!isDeepStrictEqual(profile.parse(output), updated)) throw new Error('无法保留原有配置，已取消更新。');
+  const temp = path + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(temp, output, { flag: 'wx', mode: info.mode & 0o777, flush: true });
+    if (readFileSync(path, 'utf8') !== text) throw new Error('本地配置已更改，请重试。');
+    renameSync(temp, path);
+  } finally { rmSync(temp, { force: true }); }
+  return true;
+}
+
+// Create a separate profile or upgrade only old timeout defaults. Never recreate an existing home.
+async function setupLocal(homeArg, dshPackageArg) {
+  if (!homeArg || !dshPackageArg) throw new Error('Usage: setup-local.mjs <DSH_HOME> <installed dsh package directory>');
+  const home = resolve(homeArg), dshPackage = resolve(dshPackageArg);
+  if (!existsSync(join(dshPackage, 'lib/bin.js')) || !existsSync(join(dshPackage, 'node_modules'))) {
+    throw new Error(`Invalid installed DSH package directory: ${dshPackage} (expected lib/bin.js and node_modules)`);
+  }
+  const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  const profile = join(home, 'profiles/jarvis');
+  if (existsSync(join(profile, 'cordis.patch.yml'))) {
+    const updated = await migrateLocalTimeouts(home, dshPackage);
+    console.log(JSON.stringify({ profile, updated }));
+    return;
+  }
+  // Use the shipped preset rows verbatim, including policy overrides and isolated pruners.
+  const bundle = await parseProfilePatch(readFileSync(join(repo, 'cordis.patch.yml'), 'utf8'), dshPackage);
+  function presetPlugin(preset, id) {
+    const entry = bundle.flatMap(patch => patch.insert ?? []).find(row => row.config?.id === preset);
+    const plugin = entry?.config.plugins.find(row => row.id === id);
+    if (!plugin) throw new Error(`Missing bundled plugin ${preset}/${id}`);
+    return plugin;
+  }
+  mkdirSync(profile, { recursive: true });
+  mkdirSync(join(home, 'workspace'), { recursive: true });
+  ensureWorkspaceBoundary(join(home, 'workspace'));
+  const dirLinkType = process.platform === 'win32' ? 'junction' : 'dir';
+  if (!existsSync(join(home, 'profiles/node_modules'))) symlinkSync(join(dshPackage, 'node_modules'), join(home, 'profiles/node_modules'), dirLinkType);
+  mkdirSync(join(profile, 'node_modules'), { recursive: true });
+  symlinkSync(repo, join(profile, 'node_modules/dsh-superagent'), dirLinkType);
+  writeFileSync(join(profile, 'package.json'), JSON.stringify({ name: 'dsh-profile-jarvis', private: true,
+    dependencies: { 'dsh-superagent': 'link:' + repo.replaceAll('\\', '/') },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'] } } }, null, 2));
+  writeFileSync(join(profile, 'cordis.yml'), '[]\n');
+  const windows = process.platform === 'win32';
+  const sandbox = windows ? 'pwsh-sandbox' : 'bash-sandbox';
+  const shellGroup = preset => ({
+    id: 'shell',
+    name: 'cordis:group',
+    group: true,
+    isolate: { shell: true },
+    config: [
+      { id: sandbox, name: '@deepseek-ai/dsh-' + sandbox, config: presetPlugin(preset, 'shell').config.find(row => row.id === sandbox).config },
+      { id: windows ? 'tool-pwsh' : 'tool-bash', name: windows ? '@deepseek-ai/dsh-tool-pwsh' : '@deepseek-ai/dsh-tool-bash' },
+    ],
+  });
+  const plugins = [
+    ...['time-context', 'tool-fs', 'tool-fs-search', 'tool-jobs', 'skill-filesystem', 'tool-skill', process.platform === 'win32' ? 'tool-pwsh' : 'tool-bash']
+      .map(id => ({ id, name: '@deepseek-ai/dsh-' + id, ...(id === 'tool-fs-search' ? { config: { sampleOverCapGlobResults: false } } : {}) })),
+    presetPlugin('jarvis', 'compaction'),
+  ];
+  const superagentPresets = () => [
+    {
+      id: 'dsh-superagent-worker-preset',
+      name: '@deepseek-ai/dsh-agent-preset',
+      config: {
+        id: 'dsh-superagent-worker',
+        name: 'dsh-superagent 执行器',
+        description: '系统自动选用，用于执行任务。命令默认在前台等待 60 秒，超时后转到后台继续运行。',
+        order: 90,
+        plugins: [
+          { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a coding agent powered by the {{model}} model.' } },
+          presetPlugin('dsh-superagent-worker', 'agent-instructions'),
+          { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+          shellGroup(workerPreset),
+          { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs' },
+          { id: 'tool-fs-search', name: '@deepseek-ai/dsh-tool-fs-search', config: { sampleOverCapGlobResults: false } },
+          presetPlugin('dsh-superagent-worker', 'tool-jobs'),
+          { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+          { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
+          presetPlugin('dsh-superagent-worker', 'compaction'),
+          {
+            id: 'delegation',
+            name: 'cordis:group',
+            group: true,
+            isolate: { workflowEngine: true },
+            config: [
+              { id: 'tool-subagent-control', name: '@deepseek-ai/dsh-tool-subagent-control' },
+              { id: 'tool-subagent', name: '@deepseek-ai/dsh-tool-subagent', config: { provider: 'spawn', toolName: 'subagent', modelSelection: true, modelDiscovery: true, agentPreset: 'standard' } },
+            ],
+          },
+          { id: 'tool-todo', name: '@deepseek-ai/dsh-tool-todo', config: { allowParallelInProgress: true } },
+          { id: 'tool-web', name: '@deepseek-ai/dsh-tool-web', config: { fetch: false, searchTimeoutMs: 60000 } },
+        ],
+      },
+    },
+    {
+      id: 'dsh-superagent-router-preset',
+      name: '@deepseek-ai/dsh-agent-preset',
+      config: {
+        id: 'dsh-superagent-router',
+        name: 'dsh-superagent 主 Session',
+        description: '系统自动选用，用于分派任务。命令在前台最多等待 5 秒，超时后转到后台继续运行。',
+        order: 91,
+        plugins: [
+          { id: 'time-context', name: '@deepseek-ai/dsh-time-context' },
+          shellGroup('dsh-superagent-router'),
+          { id: 'tool-fs', name: '@deepseek-ai/dsh-tool-fs', config: { write: false, edit: false } },
+          presetPlugin('dsh-superagent-router', 'tool-jobs'),
+          { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+          { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
+          presetPlugin('dsh-superagent-router', 'compaction'),
+        ],
+      },
+    },
+  ];
+  const patch = [ { insert: [
+    { id: 'preset-jarvis', name: '@deepseek-ai/dsh-agent-preset', config: { id: 'jarvis', name: '贾维斯', plugins } },
+    { id: 'jarvis', name: 'dsh-superagent/jarvis', config: { stateDir: join(home, 'jarvis-state'), workspace: join(home, 'workspace'), preset: 'jarvis' } },
+    { id: 'jarvis-panel', name: './node_modules/dsh-superagent/jarvis/dsh/panel/index.mjs' },
+    ...superagentPresets(),
+  ] }, await standardWorkspacePatch(dshPackage, WORKSPACE_MARKER) ];
+  // Optional non-secret route from the existing local app. Its key is decrypted only in the launcher process.
+  const source = process.platform === 'win32' && process.env.LOCALAPPDATA
+    ? join(process.env.LOCALAPPDATA, 'Jarvis-superagent/jarvis.sqlite')
+    : '';
+  if (source && existsSync(source)) {
+    const db = new DatabaseSync(source, { readOnly: true });
+    const model = JSON.parse(db.prepare("SELECT value FROM settings WHERE id='model'").get().value);
+    const basic = JSON.parse(db.prepare("SELECT value FROM settings WHERE id='basic'").get().value);
+    db.close();
+    if (model.endpoint && model.model) {
+      if (model.sampling === 'topP') throw new Error('Existing Top P setting needs an explicit migration decision');
+      patch.push({ id: 'llm-pi-ai', config: { providers: { 'jarvis-provider': { displayName: '自定义模型服务', api: 'openai-completions', baseURL: model.endpoint, apiKeyEnv: 'JARVIS_DSH_MODEL_KEY',
+        retryPolicy: { mode: 'normal', maxRetries: Number(model.retries) },
+        models: [{ id: model.model, name: model.model, ...(model.reasoning !== 'default' ? { reasoningEfforts: { [model.reasoning]: model.reasoning } } : {}) }] } } } });
+      const target = patch[0].insert[1].config;
+      if (new URL(model.endpoint).origin === 'https://api.deepseek.com') target.modelDiscovery = { provider: 'jarvis-provider', settingsNs: 'llm-pi-ai' };
+      target.initialModel = { endpoint: 'jarvis-provider', model: model.model, temperature: model.sampling === 'temperature' ? model.temperature : '', maxTokens: model.maxTokens,
+        reasoning: model.reasoning, timeout: model.timeout, stream: model.stream };
+      target.initialName = basic.assistantName;
+      writeFileSync(join(home, 'credential-source.json'), JSON.stringify({ dataFile: source, endpoint: model.endpoint }));
+    }
+  }
+  writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch, null, 2), { flag: 'wx' });
+  const launch = { home, dshPackage, profile: 'jarvis', port: 4318 };
+  if (Number(process.versions.node.split('.')[0]) >= 24) launch.nodePath = process.execPath;
+  writeFileSync(join(home, 'launch.json'), JSON.stringify(launch, null, 2));
+  console.log(JSON.stringify({ profile, port: 4318, workspace: join(home, 'workspace') }));
+}
+
+if (import.meta.main ?? (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))) {
+  await setupLocal(...process.argv.slice(2));
+}

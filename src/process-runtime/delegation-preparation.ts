@@ -51,11 +51,43 @@ export function preparationInvocation(id: string, attempt: number, nonce = 0, or
 export function sameInvocation(a: PreparationInvocation, b: PreparationInvocation): boolean {
   return a.sessionKey === b.sessionKey && a.requestId === b.requestId
 }
-export function preparationText(request: DelegationRequest, view?: (position: number, limit: number) => { handle: string; chars: number } | undefined,
+type PreparationView = (position: number, limit: number) => { handle: string; chars: number } | undefined
+
+/** A lossless brief for a single, explicit first assignment. An excerpt, a follow-up,
+ * a prior result, or another authority to reconcile needs the original preparation turn. */
+function directSummary(request: DelegationRequest, sourceText: string): string | undefined {
+  const context = request.taskContext!
+  const { source, assignment, scope } = context
+  if (request.operation !== 'submit' || !request.targetInstanceId.trim() || !request.text?.trim() || request.questionId
+    || context.strength !== 'explicit' || !scope.trim() || request.lineage?.length || context.sourceInputs?.length
+    || context.researchSource || context.materialRequirements?.length || context.materialFacts?.length
+    || source.userContext?.requirementsBatch || source.userContext?.requirements?.rework
+    || !source.human || source.kind !== 'jarvis' || source.actor.source !== 'jarvis' || !source.text.trim()
+    || source.text.startsWith('[RSI-') || assignment.includes('\n\n{')) return
+  // Old envelopes without either the on-demand protocol or the original user
+  // message do not prove the full input was supplied, even if their card fits.
+  if (source.origin ? source.origin.principalId !== source.actor.id || source.origin.originalMessage !== source.text
+    : context.materialMode !== 'pull') return
+  // ticketExecution omits the optional routing note on an explicit assignment.
+  // Only accept that form when the full original request and scope stand alone.
+  if (!assignment.trim() && !(assignment === '' && context.materialMode === 'pull' && source.origin && scope === request.text)) return
+  const summary = ['用户要求', sourceText, '上级确定的范围', scope, ...(assignment ? ['本次任务说明', assignment] : [])].join('\n').trim()
+  // Keep the existing delegation_prepare boundary. Never truncate user requirements to fit.
+  if (summary.length <= 2000 && summary.isWellFormed()) return summary
+}
+
+export function preparationText(request: DelegationRequest, view?: PreparationView,
   previousId?: string, admitted?: PreparationInvocation): string {
+  return preparationMessage(request, view, previousId, admitted).text
+}
+
+/** Only the server's complete, invocation-bound card can supply a deterministic summary.
+ * No user-controlled title, source text or serialized model response is parsed for flags. */
+export function preparationMessage(request: DelegationRequest, view?: PreparationView,
+  previousId?: string, admitted?: PreparationInvocation): { text: string; summary?: string } {
   const context = request.taskContext
   // Reserve the server frame even when a legacy title is a copy of a complete card.
-  if (!context) return request.text!.startsWith('{"inlineCardComplete":') ? JSON.stringify({ title: request.text }) : request.text!
+  if (!context) return { text: request.text!.startsWith('{"inlineCardComplete":') ? JSON.stringify({ title: request.text }) : request.text! }
   const preferred = (position: number) => {
     const limit = DELEGATION_CONTEXT_MAX_PAGE_CHARS, candidate = view?.(position, limit)
     return candidate ? { preferred: { chars: candidate.chars, tool: 'delegation_context_read', section: 'view', handle: candidate.handle, limit } } : {}
@@ -81,7 +113,7 @@ export function preparationText(request: DelegationRequest, view?: (position: nu
   const size = paged.length + source.length + context.assignment.length
     + card.ancestor_constraints.reduce((sum, link) => sum + link.assignment.chars, 0)
     + (card.source_inputs?.reduce((sum, input) => sum + input.chars, 0) ?? 0)
-  if (!admitted || size > INLINE_CARD_CHARS) return paged
+  if (!admitted || size > INLINE_CARD_CHARS) return { text: paged }
   const complete = { ...card, inlineContextComplete: true, source: { ...card.source, text: source },
     assignment: { ...card.assignment, text: context.assignment },
     ancestor_constraints: card.ancestor_constraints.map((link, index) => ({ ...link,
@@ -90,7 +122,8 @@ export function preparationText(request: DelegationRequest, view?: (position: nu
       ...input, text: delegationSourceInputText(context.sourceInputs![index]!),
     })) }) }
   const inline = JSON.stringify({ ...complete, inlineBinding: fingerprint([admitted.sessionKey, admitted.requestId, complete]) })
-  return inline.length <= INLINE_CARD_CHARS ? inline : paged
+  if (inline.length > INLINE_CARD_CHARS) return { text: paged }
+  return { text: inline, summary: previousId || view ? undefined : directSummary(request, source) }
 }
 
 /** Keep the full card behind the same live, paged authorization when the native turn cannot hold it inline. */

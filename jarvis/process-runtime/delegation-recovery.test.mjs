@@ -183,12 +183,14 @@ test('a routed submit without a ticket restores its owner and the original Route
   assert.equal(receiver.businessIdleTimer, timer, 'passive polling must not keep a finished sibling awake');
 });
 
-test('terminal queries after a host restart reuse one stopped owner and recheck the original binding', { timeout: 45000 }, async t => {
+test('terminal queries after a host restart recheck the binding without opening management, but stop opens it', { timeout: 45000 }, async t => {
   const { control, manager, reopen, act } = await organization(t, { startChild: true });
   await submit(manager);
   await until(async () => (await manager.state('root')).tickets[0]?.ended?.outcome === 'completed');
   const [binding] = (await manager.state('root')).delegations.outgoing;
   const request = { ...binding.request, operation: 'query', text: undefined };
+  const expected = await manager.instance('child').peer.call('lifecycle.delegation', { sourceInstanceId: 'root', request });
+  assert.equal(expected.status, 'completed');
   await control.close();
 
   const restored = await reopen(), current = restored.manager;
@@ -199,27 +201,33 @@ test('terminal queries after a host restart reuse one stopped owner and recheck 
   assert.equal(child.explicitlyStopped, false);
   assert.equal(child.management, undefined);
   const opens = [];
-  current.observeProcesses((item, process, kind) => { if (item === child) opens.push([kind, process.pid]); });
+  current.observeProcesses((item, _process, kind) => { if (item === child) opens.push(kind); });
   const query = (changes = {}) => current.delegate(parent, parent.generation, { ...request, ...changes });
-  for (let i = 0; i < 5; i++) assert.equal((await query()).status, 'completed');
-  const owner = child.management;
-  assert.ok(owner?.idleTimer);
-  assert.deepEqual(opens, [['management', owner.child.pid]]);
+  for (let i = 0; i < 5; i++) assert.deepEqual(await query(), expected);
+  assert.equal(child.management, undefined);
+  assert.deepEqual(opens, []);
   assert.equal(child.generation, 0);
   assert.equal(child.sleepReason, undefined);
 
   await assert.rejects(query({ parentAssignmentId: 'other-assignment' }), /identity or permission conflict/);
   assert.equal(child.management, undefined);
-  assert.equal(owner.ended, true);
-  assert.equal((await query()).status, 'completed');
-  const beforeStop = child.management;
-  assert.ok(beforeStop?.idleTimer);
+  assert.deepEqual(await query(), expected);
+  assert.deepEqual(opens, []);
   await act('child', 'stop');
-  assert.equal(beforeStop.ended, true);
   assert.equal(child.explicitlyStopped, true);
   assert.equal(child.management, undefined);
-  await query();
-  assert.equal(child.management, undefined, 'a query after an explicit stop must release its owner immediately');
+  assert.deepEqual(opens, ['management']);
+  assert.deepEqual(await query(), expected);
+  assert.deepEqual(opens, ['management']);
+  assert.equal(child.management, undefined);
+
+  const stopped = await query({ operation: 'stop', commandId: 'stop-original', text: 'Stop the original assignment.' });
+  assert.equal(stopped.executionStopped, true);
+  assert.equal(stopped.receipts['stop-original'], 'ignored');
+  assert.deepEqual(opens, ['management', 'management']);
+  assert.equal(child.management, undefined);
+  assert.deepEqual((await query()).receipts, stopped.receipts);
+  assert.deepEqual(opens, ['management', 'management']);
   assert.equal(child.generation, 0);
 });
 

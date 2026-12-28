@@ -51,11 +51,29 @@ import { approvedModelStep, delegatedModelPlans, modelVerificationTool, Verifica
 import { isPullTicket, pinPull, pullOrigin, pullRule } from './pull-policy.ts'
 import { MaterialFetch } from './material-fetch.ts'
 import { checkWorkerOperation, hasOperationGrant } from './material-checks.ts'
-import { ParentRepository } from './parent-repository.ts'
+import { ParentRepository, repositoryOperation } from './parent-repository.ts'
 import { GithubDraftWorker, githubDraftSummary } from './github-draft-worker.ts'
 import { GithubDraftLocal, quoteDraftFileData } from './github-draft-local.ts'
 import { PriorDraftChecks } from './github-draft-prior.ts'
 import { GithubDraftBranchesSchema, GithubDraftReceiptSchema, githubDraftOperationId } from './github-draft-contract.ts'
+
+/** Search needs both its own native capability and the same exact-file authorization as read.
+ * Sessions deliberately rejects directory grants. Pass it one canonical file at a time. */
+function withMaterialSearch(native: RuntimeNativePorts): RuntimeNativePorts {
+  const { sessions } = native
+  return { ...native, bindStore: native.bindStore?.bind(native), sessions: { ...sessions,
+    install: callbacks => sessions.install({ ...callbacks, authorize(id, op, tool, file, assignment) {
+      if (op !== 'tool' || (tool !== 'glob' && tool !== 'grep') || file?.materialPath === undefined)
+        return callbacks.authorize(id, op, tool, file, assignment)
+      const search = { assignmentId: file.assignmentId, nativeFileAccess: file.nativeFileAccess }
+      return Promise.resolve(callbacks.authorize(id, op, tool, search, assignment)).then(async () => {
+        const permission = await callbacks.authorize(id, op, 'read', file, assignment)
+        await callbacks.authorize(id, op, tool, search, assignment)
+        return permission
+      })
+    } }),
+  } }
+}
 
 const absolute = z.string().refine(isAbsolute)
 const machineDefaults = z.object({
@@ -227,6 +245,7 @@ export class OriginalProcess {
       this.materialFetch = new MaterialFetch({
         store: () => runtime!.store, files: () => this.taskFiles, host, receiver: config.instanceId, isPull,
         permits: (ticket, assignment) => isPull(ticket) && this.activeExplicitAssignment(ticket)
+          && !this.pump.workerStopPending(ticket.id, ticket.decisionId)
           && latestAssignment(ticket)?.id === assignment.id && !this.delegated.remote(ticket, assignment)
           && this.workerCapabilities(ticket).tools.includes('read') && this.capabilityDrain.resume(ticket),
         authorized: (ticket, assignment) => this.handoffArtifacts(ticket, assignment),
@@ -236,7 +255,7 @@ export class OriginalProcess {
         },
         requiresParent: (ticket, artifact) => this.inbound.isUpstreamMaterial(ticket, artifact),
         upstreamPull: (receiver, delegationId, artifact) => {
-          const row = this.delegated.list().find(item => item.request.targetInstanceId === receiver && item.request.delegationId === delegationId)
+          const row = this.delegated.findByDelegationId(delegationId, receiver)
           const ticket = row && runtime!.store.tickets.get(row.request.parentTicketId)
           if (!row || !ticket) throw new Error('Missing original parent ticket')
           if (ticket.mandate.basis.via === 'delegation' && this.inbound.isUpstreamMaterial(ticket, artifact))
@@ -246,7 +265,7 @@ export class OriginalProcess {
           && this.delegated.authorizePull(receiver, delegationId, artifact, ticketId, assignmentId),
       })
       this.runtime = runtime = new Runtime(this.context, machine, () => { options.restart?.() }, {
-        native: options.native, managementOnly: options.managementOnly, registerHttp: false, machineSettings: true, localTasks: true,
+        native: withMaterialSearch(options.native), managementOnly: options.managementOnly, registerHttp: false, machineSettings: true, localTasks: true,
         startup: options.managementOnly ? undefined : options.startup,
         setup: { native: options.native.deployment, allowLocal: true },
         masterDirectory: adoption?.sessions.find(item => item.role === 'orchestrator')?.cwd,
@@ -261,7 +280,7 @@ export class OriginalProcess {
             && !this.pump.workerStopPending(current.id, current.decisionId)
             && !this.delegated.remote(current, assignment) && this.capabilityDrain.resume(current)
             && hasOperationGrant(tool, this.workerCapabilities(current).tools),
-        }, ticket, name, assignmentId),
+        }, ticket, repositoryOperation(name), assignmentId),
         workerSkills: ticket => this.workerCapabilities(ticket).skills,
         confirmHelp: async (ticket, ids, signal) => {
           const checks: Array<() => void> = []
@@ -1324,7 +1343,7 @@ export class OriginalProcess {
       const current = byId.get(target.instanceId)
       if (!current) throw new Error('A running delegation catalog may only add targets')
       if (identity(current) === identity(target)) continue
-      const bound = this.delegated.list().some(row => row.request.targetInstanceId === target.instanceId)
+      const bound = this.delegated.hasTarget(target.instanceId)
         || this.runtime.store.tickets.list().some(ticket => ticket.assignments.some(assignment =>
           assignment.executionTarget === target.instanceId || assignment.executionTargets?.includes(target.instanceId))
           || this.delegated.selected(ticket.origin.triggerId) === target.instanceId)

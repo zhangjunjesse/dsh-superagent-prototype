@@ -19,12 +19,64 @@ type VerifiedRoot = { directory: string; object: string; identity: BigIntStats }
 const ByteCountSchema = z.string().regex(/^(?:0|[1-9]\d*)$/).transform(Number).pipe(z.number().int().nonnegative().safe())
 const exec = promisify(execFile)
 const TIMEOUT_MS = 15_000, TREE_MAX_BYTES = 16 * 1024 * 1024
+const SEARCH_LINE_BYTES = 4096, SEARCH_RESULT_BYTES = 128_000
+const utf8Options = { fatal: true, ignoreBOM: true }
+const gitFailure = /\b(?:fatal|error|bug|panic):|\b(?:corrupt(?:ed)?|bad object|missing (?:blob|object|tree))\b/i
+
+type ObjectLoad<T> = { value: T } | { controller: AbortController; promise: Promise<T>; waiters: number }
+
+/** A cancelled caller releases only its own wait. Detach the last abandoned load before aborting so a retry can start immediately. */
+function sharedLoad<T>(cache: Map<string, ObjectLoad<T>>, key: string, signal: AbortSignal,
+  load: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  const existing = cache.get(key)
+  if (existing && 'value' in existing) return Promise.resolve().then(() => {
+    signal.throwIfAborted()
+    return existing.value
+  })
+  const start = () => {
+    const controller = new AbortController()
+    const entry = { controller, promise: load(controller.signal), waiters: 0 }
+    cache.set(key, entry)
+    void entry.promise.then(value => {
+      if (cache.get(key) === entry) cache.set(key, { value })
+    }, () => {
+      if (cache.get(key) === entry) cache.delete(key)
+    })
+    return entry
+  }
+  const entry = existing ?? start()
+  entry.waiters++
+  return new Promise<T>((resolve, reject) => {
+    const cancel = () => {
+      reject(signal.reason)
+      if (--entry.waiters === 0 && cache.get(key) === entry) {
+        cache.delete(key)
+        entry.controller.abort()
+      }
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+    void entry.promise.then(resolve, reject).finally(() => {
+      signal.removeEventListener('abort', cancel)
+      if (!signal.aborted) entry.waiters--
+    })
+  })
+}
+
+function treeEntry(line: string, recursive: boolean): RepositoryTreeEntry {
+  const separator = line.indexOf('\t'), metadata = line.slice(0, separator).split(' ')
+  const entry = TreeEntrySchema.parse({ mode: metadata[0], type: metadata[1], object: metadata[2], name: line.slice(separator + 1) })
+  if (separator < 0 || (!recursive && entry.name.includes('/')) || entry.name.split('/').some(part => !part || part === '.' || part === '..')
+    || (entry.mode === '040000' ? entry.type !== 'tree' : entry.mode === '160000' ? entry.type !== 'commit' : entry.type !== 'blob'))
+    throw new Error('The bound repository has an invalid tree entry')
+  return entry
+}
 
 /** Object-only commands receive neither account credentials nor user Git configuration. */
 function gitEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? process.env.Path, GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_ATTR_NOSYSTEM: '1' }
-  for (const name of ['PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP']) if (process.env[name]) env[name] = process.env[name]
+  for (const name of ['PATHEXT', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR']) if (process.env[name]) env[name] = process.env[name]
   return env
 }
 function gitArguments(input: { directory: string; args: string[]; cwd: string }): string[] {
@@ -55,15 +107,28 @@ async function readBytes(file: FileHandle, bytes: number, position: number): Pro
   return buffer
 }
 
+/** Find a one-based line without loading the prefix of a large verified file into memory. */
+async function lineOffset(file: FileHandle, size: number, line: number, signal: AbortSignal) {
+  let offset = 0
+  while (line > 1 && offset < size) {
+    signal.throwIfAborted()
+    const chunk = await readBytes(file, Math.min(size - offset, 65536), offset)
+    for (let index = chunk.indexOf(10); index >= 0; index = chunk.indexOf(10, index + 1))
+      if (--line === 1) return offset + index + 1
+    offset += chunk.length
+  }
+  return offset
+}
+
 /**
  * Reads only exact local commit/tree/blob objects. A blob is hashed against its Git object ID and atomically published once;
  * subsequent pages use file offsets, with path and file-identity checks. Restart validates existing content before reuse.
  * Cache bytes live outside Ticket/SQLite state and are never authority to choose an object or grant read access.
  */
 export class ParentRepositoryObjects {
-  private readonly blobs = new Map<string, Promise<CachedBlob>>()
-  private readonly trees = new Map<string, Promise<RepositoryTreeEntry[]>>()
-  private readonly roots = new Map<string, Promise<VerifiedRoot>>()
+  private readonly blobs = new Map<string, ObjectLoad<CachedBlob>>()
+  private readonly trees = new Map<string, ObjectLoad<RepositoryTreeEntry[]>>()
+  private readonly roots = new Map<string, ObjectLoad<VerifiedRoot>>()
   private readonly stateDir: string
   constructor(stateDir: string) { this.stateDir = realpathSync.native(stateDir) }
 
@@ -72,6 +137,7 @@ export class ParentRepositoryObjects {
     try {
       const result = await exec('git', gitArguments({ directory, args, cwd: this.stateDir }), { cwd: this.stateDir, env: gitEnvironment(),
         encoding: 'buffer', windowsHide: true, timeout: TIMEOUT_MS, signal, maxBuffer: TREE_MAX_BYTES })
+      if (gitFailure.test(result.stderr.toString())) throw new Error('Git reported a local object error')
       return result.stdout
     } catch (error) {
       signal.throwIfAborted()
@@ -91,16 +157,8 @@ export class ParentRepositoryObjects {
     try { physical(this.stateDir, true); physical(root, true); physical(directory, true) }
     catch { throw new Error('The bound project repository snapshot is unavailable in the managed cache') }
     const identity = statSync(directory, { bigint: true }), previous = this.roots.get(commit)
-    if (previous) {
-      const verified = await previous
-      signal.throwIfAborted()
-      if (sameDirectory(verified.identity, identity)) return verified
-      this.roots.delete(commit)
-    }
-    const operation = this.verifyRoot(directory, commit, identity, signal)
-    this.roots.set(commit, operation)
-    try { return await operation }
-    catch (error) { if (this.roots.get(commit) === operation) this.roots.delete(commit); throw error }
+    if (previous && 'value' in previous && !sameDirectory(previous.value.identity, identity)) this.roots.delete(commit)
+    return sharedLoad(this.roots, commit, signal, token => this.verifyRoot(directory, commit, identity, token))
   }
 
   private async verifyRoot(directory: string, commit: string, identity: BigIntStats, signal: AbortSignal): Promise<VerifiedRoot> {
@@ -113,24 +171,115 @@ export class ParentRepositoryObjects {
   }
 
   async tree(directory: string, object: string, signal: AbortSignal): Promise<RepositoryTreeEntry[]> {
-    const operation = this.trees.get(object) ?? this.readTree(directory, object, signal)
-    this.trees.set(object, operation)
-    try { return await operation }
-    catch (error) { if (this.trees.get(object) === operation) this.trees.delete(object); throw error }
+    return sharedLoad(this.trees, object, signal, token => this.readTree(directory, object, token))
   }
 
   private async readTree(directory: string, object: string, signal: AbortSignal): Promise<RepositoryTreeEntry[]> {
     const output = await this.git(directory, ['ls-tree', '-z', object], signal)
     let text: string
-    try { text = new TextDecoder('utf-8', { fatal: true }).decode(output) } catch { throw new Error('This directory contains a filename that cannot be represented as UTF-8') }
-    return text.split('\0').filter(Boolean).map(line => {
-      const separator = line.indexOf('\t'), metadata = line.slice(0, separator).split(' ')
-      const entry = TreeEntrySchema.parse({ mode: metadata[0], type: metadata[1], object: metadata[2], name: line.slice(separator + 1) })
-      if (separator < 0 || entry.name.includes('/') || entry.name === '.' || entry.name === '..'
-        || (entry.mode === '040000' ? entry.type !== 'tree' : entry.mode === '160000' ? entry.type !== 'commit' : entry.type !== 'blob'))
-        throw new Error('The bound repository has an invalid tree entry')
-      return entry
+    try { text = new TextDecoder('utf-8', utf8Options).decode(output) } catch { throw new Error('This directory contains a filename that cannot be represented as UTF-8') }
+    return text.split('\0').filter(Boolean).map(line => treeEntry(line, false))
+  }
+
+  /** Stop Git at the requested page, even for a very large repository. Paths may contain newlines.
+   * ls-tree -z emits one NUL field. grep -n --column -z emits path NUL line NUL column NUL content LF. */
+  private async *records(directory: string, args: string[], signal: AbortSignal) {
+    signal.throwIfAborted()
+    const grep = args[0] === 'grep', delimiters = grep ? [0, 0, 0, 10] : [0]
+    const operation = AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)])
+    const child = spawn('git', gitArguments({ directory, args, cwd: this.stateDir }), {
+      cwd: this.stateDir, env: gitEnvironment(), windowsHide: true, signal: operation, stdio: ['ignore', 'pipe', 'pipe'],
     })
+    // Git can report a missing blob even with exit 0 or 1. Ignore environment warnings and
+    // retain only enough of stderr to catch error markers split between chunks.
+    let failed = false, tail = '', emitted = false, complete = false
+    const failure = () => new Error(grep ? 'Cannot search the bound repository. Check the search expression and local snapshot.'
+      : 'Failed to list the bound repository tree locally. No remote fetch is permitted.')
+    child.on('error', () => { failed = true })
+    child.stderr.on('error', () => { failed = true })
+    child.stderr.on('data', (chunk: Buffer) => {
+      const diagnostic = tail + chunk.toString()
+      if (gitFailure.test(diagnostic)) failed = true
+      tail = diagnostic.slice(-32)
+    })
+    const ended = new Promise<number | null>(resolve => child.once('close', resolve))
+    let fields: Buffer[] = [], pending = Buffer.alloc(0), clipped = false, skip = 0
+    try {
+      for await (const chunk of child.stdout) {
+        operation.throwIfAborted()
+        if (!Buffer.isBuffer(chunk)) throw new Error('Expected Git output in bytes')
+        for (let start = 0; start < chunk.length;) {
+          const delimiter = delimiters[fields.length]!, index = chunk.indexOf(delimiter, start)
+          const end = index < 0 ? chunk.length : index
+          // Retain the match even when it occurs late in a long line, without buffering that entire line.
+          const omitted = Math.min(skip, end - start)
+          start += omitted; skip -= omitted
+          const remaining = (delimiter === 10 ? SEARCH_LINE_BYTES : 65536) - pending.length
+          if (end - start > remaining) {
+            if (delimiter !== 10) throw new Error('The bound repository has an oversized tree entry')
+            clipped = true
+          }
+          pending = Buffer.concat([pending, chunk.subarray(start, Math.min(end, start + remaining))])
+          if (index < 0) break
+          fields.push(pending); pending = Buffer.alloc(0)
+          if (grep && fields.length === 3) {
+            const column = Number(fields[2]!.toString())
+            if (!Number.isSafeInteger(column) || column < 1) throw new Error('Invalid Git search column')
+            if (column > SEARCH_LINE_BYTES) { skip = column - 1025; clipped = true }
+          }
+          if (fields.length === delimiters.length) {
+            emitted = true
+            yield { fields, clipped }
+            fields = []; clipped = false; skip = 0
+          }
+          start = index + 1
+        }
+      }
+      if (fields.length || pending.length) throw failure()
+      complete = true
+    } finally {
+      // The consumer may stop after the first record beyond its page, before Git has finished.
+      if (!complete && child.exitCode === null && !child.killed) child.kill()
+      const code = await ended
+      operation.throwIfAborted()
+      const stopped = !complete && (child.signalCode === 'SIGTERM' || child.signalCode === 'SIGPIPE')
+      if (failed || !(code === 0 || (grep && code === 1 && !emitted) || stopped)) throw failure()
+    }
+  }
+
+  async listTree(directory: string, object: string, offset: number, limit: number, signal: AbortSignal) {
+    const entries: RepositoryTreeEntry[] = [], decoder = new TextDecoder('utf-8', utf8Options)
+    let skipped = 0
+    for await (const { fields } of this.records(directory, ['ls-tree', '-r', '-z', ObjectIdSchema.parse(object)], signal)) {
+      if (skipped++ < offset) continue
+      if (entries.length === limit) return { entries, truncated: true }
+      entries.push(treeEntry(decoder.decode(fields[0]!), true))
+    }
+    return { entries, truncated: false }
+  }
+
+  async search(directory: string, object: string,
+    input: { pattern: string; regex: boolean; glob?: string; maxMatches: number }, signal: AbortSignal) {
+    const args = ['grep', '--no-color', '--no-textconv', '--no-recurse-submodules', '-I', '-n', '--column', '-z',
+      input.regex ? '-E' : '-F', '-e', input.pattern, ObjectIdSchema.parse(object), '--']
+    if (input.glob) args.push(':(glob)' + (input.glob.includes('/') ? input.glob : '**/' + input.glob))
+    const matches: { path: string; line: number; text: string; lineTruncated?: boolean }[] = []
+    const decoder = new TextDecoder('utf-8', utf8Options), prefix = object + ':'
+    let bytes = 0
+    for await (const { fields, clipped } of this.records(directory, args, signal)) {
+      const name = decoder.decode(fields[0]!), line = Number(fields[1]!.toString()), content = fields[3]!
+      if (!name.startsWith(prefix) || !Number.isSafeInteger(line) || line < 1) throw new Error('Invalid Git search result')
+      if (content.includes(0)) continue
+      let text, start = 0
+      if (Number(fields[2]!.toString()) > SEARCH_LINE_BYTES)
+        while (start < 3 && (content[start]! & 0xc0) === 0x80) start++
+      try { text = new TextDecoder('utf-8', utf8Options).decode(content.subarray(start), { stream: clipped }) }
+      catch { continue } // Non-UTF-8 bytes are not text. The byte reader is still available.
+      bytes += fields[0]!.length + content.length
+      if (matches.length === input.maxMatches || bytes > SEARCH_RESULT_BYTES) return { matches, truncated: true }
+      matches.push({ path: name.slice(prefix.length), line, text: text.replace(/\r$/, ''), ...(clipped && { lineTruncated: true }) })
+    }
+    return { matches, truncated: false }
   }
 
   private async cacheRoot(): Promise<string> {
@@ -208,25 +357,35 @@ export class ParentRepositoryObjects {
   }
 
   private async cached(directory: string, object: string, signal: AbortSignal): Promise<CachedBlob> {
-    const operation = this.blobs.get(object) ?? this.materialize(directory, object, signal)
-    this.blobs.set(object, operation)
-    try { return await operation }
-    catch (error) { if (this.blobs.get(object) === operation) this.blobs.delete(object); throw error }
+    return sharedLoad(this.blobs, object, signal, token => this.materialize(directory, object, token))
   }
 
-  /** Constant-size direct reads after the first verified materialization; no full-blob re-read for subsequent pages. */
-  async blob(directory: string, object: string, offset: number, limit: number, signal: AbortSignal) {
+  private discardBlob(object: string, cached: CachedBlob): void {
+    const current = this.blobs.get(object)
+    if (current && 'value' in current && current.value === cached) this.blobs.delete(object)
+  }
+
+  /** Byte pages use direct offsets. Optional line ranges scan only as far as the requested start. */
+  async blob(directory: string, object: string, offset: number, limit: number, signal: AbortSignal,
+    lines?: { startLine: number; endLine?: number }) {
     const cached = await this.cached(directory, object, signal)
     signal.throwIfAborted(); physical(await this.cacheRoot(), true); physical(cached.directory, true); physical(cached.content, false)
     const file = await open(cached.content, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
     try {
       const identity = await file.stat({ bigint: true })
-      if (!sameFile(cached.identity, identity)) { this.blobs.delete(object); throw new Error('The verified repository blob cache changed; refusing stale content') }
+      if (!sameFile(cached.identity, identity)) { this.discardBlob(object, cached); throw new Error('The verified repository blob cache changed; refusing stale content') }
       const sample = await readBytes(file, Math.min(8000, cached.bytes), 0)
-      const page = await readBytes(file, Math.min(limit, Math.max(0, cached.bytes - offset)), offset)
+      if (lines) offset = await lineOffset(file, cached.bytes, lines.startLine, signal)
+      let page = await readBytes(file, Math.min(limit, Math.max(0, cached.bytes - offset)), offset), end = cached.bytes
+      if (lines?.endLine !== undefined) {
+        let line = lines.startLine
+        for (let index = page.indexOf(10); index >= 0; index = page.indexOf(10, index + 1)) {
+          if (line++ === lines.endLine) { page = page.subarray(0, index + 1); end = offset + page.length; break }
+        }
+      }
       signal.throwIfAborted()
-      if (!sameFile(identity, await file.stat({ bigint: true }))) { this.blobs.delete(object); throw new Error('The verified repository blob cache changed during its read') }
-      return { sample, page, bytes: cached.bytes }
+      if (!sameFile(identity, await file.stat({ bigint: true }))) { this.discardBlob(object, cached); throw new Error('The verified repository blob cache changed during its read') }
+      return { sample, page, bytes: cached.bytes, offset, end }
     } finally { await file.close() }
   }
 }

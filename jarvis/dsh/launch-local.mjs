@@ -12,6 +12,9 @@ import { parseProfilePatch } from './profile.mjs';
 import { localShutdownState, runLocalProfile } from './local-shutdown.mjs';
 import { assertSafeStartup } from './macos-control.mjs';
 
+// Direct and Windows launches can bypass the macOS launch environment.
+delete process.env.SUPERJARVIS_RUN_ID;
+delete process.env.SUPERJARVIS_RUN_TOKEN;
 const home = resolve(process.argv[2]);
 const config = JSON.parse(readFileSync(join(home, 'launch.json'), 'utf8'));
 const launcherLockId = process.env.SUPERJARVIS_UPDATE_LAUNCH_ID;
@@ -50,6 +53,11 @@ await claimStartup();
 // The Windows launcher can spend several seconds waiting for its claim.
 if (process.platform === 'win32') checkStartup();
 process.env.DSH_HOME = home;
+// Complete the migration after claiming this startup, before DSH reads its presets.
+if (config.profile === 'jarvis' && existsSync(join(home, 'profiles/jarvis/cordis.patch.yml'))) {
+  const { migrateLocalTimeouts } = await import('./setup-local.mjs');
+  await migrateLocalTimeouts(home, config.dshPackage);
+}
 if (existsSync(join(home, 'credential-source.json'))) {
   const source = JSON.parse(readFileSync(join(home, 'credential-source.json'), 'utf8'));
   const db = new DatabaseSync(source.dataFile, { readOnly: true });

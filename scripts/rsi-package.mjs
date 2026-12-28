@@ -72,13 +72,23 @@ function replaceRule(source, from, to) {
   return source.replace(tokens[0], () => JSON.stringify(to))
 }
 
+const testModules = new Set(['dsh', 'process-runtime', 'operation-logs', 'workspace-hub'])
+
+// An automatic repair and a proposed repair must have the same path boundary.
+function exclusionPrefix(file) {
+  const [root, module, ...path] = file.split('/')
+  if (root !== 'jarvis' || !testModules.has(module) || path.length < 2 ||
+      path.some(part => !part || part === '.' || part === '..' || part.includes('\\')) ||
+      !/^.+\.test\.mjs$/.test(path.at(-1))) return null
+  return '!jarvis/' + module + '/'
+}
+
 export function repair(source, leaks) {
   const manifest = JSON.parse(source)
   const revised = new Set()
   for (const file of leaks) {
-    const match = /^jarvis\/(dsh|process-runtime|operation-logs)\/.+\/[^/]+\.test\.mjs$/.exec(file)
-    if (!match) throw new Error('Unexpected test path: ' + file)
-    const prefix = '!jarvis/' + match[1] + '/'
+    const prefix = exclusionPrefix(file)
+    if (!prefix) throw new Error('Unexpected test path: ' + file)
     const rule = prefix + '*.test.mjs'
     if (revised.has(rule)) continue
     assert.ok(manifest.files.includes(rule), 'Missing direct exclusion for ' + file)
@@ -144,14 +154,13 @@ function recursiveTestGlob(prefix, rule) {
 export function applyProposal(original, request, proposal) {
   assert.deepEqual(Object.keys(proposal).sort(), ['id', 'replacements'])
   assert.equal(proposal.id, request.id, 'Proposal belongs to another observation')
-  assert.ok(Array.isArray(proposal.replacements) && proposal.replacements.length > 0 && proposal.replacements.length <= 3)
+  assert.ok(Array.isArray(proposal.replacements) && proposal.replacements.length > 0 && proposal.replacements.length <= testModules.size)
   const scope = 'Proposal exceeds the observed repair scope'
   const manifest = JSON.parse(original)
   assert.ok(Array.isArray(manifest.files), scope + ': missing files array')
   const allowed = new Map(request.leaks.map(file => {
-    const match = /^jarvis\/(dsh|process-runtime|operation-logs)\/(?:[^/]+\/)+[^/]+\.test\.mjs$/.exec(file)
-    assert.ok(match && !file.split('/').some(part => part === '.' || part === '..'), scope)
-    const prefix = '!jarvis/' + match[1] + '/'
+    const prefix = exclusionPrefix(file)
+    assert.ok(prefix, scope)
     return [prefix + '*.test.mjs', prefix]
   }))
   let next = original

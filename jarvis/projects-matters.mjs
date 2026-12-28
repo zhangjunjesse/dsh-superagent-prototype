@@ -1025,6 +1025,116 @@ function normalizeWorkRefs(raw, limit = LIMITS.maxWorkRefsPerMatter) {
   return list;
 }
 
+const sourceKinds = ['git', 'folder', 'url', 'cloud-doc', 'mcp'];
+const writePolicies = ['worktree', 'readonly-link', 'small-snapshot', 'sparse-overlay', 'inplace'];
+
+export function normalizeAssetSource(raw) {
+  rejectUnknownKeys(raw, ['alias', 'kind', 'localPath', 'remoteUrl', 'defaultBranch', 'writePolicy', 'required'],
+    '请检查项目来源的填写格式。');
+  const alias = typeof raw.alias === 'string' ? raw.alias.normalize('NFC').trim() : '';
+  if (!alias || SINGLE_LINE_CONTROL.test(raw.alias) || /[\\/:]|[.]$/.test(alias)) {
+    throw new UserError('请为来源取一个有效的别名，不能用路径作别名。', 400);
+  }
+  if (!sourceKinds.includes(raw.kind)) throw new UserError('请选择有效的来源类型。', 400);
+  const source = { alias, kind: raw.kind };
+  // A path can contain consecutive spaces. Never collapse, trim or truncate it.
+  for (const key of ['localPath', 'remoteUrl', 'defaultBranch']) {
+    const value = raw[key];
+    if (value == null) continue;
+    if (typeof value !== 'string' || !value.trim() || SINGLE_LINE_CONTROL.test(value)) {
+      throw new UserError('请检查来源的本机路径、网址和默认分支。', 400);
+    }
+    source[key] = value;
+  }
+  if (source.kind === 'git' && source.remoteUrl) {
+    const protocol = /^([a-z][\w+.-]*):\/\//i.exec(source.remoteUrl)?.[1].toLowerCase();
+    if (/^[-\s]|^[^/:]+::/.test(source.remoteUrl) ||
+        (protocol && !['http', 'https', 'ssh', 'git', 'git+ssh', 'file'].includes(protocol))) {
+      throw new UserError('请填写有效的 Git 仓库地址。', 400);
+    }
+  }
+  if (raw.writePolicy !== undefined) {
+    if (!writePolicies.includes(raw.writePolicy)) throw new UserError('请选择有效的文件修改方式。', 400);
+    source.writePolicy = raw.writePolicy;
+  }
+  if (raw.required !== undefined) {
+    if (typeof raw.required !== 'boolean') throw new UserError('请指定这项来源是否必需。', 400);
+    source.required = raw.required;
+  }
+  return source;
+}
+
+/** Validate a complete replacement without applying machine-specific defaults. */
+export function normalizeProjectAssets(raw) {
+  rejectUnknownKeys(raw, ['sources', 'dependencyCache', 'env'], '请检查项目资料的填写格式。');
+  if (!Array.isArray(raw.sources)) throw new UserError('请提供项目来源列表。', 400);
+  const aliases = new Set();
+  const sources = Array.from(raw.sources, item => {
+    const source = normalizeAssetSource(item);
+    const key = source.alias.toLowerCase();
+    if (aliases.has(key)) throw new UserError('同一项目内的来源别名不能重复，请换一个别名。', 400);
+    aliases.add(key);
+    return source;
+  });
+  const assets = { sources };
+  if (raw.dependencyCache !== undefined) {
+    rejectUnknownKeys(raw.dependencyCache, ['strategy'], '请检查依赖缓存的设置。');
+    const { strategy } = raw.dependencyCache;
+    if (!['auto', 'offline', 'none'].includes(strategy)) throw new UserError('请选择有效的依赖缓存方式。', 400);
+    assets.dependencyCache = { strategy };
+  }
+  if (raw.env !== undefined) {
+    rejectUnknownKeys(raw.env, ['inheritHost', 'extra'], '请检查项目环境变量的设置。');
+    const { inheritHost, extra } = raw.env;
+    assets.env = {};
+    if (inheritHost !== undefined) {
+      if (typeof inheritHost !== 'boolean') throw new UserError('请选择是否使用本机环境变量。', 400);
+      assets.env.inheritHost = inheritHost;
+    }
+    if (extra !== undefined) {
+      if (!isPlainObject(extra) || Object.entries(extra).some(([name, value]) =>
+        !name.trim() || name === '__proto__' || name.includes('=') || SINGLE_LINE_CONTROL.test(name)
+        || typeof value !== 'string' || value.includes('\0'))) {
+        throw new UserError('请检查环境变量的名称，并用文字填写每个值。', 400);
+      }
+      assets.env.extra = Object.fromEntries(Object.keys(extra).sort().map(name => [name, extra[name]]));
+    }
+  }
+  return assets;
+}
+
+/** Keep each project's repositories together so preflight can distinguish its multiple Git sources. */
+export function collectWorkAssetScopes(value, { projectIds = [], matterIds = [], adHocMounts = [] } = {}) {
+  if (![projectIds, matterIds, adHocMounts].every(Array.isArray)) {
+    throw new UserError('请用列表指定项目、事项和临时来源。', 400);
+  }
+  const selected = new Map(projectIds.map(id => [id, new Set()]));
+  for (const id of matterIds) {
+    const matter = typeof id === 'string' && value?.matters?.find(item => item.id === id);
+    if (!matter) throw new UserError('找不到指定的事项，请刷新后重试。', 404);
+    if (matter.projectId == null) continue;
+    if (!selected.has(matter.projectId)) selected.set(matter.projectId, new Set());
+    selected.get(matter.projectId).add(id);
+  }
+  const scopes = [];
+  for (const [projectId, ids] of selected) {
+    const project = typeof projectId === 'string' && value?.projects?.find(item => item.id === projectId);
+    if (!project) throw new UserError('找不到指定的项目，请刷新后重试。', 404);
+    if (project.assets == null) continue;
+    // An explicit project tag alongside its matter does not mount the project twice.
+    for (const matterId of ids.size ? ids : [null]) {
+      scopes.push({ projectId, projectKey: projectId, ...(matterId && { matterId }),
+        scopeId: JSON.stringify([projectId, matterId]), ...normalizeProjectAssets(project.assets) });
+    }
+  }
+  for (const [index, mount] of adHocMounts.entries()) {
+    const source = normalizeAssetSource(isPlainObject(mount) ? { alias: 'main', ...mount } : mount);
+    scopes.push({ adHoc: true, alias: source.alias, sources: [source],
+      scopeId: JSON.stringify([null, null, source.alias, index]) });
+  }
+  return scopes;
+}
+
 function normalizeStoredProject(raw) {
   if (!isPlainObject(raw) || typeof raw.id !== 'string' || !PROJECT_ID_PATTERN.test(raw.id) || RESERVED_PROJECT_IDS.has(raw.id)) {
     return null;
@@ -1055,14 +1165,18 @@ function normalizeStoredProject(raw) {
     upstreamDeps,
     logs,
     defaultTagIds,
+    ...(raw.assets != null && { assets: normalizeProjectAssets(raw.assets) }),
     createdAt: stamp,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt ? raw.updatedAt : stamp,
   };
 }
 
 function scopeHash(matter, project) {
+  // Changing the sources changes what a grant or a verified submission covers.
+  // Preserve the exact historical hash for projects without assets.
   return createHash('sha256').update(JSON.stringify([matter.id, matter.projectId, matter.title, matter.scope,
-    matter.targetMilestone, matter.acceptanceCriteria, project?.goal, project?.guardrails])).digest('hex');
+    matter.targetMilestone, matter.acceptanceCriteria, project?.goal, project?.guardrails,
+    ...(project?.assets ? [project.assets] : [])])).digest('hex');
 }
 
 // The standalone Jarvis store must be able to recheck a saved submission
@@ -1513,11 +1627,12 @@ export async function readProjectsMattersView(store, { readOrganizationDirectory
   };
 }
 
-function saveWithCas(store, expectedRevision, mutator, capture) {
+function saveWithCas(store, expectedRevision, mutator, capture, { beforeProjectAssetsChange, onProjectAssetsChange } = {}) {
   if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
     throw new UserError('项目与事项版本不正确', 400);
   }
-  return store.atomic(() => {
+  const changes = new Map();
+  const result = store.atomic(() => {
     const { revision, state } = readNormalized(store);
     if (revision !== expectedRevision) {
       throw Object.assign(new UserError('项目与事项已在其他窗口更新，请重新加载后再试', 409), { code: 'CAS_CONFLICT' });
@@ -1529,6 +1644,15 @@ function saveWithCas(store, expectedRevision, mutator, capture) {
     if (nextState.matters.length > LIMITS.maxMatters) {
       throw new UserError(`事项数量已达上限 (${LIMITS.maxMatters})`, 400);
     }
+    for (const project of nextState.projects) {
+      const prior = state.projects.find(item => item.id === project.id);
+      if (isDeepStrictEqual(project.assets, prior?.assets)) continue;
+      if (project.assets !== undefined) project.assets = normalizeProjectAssets(project.assets);
+      changes.set(project.id, project.assets ?? null);
+    }
+    for (const prior of state.projects) {
+      if (prior.assets && !nextState.projects.some(item => item.id === prior.id)) changes.set(prior.id, null);
+    }
     for (const matter of nextState.matters) {
       const prior = state.matters.find(item => item.id === matter.id);
       // An edit followed by a revert is a new revision, even if the text matches.
@@ -1539,9 +1663,29 @@ function saveWithCas(store, expectedRevision, mutator, capture) {
       }
       recheckSubmission(matter, nextState.projects);
     }
+    if (changes.size) beforeProjectAssetsChange?.();
     const saved = store.save(PROJECTS_MATTERS_SETTING_ID, expectedRevision, nextState);
     capture?.(saved.value);
     return saved;
+  });
+  // The shared database is a projection. Never write to it inside the
+  // authoritative savepoint, including when an outer operation can roll back.
+  if (!onProjectAssetsChange || !changes.size) return result;
+  const sync = () => {
+    for (const [id, assets] of changes) onProjectAssetsChange(id, assets);
+    return result;
+  };
+  if (!store.db?.isTransaction && !store.depth) return sync();
+  // Store.atomic is synchronous. Recheck the committed values once the outer
+  // savepoint has unwound, including a rollback followed by a different edit.
+  return Promise.resolve().then(() => {
+    if (store.db?.isTransaction || store.depth) throw new UserError('项目仍在保存，请稍后再试。', 409);
+    const { revision, state } = readNormalized(store);
+    if (revision <= expectedRevision) throw new UserError('本次项目修改未保存，请刷新后重试。', 409);
+    for (const [id, assets] of changes) {
+      if (!isDeepStrictEqual(state.projects.find(p => p.id === id)?.assets ?? null, assets)) changes.delete(id);
+    }
+    return sync();
   });
 }
 
@@ -1643,12 +1787,15 @@ const MATTER_STATUS_LABELS = Object.freeze({
 const toolWriteResult = Symbol('toolWriteResult');
 
 export async function mutateProject(store, input, options = {}) {
-  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'logText', 'reason'];
+  const allowedKeys = ['revision', 'action', 'id', 'name', 'mode', 'defaultOrgId', 'goal', 'guardrails', 'groups', 'upstreamDeps', 'defaultTagIds', 'assets', 'logText', 'reason'];
   rejectUnknownKeys(input, allowedKeys, '项目请求格式不正确');
   const { revision, action } = input;
   if (!['create', 'update', 'delete', 'add_log'].includes(action)) throw new UserError('不支持的项目操作', 400);
+  if (input.assets !== undefined && !['create', 'update'].includes(action)) {
+    throw new UserError('只能在新建或修改项目时设置来源。', 400);
+  }
 
-  saveWithCas(store, revision, state => {
+  await saveWithCas(store, revision, state => {
     const timestamp = nowIso();
     if (action === 'create') {
       const id = input.id === undefined ? makeId('proj') : input.id;
@@ -1677,6 +1824,7 @@ export async function mutateProject(store, input, options = {}) {
         upstreamDeps,
         logs: [{ id: makeId('plog'), at: timestamp, text: '创建项目。' }],
         defaultTagIds,
+        ...(input.assets != null && { assets: input.assets }),
         createdAt: timestamp,
         updatedAt: timestamp,
       });
@@ -1759,6 +1907,8 @@ export async function mutateProject(store, input, options = {}) {
       project.upstreamDeps = validateUpstreamDeps(state, input.upstreamDeps);
     }
     if (input.defaultTagIds !== undefined) project.defaultTagIds = normalizeDefaultTagIds(input.defaultTagIds, store);
+    if (input.assets === null) delete project.assets;
+    else if (input.assets !== undefined) project.assets = input.assets;
     project.updatedAt = timestamp;
     return state;
   }, saved => {
@@ -1766,7 +1916,7 @@ export async function mutateProject(store, input, options = {}) {
     if (result && (action === 'create' || action === 'update')) {
       result.item = pickFields(saved.projects.find(p => p.id === input.id), ['id', 'name', 'mode']);
     }
-  });
+  }, options);
 
   return readProjectsMattersView(store, options);
 }
@@ -2360,7 +2510,7 @@ export async function mutateTrash(store, input, options = {}) {
   const { revision, action } = input;
   if (!['restore', 'purge', 'empty'].includes(action)) throw new UserError('不支持的回收站操作', 400);
 
-  saveWithCas(store, revision, state => {
+  await saveWithCas(store, revision, state => {
     const timestamp = nowIso();
     if (!Array.isArray(state.trash)) state.trash = [];
 
@@ -2493,7 +2643,7 @@ export async function mutateTrash(store, input, options = {}) {
 
     state.trash.splice(trashIdx, 1);
     return state;
-  });
+  }, undefined, options);
 
   return readProjectsMattersView(store, options);
 }
@@ -4318,6 +4468,9 @@ async function executeReadProjectTool(store, rawArgs, options) {
     }
     const project = data.projects.find(p => p.id === args.projectId);
     if (!project) throw new UserError('未找到目标项目', 404);
+    // Local paths, remote addresses and environment values belong to the
+    // owner's settings, not the model's project-management tool response.
+    delete project.assets;
     const filtered = data.matters.filter(m => m.projectId === project.id
       && (includeDone || !['done', 'cancelled'].includes(m.status))
       && (!statusFilter || statusFilter.has(m.status))

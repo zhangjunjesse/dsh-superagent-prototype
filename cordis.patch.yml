@@ -85,18 +85,14 @@
       name: dsh-superagent/feishu-watch
       disabled: true
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
-    # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
-    # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
-    # out: questions to a person, presenting, plan mode, the plugin manager and market, scheduling, goals, workflows, web fetch,
-    # and forked subagents, which would run under this preset; spawned subagents run under `standard`, whose shell moves a
-    # command to a background job only after 60 seconds, as a subagent's jobs are killed when it ends. A preset row has no
-    # setting that hides it from the preset picker, so its name and description say whom it is for.
+    # Only the tools a worker needs. Spawned subagents keep the installed `standard` preset.
+    # Foreground waits default to 60 s and can be extended per call up to 10 min.
     - id: dsh-superagent-worker-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dsh-superagent-worker
         name: dsh-superagent 执行器
-        description: dsh-superagent 的执行器 Session 专用，不供手动选择。前台命令超 5 秒转入后台，只含执行工作所需的工具。
+        description: 系统自动选用，用于执行任务。命令默认在前台等待 60 秒，超时后转到后台继续运行。
         order: 90
         plugins:
           - id: persona
@@ -110,7 +106,7 @@
               projectRootMarkers: [.git, .jarvis-workspace-root]
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
-          # A foreground command waits at most 5 s, then the shell tool moves it to a background job.
+          # The foreground limit controls promotion, not the lifetime of a background job.
           - id: shell
             name: cordis:group
             group: true
@@ -121,14 +117,14 @@
                 name: '@deepseek-ai/dsh-bash-sandbox'
                 disabled: !!js process.platform === 'win32'
                 config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
+                  timeoutMs: 60000
+                  maxTimeoutMs: 600000
               - id: pwsh-sandbox
                 name: '@deepseek-ai/dsh-pwsh-sandbox'
                 disabled: !!js process.platform !== 'win32'
                 config:
-                  timeoutMs: 5000
-                  maxTimeoutMs: 5000
+                  timeoutMs: 60000
+                  maxTimeoutMs: 600000
               - id: tool-bash
                 name: '@deepseek-ai/dsh-tool-bash'
                 disabled: !!js process.platform === 'win32'
@@ -141,12 +137,12 @@
             name: '@deepseek-ai/dsh-tool-fs-search'
             config:
               sampleOverCapGlobResults: false
-          # A wait for a job ends after 5 s too; the job's end wakes the worker with its result.
+          # The job can still wake the worker with its result after a wait expires.
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
             config:
-              waitTimeoutMs: 5000
-              maxWaitTimeoutMs: 5000
+              waitTimeoutMs: 60000
+              maxWaitTimeoutMs: 600000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
@@ -202,8 +198,8 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
-    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). The worker's 5-second shell and job waits, so a command or a wait does not hold back the next candidates, and
-    # only what the main Session uses: no subagents, web, file search or writes, todo list, questions to a person, presenting,
+    # Main Session (ROUTER_PRESET in src/app/sessions.ts). Limit shell and job waits to five seconds for noWait().
+    # no subagents, web, file search or writes, todo list, questions to a person, presenting,
     # plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is complete, so it has
     # no other section.
     - id: dsh-superagent-router-preset
@@ -211,7 +207,7 @@
       config:
         id: dsh-superagent-router
         name: dsh-superagent 主 Session
-        description: dsh-superagent 的主 Session 专用，不供手动选择。前台命令和任务等待超 5 秒转入后台，只含路由所需的工具。
+        description: 系统自动选用，用于分派任务。命令在前台最多等待 5 秒，超时后转到后台继续运行。
         order: 91
         plugins:
           # Prompts owns the Router prompt. Its cwd is the state directory, not a project.

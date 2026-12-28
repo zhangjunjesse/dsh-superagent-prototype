@@ -1,6 +1,7 @@
 import { realpathSync, lstatSync } from 'node:fs';
-import { realpath } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { readdir, realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { basename, dirname, isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
 import { scopeOf } from '@deepseek-ai/dsh-scope';
 
 const within = (root, path) => { const part = relative(root, path); return part === '' || (!isAbsolute(part) && part !== '..' && !part.startsWith(`..${sep}`)); };
@@ -66,6 +67,78 @@ function imageIdentity(path) {
   return [state.dev, state.ino, state.size, state.ctimeNs, state.mtimeNs].join('/');
 }
 
+// Never pass a material directory to a content reader. Even another pull in this
+// ticket may belong to a superseded assignment, or still be under construction.
+async function* materialCandidates(path, check) {
+  check();
+  if (relative(path, realpathSync.native(path)) !== '') throw new Error('Material directory changed');
+  for (const entry of await readdir(path, { withFileTypes: true })) {
+    check();
+    const child = resolve(path, entry.name);
+    if (entry.isDirectory()) yield* materialCandidates(child, check);
+    else if (entry.isFile()) yield child;
+  }
+}
+
+function materialGlob(pattern) {
+  if (typeof pattern !== 'string' || !pattern.trim() || pattern.startsWith('!') || pattern.includes('\0')
+    || isAbsolute(pattern) || pattern.split(/[/\\]/).includes('..'))
+    throw new Error('Use a single positive material file glob');
+  // DSH includes hidden files. Node's matchesGlob has no dot option, so give
+  // each component a common literal prefix for matching only. Keep ** recursive.
+  const visible = pattern.split('/').map(part => part === '**' ? part : '_' + part).join('/');
+  return candidate => matchesGlob(candidate, pattern)
+    || matchesGlob(candidate.split(sep).map(part => '_' + part).join('/'), visible);
+}
+
+async function searchMaterials({ name, args, path, materialRoot, execution, definition, authorizeMaterial, check }) {
+  const directory = lstatSync(path).isDirectory();
+  if (typeof args.pattern !== 'string' || !args.pattern.length || (name === 'glob' && !directory))
+    throw new Error('Search registered material files with a pattern');
+  const pattern = name === 'glob' ? args.pattern : args.include;
+  const accepts = pattern === undefined ? undefined : materialGlob(pattern);
+  // This is a traversal bound only. The live owner still checks every exact file.
+  let start = path;
+  const session = execution.agent?.id;
+  if (session?.startsWith('worker-')) {
+    const ticketRoot = resolve(materialRoot, createHash('sha256').update(session.slice(7)).digest('hex'));
+    if (path === materialRoot) start = ticketRoot;
+    else if (!within(ticketRoot, path)) throw new Error('Material belongs to a different ticket');
+  }
+  const paths = [], matches = [];
+  for await (const file of directory ? materialCandidates(start, check) : [path]) {
+    const local = relative(path, file) || basename(file);
+    // The hidden storage directory is not part of the original artifact name.
+    const parts = local.split(sep), slot = parts.indexOf('.handoff');
+    const logical = slot < 0 ? local : parts.slice(slot + 2).join(sep);
+    if (accepts && !accepts(pattern.includes('/') ? logical : basename(file)) && !accepts(local)) continue;
+    const state = lstatSync(file, { bigint: true });
+    if (!state.isFile() || state.nlink !== 1n || relative(file, realpathSync.native(file)) !== '') continue;
+    const before = imageIdentity(file);
+    try { await authorizeMaterial(file); }
+    catch (error) {
+      check();
+      // Expected for staged files and other assignments. A revoked grant or
+      // unavailable owner must not be misreported as an empty search result.
+      if (!directory || !String(error?.message).includes('Material not found or not authorized for this Worker')) throw error;
+      continue;
+    }
+    check();
+    if (imageIdentity(file) !== before) throw new Error('Material changed during search');
+    if (name === 'glob') paths.push({ file, mtime: state.mtimeNs });
+    else {
+      // Use the original ripgrep tool, including its regex dialect, output format and cancellation.
+      const result = await definition.execute({ ...args, path: file }, execution);
+      check();
+      if (imageIdentity(file) !== before) throw new Error('Material changed during search');
+      for (const match of result.matches) if (match.path === file) matches.push(match);
+    }
+  }
+  check();
+  paths.sort((a, b) => Number(b.mtime - a.mtime));
+  return name === 'glob' ? { root: path, paths: paths.map(item => item.file) } : { matches };
+}
+
 /** Adapt supported native calls without exposing host-wide tools or detached background execution. */
 export async function executeWorkerTool({ scope, definition, name, args, execution, workspace, skills, readRoots = [], check, authorizeImage, materialRoot, authorizeMaterial, startShell, maxTimeoutMs = 30000, defaultTimeoutMs = 30000 }) {
   if (['bash', 'pwsh'].includes(name)) {
@@ -100,14 +173,20 @@ export async function executeWorkerTool({ scope, definition, name, args, executi
   const requested = args?.[key] ?? (['glob', 'grep'].includes(name) ? '.' : undefined);
   const path = readOnly ? await readablePath(workspace, requested, readRoots) : await filePath(workspace, requested, name === 'write');
   const material = materialRoot && within(materialRoot, path);
-  if (material && (!authorizeMaterial || !['read', 'read_image'].includes(name)
+  if (materialRoot && within(materialRoot, resolve(workspace, requested)) && !material)
+    throw new Error('Material path was redirected');
+  if (material && (!authorizeMaterial || !readOnly
     || typeof requested !== 'string' || !isAbsolute(requested) || relative(resolve(requested), path) !== ''))
     throw new Error('Only a registered, exact material file can be read');
+  if (material && (name === 'glob' || name === 'grep'))
+    return searchMaterials({ name, args, path, materialRoot, execution, definition, authorizeMaterial, check });
   if (!material && !within(workspace, path) && !(readOnly && (readRoots.some(root => within(root, path)) || skills.some(skill => skill.directory && within(skill.directory, path))))) throw new Error('File tool path is outside this instance workspace or assigned task directory');
   if (name === 'read_image' || material) {
     const before = imageIdentity(path);
-    const confirm = async () => {
-      if (material) await authorizeMaterial(path);
+    // TaskFiles publishes read-only files. Keep both checks on legacy writable inputs.
+    const fixed = material && (lstatSync(path).mode & 0o222) === 0;
+    const confirm = async (after = false) => {
+      if (material && (!after || !fixed)) await authorizeMaterial(path);
       if (name === 'read_image') await authorizeImage?.();
       check();
       if (imageIdentity(path) !== before) throw new Error('Image changed during authorized read');
@@ -115,7 +194,7 @@ export async function executeWorkerTool({ scope, definition, name, args, executi
     await confirm();
     // The original tool enforces the routed model's image input capability and attachment limits.
     const value = await definition.execute({ ...args, [key]: path }, execution);
-    await confirm();
+    await confirm(true);
     return value;
   }
   check();
