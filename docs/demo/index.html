@@ -67,9 +67,101 @@
     .shell {
       height: 100dvh;
       display: flex;
-      flex-direction: column;
+      flex-direction: row;
       overflow: hidden;
       background: var(--panel);
+    }
+    .shell-main {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* Unified Right Navigation Rail (4 Tabs + Sidebar Toggle + More Menu) */
+    .right-rail {
+      width: 60px;
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 6px 14px;
+      border-left: 1px solid var(--line);
+      background: #fafbfc;
+      z-index: 30;
+      user-select: none;
+    }
+    .rail-nav {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 4px;
+      width: 100%;
+    }
+    .rail-item {
+      position: relative;
+      width: 48px;
+      padding: 8px 2px 7px;
+      border-radius: 11px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.1;
+    }
+    .rail-item svg { width: 18px; height: 18px; flex-shrink: 0; }
+    .rail-item:hover {
+      background: #eef2f7;
+      color: var(--text);
+    }
+    .rail-item[aria-current="page"] {
+      background: var(--primary-soft);
+      color: var(--primary);
+      font-weight: 620;
+    }
+    .rail-badge {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 999px;
+      background: #fef3c7;
+      color: #b45309;
+      border: 1px solid #fde68a;
+      font-size: 10px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+    }
+    .rail-bottom {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      padding-top: 10px;
+      border-top: 1px solid var(--line);
+    }
+    .rail-menu { position: relative; }
+    .rail-menu summary { list-style: none; }
+    .rail-menu summary::-webkit-details-marker { display: none; }
+    .rail-menu .menu-surface {
+      top: auto;
+      bottom: 0;
+      right: calc(100% + 10px);
+      min-width: 168px;
     }
 
     /* ======================== REAL 4318 TOPBAR ======================== */
@@ -1427,52 +1519,51 @@
       .ov-proj-col { min-width: 0; }
       .ov-status-col { white-space: normal; }
     }
+
+    /* Right-edge floating expand handle when sidebar is collapsed */
+    .chat-workspace { position: relative; }
+    .sidebar-expand-handle {
+      position: absolute;
+      top: 14px;
+      right: 14px;
+      z-index: 20;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--panel);
+      color: var(--muted);
+      box-shadow: var(--shadow);
+    }
+    .sidebar-expand-handle:hover {
+      background: var(--surface);
+      border-color: var(--line-strong);
+      color: var(--text);
+    }
+    .sidebar-expand-handle svg { width: 16px; height: 16px; flex-shrink: 0; }
+    .sidebar-expand-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 17px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 999px;
+      background: #fef3c7;
+      color: #b45309;
+      font-size: 11px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+    }
   </style>
 </head>
 <body>
   <div class="shell">
-    <!-- REAL 4318 TOPBAR + SINGLE WORKBENCH TAB -->
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark" aria-hidden="true"></div>
-        <div class="brand-name"><span>贾维斯</span><span class="brand-sub">你的工作伙伴</span></div>
-      </div>
-
-      <nav class="app-nav" aria-label="主导航">
-        <button type="button" class="app-nav-item" data-main-tab="chat" id="nav-chat" aria-current="page">工作台</button>
-        <button type="button" class="app-nav-item" data-main-tab="workbench" id="nav-workbench">
-          <span>项目管理</span>
-          <span class="nav-badge" id="nav-workbench-badge" hidden>0</span>
-        </button>
-        <button type="button" class="app-nav-item" id="btn-nav-org">组织架构</button>
-        <button type="button" class="app-nav-item" id="btn-nav-logs">运行日志</button>
-      </nav>
-
-      <div class="top-status">
-        <button type="button" class="overview-trigger" id="btn-toggle-companion" aria-expanded="true" aria-controls="context-sidebar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <rect x="4" y="4" width="7" height="7" rx="2"/><rect x="14" y="4" width="6" height="7" rx="2"/>
-            <rect x="4" y="14" width="7" height="6" rx="2"/><rect x="14" y="14" width="6" height="6" rx="2"/>
-          </svg>
-          <span>项目与事项</span>
-          <span class="pm-toggle-badge" id="companion-attn-badge" hidden>0</span>
-        </button>
-        <button type="button" class="host-workspace-link" id="btn-dsh-host" title="打开 DSH 原生工作区">DSH 宿主</button>
-        <span class="toolbar-divider" aria-hidden="true"></span>
-        <details class="chat-menu" id="conversation-menu">
-          <summary class="icon-button" aria-label="更多选项" title="更多选项">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>
-            </svg>
-          </summary>
-          <div class="menu-surface">
-            <button type="button" id="btn-reset-demo">重置演示数据</button>
-            <button type="button" class="danger" id="btn-clear-chat">清空对话</button>
-          </div>
-        </details>
-      </div>
-    </header>
-
+    <div class="shell-main">
     <!-- TAB 1: REAL 4318 HOMEPAGE (工作台：对话 + 右侧「项目与事项」+ 居中浮动事项处理浮层) -->
     <main class="chat-workspace overview-open" id="view-chat" aria-label="工作台">
       <div class="cockpit-grid">
@@ -1535,6 +1626,67 @@
         <div class="overview-body" id="overview-body"></div>
       </div>
     </section>
+    </div>
+
+    <!-- UNIFIED RIGHT NAVIGATION RAIL (主 Tab + 侧栏收缩 + 更多菜单合为一体) -->
+    <aside class="right-rail" aria-label="主导航与工具">
+      <nav class="rail-nav" aria-label="页面切换">
+        <button type="button" class="rail-item" data-main-tab="chat" id="nav-chat" aria-current="page" title="工作台">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span>工作台</span>
+        </button>
+
+        <button type="button" class="rail-item" data-main-tab="workbench" id="nav-workbench" title="项目管理">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+          <span>项目</span>
+          <span class="rail-badge" id="nav-workbench-badge" hidden>0</span>
+        </button>
+
+        <button type="button" class="rail-item" id="btn-nav-org" title="组织架构">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/>
+            <path d="M12 7.5V12m0 0-5.5 4.5M12 12l5.5 4.5"/>
+          </svg>
+          <span>组织</span>
+        </button>
+
+        <button type="button" class="rail-item" id="btn-nav-logs" title="运行日志与执行图">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6h8M4 12h16M10 18h10"/>
+          </svg>
+          <span>日志</span>
+        </button>
+      </nav>
+
+      <div class="rail-bottom">
+        <button type="button" class="rail-item" id="btn-rail-sidebar" title="收起右侧项目栏" aria-label="收起或展开右侧项目栏">
+          <svg id="rail-sidebar-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/><polyline points="9 9 12 12 9 15"/>
+          </svg>
+          <span id="rail-sidebar-label">收起</span>
+          <span class="rail-badge" id="rail-sidebar-badge" hidden>0</span>
+        </button>
+
+        <details class="chat-menu rail-menu" id="conversation-menu">
+          <summary class="rail-item" aria-label="更多选项" title="更多选项（新建/清空对话、原生工作区）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>
+            </svg>
+            <span>更多</span>
+          </summary>
+          <div class="menu-surface">
+            <button type="button" id="btn-dsh-host">打开原生工作区</button>
+            <button type="button" id="btn-reset-demo">重置演示数据</button>
+            <button type="button" class="danger" id="btn-clear-chat">清空对话</button>
+          </div>
+        </details>
+      </div>
+    </aside>
   </div>
 
   <!-- STICKY BATCH DISPATCH BAR -->
@@ -1797,7 +1949,7 @@
               projectId: 'ttjf',
               cat: 'active',
               group: '加分',
-              title: '固定输入栏的语音按钮位置',
+              title: '修复 AI 助手输入框录音图标位置跳动 BUG',
               shortSub: '等待拍板：固定在输入框右侧还是左侧',
               next: '空输入与输入文字状态下录音图标位置稳定一致，功能正常；PR 经测试质量审合合并至 main；生产环境完成更新与线上验证。',
               scope: '排查并修复 TTJF AI 助手输入框刚进入与输入文字时录音图标从左侧跳到右侧的 BUG，推进研发修复、独立测试、质量审核、PR 合并至 main 及生产环境更新验证。',
@@ -1805,7 +1957,7 @@
               involvement: 'managed',
               targetMilestone: '更新生产',
               passedMilestones: ['方案设计'],
-              sjTicket: 'JW-abc000000007',
+              sjTicket: 'JW-9841bb809fd5',
               sjStep: '方案设计（等拍板） → 修复自测 → 提交 PR → 更新生产',
               needsDecision: true,
               decisionPrompt: '请拍板录音图标应固定在输入框右侧还是左侧（交付终点默认维持合并 PR 并更新生产）。',
@@ -1840,15 +1992,15 @@
               logs: [
                 '10:25 需求分析初稿已完成，等待用户拍板录音图标固定位置（左/右）后进入代码定位与修复。',
                 '10:22 切换为「托管少打扰」',
-                '10:21 已由集团贾维斯立项并交办（JW-abc000000007）'
+                '10:21 已由集团贾维斯立项并交办（JW-9841bb809fd5）'
               ]
             },
             {
-              id: 'example-calendar',
+              id: 'ttjf-cal-holiday',
               projectId: 'ttjf',
               cat: 'plan',
               group: '日历',
-              title: '日历显示节日和农历日期',
+              title: '日历增加法定节假日与农历显示',
               shortSub: '待排定数据源与日历格子标记样式',
               next: '定法定节假日数据源与农历算法/库，出日历格子与假期标记样式。',
               scope: '',
@@ -2282,7 +2434,7 @@
               id: 'm-2',
               role: 'assistant',
               time: '10:25',
-              text: 'TTJF-研发管理部 已完成「固定输入栏的语音按钮位置」的需求分析初稿。\n现在卡在一个交互位置确认：请拍板录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
+              text: 'TTJF-研发管理部 已完成「修复 AI 助手输入框录音图标位置跳动 BUG」的需求分析初稿。\n现在卡在一个交互位置确认：请拍板录音图标应固定在输入框右侧还是左侧，选定后研发团队会直接推进修复与更新生产。',
               anchorItemId: 'ttjf-bug-mic'
             },
             {
@@ -2309,6 +2461,8 @@
           if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.projects) && Array.isArray(parsed.items)) {
+              // 每次刷新默认展开右侧栏
+              parsed.companionOpen = true;
               return parsed;
             }
           }
@@ -2683,18 +2837,21 @@
         if (subProjBtn) subProjBtn.setAttribute('aria-selected', state.activeSubTab === 'projects' ? 'true' : 'false');
         if (subOvBtn) subOvBtn.setAttribute('aria-selected', state.activeSubTab === 'overview' ? 'true' : 'false');
 
-        const btnCompanion = document.getElementById('btn-toggle-companion');
-        const companionBadge = document.getElementById('companion-attn-badge');
-        if (btnCompanion) {
-          btnCompanion.hidden = state.activeTab !== 'chat';
-          btnCompanion.setAttribute('aria-expanded', state.companionOpen ? 'true' : 'false');
+        const railSidebarBtn = document.getElementById('btn-rail-sidebar');
+        const railSidebarLabel = document.getElementById('rail-sidebar-label');
+        const railSidebarBadge = document.getElementById('rail-sidebar-badge');
+        if (railSidebarBtn) {
+          railSidebarBtn.hidden = state.activeTab !== 'chat';
+          const isOpen = Boolean(state.companionOpen);
+          railSidebarBtn.title = isOpen ? '收起右侧栏' : '展开右侧栏';
+          if (railSidebarLabel) railSidebarLabel.textContent = isOpen ? '收起' : '展开';
         }
-        if (companionBadge) {
-          if (decisions.length > 0) {
-            companionBadge.hidden = false;
-            companionBadge.textContent = String(decisions.length);
+        if (railSidebarBadge) {
+          if (!state.companionOpen && decisions.length > 0) {
+            railSidebarBadge.hidden = false;
+            railSidebarBadge.textContent = String(decisions.length);
           } else {
-            companionBadge.hidden = true;
+            railSidebarBadge.hidden = true;
           }
         }
 
@@ -3003,7 +3160,7 @@
             <div class="pm-side-scroll">
               <div class="pm-empty-box">
                 <div class="pm-empty-title">运营板块暂未开放</div>
-                <div class="pm-empty-desc">先集中管好各个「项目」下的事项进度与关键决策；运营视角后续按真实场景再接。</div>
+                <div class="pm-empty-desc">先集中管好「跟进」里的活跃事项进度与关键决策；运营视角后续按真实场景再接。</div>
               </div>
             </div>
           `;
@@ -3098,7 +3255,7 @@
           <div class="pm-sidebar-root">
             <div class="pm-layer1">
               <div class="pm-layer1-tabs">
-                <button type="button" class="pm-layer1-btn ${layer1 === 'projects' ? 'active' : ''}" data-action="set-chat-layer1" data-layer1="projects">项目</button>
+                <button type="button" class="pm-layer1-btn ${layer1 === 'projects' ? 'active' : ''}" data-action="set-chat-layer1" data-layer1="projects">跟进</button>
                 <button type="button" class="pm-layer1-btn ${layer1 === 'ops' ? 'active' : ''}" data-action="set-chat-layer1" data-layer1="ops">运营</button>
               </div>
               <div class="pm-layer1-actions">
@@ -3109,7 +3266,11 @@
                   </button>
                 ` : ''}
                 <button type="button" class="pm-icon-btn" title="刷新项目与事项" aria-label="刷新项目与事项" data-action="refresh-sidebar">${svgIconMarkup('refresh', 13)}</button>
-                <button type="button" class="pm-icon-btn" title="收起项目与事项" aria-label="收起项目与事项" data-action="close-sidebar" style="font-size:19px;">×</button>
+                <button type="button" class="pm-icon-btn" title="收起侧栏" aria-label="收起侧栏" data-action="close-sidebar">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/><polyline points="9 9 12 12 9 15"/>
+                  </svg>
+                </button>
               </div>
             </div>
             ${bodyHtml}
@@ -4646,13 +4807,14 @@
       document.getElementById('btn-nav-logs').addEventListener('click', () => {
         showToast('「运行日志」沿用现有 4318 真实执行审计流');
       });
-      document.getElementById('btn-dsh-host').addEventListener('click', () => {
-        showToast('「DSH 宿主」沿用现有 4318 原生工作区跳转');
+      document.getElementById('btn-dsh-host')?.addEventListener('click', () => {
+        document.getElementById('conversation-menu').open = false;
+        showToast('「原生工作区」已收进更多菜单，平时不占顶栏位置');
       });
       document.getElementById('btn-demo-model').addEventListener('click', () => {
         showToast('此处在真实 4318 中用于切换对话模型与推理强度');
       });
-      document.getElementById('btn-toggle-companion').addEventListener('click', () => {
+      document.getElementById('btn-rail-sidebar')?.addEventListener('click', () => {
         state.companionOpen = !state.companionOpen;
         saveState();
         renderTopbar();
