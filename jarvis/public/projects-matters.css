@@ -1686,3 +1686,108 @@
 }
 .pm-dec-line { color: var(--text-secondary); }
 .pm-dec-line.muted { color: var(--muted); font-size: 11.5px; }
+
+/* Shared by the workspace sidebar and project management. */
+.pm-wh {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pm-wh-title { margin: 0; font-size: 13px; font-weight: 650; }
+.pm-wh > button { align-self: flex-start; }
+.pm-wh-row, .pm-wh-entry {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 7px;
+}
+.pm-wh-main { flex: 1 1 10em; min-width: 0; }
+.pm-wh-entry .pm-input { flex: 1 1 17em; min-width: 0; }
+.pm-wh-entry button { margin-left: auto; }
+.pm-wh .pm-select { width: auto; max-width: 100%; padding: 4px 7px; }
+.pm-wh-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pm-wh-list:empty, .pm-wh-notice:empty, .pm-wh-delivery:empty, .pm-wh-row:empty { display: none; }
+.pm-wh-assets .pm-wh-list > li + li { padding-top: 5px; border-top: 1px solid var(--line); }
+.pm-wh-path {
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  user-select: text;
+}
+.pm-wh-meta { font-size: 12px; color: var(--text-secondary); }
+.pm-wh-badge {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--primary-soft);
+  color: var(--primary-hover);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.pm-wh-delivery { border-color: var(--primary-border); background: var(--panel); }
+.pm-wh-delivery > div:not(.pm-wh-row) > * + *, .pm-wh-delivery .pm-wh-notice .pm-wh-list { margin-top: 5px; }
+.pm-wh-notice { margin: 0; font-size: 12px; }
+.pm-wh-warning, .pm-wh-success { padding: 6px 8px; border-radius: 7px; }
+.pm-wh-warning { color: #92400e; background: var(--warning-bg); }
+.pm-wh-success { color: #047857; background: #ecfdf5; }
+.pm-wh :focus-visible, .pm-wh-cleanup > button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+  scroll-margin-block: 6px;
+}
+
+/* A long list of sources scrolls with its form, leaving the other panels usable. */
+.pm-inline-drawer:has(.pm-wh-assets) {
+  flex-shrink: 1;
+  min-height: min(132px, 50%);
+  max-height: 60%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.pm-inline-drawer:has(.pm-wh-assets) > * { flex-shrink: 0; }
+.pm-inline-drawer:has(.pm-wh-assets) ~ .pm-side-scroll { flex-basis: 60px; }
+#ph-project-backdrop .ph-modal:has(.pm-wh-assets) { max-height: 100%; }
+#ph-project-form:has(.pm-wh-assets) { display: flex; flex-direction: column; min-height: 0; }
+#ph-project-form:has(.pm-wh-assets) .ph-modal-foot { flex: none; flex-wrap: wrap; }
+
+.pm-wh-cleanup { flex: none; min-width: 0; padding-top: 5px; }
+.pm-wh-cleanup > .pm-text-btn { min-height: 26px; margin-inline: 3px; font-size: 12px; }
+.pm-wh-cleanup > .pm-text-btn[aria-expanded="true"] { color: var(--primary-hover); }
+.pm-wh-space {
+  margin-top: 5px;
+  max-height: min(32dvh, 280px);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  background: var(--panel);
+  font-variant-numeric: tabular-nums;
+}
+.pm-wh-space .pm-wh-list, .pm-wh-space .pm-wh-meta { margin: 6px 0; }
+.pm-sidebar-root > .pm-wh-cleanup { border-top: 1px solid var(--line); }
+.ph-root > .pm-wh-cleanup { width: 100%; max-width: 1040px; margin: auto auto 0; padding: 0 24px 16px; }
+.ph-root:has(> .pm-wh-cleanup) :is(.ph-project-body, .ph-overview-body) { padding-bottom: 12px; }
+.projects-page:has(> .ph-batch-bar:not([hidden])) .pm-wh-cleanup { padding-bottom: 96px; }
+@media (max-width: 900px) {
+  .ph-root > .pm-wh-cleanup { padding-inline: 14px; }
+}
+@media (max-height: 600px) {
+  .pm-sidebar-root:has(> .pm-wh-cleanup) { overflow-y: auto; }
+  .pm-sidebar-root:has(> .pm-wh-cleanup) > .pm-side-scroll { min-height: 54px; }
+}

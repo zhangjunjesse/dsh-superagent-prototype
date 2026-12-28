@@ -477,3 +477,19 @@ git diff --cached --quiet
    - `npm run test:self-update`：**317 通过 / 0 失败 / 0 跳过**（`self-update.test.mjs` 62、`self-update-worker.test.mjs` 86、`self-update-api.test.mjs` 42、`self-update-ui.test.mjs` 59、`macos-control.test.mjs` 37、`plain-language-copy.test.mjs` 31）。
    - `node --test scripts/rsi-gate.test.mjs`：**1 通过 / 0 失败**；`tests/gateway.spec.ts` **50/50**、`tests/process-delegation.spec.ts` + `tests/runtime-concurrency.spec.ts` **113/113**、`jarvis/project-hub-ui.test.mjs` **28/28**、`jarvis/chat-send-ui.test.mjs` **61/61**。
    - **真实隔离 DSH + 无头 Chrome 三场景全链路演练**（`e2e-self-update-drill.mjs`）：场景 A（A → B 弹窗点击升级 + 精准冷备 11 文件排除 25MB 模拟工作区与 `.git` 镜像 + 10 秒观察期 + Chrome 静默重连保留输入框草稿 + 0 报错/0 CSP 违规）、场景 B（缺陷候选 C 写坏主库并启动崩溃 → 自动回滚 B + 还原 SQLite + 界面展示 `failedPhase: 'starting'`）、场景 C（手动退回 B → A 且 `restoreBackup: false` 保留升级后新数据）全部通过。
+
+### 2026-12-28 · 效率重构 Wave 1 + Wave 2 联合验收与 14 轮独立对抗复审（分支 `feat/efficiency-wave1-wave2`）
+
+1. **架构与多角色评审**：设计方案经 Gemini Neon XHigh、Gemini Pro 与 Codex `ultra` 三方并行评审后定稿；实现完成后历经 14 轮独立只读对抗复审（Codex `ultra` + Gemini 复审），覆盖所有 P0/P1/P2 数据保全、并发锁、权限恢复、跨进程一致性与自升级兼容反例，第 14 轮正式给出 `APPROVED FOR MERGE & 4318 UPGRADE`（0 P0、0 P1）。
+2. **宿主机最终候选全量实测（Node `v24.24.0`、`JARVIS_DSH_PACKAGE` 指向 `.artifacts/dsh-runtime`）**：
+   - `pnpm typecheck`、`pnpm build`、`git diff --check`：退出码 `0`。
+   - `node scripts/rsi-package-health.mjs "$WORK"`：通过（30 项静态资源含 `/jarvis/workspace-hub-ui.js`）；`npm pack --dry-run` 确认包含全部 6 个 `jarvis/workspace-hub/*.mjs` 与 `jarvis/public/workspace-hub-ui.js`，0 个 `.test.mjs`。
+   - `TMPDIR=/private/tmp npm run test:efficiency`：**294 通过 / 0 失败 / 0 跳过**（`wave1-runtime` 24、`workspace-hub` 113 项 / 2,132 断言、`workspace-hub-api` 86、`workspace-hub-ui` 71）。
+   - `TMPDIR=/private/tmp npm run test:self-update`：**319 通过 / 0 失败 / 0 跳过**（含 `plain-language-copy.test.mjs` **32/32** 零禁词）。
+   - `TMPDIR=/private/tmp npm run test:rsi`：**21 通过 / 0 失败 / 0 跳过**；`scripts/rsi-gate.test.mjs`：**3 通过 / 0 失败 / 0 跳过**。
+   - Vitest 专项（默认 macOS `TMPDIR`）：最终候选复跑 `tests/wave1-efficiency.spec.ts`（25）、`tests/bundle-patch.spec.ts`（3）、`tests/docs.spec.ts`（6，含 `docs/007-architecture.md` 新测试登记）合计 **34/34 通过**；同一未改动 `src/` 下此前全跑 11 组核心 Vitest 套件合计 **212/212 通过**（1 项 Windows 平台跳过）。
+   - 11 组核心 Node 回归（`TMPDIR=/private/tmp`，覆盖 `shell-recovery`、`native-host`、`control`、`manager`、`task-visibility`、`organization-gateway`、`projects-matters`、`projects-matters-ui`、`project-hub-ui`、`operation-logs`、`plain-language-copy`）：**606 通过 / 0 失败 / 0 跳过**。
+   - **最终候选合计直接实跑通过 1,277 项（0 失败、0 跳过）**（含 `src/` 未改动的其余 8 组 Vitest 178 项共 1,455 项）。
+3. **关键受控基准证据**：
+   - Wave 1：单文件本地读 16 文件 2.8 MB 耗时 `131.83 ms`（P95 `9.69 ms`，父确认 `68× → 1×`、EOF `32× → 1×`）；O(1) 委派索引 `22.79 ms → 0.48 ms`（**47.2×**）；218 并发停机只读 `0` 次 `management-open`；Worker `cordis.patch.yml` 实测迁移 4 处超时字段且 Router 保持 `5000ms`。
+   - Wave 2：热工作槽二次借用 `159–236 ms`（`0 ms` 依赖安装）；Python `pip install .` 源码变化自动触发重装、同提交再借 `0 ms` 复用。

@@ -22,6 +22,7 @@
   if (!pageEl || !rootEl) return;
 
   const pmBridge = () => window.jarvisProjectsMatters;
+  const getWorkspace = () => pmBridge()?.getWorkspace?.();
   const client = () => window.jarvis || (typeof jarvis === 'undefined' ? null : jarvis);
 
   function el(tag, className, textValue) {
@@ -2082,6 +2083,7 @@
   }
 
   function closeDrawer() {
+    getWorkspace()?.delivery('drawer', null);
     uiState.drawerItemId = null;
     uiState.drawerDraft = null;
     drawerBackdropEl.hidden = true;
@@ -2254,6 +2256,9 @@
       }
       body.append(box);
     }
+
+    const delivery = getWorkspace()?.delivery('drawer', item);
+    if (delivery) body.append(delivery);
 
     if (Array.isArray(item.workRefs) && item.workRefs.length > 0) {
       const refRow = el('div');
@@ -2936,6 +2941,7 @@
 
     const form = document.createElement('form');
     form.id = 'ph-project-form';
+    form.dataset.projectId = draft.editingId || '';
     const body = el('div', 'ph-modal-body');
 
     const mkField = (id, label, control) => {
@@ -3021,6 +3027,12 @@
       body.append(mkField(null, '前置事项（可选）', upBox));
     }
 
+    const editor = draft.editor ??= getWorkspace()?.projectEditor(draft.original);
+    if (editor) {
+      editor.sync(isBusy());
+      body.append(editor.card);
+    }
+
     const foot = el('div', 'ph-modal-foot');
     if (draft.editingId) {
       const existingProj = getProject(draft.editingId, stateSnap);
@@ -3063,6 +3075,7 @@
       ev.preventDefault();
       const name = nameInp.value.trim();
       if (!name) { showToast('项目名称不能为空'); nameInp.focus(); return; }
+      if (editor && !editor.valid()) return;
       const groups = draft.groupsText.split(/[,，]/).map(s => s.trim()).filter(Boolean);
       const newId = draft.editingId ? draft.editingId : makeClientId('proj');
       const payload = {
@@ -3075,6 +3088,7 @@
         groups,
         guardrails: draft.guardrails.trim(),
         upstreamDeps: draft.upstreamDeps,
+        ...editor?.payload(),
       };
       const res = await runMutation('/api/projects-matters/projects', payload, draft.editingId ? `已更新项目：${name}` : `已新建项目：${name}`, draft.original);
       if (!res.ok) return;
@@ -3115,6 +3129,9 @@
   function renderMain() {
     if (typeof document === 'undefined' || !document.defaultView || !rootEl?.isConnected) return;
     if (!uiState.active) return;
+    const cleanup = getWorkspace()?.projectCleanup;
+    if (cleanup && !rootEl.contains(cleanup)) rootEl.append(cleanup);
+    uiState.projectModal?.editor?.sync(isBusy());
     const stateSnap = roadmapSnapshot();
     renderSubtabHeader(stateSnap);
     renderSyncStatus(stateSnap);
@@ -3182,7 +3199,7 @@
     if (uiState.projectModal?._init) {
       const pm = uiState.projectModal;
       const i = pm._init;
-      if (pm.name !== i.name || pm.mode !== i.mode || pm.defaultOrgId !== i.defaultOrgId
+      if (pm.editor?.dirty() || pm.name !== i.name || pm.mode !== i.mode || pm.defaultOrgId !== i.defaultOrgId
         || pm.goal !== i.goal || pm.groupsText !== i.groupsText || pm.guardrails !== i.guardrails
         || JSON.stringify(pm.upstreamDeps) !== JSON.stringify(i.upstreamDeps)) {
         return true;
@@ -3430,6 +3447,15 @@
   });
 
   window.projectHubUI = {
+    syncWorkspace() {
+      if (!uiState.active) return;
+      if (uiState.projectModal) {
+        delete uiState.projectModal.editor;
+        renderProjectModal();
+      }
+      renderMain();
+      if (uiState.drawerItemId) renderDrawer();
+    },
     hasProjectVerification, openModelTest,
     isRoute: hash => typeof hash === 'string' && (hash === '#projects' || hash.startsWith('#projects/')),
     isActive: () => uiState.active,

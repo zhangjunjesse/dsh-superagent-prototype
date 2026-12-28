@@ -10,9 +10,13 @@ import { credentialTool } from './credentials.mjs';
 import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bindDailyGlob, executeReadCapability, organizationDirectoryName, recentReportsReadName } from './read-capabilities.mjs';
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
-import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { collectWorkAssetScopes, normalizeAssetSource, normalizeProjectAssets, PROJECTS_MATTERS_SETTING_ID } from '../projects-matters.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { chmodSync, copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { commandFingerprint, commandId, UserContextSchema } from '../../lib/jarvis-gateway.js';
@@ -204,7 +208,7 @@ export function isImmediateNextDeliveredTurn(store, conversationId, issuedTurnId
 
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
 export class JarvisRuntime {
-  constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem, executionHeld = false } = {}) {
+  constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem, executionHeld = false, dataRoot } = {}) {
     this.readRecentReports = readRecentReports;
     this.readOrganizationDirectory = readOrganizationDirectory;
     this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = []; this.projectToolDisposers = [];
@@ -223,6 +227,8 @@ export class JarvisRuntime {
       sessionController: { modelCatalog: () => this.modelCatalog(false, true) },
     }, config.modelDiscovery);
     this.executionHeld = executionHeld;
+    this.workspaceDataRoot = dataRoot ?? config.workspaceHub?.dataRoot ?? config.dataRoot ??
+      (process.env.SUPERJARVIS_DATA_DIR || join(homedir(), '.superjarvis'));
     if (executionHeld && existsSync(config.dataFile)) {
       // Store construction migrates settings and interrupts streaming turns.
       // Keep the committed projection available without running those writes.
@@ -255,6 +261,72 @@ export class JarvisRuntime {
       this.refreshRetiredSessions();
       const existing = this.ctx.agents?.get(this.sessionId());
       if (!executionHeld && existing && !this.retiredSessionIds.has(existing.id)) this.decorate(existing);
+    }
+    if (!executionHeld && (dataRoot || config.workspaceHub || config.dataRoot ||
+        process.env.SUPERJARVIS_DATA_DIR && existsSync(new URL('../workspace-hub/index.mjs', import.meta.url))))
+      this.openWorkspaceHub();
+  }
+  openWorkspaceHub({ releasing = false } = {}) {
+    if (this.workspaceHub) {
+      if (this.workspaceSyncPending) {
+        this.checkProjectAssetsWrite();
+        this.workspaces.reconcileProjects();
+      }
+      return this.workspaceHub;
+    }
+    if (this.closing || this.executionHeld && !releasing)
+      throw new UserError('工作目录还没准备好，请稍后再试。', 503);
+    this.assertWriteAllowed();
+    // Daily-only clients do not need to open the shared database. The host
+    // opens it before starting any new work, including after verification.
+    if (!existsSync(new URL('../workspace-hub/index.mjs', import.meta.url)))
+      throw new UserError('安装包缺少工作目录组件，请安装完整版本。', 503);
+    const api = createRequire(import.meta.url)('../workspace-hub/index.mjs');
+    const file = this.config.dataFile;
+    const profile = existsSync(file) ? realpathSync(file) : resolve(file);
+    const store = openTaskStore(api, { dataRoot: this.workspaceDataRoot, tmutil: this.config.workspaceHub?.tmutil },
+      'profile-' + activityHash(profile).slice(0, 32) + '.');
+    try {
+      const state = this.config.stateDir;
+      const productionDataDir = state && (existsSync(state) ? realpathSync(state) : resolve(state));
+      if (productionDataDir && (store.dataRoot === productionDataDir || store.dataRoot.startsWith(productionDataDir + sep)))
+        this.runtimeTmpRoot = mkdtempSync(join(realpathSync(tmpdir()), 'sj-workspace-'));
+      const pool = new api.WarmSlotPool({ store, productionDataDir, runtimeTmpRoot: this.runtimeTmpRoot });
+      this.workspaces = new WorkspaceOperations(this, store, api);
+      this.workspaceHub = store;
+      this.warmSlotPool = pool;
+      return store;
+    } catch (error) {
+      store.close();
+      this.removeRuntimeTmpRoot();
+      throw error;
+    }
+  }
+  removeRuntimeTmpRoot() {
+    if (this.runtimeTmpRoot) rmSync(this.runtimeTmpRoot, { recursive: true, force: true });
+    this.runtimeTmpRoot = undefined;
+  }
+  async closeWorkspaceHub() {
+    await this.workspaces?.settle();
+    this.workspaces = undefined;
+    this.warmSlotPool?.close();
+    this.warmSlotPool = undefined;
+    this.workspaceHub?.close();
+    this.workspaceHub = undefined;
+    this.removeRuntimeTmpRoot();
+  }
+  checkProjectAssetsWrite() {
+    this.assertWriteAllowed();
+    if (this.workspaceUpdatePending?.() || this.isDraining?.()) throw new UserError('系统正在准备升级，请稍后再修改项目来源。', 409);
+  }
+  syncProjectAssets(projectKey, assets) {
+    try {
+      const hub = this.openWorkspaceHub();
+      if (assets) hub.saveProjectAssets({ projectKey, ...assets });
+      else hub.deleteProjectAssets(projectKey);
+    } catch {
+      this.workspaceSyncPending = true;
+      throw new UserError('项目已保存，工作目录还未同步。请检查存储空间和写入权限后重试。', 503);
     }
   }
   openDailyStore(file) {
@@ -346,7 +418,11 @@ export class JarvisRuntime {
     this.gateway.start();
     return this.instanceState();
   }
-  setDrainGuard(isDraining, isPreflighting) { this.isDraining = isDraining; this.isPreflighting = isPreflighting; }
+  setDrainGuard(isDraining, isPreflighting, workspaceUpdatePending) {
+    this.isDraining = isDraining;
+    this.isPreflighting = isPreflighting;
+    this.workspaceUpdatePending = workspaceUpdatePending;
+  }
   releaseExecutionHold() {
     if (this.closing || !this.executionHeld) return;
     this.executionHeld = false;
@@ -982,6 +1058,8 @@ export class JarvisRuntime {
     checkAccess();
     const result = await executeProjectTool(this.store, name, args, {
       userTurn: this.store.turn(this.gateway.origin(agent).userMessageId),
+      beforeProjectAssetsChange: () => this.checkProjectAssetsWrite(),
+      onProjectAssetsChange: (id, assets) => this.syncProjectAssets(id, assets),
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.projectTurnArtifacts(),
       onInvolvementChange: async (updated, revision) => {
@@ -1213,6 +1291,8 @@ export class JarvisRuntime {
   projectViewOptions() {
     const service = this.gateway.service();
     return {
+      beforeProjectAssetsChange: () => this.checkProjectAssetsWrite(),
+      onProjectAssetsChange: (id, assets) => this.syncProjectAssets(id, assets),
       readOrganizationDirectory: this.readOrganizationDirectory,
       readTurnArtifacts: () => this.projectTurnArtifacts(),
       inspectWorks: service?.workAvailability && (refs => service.workAvailability(refs)),
@@ -1678,6 +1758,7 @@ export class JarvisRuntime {
         () => this.agent?.whenIdle(),
         () => this.ctx.sessionPersistence.flush(),
         () => this.desktopModels?.close(),
+        () => this.closeWorkspaceHub(),
         () => {
           this.closeSteps.push(...this.detachSteps(), ...this.disposers.splice(0).reverse(), () => this.store.close());
         },
@@ -1724,4 +1805,1241 @@ function resultOf(reason) {
     if (error?.code === 'RATE_LIMIT') return { status: 'failed', error: '模型服务已限流，请稍后重试。' };
   }
   return { status: reason?.kind === 'error' ? 'failed' : 'interrupted', error: reason?.kind === 'error' ? '模型或工具执行失败，请检查设置后重试' : '回复未完成，可继续对话' };
+}
+
+const approvedMoves = Symbol('approved legacy directories');
+function directoryIdentity(path) {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (info?.isDirectory()) return [info.dev, info.ino, info.birthtimeNs].join(':');
+}
+
+// The shared store owns revisions, leases and cleanup. Keep the host's extra
+// records in the same database so a restart never needs client-supplied paths,
+// Git commits, backup plans or a second copy of the project settings.
+function openTaskStore(api, options, profilePrefix) {
+  const { SharedTaskStore, prepareFolderOverlay } = api;
+  const qualifiedProject = /^profile-[0-9a-f]{32}\./;
+  let reservingWorkRef;
+  class HostTaskStore extends SharedTaskStore {
+    // Keep the API's project IDs stable. Only the shared database and the
+    // repository/slot paths use the profile-qualified, filesystem-safe key.
+    projectKey(id) {
+      if (typeof id !== 'string' || !id) throw new UserError('请指定有效的项目编号。');
+      return id.startsWith(profilePrefix) ? id : profilePrefix + id;
+    }
+    projectId(key) { return key?.startsWith(profilePrefix) ? key.slice(profilePrefix.length) : key; }
+    saveProjectAssets(assets) {
+      return super.saveProjectAssets({ ...assets, projectKey: this.projectKey(assets.projectKey) });
+    }
+    getProjectAssets(key) {
+      const assets = super.getProjectAssets(this.projectKey(key));
+      return assets && { ...assets, projectKey: this.projectId(assets.projectKey) };
+    }
+    deleteProjectAssets(key) {
+      this.db.prepare('DELETE FROM project_assets WHERE projectKey=?').run(this.projectKey(key));
+    }
+    registeredProjects() {
+      return this.db.prepare('SELECT projectKey FROM project_assets WHERE projectKey GLOB ?')
+        .all(profilePrefix + '*').map(row => this.projectId(row.projectKey));
+    }
+    checkWorkProfile(workRef, claim = false) {
+      workRef = workRef.normalize('NFC').toUpperCase();
+      if (claim) this.db.prepare('INSERT OR IGNORE INTO workspace_owners VALUES (?,?)').run(workRef, profilePrefix);
+      const row = this.db.prepare('SELECT profile FROM workspace_owners WHERE workRef=?').get(workRef);
+      if ((claim || row) && row?.profile !== profilePrefix) throw new UserError('当前工作区没有这个任务。', 404);
+    }
+    getRevision(workRef, revName) {
+      this.checkWorkProfile(workRef);
+      return super.getRevision(workRef, revName);
+    }
+    listRevisions(workRef) {
+      this.checkWorkProfile(workRef);
+      return super.listRevisions(workRef);
+    }
+    qualifyScope(scope) {
+      const id = scope.projectKey ?? scope.projectId;
+      return id ? { ...scope, projectKey: this.projectKey(id) } : scope;
+    }
+    setWorkScopes(workRef, scopes) {
+      this.checkWorkProfile(workRef, true);
+      return super.setWorkScopes(workRef, scopes.map(scope => this.qualifyScope(scope)));
+    }
+    addWorkScope(workRef, scope) {
+      this.checkWorkProfile(workRef, true);
+      return super.addWorkScope(workRef, this.qualifyScope(scope));
+    }
+    getWorkAssets(workRef) {
+      this.checkWorkProfile(workRef);
+      const work = super.getWorkAssets(workRef);
+      for (const scope of work.scopes) if (scope.projectKey) scope.projectKey = this.projectId(scope.projectKey);
+      return work;
+    }
+    async preflight(scopes, options) {
+      const result = await super.preflight(scopes.map(scope => this.qualifyScope(scope)), options);
+      for (const item of result.sources) if (item.projectKey) item.projectKey = this.projectId(item.projectKey);
+      return result;
+    }
+    getActiveBlockingWork() {
+      if (this.db.isTransaction) return super.getActiveBlockingWork();
+      let work;
+      try { work = super.getActiveBlockingWork(); }
+      catch (error) {
+        // A rejected archive rolls back the engine's cleanup. Read the
+        // retained rows without running that cleanup again on this request.
+        if (error.code !== 'ERR_SQLITE_ERROR') throw error;
+        work = this.transaction(() => super.getActiveBlockingWork());
+        const expired = this.db.prepare(`SELECT 1 FROM hub_operations h JOIN process_owners p USING(pid)
+          WHERE h.kind IN ('land','writeback','undo') AND p.ownerStartedAt > h.startedAt LIMIT 1`).get();
+        if (!expired && !work.some(row => !row.ownerAlive && ['land', 'writeback', 'undo'].includes(row.kind))) throw error;
+      }
+      work = flushPendingArchives(this, work);
+      recoverWorkspaceOperations(this, api);
+      return work;
+    }
+    reserveSlot(input) {
+      if (qualifiedProject.test(input.projectKey) && !input.projectKey.startsWith(profilePrefix))
+        throw new UserError('当前工作区没有这个项目。', 404);
+      this.checkWorkProfile(input.workRef);
+      reservingWorkRef = input.workRef;
+      try { return super.reserveSlot(input); }
+      finally { reservingWorkRef = undefined; }
+    }
+    transaction(action) {
+      // reserveSlot is synchronous. Of its short transactions, only the one
+      // granting a lease returns both IDs. Commit both owners there, never
+      // during discovery or while the engine is checking files with Git.
+      if (!reservingWorkRef) return super.transaction(action);
+      return super.transaction(db => {
+        const lease = action(db);
+        if (lease?.leaseId && lease.slotId) {
+          this.checkWorkProfile(reservingWorkRef, true);
+          requireWorkspaceChange(db.prepare('INSERT INTO workspace_slot_owners (slotId,profile) VALUES (?,?) ' +
+            'ON CONFLICT(slotId) DO UPDATE SET profile=excluded.profile').run(lease.slotId, profilePrefix));
+        }
+        return lease;
+      });
+    }
+    listRecoverySlots() {
+      const bySlot = this.db.prepare('SELECT profile FROM workspace_slot_owners WHERE slotId=?');
+      const byWork = this.db.prepare('SELECT profile FROM workspace_owners WHERE workRef=?');
+      return (super.listRecoverySlots?.() ?? []).filter(({ slotId, projectKey, workRef }) => {
+        const slotOwner = bySlot.get(slotId);
+        const workOwner = workRef && byWork.get(workRef.normalize('NFC').toUpperCase());
+        if (slotOwner && slotOwner.profile !== profilePrefix || workOwner && workOwner.profile !== profilePrefix) return false;
+        // A qualified key identifies a profile even for a discovered directory.
+        // Shared source keys alone never prove ownership.
+        return qualifiedProject.test(projectKey) ? projectKey.startsWith(profilePrefix) : Boolean(slotOwner || workOwner);
+      });
+    }
+    acknowledgeRecoveredSlotById(slotId) {
+      if (!super.acknowledgeRecoveredSlotById || !super.listRecoverySlots)
+        throw new UserError('暂时无法确认工作目录的状态，请稍后再试。', 503);
+      if (!this.listRecoverySlots().some(row => row.slotId === slotId))
+        throw new UserError('找不到需要恢复的工作目录，请刷新列表。', 404);
+      return super.acknowledgeRecoveredSlotById(slotId);
+    }
+    inspectLegacyWorkspaces(dir, options) {
+      const report = super.inspectLegacyWorkspaces(dir, options);
+      const approved = options?.bindings?.[approvedMoves];
+      if (!approved) return report;
+      // The store rechecks ancestors and containsGitRepository() before a
+      // move. Only accept a confirmed clear scan of the approved directory.
+      const entries = report.entries.filter(entry => {
+        const before = approved.get(entry.path);
+        return before && before.workRef === entry.workRef && before.bytes === entry.bytes &&
+          before.identity === directoryIdentity(entry.path) && entry.gitProtected === false;
+      });
+      return { ...report, entries, totalBytes: entries.reduce((sum, item) => sum + item.bytes, 0) };
+    }
+
+    async publishRevision(input) {
+      const { workRef, kind } = input;
+      this.checkWorkProfile(workRef, true);
+      if (input.projectKey) input = { ...input, projectKey: this.projectId(input.projectKey) };
+      if (kind === 'git-tree' && input.projectKey && (!input.repoKey || input.repoKey === input.projectKey))
+        input = { ...input, repoKey: this.projectKey(input.projectKey) };
+      const sources = workSources(this, workRef, input.repoKey ?? input.projectKey);
+      let binding;
+      if (kind === 'directory') {
+        const task = join(this.dataRoot, 'tasks', workRef);
+        const path = resolve(input.snapshotDir ?? input.sourcePath);
+        const [alias, version, ...rest] = relative(join(task, 'overlay'), path).split(sep);
+        if (alias && alias !== '..' && version && !rest.length && !isAbsolute(alias)) {
+          const manifest = folderManifest(task, alias);
+          const source = selectSource(sources.filter(item => (!input.projectKey || item.projectKey === input.projectKey) &&
+            item.localPath && existsSync(item.localPath) && realpathSync(item.localPath) === manifest.originalDir), 'folder', alias);
+          if (realpathSync(path) !== path)
+            throw new UserError('改动目录与任务来源不一致，已停止发布。', 409);
+          // Check the original overlay identity before granting permission
+          // to treat missing files in a small snapshot as deletions.
+          await prepareFolderOverlay({ originalDir: source.localPath, taskDir: task, alias, revName: version, mode: manifest.mode });
+          binding = { source, digest: manifest.manifestDigest, tombstones: structuredClone(input.tombstones ?? []) };
+        }
+      } else if (kind === 'git-tree') {
+        const git = sources.filter(s => s.kind === 'git' && s.repoKey === (input.repoKey ?? input.projectKey));
+        if (git.length === 1) binding = { source: git[0] };
+      }
+      if (binding?.source.localPath) {
+        const path = realpathSync(binding.source.localPath);
+        binding.destination = { path, identity: directoryIdentity(path) };
+        binding.registered = !!(binding.source.projectKey && this.getProjectAssets(binding.source.projectKey));
+      }
+      const alias = binding?.source.alias ?? input.alias;
+      const projectId = binding?.source.projectKey ?? input.projectKey;
+      return super.publishRevision({ ...input, sourceBinding: binding ??
+        (alias || projectId ? { source: { alias, projectKey: projectId, kind } } : null) });
+    }
+  }
+  const store = new HostTaskStore(options);
+  try {
+    store.db.exec(`
+      CREATE TABLE IF NOT EXISTS workspace_owners (
+        workRef TEXT PRIMARY KEY, profile TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workspace_slot_owners (
+        slotId TEXT PRIMARY KEY REFERENCES slot_leases(slotId) ON DELETE CASCADE, profile TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workspace_sources (
+        workRef TEXT NOT NULL, revName TEXT NOT NULL, binding TEXT NOT NULL,
+        PRIMARY KEY(workRef,revName), FOREIGN KEY(workRef,revName) REFERENCES revisions(workRef,revName)
+      );
+      CREATE TABLE IF NOT EXISTS workspace_changes (
+        id TEXT PRIMARY KEY, workRef TEXT NOT NULL, kind TEXT NOT NULL, receipt TEXT NOT NULL, undoneAt INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS workspace_history ON workspace_changes(workRef);
+      CREATE TABLE IF NOT EXISTS workspace_operations (id TEXT PRIMARY KEY, expected TEXT NOT NULL);
+      -- The engine uses INSERT OR IGNORE before deleting an expired writer.
+      -- Never discard another process's plan if that insert was skipped.
+      CREATE TEMP TRIGGER keep_unarchived_write BEFORE DELETE ON main.hub_operations
+        WHEN OLD.kind IN ('land','writeback','undo')
+          AND (OLD.pid <> ${process.pid} OR OLD.startedAt < (SELECT ownerStartedAt FROM process_owners WHERE pid=OLD.pid))
+          AND NOT EXISTS(SELECT 1 FROM interrupted_operations WHERE id=OLD.id)
+        BEGIN SELECT RAISE(IGNORE); END;
+      CREATE TRIGGER IF NOT EXISTS workspace_operation_finished AFTER DELETE ON hub_operations
+        WHEN NOT EXISTS(SELECT 1 FROM interrupted_operations WHERE id=OLD.id)
+        BEGIN DELETE FROM workspace_operations WHERE id=OLD.id; END;
+      CREATE TABLE IF NOT EXISTS workspace_recovery (
+        id TEXT PRIMARY KEY, workRef TEXT NOT NULL, kind TEXT NOT NULL, inspectedAt INTEGER NOT NULL,
+        outcome TEXT NOT NULL, expected TEXT
+      );
+    `);
+    store.getActiveBlockingWork();
+    return store;
+  } catch (error) { store.close(); throw error; }
+}
+
+// Resolve the same repository keys as SharedTaskStore.preflight. A pinned
+// source wins over subsequent edits to a project's addresses or aliases.
+function workSources(store, workRef, repoKey) {
+  const { scopes } = store.getWorkAssets(workRef);
+  if (!scopes.length && repoKey) scopes.push({ projectKey: store.projectId(repoKey) });
+  const found = new Map();
+  for (const scope of scopes) {
+    const projectKey = scope.projectKey ?? scope.projectId;
+    const sources = scope.sources ?? (scope.source ? [scope.source] : scope.kind ? [scope] :
+      projectKey && store.getProjectAssets(projectKey)?.sources || []);
+    const multiRepo = sources.filter(source => source.kind === 'git').length > 1;
+    for (const source of sources) {
+      if (scope.alias && scope.alias !== source.alias) continue;
+      const { alias, kind, localPath, remoteUrl, writePolicy } = source;
+      const qualified = projectKey && store.projectKey(projectKey);
+      const key = kind === 'git' ? source.repoKey ?? scope.repoKey ?? (projectKey && !multiRepo ? qualified :
+        'source-' + activityHash([qualified, alias, remoteUrl ?? localPath]).slice(0, 24)) : undefined;
+      const item = { projectKey, alias, kind, localPath, writePolicy, repoKey: key };
+      found.set(JSON.stringify(item), item);
+    }
+  }
+  return [...found.values()];
+}
+
+function selectSource(sources, kind, alias, repoKey) {
+  const matches = sources.filter(s => s.kind === kind && (!alias || s.alias === alias) && (!repoKey || s.repoKey === repoKey));
+  if (matches.length !== 1 || !matches[0].localPath || !isAbsolute(matches[0].localPath))
+    throw new UserError('无法确定这个版本对应的本机目录，请核对任务来源和别名。', 409);
+  return matches[0];
+}
+
+function folderManifest(task, alias) {
+  const file = join(task, 'snapshots', 'folders', alias, 'r0.json');
+  if (!existsSync(file) || realpathSync(file) !== file)
+    throw new UserError('找不到这个目录的原始文件清单，无法安全写回。', 409);
+  const manifest = JSON.parse(readFileSync(file, 'utf8'));
+  if (manifest.snapshotDir && manifest.snapshotDir !== join(dirname(file), 'r0'))
+    throw new UserError('原始快照的位置已改变，请核对后重试。', 409);
+  return manifest;
+}
+
+// The store's published directory is immutable and read-only. Recreate the
+// selected revision in a separately bound working copy, never from the current
+// editable overlay (which may already contain the next revision).
+async function restorePublishedFiles(revision, prepared) {
+  const manifest = [], modes = new Map(prepared.baseManifest.entries.map(item => [item.relPath, item.mode]));
+  const { overlayDir } = prepared;
+  for (const entry of readdirSync(overlayDir)) rmSync(join(overlayDir, entry), { recursive: true });
+  async function visit(rel) {
+    const path = join(revision.snapshotDir, rel);
+    const destination = join(overlayDir, rel);
+    const stat = lstatSync(path);
+    if (stat.isDirectory()) {
+      if (rel) {
+        mkdirSync(destination);
+        manifest.push([rel, 'directory']);
+      }
+      for (const name of readdirSync(path).sort()) await visit(rel ? rel + '/' + name : name);
+    } else if (stat.isFile()) {
+      copyFileSync(path, destination);
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(destination)) hash.update(chunk);
+      manifest.push([rel, 'file', hash.digest('hex'), stat.mode & 0o111]);
+      chmodSync(destination, ((modes.get(rel.normalize('NFC')) ?? 0o644) & 0o666) | (stat.mode & 0o111));
+    } else throw new UserError('已保存的版本中有链接或特殊文件，无法写回。', 409);
+  }
+  await visit('');
+  if (activityHash(manifest) !== revision.manifestDigest)
+    throw new UserError('已保存的版本内容有变化，未修改原目录。', 409);
+}
+
+// Older releases kept the binding in a separate table. New publications
+// include it in the immutable revisions row, in the store's own transaction.
+function revisionBinding(store, workRef, revName) {
+  const row = store.db.prepare(`SELECT coalesce(r.sourceBinding,s.binding) AS binding FROM revisions r
+    LEFT JOIN workspace_sources s USING(workRef,revName) WHERE r.workRef=? AND r.revName=?`).get(workRef, revName);
+  return row?.binding && JSON.parse(row.binding);
+}
+
+function inspectGitTarget(path, branch) {
+  const args = branch ? ['rev-parse', '--verify', '--quiet', '--end-of-options', 'refs/heads/' + branch] :
+    ['symbolic-ref', '--quiet', 'HEAD'];
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' };
+  for (const key of ['DIR', 'COMMON_DIR', 'INDEX_FILE', 'WORK_TREE', 'OBJECT_DIRECTORY',
+    'ALTERNATE_OBJECT_DIRECTORIES', 'PREFIX', 'NAMESPACE']) delete env['GIT_' + key];
+  try {
+    const value = execFileSync('git', args, { cwd: path, encoding: 'utf8', timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, env }).trim();
+    return branch ? value : value.replace(/^refs\/heads\//, '');
+  } catch (error) {
+    if (error.status === 1) return null;
+    throw new UserError('无法核对本机 Git 分支，请检查仓库后再试。', 409);
+  }
+}
+
+// Never replay an interrupted write. Inspect the saved destination and record
+// what can be proved. A folder plan allows an explicit, checked undo even if
+// only some files were installed. An uncertain result remains visible.
+function inspectInterruptedWrite(store, op, expected, { inspectGitWorktreeState, verifyUndoneMarker }) {
+  const { id, workRef, kind } = op;
+  const { db } = store;
+  if (db.prepare('SELECT 1 FROM workspace_changes WHERE id=?').get(id)) return { outcome: 'recorded' };
+  const prior = kind === 'undo' && db.prepare('SELECT * FROM workspace_changes WHERE id=? AND workRef=?')
+    .get(expected.receiptId, workRef);
+  if (prior?.undoneAt) return { outcome: 'recorded' };
+  // A successful reversal can still be waiting for its database confirmation.
+  // Never clear a warning from the engine on the strength of that flag.
+  const confirmationPending = expected.confirmationPending === true && expected.stage === 'reversed' &&
+    expected.receipt?.ok === true;
+  const undoWarning = expected.receipt?.recoveryRequired || expected.receipt?.interrupted ||
+    (!confirmationPending && (expected.recoveryRequired || expected.interrupted));
+  const receipt = prior && JSON.parse(prior.receipt);
+  const revName = receipt?.revName ?? expected.revName;
+  const binding = revName && revisionBinding(store, workRef, revName);
+  const target = binding?.destination;
+  if (!target?.identity || directoryIdentity(target.path) !== target.identity || realpathSync(target.path) !== target.path)
+    return { outcome: 'review' };
+  const { path } = target;
+  if (kind === 'writeback' || receipt?.kind === 'folder') {
+    if (prior && undoWarning) return { outcome: 'review' };
+    const backupDir = join(store.dataRoot, 'tasks', workRef, 'backups', prior?.id ?? id);
+    if (prior) {
+      if (receipt.backupDir !== backupDir || receipt.originalDir !== path) return { outcome: 'review' };
+      // Use the same file identity, contents and destination checks as an
+      // interactive undo. Missing or invalid evidence cannot confirm it.
+      const marker = verifyUndoneMarker(join(backupDir, 'undone.json'), receipt);
+      return marker && !marker.interrupted && !marker.recoveryRequired
+        ? { outcome: 'undone', undone: prior.id } : { outcome: 'review' };
+    }
+    const file = join(backupDir, 'receipt.json');
+    if (!existsSync(file) || realpathSync(file) !== file) return { outcome: 'review' };
+    const plan = JSON.parse(readFileSync(file, 'utf8'));
+    if (plan.originalDir !== path || plan.revName !== revName || plan.backupDir !== backupDir ||
+        !Array.isArray(plan.operations) || !Array.isArray(plan.createdDirs)) return { outcome: 'review' };
+    return { outcome: 'recoverable', receipt: { ...plan, kind: 'folder', alias: binding.source.alias,
+      interrupted: true, recoveryRequired: true, warning: '写回时服务中断，请核对文件。需要时可以撤销这次写回。' } };
+  }
+  const state = receipt || expected;
+  const branch = state.targetBranch;
+  if (!branch) return { outcome: 'review' };
+  // read-tree may already have installed files while the branch still has
+  // its old value. The shared check resolves each linked worktree's index.
+  const checkout = inspectGitWorktreeState(path);
+  const checkedOut = state.expectedCheckedOut ?? state.checkedOut;
+  const current = inspectGitTarget(path, branch);
+  // If the write returned but recording or reversing it failed, keep its
+  // exact undo data (including patch fingerprints and non-fast-forward merges).
+  const saved = expected.receipt;
+  if (!prior && saved?.kind === 'git' && canUndoReceipt(saved, null) && saved.id === id && saved.workRef === workRef &&
+      saved.revName === revName && saved.userLocalPath === path && saved.targetBranch === branch &&
+      saved.afterHead === current) {
+    return { outcome: 'recoverable', current, receipt: { ...saved, interrupted: true, recoveryRequired: true,
+      warning: '上次应用版本时未能确认结果，请检查文件。需要时可以撤销这次操作。' } };
+  }
+  if (state.mode === 'patch' || checkout.dirty || checkout.hasIndexLock ||
+      (checkedOut != null && checkedOut !== (branch === checkout.branch)) ||
+      (branch === checkout.branch && current !== checkout.head))
+    return { outcome: 'review', current };
+  if (prior) {
+    // A ref can already be back at its original commit when a concurrent
+    // checkout interrupts the undo. Require the engine's committed success.
+    if (expected.stage !== 'reversed' || expected.receipt?.ok !== true || undoWarning) return { outcome: 'review', current };
+    const original = state.createdBranch ? null : state.beforeHead;
+    return current === original ? { outcome: 'undone', undone: prior.id } : { outcome: 'review', current };
+  }
+  if (current === state.beforeHead) return { outcome: expected.recoveryRequired ? 'review' : 'unchanged', current };
+  const revision = db.prepare('SELECT headSha,baseSha,repoKey,changedFiles FROM revisions WHERE workRef=? AND revName=?').get(workRef, revName);
+  if (!current || current !== revision.headSha || (state.mode === 'branch' ? state.beforeHead !== null : !state.beforeHead))
+    return { outcome: 'review', current };
+  return { outcome: 'recoverable', current, receipt: { ok: true, kind: 'git', alias: binding.source.alias,
+    revName, mode: state.mode, targetBranch: branch, userLocalPath: path, beforeHead: state.beforeHead,
+    afterHead: current, headSha: revision.headSha, baseSha: revision.baseSha, checkedOut,
+    createdBranch: state.mode === 'branch', changedFiles: JSON.parse(revision.changedFiles),
+    hubDir: join(store.dataRoot, 'repos', revision.repoKey + '.git'),
+    interrupted: true, recoveryRequired: true, conflicts: [], warning: '服务中断后已核对分支，请检查当前文件。' } };
+}
+
+function requireWorkspaceChange(result) {
+  if (result.changes !== 1) throw new UserError('未能保存这次操作的结果，请检查任务记录和本机文件。', 409);
+}
+
+// The process can reopen a profile without changing its PID. Keep failed
+// archive attempts independent of the connection. If this process exits,
+// the next host inspects the durable plan left in workspace_operations.
+const pendingWorkspaceArchives = new Map();
+
+function clearPendingArchive(store, id) {
+  const pending = pendingWorkspaceArchives.get(id);
+  if (pending?.dataRoot !== store.dataRoot) return;
+  pending.notices.delete(id);
+  pendingWorkspaceArchives.delete(id);
+}
+
+function flushPendingArchives(store, work) {
+  if (!pendingWorkspaceArchives.size) return work;
+  return work.filter(({ id, pid }) => {
+    const pending = pendingWorkspaceArchives.get(id);
+    if (pid !== process.pid || pending?.dataRoot !== store.dataRoot) return true;
+    // Retry only the database transition, never the file operation.
+    try { archiveWorkspaceOperation(store, pending.operation); }
+    catch { return true; }
+    clearPendingArchive(store, id);
+    return false;
+  });
+}
+
+function saveWorkspacePlan(store, operation, state) {
+  const result = store.db.prepare('UPDATE workspace_operations SET expected=? WHERE id=?').run(JSON.stringify(state), operation.id);
+  if (!result.changes) throw new UserError('操作记录已改变，未继续修改文件。请刷新后重试。', 409);
+  operation.plan = state;
+}
+
+function interruptedPlan({ kind, plan, receipt }) {
+  const confirmationPending = kind === 'undo' && plan.stage === 'reversed' &&
+    receipt?.ok === true && !receipt.interrupted && !receipt.recoveryRequired;
+  return { ...plan, receipt, interrupted: true, recoveryRequired: true,
+    ...(confirmationPending && { confirmationPending: true }) };
+}
+
+function archiveWorkspaceOperation(store, operation) {
+  const { id, plan } = operation;
+  // Commit the notice separately, including on retries. Other processes
+  // must see it even if the archive transaction rolls back.
+  if (plan.interrupted !== true || plan.recoveryRequired !== true)
+    saveWorkspacePlan(store, operation, interruptedPlan(operation));
+  store.transaction(db => {
+    requireWorkspaceChange(db.prepare('INSERT INTO interrupted_operations SELECT * FROM hub_operations WHERE id=?').run(id));
+    requireWorkspaceChange(db.prepare('DELETE FROM hub_operations WHERE id=?').run(id));
+  });
+}
+
+function recoverWorkspaceOperations(store, api) {
+  const { db } = store;
+  // Only reconcile committed archives. A writer still in hub_operations
+  // must retain its plan, even if its process has already exited.
+  const rows = db.prepare(`SELECT h.*,o.expected FROM interrupted_operations h
+    LEFT JOIN workspace_operations o USING(id) WHERE h.kind IN ('land','writeback','undo')`).all();
+  for (const op of rows) {
+    const { id, workRef, kind } = op;
+    // The low-level folder writer also registers its own operation while the
+    // enclosing write or undo is in progress. Inspect their shared plan once.
+    const child = kind === 'writeback' && !op.expected && rows.some(other => other.expected &&
+      other.pid === op.pid && other.workRef === workRef && other.startedAt <= op.startedAt);
+    let result, plan;
+    try {
+      plan = JSON.parse(op.expected ?? '{}');
+      result = child ? { outcome: 'released' } : inspectInterruptedWrite(store, op, plan, api);
+    }
+    catch { result = { outcome: 'review' }; }
+    // No filesystem reads under the write lock. Another host may have
+    // already recovered this same ID while we were checking the files.
+    try {
+      store.transaction(() => {
+        if (!db.prepare('DELETE FROM interrupted_operations WHERE id=? AND pid=? AND startedAt=?')
+          .run(id, op.pid, op.startedAt).changes) return;
+        db.prepare('DELETE FROM workspace_operations WHERE id=?').run(id);
+        if (result.outcome === 'released') return;
+        if (result.receipt) requireWorkspaceChange(db.prepare('INSERT INTO workspace_changes VALUES (?,?,?,?,NULL)')
+          .run(id, workRef, result.receipt.kind, JSON.stringify({ ...result.receipt, workRef, id, receiptId: id, createdAt: op.startedAt })));
+        if (result.undone) requireWorkspaceChange(db.prepare('UPDATE workspace_changes SET undoneAt=? WHERE id=? AND undoneAt IS NULL')
+          .run(Date.now(), result.undone));
+        const review = result.outcome === 'review';
+        requireWorkspaceChange(db.prepare('INSERT INTO workspace_recovery VALUES (?,?,?,?,?,?)')
+          .run(id, workRef, kind, Date.now(), result.outcome, JSON.stringify({ expected: op.expected, observedHead: result.current,
+            ...(review && { interrupted: true, recoveryRequired: true, receiptId: plan?.receiptId }) })));
+      });
+      clearPendingArchive(store, id);
+    } catch (error) {
+      // A persistent failure saving the result must not prevent opening the
+      // hub. The transaction rolled back, so inspection can be retried.
+      if (!db.prepare('SELECT 1 FROM interrupted_operations WHERE id=?').get(id)) throw error;
+    }
+  }
+}
+
+function canUndoReceipt(receipt, undoneAt) {
+  return !undoneAt && (receipt.ok !== false ||
+    (receipt.recoveryRequired === true && receipt.refUpdated === true && receipt.afterHead !== receipt.beforeHead));
+}
+
+function workspaceWriterExited(pid) {
+  if (pid === process.pid) return false;
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return error.code === 'ESRCH'; }
+}
+
+function parseWorkspacePlan(value) {
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return {}; }
+  }
+  return value && typeof value === 'object' ? value : {};
+}
+
+// Archived writes have the original plan. Inspected writes wrap the plan
+// in a second JSON record. Keep private plan fields out of the response.
+function recoveryIdentifiers(record) {
+  const plan = parseWorkspacePlan(record.expected ?? record);
+  const saved = plan.receipt;
+  const receiptId = record.receiptId ?? plan.receiptId ?? saved?.receiptId ?? saved?.id ?? null;
+  const revName = record.revName ?? plan.revName ?? saved?.revName ?? null;
+  const warning = saved?.warning;
+  return { revName, receiptId, ...(typeof warning === 'string' && /^[\p{Script=Han}]/u.test(warning) &&
+    !/[\r\n]/.test(warning) && { warning }) };
+}
+
+function workspaceConflict(result) {
+  const interrupted = Boolean(result.interrupted || result.recoveryRequired);
+  const warning = typeof result.warning === 'string' && result.warning ? result.warning :
+    interrupted ? '操作结果还没确认，请先核对本机文件。' : '文件或备份已有变化，这次操作未完成。请核对后重试。';
+  throw Object.assign(new UserError(warning, 409), {
+    conflicts: result.conflicts ?? [],
+    recoveryRequired: Boolean(result.recoveryRequired),
+    interrupted,
+    warning,
+  });
+}
+
+function workspaceError(error) {
+  if (error instanceof UserError) return error;
+  const status = Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : undefined;
+  if (error.code === 'ETIMEDOUT') return new UserError('其他操作还没结束，请稍后再试。', status ?? 409);
+  if (['ENOENT', 'ENOTDIR', 'EEXIST', 'ELOOP', 'EBUSY', 'EPERM', 'EACCES'].includes(error.code))
+    return new UserError('文件位置或权限已变化，请检查原目录后重试。', status ?? 409);
+  if (Number.isInteger(error.code) && error.cmd?.startsWith('git '))
+    return new UserError('Git 无法完成这次操作，请核对分支、提交和本机改动。', status ?? 409);
+  // Only pass through the plain Chinese diagnostics of the workspace modules.
+  // Never return stderr, environment variables or a raw database exception.
+  if (/^[\p{Script=Han}]/u.test(error.message) && !/[\r\n]/.test(error.message))
+    return new UserError(error.message, status ?? (error instanceof TypeError || error instanceof RangeError ? 400 : 409));
+  if (status === 404) return new UserError('找不到这条记录，请刷新后重试。', 404);
+  if (status === 409) return new UserError('工作目录的状态已变化，请检查后重试。', 409);
+  if (status) return new UserError('这次操作未完成，请检查请求内容和工作目录。', status);
+  return error;
+}
+
+class WorkspaceOperations {
+  pending = new Set();
+
+  constructor(runtime, store, api) {
+    this.runtime = runtime;
+    this.store = store;
+    this.api = api;
+    // Reopening in this process keeps the same PID. A failed archive may
+    // still have a clean 'reversed' plan while the final DB update is pending.
+    this.unarchivedInterrupted = [...pendingWorkspaceArchives.values()]
+      .find(pending => pending.dataRoot === store.dataRoot)?.notices ?? new Map();
+    this.reconcileProjects();
+    this.scheduleLegacyCleanup();
+  }
+
+  reconcileProjects() {
+    const { runtime, store } = this;
+    const value = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value;
+    const stale = new Set(store.registeredProjects());
+    for (const { id, assets } of value.projects) {
+      if (!assets) continue;
+      store.saveProjectAssets({ projectKey: id, ...normalizeProjectAssets(assets) });
+      stale.delete(id);
+    }
+    for (const id of stale) store.deleteProjectAssets(id);
+    runtime.workspaceSyncPending = false;
+  }
+
+  // Resume the store's 24-hour retention period across restarts. Only run
+  // expiry here, without selecting any additional idle slots for eviction.
+  scheduleLegacyCleanup(retry = false) {
+    clearTimeout(this.cleanupTimer);
+    const { runtime, store } = this;
+    if (runtime.closing) return;
+    let delay = 60_000;
+    try {
+      const { due } = store.db.prepare("SELECT min(deleteAfter) AS due FROM trash_queue WHERE kind='legacy'").get();
+      if (due === null) return;
+      delay = Math.max(retry ? delay : 0, due - Date.now());
+    } catch {
+      runtime.ctx.logger?.warn?.('暂时无法检查旧目录的保留时间，稍后会再试。');
+    }
+    this.cleanupTimer = setTimeout(async () => {
+      try {
+        if (runtime.closing || runtime.executionHeld || runtime.writeFreezeReason() ||
+            runtime.workspaceUpdatePending?.() || runtime.isDraining?.()) return;
+        await this.run('cleanup-legacy', undefined, () =>
+          store.runWatermarkGc({ minFreeBytes: 0, maxPoolBytes: Number.MAX_SAFE_INTEGER }));
+      } catch {
+        runtime.ctx.logger?.warn?.('暂时无法清理已过保留期的目录，稍后会再试。');
+      } finally { this.scheduleLegacyCleanup(true); }
+    }, Math.min(delay, 2_147_483_647));
+    this.cleanupTimer.unref();
+  }
+
+  settle() {
+    clearTimeout(this.cleanupTimer);
+    return Promise.allSettled([...this.pending]);
+  }
+
+  read(action) {
+    const request = (async () => {
+      const view = await action();
+      // Recovery can write. Only retry outstanding operations from an
+      // authorized history response, after its read transaction has ended.
+      const { db } = this.store;
+      if (!view?.workRef || !Array.isArray(view.interrupted) || db.isTransaction) return view;
+      const retained = db.prepare(`SELECT 1 FROM interrupted_operations WHERE id=?
+        UNION ALL SELECT 1 FROM hub_operations WHERE id=?`);
+      const pending = view.interrupted.filter(({ id }) => retained.get(id, id));
+      if (!pending.length) return view;
+      this.store.getActiveBlockingWork();
+      // If recovery succeeded, replace the entire snapshot, never part of it.
+      return pending.some(({ id }) => !retained.get(id, id)) ? this.history(view.workRef) : view;
+    })().catch(error => { throw workspaceError(error); })
+      .finally(() => this.pending.delete(request));
+    this.pending.add(request);
+    return request;
+  }
+
+  expect(operation, state) {
+    saveWorkspacePlan(this.store, operation, state);
+  }
+
+  recordInterruption(operation, receipt) {
+    operation.receipt = receipt;
+    this.expect(operation, interruptedPlan(operation));
+  }
+
+  finish(operation) {
+    if (operation.finished) return false;
+    operation.finished = true;
+    const { id, plan, complete, kind } = operation;
+    // Validation and preparation precede expect(). Legacy moves have a
+    // separate durable trash_queue entry for each directory.
+    if (!plan || complete || kind === 'cleanup-legacy') {
+      this.store.db.prepare('DELETE FROM hub_operations WHERE id=?').run(id);
+      return false;
+    }
+    archiveWorkspaceOperation(this.store, operation);
+    return true;
+  }
+
+  run(kind, workRef, action, input = { expiry: true }) {
+    const { db } = this.store;
+    if (workRef) this.store.checkWorkProfile(workRef);
+    this.store.getActiveBlockingWork();
+    const id = randomUUID(), startedAt = Date.now();
+    const operation = { id, kind };
+    this.store.transaction(() => {
+      if (workRef && db.prepare("SELECT 1 FROM hub_operations WHERE upper(workRef)=? AND kind IN ('land','writeback','undo')").get(workRef.toUpperCase())) {
+        const unresolved = this.unresolvedInterruptions(workRef);
+        if (!unresolved.busy) this.checkWriteInterruption(operation, workRef, input, unresolved);
+        throw Object.assign(new UserError('这个任务正在修改文件，请等操作结束后再试。', 409),
+          { interrupted: false, recoveryRequired: false });
+      }
+      db.prepare('INSERT INTO hub_operations VALUES (?,?,?,?,?)').run(id, kind, workRef ?? '', process.pid, startedAt);
+      db.prepare('INSERT INTO workspace_operations VALUES (?,?)').run(id, JSON.stringify(input));
+    });
+    return this.read(async () => {
+      try { return await action(operation); }
+      catch (error) {
+        let archived;
+        try { archived = this.finish(operation); }
+        catch (finishError) {
+          if (!operation.plan || operation.complete || kind === 'cleanup-legacy') throw finishError;
+          const identifiers = recoveryIdentifiers({ ...operation.plan, receipt: operation.receipt });
+          this.unarchivedInterrupted.set(id, { id, workRef, kind, inspectedAt: startedAt, ...identifiers });
+          pendingWorkspaceArchives.set(id, { dataRoot: this.store.dataRoot, operation, notices: this.unarchivedInterrupted });
+          archived = true;
+        }
+        if (!archived) throw error;
+        // Only UserError fields reach the HTTP response. Keep unexpected
+        // database diagnostics private even when the files already changed.
+        let mapped = workspaceError(error);
+        if (!(mapped instanceof UserError)) mapped = new UserError('操作中断，无法确认结果，请核对本机文件。', 409);
+        mapped.interrupted = true;
+        mapped.recoveryRequired = true;
+        mapped.warning ??= mapped.message;
+        throw mapped;
+      } finally {
+        if (!operation.finished) this.finish(operation);
+      }
+    });
+  }
+
+  async detect(input) {
+    if (typeof input !== 'string' || !input.trim() || /[\0\r\n]|^[^/:]+::/.test(input))
+      throw new UserError('请填写本机目录或 Git 仓库地址。');
+    let info;
+    try { info = await this.api.detectProjectSource(input.trim()); }
+    catch { throw new UserError('无法识别这个来源，请检查目录或仓库地址和访问权限。'); }
+    const { kind, localPath = null, defaultBranch, pkgManager, envFiles, hasGitmodules, bytes, sizeTier } = info;
+    // Origin URLs can contain login details. Never send these to the browser.
+    let remoteUrl = info.remoteUrl ?? null;
+    if (remoteUrl) {
+      try { normalizeAssetSource({ kind, alias: 'main', remoteUrl }); }
+      catch (error) {
+        if (!localPath) throw error;
+        remoteUrl = null;
+      }
+    }
+    if (remoteUrl && /^[a-z][\w+.-]*:\/\//i.test(remoteUrl)) {
+      try {
+        const url = new URL(remoteUrl);
+        if (url.password || /https?:/.test(url.protocol) && url.username || url.search || url.hash) {
+          url.password = ''; if (url.protocol !== 'ssh:') url.username = '';
+          url.search = url.hash = '';
+          remoteUrl = url.href;
+        }
+      } catch { remoteUrl = null; }
+    }
+    const alias = basename(localPath || remoteUrl || '').replace(/\.git$/i, '').replace(/[^\p{L}\p{N}_.-]+/gu, '-').replace(/\.+$/, '') || 'main';
+    return { detected: { kind, alias, localPath, remoteUrl, defaultBranch, packageManager: pkgManager ?? null,
+      envFiles, hasSubmodules: hasGitmodules, estimatedBytes: bytes,
+      recommendedWritePolicy: kind === 'git' ? 'worktree' : sizeTier === 'large' ? 'sparse-overlay' : 'small-snapshot',
+      ...(info.warning && { warning: info.warning }) } };
+  }
+
+  async preflight({ projectIds, matterIds, adHocMounts, scopes = [] }) {
+    const value = this.runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value;
+    const all = collectWorkAssetScopes(value, { projectIds, matterIds, adHocMounts });
+    if (!Array.isArray(scopes)) throw new UserError('请用列表指定要检查的来源。');
+    for (const scope of scopes) {
+      if (!scope || typeof scope !== 'object' || Array.isArray(scope)) throw new UserError('请检查任务来源的格式。');
+      const projectKey = scope.projectKey ?? scope.projectId;
+      if (projectKey != null && (typeof projectKey !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(projectKey)))
+        throw new UserError('请检查来源所属的项目编号。');
+      const { projectId, projectKey: key, matterId, scopeId, adHoc, ...flat } = scope;
+      const sources = scope.sources ?? (scope.source ? [scope.source] : scope.kind ? [flat] : undefined);
+      if (sources) all.push({ projectKey, ...normalizeProjectAssets({ sources }) });
+      else if (projectKey) all.push(...collectWorkAssetScopes(value, { projectIds: [projectKey] }));
+      else throw new UserError('请指定项目或要检查的来源。');
+    }
+    const result = await this.store.preflight(all);
+    const reasons = new Set();
+    const checks = result.sources.map(({ alias, projectKey, kind, repoKey, error, offlineFallback, headSha, localPath }) => {
+      if (error) reasons.add(error);
+      const ok = !error && !(offlineFallback && !headSha && !localPath);
+      return { alias, projectId: projectKey, kind, repoKey, ok,
+        message: ok ? '来源可用。' : '无法使用这个来源，请检查地址、访问权限和所需工具。' };
+    });
+    for (const error of result.errors) if (!reasons.has(error))
+      checks.push({ ok: false, message: error });
+    return { ok: result.ok, checks, warnings: result.warnings, diskFreeBytes: result.freeBytes };
+  }
+
+  async legacyFiles(revision, binding) {
+    if (revision.kind === 'git-tree') {
+      const hub = join(this.store.dataRoot, 'repos', revision.repoKey + '.git');
+      const files = await this.api.gitRun(hub, ['diff', '--no-ext-diff', '--no-renames', '--name-only', '-z',
+        revision.baseSha, revision.headSha, '--']);
+      return files.split('\0').filter(Boolean).map(name => name.normalize('NFC'));
+    }
+    // Read the published snapshot, never the mutable working directory.
+    const task = join(this.store.dataRoot, 'tasks', revision.workRef);
+    if (revision.snapshotDir !== join(task, 'snapshots', revision.revName) ||
+        realpathSync(revision.snapshotDir) !== revision.snapshotDir)
+      throw new UserError('无法核对这个版本的目录，请检查后重试。', 409);
+    const manifest = binding?.digest && folderManifest(task, binding.source.alias);
+    const before = new Map(manifest?.entries.map(item => [item.relPath, item]));
+    const changed = new Set(binding?.tombstones ?? []);
+    async function walk(dir, prefix) {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name), name = prefix + entry.name.normalize('NFC');
+        if (entry.isDirectory()) { await walk(path, name + '/'); continue; }
+        if (!entry.isFile()) throw new UserError('保存的文件已变化，请检查后重试。', 409);
+        const prior = before.get(name);
+        before.delete(name);
+        if (prior?.sha256) {
+          const hash = createHash('sha256');
+          for await (const bytes of createReadStream(path)) hash.update(bytes);
+          if (prior.sha256 === hash.digest('hex') && !((prior.mode ^ lstatSync(path).mode) & 0o111)) continue;
+        }
+        changed.add(name);
+      }
+    }
+    await walk(revision.snapshotDir, '');
+    if (manifest?.mode === 'small-snapshot') for (const name of before.keys()) changed.add(name);
+    return [...changed].sort();
+  }
+
+  async history(workRef) {
+    const { db } = this.store;
+    const own = !db.isTransaction;
+    if (own) db.exec('BEGIN DEFERRED');
+    const legacy = new Map();
+    let view;
+    try {
+      view = this.historySnapshot(workRef, legacy);
+      if (own) db.exec('COMMIT');
+    } finally {
+      if (own && db.isTransaction) db.exec('ROLLBACK');
+    }
+    // Never hold our shared connection's transaction across Git or file I/O.
+    for (const revision of view.revisions) {
+      if (legacy.has(revision)) {
+        revision.changedFiles = await this.legacyFiles(revision, legacy.get(revision));
+        revision.changedFileCount = revision.changedFiles.length;
+      }
+      revision.changedFileCount = Math.max(revision.changedFileCount ?? 0, revision.changedFiles.length);
+      if (!revision.summary?.trim()) revision.summary = revision.changedFileCount ?
+        '修改了 ' + revision.changedFileCount + ' 个文件' : '文件没有变化';
+    }
+    return view;
+  }
+
+  historySnapshot(workRef, legacy) {
+    const revisions = this.store.listRevisions(workRef);
+    for (const revision of revisions) {
+      const binding = revision.sourceBinding ?? revisionBinding(this.store, workRef, revision.revName);
+      const sources = !binding && workSources(this.store, workRef, revision.repoKey)
+        .filter(item => !revision.repoKey || item.repoKey === revision.repoKey || item.projectKey === revision.repoKey);
+      const source = binding?.source ?? (sources?.length === 1 ? sources[0] : binding);
+      revision.alias = source?.alias ?? revision.alias ?? null;
+      revision.projectId = this.store.projectId(source?.projectKey ?? source?.projectId ?? revision.projectId ?? null);
+      if (!Array.isArray(revision.changedFiles) || (!revision.changedFiles.length &&
+          (!revision.sourceBinding || revision.changedFileCount > 0))) legacy.set(revision, binding);
+      delete revision.sourceBinding;
+    }
+    const latestLandings = [], latestWritebacks = [], receipts = new Map();
+    for (const row of this.store.db.prepare('SELECT * FROM workspace_changes WHERE workRef=? ORDER BY rowid DESC').all(workRef)) {
+      const receipt = JSON.parse(row.receipt);
+      receipt.canUndo = canUndoReceipt(receipt, row.undoneAt);
+      if (row.undoneAt) Object.assign(receipt, { undone: true, undoneAt: row.undoneAt });
+      receipts.set(row.id, receipt);
+      (row.kind === 'git' ? latestLandings : latestWritebacks).push(receipt);
+    }
+    const { interrupted, blocks } = this.unresolvedInterruptions(workRef, { receipts });
+    for (const [id, receipt] of receipts) {
+      if (blocks(id, receipt.revName)) receipt.canUndo = false;
+    }
+    return { workRef, revisions, currentRev: revisions.at(-1)?.revName ?? null, latestLandings, latestWritebacks,
+      ...(interrupted.length && { interrupted }) };
+  }
+
+  unresolvedInterruptions(workRef, { receipts, excludeId } = {}) {
+    const ref = workRef.toUpperCase();
+    const unresolved = new Map();
+    for (const notice of this.unarchivedInterrupted.values()) {
+      if (notice.workRef.toUpperCase() === ref) unresolved.set(notice.id, notice);
+    }
+    // Match the store's owner check. If a PID was reused and archiving
+    // failed, the previous write has no live owner. Ignore child writes
+    // covered by the parent folder operation's plan.
+    const rows = this.store.db.prepare(`SELECT id,kind,inspectedAt,expected,NULL AS pid FROM workspace_recovery
+      WHERE upper(workRef)=? AND outcome='review'
+      UNION ALL SELECT i.id,i.kind,i.startedAt,o.expected,NULL FROM interrupted_operations i
+      LEFT JOIN workspace_operations o USING(id) WHERE upper(i.workRef)=? AND i.kind IN ('land','writeback','undo')
+      UNION ALL SELECT h.id,h.kind,h.startedAt,o.expected,
+        CASE WHEN owner.ownerStartedAt > h.startedAt THEN NULL ELSE h.pid END
+      FROM hub_operations h LEFT JOIN process_owners owner USING(pid)
+      LEFT JOIN workspace_operations o USING(id) WHERE upper(h.workRef)=? AND h.kind IN ('land','writeback','undo')
+        AND NOT (h.kind='writeback' AND o.id IS NULL AND EXISTS (
+          SELECT 1 FROM hub_operations p JOIN workspace_operations plan USING(id)
+          WHERE p.pid=h.pid AND p.workRef=h.workRef AND p.startedAt<=h.startedAt AND p.kind IN ('writeback','undo')
+        ))`).all(ref, ref, ref);
+    if (!receipts) {
+      receipts = new Map();
+      if (unresolved.size || rows.some(row => row.id !== excludeId)) {
+        for (const row of this.store.db.prepare(`SELECT id,undoneAt,json_extract(receipt,'$.revName') AS revName
+          FROM workspace_changes WHERE workRef=?`).all(workRef)) receipts.set(row.id, row);
+      }
+    }
+    let busy = false;
+    for (const { expected, pid, ...row } of rows) {
+      if (row.id === excludeId) continue;
+      const pending = pendingWorkspaceArchives.get(row.id);
+      const cached = unresolved.get(row.id) ?? (pending?.dataRoot === this.store.dataRoot && pending.notices.get(row.id));
+      const plan = parseWorkspacePlan(expected);
+      if (pid !== null && !cached && plan.stage !== 'reversed' && plan.interrupted !== true &&
+          plan.recoveryRequired !== true && !workspaceWriterExited(pid)) {
+        busy = true;
+        // A live writer still blocks competing requests. History must also
+        // cover an undo that changed files but failed to save its outcome.
+        if (plan.stage !== 'reversing') continue;
+      }
+      const { revName, receiptId, warning } = recoveryIdentifiers(plan);
+      unresolved.set(row.id, { ...row, revName: revName ?? cached?.revName ?? null,
+        receiptId: receiptId ?? cached?.receiptId ?? null, warning: warning ?? cached?.warning });
+    }
+    const interrupted = [], blockedReceipts = new Set(), blockedRevisions = new Set();
+    let blockAll = false;
+    for (const { id, kind, inspectedAt, revName: version, receiptId, warning } of unresolved.values()) {
+      // A confirmed undo resolves the matching notice without deleting its audit record.
+      const receipt = receipts.get(receiptId);
+      if (kind === 'undo' && receipt?.undoneAt) continue;
+      const revName = version ?? receipt?.revName ?? null;
+      interrupted.push({ id, kind, inspectedAt, revName, receiptId, interrupted: true, recoveryRequired: true,
+        warning: warning || '操作结果还没确认，请先核对本机文件。' });
+      if (receiptId) blockedReceipts.add(receiptId);
+      if (revName) blockedRevisions.add(revName);
+      if (!receiptId && !revName) blockAll = true;
+    }
+    return { interrupted, busy, blocks: (id, revName) => blockAll || blockedReceipts.has(id) ||
+      blockedRevisions.has(revName ?? receipts.get(id)?.revName) };
+  }
+
+  checkWriteInterruption(operation, workRef, { receiptId, revName }, unresolved) {
+    // After reservation, exclude this request's own live row.
+    unresolved ??= this.unresolvedInterruptions(workRef, { excludeId: operation.id });
+    if (!unresolved.blocks(receiptId, revName)) return;
+    operation.complete = true;
+    workspaceConflict({ interrupted: true, recoveryRequired: true,
+      warning: '这个版本还有未确认的中断操作，请先核对目录中的文件，再刷新页面。' });
+  }
+
+  async applyRevision(operation, kind, { workRef, revName, alias, mode, targetBranch }) {
+    this.checkWriteInterruption(operation, workRef, { revName });
+    const { id } = operation;
+    const { store, api } = this;
+    const revision = store.getRevision(workRef, revName);
+    if (!revision) throw new UserError('找不到这个任务的版本，请刷新后再试。', 404);
+    if (revision.kind !== (kind === 'git' ? 'git-tree' : 'directory'))
+      throw new UserError('所选版本与来源类型不一致，请重新选择。', 409);
+    const binding = revision.sourceBinding ?? revisionBinding(store, workRef, revName);
+    if (!binding?.destination) throw new UserError('这个版本没有可核对的本机来源，请重新发布后再试。', 409);
+    const source = selectSource([binding.source], kind, alias, revision.repoKey);
+    const current = workSources(store, workRef, revision.repoKey);
+    // Pre-profile revisions use unqualified repository IDs. Their immutable
+    // repository is checked above. Match current permission by project, alias
+    // and local path even when the shared repository key has since changed.
+    const allowed = selectSource(current.filter(item => item.projectKey === source.projectKey &&
+      item.localPath === source.localPath), kind, source.alias);
+    const project = source.projectKey && store.getProjectAssets(source.projectKey);
+    const configured = project?.sources.find(s => s.alias === source.alias && s.kind === kind);
+    if ([source, allowed, configured].some(s => s?.writePolicy === 'readonly-link'))
+      throw new UserError('这个来源只允许查看，不能修改原文件。', 403);
+    const { path, identity } = binding.destination;
+    if (!identity || directoryIdentity(path) !== identity ||
+        !existsSync(source.localPath) || realpathSync(source.localPath) !== path ||
+        (project || binding.registered) && configured?.localPath !== source.localPath)
+      throw new UserError('本机来源已改变，请核对目录后重新发布。', 409);
+    let result;
+    if (kind === 'git') {
+      const hub = join(store.dataRoot, 'repos', revision.repoKey + '.git');
+      if (!existsSync(hub) || realpathSync(hub) !== hub) throw new UserError('找不到这个版本的 Git 仓库，请检查目录。', 409);
+      const currentBranch = inspectGitTarget(path);
+      const branch = mode === 'branch' ? 'sj/' + workRef : targetBranch ?? currentBranch;
+      if (!branch) throw new UserError('请先切换到要修改的分支。', 409);
+      // The hub rechecks the exact plan under both landing locks. A missing
+      // ref is an explicit null expectation when creating a branch.
+      const pinned = { targetBranch: branch, expectedBranch: branch,
+        expectedHead: inspectGitTarget(path, branch), expectedCheckedOut: branch === currentBranch };
+      this.expect(operation, { revName, alias: source.alias, mode, ...pinned, checkedOut: pinned.expectedCheckedOut,
+        beforeHead: pinned.expectedHead, headSha: revision.headSha, destination: binding.destination });
+      result = await api.landRevision(hub, path, { ...revision, mode, ...pinned });
+    } else {
+      const task = join(store.dataRoot, 'tasks', workRef);
+      const manifest = folderManifest(task, alias);
+      if (path !== manifest.originalDir || binding.digest !== manifest.manifestDigest ||
+          revision.snapshotDir !== join(task, 'snapshots', revName) || realpathSync(revision.snapshotDir) !== revision.snapshotDir)
+        throw new UserError('这个版本与原目录不匹配，未写回文件。', 409);
+      const prepared = await api.prepareFolderOverlay({ originalDir: path, taskDir: task,
+        alias, revName: 'writeback-' + id, mode: manifest.mode });
+      try {
+        await restorePublishedFiles(revision, prepared);
+        const backupDir = join(task, 'backups', id);
+        this.expect(operation, { revName, alias, destination: binding.destination, digest: binding.digest, backupDir });
+        try {
+          result = await store.writebackThreeWay({ workRef, originalDir: path, ...prepared,
+            tombstones: binding.tombstones, backupDir, revName });
+        } catch (error) {
+          // The writer must reserve this directory and persist its reversal
+          // plan before touching the first user file.
+          if (!error.writebackReceipt && !error.undoError && !error.undo && !error.recoveryRequired &&
+              !lstatSync(backupDir, { throwIfNoEntry: false })) operation.complete = true;
+          throw error;
+        }
+      } finally {
+        try { rmSync(prepared.overlayDir, { recursive: true, force: true }); }
+        catch { this.runtime.ctx.logger?.warn?.('临时目录未能清理，请稍后检查磁盘空间和目录权限。'); }
+      }
+    }
+    const needsReview = result.recoveryRequired || result.interrupted;
+    const receipt = { ...result, id, workRef, revName, receiptId: id, alias: source.alias, kind, createdAt: Date.now(),
+      ...(needsReview && { interrupted: true, recoveryRequired: true }) };
+    if (needsReview) this.recordInterruption(operation, receipt);
+    else operation.receipt = receipt;
+    try {
+      requireWorkspaceChange(store.db.prepare('INSERT INTO workspace_changes VALUES (?,?,?,?,NULL)')
+        .run(id, workRef, kind, JSON.stringify(receipt)));
+      operation.complete = true;
+    } catch (error) {
+      if (result.ok !== false && !needsReview) {
+        const restored = await this.reverse(kind, receipt);
+        if (restored.ok !== true || restored.recoveryRequired || restored.interrupted) workspaceConflict(restored);
+        operation.complete = true;
+      }
+      throw error;
+    }
+    if (result.ok === false || needsReview) workspaceConflict(receipt);
+    return { ...(kind === 'git' ? { landed: true } : { written: true }),
+      receipt: { ...receipt, canUndo: canUndoReceipt(receipt, null) } };
+  }
+
+  reverse(kind, { interrupted, recoveryRequired, warning, ...receipt }) {
+    // Only the guarded Git recovery path needs the earlier operation's flag.
+    if (kind === 'git' && receipt.refUpdated && recoveryRequired) receipt.recoveryRequired = true;
+    return kind === 'git' ? this.api.undoLanding(receipt.hubDir, receipt.userLocalPath, receipt) : this.store.undoWriteback(receipt);
+  }
+
+  async undo(operation, { kind, workRef, receiptId }) {
+    const row = this.store.db.prepare('SELECT * FROM workspace_changes WHERE id=? AND kind=? AND workRef=?')
+      .get(receiptId, kind, workRef);
+    if (!row) throw new UserError('找不到这个任务的操作记录，请刷新后再试。', 404);
+    const receipt = JSON.parse(row.receipt);
+    this.checkWriteInterruption(operation, workRef, { receiptId, revName: receipt.revName });
+    if (!canUndoReceipt(receipt, row.undoneAt)) throw new UserError('这次操作已撤销或没有可撤销的改动。', 409);
+    const destination = revisionBinding(this.store, workRef, receipt.revName)?.destination;
+    if (!destination?.identity || directoryIdentity(destination.path) !== destination.identity || realpathSync(destination.path) !== destination.path)
+      throw new UserError('原目录已变化，无法安全撤销。', 409);
+    if (kind === 'git' && receipt.refUpdated && receipt.recoveryRequired) {
+      // Check the common refusal cases early. Git rechecks under its locks.
+      if (inspectGitTarget(destination.path, receipt.targetBranch) !== receipt.afterHead)
+        workspaceConflict({ preWrite: true, warning: '分支已变化，不能直接撤销。' });
+      const trees = await this.api.gitRun(destination.path, ['worktree', 'list', '--porcelain', '-z']);
+      if (trees.split('\0').includes('branch refs/heads/' + receipt.targetBranch))
+        workspaceConflict({ preWrite: true, warning: '其他工作目录正在使用目标分支，请切换分支后再试。' });
+    }
+    const plan = { receiptId, kind, revName: receipt.revName, destination, afterHead: receipt.afterHead, backupDir: receipt.backupDir };
+    this.expect(operation, { ...plan, stage: 'reversing' });
+    let result;
+    try { result = await this.reverse(kind, receipt); }
+    catch (error) {
+      const mapped = workspaceError(error);
+      if (error.preWrite === true && !error.recoveryRequired && !error.interrupted) {
+        operation.complete = true;
+        const refusal = mapped instanceof UserError ? mapped : new UserError('暂时无法撤销，请检查目录后重试。', 409);
+        throw Object.assign(refusal, { status: 409, warning: refusal.message, conflicts: error.conflicts ?? [],
+          interrupted: false, recoveryRequired: false });
+      }
+      result = { ok: false, interrupted: error.interrupted,
+        recoveryRequired: error.recoveryRequired, conflicts: error.conflicts,
+        warning: mapped instanceof UserError ? mapped.message : undefined };
+    }
+    const needsReview = result.interrupted || result.recoveryRequired;
+    if (result.ok !== true || needsReview) {
+      // Only an explicit pre-write refusal can retire the plan without an undo.
+      if (result.ok === false && result.preWrite === true && !needsReview) {
+        operation.complete = true;
+        workspaceConflict(result);
+      }
+      this.recordInterruption(operation, result);
+      workspaceConflict({ ...result, interrupted: true, recoveryRequired: true });
+    }
+    operation.receipt = result;
+    this.expect(operation, { ...plan, stage: 'reversed', receipt: result });
+    requireWorkspaceChange(this.store.db.prepare('UPDATE workspace_changes SET undoneAt=? WHERE id=? AND undoneAt IS NULL')
+      .run(Date.now(), receiptId));
+    operation.complete = true;
+    return { undone: true, result };
+  }
+}
+
+// Default organization workspaces may contain credentials, skills and task
+// folders whose names have no work reference. Only the owner's saved ticket
+// can identify such a folder. Never take a filesystem path from an HTTP body.
+function legacyTickets(system, root, active, protectedOrgs) {
+  const bindings = Object.create(null);
+  const downloads = new Set();
+  for (const row of system?.manager?.status().instances ?? []) {
+    if (row.cleanupPending || !['running', 'stopped'].includes(row.phase)) protectedOrgs.add(row.instanceId);
+  }
+  for (const node of system?.nodes ?? []) {
+    const id = node.id;
+    bindings[id] = null; // A department named jw-team is not a ticket.
+    const dir = join(system.rootDir, 'instances', id, 'state');
+    const file = join(dir, 'orchestrator.sqlite');
+    if (!existsSync(file)) { protectedOrgs.add(id); continue; }
+    let db, gateway;
+    try {
+      if (realpathSync(file) !== join(realpathSync(system.rootDir), 'instances', id, 'state', 'orchestrator.sqlite'))
+        throw new Error('无法核对任务记录的位置。');
+      db = new DatabaseSync(file, { readOnly: true });
+      db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=250; PRAGMA trusted_schema=OFF');
+      const index = join(dir, 'task-files.json');
+      const records = existsSync(index) ? JSON.parse(readFileSync(index, 'utf8')).tasks : {};
+      const links = new Map();
+      const ledger = join(dir, 'jarvis-gateway.sqlite');
+      if (existsSync(ledger)) {
+        if (realpathSync(ledger) !== join(dirname(realpathSync(file)), 'jarvis-gateway.sqlite')) throw new Error();
+        gateway = new DatabaseSync(ledger, { readOnly: true });
+        for (const row of gateway.prepare("SELECT work_ref, json_extract(value,'$.ticketId') AS ticket FROM work_links").all()) {
+          if (row.ticket) links.set(row.ticket, row.work_ref);
+        }
+      }
+      const rows = db.prepare(`SELECT t.id, json_extract(t.value,'$.execution.directory') AS directory,
+        json_extract(t.value,'$.ended.outcome') AS outcome, k.key AS pending
+        FROM ticket t LEFT JOIN kv k ON k.key='process-task-files:publish:' || t.id`).all();
+      for (const ticket of rows) {
+        const record = records[ticket.id];
+        const hash = createHash('sha256').update(ticket.id).digest('hex').slice(0, 32);
+        const folder = ticket.directory ?? record?.workspace;
+        const org = join(root, id);
+        if (!folder || !isAbsolute(folder)) continue;
+        const path = resolve(folder);
+        if (!(dirname(path) === org && basename(path).endsWith('-' + ticket.id.slice(0, 12))) &&
+            path !== join(org, 'tasks', hash)) continue;
+        const key = links.get(ticket.id) ?? 'ticket-' + hash;
+        bindings[relative(root, path)] = key;
+        if (!ticket.outcome || ticket.pending) active.add(key.toUpperCase());
+        // Historical downloads are protected even after the work has ended.
+        if (record?.artifacts?.length || record?.versions?.length) downloads.add(key.toUpperCase());
+      }
+    } catch { protectedOrgs.add(id); }
+    finally { gateway?.close(); db?.close(); }
+  }
+  return { bindings, downloads };
+}
+
+export function legacyWorkspaces(runtime, { system, tasks, systemError }, cleanup, operationId) {
+  const store = runtime.workspaceHub;
+  const rootDir = system?.rootDir ?? runtime.config.systemManagement?.rootDir ??
+    (runtime.config.stateDir && join(runtime.config.stateDir, 'superjarvis'));
+  const dir = runtime.config.workspaceHub?.legacyDir ?? join(rootDir || store.dataRoot, 'workspaces');
+  const dryRun = cleanup?.dryRun !== false;
+  const active = new Set(store.getActiveBlockingWork().map(item => item.workRef?.toUpperCase()).filter(Boolean));
+  const protectedOrgs = new Set();
+  const selected = cleanup?.organizationIds && new Set(cleanup.organizationIds);
+  const available = !systemError && !system?.closing && !system?.saving && !(runtime.lifecycleManaged && !system);
+  const organizations = new Map();
+  const removedDirs = [], skippedDirs = [];
+  let reclaimedBytes = 0, reclaimableBytes = 0, totalBytes = 0;
+  if (existsSync(dir)) {
+    if (!lstatSync(dir).isDirectory()) throw new UserError('旧工作目录的位置已改变，无法安全清理。', 409);
+    const root = realpathSync(dir);
+    const { bindings, downloads } = legacyTickets(system, root, active, protectedOrgs);
+    const workspaceRoots = [...Object.values(system?.identities ?? {}), ...(system?.nodes ?? []).map(node => node.workspace),
+      runtime.config.workspace, runtime.config.stateDir, store.dataRoot].filter(Boolean).map(path =>
+        existsSync(path) ? realpathSync(path) : resolve(path));
+    for (const path of workspaceRoots) {
+      if (dirname(path) === root) bindings[basename(path)] = null;
+    }
+    const report = store.inspectLegacyWorkspaces(root, { bindings });
+    const value = runtime.store.setting(PROJECTS_MATTERS_SETTING_ID).value;
+    const sources = [...value.projects, ...(value.trash ?? []).map(row => row.project)].flatMap(p => p?.assets?.sources ?? [])
+      .filter(source => source.localPath).map(source => existsSync(source.localPath) ? realpathSync(source.localPath) : resolve(source.localPath));
+    for (const matter of value.matters) {
+      if (matter.activeWorkRef && !['done', 'cancelled'].includes(matter.status)) active.add(matter.activeWorkRef.toUpperCase());
+    }
+    const batchSize = 10;
+    const approved = new Map();
+    for (const entry of report.entries) {
+      const path = relative(root, entry.path);
+      const organizationId = path.includes(sep) ? path.split(sep)[0] : 'root';
+      const workRef = entry.workRef.toUpperCase();
+      let org = organizations.get(organizationId);
+      if (!org) {
+        const name = system?.nodes?.find(node => node.id === organizationId)?.name;
+        org = { organizationId, name: organizationId === 'root' && (!name || name === 'root') ? '集团中枢' : name || organizationId,
+          totalBytes: 0, reclaimableBytes: 0, directories: [] };
+        organizations.set(organizationId, org);
+      }
+      const identity = directoryIdentity(entry.path);
+      let protectedDir = !available || !identity || protectedOrgs.has(organizationId) || downloads.has(workRef) ||
+        workspaceRoots.some(dir => dir === entry.path || dir.startsWith(entry.path + sep)) ||
+        sources.some(dir => dir === entry.path || dir.startsWith(entry.path + sep) || entry.path.startsWith(dir + sep)) ||
+        entry.gitProtected !== false;
+      let busy = active.has(workRef);
+      if (!protectedDir && !busy && workRef.startsWith('JW-') && tasks?.detailByRef) {
+        try {
+          // The ledger is case-sensitive. Older IDs use a lowercase hash,
+          // while the legacy directory may have been renamed on another OS.
+          const refs = new Set([workRef, entry.workRef, 'JW-' + workRef.slice(3).toLowerCase()]);
+          const items = [...refs].map(ref => tasks.detailByRef(ref)).filter(Boolean);
+          protectedDir = !items.length;
+          busy = items.some(item => !['completed', 'stopped', 'rejected'].includes(item.status));
+        } catch { protectedDir = true; }
+      }
+      totalBytes += entry.bytes;
+      org.totalBytes += entry.bytes;
+      org.directories.push({ path, bytes: entry.bytes, workRef: entry.workRef, active: busy || protectedDir });
+      if (!busy && !protectedDir) {
+        org.reclaimableBytes += entry.bytes;
+        reclaimableBytes += entry.bytes;
+      }
+      if (protectedDir || selected && !selected.has(organizationId)) continue;
+      if (busy || cleanup && approved.size >= batchSize) skippedDirs.push(path);
+      else if (cleanup) approved.set(entry.path, { workRef: entry.workRef, bytes: entry.bytes, identity });
+    }
+    if (cleanup) {
+      if (!available) throw new UserError('暂时无法核对运行中的任务，未清理任何目录。', 409);
+      bindings[approvedMoves] = approved;
+      const directories = [...approved].map(([file, { workRef, identity }]) => ({ path: relative(root, file), workRef, identity }));
+      if (!dryRun && operationId) runtime.workspaces.expect(operationId, { directories });
+      let result;
+      try { result = store.cleanupLegacyWorkspaces(root, { dryRun, batchSize, bindings, activeWorkRefs: [...active] }); }
+      catch (error) {
+        // The store checks the destination before attempting the rename.
+        const targetUnavailable = error.syscall === 'lstat' && error.code === 'ENOTDIR' &&
+          typeof error.path === 'string' && dirname(error.path) === join(store.dataRoot, '.trash');
+        const moveFailed = error.syscall === 'rename' && approved.has(error.path);
+        if (dryRun || !(targetUnavailable || moveFailed)) throw error;
+        // A failed move can interrupt a partially moved batch. Only count
+        // moves whose original directory identity is still in the queue.
+        const moved = store.db.prepare(`SELECT originalPath, trashPath, bytes, directoryId FROM trash_queue
+          WHERE kind='legacy' AND pendingPid IS NULL AND originalPath=? AND directoryId=?`);
+        const queued = [...approved].flatMap(([file, { identity }]) => moved.all(file, identity))
+          .filter(row => row.directoryId === directoryIdentity(row.trashPath));
+        result = { queued, candidates: queued.map(row => ({ path: row.originalPath, bytes: row.bytes })) };
+      }
+      finally { if (!dryRun) runtime.workspaces.scheduleLegacyCleanup(); }
+      // A real cleanup moves files to the store's 24-hour recovery queue.
+      // Only report moves that succeeded. A preview never reports a removal.
+      for (const item of result.queued) {
+        removedDirs.push(relative(root, item.originalPath));
+        reclaimedBytes += item.bytes;
+      }
+      const planned = result.candidates.map(item => relative(root, item.path));
+      for (const { path } of directories) if (!(dryRun ? planned : removedDirs).includes(path)) skippedDirs.push(path);
+      return { cleaned: true, dryRun, reclaimedBytes, removedDirs, skippedDirs, candidates: planned,
+        reclaimableBytes: result.candidates.reduce((sum, item) => sum + item.bytes, 0) };
+    }
+  }
+  if (cleanup) return { cleaned: true, dryRun, reclaimedBytes, removedDirs, skippedDirs, candidates: [], reclaimableBytes };
+  return { totalBytes, reclaimableBytes,
+    organizations: [...organizations.values()].map(org => ({ ...org, id: org.organizationId,
+      count: org.directories.filter(item => !item.active).length, bytes: org.reclaimableBytes })), skippedDirs };
 }

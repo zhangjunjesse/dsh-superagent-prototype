@@ -5,8 +5,10 @@ import { fork } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { hasRecoverableWork } from './delegation-activity.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
 import { NativeWire } from './native-wire.mjs';
@@ -17,7 +19,11 @@ import { NativeJournal, nativeHash } from './native-journal.mjs';
 import { bridgeShellJournal } from './shell-recovery.mjs';
 import { beginStartup, cancelStartup, finishStartup, restoreStartup, startupSnapshot, updateStartup } from './startup-progress.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
-import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary } from '../../lib/process-runtime.js';
+import { inspectParentSelection, inspectGithubSource, GithubSourceFact, readExecutionSummary, ProcessRuntime, sameDelegationParent,
+  verifiedDelegationArtifacts } from '../../lib/process-runtime.js';
+import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewGrantSet, reviewRecovering, withReviewTransport } from '../../lib/index.js';
+import { z } from 'zod';
+import { fingerprint } from '../../lib/jarvis-gateway.js';
 import { lockSync } from 'proper-lockfile';
 import { ArtifactBatches } from './artifact-batch.mjs';
 import { COPY_SEED_FAILED_FILE, COPY_SEED_FILE, DelegationRequestSchema, HistoryQuerySchema, HistoryPageSchema, GithubDraftRequestSchema, GithubDraftReceiptSchema, GithubDraftInspectionRequestSchema, GithubDraftObservationSchema, GithubDraftSeedSchema,
@@ -50,6 +56,430 @@ function statToken(file) {
   // Track replacement and resizing there, and all writes in the database and WAL.
   if (file.endsWith('-shm')) return [st.dev, st.ino, st.size].join(':');
   return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':');
+}
+
+// Only the bundled child speaks this Store format. Project the original binding,
+// its Core consumption receipts and the current assignment in one read transaction.
+// A custom child entry remains the authority for its own lifecycle protocol.
+function stoppedDelegationStamp(item) {
+  const { stateDir, workspace } = item.config;
+  if (relative(stateDir, realpathSync.native(stateDir)) || relative(workspace, realpathSync.native(workspace)))
+    throw new Error('State directory belongs to another instance or workspace');
+  const file = name => statToken(join(stateDir, name));
+  const main = file('orchestrator.sqlite'), wal = file('orchestrator.sqlite-wal'), shm = file('orchestrator.sqlite-shm');
+  const journal = file('orchestrator.sqlite-journal');
+  const bindings = [file('process-instance.json'), file('task-files.json'), file('lifecycle-cleanup.json'), file('original-adoption.json')];
+  if (main === 'missing' && [journal, wal, shm].some(token => token !== 'missing'))
+    throw new Error('Organization database needs recovery before inspection');
+  // Only the normal lifecycle may recover a rollback journal or rebuild
+  // missing WAL metadata. An inconclusive snapshot must not block a wake.
+  if (journal !== 'missing' || (wal === 'missing') !== (shm === 'missing')) return;
+  return JSON.stringify([main, wal, shm, ...bindings,
+    item.generation, item.stopEpoch, item.explicitlyStopped]);
+}
+
+function readStoppedDelegation(config, source, request, grant, explicitlyStopped) {
+  const { stateDir, workspace, instanceId } = config;
+  const file = join(stateDir, 'orchestrator.sqlite'), marker = join(stateDir, 'process-instance.json');
+  const adoption = readOriginalAdoption(stateDir, instanceId);
+  if (existsSync(marker)) {
+    const owner = JSON.parse(readFileSync(marker, 'utf8'));
+    if (owner.instanceId !== instanceId || !isAbsolute(owner.workspace) || relative(owner.workspace, workspace))
+      throw new Error('State directory belongs to another instance or workspace');
+  } else if (existsSync(file) && !adoption) throw new Error('Existing Core state has no organization ownership or trusted adoption record');
+  const related = config.allowedParents.includes(source);
+  const base = { delegationId: request.delegationId, parentTicketId: request.parentTicketId,
+    parentAssignmentId: request.parentAssignmentId, childInstanceId: instanceId };
+  // Absence is not a terminal receipt. Only a manual stop allows a passive
+  // snapshot without proof that the original command has finished.
+  const missing = () => {
+    if (!related) throw new Error('Historical delegation does not match the original parent binding');
+    if (!request.tools.length || !request.tools.every(tool => config.workerTools.includes(tool) && grant?.tools.includes(tool)))
+      throw new Error('Delegation relationship, path or tools are not allowed');
+    if (explicitlyStopped) return { ...base, status: 'missing', receipts: {}, artifacts: [] };
+  };
+  if (!existsSync(file)) return missing();
+  // immutable ignores WAL commits. Use it only on a fully checkpointed Store.
+  const uri = pathToFileURL(file).href + (existsSync(file + '-wal') ? '?mode=ro' : '?mode=ro&immutable=1');
+  const db = new DatabaseSync(uri, { readOnly: true });
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=0; BEGIN');
+    const store = Object.create(Store.prototype, { db: { value: db } });
+    const schema = store.get('schema');
+    // Only the original writable owner can perform a schema migration.
+    if (schema === 10 || schema === 11) return;
+    if (schema !== undefined && schema !== 12) throw new Error('Unsupported organization schema');
+    const row = store.get('process-delegation:in:' + request.delegationId);
+    if (!row) return missing();
+    if (row.source !== source || !sameDelegationParent(row.request, request))
+      throw new Error(related ? 'Delegation identity or permission conflict' : 'Historical delegation does not match the original parent binding');
+    if (related && !request.tools.length) throw new Error('Delegation relationship, path or tools are not allowed');
+    const byId = table => {
+      let lookup;
+      return id => {
+        lookup ??= db.prepare('SELECT value FROM ' + table + ' WHERE id=?');
+        const record = lookup.get(id);
+        return record && JSON.parse(record.value);
+      };
+    };
+    store.tickets = { get: byId('ticket') };
+    store.triggers = { get: byId('trigger'), disposition: byId('disposition') };
+    // Let Store.settings() apply the same defaults and validation as the original Engine.
+    store.settingsVersions = { current: () => store.get('settings-version:' + store.get('settings-revision')) };
+    if (!explicitlyStopped && !['routed', 'failed', 'stopped'].includes(row.phase)) return;
+    const result = stoppedSnapshot(config, store, row, base, grant, explicitlyStopped);
+    if (!result) return;
+    if (!explicitlyStopped && (!['completed', 'stopped', 'failed'].includes(result.status) ||
+        Object.values(result.receipts).includes('pending') || result.awaitingWorker?.length || result.departmentWaits?.length)) return;
+    if (!related && !['completed', 'stopped'].includes(result.status))
+      throw new Error('Historical lifecycle controls require an ended original task');
+    return result;
+  } finally { db.close(); }
+}
+
+// Match InboundDelegations.snapshot. An exit, a stopped process, and an applied
+// command are three different facts. Only a durable admission fence itself
+// certifies non-execution on a query.
+function stoppedSnapshot(config, store, row, base, grant, explicitlyStopped) {
+  const { request: original, commands } = row, { taskContext } = original;
+  const engine = new Engine({ repo: store, policy: () => {
+    const settings = store.settings();
+    return { version: key('mandate-v3', JSON.stringify({ rules: settings.policy.rules, mode: settings.eval.mode, sources: settings.policy.sources })) };
+  }, resultReview: { context: () => downstream.reviewContext(row, grant, config) } });
+  const consumption = command => command?.trigger && engine.commandReceipt(command.trigger.id)?.consumption;
+  const receipt = consumption(commands[original.commandId]);
+  const ticket = receipt?.outcome === 'applied' && receipt.ticketId ? store.tickets.get(receipt.ticketId) : undefined;
+  // A routed submit may still be waiting for its Router decision. A failed
+  // Worker report on an open ticket can also require recovery. Check both
+  // under the same transaction, before projecting or caching a result.
+  if (!explicitlyStopped && (ticket && !ticket.ended ||
+      row.phase === 'routed' && (!receipt || receipt.outcome === 'applied' && !ticket))) return;
+  const assignment = ticket && latestAssignment(ticket), report = assignment?.report;
+  const downstream = ticket && stoppedResults(store, ticket, assignment, config.instanceId);
+  const receipts = {}, awaitingWorker = [];
+  const waiting = new Set(ticket?.undelivered), pendingTriggers = new Set();
+  let hasControl = false;
+  for (const input of ticket?.inputs ?? []) if (waiting.has(input.id) && input.kind === 'trigger') {
+    pendingTriggers.add(input.triggerId);
+    if ((input.human || input.delegated) && !input.context) hasControl = true;
+  }
+  for (const [id, command] of Object.entries(commands)) {
+    receipts[id] = command.trigger ? id.startsWith('note:v1:') ? 'denied'
+      : (id === original.commandId ? receipt : consumption(command))?.outcome ?? 'pending'
+      : command.noteReceipt ?? command.helpReceipt ?? (row.phase === 'stopped'
+        ? command.request.operation === 'stop' ? 'applied' : 'ignored' : row.phase === 'failed' ? 'unavailable' : 'pending');
+    if (receipts[id] !== 'applied') continue;
+    const answer = command.request.help;
+    if (answer && ticket) {
+      const input = ticket.inputs.find(item => item.kind === 'worker-help' && item.answer.id === answer.id && item.answer.revision === answer.revision);
+      if (!input?.readAt || waiting.has(input.id)) awaitingWorker.push(id);
+    } else if (command.trigger && pendingTriggers.has(command.trigger.id)) awaitingWorker.push(id);
+  }
+  const rejected = receipts[original.commandId] && !['pending', 'applied'].includes(receipts[original.commandId]);
+  const question = ticket?.attention && !ticket.attention.answeredBy && ticket.attention;
+  const failedLaunch = assignment?.state === 'pending' && !assignment.startedAt && !assignment.deliveredAt &&
+    report?.state === 'failed' && report.undeliveredAtFailure?.length === ticket.undelivered.length &&
+    report.undeliveredAtFailure.every((id, i) => ticket.undelivered[i] === id);
+  const failure = ['blocked', 'failed'].includes(report?.state);
+  const stalled = failure && (!hasControl || failedLaunch) && failureStatus(ticket, reportReference(assignment),
+    { recovering: () => downstream.recovering(engine) }, 'delegation') === 'current' && report;
+  const status = row.phase === 'stopped' || ticket?.ended?.outcome === 'stopped' ? 'stopped'
+    : ticket?.ended?.outcome === 'completed' ? 'completed'
+    : row.phase === 'failed' || rejected || stalled?.state === 'failed' ? 'failed'
+    : stalled?.state === 'blocked' || question ? 'blocked' : ticket ? 'running' : 'pending';
+  const summary = status === 'running' && failure ? row.error : failedLaunch && status === 'failed'
+    ? 'Worker did not start. Review unconsumed inputs before continuing: ' + JSON.stringify(report.undeliveredAtFailure) + '\n' + report.summary
+    : report?.summary ?? row.error;
+  const help = ticket?.workerHelp;
+  const researchVerification = status === 'completed' && taskContext?.researchSource && assignment &&
+    store.get('process-runtime:research-verification:' + assignment.id);
+  const resultLink = (delegationId, assignmentId) => {
+    if (!taskContext || !ticket.assignments.some(item => item.id === assignmentId))
+      throw new Error('Artifact path has no matching original receiving assignment');
+    return { delegationId, parentInstanceId: row.source, parentTicketId: original.parentTicketId,
+      parentAssignmentId: original.parentAssignmentId, parentDecisionId: original.parentDecisionId, tools: original.tools,
+      childInstanceId: config.instanceId, childTicketId: ticket.id, childAssignmentId: assignmentId, childDecisionId: ticket.decisionId,
+      scope: taskContext.scope, strength: taskContext.strength, assignment: taskContext.assignment };
+  };
+  const snapshot = { ...base, status, receipts,
+    ...(ticket && liveTicket(ticket) && ['running', 'blocked'].includes(status) && { noteProtocol: 1 }),
+    ...(row.admissionFence && { admissionFence: row.admissionFence, executionStopped: true }),
+    ...(taskContext?.materialMode === 'pull' && { help: { sequence: help?.sequence ?? 0, requests: help?.requests ?? [],
+      ...(help?.failureAfterRead && help.failureAfterRead === help.sequence && { failureAfterRead: help.sequence }),
+      ...(help?.transferCount && { transferCount: help.transferCount }) } }),
+    ...(failedLaunch && status === 'failed' && { launchFailure: { inputIds: report.undeliveredAtFailure,
+      inputRevision: fingerprint(ticket.inputs), assignmentId: assignment.id } }),
+    ...(awaitingWorker.length && { awaitingWorker }), ...(researchVerification && { researchVerification }),
+    ...(ticket && { ticketId: ticket.id, assignmentId: assignment?.id }),
+    ...(assignment && taskContext && { lineage: [resultLink(original.delegationId, assignment.id)] }),
+    ...(summary && { summary }), ...(question && { question: { id: question.id, text: question.question } }) };
+  if (!ticket) return { ...snapshot, artifacts: [] };
+  // Reuse the business runtime's actual tree, decision, receipt and artifact
+  // composition. Its normal constructor opens writable Stores and starts recovery.
+  const runtime = Object.assign(Object.create(ProcessRuntime.prototype), { config, store, inbound: { resultLink },
+    original: downstream, delegated: downstream, taskFiles: { links: () => stoppedArtifactLinks(config, store, ticket) } });
+  const result = runtime.delegationResult(snapshot);
+  verifiedDelegationArtifacts(result);
+  return result;
+}
+
+// The public Store only decodes JSON. Enforce the same persisted bindings as
+// the original owner before a downstream response can become review evidence.
+const stoppedTools = z.array(z.enum(WORKER_TOOL_NAMES));
+const stoppedCapabilities = z.strictObject({ version: z.union([z.literal(1), z.literal(2)]), tools: stoppedTools, skills: WorkerSkillsSchema });
+const bindingId = z.string().min(1).max(200);
+const decisionText = max => z.string().trim().min(1).max(max);
+const stoppedDecisions = z.array(z.strictObject({
+  title: decisionText(120), situation: decisionText(400), options: z.array(decisionText(160)).max(5).optional(),
+  chosen: decisionText(240), rationale: decisionText(400), evidence: decisionText(200).optional(),
+  id: bindingId, at: z.iso.datetime(), tier: z.literal('L1'), actorRole: z.literal('department'), actorName: bindingId,
+  instanceId: bindingId, ticketId: bindingId, assignmentId: bindingId,
+}).refine(item => item.id === 'dec-' + key('worker-decision', item.instanceId, item.ticketId, item.assignmentId,
+  item.title, item.situation, JSON.stringify(item.options ?? []), item.chosen, item.rationale, item.evidence ?? '')));
+const stoppedWaits = z.array(z.strictObject({
+  id: bindingId, ownerInstanceId: bindingId, ownerOrganizationName: bindingId, ticketId: bindingId, assignmentId: bindingId,
+  decisionId: bindingId, reviewId: bindingId, responsibility: z.string().min(1).max(2000), requiredTools: stoppedTools.min(1).max(30),
+  instructions: z.string().min(1).max(100000), summary: z.string().min(1).max(1_000_000), at: z.string().min(1),
+})).max(60);
+const helpText = decisionText(1000), digest = z.string().regex(/^[a-f0-9]{64}$/);
+const stoppedHelp = z.strictObject({
+  sequence: z.number().int().nonnegative(), transferCount: z.number().int().nonnegative().optional(),
+  failureAfterRead: z.number().int().positive().optional(),
+  requests: z.array(z.strictObject({
+    preparation: z.strictObject({ source: helpText, action: helpText, inputDigest: digest, dependencyLockDigest: digest.nullable(),
+      conditionsDigest: digest, outputId: helpText.optional(), independent: z.literal(true).optional() }).optional(),
+    missing: helpText, purpose: helpText.optional(), version: helpText.optional(), checks: z.array(helpText).optional(),
+    searched: z.array(helpText).optional(), continuing: helpText.optional(), id: z.string().min(1), assignmentId: z.string().min(1),
+    revision: z.number().int().positive(), sequence: z.number().int().positive(), status: z.enum(['open', 'answered', 'resolved']),
+    forwarded: z.literal(true).optional(), superseded: z.literal(true).optional(),
+  })),
+});
+const draftOwner = { instanceId: bindingId, ticketId: bindingId, assignmentId: bindingId, receipt: GithubDraftReceiptSchema };
+const objectSha = z.string().regex(/^[a-f0-9]{40}$/), byteCount = z.number().int().nonnegative();
+const draftCheck = z.strictObject({ ...draftOwner, path: z.string().min(1).max(4096), blobSha: objectSha, bytes: byteCount });
+const gitEntry = z.strictObject({ mode: z.enum(['100644', '100755', '120000', '160000']), sha: objectSha }).nullable();
+const changedPath = z.strictObject({
+  path: z.string().min(1).refine(path => Buffer.byteLength(path) <= 320), status: z.enum(['A', 'M', 'D', 'T']),
+  before: gitEntry, after: gitEntry, bytes: byteCount.optional(), untrustedText: z.string().max(1024).optional(),
+}).refine(({ status, before, after, bytes, untrustedText: text }) => {
+  const regular = ['100644', '100755'].includes(after?.mode);
+  if ((status === 'A') !== (before === null) || (status === 'D') !== (after === null) || regular !== (bytes !== undefined)) return false;
+  return text === undefined || regular && Buffer.byteLength(text) === bytes && bytes <= 1024 &&
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(text) &&
+    createHash('sha1').update('blob ' + bytes + '\0').update(text).digest('hex') === after.sha;
+});
+const draftReceipt = z.strictObject({ ...draftOwner, evidence: z.strictObject({
+  baseSha: objectSha, candidateSha: objectSha, truncated: z.boolean(), changes: z.array(changedPath).max(8),
+}).optional() }).refine(({ evidence, receipt }) => !evidence || evidence.baseSha === receipt.baseSha &&
+  evidence.candidateSha === receipt.candidateSha &&
+  evidence.changes.reduce((sum, file) => sum + Buffer.byteLength(file.untrustedText ?? ''), 0) <= 2048);
+
+function verifyStoppedResult({ request, snapshot, accepted, commands }) {
+  const fence = snapshot.admissionFence;
+  if (fence && (fence.revision !== 1 || fence.submitId !== request.commandId || fence.requestHash !== fingerprint(request) ||
+      snapshot.status !== 'stopped' || snapshot.executionStopped !== true || snapshot.ticketId || snapshot.assignmentId ||
+      accepted || snapshot.receipts[request.commandId])) throw new Error('Invalid non-admission proof');
+  if (snapshot.awaitingWorker?.some(id => !snapshot.ticketId || snapshot.receipts[id] !== 'applied' ||
+      id !== request.commandId && !commands[id])) throw new Error('Invalid undelivered command binding');
+  if (snapshot.launchFailure && (snapshot.status !== 'failed' || !snapshot.ticketId || !snapshot.assignmentId ||
+      snapshot.launchFailure.assignmentId !== snapshot.assignmentId || !snapshot.launchFailure.inputRevision))
+    throw new Error('Invalid Worker launch failure');
+  if (request.taskContext?.materialMode !== 'pull') return;
+  if (!snapshot.help) {
+    if (snapshot.ticketId && snapshot.assignmentId && ['completed', 'stopped', 'failed', 'blocked'].includes(snapshot.status))
+      throw new Error('Missing final Worker help checkpoint');
+    return;
+  }
+  const { requests, sequence, transferCount = 0, failureAfterRead } = stoppedHelp.parse(snapshot.help);
+  if (failureAfterRead !== undefined && (failureAfterRead !== sequence ||
+      !requests.some(item => item.status === 'answered') || requests.some(item => item.status === 'open')))
+    throw new Error('Failure did not follow the current Worker help answers');
+  if (new Set(requests.map(item => item.id)).size !== requests.length ||
+      new Set(requests.map(item => item.sequence)).size !== requests.length ||
+      requests.some(item => item.sequence > sequence || item.revision > item.sequence ||
+        item.status !== 'resolved' && item.assignmentId !== snapshot.assignmentId ||
+        item.superseded && (!item.forwarded || item.status !== 'resolved')) ||
+      Math.max(0, ...requests.map(item => item.sequence)) !== sequence ||
+      requests.reduce((n, item) => n + item.revision, transferCount) !== sequence)
+    throw new Error('Worker help checkpoint has a gap or a stale assignment');
+}
+
+// Read only this ticket's outgoing rows. Preserve target order for parallel
+// results, registration order for files, and the prior paths for earlier rounds.
+function stoppedResults(store, ticket, assignment, instanceId) {
+  const bindings = store.db.prepare(`SELECT key, value FROM kv WHERE lower(key) GLOB 'process-delegation:out:*'
+    AND json_extract(value,'$.request.parentTicketId')=? ORDER BY rowid`).all(ticket.id)
+    .map(record => ({ name: record.key, ...JSON.parse(record.value) })).filter(row => !row.supply);
+  const ordered = [...bindings].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const find = (...target) => ordered.find(row => row.name === 'process-delegation:out:' + key(ticket.id, assignment.id, ...target));
+  const single = assignment && find();
+  const parallel = assignment?.executionTargets?.length > 1;
+  const current = !assignment ? [] : parallel ? assignment.executionTargets.map(id => find(id)).filter(Boolean)
+    : single ? [single] : ordered.filter(row => row.request.parentAssignmentId === assignment.id);
+  const results = current.flatMap(row => row.snapshot ?? []);
+  const route = store.get('process-delegation:route:' + ticket.origin.triggerId);
+  const target = assignment?.executionTarget ?? (typeof route === 'string' ? route : route?.target);
+  const remote = parallel || target && target !== 'local';
+  const paths = new Map(), decisions = new Map(), artifacts = new Map();
+  const local = stoppedDecisions.parse(store.get('worker-decisions:' + ticket.id) ?? []);
+  for (const decision of local) {
+    if (decision.instanceId !== instanceId || decision.ticketId !== ticket.id ||
+        !ticket.assignments.some(item => item.id === decision.assignmentId))
+      throw new Error('Worker decision has no matching original assignment');
+  }
+  for (const row of ordered) {
+    const { snapshot, request } = row;
+    if (!snapshot) continue;
+    if (snapshot.delegationId !== request.delegationId || snapshot.parentTicketId !== request.parentTicketId ||
+        snapshot.parentAssignmentId !== request.parentAssignmentId || snapshot.childInstanceId !== request.targetInstanceId)
+      throw new Error('Child response does not match the fixed assignment');
+    verifyStoppedResult(row);
+    const files = verifiedDelegationArtifacts(snapshot);
+    // Decision history follows the same fixed receiving task and path rules
+    // as artifact history, even when that producer supplied no files.
+    if (snapshot.decisionLineages)
+      verifiedDelegationArtifacts({ ...snapshot, artifacts: [], artifactLineages: snapshot.decisionLineages });
+    artifacts.set(snapshot, files);
+    const links = [...snapshot.lineage ?? [], ...snapshot.parallelLinks ?? []];
+    const chains = new Map(), parents = new Set();
+    for (const link of links) {
+      chains.set(link.childInstanceId, [...chains.get(link.parentInstanceId) ?? [], link]);
+      parents.add(link.parentInstanceId);
+    }
+    const leaves = [...chains.values()].filter(path => !parents.has(path.at(-1).childInstanceId));
+    for (const path of [...leaves, ...snapshot.artifactLineages ?? [], ...snapshot.decisionLineages ?? []]) {
+      const first = path[0];
+      if (!first || first.parentInstanceId !== instanceId || first.parentDecisionId !== request.parentDecisionId ||
+          first.parentTicketId !== ticket.id || first.delegationId !== request.delegationId ||
+          first.parentAssignmentId !== request.parentAssignmentId || fingerprint(first.tools) !== fingerprint(request.tools) ||
+          request.taskContext && ['scope', 'strength', 'assignment'].some(field => first[field] !== request.taskContext[field]))
+        throw new Error('Child lineage changed the accepted parent scope or grant');
+    }
+    const matches = (item, link) => item.instanceId === link.childInstanceId && item.ticketId === link.childTicketId;
+    for (const path of [...leaves, ...snapshot.artifactLineages ?? []])
+      if (files.some(item => matches(item, path.at(-1)))) paths.set(fingerprint(path), path);
+    const decisionPaths = [...leaves, ...snapshot.decisionLineages ?? []];
+    const history = stoppedDecisions.parse(snapshot.workerDecisions ?? []);
+    if (new Set(history.map(item => item.id)).size !== history.length) throw new Error('Worker decision has no matching delegated producer');
+    for (const item of history) {
+      if (!(item.instanceId === snapshot.childInstanceId && item.ticketId === snapshot.ticketId && item.assignmentId === snapshot.assignmentId) &&
+          !decisionPaths.some(path => matches(item, path.at(-1)) && item.assignmentId === path.at(-1).childAssignmentId))
+        throw new Error('Worker decision has no matching delegated producer');
+    }
+    // A normalizing parse must not change a decision already committed by
+    // the producer. The live owner compares the original fingerprints too.
+    if (history.some((item, i) => fingerprint(item) !== fingerprint(snapshot.workerDecisions[i])))
+      throw new Error('Child response withdrew a committed Worker decision');
+    for (const path of decisionPaths) if (snapshot.workerDecisions?.some(item =>
+      matches(item, path.at(-1)) && item.assignmentId === path.at(-1).childAssignmentId)) decisions.set(fingerprint(path), path);
+    if (snapshot.githubDraftReceipt !== undefined) snapshot.githubDraftReceipt = draftReceipt.parse(snapshot.githubDraftReceipt);
+    if (snapshot.githubDraftFileVerification) snapshot.githubDraftFileVerification = draftCheck.parse(snapshot.githubDraftFileVerification);
+    for (const draft of [snapshot.githubDraftReceipt, snapshot.githubDraftFileVerification]) if (draft &&
+        !leaves.some(path => matches(draft, path.at(-1)) && draft.assignmentId === path.at(-1).childAssignmentId))
+      throw new Error('Draft receipt does not belong to the current delegated producer');
+    const holds = stoppedWaits.parse(snapshot.departmentWaits ?? []);
+    if (new Set(holds.map(wait => wait.id)).size !== holds.length) throw new Error('Department wait does not belong to the fixed receiving assignment path');
+    for (const wait of holds) if (!links.some(link => wait.ownerInstanceId === link.childInstanceId &&
+        wait.ticketId === link.childTicketId && wait.assignmentId === link.childAssignmentId && wait.decisionId === link.childDecisionId))
+      throw new Error('Department wait does not belong to the fixed receiving assignment path');
+  }
+  const waits = store.keys('process-department:wait:').map(name => store.get(name)).filter(wait =>
+    wait.ticketId === ticket.id && liveTicket(ticket) && ticket.decisionId === wait.decisionId && assignment?.id === wait.assignmentId &&
+    assignment.state !== 'ended' && assignment.resultReviews?.some(review => review.id === wait.reviewId && !review.decision) &&
+    !assignment.resultReviews.at(-1)?.decision);
+  const proof = (field, name) => {
+    if (remote) return results.find(child => child[field])?.[field];
+    const value = store.get(name);
+    if (value) {
+      if (value.instanceId !== instanceId || value.ticketId !== ticket.id || value.assignmentId !== assignment.id)
+        throw new Error('Stored draft receipt does not belong to this Worker assignment');
+      return (field === 'githubDraftReceipt' ? draftReceipt : draftCheck).parse(value);
+    }
+    return value;
+  };
+  return {
+    results: () => results,
+    artifacts: () => bindings.flatMap(row => artifacts.get(row.snapshot) ?? []),
+    artifactLineages: () => [...paths.values()],
+    decisionLineages: () => [...decisions.values()],
+    workerDecisionsForTicket() {
+      const all = [...local, ...ordered.flatMap(row => row.snapshot?.workerDecisions ?? [])];
+      return [...new Map(all.map(item => [item.id, item])).values()].sort((a, b) => a.at.localeCompare(b.at));
+    },
+    // Incoming machine triggers carry their handoff in taskContext. Only
+    // Gateway "new" commands can establish a predecessorWorkRef.
+    predecessorArtifacts: () => [],
+    departmentWaitsForTicket: () => [...waits, ...results.flatMap(child => child.departmentWaits ?? [])],
+    githubDraftReceipt: (id, aid) => proof('githubDraftReceipt', 'process-runtime:github-draft:receipt:' + key(id, aid)),
+    githubDraftFileVerification: (id, aid) => proof('githubDraftFileVerification',
+      'process-runtime:github-draft:file-check:' + JSON.stringify([id, aid])),
+    recovering(engine) {
+      const intent = store.get('process-retry:intent:' + key('explicit-retry', ticket.id, assignment.id));
+      if (intent && liveTicket(ticket) && assignment.state !== 'ended' && ['pending', 'prepared'].includes(intent.phase) && intent.ticketId === ticket.id &&
+          intent.assignmentId === assignment.id && intent.context === fingerprint([ticket.decisionId, ticket.mandate, ticket.origin,
+            assignment.id, assignment.executionTarget, ...(assignment.executionTargets?.length ? [assignment.executionTargets] : []), assignment.continuation]))
+        return !current.some(row => row.request.parentDecisionId === ticket.decisionId && row.replacement?.operationId === intent.id && row.replacement.needsDecision);
+      const review = assignment.resultReviews?.at(-1), report = assignment.report;
+      return reviewRecovering(engine.pendingReview(ticket)) || waits.length > 0 || remote && current.some(row =>
+        !row.stopped && !row.replacement && row.request.parentDecisionId === ticket.decisionId && row.request.parentAssignmentId === assignment.id &&
+        (row.handoff?.stopping || reviewRecovering(review) && row.reviewId === review.id && review.summary === report.summary &&
+          report.at <= review.at || row.error && row.retryAt !== undefined &&
+          report.summary === 'Child connection or command outcome is unavailable. The fixed task will be queried again; no replacement task was created.'));
+    },
+    reviewContext({ request: original, source }, grant, config) {
+      const stored = store.get('process-runtime:worker-capabilities:' + ticket.id);
+      const saved = stored && stoppedCapabilities.parse(stored);
+      const basis = ticket.mandate.basis;
+      let ceiling = config.workerTools;
+      if (basis.via === 'delegation') {
+        const authority = { delegationId: original.delegationId, parentInstanceId: source, parentTicketId: original.parentTicketId,
+          parentAssignmentId: original.parentAssignmentId, parentDecisionId: original.parentDecisionId, tools: original.tools };
+        const granted = stoppedTools.optional().parse(store.get('process-delegation:granted-tools:' + original.delegationId));
+        ceiling = config.allowedParents.includes(source) && fingerprint(authority) === fingerprint(basis.delegation)
+          ? original.tools.filter(name => grant?.tools.includes(name) && (!granted || granted.includes(name))) : [];
+      }
+      const tools = reviewGrantSet(ceiling.filter(name => config.workerTools.includes(name) &&
+        (!saved || saved.tools.includes(name))), saved?.tools);
+      const skills = (config.workerSkills ?? []).filter(name => !saved || saved.skills.includes(name));
+      const evidence = child => child && fingerprint([child.delegationId, child.childInstanceId, child.ticketId, child.assignmentId,
+        child.status, child.summary, verifiedDelegationArtifacts(child), ...[child.githubDraftReceipt, child.githubDraftFileVerification,
+          child.admissionFence, child.launchFailure, child.researchVerification, child.help].filter(Boolean)]);
+      const row = single, first = parallel ? current[0] : row;
+      const authority = parallel ? { targets: assignment.executionTargets, tools, ...(current.length && {
+        result: results.length !== current.length ? undefined : current.length === 1 && !first.parallelTarget
+          ? evidence(first.snapshot) : fingerprint(results.map(evidence)), stopped: current.some(item => item.stopped) }) }
+        : { target, tools, ...(row && { result: evidence(row.snapshot), stopped: row.stopped }) };
+      const delegation = withReviewTransport(authority, { error: parallel ? current.find(item => item.error)?.error : row?.error,
+        ...(first?.handoff?.recoveryGeneration && { recoveryGeneration: first.handoff.recoveryGeneration }) });
+      return { delegation, capabilities: { tools, skills } };
+    },
+  };
+}
+
+function stoppedArtifactLinks(config, store, ticket) {
+  const file = join(config.stateDir, 'task-files.json');
+  const index = existsSync(file) && JSON.parse(readFileSync(file, 'utf8'));
+  if (index && (index.version !== 1 || !index.tasks || Array.isArray(index.tasks))) throw new Error('Invalid task file index');
+  // A committed report may precede publication of its HTTP index.
+  const task = store.get('process-task-files:publish:' + ticket.id) ?? index?.tasks?.[ticket.id];
+  if (!task) return [];
+  const canonical = path => existsSync(path) ? realpathSync.native(path) : resolve(path);
+  if (!isAbsolute(task.workspace) || !ticket.execution?.directory || !isAbsolute(ticket.execution.directory) ||
+      relative(canonical(task.workspace), canonical(ticket.execution.directory)) || !Array.isArray(task.artifacts))
+    throw new Error('Invalid task workspace binding');
+  const versions = task.versions ?? [], bundle = task.currentBundle;
+  if (bundle && task.artifacts.some(item => !versions.some(version => version.path === item.path &&
+      version.assignmentId === bundle.assignmentId && version.version.bundle === bundle.bundle)))
+    throw new Error('Invalid current artifact bundle');
+  const prefix = '/jarvis/api/system/' + encodeURIComponent(config.instanceId) + '/artifacts/' + encodeURIComponent(ticket.id) + '/';
+  return [...versions, ...task.artifacts.filter(item => !versions.some(version => version.path === item.path))].map(item => {
+    const { version, assignmentId } = item;
+    if (version && (version.path !== item.path || !ticket.assignments.some(entry => entry.id === assignmentId)))
+      throw new Error('Invalid artifact assignment binding');
+    const path = item.path.split('/').map(encodeURIComponent).join('/');
+    const url = prefix + (version ? '@version/' + encodeURIComponent(assignmentId) + '/' + (version.bundle ?? version.sha256) + '/' : '') + path;
+    return { title: item.title ?? item.path, url, downloadUrl: url + '?download=1', ...(version && { assignmentId, version }) };
+  });
 }
 
 // A stopped process alone cannot prove that its host-side work has drained.
@@ -90,7 +520,8 @@ function stoppedSessions({ instanceId, stateDir, workspace }) {
           OR json_extract(value,'$.state') IS NOT state OR json_extract(value,'$.id') IS NOT id
           OR json_extract(value,'$.hash') IS NOT hash OR json_extract(value,'$.input.sessionId') IS NULL
           OR json_extract(value,'$.input.sessionId') NOT IN (SELECT id FROM sessions)
-          LIMIT 1`).get() || journal.db.prepare('SELECT 1 FROM shell_attempts_v1 WHERE pending IS NOT 0 LIMIT 1').get()) return false;
+          LIMIT 1`).get() || journal.db.prepare(`SELECT 1 FROM shell_attempts_v1
+            WHERE pending IS NOT 0 OR json_extract(value,'$.sweep')=1 LIMIT 1`).get()) return false;
       if (NativeHost.prototype.uncertainBackground.call({ journal }).length) return false;
       const bindings = new Map();
       for (const { id, value } of journal.db.prepare('SELECT id, value FROM sessions').all()) {
@@ -349,6 +780,7 @@ export class ProcessManager {
   #spawnTimes = new WeakMap();
   #delegationObservers = new Set();
   #delegationProgress = new Map();
+  #stoppedQueries = new WeakMap();
   constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials, getCredentials = () => credentials, executionHeld = false,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
       { preset, credentials: getCredentials(), ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
@@ -1026,6 +1458,7 @@ export class ProcessManager {
     replaceAtomic(temporary, file);
   }
   saveChildIntent(item, explicitlyStopped) {
+    this.#stoppedQueries.delete(item);
     const instanceId = item.config.instanceId;
     if (instanceId !== 'root') {
       const file = join(item.config.stateDir, 'child-runtime-intent.json'), temporary = `${file}.${randomUUID()}.tmp`;
@@ -1097,8 +1530,11 @@ export class ProcessManager {
       generation: item.generation, hostPid: process.pid, pid: item.child?.pid ?? null, event, ...extra }) + '\n');
     this.record();
   }
-  async exclusive(item, work, { kind = 'lifecycle', queue = false } = {}) {
+  async exclusive(item, work, { kind = 'lifecycle', queue = false, delegationRead = false } = {}) {
     if (item.operation && !queue && item.operationKind !== 'management') throw new Error('Instance lifecycle operation already in progress');
+    // Retire reads at enqueue time. A delayed query may finish its own callers
+    // but cannot repopulate the cache beyond a write, resume or lifecycle change.
+    if (!delegationRead) this.#stoppedQueries.delete(item);
     const previous = item.operation;
     const operation = (previous ? previous.catch(() => {}) : Promise.resolve()).then(work);
     item.operation = operation; item.operationKind = kind;
@@ -1250,6 +1686,7 @@ export class ProcessManager {
     });
   }
   async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false, previousManagement, verified) {
+    this.#stoppedQueries.delete(item);
     this.#assertExecutionAllowed();
     guard?.();
     if (this.closing) throw new Error('Runtime manager is closing');
@@ -1673,6 +2110,45 @@ export class ProcessManager {
     this.researchReader = read;
     return () => { if (this.researchReader === read) this.researchReader = undefined; };
   }
+  #canReadStopped(item) {
+    return this.entry === childEntry && !this.executionHeld && item.phase === 'stopped' &&
+      !item.child && !item.peer && !item.bridge && !item.native && !item.cleanupPending && !item.pendingManagementCleanup;
+  }
+  #queryStopped(source, target, request) {
+    const sourceId = source.config.instanceId, config = target.config, revision = this.configurationRevision;
+    const id = JSON.stringify([sourceId, request.delegationId]);
+    let cache = this.#stoppedQueries.get(target);
+    if (!cache) this.#stoppedQueries.set(target, cache = new Map());
+    const prior = cache.get(id);
+    const { commandId, text, questionId, ...binding } = request;
+    // The tuple locates data, never grants authority. A forged assignment,
+    // changed lineage, or different material cannot join even an in-flight read.
+    // Compare the complete parsed parent data without rehashing long inputs.
+    if (prior && prior.config === config && prior.revision === revision && prior.source === source.config &&
+        isDeepStrictEqual(prior.binding, binding) && (!prior.stamp ||
+          performance.now() < prior.expires && prior.stamp === stoppedDelegationStamp(target)))
+      return prior.result.then(value => structuredClone(value));
+    const entry = { config, revision, source: source.config, binding };
+    const forget = () => { if (cache.get(id) === entry) cache.delete(id); };
+    entry.result = this.exclusive(target, () => {
+      if (!this.#canReadStopped(target) || this.cleanupIntent(target)?.pending) return;
+      if (target.config !== config || source.config !== entry.source || this.instances.get(config.instanceId) !== target ||
+          this.instances.get(sourceId) !== source) throw new Error('Delegation instance generation is no longer active');
+      const grant = source.config.delegationTargets.find(item => item.instanceId === config.instanceId);
+      const stamp = stoppedDelegationStamp(target);
+      if (!stamp) return;
+      const snapshot = readStoppedDelegation(config, sourceId, request, grant, target.explicitlyStopped === true);
+      if (!snapshot) return;
+      if (stamp !== stoppedDelegationStamp(target)) throw new Error('Delegation binding changed during query');
+      entry.stamp = stamp;
+      entry.expires = performance.now() + 500;
+      setTimeout(forget, 500).unref();
+      return snapshot;
+    }, { kind: 'management', queue: true, delegationRead: true });
+    cache.set(id, entry);
+    if (cache.size > 32) cache.delete(cache.keys().next().value);
+    return entry.result.finally(() => { if (!entry.stamp) forget(); }).then(value => structuredClone(value));
+  }
   async delegate(source, sourceGeneration, input, { managementOwner } = {}) {
     const request = DelegationRequestSchema.parse(input), control = ['query', 'stop'].includes(request.operation);
     const current = (item, generation, peer) => {
@@ -1687,6 +2163,8 @@ export class ProcessManager {
     const target = this.instances.get(request.targetInstanceId);
     // A historical query or stop is checked against the receiving ticket's immutable parent binding.
     if (!target || !control && (!capability || !target.config.allowedParents.includes(sourceId))) throw new Error('Delegation relationship is not mutually allowed');
+    const readStopped = request.operation === 'query' && this.#canReadStopped(target);
+    if (!readStopped) this.#stoppedQueries.delete(target);
     const sourceOwner = source.peer, sourceEpoch = source.stopEpoch, targetEpoch = target.stopEpoch;
     const guard = (fencing = false) => {
       // Model/config validation, resolving an existing operation, and readiness
@@ -1732,7 +2210,11 @@ export class ProcessManager {
     if (request.operation === 'submit' && (!capability.tools.length || !request.tools.length)) throw new Error('Delegation submission requires shared read-only tools');
     const context = request.taskContext;
     if (context?.researchSource) throw new Error('Only the host may supply a research snapshot');
-    if (!managementOwner && this.autoWakeChildren && target.phase !== 'running'
+    // Leave the serialized read before waking the child. Startup itself needs
+    // that lifecycle slot. An inconclusive read must follow the original
+    // recovery path, including the exact persisted parent binding check.
+    let result = readStopped ? await this.#queryStopped(source, target, request) : undefined;
+    if (result === undefined && !managementOwner && this.autoWakeChildren && target.phase !== 'running'
       && (!control || (request.operation === 'query' && source.phase === 'running' && !this.closing && !target.explicitlyStopped
         && target.config.allowedParents.includes(sourceId) && this.hasPendingIncomingDelegation(target, request)))) {
       await this.ensureRunningForDelegation(source, target, guard);
@@ -1763,9 +2245,8 @@ export class ProcessManager {
       DelegationRequestSchema.parse(request);
     }
     if (!control) guard();
-    const targetGeneration = target.generation, targetPeer = target.peer, sourcePeer = source.peer;
-    let result;
-    if (control && target.phase !== 'running') {
+    const targetGeneration = target.generation, targetPeer = target.peer;
+    if (result === undefined && control && target.phase !== 'running') {
       result = await this.exclusive(target, async () => {
         // A query queued behind a restart must use the replacement live owner, not stop that newly ready generation.
         if (target.phase === 'running' && target.peer && !target.cleanupPending)
@@ -1796,7 +2277,7 @@ export class ProcessManager {
           else await this.releaseReader(target, owner);
         }
       }, { kind: 'management', queue: true });
-    } else {
+    } else if (result === undefined) {
       current(target, targetGeneration);
       result = await (control ? targetPeer.call('lifecycle.delegation', { sourceInstanceId: sourceId, request }, 30000)
         : target.native ? target.native.wire.call('delegation', { sourceInstanceId: sourceId, request }) : targetPeer.call('delegation', { sourceInstanceId: sourceId, request }));
@@ -1805,7 +2286,7 @@ export class ProcessManager {
     if (managementOwner) {
       if (source.management !== managementOwner || managementOwner.ended) throw new Error('Delegation cleanup owner changed');
     } else {
-      current(source, sourceGeneration, sourcePeer);
+      current(source, sourceGeneration, sourceOwner);
       this.#delegationActivity(source, target, request, result);
     }
     return result;
@@ -1852,6 +2333,7 @@ export class ProcessManager {
   // A newly closed admission gate needs observations taken after that gate.
   // In-flight callers keep their own cache and cannot evict the new reads.
   invalidateStateReads() {
+    this.#stoppedQueries = new WeakMap();
     this.#observing = new WeakMap();
     this.#stateReads = new WeakMap();
   }
@@ -2003,7 +2485,10 @@ export class ProcessManager {
     const method = String(request?.method ?? 'GET').toUpperCase();
     const isSettingsRead = inspection && request?.inspection !== false && request?.method === 'GET' && request.path === 'settings' && request.body === undefined;
     const isMutating = method !== 'GET' && method !== 'HEAD';
-    if (isMutating) this.stoppedSettingsCache.delete(id);
+    if (isMutating) {
+      this.#stoppedQueries.delete(item);
+      this.stoppedSettingsCache.delete(id);
+    }
     const before = isSettingsRead && this.stoppedSettingsSignature(item);
     if (isSettingsRead && !before) this.stoppedSettingsCache.delete(id);
     let cache;
@@ -2447,6 +2932,7 @@ export class ProcessManager {
     return (await drain.work).get(request.token);
   }
   async stopInstance(item, { preserveDepartmentWaits = false, suspendInFlight = false } = {}) {
+    this.#stoppedQueries.delete(item);
     clearTimeout(item.businessIdleTimer); item.businessIdleTimer = undefined;
     if (item.phase !== 'stopping') this.beginStop(item, 'Organization runtime stopped');
     const failures = [];

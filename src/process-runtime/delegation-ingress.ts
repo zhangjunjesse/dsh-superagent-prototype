@@ -1,4 +1,6 @@
 /** Durable machine ingress. It never creates a human UserTurn or writes a Ticket directly. */
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import { artifactIdentity, type ArtifactReference } from './artifact-contract.ts'
 import { workerHelpSnapshot } from '../core/worker-help.ts'
 import { Engine, failureStatus, key, latestAssignment, liveTicket, reportReference, reviewRecovering, type Assignment, type DelegationAuthority, type Mandate, type Trigger, type Ticket } from '../core/index.ts'
@@ -10,7 +12,7 @@ import { DelegationRequestSchema, type DelegationEnvelope, type DelegationReques
 import { WorkerToolSchema } from './worker-capabilities.ts'
 import { DelegationTaskConstraintSchema, mergeDelegationSourceInputs } from '../sources/delegation-context.ts'
 import { MAX_PREPARATION_ATTEMPTS, PREPARATION_WINDOW_MS, PROCESS_CLOSE_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS,
-  continuedPreparation, preparationInvocation, preparationLaunch, preparationText, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
+  continuedPreparation, preparationInvocation, preparationLaunch, preparationMessage, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationInvocation } from './delegation-preparation.ts'
 import { decodeHistory, historyView, inboundHistory, receiveHistory, type HistoryReader } from './delegation-history.ts'
 import { hasAutoRepairGrant, researchReceipts } from './research-receipt.ts'
 import type { ProcessRunResult } from './runtime.ts'
@@ -25,7 +27,7 @@ export function acceptsNote(snapshot: DelegationSnapshot): boolean {
 interface Command { noteReceipt?: 'applied'; helpReceipt?: 'applied' | 'ignored'; request: DelegationRequest; hash: string; at: string; trigger?: Trigger }
 interface Continuation { originId: string; previousId: string }
 interface PreparationAttempt {
-  continuation?: Continuation; completedNormally?: true
+  continuation?: Continuation; completedNormally?: true; deterministic?: true
   number: number; deadlineAt: number; bindingHash: string; retryAt?: number; suspendedNonce?: number; pausedAt?: number
   saved?: { summaryHash: string; call?: PreparationCall }
 }
@@ -70,7 +72,7 @@ export const sameDelegationParent = (a: DelegationRequest, b: DelegationRequest)
   && fingerprint(a.tools) === fingerprint(b.tools) && fingerprint(a.path) === fingerprint(b.path)
   && fingerprint(a.lineage ?? []) === fingerprint(b.lineage ?? [])
   && fingerprint(taskMaterial(a) ?? null) === fingerprint(taskMaterial(b) ?? null)
-type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[] }
+type Config = { instanceId: string; allowedParents?: string[]; workerTools: string[]; stateDir?: string; deterministicPreparation?: boolean }
 /** Only a receipt read may reconcile an interrupted invocation. */
 export interface PreparationHost {
   historyIndex?: HistoryReader
@@ -493,7 +495,7 @@ export class InboundDelegations {
         this.store.set(incoming(request.delegationId), row)
         // A never-admitted submit is fenced by the durable tombstone alone.
         // Management-only owners cannot cancel Sessions or execute preparation.
-        if (this.jobs.has(request.delegationId) && row.preparation) {
+        if (this.jobs.has(request.delegationId) && row.preparation && !row.preparation.deterministic) {
           const { sessionKey, requestId } = invocationFor(request.delegationId, row.preparation)
           await this.callbacks.cancel(sessionKey, requestId)
         }
@@ -637,6 +639,9 @@ export class InboundDelegations {
   }
   /** Rebuild for the active invocation only. A checkpoint or prior turn cannot supply this identity. */
   preparationCard(id: string, invocation: PreparationInvocation) {
+    return this.preparationPayload(id, invocation).text
+  }
+  private preparationPayload(id: string, invocation: PreparationInvocation) {
     const active = this.activePreparation(id, invocation)
     if (!active) throw new Error('Delegation preparation is no longer authorized')
     const { request } = active.row, context = request.taskContext
@@ -649,7 +654,7 @@ export class InboundDelegations {
     } catch {
       // Keep the original paged preparation. admitPrepared revalidates unconditionally.
     }
-    return preparationText(request, index
+    return preparationMessage(request, index
       ? (position, limit) => index.entries[position] ? this.preparationView(id, invocation, position, limit) : undefined : undefined,
       active.attempt.continuation?.previousId, inline)
   }
@@ -727,9 +732,29 @@ export class InboundDelegations {
     }
     this.fail(id, row, result.error ?? 'Child brain did not prepare the delegated task')
   }
+  /** Save the whole local result in one commit, without creating a fictitious
+   * native turn or a reusable Session. The normal admission transaction follows. */
+  private prepareDirectly(id: string, invocation: PreparationInvocation, launch: PreparationAttempt, summary: string) {
+    // Business children inherit only an allowlist of environment variables.
+    // The instance owner may opt out in its existing state directory.
+    if (launch.number !== 1 || launch.continuation || launch.suspendedNonce || this.config.deterministicPreparation === false
+      || this.config.stateDir && existsSync(join(this.config.stateDir, '.disable-deterministic-preparation'))) return false
+    return this.store.atomic(() => {
+      const active = this.activePreparation(id, invocation)
+      if (!active || active.attempt.bindingHash !== launch.bindingHash || active.attempt.saved || active.row.summary !== undefined)
+        throw new Error('Delegation changed before saving preparation')
+      const { row, attempt } = active
+      if (this.allowedTools(row).length !== row.request.tools.length) return false
+      attempt.saved = { summaryHash: fingerprint(summary) }
+      attempt.deterministic = true; attempt.completedNormally = true
+      row.summary = summary; row.prepared = true
+      this.store.set(incoming(id), row)
+      return true
+    })
+  }
   private async runAttempt(id: string, launch: PreparationAttempt, request: DelegationRequest) {
     const { number } = launch
-    let result: ProcessRunResult
+    let result: ProcessRunResult | 'deterministic'
     try {
       const invocation = invocationFor(id, launch)
       const active = () => this.activePreparation(id, invocation)
@@ -742,13 +767,14 @@ export class InboundDelegations {
         if (!active()) throw new Error('Delegation changed while reading history')
         this.store.set(name, index ?? null)
       }
-      const text = preparationLaunch(this.preparationCard(id, invocation))
+      const { text, summary } = this.preparationPayload(id, invocation)
       if (!active()) throw new Error('Delegation changed before preparing')
       if (number > 1 && !retryFits(Date.now(), attempt.deadlineAt)) throw new Error('Delegation preparation retry deadline reached')
-      result = await this.callbacks.prepare(id, text, invocation)
+      result = summary && this.prepareDirectly(id, invocation, launch, summary)
+        ? 'deterministic' : await this.callbacks.prepare(id, preparationLaunch(text), invocation)
     }
     catch (error) { result = { status: 'failed', text: '', error: String(error) } }
-    if (this.finishAttempt(id, number, result)) this.admitPrepared(id)
+    if (result === 'deterministic' || this.finishAttempt(id, number, result)) this.admitPrepared(id)
   }
   private track(id: string, number: number, start: () => Promise<void>) {
     const job = Promise.withResolvers<void>()
@@ -818,6 +844,16 @@ export class InboundDelegations {
         this.store.set(name, row)
       }
       if (row.phase !== 'preparing' || attempt?.retryAt !== undefined) continue
+      // A committed local result has no host receipt. Reproduce it from the
+      // immutable original command before tick rechecks admission and submits.
+      if (attempt?.deterministic) {
+        if (!row.prepared || !attempt.completedNormally || attempt.number !== 1 || attempt.continuation || attempt.suspendedNonce
+          || !row.summary || attempt.saved?.call || attempt.saved?.summaryHash !== fingerprint(row.summary)
+          || !this.originalSubmit(id, row)
+          || preparationMessage(row.request, undefined, undefined, invocationFor(id, attempt)).summary !== row.summary)
+          this.fail(id, row, 'The saved local preparation no longer matches the original delegation')
+        continue
+      }
       // An older shutdown could write prepared=true from a tool save alone.
       // Verify the original durable receipt again before admitting that checkpoint.
       if (row.prepared && attempt) {

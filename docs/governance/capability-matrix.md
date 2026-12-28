@@ -270,3 +270,14 @@ RSI-2、RSI-3 维持 L3。真实工单查询、研发制品下载、独立原测
 | 网页「系统升级」弹窗、静默重连、草稿保护与跨页同步 | L3。59 项 JSDOM 界面测试 + 31 项人话文案门禁 + 真实无头 Chrome CDP 点击升级与重启自动重连保草稿实测通过 | 真实多窗口日常使用与人工实机点击验收（L4） |
 
 四项组合能力当前评级上限为 **L3**。未部署本机 4318，未在生产组织中由大模型自主完成端到端开发并升级，不申报 L4–L6 或跨代能力提升。
+
+## 2026-12-28 · 效率重构 Wave 1 与 Wave 2 共享工作区中枢（分支 `feat/efficiency-wave1-wave2`）
+
+| 能力 | 本地证据上限 | 仍需验证 / 边界 |
+|---|---|---|
+| Wave 1 运行时与核心 5 项提速（材料快路径、O(1) 委派索引、停机直查 SQLite、51 KB 稳定提示词、Worker 60s/600s 超时与 YAML 迁移、仓库检索/批读/树列表、确定性 `delegation_prepare`） | **L3**。真实 SQLite、真实子进程与受控模型实测（25 项 Vitest + 24 项 `wave1-runtime` + `bundle-patch` + 既有 10 组核心 Vitest 全部通过；单文件本地读 16 文件 2.8 MB 耗时 131.83 ms / P95 9.69 ms；委派索引 22.79 ms → 0.48 ms；218 并发停机只读 0 次 `management-open`） | 在线 4318 升级后由真实外部大模型跑通完整多部门业务工单的端到端总耗时对比（L4） |
+| Wave 2 共享工作区引擎（Bare Hub、热工作槽池、非 Git 三层叠加与三路写回、水位 GC 与原子隔离非递归清理） | **L3**。真实 Git 仓库/子模块/引用事务钩子、真实本地文件系统与 SQLite 实测（`workspace-hub.test.mjs` **113/113、2,132 断言**，热槽复用 159–236 ms / 0 ms 安装），经 14 轮独立只读对抗复审放行 | 原生 Windows 宿主实测；与真实 `OriginalProcess` 自动派单的闭环集成（Wave 2C） |
+| Wave 2 服务端 API、人话 UI 与自升级兼容（10 个鉴权路由、项目资产/交付/恢复槽位/空间清理 UI、外置 `stateDir` 嵌套共享库回退兼容） | **L3**。真实 `createApp` / DSH 路由处理、JSDOM + `identity.js` 真实响应解析与冷备还原测试（`workspace-hub-api` **86/86**、`workspace-hub-ui` **71/71**、`self-update` **319/319**、`plain-language-copy` **32/32**） | 在线 4318 实机 Chrome 页面交互与真实多部门交付验收（L4） |
+| `OriginalProcess` / `src/executor/dsh.ts` 自主执行自动借用热工作槽与自动发布 `refs/sj/tasks/<workRef>/rN` | **L0**（留作 Wave 2C）。当前常规自主派单仍沿用原 `ticket.execution.directory`，未自动绑定热工作槽 | Wave 2C 接线及真实多部门工单闭环实测 |
+
+组合能力当前证据上限：**Wave 1 + Wave 2 已交付组件为 L3**；包含自动借槽派单的完整端到端愿景因 Wave 2C 尚未接线按最低级记为 **L0**。不宣称 L4–L6 或跨代能力提升。

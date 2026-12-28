@@ -605,6 +605,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-department-github-account.spec.tsx` | Optional organization GitHub account, guarded edits, verification and independent receiving settings |
 | `tests/panel-parent-repository.spec.tsx` | Organization project sources, selection conflicts, unavailable parents, read permissions and navigation |
 | `tests/parent-repository-worker.spec.ts` | Per-task project bindings and authorized reads from the fixed Git version |
+| `tests/wave1-efficiency.spec.ts` | Single-file material fast-path, indexed delegation lookup, expanded repository tools and deterministic delegation preparation |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |

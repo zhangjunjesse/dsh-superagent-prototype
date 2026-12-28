@@ -45,32 +45,46 @@ const questionPollMs = 3_000
 const parentIndex = 'process_delegation_parent_v1'
 const outgoingRows = "lower(key) GLOB 'process-delegation:out:*'"
 const parentId = "json_extract(value,'$.request.parentTicketId')"
-const parentIndexSql = `CREATE INDEX ${parentIndex} ON kv(${parentId}) WHERE ${outgoingRows}`
-
-/** Rebuild a missing or incompatible directory only after reading the original records for this call. */
-function bindingEntriesFor(store: Store, ticketId: string, order: 'key' | 'rowid' = 'key') {
-  const { db } = store
-  if (db) {
-    const definition = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name=?").get(parentIndex)
-    if (definition?.sql === parentIndexSql) {
-      // Preserve the persisted key for legacy parallel assignments and the artifact projection's row order.
-      const records = db.prepare(`SELECT key, value FROM kv INDEXED BY ${parentIndex} WHERE ${outgoingRows}
-        AND ${parentId}=? ORDER BY ${order}`).all(ticketId).map(record => ({
-        name: String(record.key) as ReturnType<typeof outgoing>, row: JSON.parse(String(record.value)) as Binding,
-      }))
-      if (records.every(({ row }) => row.request.parentTicketId === ticketId)) return records
-    }
-  }
-  const rows = store.keys(outgoing).map(name => ({ name, row: store.get(name)! })).filter(({ row }) => row.request.parentTicketId === ticketId)
-  if (db) {
-    try { store.atomic(() => db.exec(`DROP INDEX IF EXISTS ${parentIndex}; ${parentIndexSql}`)) }
-    catch { /* The current read already used the full authoritative set. Do not infer an empty directory. */ }
-  }
-  return rows
+const targetColumn = "json_extract(value,'$.request.targetInstanceId')"
+const delegationColumn = "json_extract(value,'$.request.delegationId')"
+const indexes = {
+  [parentIndex]: parentId,
+  process_delegation_target_v1: `${targetColumn}, ${parentId}`,
+  process_delegation_id_v1: delegationColumn,
 }
 
-function bindingsFor(store: Store, ticketId: string): Binding[] {
-  return bindingEntriesFor(store, ticketId).map(entry => entry.row)
+/** Build from existing rows on first use. Never trust a same-named index with a different definition. */
+function bindingSource(store: Store, name: keyof typeof indexes): string {
+  const { db } = store, sql = `CREATE INDEX ${name} ON kv(${indexes[name]}) WHERE ${outgoingRows}`
+  const definition = db.prepare("SELECT sql FROM sqlite_schema WHERE type='index' AND name=?").get(name)
+  if (definition?.sql !== sql) {
+    try { store.atomic(() => db.exec(`DROP INDEX IF EXISTS ${name}; ${sql}`)) }
+    catch {
+      // A read-only or busy database still has the authoritative rows. Ignore any incompatible index.
+      return `kv NOT INDEXED WHERE ${outgoingRows}`
+    }
+  }
+  return `kv INDEXED BY ${name} WHERE ${outgoingRows}`
+}
+
+function bindingEntriesFor(store: Store, ticketId: string, order: 'key' | 'rowid' = 'key', target?: string) {
+  const { db } = store
+  const matches = (row: Binding) => row.request.parentTicketId === ticketId && (target === undefined || row.request.targetInstanceId === target)
+  if (db) {
+    const source = bindingSource(store, target === undefined ? parentIndex : 'process_delegation_target_v1')
+    // Preserve the persisted key for legacy parallel assignments and the artifact projection's row order.
+    const parameters = target === undefined ? [ticketId] : [ticketId, target]
+    const records = db.prepare(`SELECT key, value FROM ${source} AND ${parentId}=?
+      ${target === undefined ? '' : `AND ${targetColumn}=?`} ORDER BY ${order}`).all(...parameters).map(record => ({
+      name: String(record.key) as BindingKey, row: JSON.parse(String(record.value)) as Binding,
+    }))
+    if (records.every(({ row }) => matches(row))) return records
+  }
+  return store.keys(outgoing).map(name => ({ name, row: store.get(name)! })).filter(({ row }) => matches(row))
+}
+
+function bindingsFor(store: Store, ticketId: string, target?: string): Binding[] {
+  return bindingEntriesFor(store, ticketId, 'key', target).map(entry => entry.row)
 }
 
 const targetGrants = family<{ ticketId: string; target: string; tools: string[] }, [string]>('process-delegation:target-grant:')
@@ -264,9 +278,31 @@ export class DelegationExecutor {
     if (!this.coordination) throw new Error('Help coordination is not configured on this Router')
     return this.coordination.resolve(args)
   }
+  /** The index locates the original record, never a cached grant. Duplicate identities cannot choose a recipient. */
+  private delegationEntry(id: string, target?: string) {
+    const { db } = this.store
+    const records = db
+      ? db.prepare(`SELECT key, value FROM ${bindingSource(this.store, 'process_delegation_id_v1')}
+          AND ${delegationColumn}=? LIMIT 2`).all(id).map(record => ({
+          name: String(record.key) as BindingKey, row: JSON.parse(String(record.value)) as Binding,
+        }))
+      : this.store.keys(outgoing).map(name => ({ name, row: this.store.get(name)! })).filter(({ row }) => row.request.delegationId === id)
+    const entry = records[0]
+    if (records.length === 1 && entry?.row.request.delegationId === id
+        && (target === undefined || entry.row.request.targetInstanceId === target)) return entry
+  }
+  findByDelegationId(id: string, target?: string): DelegationBinding | undefined {
+    return this.delegationEntry(id, target)?.row
+  }
+  hasTarget(target: string): boolean {
+    const { db } = this.store
+    if (!db) return this.list().some(row => row.request.targetInstanceId === target)
+    const source = bindingSource(this.store, 'process_delegation_target_v1')
+    return !!db.prepare(`SELECT 1 FROM ${source} AND ${targetColumn}=? LIMIT 1`).get(target)
+  }
   authorizeHelpArtifact(receiverInstanceId: string, delegationId: string, artifact: ArtifactReference,
     receivingTicketId?: string, receivingAssignmentId?: string): boolean {
-    const row = this.list().find(row => row.request.targetInstanceId === receiverInstanceId && row.request.delegationId === delegationId)
+    const row = this.findByDelegationId(delegationId, receiverInstanceId)
     return !!row && !!this.coordination?.authorize(row, artifact, receivingTicketId, receivingAssignmentId)
   }
   helpReady(ticket: Ticket, assignment: Assignment, accepting = false) {
@@ -353,7 +389,7 @@ export class DelegationExecutor {
   }
   private targetTools(ticket: Ticket, capability: Capability): string[] {
     const saved = this.store.get(targetGrants(key(ticket.id, capability.instanceId)))
-    const history = bindingsFor(this.store, ticket.id).filter(row => row.request.targetInstanceId === capability.instanceId)
+    const history = saved ? [] : bindingsFor(this.store, ticket.id, capability.instanceId)
     const ceiling = this.toolsFor?.(ticket) ?? this.config.workerTools
     return capability.tools.filter(tool => this.config.workerTools.includes(tool) && ceiling.includes(tool)
       && (saved ? saved.tools.includes(tool) : history.every(row => row.request.tools.some(name => name === tool))))
@@ -561,7 +597,7 @@ export class DelegationExecutor {
       const materials = pull ? { requirements: taskRequirementsForTarget(inherited?.materialRequirements ?? declaredRequirements ?? [], capability.instanceId), facts: [] }
         : rootMaterials && taskMaterialBundleForTarget(rootMaterials, capability.instanceId, targetIds.length)
       const inputs = pull ? sourceInputs.filter(input => input.operation !== 'answer' ||
-        bindingsFor(this.store, ticket.id).some(row => row.request.targetInstanceId === capability.instanceId &&
+        bindingsFor(this.store, ticket.id, capability.instanceId).some(row =>
           Object.values(row.commands).some(c => c.request.inputContext?.commandId === input.commandId))) : sourceInputs
       const taskContext = DelegationTaskContextSchema.parse({ scope: ticket.mandate.scope, strength: ticket.mandate.strength,
         handoff: pull && !tools.includes('read') ? [] : handoff, ...(pull && { materialMode: 'pull' }),
@@ -605,12 +641,12 @@ export class DelegationExecutor {
   }
   /** The supervisor supplies the real caller. This lookup can never admit, wake or advance a delegation. */
   private operationGrant({ receiver, parent }: OperationScope) {
-    const entry = bindingEntriesFor(this.store, parent.ticketId).find(({ row }) =>
-      row.request.targetInstanceId === receiver && row.request.delegationId === parent.delegationId)
+    const entry = this.delegationEntry(parent.delegationId, receiver)
     const row = entry?.row
     const target = this.config.delegationTargets?.find(item => item.instanceId === receiver)
     const ticket = row && this.current(row)
-    if (!row || !ticket || !target || parent.instanceId !== this.config.instanceId || parent.assignmentId !== row.request.parentAssignmentId
+    if (!row || !ticket || !target || parent.ticketId !== row.request.parentTicketId
+      || parent.instanceId !== this.config.instanceId || parent.assignmentId !== row.request.parentAssignmentId
       || parent.decisionId !== row.request.parentDecisionId || ticket.decisionId !== parent.decisionId || !isPullTicket(this.store, ticket)
       || this.frozen() || this.store.settings().paused || !row.submitAttempted || row.stopped || row.finished || row.handoff || row.replacement
       || row.supply && (!this.coordination?.needed(row) || !this.engine.router.authorizeHelp(ticket, row.request.parentAssignmentId))
@@ -653,7 +689,7 @@ export class DelegationExecutor {
   /** A catalog reference is never a grant. Check the exact active edge and the retained producer registration again. */
   authorizePull(target: string, delegationId: string, artifact: ArtifactReference,
     receivingTicketId?: string, receivingAssignmentId?: string): boolean {
-    const row = this.list().find(item => item.request.delegationId === delegationId && item.request.targetInstanceId === target)
+    const row = this.findByDelegationId(delegationId, target)
     const ticket = row && this.current(row), grant = this.config.delegationTargets?.find(item => item.instanceId === target)
     if (!row || !ticket || !grant || this.frozen() || !row.submitAttempted || row.stopped || row.finished || row.handoff || row.replacement
       || ticket.decisionId !== row.request.parentDecisionId || !isPullTicket(this.store, ticket)
@@ -664,7 +700,7 @@ export class DelegationExecutor {
       || !this.targetTools(ticket, grant).includes('read')) return false
     const matches = (item: ArtifactReference) => artifactIdentity(item) === artifactIdentity(artifact)
     if (row.request.taskContext.handoff?.some(matches) && this.handoffFor?.(ticket).some(matches)) return true
-    return this.authorizeHelpArtifact(target, delegationId, artifact, receivingTicketId, receivingAssignmentId)
+    return !!this.coordination?.authorize(row, artifact, receivingTicketId, receivingAssignmentId)
   }
   /** A private, read-only request from the authenticated direct recipient of an existing submit. */
   historyIndex(target: string, query: HistoryQuery) {

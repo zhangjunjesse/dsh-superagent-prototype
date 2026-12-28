@@ -232,3 +232,13 @@ TTJF 各隔离补丁与研发部实际 PR 分开。远端 CI、原单新提交�
 - **独立迁移/收编进程互斥约定**：独立 `original-adoption.mjs` 在大数据量同步表扫描时可能短时阻塞事件循环续租；自升级备份/还原与独立迁移进程应保持互斥，不在执行大规模迁移的同时发起切版重启。
 - **工作树未跟踪符号链接说明**：开发工作树中为复用根依赖而创建的未跟踪 `node_modules` 符号链接会被 `scripts/self-update-stage.mjs` 识别为脏工作区并拒绝打包（需在干净检出或无未跟踪文件的工作目录执行打包预检，或测试时显式传 `--allow-dirty`）。
 - **测试环境边界**：全套 `npm run test:self-update` 在宿主机 Node `v24.24.0`（`TMPDIR=/private/tmp`、`JARVIS_DSH_PACKAGE` 指向 `.artifacts/dsh-runtime`）下 `317/317` 全通；未在 Node 22 主进程或 Windows 宿主上执行跨平台矩阵验证，也未运行全仓 `pnpm check` 内的所有既有历史红测。
+
+## 2026-12-28 · 效率重构 Wave 1 与 Wave 2 已知边界（分支 `feat/efficiency-wave1-wave2`）
+
+- **Wave 2C 自动派单接线尚未实施**：本轮完整交付了 `jarvis/workspace-hub/` 全部引擎能力、项目资产零配置自动识别与持久化、全部 10 个 `/jarvis/api/workspace-hub/*` 路由、人话 Web UI（项目资产、交付合并/写回/撤销、待核对工作目录、旧工作区清理）及自升级保护；但 `OriginalProcess` / `src/executor/dsh.ts` 常规自主任务派单目前仍沿用既有 `ticket.execution.directory`，尚未自动借用热工作槽池或自动发布任务版本（留作下一阶段 Wave 2C 接线）。
+- **问题二（部门层级合并与 SOP 精简）按用户决策延后**：用户明确指示「先不管问题二吧，问题二是属于运营之前的问题，先把问题一和三解决吧」，本轮不改动 13 组织拓扑或部门 SOP，保留多进程架构。
+- **Windows 平台已知边界**：
+  - `shared-task-store.mjs` 在 Windows 上因无法像 POSIX `lsof` + `chmod` 一样可靠证明无外部句柄，过期回收目录默认保守跳过自动删除并保留队列记录（已有对应平台断言，未在原生 Windows 宿主机运行）。
+  - 既有 Windows 宿主崩溃后、未落盘 `providerExited` 前的重启边角（独立复审记录的 `P1-W01`）未在 macOS 本机复现或实测，留待 Windows 专项验证。
+- **首次从旧版 4318 升级的自举边界**：当前在线 `4318` 运行的旧快照 `rel-1798435923974-0eb647d9a1c1-3043a9f4` 内置的旧版 `self-update-stage.mjs` 尚不含 `jarvis/workspace-hub` 白名单；因此首次升级到 Wave 1+2 必须从更新后的主仓库调用新版 `scripts/self-update-stage.mjs` 并显式传 `--allow-updater-self-edit`（已获用户本轮最终更新授权）。升级完成后，后续迭代将直接运行新版打包器。
+- **既有不相关基线测试说明**：`jarvis/process-runtime/delegation-recovery.test.mjs:439` 在未修改的 `main`（`0eb647d9`）基线上同样存在 45s 超时；`tests/parent-repository-worker.spec.ts:247` 依赖 macOS 默认长 `TMPDIR`（不能设 `TMPDIR=/private/tmp`）；`npm run test:rsi` 须经 `npm` 调用（`scripts/rsi-package.mjs:391` 校验 `npm_execpath`）。本轮未运行全仓全部 126 组历史 Vitest，未豁免或弱化任何既有测试。

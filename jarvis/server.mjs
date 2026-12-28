@@ -14,6 +14,7 @@ const assets = { '/operation-logs.js': ['operation-logs.js', 'text/javascript'],
 assets['/prompts.js'] = ['prompts.js', 'text/javascript'];
 assets['/prompts.css'] = ['prompts.css', 'text/css'];
 assets['/self-update.js'] = ['self-update.js', 'text/javascript'];
+assets['/workspace-hub-ui.js'] = ['workspace-hub-ui.js', 'text/javascript'];
 assets['/self-update.css'] = ['self-update.css', 'text/css'];
 function json(res, status, body) { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(body)); }
 async function readJson(req, limit = 100000) {

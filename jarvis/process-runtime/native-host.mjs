@@ -4,7 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { scopeOf, scopeParentOf } from '@deepseek-ai/dsh-scope';
 import * as original from '../../lib/process-runtime.js';
 import { workerBoundary, checkInstructionPaths } from './workspace-boundary.mjs';
-import { shellRecovery, nativeShellJournal } from './shell-recovery.mjs';
+import { shellRecovery, nativeShellJournal, workerProcesses, workerShellEnvironment } from './shell-recovery.mjs';
 import { NativeWire } from './native-wire.mjs';
 import { workerQueueDenied } from './native-transport.mjs';
 import { NativeJournal, nativeHash } from './native-journal.mjs';
@@ -218,6 +218,7 @@ export class NativeHost {
         if (preset !== ours) return ctx.agentPresets.select(agent, ours).catch(() => {});
       }));
     }
+    if (this.journal) this.processes = workerProcesses(this.journal.db, config.instanceId, managementOnly);
   }
   active() {
     if (this.closed || this.closing || !this.isCurrent()) throw new Error('Native instance generation is no longer active');
@@ -525,13 +526,17 @@ export class NativeHost {
           id = execution.callId ?? ++this.invocationSequence;
           binding.toolInvocations ??= new Map(); binding.toolInvocations.set(id, execution.name);
           let attempt;
+          const environment = shell ? workerShellEnvironment(binding.policy.environment, this.config.instanceId, binding.id)
+            : binding.policy.environment;
           // Missing credentials and invalid references have no command to recover.
           // Record the attempt only when we actually enter the DSH dispatcher.
           const dispatch = () => {
-            if (shell && typeof execution.arguments?.command === 'string')
+            if (shell && typeof execution.arguments?.command === 'string') {
               attempt = this.shell.start({ sessionId: binding.id, rootSession: binding.parent ?? binding.id, ticketId: binding.policy.ticketId,
                 assignmentId: binding.assignmentId, authority: [admissionAuthority(binding.policy), binding.policy.allowedTools, binding.policy.environment],
-                cwd: binding.cwd, execution, name: execution.name, args: execution.arguments });
+                cwd: binding.cwd, execution, name: execution.name, args: execution.arguments, sweep: true });
+              environment.SUPERJARVIS_RUN_ID = attempt.id;
+            }
             return next();
           };
           try {
@@ -541,8 +546,10 @@ export class NativeHost {
               if (this.bindings.get(binding.id) !== binding || binding.assignmentId !== assignment || binding.policy.ticketId !== ticket ||
                   !binding.effective.has(execution.name)) throw new Error('Credential command ownership changed');
             }, () => attempt?.deniedBeforeSpawn());
-            result = await this.environment.run(binding.policy.environment, run,
-              operation && ((start, method) => operation.launch(start, method, attempt)));
+            result = await this.environment.run(environment, run, shell ? (start, method) => {
+              const launch = () => operation ? operation.launch(start, method, attempt) : start();
+              return attempt ? this.processes.launch(attempt, launch) : launch();
+            } : undefined);
           }
           catch (error) { attempt?.result(undefined, true); throw error; }
           attempt?.result(result?.value, result?.isError === true);
@@ -570,12 +577,16 @@ export class NativeHost {
       if (this.lifecycleStopping) return { kind: 'reject' };
       const revoked = new Set(this.journal.revokedRequests(binding.id).map(id => original.messageId(id)));
       if (payload.messages.length && payload.messages.every(message => revoked.has(message.id))) return { kind: 'reject' };
-      return { ...result, messages: messages.filter(message => !revoked.has(message.id)) };
+      const admitted = messages.filter(message => !revoked.has(message.id));
+      // Join the next real step without waking an idle Worker or changing
+      // the static prompt. The Session event acknowledges committed notices.
+      if (binding.role === 'worker' && (admitted.length || payload.step > 1))
+        admitted.push(...this.shell.annotations(binding.id));
+      return { ...result, messages: admitted };
     }, { prepend: true }));
     if (!descendant) {
       binding.disposers.push(scope.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false,
-        text: context => (context[preparedAssembly]?.policy ?? binding.policy).prompt +
-          (binding.role === 'worker' ? this.shell.notice(binding.id) : '') }));
+        text: context => (context[preparedAssembly]?.policy ?? binding.policy).prompt }));
       binding.disposers.push(scope.systemPrompt.section({ name: 'dsh-superagent-assigned-skills', order: 9998, interpolate: false,
         text: context => (context[preparedAssembly]?.surface ?? binding.surface)?.skillText ?? '' }));
     }
@@ -608,7 +619,7 @@ export class NativeHost {
         // A registered complete section would restore the pre-waterfall text.
         // Enforce the same sole-section semantics after asynchronous sampling.
         sections: !descendant && policy.complete ? [{ name: 'dsh-superagent-policy',
-          text: policy.prompt + (binding.role === 'worker' ? this.shell.notice(binding.id) : ''), interpolate: false }] : assembly.sections,
+          text: policy.prompt, interpolate: false }] : assembly.sections,
         tools: assembly.tools.filter(tool => allowed.has(tool.name)).sort(byName).map(tool => binding.role === 'orchestrator' && tool.name === 'job_output'
           ? { ...tool, description: tool.description + ' Inspect with wait: false or omit wait. For a brief wait set timeout_ms <= 5000. Completion arrives automatically. End the turn instead of polling.' }
           : tool) };
@@ -957,7 +968,13 @@ export class NativeHost {
       const binding = { id: agent.id, parent: previous.parent, role: 'worker', cwd: previous.cwd, agent, scope: agent.ctx, policy,
         assignmentId: previous.assignmentId, waiters: new Set(), inFlightInputs: new Set(), disposers: [], toolDisposers: [], fileDisposers: [], ownedToolNames: new Set(), skills: [], externalSkills: [] };
       this.bindings.set(agent.id, binding); nativeOwners.set(agent, { host: this });
-      try { await this.decorate(binding, true); claim?.release?.(); }
+      try {
+        await this.decorate(binding, true);
+        // Descendants have their own Session histories but do not send a
+        // restored event to the parent ticket's owner.
+        this.shell.restore(agent.id, agent.session.snapshotEvents());
+        claim?.release?.();
+      }
       catch (error) { this.bindings.delete(agent.id); throw error; }
       return;
     }
@@ -992,7 +1009,7 @@ export class NativeHost {
     if (event.kind === 'event' && event.event.type === 'job/settled' && event.event.data.owner === event.sessionId)
       this.pendingShellLaunches.get(JSON.stringify([event.sessionId, event.event.data.jobId, event.event.data.startedAt]))?.();
     const seq = this.journal.append(event.kind === 'error' ? { ...event, error: errorValue(event.error) } : event);
-    if (event.kind === 'restored') this.shell?.observe(event.sessionId, event.events);
+    if (event.kind === 'restored') this.shell?.restore(event.sessionId, event.events);
     if (event.kind === 'event') this.shell?.observe(event.sessionId, [event.event]);
     void this.pump();
     return seq;
@@ -1264,6 +1281,13 @@ export class NativeHost {
   }
   async drainBackground(sessionId, reason, keepInbox) {
     const ids = this.backgroundOwners(sessionId);
+    const failures = [];
+    try { await this.drainJobs(sessionId, ids, reason, keepInbox); } catch (error) { failures.push(error); }
+    try { await this.processes?.drain(ids, !failures.length); } catch (error) { failures.push(error); }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, 'Native background cleanup has not completed');
+  }
+  async drainJobs(sessionId, ids, reason, keepInbox) {
     const agents = [...ids].map(id => this.ctx.agents.get(id)).filter(Boolean), failures = [];
     const registries = new Set([...this.backgroundServices.get('jobs'), this.ctx.get('jobs')].filter(Boolean));
     // A native child disposal also releases its jobs registry. If cancellation
@@ -1349,6 +1373,8 @@ export class NativeHost {
       await this.drainBackground(binding.id, 'Organization runtime stopped', true); await binding.agent.whenIdle();
     }));
     const failures = results.filter(result => result.status === 'rejected').map(result => result.reason);
+    // Disposed descendants and expired bindings still have durable run IDs.
+    if (!this.managementOnly) try { await this.processes.drain(undefined, !failures.length); } catch (error) { failures.push(error); }
     // The original stop bounds its waits and may return with a job still running.
     // Retain pre-drain child identities: disposal must not hide surviving work.
     for (const binding of new Set([...owned, ...this.bindings.values()])) {

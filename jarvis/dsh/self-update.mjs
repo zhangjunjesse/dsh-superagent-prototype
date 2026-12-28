@@ -4,7 +4,7 @@ import fs, {
   chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
   readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,7 @@ export const SELF_UPDATE_DIR_NAME = 'self-update';
 export const UPDATER_PROTECTED_FILES = Object.freeze([
   'jarvis/dsh/self-update.mjs', 'jarvis/dsh/self-update-stage.mjs', 'jarvis/dsh/self-update-worker.mjs',
   'jarvis/dsh/self-update-service.mjs', 'jarvis/dsh/macos-control.mjs', 'jarvis/dsh/launch-local.mjs',
-  'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
+  'jarvis/dsh/setup-local.mjs', 'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
 ]);
 
 const idPattern = /^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,80}$/;
@@ -444,13 +444,20 @@ export function createTransaction(homePath, {
         }
       }
       const restoreBackupId = restoreBackup ? targetRelease.backupId : null;
-      if (restoreBackup && (!restoreBackupId || verifyPrecisionBackup(homePath, restoreBackupId).fromReleaseId !== targetReleaseId)) {
+      const restore = restoreBackupId && verifyPrecisionBackup(homePath, restoreBackupId);
+      if (restoreBackup && restore?.fromReleaseId !== targetReleaseId) {
         throw problem(409, '找不到与这个版本匹配的备份，无法恢复数据。');
+      }
+      const runtimePaths = resolveRuntimePaths(homePath);
+      // The verified older profile itself can predate the hub setting. The
+      // worker checks these pins again after reinstalling that profile.
+      if (restore && Object.hasOwn(restore.runtimePaths, 'restoreHubDir')) {
+        runtimePaths.restoreHubDir = restore.runtimePaths.restoreHubDir;
       }
       const txId = randomUUID();
       const tx = {
         id: txId, txId, action, fromReleaseId: id, targetReleaseId, fromRelease, targetRelease,
-        runtimePaths: resolveRuntimePaths(homePath),
+        runtimePaths,
         mode, confirmBusy, restoreBackup, restoreBackupId, phase: 'queued', creatorPid: process.pid, workerPid: null, createdAt: now(),
       };
       writeJsonAtomic(paths.stateFile, { ...state, currentReleaseId: id, current: fromRelease });
@@ -632,6 +639,12 @@ function checkedDir(home, name) {
   return path;
 }
 
+// External shared storage is never a backup root. Only a shared directory
+// within a managed tree needs an explicit exclusion from the profile scan.
+function externalHubInProfile(home, { stateDir, rootDir }, hub) {
+  return !inside(home, hub) && [stateDir, rootDir].some(dir => hub === dir || inside(dir, hub));
+}
+
 export function resolveRuntimePaths(homePath, configHome = homePath) {
   const home = resolve(homePath);
   const launch = readJson(localPath(configHome, 'launch.json'), {});
@@ -639,14 +652,24 @@ export function resolveRuntimePaths(homePath, configHome = homePath) {
   const { jarvis: config = { stateDir: join(home, 'jarvis-state') }, gateway } = profileConfig(configHome, profile, launch);
   const stateDir = checkedDir(home, config.stateDir);
   const rootDir = checkedDir(home, config.systemManagement?.rootDir ?? join(stateDir, 'superjarvis'));
+  // Match the host's data root. A profile must not roll back a separate
+  // machine-wide store that may be serving other profiles.
+  const hub = resolve(config.workspaceHub?.dataRoot || config.dataRoot ||
+    process.env.SUPERJARVIS_DATA_DIR || join(homedir(), '.superjarvis'));
   return { profile, stateDir, rootDir,
+    ...(inside(home, hub) && { workspaceHubDir: checkedDir(home, hub) }),
+    ...(externalHubInProfile(home, { stateDir, rootDir }, hub) && { externalHubDir: checkedDir(home, hub) }),
     ...(gateway && { gatewayStateDir: checkedDir(home, gateway.stateDir) }),
     ...(config.workspace && { workspace: config.workspace }) };
 }
 
-export function sameRuntimePaths(a, b) {
+export function sameRuntimePaths(a, b, { legacyBackup = false } = {}) {
+  // Only a pre-hub manifest may omit the pin. Live configuration changes
+  // (including moving the hub out of the profile) still stop an update.
   return a.profile === b.profile && a.stateDir === b.stateDir && a.rootDir === b.rootDir &&
-    a.gatewayStateDir === b.gatewayStateDir && a.workspace === b.workspace;
+    a.gatewayStateDir === b.gatewayStateDir && a.workspace === b.workspace &&
+    (a.workspaceHubDir === b.workspaceHubDir || (legacyBackup && !Object.hasOwn(b, 'workspaceHubDir')) ||
+      (Object.hasOwn(b, 'restoreHubDir') && b.restoreHubDir === (a.workspaceHubDir ?? null)));
 }
 
 export function workspaceDirectories({ rootDir, workspace }) {
@@ -671,6 +694,11 @@ function workspaceExclusions(paths, saved = []) {
   // A failed candidate can replace the organization list. Protect both sets
   // throughout the restore, including cleanup of newly created databases.
   const dirs = new Set([...workspaceDirectories(paths), ...saved].map(path => resolve(path)));
+  // Skip rebuildable storage during writer discovery as well as backup and
+  // restore. Neither a lock nor a SQLite file in a checkout belongs to us.
+  if (paths.workspaceHubDir) for (const name of ['pool', 'repos', 'deps', '.trash']) {
+    dirs.add(join(paths.workspaceHubDir, name));
+  }
   const contains = path => {
     for (let dir = resolve(path); ; dir = dirname(dir)) {
       if (dirs.has(dir)) return true;
@@ -781,7 +809,7 @@ function hasWriterLock(paths, savedWorkspaces, held) {
     } catch { return true; }
     return !!stat(file);
   }
-  if ([rootDir, stateDir, gatewayStateDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]
+  if ([rootDir, stateDir, gatewayStateDir, paths.workspaceHubDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]
     .some(dir => dir && locked(dir))) return true;
   const skip = workspaceExclusions(paths, savedWorkspaces);
   function migrating(dir) {
@@ -854,6 +882,7 @@ function storageDirectories(paths, savedWorkspaces, targets, savedConfig) {
   const skip = workspaceExclusions(paths, savedWorkspaces);
   const stores = new Set([stateDir, rootDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]);
   if (gatewayStateDir) stores.add(gatewayStateDir);
+  if (paths.workspaceHubDir) stores.add(paths.workspaceHubDir);
   const instances = join(rootDir, 'instances'), adoption = join(rootDir, 'adoption');
   const add = dir => { if (!skip(dir)) stores.add(dir); };
   for (const config of [readJson(localPath(rootDir, 'system-config.json'), {}), savedConfig]) {
@@ -1017,10 +1046,14 @@ export async function waitForRuntimeWriters(homePath, {
   throw writerError('仍有进程在使用数据库或文件锁未释放，已停止操作。请确认所有组织进程退出后再恢复。');
 }
 
-function backupLayout(homePath, paths, savedWorkspaces = []) {
+function backupLayout(homePath, paths, savedWorkspaces = [], { legacyBackup = false, legacyHubDirs = [] } = {}) {
   const home = resolve(homePath);
   const inWorkspace = workspaceExclusions(paths, savedWorkspaces);
   const directories = new Set([paths.rootDir, paths.stateDir]);
+  const hub = paths.workspaceHubDir;
+  const sharedState = directories.has(hub);
+  if (hub) directories.add(hub);
+  if (legacyBackup) for (const dir of legacyHubDirs) if (inside(home, dir)) directories.add(dir);
   const gateway = paths.gatewayStateDir && checkedDir(home, paths.gatewayStateDir);
   // The gateway keeps its own logical paths even when its parent becomes a
   // workspace. Only these files are allowed through the workspace exclusion.
@@ -1041,8 +1074,69 @@ function backupLayout(homePath, paths, savedWorkspaces = []) {
   const config = ['launch.json', 'profiles/' + validateProfile(paths.profile) + '/cordis.patch.yml'];
   const system = roots.find(root => root.dir === paths.rootDir);
   const configPath = name => system.prefix + '/' + name;
+  // A pre-hub backup has no authority over this directory, even if the old
+  // state scan happened to include files there. When the two roots coincide,
+  // protect the hub's own files while still restoring ordinary profile data.
+  const knownHubs = new Set([...legacyHubDirs, hub, paths.externalHubDir].filter(Boolean));
+  const externalHubs = [...knownHubs].filter(dir => !inside(home, dir) && dir !== paths.rootDir && dir !== paths.stateDir);
+  const checked = new Set();
+  function isHub(dir) {
+    if (knownHubs.has(dir)) return true;
+    // A previous successful restore may already have replaced the profile
+    // and removed its journal. Recognize the remaining shared index as well.
+    if (!checked.has(dir)) {
+      checked.add(dir);
+      if (stat(join(dir, 'hub.sqlite'))?.isFile()) knownHubs.add(dir);
+    }
+    return knownHubs.has(dir);
+  }
+  function outsideBackup(root, name, directory = false) {
+    // External directories can contain a machine-wide hub even on a normal
+    // backup. Never give it an @external/state or @external/system prefix.
+    if (!legacyBackup && inside(home, root.dir)) return false;
+    // A replacement path may not exist yet, even its parent directories.
+    // Check explicit exclusions before inspecting the on-disk markers.
+    if (externalHubs.length) {
+      const file = join(root.dir, name);
+      if (externalHubs.some(dir => dir === file || inside(dir, file))) return true;
+    }
+    if (isHub(root.dir) && ((root.dir !== paths.rootDir && root.dir !== paths.stateDir) ||
+        /^(?:hub\.sqlite(?:-[^/]*)?$|(?:tasks|pool|repos|deps|\.trash)(?:\/|$))/.test(name))) return true;
+    // Apply the same exclusion to replacement targets and stray databases.
+    // Inspect parents from the root down, without walking through links.
+    const parts = name.split('/');
+    if (!directory) parts.pop();
+    let dir = root.dir;
+    for (const part of parts) {
+      dir = join(dir, part);
+      if (!checked.has(dir) && !stat(dir)?.isDirectory()) break;
+      if (isHub(dir)) return true;
+    }
+    return false;
+  }
+  // A nested system directory has its own logical prefix. Honor a hub
+  // between the two roots even when entering through that second prefix.
+  for (const root of roots) {
+    if (inside(home, root.dir)) continue;
+    const parent = roots.find(other => inside(other.dir, root.dir));
+    if (parent && outsideBackup(parent, relative(parent.dir, root.dir).split(sep).join('/')))
+      externalHubs.push(root.dir);
+  }
+  // Task files may have any extension. Only docs and media are durable here.
+  // Apply the same boundary to directory traversal and manifest targets.
+  function included(root, name, directory) {
+    if (outsideBackup(root, name, directory)) return false;
+    if (root.dir !== hub) return true;
+    const [folder, , type, file] = name.split('/');
+    if (folder === 'tasks') {
+      if (!type) return directory;
+      return (type === 'docs' || type === 'media') && (directory || !!file);
+    }
+    return sharedState || /^hub\.sqlite(?:-(wal|shm|journal))?$/.test(name);
+  }
   function selected(root, name) {
-    if (name.split('/').some(excluded)) return false;
+    if (name.split('/').some(excluded) || !included(root, name, false)) return false;
+    if (root.dir === hub && name.startsWith('tasks/')) return true;
     return database(name) || name.endsWith('.json') || (root.dir === paths.rootDir &&
       (/^adoption\/.+/.test(name) || /^instances\/[^/]+\/.+/.test(name)));
   }
@@ -1053,25 +1147,31 @@ function backupLayout(homePath, paths, savedWorkspaces = []) {
     for (const [file, canonical] of gatewayFiles) {
       // Older backups may use the path relative to the profile home.
       if (path === canonical || (inside(home, file) && path === relative(home, file).split(sep).join('/'))) {
+        if (roots.some(root => !inside(home, root.dir) && inside(root.dir, file) &&
+            outsideBackup(root, relative(root.dir, file).split(sep).join('/')))) return null;
         return localPath(gateway, file);
       }
     }
     const root = roots.find(item => path.startsWith(item.prefix + '/'));
     const name = root && path.slice(root.prefix.length + 1);
+    if (root && outsideBackup(root, name)) return null;
     if (!root || !selected(root, name)) throw new Error('备份清单包含不属于当前工作区的文件。');
     const file = localPath(root.dir, name);
     if (!gatewayFiles.has(file) && inWorkspace(file)) throw new Error('备份中的文件现在位于组织工作目录内，已停止恢复。');
     return file;
   }
   function list() {
-    const files = [...gatewayFiles.values(), ...config].filter(path => stat(target(path))?.isFile());
+    const files = [...gatewayFiles.values(), ...config].filter(path => {
+      const file = target(path);
+      return file && stat(file)?.isFile();
+    });
     function visit(root, subdir = '') {
       const dir = subdir ? localPath(root.dir, subdir) : root.dir;
       if (!existsSync(dir)) return;
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const file = join(dir, entry.name);
-        if (excluded(entry.name) || gatewayFiles.has(file) || inWorkspace(file)) continue;
         const name = subdir ? subdir + '/' + entry.name : entry.name;
+        if (excluded(entry.name) || !included(root, name, !entry.isFile()) || gatewayFiles.has(file) || inWorkspace(file)) continue;
         if (entry.isDirectory()) {
           if (!directories.has(file)) visit(root, name);
         } else if (entry.isSymbolicLink()) {
@@ -1079,7 +1179,7 @@ function backupLayout(homePath, paths, savedWorkspaces = []) {
         } else if (entry.isFile() && selected(root, name)) files.push(root.prefix + '/' + name);
       }
     }
-    for (const root of roots) visit(root);
+    for (const root of roots) if (!outsideBackup(root, '')) visit(root);
     return files.sort();
   }
   return { target, list, configPath };
@@ -1103,10 +1203,13 @@ function orphanSidecar(path, files) {
 export function createPrecisionBackup(homePath, backupId, {
   fromReleaseId, paths = resolveRuntimePaths(homePath), isPidAlive, trackedPids,
 } = {}) {
+  const current = resolveRuntimePaths(homePath);
+  if (current.externalHubDir && !paths.externalHubDir) paths = { ...paths, externalHubDir: current.externalHubDir };
+  if (!sameRuntimePaths(paths, current) || paths.externalHubDir !== current.externalHubDir)
+    throw writerError('备份前数据目录已改变，请重新核对启动配置。');
   const { profile } = paths;
   const workspaceDirs = workspaceDirectories(paths);
   const layout = backupLayout(homePath, paths, workspaceDirs);
-  if (!sameRuntimePaths(paths, resolveRuntimePaths(homePath))) throw writerError('备份前数据目录已改变，请重新核对启动配置。');
   const destination = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'backups', requireId(backupId)));
   if (stat(destination)) throw problem(409, '这个备份已经存在，请使用新的编号。');
   const temp = destination + '.' + randomUUID() + '.tmp';
@@ -1125,13 +1228,16 @@ export function createPrecisionBackup(homePath, backupId, {
       return { path, size, sha256: hash };
     });
     release.check();
-    if (!sameRuntimePaths(paths, resolveRuntimePaths(homePath, temp))) throw new Error('备份时启动配置已改变。');
+    const copied = resolveRuntimePaths(homePath, temp);
+    if (!sameRuntimePaths(paths, copied) || paths.externalHubDir !== copied.externalHubDir) throw new Error('备份时启动配置已改变。');
     if (JSON.stringify(workspaceDirs) !== JSON.stringify(workspaceDirectories(paths))) {
       throw writerError('备份时组织的工作目录已改变，请检查后重新备份。');
     }
     const saved = new Set(files.map(entry => entry.path));
     const configPresence = Object.fromEntries(managedConfigs.map(name => [name, saved.has(layout.configPath(name))]));
-    const manifest = { backupId, fromReleaseId, profile, runtimePaths: paths, workspaceDirs, configPresence, createdAt: now(), files };
+    const runtimePaths = { ...paths };
+    delete runtimePaths.restoreHubDir; // applies only to the selected rollback, never to this new backup
+    const manifest = { backupId, fromReleaseId, profile, runtimePaths, workspaceDirs, configPresence, createdAt: now(), files };
     const file = join(temp, 'backup-manifest.json');
     writeJsonAtomic(file, manifest);
     writeFileSync(join(temp, 'backup-manifest.sha256'), fileHash(file), { flag: 'wx', flush: true, mode: 0o600 });
@@ -1150,7 +1256,7 @@ function checkBackupFile(file, entry) {
   }
 }
 
-function readBackupManifest(homePath, backupId) {
+function readBackupManifest(homePath, backupId, externalHubDir) {
   const dir = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'backups', requireId(backupId)));
   const file = localPath(dir, 'backup-manifest.json');
   if (fileHash(file) !== readFileSync(localPath(dir, 'backup-manifest.sha256'), 'utf8').trim()) throw new Error('备份清单校验失败。');
@@ -1173,14 +1279,46 @@ function readBackupManifest(homePath, backupId) {
   if (!manifest.workspaceDirs && manifest.runtimePaths && paths.workspace) {
     manifest.runtimePaths.workspace ??= paths.workspace;
   }
-  if (manifest.runtimePaths && !sameRuntimePaths(paths, manifest.runtimePaths)) throw new Error('备份数据目录与原配置不一致。');
-  const layout = backupLayout(homePath, paths, manifest.workspaceDirs);
+  const legacyBackup = !Object.hasOwn(manifest.runtimePaths ?? {}, 'workspaceHubDir');
+  if (manifest.runtimePaths && !sameRuntimePaths(paths, manifest.runtimePaths, { legacyBackup })) {
+    throw new Error('备份数据目录与原配置不一致。');
+  }
+  manifest.legacyBackup = legacyBackup;
+  const home = resolve(homePath);
+  const journal = readJson(resolveSelfUpdatePaths(homePath).restoreJournalFile);
+  const previous = journal?.backupId === backupId ? journal : {};
+  let current;
+  try { current = resolveRuntimePaths(homePath); }
+  catch { /* The current profile itself may need to be restored. */ }
+  // Exclusions can come from the old profile, the one being replaced or an
+  // earlier attempt. None may grant access outside a verified profile root.
+  const protectedDirs = [externalHubDir, paths.externalHubDir, current?.externalHubDir, manifest.runtimePaths?.externalHubDir,
+    previous.workspaceHubDir, ...(previous.workspaceHubDirs ?? [])];
+  if (legacyBackup) {
+    // Replacing the profile can switch a configured hub back to the environment
+    // default. Neither directory belongs to the legacy backup. Keep both on
+    // retry, even if the crash occurred after replacing the profile.
+    const pinned = previous.workspaceHubDir;
+    const hub = pinned && inside(home, pinned) ? pinned : current ? current.workspaceHubDir : paths.workspaceHubDir;
+    protectedDirs.push(hub, current?.workspaceHubDir, paths.workspaceHubDir);
+    if (hub !== paths.workspaceHubDir) {
+      paths.restoreHubDir = paths.workspaceHubDir ?? null;
+      if (hub) paths.workspaceHubDir = hub;
+      else delete paths.workspaceHubDir;
+    }
+  }
+  manifest.legacyHubDirs = [...new Set(protectedDirs.filter(Boolean))].map(value => {
+    const dir = checkedDir(home, value);
+    if (!inside(home, dir) && !externalHubInProfile(home, paths, dir)) throw new Error('共享数据目录超出了当前工作区。');
+    return dir;
+  });
+  const layout = backupLayout(homePath, paths, manifest.workspaceDirs, manifest);
   if (manifest.configPresence && managedConfigs.some(name =>
     manifest.configPresence[name] !== records.has(layout.configPath(name)))) {
     throw new Error('备份中的组织配置记录与文件清单不一致。');
   }
-  const targets = new Set(manifest.files.map(entry => layout.target(entry.path)));
-  if (targets.size !== manifest.files.length) throw new Error('备份清单中有多个文件指向同一恢复位置。');
+  const targets = manifest.files.map(entry => layout.target(entry.path)).filter(Boolean);
+  if (new Set(targets).size !== targets.length) throw new Error('备份清单中有多个文件指向同一恢复位置。');
   manifest.runtimePaths = paths;
   return manifest;
 }
@@ -1229,16 +1367,20 @@ function checkDatabases(layout, files, { preflight = false } = {}) {
 }
 
 export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, trackedPids, savedWorkspaces = [] } = {}) {
-  const manifest = readBackupManifest(homePath, backupId);
+  const manifest = readBackupManifest(homePath, backupId, paths?.externalHubDir);
   const { backupsDir, restoreJournalFile } = resolveSelfUpdatePaths(homePath);
   const dir = join(backupsDir, backupId);
   paths ??= manifest.runtimePaths;
-  if (!sameRuntimePaths(paths, manifest.runtimePaths)) throw writerError('备份与当前工作区的数据目录不一致，已停止恢复。');
+  if (manifest.legacyBackup && !paths.workspaceHubDir && manifest.runtimePaths.workspaceHubDir) {
+    paths = { ...paths, workspaceHubDir: manifest.runtimePaths.workspaceHubDir };
+  }
+  if (!sameRuntimePaths(paths, manifest.runtimePaths, manifest)) throw writerError('备份与当前工作区的数据目录不一致，已停止恢复。');
   // The candidate's organization config can already have been removed on
   // retry. Keep its exclusions until every database has passed verification.
   const workspaceDirs = [...new Set([...workspaceDirectories(paths), ...savedWorkspaces,
     ...(manifest.workspaceDirs ?? []), ...(readJson(restoreJournalFile)?.workspaceDirs ?? [])])];
-  const layout = backupLayout(homePath, paths, workspaceDirs);
+  const layout = backupLayout(homePath, paths, workspaceDirs, manifest);
+  manifest.files = manifest.files.filter(entry => layout.target(entry.path) !== null);
   const config = manifest.files.find(entry => entry.path === layout.configPath('system-config.json'));
   const release = acquireStorageLocks(homePath, paths, {
     savedConfig: config && readJson(localPath(dir, config.path)),
@@ -1246,11 +1388,12 @@ export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, 
   });
   try {
     checkBackupDatabases(dir, manifest);
-    return restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release });
+    return restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release,
+      workspaceHubDir: manifest.legacyBackup ? paths.workspaceHubDir : undefined });
   } finally { release(); }
 }
 
-function restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release }) {
+function restoreFiles({ manifest, layout, dir, workspaceDirs, workspaceHubDir, restoreJournalFile, release }) {
   const { backupId } = manifest;
   const saved = new Set(manifest.files.map(entry => entry.path));
   const savedTargets = new Set(manifest.files.map(entry => layout.target(entry.path)));
@@ -1259,12 +1402,14 @@ function restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile
   for (const name of managedConfigs) {
     if (manifest.configPresence?.[name] !== false) continue;
     const file = layout.target(layout.configPath(name));
+    if (!file) continue;
     if (stat(file) && !stat(file).isFile()) throw new Error('无法安全清理新版本创建的配置文件：' + name);
     if (stat(file)) stray.push(file);
   }
   const pending = [];
   try {
-    writeJsonAtomic(restoreJournalFile, { backupId, startedAt: now(), status: 'restoring', workspaceDirs });
+    writeJsonAtomic(restoreJournalFile, { backupId, startedAt: now(), status: 'restoring', workspaceDirs,
+      workspaceHubDir, workspaceHubDirs: manifest.legacyHubDirs });
     // Prepare and validate every replacement before removing even one WAL.
     for (const entry of manifest.files) {
       const target = layout.target(entry.path);
@@ -1474,7 +1619,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     if (backup?.fromReleaseId && backup.fromReleaseId !== releaseId) throw writerError('恢复记录中的备份与原版本不匹配。');
     const pinned = interrupted && tx.runtimePaths;
     const runtimePaths = backup?.runtimePaths ?? resolveRuntimePaths(home);
-    if (pinned && !sameRuntimePaths({ workspace: runtimePaths.workspace, ...pinned }, runtimePaths)) {
+    if (pinned && !sameRuntimePaths(runtimePaths, { workspace: runtimePaths.workspace, ...pinned }, backup || {})) {
       throw writerError('原工作区的数据目录与备份不一致。');
     }
     recovery.workspaceDirs = [...new Set([...recovery.workspaceDirs, ...(backup?.workspaceDirs ?? []),
@@ -1528,7 +1673,7 @@ export async function recoverInterruptedUpdate(homePath, deps = {}) {
     }
     if (!matches() || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) throw writerError('恢复后的版本或数据目录不一致。');
     if (!checkedRestore) {
-      const layout = backupLayout(home, runtimePaths, recovery.workspaceDirs);
+      const layout = backupLayout(home, runtimePaths, recovery.workspaceDirs, backup || {});
       checkDatabases(layout, layout.list());
     }
     const expectRoot = wantsRoot(home, runtimePaths);
