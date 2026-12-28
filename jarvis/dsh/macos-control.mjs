@@ -158,11 +158,16 @@ function defaultReadConflictDetail(port) {
 
 export function psField(pid, field) {
   try {
+    // macOS ps escapes non-ASCII paths in the C locale. Only lstart needs English dates.
+    const env = { ...process.env };
+    delete env.LC_ALL;
+    if (field === 'lstart') env.LC_TIME = 'C';
+    else env.LC_CTYPE = process.platform === 'darwin' ? 'UTF-8' : (env.LC_CTYPE || env.LANG || 'C.UTF-8');
     return execFileSync('ps', ['-ww', '-p', String(pid), '-o', field + '='], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
-      env: { ...process.env, LC_ALL: 'C' },
+      env,
     }).trim();
   } catch {
     return '';
