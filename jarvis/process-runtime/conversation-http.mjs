@@ -218,7 +218,7 @@ async function streamChat({ system, res, input, generation, runtimeId }) {
 }
 
 /** The authenticated host owns origin/CSRF checks and renders these safe errors. This never selects another instance or changes a binding. */
-export async function handleConversationRequest({ path, req, res, system, readBody }) {
+export async function handleConversationRequest({ path, req, res, system, readBody, isReadOnly }) {
   const method=routes.get(path);
   if (!method) return false;
   if (req.method !== method) throw new SystemControlError(405,'不支持此会话操作');
@@ -226,13 +226,22 @@ export async function handleConversationRequest({ path, req, res, system, readBo
     const runtimeId=runtimeIdentity(system?.manager), generation=current(system,undefined,runtimeId);
     const value=path === BASE
       ? await call(system,'conversation',conversationInput(req),generation,runtimeId)
-      : await call(system,'feedback',feedbackInput(req),generation,runtimeId);
+      : await call(system,'feedback',{ ...feedbackInput(req), ...(isReadOnly?.() && { readOnly: true }) },generation,runtimeId);
     current(system,generation,runtimeId);
     json(res,path === BASE ? safeConversation(value,generation,runtimeId) : safeFeedback(value,generation,runtimeId));
   } else {
     const chat=path === BASE+'/chat', { runtimeId,generation,input }=postInput(await readBody(req),chat);
     current(system,generation,runtimeId);
-    if (chat) await streamChat({system,res,input,generation,runtimeId});
+    if (chat && isReadOnly?.()) {
+      // The separate root conversation must not admit a turn during a drain.
+      // A completed duplicate can be served from its persisted result alone.
+      const { turn } = await storedTurn(system,input,generation,runtimeId);
+      if (turn?.status !== 'complete') throw Object.assign(new SystemControlError(409, '系统正在准备升级，暂不接收新消息。'),
+        { code: 'SELF_UPDATE_DRAINING' });
+      await writeEvent(res,{type:'start',turn});
+      await writeEvent(res,{type:'done',turn});
+      res.end();
+    } else if (chat) await streamChat({system,res,input,generation,runtimeId});
     else {
       const result=await call(system,'stopChat',input,generation,runtimeId);
       current(system,generation,runtimeId);

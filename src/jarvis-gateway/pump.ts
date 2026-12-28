@@ -80,13 +80,14 @@ export class GatewayPump {
     try { await this.fenceStop(id) }
     catch { fence.retryAt = this.clock() + 2000 }
   }
-  async tick(): Promise<void> {
-    if (this.running || this.idleRevision() !== undefined || !this.backend.available()) return
+  async tick(held?: () => boolean): Promise<void> {
+    if (this.running || held?.() || this.idleRevision() !== undefined || !this.backend.available()) return
     this.idle = undefined
     this.running = true
     try {
       for (const [id, fence] of this.stops) {
         if (fence.retryAt !== undefined && this.clock() >= fence.retryAt) await this.finishStop(id, fence)
+        if (held?.()) return
       }
       for (const record of this.ledger.claim(this.clock())) {
         const command = record.command
@@ -99,21 +100,30 @@ export class GatewayPump {
           }
           try { await this.fenceStop(command.id) }
           catch {
+            if (held?.()) return
             // The host may already be holding this operation. A lost ACK is never a command refusal.
             const pending = this.stops.get(command.id)
             if (pending) pending.retryAt = this.clock() + 2000
             this.ledger.failed(command.id, this.clock(), 'Waiting for the stop acknowledgement from the host')
             continue
           }
+          if (held?.()) return
         }
         try {
           let receipt = this.backend.receipt(command.triggerId)
-          if (receipt.state === 'missing') { await this.backend.submit(command); receipt = this.backend.receipt(command.triggerId) }
+          if (receipt.state === 'missing') {
+            await this.backend.submit(command)
+            // A hold can start during IPC. Leave the lease to expire and
+            // reconcile the durable receipt after release, without replay.
+            if (held?.()) return
+            receipt = this.backend.receipt(command.triggerId)
+          }
           if (receipt.consumption) {
             this.settle(command,receipt.consumption)
           } else if (receipt.state === 'pending') this.ledger.pending(command.id,this.clock())
           else throw new Error('Backend did not durably record the command')
         } catch (error) {
+          if (held?.()) return
           if (error instanceof GatewayFault) {
             // Even an apparent permanent error can follow a committed request; historical truth wins when it matches.
             const observed = this.backend.receipt(command.triggerId), receipt = observed.consumption
@@ -128,6 +138,7 @@ export class GatewayPump {
         if (fence) {
           const current = this.ledger.command(command.id)
           if (current?.consumption || current?.transport === 'rejected') await this.finishStop(command.id, fence)
+          if (held?.()) return
         }
       }
       // Start after command IPC. A mutation during a page or between pages

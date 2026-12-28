@@ -3175,7 +3175,7 @@
       }
     }
     if (drawerHasEdits(uiState.drawerDraft)) return true;
-    if (uiState.inlineCaptureOpen && (uiState.inlineDraft.title.trim() || uiState.inboxDraft.title.trim())) return true;
+    if (uiState.inlineDraft.title.trim() || uiState.inboxDraft.title.trim() || uiState.inboxDraft.nextAction.trim()) return true;
     if (uiState.projLogDraft.trim()) return true;
     return false;
   }

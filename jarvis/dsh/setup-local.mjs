@@ -134,5 +134,7 @@ if (source && existsSync(source)) {
   }
 }
 writeFileSync(join(profile, 'cordis.patch.yml'), JSON.stringify(patch, null, 2));
-writeFileSync(join(home, 'launch.json'), JSON.stringify({ home, dshPackage, profile: 'jarvis', port: 4318 }, null, 2));
+const launch = { home, dshPackage, profile: 'jarvis', port: 4318 };
+if (Number(process.versions.node.split('.')[0]) >= 24) launch.nodePath = process.execPath;
+writeFileSync(join(home, 'launch.json'), JSON.stringify(launch, null, 2));
 console.log(JSON.stringify({ profile, port: 4318, workspace: join(home, 'workspace') }));

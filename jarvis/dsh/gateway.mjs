@@ -36,6 +36,7 @@ const pollDelays = [1500, 1500, 1500, 2250, 3000, 3750, 4500];
 class QueueDeferred extends Error {}
 const hasTicketFailure = delivery => delivery.events.some(event => ticketFailureRef(event) !== undefined);
 const needsRetirement = review => review.obsolete.length || review.held.length;
+const upgradeDenied = () => ({ status: 'denied', reason: '系统正在准备升级，当前任务完成后会自动重启，暂不接收新任务。' });
 // Only a ledger that can retain and later recheck individual failures may
 // split an unverifiable batch. Never treat a missing verifier as approval.
 function deferFailures(service, delivery) {
@@ -122,6 +123,13 @@ export class JarvisGateway {
     catch (error) { if (strict) throw error; return undefined; }
   }
   service(strict = false) { return this.organization ?? this.legacyService(strict); }
+  frozen() { return Boolean(this.runtime.writeFreezeReason?.()); }
+  intakeHeld() { return this.runtime.executionHeld || this.runtime.isPreflighting?.() || this.frozen(); }
+  submissionDenied(operation) {
+    const freeze = this.runtime.writeFreezeReason?.();
+    if (freeze) return { status: 'denied', reason: freeze.message, code: freeze.code };
+    if (this.runtime.executionHeld || this.runtime.isPreflighting?.() || operation === 'new' && this.runtime.isDraining?.()) return upgradeDenied();
+  }
   stateVersion() {
     try {
       const service = this.service(true);
@@ -142,7 +150,11 @@ export class JarvisGateway {
     try {
       this.organization = new OrganizationGateway({ manager, dataFile, legacy, adoptedRoot,
         onActivity: () => this.wake(),
-        onWorkerDecisions: (...args) => recordWorkerDecisions(this.runtime.store, ...args),
+        onWorkerDecisions: (...args) => {
+          // The event cursor must not advance past decisions we cannot save.
+          this.runtime.assertWriteAllowed?.();
+          return recordWorkerDecisions(this.runtime.store, ...args);
+        },
         binding: () => this.runtime.store.sessionBinding() });
     } catch {
       const failure = () => ({ status: 'unavailable', reason: '组织任务关联暂不可读取，原记录已保留，请检查服务日志。' });
@@ -164,7 +176,7 @@ export class JarvisGateway {
   }
   start() {
     this.started = true;
-    if (this.timer || !this.connected() || this.runtime.closing || !this.runtime.instanceState().canChat) return;
+    if (this.runtime.executionHeld || this.timer || !this.connected() || this.runtime.closing || !this.runtime.instanceState().canChat) return;
     this.paused = false;
     this.emptyPolls = 0;
     this.schedulePoll(pollDelays[0]);
@@ -204,20 +216,22 @@ export class JarvisGateway {
     clearTimeout(timer);
     this.immediatePoll = false;
     try {
-      if (this.paused || this.runtime.closing || !this.runtime.instanceState().canChat) return false;
+      if (this.paused || this.runtime.closing || this.intakeHeld() || this.runtime.sessionRecoveryPending || !this.runtime.instanceState().canChat) return false;
       const lease = this.runtime.captureLease();
       let idle = false;
       try {
         const recovering = await this.recoverAutonomy();
         this.runtime.assertLease(lease);
-        if (this.runtime.closing || this.paused || this.polling !== pass) return false;
+        if (this.runtime.closing || this.paused || this.polling !== pass || this.intakeHeld()) return false;
         const service = this.service();
         const changed = await service?.sync?.();
+        if (this.intakeHeld()) return false;
         if (service?.reviewFailures) {
           await service.ledger?.reviewHeld?.(this.runtime.store.sessionBinding().conversationId, async batch => {
+            if (this.frozen()) return null;
             const review = await (service.reviewPending ? service.reviewPending(batch) : service.reviewFailures(batch));
             this.runtime.assertLease(lease);
-            return this.service() === service ? review : null;
+            return !this.frozen() && this.service() === service ? review : null;
           });
         }
         idle = changed === false && !recovering && !this.runtime.active && !this.draining;
@@ -232,7 +246,9 @@ export class JarvisGateway {
       if (this.polling === pass) {
         this.polling = undefined;
         if (timer && timer === this.timer && !this.paused && !this.runtime.closing) {
-          this.schedulePoll(this.wakePending ? 0 : pollDelays[this.emptyPolls]);
+          // Keep the timer alive while the watchdog verifies the new version.
+          // A frozen pass only checks the local update files, never the ledger.
+          this.schedulePoll(this.frozen() ? 100 : this.wakePending ? 0 : pollDelays[this.emptyPolls]);
           this.wakePending = false;
         }
       }
@@ -339,6 +355,7 @@ export class JarvisGateway {
   }
   async retry(input = {}, lease = this.runtime.captureLease()) {
     this.runtime.assertLease(lease);
+    this.runtime.assertWriteAllowed?.();
     if (input.batchId !== undefined && (typeof input.batchId !== 'string' || input.batchId.length > 160)) throw new UserError('通知标识不正确');
     const service = this.service(), binding = this.runtime.store.sessionBinding();
     if (!service?.ledger?.deliveries) throw new UserError('后台通知模块暂不可用', 409);
@@ -347,6 +364,7 @@ export class JarvisGateway {
     if (!item) return { retried: false, ...this.notificationStatus() };
     const evidence = await this.delivery.inspect(binding.dshSessionId, item.deliveryId);
     this.runtime.assertLease(lease);
+    this.runtime.assertWriteAllowed?.();
     if (this.service() !== service) throw new UserError('后台通知模块正在切换', 409);
     if (evidence.assistantCommitted) await this.project(item, evidence.assistantText);
     else if (evidence.pending || evidence.state === 'running' || evidence.state === 'unresolved') throw new UserError('原通知仍需核对，暂不能重复表达', 409);
@@ -356,6 +374,7 @@ export class JarvisGateway {
   }
   async prepareUser(agent, lease = this.runtime.captureLease()) {
     this.runtime.assertLease(lease);
+    this.runtime.assertWriteAllowed?.();
     if (agent.status && agent.status !== 'idle') throw new UserError('会话仍在安全停止，请稍后重新发送', 409);
     const pending = [...(agent.inbox?.nextTurn || []), ...(agent.inbox?.nextStep || [])];
     if (!pending.length) return;
@@ -364,6 +383,7 @@ export class JarvisGateway {
     const deliveries = service?.ledger?.deliveries?.(binding.conversationId).filter(item => item.generation === binding.generation) || [];
     const owns = await this.ownsQueue(agent, deliveries);
     this.runtime.assertLease(lease);
+    this.runtime.assertWriteAllowed?.();
     if (this.service() !== service) throw new UserError('任务交办模块正在切换，请重试', 409);
     if (!owns || !owns()) throw new UserError('正在恢复后台消息，请稍后重新发送', 409);
     agent.cancel({ kind: 'user' }); await agent.whenIdle(); await this.runtime.ctx.sessionPersistence.flush();
@@ -373,18 +393,22 @@ export class JarvisGateway {
       if (!pending.some(message => message.id === 'jarvis-gateway:' + item.deliveryId || item.recoveryId && message.id === 'jarvis-gateway-resume:' + item.recoveryId)) continue;
       const evidence = await this.delivery.inspect(agent, item.deliveryId);
       this.runtime.assertLease(lease);
+      this.runtime.assertWriteAllowed?.();
       if (evidence.assistantCommitted) await this.project(item, evidence.assistantText);
       else if (evidence.pending || evidence.state === 'running') throw new UserError('后台表达尚未安全停止，请稍后重新发送', 409);
       else this.nextAttempt(service, item);
     }
   }
   kick() {
+    if (this.intakeHeld()) return Promise.resolve(false);
     if (this.draining) return this.draining;
     const runtime = this.runtime, service = this.service();
     if (this.paused || !runtime.instanceState().canChat || runtime.active || runtime.changing || runtime.preempting || runtime.closing || !service?.ledger?.reserve) return Promise.resolve(false);
     const lease = runtime.captureLease();
     const binding = runtime.store.sessionBinding();
     if (binding.status !== 'ready' || runtime.agent?.status && runtime.agent.status !== 'idle') return Promise.resolve(false);
+    runtime.finishSessionRecovery?.();
+    this.finishRegistration();
     let manifest;
     try { manifest = service.ledger.reserve(binding.conversationId, binding.generation, binding.dshSessionId); }
     catch { this.emptyPolls = 0; this.lastError = '后台通知暂不可读取，原事件仍保留。'; return Promise.resolve(false); }
@@ -413,6 +437,9 @@ export class JarvisGateway {
   authorize(service, binding, active) {
     if (this.service() !== service) throw new Error('Gateway service changed');
     this.authorizeBinding(binding, active);
+    // Keep the reserved attempt intact. On thaw its delivery ID is checked
+    // against the native session before either sending or projecting it.
+    if (this.frozen()) throw new QueueDeferred();
   }
   authorizeBinding(binding, active) {
     this.runtime.assertLease(active.lease);
@@ -439,6 +466,7 @@ export class JarvisGateway {
     // A queued relay may survive a restart. Only cancel a queue we still own,
     // and prove that the attempt is over before releasing sibling events.
     const checkAdmission = async pending => {
+      this.authorize(service, binding, active);
       const review = await service.reviewFailures?.(item) ?? deferFailures(service, item);
       this.authorize(service, binding, active);
       if (!review) throw new QueueDeferred('Cannot verify the current failure report');
@@ -545,11 +573,13 @@ export class JarvisGateway {
         try { await this.cancelOwned(agent, item, () => this.authorizeStoredBinding(binding, active)); }
         catch { /* Retain the manifest if ownership or the service binding cannot be proved. */ }
       }
+      if (this.frozen()) return false;
       syncItem();
       if (this.service() === service && agent) {
         try {
           const evidence = await this.delivery.inspect(agent, item.deliveryId);
           this.authorizeStoredBinding(binding, active);
+          if (this.frozen()) return false;
           if (evidence.assistantCommitted) return Boolean(await this.project(syncItem(), evidence.assistantText));
           if (!evidence.pending && !['running', 'unresolved'].includes(evidence.state) && (active.lifecycleStopped || ['preempt', 'shutdown'].includes(active.cancelReason))) this.nextAttempt(service, syncItem());
           else if (evidence.pending || evidence.state === 'running' || evidence.state === 'unresolved') service.ledger.saveDelivery({ ...syncItem(), state: 'admitted' });
@@ -571,9 +601,15 @@ export class JarvisGateway {
     });
     signal.throwIfAborted();
   }
+  finishRegistration() {
+    if (!this.registrationPending || !this.connected()) return;
+    this.runtime.store.markGatewayManaged();
+    this.registrationPending = false;
+  }
   register(agent) {
     if (!this.connected() || typeof agent.ctx.tools.register !== 'function') return [];
-    this.runtime.store.markGatewayManaged();
+    this.registrationPending = true;
+    if (!this.frozen()) this.finishRegistration();
     const definitions = [
       { name: 'jarvis_work_query', description: '只读查询已交办任务。模糊目标先查候选，再必要澄清；查询不授权选中任务。',
         parameters: queryParameters, run: (args, lease) => this.query(args, lease) },
@@ -672,11 +708,13 @@ export class JarvisGateway {
     return base;
   }
   async propagateMatterAutonomy(matter, workRef, revision) {
+    if (this.intakeHeld()) return;
     if (!matter || matter.involvement !== 'auto' || ['done', 'cancelled'].includes(matter.status) || !workRef || !this.runtime.allowed('jarvis_work_submit')) return;
     const service = this.service();
     const binding = this.runtime.store.sessionBinding();
     if (!service?.query || !service?.submit || binding?.status !== 'ready') return;
     const current = await service.query({ operation: 'get', workRef });
+    if (this.intakeHeld()) return;
     const isLiveStatus = current?.status && typeof current.status === 'object'
       ? ['working', 'idle', 'person'].includes(current.status.stage)
       : typeof current?.status === 'string' && ['working', 'running'].includes(current.status);
@@ -708,6 +746,7 @@ export class JarvisGateway {
     );
   }
   canBackgroundAutonomy(delivery = this.runtime.active?.delivery) {
+    if (this.frozen()) return null;
     if (!delivery || !Array.isArray(delivery.events) || !delivery.events.length) return null;
     if (!this.runtime.allowed('jarvis_work_submit')) return null;
     const binding = this.runtime.store.sessionBinding();
@@ -920,6 +959,7 @@ export class JarvisGateway {
     const proof = origin.autonomy, store = this.runtime.store;
     const verify = () => {
       try { this.runtime.assertLease(lease); } catch { return false; }
+      if (this.submissionDenied(input.operation)) return false;
       const now = this.canBackgroundAutonomy(active.delivery);
       return this.runtime.active === active && now?.revision === proof.revision
         && now.matter.autonomyGrant.id === proof.grantId && now.matter.activeWorkRef === proof.workRef
@@ -930,6 +970,8 @@ export class JarvisGateway {
       if (!review || needsRetirement(review) || this.service() !== service)
         return { status: 'denied', reason: '任务情况有变化或暂时无法核实，未自动继续。' };
     }
+    const denied = this.submissionDenied(input.operation);
+    if (denied) return denied;
     const value = { origin, summary: input.request.summary, metadata };
     const reserved = store.atomic(() => verify() && store.db.prepare('INSERT OR IGNORE INTO autonomy_pending VALUES (?,?,?)')
       .run(proof.matterId, origin.userMessageId, JSON.stringify(value)).changes);
@@ -965,19 +1007,25 @@ export class JarvisGateway {
     });
   }
   async recoverAutonomy() {
+    if (this.frozen()) return;
     const service = this.service();
     if (!service?.resolveAutonomy || !this.runtime.store.db) return;
     const pending = this.runtime.store.db.prepare('SELECT * FROM autonomy_pending').all();
     for (const row of pending) {
       if (this.pendingSubmissions?.has(row.message_id)) continue;
       const value = JSON.parse(row.value);
-      this.settleAutonomy(value, await service.resolveAutonomy(value.origin));
+      const result = await service.resolveAutonomy(value.origin);
+      if (this.frozen()) return;
+      this.settleAutonomy(value, result);
     }
     return pending.length > 0;
   }
   async submit(agent, args, lease = this.runtime.active?.lease ?? this.runtime.captureLease()) {
     this.runtime.assertLease(lease);
+    const denied = this.submissionDenied(args?.operation);
+    if (denied) return denied;
     if (!this.runtime.allowed('jarvis_work_submit')) return { status: 'denied', reason: '交办工具已被用户关闭。' };
+    this.finishRegistration();
     let origin = this.origin(agent, args.operation !== 'stop');
     if (!origin && this.runtime.active?.kind === 'background') {
       origin = await this.matterAutonomyOrigin(agent, args, lease);
@@ -998,6 +1046,9 @@ export class JarvisGateway {
     let input = command;
     if (question !== undefined) input.request = Object.fromEntries(Object.entries(args.request).filter(([key]) => key !== 'question'));
     const bound = await this.replyOrigin(agent, input, origin, lease); if (bound.result) return bound.result; origin = bound.origin;
+    // The update may have advanced while the origin was being verified.
+    const changed = this.submissionDenied(args.operation);
+    if (changed) return changed;
     // Never downgrade a multi-matter order to an unscoped task if a selected member changed.
     if (args.operation === 'new' && !origin.autonomy && !origin.userContext?.requirementsBatch &&
         this.runtime.store.turn(origin.userMessageId)?.contextTagIds?.filter(id => id.startsWith('matter:')).length > 1)
@@ -1159,6 +1210,7 @@ export class JarvisGateway {
     return existing;
   }
   project(delivery, assistantText) {
+    this.runtime.assertWriteAllowed?.();
     if (hasTicketFailure(delivery)) return this.projectFailure(delivery, assistantText);
     return this.#commitNotification(delivery, assistantText);
   }
@@ -1169,6 +1221,7 @@ export class JarvisGateway {
     const existing = this.#acknowledgeExisting(service, delivery);
     if (existing) return existing;
     const review = await service.reviewFailures?.(delivery) ?? deferFailures(service, delivery);
+    this.runtime.assertWriteAllowed?.();
     const binding = this.runtime.store.sessionBinding();
     if (!review || service !== this.service() || active !== this.runtime.active ||
         binding.conversationId !== delivery.conversationId || binding.generation !== delivery.generation ||
@@ -1237,17 +1290,20 @@ export class JarvisGateway {
     return turn;
   }
   async sealGeneration(record) {
+    this.runtime.assertWriteAllowed?.();
     const ledger = this.service()?.ledger;
     if (!ledger?.deliveries) return;
     ledger.assertComplete?.();
     for (const item of ledger.deliveries(record.from.conversationId)) {
       if (item.generation !== record.from.generation || item.state === 'projected' || item.state === 'parked') continue;
       let evidence = await this.delivery.inspect(record.from.dshSessionId, item.deliveryId);
+      this.runtime.assertWriteAllowed?.();
       if (evidence.assistantCommitted) { await this.project(item, evidence.assistantText); continue; }
       if (evidence.admitted) {
         const agent = await this.runtime.resolveSession(record.from.dshSessionId);
-        if (!await this.cancelOwned(agent, item)) throw new UserError('原会话有其他待处理输入，当前无法安全清空', 409);
+        if (!await this.cancelOwned(agent, item, () => this.runtime.assertWriteAllowed?.())) throw new UserError('原会话有其他待处理输入，当前无法安全清空', 409);
         evidence = await this.delivery.inspect(agent, item.deliveryId);
+        this.runtime.assertWriteAllowed?.();
         if (evidence.assistantCommitted) { await this.project(item, evidence.assistantText); continue; }
         if (evidence.pending || evidence.state === 'running') throw new Error('The previous notification attempt is still active');
       }

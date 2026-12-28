@@ -9,6 +9,7 @@ import { hasRecoverableWork } from './delegation-activity.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ProcessPeer, CONVERSATION_RPC_TIMEOUT_MS } from './ipc.mjs';
+import { NativeWire } from './native-wire.mjs';
 import { DelegatedGithubDrafts } from './github-draft.mjs';
 import { DshBridge, installBridgeLifecycleGuard } from './dsh-bridge.mjs';
 import { NativeHost, installNativeLifecycleGuard } from './native-host.mjs';
@@ -345,14 +346,16 @@ export class ProcessManager {
   operationPermits = new OperationPermits(this);
   #draftDrains = new Map();
   #processObservers = new Set();
+  #spawnTimes = new WeakMap();
   #delegationObservers = new Set();
   #delegationProgress = new Map();
-  constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials,
+  constructor(ctx, config, { conversationModel, modelCatalog, preset, credentials, getCredentials = () => credentials, executionHeld = false,
     bridgeFactory = (instance, tool) => new DshBridge(ctx, instance, tool,
-      { preset, credentials, ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
-    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog, credentials }), taskMaterials, businessEvidence, modelVerification,
+      { preset, credentials: getCredentials(), ...(instance.instanceId === 'root' ? { conversationModel } : {}) }),
+    nativeFactory = (instance, peer, options) => new NativeHost(ctx, instance, peer, { ...options, modelCatalog, credentials: getCredentials() }), taskMaterials, businessEvidence, modelVerification,
     entry = childEntry, initialCapabilityHolds = [], lifecycleParticipants = {}, canRecoverInstance = () => true, onInstanceStarted = () => {}, managementIdleMs = 15000, autoWakeChildren = false, canAutoWakeTarget = () => true, wakeTarget = null, businessIdleMs = 15 * 60000 } = {}) {
     this.ctx = ctx; this.rootDir = directory(config.rootDir); this.bridgeFactory = bridgeFactory; this.nativeFactory = nativeFactory; this.entry = entry;
+    this.executionHeld = executionHeld;
     this.pullProtocol = 1; // Negotiated on each new owner, never inferred for restored tasks.
     this.modelVerification = typeof modelVerification === 'function' ? modelVerification : undefined;
     this.businessEvidence = typeof businessEvidence === 'function' ? businessEvidence : undefined;
@@ -383,8 +386,7 @@ export class ProcessManager {
     }
     this.releaseLock = lockSync(this.rootDir, { stale: 30000, onCompromised: () => { void this.close(); } });
     try {
-      this.operationStops = new StopFences(this.rootDir);
-      this.launchLock = new LaunchLock(this.rootDir);
+      if (!executionHeld) this.#openOperationLocks();
       installNativeLifecycleGuard(ctx, [...this.instances.values()].map(item => item.config));
       installBridgeLifecycleGuard(ctx, [...this.instances.values()].map(item => item.config));
       for (const [id, participant] of this.lifecycleParticipants) {
@@ -395,14 +397,23 @@ export class ProcessManager {
       for (const item of this.instances.values()) {
         const intent = this.cleanupIntent(item);
         if (intent?.pending) {
-          if (intent.suspendInFlight === true) this.saveCleanupIntent(item, false);
+          if (intent.suspendInFlight === true) {
+            if (!executionHeld) this.saveCleanupIntent(item, false);
+          }
           else { item.cleanupPending = true; item.phase = 'failed'; }
         }
       }
       this.restoreStartups();
       this.record();
     } catch (error) { this.launchLock?.close(); this.releaseLock(); throw error; }
-    this.initialization = Promise.resolve().then(async () => { await this.recoverCleanup(); await this.recoverRestarts(); });
+    this.initialization = executionHeld ? Promise.resolve() : this.#recoverOperations();
+  }
+  #openOperationLocks() {
+    this.operationStops = new StopFences(this.rootDir);
+    this.launchLock = new LaunchLock(this.rootDir);
+  }
+  #recoverOperations() {
+    return Promise.resolve().then(async () => { await this.recoverCleanup(); await this.recoverRestarts(); });
   }
   /** Observe native child creation before initialization can discard an owner handle. */
   observeProcesses(observer) {
@@ -502,24 +513,40 @@ export class ProcessManager {
     if (!instance) throw new Error('Unknown SuperJarvis instance');
     return instance;
   }
+  #processIdentity(item) {
+    const child = item.child ?? item.verification?.child;
+    const management = item.management ?? item.pendingManagementCleanup?.owner;
+    const pid = child?.pid ?? null;
+    const managementPid = management?.ended ? null : management?.child.pid ?? null;
+    const pidStartedAt = this.#spawnTimes.get(child);
+    // The update worker also accepts processStartedAt from existing writer records.
+    return { pid, ...(pid && pidStartedAt && { pidStartedAt, processStartedAt: pidStartedAt }),
+      ...(management && { managementPid, managementPhase: management.phase,
+        ...(managementPid && { managementStartedAt: this.#spawnTimes.get(management.child) }) }) };
+  }
   status({ persistent = false } = {}) {
     return { hostPid: process.pid, instances: [...this.instances.values()].map(item => ({ instanceId: item.config.instanceId,
-      pid: item.child?.pid ?? null, phase: item.phase, generation: item.generation,
+      ...this.#processIdentity(item), phase: item.phase, generation: item.generation,
+      ...(item.executionHeld && { executionHeld: true }),
       ...(!persistent && this.#canRetryRecovery(item) ? { canRetryRecovery: true, recoveryId: item.recoveryId }
         : item.explicitlyStopped ? { explicitlyStopped: true } : {}),
       ...(item.phase === 'stopped' && !item.explicitlyStopped && item.sleepReason === 'idle' ? { sleepReason: item.sleepReason, sleepAt: item.sleepAt } : {}),
       ...(item.startup ? { startup: startupSnapshot(item.startup) } : {}),
-      ...(item.management ? { managementPid: item.management.ended ? null : item.management.child.pid, managementPhase: item.management.phase } : {}),
       ...(metadataPending(item) ? { metadataPending: true } : {}),
       ...(this.capabilityHolds.has(item.config.instanceId) ? { capabilityHold: { ...this.capabilityHolds.get(item.config.instanceId) } } : {}),
       ...(item.cleanupPending ? { cleanupPending: true } : {}), ...(item.error || item.managementError ? { error: item.error || item.managementError } : {}) })) };
   }
+  #assertExecutionAllowed() {
+    if (this.executionHeld) throw new Error('Execution is paused during startup verification');
+  }
   reconfigure(rawInstances, { persist = () => {} } = {}) {
+    this.#assertExecutionAllowed();
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     return this.applyConfiguration(configuration(rawInstances, this.rootDir), persist);
   }
   /** Save identity labels and independently selected models without replacing any live or management owner. */
   reconfigureScoped(rawInstances, { persist = () => {} } = {}) {
+    this.#assertExecutionAllowed();
     if (this.closing || this.reconfiguring) throw new Error('Runtime configuration is changing or closing');
     const next = configuration(rawInstances, this.rootDir), updates = [];
     if (next.size !== this.instances.size) throw new Error('Scoped organization updates cannot change topology');
@@ -902,7 +929,7 @@ export class ProcessManager {
     if (this.capabilitySnapshots.size > 32) this.capabilitySnapshots.delete(this.capabilitySnapshots.keys().next().value);
     return activity;
   }
-  async instanceCapabilityActivity(item) {
+  async instanceCapabilityActivity(item, { hostOnly = false } = {}) {
     const id = item.config.instanceId, peer = item.peer, generation = item.generation;
     const row = { instanceId: id, name: item.config.organizationName, running: item.phase === 'running', phase: item.phase,
       generation, ownerId: this.capabilityOwnerId, busy: false, work: [], ...(this.capabilityHolds.has(id) ? { capabilityHold: { ...this.capabilityHolds.get(id) } } : {}) };
@@ -912,8 +939,8 @@ export class ProcessManager {
     if (this.#artifacts.busy(item)) row.work.push({ id: `handoff:${generation}`, title: '正在交接已登记制品', kind: 'lifecycle', status: 'transferring' });
     for (const active of this.foregroundRequests.values()) if (active.instanceId === id) row.work.push({ ...active });
     try {
-      if (item.bridge) { row.bridge = await item.bridge.capabilityActivity(); row.work.push(...row.bridge.work); }
-      if (item.native) { row.native = await item.native.capabilityActivity(); row.work.push(...row.native.work); }
+      if (item.bridge && (!hostOnly || item.bridge.capabilityActivity)) { row.bridge = await item.bridge.capabilityActivity(); row.work.push(...row.bridge.work); }
+      if (item.native && (!hostOnly || item.native.capabilityActivity)) { row.native = await item.native.capabilityActivity(); row.work.push(...row.native.work); }
       const participant = this.lifecycleParticipants.get(id);
       if (participant?.capabilityActivity) {
         row.participant = await participant.capabilityActivity();
@@ -921,7 +948,7 @@ export class ProcessManager {
         row.work.push(...row.participant.work);
         if (row.participant.busy && !row.participant.work.length) row.work.push({ id: `participant-unknown:${generation}`, kind: 'unknown', title: '无法确认日常会话工作状态' });
       }
-      if (item.phase === 'running' && peer) {
+      if (!hostOnly && item.phase === 'running' && peer) {
         row.runtime = await peer.call('capabilities.activity', { operationId: row.capabilityHold?.operationId });
         if (!row.runtime || !Array.isArray(row.runtime.tasks) || typeof row.runtime.busy !== 'boolean') throw new Error('Invalid runtime capability activity response');
         row.work.push(...row.runtime.tasks.map(task => ({ ...task, id: `runtime:${task.id}`, kind: task.kind })));
@@ -1017,7 +1044,10 @@ export class ProcessManager {
     const file = join(item.config.stateDir, 'child-runtime-intent.json');
     if (!existsSync(file)) {
       // Migrate the legacy stop bit once. An unreadable legacy snapshot cannot establish consent.
-      if (previous?.explicitlyStopped === true || damagedSnapshot) this.saveChildIntent(item, true);
+      if (previous?.explicitlyStopped === true || damagedSnapshot) {
+        if (this.executionHeld) item.explicitlyStopped = true;
+        else this.saveChildIntent(item, true);
+      }
       return;
     }
     try {
@@ -1062,6 +1092,7 @@ export class ProcessManager {
       stage: item.startup.stage, elapsedMs: item.startup.elapsedMs });
   }
   event(item, event, extra = {}) {
+    if (this.executionHeld) { this.record(); return; }
     appendFileSync(join(item.config.stateDir, 'lifecycle.jsonl'), JSON.stringify({ at: new Date().toISOString(), instanceId: item.config.instanceId,
       generation: item.generation, hostPid: process.pid, pid: item.child?.pid ?? null, event, ...extra }) + '\n');
     this.record();
@@ -1073,8 +1104,139 @@ export class ProcessManager {
     item.operation = operation; item.operationKind = kind;
     try { return await operation; } finally { if (item.operation === operation) item.operation = null; }
   }
-  start(id, { capabilityOperationId, guard, manual = false } = {}) {
+  #forkOwner(item, prefix = '') {
+    let stdout, stderr;
+    try {
+      stdout = openSync(join(item.config.stateDir, prefix + 'stdout.log'), 'a');
+      stderr = openSync(join(item.config.stateDir, prefix + 'stderr.log'), 'a');
+      const child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [],
+        windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() });
+      // A verified root keeps its original child through promotion. A new
+      // fork always gets its own timestamp, even when the OS reuses a PID.
+      if (child.pid) this.#spawnTimes.set(child, new Date().toISOString());
+      return child;
+    } finally { if (stdout !== undefined) closeSync(stdout); if (stderr !== undefined) closeSync(stderr); }
+  }
+  #forkBusiness(item) {
+    try { return this.#forkOwner(item); }
+    catch (error) { item.phase = 'failed'; item.error = error.message; this.finishStartup(item, 'failed'); throw error; }
+  }
+  #businessConfig(item) {
+    const hold = this.capabilityHolds.get(item.config.instanceId);
+    return { ...item.config, pullProtocol: this.pullProtocol, operationProtocol: 2, modelVerification: !!this.modelVerification,
+      lockRoot: this.rootDir, delegationLimits: delegationLimits(this.instances, item.config), ...(hold && { capabilityHold: { ...hold } }) };
+  }
+  // Start the actual business child, but do not give it host execution or
+  // management callbacks. Its read-only IPC endpoint is the only live owner.
+  async #startVerification(item, verifyExecution) {
+    if (this.closing || item.cleanupPending || item.child || item.management || item.explicitlyStopped ||
+        relative(item.config.workspace, realpathSync(item.config.workspace))) throw new Error('Cannot verify the saved root owner');
+    item.phase = 'starting';
+    item.executionHeld = true;
+    item.startup = beginStartup(++item.generation);
+    const child = item.child = this.#forkBusiness(item);
+    const peer = item.peer = new ProcessPeer(child);
+    const owner = item.verification = { child, peer,
+      wire: new NativeWire(peer, 'verification', 'native.owner', () => { throw new Error('No execution during verification'); }) };
+    // Losing the channel immediately invalidates readiness. Only a process
+    // exit (or failed spawn) proves that the child's resources are gone.
+    const interrupted = new Promise(resolve => {
+      owner.interrupt = () => {
+        resolve();
+        if (item.verification === owner && !this.closing && item.phase !== 'failed') {
+          item.phase = 'failed';
+          item.error = '集团在版本检查期间退出，请检查运行日志。';
+          this.record();
+        }
+      };
+    });
+    owner.exited = new Promise(resolve => {
+      owner.exit = () => {
+        if (owner.ended) return;
+        owner.ended = true;
+        peer.close();
+        owner.interrupt();
+        resolve();
+      };
+      owner.error = () => child.pid ? owner.interrupt() : owner.exit();
+      child.once('disconnect', owner.interrupt);
+      child.once('exit', owner.exit);
+      child.once('close', owner.exit);
+      child.once('error', owner.error);
+    });
+    try {
+      this.#notifyProcessObservers(item, child, 'business');
+      this.record();
+      const result = await Promise.race([interrupted,
+        peer.call('initialize', { ...this.#businessConfig(item), executionHeld: true }, 240000)]);
+      if (this.closing || owner.ended || result?.pid !== child.pid || result?.instanceId !== item.config.instanceId ||
+          result.executionHeld !== true || !result.execution || !child.connected) throw new Error('Verification owner not confirmed');
+      // Validate saved models and installed tools against the child's actual
+      // settings before telling the watchdog the root has finished startup.
+      owner.execution = result.execution;
+      await Promise.race([interrupted, verifyExecution?.(owner.execution)]);
+      if (this.closing || owner.ended || peer.closed || !child.connected) throw new Error('Verification owner exited');
+      item.phase = 'running';
+      this.finishStartup(item, 'ready');
+      return this.status();
+    } catch (error) {
+      item.phase = 'failed';
+      this.finishStartup(item, 'failed');
+      await this.#closeVerification(item);
+      throw error;
+    }
+  }
+  async #closeVerification(item) {
+    const owner = item.verification;
+    if (!owner) return;
+    const { peer, child, wire } = owner;
+    if (child.connected && !peer.closed) await peer.call('close', {}, 5000).catch(() => {});
+    wire.close();
+    peer.close();
+    if (child.connected) child.disconnect();
+    await waitForChildExit(owner, child);
+    item.verification = undefined;
+    item.executionHeld = false;
+    item.peer = null;
+    item.child = null;
+  }
+  async releaseExecutionHold() {
+    if (!this.executionHeld || this.closing) return;
+    this.#openOperationLocks();
+    for (const item of this.instances.values()) {
+      if (this.cleanupIntent(item)?.suspendInFlight) this.saveCleanupIntent(item, false);
+      if (item.config.instanceId !== 'root' && item.explicitlyStopped &&
+          !existsSync(join(item.config.stateDir, 'child-runtime-intent.json'))) this.saveChildIntent(item, true);
+    }
+    this.executionHeld = false;
+    const root = this.instances.get('root');
+    if (root?.verification) {
+      await this.exclusive(root, async () => {
+        // Run the same prior-owner cleanup, permission checks, and session
+        // installation as an ordinary start, then promote the verified PID.
+        const owner = root.verification;
+        root.peer = null;
+        root.child = null;
+        root.phase = 'stopped';
+        try { await this.startInstance(root, root.stopEpoch, undefined, false, undefined, owner); }
+        catch (error) {
+          if (root.verification) await this.#closeVerification(root);
+          root.phase = 'failed'; root.error = error.message; this.record();
+          throw error;
+        }
+      });
+    }
+    this.initialization = this.#recoverOperations();
+    await this.initialization;
+  }
+  start(id, { capabilityOperationId, guard, manual = false, executionHeld = false, verifyExecution } = {}) {
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
+    if (this.executionHeld || executionHeld) {
+      if (!executionHeld || !this.executionHeld || manual || id !== 'root' || this.closing || !this.canRecoverInstance(id))
+        throw new Error('Organization execution is paused during startup verification');
+      const root = this.instance(id);
+      return this.exclusive(root, () => this.#startVerification(root, verifyExecution));
+    }
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
     this.capabilityLifecycle(item, capabilityOperationId);
@@ -1087,7 +1249,8 @@ export class ProcessManager {
       return this.startInstance(item, stopEpoch, guard, manual, previousManagement);
     });
   }
-  async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false, previousManagement) {
+  async startInstance(item, stopEpoch = item.stopEpoch, guard, manual = false, previousManagement, verified) {
+    this.#assertExecutionAllowed();
     guard?.();
     if (this.closing) throw new Error('Runtime manager is closing');
     if (item.stopEpoch !== stopEpoch) throw new Error('Instance start was superseded by an explicit stop');
@@ -1113,24 +1276,30 @@ export class ProcessManager {
     if (item.explicitlyStopped || item.config.instanceId !== 'root' && !existsSync(join(item.config.stateDir, 'child-runtime-intent.json')))
       this.saveChildIntent(item, false);
     item.sleepReason = undefined; item.sleepAt = undefined;
-    item.phase = 'starting'; item.error = undefined; item.generation++;
+    item.phase = 'starting'; item.error = undefined;
+    if (!verified) item.generation++;
     item.nativeStopping = undefined;
     item.runtimeMetadata = metadata(item.config);
     item.startup = beginStartup(item.generation);
     const generation = item.generation;
     item.operationProtocol = undefined;
     this.saveCleanupIntent(item, true, { preserveDepartmentWaits: true, suspendInFlight: true });
-    let child, stdout, stderr;
-    try {
-      stdout = openSync(join(item.config.stateDir, 'stdout.log'), 'a'); stderr = openSync(join(item.config.stateDir, 'stderr.log'), 'a');
-      child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [],
-      windowsHide: true, stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() }); }
-    catch (error) { item.phase = 'failed'; item.error = error.message; this.finishStartup(item, 'failed'); throw error; }
-    finally { if (stdout !== undefined) closeSync(stdout); if (stderr !== undefined) closeSync(stderr); }
+    const child = verified?.child ?? this.#forkBusiness(item);
+    if (verified) {
+      if (!child.connected || child.exitCode !== null || verified.ended) throw new Error('Verification owner exited');
+      verified.wire.close();
+      verified.peer.close();
+      child.off('disconnect', verified.interrupt);
+      child.off('exit', verified.exit);
+      child.off('close', verified.exit);
+      child.off('error', verified.error);
+      item.verification = undefined;
+      item.executionHeld = false;
+    }
     item.child = child;
     let bridge;
     try {
-      this.#notifyProcessObservers(item, child, 'business');
+      if (!verified) this.#notifyProcessObservers(item, child, 'business');
       bridge = item.bridge = this.bridgeFactory(item.config, input => {
       if (item.generation !== generation || !item.peer || !['starting', 'running'].includes(item.phase)) throw new Error('Instance generation is no longer active');
       return item.peer.call('tool', input, 30000);
@@ -1286,8 +1455,9 @@ export class ProcessManager {
     });
     this.event(item, 'start');
     try {
-      const hold = this.capabilityHolds.get(item.config.instanceId);
-      const result = await item.peer.call('initialize', { ...item.config, pullProtocol: this.pullProtocol, operationProtocol: 2, modelVerification: !!this.modelVerification, lockRoot: this.rootDir, delegationLimits: delegationLimits(this.instances, item.config), ...(hold ? { capabilityHold: { ...hold } } : {}) }, 240000);
+      const result = verified
+        ? await item.peer.call('releaseExecutionHold', {}, 240000)
+        : await item.peer.call('initialize', this.#businessConfig(item), 240000);
       if (this.closing || item.child !== child || item.generation !== generation || item.phase !== 'starting' || result?.pid !== child.pid || result?.instanceId !== item.config.instanceId || child.exitCode !== null) throw new Error('Instance initialization identity mismatch');
       item.artifactBatch = result.artifactBatch;
       item.pullProtocol = result.pullProtocol;
@@ -1359,7 +1529,7 @@ export class ProcessManager {
     timer.unref?.();
   }
   isActivatableTarget(source, target) {
-    if (!this.autoWakeChildren || this.closing || this.reconfiguring || !target) return false;
+    if (this.executionHeld || !this.autoWakeChildren || this.closing || this.reconfiguring || !target) return false;
     const id = target.config.instanceId;
     if (target.phase !== 'stopped' || target.cleanupPending || target.explicitlyStopped) return false;
     if (this.capabilityHolds.has(id) || this.capabilityTransitions.has(id) || this.topologyTransitions.has(id) || this.topologyTransitions.has(source.config.instanceId)) return false;
@@ -1652,6 +1822,10 @@ export class ProcessManager {
   }
   async conversationCall(id, method, input, { generation } = {}) {
     const item = this.ready(id), peer = item.peer, expected = item.generation;
+    if (item.executionHeld) {
+      if (method === 'feedback') input = { ...input, readOnly: true };
+      else if (method !== 'conversation') throw new Error('Execution is paused during startup verification');
+    }
     if (method === 'chat' && (this.capabilityHolds.get(id)?.frozen || this.capabilityTransitions.has(id))) throw capabilityConflict('Worker 配置正在切换，请稍后发送');
     if (generation !== undefined && generation !== expected) throw new Error('Instance generation changed');
     if (method === 'chat' || method === 'gateway' && input?.operation === 'submit') {
@@ -1673,13 +1847,66 @@ export class ProcessManager {
   feedback(id, input, options) { return this.conversationCall(id, 'feedback', input, options); }
   gateway(id, input, options) { return this.conversationCall(id, 'gateway', input, options); }
   stopChat(id, input, options) { return this.conversationCall(id, 'stopChat', input, options); }
-  async state(id) {
-    const item = this.ready(id), peer = item.peer, generation = item.generation;
-    const result = await (item.native ? item.native.wire.call('state') : peer.call('state'));
+  #observing = new WeakMap();
+  #stateReads = new WeakMap();
+  // A newly closed admission gate needs observations taken after that gate.
+  // In-flight callers keep their own cache and cannot evict the new reads.
+  invalidateStateReads() {
+    this.#observing = new WeakMap();
+    this.#stateReads = new WeakMap();
+  }
+  // Share only the current generation and deadline. A provider that never
+  // settles must not pin a stale promise or prevent the next observation.
+  #observeOnce(cache, peer, key, timeoutMs, read) {
+    let pending = cache.get(peer);
+    if (!pending) cache.set(peer, pending = new Map());
+    const previous = pending.get(key);
+    if (previous) return previous;
+    let timer;
+    const operation = read();
+    const result = Promise.race([operation, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Organization state observation timed out')), timeoutMs);
+    })]).finally(() => {
+      clearTimeout(timer);
+      pending.delete(key);
+      if (!pending.size) cache.delete(peer);
+    });
+    pending.set(key, result);
+    return result;
+  }
+  observeHost(item, timeoutMs) {
+    return this.#observeOnce(this.#observing, item.peer, timeoutMs, timeoutMs,
+      () => this.instanceCapabilityActivity(item, { hostOnly: true }));
+  }
+  state(id, { readOnly = false, summaryOnly = false, timeoutMs } = {}) {
+    try {
+      const item = this.ready(id);
+      if (typeof readOnly !== 'boolean' || typeof summaryOnly !== 'boolean' || summaryOnly && !readOnly ||
+          timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2147483647))
+        throw new Error('Invalid state options');
+      if (!readOnly && !item.executionHeld) return this.#readState(item, {}, timeoutMs);
+      timeoutMs ??= 2500;
+      const input = { readOnly: true, ...(summaryOnly && { summaryOnly }) };
+      return this.#observeOnce(this.#stateReads, item.peer, summaryOnly + ':' + timeoutMs, timeoutMs,
+        () => this.#readState(item, input, timeoutMs));
+    } catch (error) { return Promise.reject(error); }
+  }
+  async #readState(item, input, timeoutMs) {
+    const { peer, generation } = item;
+    // Both transports own their request deadlines and release their pending
+    // entries on timeout. The outer deadline also bounds host-only observers.
+    const wire = item.native?.wire ?? item.verification?.wire;
+    const request = wire ? wire.call('state', input, undefined, timeoutMs) : peer.call('state', input, timeoutMs);
+    const [result, host] = await Promise.all([request, input.readOnly && !item.executionHeld ? this.observeHost(item, timeoutMs) : undefined]);
     if (item.peer !== peer || item.generation !== generation || item.phase !== 'running') throw new Error('Instance generation changed');
+    if (host) {
+      if (host.error) throw new Error(host.error);
+      return { ...result, activity: { ...result.activity, work: [...(result.activity?.work ?? []), ...host.work] } };
+    }
     return result;
   }
   management(id, request, { inspection = true, revision = this.configurationRevision, purpose = 'settings', signal, guard } = {}) {
+    if (this.executionHeld) return Promise.reject(new Error('Execution is paused during startup verification'));
     if (this.closing || this.reconfiguring) return Promise.reject(new Error('Runtime configuration is changing or closing'));
     const item = this.instance(id);
     const read = request?.method === 'GET' && request.path === 'settings' && request.body === undefined;
@@ -1830,19 +2057,17 @@ export class ProcessManager {
   }
   // All offline readers share the lifecycle slot. Never lend a retiring generation.
   async managementOwner(item, signal) {
+    this.#assertExecutionAllowed();
     if (managementReady(item.management)) return item.management;
     if (item.management) await this.closeManagement(item);
     return this.openManagement(item, signal);
   }
   async openManagement(item, signal) {
+    this.#assertExecutionAllowed();
     signal?.throwIfAborted();
     if (item.pendingManagementCleanup) throw capabilityConflict('管理进程清理未确认，请稍后重试：' + item.managementError);
     const adoption = readOriginalAdoption(item.config.stateDir, item.config.instanceId);
-    const stdout = openSync(join(item.config.stateDir, 'management-stdout.log'), 'a'), stderr = openSync(join(item.config.stateDir, 'management-stderr.log'), 'a');
-    let child;
-    try { child = fork(this.entry, [], { cwd: item.config.workspace, execPath: process.execPath, execArgv: [], windowsHide: true,
-      stdio: ['ignore', stdout, stderr, 'ipc'], serialization: 'advanced', env: childEnvironment() }); }
-    finally { closeSync(stdout); closeSync(stderr); }
+    const child = this.#forkOwner(item, 'management-');
     const owner = { child, id: randomUUID(), active: true, ended: false, connectionMisses: 0, phase: 'starting', native: undefined, peer: undefined, metadata: metadata(item.config) };
     item.management = owner;
     owner.exited = new Promise(resolveExit => {
@@ -2163,6 +2388,7 @@ export class ProcessManager {
     }
   }
   stop(id, { capabilityOperationId } = {}) {
+    this.#assertExecutionAllowed();
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id); this.capabilityLifecycle(item, capabilityOperationId);
@@ -2283,6 +2509,7 @@ export class ProcessManager {
     this.record();
   }
   restart(id, { capabilityOperationId, manual = false, guard } = {}) {
+    this.#assertExecutionAllowed();
     if (this.reconfiguring) throw new Error('Runtime configuration is changing');
     this.stoppedSettingsCache.delete(id);
     const item = this.instance(id);
@@ -2299,6 +2526,23 @@ export class ProcessManager {
   async close() {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
+    if (this.executionHeld) {
+      // The verification child holds only read connections. Normal stop would
+      // start management owners to settle old work and modify their journals.
+      this.closePromise = (async () => {
+        const root = this.instances.get('root');
+        root?.verification?.interrupt();
+        if (root?.operation) await root.operation.catch(() => {});
+        if (root?.verification) {
+          await this.#closeVerification(root);
+          root.phase = 'stopped';
+          this.record();
+        }
+        this.launchLock?.close(); this.launchLock = undefined;
+        this.releaseLock?.(); this.releaseLock = null;
+      })().catch(error => { this.closePromise = undefined; throw error; });
+      return this.closePromise;
+    }
     for (const item of this.instances.values()) {
       clearTimeout(item.businessIdleTimer); item.businessIdleTimer = undefined;
       this.beginStop(item, 'Runtime manager closing');

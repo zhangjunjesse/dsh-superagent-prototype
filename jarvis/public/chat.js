@@ -2757,6 +2757,9 @@
     replyContext.replaceChildren(label,clear); replyContext.hidden = false; input.focus();
   }
   jarvis.selectWork = selectWork;
+  // Removing the question hides its preview but still changes the next message.
+  jarvis.hasReplyEdits = () => Boolean(selection || cancelReplyContext ||
+    (automaticReplyContext && !dismissedReplyContexts.has(automaticReplyContext.id)));
   jarvis.actionableWorks = () => {
     const seen = new Set(), items = [];
     for (let index = turns.length - 1; index >= 0; index--) {
@@ -3114,7 +3117,7 @@
         return;
       }
     }
-    const originalText = input.value, originalSelection = selection;
+    const originalText = input.value, originalSelection = selection, originalReplyId = automaticReplyContext?.id;
     const originalTagIds = consumeDraft ? (jarvis.contextTags?.getSelectedIds?.() || []) : [];
     const tagSnapshot = contextTags || (consumeDraft ? jarvis.contextTags?.getSelectedSnapshot?.() : undefined) || previous?.contextTags;
     const entry = { payload, ...(tagSnapshot?.length ? { contextTags: tagSnapshot } : {}), scope: sendScope(), phase: 'sending' };
@@ -3123,6 +3126,7 @@
     // Consume only this submission. A later receipt never clears a newer draft or task selection.
     if (consumeDraft) { input.value = ''; clearSelection(); cancelReplyContext = false; restoredDraftId = null; jarvis.contextTags?.consumeAfterSubmit?.(); }
     const submittedDraftRevision = draftRevision, submittedSelectionRevision = selectionRevision;
+    const remainingTagIds = consumeDraft ? jarvis.contextTags?.getSelectedIds?.() || [] : [];
     viewRevision++;
     const stream = { revision: viewRevision, scope: entry.scope, entry, projectDispatch, controller: new AbortController(), generation: instance?.generation, runtimeId: instance?.runtimeId, interrupted: false, accepted: false, finalTurn: null, onAdmitted: notifyAdmitted };
     activeStream = stream;
@@ -3130,10 +3134,18 @@
     followLatest();
     busy = true; activeId = null; feedback.textContent = ''; controls(); render();
     scheduleStatePoll();
-    let gotDone = false, synchronized = false;
+    let gotDone = false, synchronized = false, updateRefused = false;
     try {
       const response = await fetch(jarvis.url('/api/chat'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Jarvis-CSRF': jarvis.state.csrf }, body: JSON.stringify(payload), signal: stream.controller.signal });
-      if (!response.ok) { const error = await response.json(); throw Object.assign(new Error(error.error || '发送失败'), { status: response.status }); }
+      if (!response.ok) {
+        const error = await response.json();
+        // A rejected resend cannot resolve an earlier request of unknown outcome.
+        updateRefused = (!previous || previous.phase === 'failed') && !stream.accepted && !stream.cancelled && (
+          response.status === 409 && error.code === 'SELF_UPDATE_DRAINING' ||
+          response.status === 503 && ['SELF_UPDATE_VERIFYING', 'SELF_UPDATE_NEEDS_RECOVERY'].includes(error.code)
+        );
+        throw Object.assign(new Error(error.error || '发送失败'), { status: response.status });
+      }
       gotDone = await readChatReply(response, stream, entry);
       if (!gotDone) throw new Error('回复连接中断');
       if (stream.finalTurn) {
@@ -3152,25 +3164,39 @@
       notifyAdmitted({ ok: false, error: failureText });
       notifySettled({ ok: false, status: stream.cancelled ? 'stopped' : 'failed', error: failureText, hasWork: false });
       stream.interrupted = true;
-      try {
-        synchronized = await refreshChatState({ fresh: true });
-      } catch {}
-      if (stream.scope === sendScope() && outbox.get(payload.id) === entry) {
+      if (!updateRefused) {
+        try { synchronized = await refreshChatState({ fresh: true }); } catch {}
+      }
+      const pending = outbox.get(payload.id) === entry;
+      if (stream.scope === sendScope() && pending) {
         // A timeout, disconnect, conflict or server failure can follow admission. An absent snapshot is not a rejection receipt.
-        const rejected = [400, 401, 403, 404, 405, 413, 415, 422].includes(error.status);
-        entry.phase = rejected && synchronized && activeId !== payload.id ? 'failed' : 'uncertain';
-        entry.cancelled = Boolean(stream.cancelled); saveOutbox();
-        if (rejected && consumeDraft && draftRevision === submittedDraftRevision && selectionRevision === submittedSelectionRevision && !input.value && !selection) {
+        const rejected = updateRefused || [400, 401, 403, 404, 405, 413, 415, 422].includes(error.status);
+        const restoreDraft = rejected && consumeDraft && draftRevision === submittedDraftRevision && selectionRevision === submittedSelectionRevision && !input.value && !selection &&
+          (!updateRefused || JSON.stringify(remainingTagIds) === JSON.stringify(jarvis.contextTags?.getSelectedIds?.() || []));
+        if (updateRefused) {
+          // Keep the original retry if its text cannot go back into the composer.
+          if (previous && !restoreDraft) outbox.set(payload.id, previous);
+          else outbox.delete(payload.id);
+        } else {
+          entry.phase = rejected && synchronized && activeId !== payload.id ? 'failed' : 'uncertain';
+          entry.cancelled = Boolean(stream.cancelled);
+        }
+        saveOutbox();
+        if (restoreDraft) {
           input.value = originalText;
           if (originalSelection) selectWork({ workRef: originalSelection.selectedWorkRef, questionId: originalSelection.selectedQuestionId });
-          if (originalTagIds.length && !(jarvis.contextTags?.getSelectedIds?.().length > 0)) jarvis.contextTags?.restoreSelection?.(originalTagIds);
-          restoredDraftId = payload.id;
+          else if (updateRefused && originalReplyId === automaticReplyContext?.id) {
+            cancelReplyContext = payload.cancelReplyContext === true;
+            syncReplyContext(automaticReplyContext);
+          }
+          if (originalTagIds.length && (updateRefused || !jarvis.contextTags?.getSelectedIds?.().length)) jarvis.contextTags?.restoreSelection?.(originalTagIds);
+          restoredDraftId = updateRefused ? null : payload.id;
         }
         if (rejected && error.status === 400 && payload.contextTagIds?.length) {
           jarvis.contextTags?.refresh?.({ force: true });
         }
       }
-      if (stream.scope === sendScope()) feedback.textContent = outbox.get(payload.id) === entry ? failureText : '';
+      if (stream.scope === sendScope()) feedback.textContent = pending ? failureText : '';
       controls(); render();
     } finally {
       notifyAdmitted({ ok: Boolean(gotDone || stream.accepted) });
@@ -3178,7 +3204,7 @@
       if (outbox.get(payload.id) === entry && entry.phase === 'sending') { entry.phase = 'uncertain'; saveOutbox(); }
       if (activeStream === stream && stream.revision === viewRevision) {
         stream.interrupted = true;
-        if (!synchronized && (instance || activeId || !gotDone)) {
+        if (!updateRefused && !synchronized && (instance || activeId || !gotDone)) {
           try { await refreshChatState({ fresh: true }); } catch { if (activeStream === stream && stream.revision === viewRevision) stateSyncError = true; }
         }
         if (activeStream === stream && stream.revision === viewRevision) {

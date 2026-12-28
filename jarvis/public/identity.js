@@ -13,6 +13,7 @@ function applyAssistantName(name) {
 const stateEtags = new WeakMap();
 const jarvis = {
   state: null,
+  initialReleaseId: null,
   url(path) { return (location.pathname.startsWith('/jarvis/') ? '/jarvis' : '') + path; },
   stateEtag(state) { return stateEtags.get(state); },
   async api(path, method = 'GET', body, signal, onExecution, { etag } = {}) {
@@ -32,11 +33,15 @@ const jarvis = {
     if (streaming && response.ok && response.headers?.get?.('content-type')?.startsWith('application/x-ndjson')) {
       return readOrganizationSettings(response, onExecution);
     }
-    const value = await response.json();
+    // During a restart an HTTP failure can have an empty or non-JSON body.
+    let value;
+    try { value = await response.json(); }
+    catch (error) { if (response.ok) throw error; }
     if (!response.ok) {
-      const error = new Error(value.error || '请求失败，请重试');
+      const error = new Error(value?.error || '请求失败，请重试');
       error.status = response.status;
       if (typeof value?.code === 'string') error.code = value.code;
+      if (value?.busy && typeof value.busy === 'object') error.busy = value.busy;
       if (Array.isArray(value?.blockers)) error.blockers = value.blockers;
       throw error;
     }
@@ -48,7 +53,10 @@ const jarvis = {
     return jarvis.state;
   },
 };
-jarvis.ready = jarvis.refresh();
+jarvis.ready = jarvis.refresh().then(state => {
+  jarvis.initialReleaseId = state?.selfUpdate?.currentReleaseId ?? null;
+  return state;
+});
 jarvis.ready.catch(() => {
   document.getElementById('chat-feedback').textContent = '无法加载工作区，请刷新页面重试';
   document.getElementById('send-message').disabled = true;

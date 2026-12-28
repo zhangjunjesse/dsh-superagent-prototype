@@ -1,0 +1,1533 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import fs, {
+  chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
+  readlinkSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Worker, parentPort, workerData } from 'node:worker_threads';
+import { lockSync } from 'proper-lockfile';
+import {
+  acquireLock, defaultIsPidAlive, inspectState, psField, redactTokens, resolveNode24Executable,
+  startSecond, startService, stopService, verifyNode24Executable,
+} from './macos-control.mjs';
+
+export { resolveNode24Executable, verifyNode24Executable };
+
+export const SELF_UPDATE_DIR_NAME = 'self-update';
+export const UPDATER_PROTECTED_FILES = Object.freeze([
+  'jarvis/dsh/self-update.mjs', 'jarvis/dsh/self-update-stage.mjs', 'jarvis/dsh/self-update-worker.mjs',
+  'jarvis/dsh/self-update-service.mjs', 'jarvis/dsh/macos-control.mjs', 'jarvis/dsh/launch-local.mjs',
+  'jarvis/dsh/local-shutdown.mjs', 'scripts/self-update-stage.mjs', 'scripts/self-update-control.mjs',
+]);
+
+const idPattern = /^(?!\.{1,2}$)[a-zA-Z0-9._-]{1,80}$/;
+const terminal = new Set(['completed', 'cancelled', 'failed', 'rolled_back']);
+const now = () => new Date().toISOString();
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const problem = (status, message) => Object.assign(new Error(message), { status });
+const stat = file => lstatSync(file, { throwIfNoEntry: false });
+const active = tx => tx && !terminal.has(tx.phase);
+
+export function resolveSelfUpdatePaths(homePath) {
+  const rootDir = resolve(homePath, SELF_UPDATE_DIR_NAME);
+  return {
+    rootDir, releasesDir: join(rootDir, 'releases'), backupsDir: join(rootDir, 'backups'),
+    restoreJournalFile: join(rootDir, 'restore-journal.json'),
+    stateFile: join(rootDir, 'state.json'), transactionFile: join(rootDir, 'transaction.json'),
+    lockFile: join(rootDir, 'update.lock'), drainProbeFile: join(rootDir, 'live-drain-probe.json'),
+    workerLogFile: join(rootDir, 'worker.log'), currentLink: resolve(homePath, 'current-release'),
+  };
+}
+
+export function readJson(file, fallback = null) {
+  try { return JSON.parse(readFileSync(file, 'utf8')); }
+  catch (error) {
+    if (error.code === 'ENOENT') return fallback;
+    throw error;
+  }
+}
+
+export function writeJsonAtomic(file, value) {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + '.' + randomUUID() + '.tmp';
+  try {
+    writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', flush: true, mode: 0o600 });
+    renameSync(temp, file);
+  } finally { rmSync(temp, { force: true }); }
+}
+
+function requireId(id) {
+  if (typeof id !== 'string' || !idPattern.test(id)) throw problem(400, '版本或备份编号无效。');
+  return id;
+}
+
+function inside(root, file) {
+  const rel = relative(root, file);
+  return rel !== '' && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+// Check every existing component, including parents of files we are about to create.
+function localPath(root, path) {
+  const file = resolve(root, path);
+  if (!inside(root, file)) throw problem(400, '文件路径超出了允许的目录。');
+  for (let part = file; part !== resolve(root); part = dirname(part)) {
+    if (stat(part)?.isSymbolicLink()) throw problem(400, '文件路径包含未经确认的链接。');
+  }
+  return file;
+}
+
+function validateProfile(name) {
+  if (typeof name !== 'string' || !name || /[/\\\0]/.test(name) || name === '.' || name === '..') {
+    throw problem(400, '启动配置里的工作区名称无效。');
+  }
+  return name;
+}
+
+function profileName(homePath) {
+  return validateProfile(readJson(join(homePath, 'launch.json'))?.profile ?? 'jarvis');
+}
+
+function packageLink(homePath, profile = profileName(homePath)) {
+  return resolve(homePath, 'profiles', validateProfile(profile), 'node_modules/dsh-superagent');
+}
+
+function fileHash(file) {
+  const fd = openSync(file, 'r');
+  try {
+    const hash = createHash('sha256');
+    const buffer = Buffer.allocUnsafe(128 * 1024);
+    let size;
+    while ((size = readSync(fd, buffer)) !== 0) hash.update(buffer.subarray(0, size));
+    return hash.digest('hex');
+  } finally { closeSync(fd); }
+}
+
+export function computeSnapshotIntegrity(snapshotDir) {
+  const root = realpathSync(snapshotDir);
+  const entries = [];
+  function visit(dir) {
+    for (const item of readdirSync(dir, { withFileTypes: true })) {
+      if (dir === root && ['node_modules', '.git'].includes(item.name)) continue;
+      const file = join(dir, item.name);
+      const path = relative(root, file).split(sep).join('/');
+      if (item.isDirectory()) visit(file);
+      else if (item.isFile()) entries.push([path, fileHash(file)]);
+      else if (item.isSymbolicLink()) {
+        const target = realpathSync(file);
+        if (!inside(root, target)) throw new Error('版本文件的链接指向了快照目录之外：' + path);
+        // Include the link itself without following directory cycles or hashing a file twice.
+        entries.push([path, 'link', readlinkSync(file)]);
+      } else throw new Error('快照里有无法校验的文件：' + path);
+    }
+  }
+  visit(root);
+  entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  return sha256(JSON.stringify(entries));
+}
+
+export function verifySnapshotIntegrity(snapshotDir, expectedSha256) {
+  if (computeSnapshotIntegrity(snapshotDir) !== expectedSha256) {
+    throw new Error('版本快照的完整性校验失败，文件已更改。请重新准备这个版本。');
+  }
+  return true;
+}
+
+export function computeDependencyHash(sourceDir) {
+  const { dependencies = {} } = JSON.parse(readFileSync(join(sourceDir, 'package.json'), 'utf8'));
+  const lock = join(sourceDir, 'pnpm-lock.yaml');
+  return sha256(JSON.stringify([Object.keys(dependencies).sort().map(key => [key, dependencies[key]]),
+    existsSync(lock) ? fileHash(lock) : null]));
+}
+
+export function detectRunningRelease(homePath, packageRoot) {
+  const paths = resolveSelfUpdatePaths(homePath);
+  let installed = packageRoot;
+  if (!installed) {
+    const plugin = packageLink(homePath);
+    installed = existsSync(plugin) ? plugin : paths.currentLink;
+  }
+  if (!existsSync(installed)) return null;
+  const snapshotPath = realpathSync(installed);
+  const manifest = readJson(join(dirname(snapshotPath), 'release-manifest.json'));
+  if (manifest) {
+    requireId(manifest.releaseId);
+    return { ...manifest, snapshotPath, isLegacyBaseline: false, appliedAt: manifest.appliedAt ?? null };
+  }
+  if (inside(paths.releasesDir, snapshotPath)) throw new Error('找不到当前版本的清单，请先检查版本文件。');
+  return {
+    releaseId: 'baseline-' + sha256(snapshotPath).slice(0, 12),
+    commit: null, branch: null, title: '更新前的版本', summary: '', appliedAt: null,
+    snapshotPath, isLegacyBaseline: true,
+  };
+}
+
+export function readScreenshotAsset(homePath, releaseId, filename) {
+  requireId(releaseId);
+  if (releaseId.length < 3) throw problem(400, '版本编号无效。');
+  if (typeof filename !== 'string' || !/^[a-zA-Z0-9._-]{1,80}\.png$/.test(filename)) throw problem(400, '截图文件名无效。');
+  try {
+    const dir = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'releases', releaseId + '-meta/screenshots'));
+    const file = realpathSync(join(dir, filename));
+    if (!inside(realpathSync(dir), file)) throw problem(400, '截图路径无效。');
+    if (!stat(file)?.isFile()) throw problem(404, '找不到这张截图。');
+    return { bytes: readFileSync(file), contentType: 'image/png' };
+  } catch (error) {
+    if (error.status) throw error;
+    throw problem(404, '找不到这张截图。');
+  }
+}
+
+// The short SQLite writer lock serializes JSON read/modify/rename across processes,
+// including cancellation while the worker owns update.lock. A crash releases it.
+// Never hold this lock across a service call, a drain wait or an asynchronous yield.
+function withMetadata(homePath, fn) {
+  const paths = resolveSelfUpdatePaths(homePath);
+  mkdirSync(localPath(homePath, SELF_UPDATE_DIR_NAME), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(paths.rootDir, 'coordination.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE');
+    return fn(paths);
+  } catch (error) {
+    if (error.errcode === 5) throw problem(409, '另一项更新正在写入进度，请稍后再试。');
+    throw error;
+  } finally { db.close(); }
+}
+
+function lockHeld(file) {
+  const info = stat(file);
+  if (!info) return false;
+  try {
+    const owner = readJson(file);
+    if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) return defaultIsPidAlive(owner.pid);
+  } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  return Date.now() - info.mtimeMs < 5000;
+}
+
+function takeLock({ lockFile }) {
+  if (lockHeld(lockFile)) throw problem(409, '已有更新正在进行，请等待完成。');
+  rmSync(lockFile, { force: true });
+  const owner = { pid: process.pid, lockId: randomUUID(), startedAt: now() };
+  try {
+    writeFileSync(lockFile, JSON.stringify(owner), { flag: 'wx', mode: 0o600, flush: true });
+  } catch (error) {
+    if (error.code === 'EEXIST') throw problem(409, '已有更新正在进行，请等待完成。');
+    throw error;
+  }
+  return () => {
+    if (readJson(lockFile)?.lockId === owner.lockId) unlinkSync(lockFile);
+  };
+}
+
+export function acquireUpdateLock(homePath) {
+  const release = withMetadata(homePath, takeLock);
+  return () => withMetadata(homePath, release);
+}
+
+function loadState(paths) {
+  const state = readJson(paths.stateFile, {});
+  return { staged: [], history: [], lastResult: null, ...state };
+}
+
+function saveTx(paths, tx) {
+  const next = { ...tx, updatedAt: now() };
+  writeJsonAtomic(paths.transactionFile, next);
+  return next;
+}
+
+function complete(paths, tx, result) {
+  const state = loadState(paths);
+  const finishedAt = now();
+  const lastResult = {
+    id: tx.id, resultId: tx.id, txId: tx.id, action: tx.action, targetReleaseId: tx.targetReleaseId,
+    fromReleaseId: tx.fromReleaseId, activeReleaseId: tx.fromReleaseId, ...result, finishedAt, dismissed: false,
+  };
+  if (result.status === 'failed' || result.status === 'rolled_back') {
+    lastResult.failedPhase ??= tx.failedPhase ?? tx.interruptedPhase ?? tx.phase;
+  }
+  if (result.status === 'completed') {
+    const previous = { ...tx.fromRelease, backupId: tx.backupId };
+    const current = { ...tx.targetRelease, appliedAt: finishedAt };
+    lastResult.activeReleaseId = current.releaseId;
+    Object.assign(state, { previousReleaseId: previous.releaseId, previous, currentReleaseId: current.releaseId, current });
+    state.staged = state.staged.filter(entry => entry.releaseId !== current.releaseId);
+    state.history.push({ ...current, ...lastResult, backupId: tx.backupId });
+  }
+  if (result.needsRecovery) state.needsRecovery = true;
+  // state.json is the commit point. If the worker dies between renames the next
+  // reader reconstructs the terminal transaction from the matching result.
+  writeJsonAtomic(paths.stateFile, { ...state, lastResult });
+  return saveTx(paths, { ...tx, ...(result.needsRecovery && { interruptedPhase: tx.interruptedPhase ?? tx.phase }),
+    phase: result.status, finishedAt, result: lastResult, error: result.error });
+}
+
+function abandoned(tx) {
+  if (tx.workerPid != null) return !defaultIsPidAlive(tx.workerPid);
+  if (tx.phase !== 'queued') return true;
+  if (tx.creatorPid && !defaultIsPidAlive(tx.creatorPid)) return true;
+  return !(Date.now() - Date.parse(tx.createdAt) < 60_000);
+}
+
+function reconcile(paths) {
+  const tx = readJson(paths.transactionFile);
+  if (!active(tx)) return tx;
+  tx.id ??= tx.txId ?? randomUUID();
+  const result = loadState(paths).lastResult;
+  if (result && result.txId === tx.id && terminal.has(result.status)) {
+    return saveTx(paths, { ...tx, ...(result.needsRecovery && { interruptedPhase: tx.interruptedPhase ?? tx.phase }),
+      phase: result.status, finishedAt: result.finishedAt, result, error: result.error });
+  }
+  if (!abandoned(tx) || lockHeld(paths.lockFile)) return tx;
+  const needsRecovery = !['queued', 'draining'].includes(tx.phase);
+  return complete(paths, { ...tx, interruptedPhase: tx.phase }, {
+    status: 'failed', needsRecovery, ...(needsRecovery && { activeReleaseId: null }),
+    error: needsRecovery ? '更新程序意外退出，尚未确认当前版本和数据。请先检查服务、日志和备份，再恢复更新。'
+      : '更新程序意外退出，尚未切换版本。请检查更新日志后重试。',
+  });
+}
+
+function readRecords(homePath) {
+  const paths = resolveSelfUpdatePaths(homePath);
+  let transaction = readJson(paths.transactionFile);
+  let state = loadState(paths);
+  if (active(transaction) && (abandoned(transaction) || state.lastResult?.txId === transaction.id)) {
+    transaction = withMetadata(homePath, reconcile);
+    state = loadState(paths);
+  }
+  return { state, transaction };
+}
+
+function knownRelease(paths, state, id) {
+  if (!id) return null;
+  requireId(id);
+  const known = [state.current, state.previous, ...state.staged, ...state.history.slice().reverse()]
+    .find(entry => entry?.releaseId === id);
+  if (known?.isLegacyBaseline) return known;
+  const snapshotPath = join(paths.releasesDir, id, 'snapshot');
+  const manifest = readJson(join(paths.releasesDir, id, 'release-manifest.json'))
+    ?? readJson(join(paths.releasesDir, id + '-meta', 'release-manifest.json'));
+  if (!manifest && !known) return null;
+  if ((manifest && manifest.releaseId !== id) ||
+      (known?.integritySha256 && manifest && manifest.integritySha256 !== known.integritySha256)) {
+    throw new Error('版本清单和已登记的版本信息不一致。');
+  }
+  return { ...manifest, ...known, snapshotPath, isLegacyBaseline: false };
+}
+
+export function readSelfUpdateState(homePath, { packageRoot } = {}) {
+  const { state, transaction } = readRecords(homePath);
+  const paths = resolveSelfUpdatePaths(homePath);
+  const detected = detectRunningRelease(homePath, packageRoot);
+  const current = detected ? { ...(detected.releaseId === state.currentReleaseId && state.current), ...detected,
+    appliedAt: detected.appliedAt ?? (state.current?.releaseId === detected.releaseId ? state.current.appliedAt : null) }
+    : knownRelease(paths, state, state.currentReleaseId);
+  return {
+    available: true, current, previous: knownRelease(paths, state, state.previousReleaseId),
+    needsRecovery: !!(state.needsRecovery || state.lastResult?.needsRecovery || stat(paths.restoreJournalFile)),
+    staged: state.staged, history: state.history, transaction, lastResult: state.lastResult,
+  };
+}
+
+export function readSelfUpdateSummary(homePath, { packageRoot } = {}) {
+  const { state, transaction } = readRecords(homePath);
+  const currentReleaseId = detectRunningRelease(homePath, packageRoot)?.releaseId ?? state.currentReleaseId ?? null;
+  return {
+    available: true, currentReleaseId, pendingCount: state.staged.length, needsRecovery: Boolean(state.needsRecovery),
+    activePhase: active(transaction) ? transaction.phase : null,
+    activeTxId: active(transaction) ? transaction.id ?? transaction.txId : null,
+    lastResult: state.lastResult?.dismissed ? null : state.lastResult,
+  };
+}
+
+export function registerStagedRelease(homePath, manifest) {
+  requireId(manifest.releaseId);
+  return withMetadata(homePath, paths => {
+    if (manifest.snapshotPath !== join(paths.releasesDir, manifest.releaseId, 'snapshot') || manifest.isLegacyBaseline) {
+      throw problem(400, '只能登记已检查的版本目录。');
+    }
+    checkRelease(homePath, manifest);
+    const state = loadState(paths);
+    const duplicate = state.staged.find(item => item.commit === manifest.commit && item.integritySha256 === manifest.integritySha256);
+    if (duplicate) {
+      let reusable = duplicate.stagedFromReleaseId === manifest.stagedFromReleaseId &&
+        Object.entries(manifest.checks ?? {}).every(([key, value]) =>
+          ![true, 'passed'].includes(value) || duplicate.checks?.[key] === value);
+      if (reusable) {
+        try { checkRelease(homePath, knownRelease(paths, state, duplicate.releaseId)); }
+        catch { reusable = false; }
+      }
+      state.staged = state.staged.filter(item => item.releaseId !== duplicate.releaseId);
+      if (reusable) manifest = duplicate;
+    }
+    if (state.staged.some(item => item.releaseId === manifest.releaseId)) throw problem(409, '这个版本编号已经使用。');
+    state.staged.unshift(manifest);
+    writeJsonAtomic(paths.stateFile, state);
+    return manifest;
+  });
+}
+
+function checkRelease(homePath, release) {
+  if (!release?.snapshotPath || !stat(release.snapshotPath)?.isDirectory()) throw problem(404, '找不到这个版本的文件。');
+  if (release.staging) throw problem(409, '这个版本还在检查中。');
+  if (release.isLegacyBaseline) {
+    if (release.releaseId !== 'baseline-' + sha256(realpathSync(release.snapshotPath)).slice(0, 12)) {
+      throw problem(409, '原版本的目录已改变，请先核对安装位置。');
+    }
+  } else {
+    localPath(homePath, release.snapshotPath);
+    verifySnapshotIntegrity(release.snapshotPath, release.integritySha256);
+  }
+}
+
+export function createTransaction(homePath, {
+  action = 'apply', targetReleaseId, fromReleaseId, mode = 'drain', confirmBusy = true, restoreBackup = false, packageRoot,
+}) {
+  if (!['apply', 'rollback'].includes(action) || !['drain', 'immediate'].includes(mode) ||
+      typeof confirmBusy !== 'boolean' || typeof restoreBackup !== 'boolean' || (action !== 'rollback' && restoreBackup)) {
+    throw problem(400, '更新方式无效，请重新选择。');
+  }
+  return withMetadata(homePath, paths => {
+    if (active(reconcile(paths))) throw problem(409, '已有更新正在进行，请等待完成。');
+    const release = takeLock(paths);
+    try {
+      const state = loadState(paths);
+      if (state.needsRecovery || state.lastResult?.needsRecovery || stat(paths.restoreJournalFile)) {
+        throw problem(409, '上次更新中断，尚未确认恢复。请先核对运行版本和数据。');
+      }
+      const installed = detectRunningRelease(homePath, packageRoot);
+      const id = installed?.releaseId ?? state.currentReleaseId;
+      if (!id || (fromReleaseId && id !== fromReleaseId) || (state.currentReleaseId && state.currentReleaseId !== id)) {
+        throw problem(409, '当前版本已改变或无法确认，请刷新后重试。');
+      }
+      if (installed && state.current?.integritySha256 && installed.integritySha256 !== state.current.integritySha256) {
+        throw problem(409, '当前版本的清单已经改变，请先检查原版本是否完整。');
+      }
+      const fromRelease = installed
+        ? { ...(state.current?.releaseId === id && state.current), ...installed, appliedAt: state.current?.appliedAt ?? installed.appliedAt }
+        : knownRelease(paths, state, id);
+      targetReleaseId ??= action === 'rollback' ? state.previousReleaseId : undefined;
+      requireId(targetReleaseId);
+      if (id === targetReleaseId) throw problem(409, '这个版本已经在使用。');
+      if (action === 'rollback' && state.previousReleaseId !== targetReleaseId) throw problem(409, '只能回到上一个版本。');
+      if (action === 'apply' && !state.staged.some(item => item.releaseId === targetReleaseId)) {
+        throw problem(404, '找不到已通过检查的待更新版本。');
+      }
+      const targetRelease = knownRelease(paths, state, targetReleaseId);
+      if (action === 'apply' && targetRelease?.isLegacyBaseline) throw problem(400, '请使用回退操作恢复原版本。');
+      checkRelease(homePath, targetRelease);
+      checkRelease(homePath, fromRelease);
+      if (action === 'apply' && targetRelease.stagedFromReleaseId !== id) {
+        for (const file of UPDATER_PROTECTED_FILES) {
+          const current = join(fromRelease.snapshotPath, file), target = join(targetRelease.snapshotPath, file);
+          if (existsSync(current) !== existsSync(target) || (existsSync(current) && fileHash(current) !== fileHash(target))) {
+            throw Object.assign(problem(409, '检查时的版本已经改变，请重新检查更新程序的改动。'), { code: 'UPDATER_SELF_EDIT_BLOCKED' });
+          }
+        }
+      }
+      const restoreBackupId = restoreBackup ? targetRelease.backupId : null;
+      if (restoreBackup && (!restoreBackupId || verifyPrecisionBackup(homePath, restoreBackupId).fromReleaseId !== targetReleaseId)) {
+        throw problem(409, '找不到与这个版本匹配的备份，无法恢复数据。');
+      }
+      const txId = randomUUID();
+      const tx = {
+        id: txId, txId, action, fromReleaseId: id, targetReleaseId, fromRelease, targetRelease,
+        runtimePaths: resolveRuntimePaths(homePath),
+        mode, confirmBusy, restoreBackup, restoreBackupId, phase: 'queued', creatorPid: process.pid, workerPid: null, createdAt: now(),
+      };
+      writeJsonAtomic(paths.stateFile, { ...state, currentReleaseId: id, current: fromRelease });
+      return saveTx(paths, tx);
+    } finally { release(); }
+  });
+}
+
+function currentTx(paths, id) {
+  const tx = reconcile(paths);
+  if (!tx || tx.id !== id) throw problem(409, '这次更新已结束或已被替换，请刷新查看进度。');
+  return tx;
+}
+
+export function mutateTransaction(homePath, txId, change) {
+  return withMetadata(homePath, paths => {
+    const tx = currentTx(paths, txId);
+    const next = change(tx);
+    if (next.id !== txId || (terminal.has(tx.phase) && next.phase !== tx.phase)) throw problem(409, '这次更新已经结束。');
+    return saveTx(paths, next);
+  });
+}
+
+export function finishTransaction(homePath, txId, result) {
+  return withMetadata(homePath, paths => {
+    const tx = currentTx(paths, txId);
+    if (!active(tx)) return tx;
+    if (!terminal.has(result.status)) throw new Error('更新结果无效。');
+    return complete(paths, tx, result);
+  });
+}
+
+function assertWaiting(tx) {
+  if (!['queued', 'draining'].includes(tx.phase)) throw problem(409, '更新已不在等待中，不能再取消或更改方式。');
+}
+
+export function updateTransactionMode(homePath, txId, mode) {
+  if (mode !== 'immediate') throw problem(409, '只能改为立即更新。');
+  return mutateTransaction(homePath, txId, tx => {
+    assertWaiting(tx);
+    return { ...tx, mode, confirmBusy: tx.mode === 'drain' || tx.confirmBusy !== false };
+  });
+}
+
+export function cancelTransaction(homePath, txId) {
+  return withMetadata(homePath, paths => {
+    const tx = currentTx(paths, txId);
+    assertWaiting(tx);
+    return complete(paths, tx, { status: 'cancelled' });
+  });
+}
+
+export function dismissLastResult(homePath, resultId) {
+  return withMetadata(homePath, paths => {
+    const state = loadState(paths);
+    if (!resultId || (state.lastResult?.id ?? state.lastResult?.resultId) !== resultId) throw problem(409, '更新结果已改变，请刷新后再试。');
+    state.lastResult.dismissed = true;
+    writeJsonAtomic(paths.stateFile, state);
+    return state.lastResult;
+  });
+}
+
+export function writeDrainProbe(homePath, payload) {
+  writeJsonAtomic(resolveSelfUpdatePaths(homePath).drainProbeFile, payload);
+}
+
+export function clearDrainProbe(homePath) {
+  rmSync(resolveSelfUpdatePaths(homePath).drainProbeFile, { force: true });
+}
+
+export function spawnUpdateWorker(homePath, txId, {
+  nodePath, workerScript = fileURLToPath(new URL('./self-update-worker.mjs', import.meta.url)),
+} = {}) {
+  return withMetadata(homePath, paths => {
+    const tx = currentTx(paths, txId);
+    if (tx.phase !== 'queued' || tx.workerPid) throw problem(409, '更新程序已经启动或已取消。');
+    let log;
+    try {
+      const executable = nodePath ? verifyNode24Executable(nodePath) : resolveNode24Executable(homePath);
+      if (!stat(workerScript)?.isFile()) throw new Error('找不到更新程序，请检查安装文件。');
+      log = openSync(paths.workerLogFile, 'a', 0o600);
+      const child = spawn(executable, [resolve(workerScript), '--home', resolve(homePath), '--tx', txId], {
+        detached: true, cwd: paths.rootDir, stdio: ['ignore', log, log],
+      });
+      child.once('error', error => {
+        if (!child.pid) return;
+        try { finishTransaction(homePath, txId, { status: 'failed', error: redactTokens(error.message) }); }
+        catch (failure) { console.error(redactTokens(failure.message)); }
+      });
+      if (!child.pid) throw new Error('更新程序未能启动，请检查 Node.js 和更新日志。');
+      child.unref();
+      saveTx(paths, { ...tx, workerPid: child.pid });
+      return { pid: child.pid };
+    } catch (error) {
+      complete(paths, tx, { status: 'failed', error: redactTokens(error.message) });
+      throw error;
+    } finally { if (log !== undefined) closeSync(log); }
+  });
+}
+
+const excluded = name => /^node_modules$|(?:\.git|\.lock)$/i.test(name);
+const database = name => /\.sqlite(?:-[\w.-]+)?$/i.test(name);
+const managedConfigs = ['system-config.json', 'root-runtime-intent.json', 'processes.json'];
+
+function profileConfig(home, profile, launch) {
+  const patch = localPath(home, join('profiles', profile, 'cordis.patch.yml'));
+  if (!existsSync(patch)) return {};
+  const text = readFileSync(patch, 'utf8');
+  let entries;
+  try { entries = JSON.parse(text); }
+  catch {
+    // Same YAML loader and unevaluated !!js schema as profile.mjs. Backup APIs
+    // are synchronous, so load the installed Cordis module via Node 24 require.
+    const dsh = launch.dshPackage ?? process.env.JARVIS_DSH_PACKAGE;
+    if (!dsh) throw new Error('无法读取工作区配置，请先检查 launch.json 中的程序路径。');
+    const host = createRequire(join(dsh, 'package.json'));
+    const include = host.resolve('@deepseek-ai/cordis-plugin-include');
+    entries = createRequire(include)('js-yaml').load(text, { schema: host(include).entryListSchema });
+  }
+  const validEntry = entry => entry && typeof entry === 'object' && !Array.isArray(entry);
+  if (!Array.isArray(entries) || entries.some(row => !validEntry(row) ||
+      (row.insert != null && (!Array.isArray(row.insert) || !row.insert.every(validEntry))))) {
+    throw new Error('工作区配置格式无效，无法确认数据目录。');
+  }
+  const plugins = new Map([
+    ['jarvis', 'jarvis'], ['dsh-superagent-jarvis', 'jarvis'],
+    ['jarvis-gateway', 'gateway'], ['dsh-superagent-jarvis-gateway', 'gateway'],
+  ]);
+  const enabled = new Map();
+  for (const row of entries) {
+    if (row.disabled === true || row.enabled === false) continue;
+    for (const entry of [row, ...(row.insert ?? [])]) {
+      if (entry.disabled === true || entry.enabled === false) continue;
+      const kind = /\/jarvis-gateway$/.test(entry.name) ? 'gateway'
+        : /\/jarvis$/.test(entry.name) ? 'jarvis' : plugins.get(entry.id);
+      if (!kind) continue;
+      if (entry.id) plugins.set(entry.id, kind);
+      // Cordis replaces a whole config. Later patches can refer only to the ID.
+      const key = entry.id ?? entry;
+      if (!enabled.has(key) || Object.hasOwn(entry, 'config')) enabled.set(key, { kind, config: entry.config });
+    }
+  }
+  const configs = {};
+  for (const { kind, config } of enabled.values()) {
+    if (configs[kind]) throw new Error('同时启用了多个同类插件，无法确认数据目录。请检查工作区配置。');
+    if (config != null && !validEntry(config)) throw new Error('无法确认工作区的数据目录。');
+    configs[kind] = config ?? {};
+  }
+  return configs;
+}
+
+function checkedDir(home, name) {
+  if (typeof name !== 'string' || name.includes('\0') || !isAbsolute(name)) throw new Error('数据目录必须使用完整路径。');
+  const path = resolve(name), updater = resolveSelfUpdatePaths(home).rootDir;
+  if (path === home || inside(path, home) || path === updater || inside(updater, path) ||
+      path.split(sep).some(excluded)) throw new Error('数据目录与工作文件或更新目录冲突。');
+  // Configured state directories can live outside DSH_HOME. Never follow
+  // redirected state or backup directories when restoring to those locations.
+  localPath(inside(home, path) ? home : resolve(path, sep), path);
+  return path;
+}
+
+export function resolveRuntimePaths(homePath, configHome = homePath) {
+  const home = resolve(homePath);
+  const launch = readJson(localPath(configHome, 'launch.json'), {});
+  const profile = validateProfile(launch.profile ?? 'jarvis');
+  const { jarvis: config = {}, gateway } = profileConfig(configHome, profile, launch);
+  if (!Object.hasOwn(config, 'stateDir') && Object.keys(config).length) {
+    throw new Error('工作区配置中缺少数据目录。请检查 stateDir。');
+  }
+  const useDefault = [undefined, '', 'jarvis-state', './jarvis-state'].includes(config.stateDir);
+  const stateDir = checkedDir(home, useDefault ? join(home, 'jarvis-state') : config.stateDir);
+  const rootDir = checkedDir(home, config.systemManagement?.rootDir ?? join(stateDir, 'superjarvis'));
+  return { profile, stateDir, rootDir,
+    ...(gateway && { gatewayStateDir: checkedDir(home, gateway.stateDir) }),
+    ...(config.workspace && { workspace: config.workspace }) };
+}
+
+export function sameRuntimePaths(a, b) {
+  return a.profile === b.profile && a.stateDir === b.stateDir && a.rootDir === b.rootDir &&
+    a.gatewayStateDir === b.gatewayStateDir && a.workspace === b.workspace;
+}
+
+export function workspaceDirectories({ rootDir, workspace }) {
+  const file = localPath(rootDir, 'system-config.json');
+  const config = readJson(file, {});
+  const directories = new Set();
+  // Identities also retain the workspace of a removed organization.
+  for (const value of [join(rootDir, 'workspaces'), workspace,
+    ...(config.nodes ?? []).map(node => node.workspace), ...Object.values(config.identities ?? {})]) {
+    if (value == null || value === '') continue;
+    if (typeof value !== 'string') throw new Error('组织的工作目录无效，无法安全备份或恢复。');
+    const path = resolve(rootDir, value);
+    directories.add(path);
+    let ancestor = path;
+    while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor);
+    directories.add(resolve(realpathSync(ancestor), relative(ancestor, path)));
+  }
+  return [...directories].sort();
+}
+
+function workspaceExclusions(paths, saved = []) {
+  // A failed candidate can replace the organization list. Protect both sets
+  // throughout the restore, including cleanup of newly created databases.
+  const dirs = new Set([...workspaceDirectories(paths), ...saved].map(path => resolve(path)));
+  const contains = path => {
+    for (let dir = resolve(path); ; dir = dirname(dir)) {
+      if (dirs.has(dir)) return true;
+      if (dir === dirname(dir)) return false;
+    }
+  };
+  return path => contains(path) || (stat(path)?.isSymbolicLink() && existsSync(path) && contains(realpathSync(path)));
+}
+
+const writerError = message => Object.assign(problem(409, message), { needsRecovery: true });
+
+export function mergeRuntimeWriters(...groups) {
+  const seen = new Map();
+  for (const group of groups) for (const item of group) {
+    // Older transactions stored bare numbers. Wait for them as well, but
+    // never infer that an unidentified PID can be killed as a child.
+    const { pid, role, instanceId = null, startedAt = null } =
+      typeof item === 'number' ? { pid: item, role: 'host' } : item ?? {};
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !['host', 'child', 'management'].includes(role)) {
+      throw writerError('进程记录无效，无法确认数据是否仍在写入。');
+    }
+    const prior = seen.get(pid);
+    if (!prior) seen.set(pid, { pid, role, instanceId, startedAt });
+    else {
+      // A legacy PID and a child row can refer to the same stopped process.
+      // Preserve the wait-only rule for either ordering, including retries.
+      if (prior.role !== role && [prior.role, role].includes('host')) {
+        seen.set(pid, { pid, role: 'host', instanceId: null, startedAt: null });
+        continue;
+      }
+      if (prior.role !== role || (prior.instanceId && instanceId && prior.instanceId !== instanceId) ||
+          (prior.startedAt != null && startedAt != null && startSecond(prior.startedAt) !== startSecond(startedAt))) {
+        throw writerError('无法确认进程 ' + pid + ' 的身份，进程记录出现冲突。');
+      }
+      prior.startedAt ??= startedAt;
+      prior.instanceId ??= instanceId;
+    }
+  }
+  return [...seen.values()];
+}
+
+export function collectRuntimeWriterPids(homePath, paths = resolveRuntimePaths(homePath), {
+  isPidAlive = defaultIsPidAlive, readPsStartedAt = pid => psField(pid, 'lstart'), known = [],
+} = {}) {
+  const entries = [];
+  function add(pid, role, instanceId, startedAt) {
+    if (pid != null) entries.push({ pid, role, instanceId, startedAt });
+  }
+  function scan(value, instanceId) {
+    if (!value || typeof value !== 'object') return;
+    instanceId = value.instanceId ?? instanceId;
+    for (const [key, item] of Object.entries(value)) {
+      const role = key === 'hostPid' ? 'host' : /^management/i.test(key) ? 'management' : 'child';
+      if (key === 'pid' || key.endsWith('Pid')) {
+        const start = key === 'pid' ? value.processStartedAt ?? value.startedAt ?? value.childStartedAt
+          : value[key.slice(0, -3) + 'StartedAt'];
+        add(item, role, instanceId, start);
+      } else if ((key === 'pids' || key.endsWith('Pids')) && Array.isArray(item)) {
+        for (const pid of item) add(pid, role, instanceId);
+      } else scan(item, instanceId);
+    }
+  }
+  try {
+    const runtime = readJson(localPath(homePath, 'runtime.json'));
+    const file = localPath(paths.rootDir, 'processes.json');
+    const record = readJson(file);
+    add(runtime?.pid, 'host', null, runtime?.processStartedAt ?? runtime?.startedAt);
+    if (record && !Array.isArray(record.instances)) throw new Error('组织进程记录不完整。');
+    scan(record);
+    const writers = mergeRuntimeWriters(entries);
+    // Older ProcessManager records don't include per-child start times.
+    // Capture the OS identity while the row still exists, and refuse to
+    // adopt a PID born after the manager last observed that row.
+    const published = record ? startSecond(record.at ?? stat(file)?.mtimeMs) : null;
+    for (const writer of writers) {
+      if (writer.startedAt != null || writer.role === 'host') continue;
+      const previous = known.find(item => item.pid === writer.pid);
+      if (previous) writer.startedAt = previous.startedAt;
+      else if (isPidAlive(writer.pid)) {
+        const started = startSecond(readPsStartedAt(writer.pid));
+        if (started != null && published != null && started <= published) {
+          writer.startedAt = new Date(started * 1000).toISOString();
+        }
+      }
+    }
+    return writers;
+  } catch (error) {
+    throw writerError('无法核实写入数据的进程，请检查运行记录。' + error.message);
+  }
+}
+
+const storageStaleMs = 30_000;
+
+function hasWriterLock(paths, savedWorkspaces, held) {
+  const { rootDir, stateDir, gatewayStateDir } = paths;
+  // Both ProcessManager and original-adoption use proper-lockfile on
+  // directories. The lock is a sibling of the store, not a file in it.
+  function locked(dir) {
+    if (held?.has(dir)) return false;
+    const file = dir + '.lock', info = stat(file);
+    if (!info) return false;
+    if (!info.isDirectory() || info.mtimeMs >= Date.now() - storageStaleMs) return true;
+    // Never unlink a lock ourselves. Acquire with the same stale policy as
+    // the actual owner, which checks the timestamp again in case it woke up.
+    try {
+      const release = lockSync(dir, { stale: storageStaleMs, realpath: false });
+      release();
+    } catch { return true; }
+    return !!stat(file);
+  }
+  if ([rootDir, stateDir, gatewayStateDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]
+    .some(dir => dir && locked(dir))) return true;
+  const skip = workspaceExclusions(paths, savedWorkspaces);
+  function migrating(dir) {
+    if (skip(dir) || !stat(dir)?.isDirectory()) return false;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = join(dir, entry.name);
+      if (entry.name.endsWith('.lock')) {
+        const store = file.slice(0, -5);
+        // The adoption target is instances/<id>/state. Core and gateway
+        // source directories can have arbitrary names under adoption/.
+        if (!skip(store) && (entry.name === 'state.lock' || entry.name === 'superjarvis.lock' ||
+            stat(store)?.isDirectory()) && locked(store)) return true;
+      } else if (entry.isDirectory() && !excluded(entry.name) && migrating(file)) return true;
+    }
+    return false;
+  }
+  return migrating(join(rootDir, 'adoption')) || migrating(join(rootDir, 'instances'));
+}
+
+function assertWritersStopped(home, paths, isPidAlive = defaultIsPidAlive, trackedPids = [], savedWorkspaces = [], held) {
+  held?.assertHeld();
+  const writers = mergeRuntimeWriters(trackedPids, collectRuntimeWriterPids(home, paths, { isPidAlive }));
+  if (writers.some(({ pid }) => isPidAlive(pid)) || hasWriterLock(paths, savedWorkspaces, held)) {
+    throw writerError('仍有进程在使用数据库或尚未释放文件锁，已停止操作。请确认服务和各组织均已退出后再恢复。');
+  }
+}
+
+// Copying and checking large databases blocks the calling thread. Give
+// proper-lockfile its own event loop so its 30-second leases stay fresh.
+function maintainStorageLocks({ stores, signal }) {
+  const releases = [];
+  // A lease replaced by another process no longer belongs to us. Even if
+  // its heartbeat hasn't run yet, never remove that process's directory.
+  const owned = new Map();
+  const lockFs = {
+    ...fs,
+    rmdirSync(file) {
+      if (owned.has(file) && owned.get(file) !== stat(file)?.ino) throw new Error('数据锁的持有者已改变。');
+      fs.rmdirSync(file);
+    },
+  };
+  function notify(status) {
+    Atomics.store(signal, 0, status);
+    Atomics.notify(signal, 0);
+  }
+  function close(status) {
+    for (const release of releases.reverse()) {
+      try { release(); } catch { status = -1; }
+    }
+    notify(status);
+    parentPort.close();
+  }
+  try {
+    for (const store of stores) {
+      releases.push(lockSync(store, {
+        stale: storageStaleMs, realpath: false, fs: lockFs, onCompromised: () => notify(-2),
+      }));
+      const lock = store + '.lock';
+      owned.set(lock, lstatSync(lock).ino);
+    }
+    parentPort.once('message', () => close(2));
+    notify(1);
+  } catch { close(-1); }
+}
+
+if (workerData?.storageLockModule === import.meta.url) maintainStorageLocks(workerData);
+
+function storageDirectories(paths, savedWorkspaces, targets, savedConfig) {
+  const { rootDir, stateDir, gatewayStateDir } = paths;
+  const skip = workspaceExclusions(paths, savedWorkspaces);
+  const stores = new Set([stateDir, rootDir, join(rootDir, 'superjarvis'), join(stateDir, 'superjarvis')]);
+  if (gatewayStateDir) stores.add(gatewayStateDir);
+  const instances = join(rootDir, 'instances'), adoption = join(rootDir, 'adoption');
+  const add = dir => { if (!skip(dir)) stores.add(dir); };
+  for (const config of [readJson(localPath(rootDir, 'system-config.json'), {}), savedConfig]) {
+    if (!config) continue;
+    for (const id of [...(config.nodes ?? []).map(node => node.id), ...Object.keys(config.identities ?? {})]) {
+      if (typeof id === 'string' && /^[a-z][a-z0-9-]{0,47}$/.test(id)) add(localPath(rootDir, join(instances, id, 'state')));
+    }
+  }
+  function visit(dir) {
+    if (skip(dir) || !stat(dir)?.isDirectory()) return;
+    if (dir === adoption || inside(adoption, dir)) add(dir);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (excluded(entry.name)) continue;
+      const file = join(dir, entry.name);
+      if (entry.isFile() && database(entry.name)) add(dir);
+      if (!entry.isDirectory() || skip(file)) continue;
+      if (dir === instances) add(localPath(rootDir, join(file, 'state')));
+      visit(file);
+    }
+  }
+  visit(instances);
+  visit(adoption);
+  // A failed candidate can have removed an entire store. Reserve its lock
+  // before re-creating the store, even when it is absent from the live tree.
+  for (const file of targets) {
+    if (inside(instances, file)) {
+      const parts = relative(instances, file).split(sep);
+      if (parts.length > 1) add(join(instances, parts[0], 'state'));
+      if (database(file)) add(dirname(file));
+    }
+    if (inside(adoption, file)) {
+      for (let dir = dirname(file); dir !== rootDir; dir = dirname(dir)) add(dir);
+    }
+  }
+  return [...stores].sort();
+}
+
+export function acquireStorageLocks(homePath, paths = resolveRuntimePaths(homePath), {
+  isPidAlive, trackedPids, savedWorkspaces = [], targets = [], savedConfig,
+} = {}) {
+  const check = held => assertWritersStopped(homePath, paths, isPidAlive, trackedPids, savedWorkspaces, held);
+  check();
+  const discover = () => storageDirectories(paths, savedWorkspaces, targets, savedConfig);
+  const stores = discover();
+  for (const dir of stores) {
+    checkedDir(resolve(homePath), dir);
+    mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
+  }
+  const signal = new Int32Array(new SharedArrayBuffer(4));
+  const owner = new Worker(new URL(import.meta.url), {
+    workerData: { storageLockModule: import.meta.url, stores, signal }, execArgv: [],
+  });
+  owner.unref();
+  owner.on('error', () => Atomics.store(signal, 0, -1));
+  const failure = () => writerError('无法独占数据目录，请确认各组织已停止，且没有正在迁移的数据。');
+  // 0 acquiring, 1 held, 2 released, -1 failed, -2 compromised.
+  if (Atomics.wait(signal, 0, 0, 30_000) === 'timed-out') {
+    owner.postMessage('release');
+    throw failure();
+  }
+  if (Atomics.load(signal, 0) !== 1) {
+    owner.postMessage('release');
+    throw failure();
+  }
+  let released = false;
+  function release() {
+    if (released) return;
+    released = true;
+    process.off('exit', release);
+    owner.postMessage('release');
+    const status = Atomics.load(signal, 0);
+    if (status === 1 || status === -2) Atomics.wait(signal, 0, status, 30_000);
+    if (Atomics.load(signal, 0) !== 2) throw failure();
+  }
+  process.once('exit', release);
+  try {
+    const locks = new Map(stores.map(dir => [dir, lstatSync(dir + '.lock').ino]));
+    release.has = dir => locks.has(dir);
+    release.assertHeld = () => {
+      if (Atomics.load(signal, 0) !== 1) throw failure();
+      for (const [dir, ino] of locks) if (stat(dir + '.lock')?.ino !== ino) throw failure();
+    };
+    release.check = () => {
+      check(release);
+      if (discover().some(dir => !locks.has(dir))) throw failure();
+    };
+    release.check();
+    return release;
+  } catch (error) { release(); throw error; }
+}
+
+function verifiedChild(command, home, paths) {
+  if (typeof command !== 'string') return false;
+  const script = '/jarvis/process-runtime/child.mjs';
+  const end = command.indexOf(script);
+  if (end < 0) return false;
+  const before = command.slice(0, end), after = command.slice(end + script.length);
+  const node = /^(?:\/\S+\/)?node(?:js)? /.exec(before)?.[0];
+  const prefix = before.startsWith(process.execPath + ' ') ? process.execPath + ' ' : node;
+  if (!prefix) return false;
+  const file = before.slice(prefix.length) + script;
+  if (!isAbsolute(file) || resolve(file) !== file || /\.(?:c|m)?js\s/.test(file)) return false;
+  const dirs = [home, paths.stateDir, paths.rootDir];
+  return after ? dirs.some(dir => after === ' ' + dir) : dirs.some(dir => inside(dir, file));
+}
+
+export async function waitForRuntimeWriters(homePath, {
+  paths = resolveRuntimePaths(homePath), trackedPids = [], terminateChildren = false, savedWorkspaces = [],
+  isPidAlive = defaultIsPidAlive, readPsCommand = pid => psField(pid, 'command'),
+  readPsStartedAt = pid => psField(pid, 'lstart'), killPid = (pid, signal) => process.kill(pid, signal),
+  writerGraceMs = 10_000, childGraceMs = 5000, lockStaleMs = 32_000, writerPollMs = 100, delay: pause = delay,
+} = {}) {
+  const home = resolve(homePath);
+  // Keep the union across shutdown. A later manager snapshot may already have
+  // dropped a PID whose final SQLite close is still in progress.
+  let seen = mergeRuntimeWriters(trackedPids);
+  function alive() {
+    const current = collectRuntimeWriterPids(home, paths, { isPidAlive, readPsStartedAt, known: seen });
+    seen = mergeRuntimeWriters(seen, current);
+    return seen.filter(({ pid }) => isPidAlive(pid));
+  }
+  async function wait(ms) {
+    const deadline = Date.now() + ms;
+    let lockDeadline;
+    for (;;) {
+      const waitingForLock = !alive().length;
+      if (waitingForLock) {
+        if (!hasWriterLock(paths, savedWorkspaces)) return true;
+        lockDeadline ??= Date.now() + lockStaleMs;
+      }
+      const remaining = (waitingForLock ? lockDeadline : deadline) - Date.now();
+      if (remaining <= 0) return false;
+      await pause(Math.min(remaining, writerPollMs));
+    }
+  }
+  if (await wait(writerGraceMs)) return;
+  if (terminateChildren) {
+    const signalled = new Map();
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      const writers = alive();
+      if (!writers.length) break;
+      for (const { pid, role, startedAt } of writers) {
+        if (!isPidAlive(pid)) continue;
+        // Only the launcher's ChildProcess handle or stopService's verified
+        // owner can terminate a host. Never promote a PID record to that role.
+        const command = readPsCommand(pid);
+        const started = startSecond(startedAt);
+        if (pid === process.pid || pid === process.ppid || role === 'host' || !verifiedChild(command, home, paths) ||
+            started == null || startSecond(readPsStartedAt(pid)) !== started ||
+            (signal === 'SIGKILL' && signalled.get(pid) !== command)) {
+          throw writerError('无法确认进程 ' + pid + ' 属于当前工作区，已停止恢复，未替换数据库。');
+        }
+        try { killPid(pid, signal); signalled.set(pid, command); }
+        catch (error) {
+          if (error.code !== 'ESRCH') throw writerError('无法停止组织进程 ' + pid + '，已停止恢复。');
+        }
+      }
+      if (await wait(childGraceMs)) return;
+    }
+  }
+  throw writerError('仍有进程在使用数据库或文件锁未释放，已停止操作。请确认所有组织进程退出后再恢复。');
+}
+
+function backupLayout(homePath, paths, savedWorkspaces = []) {
+  const home = resolve(homePath);
+  const inWorkspace = workspaceExclusions(paths, savedWorkspaces);
+  const directories = new Set([paths.rootDir, paths.stateDir]);
+  const gateway = paths.gatewayStateDir;
+  // Reach a configured gateway directly, even if scanning its parent is forbidden.
+  if (gateway && (inWorkspace(gateway) || ![...directories].some(dir => inside(dir, gateway)))) directories.add(gateway);
+  const roots = [...directories].map(dir => {
+    checkedDir(home, dir);
+    const gatewayOnly = dir !== paths.rootDir && dir !== paths.stateDir;
+    if (!gatewayOnly && inWorkspace(dir)) throw new Error('数据目录与组织的工作目录重叠，无法安全备份或恢复。');
+    // Preserve the original home-relative layout. External locations use
+    // fixed logical names, never arbitrary absolute paths from manifest rows.
+    const prefix = inside(home, dir) ? relative(home, dir).split(sep).join('/') :
+      dir === paths.rootDir ? '@external/system' : dir === paths.stateDir ? '@external/state' : '@external/gateway';
+    return { dir, prefix, gatewayOnly };
+  }).sort((a, b) => b.prefix.length - a.prefix.length);
+  const config = ['launch.json', 'profiles/' + validateProfile(paths.profile) + '/cordis.patch.yml'];
+  const gatewayFiles = ['', '-wal', '-shm', '-journal'].map(suffix => 'jarvis-gateway.sqlite' + suffix);
+  const system = roots.find(root => root.dir === paths.rootDir);
+  const configPath = name => system.prefix + '/' + name;
+  function selected(root, name) {
+    if (name.split('/').some(excluded)) return false;
+    // A standalone gateway may share its directory with unrelated services.
+    if (root.gatewayOnly) return gatewayFiles.includes(name);
+    return database(name) || name.endsWith('.json') || (root.dir === paths.rootDir &&
+      (/^adoption\/.+/.test(name) || /^instances\/[^/]+\/.+/.test(name)));
+  }
+  function target(path) {
+    if (typeof path !== 'string' || /[\\\0]/.test(path) ||
+        path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('备份清单包含无效的路径。');
+    if (config.includes(path)) return localPath(home, path);
+    const root = roots.find(item => path.startsWith(item.prefix + '/'));
+    const name = root && path.slice(root.prefix.length + 1);
+    if (!root || !selected(root, name)) throw new Error('备份清单包含不属于当前工作区的文件。');
+    const file = localPath(root.dir, name);
+    if (!root.gatewayOnly && inWorkspace(file)) throw new Error('备份中的文件现在位于组织工作目录内，已停止恢复。');
+    return file;
+  }
+  function list() {
+    const files = config.filter(path => stat(target(path))?.isFile());
+    function visit(root, subdir = '') {
+      const dir = subdir ? localPath(root.dir, subdir) : root.dir;
+      if (!existsSync(dir)) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (excluded(entry.name) || inWorkspace(join(dir, entry.name))) continue;
+        const name = subdir ? subdir + '/' + entry.name : entry.name;
+        if (entry.isDirectory()) {
+          if (!roots.some(other => other.dir === join(dir, entry.name))) visit(root, name);
+        } else if (entry.isSymbolicLink()) {
+          throw new Error('数据目录包含未经确认的链接：' + name);
+        } else if (entry.isFile() && selected(root, name)) files.push(root.prefix + '/' + name);
+      }
+    }
+    for (const root of roots) {
+      if (!root.gatewayOnly) visit(root);
+      else for (const name of gatewayFiles) {
+        const path = root.prefix + '/' + name;
+        if (stat(target(path))?.isFile()) files.push(path);
+      }
+    }
+    return files.sort();
+  }
+  return { target, list, configPath };
+}
+
+function cloneFile(file, destination) {
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('/bin/cp', ['-c', file, destination], { stdio: 'ignore' });
+      return;
+    } catch { rmSync(destination, { force: true }); }
+  }
+  copyFileSync(file, destination);
+}
+
+function orphanSidecar(path, files) {
+  return /\.sqlite-(wal|shm)$/i.test(path) && !files.has(path.slice(0, -4));
+}
+
+export function createPrecisionBackup(homePath, backupId, {
+  fromReleaseId, paths = resolveRuntimePaths(homePath), isPidAlive, trackedPids,
+} = {}) {
+  const { profile } = paths;
+  const workspaceDirs = workspaceDirectories(paths);
+  const layout = backupLayout(homePath, paths, workspaceDirs);
+  if (!sameRuntimePaths(paths, resolveRuntimePaths(homePath))) throw writerError('备份前数据目录已改变，请重新核对启动配置。');
+  const destination = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'backups', requireId(backupId)));
+  if (stat(destination)) throw problem(409, '这个备份已经存在，请使用新的编号。');
+  const temp = destination + '.' + randomUUID() + '.tmp';
+  const release = acquireStorageLocks(homePath, paths, { isPidAlive, trackedPids, savedWorkspaces: workspaceDirs });
+  try {
+    mkdirSync(temp, { recursive: true, mode: 0o700 });
+    const selected = new Set(layout.list());
+    const files = [...selected].filter(path => !orphanSidecar(path, selected)).map(path => {
+      const source = layout.target(path), copy = join(temp, path);
+      cloneFile(source, copy);
+      const size = stat(copy).size, hash = fileHash(copy);
+      if (size !== stat(source).size || hash !== fileHash(source)) throw new Error('备份时文件发生变化：' + path);
+      return { path, size, sha256: hash };
+    });
+    release.check();
+    if (!sameRuntimePaths(paths, resolveRuntimePaths(homePath, temp))) throw new Error('备份时启动配置已改变。');
+    if (JSON.stringify(workspaceDirs) !== JSON.stringify(workspaceDirectories(paths))) {
+      throw writerError('备份时组织的工作目录已改变，请检查后重新备份。');
+    }
+    const saved = new Set(files.map(entry => entry.path));
+    const configPresence = Object.fromEntries(managedConfigs.map(name => [name, saved.has(layout.configPath(name))]));
+    const manifest = { backupId, fromReleaseId, profile, runtimePaths: paths, workspaceDirs, configPresence, createdAt: now(), files };
+    const file = join(temp, 'backup-manifest.json');
+    writeJsonAtomic(file, manifest);
+    writeFileSync(join(temp, 'backup-manifest.sha256'), fileHash(file), { flag: 'wx', flush: true, mode: 0o600 });
+    release.assertHeld();
+    renameSync(temp, destination);
+    return manifest;
+  } finally {
+    try { rmSync(temp, { recursive: true, force: true }); } finally { release(); }
+  }
+}
+
+function checkBackupFile(file, entry) {
+  const info = stat(file);
+  if (!info?.isFile() || info.size !== entry.size || fileHash(file) !== entry.sha256) {
+    throw new Error('备份文件校验失败：' + entry.path);
+  }
+}
+
+function readBackupManifest(homePath, backupId) {
+  const dir = localPath(homePath, join(SELF_UPDATE_DIR_NAME, 'backups', requireId(backupId)));
+  const file = localPath(dir, 'backup-manifest.json');
+  if (fileHash(file) !== readFileSync(localPath(dir, 'backup-manifest.sha256'), 'utf8').trim()) throw new Error('备份清单校验失败。');
+  const manifest = readJson(file);
+  if (manifest?.backupId !== backupId || !Array.isArray(manifest.files) || manifest.profile !== profileName(dir)) {
+    throw new Error('备份清单与选定的备份不一致。');
+  }
+  const records = new Set();
+  for (const entry of manifest.files) {
+    if (typeof entry.path !== 'string' || records.has(entry.path)) throw new Error('备份清单包含无效或重复的路径。');
+    records.add(entry.path);
+    checkBackupFile(localPath(dir, entry.path), entry);
+  }
+  for (const path of records) {
+    if (orphanSidecar(path, records)) throw new Error('备份中缺少与附属文件对应的数据库：' + path);
+  }
+  const paths = resolveRuntimePaths(homePath, dir);
+  // Early manifests pinned the two store directories, but the profile's
+  // workspace was only recorded in the verified copy of cordis.patch.yml.
+  if (!manifest.workspaceDirs && manifest.runtimePaths && paths.workspace) {
+    manifest.runtimePaths.workspace ??= paths.workspace;
+  }
+  if (manifest.runtimePaths && !sameRuntimePaths(paths, manifest.runtimePaths)) throw new Error('备份数据目录与原配置不一致。');
+  const layout = backupLayout(homePath, paths, manifest.workspaceDirs);
+  if (manifest.configPresence && managedConfigs.some(name =>
+    manifest.configPresence[name] !== records.has(layout.configPath(name)))) {
+    throw new Error('备份中的组织配置记录与文件清单不一致。');
+  }
+  for (const entry of manifest.files) layout.target(entry.path);
+  manifest.runtimePaths = paths;
+  return manifest;
+}
+
+// SQLite can write read marks into a WAL index even on a read-only connection.
+// Check one private database group at a time and leave the backup byte-for-byte intact.
+function checkBackupDatabases(dir, manifest) {
+  const records = new Map(manifest.files.map(entry => [entry.path, entry]));
+  for (const path of records.keys()) {
+    if (!/\.sqlite$/i.test(path)) continue;
+    const temp = mkdtempSync(join(tmpdir(), 'superjarvis-backup-check-'));
+    try {
+      const target = name => join(temp, basename(name));
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        const entry = records.get(path + suffix);
+        if (!entry) continue;
+        const copy = target(entry.path);
+        cloneFile(localPath(dir, entry.path), copy);
+        chmodSync(copy, 0o600);
+        checkBackupFile(copy, entry);
+      }
+      checkDatabases({ target }, [path], { preflight: true });
+    } finally { rmSync(temp, { recursive: true, force: true }); }
+  }
+}
+
+export function verifyPrecisionBackup(homePath, backupId) {
+  const manifest = readBackupManifest(homePath, backupId);
+  checkBackupDatabases(join(resolveSelfUpdatePaths(homePath).backupsDir, backupId), manifest);
+  return manifest;
+}
+
+function checkDatabases(layout, files, { preflight = false } = {}) {
+  for (const path of files) {
+    if (!/\.sqlite$/i.test(path)) continue;
+    let db;
+    try {
+      db = new DatabaseSync(layout.target(path), { readOnly: true });
+      const rows = db.prepare('PRAGMA quick_check;').all();
+      if (!rows.length || rows.some(row => row.quick_check !== 'ok')) throw new Error('数据库结构损坏');
+    } catch (error) {
+      const message = '数据库检查失败，已停止恢复。请检查 ' + path + '。' + error.message;
+      throw preflight ? problem(409, message) : writerError(message);
+    } finally { db?.close(); }
+  }
+}
+
+export function restorePrecisionBackup(homePath, backupId, { paths, isPidAlive, trackedPids, savedWorkspaces = [] } = {}) {
+  const manifest = readBackupManifest(homePath, backupId);
+  const { backupsDir, restoreJournalFile } = resolveSelfUpdatePaths(homePath);
+  const dir = join(backupsDir, backupId);
+  paths ??= manifest.runtimePaths;
+  if (!sameRuntimePaths(paths, manifest.runtimePaths)) throw writerError('备份与当前工作区的数据目录不一致，已停止恢复。');
+  // The candidate's organization config can already have been removed on
+  // retry. Keep its exclusions until every database has passed verification.
+  const workspaceDirs = [...new Set([...workspaceDirectories(paths), ...savedWorkspaces,
+    ...(manifest.workspaceDirs ?? []), ...(readJson(restoreJournalFile)?.workspaceDirs ?? [])])];
+  const layout = backupLayout(homePath, paths, workspaceDirs);
+  const config = manifest.files.find(entry => entry.path === layout.configPath('system-config.json'));
+  const release = acquireStorageLocks(homePath, paths, {
+    savedConfig: config && readJson(localPath(dir, config.path)),
+    isPidAlive, trackedPids, savedWorkspaces: workspaceDirs, targets: manifest.files.map(entry => layout.target(entry.path)),
+  });
+  try {
+    checkBackupDatabases(dir, manifest);
+    return restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release });
+  } finally { release(); }
+}
+
+function restoreFiles({ manifest, layout, dir, workspaceDirs, restoreJournalFile, release }) {
+  const { backupId } = manifest;
+  const saved = new Set(manifest.files.map(entry => entry.path));
+  const stray = layout.list().filter(path => database(path) && !saved.has(path)).map(layout.target);
+  // Older manifests do not establish that a missing config was absent.
+  for (const name of managedConfigs) {
+    if (manifest.configPresence?.[name] !== false) continue;
+    const file = layout.target(layout.configPath(name));
+    if (stat(file) && !stat(file).isFile()) throw new Error('无法安全清理新版本创建的配置文件：' + name);
+    if (stat(file)) stray.push(file);
+  }
+  const pending = [];
+  try {
+    writeJsonAtomic(restoreJournalFile, { backupId, startedAt: now(), status: 'restoring', workspaceDirs });
+    // Prepare and validate every replacement before removing even one WAL.
+    for (const entry of manifest.files) {
+      const target = layout.target(entry.path);
+      if (stat(target) && !stat(target).isFile()) throw new Error('恢复位置不是普通文件：' + entry.path);
+      const temp = target + '.' + randomUUID() + '.tmp';
+      pending.push({ entry, target, temp });
+      cloneFile(join(dir, entry.path), temp);
+      checkBackupFile(temp, entry);
+    }
+    const sidecars = pending.filter(item => /\.sqlite$/i.test(item.target))
+      .flatMap(({ entry }) => ['-wal', '-shm'].map(suffix => entry.path + suffix));
+    for (const path of sidecars) {
+      const file = layout.target(path);
+      const existing = stat(file);
+      if (existing && !existing.isFile()) throw new Error('无法安全清理旧数据库文件：' + file);
+    }
+    release.check();
+    for (const file of new Set([...sidecars.map(layout.target), ...stray])) rmSync(file, { force: true });
+    for (const { temp, target, entry } of pending) {
+      renameSync(temp, target);
+      checkBackupFile(target, entry);
+    }
+    checkDatabases(layout, saved);
+    // Even a read-only SQLite connection may create a WAL index or update its
+    // read marks. Close every reader, then put the saved sidecars back exactly.
+    release.check();
+    for (const path of sidecars) {
+      if (!saved.has(path)) rmSync(layout.target(path), { force: true });
+    }
+    for (const { entry, target, temp } of pending) {
+      if (!entry.path.endsWith('.sqlite-shm') || (stat(target) && fileHash(target) === entry.sha256)) continue;
+      cloneFile(join(dir, entry.path), temp);
+      checkBackupFile(temp, entry);
+      renameSync(temp, target);
+    }
+    if (stray.some(file => stat(file))) throw new Error('仍有新版本创建的数据库或配置文件，请检查后再恢复。');
+    release.assertHeld();
+    unlinkSync(restoreJournalFile);
+    return manifest;
+  } finally {
+    for (const { temp } of pending) rmSync(temp, { force: true });
+  }
+}
+
+function replaceLink(link, target) {
+  const temp = link + '.' + randomUUID() + '.tmp';
+  try {
+    symlinkSync(target, temp, process.platform === 'win32' ? 'junction' : 'dir');
+    renameSync(temp, link);
+  } finally { rmSync(temp, { force: true }); }
+}
+
+export function atomicSwitchReleaseLink(homePath, targetSnapshotPath, { profile } = {}) {
+  const target = realpathSync(targetSnapshotPath);
+  if (!stat(target).isDirectory()) throw new Error('选定的版本目录无效。');
+  const { currentLink } = resolveSelfUpdatePaths(homePath);
+  const plugin = packageLink(homePath, profile);
+  mkdirSync(localPath(homePath, dirname(plugin)), { recursive: true });
+  for (const link of [currentLink, plugin]) {
+    if (stat(link) && !stat(link).isSymbolicLink()) throw new Error('安装位置已有普通文件或目录，无法安全切换版本。');
+  }
+  // POSIX rename is atomic for one name. Keep the profile (the actual boot
+  // pointer) last and compensate the first rename if the second one fails.
+  const original = stat(currentLink) && readlinkSync(currentLink);
+  replaceLink(currentLink, target);
+  try { replaceLink(plugin, target); }
+  catch (error) {
+    try {
+      if (original === undefined) unlinkSync(currentLink);
+      else replaceLink(currentLink, original);
+    } catch (recovery) {
+      throw new AggregateError([error, recovery], '切换失败，原版本链接也未能恢复。' + error.message + ' / ' + recovery.message);
+    }
+    throw error;
+  }
+  return target;
+}
+
+function directories(dir, manifestName, dateField) {
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter(item => item.isDirectory() && idPattern.test(item.name) && !item.name.endsWith('.tmp')
+      && (manifestName !== 'release-manifest.json' || !item.name.endsWith('-meta')))
+    .map(item => {
+      const path = join(dir, item.name);
+      const manifest = readJson(join(path, manifestName));
+      return { id: item.name, path, time: Date.parse(manifest?.[dateField]) || stat(path).mtimeMs };
+    }).sort((a, b) => b.time - a.time || b.id.localeCompare(a.id));
+}
+
+export function pruneOldReleasesAndBackups(homePath, { keepReleases = 5, keepBackups = 5 } = {}) {
+  if (![keepReleases, keepBackups].every(n => Number.isSafeInteger(n) && n >= 0)) throw problem(400, '保留数量必须是非负整数。');
+  return withMetadata(homePath, paths => {
+    const state = loadState(paths);
+    const tx = readJson(paths.transactionFile);
+    const releases = directories(localPath(homePath, paths.releasesDir), 'release-manifest.json', 'stagedAt');
+    const backups = directories(localPath(homePath, paths.backupsDir), 'backup-manifest.json', 'createdAt');
+    const protectedIds = new Set([
+      state.currentReleaseId, state.previousReleaseId, state.current?.releaseId, state.previous?.releaseId,
+      tx?.targetReleaseId, tx?.fromReleaseId, ...state.staged.map(item => item.releaseId ?? item),
+    ]);
+    const protectedBackups = new Set([readJson(paths.restoreJournalFile)?.backupId, state.recovery?.backupId,
+      state.previous?.backupId, state.current?.backupId, tx?.backupId, tx?.restoreBackupId]);
+    for (const link of [paths.currentLink, packageLink(homePath)]) {
+      if (existsSync(link)) protectedIds.add(basename(dirname(realpathSync(link))));
+    }
+    for (const release of releases.slice(0, keepReleases)) protectedIds.add(release.id);
+    for (const { id, path } of releases) {
+      if (defaultIsPidAlive(readJson(join(path, '.staging.json'))?.pid)) protectedIds.add(id);
+    }
+    // A retained snapshot can borrow a previous snapshot's installed packages.
+    // Protect the actual owner, even if it predates every retained release.
+    for (const { id, path } of releases) {
+      if (!protectedIds.has(id)) continue;
+      const deps = join(path, 'snapshot/node_modules');
+      if (!existsSync(deps)) continue;
+      const owner = realpathSync(deps);
+      if (inside(paths.releasesDir, owner)) protectedIds.add(relative(paths.releasesDir, owner).split(sep)[0]);
+    }
+    for (const { id, path } of releases) {
+      if (protectedIds.has(id)) continue;
+      rmSync(path, { recursive: true });
+      rmSync(path + '-meta', { recursive: true, force: true });
+    }
+    for (const { id, path } of backups.slice(keepBackups)) {
+      if (!protectedBackups.has(id)) rmSync(path, { recursive: true });
+    }
+  });
+}
+
+// Reconcile the two filesystem names and the data before attempting a boot.
+// The old transaction remains as evidence. A committed state rename wins over
+// an interrupted terminal transaction rename, even if the worker has gone.
+export async function recoverInterruptedUpdate(homePath, deps = {}) {
+  const home = resolve(homePath);
+  const paths = resolveSelfUpdatePaths(home);
+  const { verifyService, wantsRoot } = await import('./self-update-worker.mjs');
+  const { inspectState: inspect = inspectState, startService: start = startService,
+    stopService: stop = stopService, isPidAlive = defaultIsPidAlive } = deps;
+  const { tx, state, unlock } = withMetadata(home, files => {
+    const tx = reconcile(files);
+    if (active(tx)) throw problem(409, '更新程序仍在运行，请等待它退出后再恢复。');
+    return { tx, state: loadState(files), unlock: takeLock(files) };
+  });
+  let releaseLauncher, recovering = false;
+  const lockId = randomUUID();
+  const assertOwner = () => {
+    if (readJson(join(home, 'launcher.lock'))?.lockId !== lockId) throw writerError('启动服务的程序已改变，请重新核对状态。');
+  };
+  const record = changes => withMetadata(home, files => {
+    const current = loadState(files);
+    writeJsonAtomic(files.stateFile, { ...current, ...changes });
+  });
+  try {
+    releaseLauncher = acquireLock(home, { lockId, update: true });
+    if (!releaseLauncher) throw problem(409, '服务正在启动，请稍后检查状态。');
+    if (!tx && !state.currentReleaseId && !stat(paths.restoreJournalFile) && !state.needsRecovery) {
+      throw problem(409, '没有需要恢复的更新记录。');
+    }
+    recovering = true;
+    const journal = readJson(paths.restoreJournalFile);
+    if (stat(paths.restoreJournalFile) && (!journal?.backupId || journal.status !== 'restoring')) {
+      throw writerError('恢复记录不完整，请先检查备份。');
+    }
+    const committed = tx && (tx.phase === 'completed' ||
+      (state.lastResult?.txId === tx.id && state.lastResult.status === 'completed'));
+    const interrupted = tx && !committed && state.recoveredTxId !== tx.id &&
+      (tx.interruptedPhase || tx.result?.needsRecovery || (tx.phase === 'failed' && state.needsRecovery));
+    if (interrupted && state.currentReleaseId && state.currentReleaseId !== tx.fromReleaseId) {
+      throw writerError('中断前的版本与上次确认的版本不一致，已停止恢复。');
+    }
+    const releaseId = interrupted ? tx.fromReleaseId : state.currentReleaseId;
+    const release = knownRelease(paths, state, releaseId) ??
+      (tx?.fromRelease?.releaseId === releaseId ? tx?.fromRelease : null);
+    if (!releaseId || !release) throw writerError('找不到上次确认运行的版本，请先检查版本记录。');
+    const phase = tx?.interruptedPhase ?? tx?.phase;
+    const undo = interrupted && ['switching', 'starting', 'verifying', 'releasing', 'rolling_back'].includes(phase);
+    // If a manual rollback was interrupted while loading older data, undo
+    // that rollback using the outgoing backup, not the older partial data.
+    const prior = state.recovery?.releaseId === releaseId && state.recovery.txId === tx?.id ? state.recovery : null;
+    const expected = (undo && tx.backupId) || prior?.backupId;
+    if (expected && journal && journal.backupId !== expected &&
+        !(undo && tx.action === 'rollback' && tx.restoreBackup && journal.backupId === tx.restoreBackupId)) {
+      throw writerError('恢复记录中的备份与中断前的备份不一致。');
+    }
+    let backupId = expected || journal?.backupId;
+    // Older workers published a planned backup ID before copying any data.
+    // A failed backup and failed restart can leave the original data intact.
+    // Never infer this if a candidate could have run or loaded older data.
+    const stillOriginal = () => [paths.currentLink, packageLink(home, tx.runtimePaths?.profile)].every(link =>
+      existsSync(link) && stat(link)?.isSymbolicLink() && realpathSync(link) === realpathSync(release.snapshotPath));
+    if (undo && !journal && !tx.candidatePid && !tx.candidateStartAttempted &&
+        (!['starting', 'verifying', 'releasing'].includes(phase) || tx.switchAttempted === false) &&
+        (!tx.restoreBackup || tx.switchAttempted === false ||
+          (tx.switchAttempted == null && stillOriginal()))) {
+      if (tx.switchAttempted === false || (backupId &&
+          !stat(localPath(paths.backupsDir, join(requireId(backupId), 'backup-manifest.json'))))) backupId = undefined;
+    } else if (undo && !backupId) throw writerError('找不到中断前的数据备份，无法确认恢复。');
+    const dataRestored = !!backupId && !journal &&
+      (tx?.restoredBackupId === backupId || (prior?.backupId === backupId && prior.dataRestored === true));
+    const recovery = { releaseId, txId: tx?.id, backupId, dataRestored, startedAt: now(), trackedPids: prior?.trackedPids ?? [],
+      workspaceDirs: [...new Set([...(journal?.workspaceDirs ?? []), ...(prior?.workspaceDirs ?? []),
+        ...(interrupted && tx.workspaceDirs || [])])] };
+    record({ needsRecovery: true, recovery });
+    checkRelease(home, release);
+    const backup = backupId && verifyPrecisionBackup(home, backupId);
+    if (backup?.fromReleaseId && backup.fromReleaseId !== releaseId) throw writerError('恢复记录中的备份与原版本不匹配。');
+    const pinned = interrupted && tx.runtimePaths;
+    const runtimePaths = backup?.runtimePaths ?? resolveRuntimePaths(home);
+    if (pinned && !sameRuntimePaths({ workspace: runtimePaths.workspace, ...pinned }, runtimePaths)) {
+      throw writerError('原工作区的数据目录与备份不一致。');
+    }
+    recovery.workspaceDirs = [...new Set([...recovery.workspaceDirs, ...(backup?.workspaceDirs ?? []),
+      ...workspaceDirectories(runtimePaths)])];
+    record({ recovery });
+    const links = [paths.currentLink, packageLink(home, runtimePaths.profile)];
+    const matches = () => links.every(link => stat(link)?.isSymbolicLink() && existsSync(link) &&
+      realpathSync(link) === realpathSync(release.snapshotPath));
+    const split = !matches();
+    let owner;
+    try { owner = await inspect(home); }
+    catch (error) {
+      // A failed candidate may have corrupted launch.json. Re-check the
+      // original port from the validated copy, and all PIDs from the real home.
+      if (!backup || !existsSync(join(paths.backupsDir, backupId, 'launch.json'))) throw error;
+      owner = await inspect(join(paths.backupsDir, backupId));
+    }
+    if (!['running', 'stopped'].includes(owner?.status)) throw writerError('服务仍在停止或端口被占用，请检查后重试。');
+    let current;
+    try { current = resolveRuntimePaths(home); }
+    catch (error) { if (!backup) throw error; }
+    const changed = current && !sameRuntimePaths(current, runtimePaths);
+    if (changed && !backup) throw writerError('启动配置与原数据目录不一致。');
+    let trackedPids = mergeRuntimeWriters(recovery.trackedPids, interrupted ? tx.trackedPids ?? [] : [],
+      interrupted && tx.candidatePid ? [{ pid: tx.candidatePid, role: 'host' }] : []);
+    const additionalPids = changed ? collectRuntimeWriterPids(home, current, deps) : [];
+    if (owner.status === 'running' && (split || (backupId && !dataRestored))) {
+      if (!owner.pid || readJson(join(home, 'runtime.json'))?.pid !== owner.pid) throw writerError('无法确认正在运行的服务身份。');
+      trackedPids = mergeRuntimeWriters(trackedPids, collectRuntimeWriterPids(home, runtimePaths, deps));
+      recovery.trackedPids = mergeRuntimeWriters(trackedPids, additionalPids);
+      record({ recovery });
+      const stopped = await stop(home, { graceMs: 30_000, restarting: true });
+      if (!['stopped', 'already-stopped'].includes(stopped?.status)) throw writerError('没有确认服务已退出。');
+      owner = { status: 'stopped' };
+    }
+    let checkedRestore = false;
+    if (owner.status === 'stopped') {
+      if (changed) {
+        await waitForRuntimeWriters(home, { ...deps, paths: current, trackedPids: additionalPids, terminateChildren: false });
+      }
+      await waitForRuntimeWriters(home, { ...deps, paths: runtimePaths, trackedPids,
+        savedWorkspaces: recovery.workspaceDirs, terminateChildren: !!undo });
+      assertOwner();
+      if (split) atomicSwitchReleaseLink(home, release.snapshotPath, { profile: runtimePaths.profile });
+      if (backupId && !dataRestored) {
+        restorePrecisionBackup(home, backupId, { paths: runtimePaths, isPidAlive, trackedPids, savedWorkspaces: recovery.workspaceDirs });
+        checkedRestore = true;
+        recovery.dataRestored = true;
+        record({ recovery });
+      }
+    }
+    if (!matches() || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) throw writerError('恢复后的版本或数据目录不一致。');
+    if (!checkedRestore) {
+      const layout = backupLayout(home, runtimePaths, recovery.workspaceDirs);
+      checkDatabases(layout, layout.list());
+    }
+    const expectRoot = wantsRoot(home, runtimePaths);
+    assertOwner();
+    if (owner.status === 'stopped') {
+      owner = await start(home, {
+        nodePath: deps.nodePath ?? resolveNode24Executable(home), launcherLockId: lockId,
+        onSpawn(child) {
+          if (!Number.isSafeInteger(child.pid) || child.pid <= 0) throw writerError('无法确认恢复服务的进程编号。');
+          recovery.trackedPids = [{ pid: child.pid, role: 'host', instanceId: null, startedAt: null }];
+          record({ recovery });
+        },
+      });
+      if (owner?.status === 'already-running') throw writerError('服务被其他程序启动，请重新检查运行状态。');
+    }
+    await verifyService(home, release, owner, expectRoot, { ...deps, paths: runtimePaths });
+    assertOwner();
+    if (!matches() || stat(paths.restoreJournalFile) || !sameRuntimePaths(resolveRuntimePaths(home), runtimePaths)) {
+      throw writerError('恢复期间版本或数据记录发生变化，请重新核对。');
+    }
+    const id = randomUUID();
+    const result = { id, resultId: id, status: 'recovered', action: 'recover', activeReleaseId: releaseId,
+      restoredReleaseId: releaseId, backupId, needsRecovery: false, finishedAt: now(), dismissed: false };
+    clearDrainProbe(home);
+    record({ currentReleaseId: releaseId, current: release, recoveredTxId: tx?.id, needsRecovery: false,
+      recovery: null, lastResult: result });
+    return result;
+  } catch (error) {
+    if (recovering) {
+      const id = randomUUID();
+      record({ needsRecovery: true, lastResult: { id, resultId: id, status: 'failed', action: 'recover', failedPhase: 'recovering',
+        activeReleaseId: null, needsRecovery: true, error: redactTokens(error.message), finishedAt: now(), dismissed: false } });
+    }
+    throw error;
+  } finally {
+    try { releaseLauncher?.(); } finally { withMetadata(home, unlock); }
+  }
+}

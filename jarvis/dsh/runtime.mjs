@@ -11,8 +11,9 @@ import { brainDirectToolNames, isBrainDirectTool, readCapabilityDefinitions, bin
 import { readContextTagsView, saveContextTags as persistContextTags, normalizeContextTagIds, resolveContextTagsSnapshot, formatContextTagsForTurnContent } from '../context-tags.mjs';
 import { readProjectsMattersView, mutateProject, mutateMatter, mutateTrash, prepareTurnEndScope, extractAndApplyMatterUpdate, recoverMatterDispatch, restoreMatterReceipts, preserveMatterDispatches, stripMatterDirectiveBlock, projectReadToolName, projectToolNames, projectToolDefinitions, executeProjectTool } from '../projects-matters.mjs';
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { commandFingerprint, commandId, UserContextSchema } from '../../lib/jarvis-gateway.js';
 import { serialize } from 'node:v8';
@@ -203,7 +204,7 @@ export function isImmediateNextDeliveredTurn(store, conversationId, issuedTurnId
 
 // SQLite contains UI projections and Jarvis preferences; the DSH session owns model/tool history.
 export class JarvisRuntime {
-  constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem } = {}) {
+  constructor(ctx, config, { readOrganizationDirectory, readRecentReports, getSystem, executionHeld = false } = {}) {
     this.readRecentReports = readRecentReports;
     this.readOrganizationDirectory = readOrganizationDirectory;
     this.ctx = ctx; this.config = config; this.active = null; this.agent = null; this.disposers = []; this.bindings = []; this.gatewayToolDisposers = []; this.readToolDisposers = []; this.projectToolDisposers = [];
@@ -221,21 +222,27 @@ export class JarvisRuntime {
       get: name => ctx.get(name),
       sessionController: { modelCatalog: () => this.modelCatalog(false, true) },
     }, config.modelDiscovery);
-    this.store = new Store(config.dataFile);
-    const insert = this.store.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)');
-    insert.run('dsh-model', JSON.stringify(defaults));
-    insert.run('dsh-tools', JSON.stringify({}));
-    this.promptSettings = new JarvisPrompts(this);
+    this.executionHeld = executionHeld;
+    if (executionHeld && existsSync(config.dataFile)) {
+      // Store construction migrates settings and interrupts streaming turns.
+      // Keep the committed projection available without running those writes.
+      const wal = existsSync(config.dataFile + '-wal');
+      if (wal !== existsSync(config.dataFile + '-shm') || existsSync(config.dataFile + '-journal'))
+        throw new Error('Daily conversation database needs recovery');
+      const uri = pathToFileURL(config.dataFile).href + (wal ? '?mode=ro' : '?mode=ro&immutable=1');
+      const db = new DatabaseSync(uri, { readOnly: true });
+      db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF');
+      this.store = Object.create(Store.prototype, { db: { value: db } });
+    } else this.openDailyStore(executionHeld ? ':memory:' : config.dataFile);
     this.orgToolDisposers = [];
     this.getSystem = config.systemManagement === false ? undefined : getSystem;
-    this.store.initializeSessionBinding();
     this.gateway = new JarvisGateway(this);
     this.policy = this.store.setting('dsh-tools');
     this.installDescendantLifecycle();
     this.disposers.push(ctx.on('agent/created', ({ agent }) => {
       if (this.nativeSessionIds.has(agent.session.header?.parentSession)) this.rememberNativeAgent(agent);
       if (this.lifecycleManaged && (this.retiredSessionIds.has(agent.id) || agent.id === this.store.pendingSessionSwitch()?.target.dshSessionId)) this.guardSessionAgent(agent);
-      if (agent.id === this.sessionId() && !this.retiredSessionIds.has(agent.id)) this.decorate(agent);
+      if (!this.executionHeld && agent.id === this.sessionId() && !this.retiredSessionIds.has(agent.id)) this.decorate(agent);
     }));
     this.disposers.push(ctx.on('session/event', (session, event) => {
       if (this.lifecycleManaged && this.nativeSessionIds.has(session.id)) this.recordNativeJobUncertainty(session.id, [event]);
@@ -247,8 +254,19 @@ export class JarvisRuntime {
     if (this.lifecycleManaged) {
       this.refreshRetiredSessions();
       const existing = this.ctx.agents?.get(this.sessionId());
-      if (existing && !this.retiredSessionIds.has(existing.id)) this.decorate(existing);
+      if (!executionHeld && existing && !this.retiredSessionIds.has(existing.id)) this.decorate(existing);
     }
+  }
+  openDailyStore(file) {
+    const previous = this.store;
+    this.store = new Store(file);
+    previous?.close();
+    const insert = this.store.db.prepare('INSERT OR IGNORE INTO settings VALUES (?, 0, ?)');
+    insert.run('dsh-model', JSON.stringify(defaults));
+    insert.run('dsh-tools', JSON.stringify({}));
+    this.promptSettings = new JarvisPrompts(this);
+    this.store.initializeSessionBinding();
+    this.policy = this.store.setting('dsh-tools');
   }
   installNativeServices() {
     if (this.nativeServiceScopes) return;
@@ -328,11 +346,25 @@ export class JarvisRuntime {
     this.gateway.start();
     return this.instanceState();
   }
+  setDrainGuard(isDraining, isPreflighting) { this.isDraining = isDraining; this.isPreflighting = isPreflighting; }
+  releaseExecutionHold() {
+    if (this.closing || !this.executionHeld) return;
+    this.executionHeld = false;
+    // start() immediately polls the existing ledger on the current lease.
+    this.gateway.start();
+  }
+  setWriteFreezeGuard(guard) { this.writeFreezeGuard = guard; }
+  writeFreezeReason() { return this.writeFreezeGuard?.() ?? null; }
+  assertWriteAllowed() {
+    const reason = this.writeFreezeReason();
+    if (reason) throw Object.assign(new UserError(reason.message, 503), { code: reason.code });
+  }
   setCapabilityHold(hold) {
     this.capabilityHold = hold ? { ...hold } : undefined;
     if (!hold && this.lease && !this.suspending && !this.suspendFailed) this.gateway.start();
   }
   nativeLease(agent, turn) {
+    this.assertWriteAllowed();
     if (this.active?.kind === 'draining') throw new UserError(stoppingReply, 409);
     if (!this.lifecycleManaged) return this.captureLease();
     const key = turn ?? (agent.status && agent.status !== 'idle' ? agent.session.snapshotEvents().findLast(event => event.type === 'turn/start')?.data.turn : undefined);
@@ -403,6 +435,7 @@ export class JarvisRuntime {
     }, { prepend: true }));
     this.disposers.push(this.ctx.on('tools/execute', async (execution, next) => {
       const work = this.nativeWork.get(execution); if (!work?.root) return next();
+      this.assertWriteAllowed();
       this.authorizeNativeRoot(work.root, execution.agent, work.lease); execution.signal.throwIfAborted();
       const result = await next(); this.authorizeNativeRoot(work.root, execution.agent, work.lease); execution.signal.throwIfAborted(); return result;
     }, { prepend: true }));
@@ -643,21 +676,67 @@ export class JarvisRuntime {
     this.stateModelVersion(catalog);
     const setting = this.model();
     if (!setting.value.endpoint && this.config.initialModel) {
-      this.store.save('dsh-model', setting.revision, parseDshModel(this.config.initialModel));
-      const basic = this.store.setting('basic');
-      if (basic.revision === 0 && this.config.initialName) this.saveBasic({ revision: 0, value: { assistantName: this.config.initialName } });
+      this.initialSettings = { model: parseDshModel(this.config.initialModel), name: this.config.initialName };
     } else if (!setting.value.endpoint && catalog.default?.provider) {
       const selected = catalog.default;
-      this.store.save('dsh-model', setting.revision, { ...defaults, endpoint: selected.provider, model: selected.model, reasoning: selected.reasoningEffort || 'default' });
+      this.initialSettings = { model: { ...defaults, endpoint: selected.provider, model: selected.model, reasoning: selected.reasoningEffort || 'default' } };
     }
-    if (this.store.pendingSessionSwitch()) {
-      this.changing = true;
-      try { await this.resumeSessionSwitch(); } finally { this.changing = false; }
-    }
-    await this.ensureAgent();
-    this.reconcile();
+    this.sessionRecoveryPending = true;
+    await this.recoverSessionAtStartup();
     if (this.lifecycleManaged) await this.nativeJobUncertainty(await this.captureNativeSessions());
     this.gateway.start();
+  }
+  // A first message can arrive after verification but before the retry timer.
+  // Only fill settings still missing at the time of the actual write.
+  applyInitialSettings() {
+    if (!this.initialSettings) return;
+    this.assertWriteAllowed();
+    const { model, name } = this.initialSettings;
+    this.store.atomic(() => {
+      const setting = this.model();
+      if (setting.value.endpoint) return;
+      this.store.save('dsh-model', setting.revision, model);
+      if (name && this.store.setting('basic').revision === 0) this.saveBasic({ revision: 0, value: { assistantName: name } });
+    });
+    this.initialSettings = undefined;
+  }
+  async recoverSessionAtStartup() {
+    if (!this.writeFreezeReason()) {
+      this.applyInitialSettings();
+      if (this.store.pendingSessionSwitch()) {
+        this.changing = true;
+        try { await this.resumeSessionSwitch(); } finally { this.changing = false; }
+      }
+    }
+    await this.ensureAgent();
+    // Health and history must be readable before the watchdog can approve
+    // this process. Defer changes to the previous session until then.
+    if (this.writeFreezeReason() || this.store.pendingSessionSwitch()) return this.deferSessionRecovery();
+    this.finishSessionRecovery();
+  }
+  finishSessionRecovery() {
+    if (!this.sessionRecoveryPending) return;
+    this.assertWriteAllowed();
+    this.applyInitialSettings();
+    this.gateway.finishRegistration();
+    this.reconcile();
+    this.sessionRecoveryPending = false;
+    clearTimeout(this.recoveryTimer);
+  }
+  deferSessionRecovery(delay = 100) {
+    if (this.closing) return;
+    this.recoveryTimer = setTimeout(async () => {
+      if (this.closing) return;
+      if (this.writeFreezeReason() || this.changing || this.active || this.suspending) return this.deferSessionRecovery();
+      try {
+        await this.recoverSessionAtStartup();
+        this.gateway.wake();
+      } catch {
+        if (delay === 100) this.ctx.logger?.warn?.('暂时无法恢复上次的会话记录，稍后会再试。');
+        this.deferSessionRecovery(1500);
+      }
+    }, delay);
+    this.recoveryTimer.unref?.();
   }
   async ensureAgent() {
     if (this.agent) return this.agent;
@@ -770,6 +849,7 @@ export class JarvisRuntime {
     }, { prepend: true }));
     this.bindings.push(agent.ctx.on('tools/execute', async (execution, next) => {
       const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
+      this.assertWriteAllowed();
       this.assertLease(lease); execution.signal?.throwIfAborted();
       const result = await next();
       this.assertLease(lease);
@@ -874,6 +954,7 @@ export class JarvisRuntime {
     const lease = this.nativeWork.get(execution)?.lease ?? this.nativeLease(agent);
     const checkAccess = () => {
       signal?.throwIfAborted();
+      if (isOrgMutation(name)) this.assertWriteAllowed();
       this.assertLease(lease);
       const origin = active?.kind === 'user' && this.active === active && execution?.agent === agent &&
         this.agent === agent && this.allowed(name) && this.gateway.origin(agent);
@@ -893,6 +974,7 @@ export class JarvisRuntime {
     const turn = this.active;
     const checkAccess = () => {
       execution?.signal?.throwIfAborted();
+      if (name !== projectReadToolName) this.assertWriteAllowed();
       if (execution?.agent !== agent || this.agent !== agent || this.active !== turn || !this.allowed(name) || !this.gateway.origin(agent)) {
         throw new UserError('项目管理工具仅供当前集团贾维斯在用户对话中调用', 403);
       }
@@ -960,6 +1042,7 @@ export class JarvisRuntime {
         gatewayToolNames.has(tool.name) ? 'task_control' : projectToolNames.has(tool.name) ? 'project_management' : 'direct_read' })) };
   }
   saveTool(input) {
+    this.assertWriteAllowed();
     this.idle();
     if (!this.catalog.some(tool => tool.name === input.name) || typeof input.allowed !== 'boolean') throw new UserError('工具设置不正确');
     this.policy = this.store.save('dsh-tools', input.revision, { ...this.policy.value, [input.name]: input.allowed });
@@ -967,10 +1050,12 @@ export class JarvisRuntime {
     return this.tools();
   }
   async saveModel(input) {
+    this.assertWriteAllowed();
     this.idle();
     const value = parseDshModel(input.value);
     try { await this.ctx.llm.resolveCallConfig(callConfig(value)); }
     catch { throw new UserError('该模型或推理强度不可用，请检查模型服务配置'); }
+    this.assertWriteAllowed();
     this.idle();
     const saved = this.store.save('dsh-model', input.revision, value);
     this.invalidateModelCatalog();
@@ -1043,10 +1128,23 @@ export class JarvisRuntime {
     }
     finally { this.changing = false; }
   }
-  saveBasic(input) { return this.store.save('basic', input.revision, { assistantName: parseName(input.value?.assistantName) }); }
-  async prompts() { return this.promptSettings.view(); }
+  saveBasic(input) {
+    this.assertWriteAllowed();
+    return this.store.save('basic', input.revision, { assistantName: parseName(input.value?.assistantName) });
+  }
+  async prompts() {
+    // A complete preview assembles the native prompt and can create a session.
+    if (this.executionHeld || !this.agent) this.assertWriteAllowed();
+    if (this.executionHeld) throw new UserError('正在恢复会话，请稍后再查看提示词。', 503);
+    return this.promptSettings.view();
+  }
   async previewPrompts(input) { return this.promptSettings.preview(input); }
-  async savePrompts(input, { signal } = {}) { return this.promptSettings.save(input, { signal }); }
+  async savePrompts(input, { signal } = {}) {
+    // Prompt preparation is asynchronous. Recheck at each cancellation point,
+    // including the last one immediately before the settings commit.
+    const check = () => { signal?.throwIfAborted(); this.assertWriteAllowed(); };
+    return this.promptSettings.save(input, { signal: { throwIfAborted: check } });
+  }
   // A crash can leave a committed command in the owning ledger before the chat
   // turn receives its receipt. Only the original new command can fill that gap.
   dispatchFromLedger(ledger, workRef, conversationId, workReceipt) {
@@ -1103,6 +1201,7 @@ export class JarvisRuntime {
 
   async contextTags() { return readContextTagsView(this.store, { readOrganizationDirectory: this.readOrganizationDirectory }); }
   async saveContextTags(input) {
+    this.assertWriteAllowed();
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     return persistContextTags(this.store, input, { readOrganizationDirectory: this.readOrganizationDirectory });
   }
@@ -1124,10 +1223,14 @@ export class JarvisRuntime {
     return readProjectsMattersView(this.store, this.projectViewOptions());
   }
   async saveProject(input) {
+    this.assertWriteAllowed();
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     return mutateProject(this.store, input, this.projectViewOptions());
   }
   async saveMatter(input) {
+    this.assertWriteAllowed();
+    if (this.isPreflighting?.() && input?.action === 'update' && input.involvement === 'auto')
+      throw Object.assign(new UserError('系统正在准备升级，暂不接收新任务。', 409), { code: 'SELF_UPDATE_DRAINING' });
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     const previousInvolvement = input?.action === 'update' && typeof input?.id === 'string'
       ? this.store.setting('projects-matters')?.value?.matters?.find(item => item?.id === input.id)?.involvement
@@ -1145,6 +1248,7 @@ export class JarvisRuntime {
     return view;
   }
   async saveProjectsTrash(input) {
+    this.assertWriteAllowed();
     if (this.closing) throw new UserError('服务正在关闭，请稍后保存', 409);
     return mutateTrash(this.store, input, this.projectViewOptions());
   }
@@ -1227,6 +1331,7 @@ export class JarvisRuntime {
   }
   notifications(cursor = 0, limit = 20) { return this.gateway.notifications(cursor, limit); }
   async retryNotifications(input = {}) {
+    this.assertWriteAllowed();
     const lease = this.captureLease();
     this.idle(); this.changing = true;
     try { const result = await this.gateway.retry(input, lease); this.assertLease(lease); return result; }
@@ -1257,6 +1362,7 @@ export class JarvisRuntime {
     const session = agent.session;
     const authorize = () => {
       this.assertLease(active.lease);
+      this.assertWriteAllowed();
       signal.throwIfAborted();
       // Only the gateway can prove ownership of a non-empty recovery queue.
       if (active.kind === 'background') verifyGatewayQueue();
@@ -1274,17 +1380,26 @@ export class JarvisRuntime {
     authorize();
   }
   async chat(input, emit, signal) {
+    this.assertWriteAllowed();
     const lease = this.captureLease();
+    if (this.sessionRecoveryPending) { this.idle(); this.finishSessionRecovery(); }
     assertChatSubmission(input, this.store.sessionBinding());
     // Even yielding an idle gateway can let a concurrent edit change the candidates.
     const captureScope = prepareTurnEndScope(this.store);
-    await this.yieldBackground();
+    // A refused message must not interrupt a notification already being delivered.
+    if (!this.isDraining?.()) await this.yieldBackground();
+    this.assertWriteAllowed();
     this.assertLease(lease);
     assertChatSubmission(input, this.store.sessionBinding());
     if (typeof input.id !== 'string' || !/^[a-zA-Z0-9-]{8,80}$/.test(input.id)) throw new UserError('请求标识不正确');
     const old = this.store.turn(input.id);
     if (old && (old.source === 'gateway' || old.role === 'assistant')) throw new UserError('后台通知不能作为用户交办重试', 409);
     if (replaysChatTurn(old, input)) { emit({ type: 'done', turn: old }); return; }
+    if (this.isDraining?.()) {
+      const error = new UserError('系统正在准备升级，当前任务完成后会自动重启，暂不接收新消息。可以在「系统升级」中取消或改为立即升级。', 409);
+      error.code = 'SELF_UPDATE_DRAINING';
+      throw error;
+    }
     this.idle();
     if (input.retry && (!old || this.store.turns().filter(turn => turn.source !== 'gateway' && turn.role !== 'assistant').at(-1)?.id !== input.id || old.status === 'complete')) throw new UserError('只能重试最近一条未完成的回复', 409);
     const text = old?.user ?? input.text;
@@ -1300,6 +1415,7 @@ export class JarvisRuntime {
     assertChatSubmission(input, this.store.sessionBinding());
     this.idle();
     // Claim before any await so two browser requests cannot enter the same DSH session.
+    this.gateway.finishRegistration();
     const binding = this.store.sessionBinding();
     const promptSnapshot = this.promptSettings.snapshot(old ? 'retry' : 'user');
     const turn = { id: input.id, user: text.trim(), source: 'user', conversationId: binding.conversationId, generation: binding.generation, promptRevision: promptSnapshot.revision,
@@ -1374,6 +1490,7 @@ export class JarvisRuntime {
       try { await this.ctx.llm.resolveCallConfig(callConfig(config)); } catch { throw new UserError('请先配置可用模型'); }
       operationSignal.throwIfAborted();
       this.assertLease(lease);
+      this.assertWriteAllowed();
       assertChatSubmission(input, this.store.sessionBinding());
       Object.assign(turn, { dshSessionId: agent.id, dshStartSeq: (agent.session.snapshotEvents().at(-1)?.seq ?? -1) + 1, requestId: `${turn.id}-${turn.attempt}` });
       this.store.atomic(() => {
@@ -1422,6 +1539,7 @@ export class JarvisRuntime {
       signal.addEventListener('abort', cancel, { once: true });
       operationSignal.throwIfAborted();
       this.assertLease(lease);
+      this.assertWriteAllowed();
       // Progress extends only the idle deadline. Even a busy tool loop must stop.
       limitTimer = setTimeout(expire, Math.min(maxChatSeconds * 1000, timeoutMs * 5));
       idleTimer = setTimeout(expire, timeoutMs);
@@ -1491,6 +1609,7 @@ export class JarvisRuntime {
     finally { this.preempting = false; }
   }
   async clear() {
+    this.assertWriteAllowed();
     // History maintenance is available while stopped, but cannot overlap an unfinished stop.
     if (this.suspending || this.suspendFailed) throw new UserError('实例停止尚未完成，请稍后再清空对话', 409);
     if (this.clearing) throw new UserError('请等待当前操作结束', 409);
@@ -1503,6 +1622,7 @@ export class JarvisRuntime {
     try {
       if (this.lifecycleManaged && (await this.capabilityActivity()).busy) throw new UserError('日常会话仍有执行工作，请先停止后再清空', 409);
       if (this.store.sessionBinding().gatewayManaged && !this.gateway.connected()) throw new UserError('任务交办模块暂不可用，当前无法安全清空任务会话', 409);
+      this.assertWriteAllowed();
       this.store.beginSessionSwitch();
       await this.resumeSessionSwitch();
     }
@@ -1519,10 +1639,12 @@ export class JarvisRuntime {
     if (record.from.gatewayManaged && !this.gateway.connected()) throw new Error('Gateway is required to recover this Session switch');
     if (record.phase === 'preparing') {
       await this.resolveSession(record.target.dshSessionId);
+      this.assertWriteAllowed();
       record = this.store.switchPhase(record.id, 'new-session-ready');
     }
     if (record.phase === 'new-session-ready') {
       await this.gateway.sealGeneration(record);
+      this.assertWriteAllowed();
       record = this.store.commitSessionBinding(record.id);
       this.refreshRetiredSessions();
     }
@@ -1540,6 +1662,7 @@ export class JarvisRuntime {
   close() {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
+    clearTimeout(this.recoveryTimer);
     this.invalidateModelCatalog();
     // Install the shared promise before suspension synchronously revokes leases.
     // An acknowledged step, especially a closed SQLite ledger, must not run again.
@@ -1548,7 +1671,7 @@ export class JarvisRuntime {
     if (!this.closeSteps) {
       let active;
       this.closeSteps = [
-        ...this.lifecycleManaged ? [() => this.suspendInstance('shutdown')] : [],
+        ...this.lifecycleManaged ? [() => this.suspendInstance('shutdown')] : [() => this.switching],
         () => this.gateway.close(),
         () => { active = this.active; return active?.cancel(); },
         () => active?.done,
