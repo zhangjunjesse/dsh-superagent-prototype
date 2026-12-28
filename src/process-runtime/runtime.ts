@@ -1,16 +1,20 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
 import { roleGuidance } from './role-guidance.ts'
 export { fixedRoleInstructions } from './role-guidance.ts'
-import { isAbsolute } from 'node:path'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { isAbsolute, join, relative } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import type { Engine, Ticket } from '../core/index.ts'
-import { key, latestAssignment, liveTicket } from '../core/index.ts'
-import { Store } from '../app/store.ts'
+import type { Engine, Thread, Ticket } from '../core/index.ts'
+import { key, latestAssignment, liveTicket, recoveryPending, ticketStage } from '../core/index.ts'
+import { SCHEMA_VERSION, Store } from '../app/store.ts'
+import { OLDEST_SCHEMA } from '../app/migration.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { family, KV } from '../kv.ts'
-import { RoleModelSchema } from '../policy.ts'
-import type { GatewayLedger } from '../jarvis-gateway/ledger.ts'
+import { RoleModelSchema, SettingsSchema } from '../policy.ts'
+import { GatewayLedger } from '../jarvis-gateway/ledger.ts'
 import type { GatewayService } from '../jarvis-gateway/service.ts'
 import type { GatewayPump, WorkerStopNotice } from '../jarvis-gateway/pump.ts'
 import { AutonomySchema, QuerySchema, SubmitSchema, UserContextSchema, fingerprint, type UserTurn } from '../jarvis-gateway/contracts.ts'
@@ -20,16 +24,16 @@ export { HistoryQuerySchema, HistoryPageSchema } from './delegation-history.ts'
 import type { InboundDelegations } from './delegation-ingress.ts'
 import { PREPARATION_WINDOW_MS, PreparationCallSchema, PreparationDeadlineSchema, sameInvocation, type PreparationCall, type PreparationDeadline, type PreparationInvocation } from './delegation-preparation.ts'
 export { PROCESS_RUN_TIMEOUT_MS, PREPARATION_RUN_TIMEOUT_MS, PROCESS_CLOSE_TIMEOUT_MS, MAX_PREPARATION_ATTEMPTS, preparationInvocation } from './delegation-preparation.ts'
-import type { DelegationExecutor } from './delegation-executor.ts'
+import type { DelegationBinding, DelegationExecutor } from './delegation-executor.ts'
 import { WorkerToolSchema, WorkerSkillsSchema } from './worker-capabilities.ts'
 import { EngineConfigSchema, type EngineConfig } from './engine-config.ts'
 import type { TaskFiles } from './task-files.ts'
-import { OriginalProcess, type ProcessRuntimeOptions } from './original-runtime.ts'
+import { OriginalAdoptionSchema, OriginalProcess, type ProcessRuntimeOptions as OriginalRuntimeOptions } from './original-runtime.ts'
 import { inspectGithubSource } from './github-source-inspection.ts'
 export { inspectGithubSource, GithubSourceFact } from './github-source-inspection.ts'
 import type { ManagementRequest } from '../app/http.ts'
 import { originalConfigurationMigrations } from './original-config.ts'
-import { readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
+import { COPY_SEED_FAILED_FILE, readCopySource, readCopySeedStatus, discardCopySeed } from './copy-seed.ts'
 import { executionRoot } from '../app/execution-environment.ts'
 import { textPage } from '../app/context.ts'
 import { delegationSourceOf, delegationSourceInputCard, delegationSourceInputText, delegationSourceText } from '../sources/delegation-context.ts'
@@ -60,7 +64,7 @@ export { sameDelegationParent } from './delegation-ingress.ts'
 export { canVerifyResearchSource, verifyResearchCandidate } from './research-verification.ts'
 export { WORKER_TOOL_NAMES, WorkerSkillsSchema, effectiveWorkerTools } from './worker-capabilities.ts'
 export { EngineConfigSchema, normalizeEngineConfig, defaultEngineConfig } from './engine-config.ts'
-export { OriginalAdoptionSchema, ProcessInitializationError, type OriginalAdoption, type ProcessRuntimeOptions } from './original-runtime.ts'
+export { OriginalAdoptionSchema, ProcessInitializationError, type OriginalAdoption } from './original-runtime.ts'
 export { CapabilityHoldSchema } from './capability-drain.ts'
 export { AgentDelivery, messageId } from '../app/delivery.ts'
 export { localExecutorNative } from '../executor/native.ts'
@@ -82,6 +86,10 @@ export {
 } from './copy-seed.ts'
 
 export type ProcessRole = 'jarvis' | 'router' | 'worker'
+export interface ProcessRuntimeOptions extends OriginalRuntimeOptions {
+  /** Open only the read side until the parent confirms the candidate release. */
+  executionHeld?: boolean
+}
 export interface ProcessRuntimeConfig {
   instanceId: string; organizationName: string; brainName: string; stateDir: string; workspace: string
   model: { provider: string; model: string; reasoningEffort?: string }; workerTools: string[]; maxWorkers: number
@@ -184,7 +192,9 @@ const ConversationSchema = z.union([
   z.object({ before: z.string().min(1).max(200).optional(), limit: z.number().int().min(1).max(50).default(20) }).strict(),
 ])
 const FeedbackSchema = z.object({ cursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0),
-  limit: z.number().int().min(1).max(50).default(20) }).strict()
+  limit: z.number().int().min(1).max(50).default(20), readOnly: z.boolean().optional() }).strict()
+const StateSchema = z.object({ readOnly: z.boolean().optional(), summaryOnly: z.boolean().optional() }).strict()
+  .refine(input => !input.summaryOnly || input.readOnly, 'An activity summary must be read-only')
 const ProgressSchema = z.object({ sessionKey: z.string().min(1).max(200), requestId: z.string().min(1).max(200),
   sequence: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), text: z.string().max(200000), stream: z.boolean().optional() }).strict()
 const interrupted = 'Business runtime interrupted; the execution result is unknown. Explicit new user input is required; it was not replayed.'
@@ -204,19 +214,119 @@ export function createProcessRuntime(config: ProcessRuntimeConfig, host: Process
   return new ProcessRuntime(ConfigSchema.parse(config), host, options)
 }
 
+/** A normal Store or GatewayLedger open runs migrations. Pin committed reader snapshots until the parent authorizes the writers. */
+function verificationDatabase(file: string) {
+  const regular = (name: string) => {
+    const stat = lstatSync(name, { throwIfNoEntry: false })
+    if (stat && (!stat.isFile() || stat.nlink !== 1)) throw new Error('Unexpected organization database file')
+    return !!stat
+  }
+  const main = regular(file), wal = regular(file + '-wal'), shared = regular(file + '-shm')
+  if (regular(file + '-journal') || wal !== shared || wal && !main)
+    throw new Error('Organization database needs recovery before inspection')
+  if (!main) return
+  // immutable would ignore committed WAL frames. A normal read-only WAL connection
+  // can create sidecars, so use it only when both sidecars are already present.
+  const db = new DatabaseSync(pathToFileURL(file).href + (wal ? '?mode=ro' : '?mode=ro&immutable=1'), { readOnly: true })
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=0; BEGIN')
+    if (db.prepare('PRAGMA quick_check(1)').get()?.quick_check !== 'ok') throw new Error('Organization database integrity check failed')
+    return db
+  } catch (error) { db.close(); throw error }
+}
+
+function inspectForVerification(config: ProcessRuntimeConfig, options: ProcessRuntimeOptions) {
+  const { instanceId, stateDir } = config, workspace = realpathSync.native(config.workspace)
+  const marker = join(stateDir, 'process-instance.json'), adoption = options.adoption && OriginalAdoptionSchema.parse(options.adoption)
+  if (!options.native || options.managementOnly || instanceId !== 'root') throw new Error('Only the root business owner can boot under verification')
+  const owned = existsSync(marker)
+  if (owned) {
+    const owner = JSON.parse(readFileSync(marker, 'utf8'))
+    if (owner.instanceId !== instanceId || !isAbsolute(owner.workspace) || relative(owner.workspace, workspace))
+      throw new Error('State directory belongs to another instance or workspace')
+  } else if (existsSync(join(stateDir, 'orchestrator.sqlite')) && !adoption) throw new Error('Missing organization ownership record')
+  if (existsSync(join(stateDir, 'original-adoption.json')) && !adoption || adoption && adoption.instanceId !== instanceId)
+    throw new Error('Missing or mismatched adoption record')
+  if (existsSync(join(stateDir, COPY_SEED_FAILED_FILE))) throw new Error('Organization settings require recovery')
+  const identity = adoption?.identity ?? { deploymentId: instanceId, principalId: 'local-user' }
+  const core = verificationDatabase(join(stateDir, 'orchestrator.sqlite'))
+  let gateway: DatabaseSync | undefined
+  const close = () => { try { gateway?.close() } finally { core?.close() } }
+  try {
+    gateway = verificationDatabase(join(stateDir, 'jarvis-gateway.sqlite'))
+    if (!!core !== !!gateway || !core && (owned || adoption)) throw new Error('Missing paired organization database')
+    // Use the same read methods as execution-summary.ts, with query_only enforced by SQLite.
+    const store: Pick<Store, 'get' | 'keys'> | undefined = core && Object.create(Store.prototype, { db: { value: core } })
+    const ledger: GatewayLedger | undefined = gateway && Object.create(GatewayLedger.prototype, { db: { value: gateway }, identity: { value: identity } })
+    const schema = store?.get(KV.store.schema), revision = store?.get(KV.settings.revision)
+    const version = revision && store?.get(KV.settings.version(revision))
+    const revisions = { eval: store?.get(KV.settings.block('eval')) ?? 0, executor: store?.get(KV.settings.block('executor')) ?? 0 }
+    const ticket = (id: string): Ticket | undefined => {
+      const row = core?.prepare('SELECT value FROM ticket WHERE id=?').get(id)
+      return row && JSON.parse(String(row.value))
+    }
+    if (store) {
+      if (!schema || !Number.isInteger(schema) || schema < OLDEST_SCHEMA || schema > SCHEMA_VERSION) throw new Error('Unsupported organization schema')
+      if (!revision || !Number.isSafeInteger(revision) || revision < 1 || !version || version.revision !== revision || !version.settings
+        || Object.values(revisions).some(value => !Number.isSafeInteger(value) || value < 0 || value > revision))
+        throw new Error('Invalid organization settings revision')
+      if (adoption) {
+        const master = adoption.sessions.filter(binding => binding.role === 'orchestrator')
+        if (store.get(KV.runtime.masterId) !== adoption.masterId || master.length !== 1 || master[0]!.sessionId !== adoption.masterId
+          || master[0]!.ticketId || relative(master[0]!.cwd, adoption.sourcePaths.stateDir)
+          || new Set(adoption.sessions.map(binding => binding.sessionId)).size !== adoption.sessions.length)
+          throw new Error('Adopted master Session identity mismatch')
+        for (const binding of adoption.sessions) if (binding.role === 'worker') {
+          const current = binding.ticketId && ticket(binding.ticketId)
+          if (!current || !current.execution?.directory || binding.sessionId !== `worker-${current.id}` || relative(binding.cwd, current.execution.directory))
+            throw new Error('Adopted worker Session identity mismatch')
+        }
+      }
+      const metadata = gateway!.prepare('SELECT value FROM metadata WHERE key=?')
+      if (metadata.get('schema')?.value !== '1' || metadata.get('identity')?.value !== JSON.stringify(identity))
+        throw new Error('Gateway schema or identity mismatch')
+      core!.prepare('SELECT id, value, open FROM ticket')
+      core!.prepare('SELECT key, value, active FROM thread')
+      core!.prepare('SELECT kind, key, value FROM effect')
+      core!.prepare('SELECT id, value FROM outbox')
+      ledger!.nextDeadlines()
+      ledger!.eventPage('process:' + instanceId, 0, 1)
+      ledger!.works('', 0, 1)
+    }
+    const settings = SettingsSchema.parse(version ? version.settings : {
+      eval: { model: config.roleModels?.router ?? config.model }, executor: { model: config.roleModels?.worker ?? config.model,
+        maxWorkers: config.maxWorkers, directory: workspace },
+    })
+    const source = settings.sources.jarvis?.config
+    if (source && (source.deploymentId !== undefined && source.deploymentId !== identity.deploymentId ||
+        source.principalId !== undefined && source.principalId !== identity.principalId)) throw new Error('Organization source identity mismatch')
+    const execution = { evalModel: settings.eval.model, workerModel: settings.executor.model, maxWorkers: settings.executor.maxWorkers,
+      directory: executionRoot(settings, stateDir), revisions }
+    const rows = <T>(sql: string): T[] => core?.prepare(sql).all().map(row => JSON.parse(String(row.value)) as T) ?? []
+    return { store, ledger, execution, close, ticket,
+      tickets: (open: boolean) => rows<Ticket>('SELECT value FROM ticket' + (open ? ' WHERE open = 1' : '') + ' ORDER BY rowid DESC'),
+      threads: () => rows<Thread>('SELECT value FROM thread WHERE active = 1'),
+      outgoing: () => rows<DelegationBinding>("SELECT value FROM kv WHERE key LIKE 'process-delegation:out:%'"),
+    }
+  } catch (error) { close(); throw error }
+}
+
 /** Owns one instance's durable Core/Gateway business state and bound remote execution lifecycle. */
 export class ProcessRuntime {
-  readonly ready: Promise<void>
-  private readonly original: OriginalProcess
-  private readonly store: Store
-  private readonly engine: Engine
-  private readonly ledger: GatewayLedger
-  private readonly gateway: GatewayService
-  private readonly draftHistory: GithubDraftHistoryTracker
-  private readonly pump: GatewayPump
-  private readonly inbound: InboundDelegations
-  private readonly delegated: DelegationExecutor
-  private readonly taskFiles: TaskFiles
+  ready: Promise<void>
+  private inspection?: ReturnType<typeof inspectForVerification>
+  get executionHeld() { return !!this.inspection }
+  get verificationExecution() { return this.inspection?.execution }
+  private original!: OriginalProcess
+  private store!: Store
+  private engine!: Engine
+  private ledger!: GatewayLedger
+  private gateway!: GatewayService
+  private draftHistory!: GithubDraftHistoryTracker
+  private pump!: GatewayPump
+  private inbound!: InboundDelegations
+  private delegated!: DelegationExecutor
+  private taskFiles!: TaskFiles
   private readonly board = new HealthBoard()
   private readonly active = new Map<string, ActiveRequest>()
   private readonly disconnectedPreparations = new Set<string>()
@@ -234,8 +344,27 @@ export class ProcessRuntime {
   private readonly pumpHealth = this.board.claim('process-pump')
 
   constructor(readonly config: ProcessRuntimeConfig, private readonly host: ProcessHost, private readonly options: ProcessRuntimeOptions) {
-    Store.ensureDirectory(config.stateDir)
     this.conversationId = `process:${config.instanceId}`
+    if (options.executionHeld) {
+      this.inspection = inspectForVerification(config, options)
+      this.ready = Promise.resolve()
+    } else this.ready = this.start()
+  }
+
+  /** Only the owner of the private process channel can promote a verified, read-only root. */
+  releaseExecutionHold(): Promise<void> {
+    if (this.stopping || this.closed) return Promise.reject(new Error('Business runtime is stopping'))
+    if (!this.inspection) return this.ready
+    this.inspection.close()
+    this.inspection = undefined
+    try { this.ready = this.start() }
+    catch (error) { this.ready = Promise.reject(error) }
+    return this.ready
+  }
+
+  private start() {
+    const { config, host, options } = this
+    Store.ensureDirectory(config.stateDir)
     this.original = new OriginalProcess(config, host, options, {
       historyIndex: host.historyIndex?.bind(host),
       prepare: (id, text, invocation) => this.run({ ...invocation, role: 'jarvis', delegationId: id, text,
@@ -249,7 +378,7 @@ export class ProcessRuntime {
     this.pump.observeStore(() => this.store.committedVersions()?.revision)
     this.draftHistory = new GithubDraftHistoryTracker(this.store, this.ledger, this.gateway)
     this.inbound = original.inbound; this.delegated = original.delegated; this.taskFiles = original.taskFiles
-    this.ready = original.ready.then(async () => {
+    return original.ready.then(async () => {
       await this.pump.recoverWorkerStops()
       if (this.stopping || options.managementOnly) return
       this.recover()
@@ -259,12 +388,13 @@ export class ProcessRuntime {
     })
   }
 
-  private available(): void {
+  private available(readOnly = false): void {
     if (this.stopping || this.closed) throw new Error('Business runtime is stopping')
+    if (this.executionHeld && !readOnly) throw new Error('Organization execution is held during verification')
     if (this.options.managementOnly) throw new Error('The organization is stopped; only its complete management API is available')
   }
   private async tick(): Promise<void> {
-    if (this.stopping || this.closed) return
+    if (this.stopping || this.closed || this.executionHeld) return
     const idle = this.pump.idleRevision(!!this.host.readGithubDraftHistory)
     if (idle !== undefined && idle === this.idleRevision && this.delegated.canIdle) return
     this.idleRevision = undefined
@@ -338,17 +468,18 @@ export class ProcessRuntime {
   /** User-facing projection; internal tickets, Sessions and health are not conversation messages. */
   async conversation(raw: { before?: string; limit?: number; turnId?: string } = {}) {
     await this.ready
-    this.available()
+    this.available(true)
+    const store = this.inspection ? this.inspection.store : this.store
     const input = ConversationSchema.parse(raw), active = this.active.get('jarvis')
     const snapshot = (page: ProcessTurn[], nextCursor: string | null) => ({ instanceId: this.config.instanceId, conversationId: this.conversationId, turns: page,
       activeUserTurnId: active?.role === 'jarvis' && active.origin?.source === 'user' ? active.origin.userMessageId : null, nextCursor })
     const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value)), limitBytes = 1024 * 1024
     if ('turnId' in input) {
-      const turn = this.store.get(turns(input.turnId)), result = snapshot(turn ? [turn] : [], null)
+      const turn = store?.get(turns(input.turnId)), result = snapshot(turn ? [turn] : [], null)
       if (bytes(result) > limitBytes) throw new Error('Conversation turn exceeds the 1 MiB transport limit')
       return result
     }
-    const all = this.store.keys(turns).map(name => this.store.get(name)!).sort((first, second) => {
+    const all = (store?.keys(turns).map(name => store.get(name)!) ?? []).sort((first, second) => {
       const firstKey = [first.at, first.id], secondKey = [second.at, second.id]
       for (let index = 0; index < firstKey.length; index++) {
         if (firstKey[index]! < secondKey[index]!) return -1
@@ -374,22 +505,26 @@ export class ProcessRuntime {
   private feedbackSnapshot({ workRef, ticketId }: { workRef: string; ticketId?: string }) {
     if (!ticketId) return { ticket: undefined, question: { workRef, questionId: null } }
     try {
-      const backend = this.gateway.backend
-      const ticket = backend.available() ? backend.ticket(ticketId) : undefined
+      const ticket = this.inspection ? this.inspection.ticket(ticketId)
+        : this.gateway.backend.available() ? this.gateway.backend.ticket(ticketId) : undefined
       if (!ticket || ticket.id !== ticketId) return
       const questionId = !ticket.ended && !ticket.attention?.answeredBy ? ticket.attention?.id ?? null : null
       return { ticket, question: { workRef, questionId } }
     } catch { return }
   }
-  async feedback(raw: { cursor?: number; limit?: number } = {}) {
+  async feedback(raw: z.input<typeof FeedbackSchema> = {}) {
     await this.ready
-    this.available()
+    this.available(true)
     const input = FeedbackSchema.parse(raw)
-    await this.pump.tick()
-    this.original.reconcileDepartmentNotices()
+    if (!this.executionHeld && !input.readOnly) {
+      await this.pump.tick()
+      this.original.reconcileDepartmentNotices()
+    }
     const questionStates: { workRef: string; questionId: string | null }[] = []
+    const ledger = this.inspection ? this.inspection.ledger : this.ledger
+    if (!ledger) return { items: [], nextCursor: input.cursor, questionStates }
     for (let offset = 0;; offset += 20) {
-      const works = this.ledger.works('', offset, 20)
+      const works = ledger.works('', offset, 20)
       for (const work of works) {
         if (work.conversationId !== this.conversationId) continue
         const snapshot = this.feedbackSnapshot(work)
@@ -397,7 +532,7 @@ export class ProcessRuntime {
       }
       if (works.length < 20) break
     }
-    return { ...this.ledger.eventPage(this.conversationId, input.cursor, input.limit), questionStates }
+    return { ...ledger.eventPage(this.conversationId, input.cursor, input.limit), questionStates }
   }
 
   async stopChat(raw: { id: string }): Promise<{ stopped: boolean }> {
@@ -569,7 +704,7 @@ export class ProcessRuntime {
   }
 
   async management(request: ManagementRequest) {
-    if (this.stopping || this.closed) throw new Error('Business runtime is stopping')
+    if (this.stopping || this.closed || this.executionHeld) throw new Error('Management is unavailable')
     await this.ready
     if (request.method === 'GET' && request.path === 'configuration-migrations') return { status: 200, body: { items: originalConfigurationMigrations(this.store, this.config.instanceId) } }
     if (request.method === 'GET' && request.path === 'copy-source') return { status: 200, body: readCopySource(this.original.runtime) }
@@ -639,21 +774,98 @@ export class ProcessRuntime {
     })
     return { ...page, works, questionStates }
   }
-  async state() {
+  /** Inspect the live owners directly. A frozen capability snapshot would persist a cancellation manifest. */
+  private readOnlyActivity(tickets: Ticket[]) {
+    const threads = this.inspection ? this.inspection.threads() : this.store.threads.active()
+    const ledger = this.inspection ? this.inspection.ledger : this.ledger
+    const workers = this.inspection ? [] : this.original.runtime.executor.activity().map(task => ({ kind: 'ticket', ...task }))
+    const masterId = !this.inspection && this.original.runtime.masterId
+    const master = masterId && this.options.native.sessions.current(masterId)?.status === 'running'
+    const waitingTasks = tickets.filter(ticket => ticketStage(ticket).stage === 'person').map(ticket => ({ ticketId: ticket.id }))
+    const pendingWork = !this.inspection && (this.pump.delayedStopCount > 0 || this.original.runtime.effects.pending('delegationAdmission')
+      || tickets.some(ticket => !ticket.ended && (ticket.cancellation || this.original.retries.pending(ticket) || recoveryPending(ticket)))
+    )
+    return {
+      evaluating: threads.filter(thread => thread.evaluating).length,
+      pendingTriggers: threads.reduce((count, thread) => count + thread.pending.length, 0),
+      // A submitted command can be durable before the next tick places its trigger on a thread.
+      queuedCommands: Number.isFinite(ledger?.nextDeadlines().command),
+      activity: { work: [...workers, ...(master ? [{ kind: 'assessment', sessionId: masterId }] : []),
+        ...(pendingWork ? [{ kind: 'lifecycle' }] : [])], runtime: { waitingTasks } },
+    }
+  }
+  private activeRequests() {
+    return [...this.active.values()].map(({ sessionKey, role, requestId }) => ({ sessionKey, role, requestId }))
+  }
+  /** Project only activity and counts onto IPC. In particular, never send ticket text, deliveries or past turns. */
+  private activitySummary() {
+    // Store.open() excludes cancelling tickets. Retain these until the original executor confirms shutdown.
+    const tickets = this.inspection ? this.inspection.tickets(true) : [...this.store.tickets.open(), ...this.store.tickets.cancelling()]
+    const { activity, ...queue } = this.readOnlyActivity(tickets)
+    const active = this.activeRequests(), waiting = new Set(activity.runtime.waitingTasks.map(item => item.ticketId))
+    const runningAssignments = tickets.filter(ticket => {
+      const last = latestAssignment(ticket)
+      if (ticket.cancellation || last?.report?.routerRelay?.pending || last?.execution?.disposition === 'active'
+        || last?.execution?.disposition === 'queued') return true
+      if (!waiting.has(ticket.id)) return !!ticket.undelivered.length || !!last && ticketStage(ticket).stage === 'working'
+      if (!ticket.undelivered.length || ticket.delivery) return false
+      // A launch that failed before delivery preserves its original inputs for explicit human retry.
+      const retained = last?.report?.undeliveredAtFailure
+      return !(last?.state === 'pending' && !last.startedAt && !last.deliveredAt && last.report?.state === 'failed'
+        && retained?.length === ticket.undelivered.length && retained.every((id, index) => id === ticket.undelivered[index]))
+    }).length
+    const pending = (snapshot: DelegationSnapshot) => snapshot.status === 'pending' || snapshot.status === 'running'
+      || Object.values(snapshot.receipts).includes('pending')
+      || !!snapshot.awaitingWorker?.length && !(snapshot.status === 'failed' && snapshot.launchFailure)
+    const outgoing = this.inspection ? this.inspection.outgoing() : this.delegated.list()
+    const activeDelegations = outgoing.filter(row => row.stopped && row.snapshot?.executionStopped !== true
+      || !row.finished && (!row.snapshot || pending(row.snapshot))).length +
+      (this.inspection ? 0 : this.inbound.list().filter(pending).length)
+    // Native shell invocations and jobs belong to the host. ProcessManager merges its live activity after this reply.
+    return { instanceId: this.config.instanceId, pid: process.pid, executionHeld: this.executionHeld, active, ...queue,
+      openTickets: tickets.length, waitingHuman: waiting.size, runningAssignments, activeDelegations,
+      queuedTriggers: queue.pendingTriggers, activity: { work: activity.work } }
+  }
+  private readOnlyWorks() {
+    // GatewayService.query registers new target tokens. Inspection needs only the durable links.
+    const page = (this.inspection ? this.inspection.ledger : this.ledger)?.works('', 0, 21) ?? []
+    return { items: page.slice(0, 20).map(({ workRef, title, ticketId }) => ({ workRef, title, ticketId })),
+      nextCursor: page.length > 20 ? 20 : null }
+  }
+  state(options: { readOnly: true; summaryOnly: true }): Promise<ReturnType<ProcessRuntime['activitySummary']>>
+  state(options?: { readOnly?: boolean; summaryOnly?: false }): Promise<ReturnType<ProcessRuntime['stateDetails']>>
+  async state(options: z.input<typeof StateSchema> = {}) {
+    const { readOnly, summaryOnly } = StateSchema.parse(options)
     await this.ready
-    this.available(); await this.pump.tick()
-    const settings = this.store.settings()
-    const health = { ...this.original.runtime.health, ...this.board.all }
-    const delayed = this.pump.delayedStopCount
+    this.available(true)
+    if (summaryOnly) return this.activitySummary()
+    if (!this.executionHeld && !readOnly) await this.pump.tick()
+    return this.stateDetails(this.executionHeld || !!readOnly)
+  }
+  private stateDetails(readOnly: boolean) {
+    const held = this.inspection
+    const store = held ? held.store : this.store, ledger = held ? held.ledger : this.ledger
+    const health = { ...(!held && this.original.runtime.health), ...this.board.all }
+    const delayed = !held && this.pump.delayedStopCount
     if (delayed) health['worker-stop'] = { state: 'error', detail: `${delayed} 条撤单回执待核实，已暂停相关工单的新命令，正在重试。` }
+    const tickets = held ? held.tickets(false) : this.store.tickets.list()
+    const execution = held?.execution ?? this.executionSettings()
+    // A verification owner can only be root, with no upstream delegator.
+    const delegations = held ? { incoming: [], outgoing: held.outgoing() } : { incoming: this.inbound.list(), outgoing: this.delegated.list() }
     return { instanceId: this.config.instanceId, organizationName: this.config.organizationName, brainName: this.config.brainName, pid: process.pid,
-      turns: this.store.keys(turns).map(name => this.store.get(name)!).sort((a, b) => a.at.localeCompare(b.at)), tickets: this.store.tickets.list(),
-      works: this.gateway.query({ operation: 'search', query: '', cursor: 0, limit: 20 }), events: this.ledger.eventPage(this.conversationId, 0, 50),
-      delegations: { incoming: this.inbound.list(), outgoing: this.delegated.list() },
-      departmentWaits: this.store.tickets.open().flatMap(ticket => this.original.departmentWaitsForTicket(ticket.id)),
-      execution: { evalModel: settings.eval.model, workerModel: settings.executor.model, maxWorkers: settings.executor.maxWorkers,
-        directory: executionRoot(settings, this.original.runtime.machine.stateDir) },
-      health, active: [...this.active.values()].map(({ sessionKey, role, requestId }) => ({ sessionKey, role, requestId })) }
+      ...(held && { executionHeld: true }),
+      turns: (store?.keys(turns).map(name => store.get(name)!) ?? []).sort((a, b) => a.at.localeCompare(b.at)), tickets,
+      ...(readOnly && this.readOnlyActivity(tickets)),
+      works: readOnly ? this.readOnlyWorks() : this.gateway.query({ operation: 'search', query: '', cursor: 0, limit: 20 }),
+      events: ledger?.eventPage(this.conversationId, 0, 50) ?? { items: [], nextCursor: 0 }, delegations,
+      departmentWaits: held ? delegations.outgoing.flatMap(row => row.snapshot?.departmentWaits ?? [])
+        : this.store.tickets.open().flatMap(ticket => this.original.departmentWaitsForTicket(ticket.id)),
+      execution, health, active: this.activeRequests() }
+  }
+  private executionSettings() {
+    const settings = this.store.settings()
+    return { evalModel: settings.eval.model, workerModel: settings.executor.model, maxWorkers: settings.executor.maxWorkers,
+      directory: executionRoot(settings, this.original.runtime.machine.stateDir) }
   }
   private artifactProjection(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
     const inherited = ticket ? this.original.predecessorArtifacts(ticket)
@@ -961,7 +1173,7 @@ export class ProcessRuntime {
   /** Admission readiness uses the original Core and maintenance owner, not process liveness alone. */
   async delegationReadiness(raw: unknown = {}): Promise<{ ready: boolean }> {
     z.object({}).strict().parse(raw)
-    if (this.stopping || this.closed || this.options.managementOnly) return { ready: false }
+    if (this.stopping || this.closed || this.executionHeld || this.options.managementOnly) return { ready: false }
     await this.ready
     return { ready: !this.stopping && !this.closed && this.original.delegationReady() }
   }
@@ -1059,7 +1271,7 @@ export class ProcessRuntime {
       suspendInFlight: z.boolean().optional(),
     }).strict().parse(raw)
     await this.ready
-    if (suspendInFlight) return
+    if (suspendInFlight || this.executionHeld) return
     await this.drainDelegationsInternal(preserveDepartmentWaits)
   }
   /** Installs or releases the durable owner admission fence before reporting activity. */
@@ -1248,12 +1460,18 @@ export class ProcessRuntime {
   /** The authenticated IPC owner vanished. Keep pending preparations and in-flight tickets intact for recovery. */
   hostDisconnected(): Promise<void> {
     if (this.closing) return this.closing
-    this.lostHost = !this.stopping && !this.original.shuttingDown
+    this.lostHost = !this.stopping && !this.original?.shuttingDown
     return this.close({ preserveDepartmentWaits: true, suspendInFlight: this.lostHost })
   }
   private async shutdown(preserveDepartmentWaits = false, suspendInFlight = false): Promise<void> {
     this.suspending = suspendInFlight
     this.stopping = true; clearInterval(this.timer)
+    if (!this.original) {
+      this.inspection?.close()
+      this.inspection = undefined
+      this.closed = true
+      return
+    }
     const preparations = this.inbound.close(invocation => {
       const active = this.active.get(invocation.sessionKey)
       // A receipt lookup has no fresh model turn to suspend. Reopening must

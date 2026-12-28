@@ -1,11 +1,12 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { symbols } from '@deepseek-ai/cordis';
 import { preparationSession } from '../process-runtime/preparation-deadline.mjs';
 import { GlobalCredentials } from './credentials.mjs';
 import { JarvisRuntime } from './runtime.mjs';
+import { OrganizationGateway } from './organization-gateway.mjs';
 import { developmentPreview, developmentSuggestions, prepareResearch } from './rsi-intake.mjs';
 import { fixedDailyInstructions } from './prompts.mjs';
 import { canVerifyResearchSource, fixedRoleInstructions } from '../../lib/process-runtime.js';
@@ -32,10 +33,11 @@ export const name = 'dsh-superagent-jarvis';
 export const inject = ['agents', 'agentPresets', 'sessionController', 'sessionPersistence', 'tools', 'systemPrompt', 'llm', 'webServer', 'connection',
   'subprocess', 'permissionPresets', 'workspaceRegistry'];
 const publicDir = fileURLToPath(new URL('../public/', import.meta.url));
+const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
 const organizationBundle = fileURLToPath(new URL('../../lib/organization.js', import.meta.url));
 // Both state and the notification cursor can return stored user and assistant turns.
 const dailyConversationPaths = new Set(['/api/chat', '/api/state', '/api/context-tags', '/api/notifications', '/api/notifications/retry', '/api/stop', '/api/conversation', '/api/rsi/suggestions', '/api/rsi/preview', '/api/rsi/release-binding']);
-const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
+const files = new Set(['index.html', 'identity.js', 'model-catalog.js', 'model-picker.js', 'layout.js', 'projects-matters.js', 'projects-matters.css', 'project-hub.js', 'project-hub.css', 'credentials.js', 'credentials.css', 'self-update.js', 'self-update.css', 'settings.js', 'context-tags.js', 'context-tags.css', 'chat.js', 'capabilities.js', 'capabilities.css', 'ui.css', 'dsh-tools.js', 'composition.html', 'composition.css', 'composition.js', 'organization-copy.js', 'operation-logs.js', 'operation-logs.css', 'prompts.js', 'prompts.css']);
 const json = (res, status, value) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }); res.end(JSON.stringify(value)); };
 
 // A wildcard is valid only on its own. Ignore empty list members, keeping
@@ -100,6 +102,25 @@ export function operationLogContext(ctx) {
   };
 }
 
+function freezeReason(selfUpdate) {
+  if (selfUpdate?.writeFreezeReason) return selfUpdate.writeFreezeReason();
+  return selfUpdate?.isWriteFrozen?.()
+    ? { code: 'SELF_UPDATE_VERIFYING', message: '新版本正在做启动后的安全检查，请稍等几秒再操作。' } : null;
+}
+
+function organizationHold(selfUpdate) {
+  const reason = freezeReason(selfUpdate);
+  if (reason) return { ...reason, status: 503 };
+  if (selfUpdate?.isDraining?.()) return { status: 409, code: 'SELF_UPDATE_DRAINING',
+    message: '系统正在准备升级，暂不启停或修改部门，请等待升级完成或先取消升级。' };
+}
+
+function bindUpdateGuards(runtime, selfUpdate) {
+  if (!selfUpdate) return;
+  runtime.setDrainGuard?.(() => selfUpdate.isDraining?.(), () => selfUpdate.isPreflighting?.());
+  runtime.setWriteFreezeGuard?.(() => freezeReason(selfUpdate));
+}
+
 export async function apply(ctx, config) {
   if (!config || !isAbsolute(config.stateDir || '') || !isAbsolute(config.workspace || '')) throw new Error('Jarvis requires absolute stateDir and workspace');
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Jarvis requires a loopback DSH web server');
@@ -108,35 +129,56 @@ export async function apply(ctx, config) {
   const rootStateDir = join(config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'), 'instances', 'root', 'state');
   const adoption = config.systemManagement !== false ? readOriginalAdoption(rootStateDir) : undefined;
   const gatewayOptions = adoption ? { adoptedRoot: { stateDir: rootStateDir, identity: adoption.identity } } : {};
-  let system, systemError, modelTests;
+  let system, systemError, modelTests, selfUpdate = config.selfUpdate;
+  const homePath = [process.env.DSH_HOME, dirname(config.stateDir)]
+    .find(path => path && isAbsolute(path) && existsSync(join(path, 'launch.json')));
+  if (homePath && !selfUpdate) {
+    const { SelfUpdateService } = await import('./self-update-service.mjs');
+    selfUpdate = new SelfUpdateService({ homePath, packageRoot, deferInspection: true });
+  }
+  const executionHeld = selfUpdate?.isWriteFrozen?.() ?? !!freezeReason(selfUpdate);
   const readOrganizationDirectory = config.systemManagement === false ? undefined : () => {
     if (!system) throw new UserError('组织目录暂不可用，请检查实例管理状态', 503);
     return system.organizationDirectory();
   };
   const runtime = new JarvisRuntime(ctx, { ...config, lifecycleManaged: config.systemManagement !== false,
     dataFile: join(config.stateDir, 'jarvis-dsh.sqlite') }, {
-    getSystem: config.systemManagement === false ? undefined : () => system,
+    executionHeld, getSystem: config.systemManagement === false ? undefined : () => system,
     readOrganizationDirectory,
     readRecentReports: (args, origin) => readRecentReports({
       tasks, store: runtime.store, conversationId: origin.conversationId, organizationId: 'root',
       includesSecret: values => runtime.credentials.includesSecret(values),
     }, args),
   });
-  // Keep the private store in the DSH owner. Only references cross into Agent sessions.
-  runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
-  runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
   const csrf = randomBytes(32).toString('hex');
   // ready() starts notification recovery. Block model-test dispatch even
   // during that window and replace this guard only after successful startup.
   const modelConfig = config.systemManagement?.modelTest;
-  if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement,
-    businessPlan: ModelTests.unavailablePlan(runtime.store, modelConfig, config.systemManagement.businessPlan) };
-  // Session-switch recovery needs its durable notification ledgers before optional engine management initializes.
+  function initializeDailyServices() {
+    // Keep the private store in the DSH owner. Only references cross into Agent sessions.
+    runtime.credentials = new GlobalCredentials(runtime.store, () => ctx.get('credentials'));
+    runtime.credentials.install(ctx, { ...fixedRoleInstructions(), preparationSession }, fixedDailyInstructions());
+    if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement,
+      businessPlan: ModelTests.unavailablePlan(runtime.store, modelConfig, config.systemManagement.businessPlan) };
+  }
+  // Opening the adopted Gateway can migrate the root ledger. Do it only
+  // when the candidate owns execution and before recovering any sessions.
+  const connectGateway = manager => {
+    if (config.systemManagement !== false) runtime.gateway.connectOrganization(manager, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
+  };
   try {
-    if (config.systemManagement !== false) runtime.gateway.connectOrganization(undefined, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
-    await runtime.ready();
-  } catch (error) { await runtime.close(); throw error; }
-  if (config.systemManagement !== false) {
+    // Install before ready() can start recovering notifications or delivering work.
+    bindUpdateGuards(runtime, selfUpdate);
+    // Register Desktop routes for model validation without starting its refresh timer.
+    if (executionHeld) await runtime.desktopModels?.catalog();
+    else {
+      initializeDailyServices();
+      connectGateway();
+      await runtime.ready();
+    }
+  } catch (error) { selfUpdate?.close?.(); await runtime.close(); throw error; }
+  function startModelTests() {
+    if (config.systemManagement === false || modelTests) return;
     try {
       modelTests = new ModelTests({ stateDir: config.stateDir, store: runtime.store,
         config: modelConfig, departments: () => system?.nodes ?? [],
@@ -145,26 +187,32 @@ export async function apply(ctx, config) {
       });
       modelTests.start();
       if (modelConfig) runtime.config.systemManagement = { ...config.systemManagement, businessPlan: modelTests.plan };
-    } catch {
+    } catch (error) {
       modelTests?.close();
       modelTests = undefined;
+      if (executionHeld) throw error;
       ctx.logger.warn('模型验证服务启动失败。请检查服务，恢复后再提交需要模型验证的项目任务。');
     }
   }
-  const modelVerification = modelConfig && modelTests ? modelTests.execute : undefined;
+  if (!executionHeld) startModelTests();
+  const modelVerification = modelConfig && (modelTests || executionHeld) ? (...args) => {
+    if (!modelTests) throw new UserError('项目模型验证尚未就绪', 503);
+    return modelTests.execute(...args);
+  } : undefined;
   try {
     if (config.systemManagement !== false) system = new SystemControl(ctx, {
+      executionHeld,
       rootDir: config.systemManagement?.rootDir ?? join(config.stateDir, 'superjarvis'),
       autoWakeChildren: config.systemManagement?.autoWakeChildren !== false,
       capabilityCatalog: workspace => workerCatalog(ctx, workspace, config.workspace, config.preset || 'jarvis', !!modelVerification),
       // Daily conversation settings are captured per user turn, independently of instance execution models.
-      managerOptions: { credentials: runtime.credentials, preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
+      managerOptions: { getCredentials: () => runtime.credentials, preset: config.preset || 'jarvis', conversationModel: () => captureConversationModel(runtime.store),
         modelCatalog: () => runtime.modelCatalog(),
         // Private, in-process host adapters only. Serialized model, organization
         // or browser settings cannot install a verifier or attest a job.
         taskMaterials: config.systemManagement?.taskMaterials,
         modelVerification,
-        businessEvidence: modelVerification ? modelTests.evidence : config.systemManagement?.businessEvidence &&
+        businessEvidence: modelVerification ? query => modelTests?.evidence(query) : config.systemManagement?.businessEvidence &&
           (query => query.requirements?.plan?.modelChecks ? undefined : config.systemManagement.businessEvidence(query)),
         // Stopped reads also consult the bound daily session for late cleanup evidence.
         lifecycleParticipants: { root: runtime } },
@@ -183,22 +231,39 @@ export async function apply(ctx, config) {
     systemError = '实例管理暂不可用，请检查已保存的系统配置与服务日志';
     ctx.logger.warn(error instanceof SystemControlError ? error.message : 'SuperJarvis 实例管理初始化失败');
   }
-  if (config.systemManagement !== false) runtime.gateway.connectOrganization(system?.manager, join(config.stateDir, 'organization-gateway.sqlite'), gatewayOptions);
-  if (adoption) ctx.effect(() => registerOriginalManagement(ctx, { adoption, system, systemError }));
-  let logs;
-  try {
-    logs = new OperationLogs(operationLogContext(ctx), { dataFile: join(config.stateDir, 'operation-logs.sqlite'), runtime, system });
-    await logs.start();
-  } catch {
-    try { await logs?.close(); } catch { /* Optional log cleanup must not affect the conversation service. */ }
-    logs = undefined;
-    ctx.logger.warn('运行日志暂不可用，原对话和任务服务继续运行');
+  if (!executionHeld) connectGateway(system?.manager);
+  if (adoption) {
+    // The adopted panel writes to the same store through a separate HTTP prefix.
+    const managed = system && {
+      get closing() { return system.closing; },
+      management(id, input) {
+        const reason = organizationHold(selfUpdate);
+        if (reason) return { status: reason.status, body: { error: reason.message, code: reason.code } };
+        return system.management(id, input);
+      },
+    };
+    ctx.effect(() => registerOriginalManagement(ctx, { adoption, system: managed, systemError }));
   }
+  let logs;
+  async function startLogs() {
+    try {
+      logs = new OperationLogs(operationLogContext(ctx), { dataFile: join(config.stateDir, 'operation-logs.sqlite'), runtime, system });
+      await logs.start();
+      if (executionHeld && logs.storageFailure) throw new Error('Operation log storage failed');
+    } catch (error) {
+      try { await logs?.close(); } catch { /* Optional log cleanup must not affect the conversation service. */ }
+      logs = undefined;
+      if (executionHeld) throw error;
+      ctx.logger.warn('运行日志暂不可用，原对话和任务服务继续运行');
+    }
+  }
+  if (!executionHeld) await startLogs();
   // A local shutdown runs while the session and job services are still live.
   // Cordis subsequently disposes all plugins in parallel. Join the same close
   // operation so that no disposer reopens a store or repeats cancellation.
   let closing, stopping = false;
   const pending = [
+    ['系统升级', () => selfUpdate?.close?.()],
     ['组织和任务', () => system?.close()],
     ['项目测试凭据', () => modelTests?.close()],
     ['日常会话', () => runtime.close()],
@@ -231,18 +296,72 @@ export async function apply(ctx, config) {
     }
   });
   ctx.effect(() => registerLocalShutdown(close));
+  selfUpdate?.startInspection?.(system, localShutdownState()?.startedAt, runtime);
+  if (executionHeld) {
+    selfUpdate.onVerificationReleased(async () => {
+      if (stopping) return;
+      await system?.initialization;
+      if (stopping) return;
+      if (systemError || system?.initializationError) throw new Error('Organization verification failed');
+      // Keep HTTP writes closed during handover. Startup itself must see the
+      // watchdog's current decision, independent of the local handover flag.
+      const startupHold = () => selfUpdate.recordedFreezeReason?.({ initializing: true }) ?? null;
+      runtime.setWriteFreezeGuard(() => runtime.executionHeld ? startupHold() : freezeReason(selfUpdate));
+      try {
+        runtime.assertWriteAllowed();
+        runtime.openDailyStore(runtime.config.dataFile);
+        initializeDailyServices();
+        connectGateway(system?.manager);
+        // Ordinary boots tolerate an unavailable gateway. A candidate must
+        // have opened its actual ledger before any organization can deliver.
+        if (system && !(runtime.gateway.organization instanceof OrganizationGateway))
+          throw new Error('Organization gateway initialization failed');
+        await runtime.ready();
+        if (stopping) return;
+        runtime.assertWriteAllowed();
+        startModelTests();
+        await startLogs();
+        if (stopping) return;
+        runtime.assertWriteAllowed();
+        // Releasing the daily runtime starts polling under the HTTP freeze.
+        // Only then may the root executor, outbox and child recovery run.
+        await runtime.releaseExecutionHold();
+        if (stopping) return;
+        if (startupHold()) throw new Error('Verification release interrupted');
+        if (system) {
+          // Ordinary startup records individual child failures and continues.
+          // A candidate must report a failed restore before the watchdog commits it.
+          const previous = new Map(system.manager.status().instances.map(row => [row.instanceId, row.error]));
+          await system.releaseExecutionHold();
+          const failed = system.manager.status().instances.some(row => !row.explicitlyStopped &&
+            row.phase !== 'running' && row.error && row.error !== previous.get(row.instanceId));
+          if (failed) throw new Error('Organization recovery failed');
+        }
+        if (!stopping && startupHold()) throw new Error('Verification release interrupted');
+      } catch (error) {
+        modelTests?.close();
+        modelTests = undefined;
+        throw error;
+      } finally { bindUpdateGuards(runtime, selfUpdate); }
+    });
+  }
   const tasks = new TaskVisibility({ runtime, system });
-  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, isStopping: () => stopping });
+  const handler = createJarvisHandler(ctx, runtime, { csrf, system, systemError, get modelTests() { return modelTests; },
+    get logs() { return logs; }, tasks, selfUpdate, isStopping: () => stopping });
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/jarvis', handler }));
   ctx.logger.info('Jarvis available at /jarvis/');
 }
 
 /** Authenticate protected APIs before reading data or starting a streamed response. */
-export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, modelTests, logs, tasks, isStopping }) {
+export function createJarvisHandler(ctx, runtime, services) {
+  const { csrf, system, systemError, tasks, selfUpdate, isStopping } = services;
+  bindUpdateGuards(runtime, selfUpdate);
   const stateKey = randomBytes(32);
   const stateFields = () => {
     const fields = { csrf, ...(tasks ? { tasksAvailable: true } : {}) };
+    if (selfUpdate?.available) fields.selfUpdate = selfUpdate.summary();
     if (!runtime.credentials) return { fields, reliable: true };
+    const { modelTests } = services;
     let projects;
     try { projects = modelTests ? modelTests.verificationProjects?.() : []; }
     catch { /* An unreadable list must not validate a previously empty list. */ }
@@ -266,46 +385,118 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
   const ensureServing = () => {
     if (isStopping?.()) throw new UserError('服务正在停止，请稍后重试', 503);
   };
-  const body = async (req, limit) => {
-    const value = await readJsonBody(req, limit);
-    ensureServing();
-    return value;
-  };
   return async (req, res) => {
     try {
       const host = req.headers.host;
       if (![ `127.0.0.1:${ctx.webServer.port}`, `localhost:${ctx.webServer.port}` ].includes(host) ||
         (req.headers.origin && req.headers.origin !== `http://${host}`) || req.headers['sec-fetch-site'] === 'cross-site') throw new UserError('不允许跨站访问', 403);
+      // URL parsing removes dot segments, which could otherwise turn a bad
+      // screenshot path into a different endpoint.
+      const rawPath = req.url.split(/[?#]/, 1)[0];
+      if (rawPath.startsWith('/jarvis/api/self-update/') && /\\|\/(?:\.|%2e){1,2}(?:\/|$)/i.test(rawPath))
+        throw new UserError('升级文件路径不正确。');
       const path = new URL(req.url, `http://${host}`).pathname.slice('/jarvis'.length);
       if (req.method === 'GET' && path === '/api/health') {
         const local = localShutdownState();
         const ready = !isStopping?.() && !local?.shutdown;
-        return json(res, ready ? 200 : 503, { ready, app: 'jarvis', runtime: 'dsh', pid: process.pid, ...local });
+        const releaseId = selfUpdate?.releaseId?.();
+        return json(res, ready ? 200 : 503, { ready, app: 'jarvis', runtime: 'dsh', pid: process.pid, ...local,
+          ...(releaseId && { releaseId }), ...(selfUpdate?.available && {
+            verificationState: selfUpdate.verificationState?.(), needsRecovery: !!selfUpdate.needsRecovery?.(),
+          }) });
       }
       ensureServing();
       const credentialsPath = path === '/api/credentials';
+      const mutating = !['GET', 'HEAD'].includes(req.method);
+      const updatePath = path === '/api/self-update' || path.startsWith('/api/self-update/');
       const systemPath = path === '/api/system' || path.startsWith('/api/system/');
       const logsPath = path === '/api/logs' || path.startsWith('/api/logs/');
       const promptsPath = path === '/api/prompts' || path.startsWith('/api/prompts/');
       const tasksPath = path === '/api/tasks' || path.startsWith('/api/tasks/');
       const projectsMattersPath = path === '/api/projects-matters' || path.startsWith('/api/projects-matters/');
       const comparePath = path === '/api/rsi/compare';
-      if (credentialsPath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
+      if (mutating && selfUpdate || credentialsPath || updatePath || systemPath || logsPath || promptsPath || tasksPath || projectsMattersPath || comparePath || dailyConversationPaths.has(path)) {
         if (typeof ctx.connection?.requestRejection !== 'function') throw new UserError('当前宿主未提供 DSH 登录认证', 503);
         const rejection = ctx.connection.requestRejection(req);
         if (rejection !== undefined) throw new UserError(rejection === 401
           ? 'DSH 登录已失效，请通过宿主入口重新打开' : 'DSH 不允许访问此资源', rejection);
       }
-      if (!['GET', 'HEAD'].includes(req.method) && req.headers['x-jarvis-csrf'] !== csrf) throw new UserError('页面会话已失效，请刷新页面', 403);
+      if (mutating && (req.headers['x-jarvis-csrf'] !== csrf || (updatePath || selfUpdate) && !csrf))
+        throw new UserError('页面会话已失效，请刷新页面', 403);
+      const requireOwner = message => {
+        ensureServing();
+        const peer = ctx.connection.admit?.(req)?.peer;
+        if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner') throw new UserError(message, 403);
+      };
+      // Even a management GET can start a process that opens writable stores.
+      const managed = systemPath && /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
+      const instance = systemPath && /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);
+      const changesOrganization = managed || (req.method === 'PUT' && path === '/api/system') ||
+        (req.method === 'POST' && (path === '/api/system/copy-plan' || instance?.[2]));
+      const ensureWritable = () => {
+        ensureServing();
+        const reason = changesOrganization ? organizationHold(selfUpdate) : mutating && freezeReason(selfUpdate);
+        if (!reason) return;
+        if (mutating) requireOwner('请从当前工作区的浏览器页面操作。');
+        throw Object.assign(new UserError(reason.message, reason.status ?? 503), { code: reason.code });
+      };
+      if (updatePath) {
+        const current = () => requireOwner('请从当前工作区的浏览器页面管理系统升级。');
+        current();
+        if (!selfUpdate?.available) {
+          if (req.method === 'GET' && path === '/api/self-update') return json(res, 200, { available: false });
+          throw new UserError('当前无法升级系统，请检查本机启动配置。', 503);
+        }
+        try {
+          if (req.method === 'GET' && path === '/api/self-update') return json(res, 200, await selfUpdate.status());
+          const asset = /^\/api\/self-update\/assets\/([^/]+)\/([^/]+)$/.exec(path);
+          if (req.method === 'GET' && asset) {
+            let releaseId, filename;
+            try { releaseId = decodeURIComponent(asset[1]); filename = decodeURIComponent(asset[2]); }
+            catch { throw new UserError('截图路径不正确。'); }
+            const { bytes } = await selfUpdate.screenshot(releaseId, filename);
+            res.writeHead(200, { 'Content-Type': 'image/png', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' });
+            res.end(bytes);
+            return;
+          }
+          const operation = {
+            '/api/self-update/apply': 'apply', '/api/self-update/switch-mode': 'switchMode',
+            '/api/self-update/cancel': 'cancel', '/api/self-update/rollback': 'rollback',
+            '/api/self-update/dismiss-result': 'dismissResult',
+          }[path];
+          if (!operation) throw new UserError('未找到此升级操作。', 404);
+          if (req.method !== 'POST') throw new UserError('该升级操作需要提交请求。', 405);
+          const input = await readJsonBody(req);
+          current();
+          // Only these two actions can safely operate on an existing update
+          // during verification. A rollback starts a new transaction.
+          if (operation !== 'cancel' && operation !== 'dismissResult') ensureWritable();
+          return json(res, 200, await selfUpdate[operation](input));
+        } catch (error) {
+          // The store marks user-facing errors with an HTTP status. Keep
+          // unexpected filesystem and worker errors private.
+          if (!(error instanceof UserError) && [400, 404, 409].includes(error?.status)) {
+            const failure = new UserError(error.message, error.status);
+            if (typeof error.code === 'string') failure.code = error.code;
+            throw failure;
+          }
+          throw error;
+        }
+      }
+      ensureWritable();
+      // A watchdog can switch phases while we are receiving a request.
+      const body = async (request, limit) => {
+        const value = await readJsonBody(request, limit);
+        ensureWritable();
+        return value;
+      };
       if (credentialsPath) {
-        if (!runtime.credentials) throw new UserError('当前工作区尚未就绪。', 503);
         const current = () => {
-          ensureServing();
-          const peer = ctx.connection.admit?.(req)?.peer;
-          if (!peer || peer !== ctx.connection.browserPeer || peer.principal?.kind !== 'owner')
-            throw new UserError('请从当前工作区的浏览器页面管理凭据。', 403);
+          requireOwner('请从当前工作区的浏览器页面管理凭据。');
+          ensureWritable();
         };
         current();
+        if (!runtime.credentials) throw new UserError('当前工作区尚未就绪。', 503);
         if (req.method === 'GET') return json(res, 200, runtime.credentials.list());
         if (req.method !== 'PUT') throw new UserError('凭据仅支持读取和保存。', 405);
         const input = await body(req, 410_000);
@@ -330,6 +521,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         throw new UserError('未找到此提示词操作', 404);
       }
       if (logsPath) {
+        const { logs } = services;
         if (!logs) throw new UserError('运行日志暂不可用，请稍后重试', 503);
         if (req.method !== 'GET') throw new UserError('运行日志只支持读取', 405);
         if (path === '/api/logs') return json(res, 200, await logs.list(new URL(req.url, `http://${host}`).searchParams));
@@ -346,7 +538,6 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
       }
       if (systemPath) {
         if (!system) throw new UserError(systemError || '当前宿主尚未启用实例管理', 503);
-        const managed = /^\/api\/system\/instances\/([a-z][a-z0-9-]{0,47})\/superagent\/(.+)$/.exec(path);
         if (managed) {
           if (req.method === 'PUT' && managed[2] === 'parent-repository') {
             req.setTimeout?.(660_000);
@@ -358,7 +549,8 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
           return json(res, response.status, response.body);
         }
         if (await handleArtifactRequest({ path, req, res, system })) return;
-        if (await handleConversationRequest({ path, req, res, system, readBody: body })) return;
+        if (await handleConversationRequest({ path, req, res, system, readBody: body,
+          isReadOnly: () => !!freezeReason(selfUpdate) || !!selfUpdate?.isDraining?.() })) return;
         if (path === '/api/system' && req.method === 'GET') {
           const view = new URL(req.url, `http://${host}`).searchParams.get('view');
           if (!view && req.headers.accept === 'application/x-ndjson') {
@@ -383,14 +575,13 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         }
         const promptPreview = /^\/api\/system\/([a-z][a-z0-9-]{0,47})\/prompts\/preview$/.exec(path);
         if (promptPreview && req.method === 'POST') return json(res, 200, await system.previewPrompts(promptPreview[1], await body(req, 400000)));
-        const match = /^\/api\/system\/([a-z][a-z0-9-]{0,47})(?:\/(start|stop|restart))?$/.exec(path);
-        if (match && !match[2] && req.method === 'GET') return json(res, 200, await system.detail(match[1]));
-        if (match?.[2] && req.method === 'POST') {
+        if (instance && !instance[2] && req.method === 'GET') return json(res, 200, await system.detail(instance[1]));
+        if (instance?.[2] && req.method === 'POST') {
           const input = await body(req);
           if (Object.keys(input).some(key => !['revision', 'view', 'recoveryId'].includes(key)) || !Number.isSafeInteger(input.revision)
-            || input.recoveryId !== undefined && (match[2] !== 'start' || typeof input.recoveryId !== 'string' || !input.recoveryId || input.recoveryId.length > 128)
+            || input.recoveryId !== undefined && (instance[2] !== 'start' || typeof input.recoveryId !== 'string' || !input.recoveryId || input.recoveryId.length > 128)
             || input.revision < 0 || input.view !== undefined && input.view !== 'topology') throw new UserError('实例操作参数不正确');
-          return json(res, 200, await system.action(match[1], match[2], input.revision, { view: input.view, recoveryId: input.recoveryId }));
+          return json(res, 200, await system.action(instance[1], instance[2], input.revision, { view: input.view, recoveryId: input.recoveryId }));
         }
         throw new UserError('未找到此实例操作', 404);
       }
@@ -426,6 +617,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         throw new UserError('不支持此上下文标签操作', 405);
       }
       if (projectsMattersPath) {
+        const { modelTests } = services;
         const modelTest = /^\/api\/projects-matters\/projects\/([a-z0-9][a-z0-9_-]{0,47})\/model-test$/.exec(path);
         if (modelTest) {
           if (!modelTests) throw new UserError('项目模型验证尚未就绪', 503);
@@ -433,6 +625,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
           // A live API peer can pass requestRejection too. Only DSH's
           // authenticated browser owner controls this local profile's projects.
           const owner = () => {
+            ensureWritable();
             const peer = ctx.connection.admit?.(req)?.peer;
             return !!peer && peer === ctx.connection.browserPeer && peer.principal?.kind === 'owner';
           };
@@ -548,6 +741,7 @@ export function createJarvisHandler(ctx, runtime, { csrf, system, systemError, m
         ...(error instanceof UserError && error.status === 409 && Number.isSafeInteger(error.statsVersion)
           ? { statsVersion: error.statsVersion } : {}),
         ...(known && typeof error.code === 'string' ? { code: error.code } : {}),
+        ...(error instanceof UserError && error.code === 'SELF_UPDATE_BUSY_CHANGED' ? { busy: error.busy } : {}),
         ...(known && Array.isArray(error.blockers) ? { blockers: error.blockers } : {}),
       });
     }

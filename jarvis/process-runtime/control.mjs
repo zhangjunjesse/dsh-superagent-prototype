@@ -241,12 +241,13 @@ function lifecycle(file, instanceId) {
 
 /** Explicitly saved local organization configuration; this owns one manager for the lifetime of its host. */
 export class SystemControl {
-  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions, autoWakeChildren } = {}) {
+  constructor(ctx, { rootDir, defaultModel, validateModel, capabilityCatalog, managerOptions, parentRepositoryOptions, autoWakeChildren, executionHeld = false } = {}) {
     if (typeof rootDir !== 'string' || !isAbsolute(rootDir)) throw new SystemControlError(400, '运行服务的数据根目录必须是绝对路径');
     mkdirSync(rootDir, { recursive: true });
     this.rootDir = realpathSync(rootDir); this.file = join(this.rootDir, 'system-config.json');
     this.rootIntentFile = join(this.rootDir, 'root-runtime-intent.json');
     this.defaultModel = defaultModel; this.validateModel = validateModel;
+    this.executionHeld = executionHeld;
     this.autoWakeChildren = Boolean(autoWakeChildren ?? managerOptions?.autoWakeChildren);
     this.capabilityCatalog = capabilityCatalog; this.catalogCache = new Map(); this.catalogRequests = new Map();
     this.executionViewRequests = new Map();
@@ -275,15 +276,15 @@ export class SystemControl {
     try { this.capabilities = new CapabilityApplications(this, capabilityApplications); }
     catch (cause) { throw new SystemControlError(500, '已保存的 Worker 设置应用记录无效，原文件已保留，请检查服务日志', { cause }); }
     this.manager = new ProcessManager(ctx, { rootDir: this.rootDir, instances: this.nodes ? this.runtimeConfig(this.nodes) : [] },
-      { ...managerOptions, autoWakeChildren: this.autoWakeChildren,
-        canAutoWakeTarget: id => !this.closing && !this.saving && !this.actions.has(id)
+      { ...managerOptions, autoWakeChildren: this.autoWakeChildren, executionHeld,
+        canAutoWakeTarget: id => !this.executionHeld && !this.closing && !this.saving && !this.actions.has(id)
           && !this.capabilities.affected(id) && Boolean(this.nodes?.some(n => n.id === id))
           && (typeof managerOptions?.canAutoWakeTarget === 'function' ? managerOptions.canAutoWakeTarget(id) !== false : true),
         wakeTarget: (id, checkSource) => this.autoWakeInstance(id, checkSource),
         initialCapabilityHolds: this.capabilities.initialHolds(), canRecoverInstance: (id, options) => this.canRecoverInstance(id, options),
         onInstanceStarted: id => this.confirmRecoveredRoot(id) });
     this.parentRepositories = new ParentRepositories(this, { subprocess: ctx.subprocess, ...parentRepositoryOptions });
-    this.cleanupOrphanCopyArtifacts();
+    if (!executionHeld) this.cleanupOrphanCopyArtifacts();
     // Read under the manager's ownership lock, before its asynchronous recovery begins.
     this.rootIntent = rootRuntimeIntent(this.rootIntentFile);
     this.initialization = this.restoreRuntime().catch(error => {
@@ -316,7 +317,35 @@ export class SystemControl {
   hasInFlightWork(id) {
     return hasRecoverableWork(this.stateDirectory(id));
   }
+  assertExecutionAllowed() {
+    if (this.executionHeld) throw new SystemControlError(503, '新版本正在做启动后的安全检查，请稍等几秒再操作。');
+  }
+  releaseExecutionHold() {
+    if (this.releasing) return this.releasing;
+    if (!this.executionHeld) return Promise.resolve();
+    return this.releasing = (async () => {
+      await this.initialization;
+      if (this.closing) return;
+      if (this.initializationError) throw this.initializationError;
+      this.cleanupOrphanCopyArtifacts();
+      await this.manager.releaseExecutionHold();
+      if (this.closing) return;
+      this.executionHeld = false;
+      this.invalidateExecutionView();
+      await this.restoreRuntime();
+    })().finally(() => { this.releasing = undefined; });
+  }
   async restoreRuntime() {
+    if (this.executionHeld) {
+      // Only an explicitly confirmed root can be started for verification.
+      // No automatic maintenance, management owners or child wakeups yet.
+      if (!this.closing && this.rootIntent?.desiredRunning && this.rootIntent.confirmed) {
+        const root = this.nodes?.find(node => node.id === 'root');
+        await this.manager.start('root', { executionHeld: true,
+          verifyExecution: execution => this.validateExecution(root, execution) });
+      }
+      return;
+    }
     await this.capabilities.recover();
     const root = this.manager.instances.get('root');
     if (this.closing || this.manager.closing) return;
@@ -382,6 +411,7 @@ export class SystemControl {
     await this.manager.start('root');
   }
   async autoWakeInstance(id, checkSource) {
+    this.assertExecutionAllowed();
     const existing = this.actions.get(id);
     if (existing?.autoWake && existing.promise) return existing.promise;
     if (this.closing || this.saving || existing || this.capabilities.affected(id)) {
@@ -417,6 +447,7 @@ export class SystemControl {
     return operation.promise;
   }
   commitConfiguration({ revision, nodes, identities, capabilityApplications = this.capabilities.records }) {
+    this.assertExecutionAllowed();
     const retiredParents = { ...this.retiredParents }, present = new Set(nodes.map(node => node.id));
     for (const node of this.nodes ?? []) if (!present.has(node.id)) retiredParents[node.id] = node.parent;
     for (const id of present) delete retiredParents[id];
@@ -514,6 +545,7 @@ export class SystemControl {
       children: nodes.filter(child => child.parent === node.id).map(child => child.id), parents: node.parent === null ? [] : [node.parent] }));
   }
   assertRevision(revision) {
+    this.assertExecutionAllowed();
     if (!Number.isSafeInteger(revision) || revision !== this.revision) throw new SystemControlError(409, '系统配置已更新，请重新读取后再保存或操作实例');
     if (this.closing) throw new SystemControlError(503, '系统管理服务正在关闭');
   }
@@ -540,7 +572,7 @@ export class SystemControl {
     const source = manager.instances.get(rootId), generation = source?.generation;
     const owners = new Map([...manager.instances].map(([id, item]) => [id, { item, generation: item.generation, peer: item.peer }]));
     let catalog;
-    if (source && Number.isSafeInteger(generation) && generation > 0 && ['starting', 'running'].includes(source.phase) && !manager.closing) {
+    if (!this.executionHeld && source && Number.isSafeInteger(generation) && generation > 0 && ['starting', 'running'].includes(source.phase) && !manager.closing) {
       try { catalog = await manager.delegationCatalog(source, generation, { recordMetadata: false }); }
       catch { /* Keep saved organizations visible when current admission cannot be confirmed. */ }
     }
@@ -627,7 +659,7 @@ export class SystemControl {
     const projected = await mapNodes(async (node, index) => {
       const view = settings[index];
       let catalog;
-      if (this.capabilityCatalog) {
+      if (this.capabilityCatalog && !this.executionHeld) {
         try {
           if (view.executionError) throw new Error(view.executionError);
           catalog = await this.catalog(view.execution?.directory ?? node.workspace);
@@ -649,6 +681,11 @@ export class SystemControl {
   async executionView(node, { inspection = true, revision = this.revision, purpose = inspection ? 'inspection' : 'validation' } = {}) {
     if (!this.nodes || !existsSync(join(this.stateDirectory(node.id), 'orchestrator.sqlite'))) {
       return { execution: null };
+    }
+    if (this.executionHeld) {
+      const item = this.manager.instances.get(node.id);
+      const execution = item?.verification?.execution ? clone(item.verification.execution) : this.savedExecution(node);
+      return execution ? { execution } : { execution: null, executionError: '任务引擎设置暂未同步，请重新读取。' };
     }
     // A sleeping owner's committed Store is sufficient for display. Keep writes,
     // validation, adoption, pending migrations and uncertain snapshots on the owner path.
@@ -705,6 +742,7 @@ export class SystemControl {
   }
   /** Scoped management delegates original Superagent operations to the process that owns this organization. */
   async management(id, request, options = {}) {
+    this.assertExecutionAllowed();
     await this.initialization;
     options.signal?.throwIfAborted();
     if (this.closing) throw new SystemControlError(503, '组织管理服务正在关闭');
@@ -947,7 +985,10 @@ export class SystemControl {
     const view = await this.executionView(node, { inspection: false, purpose });
     signal?.throwIfAborted();
     if (view.executionError) throw new SystemControlError(503, view.executionError);
-    const roleModels = view.execution ? [view.execution.evalModel, view.execution.workerModel] : Object.values(node.roleModels ?? {});
+    await this.validateExecution(node, view.execution, signal);
+  }
+  async validateExecution(node, execution, signal) {
+    const roleModels = execution ? [execution.evalModel, execution.workerModel] : Object.values(node.roleModels ?? {});
     for (const model of [node.model, ...roleModels].filter(Boolean)) {
       await this.checkModel(model, signal);
       signal?.throwIfAborted();
@@ -956,7 +997,7 @@ export class SystemControl {
       if (node.workerTools.some(name => !tools.includes(name)) || node.workerSkills?.length) throw new SystemControlError(400, '宿主未提供 Worker 能力目录');
       return;
     }
-    const catalog = await this.catalog(view.execution?.directory ?? node.workspace, true);
+    const catalog = await this.catalog(execution?.directory ?? node.workspace, true);
     signal?.throwIfAborted();
     for (const name of node.workerTools) if (!catalog.tools.some(tool => tool.name === name && tool.available)) throw new SystemControlError(400, `Worker 工具 ${name} 在当前宿主不可用`);
     if (node.workerSkills?.length && !catalog.complete) throw new SystemControlError(400, '技能目录尚未完整读取，请稍后再试');
@@ -1175,6 +1216,7 @@ export class SystemControl {
     } finally { this.saving = false; }
   }
   async save(input, { signal } = {}) {
+    this.assertExecutionAllowed();
     signal?.throwIfAborted();
     if (object(input) && Object.keys(input).every(key => key === 'revision' || key === 'copy') && Object.hasOwn(input, 'copy')) {
       return this.saveCopy(input, { signal });
@@ -1256,6 +1298,7 @@ export class SystemControl {
     } finally { this.saving = false; }
   }
   async syncRootModel(model) {
+    this.assertExecutionAllowed();
     await this.initialization;
     if (this.closing || !this.nodes || this.saving || this.actions.size) return { synced: false };
     const nextModel = modelReference(model);
@@ -1268,6 +1311,7 @@ export class SystemControl {
     return { synced: true, changed: true, revision: this.revision };
   }
   async action(id, action, revision, { view, recoveryId, requireAncestorsRunning, signal } = {}) {
+    this.assertExecutionAllowed();
     signal?.throwIfAborted();
     const rootStop = id === 'root' && action === 'stop';
     if (!rootStop) await this.initialization;
@@ -1352,19 +1396,21 @@ export class SystemControl {
     const revision = this.revision, node = this.nodes?.find(node => node.id === id);
     if (!node) throw new SystemControlError(404, '未找到已保存的 SuperJarvis 实例');
     let runtime = this.manager.status().instances.find(instance => instance.instanceId === id), stateAvailable = false, queryError;
+    let execution;
     let counts = { workersRunning: null, tickets: null, openTickets: null };
     if (runtime.phase === 'running') {
       try {
-        const state = await this.manager.state(id), current = this.manager.status().instances.find(instance => instance.instanceId === id);
+        const state = await this.manager.state(id, { readOnly: true }), current = this.manager.status().instances.find(instance => instance.instanceId === id);
         if (current.phase !== 'running' || current.generation !== runtime.generation) throw new Error('Instance generation changed');
         // Absent fields remain unknown; transport fixtures and old runtimes must not imply zero live work.
         counts = { workersRunning: Array.isArray(state.active) ? state.active.filter(request => request?.role === 'worker').length : null,
           tickets: Array.isArray(state.tickets) ? state.tickets.length : null,
           openTickets: Array.isArray(state.tickets) ? state.tickets.filter(ticket => !ticket.ended).length : null };
         stateAvailable = true; runtime = current;
+        if (current.executionHeld && state.execution) execution = { execution: state.execution };
       } catch { queryError = '暂时无法读取实例的实时运行数据'; runtime = this.manager.status().instances.find(instance => instance.instanceId === id); }
     }
-    return { available: true, revision, instanceId: id, node: { ...clone(node), ...await this.executionView(node, { revision }) }, runtime, stateAvailable, counts,
+    return { available: true, revision, instanceId: id, node: { ...clone(node), ...(execution ?? await this.executionView(node, { revision })) }, runtime, stateAvailable, counts,
       lifecycle: lifecycle(join(this.stateDirectory(id), 'lifecycle.jsonl'), id), ...(queryError ? { queryError } : {}) };
   }
   async close() {

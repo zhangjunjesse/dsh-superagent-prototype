@@ -89,13 +89,18 @@
     } catch { /* Ignore unavailable localStorage */ }
   }
 
+  function newMatterDraft({ projectId, group } = {}) {
+    const init = { projectId, status: 'plan', group };
+    return { title: '', nextAction: '', ...init, _init: init };
+  }
+
   const uiState = {
     active: false,
     activeSubTab: savedPrefs.activeSubTab,
     activeProjectId: savedPrefs.activeProjectId,
     innerTab: 'work',
     inlineCaptureOpen: false,
-    inlineDraft: { title: '', status: 'plan', group: '' },
+    inlineDraft: newMatterDraft(),
     inboxDraft: { title: '', nextAction: '' },
     projLogDraft: '',
     selectedIds: [],
@@ -1646,9 +1651,6 @@
     toggleCapBtn.id = 'ph-toggle-inline-capture';
     toggleCapBtn.addEventListener('click', () => {
       uiState.inlineCaptureOpen = !uiState.inlineCaptureOpen;
-      if (uiState.inlineCaptureOpen && !groups.includes(uiState.inlineDraft.group)) {
-        uiState.inlineDraft.group = groups[0] || '';
-      }
       renderMain();
       if (uiState.inlineCaptureOpen) setTimeout(() => document.getElementById('ph-inline-title')?.focus(), 10);
     });
@@ -1715,9 +1717,14 @@
       groupSel.setAttribute('aria-label', '所属分组');
       for (const g of groups) groupSel.append(new Option(g, g));
       groupSel.append(new Option('不分组', ''));
-      const curGrp = groups.includes(uiState.inlineDraft.group) ? uiState.inlineDraft.group : (groups[0] || '');
-      groupSel.value = curGrp;
-      uiState.inlineDraft.group = curGrp;
+      // An empty string is an explicit choice of no group. Only initialize
+      // when the draft is new or its previous group is no longer available.
+      const draft = uiState.inlineDraft;
+      if (draft.group === undefined || (draft.group && !groups.includes(draft.group))) {
+        draft.group = groups[0];
+        draft._init.group = draft.group;
+      }
+      groupSel.value = draft.group ?? '';
       groupSel.addEventListener('change', () => { uiState.inlineDraft.group = groupSel.value; });
 
       const saveBtn = el('button', 'ph-btn ph-btn-sm', '保存');
@@ -1745,7 +1752,7 @@
         }, andDispatch ? null : `已记入「${STATUS_LABELS[stVal] || stVal}」`);
         if (!res.ok) return;
 
-        uiState.inlineDraft = { title: '', status: 'plan', group: grpVal };
+        uiState.inlineDraft = newMatterDraft({ group: groups.length ? grpVal : undefined });
         uiState.inlineCaptureOpen = false;
         uiState.innerTab = 'work';
 
@@ -2686,7 +2693,7 @@
       : '';
     const proj = projId ? getProject(projId, stateSnap) : null;
     const defaultGroup = proj && Array.isArray(proj.groups) && proj.groups.length ? proj.groups[0] : '';
-    uiState.captureModal = { title: '', nextAction: '', projectId: projId, status: 'plan', group: defaultGroup };
+    uiState.captureModal = newMatterDraft({ projectId: projId, group: defaultGroup });
     renderCaptureModal();
     setTimeout(() => document.getElementById('ph-cap-title')?.focus(), 15);
   }
@@ -3162,9 +3169,16 @@
     }
   });
 
+  function matterDraftHasEdits(draft) {
+    if (!draft) return false;
+    const init = draft._init;
+    return !!(draft.title.trim() || draft.nextAction.trim()) || draft.projectId !== init.projectId ||
+      draft.status !== init.status || (draft.group ?? '') !== (init.group ?? '');
+  }
+
   function isDirty() {
     if (!uiState.active) return false;
-    if (uiState.captureModal && (uiState.captureModal.title.trim() || uiState.captureModal.nextAction.trim())) return true;
+    if (matterDraftHasEdits(uiState.captureModal) || matterDraftHasEdits(uiState.inlineDraft)) return true;
     if (uiState.projectModal?._init) {
       const pm = uiState.projectModal;
       const i = pm._init;
@@ -3175,7 +3189,7 @@
       }
     }
     if (drawerHasEdits(uiState.drawerDraft)) return true;
-    if (uiState.inlineCaptureOpen && (uiState.inlineDraft.title.trim() || uiState.inboxDraft.title.trim())) return true;
+    if (uiState.inboxDraft.title.trim() || uiState.inboxDraft.nextAction.trim()) return true;
     if (uiState.projLogDraft.trim()) return true;
     return false;
   }
@@ -3185,7 +3199,7 @@
     uiState.projectModal = null;
     uiState.unsavedModal = null;
     uiState.inlineCaptureOpen = false;
-    uiState.inlineDraft = { title: '', status: 'plan', group: '' };
+    uiState.inlineDraft = newMatterDraft();
     uiState.inboxDraft = { title: '', nextAction: '' };
     uiState.projLogDraft = '';
     uiState.deferredRender = false;
@@ -3483,7 +3497,7 @@
       uiState.pendingRouteItemId = null;
       uiState.deferredRender = false;
       uiState.inlineCaptureOpen = false;
-      uiState.inlineDraft = { title: '', status: 'plan', group: '' };
+      uiState.inlineDraft = newMatterDraft();
       uiState.inboxDraft = { title: '', nextAction: '' };
       uiState.projLogDraft = '';
       renderCaptureModal();

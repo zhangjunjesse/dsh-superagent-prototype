@@ -5,14 +5,30 @@ import { openArtifactLease } from './artifact-batch.mjs';
 import { NativeTransport } from './native-transport.mjs';
 import { requestDraftAuthorization } from './github-draft.mjs';
 import { readOriginalAdoption } from './original-adoption.mjs';
+import { z } from 'zod';
 
 if (!process.send || !process.connected) throw new Error('SuperJarvis runtime requires its host IPC channel');
 let runtime, native, operationChanges, initializationCleanup, initializing = false, closing = false, stopping = false;
+let releaseExecutionHold;
 const preserveWork = { preserveDepartmentWaits: true, suspendInFlight: true };
-const requireRuntime = () => {
-  if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
+// Shutdown may still need delegation and artifact access after admission
+// closes. A verification owner must never run those operations.
+const lifecycleRuntime = () => {
+  if (!runtime || runtime.executionHeld) throw new Error('Organization execution is unavailable');
   return runtime;
 };
+const requireRuntime = (readOnly = false) => {
+  if (!runtime || closing) throw new Error('SuperJarvis instance is not ready');
+  return readOnly ? runtime : lifecycleRuntime();
+};
+// NativeTransport's legacy state callback discards its input. Preserve the
+// framed reply for large snapshots and use Runtime.state's strict schema on both paths.
+class RuntimeTransport extends NativeTransport {
+  callback(method, input, signal) {
+    if (method === 'state' && !this.closed && !this.managementOnly && this.stateHandler) return this.stateHandler(input);
+    return super.callback(method, input, signal);
+  }
+}
 // The IPC signal belongs to this invocation, never to the serialized body.
 // Only the settings owner can check both versions at the actual commit.
 async function management(request, signal) {
@@ -54,10 +70,13 @@ async function initialize(config, managementOnly = false) {
     initializing = true;
     try {
       let startupReady = false;
-      const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot, ...businessConfig } = config;
+      const { capabilityHold, delegationLimits, pullProtocol, operationProtocol, modelVerification, lockRoot,
+        executionHeld = false, ...businessConfig } = config;
+      if (typeof executionHeld !== 'boolean' || executionHeld && (managementOnly || config.instanceId !== 'root'))
+        throw new Error('Invalid verification owner');
       config = businessConfig;
       const adoption = readOriginalAdoption(config.stateDir, config.instanceId);
-      native = new NativeTransport(peer, config, { managementOnly, lifecycleStopping: () => stopping || closing });
+      native = new RuntimeTransport(peer, config, { managementOnly, lifecycleStopping: () => stopping || closing });
       runtime = createProcessRuntime(config, {
         run: input => peer.call('session.run', input,
           config.instanceId === 'root' && input.role === 'jarvis' && input.sessionKey === 'jarvis'
@@ -117,7 +136,7 @@ async function initialize(config, managementOnly = false) {
         beginArtifactBatch: (grant, budget) => openArtifactLease(peer, grant, budget),
         ...(pullProtocol === 1 && { authorizePull: request => peer.call('artifact.permit', request, 15000) }),
         readArtifact: input => peer.call('artifact.transfer', input, 30000),
-      }, { native, managementOnly, adoption, capabilityHold, delegationLimits,
+      }, { native, managementOnly, executionHeld, adoption, capabilityHold, delegationLimits,
         startup: managementOnly ? undefined : async update => {
           await peer.call('runtime.startup', update, 30000);
           if (update.stage === 'finalizing' && update.status === 'complete') startupReady = true;
@@ -125,12 +144,30 @@ async function initialize(config, managementOnly = false) {
         restart: () => { void peer.call('runtime.restart').catch(error => { process.stderr.write(`Organization restart request failed: ${error.message}\n`); }); } });
       native.managementHandler = management;
       native.delegationHandler = input => requireRuntime().delegation(input);
-      native.stateHandler = () => requireRuntime().state();
+      native.stateHandler = input => requireRuntime(input?.readOnly === true).state(input);
       await runtime.ready;
       if (closing) throw new Error('Startup cancelled before readiness');
-      if (pullProtocol === 1 && operationProtocol === 2 && !managementOnly && typeof runtime.authorizeWorkerScope === 'function')
-        operationChanges = new OperationChanges(native.store, config.stateDir, peer, lockRoot);
-      return { ...(operationChanges && { operationProtocol }), pid: process.pid, instanceId: config.instanceId, artifactBatch: 1, ...(pullProtocol === 1 && { pullProtocol }), historyIndexVersion: 2, ready: managementOnly || startupReady };
+      const complete = () => {
+        if (pullProtocol === 1 && operationProtocol === 2 && !managementOnly && typeof runtime.authorizeWorkerScope === 'function')
+          operationChanges = new OperationChanges(native.store, config.stateDir, peer, lockRoot);
+        return { ...(operationChanges && { operationProtocol }), pid: process.pid, instanceId: config.instanceId, artifactBatch: 1, ...(pullProtocol === 1 && { pullProtocol }), historyIndexVersion: 2, ready: managementOnly || startupReady };
+      };
+      if (!executionHeld) return complete();
+      if (runtime.executionHeld !== true) throw new Error('Runtime did not confirm the execution hold');
+      releaseExecutionHold = async () => {
+        releaseExecutionHold = undefined;
+        initializing = true;
+        try {
+          await runtime.releaseExecutionHold();
+          if (closing || runtime.executionHeld) throw new Error('Organization execution was not released');
+          return complete();
+        } catch (error) {
+          closing = true;
+          await closeInitialization(error);
+          throw error;
+        } finally { initializing = false; }
+      };
+      return { pid: process.pid, instanceId: config.instanceId, executionHeld: true, execution: runtime.verificationExecution };
     } catch (error) {
       closing = true;
       await closeInitialization(error);
@@ -141,13 +178,18 @@ async function initialize(config, managementOnly = false) {
 const peer = new ProcessPeer(process, {
   initialize: config => initialize(config),
   initializeManagement: config => initialize(config, true),
+  releaseExecutionHold(input) {
+    z.object({}).strict().parse(input);
+    if (closing || stopping || !releaseExecutionHold) throw new Error('No verification owner available');
+    return releaseExecutionHold();
+  },
   chat: input => requireRuntime().chat(input),
-  conversation: input => requireRuntime().conversation(input),
-  feedback: input => requireRuntime().feedback(input),
+  conversation: input => requireRuntime(true).conversation(input),
+  feedback: input => requireRuntime(input?.readOnly === true).feedback(input),
   gateway: input => requireRuntime().gatewayRequest(input),
   stopChat: input => requireRuntime().stopChat(input),
   progress: input => requireRuntime().progress(input),
-  state: () => requireRuntime().state(),
+  state: input => requireRuntime(input?.readOnly === true).state(input),
   tool: input => requireRuntime().tool(input),
   delegation: input => requireRuntime().delegation(input),
   'delegation.historyIndex': input => requireRuntime().delegationHistoryIndex(input),
@@ -170,7 +212,7 @@ const peer = new ProcessPeer(process, {
     return { ...answer, epoch };
   },
   'delegation.githubSource': input => requireRuntime().inspectGithubSource(input),
-  'delegation.readiness': input => runtime ? runtime.delegationReadiness(input) : { ready: false },
+  'delegation.readiness': input => runtime && !runtime.executionHeld ? runtime.delegationReadiness(input) : { ready: false },
   'githubDraft.binding': input => requireRuntime().githubDraftBinding(input),
   'githubDraft.fileBinding': input => requireRuntime().githubDraftFileBinding(input),
   'githubDraft.readIssuedFile': input => requireRuntime().readDeliveredGithubFile(input),
@@ -193,16 +235,16 @@ const peer = new ProcessPeer(process, {
   // Fence settlement even during startup or while the parent is still draining
   // other owners. Only close() decides whether this instance suspends or stops.
   'lifecycle.stopping'() { stopping = true; },
-  'lifecycle.delegation': input => runtime.lifecycleDelegation(input),
-  'lifecycle.fenceMissing': input => runtime.fenceMissingDelegation(input),
-  'lifecycle.drain': input => runtime.drainDelegations(input),
+  'lifecycle.delegation': input => lifecycleRuntime().lifecycleDelegation(input),
+  'lifecycle.fenceMissing': input => lifecycleRuntime().fenceMissingDelegation(input),
+  'lifecycle.drain': input => lifecycleRuntime().drainDelegations(input),
   'artifact.checkPull': input => requireRuntime().authorizePull(input),
   'artifact.authorizeBatch': input => requireRuntime().authorizeArtifactBatch(input),
   'artifact.authorize': input => input && Object.hasOwn(input, 'manifest')
     ? requireRuntime().authorizeArtifactBatch(input) : requireRuntime().authorizeArtifact(input),
   'research.authorize': input => requireRuntime().authorizeResearch(input),
-  'artifact.read': input => runtime.readArtifact(input),
-  'artifact.readForHost': input => runtime.readArtifactForHost(input),
+  'artifact.read': input => lifecycleRuntime().readArtifact(input),
+  'artifact.readForHost': input => lifecycleRuntime().readArtifactForHost(input),
   management,
   'capabilities.hold': input => requireRuntime().capabilitiesHold(input),
   'capabilities.activity': input => requireRuntime().capabilitiesActivity(input),

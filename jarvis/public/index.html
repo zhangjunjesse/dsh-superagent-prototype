@@ -6,6 +6,7 @@
   <title>贾维斯</title>
   <link rel="stylesheet" href="/ui.css">
   <link rel="stylesheet" href="/credentials.css">
+  <link rel="stylesheet" href="/self-update.css">
   <link rel="stylesheet" href="/capabilities.css">
   <link rel="stylesheet" href="/composition.css">
   <link rel="stylesheet" href="/operation-logs.css">
@@ -17,6 +18,7 @@
 <body>
 <div class="app-frame">
  <div class="app-pages">
+  <div id="self-update-banner" role="status" hidden></div>
   <div class="shell overview-open" id="conversation-page">
     <main class="workspace">
       <div class="cockpit-grid">
@@ -296,10 +298,12 @@
     <summary class="rail-item" aria-label="更多选项" title="更多选项">
      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
      <span>更多</span>
+     <span class="su-rail-dot" id="self-update-rail-dot" hidden aria-hidden="true"></span>
     </summary>
     <div class="menu-surface">
      <a class="menu-item-link" data-dsh-host-link hidden title="打开原生工作区">打开原生工作区</a>
      <button id="credentials-open" type="button" aria-haspopup="dialog" hidden>凭据管理</button>
+     <button id="self-update-open" type="button" aria-haspopup="dialog" hidden><span>系统升级</span><span class="su-menu-badge" id="self-update-menu-badge" hidden></span></button>
      <button id="reset" type="button" class="danger">清空对话</button>
     </div>
    </details>
@@ -323,5 +327,6 @@
 <script src="/settings.js"></script>
 <script src="/context-tags.js"></script>
 <script src="/chat.js"></script>
+<script src="/self-update.js"></script>
 </body>
 </html>

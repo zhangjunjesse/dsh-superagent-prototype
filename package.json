@@ -52,6 +52,8 @@
     "scripts/rsi-package-health.mjs",
     "scripts/rsi-research.mjs",
     "scripts/rsi-metrics.mjs",
+    "scripts/self-update-stage.mjs",
+    "scripts/self-update-control.mjs",
     "jarvis/DSH-INTEGRATION.md"
   ],
   "dsh": {
@@ -85,13 +87,14 @@
     "test:model-verification": "node --test --test-concurrency=1 jarvis/model-test/runner.test.mjs jarvis/model-test/service.test.mjs jarvis/model-test/vault-client.test.mjs jarvis/model-test-ui.test.mjs jarvis/process-runtime/model-isolation.test.mjs jarvis/process-runtime/model-verification.test.mjs && vitest run --maxWorkers=1 tests/model-verification.spec.ts",
     "test:operation-permits": "node scripts/check-operation-permits.mjs",
     "test:rsi": "node --test --test-concurrency=1 scripts/rsi-package.test.mjs scripts/rsi-worker.test.mjs scripts/rsi-package.e2e.mjs",
+    "test:self-update": "node --test --test-concurrency=1 jarvis/dsh/self-update.test.mjs jarvis/dsh/self-update-worker.test.mjs jarvis/dsh/self-update-api.test.mjs jarvis/self-update-ui.test.mjs jarvis/dsh/macos-control.test.mjs jarvis/plain-language-copy.test.mjs",
     "check:rsi": "npm run test:rsi:all",
     "test:rsi:all": "node scripts/rsi-gate.mjs",
     "test:rsi:native": "node --test scripts/rsi-research.native.mjs",
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm check:rsi",
+    "check": "pnpm typecheck && pnpm build && pnpm test && pnpm run test:self-update && pnpm check:rsi",
     "test:delegation-experiment": "node --test scripts/delegation-experiment.test.mjs"
   },
   "engines": {

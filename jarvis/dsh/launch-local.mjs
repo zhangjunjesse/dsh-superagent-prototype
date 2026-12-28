@@ -10,9 +10,14 @@ import { installDeepSeekStream } from './deepseek-sse.mjs';
 import { vault } from '../vault.mjs';
 import { parseProfilePatch } from './profile.mjs';
 import { localShutdownState, runLocalProfile } from './local-shutdown.mjs';
+import { assertSafeStartup } from './macos-control.mjs';
 
 const home = resolve(process.argv[2]);
 const config = JSON.parse(readFileSync(join(home, 'launch.json'), 'utf8'));
+const launcherLockId = process.env.SUPERJARVIS_UPDATE_LAUNCH_ID;
+delete process.env.SUPERJARVIS_UPDATE_LAUNCH_ID;
+const checkStartup = () => assertSafeStartup(home, { launcherLockId, ownerPid: process.ppid });
+checkStartup();
 async function claimStartup() {
   if (process.platform !== 'win32') return;
   const inheritedNonce = process.argv[3] === '--launcher-nonce' ? process.argv[4] : undefined;
@@ -42,6 +47,8 @@ async function claimStartup() {
   throw new Error('The local Jarvis startup claim timed out.');
 }
 await claimStartup();
+// The Windows launcher can spend several seconds waiting for its claim.
+if (process.platform === 'win32') checkStartup();
 process.env.DSH_HOME = home;
 if (existsSync(join(home, 'credential-source.json'))) {
   const source = JSON.parse(readFileSync(join(home, 'credential-source.json'), 'utf8'));

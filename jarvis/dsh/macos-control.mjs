@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
@@ -14,7 +15,7 @@ import {
 import { open, readFile } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -86,23 +87,34 @@ export async function latestLaunchUrl(homePath, port = 4318) {
   }
 }
 
+function readLaunchFile(launchFile, optional = false) {
+  try {
+    return JSON.parse(readFileSync(launchFile, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') {
+      if (optional) return undefined;
+      throw new ControlError(1, 'missing-config', `未找到配置文件：${launchFile}\n请先运行 node jarvis/dsh/setup-local.mjs 初始化。`);
+    }
+    throw new ControlError(1, 'invalid-config', `配置文件格式无效：${launchFile}`);
+  }
+}
+
+function validLaunchProfile(profile) {
+  return typeof profile === 'string' && profile.length > 0 && !['.', '..'].includes(profile) && !/[/\\\0]/.test(profile);
+}
+
 export function readLaunchConfig(homePath) {
   const resolved = resolve(homePath);
   const launchFile = join(resolved, 'launch.json');
-  if (!existsSync(launchFile)) {
-    throw new ControlError(1, 'missing-config', `未找到配置文件：${launchFile}\n请先运行 node jarvis/dsh/setup-local.mjs 初始化。`);
-  }
-  let config;
-  try {
-    config = JSON.parse(readFileSync(launchFile, 'utf8'));
-  } catch {
-    throw new ControlError(1, 'invalid-config', `配置文件格式无效：${launchFile}`);
-  }
+  const config = readLaunchFile(launchFile);
   const port = Number(config?.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535 || !config.profile || !config.dshPackage) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !config.dshPackage || !validLaunchProfile(config.profile)) {
     throw new ControlError(1, 'invalid-config', `启动配置无效（port/profile/dshPackage）：${launchFile}`);
   }
-  return { homePath: resolved, port, profile: config.profile, dshPackage: config.dshPackage };
+  return {
+    homePath: resolved, port, profile: config.profile, dshPackage: config.dshPackage,
+    ...(typeof config.nodePath === 'string' ? { nodePath: config.nodePath } : {}),
+  };
 }
 
 export function defaultIsPidAlive(pid) {
@@ -144,16 +156,23 @@ function defaultReadConflictDetail(port) {
   }
 }
 
-function defaultReadPsCommand(pid) {
+export function psField(pid, field) {
   try {
-    return execFileSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], {
+    return execFileSync('ps', ['-ww', '-p', String(pid), '-o', field + '='], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, LC_ALL: 'C' },
     }).trim();
   } catch {
     return '';
   }
+}
+
+// ps lstart on macOS reports local time to the nearest whole second.
+export function startSecond(value) {
+  const ms = typeof value === 'number' ? value : Date.parse(value);
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
 function readRuntimeRecord(homePath) {
@@ -278,7 +297,10 @@ export function acquireLock(homePath, deps = {}, retried = false) {
   try {
     const fd = openSync(lockPath, 'wx');
     try {
-      writeFileSync(fd, JSON.stringify({ lockId, pid: process.pid, startedAt: new Date(now()).toISOString() }), 'utf8');
+      writeFileSync(fd, JSON.stringify({
+        lockId, pid: process.pid, startedAt: new Date(now()).toISOString(),
+        ...(deps.update === true ? { update: true } : {}),
+      }), 'utf8');
     } finally {
       closeSync(fd);
     }
@@ -286,10 +308,8 @@ export function acquireLock(homePath, deps = {}, retried = false) {
       try {
         const current = JSON.parse(readFileSync(lockPath, 'utf8'));
         if (current?.lockId === lockId) unlinkSync(lockPath);
-      } catch (error) {
-        if (error?.code !== 'ENOENT') {
-          try { unlinkSync(lockPath); } catch {}
-        }
+      } catch {
+        // An unreadable replacement may still be getting written by a new owner.
       }
     };
   } catch (error) {
@@ -298,8 +318,11 @@ export function acquireLock(homePath, deps = {}, retried = false) {
     try {
       const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
       const age = now() - Date.parse(existing?.startedAt ?? '');
-      const pidDead = Number.isInteger(existing?.pid) && !isPidAlive(existing.pid);
-      if (pidDead || !Number.isFinite(age) || age > staleLockMs) stale = true;
+      const validPid = Number.isInteger(existing?.pid) && existing.pid > 0;
+      // A large database can take longer than a normal launch to copy. Only
+      // reclaim an updater's lock once its process has actually exited.
+      stale = !validPid || !isPidAlive(existing.pid) ||
+        (existing.update !== true && (!Number.isFinite(age) || age > staleLockMs));
     } catch {
       try {
         const stat = lstatSync(lockPath);
@@ -316,11 +339,36 @@ export function acquireLock(homePath, deps = {}, retried = false) {
   }
 }
 
-function assertNodeVersion() {
-  const [major, minor] = process.versions.node.split('.').map(Number);
-  if (major < 22 || (major === 22 && minor < 19)) {
-    throw new ControlError(1, 'node-version', `需要 Node.js 22.19+，当前版本为 ${process.versions.node}`);
+export function verifyNode24Executable(bin) {
+  // launchd and the worker can have different PATHs and working directories.
+  // Probe the same absolute path that will be used to launch the service.
+  if (typeof bin !== 'string' || !isAbsolute(bin)) {
+    throw new ControlError(1, 'node-version', '请填写 Node.js 24 或更高版本的完整程序路径。');
   }
+  let version;
+  try {
+    version = execFileSync(bin, ['-p', 'process.versions.node'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000,
+    }).trim();
+  } catch {
+    throw new ControlError(1, 'start-failed', `无法运行 Node.js，请检查程序路径和执行权限。\n${bin}`);
+  }
+  if (!/^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version) || Number(version.split('.')[0]) < 24) {
+    throw new ControlError(1, 'node-version', '启动和更新服务需要 Node.js 24 或更高版本。');
+  }
+  return bin;
+}
+
+function chooseNode24(configured, { env = process.env, currentExecPath = process.execPath } = {}) {
+  for (const bin of new Set([configured, env.SUPERJARVIS_NODE24, currentExecPath])) {
+    if (typeof bin !== 'string' || !bin.trim()) continue;
+    try { return verifyNode24Executable(bin); } catch { /* Check the next configured runtime. */ }
+  }
+  throw new ControlError(1, 'node-version', '找不到可用的 Node.js 24 或更高版本。请安装后在 launch.json 的 nodePath 或 SUPERJARVIS_NODE24 中填写完整程序路径。');
+}
+
+export function resolveNode24Executable(homePath, options) {
+  return chooseNode24(readLaunchFile(resolve(homePath, 'launch.json'), true)?.nodePath, options);
 }
 
 function isLockHeld(homePath, { isPidAlive = defaultIsPidAlive, now = Date.now, staleLockMs = STALE_LOCK_MS } = {}) {
@@ -330,7 +378,7 @@ function isLockHeld(homePath, { isPidAlive = defaultIsPidAlive, now = Date.now, 
     const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
     const age = now() - Date.parse(existing?.startedAt ?? '');
     const pidAlive = Number.isInteger(existing?.pid) && isPidAlive(existing.pid);
-    return pidAlive && Number.isFinite(age) && age <= staleLockMs;
+    return pidAlive && (existing.update === true || (Number.isFinite(age) && age <= staleLockMs));
   } catch {
     try {
       return now() - lstatSync(lockPath).mtimeMs <= UNREADABLE_LOCK_GRACE_MS;
@@ -338,6 +386,60 @@ function isLockHeld(homePath, { isPidAlive = defaultIsPidAlive, now = Date.now, 
       return false;
     }
   }
+}
+
+function currentUpdateLock(homePath, pid) {
+  try {
+    const lock = JSON.parse(readFileSync(join(homePath, 'launcher.lock'), 'utf8'));
+    if (lock?.update === true && lock.pid === pid) return lock;
+  } catch { /* Only a fully written record can prove ownership. */ }
+}
+
+// Startup must not use the normal state reader: reconciling a dead worker
+// acquires coordination.sqlite. Keep this check read-only even for direct boots.
+export function assertSafeStartup(homePath, {
+  launcherLockId, allowRecoveryStart = false, ownerPid = process.pid, isPidAlive = defaultIsPidAlive,
+} = {}) {
+  const home = resolve(homePath), dir = join(home, 'self-update');
+  const recoveryRequired = () => {
+    const quoted = "'" + home.replaceAll("'", "'\\''") + "'";
+    return new ControlError(3, 'needs-recovery', '上次更新中断，数据尚未确认恢复。为保护数据，已取消启动。请先运行\n' +
+      'node scripts/self-update-control.mjs recover --home ' + quoted);
+  };
+  function readRecord(name) {
+    const file = join(dir, name);
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return;
+    if (!entry.isFile()) throw recoveryRequired();
+    const value = JSON.parse(readFileSync(file, 'utf8'));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw recoveryRequired();
+    return value;
+  }
+  let state, tx;
+  try {
+    // A controlled recovery must finish its restore before starting, too.
+    if (lstatSync(join(dir, 'restore-journal.json'), { throwIfNoEntry: false })) throw recoveryRequired();
+    state = readRecord('state.json');
+    tx = readRecord('transaction.json');
+  } catch { throw recoveryRequired(); }
+  const committed = state?.lastResult?.txId && state.lastResult.txId === (tx?.id ?? tx?.txId) &&
+    ['completed', 'rolled_back', 'failed', 'cancelled'].includes(state.lastResult.status);
+  const updating = !committed && ['stopping', 'backing_up', 'switching', 'starting', 'verifying', 'releasing', 'rolling_back'].includes(tx?.phase);
+  const controlled = launcherLockId !== undefined || allowRecoveryStart === true;
+  if (updating && !isPidAlive(tx.workerPid)) throw recoveryRequired();
+  if (!controlled && (state?.needsRecovery || state?.lastResult?.needsRecovery)) throw recoveryRequired();
+  if (controlled) {
+    // The launcher ID must still belong to the live parent that started us.
+    const lock = currentUpdateLock(home, ownerPid);
+    const lockId = launcherLockId === undefined ? lock?.lockId : launcherLockId;
+    if (typeof lockId !== 'string' || !lockId || lock?.lockId !== lockId ||
+        !defaultIsPidAlive(ownerPid) ||
+        (updating && (tx.workerPid !== ownerPid || !['starting', 'verifying', 'rolling_back'].includes(tx.phase)))) {
+      throw new ControlError(3, 'owner-changed', '无法确认本次更新仍负责启动服务，已取消启动。');
+    }
+    return lockId;
+  }
+  if (updating) throw new ControlError(3, 'owner-active', '服务正在更新，请等待更新完成后再启动。');
 }
 
 // A closed listener can precede the owner's final database writes during shutdown.
@@ -348,8 +450,17 @@ function assertOwnerExited(homePath, isPidAlive = defaultIsPidAlive) {
   }
 }
 
+function launchCommand(config, override, currentExecPath) {
+  const nodePath = override == null ? chooseNode24(config.nodePath, { currentExecPath }) : verifyNode24Executable(override);
+  const installed = validLaunchProfile(config.profile) &&
+    join(config.homePath, 'profiles', config.profile, 'node_modules/dsh-superagent/jarvis/dsh/launch-local.mjs');
+  const launchScript = installed && existsSync(installed) ? installed : LAUNCH_LOCAL;
+  const env = buildEnv({}, process.env, nodePath);
+  delete env.SUPERJARVIS_UPDATE_LAUNCH_ID;
+  return { nodePath, launchScript, cwd: resolve(dirname(launchScript), '../..'), env };
+}
+
 export async function startService(homePath, deps = {}) {
-  assertNodeVersion();
   const resolvedHome = readLaunchConfig(homePath).homePath;
   const {
     fetchImpl = globalThis.fetch,
@@ -359,6 +470,8 @@ export async function startService(homePath, deps = {}) {
     timeoutMs = START_TIMEOUT_MS,
   } = deps;
 
+  // The updater holds this lock across backup, cutover and verification.
+  const launcherLockId = assertSafeStartup(resolvedHome, deps);
   const inspect = () => inspectForStart(resolvedHome, { fetchImpl, isPidAlive, probePort });
   const initial = await inspect();
   if (initial.status === 'running') {
@@ -381,7 +494,7 @@ export async function startService(homePath, deps = {}) {
 
   const deadline = Date.now() + timeoutMs;
   let releaseLock;
-  while (!releaseLock) {
+  while (!releaseLock && launcherLockId === undefined) {
     releaseLock = acquireLock(resolvedHome, { isPidAlive });
     if (releaseLock) break;
     const state = await inspect();
@@ -426,31 +539,37 @@ export async function startService(homePath, deps = {}) {
       throw new ControlError(2, 'port-conflict', `${again.port} 端口已被其他程序占用。${again.detail ? `\n${again.detail}` : ''}`);
     }
 
+    assertSafeStartup(resolvedHome, { launcherLockId, isPidAlive });
     assertOwnerExited(resolvedHome, isPidAlive);
 
+    const { nodePath, launchScript, cwd, env } = launchCommand(readLaunchConfig(resolvedHome), deps.nodePath);
+    if (launcherLockId) env.SUPERJARVIS_UPDATE_LAUNCH_ID = launcherLockId;
     const logFd = openSync(join(resolvedHome, 'server.log'), 'a');
     const errFd = openSync(join(resolvedHome, 'server.err.log'), 'a');
     let child;
+    let spawnError;
     let exited = false;
     let exitCode = null;
     try {
-      child = spawnImpl(process.execPath, [LAUNCH_LOCAL, resolvedHome], {
-        cwd: REPO_ROOT,
-        env: buildEnv(),
+      child = spawnImpl(nodePath, [launchScript, resolvedHome], {
+        cwd, env,
         detached: true,
         stdio: ['ignore', logFd, errFd],
       });
+      child.once('error', error => { spawnError = error; });
       child.once('exit', code => {
         exited = true;
         exitCode = code ?? 1;
       });
       child.unref();
+      deps.onSpawn?.(child);
     } finally {
       closeSync(logFd);
       closeSync(errFd);
     }
 
     while (Date.now() < deadline) {
+      if (spawnError) throw new ControlError(1, 'start-failed', `无法启动 SuperJarvis，请检查 Node.js 路径。\n${spawnError.message}`);
       if (exited) {
         const postExit = await inspect();
         if (postExit.status === 'conflict') {
@@ -476,7 +595,21 @@ export async function startService(homePath, deps = {}) {
     }
     throw new ControlError(3, 'start-timeout', `SuperJarvis 仍在启动中（PID ${child.pid}），请稍后查看 ${join(resolvedHome, 'server.log')}。`);
   } finally {
-    releaseLock();
+    releaseLock?.();
+  }
+}
+
+function verifiedLaunchScript(script, homePath) {
+  if (script === LAUNCH_LOCAL) return true;
+  if (resolve(script) !== script || !script.endsWith('/jarvis/dsh/launch-local.mjs')) return false;
+  const inRelease = (path, home) => path.startsWith(home + '/') || path.includes('/.artifacts/');
+  if (!inRelease(script, homePath)) return false;
+  try {
+    const actual = realpathSync(script);
+    return actual.endsWith('/jarvis/dsh/launch-local.mjs') && lstatSync(actual).isFile() &&
+      (actual === LAUNCH_LOCAL || inRelease(actual, realpathSync(homePath)));
+  } catch {
+    return false;
   }
 }
 
@@ -485,16 +618,29 @@ function isVerifiedJarvisProcess(state, runtime, readPsCommand) {
   // A command line cannot establish which generation supplied the health reply.
   if (runtime?.localShutdown === 1) return undefined;
   if (!runtime || !Number.isInteger(runtime.pid)) return undefined;
-  const cmd = readPsCommand(runtime.pid);
-  const args = ` ${LAUNCH_LOCAL} ${state.homePath}`;
-  if (!cmd.endsWith(args)) return undefined;
-  const executable = cmd.slice(0, -args.length);
-  return executable === process.execPath || /^(?:\/\S*\/)?node(?:js)?$/.test(executable) ? runtime.pid : undefined;
+  return matchesLauncherCommand(state, readPsCommand(runtime.pid)) ? runtime.pid : undefined;
+}
+
+function matchesLauncherCommand(state, cmd) {
+  if (typeof cmd !== 'string') return false;
+  const suffix = ` ${state.homePath}`;
+  if (!cmd.endsWith(suffix)) return false;
+  // ps does not quote paths containing spaces. Match known executable prefixes
+  // and the complete home argument rather than splitting the command into words.
+  const node = /^(?:\/\S*\/)?node(?:js)?(?= )/.exec(cmd)?.[0];
+  for (const bin of [process.execPath, readLaunchConfig(state.homePath).nodePath, node]) {
+    if (bin && cmd.startsWith(bin + ' ') &&
+        verifiedLaunchScript(cmd.slice(bin.length + 1, -suffix.length), state.homePath)) return true;
+  }
+  return false;
 }
 
 export async function restartService(homePath, deps = {}) {
+  // Resolve before shutdown so a missing runtime cannot take a working service offline.
+  assertSafeStartup(homePath, deps);
+  const { nodePath } = launchCommand(readLaunchConfig(homePath), deps.nodePath);
   await stopService(homePath, { ...deps, restarting: true });
-  return startService(homePath, deps);
+  return startService(homePath, { ...deps, nodePath });
 }
 
 export async function stopService(homePath, deps = {}) {
@@ -503,13 +649,18 @@ export async function stopService(homePath, deps = {}) {
     fetchImpl = globalThis.fetch,
     isPidAlive = defaultIsPidAlive,
     probePort = defaultProbePort,
-    readPsCommand = defaultReadPsCommand,
+    readPsCommand = pid => psField(pid, 'command'),
+    readPsStartedAt = pid => psField(pid, 'lstart'),
     killPid = (pid, signal) => process.kill(pid, signal),
     graceMs = 30000,
     restarting = false,
   } = deps;
 
   const runtime = readRuntimeRecord(resolvedHome);
+  const updateOwner = currentUpdateLock(resolvedHome, process.pid);
+  // Capture the kernel's identity before waiting for an asynchronous health
+  // reply. The same PID and launcher path can belong to a replacement host.
+  const started = updateOwner && runtime ? startSecond(readPsStartedAt(runtime.pid)) : null;
   const state = await inspectState(resolvedHome, { fetchImpl, isPidAlive, probePort });
   const runtimeFile = join(resolvedHome, 'runtime.json');
   const sameOwner = record => sameRuntimeOwner(record, runtime);
@@ -535,6 +686,23 @@ export async function stopService(homePath, deps = {}) {
   }
 
   if (targetPid !== runtime?.pid) throw ownerChanged();
+  const verifyUpdateOwner = () => {
+    if (!updateOwner) return;
+    const registered = startSecond(runtime.startedAt);
+    const exact = runtime.processStartedAt;
+    // The local launcher registers after its startup claim, so a registration
+    // may follow process creation but cannot precede it.
+    // A detached worker can still have the server that launched it as its parent.
+    if (started == null || targetPid === process.pid ||
+        (exact != null && startSecond(exact) !== started) ||
+        (registered == null ? exact == null : started > registered || registered - started > 30) ||
+        !matchesLauncherCommand(state, readPsCommand(targetPid))) throw ownerChanged();
+    const current = readRuntimeRecord(resolvedHome);
+    if (!sameOwner(current) || current?.processStartedAt !== exact ||
+        !updateOwner.lockId || currentUpdateLock(resolvedHome, process.pid)?.lockId !== updateOwner.lockId ||
+        startSecond(readPsStartedAt(targetPid)) !== started) throw ownerChanged();
+  };
+  if (!draining) verifyUpdateOwner();
   try {
     if (!draining) killPid(targetPid, 'SIGTERM');
   } catch (error) {
@@ -553,6 +721,7 @@ export async function stopService(homePath, deps = {}) {
     if (restarting) throw new ControlError(3, 'stop-timeout', `原服务（PID ${targetPid}）尚未退出，已中止重启，请稍后重试。`);
     // Health sampled before SIGTERM cannot establish ownership after the grace period.
     if (!sameOwner(readRuntimeRecord(resolvedHome)) || !isVerifiedJarvisProcess({ homePath: resolvedHome }, runtime, readPsCommand)) throw ownerChanged();
+    verifyUpdateOwner();
     try {
       killPid(targetPid, 'SIGKILL');
     } catch (error) {
@@ -659,9 +828,12 @@ export function launchAgentPlistPath() {
   return join(homedir(), 'Library/LaunchAgents', `${LAUNCH_AGENT_LABEL}.plist`);
 }
 
-export function renderLaunchAgentPlist(homePath, nodeExec = process.execPath) {
+export function renderLaunchAgentPlist(homePath, currentExecPath = process.execPath) {
   const resolvedHome = resolve(homePath);
-  const envPath = buildEnv({}, process.env, nodeExec).PATH;
+  // Allow rendering before profile setup. setAutostart validates the
+  // complete launch configuration before installing anything.
+  const config = readLaunchFile(join(resolvedHome, 'launch.json'), true);
+  const { nodePath, launchScript, cwd, env } = launchCommand({ ...config, homePath: resolvedHome }, undefined, currentExecPath);
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -670,16 +842,16 @@ export function renderLaunchAgentPlist(homePath, nodeExec = process.execPath) {
   <string>${escapeXml(LAUNCH_AGENT_LABEL)}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${escapeXml(nodeExec)}</string>
-    <string>${escapeXml(LAUNCH_LOCAL)}</string>
+    <string>${escapeXml(nodePath)}</string>
+    <string>${escapeXml(launchScript)}</string>
     <string>${escapeXml(resolvedHome)}</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>${escapeXml(REPO_ROOT)}</string>
+  <string>${escapeXml(cwd)}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>${escapeXml(envPath)}</string>
+    <string>${escapeXml(env.PATH)}</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -981,7 +1153,8 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (command === 'run') {
-    assertNodeVersion();
+    assertSafeStartup(flags.home);
+    if (isLockHeld(resolve(flags.home))) throw new ControlError(3, 'owner-active', '服务正在启动或更新，请稍后再试。');
     const state = await inspectForStart(flags.home);
     if (state.status === 'running') {
       console.log(`SuperJarvis 已在运行（PID ${state.pid}），端口 ${state.port}`);
@@ -991,11 +1164,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       throw new ControlError(2, 'port-conflict', `${state.port} 端口已被其他程序占用。`);
     }
     assertOwnerExited(state.homePath);
-    const child = spawnSync(process.execPath, [LAUNCH_LOCAL, state.homePath], {
-      cwd: REPO_ROOT,
-      env: buildEnv(),
-      stdio: 'inherit',
-    });
+    if (isLockHeld(state.homePath)) throw new ControlError(3, 'owner-active', '服务正在启动或更新，请稍后再试。');
+    const { nodePath, launchScript, cwd, env } = launchCommand(readLaunchConfig(state.homePath));
+    const child = spawnSync(nodePath, [launchScript, state.homePath], { cwd, env, stdio: 'inherit' });
     return child.status ?? 1;
   }
 

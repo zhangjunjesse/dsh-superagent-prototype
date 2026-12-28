@@ -1,0 +1,480 @@
+import { randomUUID } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { parseArgs } from 'node:util';
+import {
+  acquireLock, defaultIsPidAlive, defaultProbePort, inspectState, readLaunchConfig, redactTokens, startService, stopService,
+} from './macos-control.mjs';
+import {
+  acquireUpdateLock, atomicSwitchReleaseLink, clearDrainProbe, collectRuntimeWriterPids, createPrecisionBackup, finishTransaction,
+  mergeRuntimeWriters, mutateTransaction, pruneOldReleasesAndBackups, readJson, resolveNode24Executable, resolveSelfUpdatePaths,
+  resolveRuntimePaths, restorePrecisionBackup, sameRuntimePaths, verifyPrecisionBackup, verifySnapshotIntegrity, waitForRuntimeWriters,
+  workspaceDirectories,
+} from './self-update.mjs';
+
+const describe = error => redactTokens(error?.message ?? String(error));
+const conflict = message => Object.assign(new Error(message), { status: 409 });
+
+function logTail(home) {
+  let fd;
+  try {
+    fd = openSync(join(home, 'server.err.log'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile()) return '';
+    const { size } = info;
+    const bytes = Buffer.alloc(Math.min(size, 16_384));
+    const length = readSync(fd, bytes, 0, bytes.length, size - bytes.length);
+    const lines = bytes.subarray(0, length).toString().split(/\r?\n/);
+    if (size > bytes.length) lines.shift(); // Never return a truncated credential.
+    return redactTokens(lines.slice(-40).join('\n').trim());
+  } catch {
+    return '';
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+function requireRelease(release, releaseId) {
+  if (!release || release.releaseId !== releaseId || !release.snapshotPath) throw new Error('找不到要使用的版本，请重新检查。');
+  if (!release.isLegacyBaseline) verifySnapshotIntegrity(release.snapshotPath, release.integritySha256);
+}
+
+function verifyLinks(home, profile, release, allowMissing = false) {
+  if (readLaunchConfig(home).profile !== profile) throw new Error('启动配置已改变，请检查当前工作区。');
+  const expected = realpathSync(release.snapshotPath);
+  for (const link of [resolveSelfUpdatePaths(home).currentLink, join(home, 'profiles', profile, 'node_modules/dsh-superagent')]) {
+    const entry = lstatSync(link, { throwIfNoEntry: false });
+    if (allowMissing && !entry) continue;
+    if (!entry?.isSymbolicLink() || realpathSync(link) !== expected) {
+      throw new Error('当前版本的位置已改变，请检查启动配置。');
+    }
+  }
+}
+
+// Return undefined only when there is no owner to sample. In that case a
+// separate port check must confirm that the old listener has gone away.
+function idleProbe(home, paths, tx, ops) {
+  const runtime = readJson(join(home, 'runtime.json'));
+  // An exited service cannot publish another sample. stopService still checks
+  // port ownership and process exit before any data can be copied.
+  if (tx.mode === 'drain' && runtime?.pid && !ops.isPidAlive(runtime.pid)) return true;
+  const before = lstatSync(paths.drainProbeFile, { throwIfNoEntry: false });
+  if (before && !before.isFile()) throw new Error('无法确认任务状态，请检查更新记录。');
+  const probe = readJson(paths.drainProbeFile);
+  const after = lstatSync(paths.drainProbeFile, { throwIfNoEntry: false });
+  // A concurrent atomic rename must not lend an old idle record the new
+  // record's timestamp. Wait for the next stable sample in that case.
+  if (before?.ino !== after?.ino || before?.mtimeMs !== after?.mtimeMs) return false;
+  const modified = after?.mtimeMs;
+  const sampledAt = probe?.updatedAt == null ? modified : Date.parse(probe.updatedAt);
+  const now = Date.now();
+  const fresh = [modified, sampledAt].every(time => time >= now - ops.maxProbeAgeMs && time <= now + 1000);
+  if (!fresh && tx.mode === 'drain' && !runtime && !ops.isPidAlive(probe?.pid)) return undefined;
+  return fresh && probe?.blockingCount === 0 && !probe.hasBlockingWork && !probe.chatActive && !probe.queryError
+    && (!probe.txId || probe.txId === tx.id)
+    && (!runtime || ((!probe.pid || probe.pid === runtime.pid) && !(sampledAt < Date.parse(runtime.startedAt))
+      && (!probe.startedAt || probe.startedAt === runtime.startedAt)));
+}
+
+export function wantsRoot(home, paths = resolveRuntimePaths(home)) {
+  const intent = readJson(join(paths.rootDir, 'root-runtime-intent.json'));
+  return intent?.desiredRunning === true && intent.confirmed === true;
+}
+
+function rootRunning(paths, pid, startedAt, releasing) {
+  const record = readJson(join(paths.rootDir, 'processes.json'));
+  if (record?.hostPid != null && record.hostPid !== pid) return false;
+  if (record?.at && startedAt && !(Date.parse(record.at) >= Date.parse(startedAt))) return false;
+  const root = record?.instances?.find(item => item.instanceId === 'root');
+  if (!root) return false;
+  const startup = root.startup?.state;
+  if (root.phase === 'failed' || root.error || root.startup?.error ||
+      ['failed', 'blocked', 'cancelled', 'interrupted'].includes(startup)) {
+    throw new Error('集团启动失败，请检查运行日志。');
+  }
+  // The manager publishes running before resuming its lifecycle participant.
+  return root.phase === 'running' && !root.cleanupPending && (!releasing || !root.executionHeld)
+    && (startup == null || startup === 'ready');
+}
+
+export async function verifyService(home, release, started, expectRoot, deps = {}, beginRelease) {
+  const {
+    paths = resolveRuntimePaths(home), isPidAlive = defaultIsPidAlive, fetchImpl = globalThis.fetch,
+    verifyTimeoutMs = 60_000, releaseTimeoutMs = Math.min(30_000, verifyTimeoutMs),
+    minSoakMs = 10_000, pollMs = 300, delay: sleep = delay, now = () => performance.now(),
+  } = deps;
+  const { pid } = started;
+  const base = `http://127.0.0.1:${readLaunchConfig(home).port}/jarvis/`;
+  let deadline = now() + verifyTimeoutMs, releasing = false;
+  const get = async path => {
+    let response;
+    try {
+      response = await fetchImpl(base + path, {
+        redirect: 'error', signal: AbortSignal.timeout(Math.max(1, Math.min(2000, Math.ceil(deadline - now())))),
+      });
+      // Recovery errors can arrive as HTTP 503. Preserve the body for the
+      // hard failure check, but only HTTP 200 can count as a healthy sample.
+      if (path) return { ok: response.status === 200, health: await response.json() };
+      if (response.status !== 200) return;
+      return /^text\/html(?:;|$)/i.test(response.headers.get('content-type')) && /<html(?:\s|>)/i.test(await response.text());
+    } catch {
+      // A transient request error may clear before the verification deadline.
+    } finally {
+      await response?.body?.cancel?.().catch(() => {});
+    }
+  };
+  const checkPid = () => {
+    if (!Number.isSafeInteger(pid) || pid <= 0 || !isPidAlive(pid)) throw new Error('服务启动后意外退出。');
+  };
+  const managedRecovery = !beginRelease && !release.isLegacyBaseline;
+  let reason, firstHealthyAt, healthySamples = 0, expectsReady = false;
+  const owner = readJson(join(home, 'runtime.json'));
+  do {
+    checkPid();
+    const { ok, health } = await get('api/health') ?? {};
+    if (health?.verificationState === 'failed' || health?.needsRecovery === true) {
+      throw new Error('服务未能恢复正常运行，请检查启动日志。');
+    }
+    // Older releases omit this field. Once a managed service reports a
+    // pending handover, only an explicit ready can finish operator recovery.
+    if (managedRecovery && health?.verificationState !== undefined) expectsReady = true;
+    reason = '服务没有正常响应';
+    if (ok && health?.ready === true) {
+      if (health.releaseId !== release.releaseId && (!release.isLegacyBaseline || health.releaseId != null)) {
+        throw new Error('服务报告的版本与所选版本不一致。');
+      }
+      const runtime = readJson(join(home, 'runtime.json'));
+      if (health.pid !== pid || (runtime && runtime.pid !== pid) ||
+          (owner && (runtime?.pid !== owner.pid || runtime.startedAt !== owner.startedAt)) ||
+          (started.startedAt && health.startedAt !== started.startedAt) ||
+          (runtime?.localShutdown === 1 && (!runtime.startedAt || health.startedAt !== runtime.startedAt))) {
+        throw new Error('无法确认正在运行的服务身份。');
+      }
+      if ((expectsReady || (releasing && health.verificationState !== undefined)) && health.verificationState !== 'ready') {
+        reason = '服务还没有恢复正常运行';
+      } else if (!await get('')) reason = '无法打开贾维斯页面';
+      else if ((expectRoot || wantsRoot(home, paths)) && !rootRunning(paths, pid, runtime?.startedAt, releasing || managedRecovery)) reason = '集团没有恢复运行';
+      else reason = null;
+    }
+    checkPid();
+    const sampledAt = now();
+    if (releasing) {
+      if (!reason && sampledAt <= deadline) return;
+    } else if (!reason) {
+      firstHealthyAt ??= sampledAt;
+      healthySamples++;
+      if (healthySamples >= 3 && sampledAt - firstHealthyAt >= minSoakMs && sampledAt <= deadline) {
+        // Allow the service to reopen writable stores, then wait for a
+        // separate acknowledgement from the very same process before commit.
+        if (!beginRelease?.(health)) return;
+        releasing = true;
+        deadline = now() + releaseTimeoutMs;
+        continue;
+      }
+    } else if (healthySamples) {
+      throw new Error(`服务启动后未能持续运行，${reason}。`);
+    }
+    await sleep(Math.min(pollMs, Math.max(0, deadline - sampledAt)));
+  } while (now() < deadline);
+  throw new Error(`验证超时，${reason || '未能确认服务持续运行'}。`);
+}
+
+async function terminateCandidate(child, ops) {
+  // Only the exact ChildProcess handed to us by startService may receive a
+  // signal. runtime.json need not exist yet, and may name a different owner.
+  if (!child?.pid) return;
+  const alive = () => child.exitCode == null && child.signalCode == null && ops.isPidAlive(child.pid);
+  for (const [signal, grace] of [['SIGTERM', ops.candidateGraceMs], ['SIGKILL', 3000]]) {
+    if (!alive()) return;
+    try { child.kill(signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    const deadline = Date.now() + grace;
+    while (alive() && Date.now() < deadline) await ops.delay(50);
+  }
+  if (alive()) throw new Error('无法确认新服务已退出，已停止恢复数据。');
+}
+
+async function checkAfterStopFailure(home, owner, ops) {
+  let state;
+  try { state = await ops.inspectState(home); } catch { /* The old service is unverified. */ }
+  if (state?.status === 'running' && (!state.pid || !owner || state.pid === owner.pid) &&
+      (!state.startedAt || !owner?.startedAt || state.startedAt === owner.startedAt)) return null;
+  const reason = state?.status === 'stopping' ? '原服务仍在停止。'
+    : state?.status === 'stopped' ? '原服务已退出。' : '无法确认原服务是否仍在运行。';
+  return reason + '请检查服务状态，确认恢复后再试。';
+}
+
+export async function runUpdateTransaction(homePath, txId, deps = {}) {
+  const home = resolve(homePath);
+  const paths = resolveSelfUpdatePaths(home);
+  const ops = {
+    startService, stopService, inspectState, createPrecisionBackup, restorePrecisionBackup, atomicSwitchReleaseLink,
+    pruneOldReleasesAndBackups, delay, fetchImpl: globalThis.fetch, isPidAlive: defaultIsPidAlive,
+    probePort: defaultProbePort, pollMs: 300, maxProbeAgeMs: 4000, candidateGraceMs: 30_000,
+    verifyTimeoutMs: 60_000, ...deps,
+  };
+  const unlock = acquireUpdateLock(home);
+  let tx, profile, runtimePaths, oldOwner, nodePath, candidate, launcher, stopped = false, switching = false;
+  let trackedPids = [];
+  const savedWorkspaces = [];
+  const read = () => {
+    const value = readJson(paths.transactionFile);
+    if (!value || value.id !== txId) throw conflict('找不到本次更新，请刷新页面。');
+    return value;
+  };
+  const change = (phase, fields = {}, guard) => {
+    tx = mutateTransaction(home, txId, current => {
+      if (current.workerPid !== process.pid || current.phase !== tx.phase) throw conflict('更新状态已改变。');
+      if (guard && !guard(current)) return current;
+      return { ...current, phase, ...fields };
+    });
+  };
+  const lockLauncher = () => {
+    if (!launcher) {
+      const lockId = randomUUID();
+      const release = acquireLock(home, { lockId, update: true });
+      if (!release) throw conflict('另一个程序正在启动服务，请稍后重试。');
+      launcher = { lockId, release };
+    }
+    if (readJson(join(home, 'launcher.lock'))?.lockId !== launcher.lockId) throw conflict('启动服务的程序已改变。');
+  };
+  const unlockLauncher = () => {
+    launcher?.release();
+    launcher = undefined;
+  };
+  const requireStopped = () => {
+    lockLauncher();
+    const runtime = readJson(join(home, 'runtime.json'));
+    if (runtime?.pid && ops.isPidAlive(runtime.pid)) throw new Error('另一个服务仍在运行，无法安全替换数据。');
+  };
+  const waitForWriters = async (terminateChildren, pinned = runtimePaths, pids = trackedPids) => {
+    try {
+      requireStopped();
+      await waitForRuntimeWriters(home, { ...ops, paths: pinned, trackedPids: pids, terminateChildren, savedWorkspaces });
+      requireStopped();
+    } catch (error) {
+      // Never restart or copy databases while a child may still be writing.
+      error.needsRecovery = true;
+      throw error;
+    }
+  };
+  const backupOptions = () => ({ paths: runtimePaths, trackedPids, isPidAlive: ops.isPidAlive, savedWorkspaces });
+  const requireSamePaths = (current = resolveRuntimePaths(home)) => {
+    if (!sameRuntimePaths(current, runtimePaths)) {
+      throw new Error('服务使用的数据目录已改变，请检查启动配置。');
+    }
+  };
+  const launch = async (release, recovering = false) => {
+    requireSamePaths();
+    const expectRoot = wantsRoot(home, runtimePaths);
+    verifyLinks(home, profile, release, !switching);
+    lockLauncher();
+    const started = await ops.startService(home, {
+      nodePath, launcherLockId: launcher.lockId,
+      onSpawn(child) {
+        // Keep the handle even if the journal write fails, so rollback can
+        // stop our own child before it has published runtime.json.
+        if (!recovering) candidate = child;
+        if (!Number.isSafeInteger(child.pid) || child.pid <= 0) throw new Error('未能启动服务，请检查启动日志。');
+        trackedPids = mergeRuntimeWriters(trackedPids, [{ pid: child.pid, role: 'host', instanceId: null, startedAt: null }]);
+        change(tx.phase, { trackedPids, ...(!recovering && { candidatePid: child.pid }) });
+      },
+    });
+    if (started.status === 'already-running' || (!recovering && candidate && candidate.pid !== started.pid)) {
+      throw new Error('另一个程序已启动服务，无法确认版本。');
+    }
+    if (!recovering) change('verifying', { candidatePid: started.pid });
+    await verifyService(home, release, started, expectRoot, { ...ops, paths: runtimePaths }, health => {
+      // During automatic rollback a managed original can be held just like
+      // the candidate. Older services have no release handshake to perform.
+      if (recovering && (health.verificationState === undefined || health.verificationState === 'ready')) return false;
+      change('releasing');
+      return true;
+    });
+    requireSamePaths();
+    verifyLinks(home, profile, release, !switching);
+    lockLauncher();
+  };
+  const finish = (status, fields = {}) => finishTransaction(home, txId, {
+    status, targetReleaseId: tx.targetReleaseId, fromReleaseId: tx.fromReleaseId, backupId: tx.backupId, ...fields,
+  });
+
+  try {
+    const queued = read();
+    if (queued.phase === 'cancelled') return queued;
+    tx = mutateTransaction(home, txId, current => {
+      if (current.phase !== 'queued' || (current.workerPid && current.workerPid !== process.pid)) {
+        throw conflict('本次更新已由其他程序处理。');
+      }
+      return { ...current, workerPid: process.pid };
+    });
+    runtimePaths = tx.runtimePaths ?? resolveRuntimePaths(home);
+    profile = runtimePaths.profile;
+    nodePath = ops.nodePath ?? resolveNode24Executable(home);
+    requireRelease(tx.targetRelease, tx.targetReleaseId);
+    requireRelease(tx.fromRelease, tx.fromReleaseId);
+    if (tx.action === 'rollback' && tx.restoreBackup) {
+      if (!tx.restoreBackupId) throw new Error('找不到所选版本的数据备份。');
+      const backup = verifyPrecisionBackup(home, tx.restoreBackupId);
+      if (backup.fromReleaseId !== tx.targetReleaseId || backup.profile !== profile) {
+        throw new Error('备份与所选版本或当前工作区不一致。');
+      }
+      requireSamePaths(backup.runtimePaths);
+      savedWorkspaces.push(...(backup.workspaceDirs ?? []));
+    }
+    if (tx.mode === 'drain') change('draining');
+    for (;;) {
+      if (tx.phase === 'draining') {
+        tx = read();
+        if (tx.phase === 'cancelled') return tx;
+        if (tx.mode === 'drain') {
+          const idle = idleProbe(home, paths, tx, ops) ?? !await ops.probePort(readLaunchConfig(home).port);
+          if (!idle) {
+            await ops.delay(ops.pollMs);
+            continue;
+          }
+        }
+        requireRelease(tx.targetRelease, tx.targetReleaseId);
+        requireRelease(tx.fromRelease, tx.fromReleaseId);
+      }
+      lockLauncher();
+      requireSamePaths();
+      verifyLinks(home, profile, tx.fromRelease, true);
+      oldOwner = readJson(join(home, 'runtime.json'));
+      trackedPids = collectRuntimeWriterPids(home, runtimePaths, ops);
+      const listenerGone = tx.mode === 'drain' && !oldOwner && !await ops.probePort(readLaunchConfig(home).port);
+      // Hashing, reading PID identities and waiting for the metadata lock can
+      // all outlast an idle sample. Re-read it inside the transition itself.
+      change('stopping', { trackedPids }, current => {
+        if (current.mode === 'drain') return idleProbe(home, paths, current, ops) ?? listenerGone;
+        if (current.confirmBusy !== false) return true;
+        // Immediate updates without explicit approval to interrupt work must
+        // have fresh evidence of idleness, even if the previous owner exited.
+        try {
+          if (idleProbe(home, paths, current, ops) === true) return true;
+        } catch { /* An unreadable sample cannot authorize stopping. */ }
+        throw Object.assign(new Error('无法确认所有任务都已结束，已取消本次更新。请检查任务后重试。'),
+          { code: 'SELF_UPDATE_BUSY_CHANGED' });
+      });
+      if (tx.phase === 'stopping') break;
+      unlockLauncher();
+      await ops.delay(ops.pollMs);
+    }
+    const stop = await ops.stopService(home, { graceMs: 30_000, restarting: true });
+    if (stop?.status && !['stopped', 'already-stopped'].includes(stop.status)) throw new Error('尚未确认原服务安全停止。');
+    stopped = true;
+    await waitForWriters(false);
+    requireSamePaths();
+    const backupId = `backup-${tx.id}`;
+    change('backing_up', { switchAttempted: false });
+    requireStopped();
+    await ops.createPrecisionBackup(home, backupId, { ...backupOptions(), fromReleaseId: tx.fromReleaseId });
+    const backup = verifyPrecisionBackup(home, backupId);
+    savedWorkspaces.push(...(backup.workspaceDirs ?? []));
+    change('backing_up', { backupId });
+    requireStopped();
+    requireRelease(tx.targetRelease, tx.targetReleaseId);
+    change('switching', { switchAttempted: true });
+    switching = true;
+    await ops.atomicSwitchReleaseLink(home, tx.targetRelease.snapshotPath, { profile });
+    if (tx.action === 'rollback' && tx.restoreBackup) {
+      await waitForWriters(false);
+      await ops.restorePrecisionBackup(home, tx.restoreBackupId, backupOptions());
+    }
+    change('starting', { candidateStartAttempted: true });
+    await launch(tx.targetRelease);
+    const completed = finish('completed', { activeReleaseId: tx.targetReleaseId });
+    // Cleanup cannot turn an already committed activation into a rollback.
+    try { await ops.pruneOldReleasesAndBackups(home); }
+    catch (error) { console.error('旧版本清理失败。', describe(error)); }
+    return completed;
+  } catch (error) {
+    if (!stopped) {
+      const current = read();
+      if (current.phase === 'cancelled') return current;
+      if (!tx) throw error;
+    } else {
+      // The state rename is the commit point. A failed subsequent transaction
+      // rename must not reverse that commit. State readers repair it on exit.
+      let committed;
+      try { committed = readJson(paths.stateFile)?.lastResult; } catch {}
+      if (committed?.txId === txId && committed.status === 'completed') {
+        console.error('更新已完成，未能写入最后一步的记录。', describe(error));
+        return { ...tx, phase: 'completed', result: committed };
+      }
+    }
+    const failure = { error: describe(error), failedPhase: tx.phase, logTail: logTail(home) };
+    if (['queued', 'draining'].includes(tx.phase) && error?.code === 'SELF_UPDATE_BUSY_CHANGED') {
+      return finish('cancelled', { ...failure, code: error.code, activeReleaseId: tx.fromReleaseId, needsRecovery: false });
+    }
+    if (!stopped && tx.phase === 'stopping') {
+      const problem = await checkAfterStopFailure(home, oldOwner, ops);
+      if (problem) failure.error += ' ' + problem;
+      return finish('failed', { ...failure, activeReleaseId: problem ? null : tx.fromReleaseId, needsRecovery: !!problem });
+    }
+    if (error?.needsRecovery && !candidate) return finish('failed', { ...failure, activeReleaseId: null, needsRecovery: true });
+    if (!stopped) return finish('failed', { ...failure, activeReleaseId: tx.fromReleaseId });
+    try {
+      // Snapshot writer identities before shutdown rewrites processes.json.
+      // A failed release's configuration must never authorize signals to a
+      // different workspace. Observe any additional writers without killing.
+      let changedPaths, additionalPids;
+      try {
+        let current;
+        try { current = resolveRuntimePaths(home); } catch { /* Restore from the pinned configuration. */ }
+        trackedPids = mergeRuntimeWriters(trackedPids, collectRuntimeWriterPids(home, runtimePaths, ops));
+        if (current && !sameRuntimePaths(current, runtimePaths)) {
+          changedPaths = current;
+          additionalPids = collectRuntimeWriterPids(home, changedPaths, ops);
+        }
+        try { change('rolling_back', { ...failure, trackedPids }); }
+        catch (recordError) { failure.error += ` 无法记录恢复进度。 ${describe(recordError)}`; }
+      } finally {
+        await terminateCandidate(candidate, ops);
+      }
+      if (changedPaths) await waitForWriters(false, changedPaths, additionalPids);
+      await waitForWriters(!!candidate);
+      requireRelease(tx.fromRelease, tx.fromReleaseId);
+      if (switching) {
+        // The failed release may have damaged launch.json. Use the profile
+        // known before startup until the backup has restored that file.
+        await ops.atomicSwitchReleaseLink(home, tx.fromRelease.snapshotPath, { profile });
+        await waitForWriters(!!candidate);
+        // The restore can erase the only config naming a new workspace. Keep
+        // it protected even if this worker dies while relaunching the original.
+        savedWorkspaces.push(...workspaceDirectories(runtimePaths));
+        change('rolling_back', { workspaceDirs: [...new Set(savedWorkspaces)] });
+        await ops.restorePrecisionBackup(home, tx.backupId, backupOptions());
+        change('rolling_back', { restoredBackupId: tx.backupId });
+      }
+      await launch(tx.fromRelease, true);
+    } catch (recoveryError) {
+      return finish('failed', {
+        ...failure, error: `${failure.error} 恢复未完成。 ${describe(recoveryError)}`,
+        activeReleaseId: null, needsRecovery: true,
+      });
+    }
+    return finish(switching ? 'rolled_back' : 'failed', {
+      ...failure, restoredReleaseId: tx.fromReleaseId, activeReleaseId: tx.fromReleaseId,
+    });
+  } finally {
+    unlockLauncher();
+    if (tx) {
+      try { clearDrainProbe(home); } catch (error) { console.error('无法清理更新等待记录。', describe(error)); }
+    }
+    unlock();
+  }
+}
+
+if (import.meta.main) {
+  try {
+    const { values } = parseArgs({ options: { home: { type: 'string' }, tx: { type: 'string' } } });
+    if (!values.home || !values.tx) throw new Error('请指定 --home 和 --tx。');
+    const tx = await runUpdateTransaction(values.home, values.tx);
+    console.log(JSON.stringify({ txId: tx.id, phase: tx.phase }));
+    if (!['completed', 'cancelled'].includes(tx.phase)) process.exitCode = 1;
+  } catch (error) {
+    console.error(describe(error));
+    process.exitCode = 1;
+  }
+}

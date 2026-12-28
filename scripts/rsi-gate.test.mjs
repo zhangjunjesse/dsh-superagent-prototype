@@ -9,8 +9,14 @@ test('default check builds before serial npm package, worker, recovery and nativ
   const manifest = JSON.parse(readFileSync('package.json'))
   // The management integration tests import Jarvis through its compiled gateway.
   assert.deepEqual(manifest.scripts.check.split(/\s*&&\s*/), [
-    'pnpm typecheck', 'pnpm build', 'pnpm test', 'pnpm check:rsi',
+    'pnpm typecheck', 'pnpm build', 'pnpm test', 'pnpm run test:self-update', 'pnpm check:rsi',
   ])
+  const updateSuites = manifest.scripts['test:self-update'].split(/\s+/)
+  for (const path of ['jarvis/dsh/self-update.test.mjs', 'jarvis/dsh/self-update-worker.test.mjs',
+    'jarvis/dsh/self-update-api.test.mjs', 'jarvis/self-update-ui.test.mjs',
+    'jarvis/dsh/macos-control.test.mjs', 'jarvis/plain-language-copy.test.mjs']) {
+    assert.ok(updateSuites.includes(path), 'Missing self-update suite ' + path)
+  }
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), 'rsi-gate-')))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
   mkdirSync(join(cwd, 'scripts'))
@@ -45,6 +51,7 @@ test('default check builds before serial npm package, worker, recovery and nativ
     cwd, env: { ...process.env, NODE_TEST_CONTEXT: undefined }, encoding: 'utf8', shell: true, windowsHide: true, timeout: 12000,
   })
   const additionalSuites = ['jarvis/chat-send-ui.test.mjs', 'jarvis/plain-language-copy.test.mjs', 'jarvis/dsh/org-management-tools.test.mjs', 'jarvis/dsh/tool-catalog.test.mjs', 'jarvis/dsh/instance-lifecycle-api.test.mjs',
+    'jarvis/dsh/self-update-api.test.mjs',
     'jarvis/process-runtime/research-draft-native-binding.test.mjs',
     'jarvis/dsh/gateway.test.mjs', 'jarvis/dsh/gateway-delivery.test.mjs', 'jarvis/dsh/organization-gateway.test.mjs', 'jarvis/autonomous-delegation-closure.test.mjs',
     'jarvis/dsh/credentials.test.mjs', 'jarvis/model-test-ui.test.mjs', 'jarvis/model-test/service.test.mjs',
