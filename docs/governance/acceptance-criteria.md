@@ -548,6 +548,15 @@ git diff --cached --quiet
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,275` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `e128262f462c18bf0362973272c69bca7723dc2a188acc03082fd77f5bbcb933`）。
 2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
 
+### 2026-12-30 · 已结束委派工单查询与共享已结束工单逐一清理专项验收（分支 `fix/ended-ticket-query-and-shared-ended-cancel`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-5657`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-matter-control.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/v2-projects-matters-ui.test.mjs jarvis/projects-matters.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/plain-language-copy.test.mjs`：**361/361 通过**（0 失败），覆盖共享活跃/受阻/`unavailable`/`unknown`/`not_found` 与 `ghostWork`/`pause`/`resume`/`answer`/`review` 均返回 `409`、共享 `stopped`/`completed` 工单逐一取消或完成隔离、多工单混合防误闭、已发送停止恢复、`artifactsPreserved === true` 与本地/前序交付物合并缓存及非布尔值隔离。
+   - `pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/v2-material-grant.spec.ts tests/autonomous-execution-closure.spec.ts tests/worker-reports-transaction.spec.ts`：**4/4 文件、78/78 用例通过**（0 失败），覆盖实时委派触发消费授权与已结束主单/已结束最新分配/取消中主单安全查询及多分配续跑、`artifactsPreserved` 保留与纯本地交付直接映射。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6280` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
+2. **独立盲审签发**：Gemini Pro 两轮独立只读对抗审查，Round 2 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
 ### 2026-12-30 · 顶部提示栏范围过滤与已结束事项遗留受阻工单识别专项验收（分支 `fix/attention-bar-and-blocked-ghost-works`）
 
 1. **构建与回归实测（最终代码编辑后执行 `task-5258`）**：
@@ -556,3 +565,12 @@ git diff --cached --quiet
    - 定向 `jarvis/projects-matters-ui.test.mjs` 纯分类与问询/工单边界用例：**11/11 通过**（0 失败、全部通过）。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6,277` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）；`pnpm exec vitest run --maxWorkers=2 tests/docs.spec.ts tests/class-docs.spec.ts`：**8/8 通过**。
 2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 已结束委派工单查询与共享已结束工单逐一清理专项验收（分支 `fix/ended-ticket-query-and-shared-ended-cancel`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-5657`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-matter-control.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/v2-projects-matters-ui.test.mjs jarvis/projects-matters.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/plain-language-copy.test.mjs`：**361/361 通过**（0 失败），覆盖共享活跃/受阻/`unavailable`/`unknown`/`not_found` 与 `ghostWork`/`pause`/`resume`/`answer`/`review` 均返回 `409`、共享 `stopped`/`completed` 工单逐一取消或完成隔离、多工单混合防误闭、已发送停止恢复、`artifactsPreserved === true` 与本地/前序交付物合并缓存及非布尔值隔离。
+   - `pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/v2-material-grant.spec.ts tests/autonomous-execution-closure.spec.ts tests/worker-reports-transaction.spec.ts`：**4/4 文件、78/78 用例通过**（0 失败），覆盖实时委派触发消费授权与已结束主单/已结束最新分配/取消中主单安全查询及多分配续跑、`artifactsPreserved` 保留与纯本地交付直接映射。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6280` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
+2. **独立盲审签发**：Gemini Pro 两轮独立只读对抗审查，Round 2 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。

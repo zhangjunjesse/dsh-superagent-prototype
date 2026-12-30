@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { messageId } from '../src/app/delivery.ts'
@@ -25,8 +25,8 @@ function configuration(id: string): ProcessRuntimeConfig {
       : { allowedParents: ['parent'] }) }
 }
 type Context = { runtime: ProcessRuntime; call(name: string, args: unknown): Promise<any> }
-function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
-  blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
+function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: ProcessRun, context: Context) => Promise<void>; parentWorker?: (request: ProcessRun, context: Context) => Promise<void>; beforeReview?: () => Promise<void>; parentTools?: ProcessRuntimeConfig['workerTools']; holdPreparation?: boolean; holdWorker?: boolean; holdQuery?: boolean; deferReview?: boolean; dropAck?: boolean; materials?: TaskMaterialProvider;
+  materialGrants?: ProcessHost['materialGrants']; blockedRouter?: (turn: NativeTurn) => Promise<void> } = {}) {
   const configs = { parent: configuration('parent'), child: configuration('child') }
   if (options.holdPreparation) configs.child.deterministicPreparation = false
   if (options.parentTools) configs.parent.workerTools = options.parentTools
@@ -39,6 +39,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
   const open = (id: 'parent' | 'child') => {
     const host: ProcessHost = {
       ...(id === 'parent' && options.inspect ? { inspectDelegation: options.inspect } : {}),
+      ...(id === 'parent' && options.materialGrants ? { materialGrants: options.materialGrants } : {}),
       ...(id === 'parent' ? { taskMaterials: options.materials ?? (() => ({ requirements: [], facts: [] })) } : {}),
       async run(request) {
         calls.push({ instance: id, request })
@@ -83,7 +84,10 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       if (turn.policy.role === 'orchestrator' && !['candidate', 'result_review'].includes(input.kind) || turn.policy.role === 'worker' && !input.ticket_id && !input.trigger_id) return
       const request = processRunOf({ ...turn, text }, turn.policy); calls.push({ instance: id, request })
       if (turn.policy.role === 'orchestrator') {
-        if (id === 'parent' && input.kind === 'result_review' && options.deferReview) return
+        if (id === 'parent' && input.kind === 'result_review') {
+          if (options.deferReview) return
+          await options.beforeReview?.()
+        }
         await routeOriginal(turn, 'Read delegated bounded files', id === 'parent' && !String(input.text).includes('local-only') ? 'child' : undefined)
         return
       }
@@ -93,6 +97,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
       if (!stops.slice(previousStops).includes(request.sessionKey)) {
         const call = (name: string, args: unknown) => turn.tool(name, args) as Promise<any>
         if (options.worker && id === 'child') await options.worker(request, { runtime: nodes[id], call })
+        else if (options.parentWorker && id === 'parent') await options.parentWorker(request, { runtime: nodes[id], call })
         else await call('orchestrator_report', { state: 'ready', summary: `${id}: verified marker evidence` })
       }
     }, { cancel: sessionId => { if (sessionId.startsWith('worker-')) { const sessionKey = `worker:${sessionId.slice('worker-'.length)}`; stops.push(sessionKey); waits.get(sessionKey)?.() } } })
@@ -950,3 +955,91 @@ it('keeps a restart shell blocker inside the child through Router admission and 
     await h.nodes.parent.close()
   }
 }, 20000)
+
+it('queries ended delegated tickets without calling expired consumer grants or clobbering cached snapshots', async () => {
+  const deniedOnEnded = vi.fn(() => {
+    throw Object.assign(new Error('Current consumer grant is not active'), { code: 'MATERIAL_DENIED' })
+  })
+  let endedTicketId: string | undefined
+  const releaseReview = Promise.withResolvers<void>()
+  const reviewReached = Promise.withResolvers<void>()
+  const listSpy = vi.fn((binding: { ticketId: string }) => {
+    if (endedTicketId && binding.ticketId === endedTicketId) return deniedOnEnded()
+    return []
+  })
+  const grants = {
+    authorizeMaterialGrant: vi.fn(),
+    listFinalizedArtifacts: listSpy,
+  } as unknown as NonNullable<ProcessHost['materialGrants']>
+  const h = pair({
+    materialGrants: grants,
+    beforeReview: async () => {
+      reviewReached.resolve()
+      await releaseReview.promise
+    },
+    worker: async (request, { call }) => {
+      writeFileSync(join(request.workspace!, 'child.txt'), 'delegated deliverable')
+      await call('orchestrator_report', { state: 'ready', summary: 'child delivered artifact', artifacts: [{ path: 'child.txt', title: 'Child deliverable' }] })
+    },
+    parentWorker: async (request, { call }) => {
+      writeFileSync(join(request.workspace!, 'summary.md'), 'parent local summary')
+      await call('orchestrator_report', { state: 'ready', summary: 'local finished', artifacts: [{ path: 'summary.md', title: 'Parent summary' }] })
+    },
+  })
+  try {
+    await h.nodes.parent.chat({ id: 'u-ended-query', text: 'Inspect delegated evidence and finish cleanly.' })
+    await reviewReached.promise
+    const liveState = await h.until(state => state.delegations.outgoing[0]?.snapshot?.artifacts?.length === 1 && 'items' in state.works && (state.works.items?.length ?? 0) > 0)
+    const workRef = (liveState.works as { items: { workRef: string }[] }).items[0]!.workRef
+    const liveProjection = await h.nodes.parent.gatewayRequest({
+      operation: 'query',
+      input: { operation: 'get', workRef },
+    }) as Record<string, unknown>
+    expect(liveProjection.artifactsPreserved).toBeUndefined()
+    expect(listSpy.mock.calls.length).toBeGreaterThan(0)
+
+    releaseReview.resolve()
+    const done = await h.until(state => state.tickets[0]?.ended?.outcome === 'completed')
+    endedTicketId = done.tickets[0]!.id
+    const beforeCalls = listSpy.mock.calls.length
+    const getProjection = await h.nodes.parent.gatewayRequest({
+      operation: 'query',
+      input: { operation: 'get', workRef },
+    }) as Record<string, unknown>
+    const eventsProjection = await h.nodes.parent.gatewayRequest({
+      operation: 'events',
+      conversationId: 'process:parent',
+      workRefs: [workRef],
+      cursor: 0,
+      limit: 20,
+    }) as { works: Record<string, unknown>[] }
+    expect(getProjection.status).toBe('completed')
+    expect(getProjection.artifactsPreserved).toBe(true)
+    expect(getProjection.artifacts).toEqual([])
+    expect(eventsProjection.works[0]!.artifactsPreserved).toBe(true)
+    expect(eventsProjection.works[0]!.artifacts).toEqual([])
+    expect(deniedOnEnded).not.toHaveBeenCalled()
+    expect(listSpy).toHaveBeenCalledTimes(beforeCalls)
+
+    // Non-delegated local-only ended ticket preserves direct local taskFiles without artifactsPreserved.
+    const localChat = await h.nodes.parent.chat({ id: 'u-local-ended', text: 'Read local-only marker.' })
+    expect(localChat.status).toBe('complete')
+    const localDone = await h.until(state => state.tickets.some(t => t.id !== endedTicketId && t.ended?.outcome === 'completed')
+      && ((state.works as { items?: { workRef: string }[] }).items?.length ?? 0) === 2)
+    const localTicket = localDone.tickets.find(t => t.id !== endedTicketId)!
+    const localRef = (localDone.works as { items: { workRef: string }[] }).items.find(w => w.workRef !== workRef)!.workRef
+    let localProj!: { status: string; artifactsPreserved?: boolean; artifacts: { title: string }[] }
+    await vi.waitFor(async () => {
+      localProj = await h.nodes.parent.gatewayRequest({
+        operation: 'query',
+        input: { operation: 'get', workRef: localRef },
+      }) as typeof localProj
+      expect(localProj.status).toBe('completed')
+    }, { timeout: 4000, interval: 25 })
+    expect(localTicket.ended?.outcome).toBe('completed')
+    expect(localProj.artifactsPreserved).toBeUndefined()
+    expect(localProj.artifacts.map(a => a.title)).toContain('Parent summary')
+  } finally {
+    releaseReview.resolve()
+  }
+}, 15000)
