@@ -12,7 +12,7 @@ import { KV } from '../kv.ts'
 import { DecisionRecordSchema, type DecisionInput } from './worker-decisions.ts'
 import { inheritProjectProfiles, readProjectProfile, renderProjectProfile, resolveProjectProfile, type ProjectProfileBinding,
   type ProjectProfileInput, type ProjectRevision } from './project-profile.ts'
-import { loadVersionedSkills, promptFile, resolvePromptSkills, roleRepositories, SOURCE_SKILL_NAMESPACE, type RoleSkill } from './skill-files.ts'
+import { canonicalRoleSkill, loadVersionedSkills, promptFile, resolvePromptSkills, roleRepositories, SOURCE_SKILL_NAMESPACE, type RoleSkill } from './skill-files.ts'
 import { buildRoleContext, ChannelProfileSchema, RepoRoleSchema, PreviewChoiceSchema, type ChannelProfile, type RepoRole,
   type RoleContextInput } from '../process-runtime/role-guidance.ts'
 
@@ -284,11 +284,19 @@ function scopedText(text: string, template: ScopedTemplate | undefined) {
 
 function checkOverride(text: string, role: RepoRole, name: string) {
   // Conflicting instructions require a deliberate edit. Report the section without echoing its private contents.
-  const author = /\bgit\s+push\b|\bgh\s+pr\s+(?:create|edit)\b|\bpush (?:the |a |your )?(?:commits?|branch|to )|\bpr_number\b|推送(?:代码|分支|到远端)|(?:立即|必须|请|然后|直接)推送|(?:创建|更新|发起)\s*PR\b/i
-  const merge = /\b(?:gh\s+)?pr\s+merge\b|\benable auto-merge for\b|(?:立即|必须|请|然后|直接)合并/i
+  const rawAuthorCmd = /\bgit\s+push\b|\bgh\s+pr\s+(?:create|edit)\b|\bpush (?:the |a |your )?(?:commits?|branch|to )|\bpr_number\b/i
+  const pushProse = /推送(?:代码|分支|到远端)|(?:立即|必须|请|然后|直接)推送/
+  const prProse = /(?:创建|更新|发起)\s*PR\b/i
+  const rawMergeCmd = /\b(?:gh\s+)?pr\s+merge\b|\benable auto-merge for\b/i
+  const proseMerge = /(?:立即|必须|请|然后|直接)合并/i
+  const negated = /(?:禁止|不得|不要|不可|不能|无需|不允许|严禁|切勿|不准|请勿|(?<![\u4e00-\u9fa5])勿(?:推送|合并|执行|使用)|\bnever\b|\bdo not\b|\bmust not\b|\bdon't\b)/i
+  const gatedAuthorProse = /(?:获准|授权后|批准后)\s*(?:建或更新|创建\s*[\/／]\s*更新|创建或更新|更新|创建)\s*PR\s*才|(?:(?:原|当前)?授权终点(?:包含|含)|在授权内)\s*(?:建或更新|创建\s*[\/／]\s*更新|创建或更新|更新|创建)\s*PR/i
   for (const clause of text.split(/[。！；，,;\n]|\.\s/)) {
-    if (/(?:禁止|不得|不要|不可|不能|无需|不允许|严禁|\bnever\b|\bdo not\b|\bmust not\b|\bdon't\b)/i.test(clause)) continue
-    if ((role !== 'branch-write' && author.test(clause)) || (role !== 'release-merge' && merge.test(clause)))
+    const scrubbed = clause.replace(/(?:切勿|请勿|勿|不得|不要|禁止|不准|不)\s*传(?:入)?\s*[`'"]?pr_number[`'"]?(?:\s*参数)?/gi, '')
+    if (negated.test(scrubbed)) continue
+    const authorAllowed = gatedAuthorProse.test(scrubbed) && !/(?:立即|必须|直接)/.test(scrubbed)
+    if ((role !== 'branch-write' && (rawAuthorCmd.test(scrubbed) || pushProse.test(scrubbed) || (prProse.test(scrubbed) && !authorAllowed))) ||
+        (role !== 'release-merge' && (rawMergeCmd.test(scrubbed) || proseMerge.test(scrubbed))))
       throw new Error(`自定义内容“${name}”包含与本次仓库权限冲突的操作，请核对后再试。原文仍保留在提示词设置中。`)
   }
 }
@@ -380,7 +388,10 @@ function scopedSkills(entries: [string, string][], context: ResolvedContext): [s
   // Keep the same single selected card as the native session's workspace check and skill cache.
   const selected = [roleSkill, context.release ? projectProfile?.runbook : undefined].filter((name): name is string => !!name)
   const catalog = loadVersionedSkills()
-  const scoped = entries.filter(([name]) => !catalog.has(name) || selected.includes(name)).map(([name, content]): [string, string] => {
+  const scoped = entries.filter(([name]) => {
+    const canonical = canonicalRoleSkill(name) ?? name
+    return !catalog.has(canonical) || selected.includes(canonical)
+  }).map(([name, content]): [string, string] => {
     if (name !== 'github' || (repoRole === 'branch-write' && external)) {
       if (!Object.hasOwn(sourceSkills, name) || content !== builtInParts()[`skill/${name}` as PartKey].text) checkOverride(content, repoRole, name)
       return [name, content]

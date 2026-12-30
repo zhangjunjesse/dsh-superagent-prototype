@@ -3456,6 +3456,7 @@ export class ProcessManager {
       return this.status();
     } catch (error) {
       item.phase = 'failed';
+      item.error ||= error?.message || String(error);
       this.finishStartup(item, 'failed');
       await this.#closeVerification(item);
       throw error;

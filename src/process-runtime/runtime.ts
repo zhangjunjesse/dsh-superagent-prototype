@@ -1,7 +1,9 @@
 /** Independent business owner of the original complete Superagent; native DSH stays shared. */
 import { buildRoleContext, roleGuidance, type ChannelProfile, type RepoRole } from './role-guidance.ts'
 export { buildRoleContext, fixedRoleInstructions } from './role-guidance.ts'
-export { loadVersionedSkills } from '../app/skill-files.ts'
+import { Prompts } from '../app/prompts.ts'
+import { loadVersionedSkills, selectedRoleSkills } from '../app/skill-files.ts'
+export { canonicalRoleSkill, loadVersionedSkills } from '../app/skill-files.ts'
 export { routerInboxOwns } from '../app/sessions.ts'
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
@@ -1575,3 +1577,50 @@ export class ProcessRuntime {
 
 }
 export { verifiedDelegationArtifacts } from './delegation-contract.ts'
+
+/** Read-only check verifying an instance's saved prompt revision can assemble its startup coordinator (and optional worker) prompts cleanly without writing SQLite. */
+export function checkStoredStartupPrompts(stateDir: string, selectedSkills: readonly string[] = [],
+  { includeWorker = false }: { includeWorker?: boolean } = {}) {
+  const file = join(stateDir, 'orchestrator.sqlite')
+  const db = verificationDatabase(file)
+  if (!db) return { ok: true, revision: 0 }
+  try {
+    const kv = new Map(db.prepare('SELECT key, value FROM kv').all().map(row => [String(row.key), String(row.value)]))
+    const get = (key: string) => { const raw = kv.get(key); return raw === undefined ? undefined : JSON.parse(raw) }
+    const store = {
+      get,
+      set() { throw new Error('Read-only store') },
+      delete() { throw new Error('Read-only store') },
+      atomic: <T>(fn: () => T) => fn(),
+      committedVersions: () => undefined,
+      settings: () => {
+        const rev = get(KV.settings.revision)
+        const ver = typeof rev === 'number' ? get(KV.settings.version(rev)) as { settings?: unknown } | undefined : undefined
+        return SettingsSchema.parse(ver?.settings ?? {})
+      },
+    } as unknown as Store
+    const prompts = new Prompts(store, () => 200_000, () => [], () => false)
+    const version = prompts.current()
+    const roles = selectedRoleSkills(selectedSkills)
+    const orchestratorSkill = roles.has('sj-coordinator') ? 'sj-coordinator' as const
+      : roles.has('sj-requirements') ? 'sj-requirements' as const : undefined
+    const orchestratorContext = { channelProfile: 'standalone' as const, repoRole: 'none' as const,
+      ...(orchestratorSkill ? { roleSkill: orchestratorSkill } : {}) }
+    prompts.compose(version.config, 'orchestrator', undefined, orchestratorContext)
+    prompts.skills(version.config, orchestratorContext)
+    if (includeWorker) {
+      const qa = roles.has('sj-qa-verifier'), audit = roles.has('sj-quality-reviewer')
+      const workerRepoRole = !roles.has('sj-requirements') && qa !== audit ? 'read-verify' as const : 'none' as const
+      const workerSkill = roles.has('sj-requirements') ? 'sj-requirements' as const
+        : qa !== audit ? (qa ? 'sj-qa-verifier' as const : 'sj-quality-reviewer' as const)
+        : roles.has('sj-coordinator') && roles.size === 1 ? 'sj-coordinator' as const : undefined
+      const workerContext = { channelProfile: 'standalone' as const, repoRole: workerRepoRole,
+        ...(workerSkill ? { roleSkill: workerSkill } : {}) }
+      prompts.compose(version.config, 'worker', undefined, workerContext)
+      prompts.skills(version.config, workerContext)
+    }
+    return { ok: true, revision: version.revision }
+  } finally {
+    db.close()
+  }
+}

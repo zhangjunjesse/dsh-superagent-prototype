@@ -162,6 +162,26 @@ function checkFile(path: string, singleLink: boolean) {
     throw new Error(`技能文件无效，请检查 ${path}`)
 }
 
+function validateReferencePath(resourceDirectory: string, target: string, local: boolean, singleLink: boolean, cardPath: string) {
+  const parts = target.split('/')
+  const validFormat = local
+    ? parts[0] === 'references' && parts.length >= 2 && target.endsWith('.md') &&
+      parts.slice(1).every(part => /^[\w-][\w.-]*$/.test(part) && part !== '.' && part !== '..')
+    : /^references\/[\w-][\w.-]*\.md$/.test(target)
+  if (!validFormat) throw new Error(`技能参考文件路径无效，请检查 ${cardPath}`)
+  let current = resolve(resourceDirectory)
+  for (let index = 0; index < parts.length - 1; index++) {
+    current = join(current, parts[index]!)
+    const stat = lstatSync(current, { throwIfNoEntry: false })
+    if (!stat?.isDirectory() || stat.isSymbolicLink() || realpathSync(current) !== current) {
+      throw new Error(`技能参考文件路径无效，请检查 ${join(resourceDirectory, target)}`)
+    }
+  }
+  const reference = join(current, parts.at(-1)!)
+  checkFile(reference, singleLink)
+  return { path: reference, text: singleLink ? packaged(reference).text : undefined }
+}
+
 type CardSource = 'package' | 'workspace' | 'inspection'
 const discovered = new WeakMap<VersionedSkill, CardSource>()
 function readCard(path: string, name: string, kind: VersionedSkill['kind'], source: CardSource = 'package'): VersionedSkill {
@@ -174,10 +194,7 @@ function readCard(path: string, name: string, kind: VersionedSkill['kind'], sour
   const references = [...new Set(Array.from(skill.content.matchAll(/\]\((references\/[^)]+)\)/g), match => match[1]!))]
   if (!local && !references.length) throw new Error(`技能缺少参考文件链接，请检查 ${path}`)
   for (const target of references) {
-    if (!/^references\/[\w-][\w.-]*\.md$/.test(target)) throw new Error(`技能参考文件路径无效，请检查 ${path}`)
-    const reference = join(resourceDirectory, target)
-    checkFile(reference, source !== 'package')
-    if (source !== 'package') packaged(reference)
+    validateReferencePath(resourceDirectory, target, local, source !== 'package', path)
   }
   const card = Object.freeze({ ...skill, kind, resourceDirectory, references: Object.freeze(references) })
   discovered.set(card, source)
@@ -231,6 +248,11 @@ const roleNames = new Map<string, RoleSkill>([
   ['sj-ops', 'sj-release-ops'],
 ])
 for (const name of Object.keys(roleRepositories) as RoleSkill[]) roleNames.set(name, name)
+
+/** Resolves canonical role cards and legacy role aliases to the packaged role skill name. */
+export function canonicalRoleSkill(name: string): RoleSkill | undefined {
+  return roleNames.get(name)
+}
 
 /** External skills can have unrelated names. Only recognized role selections influence the prompt. */
 export function selectedRoleSkills(values: readonly string[]): Set<RoleSkill> {
@@ -332,10 +354,11 @@ loadVersionedSkills.resolveSkillFiles = resolveSkillFiles
 
 /** Resolve only links declared by this card and check again in case a file has been replaced. */
 export function readSkillReference(skill: VersionedSkill, target: string): string {
-  if (!discovered.has(skill) || !skill.references.includes(target)) throw new Error(`技能 ${skill.name} 未列出这个参考文件`)
-  const path = join(skill.resourceDirectory, target)
-  checkFile(path, discovered.get(skill) !== 'package')
-  return packaged(path).text
+  const source = discovered.get(skill)
+  if (!source || !skill.references.includes(target)) throw new Error(`技能 ${skill.name} 未列出这个参考文件`)
+  const singleLink = source !== 'package'
+  const validated = validateReferencePath(skill.resourceDirectory, target, source === 'workspace', singleLink, skill.path)
+  return validated.text ?? packaged(validated.path).text
 }
 
 /** Retain saved skills verbatim. Add only explicitly selected disk skills, once, without modifying a prompt revision. */

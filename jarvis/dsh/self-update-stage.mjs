@@ -16,7 +16,7 @@ import { buildEnv, latestLaunchUrl, readLaunchConfig, redactTokens, startService
 import * as dependencyStore from './dependency-store.mjs';
 import {
   SELF_UPDATE_DIR_NAME, UPDATER_PROTECTED_FILES, computeDependencyHash, computeSnapshotIntegrity, detectRunningRelease,
-  registerStagedRelease, resolveNode24Executable, resolveSelfUpdatePaths, verifyNode24Executable,
+  registerStagedRelease, resolveNode24Executable, resolveRuntimePaths, resolveSelfUpdatePaths, verifyNode24Executable,
   verifySnapshotIntegrity, writeJsonAtomic,
 } from './self-update.mjs';
 
@@ -428,6 +428,87 @@ export async function startWithRunningUpdater(current, home, deps) {
 export const RUNNING_UPDATER_INCOMPATIBLE_MESSAGE = '当前运行版本的升级程序启动不了新版本，从网页点升级会在启动这一步失败并自动退回。' +
   '请加 --allow-updater-bootstrap 重新准备，再在本仓库执行 node scripts/self-update-control.mjs apply --home <工作区目录> --release <版本编号> 完成这次切换。';
 
+// Read-only candidate compatibility check against the live profile's saved
+// organizations, workspace skills, SQLite stores and startup prompt revisions.
+// Skipped only when this home has no saved organizations yet (for example an
+// isolated test workspace).
+export function checkLiveHomeCompatibility(homePath, snapshotPath, { nodePath = process.execPath, env = process.env } = {}) {
+  const { rootDir } = resolveRuntimePaths(homePath);
+  const configFile = join(rootDir, 'system-config.json');
+  if (!existsSync(configFile)) return { status: 'skipped', warnings: [] };
+  const probeScript = `
+    import { existsSync, readFileSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { pathToFileURL } from 'node:url';
+    const [snap, rootDir] = process.argv.slice(1);
+    const { HealthInspector } = await import(pathToFileURL(join(snap, 'jarvis/process-runtime/health-inspector.mjs')).href);
+    const { canonicalRoleSkill, checkStoredStartupPrompts } = await import(pathToFileURL(join(snap, 'lib/process-runtime.js')).href);
+    const { readOriginalAdoption } = await import(pathToFileURL(join(snap, 'jarvis/process-runtime/original-adoption.mjs')).href);
+    const cfg = JSON.parse(readFileSync(join(rootDir, 'system-config.json'), 'utf8'));
+    if (!Array.isArray(cfg?.nodes) || !cfg.nodes.length) {
+      console.log(JSON.stringify({ status: 'skipped', errors: [], warnings: [] }));
+      process.exit(0);
+    }
+    const inspector = new HealthInspector({});
+    const errors = [], warnings = [];
+    const rootState = join(rootDir, 'instances', 'root', 'state');
+    if (existsSync(join(rootState, 'original-adoption.json'))) {
+      try { readOriginalAdoption(rootState); }
+      catch (err) { errors.push({ orgId: 'root', name: '集团中枢', code: 'original-adoption', message: err.message }); }
+    }
+    let processes;
+    try { processes = JSON.parse(readFileSync(join(rootDir, 'processes.json'), 'utf8')); } catch {}
+    const activeChildren = new Set(Array.isArray(processes?.instances)
+      ? processes.instances.filter(r => r?.instanceId && r.instanceId !== 'root' && !r.explicitlyStopped && ['running', 'starting'].includes(r.phase)).map(r => r.instanceId)
+      : []);
+    for (const node of cfg.nodes) {
+      if (typeof node?.id !== 'string' || !/^[a-z][a-z0-9-]{0,47}$/.test(node.id)) {
+        errors.push({ orgId: String(node?.id ?? ''), name: String(node?.name ?? node?.id ?? '未知部门'), code: 'node-id', message: '部门编号无效，请检查组织配置。' });
+        continue;
+      }
+      const stateDir = join(rootDir, 'instances', node.id, 'state');
+      const workerSkills = Array.isArray(node.workerSkills) ? node.workerSkills : [];
+      const roleSkills = workerSkills.map(s => canonicalRoleSkill?.(s) ?? s).filter(s => s.startsWith('sj-'));
+      const health = await inspector.checkStartup({ node: { ...node, instanceId: node.id, stateDir }, roleSkills });
+      for (const issue of health.issues.filter(i => !i.code.startsWith('model-'))) {
+        errors.push({ orgId: node.id, name: node.name || node.id, code: issue.code, message: issue.message });
+      }
+      if (health.issues.some(i => i.code === 'sqlite')) continue;
+      try {
+        checkStoredStartupPrompts(stateDir, workerSkills, { includeWorker: node.id !== 'root' });
+      } catch (err) {
+        const entry = { orgId: node.id, name: node.name || node.id, code: 'startup-prompt', message: err.message };
+        if (node.id === 'root' || activeChildren.has(node.id)) errors.push(entry);
+        else warnings.push(entry);
+      }
+    }
+    console.log(JSON.stringify({ status: errors.length ? 'failed' : 'passed', errors, warnings }));
+  `;
+  const probeEnv = buildEnv({}, { PATH: env.PATH, LANG: env.LANG, SystemRoot: env.SystemRoot }, nodePath);
+  let parsed;
+  try {
+    const out = execFileSync(nodePath, ['--input-type=module', '-e', probeScript, snapshotPath, rootDir], {
+      cwd: snapshotPath, env: probeEnv, timeout: 60_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const lastLine = out.trim().split('\n').filter(Boolean).at(-1) ?? '';
+    parsed = JSON.parse(lastLine);
+  } catch (error) {
+    const detail = [error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message;
+    throw Object.assign(new Error(redactTokens(`无法核对新版本与现有组织数据的兼容性。\n${detail.slice(-2048)}`)), {
+      code: 'LIVE_COMPATIBILITY_FAILED', issues: [],
+    });
+  }
+  const warnings = (parsed.warnings ?? []).map(w => ({ ...w, message: redactTokens(String(w?.message ?? '')) }));
+  if (parsed.errors?.length) {
+    const summary = parsed.errors.map(issue => `${issue.name}（${issue.orgId}）[${issue.code}]: ${issue.message}`).join('\n');
+    throw Object.assign(new Error(redactTokens(`新版本与现有组织数据不兼容，已在打包阶段拦下：\n${summary}`)), {
+      code: 'LIVE_COMPATIBILITY_FAILED', issues: parsed.errors, warnings,
+    });
+  }
+  return { status: parsed.status ?? 'passed', warnings };
+}
+
 async function stagingBoot({ nodePath, dshPackage, releaseId, snapshotPath, metaDir, skipChrome, current, allowUpdaterBootstrap }) {
   const home = mkdtempSync(join(tmpdir(), 'superjarvis-stage-'));
   // Do not inherit model keys, live profile paths, a browser profile or a user's local credential source.
@@ -528,6 +609,7 @@ export async function stageRelease({
     // Run the verifier shipped with the updater, never a replacement supplied by the candidate.
     const health = JSON.parse(run(snapshotPath, nodePath, [packageHealth, snapshotPath], env));
     if (!health.files?.includes('/jarvis/') || !health.digest) throw new Error('未能确认发布包里的工作台文件完整。');
+    const liveCompatibility = checkLiveHomeCompatibility(homePath, snapshotPath, { nodePath, env });
     // The isolated process reads this identity during boot. No digest or registration is available until checks pass.
     if (!skipStagingBoot) {
       dshPackage ??= existsSync(join(homePath, 'launch.json')) ? readLaunchConfig(homePath).dshPackage : process.env.JARVIS_DSH_PACKAGE;
@@ -548,8 +630,10 @@ export async function stageRelease({
       checks: {
         typecheck: skipChecks ? 'skipped' : true, build: skipChecks ? 'skipped' : true,
         plainLanguage: skipChecks ? 'skipped' : true, packageHealth: true,
+        liveCompatibility: liveCompatibility.status === 'skipped' ? 'skipped' : true,
         smoke: skipStagingBoot ? 'skipped' : true, chrome: browser.status, runningUpdater,
       },
+      ...(liveCompatibility.warnings?.length ? { liveCompatibilityWarnings: liveCompatibility.warnings } : {}),
       requiresUpdaterBootstrap: runningUpdater === false,
       packageHealth: health, browser,
       screenshots: browser.status === 'passed' ? [{ file: 'workbench.png', caption: '工作台' }] : [],

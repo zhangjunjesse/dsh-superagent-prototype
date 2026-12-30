@@ -93,7 +93,8 @@ function rootRunning(paths, pid, startedAt, releasing) {
   const startup = root.startup?.state;
   if (root.phase === 'failed' || root.error || root.startup?.error ||
       ['failed', 'blocked', 'cancelled', 'interrupted'].includes(startup)) {
-    throw new Error('集团启动失败，请检查运行日志。');
+    const detail = redactTokens(root.error || root.startup?.error || '').trim();
+    throw new Error(detail ? `集团启动失败：${detail}` : '集团启动失败，请检查运行日志。');
   }
   // The manager publishes running before resuming its lifecycle participant.
   return root.phase === 'running' && !root.cleanupPending && (!releasing || !root.executionHeld)
@@ -135,7 +136,8 @@ function childReadiness(paths, ids, pid, startedAt, isPidAlive) {
     const child = rows[0];
     if (child?.error || child?.startup?.error || child?.phase === 'failed' ||
         ['blocked', 'failed', 'cancelled', 'interrupted'].includes(child?.startup?.state)) {
-      throw new Error(`部门 ${id} 启动失败，请检查运行日志。`);
+      const detail = redactTokens(child?.error || child?.startup?.error || '').trim();
+      throw new Error(detail ? `部门 ${id} 启动失败：${detail}` : `部门 ${id} 启动失败，请检查运行日志。`);
     }
     if (child?.startup?.state !== 'ready' || child.phase !== 'running' ||
         child.executionHeld || child.cleanupPending || child.explicitlyStopped ||

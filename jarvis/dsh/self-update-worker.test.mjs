@@ -1091,3 +1091,72 @@ for (const failure of ['restore', 'restart', 'health', 'replacement owner']) {
     assert.equal(verifyPrecisionBackup(f.home, result.backupId).fromReleaseId, f.fromReleaseId);
   });
 }
+
+for (const kind of ['root', 'child']) {
+  test('verification preserves redacted ' + kind + ' startup error detail when rollback occurs', async t => {
+    const f = fixture(t, { customState: true });
+    writeJsonAtomic(join(f.stateDir, 'root-runtime-intent.json'), { desiredRunning: true, confirmed: true });
+    if (kind === 'child') {
+      writeJsonAtomic(join(f.stateDir, 'system-config.json'), {
+        nodes: [{ id: 'root', parent: null }, { id: 'qa', parent: 'root' }],
+      });
+      writeJsonAtomic(join(f.stateDir, 'processes.json'), {
+        hostPid: 56780,
+        at: new Date().toISOString(),
+        instances: [{ instanceId: 'root', phase: 'running' }, { instanceId: 'qa', phase: 'running' }],
+      });
+    }
+    let time = 0;
+    const result = await f.run(f.queue(), {
+      now: () => time, pollMs: 10, delay: async ms => { time += ms; },
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/api/health')) {
+          const base = await f.deps.fetchImpl(url, opts);
+          const health = await base.json();
+          const phase = f.getTx().phase;
+          const at = new Date().toISOString();
+          if (kind === 'root' && phase === 'verifying') {
+            writeJsonAtomic(join(f.stateDir, 'processes.json'), {
+              hostPid: health.pid,
+              at,
+              instances: [{ instanceId: 'root', phase: 'failed', error: '自定义内容冲突 ?token=' + 't'.repeat(43) }],
+            });
+          } else if (kind === 'child' && phase === 'verifying') {
+            writeJsonAtomic(join(f.stateDir, 'processes.json'), {
+              hostPid: health.pid,
+              at,
+              instances: [{ instanceId: 'root', phase: 'running', executionHeld: true, startup: { state: 'ready' } }],
+            });
+          } else if (kind === 'child' && phase === 'releasing') {
+            writeJsonAtomic(join(f.stateDir, 'processes.json'), {
+              hostPid: health.pid,
+              at,
+              instances: [
+                { instanceId: 'root', phase: 'running', executionHeld: false, startup: { state: 'ready' } },
+                { instanceId: 'qa', phase: 'failed', error: '技能缺失 ?token=' + 'q'.repeat(43) },
+              ],
+            });
+          } else {
+            const rootOk = { instanceId: 'root', phase: 'running', executionHeld: false, startup: { state: 'ready' } };
+            const childOk = { instanceId: 'qa', phase: 'running', executionHeld: false, startup: { state: 'ready' } };
+            writeJsonAtomic(join(f.stateDir, 'processes.json'), {
+              hostPid: health.pid,
+              at,
+              instances: kind === 'child' ? [rootOk, childOk] : [rootOk],
+            });
+          }
+          return Response.json(health);
+        }
+        return f.deps.fetchImpl(url, opts);
+      },
+    });
+    assert.equal(result.phase, 'rolled_back');
+    if (kind === 'root') {
+      assert.match(result.error, /集团启动失败：自定义内容冲突/);
+      assert.doesNotMatch(result.error, /t{20}/);
+    } else {
+      assert.match(result.error, /部门 qa 启动失败：技能缺失/);
+      assert.doesNotMatch(result.error, /q{20}/);
+    }
+  });
+}

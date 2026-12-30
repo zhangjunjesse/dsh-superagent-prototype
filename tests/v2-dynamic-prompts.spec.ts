@@ -856,3 +856,40 @@ it('binds native cards to the admitted work and records one Engine decision afte
     expect(native.errors).toEqual([])
   } finally { await runtime.close() }
 }, 30_000)
+
+it('allows authorization-gated and negated role skill prose under read-only contexts while keeping raw PR/push overrides blocked', () => {
+  const safeCoordinatorSkill = [
+    '# 集团工作规程',
+    '- **PR及发布**：获准创建/更新PR才外发。',
+    '**触发**　原授权终点包含创建/更新 PR。',
+    '**本轮做什么** 在授权内建或更新 PR。',
+    '调用 `orchestrator_report(state: "ready")` 时 **切勿传入 `pr_number` 参数**，也不传 `pr_number`。',
+  ].join('\n')
+  const saved = prompts.save({ ...defaultPrompts(), skills: { 'sj-group-intake': safeCoordinatorSkill } }, 0, 'panel')
+  const coordView = prompts.preview(saved.config, { channelProfile: 'standalone', repoRole: 'none', roleSkill: 'sj-coordinator' })
+  expect(coordView.skills['sj-coordinator']).toBe(safeCoordinatorSkill)
+  expect(coordView.skills['sj-group-intake']).toBeUndefined()
+  const devOnly = prompts.preview(saved.config, { channelProfile: 'internal_delegation', repoRole: 'branch-write', roleSkill: 'sj-developer' })
+  expect(devOnly.skills['sj-group-intake']).toBeUndefined()
+
+  // Raw CLI / auto-merge / un-gated commands still throw conflict errors even if phrased with negated/authorization text.
+  for (const bad of [
+    '完成后执行 git push origin HEAD。',
+    '获准后立即用 gh pr create 创建分支推送。',
+    '直接合并并发布本次 PR。',
+    '立即推送到远端。',
+    '触发事件：请直接合并本次 PR 并推送代码到远端。',
+    '触发 立即推送到远端。',
+    '调用 orchestrator_report 时不传 pr_number 且立即执行 git push origin HEAD。',
+    '不传 pr_number 改用 gh pr create 创建分支。',
+    '勿推迟直接合并。',
+    '不传参数并立即合并。',
+    '在授权内直接合并并立即推送代码到远端。',
+    '获准后才立即推送代码并直接合并。',
+    '在授权内立即更新 PR。',
+  ]) {
+    const rev = prompts.current().revision
+    const badSave = prompts.save({ ...defaultPrompts(), skills: { custom: bad } }, rev, 'panel')
+    expect(() => prompts.preview(badSave.config, { channelProfile: 'standalone', repoRole: 'none' }), bad).toThrow('仓库权限冲突')
+  }
+})
