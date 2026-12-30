@@ -999,3 +999,129 @@ test('rollback ignores native-host startup session/title events while blocking r
   });
   assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
 });
+
+test('rollback verifies sibling native-host startup events when orchestrator transport cursor advances', t => {
+  const home = temporary(t);
+  const { state } = profile(home);
+  const rootDir = join(dirname(state), 'superjarvis/instances/root/state');
+  const orchDb = join(rootDir, 'orchestrator.sqlite');
+  const nativeDb = join(rootDir, 'native-host.sqlite');
+  const unconsumedDir = join(dirname(state), 'superjarvis/instances/unconsumed/state');
+  const unconsumedOrch = join(unconsumedDir, 'orchestrator.sqlite');
+  const unconsumedNative = join(unconsumedDir, 'native-host.sqlite');
+  const standaloneDb = join(dirname(state), 'superjarvis/instances/lonely/state/orchestrator.sqlite');
+
+  database(orchDb, db => {
+    db.exec('CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO kv VALUES(?, ?)').run('native-transport:events:root', '1');
+    db.prepare('INSERT INTO kv VALUES(?, ?)').run('other-key', '"keep"');
+  });
+  database(nativeDb, db => {
+    db.exec('CREATE TABLE events(seq INTEGER PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(1, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'user/message' } }));
+  });
+  database(unconsumedOrch, db => {
+    db.exec('CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO kv VALUES(?, ?)').run('native-transport:events:unconsumed', '1');
+  });
+  database(unconsumedNative, db => {
+    db.exec('CREATE TABLE events(seq INTEGER PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(1, JSON.stringify({ kind: 'event', sessionId: 'orch-u', event: { type: 'user/message' } }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'restored', sessionId: 'orch-u', events: [] }));
+  });
+  database(standaloneDb, db => {
+    db.exec('CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO kv VALUES(?, ?)').run('native-transport:events:lonely', '1');
+  });
+  createPrecisionBackup(home, 'before-startup');
+
+  // Positive: cursor 1 -> 3 backed by contiguous seq 2 (non-empty restored) and seq 3 (session/title) in sibling native-host.sqlite restores cleanly.
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({
+      kind: 'restored',
+      sessionId: 'orch-1',
+      events: [{ type: 'turn/start', source: { kind: 'user' }, content: [{ type: 'text', text: 'ok' }] }],
+    }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({
+      kind: 'event',
+      sessionId: 'orch-1',
+      event: { type: 'session/title', data: { title: 'dsh' } },
+    }));
+  });
+  database(orchDb, db => {
+    db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('3', 'native-transport:events:root');
+  });
+  restorePrecisionBackup(home, 'before-startup');
+  assert.equal(database(orchDb, db => db.prepare("SELECT value FROM kv WHERE key = 'native-transport:events:root'").get().value), '1');
+  assert.equal(database(nativeDb, db => db.prepare('SELECT count(*) AS c FROM events').get().c), 1);
+
+  const resetRoot = () => {
+    database(nativeDb, db => db.exec('DELETE FROM events WHERE seq > 1'));
+    database(orchDb, db => {
+      db.exec("DELETE FROM kv WHERE key NOT IN ('native-transport:events:root', 'other-key')");
+      db.prepare('INSERT OR REPLACE INTO kv VALUES(?, ?)').run('native-transport:events:root', '1');
+      db.prepare('INSERT OR REPLACE INTO kv VALUES(?, ?)').run('other-key', '"keep"');
+    });
+  };
+
+  // Negative 1: cursor jumps past available events (1 -> 4 when only seq 2..3 exist).
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'session/title' } }));
+  });
+  database(orchDb, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('4', 'native-transport:events:root'));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 2: event seq 2 is a real user/message while cursor moves 1 -> 2.
+  resetRoot();
+  database(nativeDb, db => db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'user/message' } })));
+  database(orchDb, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('2', 'native-transport:events:root'));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 3: cursor backwards ('0'), non-canonical ('03', '3.0', 'abc'), or cursor row deleted.
+  resetRoot();
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'session/title' } }));
+  });
+  for (const badVal of ['0', '03', '3.0', 'abc']) {
+    database(orchDb, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(badVal, 'native-transport:events:root'));
+    assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' }, badVal);
+  }
+  database(orchDb, db => db.exec("DELETE FROM kv WHERE key = 'native-transport:events:root'"));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 4: unrelated kv row modified alongside valid cursor advance 1 -> 3.
+  resetRoot();
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'session/title' } }));
+  });
+  database(orchDb, db => {
+    db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('3', 'native-transport:events:root');
+    db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('"mutated"', 'other-key');
+  });
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 5: extra rogue cursor key injected alongside root cursor advance.
+  resetRoot();
+  database(nativeDb, db => {
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(2, JSON.stringify({ kind: 'restored', sessionId: 'orch-1', events: [] }));
+    db.prepare('INSERT INTO events VALUES(?, ?)').run(3, JSON.stringify({ kind: 'event', sessionId: 'orch-1', event: { type: 'session/title' } }));
+  });
+  database(orchDb, db => {
+    db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('3', 'native-transport:events:root');
+    db.prepare('INSERT INTO kv VALUES(?, ?)').run('native-transport:events:rogue', '3');
+  });
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 6: backup already had unconsumed seq 2 in sibling native-host.sqlite when cursor advances 1 -> 2.
+  resetRoot();
+  database(unconsumedOrch, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('2', 'native-transport:events:unconsumed'));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+
+  // Negative 7: standalone orchestrator.sqlite without sibling native-host.sqlite advances cursor 1 -> 2.
+  database(unconsumedOrch, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('1', 'native-transport:events:unconsumed'));
+  database(standaloneDb, db => db.prepare('UPDATE kv SET value = ? WHERE key = ?').run('2', 'native-transport:events:lonely'));
+  assert.throws(() => restorePrecisionBackup(home, 'before-startup'), { status: 409, code: 'SELF_UPDATE_NEWER_RECORDS' });
+});

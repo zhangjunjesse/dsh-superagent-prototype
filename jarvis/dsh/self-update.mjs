@@ -1779,6 +1779,99 @@ function nativeStartupEvent(seq, raw) {
   }
 }
 
+const isNativeEvents = fields => fields.has('seq') && fields.has('value') && !fields.has('id') && !fields.has('semantic_key');
+
+function verifyNativeTransportCursor(db, live, saved, context) {
+  try {
+    if (!context?.file) return false;
+    const validKvFields = fields => fields.size === 2 && fields.has('key') && fields.has('value');
+    if (!validKvFields(live.fields) || (saved.fields.size > 0 && !validKvFields(saved.fields))) return false;
+    const [, kvPredicate] = historyFilters.get('kv') ?? [];
+    if (!kvPredicate) return false;
+    const nonCursorPred = `${kvPredicate} AND (typeof("key") != 'text' OR "key" NOT GLOB 'native-transport:events:*')`;
+    if (saved.fields.size === 0) {
+      if (db.prepare(`SELECT 1 FROM main."kv" WHERE ${nonCursorPred} LIMIT 1`).get()) return false;
+    } else {
+      const otherChanged = db.prepare(`
+        WITH current_other AS (
+          SELECT typeof("key") AS kt, "key" COLLATE BINARY AS k, typeof("value") AS vt, "value" COLLATE BINARY AS v, count(*) AS c
+          FROM main."kv" WHERE ${nonCursorPred} GROUP BY kt, k, vt, v
+        ), saved_other AS (
+          SELECT typeof("key") AS kt, "key" COLLATE BINARY AS k, typeof("value") AS vt, "value" COLLATE BINARY AS v, count(*) AS c
+          FROM saved."kv" WHERE ${nonCursorPred} GROUP BY kt, k, vt, v
+        )
+        SELECT EXISTS(SELECT * FROM current_other EXCEPT SELECT * FROM saved_other)
+            OR EXISTS(SELECT * FROM saved_other EXCEPT SELECT * FROM current_other) AS changed`).get().changed;
+      if (otherChanged) return false;
+    }
+    const cursorSql = `SELECT "key" AS key, typeof("value") AS vt, "value" AS value
+      FROM %SCHEMA%."kv" WHERE typeof("key") = 'text' AND "key" GLOB 'native-transport:events:*'`;
+    const liveRows = db.prepare(cursorSql.replace('%SCHEMA%', 'main')).all();
+    const savedRows = saved.fields.size > 0 ? db.prepare(cursorSql.replace('%SCHEMA%', 'saved')).all() : [];
+    if (liveRows.length !== 1 || savedRows.length > 1) return false;
+    const cursorKey = liveRows[0].key;
+    if (!/^native-transport:events:[^\s/\\]+$/.test(cursorKey)) return false;
+    if (savedRows.length === 1 && savedRows[0].key !== cursorKey) return false;
+
+    const parseCursor = row => {
+      if (!row) return 0;
+      if (row.vt !== 'text' && row.vt !== 'integer') return null;
+      const raw = String(row.value);
+      if (!/^(?:0|[1-9]\d*)$/.test(raw)) return null;
+      const parsed = Number(raw);
+      return Number.isSafeInteger(parsed) ? parsed : null;
+    };
+    const liveCursor = parseCursor(liveRows[0]);
+    const savedCursor = parseCursor(savedRows[0]);
+    if (liveCursor === null || savedCursor === null || liveCursor <= savedCursor) return false;
+
+    const sibling = join(dirname(context.file), 'native-host.sqlite');
+    if (sibling === context.file) return false;
+    const sibInfo = stat(sibling);
+    if (!sibInfo?.isFile() || sibInfo.size < 512 || !context.live.has(sibling)) return false;
+    if (!context.saved.has(sibling)) {
+      if (savedCursor !== 0 || ['-wal', '-journal'].some(suffix => context.saved.has(sibling + suffix))) return false;
+    }
+
+    const temp = mkdtempSync(join(tmpdir(), 'superjarvis-cursor-check-'));
+    let sibDb;
+    try {
+      const sibCurrent = join(temp, 'live.sqlite'), sibSnapshot = join(temp, 'saved.sqlite');
+      const suffixes = ['', '-wal', '-journal'];
+      for (const suffix of suffixes) {
+        if (context.live.has(sibling + suffix)) cloneFile(sibling + suffix, sibCurrent + suffix);
+      }
+      sibDb = new DatabaseSync(sibCurrent);
+      for (const suffix of suffixes) {
+        const sibSavedFile = context.saved.get(sibling + suffix);
+        if (!sibSavedFile) continue;
+        cloneFile(localPath(context.dir, sibSavedFile.path), sibSnapshot + suffix);
+        checkBackupFile(sibSnapshot + suffix, sibSavedFile);
+      }
+      sibDb.prepare('ATTACH DATABASE ? AS saved').run(context.saved.has(sibling) ? sibSnapshot : ':memory:');
+      sibDb.exec('PRAGMA query_only = ON');
+      sibDb.function('native_startup_event', { deterministic: true }, nativeStartupEvent);
+
+      const sibLiveFields = historyColumns(sibDb, 'main', 'events');
+      const sibSavedFields = historyColumns(sibDb, 'saved', 'events');
+      if (!isNativeEvents(sibLiveFields) || (sibSavedFields.size > 0 && !isNativeEvents(sibSavedFields))) return false;
+      if (context.saved.has(sibling) && !sibSavedFields.size && savedCursor > 0) return false;
+      if (sibSavedFields.size > 0 && sibDb.prepare("SELECT 1 FROM saved.\"events\" WHERE typeof(seq) != 'integer' OR seq > ? LIMIT 1").get(savedCursor)) {
+        return false;
+      }
+      if (sibDb.prepare("SELECT 1 FROM main.\"events\" WHERE typeof(seq) != 'integer' LIMIT 1").get()) return false;
+      const stats = sibDb.prepare(`
+        SELECT count(*) AS total, sum(CASE WHEN native_startup_event(seq, value) = 1 THEN 1 ELSE 0 END) AS startup_count
+        FROM main."events" WHERE typeof(seq) = 'integer' AND seq > ? AND seq <= ?`).get(savedCursor, liveCursor);
+      return stats?.total === liveCursor - savedCursor && stats?.startup_count === stats.total;
+    } finally {
+      try { sibDb?.close(); } finally { rmSync(temp, { recursive: true, force: true }); }
+    }
+  } catch {
+    return false;
+  }
+}
+
 function attachStoreReplay(db, snapshot, triggerTable) {
   // Reuse Store's exact normalization, link/decision backfill, and replacement
   // matching on a private scratch copy isolated from both backup and live DBs.
@@ -1811,7 +1904,7 @@ function attachStoreReplay(db, snapshot, triggerTable) {
   }
 }
 
-function checkHistoryRows(db, snapshot) {
+function checkHistoryRows(db, snapshot, context) {
   db.function('native_startup_event', { deterministic: true }, nativeStartupEvent);
   const tables = db.prepare(`SELECT lower(name) AS name FROM main.sqlite_schema WHERE type='table'
     UNION SELECT lower(name) FROM saved.sqlite_schema WHERE type='table'`).all();
@@ -1822,7 +1915,6 @@ function checkHistoryRows(db, snapshot) {
     const filterApplies = (schemaFields, otherFields, projected = true) => {
       if (!key || (!schemaFields.has(key) && (!projected || otherFields?.get(key)?.dflt_value == null))) return false;
       if (name !== 'events') return true;
-      const isNativeEvents = fields => fields.has('seq') && fields.has('value') && !fields.has('id') && !fields.has('semantic_key');
       return isNativeEvents(schemaFields) && (!otherFields?.size || isNativeEvents(otherFields));
     };
     const inspect = (schema, fields, otherFields) => {
@@ -1853,7 +1945,10 @@ function checkHistoryRows(db, snapshot) {
       saved = inspect('replay', historyColumns(db, 'replay', name), liveFields);
     }
     if (!live.populated && !saved.populated) continue;
-    if (!live.fields.size || !saved.fields.size) throw historyConflict(name);
+    if (!live.fields.size || !saved.fields.size) {
+      if (name === 'kv' && live.fields.size > 0 && !saved.fields.size && verifyNativeTransportCursor(db, live, saved, context)) continue;
+      throw historyConflict(name);
+    }
     const fields = [...new Set([...live.fields.keys(), ...saved.fields.keys()])];
     const quote = field => '"' + field.replaceAll('"', '""') + '"';
     const projection = fields.map(quote).map(value => `typeof(${value}), ${value} COLLATE BINARY`).join(', ');
@@ -1881,6 +1976,7 @@ function checkHistoryRows(db, snapshot) {
     const material = name === 'material_turn_joins' && live.fields.has('turn_seq') && live.fields.has('raw_text');
     const added = material && (!saved.fields.has('turn_seq') || !saved.fields.has('raw_text'));
     if (!added && !changed(false)) continue;
+    if (name === 'kv' && verifyNativeTransportCursor(db, live, saved, context)) continue;
     if (!material || changed(true)) throw historyConflict(name);
   }
 }
@@ -1936,7 +2032,7 @@ function checkLiveHistory(layout, manifest, dir, journal) {
       }
       db.prepare('ATTACH DATABASE ? AS saved').run(saved.has(file) ? snapshot : ':memory:');
       db.exec('PRAGMA query_only = ON');
-      checkHistoryRows(db, snapshot);
+      checkHistoryRows(db, snapshot, { file, live, saved, dir });
     } finally {
       try { db?.close(); } finally { rmSync(temp, { recursive: true, force: true }); }
     }
