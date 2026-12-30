@@ -225,15 +225,20 @@ function ghostWorks(runtime, tasks, binding) {
       if (linked.some(matter => !terminal.has(matter.status) && matter.status !== 'paused')) continue;
       const paused = linked.find(matter => matter.status === 'paused');
       if (paused && changing.has(item.workRef)) continue;
+      // Only ticket-backed open works can be answered/stopped; ticketless Router issues have no targetToken.
+      const hasTicket = item.ticketId !== null;
+      const blocked = ['blocked', 'failed'].includes(item.status) && hasTicket;
       if (!waitingHuman && !(paused ? activeAfterPause(runtime, item, paused.id)
-          : executing.has(item.status) || ['queued', 'routing'].includes(item.status))) continue;
+          : (hasTicket && (executing.has(item.status) || ['queued', 'routing'].includes(item.status))) || blocked)) continue;
       for (const matter of linked.length ? linked : [null]) {
         if (paused && matter.status !== 'paused') continue;
         const matterId = matter?.id ?? 'unlinked';
         found.set(matterId + '/' + item.workRef, {
           matterId, workRef: item.workRef, title: matter?.title || item.title, department: item.execution?.name || item.owner?.name,
           reason: paused ? (waitingHuman ? '事项已暂停，团队仍在等你回答' : '事项已暂停，团队仍在处理')
-            : waitingHuman ? '团队还在等你回答' : linked.length ? '事项已结束，团队仍在处理' : '这项工作没有关联的事项',
+            : waitingHuman ? '团队还在等你回答'
+              : blocked ? (linked.length ? '事项已结束，旧任务仍未关闭' : '这项任务仍未关闭')
+                : linked.length ? '事项已结束，团队仍在处理' : '这项工作没有关联的事项',
           ...(waitingHuman && { pendingQuestion: pendingQuestion?.text || item.statusLabel || '等待回答', questionId: pendingQuestion?.id }),
         });
       }
@@ -455,7 +460,7 @@ export function matterControlView(runtime, view) {
   if (!store?.db?.isOpen || !view?.matters || !store.matterDecisions) return view;
   const host = hostFor(runtime);
   const value = store.setting(setting).value;
-  const controls = new Map(store.db.prepare(`SELECT matter_id, result,
+  const controls = new Map(store.db.prepare(`SELECT matter_id, json_extract(payload,'$.workRef') AS workRef, result,
       CASE WHEN state='paused_unknown' OR (action='resume' AND state='failed') THEN payload END AS paused
     FROM work_control_outbox
     WHERE rowid IN (SELECT max(rowid) FROM work_control_outbox WHERE action!='split' GROUP BY matter_id)`)
@@ -466,7 +471,14 @@ export function matterControlView(runtime, view) {
     const ids = [JSON.parse(payload).input.matterId, ...matterIds].filter(Boolean);
     for (const id of ids) groups.set(id, [...new Set([...(groups.get(id) ?? []), ...ids.filter(other => other !== id)])]);
   }
-  return { ...view, ghostWorks: host.binding?.conversationId === store.sessionBinding()?.conversationId ? host.ghosts : [],
+  const cancelling = new Set(store.db.prepare(`SELECT matter_id, json_extract(payload,'$.workRef') AS workRef
+    FROM work_control_outbox WHERE action='cancel' AND state IN ('pending','waiting')`)
+    .all().map(row => `${row.matter_id}/${row.workRef}`));
+  const visibleMatterIds = new Set(view.matters.map(matter => matter.id));
+  const ghostWorks = host.binding?.conversationId === store.sessionBinding()?.conversationId
+    ? host.ghosts.filter(ghost => !(cancelling.has(`${ghost.matterId}/${ghost.workRef}`) && visibleMatterIds.has(ghost.matterId)))
+    : [];
+  return { ...view, ghostWorks,
     matters: view.matters.map(matter => {
       const decisions = [...(matter.decisions ?? [])];
       for (const entry of store.matterDecisions(matter.id, value)) {
@@ -476,6 +488,7 @@ export function matterControlView(runtime, view) {
       const reuse = store.reuseChoices(matter.id, { summary: true });
       const row = controls.get(matter.id);
       let control = row && JSON.parse(row.result ?? '{"state":"pending"}');
+      if (control && row?.workRef && !control.workRef) control = { ...control, workRef: row.workRef };
       if (row?.paused && runtime.externalOperationLedger && matter.status === 'paused')
         control = pausedRemoteControl(runtime.externalOperationLedger, matter, JSON.parse(row.paused), control);
       const { pending: candidates, settled } = currentReleaseCandidates(runtime, matter, value) ?? {};

@@ -3501,6 +3501,7 @@
   }
 
   window.jarvisProjectsMatters = {
+    isRadarMatter,
     attentionKind,
     attentionPresentation,
     followupCopy,

@@ -704,3 +704,189 @@ test('project-hub drawer mirrors followup copy, hides duplicate note, and gates 
   assert.equal(requests.length, 2);
   assert.match(find('.ph-toast').textContent, /已取消该事项/);
 });
+
+test('top attention bar ignores plan, idea, terminal and external manual matters without active control, prevents grant leaks and avoids duplicate ghost control banners', async t => {
+  const { d, pm, view, find, click } = await page(t, {
+    id: 'm-plan',
+    title: '未开始计划',
+    status: 'plan',
+    activeWorkRef: null,
+    workRefs: [],
+    involvement: 'auto',
+    autonomyGranted: false,
+    autonomyGrant: { remaining: 0, valid: false },
+  });
+  view.projects.push({ id: 'env', name: '外部事务', mode: 'external' });
+  view.matters.push(
+    {
+      id: 'm-idea',
+      title: '随手记灵感',
+      status: 'idea',
+      projectId: 'p-test',
+      involvement: 'auto',
+      autonomyGranted: false,
+      autonomyGrant: { remaining: 0, valid: false },
+      workRefs: [],
+    },
+    {
+      id: 'env-kyc',
+      title: 'KYC 验证审核',
+      status: 'blocked',
+      projectId: 'env',
+      blockerReason: '需人工去外部后台提交',
+      workRefs: [],
+    },
+    {
+      id: 'env-attn',
+      title: '外部手工待办',
+      status: 'attention',
+      projectId: 'env',
+      shortSub: '仅手动记录',
+      workRefs: [],
+    },
+    {
+      id: 'm-done-auto',
+      title: '已完成自动推进事项',
+      status: 'done',
+      projectId: 'p-test',
+      involvement: 'auto',
+      autonomyGranted: false,
+      autonomyGrant: { remaining: 0, valid: false },
+      workRefs: [current],
+    },
+    {
+      id: 'm-cancelled-auto',
+      title: '已取消自动推进事项',
+      status: 'cancelled',
+      projectId: 'p-test',
+      involvement: 'auto',
+      autonomyGranted: false,
+      autonomyGrant: { remaining: 0, valid: false },
+      workRefs: [current],
+    },
+  );
+  await pm.refresh();
+  assert.equal(find('#matter-attention-bar'), null);
+
+  // Active radar blocked/attention/autonomy-renewal matters, external matters with workRefs or active control,
+  // and terminal/external matters with failed/pending control DO appear without leaking autonomy confirmation text.
+  view.ghostWorks = [
+    {
+      matterId: 'm-done-ghost-dup',
+      workRef: current,
+      title: '已结束伴随等待停止',
+      department: '研发部',
+      reason: '事项已结束，旧任务仍未关闭',
+    },
+    {
+      matterId: 'm-done-ghost-dup',
+      workRef: previous,
+      title: '已结束第二遗留任务',
+      department: '研发部',
+      reason: '事项已结束，旧任务仍未关闭',
+    },
+  ];
+  view.matters.push(
+    {
+      id: 'm-done-ghost-dup',
+      title: '已结束伴随等待停止',
+      status: 'done',
+      projectId: 'p-test',
+      control: { state: 'waiting', workRef: current, reason: '已请求停止，等待团队确认。' },
+      workRefs: [current, previous],
+    },
+    {
+      id: 'm-radar-blocked',
+      title: '需要推进的雷达事项',
+      status: 'blocked',
+      projectId: 'p-test',
+      department: '研发部',
+      blockerReason: '等待补充说明',
+      nextStep: '去对话补充',
+      workRefs: [current],
+    },
+    {
+      id: 'm-radar-attn',
+      title: '需要确认的雷达事项',
+      status: 'attention',
+      projectId: 'p-test',
+      actionType: 'clarify',
+      activeQuestionId: 'q-attn',
+      needAction: '请确认参数',
+      workRefs: [current],
+    },
+    {
+      id: 'm-radar-grant',
+      title: '需要重授权的运行中事项',
+      status: 'active',
+      projectId: 'p-test',
+      involvement: 'auto',
+      autonomyGranted: false,
+      workRefs: [previous],
+    },
+    {
+      id: 'env-with-work',
+      title: '外部关联工单受阻',
+      status: 'blocked',
+      projectId: 'env',
+      blockerReason: '需核实结果',
+      workRefs: [current],
+    },
+    {
+      id: 'env-with-ctrl',
+      title: '外部控制等待中',
+      status: 'blocked',
+      projectId: 'env',
+      involvement: 'auto',
+      autonomyGranted: false,
+      control: { state: 'failed', reason: '操作未确认' },
+      workRefs: [],
+    },
+    {
+      id: 'm-done-control',
+      title: '已结束失败控制事项',
+      status: 'done',
+      projectId: 'p-test',
+      involvement: 'auto',
+      autonomyGranted: false,
+      control: { state: 'failed', reason: '停止未确认' },
+      workRefs: [current],
+    },
+  );
+  await pm.refresh();
+  const seen = [];
+  for (let i = 0; i < 8; i++) {
+    const barText = find('#matter-attention-bar').textContent;
+    assert.match(barText, new RegExp(`${i + 1}/8`));
+    if (i === 0) {
+      for (const btn of d.querySelectorAll('#matter-attention-bar button')) {
+        if (['重新打开', '立即停止'].includes(btn.textContent)) assert.equal(btn.disabled, true);
+      }
+      assert.doesNotMatch(barText, /请重新打开事项或停止任务/);
+    }
+    if (i === 1) {
+      for (const btn of d.querySelectorAll('#matter-attention-bar button')) {
+        if (['重新打开', '立即停止'].includes(btn.textContent)) assert.equal(btn.disabled, false);
+      }
+      assert.match(barText, /事项已结束，旧任务仍未关闭.*请重新打开事项或停止任务/);
+    }
+    seen.push(barText);
+    if (i < 7) await click('#matter-attention-bar button:last-child');
+  }
+  const combined = seen.join('\n');
+  assert.match(combined, /已结束伴随等待停止 · JW-111111111111 · 已请求停止，等待团队确认.*1\/8/);
+  assert.match(combined, /已结束第二遗留任务 · JW-222222222222 · 事项已结束，旧任务仍未关闭.*2\/8/);
+  assert.match(combined, /需要推进的雷达事项/);
+  assert.match(combined, /需要确认的雷达事项/);
+  assert.match(combined, /需要重授权的运行中事项.*需要你重新确认自动推进.*请在原事项的对话中确认/);
+  assert.match(combined, /外部关联工单受阻/);
+  assert.match(combined, /外部控制等待中.*操作未确认.*请查看事项/);
+  assert.match(combined, /已结束失败控制事项.*停止未确认.*请查看事项/);
+  // Never duplicate m-done-ghost-dup via matter row, never cross-overwrite JW-2, never leak autonomy confirmation, never show excluded items.
+  assert.equal(seen.filter(text => text.includes('已结束伴随等待停止')).length, 1);
+  assert.doesNotMatch(seen.find(text => text.includes('已结束第二遗留任务')), /已请求停止，等待团队确认/);
+  assert.doesNotMatch(seen.find(text => text.includes('外部控制等待中')), /自动推进|原事项的对话/);
+  assert.doesNotMatch(seen.find(text => text.includes('已结束失败控制事项')), /自动推进|原事项的对话/);
+  assert.doesNotMatch(combined, /未开始计划|随手记灵感|KYC 验证审核|外部手工待办|已完成自动推进事项|已取消自动推进事项/);
+  void d;
+});
