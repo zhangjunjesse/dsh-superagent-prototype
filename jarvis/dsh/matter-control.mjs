@@ -933,6 +933,53 @@ async function recoverReceipt(runtime, command) {
   record(runtime.store, command, { state: 'pending', reason: '已核实团队收到请求，正在更新事项。' });
 }
 
+async function settleRejectedReceipt(runtime, command, plan, checkAccess) {
+  if (!command.sent || !command.receipt?.commandId) return;
+  const { sent, workRef, binding } = command;
+  const service = assertWorkOwner(runtime, command, workRef);
+  if (!service.resolveMatterSubmission && !service.ledger?.command) return;
+  let resolved;
+  if (service.resolveMatterSubmission) {
+    try { resolved = await service.resolveMatterSubmission(command, { readOnly: true }); }
+    catch { return; }
+  }
+  writable(runtime);
+  assertSession(runtime.store, command);
+  if (service !== runtime.gateway.service()) notReady();
+  if (service.resolveMatterSubmission && resolved?.status !== 'found') return;
+  const identity = resolved?.identity ?? service.rootIdentity ?? service.identity;
+  if (!identity) return;
+  const id = commandId(identity, sent);
+  if (id !== command.receipt.commandId) return;
+  const stored = resolved ? resolved.stored : service.ledger.command(id);
+  const saved = stored?.command;
+  if (!saved || saved.id !== id || saved.operation !== sent.operation ||
+      saved.origin?.userMessageId !== sent.userMessageId || saved.origin?.conversationId !== binding.conversationId ||
+      saved.origin?.generation !== binding.generation || saved.origin?.sessionId !== binding.sessionId ||
+      saved.origin?.selectedWorkRef !== workRef || saved.origin?.source !== 'user' ||
+      typeof saved.quote !== 'string' || digest(saved.quote) !== sent.quoteDigest ||
+      sent.scope && !isDeepStrictEqual(sent.scope, requirementReceiptFor(saved.origin.userContext?.requirements)) ||
+      saved.questionId !== command.input.questionId || !isWorkRef(saved.workRef) ||
+      (sent.operation === 'new' ? saved.predecessorWorkRef !== workRef || saved.workRef === workRef : saved.workRef !== workRef) ||
+      saved.workRef !== (command.receipt.workRef ?? workRef))
+    return;
+  if (stored.consumption ? !stored.consumption.outcome || stored.consumption.outcome === 'applied'
+      : stored.transport !== 'rejected')
+    return;
+  let latest;
+  try { latest = await inspect(runtime, command, workRef); }
+  catch (error) {
+    if (error instanceof UserError && error.status === 503) return;
+    throw error;
+  }
+  if (ended.has(latest.status) || latest.status === 'cancelling') return { info: latest };
+  checkScope(runtime, command, plan, checkAccess);
+  const reason = sent.operation === 'stop'
+    ? '团队未能完成这次停止请求，原工作仍未结束，请刷新后重试。'
+    : '团队未能接受这次操作，原工作仍未结束，请刷新后核对。';
+  return { result: record(runtime.store, command, { state: 'failed', submitted: true, reason }) };
+}
+
 // Only the host's immutable publication index can supply a version. The
 // optional human-readable title is a hint, never an authority for its bytes.
 function materialSources(runtime, matter, { bind = false, original } = {}) {
@@ -2701,7 +2748,14 @@ async function stopWork(runtime, command, info, plan, checkAccess) {
     await send(runtime, command, info, 'stop', controlText(command), plan, checkAccess);
     info = await inspect(runtime, command, workRef);
   }
-  if (!ended.has(info.status)) return record(runtime.store, command, { state: 'waiting', reason: '已请求停止，等待团队确认。' });
+  if (!ended.has(info.status)) {
+    if (info.status !== 'cancelling' && command.receipt) {
+      const settled = await settleRejectedReceipt(runtime, command, plan, checkAccess);
+      if (settled?.result) return settled.result;
+      if (settled?.info) info = settled.info;
+    }
+    if (!ended.has(info.status)) return record(runtime.store, command, { state: 'waiting', reason: '已请求停止，等待团队确认。' });
+  }
   const unresolved = externalLedger.getUnresolvedOperations({ workRef, includeIncompletePulls: true });
   if (unresolved.length || command.externalIds.length) {
     try { command.observations = await resumeChecks(runtime, command); }
@@ -2773,8 +2827,15 @@ async function runCommand(runtime, command, checkAccess, turn) {
       const operation = input.questionId ? 'answer' : ended.has(info.status) && info.canSubmit === false ? 'new' : 'append';
       await send(runtime, command, info, operation, text, plan, checkAccess);
     }
-    if (input.decision === 'accept_done' && !ended.has(info.status))
-      return record(store, command, { state: 'waiting', reason: '已提交验收意见，等待团队确认工作结束。' });
+    if (input.decision === 'accept_done' && !ended.has(info.status)) {
+      if (info.status !== 'cancelling' && command.receipt) {
+        const settled = await settleRejectedReceipt(runtime, command, plan, checkAccess);
+        if (settled?.result) return settled.result;
+        if (settled?.info) info = settled.info;
+      }
+      if (!ended.has(info.status))
+        return record(store, command, { state: 'waiting', reason: '已提交验收意见，等待团队确认工作结束。' });
+    }
     if (input.action === 'answer' && input.questionId) {
       Object.assign(plan.changed, { status: 'active', actionType: null, activeQuestionId: null,
         options: [], needAction: '', shortSub: '已提交你的答复，等待团队处理。' });
