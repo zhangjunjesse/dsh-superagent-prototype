@@ -931,19 +931,20 @@ export class ProcessRuntime {
       directory: executionRoot(settings, this.original.runtime.machine.stateDir) }
   }
   private queryArtifacts(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number; artifactsPreserved?: boolean } {
-    const projected = this.artifactProjection(ticket, workRef)
+    let grantUnavailable = false
+    const projected = this.artifactProjection(ticket, workRef, () => { grantUnavailable = true })
     const endedConsumer = Boolean(ticket && this.host?.materialGrants && (!liveTicket(ticket) || latestAssignment(ticket)?.state === 'ended'))
-    // Host consumer grants expire after the ticket/assignment leaves live execution; mark snapshot so OrganizationGateway keeps cached delegated artifacts.
-    return endedConsumer && (!projected.artifacts?.length || this.delegated?.hasDelegatedArtifacts(ticket!.id))
+    // Host consumer grants expire or freeze under pending stop fences; mark snapshot so OrganizationGateway keeps cached delegated deliverables.
+    return grantUnavailable || endedConsumer && (!projected.artifacts?.length || this.delegated?.hasDelegatedArtifacts(ticket!.id))
       ? { ...projected, artifactsPreserved: true }
       : projected
   }
-  private artifactProjection(ticket?: Ticket, workRef?: string): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
+  private artifactProjection(ticket?: Ticket, workRef?: string, onGrantUnavailable?: () => void): { artifacts: VerifiedArtifact[]; inheritedArtifactCount: number } {
     const inherited = ticket ? this.original.predecessorArtifacts(ticket)
       : workRef ? this.original.predecessorArtifactsForWork(workRef) : []
     const own = ticket ? [
       ...this.taskFiles.links(this.config.instanceId, ticket.id).map(item => ({ ...item, instanceId: this.config.instanceId, ticketId: ticket.id })),
-      ...this.delegated.artifacts(ticket.id),
+      ...this.delegated.artifacts(ticket.id, false, onGrantUnavailable),
     ] : []
     // The organization cache may show all artifacts but must never re-export
     // inherited ones as this ticket's own contribution to the next eight hops.

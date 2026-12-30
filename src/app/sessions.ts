@@ -1268,14 +1268,17 @@ export class Sessions {
   }
   /** Derive the same identity and native tools at binding time and on each shell invocation. */
   private nativeAuthority(sessionId: string, ticket: Ticket | undefined): NativeSessionAuthority {
-    const request = this.routerBinding(sessionId)?.request
+    const binding = this.routerBinding(sessionId), request = binding?.request
     const master = sessionId === this.host.masterId || !!request
     if (!master && !ticket) throw new Error('Session does not belong to this application')
     const ceiling = ticket && this.host.workerTools?.(ticket)
     const designOnly = ticket && this.designOnly(ticket)
+    const stopCandidate = binding?.envelope.kind === 'candidate'
+      && this.host.scoped?.store.triggers.get(binding.envelope.triggerId)?.dispatch?.operation === 'stop'
     return { sessionId, role: master ? 'orchestrator' : 'worker', ...(ticket ? { ticketId: ticket.id, assignmentId: latestAssignment(ticket)?.id } : {}),
       ...(request && { routerRequestSeq: request.routerRequestSeq, routerRequestId: request.requestId,
         routerNativeRequestId: request.nativeRequestId, attribution: request.attribution }),
+      ...(stopCandidate && { routerStopCandidate: true }),
       allowedTools: master ? ['skill', 'bash', 'pwsh', 'read', 'read_image', 'job_output', 'job_list', 'job_kill']
         : WORK_TOOLS.filter(name => (!ceiling || ceiling.includes(name)) && (!designOnly || designTools.has(name))) }
   }

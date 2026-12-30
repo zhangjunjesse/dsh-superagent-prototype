@@ -79,6 +79,10 @@ async function businessOwner() {
     'probe.gate': ({ ticket, candidate, queryDigest }) => verifiedGateReceipt(ticket, candidate, queryDigest),
     'probe.protected': input => owner.runtime.host.mustNotTouch(input),
     'probe.list': input => owner.runtime.taskFiles.listFinalizedArtifacts(input),
+    'probe.listError': input => {
+      try { owner.runtime.taskFiles.listFinalizedArtifacts(input); return null; }
+      catch (error) { return { message: error.message, code: error.code ?? null }; }
+    },
     'probe.supply': async (action, signal) => {
       const supply = owner.runtime.host.supplyAction;
       const response = await supply.executeSupplyAction(action, signal);
@@ -339,6 +343,23 @@ async function independentDemo(manager, hub, query, call) {
   const allowed = await reader.call('probe.list', { ...ops, receiver: ops.instanceId }, 5000);
   assert.ok(allowed.some(a => a.ticketId === privateProducer.ticketId));
   assert.equal(hub.authorizeMaterialGrant({ ...ops, receiver: ops.instanceId, artifact: restricted }).copiedBytes, 0);
+  manager.launchLock.pause({ instanceId: ops.instanceId, ticketId: ops.ticketId });
+  try {
+    assert.deepEqual(await reader.call('probe.listError', { ...ops, receiver: ops.instanceId }, 5000),
+      { message: '没有这份材料的有效授权，请核对当前任务和可见范围。', code: 'MATERIAL_DENIED' });
+  } finally {
+    manager.launchLock.resume({ instanceId: ops.instanceId, ticketId: ops.ticketId });
+  }
+  const stopFence = { operationId: 'jc_' + 'b'.repeat(32), ticketId: ops.ticketId, decisionId: 'release-decision' };
+  manager.operationStops.change(ops.instanceId, { ...stopFence, phase: 'pending' }, () => {});
+  try {
+    assert.deepEqual(await reader.call('probe.listError', { ...ops, receiver: ops.instanceId }, 5000),
+      { message: '该派工正在撤销，暂不能启动新命令。', code: 'TICKET_STOP_FENCED' });
+  } finally {
+    manager.operationStops.change(ops.instanceId, { ...stopFence, phase: 'settled' }, () => {});
+  }
+  const afterFence = await reader.call('probe.list', { ...ops, receiver: ops.instanceId }, 5000);
+  assert.ok(afterFence.some(a => a.ticketId === privateProducer.ticketId));
   return published;
 }
 

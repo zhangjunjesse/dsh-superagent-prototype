@@ -574,3 +574,12 @@ git diff --cached --quiet
    - `pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/v2-material-grant.spec.ts tests/autonomous-execution-closure.spec.ts tests/worker-reports-transaction.spec.ts`：**4/4 文件、78/78 用例通过**（0 失败），覆盖实时委派触发消费授权与已结束主单/已结束最新分配/取消中主单安全查询及多分配续跑、`artifactsPreserved` 保留与纯本地交付直接映射。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6280` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
 2. **独立盲审签发**：Gemini Pro 两轮独立只读对抗审查，Round 2 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 停止候选路由围栏隔离与撤销中受限查询安全降级专项验收（分支 `fix/scoped-router-stop-fence-and-query-degradation`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-6009`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-operation-permits.test.mjs jarvis/v2-safe-pause.test.mjs jarvis/v2-matter-control.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/plain-language-copy.test.mjs jarvis/process-runtime/operation-changes.test.mjs jarvis/process-runtime/operation-stops.test.mjs jarvis/v2-multiprocess-bootstrap.test.mjs`：**283/283 通过**（0 失败），覆盖 `routerStopCandidate` 在目标 `StopFences` 与工单级暂停下合法放行而实例级暂停与畸形请求拒绝、`TICKET_STOP_FENCED` 结构化错误码、真实多进程 `#policyPipe`/`policyChannel` 透传 `MATERIAL_DENIED` 与 `TICKET_STOP_FENCED` 及恢复后重新读取。
+   - `pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/v2-material-grant.spec.ts`：**2/2 文件、72/72 用例通过**（0 失败），覆盖编码错误降级与未编码/未知错误原样抛出、在途撤销围栏查询/事件返回 `artifactsPreserved: true` 以及 `Sessions.nativeAuthority` 仅对停止候选签发 `routerStopCandidate: true`。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6285` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
+2. **独立盲审签发**：Gemini Pro 两轮独立只读对抗审查，Round 2 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。

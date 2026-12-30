@@ -34,6 +34,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
   const catalogReads: { instance: string; targets: ProcessRuntimeConfig['delegationTargets'] }[] = []
   const nodes = {} as Record<'parent' | 'child', ProcessRuntime>
   const nativeErrors = {} as Record<'parent' | 'child', unknown[]>
+  const nativePolicies = {} as Record<'parent' | 'child', NativeTurn['policy'][]>
   const nativePorts = {} as Record<'parent' | 'child', ReturnType<typeof controlledNative>['native']>
   const waits = new Map<string, () => void>(); let dropped = false, heldQuery = false
   const open = (id: 'parent' | 'child') => {
@@ -101,7 +102,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
         else await call('orchestrator_report', { state: 'ready', summary: `${id}: verified marker evidence` })
       }
     }, { cancel: sessionId => { if (sessionId.startsWith('worker-')) { const sessionKey = `worker:${sessionId.slice('worker-'.length)}`; stops.push(sessionKey); waits.get(sessionKey)?.() } } })
-    nativePorts[id] = native.native; nativeErrors[id] = native.errors
+    nativePorts[id] = native.native; nativeErrors[id] = native.errors; nativePolicies[id] = native.policies
     const runtime = createProcessRuntime(configs[id], host, { native: native.native }); nodes[id] = runtime; runtimes.push(runtime); return runtime
   }
   open('child'); open('parent')
@@ -122,7 +123,7 @@ function pair(options: { inspect?: () => Promise<unknown>; worker?: (request: Pr
     expect(result.status).toBe('complete')
     return result
   }
-  return { nodes, calls, transport, stops, waits, configs, open, until, control, nativePorts, catalogReads, nativeErrors }
+  return { nodes, calls, transport, stops, waits, configs, open, until, control, nativePorts, catalogReads, nativeErrors, nativePolicies }
 }
 
 it.each([[true, false, false, false], [false, false, false, false], [true, true, false, false],
@@ -1042,4 +1043,100 @@ it('queries ended delegated tickets without calling expired consumer grants or c
   } finally {
     releaseReview.resolve()
   }
+}, 15000)
+
+it('marks live delegated queries with artifactsPreserved when stop-fenced consumer grants throw', async () => {
+  let fenced = false
+  let fencedCalls = 0
+  const releaseReview = Promise.withResolvers<void>()
+  const reviewReached = Promise.withResolvers<void>()
+  const grants = {
+    authorizeMaterialGrant: vi.fn(),
+    listFinalizedArtifacts: vi.fn(() => {
+      if (fenced) {
+        fencedCalls += 1
+        throw Object.assign(new Error('该派工正在撤销，暂不能启动新命令。'), { code: 'TICKET_STOP_FENCED' })
+      }
+      return []
+    }),
+  } as unknown as NonNullable<ProcessHost['materialGrants']>
+  const h = pair({
+    materialGrants: grants,
+    beforeReview: async () => {
+      reviewReached.resolve()
+      await releaseReview.promise
+    },
+    worker: async (request, { call }) => {
+      writeFileSync(join(request.workspace!, 'child.txt'), 'delegated deliverable')
+      await call('orchestrator_report', { state: 'ready', summary: 'child delivered artifact', artifacts: [{ path: 'child.txt', title: 'Child deliverable' }] })
+    },
+  })
+  try {
+    await h.nodes.parent.chat({ id: 'u-fenced-query', text: 'Inspect delegated evidence under stop fence.' })
+    await reviewReached.promise
+    const liveState = await h.until(state => state.delegations.outgoing[0]?.snapshot?.artifacts?.length === 1 && 'items' in state.works && (state.works.items?.length ?? 0) > 0)
+    expect(liveState.tickets[0]?.ended).toBeUndefined()
+    const workRef = (liveState.works as { items: { workRef: string }[] }).items[0]!.workRef
+
+    fenced = true
+    const getProjection = await h.nodes.parent.gatewayRequest({
+      operation: 'query',
+      input: { operation: 'get', workRef },
+    }) as Record<string, unknown>
+    const afterGetCalls = fencedCalls
+    const eventsProjection = await h.nodes.parent.gatewayRequest({
+      operation: 'events',
+      conversationId: 'process:parent',
+      workRefs: [workRef],
+      cursor: 0,
+      limit: 20,
+    }) as { works: Record<string, unknown>[] }
+    expect(afterGetCalls).toBeGreaterThanOrEqual(1)
+    expect(fencedCalls).toBeGreaterThan(afterGetCalls)
+    expect(getProjection.status).toEqual({ stage: 'idle' })
+    expect(getProjection.artifactsPreserved).toBe(true)
+    expect(getProjection.artifacts).toEqual([])
+    expect(eventsProjection.works[0]!.artifactsPreserved).toBe(true)
+    expect(eventsProjection.works[0]!.artifacts).toEqual([])
+  } finally {
+    fenced = false
+    releaseReview.resolve()
+  }
+}, 15000)
+
+it('emits routerStopCandidate strictly for scoped Router stop candidates via Sessions.nativeAuthority', async () => {
+  type AuditedPolicy = NativeTurn['policy'] & { routerRequestSeq?: number; attribution?: { ticketId?: string } }
+  const done = pair()
+  await done.nodes.parent.chat({ id: 'u-normal-flow', text: 'Read child marker.' })
+  await done.until(state => state.tickets.some(ticket => ticket.ended?.outcome === 'completed'))
+  expect(done.nativePolicies.parent.length).toBeGreaterThanOrEqual(2)
+  expect(done.nativePolicies.child.length).toBeGreaterThanOrEqual(2)
+  for (const policy of [...done.nativePolicies.parent, ...done.nativePolicies.child]) {
+    expect(policy.routerStopCandidate).toBeUndefined()
+  }
+
+  const held = pair({ holdWorker: true })
+  await held.nodes.parent.chat({ id: 'u-stop-flow', text: 'Hold child for append and stop.' })
+  await held.until(() => [...held.waits.keys()].some(key => key.startsWith('worker:')))
+  const ticketId = (await held.nodes.parent.state()).tickets[0]!.id
+  const beforeAppend = held.nativePolicies.parent.length
+  await held.control('append', 'additional detail')
+  await held.until(() => held.nativePolicies.parent.length > beforeAppend)
+  const appendPolicy = held.nativePolicies.parent.at(-1)!
+  expect(appendPolicy.role).toBe('orchestrator')
+  expect(appendPolicy.routerStopCandidate).toBeUndefined()
+
+  const beforeStop = held.nativePolicies.parent.length
+  await held.control('stop')
+  const ended = await held.until(state => state.tickets[0]?.ended?.outcome === 'stopped')
+  expect(ended.tickets[0]?.id).toBe(ticketId)
+  const stopPolicies = held.nativePolicies.parent.filter(policy => policy.routerStopCandidate === true) as AuditedPolicy[]
+  expect(stopPolicies.length).toBeGreaterThanOrEqual(1)
+  expect(held.nativePolicies.parent.slice(0, beforeStop).every(policy => policy.routerStopCandidate === undefined)).toBe(true)
+  for (const policy of stopPolicies) {
+    expect(policy.role).toBe('orchestrator')
+    expect(policy.routerRequestSeq).toBeGreaterThanOrEqual(1)
+    expect(policy.attribution?.ticketId).toBe(ticketId)
+  }
+  expect(held.nativePolicies.child.every(policy => policy.routerStopCandidate === undefined)).toBe(true)
 }, 15000)

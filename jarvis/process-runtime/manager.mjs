@@ -2191,7 +2191,8 @@ export class ProcessManager {
         response = JSON.stringify({ seq, value: value ?? null });
         if (response.length > 8 * 1024 * 1024) throw new Error('资料清单过大，请分批核对。');
       } catch (error) {
-        response = JSON.stringify({ seq, error: String(error.message ?? '未能核实权限。').slice(0, 500) });
+        const code = error?.code === 'MATERIAL_DENIED' || error?.code === 'TICKET_STOP_FENCED' ? error.code : undefined;
+        response = JSON.stringify({ seq, error: String(error.message ?? '未能核实权限。').slice(0, 500), ...(code && { code }) });
       } finally { busy = false; }
       if (!socket.destroyed) socket.write(response + '\n');
     });

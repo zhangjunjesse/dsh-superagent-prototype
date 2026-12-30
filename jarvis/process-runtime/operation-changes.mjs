@@ -272,7 +272,8 @@ export class StopFences {
   }
   check(instance, ticket) {
     for (const row of this.#blocked.values())
-      if (row.instance === instance && row.ticket === ticket) throw new Error('该派工正在撤销，暂不能启动新命令。');
+      if (row.instance === instance && row.ticket === ticket)
+        throw Object.assign(new Error('该派工正在撤销，暂不能启动新命令。'), { code: 'TICKET_STOP_FENCED' });
   }
   change(instance, input, revoke) {
     const {operationId: id, ticketId: ticket, decisionId: decision, phase} = input ?? {};
