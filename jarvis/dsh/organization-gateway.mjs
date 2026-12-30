@@ -506,7 +506,7 @@ export class OrganizationGateway {
   }
   // The daily outbox records its intent before we register an owner. Never
   // repeat a submission to discover which side of that boundary was reached.
-  async resolveMatterSubmission({ sent, binding, workRef }) {
+  async resolveMatterSubmission({ sent, binding, workRef }, { readOnly = false } = {}) {
     const messageId = sent.userMessageId, manager = this.manager;
     const current = () => {
       if (this.closed || this.closing || this.submitting.has(messageId) || this.manager !== manager) return false;
@@ -515,32 +515,44 @@ export class OrganizationGateway {
         actual.dshSessionId === binding.sessionId && actual.generation === binding.generation;
     };
     if (!current()) return;
-    const selected = this.work(workRef) ?? this.legacy()?.ledger?.work(workRef);
+    const legacy = () => {
+      if (!readOnly) return this.legacy();
+      try { return this.legacy(true); }
+      catch { return undefined; }
+    };
+    const selected = this.work(workRef) ?? legacy()?.ledger?.work(workRef);
     if (!selected || (selected.conversation_id ?? selected.conversationId) !== binding.conversationId) return;
-    if (this.db.prepare('SELECT 1 FROM retired_matter_controls WHERE message_id=?').get(messageId))
+    if (!readOnly && this.db.prepare('SELECT 1 FROM retired_matter_controls WHERE message_id=?').get(messageId))
       return { status: 'not_submitted' };
     const owner = this.operationOwner(messageId);
+    if (readOnly && !owner) return;
     if (owner && owner !== 'legacy' && owner !== 'root') return;
-    const identity = owner === 'legacy' ? this.legacy()?.identity : this.rootIdentity;
+    const identity = owner === 'legacy' ? legacy()?.identity : this.rootIdentity;
     if (!identity) return;
     const id = commandId(identity, sent);
     const read = () => {
-      const ledger = owner === 'legacy' ? this.legacy(true)?.ledger : this.directLedger;
+      const ledger = owner === 'legacy' ? (readOnly ? legacy()?.ledger : this.legacy(true)?.ledger) : this.directLedger;
       if (ledger) return ledger.command(id) ?? null;
       if (owner !== 'root') return;
       const dir = manager?.instances?.get(owner)?.config?.stateDir;
       if (!dir) return;
-      const db = new DatabaseSync(join(dir, 'jarvis-gateway.sqlite'), { readOnly: true });
+      let db;
       try {
+        db = new DatabaseSync(join(dir, 'jarvis-gateway.sqlite'), { readOnly: true });
+        db.exec('PRAGMA busy_timeout=5000');
         const principal = db.prepare("SELECT value FROM metadata WHERE key='identity'").get();
         if (!principal || !isDeepStrictEqual(JSON.parse(principal.value), identity)) return;
         const row = db.prepare('SELECT value,transport,consumption FROM commands WHERE id=?').get(id);
         return row ? { command: JSON.parse(row.value), transport: row.transport,
           ...(row.consumption && { consumption: JSON.parse(row.consumption) }) } : null;
-      } finally { db.close(); }
+      } catch (error) {
+        if (readOnly) return;
+        throw error;
+      } finally { db?.close(); }
     };
     if (owner) {
       let stored = read();
+      if (readOnly) return stored ? { status: 'found', owner, identity, stored } : undefined;
       if (stored === null && owner === 'root') {
         // This read is sequenced behind an earlier IPC submit. It neither
         // mints a target token nor wakes a worker. An offline read alone is

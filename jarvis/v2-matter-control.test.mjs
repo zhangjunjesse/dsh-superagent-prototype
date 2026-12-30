@@ -3209,3 +3209,283 @@ test('shared workRef keeps active conflicts on cancel/complete/pause while allow
   assert.equal(getMatterById(store, 'solo').matter.status, 'cancelled');
   assert.equal(recCalls.length, 1);
 });
+
+test('settleRejectedReceipt retires wedged waiting stop and accept_done commands when receipted command terminates without effect', async t => {
+  const [{ OrganizationGateway }, { scanGhostMatterWorks }, { GatewayService, commandId }] = await Promise.all([
+    import('./dsh/organization-gateway.mjs'),
+    import('./dsh/matter-control.mjs'),
+    import('../lib/jarvis-gateway.js'),
+  ]);
+  const rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'v2-dead-cmd-')));
+  const stateDir = join(rootDir, 'instances', 'root', 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const store = new Store(join(rootDir, 'jarvis-dsh.sqlite'));
+  const binding = store.initializeSessionBinding();
+  const rootIdentity = { deploymentId: 'root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(stateDir, 'jarvis-gateway.sqlite'), rootIdentity);
+  const tickets = new Map();
+  let allowReadOnlyResolve = true;
+  let workAvailabilityCalls = 0;
+  let beforeQuery;
+  const rootService = new GatewayService(ledger, {
+    available: () => true,
+    ticket: id => tickets.get(id),
+    related: () => [],
+  }, rootIdentity);
+  const manager = {
+    instances: new Map([['root', { config: { instanceId: 'root', stateDir } }]]),
+    status: () => ({ instances: [{ instanceId: 'root', phase: 'running' }] }),
+    async gateway(_owner, op) {
+      if (op.operation === 'submit') return rootService.submit(op.input, op.origin);
+      if (op.operation === 'query') {
+        await beforeQuery?.(op.input);
+        return rootService.query(op.input);
+      }
+      if (op.operation === 'workAvailability') {
+        workAvailabilityCalls++;
+        return rootService.workAvailability(op.workRefs);
+      }
+      throw new Error('Unexpected gateway op: ' + op.operation);
+    },
+  };
+  const bridge = new OrganizationGateway({
+    dataFile: join(rootDir, 'organization-gateway.sqlite'),
+    manager,
+    legacy: () => undefined,
+    binding: () => store.sessionBinding(),
+  });
+  t.after(async () => {
+    await bridge.close();
+    ledger.close();
+    store.close();
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+
+  const at = '2026-12-30T17:30:00.000Z';
+  const seedWork = (workRef, ticketId, ticket) => {
+    const initTurn = { conversationId: binding.conversationId, source: 'user', userMessageId: 'init-' + workRef,
+      text: '任务 ' + workRef, at, generation: binding.generation, sessionId: binding.dshSessionId };
+    const origId = commandId(rootIdentity, initTurn);
+    ledger.enqueue({ id: origId, workRef, triggerId: 'jarvis:' + origId, threadId: origId, identity: rootIdentity,
+      hash: 'hash-' + workRef, operation: 'new', receivedAt: at, summary: '任务 ' + workRef, quote: initTurn.text,
+      references: [], origin: initTurn });
+    ledger.settle(origId, { commandId: origId, payloadHash: 'hash-' + workRef, triggerId: 'jarvis:' + origId,
+      outcome: 'applied', ticketId, at });
+    tickets.set(ticketId, ticket);
+    bridge.rememberWork(workRef, 'root', binding.conversationId, '任务 ' + workRef, at);
+  };
+
+  const refs = {
+    orphan: 'JW-orphan-dead',
+    denied: 'JW-active-denied',
+    conflict: 'JW-active-conflict',
+    ignored: 'JW-active-ignored',
+    transport: 'JW-active-tx',
+    applied: 'JW-keep-applied',
+    cancelling: 'JW-keep-cancel',
+    unresolved: 'JW-keep-unres',
+    mismatchCmd: 'JW-bad-cmd',
+    mismatchDigest: 'JW-bad-digest',
+    toctouEnded: 'JW-toctou-ended',
+    toctouCancelling: 'JW-toctou-cancel',
+    toctou503: 'JW-toctou-503',
+    review: 'JW-review-dead',
+  };
+  const baseAssign = (extra = {}) => [{ id: 'a1', state: 'running', startedAt: at, ...extra }];
+  seedWork(refs.orphan, 't-orphan', { id: 't-orphan', decisionId: 'dec-o', createdAt: at, updatedAt: at, inputs: [], undelivered: [],
+    attention: { id: 'q-o', question: '旧问题', answeredBy: 'user' }, assignments: baseAssign() });
+  seedWork(refs.denied, 't-den', { id: 't-den', decisionId: 'dec-d', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.conflict, 't-cnf', { id: 't-cnf', decisionId: 'dec-f', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.ignored, 't-ign', { id: 't-ign', decisionId: 'dec-i', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.transport, 't-tx', { id: 't-tx', decisionId: 'dec-t', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.applied, 't-app', { id: 't-app', decisionId: 'dec-a', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.cancelling, 't-can', { id: 't-can', decisionId: 'dec-c', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.unresolved, 't-unr', { id: 't-unr', decisionId: 'dec-u', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.mismatchCmd, 't-mc', { id: 't-mc', decisionId: 'dec-mc', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.mismatchDigest, 't-md', { id: 't-md', decisionId: 'dec-md', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.toctouEnded, 't-te', { id: 't-te', decisionId: 'dec-te', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.toctouCancelling, 't-tc', { id: 't-tc', decisionId: 'dec-tc', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.toctou503, 't-t5', { id: 't-t5', decisionId: 'dec-t5', createdAt: at, updatedAt: at, inputs: [], undelivered: [], assignments: baseAssign() });
+  seedWork(refs.review, 't-rev', { id: 't-rev', decisionId: 'dec-v', createdAt: at, updatedAt: at, inputs: [], undelivered: [],
+    assignments: [{ id: 'a1', state: 'ended', startedAt: at, endedAt: at, report: { at, state: 'ready', summary: '已完成待确认' } }] });
+
+  const specs = [
+    { id: 'm-orphan', title: '完成孤儿', status: 'done', workRef: refs.orphan },
+    { id: 'm-den', title: '拒绝停单', status: 'active', workRef: refs.denied },
+    { id: 'm-cnf', title: '冲突停单', status: 'active', workRef: refs.conflict },
+    { id: 'm-ign', title: '忽略停单', status: 'active', workRef: refs.ignored },
+    { id: 'm-tx', title: '传输拒单', status: 'active', workRef: refs.transport },
+    { id: 'm-app', title: '已应用未结束', status: 'active', workRef: refs.applied },
+    { id: 'm-can', title: '正在撤单', status: 'active', workRef: refs.cancelling },
+    { id: 'm-unr', title: '未核对行', status: 'active', workRef: refs.unresolved },
+    { id: 'm-mc', title: '回执编号不匹配', status: 'active', workRef: refs.mismatchCmd },
+    { id: 'm-md', title: '摘要不匹配', status: 'active', workRef: refs.mismatchDigest },
+    { id: 'm-te', title: '竞态已结束', status: 'active', workRef: refs.toctouEnded },
+    { id: 'm-tc', title: '竞态撤销中', status: 'active', workRef: refs.toctouCancelling },
+    { id: 'm-t5', title: '竞态短暂离线', status: 'active', workRef: refs.toctou503 },
+    { id: 'm-rev', title: '验收待确认', status: 'attention', actionType: 'accept', workRef: refs.review },
+  ];
+  for (const s of specs) {
+    await mutateMatter(store, { id: s.id, title: s.title, action: 'create', revision: store.setting('projects-matters').revision });
+    const rev = store.setting('projects-matters');
+    Object.assign(rev.value.matters.find(m => m.id === s.id), {
+      conversationId: binding.conversationId, status: s.status, workRefs: [s.workRef],
+      ...(s.actionType ? { actionType: s.actionType } : {}),
+      ...(s.status !== 'done' ? { activeWorkRef: s.workRef } : {}),
+    });
+    store.save('projects-matters', rev.revision, rev.value);
+  }
+
+  const origResolve = bridge.resolveMatterSubmission.bind(bridge);
+  bridge.resolveMatterSubmission = (cmd, opts) => allowReadOnlyResolve ? origResolve(cmd, opts) : undefined;
+  const runtime = {
+    store,
+    allowed: () => true,
+    gateway: { service: () => bridge },
+    externalOperationLedger: new ExternalOperationLedger(store.db),
+    projectsMatters: () => readProjectsMattersView(store),
+  };
+  const ghostTasks = {
+    list: () => ({
+      items: [{ workRef: refs.orphan, conversationId: binding.conversationId, ticketId: 't-orphan', title: '完成孤儿', status: 'blocked' }],
+      nextCursor: null,
+    }),
+  };
+
+  const outboxRow = reqId => {
+    const row = store.db.prepare('SELECT * FROM work_control_outbox WHERE request_id=?').get(reqId);
+    return { ...row, resultObj: row?.result ? JSON.parse(row.result) : null };
+  };
+  const revNum = () => store.setting('projects-matters').revision;
+
+  await scanGhostMatterWorks(runtime, ghostTasks);
+  const wOrphan = await controlMatter(runtime, { action: 'cancel', matterId: 'm-orphan', revision: revNum(),
+    workRef: refs.orphan, ghostWork: true, requestId: 'req-orphan-1' });
+  const wDen = await controlMatter(runtime, { action: 'cancel', matterId: 'm-den', revision: revNum(), requestId: 'req-den-1' });
+  const wCnf = await controlMatter(runtime, { action: 'cancel', matterId: 'm-cnf', revision: revNum(), requestId: 'req-cnf-1' });
+  const wIgn = await controlMatter(runtime, { action: 'cancel', matterId: 'm-ign', revision: revNum(), requestId: 'req-ign-1' });
+  const wTx = await controlMatter(runtime, { action: 'cancel', matterId: 'm-tx', revision: revNum(), requestId: 'req-tx-1' });
+  const wApp = await controlMatter(runtime, { action: 'cancel', matterId: 'm-app', revision: revNum(), requestId: 'req-app-1' });
+  const wCan = await controlMatter(runtime, { action: 'cancel', matterId: 'm-can', revision: revNum(), requestId: 'req-can-1' });
+  const wUnr = await controlMatter(runtime, { action: 'cancel', matterId: 'm-unr', revision: revNum(), requestId: 'req-unr-1' });
+  const wMc = await controlMatter(runtime, { action: 'cancel', matterId: 'm-mc', revision: revNum(), requestId: 'req-mc-1' });
+  const wMd = await controlMatter(runtime, { action: 'cancel', matterId: 'm-md', revision: revNum(), requestId: 'req-md-1' });
+  const wTe = await controlMatter(runtime, { action: 'cancel', matterId: 'm-te', revision: revNum(), requestId: 'req-te-1' });
+  const wTc = await controlMatter(runtime, { action: 'cancel', matterId: 'm-tc', revision: revNum(), requestId: 'req-tc-1' });
+  const wT5 = await controlMatter(runtime, { action: 'cancel', matterId: 'm-t5', revision: revNum(), requestId: 'req-t5-1' });
+  const wRev = await controlMatter(runtime, { action: 'review', matterId: 'm-rev', revision: revNum(), decision: 'accept_done', requestId: 'req-rev-1' });
+  for (const w of [wOrphan, wDen, wCnf, wIgn, wTx, wApp, wCan, wUnr, wMc, wMd, wTe, wTc, wT5, wRev])
+    assert.equal(w.state, 'waiting');
+
+  await scanGhostMatterWorks(runtime, ghostTasks);
+  assert.deepEqual(matterControlView(runtime, await readProjectsMattersView(store)).ghostWorks, []);
+
+  // While consumption is still undefined, recovery preserves waiting without failing.
+  await recoverMatterControls(runtime);
+  assert.equal(outboxRow('req-orphan-1').state, 'waiting');
+
+  // Settle/reject receipts on the GatewayLedger using real ConsumptionOutcome values.
+  const cmdIdOf = reqId => JSON.parse(outboxRow(reqId).payload).receipt.commandId;
+  const settleCmd = (reqId, outcome, extra = {}) => {
+    const cmdId = cmdIdOf(reqId);
+    const rec = ledger.command(cmdId);
+    ledger.settle(cmdId, { commandId: cmdId, payloadHash: rec.command.hash, triggerId: rec.command.triggerId, outcome, at, ...extra });
+  };
+  settleCmd('req-orphan-1', 'unavailable', { reason: 'Assessment timed out' });
+  settleCmd('req-den-1', 'denied', { reason: 'Denied' });
+  settleCmd('req-cnf-1', 'conflict', { reason: 'Conflict' });
+  settleCmd('req-ign-1', 'ignored', { reason: 'Ignored' });
+  const txCmdId = cmdIdOf('req-tx-1');
+  ledger.reject(txCmdId, 'Transport refused', { id: 'ev-tx', semanticKey: 'ev-tx', workRef: refs.transport,
+    conversationId: binding.conversationId, kind: 'failure', text: 'failed', at, actionable: true });
+  settleCmd('req-app-1', 'applied', { ticketId: 't-app' });
+  settleCmd('req-can-1', 'unavailable', { reason: 'Assessment timed out' });
+  tickets.get('t-can').cancellation = { at, by: 'human', reason: 'stop' };
+  settleCmd('req-unr-1', 'unavailable', { reason: 'Assessment timed out' });
+  bridge.db.prepare('DELETE FROM operations WHERE message_id=?').run('matter-control:req-unr-1');
+  settleCmd('req-mc-1', 'unavailable', { reason: 'Assessment timed out' });
+  const mcPayload = JSON.parse(outboxRow('req-mc-1').payload);
+  mcPayload.receipt.commandId = 'wrong-command-id';
+  store.db.prepare('UPDATE work_control_outbox SET payload=? WHERE request_id=?').run(JSON.stringify(mcPayload), 'req-mc-1');
+  settleCmd('req-md-1', 'unavailable', { reason: 'Assessment timed out' });
+  const mdPayload = JSON.parse(outboxRow('req-md-1').payload);
+  mdPayload.sent.quoteDigest = '0'.repeat(64);
+  store.db.prepare('UPDATE work_control_outbox SET payload=? WHERE request_id=?').run(JSON.stringify(mdPayload), 'req-md-1');
+  settleCmd('req-te-1', 'ignored', { reason: 'targetEnded' });
+  settleCmd('req-tc-1', 'unavailable', { reason: 'Assessment timed out' });
+  settleCmd('req-t5-1', 'unavailable', { reason: 'Assessment timed out' });
+  settleCmd('req-rev-1', 'unavailable', { reason: 'Assessment timed out' });
+
+  // Bump projects-matters revision independently before recovery to confirm plain revision increments do not block settlement.
+  await mutateMatter(store, { id: 'm-unrelated', title: '无关事项更新', action: 'create', revision: revNum() });
+
+  // When readOnly resolve returns undefined (transient unavailability), stopWork stays waiting.
+  allowReadOnlyResolve = false;
+  await recoverMatterControls(runtime);
+  assert.equal(outboxRow('req-den-1').state, 'waiting');
+  allowReadOnlyResolve = true;
+
+  // Simulate TOCTOU transitions occurring between initial inspect() and settleRejectedReceipt's re-inspect().
+  const queryCounts = new Map();
+  beforeQuery = async input => {
+    if (input.operation !== 'get') return;
+    const count = (queryCounts.get(input.workRef) ?? 0) + 1;
+    queryCounts.set(input.workRef, count);
+    if (input.workRef === refs.toctouEnded && count === 2) {
+      tickets.get('t-te').ended = { at, outcome: 'stopped', by: 'human' };
+    } else if (input.workRef === refs.toctouCancelling && count === 2) {
+      tickets.get('t-tc').cancellation = { at, by: 'human', reason: 'stop' };
+    } else if (input.workRef === refs.toctou503 && count === 2) {
+      throw new Error('transient outage');
+    }
+  };
+
+  workAvailabilityCalls = 0;
+  assert.deepEqual(await recoverMatterControls(runtime), { unresolved: 0 });
+  beforeQuery = undefined;
+  assert.equal(workAvailabilityCalls, 0);
+  assert.equal(bridge.db.prepare('SELECT count(*) n FROM retired_matter_controls').get().n, 0);
+
+  assert.deepEqual(outboxRow('req-orphan-1').resultObj, {
+    state: 'failed', submitted: true, reason: '团队未能完成这次停止请求，原工作仍未结束，请刷新后重试。',
+  });
+  for (const id of ['req-den-1', 'req-cnf-1', 'req-ign-1', 'req-tx-1']) assert.equal(outboxRow(id).state, 'failed');
+  assert.deepEqual(outboxRow('req-rev-1').resultObj, {
+    state: 'failed', submitted: true, reason: '团队未能接受这次操作，原工作仍未结束，请刷新后核对。',
+  });
+
+  // TOCTOU race outcomes: ended finishes done; cancelling & 503 remain waiting (never failed or corrupted to pending).
+  assert.equal(outboxRow('req-te-1').state, 'done');
+  assert.equal(getMatterById(store, 'm-te').matter.status, 'cancelled');
+  assert.equal(outboxRow('req-tc-1').state, 'waiting');
+  assert.equal(outboxRow('req-t5-1').state, 'waiting');
+
+  // Non-terminal/applied/cancelling/unresolved/parity-mismatch commands stay waiting.
+  for (const id of ['req-app-1', 'req-can-1', 'req-unr-1', 'req-mc-1', 'req-md-1']) assert.equal(outboxRow(id).state, 'waiting');
+
+  // Matter statuses are preserved, orphan work reappears in ghostWorks, and retries succeed without 409.
+  assert.equal(getMatterById(store, 'm-orphan').matter.status, 'done');
+  for (const id of ['m-den', 'm-cnf', 'm-ign', 'm-tx']) assert.equal(getMatterById(store, id).matter.status, 'active');
+  assert.equal(getMatterById(store, 'm-rev').matter.status, 'attention');
+  await scanGhostMatterWorks(runtime, ghostTasks);
+  assert.deepEqual(matterControlView(runtime, await readProjectsMattersView(store)).ghostWorks.map(g => g.workRef), [refs.orphan]);
+
+  const retryOrphan = await controlMatter(runtime, { action: 'cancel', matterId: 'm-orphan', revision: revNum(),
+    workRef: refs.orphan, ghostWork: true, requestId: 'req-orphan-2' });
+  assert.equal(retryOrphan.state, 'waiting');
+  const retryActive = await controlMatter(runtime, { action: 'cancel', matterId: 'm-den', revision: revNum(), requestId: 'req-den-2' });
+  assert.equal(retryActive.state, 'waiting');
+  const retryReview = await controlMatter(runtime, { action: 'review', matterId: 'm-rev', revision: revNum(), decision: 'accept_done', requestId: 'req-rev-2' });
+  assert.equal(retryReview.state, 'waiting');
+
+  tickets.get('t-orphan').ended = { at, outcome: 'stopped', by: 'human' };
+  tickets.get('t-den').ended = { at, outcome: 'stopped', by: 'human' };
+  tickets.get('t-rev').ended = { at, outcome: 'completed', by: 'human' };
+  await recoverMatterControls(runtime);
+  assert.equal(outboxRow('req-orphan-2').state, 'done');
+  assert.equal(outboxRow('req-den-2').state, 'done');
+  assert.equal(outboxRow('req-rev-2').state, 'done');
+  assert.equal(getMatterById(store, 'm-orphan').matter.status, 'done');
+  assert.equal(getMatterById(store, 'm-den').matter.status, 'cancelled');
+  assert.equal(getMatterById(store, 'm-rev').matter.status, 'done');
+});

@@ -1317,3 +1317,196 @@ test('pre-upgrade cumulative artifact rows retain direct files without re-export
   reopened.db.prepare('INSERT INTO predecessors VALUES (?,?)').run('JW-foreign', ref(10));
   assert.deepEqual(reopened.artifactsFor('JW-foreign'), []);
 });
+
+test('resolveMatterSubmission readOnly reads terminated consumption without IPC or retiring rows', async t => {
+  const rootDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'org-gw-readonly-')));
+  const stateDir = join(rootDir, 'instances', 'root', 'state');
+  mkdirSync(stateDir, { recursive: true });
+  const identity = { deploymentId: 'root', principalId: 'local-user' };
+  const ledger = new GatewayLedger(join(stateDir, 'jarvis-gateway.sqlite'), identity);
+  let ipcCalls = 0;
+  const manager = {
+    instances: new Map([['root', { config: { instanceId: 'root', stateDir } }]]),
+    status: () => ({ instances: [{ instanceId: 'root', phase: 'running' }] }),
+    async gateway(_owner, op) {
+      ipcCalls++;
+      if (op.operation === 'workAvailability') throw new Error('workAvailability IPC must not run in readOnly mode');
+      return null;
+    },
+  };
+  const readyBinding = () => ({ status: 'ready', conversationId: 'conv-ro', dshSessionId: 'sess-ro', generation: 1 });
+  const bridge = new OrganizationGateway({ dataFile: join(rootDir, 'bridge.sqlite'), manager,
+    legacy: () => undefined, binding: readyBinding });
+  t.after(async () => { await bridge.close(); ledger.close(); rmSync(rootDir, { recursive: true, force: true }); });
+
+  bridge.rememberWork('JW-ro', 'root', 'conv-ro', 'Work');
+  const cmdBinding = { conversationId: 'conv-ro', sessionId: 'sess-ro', generation: 1 };
+  assert.equal(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: 'matter-control:missing' }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+  assert.equal(bridge.db.prepare('SELECT count(*) n FROM retired_matter_controls').get().n, 0);
+  assert.equal(ipcCalls, 0);
+
+  const at = '2026-12-30T10:00:00.000Z';
+  const origTurn = { conversationId: 'conv-ro', source: 'user', userMessageId: 'init-ro', text: 'Work', at, generation: 1, sessionId: 'sess-ro' };
+  const origId = commandId(identity, origTurn);
+  ledger.enqueue({ id: origId, workRef: 'JW-ro', triggerId: 'jarvis:' + origId, threadId: origId, identity, hash: 'h0',
+    operation: 'new', receivedAt: at, summary: 'Work', quote: 'Work', references: [], origin: origTurn });
+  ledger.settle(origId, { commandId: origId, payloadHash: 'h0', triggerId: 'jarvis:' + origId, outcome: 'applied', ticketId: 'ticket-ro', at });
+
+  const missingTurn = { conversationId: 'conv-ro', source: 'user', userMessageId: 'matter-control:row-missing',
+    text: '停止这项工作。', at, selectedWorkRef: 'JW-ro', generation: 1, sessionId: 'sess-ro' };
+  bridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(missingTurn.userMessageId, 'root');
+  assert.equal(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: missingTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+  assert.equal(bridge.db.prepare('SELECT count(*) n FROM retired_matter_controls').get().n, 0);
+  assert.equal(ipcCalls, 0);
+
+  const deadTurn = { conversationId: 'conv-ro', source: 'user', userMessageId: 'matter-control:dead-1',
+    text: '停止这项工作。', at, selectedWorkRef: 'JW-ro', generation: 1, sessionId: 'sess-ro' };
+  const deadId = commandId(identity, deadTurn);
+  ledger.enqueue({ id: deadId, workRef: 'JW-ro', triggerId: 'jarvis:' + deadId, threadId: deadId, identity, hash: 'h-dead',
+    operation: 'stop', receivedAt: at, summary: '停止', quote: deadTurn.text, references: [],
+    target: { token: 'tok', workRef: 'JW-ro', ticketId: 'ticket-ro', revision: 1, decisionId: 'dec-1', ended: false },
+    origin: deadTurn });
+  ledger.settle(deadId, { commandId: deadId, payloadHash: 'h-dead', triggerId: 'jarvis:' + deadId,
+    outcome: 'unavailable', reason: 'Assessment timed out', at });
+  bridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(deadTurn.userMessageId, 'root');
+
+  const found = await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  );
+  assert.equal(found?.status, 'found');
+  assert.equal(found?.owner, 'root');
+  assert.equal(found?.stored?.consumption?.outcome, 'unavailable');
+  assert.equal(found?.stored?.consumption?.reason, 'Assessment timed out');
+  assert.equal(bridge.db.prepare('SELECT count(*) n FROM retired_matter_controls').get().n, 0);
+  assert.equal(ipcCalls, 0);
+
+  // submitting in-flight / binding mismatch / metadata identity mismatch / corrupt DB return undefined in readOnly mode.
+  bridge.submitting.add(deadTurn.userMessageId);
+  assert.equal(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+  bridge.submitting.delete(deadTurn.userMessageId);
+
+  assert.equal(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: { ...cmdBinding, conversationId: 'conv-other' }, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+
+  // transport: 'rejected' without consumption is also returned by readOnly lookup.
+  const rejTurn = { conversationId: 'conv-ro', source: 'user', userMessageId: 'matter-control:rej-tx',
+    text: '停止这项工作。', at, selectedWorkRef: 'JW-ro', generation: 1, sessionId: 'sess-ro' };
+  const rejId = commandId(identity, rejTurn);
+  ledger.enqueue({ id: rejId, workRef: 'JW-ro', triggerId: 'jarvis:' + rejId, threadId: rejId, identity, hash: 'h-rej',
+    operation: 'stop', receivedAt: at, summary: '停止', quote: rejTurn.text, references: [],
+    target: { token: 'tok', workRef: 'JW-ro', ticketId: 'ticket-ro', revision: 1, decisionId: 'dec-1', ended: false },
+    origin: rejTurn });
+  ledger.reject(rejId, 'Gateway rejected', { id: 'ev-gw-rej', semanticKey: 'ev-gw-rej', workRef: 'JW-ro',
+    conversationId: 'conv-ro', kind: 'failure', text: 'failed', at, actionable: true });
+  bridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(rejTurn.userMessageId, 'root');
+  const foundRej = await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: rejTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  );
+  assert.equal(foundRej?.status, 'found');
+  assert.equal(foundRej?.stored?.transport, 'rejected');
+
+  // Coexisting retired_matter_controls + operations returns found under readOnly: true, while readOnly: false returns not_submitted.
+  bridge.db.prepare('INSERT OR IGNORE INTO retired_matter_controls VALUES (?)').run(deadTurn.userMessageId);
+  assert.equal((await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ))?.status, 'found');
+  assert.deepEqual(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+  ), { status: 'not_submitted' });
+
+  // adoptedRoot uses directLedger directly in readOnly: true even without manager.instances.
+  const adoptedBridge = new OrganizationGateway({ dataFile: join(rootDir, 'adopted-bridge.sqlite'),
+    manager: { instances: new Map(), status: () => ({ instances: [] }) },
+    adoptedRoot: { stateDir, identity }, binding: readyBinding });
+  t.after(async () => { await adoptedBridge.close(); });
+  adoptedBridge.db.prepare('INSERT OR IGNORE INTO operations VALUES (?,?)').run(deadTurn.userMessageId, 'root');
+  const foundDirect = await adoptedBridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  );
+  assert.equal(foundDirect?.status, 'found');
+  assert.equal(foundDirect?.stored?.consumption?.outcome, 'unavailable');
+
+  // Legacy path reads legacy ledger in readOnly: true and absorbs legacy() throws cleanly.
+  const legIdentity = { deploymentId: 'legacy', principalId: 'human' };
+  const legLedger = new GatewayLedger(join(rootDir, 'legacy-ro.sqlite'), legIdentity);
+  t.after(() => legLedger.close());
+  let legacyThrows = false;
+  const legBridge = new OrganizationGateway({ dataFile: join(rootDir, 'leg-bridge.sqlite'),
+    manager: { instances: new Map(), status: () => ({ instances: [] }) },
+    legacy: () => { if (legacyThrows) throw new Error('legacy unavailable'); return { ledger: legLedger, identity: legIdentity }; },
+    binding: readyBinding });
+  t.after(async () => { await legBridge.close(); });
+  const legInit = { conversationId: 'conv-ro', source: 'user', userMessageId: 'init-leg', text: 'Work', at, generation: 1, sessionId: 'sess-ro' };
+  const legInitId = commandId(legIdentity, legInit);
+  legLedger.enqueue({ id: legInitId, workRef: 'JW-leg', triggerId: 'jarvis:' + legInitId, threadId: legInitId, identity: legIdentity,
+    hash: 'hl0', operation: 'new', receivedAt: at, summary: 'Work', quote: 'Work', references: [], origin: legInit });
+  legLedger.settle(legInitId, { commandId: legInitId, payloadHash: 'hl0', triggerId: 'jarvis:' + legInitId, outcome: 'applied', ticketId: 't-leg', at });
+  const legDead = { conversationId: 'conv-ro', source: 'user', userMessageId: 'matter-control:leg-dead',
+    text: '停止这项工作。', at, selectedWorkRef: 'JW-leg', generation: 1, sessionId: 'sess-ro' };
+  const legDeadId = commandId(legIdentity, legDead);
+  legLedger.enqueue({ id: legDeadId, workRef: 'JW-leg', triggerId: 'jarvis:' + legDeadId, threadId: legDeadId, identity: legIdentity,
+    hash: 'hl-dead', operation: 'stop', receivedAt: at, summary: '停止', quote: legDead.text, references: [],
+    target: { token: 'tok-l', workRef: 'JW-leg', ticketId: 't-leg', revision: 1, decisionId: 'dec-l', ended: false }, origin: legDead });
+  legLedger.settle(legDeadId, { commandId: legDeadId, payloadHash: 'hl-dead', triggerId: 'jarvis:' + legDeadId, outcome: 'denied', at });
+  legBridge.rememberWork('JW-leg', 'legacy', 'conv-ro', 'Work');
+  legBridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(legDead.userMessageId, 'legacy');
+  const foundLeg = await legBridge.resolveMatterSubmission(
+    { sent: { userMessageId: legDead.userMessageId }, binding: cmdBinding, workRef: 'JW-leg' },
+    { readOnly: true },
+  );
+  assert.equal(foundLeg?.status, 'found');
+  assert.equal(foundLeg?.owner, 'legacy');
+  assert.equal(foundLeg?.stored?.consumption?.outcome, 'denied');
+  legacyThrows = true;
+  assert.equal(await legBridge.resolveMatterSubmission(
+    { sent: { userMessageId: legDead.userMessageId }, binding: cmdBinding, workRef: 'JW-leg' },
+    { readOnly: true },
+  ), undefined);
+
+  // metadata.identity mismatch & unreadable owner DB return undefined instead of throwing in readOnly: true.
+  const altBridge = new OrganizationGateway({ dataFile: join(rootDir, 'alt-bridge.sqlite'),
+    manager: { instances: new Map([['root', { config: { instanceId: 'root', stateDir } }]]), status: () => ({ instances: [] }) },
+    adoptedRoot: { stateDir: join(rootDir, 'missing-adopted'), identity: { deploymentId: 'other', principalId: 'local-user' } },
+    binding: readyBinding });
+  t.after(async () => { await altBridge.close(); });
+  // Trigger fallback to file DB check by closing directLedger and verifying metadata mismatch returns undefined:
+  altBridge.directLedger.close();
+  altBridge.directLedger = undefined;
+  altBridge.rememberWork('JW-ro', 'root', 'conv-ro', 'Work');
+  altBridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(deadTurn.userMessageId, 'root');
+  assert.equal(await altBridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+
+  const missingDirBridge = new OrganizationGateway({ dataFile: join(rootDir, 'miss-bridge.sqlite'),
+    manager: { instances: new Map([['root', { config: { instanceId: 'root', stateDir: join(rootDir, 'no-such-dir') } }]]), status: () => ({ instances: [] }) },
+    legacy: () => undefined, binding: readyBinding });
+  t.after(async () => { await missingDirBridge.close(); });
+  missingDirBridge.rememberWork('JW-ro', 'root', 'conv-ro', 'Work');
+  missingDirBridge.db.prepare('INSERT INTO operations VALUES (?,?)').run(deadTurn.userMessageId, 'root');
+  assert.equal(await missingDirBridge.resolveMatterSubmission(
+    { sent: { userMessageId: deadTurn.userMessageId }, binding: cmdBinding, workRef: 'JW-ro' },
+    { readOnly: true },
+  ), undefined);
+
+  assert.deepEqual(await bridge.resolveMatterSubmission(
+    { sent: { userMessageId: 'matter-control:missing' }, binding: cmdBinding, workRef: 'JW-ro' },
+  ), { status: 'not_submitted' });
+  assert.equal(bridge.db.prepare('SELECT count(*) n FROM retired_matter_controls').get().n, 2);
+});

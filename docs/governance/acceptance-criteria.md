@@ -583,3 +583,11 @@ git diff --cached --quiet
    - `pnpm exec vitest run --maxWorkers=2 tests/process-delegation.spec.ts tests/v2-material-grant.spec.ts`：**2/2 文件、72/72 用例通过**（0 失败），覆盖编码错误降级与未编码/未知错误原样抛出、在途撤销围栏查询/事件返回 `artifactsPreserved: true` 以及 `Sessions.nativeAuthority` 仅对停止候选签发 `routerStopCandidate: true`。
    - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6285` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
 2. **独立盲审签发**：Gemini Pro 两轮独立只读对抗审查，Round 2 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
+
+### 2026-12-30 · 已携带回执的在途停止/验收控制指令失效自愈专项验收（分支 `fix/dead-matter-control-command-settlement`）
+
+1. **构建与回归实测（最终代码编辑后执行 `task-6242`）**：
+   - `pnpm typecheck && pnpm build`：退出码 `0`。
+   - `node --test jarvis/v2-matter-control.test.mjs jarvis/v2-safe-pause.test.mjs jarvis/v2-ghost-ticket.test.mjs jarvis/dsh/organization-gateway.test.mjs jarvis/plain-language-copy.test.mjs`：**244/244 通过**（0 失败），覆盖 `resolveMatterSubmission({ readOnly: true })` 无副作用只读核对（含 `adoptedRoot`、`legacy`、异常吞吐、不写 `retired_matter_controls` 与 `0` 次 IPC）、真实 `ConsumptionOutcome`（`unavailable`/`denied`/`conflict`/`ignored`）及 `transport: 'rejected'` 对停工和 `accept_done` 在途等待的自愈释放、绑定摘要与参数一致性守卫、TOCTOU 竞态（`ended` 自动完结/`cancelling` 与短暂 `503` 保持 `waiting`）以及无 `409` 重新发起取消/验收。
+   - `node scripts/verify-v2-redesign-gate.mjs --batch all`：**73/73 项通过，0 问题**（工作区 `367` 文件 / `6287` 用例 / `249` 基线条件标记）；`node scripts/rsi-package-health.mjs "$(pwd)"`：30 项静态资源校验通过（digest `fe8a07b6242261623afa9db9da9663e2f261feada4efe87e37b75d4fb0e8913a`）。
+2. **独立盲审签发**：Gemini Pro 三轮独立只读对抗审查，Round 3 正式签收 **`APPROVED`（0 P0 / 0 P1 / 0 P2）**。
